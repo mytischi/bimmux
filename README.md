@@ -1,8 +1,32 @@
 # `bimpipe`
 
-> Local, agent-first, out-of-process **UNIX CLI bridge & composable pipeline** connecting 3D software (Rhino / `.3dm`, Blender, Python/CadQuery, SketchUp, IFC) and engineering/compliance filters with **Autodesk Revit**.
+> Local, agent-first, out-of-process **UNIX CLI bridge & composable pipeline** connecting 3D software (Rhino / `.3dm`, Blender, SketchUp / `.skp`, Python/CadQuery, OBJ/STL/GLB/IFC) and engineering/compliance filters with **Autodesk Revit**.
 
 Part of the **`{arch++}`** ecosystem ([archplusplus.com/bimpipe](https://archplusplus.com/bimpipe/)).
+
+---
+
+## Quick Install (Windows x64 — 1 Command)
+
+No Rust, `.NET SDK`, or `git` required. Run in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/mytischi/bimpipe/main/install.ps1 | iex
+```
+
+What this installs automatically (no administrator rights needed):
+- **`bimpipe.exe`** (Rust Core CLI, `bimpipe clash` 3D engine, `bimpipe export` batch exporter) → `%LOCALAPPDATA%\bimpipe\bin` (added to User `PATH`).
+- **`Bimpipe.RevitDaemon.dll`** + `.addin` manifest for detected **Revit 2024** (`net48`) and **Revit 2025–2026** (`net8.0-windows`).
+- **`bimpipe_bridge.rb`** auto-starting live Ruby daemon for detected **SketchUp 2021–2026**.
+- **Python adapters, filters, Micro-UI & MCP shims** (`bimpipe-rhino`, `bimpipe-blender`, `bimpipe-sketchup`, `bimpipe-import`, `bimpipe-struct`, `bimpipe-insolation`, `bimpipe-agr`, `bimpipe-report`, `bimpipe-audit`, `bimpipe-inspect`, `bimpipe-ui`, `bimpipe-mcp`) when Python 3 is installed.
+- **AI Agent Skill (`SKILL.md`)** → `%USERPROFILE%\.agents\skills\bimpipe\SKILL.md`.
+
+> Optional Python extras (only needed for specific adapters/filters):
+> ```powershell
+> pip install pyyaml jsonschema rhino3dm ifcopenshell shapely trimesh matplotlib
+> ```
+> To uninstall cleanly: `powershell -File "$env:LOCALAPPDATA\bimpipe\app\uninstall.ps1"`.
+> Offline ZIP bundles are also available on [GitHub Releases](https://github.com/mytischi/bimpipe/releases/latest).
 
 ---
 
@@ -28,7 +52,11 @@ Part of the **`{arch++}`** ecosystem ([archplusplus.com/bimpipe](https://archplu
 bimpipe/
 ├── LICENSE                            # MIT License ({arch++})
 ├── README.md
-├── install-all.ps1                    # One-command full suite installer (CLI, Revit Daemon, adapters, filters, UI, MCP, SKILL)
+├── install.ps1                        # One-line binary release installer (no Rust/.NET/Git required)
+├── uninstall.ps1                      # Clean uninstaller (binaries, PATH, Revit/SketchUp plugins, SKILL)
+├── install-all.ps1                    # Developer source-build suite installer (Rust + .NET + adapters/filters/UI/MCP/SKILL)
+├── scripts/
+│   └── pack-release.ps1               # Packages self-contained Windows x64 GitHub Release ZIP + SHA-256
 ├── skill/
 │   ├── SKILL.md                       # Token-efficient Agent Skill for AI coding agents
 │   └── install.ps1

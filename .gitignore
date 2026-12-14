@@ -1,5 +1,6 @@
-# Rust build artifacts
+# Build & release artifacts
 cli/target/
+dist/
 
 # .NET / C# Revit Daemon build artifacts
 revit-daemon/bin/

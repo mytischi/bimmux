@@ -11,6 +11,9 @@
     <AppendTargetFrameworkToOutputPath>true</AppendTargetFrameworkToOutputPath>
     <Version>0.1.0</Version>
     <Revit2024Dir Condition="'$(Revit2024Dir)' == ''">C:\Program Files\Autodesk\Revit 2024</Revit2024Dir>
+    <Revit2025Dir Condition="'$(Revit2025Dir)' == ''">C:\Program Files\Autodesk\Revit 2025</Revit2025Dir>
+    <Revit2026Dir Condition="'$(Revit2026Dir)' == '' and Exists('C:\Program Files\Autodesk\Revit 2026\RevitAPI.dll')">C:\Program Files\Autodesk\Revit 2026</Revit2026Dir>
+    <Revit2026Dir Condition="'$(Revit2026Dir)' == '' and Exists('$(Revit2025Dir)\RevitAPI.dll')">$(Revit2025Dir)</Revit2026Dir>
     <Revit2026Dir Condition="'$(Revit2026Dir)' == ''">C:\Program Files\Autodesk\Revit 2026</Revit2026Dir>
   </PropertyGroup>
 

@@ -1,0 +1,73 @@
+<#
+.SYNOPSIS
+    Builds and packages a self-contained Windows x64 GitHub Release bundle for bimpipe.
+#>
+param(
+    [string]$Version = '0.1.0',
+    [string]$OutDir = '',
+    [switch]$SkipBuild
+)
+
+$ErrorActionPreference = 'Stop'
+$Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+if (-not $OutDir) { $OutDir = Join-Path $Root 'dist' }
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+
+if (-not $SkipBuild) {
+    Write-Host '[1/3] Building Rust Core CLI (release)...' -ForegroundColor Yellow
+    Push-Location (Join-Path $Root 'cli')
+    try {
+        cargo build --release
+        if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed ($LASTEXITCODE)" }
+    } finally {
+        Pop-Location
+    }
+
+    Write-Host '[2/3] Building C# Revit Daemon (net48 + net8.0-windows Release)...' -ForegroundColor Yellow
+    dotnet build (Join-Path $Root 'revit-daemon\Bimpipe.RevitDaemon.csproj') -c Release
+    if ($LASTEXITCODE -ne 0) { throw "dotnet build failed ($LASTEXITCODE)" }
+}
+
+$cliExe   = Join-Path $Root 'cli\target\release\bimpipe.exe'
+$dllNet48 = Join-Path $Root 'revit-daemon\bin\Release\net48\Bimpipe.RevitDaemon.dll'
+$dllNet8  = Join-Path $Root 'revit-daemon\bin\Release\net8.0-windows\Bimpipe.RevitDaemon.dll'
+foreach ($req in @($cliExe, $dllNet48, $dllNet8)) {
+    if (-not (Test-Path $req)) { throw "Required release binary missing: $req" }
+}
+
+Write-Host "[3/3] Staging bimpipe v$Version release bundle..." -ForegroundColor Yellow
+$stageName = "bimpipe-v$Version-windows-x64"
+$stageRoot = Join-Path $OutDir $stageName
+if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
+New-Item -ItemType Directory -Force -Path (Join-Path $stageRoot 'bin'), (Join-Path $stageRoot 'revit-daemon\net48'), (Join-Path $stageRoot 'revit-daemon\net8.0-windows') | Out-Null
+
+[System.IO.File]::WriteAllText((Join-Path $stageRoot 'VERSION'), "$Version`n", [System.Text.UTF8Encoding]::new($false))
+foreach ($f in @('LICENSE', 'README.md', 'install.ps1', 'uninstall.ps1')) {
+    Copy-Item -Force (Join-Path $Root $f) (Join-Path $stageRoot $f)
+}
+Copy-Item -Force $cliExe (Join-Path $stageRoot 'bin\bimpipe.exe')
+Copy-Item -Force $dllNet48 (Join-Path $stageRoot 'revit-daemon\net48\Bimpipe.RevitDaemon.dll')
+Copy-Item -Force $dllNet8  (Join-Path $stageRoot 'revit-daemon\net8.0-windows\Bimpipe.RevitDaemon.dll')
+
+foreach ($folder in @('adapters', 'filters', 'ui', 'mcp', 'schema', 'skill')) {
+    $src = Join-Path $Root $folder
+    $dst = Join-Path $stageRoot $folder
+    robocopy $src $dst /E /XD __pycache__ .bimpipe target bin obj /XF *.pyc *.pyo /NFL /NDL /NJH /NJS | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "robocopy failed for $folder ($LASTEXITCODE)" }
+}
+
+$versionedZip = Join-Path $OutDir "$stageName.zip"
+$latestZip    = Join-Path $OutDir 'bimpipe-windows-x64.zip'
+foreach ($z in @($versionedZip, $latestZip)) {
+    if (Test-Path $z) { Remove-Item -Force $z }
+}
+Compress-Archive -Path $stageRoot -DestinationPath $versionedZip -CompressionLevel Optimal
+Copy-Item -Force $versionedZip $latestZip
+
+$hash = (Get-FileHash -Path $latestZip -Algorithm SHA256).Hash.ToLowerInvariant()
+[System.IO.File]::WriteAllText("$versionedZip.sha256", "$hash  $stageName.zip`n", [System.Text.UTF8Encoding]::new($false))
+[System.IO.File]::WriteAllText("$latestZip.sha256",    "$hash  bimpipe-windows-x64.zip`n", [System.Text.UTF8Encoding]::new($false))
+
+Remove-Item -Recurse -Force $stageRoot
+Write-Host "Packed: $versionedZip ($([math]::Round((Get-Item $versionedZip).Length / 1MB, 2)) MB, sha256=$($hash.Substring(0,12))...)" -ForegroundColor Green
+Write-Host "Latest: $latestZip" -ForegroundColor Green
