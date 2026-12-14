@@ -1,0 +1,160 @@
+---
+name: bimpipe
+description: >-
+  Work with Autodesk Revit, Rhino 8/9, Blender, Python/build123d/CadQuery, OBJ/STL/GLB/IFC,
+  structural FEA, solar insolation, AGR compliance, 3D visual self-verification, multithreaded
+  Rust 3D clash detection (BCF 2.1/HTML/CSV), ProSheets-class batch export (PDF/DWG/IFC/NWC/PNG/CSV),
+  and ephemeral parametric micro-UIs via the `bimpipe` UNIX CLI pipeline. Always use when syncing
+  3D geometry to/from Revit, running parametric BIM workflows without Grasshopper, checking 3D
+  clashes on Revit/IFC/IR models, verifying 3D architectural geometry before apply, batch-exporting
+  Revit sheets/views, or spinning up a quick slider UI for manual architectural tuning.
+---
+
+# `bimpipe` — Agent-First UNIX BIM Pipeline Skill
+
+`bimpipe` connects 3D tools, engineering filters, and Autodesk Revit through composable UNIX CLIs and a neutral **Scene/BIM IR v0.1** JSON stream. Heavy geometry stays out-of-band on disk (`.3dm`, `.blend`, `.ifc`, `.obj`, `.stl`, `.glb`) — **never paste large vertex arrays into LLM messages**.
+
+---
+
+## 1. Golden Safety & Startup Rules (ALWAYS FIRST)
+
+1. **Discover targets before touching Revit:**
+   ```powershell
+   bimpipe targets --json
+   bimpipe doctor --json
+   ```
+   - If no target is running, start Revit interactively (never via `Start-Process`):
+     ```powershell
+     bimpipe up --revit 2024 --file "path\to\model.rvt" --json
+     ```
+   - **Always pass `--target <year|pid>` and `--doc <substring>`** on every mutating call. If >1 Revit runs without `--target`, CLI safely rejects with `AMBIGUOUS_TARGET` and lists all live PIDs.
+2. **Protect production models with read-only guards:**
+   ```powershell
+   bimpipe guard lock --doc-pattern "PROD_*"
+   bimpipe guard status
+   ```
+   Locked models reject `apply`/`doc save` with `READ_ONLY_GUARD`, while allowing `pull`, `plan`, read-only `capture`, `export`, and `clash --revit`.
+3. **PowerShell 5.1 pitfall:** Never use `>` to save IR JSON (writes UTF-16LE). Always pass `--out file.ir.json` or pipe `|`.
+
+---
+
+## 2. Core Workflow: `pull -> generate/edit -> audit -> plan -> apply -> capture`
+
+### Step A — Inspect the Revit Project Catalog (Real Levels & Types)
+```powershell
+bimpipe --target 2024 --doc MyModel pull --catalog --out catalog.json
+```
+Always use real level and type names from `catalog.json` (or pass `--fallback-types` during concept massing).
+
+### Step B — Produce Scene/BIM IR v0.1 from Any 3D Source
+| Source | Command | Notes |
+| --- | --- | --- |
+| **Python / `build123d` / `CadQuery`** | `python gen.py \| bimpipe ...` | `from bimpipe_py import Scene, rect_loop`; use `Scene.add_cad()` for OCCT/trimesh solids. |
+| **Rhino `.3dm` (headless)** | `bimpipe-rhino read model.3dm --map mapping.yaml` | No Rhino GUI required (`rhino3dm`). Auto-generate mapping via `bimpipe-rhino init-map`. |
+| **Live Rhino 8/9 (zero-click)** | `bimpipe-rhino live pull --map mapping.yaml` | Uses official `rhinocode.exe` CLI (no plugins). Reverse push: `bimpipe-rhino live push in.ir.json`. |
+| **Blender 4.x/5.x (headless)** | `bimpipe-blender read model.blend --level "Level 1"` | Reverse Revit context: `bimpipe pull \| bimpipe-blender write - --out ctx.blend`. |
+| **OBJ / STL / GLB / IFC** | `bimpipe-import read file.ifc` | Use `bimpipe-import inspect <file>` first to see classes/bbox without bloating context. |
+
+### Step C — Deterministic + Visual Self-Verification BEFORE `apply`
+```powershell
+python gen.py `
+  | bimpipe-audit - --prev prev.ir.json --report audit.json --fail-on fail `
+  | bimpipe-inspect - --diff prev.ir.json --out inspect_6view.png --manifest inspect.json --passthrough `
+  | bimpipe --target 2024 --doc MyModel plan - --fallback-types --json
+```
+- `bimpipe-audit` catches `FLOATING_ELEMENT`, `Z_GAP_TO_SLAB`, `WALL_CORNER_GAP`, `DUPLICATE_OVERLAP`, `CLASH_3D`, `CLEAR_HEIGHT` deterministically (`exit 2` on fail).
+- `bimpipe-inspect` renders a 6-view Set-of-Mark (`[1]..[N]`) PNG + Before/After `--diff` so you can visually verify geometry with 1 image read.
+
+### Step D — Optional Engineering & Compliance Filters (Composable Pipes)
+```powershell
+bimpipe-rhino read concept.3dm --map mapping.yaml `
+  | bimpipe-struct - --live-load 2.0 `
+  | bimpipe-insolation - --lat 55.75 --date 2026-04-22 `
+  | bimpipe-agr - --strict `
+  | bimpipe-report - --png board.png --svg board.svg --passthrough `
+  | bimpipe --target 2024 --doc MyModel apply - --fallback-types --colors --prune --json
+```
+
+### Step E — Native Revit 3D Verification Screenshot
+```powershell
+bimpipe --target 2024 --doc MyModel capture --out revit_3d.png --view iso3d --width 1600
+```
+Pass `--sync-keys key1,key2` to frame a tight `SectionBox` around just-modified elements.
+
+---
+
+## 3. Multithreaded Rust 3D Clash Detection (`bimpipe clash`)
+
+Exact triangle-mesh clash engine (`parry3d-f64` + `rstar` + `rayon`) detecting **Hard** (penetration > `tolerance_mm`, flush contacts ignored), **Containment** (3-ray parity), **Clearance**, and **Duplicate** clashes with 3D spatial clustering (`CL-001`..), automatic exclusion of Revit `JoinGeometry`/`HostId` pairs, and standard **BCF 2.1 (`.bcfzip`)** / **HTML** / **CSV** export:
+
+```powershell
+# Live Revit + linked models (100% read-only safe under bimpipe guard lock!)
+bimpipe --target 2024 --doc MyModel clash --revit --matrix schema/examples/clash-matrix.example.yaml --bcf clashes.bcfzip --html clashes.html --json
+
+# Live Revit with native 3D SectionBox PNG snapshots embedded into BCF 2.1 (requires unlocked doc)
+bimpipe --target 2024 --doc MyModel clash --revit --capture-dir snaps --bcf clashes.bcfzip --json
+
+# Offline cross-model IR / IFC4 clash gate (exits 2 if any clash found)
+bimpipe clash --set-a ar.ir.json --set-b kr.ir.json --clearance-mm 50 --bcf ar_vs_kr.bcfzip --fail-on-clash --json
+```
+
+---
+
+## 4. ProSheets-Class Batch Export (Read-Only Safe)
+
+```powershell
+bimpipe --target 2024 --doc MyModel export --list --json
+bimpipe --target 2024 --doc MyModel export --profile export.yaml --plan --json
+bimpipe --target 2024 --doc MyModel export --profile export.yaml --json
+```
+Supports `pdf` (separate + `--combine` / `--combine-by`), `dwg` (auto `.pcp` cleanup), `png`/`jpg`/`tiff`, `csv` schedules, `ifc` (`IFC4`/`IFC2x3`), `nwc`, SHA-256 `release_manifest.json`, and `--zip`. Works even under `bimpipe guard lock`.
+
+---
+
+## 5. Ephemeral Micro-UI (When the Architect Wants Manual Sliders)
+
+Instead of building a fragile Grasshopper graph, spin up a task-specific local slider UI that drives your exact parametric Python script + `bimpipe plan`/`apply`/`capture`, then commits the final `params.json` to Git:
+
+```powershell
+bimpipe-ui --schema params.schema.json `
+  --cmd "python gen.py --params {params_file}" `
+  --revit-target 2024 --doc MyModel `
+  --apply-args "--fallback-types --prune" `
+  --out params.saved.json
+```
+The user adjusts sliders in the browser with instant 2D/isometric preview, audit badges, live Revit `Plan`/`Apply`/`3D Capture`, and saves `params.saved.json` when happy.
+
+---
+
+## 6. Self-Recovery Error Loop & Audit Logs
+
+Every CLI failure (`--json`) emits a structured envelope:
+```json
+{
+  "ok": false,
+  "exit_code": 4,
+  "req_id": "cli-12345-1797250000000",
+  "error": {
+    "code": "MISSING_TYPE",
+    "message": "WallType 'Wall_300' not found.",
+    "retryable": false,
+    "hint": "Pass --fallback-types or choose from context.available[].",
+    "context": { "available": ["Generic - 200mm", "..."] }
+  }
+}
+```
+
+| Exit Code | Meaning | Agent Recovery |
+| --- | --- | --- |
+| `0` | Success | Continue |
+| `2` | Client pre-flight error (`SHORT_CURVE`, `UNCLOSED_LOOP`, `AMBIGUOUS_TARGET`, `INVALID_GEOMETRY`), `audit --fail-on`, or `clash --fail-on-clash` | Fix exact JSONPath `error.context.path`, add `--target`, or resolve reported clash IDs — do NOT retry blindly |
+| `3` | `DAEMON_UNREACHABLE` / `REVIT_UI_TIMEOUT` (`retryable: true`) | Run `bimpipe up` or dismiss blocking Revit modal dialog, then retry |
+| `4` | `DOC_MISMATCH`, `READ_ONLY_GUARD`, `MISSING_LEVEL`, `MISSING_TYPE`, `MAX_PATH_EXCEEDED` | Follow `error.hint` verbatim (e.g. pick from `context.available[]`, shorten path, or unlock guard) |
+| `5` | Partial `apply` | Inspect `result.results[]` items where `action == "failed"` — each carries `error_code`, `hint`, and `context.available[]` |
+
+Investigate history across CLI + Revit Daemon in one command:
+```powershell
+bimpipe logs --errors --since 1h --json
+bimpipe logs --method apply --tail 10 --json
+bimpipe logs --daemon --tail 30
+```

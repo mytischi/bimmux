@@ -1,0 +1,63 @@
+{
+  "schema_version": "0.1",
+  "units": "mm",
+  "coord_system": {
+    "origin": "project_base",
+    "offset": [0, 0, 0],
+    "rotation_deg": 0
+  },
+  "source": {
+    "id": "rhino:tower-facade.3dm",
+    "tool": "bimpipe-rhino",
+    "file": "tower-facade.3dm",
+    "generated_at": "2026-12-14T00:05:00Z"
+  },
+  "elements": [
+    {
+      "sync_key": "facade/south/panel_01_01",
+      "kind": "family_instance",
+      "layer": "FACADE::PANELS",
+      "family_name": "Adaptive_Facade_Panel_4pt",
+      "type_name": "DoubleGlazed_Alu",
+      "adaptive_points": [
+        [0, 0, 3600],
+        [1500, 0, 3600],
+        [1500, 180, 7200],
+        [0, 180, 7200]
+      ],
+      "parameters": {
+        "Mark": "FP-S-01-01",
+        "Panel_Twist_Deg": 2.86
+      }
+    },
+    {
+      "sync_key": "facade/canopy/sculptural_shell",
+      "kind": "direct_shape",
+      "name": "Entrance Canopy NURBS",
+      "layer": "FACADE::CANOPY",
+      "category": "OST_GenericModel",
+      "material": "Aluminum - Brushed",
+      "geometry_ref": {
+        "format": "3dm",
+        "path": ".bimpipe/blobs/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855.3dm",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "object_id": "8f2a9c40-7d83-4f9e-b910-12a4d628c112",
+        "fallback_mesh": {
+          "vertices": [
+            [0, -2500, 3400],
+            [6000, -2500, 3400],
+            [6000, 0, 3800],
+            [0, 0, 3800]
+          ],
+          "faces": [
+            [0, 1, 2],
+            [0, 2, 3]
+          ]
+        }
+      },
+      "parameters": {
+        "Comments": "Imported via ShapeImporter (.3dm) with inline mesh fallback"
+      }
+    }
+  ]
+}

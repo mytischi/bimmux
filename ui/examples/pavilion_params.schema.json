@@ -1,0 +1,28 @@
+{
+  "title": "Parametric Pavilion — Ephemeral Micro-UI",
+  "description": "Adjust architectural spans, column grid, clear height, and canopy undulation in real time, dry-run `bimpipe plan`, apply idempotently to Revit, and save `params.json` to Git.",
+  "presets": [
+    {
+      "name": "Compact (8×6m)",
+      "values": { "span_x": 8000, "span_y": 6000, "height": 3600, "canopy_wave": 450, "col_inset": 400, "offset_x": 0, "offset_y": 22000, "level": "Level 1" }
+    },
+    {
+      "name": "Gallery (12×7m)",
+      "values": { "span_x": 12000, "span_y": 7000, "height": 4200, "canopy_wave": 650, "col_inset": 500, "offset_x": 0, "offset_y": 22000, "level": "Level 1" }
+    },
+    {
+      "name": "Flat Studio (9×6m)",
+      "values": { "span_x": 9000, "span_y": 6000, "height": 3200, "canopy_wave": 0, "col_inset": 400, "offset_x": 0, "offset_y": 22000, "level": "Level 1" }
+    }
+  ],
+  "params": [
+    { "key": "span_x", "label": "Span X", "type": "slider", "min": 4000, "max": 18000, "step": 500, "default": 8000, "unit": "mm" },
+    { "key": "span_y", "label": "Span Y", "type": "slider", "min": 4000, "max": 12000, "step": 500, "default": 6000, "unit": "mm" },
+    { "key": "height", "label": "Clear Height", "type": "slider", "min": 2800, "max": 6000, "step": 100, "default": 3600, "unit": "mm" },
+    { "key": "canopy_wave", "label": "Canopy Wave Amplitude", "type": "slider", "min": 0, "max": 1000, "step": 50, "default": 450, "unit": "mm" },
+    { "key": "col_inset", "label": "Column Inset", "type": "slider", "min": 250, "max": 1200, "step": 50, "default": 400, "unit": "mm" },
+    { "key": "offset_x", "label": "Site Offset X", "type": "number", "min": -50000, "max": 100000, "step": 500, "default": 0, "unit": "mm" },
+    { "key": "offset_y", "label": "Site Offset Y", "type": "number", "min": -50000, "max": 100000, "step": 500, "default": 22000, "unit": "mm" },
+    { "key": "level", "label": "Revit Level", "type": "select", "options": ["Level 1", "Level 2", "L01", "L02"], "default": "Level 1" }
+  ]
+}

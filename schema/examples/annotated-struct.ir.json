@@ -1,0 +1,81 @@
+{
+  "schema_version": "0.1",
+  "units": "mm",
+  "coord_system": {
+    "origin": "project_base",
+    "offset": [0, 0, 0],
+    "rotation_deg": 0
+  },
+  "source": {
+    "id": "concept:cantilever-pavilion",
+    "tool": "bimpipe-rhino | bimpipe-struct | bimpipe-insolation",
+    "generated_at": "2026-12-14T00:10:00Z"
+  },
+  "elements": [
+    {
+      "sync_key": "struct/beam/cantilever_01",
+      "kind": "beam",
+      "level": "L02",
+      "family_name": "W-Wide Flange",
+      "type_name": "IPE400",
+      "curve": { "type": "line", "start": [0, 0, 4200], "end": [9000, 0, 4200] },
+      "annotations": [
+        {
+          "filter": "bimpipe-struct",
+          "domain": "structural",
+          "status": "warn",
+          "metrics": {
+            "solver": "openseespy",
+            "max_deflection_mm": 41.8,
+            "limit_deflection_mm": 36.0,
+            "utilization": 0.94
+          },
+          "message": "Cantilever tip deflection L/215 exceeds L/250 serviceability target; increase section depth to IPE450.",
+          "color_rgb": [234, 67, 53],
+          "write_parameters": {
+            "Comments": "FEA WARN: u=41.8mm (>36mm), util=0.94"
+          }
+        }
+      ]
+    },
+    {
+      "sync_key": "room/L02/apt_04_living",
+      "kind": "room",
+      "name": "Living Room Apt 04",
+      "number": "204",
+      "level": "L02",
+      "location": [3200, 2800, 4200],
+      "area_m2": 24.6,
+      "annotations": [
+        {
+          "filter": "bimpipe-insolation",
+          "domain": "insolation",
+          "status": "ok",
+          "metrics": {
+            "latitude_deg": 55.75,
+            "continuous_hours": 2.35,
+            "required_hours": 2.0
+          },
+          "message": "SanPiN central zone continuous insolation satisfied (2h 21m >= 2h 00m).",
+          "color_rgb": [76, 183, 130]
+        }
+      ]
+    }
+  ],
+  "diagnostics": [
+    {
+      "filter": "bimpipe-struct",
+      "level": "warn",
+      "code": "STRUCT_DEFLECTION_LIMIT",
+      "message": "1 of 1 structural members exceeds L/250 serviceability deflection.",
+      "metrics": { "checked": 1, "warn": 1, "fail": 0 }
+    },
+    {
+      "filter": "bimpipe-insolation",
+      "level": "info",
+      "code": "INSOLATION_SUMMARY",
+      "message": "All 1 evaluated rooms meet SanPiN 2.0h continuous insolation.",
+      "metrics": { "checked": 1, "passed": 1, "failed": 0 }
+    }
+  ]
+}

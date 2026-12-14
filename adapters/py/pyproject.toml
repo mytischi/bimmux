@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bimpipe-py"
+version = "0.1.0"
+description = "Thin Python / CadQuery / build123d parametric SDK emitting Scene/BIM IR v0.1 for bimpipe."
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+cad = ["build123d", "trimesh"]
+rhino = ["rhino3dm"]
+ifc = ["ifcopenshell"]
+
+[tool.setuptools.packages.find]
+include = ["bimpipe_py*"]

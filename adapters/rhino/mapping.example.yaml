@@ -1,0 +1,91 @@
+# Declarative mapping from Rhino layers / UserText / object names -> bimpipe Scene/BIM IR v0.1
+# Generate a project-specific version automatically via:
+#   bimpipe-rhino init-map --target 2024 --out mapping.yaml
+
+schema_version: "0.1"
+units: "mm"
+source_id: "rhino:tower-concept"
+
+coord_system:
+  origin: "project_base"
+  offset: [0, 0, 0]
+  rotation_deg: 0
+
+# Optional explicit levels (emitted as kind=level elements & used for nearest-Z level assignment)
+levels:
+  - name: "L01"
+    elevation: 0
+  - name: "L02"
+    elevation: 3600
+  - name: "L03"
+    elevation: 7200
+
+# Rules are evaluated top-to-bottom; first match wins.
+# Supported matchers: layer (glob), name (glob), geometry_type (curve|line|arc|nurbs|polyline|point|block|brep|mesh), user_text ({key: glob})
+rules:
+  - match:
+      layer: "*GRID*"
+    kind: "grid"
+
+  - match:
+      layer: "*WALL*EXT*"
+    kind: "wall"
+    type_name: "Generic - 200mm"
+    structural: true
+    location_line: "wall_centerline"
+    height: 3600
+
+  - match:
+      layer: "*WALL*"
+    kind: "wall"
+    type_name: "Generic - 200mm"
+    structural: false
+    height: 3600
+
+  - match:
+      layer: "*FLOOR*"
+    kind: "floor"
+    type_name: "Generic - 250mm"
+    structural: true
+
+  - match:
+      layer: "*SLAB*"
+    kind: "floor"
+    type_name: "Generic - 250mm"
+    structural: true
+
+  - match:
+      layer: "*ROOF*"
+    kind: "roof"
+    type_name: "Generic - 400mm"
+
+  - match:
+      layer: "*COL*"
+    kind: "column"
+    family_name: "Concrete-Rectangular-Column"
+    type_name: "400 x 400mm"
+    structural: true
+
+  - match:
+      layer: "*BEAM*"
+    kind: "beam"
+    family_name: "W-Wide Flange"
+    type_name: "W310X38.7"
+
+  - match:
+      layer: "*ADAPTIVE*"
+    kind: "family_instance"
+    adaptive: true
+    family_name: "Adaptive_Facade_Panel_4pt"
+    type_name: "DoubleGlazed_Alu"
+
+  - match:
+      geometry_type: "brep"
+    kind: "direct_shape"
+    category: "OST_GenericModel"
+    material: "Default"
+
+  - match:
+      geometry_type: "mesh"
+    kind: "direct_shape"
+    category: "OST_GenericModel"

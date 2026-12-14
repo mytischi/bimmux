@@ -1,0 +1,35 @@
+# bimpipe clash — Multi-Discipline Clash Matrix Example (ARC-41)
+# Run offline: bimpipe clash model.ir.json --matrix clash-matrix.example.yaml --bcf clashes.bcfzip --html report.html
+# Run on live Revit (read-only safe, incl. linked KR/MEP models):
+#   bimpipe --target 2024 --doc MyProject clash --revit --include-links --matrix clash-matrix.example.yaml --bcf clashes.bcfzip --html report.html
+
+cluster_radius_mm: 1500.0
+ignore_joined: true
+ignore_hosted: true
+
+rules:
+  - name: "Beams vs Walls (Hard)"
+    mode: hard
+    tolerance_mm: 5.0
+    set_a:
+      kinds: ["beam"]
+      categories: ["OST_StructuralFraming"]
+    set_b:
+      kinds: ["wall"]
+      categories: ["OST_Walls"]
+
+  - name: "MEP vs Structural (Hard + 50mm Clearance)"
+    mode: all
+    tolerance_mm: 5.0
+    clearance_mm: 50.0
+    set_a:
+      categories: ["OST_DuctCurves", "OST_PipeCurves", "OST_CableTray", "OST_MechanicalEquipment"]
+    set_b:
+      kinds: ["wall", "floor", "column", "beam"]
+      categories: ["OST_StructuralFraming", "OST_StructuralColumns", "OST_Walls", "OST_Floors"]
+
+  - name: "Duplicate Elements"
+    mode: duplicate
+    tolerance_mm: 5.0
+    set_a: {}
+    set_b: {}

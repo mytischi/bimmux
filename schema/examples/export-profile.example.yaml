@@ -1,0 +1,72 @@
+# Example bimpipe export profile (DiRoots ProSheets-class batch deliverable release)
+# Usage:
+#   bimpipe --target 2024 --doc MyProject export --profile export-profile.example.yaml --plan
+#   bimpipe --target 2024 --doc MyProject export --profile export-profile.example.yaml
+
+out_dir: "./OUT/{YYYY-MM-DD}_{Document}_Release"
+
+select:
+  kind: sheets                      # sheets | views | schedules | all
+  # view_set: "Комплект АР"          # Optional Revit ViewSheetSet name
+  include_links: false              # Set true to also export sheets/views from loaded RevitLinkInstance models
+  sort_by: "Sheet Number"           # Natural sort (A-1, A-2, A-10)
+  where:
+    - "AppearsInSheetList=true"
+    # - "Sheet Number~АР-*"
+    # - "ADSK_Штамп Раздел проекта=АР"
+
+naming:
+  pattern: "{Project Number}_{Sheet Number}_{Sheet Name}"
+  folder_by: "{Format}"             # e.g. PDF/, DWG/, PNG/, CSV/, IFC/, NWC/ (or "{Format}/{ADSK_Раздел}")
+  translit: false                   # Set true for ASCII/GOST transliteration of Cyrillic names
+  sanitize: true
+
+formats:
+  pdf:
+    enabled: true
+    separate: true                  # Export each sheet as its own PDF (auto paper size incl. GOST A1x3/A3x4)
+    combine: true                   # Also export a single combined multi-format PDF album
+    combine_name: "{Document}_{YYYY-MM-DD}_Album"
+    # combine_by: "ADSK_Штамп Раздел проекта"
+    color: color                    # color | grayscale | bw
+    raster_dpi: 300                 # 72 | 150 | 300 | 600
+    vector: true
+    hide_crop: true
+    hide_ref_planes: true
+    hide_scope_boxes: true
+    hide_unreferenced_tags: true
+
+  dwg:
+    enabled: true
+    # setup: "АГР_DWG_2018"         # Optional predefined Revit DWG Export Setup name
+    merged_views: true              # Embed viewports cleanly without XREF clutter
+    file_version: ACAD2018          # ACAD2018 | ACAD2013 | ACAD2010 | ACAD2007
+    shared_coords: false
+    cleanup_pcp: true               # Automatically remove stray Revit .pcp files
+
+  img:
+    enabled: false
+    format: png                     # png | jpg | tiff
+    width_px: 2400
+    dpi: 150
+
+  csv:
+    enabled: false                  # Export non-internal ViewSchedules to CSV
+    delimiter: ";"
+
+  ifc:
+    enabled: false
+    # view: "IFC_AGR"
+    version: IFC4                   # IFC4 | IFC4DTV | IFC2x3
+    file_name: "{Document}_{YYYY-MM-DD}"
+
+  nwc:
+    enabled: false
+    # view: "Navisworks"
+    coordinates: shared             # shared | internal
+    file_name: "{Document}_{YYYY-MM-DD}"
+
+post:
+  manifest: true                    # Writes release_manifest.json with file sizes & SHA-256 hashes
+  manifest_name: "release_manifest.json"
+  zip: true                         # Packages out_dir into <out_dir>.zip

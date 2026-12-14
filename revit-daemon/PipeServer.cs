@@ -1,0 +1,802 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Autodesk.Revit.DB;
+using Autodesk.Revit.UI;
+
+namespace Bimpipe.RevitDaemon
+{
+    /// <summary>
+    /// Asynchronous newline-delimited JSON-RPC server over Windows Named Pipe (\\.\pipe\bimpipe-revit-<pid>).
+    /// </summary>
+    internal sealed class PipeServer : IDisposable
+    {
+        private readonly InstanceRegistry _registry;
+        private readonly RevitExecutor _executor;
+        private readonly CancellationTokenSource _cts = new CancellationTokenSource();
+        private Task _acceptTask;
+
+        public PipeServer(InstanceRegistry registry, RevitExecutor executor)
+        {
+            _registry = registry;
+            _executor = executor;
+        }
+
+        public void Start()
+        {
+            _acceptTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
+            _registry.Log("PipeServer started on \\\\.\\pipe\\" + _registry.PipeName);
+        }
+
+        private async Task AcceptLoopAsync(CancellationToken ct)
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                NamedPipeServerStream server = null;
+                try
+                {
+                    server = new NamedPipeServerStream(
+                        _registry.PipeName,
+                        PipeDirection.InOut,
+                        NamedPipeServerStream.MaxAllowedServerInstances,
+                        PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous);
+
+                    await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
+                    var connected = server;
+                    server = null;
+                    _ = Task.Run(() => HandleClientAsync(connected, ct), ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    server?.Dispose();
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    server?.Dispose();
+                    _registry.Log("WARN PipeServer accept error: " + ex.Message);
+                    try { await Task.Delay(250, ct).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { break; }
+                }
+            }
+        }
+
+        private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationToken ct)
+        {
+            using (pipe)
+            using (var reader = new StreamReader(pipe, new UTF8Encoding(false), false, 65536, leaveOpen: true))
+            using (var writer = new StreamWriter(pipe, new UTF8Encoding(false), 65536, leaveOpen: true) { AutoFlush = true, NewLine = "\n" })
+            {
+                while (!ct.IsCancellationRequested && pipe.IsConnected)
+                {
+                    string line;
+                    try
+                    {
+                        line = await reader.ReadLineAsync().ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        break;
+                    }
+
+                    if (line == null)
+                        break;
+
+                    if (string.IsNullOrWhiteSpace(line))
+                        continue;
+
+                    var response = await ProcessRequestLineAsync(line).ConfigureAwait(false);
+                    try
+                    {
+                        await writer.WriteLineAsync(JsonCodec.Serialize(response)).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        private async Task<Dictionary<string, object>> ProcessRequestLineAsync(string line)
+        {
+            var sw = Stopwatch.StartNew();
+            string reqId = null;
+            string method = string.Empty;
+            Dictionary<string, object> response = null;
+
+            try
+            {
+                var req = JsonCodec.DeserializeObject(line);
+                reqId = JsonCodec.GetString(req, "id", "0");
+                method = (JsonCodec.GetString(req, "method", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
+                var paramObj = JsonCodec.GetObject(req, "params");
+
+                switch (method)
+                {
+                    case "ping":
+                        response = OkResponse(reqId, _registry.BuildSnapshot(includeUptime: true), null, sw);
+                        break;
+
+                    case "info":
+                        response = await HandleInfoAsync(reqId, paramObj, sw).ConfigureAwait(false);
+                        break;
+
+                    case "catalog":
+                        response = await HandleCatalogAsync(reqId, paramObj, sw).ConfigureAwait(false);
+                        break;
+
+                    case "pull":
+                        response = await HandlePullAsync(reqId, paramObj, sw).ConfigureAwait(false);
+                        break;
+
+                    case "plan":
+                        response = await HandlePlanAsync(reqId, paramObj, sw).ConfigureAwait(false);
+                        break;
+
+                    case "apply":
+                        response = await HandleApplyAsync(reqId, paramObj, sw).ConfigureAwait(false);
+                        break;
+
+                    case "new_document":
+                        response = await HandleNewDocumentAsync(reqId, paramObj, sw).ConfigureAwait(false);
+                        break;
+
+                    case "open_document":
+                        response = await HandleOpenDocumentAsync(reqId, paramObj, sw).ConfigureAwait(false);
+                        break;
+
+                    case "save_document":
+                        response = await HandleSaveDocumentAsync(reqId, paramObj, sw).ConfigureAwait(false);
+                        break;
+
+                    case "capture_views":
+                        response = await HandleCaptureViewsAsync(reqId, paramObj, sw).ConfigureAwait(false);
+                        break;
+
+                    case "export_catalog":
+                        response = await HandleExportCatalogAsync(reqId, paramObj, sw).ConfigureAwait(false);
+                        break;
+
+                    case "batch_export":
+                        response = await HandleBatchExportAsync(reqId, paramObj, sw).ConfigureAwait(false);
+                        break;
+
+                    case "pull_clash_geometry":
+                        response = await HandlePullClashGeometryAsync(reqId, paramObj, sw).ConfigureAwait(false);
+                        break;
+
+                    default:
+                        response = ErrorResponse(
+                            reqId,
+                            "METHOD_NOT_FOUND",
+                            $"Unknown RPC method '{method}'. Supported: ping, info, catalog, pull, plan, apply, capture_views, export_catalog, batch_export, new_document, open_document, save_document.",
+                            null,
+                            sw,
+                            hint: "Update Bimpipe.RevitDaemon.dll via revit-daemon/install.ps1 if CLI and daemon versions differ.");
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                response = ErrorResponse(reqId ?? "0", "INVALID_REQUEST", ex.Message, null, sw, hint: "Ensure request is valid single-line JSON with 'id', 'method', and 'params'.");
+            }
+
+            bool isOk = response.TryGetValue("ok", out var okVal) && okVal is bool b && b;
+            if (method != "ping" || !isOk)
+                RecordRpcAudit(reqId ?? "0", method, response);
+
+            return response;
+        }
+
+        private void RecordRpcAudit(string reqId, string method, Dictionary<string, object> resp)
+        {
+            bool ok = resp.TryGetValue("ok", out var okV) && okV is bool b && b;
+            var evt = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["req_id"] = reqId,
+                ["method"] = string.IsNullOrEmpty(method) ? "unknown" : method,
+                ["ok"] = ok,
+                ["latency_ms"] = resp.TryGetValue("latency_ms", out var lat) ? lat : 0.0
+            };
+
+            if (resp.TryGetValue("warnings", out var wObj) && wObj is IList<Dictionary<string, object>> wList)
+            {
+                evt["warnings_count"] = wList.Count;
+                if (wList.Count > 0)
+                {
+                    var sample = new List<string>();
+                    for (int i = 0; i < Math.Min(3, wList.Count); i++)
+                        sample.Add(JsonCodec.GetString(wList[i], "message", string.Empty));
+                    evt["warnings_sample"] = sample;
+                }
+            }
+
+            if (!ok && resp.TryGetValue("error", out var errObj) && errObj is Dictionary<string, object> errMap)
+            {
+                evt["error_code"] = JsonCodec.GetString(errMap, "code", "REVIT_API_ERROR");
+                evt["error_message"] = JsonCodec.GetString(errMap, "message", string.Empty);
+                evt["retryable"] = JsonCodec.GetBool(errMap, "retryable", false);
+                var hint = JsonCodec.GetString(errMap, "hint");
+                if (!string.IsNullOrEmpty(hint)) evt["hint"] = hint;
+            }
+            else if (ok && resp.TryGetValue("result", out var resObj) && resObj is Dictionary<string, object> resMap)
+            {
+                var docTitle = JsonCodec.GetString(resMap, "document");
+                if (!string.IsNullOrEmpty(docTitle)) evt["doc"] = docTitle;
+                if (resMap.TryGetValue("summary", out var sumObj) && sumObj is Dictionary<string, object> sumMap)
+                    evt["summary"] = sumMap;
+                else if (method == "batch_export")
+                {
+                    evt["summary"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["dry_run"] = JsonCodec.GetBool(resMap, "dry_run", false),
+                        ["selected"] = JsonCodec.GetInt(resMap, "selected_count", 0),
+                        ["planned"] = JsonCodec.GetInt(resMap, "planned_count", 0),
+                        ["exported"] = JsonCodec.GetInt(resMap, "exported_count", 0)
+                    };
+                }
+                else if (method == "capture_views")
+                {
+                    evt["summary"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["view_name"] = JsonCodec.GetString(resMap, "view_name", string.Empty),
+                        ["bytes"] = resMap.TryGetValue("file_size_bytes", out var fsb) ? fsb : 0L
+                    };
+                }
+
+                // Capture failed sync_keys on partial apply
+                if (resMap.TryGetValue("results", out var rListObj) && rListObj is IList<object> rList)
+                {
+                    var failedKeys = new List<string>();
+                    foreach (var item in rList)
+                    {
+                        if (item is Dictionary<string, object> rd &&
+                            string.Equals(JsonCodec.GetString(rd, "action"), "failed", StringComparison.OrdinalIgnoreCase))
+                        {
+                            failedKeys.Add(JsonCodec.GetString(rd, "sync_key", string.Empty));
+                        }
+                    }
+                    if (failedKeys.Count > 0)
+                        evt["failed_keys"] = failedKeys;
+                }
+            }
+
+            _registry.LogEvent(evt);
+        }
+
+        private async Task<Dictionary<string, object>> HandleInfoAsync(
+            string reqId,
+            Dictionary<string, object> paramObj,
+            Stopwatch sw)
+        {
+            int timeoutMs = JsonCodec.GetInt(paramObj, "timeout_ms", 3000);
+            bool strictUi = JsonCodec.GetBool(paramObj, "strict_ui", false);
+
+            var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
+            {
+                _registry.SetInitialized(true);
+                var app = uiapp.Application;
+                var activeUiDoc = uiapp.ActiveUIDocument;
+                var activeDoc = activeUiDoc?.Document;
+
+                var docs = new List<object>();
+                var docNames = new List<string>();
+                foreach (Document d in app.Documents)
+                {
+                    if (d == null) continue;
+                    docNames.Add(d.Title ?? string.Empty);
+                    docs.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["title"] = d.Title ?? string.Empty,
+                        ["path"] = d.PathName ?? string.Empty,
+                        ["is_family"] = d.IsFamilyDocument,
+                        ["is_workshared"] = d.IsWorkshared,
+                        ["is_modified"] = d.IsModified,
+                        ["is_active"] = activeDoc != null && d.Equals(activeDoc)
+                    });
+                }
+
+                _registry.UpdateDocuments(activeDoc?.Title, docNames);
+
+                Dictionary<string, object> activeDocInfo = null;
+                if (activeDoc != null)
+                {
+                    var activeView = activeUiDoc.ActiveView;
+                    bool guarded = GuardPolicy.IsProtected(activeDoc, Process.GetCurrentProcess().Id, app.VersionNumber, out var guardReason);
+                    activeDocInfo = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["title"] = activeDoc.Title ?? string.Empty,
+                        ["path"] = activeDoc.PathName ?? string.Empty,
+                        ["is_family"] = activeDoc.IsFamilyDocument,
+                        ["is_workshared"] = activeDoc.IsWorkshared,
+                        ["is_modified"] = activeDoc.IsModified,
+                        ["is_read_only"] = activeDoc.IsReadOnly,
+                        ["read_only_guarded"] = guarded,
+                        ["read_only_reason"] = guardReason,
+                        ["active_view"] = activeView != null
+                            ? new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["id"] = activeView.Id.Value,
+                                ["name"] = activeView.Name ?? string.Empty,
+                                ["type"] = activeView.ViewType.ToString()
+                            }
+                            : null
+                    };
+                }
+
+                var snap = _registry.BuildSnapshot(includeUptime: true);
+                snap["ui_thread_dispatched"] = true;
+                snap["active_document_info"] = activeDocInfo;
+                snap["documents"] = docs;
+                return snap;
+            }, timeoutMs: timeoutMs, suppressDialogs: false).ConfigureAwait(false);
+
+            if (outcome.Ok)
+                return OkResponse(reqId, outcome.Result, outcome.Warnings, sw);
+
+            // Graceful fallback when Revit sits on Home Screen (0 open documents) where ExternalEvent may defer.
+            if (!strictUi && outcome.ErrorCode == "REVIT_UI_TIMEOUT")
+            {
+                var fallback = _registry.BuildSnapshot(includeUptime: true);
+                fallback["ui_thread_dispatched"] = false;
+                fallback["home_screen_likely"] = Convert.ToInt32(fallback["open_documents_count"]) == 0;
+                var warnings = new List<Dictionary<string, object>>
+                {
+                    new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["source"] = "bimpipe_daemon",
+                        ["severity"] = "warning",
+                        ["message"] = "Revit UI thread did not pump ExternalEvent within timeout (likely Home Screen with 0 open documents or active modal dialog); returned cached registry state."
+                    }
+                };
+                return OkResponse(reqId, fallback, warnings, sw);
+            }
+
+            return ErrorResponse(reqId, outcome, sw);
+        }
+
+        private async Task<Dictionary<string, object>> HandleCatalogAsync(
+            string reqId,
+            Dictionary<string, object> paramObj,
+            Stopwatch sw)
+        {
+            int timeoutMs = JsonCodec.GetInt(paramObj, "timeout_ms", 10000);
+            int limit = JsonCodec.GetInt(paramObj, "limit", 100);
+            string expectedDoc = JsonCodec.GetString(paramObj, "expected_doc", string.Empty);
+
+            var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
+            {
+                var doc = uiapp.ActiveUIDocument?.Document;
+                if (doc == null)
+                    throw new InvalidOperationException("No active Revit document is open.");
+                GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
+
+                var levels = new List<object>();
+                foreach (Level lvl in new FilteredElementCollector(doc).OfClass(typeof(Level)))
+                {
+                    levels.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["id"] = lvl.Id.Value,
+                        ["name"] = lvl.Name,
+                        ["elevation_mm"] = Math.Round(UnitUtils.ConvertFromInternalUnits(lvl.Elevation, UnitTypeId.Millimeters), 2)
+                    });
+                }
+
+                var wallTypes = new List<object>();
+                foreach (WallType wt in new FilteredElementCollector(doc).OfClass(typeof(WallType)))
+                {
+                    if (wallTypes.Count >= limit) break;
+                    wallTypes.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["id"] = wt.Id.Value,
+                        ["family"] = wt.FamilyName ?? string.Empty,
+                        ["name"] = wt.Name ?? string.Empty
+                    });
+                }
+
+                var floorTypes = new List<object>();
+                foreach (FloorType ft in new FilteredElementCollector(doc).OfClass(typeof(FloorType)))
+                {
+                    if (floorTypes.Count >= limit) break;
+                    floorTypes.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["id"] = ft.Id.Value,
+                        ["family"] = ft.FamilyName ?? string.Empty,
+                        ["name"] = ft.Name ?? string.Empty
+                    });
+                }
+
+                var familySymbols = new List<object>();
+                foreach (FamilySymbol fs in new FilteredElementCollector(doc).OfClass(typeof(FamilySymbol)))
+                {
+                    if (familySymbols.Count >= limit) break;
+                    familySymbols.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["id"] = fs.Id.Value,
+                        ["category"] = fs.Category?.Name ?? string.Empty,
+                        ["family"] = fs.FamilyName ?? string.Empty,
+                        ["name"] = fs.Name ?? string.Empty
+                    });
+                }
+
+                Dictionary<string, object> basePoint = null;
+                if (!doc.IsFamilyDocument)
+                {
+                    var pbp = BasePoint.GetProjectBasePoint(doc);
+                    if (pbp != null)
+                    {
+                        var pos = pbp.Position;
+                        basePoint = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["x_mm"] = Math.Round(UnitUtils.ConvertFromInternalUnits(pos.X, UnitTypeId.Millimeters), 2),
+                            ["y_mm"] = Math.Round(UnitUtils.ConvertFromInternalUnits(pos.Y, UnitTypeId.Millimeters), 2),
+                            ["z_mm"] = Math.Round(UnitUtils.ConvertFromInternalUnits(pos.Z, UnitTypeId.Millimeters), 2)
+                        };
+                    }
+                }
+
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["document"] = doc.Title ?? string.Empty,
+                    ["project_base_point"] = basePoint,
+                    ["levels_count"] = levels.Count,
+                    ["levels"] = levels,
+                    ["wall_types_count"] = wallTypes.Count,
+                    ["wall_types"] = wallTypes,
+                    ["floor_types_count"] = floorTypes.Count,
+                    ["floor_types"] = floorTypes,
+                    ["family_symbols_count"] = familySymbols.Count,
+                    ["family_symbols"] = familySymbols
+                };
+            }, timeoutMs: timeoutMs, suppressDialogs: false).ConfigureAwait(false);
+
+            if (outcome.Ok)
+                return OkResponse(reqId, outcome.Result, outcome.Warnings, sw);
+
+            return ErrorResponse(reqId, outcome, sw);
+        }
+
+        private async Task<Dictionary<string, object>> HandlePullAsync(
+            string reqId,
+            Dictionary<string, object> paramObj,
+            Stopwatch sw)
+        {
+            int timeoutMs = JsonCodec.GetInt(paramObj, "timeout_ms", 30000);
+            string expectedDoc = JsonCodec.GetString(paramObj, "expected_doc", string.Empty);
+            var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
+            {
+                var doc = uiapp.ActiveUIDocument?.Document;
+                if (doc == null)
+                    throw new InvalidOperationException("No active Revit document is open.");
+                GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
+                return SyncEngine.Pull(doc, paramObj);
+            }, timeoutMs: timeoutMs, suppressDialogs: false).ConfigureAwait(false);
+
+            return outcome.Ok
+                ? OkResponse(reqId, outcome.Result, outcome.Warnings, sw)
+                : ErrorResponse(reqId, outcome, sw);
+        }
+
+        private async Task<Dictionary<string, object>> HandlePlanAsync(
+            string reqId,
+            Dictionary<string, object> paramObj,
+            Stopwatch sw)
+        {
+            int timeoutMs = JsonCodec.GetInt(paramObj, "timeout_ms", 30000);
+            var ir = JsonCodec.GetObject(paramObj, "ir");
+            bool prune = JsonCodec.GetBool(paramObj, "prune", false);
+            bool fallbackTypes = JsonCodec.GetBool(paramObj, "fallback_types", false);
+            string expectedDoc = JsonCodec.GetString(paramObj, "expected_doc", string.Empty);
+
+            var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
+            {
+                var doc = uiapp.ActiveUIDocument?.Document;
+                if (doc == null)
+                    throw new InvalidOperationException("No active Revit document is open.");
+                GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
+                return SyncEngine.Plan(doc, ir, prune, fallbackTypes);
+            }, timeoutMs: timeoutMs, suppressDialogs: false).ConfigureAwait(false);
+
+            return outcome.Ok
+                ? OkResponse(reqId, outcome.Result, outcome.Warnings, sw)
+                : ErrorResponse(reqId, outcome, sw);
+        }
+
+        private async Task<Dictionary<string, object>> HandleApplyAsync(
+            string reqId,
+            Dictionary<string, object> paramObj,
+            Stopwatch sw)
+        {
+            int timeoutMs = JsonCodec.GetInt(paramObj, "timeout_ms", 120000);
+            var ir = JsonCodec.GetObject(paramObj, "ir");
+            bool prune = JsonCodec.GetBool(paramObj, "prune", false);
+            bool fallbackTypes = JsonCodec.GetBool(paramObj, "fallback_types", false);
+            bool applyAnnotations = JsonCodec.GetBool(paramObj, "apply_annotations", true);
+            bool applyColors = JsonCodec.GetBool(paramObj, "apply_colors", false);
+            string baseDir = JsonCodec.GetString(paramObj, "base_dir", string.Empty);
+            string expectedDoc = JsonCodec.GetString(paramObj, "expected_doc", string.Empty);
+
+            var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
+            {
+                var doc = uiapp.ActiveUIDocument?.Document;
+                if (doc == null)
+                    throw new InvalidOperationException("No active Revit document is open.");
+                GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
+                GuardPolicy.AssertWritable(doc, Process.GetCurrentProcess().Id, uiapp.Application.VersionNumber);
+                return SyncEngine.Apply(doc, ir, prune, fallbackTypes, applyAnnotations, applyColors, baseDir, warnings);
+            }, timeoutMs: timeoutMs, suppressDialogs: true).ConfigureAwait(false);
+
+            return outcome.Ok
+                ? OkResponse(reqId, outcome.Result, outcome.Warnings, sw)
+                : ErrorResponse(reqId, outcome, sw);
+        }
+
+        private async Task<Dictionary<string, object>> HandleNewDocumentAsync(
+            string reqId,
+            Dictionary<string, object> paramObj,
+            Stopwatch sw)
+        {
+            int timeoutMs = JsonCodec.GetInt(paramObj, "timeout_ms", 60000);
+            string templatePath = JsonCodec.GetString(paramObj, "template", string.Empty);
+            string savePath = JsonCodec.GetString(paramObj, "save_path", string.Empty);
+
+            if (string.IsNullOrWhiteSpace(savePath))
+                return ErrorResponse(reqId, "INVALID_PARAMS", "'save_path' is required for new_document.", null, sw);
+
+            var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
+            {
+                var dir = Path.GetDirectoryName(savePath);
+                if (!string.IsNullOrEmpty(dir))
+                    Directory.CreateDirectory(dir);
+
+                Document created;
+                if (!string.IsNullOrWhiteSpace(templatePath) && File.Exists(templatePath))
+                    created = uiapp.Application.NewProjectDocument(templatePath);
+                else
+                    created = uiapp.Application.NewProjectDocument(UnitSystem.Metric);
+
+                var saveOpts = new SaveAsOptions { OverwriteExistingFile = true };
+                created.SaveAs(savePath, saveOpts);
+                created.Close(false);
+
+                var active = uiapp.OpenAndActivateDocument(savePath);
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["title"] = active?.Document?.Title ?? string.Empty,
+                    ["path"] = active?.Document?.PathName ?? savePath
+                };
+            }, timeoutMs: timeoutMs, suppressDialogs: true).ConfigureAwait(false);
+
+            return outcome.Ok
+                ? OkResponse(reqId, outcome.Result, outcome.Warnings, sw)
+                : ErrorResponse(reqId, outcome, sw);
+        }
+
+        private async Task<Dictionary<string, object>> HandleOpenDocumentAsync(
+            string reqId,
+            Dictionary<string, object> paramObj,
+            Stopwatch sw)
+        {
+            int timeoutMs = JsonCodec.GetInt(paramObj, "timeout_ms", 60000);
+            string path = JsonCodec.GetString(paramObj, "path", string.Empty);
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                return ErrorResponse(reqId, "INVALID_PARAMS", $"Document path not found: '{path}'.", null, sw);
+
+            var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
+            {
+                var active = uiapp.OpenAndActivateDocument(path);
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["title"] = active?.Document?.Title ?? string.Empty,
+                    ["path"] = active?.Document?.PathName ?? path
+                };
+            }, timeoutMs: timeoutMs, suppressDialogs: true).ConfigureAwait(false);
+
+            return outcome.Ok
+                ? OkResponse(reqId, outcome.Result, outcome.Warnings, sw)
+                : ErrorResponse(reqId, outcome, sw);
+        }
+
+        private async Task<Dictionary<string, object>> HandleSaveDocumentAsync(
+            string reqId,
+            Dictionary<string, object> paramObj,
+            Stopwatch sw)
+        {
+            int timeoutMs = JsonCodec.GetInt(paramObj, "timeout_ms", 60000);
+            string path = JsonCodec.GetString(paramObj, "path", string.Empty);
+            string expectedDoc = JsonCodec.GetString(paramObj, "expected_doc", string.Empty);
+
+            var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
+            {
+                var doc = uiapp.ActiveUIDocument?.Document;
+                if (doc == null)
+                    throw new InvalidOperationException("No active Revit document is open.");
+                GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
+                GuardPolicy.AssertWritable(doc, Process.GetCurrentProcess().Id, uiapp.Application.VersionNumber);
+
+                if (!string.IsNullOrWhiteSpace(path))
+                {
+                    var dir = Path.GetDirectoryName(path);
+                    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                    doc.SaveAs(path, new SaveAsOptions { OverwriteExistingFile = true });
+                }
+                else
+                {
+                    doc.Save();
+                }
+
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["title"] = doc.Title ?? string.Empty,
+                    ["path"] = doc.PathName ?? path
+                };
+            }, timeoutMs: timeoutMs, suppressDialogs: true).ConfigureAwait(false);
+
+            return outcome.Ok
+                ? OkResponse(reqId, outcome.Result, outcome.Warnings, sw)
+                : ErrorResponse(reqId, outcome, sw);
+        }
+
+        private async Task<Dictionary<string, object>> HandleCaptureViewsAsync(
+            string reqId,
+            Dictionary<string, object> paramObj,
+            Stopwatch sw)
+        {
+            int timeoutMs = JsonCodec.GetInt(paramObj, "timeout_ms", 60000);
+            string expectedDoc = JsonCodec.GetString(paramObj, "expected_doc", string.Empty);
+            string viewMode = (JsonCodec.GetString(paramObj, "view_mode", "iso3d") ?? "iso3d").Trim().ToLowerInvariant();
+            bool mutatesView = viewMode != "active" && viewMode != "named";
+
+            var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
+            {
+                var doc = uiapp.ActiveUIDocument?.Document;
+                GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
+                if (mutatesView)
+                    GuardPolicy.AssertWritable(doc, Process.GetCurrentProcess().Id, uiapp.Application.VersionNumber);
+                return ViewCapturer.Capture(uiapp, paramObj, warnings);
+            }, timeoutMs: timeoutMs, suppressDialogs: true).ConfigureAwait(false);
+
+            return outcome.Ok
+                ? OkResponse(reqId, outcome.Result, outcome.Warnings, sw)
+                : ErrorResponse(reqId, outcome, sw);
+        }
+
+        private async Task<Dictionary<string, object>> HandleExportCatalogAsync(
+            string reqId,
+            Dictionary<string, object> paramObj,
+            Stopwatch sw)
+        {
+            int timeoutMs = JsonCodec.GetInt(paramObj, "timeout_ms", 20000);
+            string expectedDoc = JsonCodec.GetString(paramObj, "expected_doc", string.Empty);
+
+            var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
+            {
+                var doc = uiapp.ActiveUIDocument?.Document;
+                GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
+                return BatchExporter.BuildCatalog(doc, paramObj);
+            }, timeoutMs: timeoutMs, suppressDialogs: false).ConfigureAwait(false);
+
+            return outcome.Ok
+                ? OkResponse(reqId, outcome.Result, outcome.Warnings, sw)
+                : ErrorResponse(reqId, outcome, sw);
+        }
+
+        private async Task<Dictionary<string, object>> HandleBatchExportAsync(
+            string reqId,
+            Dictionary<string, object> paramObj,
+            Stopwatch sw)
+        {
+            // Large multi-sheet PDF/DWG/IFC batches can take minutes; default 10 min timeout
+            int timeoutMs = JsonCodec.GetInt(paramObj, "timeout_ms", 600000);
+            string expectedDoc = JsonCodec.GetString(paramObj, "expected_doc", string.Empty);
+
+            var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
+            {
+                var doc = uiapp.ActiveUIDocument?.Document;
+                GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
+                return BatchExporter.Execute(doc, paramObj, warnings);
+            }, timeoutMs: timeoutMs, suppressDialogs: true).ConfigureAwait(false);
+
+            return outcome.Ok
+                ? OkResponse(reqId, outcome.Result, outcome.Warnings, sw)
+                : ErrorResponse(reqId, outcome, sw);
+        }
+
+        private async Task<Dictionary<string, object>> HandlePullClashGeometryAsync(
+            string reqId,
+            Dictionary<string, object> paramObj,
+            Stopwatch sw)
+        {
+            int timeoutMs = JsonCodec.GetInt(paramObj, "timeout_ms", 120000);
+            string expectedDoc = JsonCodec.GetString(paramObj, "expected_doc", string.Empty);
+
+            var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
+            {
+                var doc = uiapp.ActiveUIDocument?.Document;
+                GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
+                return ClashGeometryExtractor.ExtractToFile(doc, paramObj);
+            }, timeoutMs: timeoutMs, suppressDialogs: false).ConfigureAwait(false);
+
+            return outcome.Ok
+                ? OkResponse(reqId, outcome.Result, outcome.Warnings, sw)
+                : ErrorResponse(reqId, outcome, sw);
+        }
+
+        private static Dictionary<string, object> OkResponse(
+            string id,
+            Dictionary<string, object> result,
+            List<Dictionary<string, object>> warnings,
+            Stopwatch sw)
+        {
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["id"] = id,
+                ["ok"] = true,
+                ["result"] = result,
+                ["warnings"] = warnings ?? new List<Dictionary<string, object>>(),
+                ["latency_ms"] = Math.Round(sw.Elapsed.TotalMilliseconds, 2)
+            };
+        }
+
+        private static Dictionary<string, object> ErrorResponse(
+            string id,
+            ExecutionOutcome outcome,
+            Stopwatch sw)
+        {
+            return ErrorResponse(
+                id,
+                outcome.ErrorCode,
+                outcome.ErrorMessage,
+                outcome.Warnings,
+                sw,
+                hint: outcome.ErrorHint,
+                retryable: outcome.Retryable,
+                context: outcome.ErrorContext);
+        }
+
+        private static Dictionary<string, object> ErrorResponse(
+            string id,
+            string code,
+            string message,
+            List<Dictionary<string, object>> warnings,
+            Stopwatch sw,
+            string hint = null,
+            bool retryable = false,
+            Dictionary<string, object> context = null)
+        {
+            var errDict = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["code"] = code ?? "REVIT_API_ERROR",
+                ["message"] = message ?? string.Empty,
+                ["retryable"] = retryable
+            };
+            if (!string.IsNullOrWhiteSpace(hint))
+                errDict["hint"] = hint;
+            if (context != null && context.Count > 0)
+                errDict["context"] = context;
+
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["id"] = id,
+                ["ok"] = false,
+                ["error"] = errDict,
+                ["warnings"] = warnings ?? new List<Dictionary<string, object>>(),
+                ["latency_ms"] = Math.Round(sw.Elapsed.TotalMilliseconds, 2)
+            };
+        }
+
+        public void Dispose()
+        {
+            try { _cts.Cancel(); } catch { }
+            try { _acceptTask?.Wait(500); } catch { }
+            _cts.Dispose();
+        }
+    }
+}

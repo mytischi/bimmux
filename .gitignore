@@ -1,0 +1,29 @@
+# Rust build artifacts
+cli/target/
+
+# .NET / C# Revit Daemon build artifacts
+revit-daemon/bin/
+revit-daemon/obj/
+*.user
+*.suo
+.vs/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# Out-of-band temporary geometry blobs & test outputs
+.bimpipe/
+*.bcfzip
+*.rvt
+*.3dm
+*.blend
+*.blend1
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

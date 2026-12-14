@@ -1,0 +1,49 @@
+name: bimpipe CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust-cli:
+    name: Rust Core CLI (Windows)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: cli
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy (-D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test
+      - name: Release build
+        run: cargo build --release
+      - name: Upload bimpipe.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bimpipe-cli-windows-x64
+          path: cli/target/release/bimpipe.exe
+
+  python-schema-and-adapters:
+    name: Schema, Adapters, UI & MCP Headless Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test deps
+        run: pip install jsonschema pyyaml
+      - name: Validate Scene/BIM IR v0.1 schema & examples
+        run: python tests/validate_schema.py
+      - name: Smoke test bimpipe-py, bimpipe-import (OBJ/STL/GLB) & bimpipe-mcp initialize/list
+        run: |
+          PYTHONPATH=adapters/py python adapters/py/examples/parametric_pavilion.py > /tmp/pav.ir.json
+          python -c "import json, jsonschema, pathlib; jsonschema.validate(json.loads(pathlib.Path('/tmp/pav.ir.json').read_text()), json.loads(pathlib.Path('schema/scene-ir.v0.1.json').read_text()))"
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' | python mcp/bimpipe_mcp.py | grep -q "bimpipe_sync"
