@@ -1,9 +1,9 @@
 ---
 name: bimpipe
 description: >-
-  Work with Autodesk Revit, Rhino 8/9, Blender, Python/build123d/CadQuery, OBJ/STL/GLB/IFC,
-  structural FEA, solar insolation, AGR compliance, 3D visual self-verification, multithreaded
-  Rust 3D clash detection (BCF 2.1/HTML/CSV), ProSheets-class batch export (PDF/DWG/IFC/NWC/PNG/CSV),
+  Work with Autodesk Revit, Rhino 8/9, Blender, SketchUp 2021-2026, Python/build123d/CadQuery,
+  OBJ/STL/GLB/IFC, structural FEA, solar insolation, AGR compliance, 3D visual self-verification,
+  multithreaded Rust 3D clash detection (BCF 2.1/HTML/CSV), ProSheets-class batch export (PDF/DWG/IFC/NWC/PNG/CSV),
   and ephemeral parametric micro-UIs via the `bimpipe` UNIX CLI pipeline. Always use when syncing
   3D geometry to/from Revit, running parametric BIM workflows without Grasshopper, checking 3D
   clashes on Revit/IFC/IR models, verifying 3D architectural geometry before apply, batch-exporting
@@ -53,6 +53,7 @@ Always use real level and type names from `catalog.json` (or pass `--fallback-ty
 | **Rhino `.3dm` (headless)** | `bimpipe-rhino read model.3dm --map mapping.yaml` | No Rhino GUI required (`rhino3dm`). Auto-generate mapping via `bimpipe-rhino init-map`. |
 | **Live Rhino 8/9 (zero-click)** | `bimpipe-rhino live pull --map mapping.yaml` | Uses official `rhinocode.exe` CLI (no plugins). Reverse push: `bimpipe-rhino live push in.ir.json`. |
 | **Blender 4.x/5.x (headless)** | `bimpipe-blender read model.blend --level "Level 1"` | Reverse Revit context: `bimpipe pull \| bimpipe-blender write - --out ctx.blend`. |
+| **SketchUp (`.skp` headless & live)** | `bimpipe-sketchup read model.skp` / `live pull` | Headless via `SketchUpAPI.dll` (0 GUI) or live TCP Ruby bridge (`live push --zoom`, `live capture --iso`). |
 | **OBJ / STL / GLB / IFC** | `bimpipe-import read file.ifc` | Use `bimpipe-import inspect <file>` first to see classes/bbox without bloating context. |
 
 ### Step C — Deterministic + Visual Self-Verification BEFORE `apply`

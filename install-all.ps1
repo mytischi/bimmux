@@ -28,8 +28,8 @@ if (-not $SkipDaemon) {
     if ($LASTEXITCODE -ne 0) { throw "Revit daemon install failed ($LASTEXITCODE)" }
 }
 
-Write-Host "[3/6] Installing Multi-3D Adapters (rhino, py, blender, import)..." -ForegroundColor Yellow
-foreach ($ad in @('rhino', 'py', 'blender', 'mesh')) {
+Write-Host "[3/6] Installing Multi-3D Adapters (rhino, py, blender, sketchup, import)..." -ForegroundColor Yellow
+foreach ($ad in @('rhino', 'py', 'blender', 'sketchup', 'mesh')) {
     powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root "adapters\$ad\install.ps1")
     if ($LASTEXITCODE -ne 0) { throw "Adapter '$ad' install failed ($LASTEXITCODE)" }
 }

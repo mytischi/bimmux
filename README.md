@@ -60,7 +60,8 @@ bimpipe/
 │   ├── live_observability_smoke.py    # 5-step E2E test: preflight SHORT_CURVE/UNCLOSED_LOOP, DOC_MISMATCH/READ_ONLY_GUARD, MISSING_TYPE/LEVEL available[], events.jsonl & bimpipe logs
 │   ├── live_multi3d_smoke.py          # 7-step E2E test: bimpipe-py, build123d OCCT, Blender 5.x roundtrip, OBJ, binary STL, GLB, IFC4
 │   ├── live_dx_smoke.py               # 3-step E2E test: SKILL.md, bimpipe-ui (HTTP + live Revit apply/capture), bimpipe-mcp (stdio JSON-RPC)
-│   └── live_clash_smoke.py            # 5-step E2E test: Rust parry3d-f64/rstar/rayon clash (IR, IFC4 IfcGuid, YAML matrix, live Revit read-only + BCF 2.1 PNG)
+│   ├── live_clash_smoke.py            # 5-step E2E test: Rust parry3d-f64/rstar/rayon clash (IR, IFC4 IfcGuid, YAML matrix, live Revit read-only + BCF 2.1 PNG)
+│   └── live_sketchup_smoke.py         # 5-step E2E test: Headless .skp (SketchUpAPI.dll) + Live SketchUp 2026 Ruby bridge <-> Revit 2024 + Rust clash
 ├── cli/                               # Rust Core CLI (bimpipe.exe — targets/doctor/up/guard/doc/pull/plan/apply/capture/export/clash/logs/watch)
 │   ├── Cargo.toml
 │   └── src/                           # main.rs, clash.rs, bcf.rs, errors.rs, logs.rs, ir.rs, pipe.rs, export.rs, launch.rs
@@ -76,6 +77,11 @@ bimpipe/
 │   ├── blender/                       # Headless Blender 4.x/5.x roundtrip adapter (bimpipe-blender read/write/status)
 │   │   ├── bimpipe_blender.py
 │   │   ├── blender_worker.py
+│   │   └── install.ps1
+│   ├── sketchup/                      # Headless .skp (SketchUpAPI.dll C SDK) & Live SketchUp 2021-2026 Ruby bridge (bimpipe-sketchup)
+│   │   ├── skp_capi.py
+│   │   ├── bimpipe_sketchup.py
+│   │   ├── ruby_bridge/
 │   │   └── install.ps1
 │   └── mesh/                          # Universal OBJ / STL (bin+ASCII) / GLB / glTF 2.0 / IFC (ifcopenshell) producer (bimpipe-import)
 │       ├── bimpipe_import.py
@@ -169,7 +175,7 @@ bimpipe logs --method apply --tail 10
 bimpipe logs --daemon --tail 30              # Inspect raw Revit daemon.log
 ```
 
-### 8. Multi-3D Producers (`bimpipe-py`, `bimpipe-blender`, `bimpipe-import`)
+### 8. Multi-3D Producers (`bimpipe-py`, `bimpipe-blender`, `bimpipe-sketchup`, `bimpipe-import`)
 ```powershell
 # Python parametric SDK (or build123d / CadQuery / trimesh via Scene.add_cad())
 python adapters/py/examples/parametric_pavilion.py | bimpipe --target 2024 apply - --fallback-types
@@ -177,6 +183,14 @@ python adapters/py/examples/parametric_pavilion.py | bimpipe --target 2024 apply
 # Headless Blender 4.x/5.x roundtrip
 bimpipe --target 2024 pull --tracked-only | bimpipe-blender write - --out context.blend
 bimpipe-blender read concept.blend --level "Level 1" | bimpipe --target 2024 apply - --fallback-types
+
+# Headless SketchUp (.skp via SketchUpAPI.dll, 0 GUI) & Live SketchUp 2021-2026 Ruby bridge
+bimpipe-sketchup inspect concept.skp
+bimpipe-sketchup read concept.skp --map mapping.yaml | bimpipe --target 2024 apply - --fallback-types
+bimpipe --target 2024 pull --tracked-only | bimpipe-sketchup write - --out context.skp
+bimpipe-sketchup up --file concept.skp
+bimpipe --target 2024 pull --tracked-only | bimpipe-sketchup live push - --zoom
+bimpipe-sketchup live pull | bimpipe --target 2024 apply - --fallback-types
 
 # Universal OBJ / STL / GLB / glTF / IFC import
 bimpipe-import inspect site_model.ifc
@@ -218,4 +232,5 @@ python tests/live_observability_smoke.py --revit-target 2024 --doc bimpipe_e2e_t
 python tests/live_multi3d_smoke.py --revit-target 2024 --doc bimpipe_e2e_test
 python tests/live_dx_smoke.py --revit-target 2024 --doc bimpipe_e2e_test
 python tests/live_clash_smoke.py --revit-target 2024 --doc bimpipe_e2e_test
+python tests/live_sketchup_smoke.py --revit-target 2024 --doc bimpipe_e2e_test
 ```

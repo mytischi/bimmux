@@ -46,4 +46,6 @@ jobs:
         run: |
           PYTHONPATH=adapters/py python adapters/py/examples/parametric_pavilion.py > /tmp/pav.ir.json
           python -c "import json, jsonschema, pathlib; jsonschema.validate(json.loads(pathlib.Path('/tmp/pav.ir.json').read_text()), json.loads(pathlib.Path('schema/scene-ir.v0.1.json').read_text()))"
+          python -m py_compile adapters/sketchup/skp_capi.py adapters/sketchup/bimpipe_sketchup.py
+          python adapters/sketchup/bimpipe_sketchup.py --help > /dev/null
           printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' | python mcp/bimpipe_mcp.py | grep -q "bimpipe_sync"
