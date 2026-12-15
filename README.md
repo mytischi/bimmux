@@ -25,6 +25,14 @@ What this installs automatically (no administrator rights needed):
 > ```powershell
 > pip install pyyaml jsonschema rhino3dm ifcopenshell shapely trimesh matplotlib
 > ```
+> **Updating an existing installation (1 command):**
+> ```powershell
+> bimpipe update              # downloads latest release, verifies SHA-256, hot-swaps bimpipe.exe + plugins
+> bimpipe update --check      # check for updates only (also cached 24h in `bimpipe doctor`)
+> bimpipe update --from bimpipe-windows-x64.zip  # offline / air-gapped office upgrade
+> ```
+> If Autodesk Revit is open during an update, the new `Bimpipe.RevitDaemon.dll` is automatically staged (`.pending`) and activated the next time `bimpipe up`, `bimpipe doctor`, or `bimpipe update --apply-pending` runs after Revit closes.
+>
 > To uninstall cleanly: `powershell -File "$env:LOCALAPPDATA\bimpipe\app\uninstall.ps1"`.
 > Offline ZIP bundles are also available on [GitHub Releases](https://github.com/mytischi/bimpipe/releases/latest).
 
@@ -90,9 +98,9 @@ bimpipe/
 │   ├── live_dx_smoke.py               # 3-step E2E test: SKILL.md, bimpipe-ui (HTTP + live Revit apply/capture), bimpipe-mcp (stdio JSON-RPC)
 │   ├── live_clash_smoke.py            # 5-step E2E test: Rust parry3d-f64/rstar/rayon clash (IR, IFC4 IfcGuid, YAML matrix, live Revit read-only + BCF 2.1 PNG)
 │   └── live_sketchup_smoke.py         # 5-step E2E test: Headless .skp (SketchUpAPI.dll) + Live SketchUp 2026 Ruby bridge <-> Revit 2024 + Rust clash
-├── cli/                               # Rust Core CLI (bimpipe.exe — targets/doctor/up/guard/doc/pull/plan/apply/capture/export/clash/logs/watch)
+├── cli/                               # Rust Core CLI (bimpipe.exe — targets/doctor/up/guard/doc/pull/plan/apply/capture/export/clash/logs/watch/update)
 │   ├── Cargo.toml
-│   └── src/                           # main.rs, clash.rs, bcf.rs, errors.rs, logs.rs, ir.rs, pipe.rs, export.rs, launch.rs
+│   └── src/                           # main.rs, update.rs, clash.rs, bcf.rs, errors.rs, logs.rs, ir.rs, pipe.rs, export.rs, launch.rs
 ├── adapters/
 │   ├── rhino/                         # Headless rhino3dm + mapping.yaml + zero-click rhinocode.exe Live Rhino 8/9 (bimpipe-rhino)
 │   │   ├── bimpipe_rhino.py

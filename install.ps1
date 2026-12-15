@@ -28,7 +28,9 @@ param(
     [switch]$SkipPython,
     [switch]$SkipSkill,
     [switch]$NoModifyPath,
-    [switch]$CreateVenv
+    [switch]$CreateVenv,
+    [switch]$SkipSelfExe,
+    [switch]$SkipDoctor
 )
 
 $ErrorActionPreference = 'Stop'
@@ -120,9 +122,21 @@ try {
             if (Test-Path $srcFile) { Copy-Item -Force $srcFile (Join-Path $AppDir $f) }
         }
     }
-    Copy-Item -Force (Join-Path $StageDir 'bin\bimpipe.exe') (Join-Path $BinDir 'bimpipe.exe')
+    $destExe = Join-Path $BinDir 'bimpipe.exe'
+    if (-not $SkipSelfExe) {
+        $srcExe = Join-Path $StageDir 'bin\bimpipe.exe'
+        try {
+            Copy-Item -Force $srcExe $destExe
+        } catch {
+            # Safe Windows in-place swap if bimpipe.exe is currently executing
+            $oldExe = "$destExe.old"
+            if (Test-Path $oldExe) { Remove-Item -Force $oldExe -ErrorAction SilentlyContinue }
+            Move-Item -Force $destExe $oldExe
+            Copy-Item -Force $srcExe $destExe
+        }
+    }
     $installedVer = if (Test-Path (Join-Path $AppDir 'VERSION')) { (Get-Content (Join-Path $AppDir 'VERSION') -Raw).Trim() } else { '0.1.0' }
-    Write-Host "      bimpipe v$installedVer -> $(Join-Path $BinDir 'bimpipe.exe')"
+    Write-Host "      bimpipe v$installedVer -> $destExe"
 
     # 3. Add %LOCALAPPDATA%\bimpipe\bin to User PATH
     if (-not $NoModifyPath) {
@@ -159,10 +173,15 @@ try {
                 $destSub = Join-Path $addinsRoot 'Bimpipe'
                 New-Item -ItemType Directory -Force -Path $destSub | Out-Null
                 $destDll = Join-Path $destSub 'Bimpipe.RevitDaemon.dll'
+                $pendingDll = "$destDll.pending"
+                $revitStaged = $false
                 try {
                     Copy-Item -Force $srcDll $destDll
+                    if (Test-Path $pendingDll) { Remove-Item -Force $pendingDll -ErrorAction SilentlyContinue }
                 } catch {
-                    Write-Warning "      Revit $yr appears to be running and locking $destDll (close Revit $yr and re-run to update DLL)."
+                    Copy-Item -Force $srcDll $pendingDll
+                    $revitStaged = $true
+                    Write-Warning "      Revit $yr is running and locking $destDll -> staged $pendingDll (will auto-activate on next 'bimpipe up', 'bimpipe doctor', or 'bimpipe update --apply-pending' after closing Revit $yr)."
                 }
                 $manifestPath = Join-Path $addinsRoot $rv.File
                 $manifest = @"
@@ -179,7 +198,11 @@ try {
 </RevitAddIns>
 "@
                 [System.IO.File]::WriteAllText($manifestPath, $manifest, [System.Text.UTF8Encoding]::new($false))
-                Write-Host "      Revit $yr daemon ($($rv.Tfm)) -> $destDll"
+                if ($revitStaged) {
+                    Write-Host "      Revit $yr daemon ($($rv.Tfm)) -> staged at $pendingDll"
+                } else {
+                    Write-Host "      Revit $yr daemon ($($rv.Tfm)) -> $destDll"
+                }
                 $revitInstalled++
             }
         }
@@ -295,10 +318,13 @@ try {
     Write-Host 'Quick start:' -ForegroundColor Cyan
     Write-Host '  bimpipe doctor'
     Write-Host '  bimpipe targets'
+    Write-Host '  bimpipe update --check'
     Write-Host '  bimpipe clash --help'
     Write-Host '  (Restart Revit / SketchUp once to load newly installed plugins; open a new terminal if PATH was updated.)' -ForegroundColor DarkGray
     Write-Host ''
-    & (Join-Path $BinDir 'bimpipe.exe') doctor
+    if (-not $SkipDoctor) {
+        & $destExe doctor
+    }
 } finally {
     if ($TempRoot -and (Test-Path $TempRoot)) {
         Remove-Item -Recurse -Force $TempRoot -ErrorAction SilentlyContinue

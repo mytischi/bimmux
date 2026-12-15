@@ -159,3 +159,14 @@ bimpipe logs --errors --since 1h --json
 bimpipe logs --method apply --tail 10 --json
 bimpipe logs --daemon --tail 30
 ```
+
+---
+
+## 7. Updating `bimpipe`
+
+```powershell
+bimpipe update --check --json      # check GitHub Releases for a newer version
+bimpipe update --json              # self-update CLI, Revit/SketchUp plugins, Python shims & SKILL.md (SHA-256 verified)
+bimpipe update --apply-pending     # activate staged Revit daemon DLLs after closing Revit
+```
+`bimpipe doctor` also performs a non-intrusive 24h-cached version check (disable via `BIMPIPE_NO_UPDATE_CHECK=1`).

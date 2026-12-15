@@ -30,6 +30,17 @@ jobs:
           name: bimpipe-cli-windows-x64
           path: cli/target/release/bimpipe.exe
 
+  revit-daemon:
+    name: C# Revit Daemon (net48 + net8.0-windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Build Bimpipe.RevitDaemon (Release via Nice3point Revit API NuGet)
+        run: dotnet build revit-daemon/Bimpipe.RevitDaemon.csproj -c Release -p:UseNuGetRevitApi=true
+
   python-schema-and-adapters:
     name: Schema, Adapters, UI & MCP Headless Tests
     runs-on: ubuntu-latest

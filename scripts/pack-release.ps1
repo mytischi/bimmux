@@ -3,13 +3,22 @@
     Builds and packages a self-contained Windows x64 GitHub Release bundle for bimpipe.
 #>
 param(
-    [string]$Version = '0.1.0',
+    [string]$Version = '',
     [string]$OutDir = '',
     [switch]$SkipBuild
 )
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+if (-not $Version) {
+    $cargoToml = Get-Content (Join-Path $Root 'cli\Cargo.toml') -Raw
+    if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+        $Version = $Matches[1]
+    } else {
+        throw 'Could not determine version from cli\Cargo.toml; pass -Version explicitly.'
+    }
+}
+$Version = $Version.TrimStart('v', 'V')
 if (-not $OutDir) { $OutDir = Join-Path $Root 'dist' }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
@@ -24,7 +33,7 @@ if (-not $SkipBuild) {
     }
 
     Write-Host '[2/3] Building C# Revit Daemon (net48 + net8.0-windows Release)...' -ForegroundColor Yellow
-    dotnet build (Join-Path $Root 'revit-daemon\Bimpipe.RevitDaemon.csproj') -c Release
+    dotnet build (Join-Path $Root 'revit-daemon\Bimpipe.RevitDaemon.csproj') -c Release "-p:Version=$Version"
     if ($LASTEXITCODE -ne 0) { throw "dotnet build failed ($LASTEXITCODE)" }
 }
 

@@ -6,6 +6,7 @@ mod ir;
 mod launch;
 mod logs;
 mod pipe;
+mod update;
 
 use clap::{Args, Parser, Subcommand};
 use errors::{
@@ -272,6 +273,9 @@ enum Commands {
         #[arg(long, default_value_t = 500)]
         interval_ms: u64,
     },
+
+    /// Check for or install bimpipe updates from GitHub Releases (or a local release ZIP)
+    Update(update::UpdateArgs),
 }
 
 #[derive(Args)]
@@ -533,6 +537,7 @@ fn command_name(cmd: &Commands) -> &'static str {
         Commands::Clash(_) => "clash",
         Commands::Logs { .. } => "logs",
         Commands::Watch { .. } => "watch",
+        Commands::Update(_) => "update",
     }
 }
 
@@ -545,6 +550,7 @@ fn pipe_err(msg: String) -> CliError {
 }
 
 fn main() -> ExitCode {
+    update::cleanup_stale_old_exe();
     let cli = Cli::parse();
     let json_mode = cli.json || !std::io::stdout().is_terminal();
 
@@ -587,18 +593,22 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
         }
 
         Commands::Doctor => {
+            let pending_report = update::apply_pending_revit_dlls();
+            let update_status = update::cached_update_check(None, false);
             let appdata = std::env::var("APPDATA").unwrap_or_default();
             let mut versions = Vec::new();
-            for yr in ["2024", "2026"] {
+            for yr in ["2024", "2025", "2026"] {
                 let exe = launch::revit_exe_path(yr);
                 let addin_dir = PathBuf::from(&appdata).join("Autodesk").join("Revit").join("Addins").join(yr);
                 let manifest = addin_dir.join(format!("Bimpipe.R{}.addin", &yr[2..]));
                 let dll = addin_dir.join("Bimpipe").join("Bimpipe.RevitDaemon.dll");
+                let pending_dll = addin_dir.join("Bimpipe").join("Bimpipe.RevitDaemon.dll.pending");
                 versions.push(json!({
                     "year": yr,
                     "revit_installed": exe.exists(),
                     "manifest_installed": manifest.exists(),
                     "dll_installed": dll.exists(),
+                    "dll_update_pending": pending_dll.exists(),
                     "dll_path": dll.to_string_lossy()
                 }));
             }
@@ -629,6 +639,10 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
 
             let report = json!({
                 "ok": live_count > 0,
+                "version": update::CURRENT_VERSION,
+                "update": update_status,
+                "applied_pending_revit_years": pending_report.applied,
+                "pending_revit_years": pending_report.still_pending,
                 "revit_versions": versions,
                 "live_daemons": live_count,
                 "targets": targets,
@@ -642,14 +656,20 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             if json_mode {
                 println!("{}", serde_json::to_string(&report).unwrap());
             } else {
-                println!("bimpipe doctor");
+                println!("bimpipe doctor (v{})", update::CURRENT_VERSION);
                 for v in report["revit_versions"].as_array().unwrap() {
+                    let pending_tag = if v["dll_update_pending"].as_bool() == Some(true) {
+                        " [update pending restart]"
+                    } else {
+                        ""
+                    };
                     println!(
-                        "  Revit {} : exe={} manifest={} dll={}",
+                        "  Revit {} : exe={} manifest={} dll={}{}",
                         v["year"].as_str().unwrap(),
                         v["revit_installed"],
                         v["manifest_installed"],
-                        v["dll_installed"]
+                        v["dll_installed"],
+                        pending_tag
                     );
                 }
                 println!("  Live daemons : {}", live_count);
@@ -663,6 +683,22 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
                 let g_pids = guards_cfg["read_only_pids"].as_array().map(|a| a.len()).unwrap_or(0);
                 let g_vers = guards_cfg["read_only_versions"].as_array().map(|a| a.len()).unwrap_or(0);
                 println!("  Guards (R/O) : docs={} pids={} versions={}", g_docs, g_pids, g_vers);
+                if update_status.update_available {
+                    if let Some(ref latest) = update_status.latest_version {
+                        println!(
+                            "  Update       : v{} available -> run 'bimpipe update'",
+                            latest
+                        );
+                    }
+                } else if let Some(ref latest) = update_status.latest_version {
+                    println!("  Update       : up to date (v{})", latest);
+                }
+                if !pending_report.applied.is_empty() {
+                    println!(
+                        "  Staged DLLs  : applied pending Revit {} update",
+                        pending_report.applied.join(", ")
+                    );
+                }
             }
 
             Ok(if live_count > 0 { EXIT_OK } else { EXIT_UNREACHABLE })
@@ -719,6 +755,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
         }
 
         Commands::Up { revit, file, timeout, allow_multiple } => {
+            let _ = update::apply_pending_revit_dlls();
             let (status, target) = launch::ensure_revit_up(revit, file.as_deref(), *timeout, *allow_multiple)
                 .map_err(|e| {
                     CliError::unreachable(
@@ -1148,6 +1185,8 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
                 thread::sleep(Duration::from_millis(*interval_ms));
             }
         }
+
+        Commands::Update(update_args) => update::run_update(update_args, json_mode),
     }
 }
 

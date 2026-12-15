@@ -13,7 +13,22 @@ namespace Bimpipe.RevitDaemon
     internal sealed class InstanceRegistry
     {
         public const string SchemaVersion = "0.1";
-        public const string DaemonVersion = "0.1.0";
+        public static readonly string DaemonVersion = ResolveDaemonVersion();
+
+        private static string ResolveDaemonVersion()
+        {
+            var attr = (System.Reflection.AssemblyInformationalVersionAttribute)
+                Attribute.GetCustomAttribute(
+                    typeof(InstanceRegistry).Assembly,
+                    typeof(System.Reflection.AssemblyInformationalVersionAttribute));
+            if (attr != null && !string.IsNullOrWhiteSpace(attr.InformationalVersion))
+            {
+                var clean = attr.InformationalVersion.Split('+')[0].Trim();
+                if (!string.IsNullOrEmpty(clean)) return clean;
+            }
+            var ver = typeof(InstanceRegistry).Assembly.GetName().Version;
+            return ver != null ? $"{ver.Major}.{ver.Minor}.{ver.Build}" : "0.2.0";
+        }
 
 #if NET8_0_OR_GREATER
         public const string TargetFramework = "net8.0-windows";
