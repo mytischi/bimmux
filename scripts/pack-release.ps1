@@ -63,6 +63,7 @@ foreach ($folder in @('adapters', 'filters', 'ui', 'mcp', 'schema', 'skill')) {
     $dst = Join-Path $stageRoot $folder
     robocopy $src $dst /E /XD __pycache__ .bimpipe target bin obj /XF *.pyc *.pyo /NFL /NDL /NJH /NJS | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "robocopy failed for $folder ($LASTEXITCODE)" }
+    $global:LASTEXITCODE = 0
 }
 
 $versionedZip = Join-Path $OutDir "$stageName.zip"
