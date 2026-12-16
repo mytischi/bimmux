@@ -101,7 +101,7 @@ bimpipe clash --set-a ar.ir.json --set-b kr.ir.json --clearance-mm 50 --bcf ar_v
 
 ---
 
-## 4. ProSheets-Class Batch Export (Read-Only Safe)
+## 4. Batch Export & `bimplot` Interop (Read-Only Safe)
 
 ```powershell
 bimpipe --target 2024 --doc MyModel export --list --json
@@ -109,10 +109,17 @@ bimpipe --target 2024 --doc MyModel export --profile export.yaml --plan --json
 bimpipe --target 2024 --doc MyModel export --profile export.yaml --json
 ```
 Supports `pdf` (separate + `--combine` / `--combine-by`), `dwg` (auto `.pcp` cleanup), `png`/`jpg`/`tiff`, `csv` schedules, `ifc` (`IFC4`/`IFC2x3`), `nwc`, SHA-256 `release_manifest.json`, and `--zip`. Works even under `bimpipe guard lock`.
+For desktop GUI export or Excel-free native `XLSX`/`MD` schedules, write an open `export-preset.v1.yaml` to `%LOCALAPPDATA%\bimpipe\presets\` (or `<project>\.bimplot\presets\`) — `bimplot` hot-reloads it live and shares the same Named Pipe.
 
 ---
 
-## 5. Ephemeral Micro-UI (When the Architect Wants Manual Sliders)
+## 5. MCP Wrapper (`bimpipe-mcp`)
+
+For MCP-only hosts without shell access, run the thin stdio MCP server `bimpipe-mcp` (wraps the exact same `bimpipe` CLI commands: `targets`, `pull`, `plan`, `apply`, `capture`, `clash`, `export`, `guard`). Prefer direct CLI pipes whenever shell execution is available.
+
+---
+
+## 6. Ephemeral Micro-UI (When the Architect Wants Manual Sliders)
 
 Instead of building a fragile Grasshopper graph, spin up a task-specific local slider UI that drives your exact parametric Python script + `bimpipe plan`/`apply`/`capture`, then commits the final `params.json` to Git:
 
@@ -127,7 +134,7 @@ The user adjusts sliders in the browser with instant 2D/isometric preview, audit
 
 ---
 
-## 6. Self-Recovery Error Loop & Audit Logs
+## 7. Self-Recovery Error Loop & Audit Logs
 
 Every CLI failure (`--json`) emits a structured envelope:
 ```json
@@ -162,7 +169,7 @@ bimpipe logs --daemon --tail 30
 
 ---
 
-## 7. Updating `bimpipe`
+## 8. Updating `bimpipe`
 
 ```powershell
 bimpipe update --check --json      # check GitHub Releases for a newer version
