@@ -69,17 +69,126 @@ pub fn load_ir(input: Option<&Path>) -> Result<LoadedIr, CliError> {
         }
     };
 
-    let mut doc: Value = serde_json::from_str(&raw).map_err(|e| {
-        CliError::validation(
-            "INVALID_JSON",
-            format!("Invalid Scene/BIM IR JSON: {}", e),
-            "Ensure the input is valid UTF-8 JSON (on PowerShell 5.1 avoid '>' redirection which writes UTF-16; use '--out' instead).",
-            None,
-        )
-    })?;
-
+    let mut doc: Value = parse_ir_or_ndjson(&raw)?;
     validate_and_enrich_ir(&mut doc)?;
     Ok(LoadedIr { doc, base_dir })
+}
+
+/// Parse either standard Scene/BIM IR JSON or streaming NDJSON (line 1 header envelope with
+/// `schema_version`, subsequent lines individual JSON element objects).
+pub fn parse_ir_or_ndjson(raw: &str) -> Result<Value, CliError> {
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    let first_err = match serde_json::from_str::<Value>(trimmed) {
+        Ok(mut val) => {
+            if let Some(obj) = val.as_object_mut() {
+                if obj.get("ndjson").and_then(Value::as_bool) == Some(true)
+                    && !obj.contains_key("elements")
+                {
+                    obj.insert("elements".to_string(), Value::Array(Vec::new()));
+                }
+            }
+            return Ok(val);
+        }
+        Err(e) => e,
+    };
+
+    let lines: Vec<(usize, &str)> = trimmed
+        .lines()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            let t = l.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some((i + 1, t))
+            }
+        })
+        .collect();
+
+    let invalid_json = || {
+        CliError::validation(
+            "INVALID_JSON",
+            format!("Invalid Scene/BIM IR JSON: {}", first_err),
+            "Ensure the input is valid UTF-8 JSON or NDJSON (on PowerShell 5.1 avoid '>' redirection which writes UTF-16; use '--out' instead).",
+            None,
+        )
+    };
+
+    if lines.len() < 2 {
+        return Err(invalid_json());
+    }
+
+    let mut header = match serde_json::from_str::<Value>(lines[0].1) {
+        Ok(Value::Object(map)) if map.contains_key("schema_version") => map,
+        _ => return Err(invalid_json()),
+    };
+
+    let mut elements: Vec<Value> = match header.remove("elements") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => arr,
+        Some(_) => {
+            return Err(CliError::validation(
+                "INVALID_IR",
+                "NDJSON header 'elements' field must be an array when present.",
+                "Emit \"elements\": [] or omit 'elements' in the NDJSON header line.",
+                Some(json!({ "line": lines[0].0, "path": "$.elements" })),
+            ));
+        }
+    };
+
+    for &(line_no, line_str) in &lines[1..] {
+        let val = serde_json::from_str::<Value>(line_str).map_err(|e| {
+            CliError::validation(
+                "INVALID_JSON",
+                format!("Invalid NDJSON element at line {}: {}", line_no, e),
+                "Each line after the NDJSON header must be a valid compact JSON element object.",
+                Some(json!({ "line": line_no })),
+            )
+        })?;
+        if !val.is_object() {
+            return Err(CliError::validation(
+                "INVALID_IR",
+                format!("NDJSON line {} must be a JSON object.", line_no),
+                "Each line after the NDJSON header must be an element object with 'sync_key' and 'kind'.",
+                Some(json!({ "line": line_no })),
+            ));
+        }
+        elements.push(val);
+    }
+
+    header.insert("elements".to_string(), Value::Array(elements));
+    Ok(Value::Object(header))
+}
+
+/// Serialize a Scene/BIM IR document into streaming NDJSON:
+/// line 1 = header envelope with `"elements": []` (preserving schema_version, units,
+/// coord_system, source, diagnostics, extensions, and any other top-level metadata),
+/// lines 2..N = each element compact JSON on its own line.
+pub fn serialize_ndjson(doc: &Value) -> Result<String, String> {
+    let obj = doc
+        .as_object()
+        .ok_or_else(|| "Scene/BIM IR root must be a JSON object.".to_string())?;
+
+    let elements: &[Value] = match obj.get("elements") {
+        Some(Value::Array(arr)) => arr.as_slice(),
+        None => &[],
+        Some(_) => return Err("Scene/BIM IR 'elements' field must be an array.".to_string()),
+    };
+
+    let mut header = obj.clone();
+    header.insert("elements".to_string(), Value::Array(Vec::new()));
+
+    let mut out = serde_json::to_string(&Value::Object(header))
+        .map_err(|e| format!("Failed serializing NDJSON header: {}", e))?;
+
+    for el in elements {
+        out.push('\n');
+        let line = serde_json::to_string(el)
+            .map_err(|e| format!("Failed serializing NDJSON element: {}", e))?;
+        out.push_str(&line);
+    }
+
+    Ok(out)
 }
 
 pub fn validate_and_enrich_ir(doc: &mut Value) -> Result<(), CliError> {
@@ -255,7 +364,7 @@ fn preflight_validate_element(idx: usize, sync_key: &str, kind: &str, el: &Map<S
                 return Err(CliError::validation(
                     "INVALID_GEOMETRY",
                     format!("{} '{}' requires either 'geometry_ref' or 'mesh'.", kind, sync_key),
-                    "Provide 'geometry_ref' ({format:'3dm'|'sat', path:...}) or inline 'mesh' ({vertices, faces}).",
+                    "Provide 'geometry_ref' ({format:'3dm'|'sat'|'obj', path:...}) or inline 'mesh' ({vertices, faces}).",
                     Some(json!({ "path": base_path, "sync_key": sync_key })),
                 ));
             }
@@ -704,5 +813,100 @@ mod tests {
         assert_ne!(h_geom.geometry_hash, h_base.geometry_hash);
         assert_eq!(h_geom.meta_hash, h_base.meta_hash);
         assert_ne!(h_geom.full_hash, h_base.full_hash);
+    }
+
+    #[test]
+    fn ndjson_roundtrip_validation_and_content_hash_enrichment() {
+        let original = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "coord_system": { "origin": "project_base" },
+            "source": { "id": "test:ndjson", "tool": "unit-test" },
+            "diagnostics": [{ "filter": "precheck", "level": "info", "message": "ok" }],
+            "extensions": { "custom_meta": 42 },
+            "elements": [
+                {
+                    "sync_key": "level/L01",
+                    "kind": "level",
+                    "name": "Level 1",
+                    "elevation": 0
+                },
+                {
+                    "sync_key": "wall/arc_01",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "height": 3200,
+                    "curve": {
+                        "type": "arc",
+                        "start": [0, 0, 0],
+                        "mid": [2000, 1000, 0],
+                        "end": [4000, 0, 0]
+                    }
+                },
+                {
+                    "sync_key": "mesh/blob_01",
+                    "kind": "direct_shape",
+                    "category": "OST_GenericModel",
+                    "geometry_ref": {
+                        "format": "obj",
+                        "path": ".bimpipe/blobs/deadbeef.obj",
+                        "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    }
+                }
+            ]
+        });
+
+        let ndjson = serialize_ndjson(&original).expect("serialize_ndjson should succeed");
+        let lines: Vec<&str> = ndjson.lines().collect();
+        assert_eq!(lines.len(), 4, "1 header line + 3 element lines");
+
+        let header: Value = serde_json::from_str(lines[0]).expect("header line valid JSON");
+        assert_eq!(header["schema_version"], "0.1");
+        assert_eq!(header["units"], "mm");
+        assert_eq!(header["source"]["id"], "test:ndjson");
+        assert_eq!(header["extensions"]["custom_meta"], 42);
+        assert_eq!(header["diagnostics"].as_array().unwrap().len(), 1);
+        assert_eq!(header["elements"].as_array().unwrap().len(), 0);
+
+        let mut parsed = parse_ir_or_ndjson(&ndjson).expect("parse_ir_or_ndjson should succeed");
+        assert_eq!(parsed, original);
+
+        validate_and_enrich_ir(&mut parsed).expect("enriched NDJSON IR should validate");
+        for el in parsed["elements"].as_array().unwrap() {
+            let map = el.as_object().unwrap();
+            let h = map["content_hash"].as_str().expect("content_hash populated");
+            assert_eq!(h.len(), 64);
+            assert_eq!(h, compute_canonical_hash(map));
+        }
+    }
+
+    #[test]
+    fn ndjson_handles_empty_bom_blank_lines_and_rejects_malformed() {
+        let empty_doc = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": []
+        });
+        let nd_empty = serialize_ndjson(&empty_doc).expect("empty serialize");
+        assert_eq!(nd_empty.lines().count(), 1);
+        let parsed_empty = parse_ir_or_ndjson(&nd_empty).expect("empty parse");
+        assert_eq!(parsed_empty, empty_doc);
+
+        // BOM + omitted elements in header + blank lines
+        let raw = "\u{feff}{\"schema_version\":\"0.1\",\"units\":\"mm\"}\n\n{\"sync_key\":\"level/L1\",\"kind\":\"level\",\"elevation\":0}\n\n";
+        let mut parsed = parse_ir_or_ndjson(raw).expect("BOM/blank-line NDJSON should parse");
+        assert_eq!(parsed["elements"].as_array().unwrap().len(), 1);
+        validate_and_enrich_ir(&mut parsed).expect("should validate");
+
+        // Malformed element line reports line number
+        let bad_line = "{\"schema_version\":\"0.1\",\"units\":\"mm\",\"elements\":[]}\n{not valid json}";
+        let err = parse_ir_or_ndjson(bad_line).expect_err("malformed line should fail");
+        assert_eq!(err.code, "INVALID_JSON");
+        assert_eq!(err.context.as_ref().unwrap()["line"], 2);
+
+        // Non-object element line
+        let non_obj = "{\"schema_version\":\"0.1\",\"units\":\"mm\",\"elements\":[]}\n[1,2,3]";
+        let err2 = parse_ir_or_ndjson(non_obj).expect_err("non-object line should fail");
+        assert_eq!(err2.code, "INVALID_IR");
     }
 }

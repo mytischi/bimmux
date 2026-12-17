@@ -548,29 +548,165 @@ namespace Bimpipe.RevitDaemon
                 : ErrorResponse(reqId, outcome, sw);
         }
 
+        private static Dictionary<string, object> ResolveIrPayload(
+            Dictionary<string, object> paramObj,
+            out string tempFileToCleanup)
+        {
+            tempFileToCleanup = null;
+            string irPath = JsonCodec.GetString(paramObj, "ir_path", string.Empty);
+            if (string.IsNullOrWhiteSpace(irPath))
+                return JsonCodec.GetObject(paramObj, "ir");
+
+            irPath = irPath.Trim();
+            if (!File.Exists(irPath))
+                throw new FileNotFoundException($"Out-of-band IR file not found: '{irPath}'.", irPath);
+
+            if (JsonCodec.GetBool(paramObj, "delete_after_read", false))
+                tempFileToCleanup = irPath;
+
+            string raw = File.ReadAllText(irPath, Encoding.UTF8);
+            return ParseIrOrNdjson(raw);
+        }
+
+        private static Dictionary<string, object> ParseIrOrNdjson(string raw)
+        {
+            string text = (raw ?? string.Empty).TrimStart('\uFEFF').Trim();
+            if (string.IsNullOrEmpty(text))
+                throw new FormatException("Out-of-band Scene/BIM IR payload is empty.");
+
+            Exception firstEx;
+            try
+            {
+                var single = JsonCodec.DeserializeObject(text);
+                if (single.ContainsKey("schema_version") && !single.ContainsKey("elements"))
+                    single["elements"] = new List<object>();
+                return single;
+            }
+            catch (Exception ex)
+            {
+                firstEx = ex;
+            }
+
+            using (var sr = new StringReader(text))
+            {
+                Dictionary<string, object> header = null;
+                List<object> elements = null;
+                int lineNo = 0;
+                int nonEmptyCount = 0;
+                string line;
+
+                while ((line = sr.ReadLine()) != null)
+                {
+                    lineNo++;
+                    string trimmed = line.Trim();
+                    if (trimmed.Length == 0)
+                        continue;
+                    nonEmptyCount++;
+
+                    if (header == null)
+                    {
+                        try
+                        {
+                            header = JsonCodec.DeserializeObject(trimmed);
+                        }
+                        catch
+                        {
+                            throw new FormatException("Invalid Scene/BIM IR JSON: " + firstEx.Message, firstEx);
+                        }
+
+                        if (!header.ContainsKey("schema_version"))
+                            throw new FormatException("Invalid Scene/BIM IR JSON: " + firstEx.Message, firstEx);
+
+                        elements = new List<object>();
+                        if (header.TryGetValue("elements", out var existingObj) && existingObj is IList<object> existingList)
+                        {
+                            foreach (var item in existingList)
+                                elements.Add(item);
+                        }
+                    }
+                    else
+                    {
+                        try
+                        {
+                            var el = JsonCodec.DeserializeObject(trimmed);
+                            elements.Add(el);
+                        }
+                        catch (Exception ex)
+                        {
+                            throw new FormatException($"Invalid NDJSON element at line {lineNo}: {ex.Message}", ex);
+                        }
+                    }
+                }
+
+                if (header == null || nonEmptyCount < 2)
+                    throw new FormatException("Invalid Scene/BIM IR JSON: " + firstEx.Message, firstEx);
+
+                header["elements"] = elements;
+                return header;
+            }
+        }
+
+        private static void TryDeleteTempFile(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                return;
+            try
+            {
+                if (File.Exists(path))
+                    File.Delete(path);
+            }
+            catch
+            {
+                // Best-effort cleanup of out-of-band temp file
+            }
+        }
+
         private async Task<Dictionary<string, object>> HandlePlanAsync(
             string reqId,
             Dictionary<string, object> paramObj,
             Stopwatch sw)
         {
             int timeoutMs = JsonCodec.GetInt(paramObj, "timeout_ms", 30000);
-            var ir = JsonCodec.GetObject(paramObj, "ir");
             bool prune = JsonCodec.GetBool(paramObj, "prune", false);
             bool fallbackTypes = JsonCodec.GetBool(paramObj, "fallback_types", false);
             string expectedDoc = JsonCodec.GetString(paramObj, "expected_doc", string.Empty);
 
-            var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
+            string tempFileToCleanup = null;
+            try
             {
-                var doc = uiapp.ActiveUIDocument?.Document;
-                if (doc == null)
-                    throw new InvalidOperationException("No active Revit document is open.");
-                GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
-                return SyncEngine.Plan(doc, ir, prune, fallbackTypes);
-            }, timeoutMs: timeoutMs, suppressDialogs: false).ConfigureAwait(false);
+                Dictionary<string, object> ir;
+                try
+                {
+                    ir = ResolveIrPayload(paramObj, out tempFileToCleanup);
+                }
+                catch (Exception ex)
+                {
+                    return ErrorResponse(
+                        reqId,
+                        "INVALID_PARAMS",
+                        ex.Message,
+                        null,
+                        sw,
+                        hint: "Ensure 'ir' is a valid Scene/BIM IR object or 'ir_path' points to a readable UTF-8 JSON/NDJSON file.");
+                }
 
-            return outcome.Ok
-                ? OkResponse(reqId, outcome.Result, outcome.Warnings, sw)
-                : ErrorResponse(reqId, outcome, sw);
+                var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
+                {
+                    var doc = uiapp.ActiveUIDocument?.Document;
+                    if (doc == null)
+                        throw new InvalidOperationException("No active Revit document is open.");
+                    GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
+                    return SyncEngine.Plan(doc, ir, prune, fallbackTypes);
+                }, timeoutMs: timeoutMs, suppressDialogs: false).ConfigureAwait(false);
+
+                return outcome.Ok
+                    ? OkResponse(reqId, outcome.Result, outcome.Warnings, sw)
+                    : ErrorResponse(reqId, outcome, sw);
+            }
+            finally
+            {
+                TryDeleteTempFile(tempFileToCleanup);
+            }
         }
 
         private async Task<Dictionary<string, object>> HandleApplyAsync(
@@ -579,7 +715,6 @@ namespace Bimpipe.RevitDaemon
             Stopwatch sw)
         {
             int timeoutMs = JsonCodec.GetInt(paramObj, "timeout_ms", 120000);
-            var ir = JsonCodec.GetObject(paramObj, "ir");
             bool prune = JsonCodec.GetBool(paramObj, "prune", false);
             bool fallbackTypes = JsonCodec.GetBool(paramObj, "fallback_types", false);
             bool applyAnnotations = JsonCodec.GetBool(paramObj, "apply_annotations", true);
@@ -587,19 +722,43 @@ namespace Bimpipe.RevitDaemon
             string baseDir = JsonCodec.GetString(paramObj, "base_dir", string.Empty);
             string expectedDoc = JsonCodec.GetString(paramObj, "expected_doc", string.Empty);
 
-            var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
+            string tempFileToCleanup = null;
+            try
             {
-                var doc = uiapp.ActiveUIDocument?.Document;
-                if (doc == null)
-                    throw new InvalidOperationException("No active Revit document is open.");
-                GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
-                GuardPolicy.AssertWritable(doc, Process.GetCurrentProcess().Id, uiapp.Application.VersionNumber);
-                return SyncEngine.Apply(doc, ir, prune, fallbackTypes, applyAnnotations, applyColors, baseDir, warnings);
-            }, timeoutMs: timeoutMs, suppressDialogs: true).ConfigureAwait(false);
+                Dictionary<string, object> ir;
+                try
+                {
+                    ir = ResolveIrPayload(paramObj, out tempFileToCleanup);
+                }
+                catch (Exception ex)
+                {
+                    return ErrorResponse(
+                        reqId,
+                        "INVALID_PARAMS",
+                        ex.Message,
+                        null,
+                        sw,
+                        hint: "Ensure 'ir' is a valid Scene/BIM IR object or 'ir_path' points to a readable UTF-8 JSON/NDJSON file.");
+                }
 
-            return outcome.Ok
-                ? OkResponse(reqId, outcome.Result, outcome.Warnings, sw)
-                : ErrorResponse(reqId, outcome, sw);
+                var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
+                {
+                    var doc = uiapp.ActiveUIDocument?.Document;
+                    if (doc == null)
+                        throw new InvalidOperationException("No active Revit document is open.");
+                    GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
+                    GuardPolicy.AssertWritable(doc, Process.GetCurrentProcess().Id, uiapp.Application.VersionNumber);
+                    return SyncEngine.Apply(doc, ir, prune, fallbackTypes, applyAnnotations, applyColors, baseDir, warnings);
+                }, timeoutMs: timeoutMs, suppressDialogs: true).ConfigureAwait(false);
+
+                return outcome.Ok
+                    ? OkResponse(reqId, outcome.Result, outcome.Warnings, sw)
+                    : ErrorResponse(reqId, outcome, sw);
+            }
+            finally
+            {
+                TryDeleteTempFile(tempFileToCleanup);
+            }
         }
 
         private async Task<Dictionary<string, object>> HandleNewDocumentAsync(

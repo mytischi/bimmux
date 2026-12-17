@@ -25,7 +25,9 @@ namespace Bimpipe.RevitDaemon
             ["direct_shape"] = 50,
             ["component_family"] = 52,
             ["opening"] = 60,
-            ["family_instance"] = 70
+            ["family_instance"] = 70,
+            ["room"] = 80,
+            ["area"] = 80
         };
 
         public static Dictionary<string, object> Plan(
@@ -56,6 +58,8 @@ namespace Bimpipe.RevitDaemon
 
             var wallTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(WallType)).Cast<WallType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
             var floorTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(FloorType)).Cast<FloorType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
+            var ceilingTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(CeilingType)).Cast<CeilingType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
+            var roofTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(RoofType)).Cast<RoofType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
             var famSymbols = new FilteredElementCollector(doc).OfClass(typeof(FamilySymbol)).Cast<FamilySymbol>().ToList();
 
             var changes = new List<object>();
@@ -87,6 +91,10 @@ namespace Bimpipe.RevitDaemon
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "wall_type", ["requested"] = reqType });
                 else if (kind == "floor" && !string.IsNullOrEmpty(reqType) && !floorTypes.Contains(reqType))
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "floor_type", ["requested"] = reqType });
+                else if (kind == "ceiling" && !string.IsNullOrEmpty(reqType) && !ceilingTypes.Contains(reqType))
+                    missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "ceiling_type", ["requested"] = reqType });
+                else if (kind == "roof" && !string.IsNullOrEmpty(reqType) && !roofTypes.Contains(reqType))
+                    missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "roof_type", ["requested"] = reqType });
                 else if ((kind == "column" || kind == "beam" || kind == "family_instance") && !string.IsNullOrEmpty(reqType))
                 {
                     bool found = famSymbols.Any(s =>
@@ -217,14 +225,16 @@ namespace Bimpipe.RevitDaemon
 
             var ctx = new CoordContext(doc, ir);
             var tracked = ElementTracker.ScanTrackedElements(doc, warnings);
-            var builder = new BimBuilder(doc, ctx, fallbackTypes, baseDir, tracked, warnings);
 
             var results = new List<object>();
             var seenKeys = new HashSet<string>(StringComparer.Ordinal);
             int created = 0, updated = 0, recreated = 0, skipped = 0, deleted = 0, failed = 0;
 
-            RevitExecutor.RunBatchTransaction(doc, "bimpipe apply (" + sourceId + ")", (d, txWarnings) =>
+            using (var txContext = new BatchTransactionContext(doc, "bimpipe apply (" + sourceId + ")", warnings))
             {
+                var builder = new BimBuilder(doc, ctx, fallbackTypes, baseDir, tracked, warnings, txContext);
+                txContext.Start();
+
                 foreach (var el in elements)
                 {
                     var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
@@ -296,7 +306,7 @@ namespace Bimpipe.RevitDaemon
                             continue;
                         }
 
-                        // Case C — Create or Full Upsert
+                        // Case C — Create or Full Upsert (including SketchEditScope in-place updates)
                         var itemRes = builder.Upsert(el, existing, applyAnnotations, applyColors);
                         ElementTracker.Write(itemRes.Element, syncKey, sourceId, hashes.Encoded);
 
@@ -330,7 +340,7 @@ namespace Bimpipe.RevitDaemon
                         };
                         if (!string.IsNullOrWhiteSpace(be.Hint)) warnRec["hint"] = be.Hint;
                         if (be.Context != null && be.Context.Count > 0) warnRec["context"] = be.Context;
-                        txWarnings.Add(warnRec);
+                        warnings.Add(warnRec);
 
                         var resRec = new Dictionary<string, object>(StringComparer.Ordinal)
                         {
@@ -360,9 +370,9 @@ namespace Bimpipe.RevitDaemon
                     {
                         try
                         {
-                            if (d.GetElement(new ElementId(rec.ElementId)) != null)
+                            if (doc.GetElement(new ElementId(rec.ElementId)) != null)
                             {
-                                d.Delete(new ElementId(rec.ElementId));
+                                doc.Delete(new ElementId(rec.ElementId));
                                 deleted++;
                                 results.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                                 {
@@ -374,7 +384,7 @@ namespace Bimpipe.RevitDaemon
                         }
                         catch (Exception ex)
                         {
-                            txWarnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                             {
                                 ["source"] = "prune",
                                 ["severity"] = "warning",
@@ -384,7 +394,9 @@ namespace Bimpipe.RevitDaemon
                         }
                     }
                 }
-            }, warnings);
+
+                txContext.Complete();
+            }
 
             return new Dictionary<string, object>(StringComparer.Ordinal)
             {
@@ -410,10 +422,22 @@ namespace Bimpipe.RevitDaemon
             var origin = (JsonCodec.GetString(paramObj, "origin", "project_base") ?? "project_base").Trim().ToLowerInvariant();
             bool trackedOnly = JsonCodec.GetBool(paramObj, "tracked_only", false);
             bool includeInserts = JsonCodec.GetBool(paramObj, "include_inserts", false);
+            bool insertsAsInstances = JsonCodec.GetBool(paramObj, "inserts_as_instances", false);
             bool includeLinks = JsonCodec.GetBool(paramObj, "include_links", false);
 
+            var extraParams = new List<string>();
+            if (paramObj != null && paramObj.TryGetValue("extra_params", out var epObj) && epObj is IList<object> epList)
+            {
+                foreach (var ep in epList)
+                {
+                    var s = Convert.ToString(ep)?.Trim();
+                    if (!string.IsNullOrEmpty(s))
+                        extraParams.Add(s);
+                }
+            }
+
             var cats = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (paramObj.TryGetValue("categories", out var catObj) && catObj is IList<object> catList && catList.Count > 0)
+            if (paramObj != null && paramObj.TryGetValue("categories", out var catObj) && catObj is IList<object> catList && catList.Count > 0)
             {
                 foreach (var c in catList)
                 {
@@ -423,7 +447,11 @@ namespace Bimpipe.RevitDaemon
             }
             else
             {
-                cats.UnionWith(new[] { "Levels", "Grids", "Walls", "Floors", "Toposolids", "Columns", "Beams", "DirectShapes", "FamilyInstances", "Rooms" });
+                cats.UnionWith(new[]
+                {
+                    "Levels", "Grids", "Walls", "Floors", "Roofs", "Ceilings", "Toposolids",
+                    "Columns", "Beams", "Openings", "DirectShapes", "FamilyInstances", "Rooms", "Areas"
+                });
             }
 
             var headerIr = new Dictionary<string, object>(StringComparer.Ordinal)
@@ -434,7 +462,7 @@ namespace Bimpipe.RevitDaemon
             var ctx = new CoordContext(doc, headerIr);
             var outElements = new List<object>();
 
-            PullFromDocument(doc, ctx, null, null, cats, trackedOnly, includeInserts, outElements);
+            PullFromDocument(doc, ctx, null, null, cats, trackedOnly, includeInserts, insertsAsInstances, extraParams, outElements);
 
             int linksIncluded = 0;
             if (includeLinks)
@@ -451,7 +479,7 @@ namespace Bimpipe.RevitDaemon
                         ["link_instance_id"] = linkInst.Id.Value
                     };
                     // Linked elements are usually untracked in host ES, so always pull all requested categories from links
-                    PullFromDocument(linkDoc, ctx, xf, linkMeta, cats, trackedOnly: false, includeInserts: includeInserts, outElements);
+                    PullFromDocument(linkDoc, ctx, xf, linkMeta, cats, trackedOnly: false, includeInserts: includeInserts, insertsAsInstances: insertsAsInstances, extraParams: extraParams, outElements: outElements);
                     linksIncluded++;
                 }
             }
@@ -473,6 +501,7 @@ namespace Bimpipe.RevitDaemon
                     ["file"] = doc.PathName ?? string.Empty,
                     ["generated_at"] = DateTime.UtcNow.ToString("O"),
                     ["include_inserts"] = includeInserts,
+                    ["inserts_as_instances"] = insertsAsInstances,
                     ["include_links"] = includeLinks,
                     ["links_included"] = linksIncluded
                 },
@@ -488,6 +517,8 @@ namespace Bimpipe.RevitDaemon
             HashSet<string> cats,
             bool trackedOnly,
             bool includeInserts,
+            bool insertsAsInstances,
+            IList<string> extraParams,
             List<object> outElements)
         {
             bool Want(string name) => cats.Contains("all") || cats.Contains(name);
@@ -495,15 +526,20 @@ namespace Bimpipe.RevitDaemon
             string linkSlug = isLink ? SlugifyKey(Convert.ToString(linkMeta["link_name"])) : null;
 
             XYZ XfPt(XYZ pt) => (linkXf != null && !linkXf.IsIdentity) ? linkXf.OfPoint(pt) : pt;
+            XYZ XfVec(XYZ v) => (v != null && linkXf != null && !linkXf.IsIdentity) ? linkXf.OfVector(v) : v;
+
+            var elementSyncKeys = new Dictionary<long, string>();
+            var emittedInsertElementIds = new HashSet<long>();
 
             Dictionary<string, object> Wrap(Element el, string kind, TrackRecord track, Dictionary<string, object> fields)
             {
-                var obj = BuildPulledBase(el, kind, track, fields);
+                var obj = BuildPulledBase(el, kind, track, fields, extraParams);
                 if (isLink)
                 {
                     obj["sync_key"] = $"link/{linkSlug}/{kind}/{el.Id.Value}";
                     obj["link_source"] = new Dictionary<string, object>(linkMeta, StringComparer.Ordinal);
                 }
+                elementSyncKeys[el.Id.Value] = JsonCodec.GetString(obj, "sync_key", string.Empty);
                 return obj;
             }
 
@@ -547,14 +583,19 @@ namespace Bimpipe.RevitDaemon
                     var topLvlId = w.get_Parameter(BuiltInParameter.WALL_HEIGHT_TYPE)?.AsElementId();
                     var topLvl = (topLvlId != null && topLvlId != ElementId.InvalidElementId) ? targetDoc.GetElement(topLvlId) as Level : null;
                     double heightFt = w.get_Parameter(BuiltInParameter.WALL_USER_HEIGHT_PARAM)?.AsDouble() ?? 0.0;
+                    double baseOffsetFt = w.get_Parameter(BuiltInParameter.WALL_BASE_OFFSET)?.AsDouble() ?? 0.0;
+                    double topOffsetFt = w.get_Parameter(BuiltInParameter.WALL_TOP_OFFSET)?.AsDouble() ?? 0.0;
 
                     var fields = new Dictionary<string, object>(StringComparer.Ordinal)
                     {
                         ["level"] = baseLvl?.Name ?? string.Empty,
                         ["top_level"] = topLvl?.Name,
                         ["height"] = ctx.FromFeet(heightFt),
+                        ["base_offset"] = ctx.FromFeet(baseOffsetFt),
+                        ["top_offset"] = ctx.FromFeet(topOffsetFt),
                         ["type_name"] = w.WallType?.Name ?? string.Empty,
                         ["structural"] = w.StructuralUsage != Autodesk.Revit.DB.Structure.StructuralWallUsage.NonBearing,
+                        ["flipped"] = w.Flipped,
                         ["curve"] = GeometryConverter.FromRevitCurve(lc.Curve, ctx, linkXf)
                     };
 
@@ -565,7 +606,46 @@ namespace Bimpipe.RevitDaemon
                             fields["inserts"] = inserts;
                     }
 
-                    outElements.Add(Wrap(w, "wall", track, fields));
+                    var wallObj = Wrap(w, "wall", track, fields);
+                    var wallSyncKey = JsonCodec.GetString(wallObj, "sync_key", string.Empty);
+                    outElements.Add(wallObj);
+
+                    if (insertsAsInstances)
+                    {
+                        IList<ElementId> insIds = null;
+                        try { insIds = w.FindInserts(true, false, true, true); } catch { }
+                        if (insIds != null && insIds.Count > 0)
+                        {
+                            foreach (var insId in insIds)
+                            {
+                                var insEl = targetDoc.GetElement(insId);
+                                if (!(insEl is FamilyInstance fi) || !(fi.Location is LocationPoint flp))
+                                    continue;
+
+                                var fiTrack = ElementTracker.TryRead(fi);
+                                if (trackedOnly && fiTrack == null) continue;
+                                if (!emittedInsertElementIds.Add(fi.Id.Value)) continue;
+
+                                var fiLvl = (targetDoc.GetElement(fi.LevelId) as Level) ?? baseLvl;
+                                var insFields = new Dictionary<string, object>(StringComparer.Ordinal)
+                                {
+                                    ["host_sync_key"] = wallSyncKey,
+                                    ["family_name"] = fi.Symbol?.FamilyName ?? string.Empty,
+                                    ["type_name"] = fi.Symbol?.Name ?? string.Empty,
+                                    ["level"] = fiLvl?.Name ?? string.Empty,
+                                    ["location"] = ctx.FromRevitXyz(XfPt(flp.Point)),
+                                    ["rotation_deg"] = NormalizePullRotationDeg(flp.Rotation, ctx, linkXf)
+                                };
+
+                                var facing = ctx.FromRevitVector(XfVec(fi.FacingOrientation));
+                                if (facing != null) insFields["facing"] = facing;
+                                var hand = ctx.FromRevitVector(XfVec(fi.HandOrientation));
+                                if (hand != null) insFields["hand"] = hand;
+
+                                outElements.Add(Wrap(fi, "family_instance", fiTrack, insFields));
+                            }
+                        }
+                    }
                 }
             }
 
@@ -577,15 +657,82 @@ namespace Bimpipe.RevitDaemon
                     if (trackedOnly && track == null) continue;
                     var lvl = targetDoc.GetElement(f.LevelId) as Level;
                     var (outerLoop, openingLoops) = ExtractSketchLoops(targetDoc, f.SketchId, ctx, linkXf);
+                    double offsetFt = f.get_Parameter(BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM)?.AsDouble() ?? 0.0;
+                    bool structural = (f.get_Parameter(BuiltInParameter.FLOOR_PARAM_IS_STRUCTURAL)?.AsInteger() ?? 0) != 0;
+
                     var fields = new Dictionary<string, object>(StringComparer.Ordinal)
                     {
                         ["level"] = lvl?.Name ?? string.Empty,
                         ["type_name"] = f.FloorType?.Name ?? string.Empty,
+                        ["offset"] = ctx.FromFeet(offsetFt),
+                        ["structural"] = structural,
                         ["boundary"] = outerLoop
                     };
                     if (openingLoops.Count > 0)
                         fields["openings"] = openingLoops;
                     outElements.Add(Wrap(f, "floor", track, fields));
+                }
+            }
+
+            if (Want("Ceilings"))
+            {
+                foreach (Ceiling c in new FilteredElementCollector(targetDoc).OfClass(typeof(Ceiling)))
+                {
+                    var track = ElementTracker.TryRead(c);
+                    if (trackedOnly && track == null) continue;
+                    var lvl = targetDoc.GetElement(c.LevelId) as Level;
+                    var (outerLoop, openingLoops) = ExtractSketchLoops(targetDoc, c.SketchId, ctx, linkXf);
+                    if (outerLoop.Count == 0) continue;
+
+                    var typeEl = targetDoc.GetElement(c.GetTypeId());
+                    double offsetFt = c.get_Parameter(BuiltInParameter.CEILING_HEIGHTABOVELEVEL_PARAM)?.AsDouble() ?? 0.0;
+
+                    var fields = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["level"] = lvl?.Name ?? string.Empty,
+                        ["type_name"] = typeEl?.Name ?? string.Empty,
+                        ["offset"] = ctx.FromFeet(offsetFt),
+                        ["boundary"] = outerLoop
+                    };
+                    if (openingLoops.Count > 0)
+                        fields["openings"] = openingLoops;
+                    outElements.Add(Wrap(c, "ceiling", track, fields));
+                }
+            }
+
+            if (Want("Roofs"))
+            {
+                foreach (FootPrintRoof r in new FilteredElementCollector(targetDoc).OfClass(typeof(FootPrintRoof)))
+                {
+                    var track = ElementTracker.TryRead(r);
+                    if (trackedOnly && track == null) continue;
+                    var lvlId = r.LevelId;
+                    if (lvlId == null || lvlId == ElementId.InvalidElementId)
+                        lvlId = r.get_Parameter(BuiltInParameter.ROOF_BASE_LEVEL_PARAM)?.AsElementId();
+                    var lvl = (lvlId != null && lvlId != ElementId.InvalidElementId) ? targetDoc.GetElement(lvlId) as Level : null;
+
+                    var sketchId = r.GetDependentElements(new ElementClassFilter(typeof(Sketch))).FirstOrDefault();
+                    var (outerLoop, openingLoops) = (sketchId != null && sketchId != ElementId.InvalidElementId)
+                        ? ExtractSketchLoops(targetDoc, sketchId, ctx, linkXf)
+                        : (new List<object>(), new List<object>());
+                    if (outerLoop.Count == 0) continue;
+
+                    double offsetFt = r.get_Parameter(BuiltInParameter.ROOF_LEVEL_OFFSET_PARAM)?.AsDouble() ?? 0.0;
+                    var fields = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["level"] = lvl?.Name ?? string.Empty,
+                        ["type_name"] = r.RoofType?.Name ?? string.Empty,
+                        ["offset"] = ctx.FromFeet(offsetFt),
+                        ["boundary"] = outerLoop
+                    };
+                    if (openingLoops.Count > 0)
+                        fields["openings"] = openingLoops;
+
+                    double? slopeDeg = TryExtractRoofSlopeDeg(targetDoc, r, sketchId);
+                    if (slopeDeg.HasValue && slopeDeg.Value > 0.0)
+                        fields["slope_deg"] = slopeDeg.Value;
+
+                    outElements.Add(Wrap(r, "roof", track, fields));
                 }
             }
 
@@ -616,15 +763,43 @@ namespace Bimpipe.RevitDaemon
                 {
                     var track = ElementTracker.TryRead(fi);
                     if (trackedOnly && track == null) continue;
-                    if (!(fi.Location is LocationPoint lp)) continue;
                     var lvl = targetDoc.GetElement(fi.LevelId) as Level;
-                    outElements.Add(Wrap(fi, "column", track, new Dictionary<string, object>(StringComparer.Ordinal)
+                    var topLvlId = fi.get_Parameter(BuiltInParameter.FAMILY_TOP_LEVEL_PARAM)?.AsElementId();
+                    var topLvl = (topLvlId != null && topLvlId != ElementId.InvalidElementId) ? targetDoc.GetElement(topLvlId) as Level : null;
+                    bool isStructuralCol = fi.Category?.Id.Value == (long)BuiltInCategory.OST_StructuralColumns;
+
+                    if (fi.Location is LocationPoint lp)
                     {
-                        ["level"] = lvl?.Name ?? string.Empty,
-                        ["base_point"] = ctx.FromRevitXyz(XfPt(lp.Point)),
-                        ["family_name"] = fi.Symbol?.FamilyName ?? string.Empty,
-                        ["type_name"] = fi.Symbol?.Name ?? string.Empty
-                    }));
+                        var fields = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["level"] = lvl?.Name ?? string.Empty,
+                            ["base_point"] = ctx.FromRevitXyz(XfPt(lp.Point)),
+                            ["rotation_deg"] = NormalizePullRotationDeg(lp.Rotation, ctx, linkXf),
+                            ["structural"] = isStructuralCol,
+                            ["family_name"] = fi.Symbol?.FamilyName ?? string.Empty,
+                            ["type_name"] = fi.Symbol?.Name ?? string.Empty
+                        };
+                        if (topLvl != null)
+                            fields["top_level"] = topLvl.Name;
+                        outElements.Add(Wrap(fi, "column", track, fields));
+                    }
+                    else if (fi.Location is LocationCurve colLc && colLc.Curve != null)
+                    {
+                        double bendRad = fi.get_Parameter(BuiltInParameter.STRUCTURAL_BEND_DIR_ANGLE)?.AsDouble() ?? 0.0;
+                        var fields = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["level"] = lvl?.Name ?? string.Empty,
+                            ["base_point"] = ctx.FromRevitXyz(XfPt(colLc.Curve.GetEndPoint(0))),
+                            ["top_point"] = ctx.FromRevitXyz(XfPt(colLc.Curve.GetEndPoint(1))),
+                            ["rotation_deg"] = Math.Round(bendRad * 180.0 / Math.PI, 4),
+                            ["structural"] = isStructuralCol,
+                            ["family_name"] = fi.Symbol?.FamilyName ?? string.Empty,
+                            ["type_name"] = fi.Symbol?.Name ?? string.Empty
+                        };
+                        if (topLvl != null)
+                            fields["top_level"] = topLvl.Name;
+                        outElements.Add(Wrap(fi, "column", track, fields));
+                    }
                 }
             }
 
@@ -642,6 +817,27 @@ namespace Bimpipe.RevitDaemon
                         ["curve"] = GeometryConverter.FromRevitCurve(lc.Curve, ctx, linkXf),
                         ["family_name"] = fi.Symbol?.FamilyName ?? string.Empty,
                         ["type_name"] = fi.Symbol?.Name ?? string.Empty
+                    }));
+                }
+            }
+
+            if (Want("Openings"))
+            {
+                foreach (Opening op in new FilteredElementCollector(targetDoc).OfClass(typeof(Opening)))
+                {
+                    var track = ElementTracker.TryRead(op);
+                    if (trackedOnly && track == null) continue;
+
+                    var boundary = ExtractOpeningBoundary(op, ctx, linkXf);
+                    if (boundary.Count == 0) continue;
+
+                    var hostSyncKey = ResolvePulledHostSyncKey(op.Host, elementSyncKeys, isLink, linkSlug);
+                    if (string.IsNullOrEmpty(hostSyncKey)) continue;
+
+                    outElements.Add(Wrap(op, "opening", track, new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["host_sync_key"] = hostSyncKey,
+                        ["boundary"] = boundary
                     }));
                 }
             }
@@ -668,6 +864,8 @@ namespace Bimpipe.RevitDaemon
             {
                 foreach (FamilyInstance fi in new FilteredElementCollector(targetDoc).OfClass(typeof(FamilyInstance)))
                 {
+                    if (emittedInsertElementIds.Contains(fi.Id.Value)) continue;
+
                     var track = ElementTracker.TryRead(fi);
                     // Only pull generic/component family instances that aren't already exported as Columns/Beams
                     if (trackedOnly && track == null) continue;
@@ -679,13 +877,28 @@ namespace Bimpipe.RevitDaemon
 
                     if (!(fi.Location is LocationPoint lp)) continue;
                     var lvl = targetDoc.GetElement(fi.LevelId) as Level;
-                    outElements.Add(Wrap(fi, "family_instance", track, new Dictionary<string, object>(StringComparer.Ordinal)
+                    var fields = new Dictionary<string, object>(StringComparer.Ordinal)
                     {
                         ["level"] = lvl?.Name ?? string.Empty,
                         ["location"] = ctx.FromRevitXyz(XfPt(lp.Point)),
+                        ["rotation_deg"] = NormalizePullRotationDeg(lp.Rotation, ctx, linkXf),
                         ["family_name"] = fi.Symbol?.FamilyName ?? string.Empty,
                         ["type_name"] = fi.Symbol?.Name ?? string.Empty
-                    }));
+                    };
+
+                    if (fi.Host != null)
+                    {
+                        var hostKey = ResolvePulledHostSyncKey(fi.Host, elementSyncKeys, isLink, linkSlug);
+                        if (!string.IsNullOrEmpty(hostKey))
+                            fields["host_sync_key"] = hostKey;
+                    }
+
+                    var facing = ctx.FromRevitVector(XfVec(fi.FacingOrientation));
+                    if (facing != null) fields["facing"] = facing;
+                    var hand = ctx.FromRevitVector(XfVec(fi.HandOrientation));
+                    if (hand != null) fields["hand"] = hand;
+
+                    outElements.Add(Wrap(fi, "family_instance", track, fields));
                 }
             }
 
@@ -693,12 +906,15 @@ namespace Bimpipe.RevitDaemon
             {
                 foreach (SpatialElement se in new FilteredElementCollector(targetDoc).OfCategory(BuiltInCategory.OST_Rooms).WhereElementIsNotElementType())
                 {
-                    if (!(se is Room r) || r.Area <= 0) continue;
+                    if (!(se is Room r)) continue;
                     var track = ElementTracker.TryRead(r);
                     if (trackedOnly && track == null) continue;
+                    if (r.Location == null || (track == null && r.Area <= 0)) continue;
+
+                    var roomName = r.get_Parameter(BuiltInParameter.ROOM_NAME)?.AsString() ?? r.Name ?? string.Empty;
                     var fields = new Dictionary<string, object>(StringComparer.Ordinal)
                     {
-                        ["name"] = r.Name ?? string.Empty,
+                        ["name"] = roomName,
                         ["number"] = r.Number ?? string.Empty,
                         ["level"] = (targetDoc.GetElement(r.LevelId) as Level)?.Name ?? string.Empty,
                         ["area_m2"] = Math.Round(UnitUtils.ConvertFromInternalUnits(r.Area, UnitTypeId.SquareMeters), 3)
@@ -706,6 +922,29 @@ namespace Bimpipe.RevitDaemon
                     if (r.Location is LocationPoint rlp)
                         fields["location"] = ctx.FromRevitXyz(XfPt(rlp.Point));
                     outElements.Add(Wrap(r, "room", track, fields));
+                }
+            }
+
+            if (Want("Areas"))
+            {
+                foreach (SpatialElement se in new FilteredElementCollector(targetDoc).OfCategory(BuiltInCategory.OST_Areas).WhereElementIsNotElementType())
+                {
+                    if (!(se is Area a)) continue;
+                    var track = ElementTracker.TryRead(a);
+                    if (trackedOnly && track == null) continue;
+                    if (a.Location == null || (track == null && a.Area <= 0)) continue;
+
+                    var areaName = a.get_Parameter(BuiltInParameter.ROOM_NAME)?.AsString() ?? a.Name ?? string.Empty;
+                    var fields = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["name"] = areaName,
+                        ["number"] = a.Number ?? string.Empty,
+                        ["level"] = (targetDoc.GetElement(a.LevelId) as Level)?.Name ?? string.Empty,
+                        ["area_m2"] = Math.Round(UnitUtils.ConvertFromInternalUnits(a.Area, UnitTypeId.SquareMeters), 3)
+                    };
+                    if (a.Location is LocationPoint alp)
+                        fields["location"] = ctx.FromRevitXyz(XfPt(alp.Point));
+                    outElements.Add(Wrap(a, "area", track, fields));
                 }
             }
         }
@@ -786,7 +1025,8 @@ namespace Bimpipe.RevitDaemon
             Element el,
             string kind,
             TrackRecord track,
-            Dictionary<string, object> fields)
+            Dictionary<string, object> fields,
+            IList<string> extraParams = null)
         {
             var obj = new Dictionary<string, object>(StringComparer.Ordinal)
             {
@@ -803,22 +1043,36 @@ namespace Bimpipe.RevitDaemon
             var comments = el.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)?.AsString();
             if (!string.IsNullOrEmpty(comments)) parameters["Comments"] = comments;
 
-            // Include RUS_* / МССК parameters automatically for AGR workflows
+            bool hasExtra = extraParams != null && extraParams.Count > 0;
+
+            // Include RUS_* / МССК parameters automatically for AGR workflows, plus any requested extra_params
             foreach (Parameter p in el.Parameters)
             {
                 var pName = p?.Definition?.Name;
                 if (string.IsNullOrEmpty(pName)) continue;
-                if (pName.StartsWith("RUS_", StringComparison.OrdinalIgnoreCase) || pName.IndexOf("МССК", StringComparison.OrdinalIgnoreCase) >= 0)
+
+                bool isAgr = pName.StartsWith("RUS_", StringComparison.OrdinalIgnoreCase) ||
+                    pName.IndexOf("МССК", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                if (isAgr)
                 {
                     var val = p.StorageType == StorageType.String ? p.AsString() : p.AsValueString();
                     if (!string.IsNullOrEmpty(val))
+                        parameters[pName] = val;
+                    continue;
+                }
+
+                if (hasExtra && !parameters.ContainsKey(pName) && MatchesExtraParam(pName, extraParams))
+                {
+                    var val = ReadPulledParameterValue(p);
+                    if (val != null)
                         parameters[pName] = val;
                 }
             }
             if (parameters.Count > 0)
                 obj["parameters"] = parameters;
 
-            obj["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
+            var revitMeta = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 ["unique_id"] = el.UniqueId ?? string.Empty,
                 ["element_id"] = el.Id.Value,
@@ -827,7 +1081,215 @@ namespace Bimpipe.RevitDaemon
                 ["source_id"] = track?.SourceId
             };
 
+            if (el.Document != null)
+            {
+                if (el.Document.IsWorkshared && el.WorksetId != null && el.WorksetId != WorksetId.InvalidWorksetId)
+                {
+                    try
+                    {
+                        var ws = el.Document.GetWorksetTable().GetWorkset(el.WorksetId);
+                        if (ws != null && ws.Kind == WorksetKind.UserWorkset && !string.IsNullOrEmpty(ws.Name))
+                            revitMeta["workset"] = ws.Name;
+                    }
+                    catch { }
+                }
+
+                if (el.CreatedPhaseId != null && el.CreatedPhaseId != ElementId.InvalidElementId)
+                {
+                    var ph = el.Document.GetElement(el.CreatedPhaseId) as Phase;
+                    if (ph != null && !string.IsNullOrEmpty(ph.Name))
+                        revitMeta["phase"] = ph.Name;
+                }
+            }
+
+            obj["revit"] = revitMeta;
             return obj;
+        }
+
+        private static bool MatchesExtraParam(string paramName, IList<string> extraParams)
+        {
+            for (int i = 0; i < extraParams.Count; i++)
+            {
+                var pattern = extraParams[i];
+                if (string.IsNullOrEmpty(pattern)) continue;
+
+                int starIdx = pattern.IndexOf('*');
+                if (starIdx < 0)
+                {
+                    if (string.Equals(paramName, pattern, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+                else if (pattern == "*")
+                {
+                    return true;
+                }
+                else if (pattern.StartsWith("*", StringComparison.Ordinal) && pattern.EndsWith("*", StringComparison.Ordinal) && pattern.Length > 2)
+                {
+                    var mid = pattern.Substring(1, pattern.Length - 2);
+                    if (paramName.IndexOf(mid, StringComparison.OrdinalIgnoreCase) >= 0)
+                        return true;
+                }
+                else if (pattern.EndsWith("*", StringComparison.Ordinal))
+                {
+                    var prefix = pattern.Substring(0, pattern.Length - 1);
+                    if (paramName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+                else if (pattern.StartsWith("*", StringComparison.Ordinal))
+                {
+                    var suffix = pattern.Substring(1);
+                    if (paramName.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+                else
+                {
+                    var prefix = pattern.Substring(0, starIdx);
+                    var suffix = pattern.Substring(starIdx + 1);
+                    if (paramName.Length >= prefix.Length + suffix.Length &&
+                        paramName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+                        paramName.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        private static object ReadPulledParameterValue(Parameter p)
+        {
+            if (p == null || !p.HasValue) return null;
+
+            switch (p.StorageType)
+            {
+                case StorageType.String:
+                {
+                    var s = p.AsString();
+                    return string.IsNullOrEmpty(s) ? null : s;
+                }
+                case StorageType.Integer:
+                {
+                    try
+                    {
+                        if (p.Definition != null && p.Definition.GetDataType() == SpecTypeId.Boolean.YesNo)
+                            return p.AsInteger() != 0;
+                    }
+                    catch { }
+                    return p.AsInteger();
+                }
+                case StorageType.Double:
+                    return Math.Round(p.AsDouble(), 6);
+                case StorageType.ElementId:
+                {
+                    var vs = p.AsValueString();
+                    if (!string.IsNullOrEmpty(vs)) return vs;
+                    var eid = p.AsElementId();
+                    return (eid != null && eid != ElementId.InvalidElementId) ? (object)eid.Value : null;
+                }
+                default:
+                    return null;
+            }
+        }
+
+        private static double NormalizePullRotationDeg(double revitRotRad, CoordContext ctx, Transform linkXf)
+        {
+            double rad = revitRotRad;
+            if (linkXf != null && !linkXf.IsIdentity)
+                rad += Math.Atan2(linkXf.BasisX.Y, linkXf.BasisX.X);
+            if (ctx != null && Math.Abs(ctx.RotationRad) > 1e-9)
+                rad -= ctx.RotationRad;
+
+            double deg = (rad * 180.0 / Math.PI) % 360.0;
+            if (deg < 0.0) deg += 360.0;
+            if (Math.Abs(deg - 360.0) < 1e-4) deg = 0.0;
+            return Math.Round(deg, 4);
+        }
+
+        private static double? TryExtractRoofSlopeDeg(Document doc, FootPrintRoof roof, ElementId sketchId)
+        {
+            if (doc == null || roof == null || sketchId == null || sketchId == ElementId.InvalidElementId)
+                return null;
+            var sketch = doc.GetElement(sketchId) as Sketch;
+            if (sketch == null) return null;
+
+            foreach (var eid in sketch.GetAllElements())
+            {
+                if (doc.GetElement(eid) is ModelCurve mc)
+                {
+                    try
+                    {
+                        if (roof.get_DefinesSlope(mc))
+                        {
+                            double tanSlope = roof.get_SlopeAngle(mc);
+                            if (tanSlope > 1e-6)
+                                return Math.Round(Math.Atan(tanSlope) * 180.0 / Math.PI, 3);
+                        }
+                    }
+                    catch { }
+                }
+            }
+            return null;
+        }
+
+        private static List<object> ExtractOpeningBoundary(Opening op, CoordContext ctx, Transform linkXf)
+        {
+            var loop = new List<object>();
+            if (op == null) return loop;
+
+            if (!op.IsRectBoundary && op.BoundaryCurves != null && op.BoundaryCurves.Size > 0)
+            {
+                foreach (Curve c in op.BoundaryCurves)
+                {
+                    if (c != null)
+                        loop.Add(GeometryConverter.FromRevitCurve(c, ctx, linkXf));
+                }
+                return loop;
+            }
+
+            if (op.IsRectBoundary && op.BoundaryRect != null && op.BoundaryRect.Count >= 2)
+            {
+                var p0 = op.BoundaryRect[0];
+                var p1 = op.BoundaryRect[1];
+                var c0 = new XYZ(p0.X, p0.Y, p0.Z);
+                var c1 = new XYZ(p1.X, p1.Y, p0.Z);
+                var c2 = new XYZ(p1.X, p1.Y, p1.Z);
+                var c3 = new XYZ(p0.X, p0.Y, p1.Z);
+
+                if (c0.DistanceTo(c1) > 1e-4 && c1.DistanceTo(c2) > 1e-4)
+                {
+                    loop.Add(GeometryConverter.FromRevitCurve(Line.CreateBound(c0, c1), ctx, linkXf));
+                    loop.Add(GeometryConverter.FromRevitCurve(Line.CreateBound(c1, c2), ctx, linkXf));
+                    loop.Add(GeometryConverter.FromRevitCurve(Line.CreateBound(c2, c3), ctx, linkXf));
+                    loop.Add(GeometryConverter.FromRevitCurve(Line.CreateBound(c3, c0), ctx, linkXf));
+                }
+            }
+
+            return loop;
+        }
+
+        private static string ResolvePulledHostSyncKey(
+            Element host,
+            Dictionary<long, string> elementSyncKeys,
+            bool isLink,
+            string linkSlug)
+        {
+            if (host == null) return null;
+            if (elementSyncKeys.TryGetValue(host.Id.Value, out var known))
+                return known;
+
+            var hostTrack = ElementTracker.TryRead(host);
+            if (hostTrack != null && !string.IsNullOrEmpty(hostTrack.SyncKey))
+                return hostTrack.SyncKey;
+
+            string hostKind;
+            if (host is Wall) hostKind = "wall";
+            else if (host is Floor) hostKind = "floor";
+            else if (host is FootPrintRoof || host is RoofBase) hostKind = "roof";
+            else if (host is Ceiling) hostKind = "ceiling";
+            else if (host is Toposolid) hostKind = "toposolid";
+            else hostKind = "element";
+
+            return isLink
+                ? $"link/{linkSlug}/{hostKind}/{host.Id.Value}"
+                : $"revit/{hostKind}/{host.Id.Value}";
         }
 
         private static (List<object> outer, List<object> openings) ExtractSketchLoops(Document doc, ElementId sketchId, CoordContext ctx, Transform linkXf = null)

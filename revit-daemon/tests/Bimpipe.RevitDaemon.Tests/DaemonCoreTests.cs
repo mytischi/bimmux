@@ -1,0 +1,630 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Xunit;
+
+namespace Bimpipe.RevitDaemon.Tests
+{
+    /// <summary>
+    /// Headless unit tests for pure-managed Revit daemon core logic.
+    /// Deliberately exercises ONLY pure-managed methods (JsonCodec, GuardPolicy.MatchesPattern,
+    /// BimpipeException.Classify/ToErrorDict, ElementTracker hashing/parsing/annotation helpers)
+    /// so RevitAPI.dll is never loaded at runtime in CI.
+    /// </summary>
+    public class DaemonCoreTests
+    {
+        private const string GoldenExpectedFullHash = "334d9c823dd1c09915414176bc1a852be3a7e4447b5562d9df83a5f674f47175";
+        private const string GoldenExpectedGeomHash = "81895b3d457a288557f397eee696aa43";
+        private const string GoldenExpectedMetaHash = "c5fd4693c37d223fd7075cb9287eb4a4";
+
+        private static Dictionary<string, object> BuildGoldenElementDict()
+        {
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["sync_key"] = "wall/golden_01",
+                ["kind"] = "wall",
+                ["name"] = "Стена наружная 200мм",
+                ["height"] = 3600.0,
+                ["base_offset"] = -0.0,
+                ["top_offset"] = -0.00001,
+                ["curve"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["type"] = "line",
+                    ["start"] = new List<object> { 0.0, 1.00005, 0.0 },
+                    ["end"] = new List<object> { 6000.0, -1.00005, 0.0 }
+                },
+                ["parameters"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["Mark"] = "W-01",
+                    ["МССК"] = "01.02.03"
+                },
+                ["layer"] = "A-WALL-IGNORED",
+                ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["element_id"] = 99999L
+                },
+                ["extensions"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["custom"] = true
+                },
+                ["annotations"] = new List<object>
+                {
+                    new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["filter"] = "bimpipe-struct",
+                        ["domain"] = "structural",
+                        ["status"] = "warn",
+                        ["color_rgb"] = new List<object> { 255L, 165L, 0L },
+                        ["write_parameters"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["Comments"] = "Проверка прогиба: 1.0001"
+                        }
+                    }
+                }
+            };
+        }
+
+        // ------------------------------------------------------------------
+        // JsonCodec tests
+        // ------------------------------------------------------------------
+
+        [Fact]
+        public void JsonCodec_RoundTrip_NestedObjectsArraysPrimitivesAndCyrillic()
+        {
+            var payload = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["name"] = "Стена наружная 200мм",
+                ["count"] = 42,
+                ["ratio"] = 3.1415,
+                ["enabled"] = true,
+                ["empty"] = null,
+                ["nested"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["code"] = "01.02.03"
+                },
+                ["items"] = new List<object> { 1, "two", false }
+            };
+
+            string json = JsonCodec.Serialize(payload);
+            Assert.Contains("Стена наружная 200мм", json);
+
+            var decoded = JsonCodec.DeserializeObject(json);
+            Assert.Equal("Стена наружная 200мм", Assert.IsType<string>(decoded["name"]));
+            Assert.Equal(42L, Assert.IsType<long>(decoded["count"]));
+            Assert.Equal(3.1415, Assert.IsType<double>(decoded["ratio"]), 6);
+            Assert.True(Assert.IsType<bool>(decoded["enabled"]));
+            Assert.Null(decoded["empty"]);
+
+            var nested = Assert.IsType<Dictionary<string, object>>(decoded["nested"]);
+            Assert.Equal("01.02.03", Assert.IsType<string>(nested["code"]));
+
+            var items = Assert.IsType<List<object>>(decoded["items"]);
+            Assert.Equal(3, items.Count);
+            Assert.Equal(1L, Assert.IsType<long>(items[0]));
+            Assert.Equal("two", Assert.IsType<string>(items[1]));
+            Assert.False(Assert.IsType<bool>(items[2]));
+        }
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData("")]
+        [InlineData("   \t\r\n  ")]
+        public void JsonCodec_DeserializeObject_EmptyOrWhitespace_ReturnsEmptyDict(string raw)
+        {
+            var dict = JsonCodec.DeserializeObject(raw);
+            Assert.NotNull(dict);
+            Assert.Empty(dict);
+        }
+
+        [Theory]
+        [InlineData("[1, 2, 3]")]
+        [InlineData("\"just a string\"")]
+        [InlineData("12345")]
+        public void JsonCodec_DeserializeObject_NonObjectRoot_ThrowsFormatException(string raw)
+        {
+            Assert.Throws<FormatException>(() => JsonCodec.DeserializeObject(raw));
+        }
+
+        [Fact]
+        public void JsonCodec_TypedAccessors_ReturnValuesAndFallbacks()
+        {
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["str"] = "hello",
+                ["num_str"] = 123,
+                ["int_ok"] = 77L,
+                ["int_bad"] = "not-an-int",
+                ["bool_ok"] = true,
+                ["bool_str"] = "false",
+                ["bool_bad"] = "not-a-bool",
+                ["obj_ok"] = new Dictionary<string, object>(StringComparer.Ordinal) { ["k"] = "v" },
+                ["obj_bad"] = "scalar",
+                ["null_val"] = null
+            };
+
+            Assert.Equal("hello", JsonCodec.GetString(dict, "str", "fb"));
+            Assert.Equal("123", JsonCodec.GetString(dict, "num_str", "fb"));
+            Assert.Equal("fb", JsonCodec.GetString(dict, "missing", "fb"));
+            Assert.Equal("fb", JsonCodec.GetString(dict, "null_val", "fb"));
+            Assert.Equal("fb", JsonCodec.GetString(null, "str", "fb"));
+
+            Assert.Equal(77, JsonCodec.GetInt(dict, "int_ok", -1));
+            Assert.Equal(-1, JsonCodec.GetInt(dict, "int_bad", -1));
+            Assert.Equal(-1, JsonCodec.GetInt(dict, "missing", -1));
+            Assert.Equal(-1, JsonCodec.GetInt(null, "int_ok", -1));
+
+            Assert.True(JsonCodec.GetBool(dict, "bool_ok", false));
+            Assert.False(JsonCodec.GetBool(dict, "bool_str", true));
+            Assert.True(JsonCodec.GetBool(dict, "bool_bad", true));
+            Assert.False(JsonCodec.GetBool(dict, "missing", false));
+            Assert.True(JsonCodec.GetBool(null, "bool_ok", true));
+
+            var sub = JsonCodec.GetObject(dict, "obj_ok");
+            Assert.Equal("v", sub["k"]);
+            Assert.Empty(JsonCodec.GetObject(dict, "obj_bad"));
+            Assert.Empty(JsonCodec.GetObject(dict, "missing"));
+            Assert.Empty(JsonCodec.GetObject(null, "obj_ok"));
+        }
+
+        // ------------------------------------------------------------------
+        // GuardPolicy.MatchesPattern & GuardViolationException tests
+        // ------------------------------------------------------------------
+
+        [Theory]
+        [InlineData("Tower_AR_2026", "Tower_AR_2026", true)]
+        [InlineData("Project_AR_Main.rvt", "ar_main", true)]
+        [InlineData("Project_AR_Main.rvt", "  AR_MAIN  ", true)]
+        [InlineData("Tower_AR_Main.rvt", "tower_*_main*", true)]
+        [InlineData("Tower_AR_Main.rvt", "*.rvt", true)]
+        [InlineData("Tower_AR_Main.rvt", "kr_*", false)]
+        [InlineData("Level_01", "level_??", true)]
+        [InlineData("Level_1", "level_??", false)]
+        [InlineData("model (v1.2).rvt", "*v1.2*", true)]
+        [InlineData("model (v1X2).rvt", "*v1.2*", false)]
+        [InlineData("", "abc", false)]
+        [InlineData("   ", "abc", false)]
+        [InlineData(null, "abc", false)]
+        [InlineData("abc", "", false)]
+        [InlineData("abc", "   ", false)]
+        [InlineData("abc", null, false)]
+        public void GuardPolicy_MatchesPattern_HandlesWildcardsSubstringsCaseAndEmpty(
+            string value,
+            string pattern,
+            bool expected)
+        {
+            Assert.Equal(expected, GuardPolicy.MatchesPattern(value, pattern));
+        }
+
+        [Fact]
+        public void GuardViolationException_ProducesNonRetryableStructuredErrorDict()
+        {
+            var ctx = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["active_document"] = "Prod_Model_AR",
+                ["matched_rule"] = "*Prod*"
+            };
+            var ex = new GuardViolationException(
+                "READ_ONLY_GUARD",
+                "Document is protected.",
+                hint: "Unlock via bimpipe guard unlock.",
+                context: ctx);
+
+            Assert.Equal("READ_ONLY_GUARD", ex.ErrorCode);
+            Assert.False(ex.Retryable);
+
+            var dict = ex.ToErrorDict();
+            Assert.Equal("READ_ONLY_GUARD", Assert.IsType<string>(dict["code"]));
+            Assert.Equal("Document is protected.", Assert.IsType<string>(dict["message"]));
+            Assert.False(Assert.IsType<bool>(dict["retryable"]));
+            Assert.Equal("Unlock via bimpipe guard unlock.", Assert.IsType<string>(dict["hint"]));
+            Assert.Same(ctx, dict["context"]);
+        }
+
+        // ------------------------------------------------------------------
+        // BimpipeException.Classify & ToErrorDict tests
+        // ------------------------------------------------------------------
+
+        [Fact]
+        public void BimpipeException_Classify_PathTooLongException_MapsToMaxPathExceeded()
+        {
+            var raw = new PathTooLongException("Path exceeds OS limit.");
+            var classified = BimpipeException.Classify(raw, syncKey: "export/sheet_01");
+
+            Assert.Equal("MAX_PATH_EXCEEDED", classified.ErrorCode);
+            Assert.False(classified.Retryable);
+            Assert.Equal("export/sheet_01", classified.SyncKey);
+            Assert.False(string.IsNullOrWhiteSpace(classified.Hint));
+            Assert.Same(raw, classified.InnerException);
+        }
+
+        [Fact]
+        public void BimpipeException_Classify_NotSupportedException_MapsToUnsupportedOperation()
+        {
+            var classified = BimpipeException.Classify(new NotSupportedException("Unsupported kind 'mesh_v2'."), "el/1");
+
+            Assert.Equal("UNSUPPORTED_OPERATION", classified.ErrorCode);
+            Assert.False(classified.Retryable);
+            Assert.Equal("el/1", classified.SyncKey);
+            Assert.Contains("scene-ir.v0.1.json", classified.Hint);
+        }
+
+        [Fact]
+        public void BimpipeException_Classify_ArgumentException_MapsToInvalidParams()
+        {
+            var classified = BimpipeException.Classify(new ArgumentException("Missing required 'level' field."), "wall/01");
+
+            Assert.Equal("INVALID_PARAMS", classified.ErrorCode);
+            Assert.False(classified.Retryable);
+            Assert.Equal("wall/01", classified.SyncKey);
+        }
+
+        [Theory]
+        [InlineData("No active Revit document is open.", "NO_ACTIVE_DOCUMENT", null)]
+        [InlineData("Line length is too short for Revit ShortCurveTolerance.", "SHORT_CURVE", "curve")]
+        [InlineData("Cannot create short curve segment.", "SHORT_CURVE", "curve")]
+        [InlineData("CurveLoop must be contiguous.", "UNCLOSED_LOOP", "boundary")]
+        [InlineData("Slab boundary loop is not closed.", "UNCLOSED_LOOP", "boundary")]
+        [InlineData("Document is read-only and cannot be modified.", "DOCUMENT_READ_ONLY", null)]
+        [InlineData("Target file path exceeds 260 characters.", "MAX_PATH_EXCEEDED", null)]
+        [InlineData("Длина пути превышает 260 знаков.", "MAX_PATH_EXCEEDED", null)]
+        [InlineData("Unexpected internal Revit failure.", "REVIT_API_ERROR", null)]
+        public void BimpipeException_Classify_InvalidOperationMessages_MapsExpectedCodes(
+            string message,
+            string expectedCode,
+            string expectedField)
+        {
+            var classified = BimpipeException.Classify(new InvalidOperationException(message), syncKey: "wall/test");
+
+            Assert.Equal(expectedCode, classified.ErrorCode);
+            Assert.Equal(expectedField, classified.Field);
+            Assert.Equal("wall/test", classified.SyncKey);
+            Assert.False(classified.Retryable);
+            Assert.False(string.IsNullOrWhiteSpace(classified.Hint));
+        }
+
+        [Fact]
+        public void BimpipeException_Classify_PreservesExistingBimpipeExceptionAndAttachesSyncKey()
+        {
+            var ctx = new Dictionary<string, object>(StringComparer.Ordinal) { ["available_levels"] = new List<object> { "L01" } };
+            var original = new BimpipeException(
+                "LEVEL_NOT_FOUND",
+                "Level 'L99' not found.",
+                hint: "Use L01.",
+                retryable: false,
+                syncKey: null,
+                field: "level",
+                context: ctx);
+
+            var wrapped = BimpipeException.Classify(original, syncKey: "wall/north");
+            Assert.NotSame(original, wrapped);
+            Assert.Equal("LEVEL_NOT_FOUND", wrapped.ErrorCode);
+            Assert.Equal("wall/north", wrapped.SyncKey);
+            Assert.Equal("level", wrapped.Field);
+            Assert.Equal("Use L01.", wrapped.Hint);
+            Assert.Same(ctx, wrapped.Context);
+
+            // When SyncKey is already populated, Classify returns the original instance unchanged.
+            var same = BimpipeException.Classify(wrapped, syncKey: "wall/other");
+            Assert.Same(wrapped, same);
+            Assert.Equal("wall/north", same.SyncKey);
+        }
+
+        [Fact]
+        public void BimpipeException_ToErrorDict_IncludesOptionalFieldsOnlyWhenPresent()
+        {
+            var minimal = new BimpipeException("  ", "Generic failure");
+            var minDict = minimal.ToErrorDict();
+
+            Assert.Equal("REVIT_API_ERROR", Assert.IsType<string>(minDict["code"]));
+            Assert.Equal("Generic failure", Assert.IsType<string>(minDict["message"]));
+            Assert.False(Assert.IsType<bool>(minDict["retryable"]));
+            Assert.False(minDict.ContainsKey("hint"));
+            Assert.False(minDict.ContainsKey("sync_key"));
+            Assert.False(minDict.ContainsKey("field"));
+            Assert.False(minDict.ContainsKey("context"));
+
+            var full = new BimpipeException(
+                "SHORT_CURVE",
+                "Segment too short",
+                hint: "Merge tiny segments",
+                retryable: true,
+                syncKey: "wall/tiny",
+                field: "curve",
+                context: new Dictionary<string, object>(StringComparer.Ordinal) { ["length_mm"] = 0.4 });
+            var fullDict = full.ToErrorDict();
+
+            Assert.Equal("SHORT_CURVE", Assert.IsType<string>(fullDict["code"]));
+            Assert.Equal("Segment too short", Assert.IsType<string>(fullDict["message"]));
+            Assert.True(Assert.IsType<bool>(fullDict["retryable"]));
+            Assert.Equal("Merge tiny segments", Assert.IsType<string>(fullDict["hint"]));
+            Assert.Equal("wall/tiny", Assert.IsType<string>(fullDict["sync_key"]));
+            Assert.Equal("curve", Assert.IsType<string>(fullDict["field"]));
+            Assert.True(fullDict.ContainsKey("context"));
+        }
+
+        // ------------------------------------------------------------------
+        // ElementTracker canonical & split hashing tests (Rust == Python == C#)
+        // ------------------------------------------------------------------
+
+        [Fact]
+        public void ElementTracker_ComputeHashes_MatchesCrossLanguageGoldenVector_FromDict()
+        {
+            var golden = BuildGoldenElementDict();
+            var hashes = ElementTracker.ComputeHashes(golden);
+
+            Assert.True(hashes.IsV2);
+            Assert.Equal(GoldenExpectedFullHash, hashes.FullHash);
+            Assert.Equal(GoldenExpectedGeomHash, hashes.GeometryHash);
+            Assert.Equal(GoldenExpectedMetaHash, hashes.MetaHash);
+            Assert.Equal(
+                $"v2:{GoldenExpectedFullHash}:{GoldenExpectedGeomHash}:{GoldenExpectedMetaHash}",
+                hashes.Encoded);
+        }
+
+        [Fact]
+        public void ElementTracker_ComputeHashes_MatchesCrossLanguageGoldenVector_FromJsonCodec()
+        {
+            const string goldenJson = @"{
+                ""sync_key"": ""wall/golden_01"",
+                ""kind"": ""wall"",
+                ""name"": ""Стена наружная 200мм"",
+                ""height"": 3600.0,
+                ""base_offset"": -0.0,
+                ""top_offset"": -0.00001,
+                ""curve"": {
+                    ""type"": ""line"",
+                    ""start"": [0.0, 1.00005, 0.0],
+                    ""end"": [6000.0, -1.00005, 0.0]
+                },
+                ""parameters"": {
+                    ""Mark"": ""W-01"",
+                    ""МССК"": ""01.02.03""
+                },
+                ""layer"": ""A-WALL-IGNORED"",
+                ""revit"": { ""element_id"": 99999 },
+                ""extensions"": { ""custom"": true },
+                ""annotations"": [
+                    {
+                        ""filter"": ""bimpipe-struct"",
+                        ""domain"": ""structural"",
+                        ""status"": ""warn"",
+                        ""color_rgb"": [255, 165, 0],
+                        ""write_parameters"": { ""Comments"": ""Проверка прогиба: 1.0001"" }
+                    }
+                ]
+            }";
+
+            var decoded = JsonCodec.DeserializeObject(goldenJson);
+            var hashes = ElementTracker.ComputeHashes(decoded);
+
+            Assert.Equal(GoldenExpectedFullHash, hashes.FullHash);
+            Assert.Equal(GoldenExpectedGeomHash, hashes.GeometryHash);
+            Assert.Equal(GoldenExpectedMetaHash, hashes.MetaHash);
+        }
+
+        [Fact]
+        public void ElementTracker_ComputeHashes_EquivalentNormalizedInput_MatchesFullAndGeom()
+        {
+            var equiv = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["kind"] = "wall",
+                ["sync_key"] = "wall/golden_01",
+                ["name"] = "Стена наружная 200мм",
+                ["height"] = 3600L,
+                ["base_offset"] = 0L,
+                ["top_offset"] = 0L,
+                ["curve"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["end"] = new List<object> { 6000L, -1.0001, 0L },
+                    ["start"] = new List<object> { 0L, 1.0001, 0L },
+                    ["type"] = "line"
+                },
+                ["parameters"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["МССК"] = "01.02.03",
+                    ["Mark"] = "W-01"
+                }
+            };
+
+            var equivHashes = ElementTracker.ComputeHashes(equiv);
+            Assert.Equal(GoldenExpectedFullHash, equivHashes.FullHash);
+            Assert.Equal(GoldenExpectedGeomHash, equivHashes.GeometryHash);
+            Assert.NotEqual(GoldenExpectedMetaHash, equivHashes.MetaHash);
+        }
+
+        [Fact]
+        public void ElementTracker_ComputeHashes_IsolatesGeometryFromParametersAndWriteParameters()
+        {
+            var baseEl = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["sync_key"] = "wall/iso_01",
+                ["kind"] = "wall",
+                ["height"] = 3000.0,
+                ["curve"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["type"] = "line",
+                    ["start"] = new List<object> { 0, 0, 0 },
+                    ["end"] = new List<object> { 5000, 0, 0 }
+                },
+                ["parameters"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["Mark"] = "W-01"
+                }
+            };
+            var hBase = ElementTracker.ComputeHashes(baseEl);
+
+            // Visual-only annotation (no write_parameters) leaves all three hashes untouched.
+            var withVisualAnn = new Dictionary<string, object>(baseEl, StringComparer.Ordinal)
+            {
+                ["annotations"] = new List<object>
+                {
+                    new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["filter"] = "bimpipe-insolation",
+                        ["domain"] = "insolation",
+                        ["status"] = "ok",
+                        ["color_rgb"] = new List<object> { 76, 183, 130 }
+                    }
+                }
+            };
+            var hVisual = ElementTracker.ComputeHashes(withVisualAnn);
+            Assert.Equal(hBase.Encoded, hVisual.Encoded);
+
+            // Adding annotations[].write_parameters alters MetaHash only (FullHash & GeometryHash stay stable).
+            var withWriteParams = new Dictionary<string, object>(baseEl, StringComparer.Ordinal)
+            {
+                ["annotations"] = new List<object>
+                {
+                    new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["filter"] = "bimpipe-agr",
+                        ["domain"] = "agr",
+                        ["status"] = "ok",
+                        ["write_parameters"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["Comments"] = "АГР ОК"
+                        }
+                    }
+                }
+            };
+            var hWp = ElementTracker.ComputeHashes(withWriteParams, includeAnnotationWriteParams: true);
+            Assert.Equal(hBase.FullHash, hWp.FullHash);
+            Assert.Equal(hBase.GeometryHash, hWp.GeometryHash);
+            Assert.NotEqual(hBase.MetaHash, hWp.MetaHash);
+
+            // Excluding annotation write_parameters restores the base MetaHash.
+            var hWpExcluded = ElementTracker.ComputeHashes(withWriteParams, includeAnnotationWriteParams: false);
+            Assert.Equal(hBase.MetaHash, hWpExcluded.MetaHash);
+
+            // Changing parameters alters MetaHash & FullHash, leaving GeometryHash intact.
+            var withChangedParam = new Dictionary<string, object>(baseEl, StringComparer.Ordinal)
+            {
+                ["parameters"] = new Dictionary<string, object>(StringComparer.Ordinal) { ["Mark"] = "W-02" }
+            };
+            var hParam = ElementTracker.ComputeHashes(withChangedParam);
+            Assert.Equal(hBase.GeometryHash, hParam.GeometryHash);
+            Assert.NotEqual(hBase.MetaHash, hParam.MetaHash);
+            Assert.NotEqual(hBase.FullHash, hParam.FullHash);
+
+            // Changing geometry alters GeometryHash & FullHash, leaving MetaHash intact.
+            var withChangedGeom = new Dictionary<string, object>(baseEl, StringComparer.Ordinal)
+            {
+                ["height"] = 3600.0
+            };
+            var hGeom = ElementTracker.ComputeHashes(withChangedGeom);
+            Assert.NotEqual(hBase.GeometryHash, hGeom.GeometryHash);
+            Assert.Equal(hBase.MetaHash, hGeom.MetaHash);
+            Assert.NotEqual(hBase.FullHash, hGeom.FullHash);
+        }
+
+        [Fact]
+        public void ElementTracker_ComputeHashes_NonFiniteDoublesNormalizeToNull()
+        {
+            var withNan = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["sync_key"] = "wall/nan",
+                ["kind"] = "wall",
+                ["a"] = double.NaN,
+                ["b"] = double.PositiveInfinity,
+                ["c"] = double.NegativeInfinity
+            };
+            var withNulls = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["sync_key"] = "wall/nan",
+                ["kind"] = "wall",
+                ["a"] = null,
+                ["b"] = null,
+                ["c"] = null
+            };
+
+            Assert.Equal(
+                ElementTracker.ComputeHashes(withNulls).Encoded,
+                ElementTracker.ComputeHashes(withNan).Encoded);
+        }
+
+        [Fact]
+        public void ElementTracker_GetOrComputeContentHash_RespectsValidExplicitHashAndRecomputesInvalid()
+        {
+            var el = BuildGoldenElementDict();
+            Assert.Equal(GoldenExpectedFullHash, ElementTracker.GetOrComputeContentHash(el));
+
+            // Valid explicit 64-char hex (even uppercase) is respected and lowercased.
+            string explicitHex = new string('A', 64);
+            el["content_hash"] = explicitHex;
+            Assert.Equal(explicitHex.ToLowerInvariant(), ElementTracker.GetOrComputeContentHash(el));
+
+            // Invalid/short content_hash is ignored and recomputed canonically.
+            el["content_hash"] = "not-a-valid-sha256";
+            Assert.Equal(GoldenExpectedFullHash, ElementTracker.GetOrComputeContentHash(el));
+        }
+
+        [Fact]
+        public void ElementTracker_ParseStoredHash_HandlesV2LegacyMalformedAndEmpty()
+        {
+            string rawV2 = $"  V2:{GoldenExpectedFullHash.ToUpperInvariant()}:{GoldenExpectedGeomHash.ToUpperInvariant()}:{GoldenExpectedMetaHash.ToUpperInvariant()}  ";
+            var parsedV2 = ElementTracker.ParseStoredHash(rawV2);
+            Assert.True(parsedV2.IsV2);
+            Assert.Equal(GoldenExpectedFullHash, parsedV2.FullHash);
+            Assert.Equal(GoldenExpectedGeomHash, parsedV2.GeometryHash);
+            Assert.Equal(GoldenExpectedMetaHash, parsedV2.MetaHash);
+            Assert.Equal(
+                $"v2:{GoldenExpectedFullHash}:{GoldenExpectedGeomHash}:{GoldenExpectedMetaHash}",
+                parsedV2.Encoded);
+
+            // Legacy 64-char hex hash
+            var legacy = ElementTracker.ParseStoredHash(GoldenExpectedFullHash.ToUpperInvariant());
+            Assert.False(legacy.IsV2);
+            Assert.Equal(GoldenExpectedFullHash, legacy.FullHash);
+            Assert.Null(legacy.GeometryHash);
+            Assert.Null(legacy.MetaHash);
+
+            // Malformed v2 falls back to legacy handling (IsV2 == false)
+            var malformed = ElementTracker.ParseStoredHash("v2:abc:def:ghi");
+            Assert.False(malformed.IsV2);
+            Assert.Equal("v2:abc:def:ghi", malformed.FullHash);
+            Assert.Null(malformed.GeometryHash);
+
+            // Empty / null / whitespace
+            foreach (var empty in new[] { null, "", "   " })
+            {
+                var parsedEmpty = ElementTracker.ParseStoredHash(empty);
+                Assert.False(parsedEmpty.IsV2);
+                Assert.Equal(string.Empty, parsedEmpty.FullHash);
+                Assert.Equal(string.Empty, parsedEmpty.Encoded);
+                Assert.Null(parsedEmpty.GeometryHash);
+                Assert.Null(parsedEmpty.MetaHash);
+            }
+        }
+
+        [Fact]
+        public void ElementTracker_HasAnnotationColors_And_HasWriteParameters()
+        {
+            Assert.False(ElementTracker.HasAnnotationColors(null));
+            Assert.False(ElementTracker.HasWriteParameters(null));
+
+            var emptyEl = new Dictionary<string, object>(StringComparer.Ordinal) { ["sync_key"] = "w/1" };
+            Assert.False(ElementTracker.HasAnnotationColors(emptyEl));
+            Assert.False(ElementTracker.HasWriteParameters(emptyEl));
+
+            // Incomplete color_rgb (2 elements) and empty write_parameters ({}) must return false.
+            var malformedAnns = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["annotations"] = new List<object>
+                {
+                    new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["color_rgb"] = new List<object> { 255, 0 },
+                        ["write_parameters"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                    }
+                }
+            };
+            Assert.False(ElementTracker.HasAnnotationColors(malformedAnns));
+            Assert.False(ElementTracker.HasWriteParameters(malformedAnns));
+
+            // Golden element has valid 3-channel color_rgb and non-empty write_parameters.
+            var golden = BuildGoldenElementDict();
+            Assert.True(ElementTracker.HasAnnotationColors(golden));
+            Assert.True(ElementTracker.HasWriteParameters(golden));
+        }
+    }
+}

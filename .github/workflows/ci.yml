@@ -40,6 +40,8 @@ jobs:
           dotnet-version: "8.0.x"
       - name: Build Bimpipe.RevitDaemon (Release via Nice3point Revit API NuGet)
         run: dotnet build revit-daemon/Bimpipe.RevitDaemon.csproj -c Release -p:UseNuGetRevitApi=true
+      - name: Run C# headless xUnit tests
+        run: dotnet test revit-daemon/tests/Bimpipe.RevitDaemon.Tests/Bimpipe.RevitDaemon.Tests.csproj -c Release -p:UseNuGetRevitApi=true --verbosity normal
 
   python-schema-and-adapters:
     name: Schema, Adapters, UI & MCP Headless Tests
@@ -50,9 +52,11 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install test deps
-        run: pip install jsonschema pyyaml
+        run: pip install pytest jsonschema pyyaml numpy shapely matplotlib trimesh mapbox-earcut
       - name: Validate Scene/BIM IR v0.1 schema & examples
         run: python tests/validate_schema.py
+      - name: Run Python headless pytest suite
+        run: pytest tests/unit -v
       - name: Smoke test bimpipe-py, bimpipe-import (OBJ/STL/GLB) & bimpipe-mcp initialize/list
         run: |
           PYTHONPATH=adapters/py python adapters/py/examples/parametric_pavilion.py > /tmp/pav.ir.json

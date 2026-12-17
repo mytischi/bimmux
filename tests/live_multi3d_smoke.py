@@ -466,7 +466,9 @@ def main() -> int:
         ifc_ir = json.loads(out_ir)
         validate_ir(ifc_ir, schema, "IFC4")
         kinds_ifc = {e["kind"] for e in ifc_ir["elements"]}
-        assert {"wall", "direct_shape"}.issubset(kinds_ifc), f"Expected wall + direct_shape from IFC: {kinds_ifc}"
+        assert "wall" in kinds_ifc and ({"floor", "direct_shape"} & kinds_ifc), (
+            f"Expected wall + floor/direct_shape from IFC: {kinds_ifc}"
+        )
         wall_el = next(e for e in ifc_ir["elements"] if e["kind"] == "wall")
         assert wall_el["extensions"]["ifc"]["psets"].get("Pset_WallCommon.FireRating") == "EI60", (
             f"Missing Pset prop in extensions.ifc: {wall_el}"

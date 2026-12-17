@@ -5,6 +5,8 @@ dist/
 # .NET / C# Revit Daemon build artifacts
 revit-daemon/bin/
 revit-daemon/obj/
+revit-daemon/**/bin/
+revit-daemon/**/obj/
 *.user
 *.suo
 .vs/
@@ -14,6 +16,7 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .venv/
+.pytest_cache/
 
 # Out-of-band temporary geometry blobs & test outputs
 .bimpipe/

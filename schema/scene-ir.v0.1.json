@@ -286,6 +286,11 @@
           "description": "Arbitrary Revit instance parameters (e.g. Mark, Comments, RUS_*, МССК).",
           "additionalProperties": { "$ref": "#/$defs/parameter_value" }
         },
+        "type_parameters": {
+          "type": "object",
+          "description": "Arbitrary Revit type parameters applied to the element's ElementType (e.g. Type Mark, Fire Rating, Cost).",
+          "additionalProperties": { "$ref": "#/$defs/parameter_value" }
+        },
         "annotations": {
           "type": "array",
           "items": { "$ref": "#/$defs/annotation" }
@@ -455,7 +460,13 @@
             "level": { "type": "string" },
             "offset": { "type": "number", "default": 0 },
             "type_name": { "type": "string" },
-            "structural": { "type": "boolean", "default": false }
+            "structural": { "type": "boolean", "default": false },
+            "slope_deg": {
+              "type": "number",
+              "minimum": 0,
+              "exclusiveMaximum": 90,
+              "description": "Optional uniform footprint slope angle in degrees (for kind='roof')."
+            }
           }
         }
       ]

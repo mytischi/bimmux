@@ -12,13 +12,17 @@ use clap::{Args, Parser, Subcommand};
 use errors::{
     CliError, EXIT_INTERNAL, EXIT_OK, EXIT_PARTIAL, EXIT_UNREACHABLE, EXIT_VALIDATION_OR_DIFF,
 };
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::fs;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
+
+const DEFAULT_OOB_THRESHOLD_BYTES: usize = 2 * 1024 * 1024;
+static OOB_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Parser)]
 #[command(
@@ -111,9 +115,21 @@ enum Commands {
         #[arg(long)]
         include_inserts: bool,
 
+        /// Emit hosted wall inserts (windows, doors) as standalone family_instance elements
+        #[arg(long)]
+        inserts_as_instances: bool,
+
         /// Traverse RevitLinkInstance models and transform linked geometry into host coordinates
         #[arg(long)]
         include_links: bool,
+
+        /// Comma-separated extra Revit parameter names to include on pulled elements
+        #[arg(long)]
+        params: Option<String>,
+
+        /// Emit Scene/BIM IR as streaming NDJSON (line 1 header envelope + one element JSON object per line)
+        #[arg(long)]
+        ndjson: bool,
 
         /// Output linear units (mm or m)
         #[arg(long, default_value = "mm")]
@@ -824,7 +840,19 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             output_rpc(&resp, json_mode, method)
         }
 
-        Commands::Pull { catalog, categories, tracked_only, include_inserts, include_links, units, origin, out } => {
+        Commands::Pull {
+            catalog,
+            categories,
+            tracked_only,
+            include_inserts,
+            inserts_as_instances,
+            include_links,
+            params,
+            ndjson,
+            units,
+            origin,
+            out,
+        } => {
             let target = pipe::resolve_target(cli.target.as_deref())?;
             let resp = if *catalog {
                 pipe::call_pipe(
@@ -838,6 +866,10 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
                     .as_deref()
                     .map(|s| s.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect())
                     .unwrap_or_default();
+                let extra_params: Vec<String> = params
+                    .as_deref()
+                    .map(|s| s.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect())
+                    .unwrap_or_default();
                 pipe::call_pipe(
                     &target.meta.pipe_name,
                     "pull",
@@ -845,7 +877,9 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
                         "categories": cats,
                         "tracked_only": tracked_only,
                         "include_inserts": include_inserts,
+                        "inserts_as_instances": inserts_as_instances,
                         "include_links": include_links,
+                        "extra_params": extra_params,
                         "units": units,
                         "origin": origin,
                         "expected_doc": cli.doc.as_deref().unwrap_or("")
@@ -857,21 +891,34 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
 
             check_rpc_ok(&resp)?;
             let payload = resp.get("result").cloned().unwrap_or(Value::Null);
-            let serialized = if out.is_some() {
+            let serialized = if *ndjson && !*catalog {
+                ir::serialize_ndjson(&payload).map_err(|e| {
+                    CliError::new(
+                        EXIT_INTERNAL,
+                        "SERIALIZATION_ERROR",
+                        format!("Failed serializing Scene/BIM IR as NDJSON: {}", e),
+                    )
+                })?
+            } else if out.is_some() {
                 serde_json::to_string_pretty(&payload).unwrap()
             } else {
                 serde_json::to_string(&payload).unwrap()
             };
 
             if let Some(out_path) = out {
-                fs::write(out_path, &serialized).map_err(|e| {
+                let file_bytes = if *ndjson && !*catalog {
+                    format!("{}\n", serialized)
+                } else {
+                    serialized
+                };
+                fs::write(out_path, &file_bytes).map_err(|e| {
                     CliError::new(
                         EXIT_INTERNAL,
                         "IO_ERROR",
                         format!("Failed writing '{}': {}", out_path.display(), e),
                     )
                 })?;
-                eprintln!("Wrote {} bytes -> {}", serialized.len(), out_path.display());
+                eprintln!("Wrote {} bytes -> {}", file_bytes.len(), out_path.display());
             } else {
                 println!("{}", serialized);
             }
@@ -881,18 +928,19 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
         Commands::Plan { input, prune, fallback_types, detailed_exitcode } => {
             let loaded = ir::load_ir(input.as_deref())?;
             let target = pipe::resolve_target(cli.target.as_deref())?;
-            let resp = pipe::call_pipe(
-                &target.meta.pipe_name,
-                "plan",
-                json!({
-                    "ir": loaded.doc,
-                    "prune": prune,
-                    "fallback_types": fallback_types,
-                    "expected_doc": cli.doc.as_deref().unwrap_or("")
-                }),
-                35000,
-            )
-            .map_err(pipe_err)?;
+            let mut base_params = Map::new();
+            base_params.insert("prune".into(), Value::Bool(*prune));
+            base_params.insert("fallback_types".into(), Value::Bool(*fallback_types));
+            base_params.insert(
+                "expected_doc".into(),
+                Value::String(cli.doc.as_deref().unwrap_or("").to_string()),
+            );
+            let (rpc_params, oob_tmp) = prepare_ir_rpc_params(&loaded.doc, base_params)?;
+            let pipe_res = pipe::call_pipe(&target.meta.pipe_name, "plan", rpc_params, 35000);
+            if let Some(tmp) = oob_tmp {
+                let _ = fs::remove_file(tmp);
+            }
+            let resp = pipe_res.map_err(pipe_err)?;
 
             check_rpc_ok(&resp)?;
             let res = &resp["result"];
@@ -914,21 +962,22 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
         Commands::Apply { input, prune, fallback_types, no_annotations, colors, strict } => {
             let loaded = ir::load_ir(input.as_deref())?;
             let target = pipe::resolve_target(cli.target.as_deref())?;
-            let resp = pipe::call_pipe(
-                &target.meta.pipe_name,
-                "apply",
-                json!({
-                    "ir": loaded.doc,
-                    "prune": prune,
-                    "fallback_types": fallback_types,
-                    "apply_annotations": !no_annotations,
-                    "apply_colors": colors,
-                    "base_dir": loaded.base_dir,
-                    "expected_doc": cli.doc.as_deref().unwrap_or("")
-                }),
-                125000,
-            )
-            .map_err(pipe_err)?;
+            let mut base_params = Map::new();
+            base_params.insert("prune".into(), Value::Bool(*prune));
+            base_params.insert("fallback_types".into(), Value::Bool(*fallback_types));
+            base_params.insert("apply_annotations".into(), Value::Bool(!no_annotations));
+            base_params.insert("apply_colors".into(), Value::Bool(*colors));
+            base_params.insert("base_dir".into(), Value::String(loaded.base_dir));
+            base_params.insert(
+                "expected_doc".into(),
+                Value::String(cli.doc.as_deref().unwrap_or("").to_string()),
+            );
+            let (rpc_params, oob_tmp) = prepare_ir_rpc_params(&loaded.doc, base_params)?;
+            let pipe_res = pipe::call_pipe(&target.meta.pipe_name, "apply", rpc_params, 125000);
+            if let Some(tmp) = oob_tmp {
+                let _ = fs::remove_file(tmp);
+            }
+            let resp = pipe_res.map_err(pipe_err)?;
 
             check_rpc_ok(&resp)?;
             let res = &resp["result"];
@@ -1118,17 +1167,12 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
                             match out {
                                 Ok(o) if o.status.success() => {
                                     let stdout = String::from_utf8_lossy(&o.stdout).to_string();
-                                    match serde_json::from_str::<Value>(&stdout) {
+                                    match ir::parse_ir_or_ndjson(&stdout) {
                                         Ok(mut doc) => ir::validate_and_enrich_ir(&mut doc).map(|_| ir::LoadedIr {
                                             doc,
                                             base_dir: path.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
                                         }),
-                                        Err(e) => Err(CliError::validation(
-                                            "INVALID_JSON",
-                                            format!("Producer emitted invalid JSON: {}", e),
-                                            "Ensure the producer command outputs only valid Scene/BIM IR JSON to stdout.",
-                                            None,
-                                        )),
+                                        Err(e) => Err(e),
                                     }
                                 }
                                 Ok(o) => Err(CliError::new(
@@ -1146,29 +1190,39 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
                         Ok(loaded) => match pipe::resolve_target(cli.target.as_deref()) {
                             Ok(target) => {
                                 let method = if *apply { "apply" } else { "plan" };
-                                let params = json!({
-                                    "ir": loaded.doc,
-                                    "prune": prune,
-                                    "fallback_types": fallback_types,
-                                    "base_dir": loaded.base_dir,
-                                    "expected_doc": cli.doc.as_deref().unwrap_or("")
-                                });
-                                match pipe::call_pipe(&target.meta.pipe_name, method, params, 125000) {
-                                    Ok(resp) if resp["ok"].as_bool() == Some(true) => {
-                                        if *apply {
-                                            print_apply_human(&resp["result"], &resp["warnings"], resp["latency_ms"].as_f64().unwrap_or(0.0));
-                                        } else {
-                                            print_plan_human(&resp["result"], resp["latency_ms"].as_f64().unwrap_or(0.0));
+                                let mut base_params = Map::new();
+                                base_params.insert("prune".into(), Value::Bool(*prune));
+                                base_params.insert("fallback_types".into(), Value::Bool(*fallback_types));
+                                base_params.insert("base_dir".into(), Value::String(loaded.base_dir));
+                                base_params.insert(
+                                    "expected_doc".into(),
+                                    Value::String(cli.doc.as_deref().unwrap_or("").to_string()),
+                                );
+                                match prepare_ir_rpc_params(&loaded.doc, base_params) {
+                                    Ok((params, oob_tmp)) => {
+                                        let pipe_res = pipe::call_pipe(&target.meta.pipe_name, method, params, 125000);
+                                        if let Some(tmp) = oob_tmp {
+                                            let _ = fs::remove_file(tmp);
+                                        }
+                                        match pipe_res {
+                                            Ok(resp) if resp["ok"].as_bool() == Some(true) => {
+                                                if *apply {
+                                                    print_apply_human(&resp["result"], &resp["warnings"], resp["latency_ms"].as_f64().unwrap_or(0.0));
+                                                } else {
+                                                    print_plan_human(&resp["result"], resp["latency_ms"].as_f64().unwrap_or(0.0));
+                                                }
+                                            }
+                                            Ok(resp) => {
+                                                let err = CliError::from_rpc(&resp);
+                                                eprintln!("[watch] Revit RPC error [{}]: {}", err.code, err.message);
+                                                if let Some(h) = &err.hint {
+                                                    eprintln!("  hint: {}", h);
+                                                }
+                                            }
+                                            Err(e) => eprintln!("[watch] Pipe error: {}", e),
                                         }
                                     }
-                                    Ok(resp) => {
-                                        let err = CliError::from_rpc(&resp);
-                                        eprintln!("[watch] Revit RPC error [{}]: {}", err.code, err.message);
-                                        if let Some(h) = &err.hint {
-                                            eprintln!("  hint: {}", h);
-                                        }
-                                    }
-                                    Err(e) => eprintln!("[watch] Pipe error: {}", e),
+                                    Err(e) => eprintln!("[watch] IR transport error [{}]: {}", e.code, e.message),
                                 }
                             }
                             Err(e) => {
@@ -1593,4 +1647,109 @@ fn push_unique_str(arr: &mut Vec<Value>, val: &str) {
 fn remove_ci_str(arr: &mut Vec<Value>, val: &str) {
     let v = val.trim();
     arr.retain(|x| !x.as_str().map(|s| s.eq_ignore_ascii_case(v)).unwrap_or(false));
+}
+
+fn oob_threshold_bytes() -> usize {
+    std::env::var("BIMPIPE_OOB_THRESHOLD_BYTES")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_OOB_THRESHOLD_BYTES)
+}
+
+fn prepare_ir_rpc_params(
+    ir_doc: &Value,
+    base_params: Map<String, Value>,
+) -> Result<(Value, Option<PathBuf>), CliError> {
+    prepare_ir_rpc_params_with_threshold(ir_doc, base_params, oob_threshold_bytes())
+}
+
+fn prepare_ir_rpc_params_with_threshold(
+    ir_doc: &Value,
+    mut base_params: Map<String, Value>,
+    threshold: usize,
+) -> Result<(Value, Option<PathBuf>), CliError> {
+    let serialized = serde_json::to_string(ir_doc).map_err(|e| {
+        CliError::new(
+            EXIT_INTERNAL,
+            "SERIALIZATION_ERROR",
+            format!("Failed serializing Scene/BIM IR payload: {}", e),
+        )
+    })?;
+
+    if serialized.len() > threshold {
+        let ts = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+            + OOB_TEMP_SEQ.fetch_add(1, Ordering::Relaxed) as u128;
+        let tmp_path = std::env::temp_dir().join(format!(
+            "bimpipe_ir_{}_{}.json",
+            std::process::id(),
+            ts
+        ));
+        fs::write(&tmp_path, serialized.as_bytes()).map_err(|e| {
+            CliError::new(
+                EXIT_INTERNAL,
+                "IO_ERROR",
+                format!(
+                    "Failed writing out-of-band IR payload '{}': {}",
+                    tmp_path.display(),
+                    e
+                ),
+            )
+        })?;
+        base_params.insert(
+            "ir_path".to_string(),
+            Value::String(tmp_path.to_string_lossy().to_string()),
+        );
+        base_params.insert("delete_after_read".to_string(), Value::Bool(true));
+        Ok((Value::Object(base_params), Some(tmp_path)))
+    } else {
+        base_params.insert("ir".to_string(), ir_doc.clone());
+        Ok((Value::Object(base_params), None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_ir_rpc_params_switches_inline_vs_out_of_band() {
+        let ir_doc = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [{ "sync_key": "level/L1", "kind": "level", "elevation": 0 }]
+        });
+
+        // Below threshold -> inline "ir"
+        let mut base_small = Map::new();
+        base_small.insert("prune".into(), Value::Bool(false));
+        let (params_inline, tmp_inline) =
+            prepare_ir_rpc_params_with_threshold(&ir_doc, base_small, 1024 * 1024)
+                .expect("inline params");
+        assert!(tmp_inline.is_none());
+        assert_eq!(params_inline["ir"], ir_doc);
+        assert!(params_inline.get("ir_path").is_none());
+
+        // Above threshold -> out-of-band "ir_path" + "delete_after_read": true
+        let mut base_big = Map::new();
+        base_big.insert("prune".into(), Value::Bool(true));
+        let (params_oob, tmp_oob) =
+            prepare_ir_rpc_params_with_threshold(&ir_doc, base_big, 16)
+                .expect("oob params");
+        let tmp_path = tmp_oob.expect("temp file should be created");
+        assert!(tmp_path.exists());
+        assert!(params_oob.get("ir").is_none());
+        assert_eq!(params_oob["delete_after_read"], Value::Bool(true));
+        assert_eq!(
+            params_oob["ir_path"].as_str().unwrap(),
+            tmp_path.to_string_lossy()
+        );
+
+        let disk_raw = fs::read_to_string(&tmp_path).expect("read temp IR");
+        let disk_val: Value = serde_json::from_str(&disk_raw).expect("valid JSON on disk");
+        assert_eq!(disk_val, ir_doc);
+        let _ = fs::remove_file(&tmp_path);
+    }
 }

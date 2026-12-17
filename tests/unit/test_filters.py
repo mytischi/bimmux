@@ -1,0 +1,676 @@
+"""Headless unit tests for bimpipe UNIX analysis, audit, inspection, and report filters."""
+
+from __future__ import annotations
+
+import ast
+import copy
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+import bimpipe_audit
+from bimpipe_py import box_mesh
+
+
+def _run_script(
+    python_exe: str,
+    script: Path,
+    args: list[str],
+    stdin_doc: dict[str, Any] | None = None,
+    timeout: int = 60,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [python_exe, str(script), *args],
+        input=json.dumps(stdin_doc, ensure_ascii=False) if stdin_doc is not None else None,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. bimpipe_audit.py
+# ---------------------------------------------------------------------------
+
+
+def test_audit_clean_box_passes(clean_box_ir: dict[str, Any], repo_root: Path) -> None:
+    report = bimpipe_audit.audit_scene(clean_box_ir)
+    assert report["ok"] is True
+    assert report["summary"]["fail"] == 0
+    assert report["summary"]["warn"] == 0
+    assert report["defects"] == []
+    assert report["summary"]["total_wall_length_m"] == 40.0
+    assert report["summary"]["total_floor_area_m2"] == 87.0
+
+    # Repository example simple-box.ir.json must also pass cleanly with zero defects.
+    example_doc = json.loads((repo_root / "schema" / "examples" / "simple-box.ir.json").read_text(encoding="utf-8"))
+    example_rep = bimpipe_audit.audit_scene(example_doc)
+    assert example_rep["ok"] is True
+    assert example_rep["summary"]["fail"] == 0
+    assert example_rep["summary"]["warn"] == 0
+
+
+def test_audit_detects_floating_wall_and_column(clean_box_ir: dict[str, Any]) -> None:
+    for el in clean_box_ir["elements"]:
+        if el["sync_key"] == "wall/south":
+            el["curve"]["start"][2] = 500
+            el["curve"]["end"][2] = 500
+        elif el["sync_key"] == "col/C1":
+            el["base_point"][2] = 300
+
+    report = bimpipe_audit.audit_scene(clean_box_ir)
+    assert report["ok"] is False
+    floating = [d for d in report["defects"] if d["code"] == "FLOATING_ELEMENT"]
+    by_key = {d["sync_key"]: d for d in floating}
+    assert "wall/south" in by_key
+    assert "col/C1" in by_key
+    assert by_key["wall/south"]["status"] == "fail"
+    assert by_key["wall/south"]["metrics"]["z_delta_mm"] == 500.0
+    assert by_key["col/C1"]["metrics"]["z_delta_mm"] == 300.0
+
+
+def test_audit_detects_wall_corner_gap(clean_box_ir: dict[str, Any]) -> None:
+    for el in clean_box_ir["elements"]:
+        if el["sync_key"] == "wall/east":
+            el["curve"]["start"] = [12000, 120, 0]
+
+    report = bimpipe_audit.audit_scene(clean_box_ir)
+    gaps = [d for d in report["defects"] if d["code"] == "WALL_CORNER_GAP"]
+    assert len(gaps) >= 1
+    assert gaps[0]["status"] == "warn"
+    assert gaps[0]["metrics"]["gap_mm"] == 120.0
+
+
+def test_audit_detects_z_gap_to_slab_and_protrusion(clean_box_ir: dict[str, Any]) -> None:
+    for el in clean_box_ir["elements"]:
+        if el["sync_key"] == "wall/south":
+            el.pop("top_level", None)
+            el["height"] = 3300  # 300mm gap below L02 slab at 3600mm
+        elif el["sync_key"] == "wall/north":
+            el.pop("top_level", None)
+            el["height"] = 4000  # 400mm protrusion above L02 slab
+
+    report = bimpipe_audit.audit_scene(clean_box_ir)
+    z_gaps = [d for d in report["defects"] if d["code"] == "Z_GAP_TO_SLAB"]
+    clashes = [d for d in report["defects"] if d["code"] == "CLASH_3D"]
+
+    assert len(z_gaps) == 1
+    assert z_gaps[0]["sync_key"] == "wall/south"
+    assert z_gaps[0]["status"] == "warn"
+    assert z_gaps[0]["metrics"]["z_gap_mm"] == 300.0
+
+    assert len(clashes) == 1
+    assert clashes[0]["sync_key"] == "wall/north"
+    assert clashes[0]["metrics"]["protrusion_mm"] == 400.0
+
+
+def test_audit_detects_duplicate_overlapping_wall(clean_box_ir: dict[str, Any]) -> None:
+    clean_box_ir["elements"].append(
+        {
+            "sync_key": "wall/south_dup",
+            "kind": "wall",
+            "level": "L01",
+            "top_level": "L02",
+            "curve": {"type": "line", "start": [12000, 50, 0], "end": [0, 50, 0]},
+        }
+    )
+
+    report = bimpipe_audit.audit_scene(clean_box_ir)
+    assert report["ok"] is False
+    dups = [d for d in report["defects"] if d["code"] == "DUPLICATE_OVERLAP"]
+    assert len(dups) == 1
+    assert dups[0]["sync_key"] == "wall/south_dup"
+    assert dups[0]["status"] == "fail"
+    assert dups[0]["metrics"]["offset_mm"] == 50.0
+
+
+def test_audit_detects_invalid_and_outside_slab_openings(clean_box_ir: dict[str, Any]) -> None:
+    slab = next(el for el in clean_box_ir["elements"] if el["sync_key"] == "slab/L02")
+    # Opening #0: lies completely outside parent slab (0..12000 x 0..8000)
+    outside_opening = [
+        {"type": "line", "start": [15000, 1000, 3600], "end": [17000, 1000, 3600]},
+        {"type": "line", "start": [17000, 1000, 3600], "end": [17000, 3000, 3600]},
+        {"type": "line", "start": [17000, 3000, 3600], "end": [15000, 3000, 3600]},
+        {"type": "line", "start": [15000, 3000, 3600], "end": [15000, 1000, 3600]},
+    ]
+    # Opening #1: self-intersecting bowtie loop
+    bowtie_opening = [
+        {"type": "line", "start": [2000, 2000, 3600], "end": [4000, 4000, 3600]},
+        {"type": "line", "start": [4000, 4000, 3600], "end": [4000, 2000, 3600]},
+        {"type": "line", "start": [4000, 2000, 3600], "end": [2000, 4000, 3600]},
+        {"type": "line", "start": [2000, 4000, 3600], "end": [2000, 2000, 3600]},
+    ]
+    slab["openings"] = [outside_opening, bowtie_opening]
+
+    report = bimpipe_audit.audit_scene(clean_box_ir)
+    assert report["ok"] is False
+    slab_defects = [d for d in report["defects"] if d["code"] == "SLAB_GEOMETRY"]
+    assert len(slab_defects) == 2
+    assert any("outside parent slab" in d["message"] for d in slab_defects)
+    assert any("invalid or unclosed" in d["message"] for d in slab_defects)
+
+
+def test_audit_detects_unsupported_beam(clean_box_ir: dict[str, Any]) -> None:
+    clean_box_ir["elements"].append(
+        {
+            "sync_key": "beam/floating_B2",
+            "kind": "beam",
+            "level": "L02",
+            "curve": {"type": "line", "start": [2000, 2000, 3600], "end": [5000, 2000, 3600]},
+        }
+    )
+
+    report = bimpipe_audit.audit_scene(clean_box_ir)
+    assert report["ok"] is False
+    beam_fails = [d for d in report["defects"] if d["sync_key"] == "beam/floating_B2" and d["code"] == "FLOATING_ELEMENT"]
+    assert len(beam_fails) == 1
+    assert beam_fails[0]["status"] == "fail"
+
+
+def test_audit_prev_geometric_diff(clean_box_ir: dict[str, Any]) -> None:
+    prev_doc = copy.deepcopy(clean_box_ir)
+    cur_doc = copy.deepcopy(clean_box_ir)
+
+    # Remove beam/B1, add col/C2, and shift col/C1 by +1000mm in X.
+    cur_doc["elements"] = [el for el in cur_doc["elements"] if el["sync_key"] != "beam/B1"]
+    for el in cur_doc["elements"]:
+        if el["sync_key"] == "col/C1":
+            el["base_point"][0] += 1000
+    cur_doc["elements"].append(
+        {
+            "sync_key": "col/C2",
+            "kind": "column",
+            "level": "L01",
+            "top_level": "L02",
+            "base_point": [3000, 4000, 0],
+        }
+    )
+
+    report = bimpipe_audit.audit_scene(cur_doc, prev_doc=prev_doc)
+    assert report["diff"] is not None
+    assert report["diff"]["added"] == ["col/C2"]
+    assert report["diff"]["removed"] == ["beam/B1"]
+    moved = {m["sync_key"]: m["centroid_shift_mm"] for m in report["diff"]["moved"]}
+    assert moved["col/C1"] == [1000.0, 0.0, 0.0]
+
+
+def test_audit_cli_fail_on_exit_codes(
+    clean_box_ir: dict[str, Any],
+    repo_root: Path,
+    tmp_path: Path,
+    validate_ir: Callable[[dict[str, Any]], None],
+) -> None:
+    script = repo_root / "filters" / "bimpipe_audit.py"
+    clean_file = tmp_path / "clean.ir.json"
+    clean_file.write_text(json.dumps(clean_box_ir), encoding="utf-8")
+    clean_rep = tmp_path / "clean_report.json"
+
+    proc_ok = _run_script(sys.executable, script, [str(clean_file), "--report", str(clean_rep), "--fail-on", "fail"])
+    assert proc_ok.returncode == 0, proc_ok.stderr
+    assert json.loads(clean_rep.read_text(encoding="utf-8"))["ok"] is True
+    out_clean = json.loads(proc_ok.stdout)
+    validate_ir(out_clean)
+
+    # Introduce a floating wall -> --fail-on fail must return exit code 2.
+    bad_doc = copy.deepcopy(clean_box_ir)
+    for el in bad_doc["elements"]:
+        if el["sync_key"] == "wall/south":
+            el["curve"]["start"][2] = 600
+            el["curve"]["end"][2] = 600
+    bad_file = tmp_path / "bad.ir.json"
+    bad_file.write_text(json.dumps(bad_doc), encoding="utf-8")
+    bad_rep = tmp_path / "bad_report.json"
+
+    proc_fail = _run_script(sys.executable, script, [str(bad_file), "--report", str(bad_rep), "--fail-on", "fail"])
+    assert proc_fail.returncode == 2
+    rep_json = json.loads(bad_rep.read_text(encoding="utf-8"))
+    assert rep_json["ok"] is False
+    assert rep_json["summary"]["fail"] >= 1
+    out_bad = json.loads(proc_fail.stdout)
+    assert any(d.get("code") == "AUDIT_3D_SUMMARY" for d in out_bad.get("diagnostics", []))
+
+
+# ---------------------------------------------------------------------------
+# 2. bimpipe_agr.py
+# ---------------------------------------------------------------------------
+
+
+def test_agr_missing_params_warns_and_exits_2(clean_box_ir: dict[str, Any], repo_root: Path) -> None:
+    script = repo_root / "filters" / "bimpipe_agr.py"
+    proc = _run_script(sys.executable, script, ["-", "--fail-on", "warn"], stdin_doc=clean_box_ir)
+    assert proc.returncode == 2
+
+    out_doc = json.loads(proc.stdout)
+    wall = next(el for el in out_doc["elements"] if el["sync_key"] == "wall/south")
+    agr_ann = next(a for a in wall["annotations"] if a["filter"] == "bimpipe-agr")
+    assert agr_ann["status"] == "warn"
+    assert "RUS_Stage" in agr_ann["metrics"]["missing"]
+    assert "RUS_MSSK_Code" in agr_ann["metrics"]["missing"]
+
+
+def test_agr_enrich_populates_params_and_passes(
+    clean_box_ir: dict[str, Any],
+    repo_root: Path,
+    validate_ir: Callable[[dict[str, Any]], None],
+) -> None:
+    script = repo_root / "filters" / "bimpipe_agr.py"
+    proc = _run_script(sys.executable, script, ["-", "--enrich", "--fail-on", "warn"], stdin_doc=clean_box_ir)
+    assert proc.returncode == 0, proc.stderr
+
+    out_doc = json.loads(proc.stdout)
+    validate_ir(out_doc)
+
+    by_key = {el["sync_key"]: el for el in out_doc["elements"]}
+    assert by_key["wall/south"]["parameters"]["RUS_Stage"] == "АГР"
+    assert by_key["wall/south"]["parameters"]["RUS_MSSK_Code"] == "02.01.00.00"
+    assert by_key["slab/L02"]["parameters"]["RUS_MSSK_Code"] == "02.02.00.00"
+    assert by_key["col/C1"]["parameters"]["RUS_MSSK_Code"] == "02.04.00.00"
+    assert by_key["beam/B1"]["parameters"]["RUS_MSSK_Code"] == "02.05.00.00"
+
+    for sk in ("wall/south", "slab/L02", "col/C1", "beam/B1"):
+        ann = next(a for a in by_key[sk]["annotations"] if a["filter"] == "bimpipe-agr")
+        assert ann["status"] == "ok"
+
+
+def test_agr_invalid_mssk_format_flagged(clean_box_ir: dict[str, Any], repo_root: Path) -> None:
+    script = repo_root / "filters" / "bimpipe_agr.py"
+    doc = {
+        "schema_version": "0.1",
+        "units": "mm",
+        "elements": [
+            {"sync_key": "level/L01", "kind": "level", "name": "L01", "elevation": 0},
+            {
+                "sync_key": "wall/bad_mssk",
+                "kind": "wall",
+                "level": "L01",
+                "type_name": "Generic - 200mm",
+                "curve": {"type": "line", "start": [0, 0, 0], "end": [4000, 0, 0]},
+                "parameters": {"RUS_Stage": "АГР", "RUS_MSSK_Code": "BAD-CODE"},
+            },
+        ],
+    }
+
+    proc = _run_script(sys.executable, script, ["-", "--fail-on", "warn"], stdin_doc=doc)
+    assert proc.returncode == 2
+    out_doc = json.loads(proc.stdout)
+    wall = next(el for el in out_doc["elements"] if el["sync_key"] == "wall/bad_mssk")
+    ann = next(a for a in wall["annotations"] if a["filter"] == "bimpipe-agr")
+    assert ann["status"] == "warn"
+    assert "RUS_MSSK_Code(invalid:BAD-CODE)" in ann["metrics"]["missing"]
+
+
+# ---------------------------------------------------------------------------
+# 3. bimpipe_insolation.py
+# ---------------------------------------------------------------------------
+
+
+def test_insolation_south_vs_north_and_obstacle_shadow(
+    repo_root: Path,
+    validate_ir: Callable[[dict[str, Any]], None],
+    python_for_modules: Callable[..., str],
+) -> None:
+    py = python_for_modules(("numpy", "shapely", "trimesh"), optional=False)
+    script = repo_root / "filters" / "bimpipe_insolation.py"
+
+    base_doc: dict[str, Any] = {
+        "schema_version": "0.1",
+        "units": "mm",
+        "source": {"id": "unit:insolation"},
+        "elements": [
+            {"sync_key": "level/L01", "kind": "level", "name": "L01", "elevation": 0},
+            {"sync_key": "level/L02", "kind": "level", "name": "L02", "elevation": 3600},
+            {
+                "sync_key": "wall/south",
+                "kind": "wall",
+                "level": "L01",
+                "top_level": "L02",
+                "curve": {"type": "line", "start": [0, 0, 0], "end": [10000, 0, 0]},
+            },
+            {
+                "sync_key": "wall/east",
+                "kind": "wall",
+                "level": "L01",
+                "top_level": "L02",
+                "curve": {"type": "line", "start": [10000, 0, 0], "end": [10000, 6000, 0]},
+            },
+            {
+                "sync_key": "wall/north",
+                "kind": "wall",
+                "level": "L01",
+                "top_level": "L02",
+                "curve": {"type": "line", "start": [10000, 6000, 0], "end": [0, 6000, 0]},
+            },
+            {
+                "sync_key": "wall/west",
+                "kind": "wall",
+                "level": "L01",
+                "top_level": "L02",
+                "curve": {"type": "line", "start": [0, 6000, 0], "end": [0, 0, 0]},
+            },
+        ],
+    }
+
+    # Unobstructed run: south wall gets ample sunlight; north wall gets 0h at equinox lat 55.75N.
+    proc_open = _run_script(
+        py,
+        script,
+        ["-", "--date", "03-22", "--lat", "55.7558", "--step-min", "15", "--eval-walls"],
+        stdin_doc=base_doc,
+    )
+    assert proc_open.returncode == 0, proc_open.stderr
+    open_out = json.loads(proc_open.stdout)
+    validate_ir(open_out)
+    assert len(open_out["elements"]) == len(base_doc["elements"])
+
+    open_by_key = {el["sync_key"]: el for el in open_out["elements"]}
+    south_open = next(a for a in open_by_key["wall/south"]["annotations"] if a["filter"] == "bimpipe-insolation")
+    north_open = next(a for a in open_by_key["wall/north"]["annotations"] if a["filter"] == "bimpipe-insolation")
+    assert south_open["status"] == "ok"
+    assert south_open["metrics"]["continuous_hours"] >= 4.0
+    assert len(south_open["visualization"]["rays_lit"]) > 0
+    assert north_open["status"] == "fail"
+    assert north_open["metrics"]["continuous_hours"] == 0.0
+
+    # Global diagnostics[] contains 3D sun-path arc + hour markers.
+    sun_diag = next(d for d in open_out["diagnostics"] if d.get("code") == "INSOLATION_SUMMARY")
+    assert len(sun_diag["visualization"]["sun_arc_points"]) >= 10
+    assert len(sun_diag["visualization"]["sun_hour_markers"]) >= 2
+
+    # Blocked run: place tall southern obstacle wall/massing directly in front of south facade.
+    blocked_doc = copy.deepcopy(base_doc)
+    blocked_doc["elements"].append(
+        {
+            "sync_key": "context/south_tower",
+            "kind": "direct_shape",
+            "name": "South Obstacle Tower",
+            "category": "OST_Mass",
+            "mesh": box_mesh(origin=(-30000, -6000, 0), size=(70000, 4000, 40000)),
+        }
+    )
+    proc_blk = _run_script(
+        py,
+        script,
+        ["-", "--date", "03-22", "--lat", "55.7558", "--step-min", "15", "--eval-walls"],
+        stdin_doc=blocked_doc,
+    )
+    assert proc_blk.returncode == 0, proc_blk.stderr
+    blk_out = json.loads(proc_blk.stdout)
+    assert len(blk_out["elements"]) == len(blocked_doc["elements"])
+
+    blk_by_key = {el["sync_key"]: el for el in blk_out["elements"]}
+    south_blk = next(a for a in blk_by_key["wall/south"]["annotations"] if a["filter"] == "bimpipe-insolation")
+    assert south_blk["metrics"]["continuous_hours"] < south_open["metrics"]["continuous_hours"]
+    assert south_blk["status"] == "fail"
+    assert len(south_blk["visualization"]["rays_blocked"]) > 0
+
+
+# ---------------------------------------------------------------------------
+# 4. bimpipe_inspect.py
+# ---------------------------------------------------------------------------
+
+
+def test_inspect_renders_png_manifest_and_diff(
+    clean_box_ir: dict[str, Any],
+    repo_root: Path,
+    tmp_path: Path,
+    python_for_modules: Callable[..., str],
+) -> None:
+    py = python_for_modules(("numpy", "matplotlib"), optional=False)
+    script = repo_root / "filters" / "bimpipe_inspect.py"
+
+    in_path = tmp_path / "scene.ir.json"
+    in_path.write_text(json.dumps(clean_box_ir), encoding="utf-8")
+    out_png = tmp_path / "inspect_6view.png"
+    out_manifest = tmp_path / "inspect_6view.json"
+
+    proc = _run_script(
+        py,
+        script,
+        [str(in_path), "--out", str(out_png), "--manifest", str(out_manifest), "--dpi", "90", "--passthrough"],
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert out_png.is_file()
+    png_bytes = out_png.read_bytes()
+    assert len(png_bytes) > 1000
+    assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+
+    manifest = json.loads(out_manifest.read_text(encoding="utf-8"))
+    # 7 non-datum elements (4 walls + 1 floor + 1 column + 1 beam; 2 levels skipped)
+    assert len(manifest["elements"]) == 7
+    assert [e["badge_id"] for e in manifest["elements"]] == list(range(1, 8))
+    assert {e["sync_key"] for e in manifest["elements"]} == {
+        "wall/south",
+        "wall/east",
+        "wall/north",
+        "wall/west",
+        "slab/L02",
+        "col/C1",
+        "beam/B1",
+    }
+    # Passthrough preserves input IR verbatim on stdout
+    passthrough_doc = json.loads(proc.stdout)
+    assert len(passthrough_doc["elements"]) == len(clean_box_ir["elements"])
+
+    # --diff mode: delete beam/B1, move col/C1, add col/C2
+    next_doc = copy.deepcopy(clean_box_ir)
+    next_doc["elements"] = [el for el in next_doc["elements"] if el["sync_key"] != "beam/B1"]
+    for el in next_doc["elements"]:
+        if el["sync_key"] == "col/C1":
+            el["base_point"][0] += 1200
+    next_doc["elements"].append(
+        {
+            "sync_key": "col/C2",
+            "kind": "column",
+            "level": "L01",
+            "top_level": "L02",
+            "base_point": [3000, 4000, 0],
+        }
+    )
+    next_path = tmp_path / "scene_v2.ir.json"
+    next_path.write_text(json.dumps(next_doc), encoding="utf-8")
+    diff_png = tmp_path / "diff_6view.png"
+    diff_manifest = tmp_path / "diff_6view.json"
+
+    proc_diff = _run_script(
+        py,
+        script,
+        [str(next_path), "--diff", str(in_path), "--out", str(diff_png), "--manifest", str(diff_manifest), "--dpi", "90"],
+    )
+    assert proc_diff.returncode == 0, proc_diff.stderr
+    assert diff_png.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+    dman = json.loads(diff_manifest.read_text(encoding="utf-8"))
+    assert dman["deleted"] == ["beam/B1"]
+    states = {e["sync_key"]: e["diff_state"] for e in dman["elements"]}
+    assert states["col/C2"] == "new"
+    assert states["col/C1"] == "moved"
+    assert states["wall/south"] == "unchanged"
+
+
+# ---------------------------------------------------------------------------
+# 5. bimpipe_report.py
+# ---------------------------------------------------------------------------
+
+
+def test_report_renders_png_svg_html_and_passthrough(
+    clean_box_ir: dict[str, Any],
+    repo_root: Path,
+    tmp_path: Path,
+    python_for_modules: Callable[..., str],
+) -> None:
+    py = python_for_modules(("numpy", "matplotlib"), optional=False)
+    script = repo_root / "filters" / "bimpipe_report.py"
+
+    # Enrich clean box with realistic structural + insolation annotations & diagnostics.
+    doc = copy.deepcopy(clean_box_ir)
+    for el in doc["elements"]:
+        if el["sync_key"] == "beam/B1":
+            el["annotations"] = [
+                {
+                    "filter": "bimpipe-struct",
+                    "domain": "structural",
+                    "status": "ok",
+                    "metrics": {
+                        "section": "IPE300",
+                        "max_deflection_mm": 8.4,
+                        "deflection_L_ratio": 714,
+                        "utilization": 0.42,
+                        "max_moment_knm": 48.2,
+                        "is_cantilever": False,
+                    },
+                    "color_rgb": [76, 183, 130],
+                    "visualization": {
+                        "original_points": [[0, 4000, 3600], [3000, 4000, 3600], [6000, 4000, 3600]],
+                        "deformed_points": [[0, 4000, 3600], [3000, 4000, 3480], [6000, 4000, 3600]],
+                    },
+                }
+            ]
+        elif el["sync_key"] == "wall/south":
+            el["annotations"] = [
+                {
+                    "filter": "bimpipe-insolation",
+                    "domain": "insolation",
+                    "status": "ok",
+                    "metrics": {
+                        "continuous_hours": 6.5,
+                        "required_hours": 2.0,
+                        "total_sunlit_hours": 6.5,
+                        "sun_window": "09:00-15:30",
+                    },
+                    "color_rgb": [76, 183, 130],
+                    "visualization": {
+                        "test_point": [6000, -350, 1500],
+                        "normal": [0.0, -1.0, 0.0],
+                        "rays_lit": [[6000, -4000, 3500]],
+                        "rays_blocked": [],
+                    },
+                }
+            ]
+
+    doc["diagnostics"] = [
+        {
+            "filter": "bimpipe-struct",
+            "level": "info",
+            "message": "FEA OK",
+            "metrics": {"ok": 1, "warn": 0, "fail": 0, "equilibrium_error_pct": 0.0},
+        },
+        {
+            "filter": "bimpipe-insolation",
+            "level": "info",
+            "message": "SUN OK",
+            "metrics": {"ok": 1, "fail": 0, "date": "03-22", "latitude_deg": 55.76},
+        },
+    ]
+
+    png_path = tmp_path / "board.png"
+    svg_path = tmp_path / "board.svg"
+    html_path = tmp_path / "report.html"
+
+    proc = _run_script(
+        py,
+        script,
+        [
+            "-",
+            "--png",
+            str(png_path),
+            "--svg",
+            str(svg_path),
+            "--html",
+            str(html_path),
+            "--dpi",
+            "90",
+            "--passthrough",
+        ],
+        stdin_doc=doc,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    png_bytes = png_path.read_bytes()
+    assert len(png_bytes) > 1000
+    assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+
+    svg_text = svg_path.read_text(encoding="utf-8")
+    assert "<svg" in svg_text and "</svg>" in svg_text
+
+    html_text = html_path.read_text(encoding="utf-8")
+    assert "<!DOCTYPE html>" in html_text
+    assert "<svg" in html_text
+    assert "STRUCT" in html_text and "INSOLATION" in html_text
+
+    passed = json.loads(proc.stdout)
+    assert len(passed["elements"]) == len(doc["elements"])
+
+
+# ---------------------------------------------------------------------------
+# 6. bimpipe_struct.py (syntax unconditional + real OpenSeesPy FEA if installed)
+# ---------------------------------------------------------------------------
+
+
+def test_struct_source_syntax_and_exports(repo_root: Path) -> None:
+    src = (repo_root / "filters" / "bimpipe_struct.py").read_text(encoding="utf-8")
+    tree = ast.parse(src, filename="bimpipe_struct.py")
+    func_names = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+    assert {"parse_section", "run_opensees_frame", "main"}.issubset(func_names)
+
+
+def test_struct_opensees_cli_and_frame_fea(
+    repo_root: Path,
+    validate_ir: Callable[[dict[str, Any]], None],
+    python_for_modules: Callable[..., str],
+) -> None:
+    py = python_for_modules(("numpy", "openseespy"), optional=True)
+    script = repo_root / "filters" / "bimpipe_struct.py"
+
+    help_proc = _run_script(py, script, ["--help"])
+    assert help_proc.returncode == 0
+    assert "--material" in help_proc.stdout
+
+    portal_ir: dict[str, Any] = {
+        "schema_version": "0.1",
+        "units": "mm",
+        "source": {"id": "unit:portal"},
+        "elements": [
+            {"sync_key": "level/L01", "kind": "level", "name": "L01", "elevation": 0},
+            {"sync_key": "level/L02", "kind": "level", "name": "L02", "elevation": 4000},
+            {
+                "sync_key": "col/left",
+                "kind": "column",
+                "level": "L01",
+                "top_level": "L02",
+                "base_point": [0, 0, 0],
+                "type_name": "HEB300",
+            },
+            {
+                "sync_key": "col/right",
+                "kind": "column",
+                "level": "L01",
+                "top_level": "L02",
+                "base_point": [6000, 0, 0],
+                "type_name": "HEB300",
+            },
+            {
+                "sync_key": "beam/span",
+                "kind": "beam",
+                "level": "L02",
+                "curve": {"type": "line", "start": [0, 0, 4000], "end": [6000, 0, 4000]},
+                "type_name": "IPE400",
+            },
+        ],
+    }
+
+    proc = _run_script(py, script, ["-"], stdin_doc=portal_ir)
+    assert proc.returncode == 0, proc.stderr
+    out_doc = json.loads(proc.stdout)
+    validate_ir(out_doc)
+
+    diag = next(d for d in out_doc["diagnostics"] if d.get("code") == "STRUCT_PRECHECK_SUMMARY")
+    assert diag["metrics"]["members_analyzed"] == 3
+    assert diag["metrics"]["equilibrium_error_pct"] < 1.0
+
+    beam = next(el for el in out_doc["elements"] if el["sync_key"] == "beam/span")
+    ann = next(a for a in beam["annotations"] if a["filter"] == "bimpipe-struct")
+    assert ann["domain"] == "structural"
+    assert ann["metrics"]["max_deflection_mm"] > 0.0

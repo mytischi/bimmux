@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using Autodesk.Revit.DB;
+using Autodesk.Revit.DB.Architecture;
 using Autodesk.Revit.DB.Structure;
 
 namespace Bimpipe.RevitDaemon
@@ -12,6 +13,146 @@ namespace Bimpipe.RevitDaemon
         public Element Element { get; set; }
         public string Action { get; set; } // created, updated_in_place, recreated
         public bool UsedMeshFallback { get; set; }
+    }
+
+    /// <summary>
+    /// Manages a single Revit TransactionGroup with a pauseable/resumable inner Transaction
+    /// so SketchEditScope can run outside an active Transaction while keeping the entire
+    /// apply batch assimilated into one atomic Revit Undo operation.
+    /// </summary>
+    internal sealed class BatchTransactionContext : IDisposable
+    {
+        private readonly Document _doc;
+        private readonly string _groupName;
+        private readonly List<Dictionary<string, object>> _warnings;
+        private readonly bool _autoResolveErrors;
+        private TransactionGroup _group;
+        private Transaction _tx;
+        private BimpipeFailuresPreprocessor _preprocessor;
+        private int _txIndex;
+        private bool _completed;
+
+        public BatchTransactionContext(
+            Document doc,
+            string groupName,
+            List<Dictionary<string, object>> warnings,
+            bool autoResolveErrors = false)
+        {
+            _doc = doc;
+            _groupName = groupName;
+            _warnings = warnings;
+            _autoResolveErrors = autoResolveErrors;
+        }
+
+        public void Start()
+        {
+            _group = new TransactionGroup(_doc, _groupName);
+            _group.Start();
+            EnsureTransactionStarted();
+        }
+
+        public bool RunOutsideTransaction(Func<bool> scopeAction)
+        {
+            CommitActiveTransaction();
+            try
+            {
+                return scopeAction();
+            }
+            finally
+            {
+                EnsureTransactionStarted();
+            }
+        }
+
+        public void Complete()
+        {
+            CommitActiveTransaction();
+            if (_group != null && _group.HasStarted() && !_group.HasEnded())
+                _group.Assimilate();
+            _completed = true;
+        }
+
+        private void EnsureTransactionStarted()
+        {
+            if (_tx != null && _tx.HasStarted() && !_tx.HasEnded())
+                return;
+
+            _txIndex++;
+            string txName = _txIndex == 1 ? _groupName : $"{_groupName} (part {_txIndex})";
+            _tx = new Transaction(_doc, txName);
+            _preprocessor = new BimpipeFailuresPreprocessor(_autoResolveErrors);
+            var opts = _tx.GetFailureHandlingOptions();
+            opts.SetFailuresPreprocessor(_preprocessor);
+            opts.SetClearAfterRollback(true);
+            _tx.SetFailureHandlingOptions(opts);
+            _tx.Start();
+        }
+
+        private void CommitActiveTransaction()
+        {
+            if (_tx == null) return;
+
+            TransactionStatus status = TransactionStatus.Uninitialized;
+            try
+            {
+                if (_tx.HasStarted() && !_tx.HasEnded())
+                {
+                    status = _tx.Commit();
+                    if (_preprocessor != null && _preprocessor.CapturedWarnings.Count > 0)
+                        _warnings.AddRange(_preprocessor.CapturedWarnings);
+                }
+                else
+                {
+                    status = TransactionStatus.Committed;
+                }
+            }
+            finally
+            {
+                _tx.Dispose();
+                _tx = null;
+                _preprocessor = null;
+            }
+
+            if (status != TransactionStatus.Committed)
+                throw new InvalidOperationException("Revit transaction finished with status: " + status);
+        }
+
+        public void Dispose()
+        {
+            if (!_completed)
+            {
+                if (_tx != null)
+                {
+                    try
+                    {
+                        if (_tx.HasStarted() && !_tx.HasEnded())
+                            _tx.RollBack();
+                    }
+                    catch { }
+                    try { _tx.Dispose(); } catch { }
+                    _tx = null;
+                }
+
+                if (_group != null)
+                {
+                    try
+                    {
+                        if (_group.HasStarted() && !_group.HasEnded())
+                            _group.RollBack();
+                    }
+                    catch { }
+                    try { _group.Dispose(); } catch { }
+                    _group = null;
+                }
+            }
+            else
+            {
+                try { _tx?.Dispose(); } catch { }
+                try { _group?.Dispose(); } catch { }
+                _tx = null;
+                _group = null;
+            }
+        }
     }
 
     /// <summary>
@@ -25,6 +166,7 @@ namespace Bimpipe.RevitDaemon
         private readonly bool _fallbackTypes;
         private readonly string _baseDir;
         private readonly List<Dictionary<string, object>> _warnings;
+        private readonly BatchTransactionContext _txContext;
         private readonly double _shortCurveTol;
 
         private readonly Dictionary<string, Level> _levelsByName = new Dictionary<string, Level>(StringComparer.OrdinalIgnoreCase);
@@ -38,6 +180,8 @@ namespace Bimpipe.RevitDaemon
         private readonly List<ToposolidType> _toposolidTypes;
         private readonly List<FamilySymbol> _familySymbols;
         private readonly Dictionary<string, Material> _materialsByName;
+        private readonly Dictionary<string, Workset> _worksetsByName;
+        private readonly Dictionary<string, Phase> _phasesByName;
 
         public BimBuilder(
             Document doc,
@@ -45,13 +189,15 @@ namespace Bimpipe.RevitDaemon
             bool fallbackTypes,
             string baseDir,
             Dictionary<string, TrackRecord> existingTracked,
-            List<Dictionary<string, object>> warnings)
+            List<Dictionary<string, object>> warnings,
+            BatchTransactionContext txContext = null)
         {
             _doc = doc;
             _ctx = ctx;
             _fallbackTypes = fallbackTypes;
             _baseDir = baseDir;
             _warnings = warnings;
+            _txContext = txContext;
             _shortCurveTol = doc.Application.ShortCurveTolerance;
 
             foreach (Level lvl in new FilteredElementCollector(doc).OfClass(typeof(Level)))
@@ -80,6 +226,26 @@ namespace Bimpipe.RevitDaemon
                 if (!string.IsNullOrEmpty(m.Name) && !_materialsByName.ContainsKey(m.Name))
                     _materialsByName[m.Name] = m;
             }
+
+            _worksetsByName = new Dictionary<string, Workset>(StringComparer.OrdinalIgnoreCase);
+            if (doc.IsWorkshared)
+            {
+                foreach (Workset ws in new FilteredWorksetCollector(doc).OfKind(WorksetKind.UserWorkset))
+                {
+                    if (!string.IsNullOrEmpty(ws.Name) && !_worksetsByName.ContainsKey(ws.Name))
+                        _worksetsByName[ws.Name] = ws;
+                }
+            }
+
+            _phasesByName = new Dictionary<string, Phase>(StringComparer.OrdinalIgnoreCase);
+            if (doc.Phases != null)
+            {
+                foreach (Phase ph in doc.Phases)
+                {
+                    if (!string.IsNullOrEmpty(ph.Name) && !_phasesByName.ContainsKey(ph.Name))
+                        _phasesByName[ph.Name] = ph;
+                }
+            }
         }
 
         public BimApplyItemResult Upsert(
@@ -107,6 +273,8 @@ namespace Bimpipe.RevitDaemon
                 case "component_family": res = UpsertComponentFamily(el, existing); break;
                 case "direct_shape": res = UpsertDirectShape(el, existing); break;
                 case "toposolid": res = UpsertToposolid(el, existing); break;
+                case "room": res = UpsertRoom(el, existing); break;
+                case "area": res = UpsertArea(el, existing); break;
                 default:
                     throw new NotSupportedException($"Apply for IR kind '{kind}' is not implemented in daemon v0.1.");
             }
@@ -129,14 +297,18 @@ namespace Bimpipe.RevitDaemon
 
         private BimApplyItemResult UpsertLevel(Dictionary<string, object> el, TrackRecord existing)
         {
+            var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
             double elevFt = _ctx.ToFeet(Convert.ToDouble(el["elevation"])) + _ctx.OriginFeet.Z;
             string name = JsonCodec.GetString(el, "name");
+            bool createView = JsonCodec.GetBool(el, "create_view", false);
 
             if (existing?.Element is Level existingLvl)
             {
                 existingLvl.Elevation = elevFt;
                 if (!string.IsNullOrEmpty(name) && existingLvl.Name != name)
                     existingLvl.Name = name;
+                if (createView)
+                    EnsureFloorPlanViewForLevel(existingLvl, syncKey);
                 return new BimApplyItemResult { Element = existingLvl, Action = "updated_in_place" };
             }
 
@@ -144,13 +316,59 @@ namespace Bimpipe.RevitDaemon
             if (!string.IsNullOrEmpty(name) && _levelsByName.TryGetValue(name, out var namedLvl) && ElementTracker.TryRead(namedLvl) == null)
             {
                 namedLvl.Elevation = elevFt;
+                if (createView)
+                    EnsureFloorPlanViewForLevel(namedLvl, syncKey);
                 return new BimApplyItemResult { Element = namedLvl, Action = "updated_in_place" };
             }
 
             var created = Level.Create(_doc, elevFt);
             if (!string.IsNullOrEmpty(name))
                 created.Name = name;
+            if (createView)
+                EnsureFloorPlanViewForLevel(created, syncKey);
             return new BimApplyItemResult { Element = created, Action = "created" };
+        }
+
+        private void EnsureFloorPlanViewForLevel(Level lvl, string syncKey)
+        {
+            if (lvl == null) return;
+            bool hasPlan = new FilteredElementCollector(_doc)
+                .OfClass(typeof(ViewPlan))
+                .Cast<ViewPlan>()
+                .Any(v => !v.IsTemplate && v.ViewType == ViewType.FloorPlan && v.GenLevel != null && v.GenLevel.Id == lvl.Id);
+            if (hasPlan) return;
+
+            var floorPlanVft = new FilteredElementCollector(_doc)
+                .OfClass(typeof(ViewFamilyType))
+                .Cast<ViewFamilyType>()
+                .FirstOrDefault(vft => vft.ViewFamily == ViewFamily.FloorPlan);
+
+            if (floorPlanVft == null)
+            {
+                _warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "level_view",
+                    ["severity"] = "warning",
+                    ["sync_key"] = syncKey,
+                    ["message"] = $"No FloorPlan ViewFamilyType found; skipped create_view for level '{lvl.Name}'."
+                });
+                return;
+            }
+
+            try
+            {
+                ViewPlan.Create(_doc, floorPlanVft.Id, lvl.Id);
+            }
+            catch (Exception ex)
+            {
+                _warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "level_view",
+                    ["severity"] = "warning",
+                    ["sync_key"] = syncKey,
+                    ["message"] = $"Failed creating FloorPlan view for level '{lvl.Name}': {ex.Message}"
+                });
+            }
         }
 
         private BimApplyItemResult UpsertGrid(Dictionary<string, object> el, TrackRecord existing)
@@ -265,6 +483,15 @@ namespace Bimpipe.RevitDaemon
                     _doc.Regenerate();
                     if (join0) WallUtils.AllowWallJoinAtEnd(wall, 0);
                     if (join1) WallUtils.AllowWallJoinAtEnd(wall, 1);
+                }
+
+                var structParam = wall.get_Parameter(BuiltInParameter.WALL_STRUCTURAL_SIGNIFICANT);
+                if (structParam != null && !structParam.IsReadOnly)
+                    structParam.Set(structural ? 1 : 0);
+
+                if (wall.Flipped != flipped)
+                {
+                    try { wall.Flip(); } catch { }
                 }
 
                 action = "updated_in_place";
@@ -395,14 +622,48 @@ namespace Bimpipe.RevitDaemon
 
             var loops = BuildLoopsWithOpenings(el);
 
+            var levelId = level.Id;
+            var floorTypeId = floorType.Id;
+
             bool recreated = false;
             if (existing?.Element is Floor existingFloor)
             {
-                _doc.Delete(existingFloor.Id);
+                var floorId = existingFloor.Id;
+                var sketchId = existingFloor.SketchId;
+
+                if (_txContext != null && sketchId != null && sketchId != ElementId.InvalidElementId)
+                {
+                    bool sketchOk = _txContext.RunOutsideTransaction(() =>
+                        TryUpdateSketchInPlace(_doc, sketchId, loops, syncKey, _warnings));
+
+                    if (sketchOk)
+                    {
+                        var updatedFloor = _doc.GetElement(floorId) as Floor;
+                        if (updatedFloor != null)
+                        {
+                            if (updatedFloor.GetTypeId() != floorTypeId)
+                                updatedFloor.ChangeTypeId(floorTypeId);
+                            var lvlParam = updatedFloor.get_Parameter(BuiltInParameter.LEVEL_PARAM);
+                            if (lvlParam != null && !lvlParam.IsReadOnly && updatedFloor.LevelId != levelId)
+                                lvlParam.Set(levelId);
+                            updatedFloor.get_Parameter(BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM)?.Set(offsetFt);
+                            updatedFloor.get_Parameter(BuiltInParameter.FLOOR_PARAM_IS_STRUCTURAL)?.Set(structural ? 1 : 0);
+                            return new BimApplyItemResult { Element = updatedFloor, Action = "updated_in_place" };
+                        }
+                    }
+                }
+
+                if (_doc.GetElement(floorId) != null)
+                    _doc.Delete(floorId);
+                recreated = true;
+            }
+            else if (existing?.Element != null)
+            {
+                _doc.Delete(existing.Element.Id);
                 recreated = true;
             }
 
-            var created = Floor.Create(_doc, loops, floorType.Id, level.Id);
+            var created = Floor.Create(_doc, loops, floorTypeId, levelId);
             created.get_Parameter(BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM)?.Set(offsetFt);
             created.get_Parameter(BuiltInParameter.FLOOR_PARAM_IS_STRUCTURAL)?.Set(structural ? 1 : 0);
 
@@ -418,14 +679,47 @@ namespace Bimpipe.RevitDaemon
 
             var loops = BuildLoopsWithOpenings(el);
 
+            var levelId = level.Id;
+            var ceilingTypeId = ceilingType.Id;
+
             bool recreated = false;
             if (existing?.Element is Ceiling existingCeiling)
             {
-                _doc.Delete(existingCeiling.Id);
+                var ceilingId = existingCeiling.Id;
+                var sketchId = existingCeiling.SketchId;
+
+                if (_txContext != null && sketchId != null && sketchId != ElementId.InvalidElementId)
+                {
+                    bool sketchOk = _txContext.RunOutsideTransaction(() =>
+                        TryUpdateSketchInPlace(_doc, sketchId, loops, syncKey, _warnings));
+
+                    if (sketchOk)
+                    {
+                        var updatedCeiling = _doc.GetElement(ceilingId) as Ceiling;
+                        if (updatedCeiling != null)
+                        {
+                            if (updatedCeiling.GetTypeId() != ceilingTypeId)
+                                updatedCeiling.ChangeTypeId(ceilingTypeId);
+                            var lvlParam = updatedCeiling.get_Parameter(BuiltInParameter.LEVEL_PARAM);
+                            if (lvlParam != null && !lvlParam.IsReadOnly && updatedCeiling.LevelId != levelId)
+                                lvlParam.Set(levelId);
+                            updatedCeiling.get_Parameter(BuiltInParameter.CEILING_HEIGHTABOVELEVEL_PARAM)?.Set(offsetFt);
+                            return new BimApplyItemResult { Element = updatedCeiling, Action = "updated_in_place" };
+                        }
+                    }
+                }
+
+                if (_doc.GetElement(ceilingId) != null)
+                    _doc.Delete(ceilingId);
+                recreated = true;
+            }
+            else if (existing?.Element != null)
+            {
+                _doc.Delete(existing.Element.Id);
                 recreated = true;
             }
 
-            var created = Ceiling.Create(_doc, loops, ceilingType.Id, level.Id);
+            var created = Ceiling.Create(_doc, loops, ceilingTypeId, levelId);
             created.get_Parameter(BuiltInParameter.CEILING_HEIGHTABOVELEVEL_PARAM)?.Set(offsetFt);
 
             return new BimApplyItemResult { Element = created, Action = recreated ? "recreated" : "created" };
@@ -437,24 +731,334 @@ namespace Bimpipe.RevitDaemon
             var level = ResolveLevel(JsonCodec.GetString(el, "level"), syncKey);
             var roofType = ResolveRoofType(JsonCodec.GetString(el, "type_name"), syncKey);
             double offsetFt = _ctx.ToFeet(GetDouble(el, "offset", 0.0));
+            double? slopeDeg = TryGetOptionalDouble(el, "slope_deg");
 
             var loops = BuildLoopsWithOpenings(el);
-            var curveArray = new CurveArray();
-            foreach (var c in loops[0])
-                curveArray.Append(c);
+
+            var levelId = level.Id;
+            var roofTypeId = roofType.Id;
 
             bool recreated = false;
             if (existing?.Element is FootPrintRoof existingRoof)
             {
-                _doc.Delete(existingRoof.Id);
+                var roofId = existingRoof.Id;
+                ElementId roofSketchId = existingRoof
+                    .GetDependentElements(new ElementClassFilter(typeof(Sketch)))
+                    .FirstOrDefault();
+
+                if (_txContext != null && roofSketchId != null && roofSketchId != ElementId.InvalidElementId)
+                {
+                    var outerOnly = new List<CurveLoop> { loops[0] };
+                    bool sketchOk = _txContext.RunOutsideTransaction(() =>
+                        TryUpdateSketchInPlace(_doc, roofSketchId, outerOnly, syncKey, _warnings, createdCurves =>
+                        {
+                            var roofInScope = _doc.GetElement(roofId) as FootPrintRoof;
+                            if (roofInScope == null) return;
+                            bool defineSlope = slopeDeg.HasValue && slopeDeg.Value > 0.0 && slopeDeg.Value < 89.9;
+                            double slopeTan = defineSlope ? Math.Tan(slopeDeg.Value * Math.PI / 180.0) : 0.0;
+                            foreach (var mc in createdCurves)
+                            {
+                                try
+                                {
+                                    roofInScope.set_DefinesSlope(mc, defineSlope);
+                                    if (defineSlope)
+                                        roofInScope.set_SlopeAngle(mc, slopeTan);
+                                }
+                                catch { }
+                            }
+                        }));
+
+                    if (sketchOk)
+                    {
+                        var updatedRoof = _doc.GetElement(roofId) as FootPrintRoof;
+                        if (updatedRoof != null)
+                        {
+                            // Remove stale untracked inline openings before re-cutting current openings[]
+                            var staleOpenings = updatedRoof
+                                .GetDependentElements(new ElementClassFilter(typeof(Opening)))
+                                .Where(oid =>
+                                {
+                                    var opEl = _doc.GetElement(oid);
+                                    return opEl != null && ElementTracker.TryRead(opEl) == null;
+                                })
+                                .ToList();
+                            if (staleOpenings.Count > 0)
+                            {
+                                try { _doc.Delete(staleOpenings); } catch { }
+                            }
+
+                            if (updatedRoof.GetTypeId() != roofTypeId)
+                                updatedRoof.ChangeTypeId(roofTypeId);
+                            var lvlParam = updatedRoof.get_Parameter(BuiltInParameter.ROOF_BASE_LEVEL_PARAM)
+                                ?? updatedRoof.get_Parameter(BuiltInParameter.ROOF_CONSTRAINT_LEVEL_PARAM);
+                            if (lvlParam != null && !lvlParam.IsReadOnly && updatedRoof.LevelId != levelId)
+                                lvlParam.Set(levelId);
+                            updatedRoof.get_Parameter(BuiltInParameter.ROOF_LEVEL_OFFSET_PARAM)?.Set(offsetFt);
+
+                            CutRoofOpenings(updatedRoof, loops, syncKey);
+                            return new BimApplyItemResult { Element = updatedRoof, Action = "updated_in_place" };
+                        }
+                    }
+                }
+
+                if (_doc.GetElement(roofId) != null)
+                    _doc.Delete(roofId);
+                recreated = true;
+            }
+            else if (existing?.Element != null)
+            {
+                _doc.Delete(existing.Element.Id);
                 recreated = true;
             }
 
+            var curveArray = new CurveArray();
+            foreach (var c in loops[0])
+                curveArray.Append(c);
+
+            var freshLevel = _doc.GetElement(levelId) as Level ?? level;
+            var freshRoofType = _doc.GetElement(roofTypeId) as RoofType ?? roofType;
             ModelCurveArray mapping = new ModelCurveArray();
-            var created = _doc.Create.NewFootPrintRoof(curveArray, level, roofType, out mapping);
+            var created = _doc.Create.NewFootPrintRoof(curveArray, freshLevel, freshRoofType, out mapping);
             created.get_Parameter(BuiltInParameter.ROOF_LEVEL_OFFSET_PARAM)?.Set(offsetFt);
 
+            if (slopeDeg.HasValue && slopeDeg.Value > 0.0 && slopeDeg.Value < 89.9 && mapping != null)
+            {
+                double slopeTan = Math.Tan(slopeDeg.Value * Math.PI / 180.0);
+                foreach (ModelCurve mc in mapping)
+                {
+                    try
+                    {
+                        created.set_DefinesSlope(mc, true);
+                        created.set_SlopeAngle(mc, slopeTan);
+                    }
+                    catch (Exception ex)
+                    {
+                        _warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["source"] = "roof_slope",
+                            ["severity"] = "warning",
+                            ["sync_key"] = syncKey,
+                            ["message"] = $"Failed setting roof slope ({slopeDeg.Value} deg): {ex.Message}"
+                        });
+                    }
+                }
+            }
+
+            CutRoofOpenings(created, loops, syncKey);
+
             return new BimApplyItemResult { Element = created, Action = recreated ? "recreated" : "created" };
+        }
+
+        private void CutRoofOpenings(FootPrintRoof roof, IList<CurveLoop> loops, string syncKey)
+        {
+            if (roof == null || loops == null || loops.Count <= 1) return;
+            _doc.Regenerate();
+            for (int i = 1; i < loops.Count; i++)
+            {
+                try
+                {
+                    var opArr = new CurveArray();
+                    foreach (var c in loops[i])
+                        opArr.Append(c);
+                    _doc.Create.NewOpening(roof, opArr, true);
+                }
+                catch (Exception ex)
+                {
+                    _warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["source"] = "roof_opening",
+                        ["severity"] = "warning",
+                        ["sync_key"] = syncKey,
+                        ["message"] = $"Failed cutting roof opening #{i}: {ex.Message}"
+                    });
+                }
+            }
+        }
+
+        private static bool TryUpdateSketchInPlace(
+            Document doc,
+            ElementId sketchId,
+            IList<CurveLoop> loops,
+            string syncKey,
+            List<Dictionary<string, object>> warnings,
+            Action<List<ModelCurve>> onCurvesCreated = null)
+        {
+            if (sketchId == null || sketchId == ElementId.InvalidElementId)
+                return false;
+            if (loops == null || loops.Count == 0)
+                return false;
+
+            using (var scope = new SketchEditScope(doc, "bimpipe edit sketch"))
+            {
+                if (!scope.IsPermitted)
+                {
+                    AddSketchWarning(warnings, syncKey, "SketchEditScope is not permitted in current document state; falling back to recreate.");
+                    return false;
+                }
+
+                if (!scope.IsSketchEditingSupported(sketchId))
+                {
+                    AddSketchWarning(warnings, syncKey, $"Sketch editing is not supported for sketch {sketchId.Value}; falling back to recreate.");
+                    return false;
+                }
+
+                try
+                {
+                    scope.Start(sketchId);
+
+                    var sketch = doc.GetElement(sketchId) as Sketch;
+                    var sketchPlane = sketch?.SketchPlane;
+                    if (sketch == null || sketchPlane == null)
+                    {
+                        if (scope.IsActive) scope.Cancel();
+                        AddSketchWarning(warnings, syncKey, $"Sketch {sketchId.Value} or its SketchPlane is missing; falling back to recreate.");
+                        return false;
+                    }
+
+                    var plane = sketchPlane.GetPlane();
+                    double shortTol = doc.Application.ShortCurveTolerance;
+                    var createdModelCurves = new List<ModelCurve>();
+
+                    using (var stx = new Transaction(doc, "bimpipe update sketch curves"))
+                    {
+                        var txPrep = new BimpipeFailuresPreprocessor(false);
+                        var txOpts = stx.GetFailureHandlingOptions();
+                        txOpts.SetFailuresPreprocessor(txPrep);
+                        txOpts.SetClearAfterRollback(true);
+                        stx.SetFailureHandlingOptions(txOpts);
+
+                        stx.Start();
+
+                        // Delete only existing sketch ModelCurve elements (preserve ReferencePlanes, Dimensions, SketchPlane)
+                        var oldCurveIds = new List<ElementId>();
+                        foreach (var eid in sketch.GetAllElements())
+                        {
+                            var elem = doc.GetElement(eid);
+                            if (elem is ModelCurve mc && !mc.IsReferenceLine)
+                                oldCurveIds.Add(eid);
+                        }
+
+                        if (oldCurveIds.Count > 0)
+                            doc.Delete(oldCurveIds);
+
+                        foreach (var loop in loops)
+                        {
+                            foreach (Curve c in loop)
+                            {
+                                var planarCurve = ProjectCurveOntoPlane(c, plane, shortTol);
+                                var mc = doc.Create.NewModelCurve(planarCurve, sketchPlane);
+                                if (mc != null)
+                                    createdModelCurves.Add(mc);
+                            }
+                        }
+
+                        onCurvesCreated?.Invoke(createdModelCurves);
+
+                        var txStatus = stx.Commit();
+                        if (txPrep.CapturedWarnings.Count > 0)
+                            warnings.AddRange(txPrep.CapturedWarnings);
+
+                        if (txStatus != TransactionStatus.Committed)
+                        {
+                            if (scope.IsActive) scope.Cancel();
+                            AddSketchWarning(warnings, syncKey, $"Inner sketch transaction finished with status '{txStatus}'; falling back to recreate.");
+                            return false;
+                        }
+                    }
+
+                    var commitPrep = new BimpipeFailuresPreprocessor(false);
+                    scope.Commit(commitPrep);
+                    if (commitPrep.CapturedWarnings.Count > 0)
+                        warnings.AddRange(commitPrep.CapturedWarnings);
+
+                    if (scope.IsActive)
+                    {
+                        scope.Cancel();
+                        AddSketchWarning(warnings, syncKey, "SketchEditScope remained active after Commit; cancelled and falling back to recreate.");
+                        return false;
+                    }
+
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    try
+                    {
+                        if (scope.IsActive)
+                            scope.Cancel();
+                    }
+                    catch { }
+
+                    AddSketchWarning(warnings, syncKey, $"SketchEditScope update failed ({ex.Message}); falling back to recreate.");
+                    return false;
+                }
+            }
+        }
+
+        private static Curve ProjectCurveOntoPlane(Curve c, Plane plane, double shortCurveTol)
+        {
+            var n = plane.Normal;
+            var orig = plane.Origin;
+            var p0 = c.GetEndPoint(0);
+            var p1 = c.GetEndPoint(1);
+            var pMid = c.Evaluate(0.5, true);
+
+            double d0 = (p0 - orig).DotProduct(n);
+            double d1 = (p1 - orig).DotProduct(n);
+            double dMid = (pMid - orig).DotProduct(n);
+
+            if (Math.Abs(d0) < 1e-6 && Math.Abs(d1) < 1e-6 && Math.Abs(dMid) < 1e-6)
+                return c;
+
+            // Curve is parallel to sketch plane: pure normal translation preserves exact geometry
+            if (Math.Abs(d0 - d1) < 1e-6 && Math.Abs(d0 - dMid) < 1e-6)
+                return c.CreateTransformed(Transform.CreateTranslation(n.Multiply(-d0)));
+
+            XYZ ProjectPt(XYZ pt) => pt - n.Multiply((pt - orig).DotProduct(n));
+
+            if (c is Line)
+            {
+                var q0 = ProjectPt(p0);
+                var q1 = ProjectPt(p1);
+                if (q0.DistanceTo(q1) <= shortCurveTol)
+                    throw new InvalidOperationException("Projected sketch line is shorter than Revit short-curve tolerance.");
+                return Line.CreateBound(q0, q1);
+            }
+
+            if (c is Arc)
+            {
+                return Arc.Create(ProjectPt(p0), ProjectPt(p1), ProjectPt(pMid));
+            }
+
+            if (c is NurbSpline nurbs)
+            {
+                var pts = new List<XYZ>(nurbs.CtrlPoints.Count);
+                foreach (var cp in nurbs.CtrlPoints)
+                    pts.Add(ProjectPt(cp));
+
+                var knots = new List<double>();
+                foreach (double k in nurbs.Knots)
+                    knots.Add(k);
+
+                var weights = new List<double>();
+                foreach (double w in nurbs.Weights)
+                    weights.Add(w);
+
+                return NurbSpline.CreateCurve(nurbs.Degree, knots, pts, weights);
+            }
+
+            return c.CreateTransformed(Transform.CreateTranslation(n.Multiply(-d0)));
+        }
+
+        private static void AddSketchWarning(List<Dictionary<string, object>> warnings, string syncKey, string message)
+        {
+            warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["source"] = "sketch_edit_scope",
+                ["severity"] = "warning",
+                ["sync_key"] = syncKey,
+                ["message"] = message
+            });
         }
 
         private BimApplyItemResult UpsertColumn(Dictionary<string, object> el, TrackRecord existing)
@@ -467,12 +1071,39 @@ namespace Bimpipe.RevitDaemon
             var basePt = _ctx.ToRevitXyz(GeometryConverter.GetList(el, "base_point"));
             double rotDeg = GetDouble(el, "rotation_deg", 0.0);
 
+            XYZ topPt = null;
+            if (el.TryGetValue("top_point", out var tpObj) && tpObj is IList<object> tpList && tpList.Count == 3)
+                topPt = _ctx.ToRevitXyz(tpList);
+
+            bool isSlanted = false;
+            if (topPt != null)
+            {
+                double dx = topPt.X - basePt.X;
+                double dy = topPt.Y - basePt.Y;
+                double horizDist = Math.Sqrt(dx * dx + dy * dy);
+                if (horizDist > 1e-4 && basePt.DistanceTo(topPt) > _shortCurveTol)
+                    isSlanted = true;
+            }
+
+            double? heightFt = null;
+            double? rawHeight = TryGetOptionalDouble(el, "height");
+            if (rawHeight.HasValue && rawHeight.Value > 0.0)
+            {
+                heightFt = _ctx.ToFeet(rawHeight.Value);
+            }
+            else if (topPt != null && !isSlanted)
+            {
+                double dz = topPt.Z - basePt.Z;
+                if (dz > _shortCurveTol)
+                    heightFt = dz;
+            }
+
             var symbol = ResolveFamilySymbol(
                 JsonCodec.GetString(el, "family_name"),
                 JsonCodec.GetString(el, "type_name"),
-                structural ? BuiltInCategory.OST_StructuralColumns : BuiltInCategory.OST_Columns,
+                (structural || isSlanted) ? BuiltInCategory.OST_StructuralColumns : BuiltInCategory.OST_Columns,
                 syncKey,
-                altCategory: structural ? BuiltInCategory.OST_Columns : BuiltInCategory.OST_StructuralColumns);
+                altCategory: (structural || isSlanted) ? BuiltInCategory.OST_Columns : BuiltInCategory.OST_StructuralColumns);
 
             if (!symbol.IsActive)
             {
@@ -483,43 +1114,166 @@ namespace Bimpipe.RevitDaemon
             FamilyInstance col;
             string action;
 
-            if (existing?.Element is FamilyInstance existingCol)
+            if (isSlanted)
+            {
+                var slantLine = Line.CreateBound(basePt, topPt);
+                if (existing?.Element is FamilyInstance existingSlanted && existingSlanted.Location is LocationCurve existingLc)
+                {
+                    col = existingSlanted;
+                    if (col.GetTypeId() != symbol.Id)
+                        col.ChangeTypeId(symbol.Id);
+                    existingLc.Curve = slantLine;
+                    var baseLvlParam = col.get_Parameter(BuiltInParameter.FAMILY_BASE_LEVEL_PARAM);
+                    if (baseLvlParam != null && !baseLvlParam.IsReadOnly && col.LevelId != level.Id)
+                        baseLvlParam.Set(level.Id);
+                    action = "updated_in_place";
+                }
+                else
+                {
+                    bool recreated = false;
+                    if (existing?.Element != null)
+                    {
+                        _doc.Delete(existing.Element.Id);
+                        recreated = true;
+                    }
+                    col = _doc.Create.NewFamilyInstance(slantLine, symbol, level, StructuralType.Column);
+                    action = recreated ? "recreated" : "created";
+                }
+
+                if (Math.Abs(rotDeg) > 1e-6)
+                {
+                    var rotParam = col.get_Parameter(BuiltInParameter.STRUCTURAL_BEND_DIR_ANGLE);
+                    if (rotParam != null && !rotParam.IsReadOnly)
+                        rotParam.Set(rotDeg * Math.PI / 180.0);
+                }
+
+                return new BimApplyItemResult { Element = col, Action = action };
+            }
+
+            // Vertical column path
+            if (existing?.Element is FamilyInstance existingCol && existingCol.Location is LocationPoint lp)
             {
                 col = existingCol;
                 if (col.GetTypeId() != symbol.Id)
                     col.ChangeTypeId(symbol.Id);
 
-                if (col.Location is LocationPoint lp)
+                ApplyVerticalColumnLevels(col, level, topLevel, heightFt);
+
+                var curPt = (col.Location as LocationPoint)?.Point ?? lp.Point;
+                var deltaXy = new XYZ(basePt.X - curPt.X, basePt.Y - curPt.Y, 0.0);
+                if (deltaXy.GetLength() > 1e-6)
+                    ElementTransformUtils.MoveElement(_doc, col.Id, deltaXy);
+
+                double targetRad = rotDeg * Math.PI / 180.0;
+                double currentRad = (col.Location as LocationPoint)?.Rotation ?? lp.Rotation;
+                double deltaRad = NormalizeAngleRad(targetRad - currentRad);
+                if (Math.Abs(deltaRad) > 1e-6)
                 {
-                    var delta = basePt - lp.Point;
-                    if (delta.GetLength() > 1e-6)
-                        ElementTransformUtils.MoveElement(_doc, col.Id, delta);
+                    var pivot = (col.Location as LocationPoint)?.Point ?? new XYZ(basePt.X, basePt.Y, curPt.Z);
+                    var axis = Line.CreateBound(pivot, pivot + XYZ.BasisZ);
+                    ElementTransformUtils.RotateElement(_doc, col.Id, axis, deltaRad);
                 }
+
                 action = "updated_in_place";
             }
             else
             {
+                bool recreated = false;
+                if (existing?.Element != null)
+                {
+                    _doc.Delete(existing.Element.Id);
+                    recreated = true;
+                }
+
                 col = _doc.Create.NewFamilyInstance(
                     basePt,
                     symbol,
                     level,
                     structural ? StructuralType.Column : StructuralType.NonStructural);
 
+                ApplyVerticalColumnLevels(col, level, topLevel, heightFt);
+
                 if (Math.Abs(rotDeg) > 1e-6)
                 {
-                    var axis = Line.CreateBound(basePt, basePt + XYZ.BasisZ);
+                    var pivot = (col.Location as LocationPoint)?.Point ?? basePt;
+                    var axis = Line.CreateBound(pivot, pivot + XYZ.BasisZ);
                     ElementTransformUtils.RotateElement(_doc, col.Id, axis, rotDeg * Math.PI / 180.0);
                 }
-                action = "created";
-            }
-
-            if (topLevel != null)
-            {
-                col.get_Parameter(BuiltInParameter.FAMILY_TOP_LEVEL_PARAM)?.Set(topLevel.Id);
-                col.get_Parameter(BuiltInParameter.FAMILY_TOP_LEVEL_OFFSET_PARAM)?.Set(0.0);
+                action = recreated ? "recreated" : "created";
             }
 
             return new BimApplyItemResult { Element = col, Action = action };
+        }
+
+        private void ApplyVerticalColumnLevels(FamilyInstance col, Level baseLevel, Level topLevel, double? heightFt)
+        {
+            var baseLvlParam = col.get_Parameter(BuiltInParameter.FAMILY_BASE_LEVEL_PARAM);
+            var baseOffParam = col.get_Parameter(BuiltInParameter.FAMILY_BASE_LEVEL_OFFSET_PARAM);
+            var topLvlParam = col.get_Parameter(BuiltInParameter.FAMILY_TOP_LEVEL_PARAM);
+            var topOffParam = col.get_Parameter(BuiltInParameter.FAMILY_TOP_LEVEL_OFFSET_PARAM);
+
+            double baseOffFt = baseOffParam?.AsDouble() ?? 0.0;
+
+            bool hasTopTarget = topLevel != null || (heightFt.HasValue && heightFt.Value > 0.0);
+            Level targetTopLvl = topLevel ?? baseLevel;
+            double targetTopOff = topLevel != null ? 0.0 : (baseOffFt + (heightFt ?? 0.0));
+
+            double curTopZ = double.MaxValue;
+            if (topLvlParam != null)
+            {
+                var curTopId = topLvlParam.AsElementId();
+                var curTopLvl = (curTopId != null && curTopId != ElementId.InvalidElementId) ? _doc.GetElement(curTopId) as Level : null;
+                if (curTopLvl != null)
+                    curTopZ = curTopLvl.Elevation + (topOffParam?.AsDouble() ?? 0.0);
+            }
+
+            double targetBaseZ = baseLevel.Elevation + baseOffFt;
+
+            void SetBase()
+            {
+                if (baseLvlParam != null && !baseLvlParam.IsReadOnly && baseLvlParam.AsElementId() != baseLevel.Id)
+                    baseLvlParam.Set(baseLevel.Id);
+            }
+
+            void SetTop()
+            {
+                if (!hasTopTarget) return;
+                if (topLvlParam != null && !topLvlParam.IsReadOnly && topOffParam != null && !topOffParam.IsReadOnly)
+                {
+                    double curOff = topOffParam.AsDouble();
+                    if (targetTopOff > curOff)
+                    {
+                        topOffParam.Set(targetTopOff);
+                        if (topLvlParam.AsElementId() != targetTopLvl.Id)
+                            topLvlParam.Set(targetTopLvl.Id);
+                    }
+                    else
+                    {
+                        if (topLvlParam.AsElementId() != targetTopLvl.Id)
+                            topLvlParam.Set(targetTopLvl.Id);
+                        topOffParam.Set(targetTopOff);
+                    }
+                }
+                else
+                {
+                    if (topLvlParam != null && !topLvlParam.IsReadOnly)
+                        topLvlParam.Set(targetTopLvl.Id);
+                    if (topOffParam != null && !topOffParam.IsReadOnly)
+                        topOffParam.Set(targetTopOff);
+                }
+            }
+
+            // Avoid momentarily placing top <= base when moving a column upward between levels
+            if (hasTopTarget && targetBaseZ >= curTopZ - 1e-4)
+            {
+                SetTop();
+                SetBase();
+            }
+            else
+            {
+                SetBase();
+                SetTop();
+            }
         }
 
         private BimApplyItemResult UpsertBeam(Dictionary<string, object> el, TrackRecord existing)
@@ -643,18 +1397,62 @@ namespace Bimpipe.RevitDaemon
             var hostKey = JsonCodec.GetString(el, "host_sync_key");
             Element host = (!string.IsNullOrEmpty(hostKey) && _elementsBySyncKey.TryGetValue(hostKey, out var h)) ? h : null;
             double rotDeg = GetDouble(el, "rotation_deg", 0.0);
+            XYZ desiredFacing = TryReadDirectionVector(el, "facing");
+            XYZ desiredHand = TryReadDirectionVector(el, "hand");
 
+            bool recreated = false;
             if (existing?.Element is FamilyInstance existingInst)
             {
-                if (existingInst.GetTypeId() != symbol.Id)
-                    existingInst.ChangeTypeId(symbol.Id);
-                if (existingInst.Location is LocationPoint lp)
+                bool hostChanged =
+                    (host != null && (existingInst.Host == null || existingInst.Host.Id != host.Id)) ||
+                    (string.IsNullOrEmpty(hostKey) && existingInst.Host != null);
+
+                if (!hostChanged)
                 {
-                    var delta = loc - lp.Point;
-                    if (delta.GetLength() > 1e-6)
-                        ElementTransformUtils.MoveElement(_doc, existingInst.Id, delta);
+                    if (existingInst.GetTypeId() != symbol.Id)
+                        existingInst.ChangeTypeId(symbol.Id);
+
+                    if (level != null)
+                    {
+                        var lvlParam = existingInst.get_Parameter(BuiltInParameter.FAMILY_LEVEL_PARAM)
+                            ?? existingInst.get_Parameter(BuiltInParameter.SCHEDULE_LEVEL_PARAM);
+                        if (lvlParam != null && !lvlParam.IsReadOnly && existingInst.LevelId != level.Id)
+                            lvlParam.Set(level.Id);
+                    }
+
+                    if (existingInst.Location is LocationPoint lp)
+                    {
+                        var delta = loc - lp.Point;
+                        if (delta.GetLength() > 1e-6)
+                            ElementTransformUtils.MoveElement(_doc, existingInst.Id, delta);
+
+                        if (existingInst.Host == null)
+                        {
+                            double targetRad = rotDeg * Math.PI / 180.0;
+                            double currentRad = (existingInst.Location as LocationPoint)?.Rotation ?? lp.Rotation;
+                            double deltaRad = NormalizeAngleRad(targetRad - currentRad);
+                            if (Math.Abs(deltaRad) > 1e-6)
+                            {
+                                var curPt = (existingInst.Location as LocationPoint)?.Point ?? loc;
+                                var axis = Line.CreateBound(curPt, curPt + XYZ.BasisZ);
+                                ElementTransformUtils.RotateElement(_doc, existingInst.Id, axis, deltaRad);
+                            }
+                        }
+                    }
+
+                    if (desiredFacing != null || desiredHand != null)
+                        _doc.Regenerate();
+                    ApplyFacingAndHand(existingInst, desiredFacing, desiredHand);
+                    return new BimApplyItemResult { Element = existingInst, Action = "updated_in_place" };
                 }
-                return new BimApplyItemResult { Element = existingInst, Action = "updated_in_place" };
+
+                _doc.Delete(existingInst.Id);
+                recreated = true;
+            }
+            else if (existing?.Element != null)
+            {
+                _doc.Delete(existing.Element.Id);
+                recreated = true;
             }
 
             FamilyInstance created;
@@ -667,22 +1465,30 @@ namespace Bimpipe.RevitDaemon
             else
                 created = _doc.Create.NewFamilyInstance(loc, symbol, StructuralType.NonStructural);
 
-            if (Math.Abs(rotDeg) > 1e-6)
+            if (host == null && Math.Abs(rotDeg) > 1e-6)
             {
                 var axis = Line.CreateBound(loc, loc + XYZ.BasisZ);
                 ElementTransformUtils.RotateElement(_doc, created.Id, axis, rotDeg * Math.PI / 180.0);
             }
 
-            return new BimApplyItemResult { Element = created, Action = "created" };
+            if (desiredFacing != null || desiredHand != null)
+            {
+                _doc.Regenerate();
+                ApplyFacingAndHand(created, desiredFacing, desiredHand);
+            }
+
+            return new BimApplyItemResult { Element = created, Action = recreated ? "recreated" : "created" };
         }
 
         private BimApplyItemResult UpsertDirectShape(Dictionary<string, object> el, TrackRecord existing)
         {
+            var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
             var catName = JsonCodec.GetString(el, "category", "OST_GenericModel");
             if (!Enum.TryParse<BuiltInCategory>(catName, true, out var bic))
                 bic = BuiltInCategory.OST_GenericModel;
 
-            var geom = GeometryConverter.BuildDirectShapeGeometry(_doc, el, _ctx, _baseDir, _warnings, out bool usedFallback);
+            var matId = ResolveMaterialId(JsonCodec.GetString(el, "material"), syncKey);
+            var geom = GeometryConverter.BuildDirectShapeGeometry(_doc, el, _ctx, _baseDir, _warnings, out bool usedFallback, matId);
             var name = JsonCodec.GetString(el, "name") ?? JsonCodec.GetString(el, "sync_key", "BimpipeShape");
 
             DirectShape ds;
@@ -706,7 +1512,7 @@ namespace Bimpipe.RevitDaemon
                 ds.SetShape(geom);
                 ds.Name = name;
                 ds.ApplicationId = "archplusplus.bimpipe";
-                ds.ApplicationDataId = JsonCodec.GetString(el, "sync_key", string.Empty);
+                ds.ApplicationDataId = syncKey;
                 action = recreated ? "recreated" : "created";
             }
 
@@ -732,18 +1538,77 @@ namespace Bimpipe.RevitDaemon
                 }
             }
 
+            IList<object> subDivs = (el.TryGetValue("sub_divisions", out var sdObj) && sdObj is IList<object> sdList && sdList.Count > 0)
+                ? sdList
+                : null;
+
+            var levelId = level.Id;
+            var topoTypeId = topoType.Id;
+
             bool recreated = false;
             if (existing?.Element is Toposolid oldTopo)
             {
-                _doc.Delete(oldTopo.Id);
+                var topoId = oldTopo.Id;
+                var sketchId = oldTopo.SketchId;
+
+                if (subDivs == null && _txContext != null && sketchId != null && sketchId != ElementId.InvalidElementId)
+                {
+                    bool sketchOk = _txContext.RunOutsideTransaction(() =>
+                        TryUpdateSketchInPlace(_doc, sketchId, loops, syncKey, _warnings));
+
+                    if (sketchOk)
+                    {
+                        var updatedTopo = _doc.GetElement(topoId) as Toposolid;
+                        if (updatedTopo != null)
+                        {
+                            try
+                            {
+                                if (updatedTopo.GetTypeId() != topoTypeId)
+                                    updatedTopo.ChangeTypeId(topoTypeId);
+                                var lvlParam = updatedTopo.get_Parameter(BuiltInParameter.LEVEL_PARAM);
+                                if (lvlParam != null && !lvlParam.IsReadOnly && updatedTopo.LevelId != levelId)
+                                    lvlParam.Set(levelId);
+
+                                var sse = updatedTopo.GetSlabShapeEditor();
+                                if (sse != null)
+                                {
+                                    if (points.Count > 0)
+                                    {
+                                        sse.Enable();
+                                        sse.ResetSlabShape();
+                                        sse.AddPoints(points);
+                                    }
+                                    else if (sse.IsEnabled)
+                                    {
+                                        sse.ResetSlabShape();
+                                    }
+                                }
+
+                                return new BimApplyItemResult { Element = updatedTopo, Action = "updated_in_place" };
+                            }
+                            catch (Exception ex)
+                            {
+                                AddSketchWarning(_warnings, syncKey, $"Toposolid post-sketch update failed ({ex.Message}); falling back to recreate.");
+                            }
+                        }
+                    }
+                }
+
+                if (_doc.GetElement(topoId) != null)
+                    _doc.Delete(topoId);
+                recreated = true;
+            }
+            else if (existing?.Element != null)
+            {
+                _doc.Delete(existing.Element.Id);
                 recreated = true;
             }
 
             Toposolid created = points.Count > 0
-                ? Toposolid.Create(_doc, loops, points, topoType.Id, level.Id)
-                : Toposolid.Create(_doc, loops, topoType.Id, level.Id);
+                ? Toposolid.Create(_doc, loops, points, topoTypeId, levelId)
+                : Toposolid.Create(_doc, loops, topoTypeId, levelId);
 
-            if (el.TryGetValue("sub_divisions", out var sdObj) && sdObj is IList<object> subDivs && subDivs.Count > 0)
+            if (subDivs != null)
             {
                 _doc.Regenerate();
                 foreach (var sd in subDivs)
@@ -766,6 +1631,120 @@ namespace Bimpipe.RevitDaemon
                     }
                 }
             }
+
+            return new BimApplyItemResult { Element = created, Action = recreated ? "recreated" : "created" };
+        }
+
+        private BimApplyItemResult UpsertRoom(Dictionary<string, object> el, TrackRecord existing)
+        {
+            var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
+            var level = ResolveLevel(JsonCodec.GetString(el, "level"), syncKey);
+            var pt = ResolveSpatialLocation(el, "Room");
+            var name = JsonCodec.GetString(el, "name");
+            var number = JsonCodec.GetString(el, "number");
+
+            bool recreated = false;
+            if (existing?.Element is Room existingRoom)
+            {
+                if (existingRoom.LevelId == level.Id)
+                {
+                    if (existingRoom.Location is LocationPoint lp)
+                    {
+                        var delta = new XYZ(pt.X - lp.Point.X, pt.Y - lp.Point.Y, 0.0);
+                        if (delta.GetLength() > 1e-6)
+                            ElementTransformUtils.MoveElement(_doc, existingRoom.Id, delta);
+                    }
+                    if (!string.IsNullOrEmpty(name))
+                        existingRoom.Name = name;
+                    if (!string.IsNullOrEmpty(number))
+                        existingRoom.Number = number;
+                    return new BimApplyItemResult { Element = existingRoom, Action = "updated_in_place" };
+                }
+
+                _doc.Delete(existingRoom.Id);
+                recreated = true;
+            }
+            else if (existing?.Element != null)
+            {
+                _doc.Delete(existing.Element.Id);
+                recreated = true;
+            }
+
+            var created = _doc.Create.NewRoom(level, new UV(pt.X, pt.Y));
+            if (created == null)
+                throw new InvalidOperationException($"Revit returned null creating Room '{syncKey}' on level '{level.Name}'.");
+
+            if (!string.IsNullOrEmpty(name))
+                created.Name = name;
+            if (!string.IsNullOrEmpty(number))
+                created.Number = number;
+
+            return new BimApplyItemResult { Element = created, Action = recreated ? "recreated" : "created" };
+        }
+
+        private BimApplyItemResult UpsertArea(Dictionary<string, object> el, TrackRecord existing)
+        {
+            var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
+            var level = ResolveLevel(JsonCodec.GetString(el, "level"), syncKey);
+            var pt = ResolveSpatialLocation(el, "Area");
+            var name = JsonCodec.GetString(el, "name");
+            var number = JsonCodec.GetString(el, "number");
+
+            bool recreated = false;
+            if (existing?.Element is Area existingArea)
+            {
+                if (existingArea.LevelId == level.Id)
+                {
+                    if (existingArea.Location is LocationPoint lp)
+                    {
+                        var delta = new XYZ(pt.X - lp.Point.X, pt.Y - lp.Point.Y, 0.0);
+                        if (delta.GetLength() > 1e-6)
+                            ElementTransformUtils.MoveElement(_doc, existingArea.Id, delta);
+                    }
+                    if (!string.IsNullOrEmpty(name))
+                        existingArea.Name = name;
+                    if (!string.IsNullOrEmpty(number))
+                        existingArea.Number = number;
+                    return new BimApplyItemResult { Element = existingArea, Action = "updated_in_place" };
+                }
+
+                _doc.Delete(existingArea.Id);
+                recreated = true;
+            }
+            else if (existing?.Element != null)
+            {
+                _doc.Delete(existing.Element.Id);
+                recreated = true;
+            }
+
+            var areaPlan = new FilteredElementCollector(_doc)
+                .OfClass(typeof(ViewPlan))
+                .Cast<ViewPlan>()
+                .FirstOrDefault(v => !v.IsTemplate && v.ViewType == ViewType.AreaPlan && v.GenLevel != null && v.GenLevel.Id == level.Id);
+
+            if (areaPlan == null)
+            {
+                throw new BimpipeException(
+                    "MISSING_AREA_PLAN",
+                    $"No AreaPlan view exists on level '{level.Name}' to place area '{syncKey}'.",
+                    hint: $"Create an Area Plan view for level '{level.Name}' in Revit (Architecture -> Room & Area -> Area Plan) before applying kind='area' elements on this level.",
+                    retryable: false,
+                    syncKey: syncKey,
+                    field: "level",
+                    context: new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["level"] = level.Name
+                    });
+            }
+
+            var created = _doc.Create.NewArea(areaPlan, new UV(pt.X, pt.Y));
+            if (created == null)
+                throw new InvalidOperationException($"Revit returned null creating Area '{syncKey}' on AreaPlan '{areaPlan.Name}'.");
+
+            if (!string.IsNullOrEmpty(name))
+                created.Name = name;
+            if (!string.IsNullOrEmpty(number))
+                created.Number = number;
 
             return new BimApplyItemResult { Element = created, Action = recreated ? "recreated" : "created" };
         }
@@ -833,14 +1812,23 @@ namespace Bimpipe.RevitDaemon
                         }
 
                         var localCtx = _ctx.CreateLocalZeroOrigin();
-                        var geomObjs = GeometryConverter.BuildDirectShapeGeometry(famDoc, el, localCtx, _baseDir, _warnings, out usedFallback);
+                        string matName = JsonCodec.GetString(el, "material");
+                        ElementId famMatId = ResolveOrCreateFamilyMaterial(famDoc, matName, syncKey);
+
+                        var geomObjs = GeometryConverter.BuildDirectShapeGeometry(famDoc, el, localCtx, _baseDir, _warnings, out usedFallback, famMatId);
 
                         var nonSolids = new List<GeometryObject>();
                         foreach (var g in geomObjs)
                         {
                             if (g is Solid solid && solid.Volume > 1e-9)
                             {
-                                FreeFormElement.Create(famDoc, solid);
+                                var ffe = FreeFormElement.Create(famDoc, solid);
+                                if (ffe != null && famMatId != null && famMatId != ElementId.InvalidElementId)
+                                {
+                                    var matParam = ffe.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
+                                    if (matParam != null && !matParam.IsReadOnly)
+                                        matParam.Set(famMatId);
+                                }
                             }
                             else if (g != null)
                             {
@@ -969,6 +1957,109 @@ namespace Bimpipe.RevitDaemon
         {
             var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
 
+            if (el.TryGetValue("revit", out var revitObj) && revitObj is Dictionary<string, object> revitMap)
+            {
+                var worksetName = JsonCodec.GetString(revitMap, "workset");
+                if (!string.IsNullOrWhiteSpace(worksetName))
+                {
+                    if (_doc.IsWorkshared)
+                    {
+                        if (_worksetsByName.TryGetValue(worksetName.Trim(), out var ws))
+                        {
+                            var wsParam = elem.get_Parameter(BuiltInParameter.ELEM_PARTITION_PARAM);
+                            if (wsParam != null && !wsParam.IsReadOnly)
+                            {
+                                try { wsParam.Set(ws.Id.IntegerValue); }
+                                catch (Exception ex)
+                                {
+                                    _warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                    {
+                                        ["source"] = "workset_applier",
+                                        ["severity"] = "warning",
+                                        ["sync_key"] = syncKey,
+                                        ["message"] = $"Failed setting workset '{worksetName}': {ex.Message}"
+                                    });
+                                }
+                            }
+                        }
+                        else
+                        {
+                            _warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["source"] = "workset_applier",
+                                ["severity"] = "warning",
+                                ["sync_key"] = syncKey,
+                                ["message"] = $"User workset '{worksetName}' not found in workshared document."
+                            });
+                        }
+                    }
+                    else
+                    {
+                        _warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["source"] = "workset_applier",
+                            ["severity"] = "warning",
+                            ["sync_key"] = syncKey,
+                            ["message"] = $"Workset '{worksetName}' requested, but document is not workshared."
+                        });
+                    }
+                }
+
+                var phaseName = JsonCodec.GetString(revitMap, "phase");
+                if (!string.IsNullOrWhiteSpace(phaseName))
+                {
+                    if (_phasesByName.TryGetValue(phaseName.Trim(), out var phase))
+                    {
+                        var phParam = elem.get_Parameter(BuiltInParameter.PHASE_CREATED);
+                        if (phParam != null && !phParam.IsReadOnly)
+                        {
+                            try { phParam.Set(phase.Id); }
+                            catch (Exception ex)
+                            {
+                                _warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                {
+                                    ["source"] = "phase_applier",
+                                    ["severity"] = "warning",
+                                    ["sync_key"] = syncKey,
+                                    ["message"] = $"Failed setting phase '{phaseName}': {ex.Message}"
+                                });
+                            }
+                        }
+                    }
+                    else
+                    {
+                        _warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["source"] = "phase_applier",
+                            ["severity"] = "warning",
+                            ["sync_key"] = syncKey,
+                            ["message"] = $"Phase '{phaseName}' not found in document."
+                        });
+                    }
+                }
+            }
+
+            if (el.TryGetValue("type_parameters", out var tpObj) && tpObj is Dictionary<string, object> typeParamMap && typeParamMap.Count > 0)
+            {
+                var typeId = elem.GetTypeId();
+                var typeElem = (typeId != null && typeId != ElementId.InvalidElementId) ? _doc.GetElement(typeId) : null;
+                if (typeElem != null)
+                {
+                    foreach (var kv in typeParamMap)
+                        TrySetParameter(typeElem, kv.Key, kv.Value, syncKey);
+                }
+                else
+                {
+                    _warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["source"] = "parameter_applier",
+                        ["severity"] = "warning",
+                        ["sync_key"] = syncKey,
+                        ["message"] = $"Element {elem.Id.Value} has no ElementType; skipped type_parameters."
+                    });
+                }
+            }
+
             if (el.TryGetValue("parameters", out var pObj) && pObj is Dictionary<string, object> paramMap)
             {
                 foreach (var kv in paramMap)
@@ -1020,6 +2111,10 @@ namespace Bimpipe.RevitDaemon
                     param = elem.get_Parameter(BuiltInParameter.ALL_MODEL_MARK);
                 else if (name.Equals("Comments", StringComparison.OrdinalIgnoreCase))
                     param = elem.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS);
+                else if (name.Equals("Type Mark", StringComparison.OrdinalIgnoreCase))
+                    param = elem.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
+                else if (name.Equals("Type Comments", StringComparison.OrdinalIgnoreCase))
+                    param = elem.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_COMMENTS);
             }
 
             if (param == null || param.IsReadOnly)
@@ -1305,6 +2400,154 @@ namespace Bimpipe.RevitDaemon
             return a.GetEndPoint(0).DistanceTo(b.GetEndPoint(0)) < tol
                 && a.GetEndPoint(1).DistanceTo(b.GetEndPoint(1)) < tol
                 && a.Evaluate(0.5, true).DistanceTo(b.Evaluate(0.5, true)) < tol;
+        }
+
+        private ElementId ResolveMaterialId(string matName, string syncKey)
+        {
+            if (string.IsNullOrWhiteSpace(matName))
+                return ElementId.InvalidElementId;
+
+            if (_materialsByName.TryGetValue(matName.Trim(), out var mat))
+                return mat.Id;
+
+            _warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["source"] = "material_resolver",
+                ["severity"] = "warning",
+                ["sync_key"] = syncKey,
+                ["message"] = $"Material '{matName}' not found in document; using default material."
+            });
+            return ElementId.InvalidElementId;
+        }
+
+        private ElementId ResolveOrCreateFamilyMaterial(Document famDoc, string matName, string syncKey)
+        {
+            if (famDoc == null || string.IsNullOrWhiteSpace(matName))
+                return ElementId.InvalidElementId;
+
+            string trimmed = matName.Trim();
+            var existing = new FilteredElementCollector(famDoc)
+                .OfClass(typeof(Material))
+                .Cast<Material>()
+                .FirstOrDefault(m => string.Equals(m.Name, trimmed, StringComparison.OrdinalIgnoreCase));
+            if (existing != null)
+                return existing.Id;
+
+            try
+            {
+                var createdId = Material.Create(famDoc, trimmed);
+                if (createdId != null && createdId != ElementId.InvalidElementId &&
+                    _materialsByName.TryGetValue(trimmed, out var hostMat))
+                {
+                    var famMat = famDoc.GetElement(createdId) as Material;
+                    if (famMat != null)
+                    {
+                        try
+                        {
+                            if (hostMat.Color != null && hostMat.Color.IsValid)
+                                famMat.Color = hostMat.Color;
+                            famMat.Transparency = hostMat.Transparency;
+                        }
+                        catch { }
+                    }
+                }
+                return createdId ?? ElementId.InvalidElementId;
+            }
+            catch (Exception ex)
+            {
+                _warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "material_resolver",
+                    ["severity"] = "warning",
+                    ["sync_key"] = syncKey,
+                    ["message"] = $"Failed creating material '{trimmed}' in family document: {ex.Message}"
+                });
+                return ElementId.InvalidElementId;
+            }
+        }
+
+        private XYZ TryReadDirectionVector(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.TryGetValue(key, out var val) || !(val is IList<object> list) || list.Count != 3)
+                return null;
+            try
+            {
+                var vec = _ctx.ToRevitVector(list);
+                return vec.GetLength() > 1e-6 ? vec : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static void ApplyFacingAndHand(FamilyInstance inst, XYZ desiredFacing, XYZ desiredHand)
+        {
+            if (inst == null) return;
+
+            if (desiredFacing != null && inst.CanFlipFacing)
+            {
+                try
+                {
+                    var curFacing = inst.FacingOrientation;
+                    if (curFacing != null && curFacing.GetLength() > 1e-6 && curFacing.DotProduct(desiredFacing) < 0.0)
+                        inst.flipFacing();
+                }
+                catch { }
+            }
+
+            if (desiredHand != null && inst.CanFlipHand)
+            {
+                try
+                {
+                    var curHand = inst.HandOrientation;
+                    if (curHand != null && curHand.GetLength() > 1e-6 && curHand.DotProduct(desiredHand) < 0.0)
+                        inst.flipHand();
+                }
+                catch { }
+            }
+        }
+
+        private XYZ ResolveSpatialLocation(Dictionary<string, object> el, string kindLabel)
+        {
+            if (el.TryGetValue("location", out var locObj) && locObj is IList<object> locList && locList.Count == 3)
+                return _ctx.ToRevitXyz(locList);
+
+            if (el.TryGetValue("boundary", out var bndObj) && bndObj is IList<object> rawBoundary && rawBoundary.Count > 0)
+            {
+                var loop = GeometryConverter.ToRevitCurveLoop(rawBoundary, _ctx, _shortCurveTol);
+                double sumX = 0.0, sumY = 0.0, sumZ = 0.0;
+                int count = 0;
+                foreach (var c in loop)
+                {
+                    var p = c.GetEndPoint(0);
+                    sumX += p.X;
+                    sumY += p.Y;
+                    sumZ += p.Z;
+                    count++;
+                }
+                if (count > 0)
+                    return new XYZ(sumX / count, sumY / count, sumZ / count);
+            }
+
+            throw new ArgumentException($"{kindLabel} requires 'location' [x, y, z] (or 'boundary' curve loop).");
+        }
+
+        private static double? TryGetOptionalDouble(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.TryGetValue(key, out var val) || val == null)
+                return null;
+            try { return Convert.ToDouble(val); }
+            catch { return null; }
+        }
+
+        private static double NormalizeAngleRad(double rad)
+        {
+            double twoPi = 2.0 * Math.PI;
+            double a = rad % twoPi;
+            if (a > Math.PI) a -= twoPi;
+            if (a <= -Math.PI) a += twoPi;
+            return a;
         }
 
         private static double GetDouble(Dictionary<string, object> dict, string key, double fallback)
