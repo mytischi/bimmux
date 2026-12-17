@@ -31,15 +31,17 @@ jobs:
           path: cli/target/release/bimpipe.exe
 
   revit-daemon:
-    name: C# Revit Daemon (net48 + net8.0-windows)
+    name: C# Revit Daemon (Revit 2024/2025/2026)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
-      - name: Build Bimpipe.RevitDaemon (Release via Nice3point Revit API NuGet)
+      - name: Build Bimpipe.RevitDaemon (Revit 2024 net48 + Revit 2026 net8.0-windows via Nice3point NuGet)
         run: dotnet build revit-daemon/Bimpipe.RevitDaemon.csproj -c Release -p:UseNuGetRevitApi=true
+      - name: Build Bimpipe.RevitDaemon (explicit Revit 2025 net8.0-windows via Nice3point NuGet)
+        run: dotnet build revit-daemon/Bimpipe.RevitDaemon.csproj -c Release -p:UseNuGetRevitApi=true -p:RevitVersion=2025
       - name: Run C# headless xUnit tests
         run: dotnet test revit-daemon/tests/Bimpipe.RevitDaemon.Tests/Bimpipe.RevitDaemon.Tests.csproj -c Release -p:UseNuGetRevitApi=true --verbosity normal
 
@@ -53,8 +55,10 @@ jobs:
           python-version: "3.12"
       - name: Install test deps
         run: pip install pytest jsonschema pyyaml numpy shapely matplotlib trimesh mapbox-earcut
-      - name: Validate Scene/BIM IR v0.1 schema & examples
-        run: python tests/validate_schema.py
+      - name: Validate Scene/BIM IR v0.1 & v0.2 schemas, export preset & examples
+        run: |
+          python tests/validate_schema.py
+          python -c "import json, jsonschema, pathlib; [jsonschema.Draft202012Validator.check_schema(json.loads(pathlib.Path(p).read_text(encoding='utf-8'))) for p in ('schema/scene-ir.v0.1.json', 'schema/scene-ir.v0.2.json', 'schema/export-preset.v0.1.json')]"
       - name: Run Python headless pytest suite
         run: pytest tests/unit -v
       - name: Smoke test bimpipe-py, bimpipe-import (OBJ/STL/GLB) & bimpipe-mcp initialize/list

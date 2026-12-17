@@ -1,0 +1,364 @@
+{
+  "schema_version": "0.2",
+  "units": "mm",
+  "coord_system": {
+    "origin": "project_base",
+    "offset": [0, 0, 0],
+    "rotation_deg": 0
+  },
+  "source": {
+    "id": "example:mep-routing",
+    "tool": "bimpipe-py",
+    "generated_at": "2026-12-17T00:00:00Z"
+  },
+  "elements": [
+    {
+      "sync_key": "level/L01",
+      "kind": "level",
+      "name": "Level 1",
+      "elevation": 0
+    },
+    {
+      "sync_key": "level/L02",
+      "kind": "level",
+      "name": "Level 2",
+      "elevation": 3600
+    },
+    {
+      "sync_key": "struct/col/A1",
+      "kind": "column",
+      "name": "Column A1",
+      "level": "Level 1",
+      "top_level": "Level 2",
+      "base_point": [0, 0, 0],
+      "family_name": "Concrete-Rectangular-Column",
+      "type_name": "400 x 400mm",
+      "structural": true
+    },
+    {
+      "sync_key": "struct/col/B1",
+      "kind": "column",
+      "name": "Column B1",
+      "level": "Level 1",
+      "top_level": "Level 2",
+      "base_point": [6000, 0, 0],
+      "family_name": "Concrete-Rectangular-Column",
+      "type_name": "400 x 400mm",
+      "structural": true
+    },
+    {
+      "sync_key": "struct/col/A2",
+      "kind": "column",
+      "name": "Column A2",
+      "level": "Level 1",
+      "top_level": "Level 2",
+      "base_point": [0, 6000, 0],
+      "family_name": "Concrete-Rectangular-Column",
+      "type_name": "400 x 400mm",
+      "structural": true
+    },
+    {
+      "sync_key": "struct/col/B2",
+      "kind": "column",
+      "name": "Column B2",
+      "level": "Level 1",
+      "top_level": "Level 2",
+      "base_point": [6000, 6000, 0],
+      "family_name": "Concrete-Rectangular-Column",
+      "type_name": "400 x 400mm",
+      "structural": true
+    },
+    {
+      "sync_key": "struct/beam/B1",
+      "kind": "beam",
+      "name": "Beam South",
+      "level": "Level 2",
+      "curve": {
+        "type": "line",
+        "start": [0, 0, 3600],
+        "end": [6000, 0, 3600]
+      },
+      "family_name": "Concrete-Rectangular Beam",
+      "type_name": "300x450mm"
+    },
+    {
+      "sync_key": "struct/beam/B2",
+      "kind": "beam",
+      "name": "Beam North",
+      "level": "Level 2",
+      "curve": {
+        "type": "line",
+        "start": [0, 6000, 3600],
+        "end": [6000, 6000, 3600]
+      },
+      "family_name": "Concrete-Rectangular Beam",
+      "type_name": "300x450mm"
+    },
+    {
+      "sync_key": "struct/beam/B3",
+      "kind": "beam",
+      "name": "Beam East",
+      "level": "Level 2",
+      "curve": {
+        "type": "line",
+        "start": [6000, 200, 3600],
+        "end": [6000, 5800, 3600]
+      },
+      "family_name": "Concrete-Rectangular Beam",
+      "type_name": "300x450mm"
+    },
+    {
+      "sync_key": "mep/equip/ahu_01",
+      "kind": "mep_equipment",
+      "name": "AHU-01 Supply Air Handling Unit",
+      "level": "Level 1",
+      "location": [1500, 3000, 0],
+      "rotation_deg": 0,
+      "category": "OST_MechanicalEquipment",
+      "family_name": "AHU-Horizontal",
+      "type_name": "AHU-4000",
+      "system_type": "Supply Air",
+      "width_mm": 1200,
+      "depth_mm": 900,
+      "height_mm": 1600,
+      "connectors": [
+        {
+          "id": "supply_out",
+          "point": [2100, 3000, 1200],
+          "direction": [1, 0, 0],
+          "domain": "hvac",
+          "shape": "rectangular",
+          "width_mm": 400,
+          "height_mm": 250,
+          "flow_direction": "out",
+          "connected_to": "mep/duct/supply_riser_01"
+        },
+        {
+          "id": "chw_in",
+          "point": [1500, 2550, 800],
+          "direction": [0, -1, 0],
+          "domain": "piping",
+          "shape": "round",
+          "diameter_mm": 100,
+          "flow_direction": "in",
+          "connected_to": "mep/pipe/chw_riser_01"
+        }
+      ],
+      "parameters": {
+        "Mark": "AHU-01"
+      }
+    },
+    {
+      "sync_key": "mep/duct/supply_riser_01",
+      "kind": "duct",
+      "name": "Supply Air Riser",
+      "level": "Level 1",
+      "curve": {
+        "type": "line",
+        "start": [2100, 3000, 1200],
+        "end": [2100, 3000, 2900]
+      },
+      "shape": "rectangular",
+      "width_mm": 400,
+      "height_mm": 250,
+      "insulation_mm": 20,
+      "insulation_type": "Duct Wrap 20mm",
+      "system_type": "Supply Air",
+      "type_name": "Rectangular Duct - Mitered Elbows / Taps",
+      "connectors": [
+        {
+          "id": "start",
+          "point": [2100, 3000, 1200],
+          "direction": [0, 0, -1],
+          "domain": "hvac",
+          "shape": "rectangular",
+          "width_mm": 400,
+          "height_mm": 250,
+          "flow_direction": "in",
+          "connected_to": "mep/equip/ahu_01"
+        },
+        {
+          "id": "end",
+          "point": [2100, 3000, 2900],
+          "direction": [0, 0, 1],
+          "domain": "hvac",
+          "shape": "rectangular",
+          "width_mm": 400,
+          "height_mm": 250,
+          "flow_direction": "out",
+          "connected_to": "mep/duct/supply_trunk_01"
+        }
+      ]
+    },
+    {
+      "sync_key": "mep/duct/supply_trunk_01",
+      "kind": "duct",
+      "name": "Supply Air Main Trunk",
+      "level": "Level 1",
+      "curve": {
+        "type": "line",
+        "start": [2100, 3000, 2900],
+        "end": [5200, 3000, 2900]
+      },
+      "shape": "rectangular",
+      "width_mm": 400,
+      "height_mm": 250,
+      "insulation_mm": 20,
+      "insulation_type": "Duct Wrap 20mm",
+      "system_type": "Supply Air",
+      "type_name": "Rectangular Duct - Mitered Elbows / Taps",
+      "connectors": [
+        {
+          "id": "start",
+          "point": [2100, 3000, 2900],
+          "direction": [-1, 0, 0],
+          "domain": "hvac",
+          "shape": "rectangular",
+          "width_mm": 400,
+          "height_mm": 250,
+          "flow_direction": "in",
+          "connected_to": "mep/duct/supply_riser_01"
+        },
+        {
+          "id": "branch_tee",
+          "point": [3600, 3000, 2900],
+          "direction": [0, 1, 0],
+          "domain": "hvac",
+          "shape": "rectangular",
+          "width_mm": 300,
+          "height_mm": 200,
+          "flow_direction": "out",
+          "connected_to": "mep/duct/supply_branch_01"
+        }
+      ]
+    },
+    {
+      "sync_key": "mep/duct/supply_branch_01",
+      "kind": "duct",
+      "name": "Supply Air North Branch",
+      "level": "Level 1",
+      "curve": {
+        "type": "line",
+        "start": [3600, 3000, 2900],
+        "end": [3600, 5000, 2900]
+      },
+      "shape": "rectangular",
+      "width_mm": 300,
+      "height_mm": 200,
+      "insulation_mm": 20,
+      "insulation_type": "Duct Wrap 20mm",
+      "system_type": "Supply Air",
+      "type_name": "Rectangular Duct - Mitered Elbows / Taps",
+      "connectors": [
+        {
+          "id": "start",
+          "point": [3600, 3000, 2900],
+          "direction": [0, -1, 0],
+          "domain": "hvac",
+          "shape": "rectangular",
+          "width_mm": 300,
+          "height_mm": 200,
+          "flow_direction": "in",
+          "connected_to": "mep/duct/supply_trunk_01"
+        }
+      ]
+    },
+    {
+      "sync_key": "mep/pipe/chw_riser_01",
+      "kind": "pipe",
+      "name": "Chilled Water Riser",
+      "level": "Level 1",
+      "curve": {
+        "type": "line",
+        "start": [1500, 2550, 800],
+        "end": [1500, 2550, 2500]
+      },
+      "diameter_mm": 100,
+      "insulation_mm": 25,
+      "insulation_type": "Mineral Wool",
+      "system_type": "Hydronic Supply",
+      "type_name": "Standard",
+      "connectors": [
+        {
+          "id": "start",
+          "point": [1500, 2550, 800],
+          "direction": [0, 0, -1],
+          "domain": "piping",
+          "shape": "round",
+          "diameter_mm": 100,
+          "flow_direction": "out",
+          "connected_to": "mep/equip/ahu_01"
+        },
+        {
+          "id": "end",
+          "point": [1500, 2550, 2500],
+          "direction": [0, 0, 1],
+          "domain": "piping",
+          "shape": "round",
+          "diameter_mm": 100,
+          "flow_direction": "in",
+          "connected_to": "mep/pipe/chw_main_01"
+        }
+      ]
+    },
+    {
+      "sync_key": "mep/pipe/chw_main_01",
+      "kind": "pipe",
+      "name": "Chilled Water Main Run",
+      "level": "Level 1",
+      "curve": {
+        "type": "line",
+        "start": [1500, 2550, 2500],
+        "end": [5500, 2550, 2540]
+      },
+      "diameter_mm": 100,
+      "insulation_mm": 25,
+      "insulation_type": "Mineral Wool",
+      "slope": 0.01,
+      "system_type": "Hydronic Supply",
+      "type_name": "Standard",
+      "connectors": [
+        {
+          "id": "start",
+          "point": [1500, 2550, 2500],
+          "direction": [-1, 0, 0],
+          "domain": "piping",
+          "shape": "round",
+          "diameter_mm": 100,
+          "flow_direction": "out",
+          "connected_to": "mep/pipe/chw_riser_01"
+        }
+      ]
+    },
+    {
+      "sync_key": "mep/tray/power_01",
+      "kind": "cable_tray",
+      "name": "Main Power Cable Tray",
+      "level": "Level 1",
+      "curve": {
+        "type": "line",
+        "start": [1000, 1500, 2800],
+        "end": [5500, 1500, 2800]
+      },
+      "width_mm": 300,
+      "height_mm": 100,
+      "system_type": "Power",
+      "service_type": "Main Feeder",
+      "type_name": "Ladder Cable Tray"
+    },
+    {
+      "sync_key": "mep/conduit/fa_01",
+      "kind": "conduit",
+      "name": "Fire Alarm Conduit",
+      "level": "Level 1",
+      "curve": {
+        "type": "line",
+        "start": [1000, 1000, 2850],
+        "end": [5500, 1000, 2850]
+      },
+      "diameter_mm": 32,
+      "system_type": "Fire Alarm",
+      "type_name": "EMT"
+    }
+  ]
+}

@@ -37,6 +37,30 @@ pub fn build_export_params(opts: &ExportCliOpts<'_>) -> Result<Value, String> {
         Map::new()
     };
 
+    // Validate shared schema/export-preset.v0.1.json contract fields when present
+    if let Some(pv) = root.get("preset_version") {
+        let ver = pv
+            .as_str()
+            .ok_or_else(|| "Invalid 'preset_version': expected string '0.1'.".to_string())?;
+        if ver != "0.1" {
+            return Err(format!(
+                "Unsupported export preset_version '{}'; expected '0.1'.",
+                ver
+            ));
+        }
+    }
+    if let Some(prod) = root.get("producer") {
+        let p = prod
+            .as_str()
+            .ok_or_else(|| "Invalid 'producer': expected 'bimpipe' or 'bimplot'.".to_string())?;
+        if !p.eq_ignore_ascii_case("bimpipe") && !p.eq_ignore_ascii_case("bimplot") {
+            return Err(format!(
+                "Unsupported export preset producer '{}'; expected 'bimpipe' or 'bimplot'.",
+                p
+            ));
+        }
+    }
+
     // Output directory
     if let Some(out) = opts.out {
         let abs = abs_path_str(out);
@@ -54,7 +78,8 @@ pub fn build_export_params(opts: &ExportCliOpts<'_>) -> Result<Value, String> {
         return Err("Missing output directory: pass --out <dir> or set out_dir in --profile.".into());
     }
 
-    root.insert("dry_run".into(), Value::Bool(opts.plan));
+    let dry_run = opts.plan || root.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+    root.insert("dry_run".into(), Value::Bool(dry_run));
     if let Some(doc) = opts.expected_doc {
         root.insert("expected_doc".into(), Value::String(doc.to_string()));
     }
@@ -111,6 +136,14 @@ pub fn build_export_params(opts: &ExportCliOpts<'_>) -> Result<Value, String> {
 
     // formats
     let formats = ensure_object(&mut root, "formats");
+    // In export-preset.v0.1.json, format objects may omit "enabled" (meaning enabled by presence)
+    for fmt_key in ["pdf", "dwg", "img", "png", "csv", "ifc", "nwc", "dwf"] {
+        if let Some(obj) = formats.get_mut(fmt_key).and_then(Value::as_object_mut) {
+            if !obj.contains_key("enabled") {
+                obj.insert("enabled".into(), Value::Bool(true));
+            }
+        }
+    }
     let has_profile_formats = !formats.is_empty();
     let fmts_str = opts.formats.or(if !has_profile_formats { Some("pdf") } else { None });
     if let Some(raw_fmts) = fmts_str {
@@ -143,7 +176,11 @@ pub fn build_export_params(opts: &ExportCliOpts<'_>) -> Result<Value, String> {
                     let f = ensure_object(formats, "nwc");
                     f.insert("enabled".into(), Value::Bool(true));
                 }
-                other => return Err(format!("Unsupported export format '{}'. Expected: pdf, dwg, png, jpg, tiff, csv, ifc, nwc.", other)),
+                "dwf" => {
+                    let f = ensure_object(formats, "dwf");
+                    f.insert("enabled".into(), Value::Bool(true));
+                }
+                other => return Err(format!("Unsupported export format '{}'. Expected: pdf, dwg, png, jpg, tiff, csv, ifc, nwc, dwf.", other)),
             }
         }
     }
@@ -197,8 +234,17 @@ pub fn build_export_params(opts: &ExportCliOpts<'_>) -> Result<Value, String> {
         nwc.insert("view".into(), Value::String(nv.to_string()));
     }
 
-    // post
+    // Map shared export-preset.v0.1.json `package: { zip, manifest }` cleanly into Revit RPC `post`
+    let package_map = root
+        .get("package")
+        .and_then(Value::as_object)
+        .cloned();
     let post = ensure_object(&mut root, "post");
+    if let Some(pkg) = package_map {
+        for (k, v) in pkg {
+            post.entry(k).or_insert(v);
+        }
+    }
     if opts.zip {
         post.insert("zip".into(), Value::Bool(true));
     }
@@ -388,5 +434,81 @@ mod tests {
         assert_eq!(params["formats"]["img"]["enabled"], Value::Bool(true));
         assert_eq!(params["formats"]["img"]["format"], Value::String("png".into()));
         assert_eq!(params["select"]["where"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn parses_bimplot_export_preset_v01_and_maps_package_to_post() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bimpipe_bimplot_preset_{}.json",
+            std::process::id()
+        ));
+        let preset_json = json!({
+            "preset_version": "0.1",
+            "producer": "bimplot",
+            "name": "AR Release Pack",
+            "out_dir": "./release_out",
+            "dry_run": true,
+            "expected_doc": "TOWER_AR",
+            "select": {
+                "kind": "sheets",
+                "view_set": "Комплект АР",
+                "where": ["AppearsInSheetList=true"]
+            },
+            "naming": {
+                "pattern": "{Sheet Number}_{Sheet Name}",
+                "folder_by": "{Format}",
+                "translit": false
+            },
+            "formats": {
+                "pdf": { "combine": true, "color": "color" },
+                "dwg": { "enabled": true, "merged_views": true }
+            },
+            "package": {
+                "zip": true,
+                "manifest": false
+            }
+        });
+        fs::write(&tmp, serde_json::to_string_pretty(&preset_json).unwrap()).unwrap();
+
+        let opts = ExportCliOpts {
+            profile: Some(&tmp),
+            out: None,
+            plan: false,
+            kind: None,
+            view_set: None,
+            where_clauses: &[],
+            sort_by: None,
+            include_links: false,
+            formats: None,
+            combine: false,
+            combine_only: false,
+            combine_by: None,
+            naming: None,
+            folder_by: None,
+            translit: false,
+            dwg_setup: None,
+            no_merge_dwg: false,
+            keep_pcp: false,
+            color: None,
+            zip: false,
+            no_manifest: false,
+            ifc_view: None,
+            ifc_version: None,
+            nwc_view: None,
+            expected_doc: None,
+        };
+
+        let params = build_export_params(&opts).expect("bimplot preset should parse");
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(params["preset_version"], Value::String("0.1".into()));
+        assert_eq!(params["producer"], Value::String("bimplot".into()));
+        assert_eq!(params["dry_run"], Value::Bool(true));
+        assert_eq!(params["expected_doc"], Value::String("TOWER_AR".into()));
+        assert_eq!(params["formats"]["pdf"]["enabled"], Value::Bool(true));
+        assert_eq!(params["formats"]["pdf"]["combine"], Value::Bool(true));
+        assert_eq!(params["formats"]["dwg"]["enabled"], Value::Bool(true));
+        assert_eq!(params["post"]["zip"], Value::Bool(true));
+        assert_eq!(params["post"]["manifest"], Value::Bool(false));
     }
 }

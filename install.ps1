@@ -109,7 +109,7 @@ try {
     # 2. Copy payload into %LOCALAPPDATA%\bimpipe\app & bin
     Write-Host '[2/6] Installing bimpipe.exe and runtime scripts...' -ForegroundColor Yellow
     if ((Resolve-Path $StageDir).Path.TrimEnd('\') -ne (Resolve-Path $AppDir).Path.TrimEnd('\')) {
-        foreach ($folder in @('adapters', 'filters', 'ui', 'mcp', 'schema', 'skill', 'revit-daemon')) {
+        foreach ($folder in @('adapters', 'filters', 'ui', 'mcp', 'schema', 'skill', 'docs', 'revit-daemon')) {
             $srcF = Join-Path $StageDir $folder
             $dstF = Join-Path $AppDir $folder
             if (Test-Path $srcF) {
@@ -154,9 +154,71 @@ try {
         }
     }
 
-    # 4. Auto-detect and install Revit Daemon (Revit 2024 -> net48, Revit 2025/2026 -> net8.0-windows)
+    # 4. Auto-detect and install Revit Daemon (Revit 2024 -> net48, Revit 2025 -> revit2025|net8.0-windows, Revit 2026 -> net8.0-windows)
     if (-not $SkipRevit) {
         Write-Host '[3/6] Detecting Autodesk Revit installations...' -ForegroundColor Yellow
+
+        function Find-RevitInstallDir {
+            param([string]$Year)
+
+            $envYear = [Environment]::GetEnvironmentVariable("BIMPIPE_REVIT_${Year}_EXE")
+            if ($envYear -and (Test-Path $envYear)) {
+                return (Split-Path -Parent $envYear)
+            }
+
+            $regKeys = @(
+                "HKLM:\SOFTWARE\Autodesk\Revit\$Year",
+                "HKLM:\SOFTWARE\Autodesk\Revit\Autodesk Revit $Year"
+            )
+            foreach ($rk in $regKeys) {
+                if (Test-Path $rk) {
+                    $props = Get-ItemProperty -Path $rk -ErrorAction SilentlyContinue
+                    foreach ($propName in @('InstallLocation', 'Path')) {
+                        $val = if ($props) { $props.$propName } else { $null }
+                        if ($val) {
+                            $cands = @(
+                                (Join-Path $val 'Revit.exe'),
+                                (Join-Path (Join-Path $val "Revit $Year") 'Revit.exe')
+                            )
+                            foreach ($c in $cands) {
+                                if (Test-Path $c) { return (Split-Path -Parent $c) }
+                            }
+                        }
+                    }
+                }
+            }
+
+            $uninstRoot = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
+            if (Test-Path $uninstRoot) {
+                $needle = "Autodesk Revit $Year"
+                $entries = Get-ChildItem -Path $uninstRoot -ErrorAction SilentlyContinue |
+                    Get-ItemProperty -ErrorAction SilentlyContinue |
+                    Where-Object {
+                        $_.DisplayName -and (
+                            $_.DisplayName -eq $needle -or
+                            ($_.DisplayName -like "$needle *" -and $_.DisplayName -notmatch 'Update|Hotfix|SDK')
+                        )
+                    }
+                foreach ($entry in $entries) {
+                    if ($entry.InstallLocation) {
+                        $cands = @(
+                            (Join-Path $entry.InstallLocation 'Revit.exe'),
+                            (Join-Path (Join-Path $entry.InstallLocation "Revit $Year") 'Revit.exe')
+                        )
+                        foreach ($c in $cands) {
+                            if (Test-Path $c) { return (Split-Path -Parent $c) }
+                        }
+                    }
+                }
+            }
+
+            $pf = if ($env:ProgramFiles) { $env:ProgramFiles } else { 'C:\Program Files' }
+            $fallback = Join-Path $pf "Autodesk\Revit $Year"
+            if (Test-Path $fallback) { return $fallback }
+
+            return $null
+        }
+
         $revitMatrix = @(
             @{ Year = '2024'; Tfm = 'net48';          AddInId = '{8B7E1C4A-2024-4F9A-9D1C-6F3A8E2B0101}'; File = 'Bimpipe.R24.addin' },
             @{ Year = '2025'; Tfm = 'net8.0-windows'; AddInId = '{8B7E1C4A-2025-4F9A-9D1C-6F3A8E2B0103}'; File = 'Bimpipe.R25.addin' },
@@ -165,10 +227,21 @@ try {
         $revitInstalled = 0
         foreach ($rv in $revitMatrix) {
             $yr = $rv.Year
-            $progDir = "C:\Program Files\Autodesk\Revit $yr"
+            $progDir = Find-RevitInstallDir -Year $yr
             $addinsRoot = Join-Path $env:APPDATA "Autodesk\Revit\Addins\$yr"
-            if ((Test-Path $progDir) -or (Test-Path $addinsRoot)) {
-                $srcDll = Join-Path $AppDir ("revit-daemon\" + $rv.Tfm + '\Bimpipe.RevitDaemon.dll')
+            if ($progDir -or (Test-Path $addinsRoot)) {
+                $srcDll = ''
+                $dllLabel = $rv.Tfm
+                if ($yr -eq '2025') {
+                    $r25Dll = Join-Path $AppDir 'revit-daemon\revit2025\Bimpipe.RevitDaemon.dll'
+                    if (Test-Path $r25Dll) {
+                        $srcDll = $r25Dll
+                        $dllLabel = 'revit2025'
+                    }
+                }
+                if (-not $srcDll) {
+                    $srcDll = Join-Path $AppDir ("revit-daemon\" + $rv.Tfm + '\Bimpipe.RevitDaemon.dll')
+                }
                 if (-not (Test-Path $srcDll)) { continue }
                 $destSub = Join-Path $addinsRoot 'Bimpipe'
                 New-Item -ItemType Directory -Force -Path $destSub | Out-Null
@@ -199,9 +272,9 @@ try {
 "@
                 [System.IO.File]::WriteAllText($manifestPath, $manifest, [System.Text.UTF8Encoding]::new($false))
                 if ($revitStaged) {
-                    Write-Host "      Revit $yr daemon ($($rv.Tfm)) -> staged at $pendingDll"
+                    Write-Host "      Revit $yr daemon ($dllLabel) -> staged at $pendingDll"
                 } else {
-                    Write-Host "      Revit $yr daemon ($($rv.Tfm)) -> $destDll"
+                    Write-Host "      Revit $yr daemon ($dllLabel) -> $destDll"
                 }
                 $revitInstalled++
             }

@@ -97,7 +97,7 @@ fn build_launch_command(exe: &Path, file: Option<&str>) -> Command {
 }
 
 pub fn revit_exe_path(year: &str) -> PathBuf {
-    PathBuf::from(format!(r"C:\Program Files\Autodesk\Revit {}\Revit.exe", year))
+    crate::paths::revit_exe_path(year)
 }
 
 /// Launches Revit visibly inside the user's interactive Windows session via a temporary

@@ -12,7 +12,7 @@ description: >-
 
 # `bimpipe` — Agent-First UNIX BIM Pipeline Skill
 
-`bimpipe` connects 3D tools, engineering filters, and Autodesk Revit through composable UNIX CLIs and a neutral **Scene/BIM IR v0.1** JSON stream. Heavy geometry stays out-of-band on disk (`.3dm`, `.blend`, `.ifc`, `.obj`, `.stl`, `.glb`) — **never paste large vertex arrays into LLM messages**.
+`bimpipe` connects 3D tools, engineering filters, and Autodesk Revit through composable UNIX CLIs and a neutral **Scene/BIM IR v0.1 / v0.2** JSON stream (v0.2 adds native MEP primitives & connectors; shared offline geometry defaults live in `schema/geometry-defaults.json`). Heavy geometry stays out-of-band on disk (`.3dm`, `.blend`, `.ifc`, `.obj`, `.stl`, `.glb`) — **never paste large vertex arrays into LLM messages**.
 
 ---
 
@@ -43,15 +43,16 @@ description: >-
 ### Step A — Inspect the Revit Project Catalog (Real Levels & Types)
 ```powershell
 bimpipe --target 2024 --doc MyModel pull --catalog --out catalog.json
+bimpipe --target 2024 --doc MyModel pull --categories MEP --out mep.ir.json  # pull pipes, ducts, trays, conduits, equipment
 ```
 Always use real level and type names from `catalog.json` (or pass `--fallback-types` during concept massing).
 
-### Step B — Produce Scene/BIM IR v0.1 from Any 3D Source
+### Step B — Produce Scene/BIM IR v0.1 / v0.2 from Any 3D Source
 Follow the **Universal BIM-Ready CAD Modeling Contract** in [`docs/agent-cad-guideline.md`](../docs/agent-cad-guideline.md) across Rhino, Blender, SketchUp, CadQuery, and `bimpipe_py` (closed loops/solids, shared datum levels, flush joints, real catalog thicknesses, zero micro-segments or overlaps).
 
 | Source | Command | Notes |
 | --- | --- | --- |
-| **Python / `build123d` / `CadQuery`** | `python gen.py \| bimpipe ...` | `from bimpipe_py import Scene, rect_loop`; use `Scene.add_cad()` for OCCT/trimesh solids. |
+| **Python / `build123d` / `CadQuery`** | `python gen.py \| bimpipe ...` | `from bimpipe_py import Scene, rect_loop`; use `Scene.add_cad()` for OCCT/trimesh solids and `Scene.add_pipe()` / `add_duct()` / `add_cable_tray()` / `add_conduit()` / `add_mep_equipment()` / `route_mep_path()` for IR v0.2 MEP (auto-upgrades `schema_version` to `"0.2"`). |
 | **Rhino `.3dm` (headless)** | `bimpipe-rhino read model.3dm --map mapping.yaml` | No Rhino GUI required (`rhino3dm`). Auto-generate mapping via `bimpipe-rhino init-map`. |
 | **Live Rhino 8/9 (zero-click)** | `bimpipe-rhino live pull --map mapping.yaml` | Uses official `rhinocode.exe` CLI (no plugins). Reverse push: `bimpipe-rhino live push in.ir.json`. |
 | **Blender 4.x/5.x (headless)** | `bimpipe-blender read model.blend --level "Level 1"` | Reverse Revit context: `bimpipe pull \| bimpipe-blender write - --out ctx.blend`. |
@@ -75,7 +76,11 @@ s = Scene(
 )
 # Automatically blocks SHORT_SEGMENT (<5mm), UNCLOSED_LOOP, DUPLICATE_OVERLAP, and CLASH_3D (>15mm),
 # warns on FLOATING_ELEMENT, rolls back rejected elements, and excludes valid construction joints
-# (wall L/T-joints, beam end-bearings, hosted inserts, flush Z contacts).
+# (wall L/T-joints, beam end-bearings, hosted inserts, flush Z contacts, and MEP elbows/tees/nozzles).
+# Shared geometry fallbacks & thresholds come from schema/geometry-defaults.json (load_geometry_defaults()).
+
+# Obstacle-aware MEP routing (auto-drops under hanging beams / jogs laterally around columns):
+s.route_mep_path("mep/duct/supply", [(1000, 2000, 3150), (9000, 2000, 3150)], kind="duct", level="Level 1")
 ```
 For exact Rust triangle-mesh incremental verification of a generated patch against a frozen base model:
 ```powershell
@@ -129,6 +134,9 @@ bimpipe clash --set-a ar.ir.json --set-b kr.ir.json --clearance-mm 50 --bcf ar_v
 
 # Fast incremental clash check of a patch stream against a frozen base IR (excludes valid joints unless --no-joint-exclusions)
 python gen_patch.py | bimpipe clash --base frozen.ir.json --incremental - --fail-on-clash --json
+
+# UNIX filter pipeline: annotate colliding elements with RGB + write_parameters, emit BCF, and pass IR through to apply
+python gen_mep.py | bimpipe clash --filter --bcf out.bcf | bimpipe --target 2024 --doc MyModel apply --colors -
 ```
 
 ---
@@ -141,7 +149,7 @@ bimpipe --target 2024 --doc MyModel export --profile export.yaml --plan --json
 bimpipe --target 2024 --doc MyModel export --profile export.yaml --json
 ```
 Supports `pdf` (separate + `--combine` / `--combine-by`), `dwg` (auto `.pcp` cleanup), `png`/`jpg`/`tiff`, `csv` schedules, `ifc` (`IFC4`/`IFC2x3`), `nwc`, SHA-256 `release_manifest.json`, and `--zip`. Works even under `bimpipe guard lock`.
-For desktop GUI export or Excel-free native `XLSX`/`MD` schedules, write an open `export-preset.v1.yaml` to `%LOCALAPPDATA%\bimpipe\presets\` (or `<project>\.bimplot\presets\`) — `bimplot` hot-reloads it live and shares the same Named Pipe.
+For desktop GUI export or Excel-free native `XLSX`/`MD` schedules, share presets conforming to `schema/export-preset.v0.1.json` (e.g. `export-preset.v1.yaml` in `%LOCALAPPDATA%\bimpipe\presets\` or `<project>\.bimplot\presets\`) — `bimpipe export` and `bimplot` interoperate cleanly over the same schema and Named Pipe.
 
 ---
 

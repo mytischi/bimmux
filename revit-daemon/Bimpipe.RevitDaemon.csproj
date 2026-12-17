@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFrameworks>net48;net8.0-windows</TargetFrameworks>
+    <TargetFrameworks Condition="'$(RevitVersion)' != '2025'">net48;net8.0-windows</TargetFrameworks>
+    <TargetFrameworks Condition="'$(RevitVersion)' == '2025'">net8.0-windows</TargetFrameworks>
     <AssemblyName>Bimpipe.RevitDaemon</AssemblyName>
     <RootNamespace>Bimpipe.RevitDaemon</RootNamespace>
     <PlatformTarget>x64</PlatformTarget>
@@ -8,15 +9,23 @@
     <Nullable>disable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
     <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
-    <AppendTargetFrameworkToOutputPath>true</AppendTargetFrameworkToOutputPath>
+    <AppendTargetFrameworkToOutputPath Condition="'$(RevitVersion)' != '2025'">true</AppendTargetFrameworkToOutputPath>
+    <AppendTargetFrameworkToOutputPath Condition="'$(RevitVersion)' == '2025'">false</AppendTargetFrameworkToOutputPath>
+    <OutputPath Condition="'$(RevitVersion)' == '2025'">bin\$(Configuration)\revit2025\</OutputPath>
     <Version>0.2.0</Version>
     <UseNuGetRevitApi Condition="'$(UseNuGetRevitApi)' == ''">false</UseNuGetRevitApi>
-    <Revit2024Dir Condition="'$(Revit2024Dir)' == ''">C:\Program Files\Autodesk\Revit 2024</Revit2024Dir>
-    <Revit2025Dir Condition="'$(Revit2025Dir)' == ''">C:\Program Files\Autodesk\Revit 2025</Revit2025Dir>
-    <Revit2026Dir Condition="'$(Revit2026Dir)' == '' and Exists('C:\Program Files\Autodesk\Revit 2026\RevitAPI.dll')">C:\Program Files\Autodesk\Revit 2026</Revit2026Dir>
+
+    <AutodeskProgramFiles Condition="'$(AutodeskProgramFiles)' == '' and '$(ProgramW6432)' != ''">$(ProgramW6432)\Autodesk</AutodeskProgramFiles>
+    <AutodeskProgramFiles Condition="'$(AutodeskProgramFiles)' == ''">C:\Program Files\Autodesk</AutodeskProgramFiles>
+
+    <Revit2024Dir Condition="'$(Revit2024Dir)' == ''">$(AutodeskProgramFiles)\Revit 2024</Revit2024Dir>
+    <Revit2025Dir Condition="'$(Revit2025Dir)' == ''">$(AutodeskProgramFiles)\Revit 2025</Revit2025Dir>
+    <Revit2026Dir Condition="'$(Revit2026Dir)' == '' and Exists('$(AutodeskProgramFiles)\Revit 2026\RevitAPI.dll')">$(AutodeskProgramFiles)\Revit 2026</Revit2026Dir>
     <Revit2026Dir Condition="'$(Revit2026Dir)' == '' and Exists('$(Revit2025Dir)\RevitAPI.dll')">$(Revit2025Dir)</Revit2026Dir>
-    <Revit2026Dir Condition="'$(Revit2026Dir)' == ''">C:\Program Files\Autodesk\Revit 2026</Revit2026Dir>
+    <Revit2026Dir Condition="'$(Revit2026Dir)' == ''">$(AutodeskProgramFiles)\Revit 2026</Revit2026Dir>
+
     <HasLocalRevit2024 Condition="'$(UseNuGetRevitApi)' != 'true' and Exists('$(Revit2024Dir)\RevitAPI.dll')">true</HasLocalRevit2024>
+    <HasLocalRevit2025 Condition="'$(UseNuGetRevitApi)' != 'true' and Exists('$(Revit2025Dir)\RevitAPI.dll')">true</HasLocalRevit2025>
     <HasLocalRevit2026 Condition="'$(UseNuGetRevitApi)' != 'true' and Exists('$(Revit2026Dir)\RevitAPI.dll')">true</HasLocalRevit2026>
   </PropertyGroup>
 
@@ -24,7 +33,13 @@
     <DefineConstants>$(DefineConstants);REVIT2024</DefineConstants>
   </PropertyGroup>
 
-  <PropertyGroup Condition="'$(TargetFramework)' == 'net8.0-windows'">
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net8.0-windows' and '$(RevitVersion)' == '2025'">
+    <DefineConstants>$(DefineConstants);REVIT2025</DefineConstants>
+    <UseWPF>true</UseWPF>
+    <NoWarn>$(NoWarn);MSB3277</NoWarn>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net8.0-windows' and '$(RevitVersion)' != '2025'">
     <DefineConstants>$(DefineConstants);REVIT2026</DefineConstants>
     <UseWPF>true</UseWPF>
     <NoWarn>$(NoWarn);MSB3277</NoWarn>
@@ -60,8 +75,25 @@
     <PackageReference Include="Nice3point.Revit.Api.RevitAPIUI" Version="2024.3.60" PrivateAssets="all" ExcludeAssets="runtime" />
   </ItemGroup>
 
-  <!-- Revit 2025/2026 (.NET 8): use local Revit install if present, else Nice3point NuGet API references -->
-  <ItemGroup Condition="'$(TargetFramework)' == 'net8.0-windows' and '$(HasLocalRevit2026)' == 'true'">
+  <!-- Explicit Revit 2025 (.NET 8): use local Revit 2025 install if present, else Nice3point 2025 NuGet API references -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net8.0-windows' and '$(RevitVersion)' == '2025' and '$(HasLocalRevit2025)' == 'true'">
+    <Reference Include="RevitAPI">
+      <HintPath>$(Revit2025Dir)\RevitAPI.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="RevitAPIUI">
+      <HintPath>$(Revit2025Dir)\RevitAPIUI.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net8.0-windows' and '$(RevitVersion)' == '2025' and '$(HasLocalRevit2025)' != 'true'">
+    <PackageReference Include="Nice3point.Revit.Api.RevitAPI" Version="2025.4.0" PrivateAssets="all" ExcludeAssets="runtime" />
+    <PackageReference Include="Nice3point.Revit.Api.RevitAPIUI" Version="2025.4.0" PrivateAssets="all" ExcludeAssets="runtime" />
+  </ItemGroup>
+
+  <!-- Default Revit 2026 (.NET 8): use local Revit install if present, else Nice3point 2026 NuGet API references -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net8.0-windows' and '$(RevitVersion)' != '2025' and '$(HasLocalRevit2026)' == 'true'">
     <Reference Include="RevitAPI">
       <HintPath>$(Revit2026Dir)\RevitAPI.dll</HintPath>
       <Private>false</Private>
@@ -72,7 +104,7 @@
     </Reference>
   </ItemGroup>
 
-  <ItemGroup Condition="'$(TargetFramework)' == 'net8.0-windows' and '$(HasLocalRevit2026)' != 'true'">
+  <ItemGroup Condition="'$(TargetFramework)' == 'net8.0-windows' and '$(RevitVersion)' != '2025' and '$(HasLocalRevit2026)' != 'true'">
     <PackageReference Include="Nice3point.Revit.Api.RevitAPI" Version="2026.4.10" PrivateAssets="all" ExcludeAssets="runtime" />
     <PackageReference Include="Nice3point.Revit.Api.RevitAPIUI" Version="2026.4.10" PrivateAssets="all" ExcludeAssets="runtime" />
   </ItemGroup>

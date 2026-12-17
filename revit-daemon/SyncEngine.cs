@@ -3,14 +3,33 @@ using System.Collections.Generic;
 using System.Linq;
 using Autodesk.Revit.DB;
 using Autodesk.Revit.DB.Architecture;
+using Autodesk.Revit.DB.Electrical;
+using Autodesk.Revit.DB.Mechanical;
+using Autodesk.Revit.DB.Plumbing;
 
 namespace Bimpipe.RevitDaemon
 {
     /// <summary>
     /// Terraform-style plan / apply / pull engine backed by ExtensibleStorage Element Tracking.
+    /// Supports Scene/BIM IR v0.1 and v0.2 (native MEP primitives and topological connectors).
     /// </summary>
     internal static class SyncEngine
     {
+        private static readonly HashSet<string> SupportedSchemaVersions = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "0.1",
+            "0.2"
+        };
+
+        private static readonly HashSet<string> MepKinds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "pipe",
+            "duct",
+            "cable_tray",
+            "conduit",
+            "mep_equipment"
+        };
+
         private static readonly Dictionary<string, int> KindOrder = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
         {
             ["level"] = 10,
@@ -26,9 +45,107 @@ namespace Bimpipe.RevitDaemon
             ["component_family"] = 52,
             ["opening"] = 60,
             ["family_instance"] = 70,
+            ["pipe"] = 72,
+            ["duct"] = 72,
+            ["cable_tray"] = 72,
+            ["conduit"] = 72,
+            ["mep_equipment"] = 74,
             ["room"] = 80,
             ["area"] = 80
         };
+
+        internal static bool IsSupportedSchemaVersion(string version)
+        {
+            if (string.IsNullOrWhiteSpace(version)) return false;
+            return SupportedSchemaVersions.Contains(version.Trim());
+        }
+
+        internal static bool IsMepKind(string kind)
+        {
+            return !string.IsNullOrWhiteSpace(kind) && MepKinds.Contains(kind.Trim());
+        }
+
+        internal static HashSet<string> ExpandPullCategories(IEnumerable<string> rawCategories)
+        {
+            var cats = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (rawCategories != null)
+            {
+                foreach (var raw in rawCategories)
+                {
+                    var s = raw?.Trim();
+                    if (string.IsNullOrEmpty(s)) continue;
+                    if (string.Equals(s, "MEP", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cats.Add("Pipes");
+                        cats.Add("Ducts");
+                        cats.Add("CableTrays");
+                        cats.Add("Conduits");
+                        cats.Add("MepEquipment");
+                    }
+                    else if (string.Equals(s, "OST_PipeCurves", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cats.Add("Pipes");
+                    }
+                    else if (string.Equals(s, "OST_DuctCurves", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cats.Add("Ducts");
+                    }
+                    else if (string.Equals(s, "OST_CableTray", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cats.Add("CableTrays");
+                    }
+                    else if (string.Equals(s, "OST_Conduit", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cats.Add("Conduits");
+                    }
+                    else if (string.Equals(s, "OST_MechanicalEquipment", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(s, "OST_ElectricalEquipment", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(s, "OST_PlumbingFixtures", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(s, "MechanicalEquipment", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(s, "ElectricalEquipment", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(s, "PlumbingFixtures", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cats.Add("MepEquipment");
+                        cats.Add(s);
+                    }
+                    else
+                    {
+                        cats.Add(s);
+                    }
+                }
+            }
+
+            if (cats.Count == 0)
+            {
+                cats.UnionWith(new[]
+                {
+                    "Levels", "Grids", "Walls", "Floors", "Roofs", "Ceilings", "Toposolids",
+                    "Columns", "Beams", "Openings", "DirectShapes", "FamilyInstances", "Rooms", "Areas",
+                    "Pipes", "Ducts", "CableTrays", "Conduits"
+                });
+            }
+
+            return cats;
+        }
+
+        private static void ValidateSchemaVersion(Dictionary<string, object> ir)
+        {
+            var ver = JsonCodec.GetString(ir, "schema_version");
+            if (!string.IsNullOrWhiteSpace(ver) && !IsSupportedSchemaVersion(ver))
+            {
+                throw new BimpipeException(
+                    "INVALID_SCHEMA_VERSION",
+                    $"Unsupported schema_version '{ver}'; supported versions are '0.1' and '0.2'.",
+                    hint: "Set top-level \"schema_version\": \"0.1\" or \"0.2\".",
+                    retryable: false,
+                    field: "schema_version",
+                    context: new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["got"] = ver,
+                        ["supported"] = new List<object> { "0.1", "0.2" }
+                    });
+            }
+        }
 
         public static Dictionary<string, object> Plan(
             Document doc,
@@ -36,6 +153,7 @@ namespace Bimpipe.RevitDaemon
             bool prune,
             bool fallbackTypes)
         {
+            ValidateSchemaVersion(ir);
             var elements = ExtractElements(ir);
             var sourceObj = JsonCodec.GetObject(ir, "source");
             var sourceId = JsonCodec.GetString(sourceObj, "id", string.Empty) ?? string.Empty;
@@ -60,6 +178,10 @@ namespace Bimpipe.RevitDaemon
             var floorTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(FloorType)).Cast<FloorType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
             var ceilingTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(CeilingType)).Cast<CeilingType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
             var roofTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(RoofType)).Cast<RoofType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
+            var pipeTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(PipeType)).Cast<PipeType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
+            var ductTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(DuctType)).Cast<DuctType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
+            var cableTrayTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(CableTrayType)).Cast<CableTrayType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
+            var conduitTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(ConduitType)).Cast<ConduitType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
             var famSymbols = new FilteredElementCollector(doc).OfClass(typeof(FamilySymbol)).Cast<FamilySymbol>().ToList();
 
             var changes = new List<object>();
@@ -95,7 +217,15 @@ namespace Bimpipe.RevitDaemon
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "ceiling_type", ["requested"] = reqType });
                 else if (kind == "roof" && !string.IsNullOrEmpty(reqType) && !roofTypes.Contains(reqType))
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "roof_type", ["requested"] = reqType });
-                else if ((kind == "column" || kind == "beam" || kind == "family_instance") && !string.IsNullOrEmpty(reqType))
+                else if (kind == "pipe" && !string.IsNullOrEmpty(reqType) && !pipeTypes.Contains(reqType))
+                    missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "pipe_type", ["requested"] = reqType });
+                else if (kind == "duct" && !string.IsNullOrEmpty(reqType) && !ductTypes.Contains(reqType))
+                    missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "duct_type", ["requested"] = reqType });
+                else if (kind == "cable_tray" && !string.IsNullOrEmpty(reqType) && !cableTrayTypes.Contains(reqType))
+                    missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "cable_tray_type", ["requested"] = reqType });
+                else if (kind == "conduit" && !string.IsNullOrEmpty(reqType) && !conduitTypes.Contains(reqType))
+                    missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "conduit_type", ["requested"] = reqType });
+                else if ((kind == "column" || kind == "beam" || kind == "family_instance" || kind == "mep_equipment") && !string.IsNullOrEmpty(reqType))
                 {
                     bool found = famSymbols.Any(s =>
                         string.Equals(s.Name, reqType, StringComparison.OrdinalIgnoreCase) &&
@@ -219,6 +349,7 @@ namespace Bimpipe.RevitDaemon
             string baseDir,
             List<Dictionary<string, object>> warnings)
         {
+            ValidateSchemaVersion(ir);
             var elements = SortElementsTopologically(ExtractElements(ir));
             var sourceObj = JsonCodec.GetObject(ir, "source");
             var sourceId = JsonCodec.GetString(sourceObj, "id", "default") ?? "default";
@@ -228,11 +359,14 @@ namespace Bimpipe.RevitDaemon
 
             var results = new List<object>();
             var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+            var mepCurveIds = new List<ElementId>();
+            bool mepMutated = false;
+            int mepFittingsCreated = 0;
             int created = 0, updated = 0, recreated = 0, skipped = 0, deleted = 0, failed = 0;
 
             using (var txContext = new BatchTransactionContext(doc, "bimpipe apply (" + sourceId + ")", warnings))
             {
-                var builder = new BimBuilder(doc, ctx, fallbackTypes, baseDir, tracked, warnings, txContext);
+                var buildCtx = new BimBuildContext(doc, ctx, fallbackTypes, baseDir, tracked, warnings, txContext);
                 txContext.Start();
 
                 foreach (var el in elements)
@@ -266,6 +400,8 @@ namespace Bimpipe.RevitDaemon
 
                     if (isNoop)
                     {
+                        if (existing.Element is MEPCurve)
+                            mepCurveIds.Add(existing.Element.Id);
                         skipped++;
                         results.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                         {
@@ -289,9 +425,11 @@ namespace Bimpipe.RevitDaemon
 
                         if (isParamsOnlyUpdate)
                         {
-                            builder.ApplyParametersAndAnnotations(existing.Element, el, applyAnnotations, applyColors);
+                            BimBuilder.ApplyParametersAndAnnotations(buildCtx, existing.Element, el, applyAnnotations, applyColors);
                             ElementTracker.Write(existing.Element, syncKey, sourceId, hashes.Encoded);
                             existing.ContentHash = hashes.Encoded;
+                            if (existing.Element is MEPCurve)
+                                mepCurveIds.Add(existing.Element.Id);
                             updated++;
 
                             results.Add(new Dictionary<string, object>(StringComparer.Ordinal)
@@ -307,8 +445,15 @@ namespace Bimpipe.RevitDaemon
                         }
 
                         // Case C — Create or Full Upsert (including SketchEditScope in-place updates)
-                        var itemRes = builder.Upsert(el, existing, applyAnnotations, applyColors);
+                        var itemRes = BimBuilder.Upsert(buildCtx, el, existing, applyAnnotations, applyColors);
                         ElementTracker.Write(itemRes.Element, syncKey, sourceId, hashes.Encoded);
+
+                        if (IsMepKind(kind))
+                        {
+                            mepMutated = true;
+                            if (itemRes.Element is MEPCurve)
+                                mepCurveIds.Add(itemRes.Element.Id);
+                        }
 
                         if (itemRes.Action == "created") created++;
                         else if (itemRes.Action == "updated_in_place") updated++;
@@ -395,6 +540,16 @@ namespace Bimpipe.RevitDaemon
                     }
                 }
 
+                // Auto-connect MEP graph elbows/tees once per apply transaction when any MEP elements were created/updated
+                if (mepMutated && mepCurveIds.Count >= 2)
+                {
+                    mepFittingsCreated = BimBuilder.ConnectMepGraph(
+                        doc,
+                        mepCurveIds,
+                        MepTopologyMatcher.DefaultToleranceMm,
+                        warnings);
+                }
+
                 txContext.Complete();
             }
 
@@ -410,6 +565,7 @@ namespace Bimpipe.RevitDaemon
                     ["deleted"] = deleted,
                     ["skipped"] = skipped,
                     ["failed"] = failed,
+                    ["mep_fittings_created"] = mepFittingsCreated,
                     ["total"] = elements.Count
                 },
                 ["results"] = results
@@ -436,23 +592,16 @@ namespace Bimpipe.RevitDaemon
                 }
             }
 
-            var cats = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var rawCats = new List<string>();
             if (paramObj != null && paramObj.TryGetValue("categories", out var catObj) && catObj is IList<object> catList && catList.Count > 0)
             {
                 foreach (var c in catList)
                 {
                     var s = Convert.ToString(c)?.Trim();
-                    if (!string.IsNullOrEmpty(s)) cats.Add(s);
+                    if (!string.IsNullOrEmpty(s)) rawCats.Add(s);
                 }
             }
-            else
-            {
-                cats.UnionWith(new[]
-                {
-                    "Levels", "Grids", "Walls", "Floors", "Roofs", "Ceilings", "Toposolids",
-                    "Columns", "Beams", "Openings", "DirectShapes", "FamilyInstances", "Rooms", "Areas"
-                });
-            }
+            var cats = ExpandPullCategories(rawCats);
 
             var headerIr = new Dictionary<string, object>(StringComparer.Ordinal)
             {
@@ -461,8 +610,9 @@ namespace Bimpipe.RevitDaemon
             };
             var ctx = new CoordContext(doc, headerIr);
             var outElements = new List<object>();
+            bool pulledAnyMep = false;
 
-            PullFromDocument(doc, ctx, null, null, cats, trackedOnly, includeInserts, insertsAsInstances, extraParams, outElements);
+            PullFromDocument(doc, ctx, null, null, cats, trackedOnly, includeInserts, insertsAsInstances, extraParams, outElements, ref pulledAnyMep);
 
             int linksIncluded = 0;
             if (includeLinks)
@@ -479,14 +629,14 @@ namespace Bimpipe.RevitDaemon
                         ["link_instance_id"] = linkInst.Id.Value
                     };
                     // Linked elements are usually untracked in host ES, so always pull all requested categories from links
-                    PullFromDocument(linkDoc, ctx, xf, linkMeta, cats, trackedOnly: false, includeInserts: includeInserts, insertsAsInstances: insertsAsInstances, extraParams: extraParams, outElements: outElements);
+                    PullFromDocument(linkDoc, ctx, xf, linkMeta, cats, trackedOnly: false, includeInserts: includeInserts, insertsAsInstances: insertsAsInstances, extraParams: extraParams, outElements: outElements, ref pulledAnyMep);
                     linksIncluded++;
                 }
             }
 
             return new Dictionary<string, object>(StringComparer.Ordinal)
             {
-                ["schema_version"] = "0.1",
+                ["schema_version"] = pulledAnyMep ? "0.2" : "0.1",
                 ["units"] = units,
                 ["coord_system"] = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
@@ -519,7 +669,8 @@ namespace Bimpipe.RevitDaemon
             bool includeInserts,
             bool insertsAsInstances,
             IList<string> extraParams,
-            List<object> outElements)
+            List<object> outElements,
+            ref bool pulledAnyMep)
         {
             bool Want(string name) => cats.Contains("all") || cats.Contains(name);
             bool isLink = linkMeta != null;
@@ -530,6 +681,7 @@ namespace Bimpipe.RevitDaemon
 
             var elementSyncKeys = new Dictionary<long, string>();
             var emittedInsertElementIds = new HashSet<long>();
+            var emittedMepEquipmentIds = new HashSet<long>();
 
             Dictionary<string, object> Wrap(Element el, string kind, TrackRecord track, Dictionary<string, object> fields)
             {
@@ -860,11 +1012,241 @@ namespace Bimpipe.RevitDaemon
                 }
             }
 
+            if (Want("Pipes"))
+            {
+                foreach (Element el in new FilteredElementCollector(targetDoc).OfCategory(BuiltInCategory.OST_PipeCurves).WhereElementIsNotElementType())
+                {
+                    if (!(el is Pipe pipe)) continue;
+                    var track = ElementTracker.TryRead(pipe);
+                    if (trackedOnly && track == null) continue;
+                    if (!(pipe.Location is LocationCurve lc) || lc.Curve == null) continue;
+
+                    var lvl = pipe.ReferenceLevel ?? (targetDoc.GetElement(pipe.LevelId) as Level);
+                    var sysTypeId = pipe.get_Parameter(BuiltInParameter.RBS_PIPING_SYSTEM_TYPE_PARAM)?.AsElementId();
+                    var sysType = (sysTypeId != null && sysTypeId != ElementId.InvalidElementId) ? targetDoc.GetElement(sysTypeId) : null;
+                    double diamFt = pipe.get_Parameter(BuiltInParameter.RBS_PIPE_DIAMETER_PARAM)?.AsDouble() ?? 0.0;
+                    double slopeVal = pipe.get_Parameter(BuiltInParameter.RBS_PIPE_SLOPE)?.AsDouble() ?? 0.0;
+
+                    var fields = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["level"] = lvl?.Name ?? string.Empty,
+                        ["curve"] = BuildPulledLineCurve(lc.Curve, ctx, linkXf),
+                        ["type_name"] = pipe.PipeType?.Name ?? string.Empty
+                    };
+                    if (!string.IsNullOrEmpty(sysType?.Name))
+                        fields["system_type"] = sysType.Name;
+                    if (diamFt > 1e-6)
+                        fields["diameter_mm"] = Math.Round(UnitUtils.ConvertFromInternalUnits(diamFt, UnitTypeId.Millimeters), 2);
+                    if (Math.Abs(slopeVal) > 1e-6)
+                        fields["slope"] = Math.Round(slopeVal, 6);
+
+                    try
+                    {
+                        var insIds = PipeInsulation.GetInsulationIds(targetDoc, pipe.Id);
+                        if (insIds != null && insIds.Count > 0)
+                        {
+                            var ins = targetDoc.GetElement(insIds.First());
+                            double insFt = ins?.get_Parameter(BuiltInParameter.RBS_INSULATION_THICKNESS)?.AsDouble() ?? 0.0;
+                            if (insFt > 1e-6)
+                                fields["insulation_mm"] = Math.Round(UnitUtils.ConvertFromInternalUnits(insFt, UnitTypeId.Millimeters), 2);
+                        }
+                    }
+                    catch { }
+
+                    var conns = ExtractMepConnectors(pipe, pipe.ConnectorManager, ctx, linkXf, elementSyncKeys, isLink, linkSlug);
+                    if (conns.Count > 0)
+                        fields["connectors"] = conns;
+
+                    outElements.Add(Wrap(pipe, "pipe", track, fields));
+                    pulledAnyMep = true;
+                }
+            }
+
+            if (Want("Ducts"))
+            {
+                foreach (Element el in new FilteredElementCollector(targetDoc).OfCategory(BuiltInCategory.OST_DuctCurves).WhereElementIsNotElementType())
+                {
+                    if (!(el is Duct duct)) continue;
+                    var track = ElementTracker.TryRead(duct);
+                    if (trackedOnly && track == null) continue;
+                    if (!(duct.Location is LocationCurve lc) || lc.Curve == null) continue;
+
+                    var lvl = duct.ReferenceLevel ?? (targetDoc.GetElement(duct.LevelId) as Level);
+                    var sysTypeId = duct.get_Parameter(BuiltInParameter.RBS_DUCT_SYSTEM_TYPE_PARAM)?.AsElementId();
+                    var sysType = (sysTypeId != null && sysTypeId != ElementId.InvalidElementId) ? targetDoc.GetElement(sysTypeId) : null;
+                    string shapeStr = MapConnectorShape(duct.DuctType?.Shape) ?? "rectangular";
+                    double slopeVal = duct.get_Parameter(BuiltInParameter.RBS_DUCT_SLOPE)?.AsDouble() ?? 0.0;
+
+                    var fields = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["level"] = lvl?.Name ?? string.Empty,
+                        ["curve"] = BuildPulledLineCurve(lc.Curve, ctx, linkXf),
+                        ["type_name"] = duct.DuctType?.Name ?? string.Empty,
+                        ["shape"] = shapeStr
+                    };
+                    if (!string.IsNullOrEmpty(sysType?.Name))
+                        fields["system_type"] = sysType.Name;
+
+                    if (shapeStr == "round")
+                    {
+                        double diamFt = duct.get_Parameter(BuiltInParameter.RBS_CURVE_DIAMETER_PARAM)?.AsDouble() ?? 0.0;
+                        if (diamFt > 1e-6)
+                            fields["diameter_mm"] = Math.Round(UnitUtils.ConvertFromInternalUnits(diamFt, UnitTypeId.Millimeters), 2);
+                    }
+                    else
+                    {
+                        double widthFt = duct.get_Parameter(BuiltInParameter.RBS_CURVE_WIDTH_PARAM)?.AsDouble() ?? 0.0;
+                        double heightFt = duct.get_Parameter(BuiltInParameter.RBS_CURVE_HEIGHT_PARAM)?.AsDouble() ?? 0.0;
+                        if (widthFt > 1e-6)
+                            fields["width_mm"] = Math.Round(UnitUtils.ConvertFromInternalUnits(widthFt, UnitTypeId.Millimeters), 2);
+                        if (heightFt > 1e-6)
+                            fields["height_mm"] = Math.Round(UnitUtils.ConvertFromInternalUnits(heightFt, UnitTypeId.Millimeters), 2);
+                    }
+
+                    if (Math.Abs(slopeVal) > 1e-6)
+                        fields["slope"] = Math.Round(slopeVal, 6);
+
+                    try
+                    {
+                        var insIds = DuctInsulation.GetInsulationIds(targetDoc, duct.Id);
+                        if (insIds != null && insIds.Count > 0)
+                        {
+                            var ins = targetDoc.GetElement(insIds.First());
+                            double insFt = ins?.get_Parameter(BuiltInParameter.RBS_INSULATION_THICKNESS)?.AsDouble() ?? 0.0;
+                            if (insFt > 1e-6)
+                                fields["insulation_mm"] = Math.Round(UnitUtils.ConvertFromInternalUnits(insFt, UnitTypeId.Millimeters), 2);
+                        }
+                    }
+                    catch { }
+
+                    var conns = ExtractMepConnectors(duct, duct.ConnectorManager, ctx, linkXf, elementSyncKeys, isLink, linkSlug);
+                    if (conns.Count > 0)
+                        fields["connectors"] = conns;
+
+                    outElements.Add(Wrap(duct, "duct", track, fields));
+                    pulledAnyMep = true;
+                }
+            }
+
+            if (Want("CableTrays"))
+            {
+                foreach (Element el in new FilteredElementCollector(targetDoc).OfCategory(BuiltInCategory.OST_CableTray).WhereElementIsNotElementType())
+                {
+                    if (!(el is CableTray tray)) continue;
+                    var track = ElementTracker.TryRead(tray);
+                    if (trackedOnly && track == null) continue;
+                    if (!(tray.Location is LocationCurve lc) || lc.Curve == null) continue;
+
+                    var lvl = tray.ReferenceLevel ?? (targetDoc.GetElement(tray.LevelId) as Level);
+                    var trayType = targetDoc.GetElement(tray.GetTypeId()) as CableTrayType;
+                    double widthFt = tray.get_Parameter(BuiltInParameter.RBS_CABLETRAY_WIDTH_PARAM)?.AsDouble() ?? 0.0;
+                    double heightFt = tray.get_Parameter(BuiltInParameter.RBS_CABLETRAY_HEIGHT_PARAM)?.AsDouble() ?? 0.0;
+                    string svcType = tray.get_Parameter(BuiltInParameter.RBS_CTC_SERVICE_TYPE)?.AsString();
+
+                    var fields = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["level"] = lvl?.Name ?? string.Empty,
+                        ["curve"] = BuildPulledLineCurve(lc.Curve, ctx, linkXf),
+                        ["type_name"] = trayType?.Name ?? string.Empty
+                    };
+                    if (!string.IsNullOrEmpty(svcType))
+                    {
+                        fields["service_type"] = svcType;
+                        fields["system_type"] = svcType;
+                    }
+                    if (widthFt > 1e-6)
+                        fields["width_mm"] = Math.Round(UnitUtils.ConvertFromInternalUnits(widthFt, UnitTypeId.Millimeters), 2);
+                    if (heightFt > 1e-6)
+                        fields["height_mm"] = Math.Round(UnitUtils.ConvertFromInternalUnits(heightFt, UnitTypeId.Millimeters), 2);
+
+                    var conns = ExtractMepConnectors(tray, tray.ConnectorManager, ctx, linkXf, elementSyncKeys, isLink, linkSlug);
+                    if (conns.Count > 0)
+                        fields["connectors"] = conns;
+
+                    outElements.Add(Wrap(tray, "cable_tray", track, fields));
+                    pulledAnyMep = true;
+                }
+            }
+
+            if (Want("Conduits"))
+            {
+                foreach (Element el in new FilteredElementCollector(targetDoc).OfCategory(BuiltInCategory.OST_Conduit).WhereElementIsNotElementType())
+                {
+                    if (!(el is Conduit conduit)) continue;
+                    var track = ElementTracker.TryRead(conduit);
+                    if (trackedOnly && track == null) continue;
+                    if (!(conduit.Location is LocationCurve lc) || lc.Curve == null) continue;
+
+                    var lvl = conduit.ReferenceLevel ?? (targetDoc.GetElement(conduit.LevelId) as Level);
+                    var conduitType = targetDoc.GetElement(conduit.GetTypeId()) as ConduitType;
+                    double diamFt = conduit.get_Parameter(BuiltInParameter.RBS_CONDUIT_DIAMETER_PARAM)?.AsDouble() ?? 0.0;
+                    string svcType = conduit.get_Parameter(BuiltInParameter.RBS_CTC_SERVICE_TYPE)?.AsString();
+
+                    var fields = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["level"] = lvl?.Name ?? string.Empty,
+                        ["curve"] = BuildPulledLineCurve(lc.Curve, ctx, linkXf),
+                        ["type_name"] = conduitType?.Name ?? string.Empty
+                    };
+                    if (!string.IsNullOrEmpty(svcType))
+                        fields["system_type"] = svcType;
+                    if (diamFt > 1e-6)
+                        fields["diameter_mm"] = Math.Round(UnitUtils.ConvertFromInternalUnits(diamFt, UnitTypeId.Millimeters), 2);
+
+                    var conns = ExtractMepConnectors(conduit, conduit.ConnectorManager, ctx, linkXf, elementSyncKeys, isLink, linkSlug);
+                    if (conns.Count > 0)
+                        fields["connectors"] = conns;
+
+                    outElements.Add(Wrap(conduit, "conduit", track, fields));
+                    pulledAnyMep = true;
+                }
+            }
+
+            if (Want("MepEquipment"))
+            {
+                var mepEquipFilter = new ElementMulticategoryFilter(new[]
+                {
+                    BuiltInCategory.OST_MechanicalEquipment,
+                    BuiltInCategory.OST_ElectricalEquipment,
+                    BuiltInCategory.OST_PlumbingFixtures
+                });
+                foreach (FamilyInstance fi in new FilteredElementCollector(targetDoc).OfClass(typeof(FamilyInstance)).WherePasses(mepEquipFilter))
+                {
+                    var track = ElementTracker.TryRead(fi);
+                    if (trackedOnly && track == null) continue;
+                    if (!(fi.Location is LocationPoint lp)) continue;
+
+                    var lvl = targetDoc.GetElement(fi.LevelId) as Level;
+                    var fields = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["level"] = lvl?.Name ?? string.Empty,
+                        ["location"] = ctx.FromRevitXyz(XfPt(lp.Point)),
+                        ["rotation_deg"] = NormalizePullRotationDeg(lp.Rotation, ctx, linkXf),
+                        ["category"] = fi.Category != null ? ((BuiltInCategory)fi.Category.Id.Value).ToString() : "OST_MechanicalEquipment",
+                        ["family_name"] = fi.Symbol?.FamilyName ?? string.Empty,
+                        ["type_name"] = fi.Symbol?.Name ?? string.Empty
+                    };
+
+                    string sysName = fi.get_Parameter(BuiltInParameter.RBS_SYSTEM_NAME_PARAM)?.AsString();
+                    if (!string.IsNullOrEmpty(sysName))
+                        fields["system_type"] = sysName;
+
+                    var conns = ExtractMepConnectors(fi, fi.MEPModel?.ConnectorManager, ctx, linkXf, elementSyncKeys, isLink, linkSlug);
+                    if (conns.Count > 0)
+                        fields["connectors"] = conns;
+
+                    emittedMepEquipmentIds.Add(fi.Id.Value);
+                    outElements.Add(Wrap(fi, "mep_equipment", track, fields));
+                    pulledAnyMep = true;
+                }
+            }
+
             if (Want("FamilyInstances"))
             {
                 foreach (FamilyInstance fi in new FilteredElementCollector(targetDoc).OfClass(typeof(FamilyInstance)))
                 {
                     if (emittedInsertElementIds.Contains(fi.Id.Value)) continue;
+                    if (emittedMepEquipmentIds.Contains(fi.Id.Value)) continue;
 
                     var track = ElementTracker.TryRead(fi);
                     // Only pull generic/component family instances that aren't already exported as Columns/Beams
@@ -1285,11 +1667,162 @@ namespace Bimpipe.RevitDaemon
             else if (host is FootPrintRoof || host is RoofBase) hostKind = "roof";
             else if (host is Ceiling) hostKind = "ceiling";
             else if (host is Toposolid) hostKind = "toposolid";
+            else if (host is Pipe) hostKind = "pipe";
+            else if (host is Duct) hostKind = "duct";
+            else if (host is CableTray) hostKind = "cable_tray";
+            else if (host is Conduit) hostKind = "conduit";
             else hostKind = "element";
 
             return isLink
                 ? $"link/{linkSlug}/{hostKind}/{host.Id.Value}"
                 : $"revit/{hostKind}/{host.Id.Value}";
+        }
+
+        private static Dictionary<string, object> BuildPulledLineCurve(Curve c, CoordContext ctx, Transform linkXf)
+        {
+            if (linkXf != null && !linkXf.IsIdentity)
+                c = c.CreateTransformed(linkXf);
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["type"] = "line",
+                ["start"] = ctx.FromRevitXyz(c.GetEndPoint(0)),
+                ["end"] = ctx.FromRevitXyz(c.GetEndPoint(1))
+            };
+        }
+
+        private static string MapConnectorShape(ConnectorProfileType? profile)
+        {
+            if (!profile.HasValue) return null;
+            switch (profile.Value)
+            {
+                case ConnectorProfileType.Round: return "round";
+                case ConnectorProfileType.Rectangular: return "rectangular";
+                case ConnectorProfileType.Oval: return "oval";
+                default: return null;
+            }
+        }
+
+        private static string MapConnectorDomain(Element owner, Domain domain)
+        {
+            if (owner is CableTray) return "cable_tray";
+            if (owner is Conduit) return "conduit";
+            switch (domain)
+            {
+                case Domain.DomainHvac: return "hvac";
+                case Domain.DomainPiping: return "piping";
+                case Domain.DomainElectrical: return "electrical";
+                case Domain.DomainCableTrayConduit: return "cable_tray";
+                default: return "other";
+            }
+        }
+
+        private static List<object> ExtractMepConnectors(
+            Element owner,
+            ConnectorManager cm,
+            CoordContext ctx,
+            Transform linkXf,
+            Dictionary<long, string> elementSyncKeys,
+            bool isLink,
+            string linkSlug)
+        {
+            var result = new List<object>();
+            if (cm == null || cm.Connectors == null)
+                return result;
+
+            int idx = 0;
+            foreach (Connector conn in cm.Connectors)
+            {
+                if (conn == null) continue;
+                idx++;
+
+                XYZ origin;
+                try { origin = conn.Origin; }
+                catch { continue; }
+
+                if (linkXf != null && !linkXf.IsIdentity)
+                    origin = linkXf.OfPoint(origin);
+
+                var entry = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["id"] = $"c{idx}",
+                    ["point"] = ctx.FromRevitXyz(origin),
+                    ["domain"] = MapConnectorDomain(owner, conn.Domain)
+                };
+
+                try
+                {
+                    var basisZ = conn.CoordinateSystem?.BasisZ;
+                    if (basisZ != null)
+                    {
+                        if (linkXf != null && !linkXf.IsIdentity)
+                            basisZ = linkXf.OfVector(basisZ);
+                        var dirList = ctx.FromRevitVector(basisZ);
+                        if (dirList != null)
+                            entry["direction"] = dirList;
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    var shape = conn.Shape;
+                    string shapeStr = MapConnectorShape(shape);
+                    if (!string.IsNullOrEmpty(shapeStr))
+                        entry["shape"] = shapeStr;
+
+                    if (shape == ConnectorProfileType.Round)
+                    {
+                        double diamMm = Math.Round(UnitUtils.ConvertFromInternalUnits(conn.Radius * 2.0, UnitTypeId.Millimeters), 2);
+                        if (diamMm > 0.0)
+                            entry["diameter_mm"] = diamMm;
+                    }
+                    else if (shape == ConnectorProfileType.Rectangular || shape == ConnectorProfileType.Oval)
+                    {
+                        double wMm = Math.Round(UnitUtils.ConvertFromInternalUnits(conn.Width, UnitTypeId.Millimeters), 2);
+                        double hMm = Math.Round(UnitUtils.ConvertFromInternalUnits(conn.Height, UnitTypeId.Millimeters), 2);
+                        if (wMm > 0.0) entry["width_mm"] = wMm;
+                        if (hMm > 0.0) entry["height_mm"] = hMm;
+                    }
+                }
+                catch { }
+
+                if (conn.Domain == Domain.DomainHvac || conn.Domain == Domain.DomainPiping)
+                {
+                    try
+                    {
+                        switch (conn.Direction)
+                        {
+                            case FlowDirectionType.In: entry["flow_direction"] = "in"; break;
+                            case FlowDirectionType.Out: entry["flow_direction"] = "out"; break;
+                            case FlowDirectionType.Bidirectional: entry["flow_direction"] = "bidirectional"; break;
+                        }
+                    }
+                    catch { }
+                }
+
+                try
+                {
+                    if (conn.IsConnected && conn.AllRefs != null)
+                    {
+                        foreach (Connector peer in conn.AllRefs)
+                        {
+                            if (peer?.Owner == null || peer.Owner.Id == owner.Id) continue;
+                            if (peer.ConnectorType == ConnectorType.Logical) continue;
+                            var peerKey = ResolvePulledHostSyncKey(peer.Owner, elementSyncKeys, isLink, linkSlug);
+                            if (!string.IsNullOrEmpty(peerKey))
+                            {
+                                entry["connected_to"] = peerKey;
+                                break;
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                result.Add(entry);
+            }
+
+            return result;
         }
 
         private static (List<object> outer, List<object> openings) ExtractSketchLoops(Document doc, ElementId sketchId, CoordContext ctx, Transform linkXf = null)

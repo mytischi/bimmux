@@ -1,4 +1,4 @@
-"""bimpipe-py: Thin Python / CadQuery / build123d parametric SDK for Scene/BIM IR v0.1."""
+"""bimpipe-py: Thin Python / CadQuery / build123d parametric SDK for Scene/BIM IR v0.1 / v0.2."""
 
 from .scene import (
     GuardrailError,
@@ -9,6 +9,8 @@ from .scene import (
     box_mesh,
     extract_mesh,
     line,
+    load_geometry_defaults,
+    mep_connector,
     nurbs,
     poly_loop,
     rect_loop,
@@ -24,9 +26,11 @@ __all__ = [
     "box_mesh",
     "extract_mesh",
     "line",
+    "load_geometry_defaults",
+    "mep_connector",
     "nurbs",
     "poly_loop",
     "rect_loop",
     "sanitize_sync_key",
 ]
-__version__ = "0.1.0"
+__version__ = "0.2.0"

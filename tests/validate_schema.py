@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate bimpipe Scene/BIM IR v0.1 JSON Schema, examples, and sync_key invariants."""
+"""Validate bimpipe Scene/BIM IR v0.1 & v0.2 JSON Schemas, examples, auxiliary schemas, and sync_key invariants."""
 
 from __future__ import annotations
 
@@ -12,7 +12,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = ROOT / "schema" / "scene-ir.v0.1.json"
+SCHEMA_V02_PATH = ROOT / "schema" / "scene-ir.v0.2.json"
+GEOMETRY_DEFAULTS_PATH = ROOT / "schema" / "geometry-defaults.json"
+EXPORT_PRESET_SCHEMA_PATH = ROOT / "schema" / "export-preset.v0.1.json"
 EXAMPLES_DIR = ROOT / "schema" / "examples"
+ROOT_EXAMPLES_DIR = ROOT / "examples"
 
 EXCLUDED_HASH_KEYS = {"revit", "layer", "extensions", "annotations", "content_hash"}
 EXCLUDED_GEOM_HASH_KEYS = EXCLUDED_HASH_KEYS | {"parameters"}
@@ -144,50 +148,104 @@ def main() -> int:
     verify_canonical_hash_golden_vector()
     print(f"OK   [golden_hash_vector] full={GOLDEN_EXPECTED_FULL_HASH[:16]}... geom={GOLDEN_EXPECTED_GEOM_HASH[:12]}... meta={GOLDEN_EXPECTED_META_HASH[:12]}...")
 
-    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
-    print(f"Loaded schema: {SCHEMA_PATH.name} ($id={schema.get('$id')})")
+    schema_v01 = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    schema_v02 = json.loads(SCHEMA_V02_PATH.read_text(encoding="utf-8"))
+    export_preset_schema = json.loads(EXPORT_PRESET_SCHEMA_PATH.read_text(encoding="utf-8"))
+    geom_defaults = json.loads(GEOMETRY_DEFAULTS_PATH.read_text(encoding="utf-8"))
+
+    print(f"Loaded schema: {SCHEMA_PATH.name} ($id={schema_v01.get('$id')})")
+    print(f"Loaded schema: {SCHEMA_V02_PATH.name} ($id={schema_v02.get('$id')})")
+    print(f"Loaded schema: {EXPORT_PRESET_SCHEMA_PATH.name} ($id={export_preset_schema.get('$id')})")
+
+    # Verify geometry-defaults.json structure & required keys
+    required_geom_keys = (
+        "wall_thickness_mm",
+        "floor_thickness_mm",
+        "roof_thickness_mm",
+        "ceiling_thickness_mm",
+        "column_width_mm",
+        "column_depth_mm",
+        "beam_width_mm",
+        "beam_height_mm",
+        "pipe_diameter_mm",
+        "duct_width_mm",
+        "duct_height_mm",
+        "duct_diameter_mm",
+        "cable_tray_width_mm",
+        "cable_tray_height_mm",
+        "conduit_diameter_mm",
+        "mep_equipment_size_mm",
+        "short_segment_min_mm",
+        "loop_closure_max_gap_mm",
+        "hard_clash_error_penetration_mm",
+        "flush_z_tolerance_mm",
+        "mep_node_connect_tolerance_mm",
+    )
+    assert isinstance(geom_defaults, dict), "geometry-defaults.json must be a JSON object"
+    missing_geom = [k for k in required_geom_keys if k not in geom_defaults]
+    assert not missing_geom, f"geometry-defaults.json missing required keys: {missing_geom}"
+    assert isinstance(geom_defaults["mep_equipment_size_mm"], list) and len(geom_defaults["mep_equipment_size_mm"]) == 3
+    print(f"OK   [{GEOMETRY_DEFAULTS_PATH.name}] {len(geom_defaults)} keys verified")
 
     try:
         import jsonschema  # type: ignore
         validator_cls = jsonschema.Draft202012Validator
-        validator_cls.check_schema(schema)
-        validator = validator_cls(schema)
+        validator_cls.check_schema(schema_v01)
+        validator_cls.check_schema(schema_v02)
+        validator_cls.check_schema(export_preset_schema)
+        validator_v01 = validator_cls(schema_v01)
+        validator_v02 = validator_cls(schema_v02)
         has_jsonschema = True
-        print("Using jsonschema Draft202012Validator")
+        print("Using jsonschema Draft202012Validator (v0.1, v0.2, export-preset.v0.1)")
     except ImportError:
-        validator = None
+        validator_v01 = None
+        validator_v02 = None
         has_jsonschema = False
         print("WARN: 'jsonschema' package not installed; running built-in structural validation")
 
-    examples = sorted(EXAMPLES_DIR.glob("*.ir.json"))
+    examples: list[Path] = sorted(EXAMPLES_DIR.glob("*.ir.json"))
+    if ROOT_EXAMPLES_DIR.is_dir():
+        examples.extend(sorted(ROOT_EXAMPLES_DIR.glob("*.ir.json")))
     if not examples:
         print("ERROR: No *.ir.json examples found", file=sys.stderr)
         return 1
 
     errors = 0
     for path in examples:
+        rel_label = str(path.relative_to(ROOT)).replace("\\", "/")
         doc = json.loads(path.read_text(encoding="utf-8"))
-        if validator is not None:
-            errs = sorted(validator.iter_errors(doc), key=lambda e: list(e.path))
-            for err in errs:
-                print(f"FAIL [{path.name}] {list(err.path)}: {err.message}", file=sys.stderr)
+        ver = doc.get("schema_version")
+        if ver not in ("0.1", "0.2"):
+            print(f"FAIL [{rel_label}] bad schema_version: {ver!r}", file=sys.stderr)
+            errors += 1
+
+        if validator_v01 is not None and validator_v02 is not None:
+            if ver == "0.1":
+                errs_v01 = sorted(validator_v01.iter_errors(doc), key=lambda e: list(e.path))
+                for err in errs_v01:
+                    print(f"FAIL [{rel_label} @ v0.1] {list(err.path)}: {err.message}", file=sys.stderr)
+                    errors += 1
+            errs_v02 = sorted(validator_v02.iter_errors(doc), key=lambda e: list(e.path))
+            for err in errs_v02:
+                print(f"FAIL [{rel_label} @ v0.2] {list(err.path)}: {err.message}", file=sys.stderr)
                 errors += 1
         else:
-            assert doc.get("schema_version") == "0.1", f"{path.name}: bad schema_version"
-            assert doc.get("units") in ("mm", "m"), f"{path.name}: bad units"
-            assert isinstance(doc.get("elements"), list) and doc["elements"], f"{path.name}: empty elements"
+            assert ver in ("0.1", "0.2"), f"{rel_label}: bad schema_version"
+            assert doc.get("units") in ("mm", "m"), f"{rel_label}: bad units"
+            assert isinstance(doc.get("elements"), list) and doc["elements"], f"{rel_label}: empty elements"
 
         seen_keys: set[str] = set()
         for el in doc["elements"]:
             key = el["sync_key"]
             if key in seen_keys:
-                print(f"FAIL [{path.name}] duplicate sync_key: {key}", file=sys.stderr)
+                print(f"FAIL [{rel_label}] duplicate sync_key: {key}", file=sys.stderr)
                 errors += 1
             seen_keys.add(key)
             h = canonical_element_hash(el)
             assert len(h) == 64
 
-        print(f"OK   [{path.name}] {len(doc['elements'])} elements, unique sync_keys verified")
+        checked_schemas = "v0.1+v0.2" if ver == "0.1" else "v0.2"
+        print(f"OK   [{rel_label}] ({checked_schemas}) {len(doc['elements'])} elements, unique sync_keys verified")
 
     if errors:
         print(f"\nValidation FAILED ({errors} errors)", file=sys.stderr)

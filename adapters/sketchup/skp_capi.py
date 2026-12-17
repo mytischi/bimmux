@@ -25,6 +25,11 @@ import re
 from pathlib import Path
 from typing import Any
 
+try:
+    import winreg  # type: ignore[import-not-found]
+except ImportError:  # Linux / macOS CI
+    winreg = None  # type: ignore[assignment]
+
 INCH_TO_MM = 25.4
 MM_TO_INCH = 1.0 / 25.4
 
@@ -55,54 +60,285 @@ class SUTransformation(ctypes.Structure):
 # ---------------------------------------------------------------------------
 
 
+def _program_files_roots() -> list[Path]:
+    roots: list[Path] = []
+    pf = os.environ.get("ProgramFiles")
+    if pf:
+        roots.append(Path(pf))
+    pf64 = os.environ.get("ProgramW6432")
+    if pf64 and (not pf or "(x86)" in pf.lower()):
+        p64 = Path(pf64)
+        if p64 not in roots:
+            roots.append(p64)
+    return roots
+
+
+def _clean_reg_path(raw: Any) -> Path | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if s.startswith('"'):
+        end_q = s.find('"', 1)
+        if end_q > 1:
+            s = s[1:end_q]
+    s = s.strip().strip('"').strip("'")
+    if "," in s and not Path(s).exists():
+        s = s.split(",", 1)[0].strip().strip('"')
+    return Path(s) if s else None
+
+
+def _close_reg_key(key: Any) -> None:
+    if key is None:
+        return
+    close_fn = getattr(key, "Close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
+def _reg_query_str(key: Any, name: str) -> str | None:
+    try:
+        res = winreg.QueryValueEx(key, name)
+        val = res[0] if isinstance(res, tuple) else res
+        return val if isinstance(val, str) else None
+    except OSError:
+        return None
+
+
+def _reg_enum_subkeys(key: Any) -> list[str]:
+    names: list[str] = []
+    idx = 0
+    while True:
+        try:
+            names.append(winreg.EnumKey(key, idx))
+            idx += 1
+        except OSError:
+            break
+    return names
+
+
+def _resolve_sketchup_pair(hint: Path) -> tuple[Path | None, Path | None]:
+    """Derive (SketchUp.exe, SketchUpAPI.dll) from a discovered file or install directory."""
+    exe: Path | None = None
+    dll: Path | None = None
+
+    if hint.is_file():
+        low = hint.name.lower()
+        if low == "sketchupapi.dll":
+            dll = hint
+            for cand in (hint.parent / "SketchUp.exe", hint.parent.parent / "SketchUp.exe"):
+                if cand.is_file():
+                    exe = cand
+                    break
+        elif low == "sketchup.exe":
+            exe = hint
+            for cand in (hint.parent / "SketchUpAPI.dll", hint.parent / "SketchUp" / "SketchUpAPI.dll"):
+                if cand.is_file():
+                    dll = cand
+                    break
+        return exe, dll
+
+    if hint.is_dir():
+        for cand in (hint / "SketchUp" / "SketchUpAPI.dll", hint / "SketchUpAPI.dll"):
+            if cand.is_file():
+                dll = cand
+                break
+        for cand in (hint / "SketchUp" / "SketchUp.exe", hint / "SketchUp.exe"):
+            if cand.is_file():
+                exe = cand
+                break
+    return exe, dll
+
+
+def _discover_sketchup_from_registry() -> list[tuple[Path | None, Path | None]]:
+    """Query Windows Registry (SketchUp, Trimble, App Paths, Uninstall) for SketchUp installs."""
+    if winreg is None:
+        return []
+    pairs: list[tuple[Path | None, Path | None]] = []
+    hives = [
+        h
+        for h in (
+            getattr(winreg, "HKEY_LOCAL_MACHINE", None),
+            getattr(winreg, "HKEY_CURRENT_USER", None),
+        )
+        if h is not None
+    ]
+    path_values = ("InstallLocation", "InstallDir", "InstallPath", "Path", "ApplicationPath", "Executable", "")
+
+    def _scan_key(key: Any, depth: int = 0) -> None:
+        for vname in path_values:
+            p = _clean_reg_path(_reg_query_str(key, vname))
+            if p is not None:
+                exe, dll = _resolve_sketchup_pair(p)
+                if exe is not None or dll is not None:
+                    pairs.append((exe, dll))
+        if depth >= 2:
+            return
+        for sub_name in sorted(_reg_enum_subkeys(key), reverse=True):
+            sub_key = None
+            try:
+                sub_key = winreg.OpenKey(key, sub_name)
+                _scan_key(sub_key, depth + 1)
+            except OSError:
+                continue
+            finally:
+                _close_reg_key(sub_key)
+
+    # 1. HKLM/HKCU\SOFTWARE\SketchUp and SOFTWARE\Trimble
+    for hive in hives:
+        for root_subkey in (r"SOFTWARE\SketchUp", r"SOFTWARE\Trimble"):
+            root_key = None
+            try:
+                root_key = winreg.OpenKey(hive, root_subkey)
+                if root_subkey.endswith(r"\Trimble"):
+                    for sub_name in sorted(_reg_enum_subkeys(root_key), reverse=True):
+                        if "sketchup" not in sub_name.lower():
+                            continue
+                        sub_key = None
+                        try:
+                            sub_key = winreg.OpenKey(root_key, sub_name)
+                            _scan_key(sub_key, depth=1)
+                        except OSError:
+                            continue
+                        finally:
+                            _close_reg_key(sub_key)
+                else:
+                    _scan_key(root_key, depth=0)
+            except OSError:
+                continue
+            finally:
+                _close_reg_key(root_key)
+
+    # 2. App Paths\SketchUp.exe
+    for hive in hives:
+        key = None
+        try:
+            key = winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\SketchUp.exe")
+            for vname in ("", "Path"):
+                p = _clean_reg_path(_reg_query_str(key, vname))
+                if p is not None:
+                    exe, dll = _resolve_sketchup_pair(p)
+                    if exe is not None or dll is not None:
+                        pairs.append((exe, dll))
+        except OSError:
+            continue
+        finally:
+            _close_reg_key(key)
+
+    # 3. Uninstall keys matching "SketchUp"
+    uninstall_paths = (
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+    )
+    for hive in hives:
+        for upath in uninstall_paths:
+            ukey = None
+            try:
+                ukey = winreg.OpenKey(hive, upath)
+                for sub_name in _reg_enum_subkeys(ukey):
+                    skey = None
+                    try:
+                        skey = winreg.OpenKey(ukey, sub_name)
+                        disp = _reg_query_str(skey, "DisplayName") or ""
+                        if "sketchup" not in disp.lower():
+                            continue
+                        for vname in ("InstallLocation", "DisplayIcon", "UninstallString"):
+                            p = _clean_reg_path(_reg_query_str(skey, vname))
+                            if p is not None:
+                                exe, dll = _resolve_sketchup_pair(p)
+                                if exe is not None or dll is not None:
+                                    pairs.append((exe, dll))
+                    except OSError:
+                        continue
+                    finally:
+                        _close_reg_key(skey)
+            except OSError:
+                continue
+            finally:
+                _close_reg_key(ukey)
+
+    def _pair_sort_key(pair: tuple[Path | None, Path | None]) -> tuple[int, str]:
+        ref = str(pair[1] or pair[0] or "")
+        m = re.search(r"SketchUp\s+(\d{4})", ref, re.IGNORECASE)
+        return (int(m.group(1)) if m else 0, ref.lower())
+
+    return sorted(pairs, key=_pair_sort_key, reverse=True)
+
+
 def discover_sketchup_installs() -> list[dict[str, str]]:
-    """Return discovered SketchUp installations (newest version first)."""
+    """Return discovered SketchUp installations (env -> Registry -> dynamic %ProgramFiles%, newest first)."""
     results: list[dict[str, str]] = []
     seen: set[str] = set()
 
     def _add(exe: Path | None, dll: Path | None) -> None:
-        key = str((dll or exe or "").resolve()).lower()
+        primary = dll if (dll and dll.exists()) else (exe if (exe and exe.exists()) else None)
+        if primary is None:
+            return
+        key = os.path.normcase(str(primary.resolve()))
         if not key or key in seen:
             return
         seen.add(key)
-        ver_match = re.search(r"SketchUp\s+(\d{4})", str(dll or exe or ""))
+        ver_match = re.search(r"SketchUp\s+(\d{4})", str(dll or exe or ""), re.IGNORECASE)
         results.append({
             "version": ver_match.group(1) if ver_match else "custom",
             "exe": str(exe) if (exe and exe.exists()) else "",
             "sdk_dll": str(dll) if (dll and dll.exists()) else "",
         })
 
+    # 1. Explicit environment overrides
     env_dll = os.environ.get("BIMPIPE_SKETCHUP_API_DLL")
     env_exe = os.environ.get("BIMPIPE_SKETCHUP_EXE")
-    if env_dll and Path(env_dll).exists():
-        d = Path(env_dll)
-        e = Path(env_exe) if env_exe else d.parent / "SketchUp.exe"
-        _add(e if e.exists() else None, d)
+    env_dll_path = Path(env_dll.strip().strip('"')) if env_dll else None
+    env_exe_path = Path(env_exe.strip().strip('"')) if env_exe else None
 
-    patterns = [
-        r"C:\Program Files\SketchUp\SketchUp *\SketchUp\SketchUpAPI.dll",
-        r"C:\Program Files\SketchUp\SketchUp *\SketchUpAPI.dll",
-        r"C:\Program Files\Trimble\SketchUp *\SketchUp\SketchUpAPI.dll",
-    ]
+    if env_dll_path and env_dll_path.is_file():
+        e = env_exe_path if (env_exe_path and env_exe_path.is_file()) else env_dll_path.parent / "SketchUp.exe"
+        _add(e if e.is_file() else None, env_dll_path)
+    if env_exe_path and env_exe_path.is_file():
+        d = env_dll_path if (env_dll_path and env_dll_path.is_file()) else env_exe_path.parent / "SketchUpAPI.dll"
+        _add(env_exe_path, d if d.is_file() else None)
+
+    # 2. Windows Registry (HKLM/HKCU SketchUp, Trimble, App Paths, Uninstall)
+    for reg_exe, reg_dll in _discover_sketchup_from_registry():
+        _add(reg_exe, reg_dll)
+
+    # 3. Dynamic %ProgramFiles% glob fallback
+    dll_patterns: list[str] = []
+    exe_patterns: list[str] = []
+    for pf in _program_files_roots():
+        dll_patterns.extend([
+            str(pf / "SketchUp" / "SketchUp *" / "SketchUp" / "SketchUpAPI.dll"),
+            str(pf / "SketchUp" / "SketchUp *" / "SketchUpAPI.dll"),
+            str(pf / "Trimble" / "SketchUp *" / "SketchUp" / "SketchUpAPI.dll"),
+            str(pf / "Trimble" / "SketchUp *" / "SketchUpAPI.dll"),
+        ])
+        exe_patterns.extend([
+            str(pf / "SketchUp" / "SketchUp *" / "SketchUp" / "SketchUp.exe"),
+            str(pf / "SketchUp" / "SketchUp *" / "SketchUp.exe"),
+            str(pf / "Trimble" / "SketchUp *" / "SketchUp" / "SketchUp.exe"),
+            str(pf / "Trimble" / "SketchUp *" / "SketchUp.exe"),
+        ])
+
     found_dlls: list[Path] = []
-    for pat in patterns:
+    for pat in dll_patterns:
         found_dlls.extend(Path(p) for p in glob.glob(pat))
 
     for d in sorted(found_dlls, key=lambda p: str(p), reverse=True):
-        e = d.parent / "SketchUp.exe"
-        if not e.exists():
-            e = d.parent.parent / "SketchUp.exe"
-        _add(e if e.exists() else None, d)
+        e, resolved_d = _resolve_sketchup_pair(d)
+        _add(e, resolved_d)
 
     # Also catch SketchUp.exe without DLL if any
-    for pat in (
-        r"C:\Program Files\SketchUp\SketchUp *\SketchUp\SketchUp.exe",
-        r"C:\Program Files\SketchUp\SketchUp *\SketchUp.exe",
-    ):
-        for p_str in sorted(glob.glob(pat), reverse=True):
-            e = Path(p_str)
-            d = e.parent / "SketchUpAPI.dll"
-            _add(e, d if d.exists() else None)
+    found_exes: list[Path] = []
+    for pat in exe_patterns:
+        found_exes.extend(Path(p) for p in glob.glob(pat))
+
+    for e in sorted(found_exes, key=lambda p: str(p), reverse=True):
+        resolved_e, d = _resolve_sketchup_pair(e)
+        _add(resolved_e, d)
 
     return results
 

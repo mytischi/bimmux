@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import re
 import shlex
 import shutil
@@ -32,6 +33,59 @@ from pathlib import Path
 from typing import Any
 
 _PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+_EMBEDDED_GEOMETRY_DEFAULTS: dict[str, Any] = {
+    "schema_version": "0.2",
+    "wall_thickness_mm": 200.0,
+    "wall_default_height_mm": 3000.0,
+    "floor_thickness_mm": 200.0,
+    "roof_thickness_mm": 200.0,
+    "ceiling_thickness_mm": 100.0,
+    "column_width_mm": 400.0,
+    "column_depth_mm": 400.0,
+    "column_default_height_mm": 3000.0,
+    "beam_width_mm": 300.0,
+    "beam_height_mm": 450.0,
+    "pipe_diameter_mm": 100.0,
+    "duct_width_mm": 400.0,
+    "duct_height_mm": 250.0,
+    "duct_diameter_mm": 315.0,
+    "cable_tray_width_mm": 300.0,
+    "cable_tray_height_mm": 100.0,
+    "conduit_diameter_mm": 32.0,
+    "mep_equipment_size_mm": [800.0, 600.0, 800.0],
+    "short_segment_min_mm": 5.0,
+    "loop_closure_max_gap_mm": 0.5,
+    "large_coord_max_m": 500.0,
+    "hard_clash_error_penetration_mm": 15.0,
+    "flush_z_tolerance_mm": 2.0,
+    "mep_node_connect_tolerance_mm": 50.0,
+}
+
+
+def load_geometry_defaults(path: Path | None = None) -> dict[str, Any]:
+    """Load shared offline geometry defaults from schema/geometry-defaults.json."""
+    merged = dict(_EMBEDDED_GEOMETRY_DEFAULTS)
+    defaults_path = path or (Path(__file__).resolve().parent.parent / "schema" / "geometry-defaults.json")
+    try:
+        if defaults_path.is_file():
+            loaded = json.loads(defaults_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                merged.update(loaded)
+    except Exception:
+        pass
+    return merged
+
+
+GEOMETRY_DEFAULTS: dict[str, Any] = load_geometry_defaults()
+
+MEP_KIND_COLORS_RGB: dict[str, list[int]] = {
+    "pipe": [59, 130, 246],
+    "duct": [45, 212, 191],
+    "cable_tray": [249, 115, 22],
+    "conduit": [163, 230, 53],
+    "mep_equipment": [244, 114, 182],
+}
 
 
 def _strip_outer_quotes(token: str) -> str:
@@ -73,21 +127,131 @@ def _default_params(schema: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _box_wireframe_edges(
+    cx: float,
+    cy: float,
+    z0: float,
+    width: float,
+    depth: float,
+    height: float,
+    rotation_deg: float = 0.0,
+) -> list[list[list[float]]]:
+    """Return 12 wireframe segments of a 3D box centered in XY around (cx, cy) with Z in [z0, z0 + height]."""
+    hw = width * 0.5
+    hd = depth * 0.5
+    rad = math.radians(rotation_deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+    local_xy = [(-hw, -hd), (hw, -hd), (hw, hd), (-hw, hd)]
+    bot = [[cx + lx * ca - ly * sa, cy + lx * sa + ly * ca, z0] for lx, ly in local_xy]
+    top = [[p[0], p[1], z0 + height] for p in bot]
+    edges: list[list[list[float]]] = []
+    for i in range(4):
+        j = (i + 1) % 4
+        edges.append([bot[i], bot[j]])
+        edges.append([top[i], top[j]])
+        edges.append([bot[i], top[i]])
+    return edges
+
+
+def _oriented_prism_edges(
+    p0: list[float],
+    p1: list[float],
+    width: float,
+    height: float,
+    *,
+    vertical_mode: str = "centered",
+) -> list[list[list[float]]]:
+    """Return 12 wireframe edges of a rectangular prism along 3D segment p0 -> p1.
+
+    vertical_mode:
+      - 'centered': cross-section centered on p0..p1 (MEP runs: pipes, ducts, cable trays, conduits)
+      - 'up': bottom on p0..p1, extends +height in Z (walls)
+      - 'down': top on p0..p1, extends -height in Z (beams)
+    """
+    dx, dy, dz = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+    seg_len = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if seg_len < 1e-9:
+        return []
+    horiz = math.hypot(dx, dy)
+    if horiz > 1e-6:
+        ux, uy, uz = -dy / horiz, dx / horiz, 0.0
+        if vertical_mode == "centered":
+            dirx, diry, dirz = dx / seg_len, dy / seg_len, dz / seg_len
+            # cross(dir, u) gives upward perpendicular vector in the vertical plane of the run
+            vx = diry * uz - dirz * uy
+            vy = dirz * ux - dirx * uz
+            vz = dirx * uy - diry * ux
+            vlen = math.sqrt(vx * vx + vy * vy + vz * vz)
+            if vlen > 1e-9:
+                vx, vy, vz = vx / vlen, vy / vlen, vz / vlen
+            else:
+                vx, vy, vz = 0.0, 0.0, 1.0
+        else:
+            vx, vy, vz = 0.0, 0.0, 1.0
+    else:
+        # Vertical riser
+        ux, uy, uz = 1.0, 0.0, 0.0
+        vx, vy, vz = 0.0, 1.0, 0.0
+
+    hw = width * 0.5
+    if vertical_mode == "up":
+        v_lo, v_hi = 0.0, height
+    elif vertical_mode == "down":
+        v_lo, v_hi = -height, 0.0
+    else:
+        v_lo, v_hi = -height * 0.5, height * 0.5
+
+    offsets = [(-hw, v_lo), (hw, v_lo), (hw, v_hi), (-hw, v_hi)]
+
+    def _ring(pt: list[float]) -> list[list[float]]:
+        return [
+            [pt[0] + ou * ux + ov * vx, pt[1] + ou * uy + ov * vy, pt[2] + ou * uz + ov * vz]
+            for ou, ov in offsets
+        ]
+
+    r0 = _ring(p0)
+    r1 = _ring(p1)
+    edges: list[list[list[float]]] = []
+    for i in range(4):
+        j = (i + 1) % 4
+        edges.append([r0[i], r0[j]])
+        edges.append([r1[i], r1[j]])
+        edges.append([r0[i], r1[i]])
+    return edges
+
+
 def _extract_lite_geometry(ir_doc: dict[str, Any]) -> dict[str, Any]:
-    """Convert Scene/BIM IR elements into compact segments/boxes for instant browser canvas preview."""
+    """Convert Scene/BIM IR v0.1/v0.2 elements into compact segments/boxes for instant browser canvas preview."""
     items: list[dict[str, Any]] = []
     xs: list[float] = []
     ys: list[float] = []
     zs: list[float] = []
 
+    units = str(ir_doc.get("units") or "mm").lower()
+    mm_to_doc = 0.001 if units == "m" else 1.0
+    gd = GEOMETRY_DEFAULTS
+
     def track(p: list[float]) -> list[float]:
-        xs.append(float(p[0]))
-        ys.append(float(p[1]))
-        zs.append(float(p[2]))
-        return [float(p[0]), float(p[1]), float(p[2])]
+        fx, fy, fz = float(p[0]), float(p[1]), float(p[2])
+        xs.append(fx)
+        ys.append(fy)
+        zs.append(fz)
+        return [fx, fy, fz]
+
+    def track_edges(edges: list[list[list[float]]]) -> list[list[list[float]]]:
+        return [[track(a), track(b)] for a, b in edges]
+
+    levels_z: dict[str, float] = {}
+    for el in ir_doc.get("elements") or []:
+        if str(el.get("kind") or "").lower() == "level" and el.get("elevation") is not None:
+            z_val = float(el["elevation"])
+            if el.get("name"):
+                levels_z[str(el["name"]).lower()] = z_val
+            if el.get("sync_key"):
+                levels_z[str(el["sync_key"]).lower()] = z_val
 
     for el in ir_doc.get("elements") or []:
-        kind = el.get("kind", "other")
+        kind = str(el.get("kind") or "other").lower()
         sk = el.get("sync_key", "")
         segs: list[list[list[float]]] = []
         color = None
@@ -95,29 +259,95 @@ def _extract_lite_geometry(ir_doc: dict[str, Any]) -> dict[str, Any]:
             if isinstance(ann.get("color_rgb"), list) and len(ann["color_rgb"]) == 3:
                 color = ann["color_rgb"]
                 break
+        if color is None and kind in MEP_KIND_COLORS_RGB:
+            color = list(MEP_KIND_COLORS_RGB[kind])
 
         if kind == "wall" and el.get("curve"):
             c = el["curve"]
             if c.get("type") == "line":
-                p0 = track(c["start"])
-                p1 = track(c["end"])
-                h = float(el.get("height") or 3000.0)
-                q0 = track([p0[0], p0[1], p0[2] + h])
-                q1 = track([p1[0], p1[1], p1[2] + h])
-                segs.extend([[p0, p1], [q0, q1], [p0, q0], [p1, q1]])
+                p0 = [float(v) for v in c["start"]]
+                p1 = [float(v) for v in c["end"]]
+                top_k = str(el.get("top_level") or "").lower()
+                if el.get("height") is not None:
+                    h = float(el["height"])
+                elif top_k in levels_z and levels_z[top_k] > p0[2]:
+                    h = levels_z[top_k] - p0[2]
+                else:
+                    h = float(gd["wall_default_height_mm"]) * mm_to_doc
+                w = float(gd["wall_thickness_mm"]) * mm_to_doc
+                segs.extend(track_edges(_oriented_prism_edges(p0, p1, w, h, vertical_mode="up")))
         elif kind in ("floor", "roof", "ceiling", "toposolid") and el.get("boundary"):
+            thick_key = {
+                "floor": "floor_thickness_mm",
+                "roof": "roof_thickness_mm",
+                "ceiling": "ceiling_thickness_mm",
+            }.get(kind, "floor_thickness_mm")
+            thick = float(gd[thick_key]) * mm_to_doc
             for seg in el["boundary"]:
-                if seg.get("type") == "line":
-                    segs.append([track(seg["start"]), track(seg["end"])])
+                if isinstance(seg, dict) and seg.get("type") == "line":
+                    a = track(seg["start"])
+                    b = track(seg["end"])
+                    segs.append([a, b])
+                    a_bot = track([a[0], a[1], a[2] - thick])
+                    b_bot = track([b[0], b[1], b[2] - thick])
+                    segs.append([a_bot, b_bot])
         elif kind == "column" and el.get("base_point"):
-            bp = track(el["base_point"])
-            h = float(el.get("height") or 3000.0)
-            tp = track([bp[0], bp[1], bp[2] + h])
-            segs.append([bp, tp])
-        elif kind in ("beam", "grid") and el.get("curve"):
+            bp = [float(v) for v in el["base_point"]]
+            top_k = str(el.get("top_level") or "").lower()
+            if el.get("height") is not None:
+                h = float(el["height"])
+            elif top_k in levels_z and levels_z[top_k] > bp[2]:
+                h = levels_z[top_k] - bp[2]
+            else:
+                h = float(gd["column_default_height_mm"]) * mm_to_doc
+            cw = float(gd["column_width_mm"]) * mm_to_doc
+            cd = float(gd["column_depth_mm"]) * mm_to_doc
+            rot = float(el.get("rotation_deg") or 0.0)
+            segs.extend(track_edges(_box_wireframe_edges(bp[0], bp[1], bp[2], cw, cd, h, rotation_deg=rot)))
+        elif kind == "beam" and el.get("curve"):
+            c = el["curve"]
+            if c.get("type") == "line":
+                p0 = [float(v) for v in c["start"]]
+                p1 = [float(v) for v in c["end"]]
+                bw = float(gd["beam_width_mm"]) * mm_to_doc
+                bh = float(gd["beam_height_mm"]) * mm_to_doc
+                segs.extend(track_edges(_oriented_prism_edges(p0, p1, bw, bh, vertical_mode="down")))
+        elif kind == "grid" and el.get("curve"):
             c = el["curve"]
             if c.get("type") == "line":
                 segs.append([track(c["start"]), track(c["end"])])
+        elif kind in ("pipe", "duct", "cable_tray", "conduit") and el.get("curve"):
+            c = el["curve"]
+            if c.get("type") == "line":
+                p0 = [float(v) for v in c["start"]]
+                p1 = [float(v) for v in c["end"]]
+                insul = float(el.get("insulation_mm") or 0.0) * 2.0
+                if kind == "pipe":
+                    d = (float(el.get("diameter_mm") or gd["pipe_diameter_mm"]) + insul) * mm_to_doc
+                    w, h = d, d
+                elif kind == "conduit":
+                    d = float(el.get("diameter_mm") or gd["conduit_diameter_mm"]) * mm_to_doc
+                    w, h = d, d
+                elif kind == "duct":
+                    if str(el.get("shape") or "rectangular").lower() == "round":
+                        d = (float(el.get("diameter_mm") or gd["duct_diameter_mm"]) + insul) * mm_to_doc
+                        w, h = d, d
+                    else:
+                        w = (float(el.get("width_mm") or gd["duct_width_mm"]) + insul) * mm_to_doc
+                        h = (float(el.get("height_mm") or gd["duct_height_mm"]) + insul) * mm_to_doc
+                else:  # cable_tray
+                    w = float(el.get("width_mm") or gd["cable_tray_width_mm"]) * mm_to_doc
+                    h = float(el.get("height_mm") or gd["cable_tray_height_mm"]) * mm_to_doc
+                segs.append([track(p0), track(p1)])
+                segs.extend(track_edges(_oriented_prism_edges(p0, p1, w, h, vertical_mode="centered")))
+        elif kind == "mep_equipment" and el.get("location"):
+            loc = [float(v) for v in el["location"]]
+            def_w, def_d, def_h = gd["mep_equipment_size_mm"]
+            w = float(el.get("width_mm") or def_w) * mm_to_doc
+            d = float(el.get("depth_mm") or def_d) * mm_to_doc
+            h = float(el.get("height_mm") or def_h) * mm_to_doc
+            rot = float(el.get("rotation_deg") or 0.0)
+            segs.extend(track_edges(_box_wireframe_edges(loc[0], loc[1], loc[2], w, d, h, rotation_deg=rot)))
         elif kind in ("direct_shape", "component_family") and el.get("mesh"):
             m = el["mesh"]
             verts = m.get("vertices") or []
@@ -461,8 +691,8 @@ let STATE = { schema: {}, params: {}, geom: null };
 let debounceTimer = null;
 let orbitDeg = 38;
 
-const KIND_COLORS_DARK = { wall: "#ededed", floor: "#58d1ff", roof: "#c084fc", column: "#fbbf24", beam: "#4ade80", direct_shape: "#a3a3a3" };
-const KIND_COLORS_LIGHT = { wall: "#171717", floor: "#0284c7", roof: "#7e22ce", column: "#b45309", beam: "#15803d", direct_shape: "#525252" };
+const KIND_COLORS_DARK = { wall: "#ededed", floor: "#58d1ff", roof: "#c084fc", ceiling: "#94a3b8", column: "#fbbf24", beam: "#4ade80", direct_shape: "#a3a3a3", pipe: "#3b82f6", duct: "#2dd4bf", cable_tray: "#f97316", conduit: "#a3e635", mep_equipment: "#f472b6" };
+const KIND_COLORS_LIGHT = { wall: "#171717", floor: "#0284c7", roof: "#7e22ce", ceiling: "#64748b", column: "#b45309", beam: "#15803d", direct_shape: "#525252", pipe: "#2563eb", duct: "#0d9488", cable_tray: "#ea580c", conduit: "#65a30d", mep_equipment: "#db2777" };
 
 function setConsole(text) { document.getElementById("console-out").textContent = text; }
 

@@ -16,6 +16,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -23,29 +24,245 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+try:
+    import winreg  # type: ignore[import-not-found]
+except ImportError:  # Linux / macOS CI
+    winreg = None  # type: ignore[assignment]
+
+
+_BLENDER_VER_RE = re.compile(r"blender[^\d]*(\d+)(?:\.(\d+))?(?:\.(\d+))?", re.IGNORECASE)
+
+
+def _blender_version_sort_key(path: Path) -> tuple[tuple[int, int, int], str]:
+    m = _BLENDER_VER_RE.search(str(path))
+    if m:
+        ver = (int(m.group(1)), int(m.group(2) or 0), int(m.group(3) or 0))
+    else:
+        ver = (0, 0, 0)
+    return (ver, str(path).lower())
+
+
+def _program_files_roots() -> list[Path]:
+    roots: list[Path] = []
+    pf = os.environ.get("ProgramFiles")
+    if pf:
+        roots.append(Path(pf))
+    pf64 = os.environ.get("ProgramW6432")
+    if pf64 and (not pf or "(x86)" in pf.lower()):
+        p64 = Path(pf64)
+        if p64 not in roots:
+            roots.append(p64)
+    return roots
+
+
+def _extract_blender_exe(raw: Any) -> Path | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    # Handle quoted command strings like '"C:\...\blender.exe" "%1"' or icon paths 'C:\...\blender.exe,0'
+    if s.startswith('"'):
+        end_q = s.find('"', 1)
+        if end_q > 1:
+            s = s[1:end_q]
+    s = s.strip().strip('"').strip("'")
+    if "," in s and not Path(s).exists():
+        s = s.split(",", 1)[0].strip().strip('"')
+    if not s:
+        return None
+    p = Path(s)
+    if p.is_file() and p.name.lower() in ("blender.exe", "blender"):
+        return p
+    if p.is_dir():
+        for name in ("blender.exe", "blender"):
+            cand = p / name
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _close_reg_key(key: Any) -> None:
+    if key is None:
+        return
+    close_fn = getattr(key, "Close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
+def _reg_query_str(key: Any, name: str) -> str | None:
+    try:
+        res = winreg.QueryValueEx(key, name)
+        val = res[0] if isinstance(res, tuple) else res
+        return val if isinstance(val, str) else None
+    except OSError:
+        return None
+
+
+def _reg_enum_subkeys(key: Any) -> list[str]:
+    names: list[str] = []
+    idx = 0
+    while True:
+        try:
+            names.append(winreg.EnumKey(key, idx))
+            idx += 1
+        except OSError:
+            break
+    return names
+
+
+def _discover_blenders_from_registry() -> list[Path]:
+    """Query Windows Registry for Blender installations (guarded for non-Windows CI)."""
+    if winreg is None:
+        return []
+    found: list[Path] = []
+    hives = [
+        h
+        for h in (
+            getattr(winreg, "HKEY_LOCAL_MACHINE", None),
+            getattr(winreg, "HKEY_CURRENT_USER", None),
+        )
+        if h is not None
+    ]
+
+    # 1. SOFTWARE\BlenderFoundation (and any version subkeys)
+    for hive in hives:
+        base_key = None
+        try:
+            base_key = winreg.OpenKey(hive, r"SOFTWARE\BlenderFoundation")
+            for vname in ("Install_Dir", "InstallPath", "Path", ""):
+                exe = _extract_blender_exe(_reg_query_str(base_key, vname))
+                if exe is not None:
+                    found.append(exe)
+            for sub_name in sorted(_reg_enum_subkeys(base_key), reverse=True):
+                sub_key = None
+                try:
+                    sub_key = winreg.OpenKey(base_key, sub_name)
+                    for vname in ("Install_Dir", "InstallPath", "Path", ""):
+                        exe = _extract_blender_exe(_reg_query_str(sub_key, vname))
+                        if exe is not None:
+                            found.append(exe)
+                except OSError:
+                    continue
+                finally:
+                    _close_reg_key(sub_key)
+        except OSError:
+            continue
+        finally:
+            _close_reg_key(base_key)
+
+    # 2. App Paths\blender.exe
+    for hive in hives:
+        key = None
+        try:
+            key = winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\blender.exe")
+            for vname in ("", "Path"):
+                exe = _extract_blender_exe(_reg_query_str(key, vname))
+                if exe is not None:
+                    found.append(exe)
+        except OSError:
+            continue
+        finally:
+            _close_reg_key(key)
+
+    # 3. Uninstall keys matching "Blender"
+    uninstall_paths = (
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+    )
+    for hive in hives:
+        for upath in uninstall_paths:
+            ukey = None
+            try:
+                ukey = winreg.OpenKey(hive, upath)
+                for sub_name in _reg_enum_subkeys(ukey):
+                    skey = None
+                    try:
+                        skey = winreg.OpenKey(ukey, sub_name)
+                        disp = _reg_query_str(skey, "DisplayName") or ""
+                        if "blender" not in disp.lower():
+                            continue
+                        for vname in ("InstallLocation", "DisplayIcon", "UninstallString"):
+                            exe = _extract_blender_exe(_reg_query_str(skey, vname))
+                            if exe is not None:
+                                found.append(exe)
+                    except OSError:
+                        continue
+                    finally:
+                        _close_reg_key(skey)
+            except OSError:
+                continue
+            finally:
+                _close_reg_key(ukey)
+
+    return sorted(found, key=_blender_version_sort_key, reverse=True)
+
 
 def discover_blenders() -> list[Path]:
+    """Discover Blender executables in priority order: env -> PATH -> Registry -> ProgramFiles/LocalAppData."""
     found: list[Path] = []
-    # 1. Explicit env override
-    env_exe = os.environ.get("BIMPIPE_BLENDER_EXE")
-    if env_exe and Path(env_exe).exists():
-        found.append(Path(env_exe))
-    # 2. PATH
+    seen: set[str] = set()
+
+    def _add(p: Path) -> None:
+        if not p.is_file():
+            return
+        norm = os.path.normcase(str(p.resolve()))
+        if norm not in seen:
+            seen.add(norm)
+            found.append(p)
+
+    # 1. Explicit env overrides
+    for env_name in ("BIMPIPE_BLENDER_EXE", "BLENDER_EXE"):
+        env_exe = os.environ.get(env_name)
+        if env_exe:
+            p = Path(env_exe.strip().strip('"'))
+            if p.is_file():
+                _add(p)
+            else:
+                extracted = _extract_blender_exe(env_exe)
+                if extracted is not None:
+                    _add(extracted)
+
+    # 2. PATH lookup
     on_path = shutil.which("blender")
     if on_path:
-        p = Path(on_path)
-        if p not in found:
-            found.append(p)
-    # 3. Standard Windows installs (newest version first)
-    candidates = sorted(
-        glob.glob(r"C:\Program Files\Blender Foundation\Blender *\blender.exe"),
-        reverse=True,
-    )
-    for c in candidates:
-        p = Path(c)
-        if p.exists() and p not in found:
-            found.append(p)
+        _add(Path(on_path))
+
+    # 3. Windows Registry (BlenderFoundation, App Paths, Uninstall)
+    for reg_exe in _discover_blenders_from_registry():
+        _add(reg_exe)
+
+    # 4. Dynamic %ProgramFiles% / %LocalAppData% glob fallback (newest version first)
+    glob_candidates: list[Path] = []
+    for pf in _program_files_roots():
+        for pattern in (
+            str(pf / "Blender Foundation" / "Blender *" / "blender.exe"),
+            str(pf / "Blender Foundation" / "Blender" / "blender.exe"),
+        ):
+            glob_candidates.extend(Path(c) for c in glob.glob(pattern))
+
+    local_app = os.environ.get("LOCALAPPDATA") or os.environ.get("LocalAppData")
+    if local_app:
+        la = Path(local_app)
+        for pattern in (
+            str(la / "Programs" / "Blender Foundation" / "Blender *" / "blender.exe"),
+            str(la / "Blender Foundation" / "Blender *" / "blender.exe"),
+        ):
+            glob_candidates.extend(Path(c) for c in glob.glob(pattern))
+
+    for cand in sorted(glob_candidates, key=_blender_version_sort_key, reverse=True):
+        _add(cand)
+
     return found
+
+
+def find_blender_exe() -> Path | None:
+    """Return the highest-priority discovered Blender executable, or None if unavailable."""
+    blenders = discover_blenders()
+    return blenders[0] if blenders else None
 
 
 def resolve_blender_exe(explicit: str | None) -> Path:
@@ -54,12 +271,12 @@ def resolve_blender_exe(explicit: str | None) -> Path:
         if not p.exists():
             raise FileNotFoundError(f"Blender executable not found: {p}")
         return p
-    all_exes = discover_blenders()
-    if not all_exes:
+    exe = find_blender_exe()
+    if exe is None:
         raise FileNotFoundError(
-            "Blender executable not found. Install Blender 4.x/5.x or pass --blender-exe <path>."
+            "Blender executable not found. Install Blender 4.x/5.x, set BIMPIPE_BLENDER_EXE, or pass --blender-exe <path>."
         )
-    return all_exes[0]
+    return exe
 
 
 def get_blender_version(exe: Path) -> str:

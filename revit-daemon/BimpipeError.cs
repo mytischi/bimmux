@@ -86,7 +86,7 @@ namespace Bimpipe.RevitDaemon
                 return new BimpipeException(
                     "UNSUPPORTED_OPERATION",
                     ex.Message,
-                    hint: "Check supported IR element kinds in schema/scene-ir.v0.1.json.",
+                    hint: "Check supported IR element kinds in schema/scene-ir.v0.1.json or schema/scene-ir.v0.2.json.",
                     retryable: false,
                     syncKey: syncKey,
                     inner: ex);
@@ -157,7 +157,7 @@ namespace Bimpipe.RevitDaemon
                 return new BimpipeException(
                     "INVALID_PARAMS",
                     msg,
-                    hint: "Verify required geometry/parameter fields against schema/scene-ir.v0.1.json.",
+                    hint: "Verify required geometry/parameter fields against schema/scene-ir.v0.1.json or schema/scene-ir.v0.2.json.",
                     retryable: false,
                     syncKey: syncKey,
                     inner: ex);

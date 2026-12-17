@@ -202,11 +202,11 @@ pub fn validate_and_enrich_ir(doc: &mut Value) -> Result<(), CliError> {
     })?;
 
     let ver = obj.get("schema_version").and_then(Value::as_str).unwrap_or("");
-    if ver != "0.1" {
+    if ver != "0.1" && ver != "0.2" {
         return Err(CliError::validation(
             "INVALID_SCHEMA_VERSION",
-            format!("Unsupported or missing schema_version '{}'; expected '0.1'.", ver),
-            "Set top-level \"schema_version\": \"0.1\".",
+            format!("Unsupported or missing schema_version '{}'; expected '0.1' or '0.2'.", ver),
+            "Set top-level \"schema_version\": \"0.1\" or \"0.2\".",
             Some(json!({ "path": "$.schema_version", "got": ver })),
         ));
     }
@@ -280,7 +280,7 @@ pub fn validate_and_enrich_ir(doc: &mut Value) -> Result<(), CliError> {
                 CliError::validation(
                     "MISSING_KIND",
                     format!("Element '{}' is missing required 'kind'.", sync_key),
-                    "Set 'kind' to level, grid, wall, floor, roof, ceiling, toposolid, column, beam, opening, family_instance, component_family, or direct_shape.",
+                    "Set 'kind' to level, grid, wall, floor, roof, ceiling, toposolid, column, beam, opening, family_instance, component_family, direct_shape, pipe, duct, cable_tray, conduit, or mep_equipment.",
                     Some(json!({ "path": format!("$.elements[{}].kind", idx), "sync_key": sync_key })),
                 )
             })?
@@ -381,6 +381,45 @@ fn preflight_validate_element(idx: usize, sync_key: &str, kind: &str, el: &Map<S
                 }
             }
         }
+        "pipe" | "duct" | "cable_tray" | "conduit" => {
+            let c = el.get("curve").and_then(Value::as_object).ok_or_else(|| {
+                CliError::validation(
+                    "INVALID_GEOMETRY",
+                    format!("MEP {} '{}' requires a 'curve' object.", kind, sync_key),
+                    "Add 'curve': {type: 'line', start: [x,y,z], end: [x,y,z]}.",
+                    Some(json!({ "path": format!("{}.curve", base_path), "sync_key": sync_key })),
+                )
+            })?;
+            let min_mm = crate::clash::geometry_defaults().short_segment_min_mm;
+            validate_curve_min(&format!("{}.curve", base_path), sync_key, c, to_mm, min_mm)?;
+            validate_optional_positive_dim(&base_path, sync_key, el, "diameter_mm")?;
+            validate_optional_positive_dim(&base_path, sync_key, el, "width_mm")?;
+            validate_optional_positive_dim(&base_path, sync_key, el, "height_mm")?;
+            if let Some(val) = el.get("insulation_mm").filter(|v| !v.is_null()) {
+                let ok = val.as_f64().map(|n| n.is_finite() && n >= 0.0).unwrap_or(false);
+                if !ok {
+                    return Err(CliError::validation(
+                        "INVALID_GEOMETRY",
+                        format!("MEP {} '{}' has invalid 'insulation_mm' (must be >= 0).", kind, sync_key),
+                        "Specify a non-negative number for 'insulation_mm' in millimeters.",
+                        Some(json!({ "path": format!("{}.insulation_mm", base_path), "sync_key": sync_key })),
+                    ));
+                }
+            }
+        }
+        "mep_equipment" => {
+            if parse_pt3(el.get("location")).is_none() {
+                return Err(CliError::validation(
+                    "INVALID_GEOMETRY",
+                    format!("MEP equipment '{}' requires 'location' as [x, y, z].", sync_key),
+                    "Set 'location': [x, y, z] in document units.",
+                    Some(json!({ "path": format!("{}.location", base_path), "sync_key": sync_key })),
+                ));
+            }
+            validate_optional_positive_dim(&base_path, sync_key, el, "width_mm")?;
+            validate_optional_positive_dim(&base_path, sync_key, el, "depth_mm")?;
+            validate_optional_positive_dim(&base_path, sync_key, el, "height_mm")?;
+        }
         _ => {}
     }
     Ok(())
@@ -416,7 +455,37 @@ fn curve_endpoints(c: &Map<String, Value>) -> Option<([f64; 3], [f64; 3])> {
     }
 }
 
+fn validate_optional_positive_dim(
+    base_path: &str,
+    sync_key: &str,
+    el: &Map<String, Value>,
+    field: &str,
+) -> Result<(), CliError> {
+    if let Some(val) = el.get(field).filter(|v| !v.is_null()) {
+        let ok = val.as_f64().map(|n| n.is_finite() && n > 0.0).unwrap_or(false);
+        if !ok {
+            return Err(CliError::validation(
+                "INVALID_GEOMETRY",
+                format!("Element '{}' has non-positive or invalid '{}' value.", sync_key, field),
+                format!("Provide a strictly positive number (> 0) for '{}'.", field),
+                Some(json!({ "path": format!("{}.{}", base_path, field), "sync_key": sync_key })),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_curve(path: &str, sync_key: &str, c: &Map<String, Value>, to_mm: f64) -> Result<(), CliError> {
+    validate_curve_min(path, sync_key, c, to_mm, 1.0)
+}
+
+fn validate_curve_min(
+    path: &str,
+    sync_key: &str,
+    c: &Map<String, Value>,
+    to_mm: f64,
+    min_mm: f64,
+) -> Result<(), CliError> {
     let ct = c.get("type").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
     if ct == "line" {
         let p0 = parse_pt3(c.get("start")).ok_or_else(|| {
@@ -426,12 +495,12 @@ fn validate_curve(path: &str, sync_key: &str, c: &Map<String, Value>, to_mm: f64
             CliError::validation("INVALID_GEOMETRY", format!("Line curve at {} has invalid 'end'.", path), "Provide [x, y, z] numeric array.", Some(json!({ "path": path, "sync_key": sync_key })))
         })?;
         let len_mm = dist3(p0, p1) * to_mm;
-        if len_mm < 1.0 {
+        if len_mm < min_mm {
             return Err(CliError::validation(
                 "SHORT_CURVE",
-                format!("Element '{}' line segment at {} is {:.3} mm (< 1.0 mm Revit minimum).", sync_key, path, len_mm),
-                "Remove degenerate segments or increase curve length to >= 1.0 mm before applying to Revit.",
-                Some(json!({ "path": path, "sync_key": sync_key, "length_mm": (len_mm * 1000.0).round() / 1000.0, "min_mm": 1.0 })),
+                format!("Element '{}' line segment at {} is {:.3} mm (< {:.1} mm minimum).", sync_key, path, len_mm, min_mm),
+                format!("Remove degenerate segments or increase curve length to >= {:.1} mm before applying to Revit.", min_mm),
+                Some(json!({ "path": path, "sync_key": sync_key, "length_mm": (len_mm * 1000.0).round() / 1000.0, "min_mm": min_mm })),
             ));
         }
     }
@@ -908,5 +977,88 @@ mod tests {
         let non_obj = "{\"schema_version\":\"0.1\",\"units\":\"mm\",\"elements\":[]}\n[1,2,3]";
         let err2 = parse_ir_or_ndjson(non_obj).expect_err("non-object line should fail");
         assert_eq!(err2.code, "INVALID_IR");
+    }
+
+    #[test]
+    fn validates_ir_v02_mep_primitives_and_rejects_short_or_nonpositive() {
+        let mut valid_v02 = json!({
+            "schema_version": "0.2",
+            "units": "mm",
+            "elements": [
+                {
+                    "sync_key": "mep/pipe_01",
+                    "kind": "pipe",
+                    "level": "L1",
+                    "diameter_mm": 100,
+                    "insulation_mm": 20,
+                    "curve": { "type": "line", "start": [0, 0, 2600], "end": [4000, 0, 2600] }
+                },
+                {
+                    "sync_key": "mep/duct_01",
+                    "kind": "duct",
+                    "level": "L1",
+                    "shape": "rectangular",
+                    "width_mm": 400,
+                    "height_mm": 250,
+                    "curve": { "type": "line", "start": [0, 1000, 2800], "end": [5000, 1000, 2800] }
+                },
+                {
+                    "sync_key": "mep/tray_01",
+                    "kind": "cable_tray",
+                    "level": "L1",
+                    "width_mm": 300,
+                    "height_mm": 100,
+                    "curve": { "type": "line", "start": [0, 2000, 2700], "end": [5000, 2000, 2700] }
+                },
+                {
+                    "sync_key": "mep/cond_01",
+                    "kind": "conduit",
+                    "level": "L1",
+                    "diameter_mm": 32,
+                    "curve": { "type": "line", "start": [0, 2500, 2700], "end": [3000, 2500, 2700] }
+                },
+                {
+                    "sync_key": "mep/ahu_01",
+                    "kind": "mep_equipment",
+                    "level": "L1",
+                    "location": [0, 1000, 2800],
+                    "width_mm": 1200,
+                    "depth_mm": 800,
+                    "height_mm": 900
+                }
+            ]
+        });
+        validate_and_enrich_ir(&mut valid_v02).expect("valid v0.2 MEP IR should pass");
+
+        // Short MEP pipe segment (< 5mm short_segment_min_mm) must fail with SHORT_CURVE
+        let mut short_pipe = json!({
+            "schema_version": "0.2",
+            "units": "mm",
+            "elements": [{
+                "sync_key": "mep/pipe_short",
+                "kind": "pipe",
+                "level": "L1",
+                "diameter_mm": 100,
+                "curve": { "type": "line", "start": [0, 0, 2600], "end": [3.5, 0, 2600] }
+            }]
+        });
+        let err_short = validate_and_enrich_ir(&mut short_pipe).expect_err("short MEP segment should fail");
+        assert_eq!(err_short.code, "SHORT_CURVE");
+        assert_eq!(err_short.context.as_ref().unwrap()["min_mm"], 5.0);
+
+        // Non-positive diameter_mm must fail with INVALID_GEOMETRY
+        let mut bad_diam = json!({
+            "schema_version": "0.2",
+            "units": "mm",
+            "elements": [{
+                "sync_key": "mep/pipe_bad_d",
+                "kind": "pipe",
+                "level": "L1",
+                "diameter_mm": -50,
+                "curve": { "type": "line", "start": [0, 0, 2600], "end": [3000, 0, 2600] }
+            }]
+        });
+        let err_d = validate_and_enrich_ir(&mut bad_diam).expect_err("negative diameter should fail");
+        assert_eq!(err_d.code, "INVALID_GEOMETRY");
     }
 }

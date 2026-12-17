@@ -1,4 +1,4 @@
-"""Fluent Scene/BIM IR v0.1 builder & CadQuery / build123d / trimesh bridge.
+"""Fluent Scene/BIM IR v0.1 / v0.2 builder, MEP router & CadQuery / build123d / trimesh bridge.
 
 Designed for AI-agent and computational design scripts:
     from bimpipe_py import Scene, rect_loop
@@ -7,6 +7,7 @@ Designed for AI-agent and computational design scripts:
     s.add_level("level/L01", 0, name="Level 1")
     s.add_wall("core/wall/south", (0, 0, 0), (8000, 0, 0), level="Level 1", height=3600)
     s.add_floor("slab/L01", rect_loop(0, 0, 8000, 6000), level="Level 1")
+    s.add_duct("mep/duct/supply_01", (500, 3000, 2900), (7500, 3000, 2900), level="Level 1")
     s.emit()  # -> stdout -> | bimpipe apply - --fallback-types
 """
 
@@ -24,15 +25,110 @@ from typing import Any, Iterable, Sequence, TypedDict
 
 _SYNC_KEY_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
 
-_MIN_SEGMENT_M = 0.005
-_LOOP_GAP_TOL_M = 0.0005
+_DEFAULT_GEOMETRY_DEFAULTS: dict[str, Any] = {
+    "schema_version": "0.2",
+    "description": (
+        "Single source of truth for offline BIM geometry approximations and spatial guardrail "
+        "thresholds shared across Rust (cli/src/clash), Python (bimpipe_py, bimpipe_audit, "
+        "bimpipe_ui), and C# (Bimpipe.RevitDaemon)."
+    ),
+    "wall_thickness_mm": 200.0,
+    "wall_default_height_mm": 3000.0,
+    "floor_thickness_mm": 200.0,
+    "roof_thickness_mm": 200.0,
+    "ceiling_thickness_mm": 100.0,
+    "column_width_mm": 400.0,
+    "column_depth_mm": 400.0,
+    "column_default_height_mm": 3000.0,
+    "beam_width_mm": 300.0,
+    "beam_height_mm": 450.0,
+    "pipe_diameter_mm": 100.0,
+    "duct_width_mm": 400.0,
+    "duct_height_mm": 250.0,
+    "duct_diameter_mm": 315.0,
+    "cable_tray_width_mm": 300.0,
+    "cable_tray_height_mm": 100.0,
+    "conduit_diameter_mm": 32.0,
+    "mep_equipment_size_mm": [800.0, 600.0, 800.0],
+    "short_segment_min_mm": 5.0,
+    "loop_closure_max_gap_mm": 0.5,
+    "large_coord_max_m": 500.0,
+    "hard_clash_error_penetration_mm": 15.0,
+    "flush_z_tolerance_mm": 2.0,
+    "mep_node_connect_tolerance_mm": 50.0,
+}
+
+_CACHED_GEOMETRY_DEFAULTS: dict[str, Any] | None = None
+
+
+def _copy_defaults_dict(data: dict[str, Any]) -> dict[str, Any]:
+    out = dict(data)
+    if isinstance(out.get("mep_equipment_size_mm"), list):
+        out["mep_equipment_size_mm"] = list(out["mep_equipment_size_mm"])
+    return out
+
+
+def load_geometry_defaults() -> dict[str, Any]:
+    """Load shared BIM geometry fallback dimensions and guardrail thresholds.
+
+    Reads ``schema/geometry-defaults.json`` relative to the repository/package root
+    when present, falling back to an identical in-code dictionary when packaged standalone.
+    """
+    global _CACHED_GEOMETRY_DEFAULTS
+    if _CACHED_GEOMETRY_DEFAULTS is None:
+        loaded: dict[str, Any] | None = None
+        here = Path(__file__).resolve()
+        for parent in here.parents:
+            candidate = parent / "schema" / "geometry-defaults.json"
+            if candidate.is_file():
+                try:
+                    raw = json.loads(candidate.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        merged = _copy_defaults_dict(_DEFAULT_GEOMETRY_DEFAULTS)
+                        merged.update(raw)
+                        loaded = merged
+                        break
+                except (OSError, json.JSONDecodeError):
+                    break
+        _CACHED_GEOMETRY_DEFAULTS = (
+            loaded if loaded is not None else _copy_defaults_dict(_DEFAULT_GEOMETRY_DEFAULTS)
+        )
+    return _copy_defaults_dict(_CACHED_GEOMETRY_DEFAULTS)
+
+
+_GEOM_DEFAULTS = load_geometry_defaults()
+
+_MIN_SEGMENT_M = float(_GEOM_DEFAULTS["short_segment_min_mm"]) * 0.001
+_LOOP_GAP_TOL_M = float(_GEOM_DEFAULTS["loop_closure_max_gap_mm"]) * 0.001
 _SLOPPY_LOOP_MAX_GAP_M = 0.25
-_FLUSH_Z_TOL_M = 0.002
-_CLASH_ERROR_PEN_M = 0.015
+_FLUSH_Z_TOL_M = float(_GEOM_DEFAULTS["flush_z_tolerance_mm"]) * 0.001
+_CLASH_ERROR_PEN_M = float(_GEOM_DEFAULTS["hard_clash_error_penetration_mm"]) * 0.001
+_MEP_NODE_CONNECT_TOL_M = float(_GEOM_DEFAULTS["mep_node_connect_tolerance_mm"]) * 0.001
 _DUPLICATE_IOU_THRESHOLD = 0.90
 _FLOATING_Z_TOL_M = 0.01
 _SPATIAL_CELL_M = 5.0
 _MAX_CELLS_PER_ELEM = 256
+
+_WALL_DEFAULT_THICK_M = float(_GEOM_DEFAULTS["wall_thickness_mm"]) * 0.001
+_WALL_DEFAULT_HEIGHT_M = float(_GEOM_DEFAULTS["wall_default_height_mm"]) * 0.001
+_FLOOR_DEFAULT_THICK_M = float(_GEOM_DEFAULTS["floor_thickness_mm"]) * 0.001
+_ROOF_DEFAULT_THICK_M = float(_GEOM_DEFAULTS["roof_thickness_mm"]) * 0.001
+_CEILING_DEFAULT_THICK_M = float(_GEOM_DEFAULTS["ceiling_thickness_mm"]) * 0.001
+_COLUMN_DEFAULT_DIMS_M = (
+    float(_GEOM_DEFAULTS["column_width_mm"]) * 0.001,
+    float(_GEOM_DEFAULTS["column_depth_mm"]) * 0.001,
+)
+_COLUMN_DEFAULT_HEIGHT_M = float(_GEOM_DEFAULTS["column_default_height_mm"]) * 0.001
+_BEAM_DEFAULT_DIMS_M = (
+    float(_GEOM_DEFAULTS["beam_width_mm"]) * 0.001,
+    float(_GEOM_DEFAULTS["beam_height_mm"]) * 0.001,
+)
+
+_LINEAR_MEP_KINDS = frozenset({"pipe", "duct", "cable_tray", "conduit"})
+_MEP_KINDS = _LINEAR_MEP_KINDS | frozenset({"mep_equipment"})
+_MEP_CONNECTOR_DOMAINS = frozenset({"hvac", "piping", "electrical", "cable_tray", "conduit", "other"})
+_MEP_CONNECTOR_SHAPES = frozenset({"round", "rectangular", "oval"})
+_MEP_FLOW_DIRECTIONS = frozenset({"in", "out", "bidirectional"})
 
 _WALL_THICK_BOUNDS_MM = (30.0, 1500.0)
 _SLAB_THICK_BOUNDS_MM = (40.0, 2000.0)
@@ -486,7 +582,7 @@ class _DimensionHints:
             parsed = _parse_single_dim_mm(typ, *_WALL_THICK_BOUNDS_MM)
             if parsed is not None:
                 return parsed * 0.001
-        return 0.20
+        return _WALL_DEFAULT_THICK_M
 
     def slab_thickness(self, el: dict[str, Any], kind: str, doc_scale_m: float) -> float:
         mm = self._lookup_el_dim_mm(
@@ -510,7 +606,13 @@ class _DimensionHints:
             parsed = _parse_single_dim_mm(typ, *_SLAB_THICK_BOUNDS_MM)
             if parsed is not None:
                 return parsed * 0.001
-        return 0.60 if kind == "toposolid" else 0.20
+        if kind == "toposolid":
+            return 0.60
+        if kind == "ceiling":
+            return _CEILING_DEFAULT_THICK_M
+        if kind == "roof":
+            return _ROOF_DEFAULT_THICK_M
+        return _FLOOR_DEFAULT_THICK_M
 
     def column_dims(self, el: dict[str, Any], doc_scale_m: float) -> tuple[float, float]:
         w_mm = self._lookup_el_dim_mm(
@@ -548,7 +650,7 @@ class _DimensionHints:
             return (w_mm * 0.001, fallback[1] if fallback else w_mm * 0.001)
         if d_mm is not None:
             return (fallback[0] if fallback else d_mm * 0.001, d_mm * 0.001)
-        return fallback if fallback is not None else (0.40, 0.40)
+        return fallback if fallback is not None else _COLUMN_DEFAULT_DIMS_M
 
     def beam_dims(self, el: dict[str, Any], doc_scale_m: float) -> tuple[float, float]:
         w_mm = self._lookup_el_dim_mm(
@@ -582,8 +684,77 @@ class _DimensionHints:
                 parsed = _parse_section_dims_mm(typ, *_SECTION_DIM_BOUNDS_MM)
                 if parsed is not None:
                     fallback = (parsed[0] * 0.001, parsed[1] * 0.001)
-        fw, fd = fallback if fallback is not None else (0.30, 0.45)
+        fw, fd = fallback if fallback is not None else _BEAM_DEFAULT_DIMS_M
         return (w_mm * 0.001 if w_mm is not None else fw, d_mm * 0.001 if d_mm is not None else fd)
+
+
+def _positive_mm(raw: Any, fallback_mm: float) -> float:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        v = float(raw)
+        if math.isfinite(v) and v > 0.0:
+            return v
+    return fallback_mm
+
+
+def _mep_linear_dims_m(kind: str, el: dict[str, Any]) -> tuple[float, float]:
+    """Return effective (width_m, height_m) including 2 * insulation_mm for a linear MEP element."""
+    ins_raw = el.get("insulation_mm")
+    ins_mm = 0.0
+    if isinstance(ins_raw, (int, float)) and not isinstance(ins_raw, bool):
+        v = float(ins_raw)
+        if math.isfinite(v) and v > 0.0:
+            ins_mm = v
+
+    if kind == "pipe":
+        d_mm = _positive_mm(el.get("diameter_mm"), float(_GEOM_DEFAULTS["pipe_diameter_mm"]))
+        eff = (d_mm + 2.0 * ins_mm) * 0.001
+        return (eff, eff)
+    if kind == "duct":
+        shape = str(el.get("shape") or "rectangular").strip().lower()
+        if shape == "round":
+            d_mm = _positive_mm(el.get("diameter_mm"), float(_GEOM_DEFAULTS["duct_diameter_mm"]))
+            eff = (d_mm + 2.0 * ins_mm) * 0.001
+            return (eff, eff)
+        w_mm = _positive_mm(el.get("width_mm"), float(_GEOM_DEFAULTS["duct_width_mm"]))
+        h_mm = _positive_mm(el.get("height_mm"), float(_GEOM_DEFAULTS["duct_height_mm"]))
+        return ((w_mm + 2.0 * ins_mm) * 0.001, (h_mm + 2.0 * ins_mm) * 0.001)
+    if kind == "cable_tray":
+        w_mm = _positive_mm(el.get("width_mm"), float(_GEOM_DEFAULTS["cable_tray_width_mm"]))
+        h_mm = _positive_mm(el.get("height_mm"), float(_GEOM_DEFAULTS["cable_tray_height_mm"]))
+        return (w_mm * 0.001, h_mm * 0.001)
+    if kind == "conduit":
+        d_mm = _positive_mm(el.get("diameter_mm"), float(_GEOM_DEFAULTS["conduit_diameter_mm"]))
+        eff = d_mm * 0.001
+        return (eff, eff)
+    return (0.10, 0.10)
+
+
+def _mep_equipment_dims_m(el: dict[str, Any]) -> tuple[float, float, float]:
+    """Return effective (width_m, depth_m, height_m) for an mep_equipment element."""
+    default_size = _GEOM_DEFAULTS["mep_equipment_size_mm"]
+    w_mm = _positive_mm(el.get("width_mm"), float(default_size[0]))
+    d_mm = _positive_mm(el.get("depth_mm"), float(default_size[1]))
+    h_mm = _positive_mm(el.get("height_mm"), float(default_size[2]))
+    return (w_mm * 0.001, d_mm * 0.001, h_mm * 0.001)
+
+
+def _parse_mep_connectors_m(
+    el: dict[str, Any], scale: float
+) -> list[tuple[tuple[float, float, float], str | None]]:
+    raw_conns = el.get("connectors")
+    if not isinstance(raw_conns, list):
+        return []
+    out: list[tuple[tuple[float, float, float], str | None]] = []
+    for c in raw_conns:
+        if not isinstance(c, dict):
+            continue
+        pt = _pt3_m(c.get("point"), scale)
+        if pt is None:
+            continue
+        cto_raw = c.get("connected_to")
+        cto = str(cto_raw).strip() if cto_raw else None
+        out.append((pt, cto))
+    return out
 
 
 def _dist2(a: tuple[float, float], b: tuple[float, float]) -> float:
@@ -876,6 +1047,58 @@ def _point_to_segment_2d(
     return (math.hypot(p[0] - proj_x, p[1] - proj_y), t)
 
 
+def _point_to_segment_3d(
+    p: tuple[float, float, float],
+    a: tuple[float, float, float],
+    b: tuple[float, float, float],
+) -> tuple[float, float, tuple[float, float, float]]:
+    abx, aby, abz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+    l2 = abx * abx + aby * aby + abz * abz
+    if l2 < 1e-12:
+        return (_dist3(p, a), 0.0, a)
+    t = max(
+        0.0,
+        min(
+            1.0,
+            ((p[0] - a[0]) * abx + (p[1] - a[1]) * aby + (p[2] - a[2]) * abz) / l2,
+        ),
+    )
+    proj = (a[0] + t * abx, a[1] + t * aby, a[2] + t * abz)
+    return (_dist3(p, proj), t, proj)
+
+
+def _unit_vec3(
+    a: tuple[float, float, float], b: tuple[float, float, float]
+) -> tuple[float, float, float] | None:
+    dx, dy, dz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+    length = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if length < 1e-12:
+        return None
+    return (dx / length, dy / length, dz / length)
+
+
+def _dist_point_to_obb_3d(
+    p: tuple[float, float, float],
+    obb_xy: Sequence[tuple[float, float]],
+    z0: float,
+    z1: float,
+) -> float:
+    px, py, pz = p
+    if _point_in_poly_2d(px, py, obb_xy):
+        d_xy = 0.0
+    else:
+        n_verts = len(obb_xy)
+        d_xy = min(
+            _point_to_segment_2d((px, py), obb_xy[i], obb_xy[(i + 1) % n_verts])[0]
+            for i in range(n_verts)
+        )
+    if z0 <= pz <= z1:
+        d_z = 0.0
+    else:
+        d_z = min(abs(pz - z0), abs(pz - z1))
+    return math.hypot(d_xy, d_z)
+
+
 def _signed_dist_to_line_2d(
     p: tuple[float, float], a: tuple[float, float], b: tuple[float, float]
 ) -> float:
@@ -916,10 +1139,12 @@ class _IndexedElem:
         "z1",
         "thickness",
         "seg",
+        "seg3d",
         "obb",
         "poly",
         "holes",
         "center_xy",
+        "connectors",
         "cells",
         "is_large",
     )
@@ -932,10 +1157,12 @@ class _IndexedElem:
         aabb: tuple[float, float, float, float, float, float],
         thickness: float,
         seg: tuple[tuple[float, float], tuple[float, float]] | None = None,
+        seg3d: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
         obb: tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float]] | None = None,
         poly: list[tuple[float, float]] | None = None,
         holes: list[list[tuple[float, float]]] | None = None,
         center_xy: tuple[float, float] | None = None,
+        connectors: list[tuple[tuple[float, float, float], str | None]] | None = None,
     ) -> None:
         self.sync_key = sync_key
         self.kind = kind
@@ -945,6 +1172,7 @@ class _IndexedElem:
         self.z1 = aabb[5]
         self.thickness = thickness
         self.seg = seg
+        self.seg3d = seg3d
         self.obb = obb
         self.poly = poly
         self.holes = holes if holes is not None else []
@@ -952,6 +1180,9 @@ class _IndexedElem:
             center_xy
             if center_xy is not None
             else ((aabb[0] + aabb[3]) * 0.5, (aabb[1] + aabb[4]) * 0.5)
+        )
+        self.connectors: list[tuple[tuple[float, float, float], str | None]] = (
+            connectors if connectors is not None else []
         )
         self.cells: list[tuple[int, int]] = []
         self.is_large: bool = False
@@ -1150,6 +1381,87 @@ def _is_structural_joint_exclusion(a: _IndexedElem, b: _IndexedElem) -> bool:
                     continue
                 return True
     return False
+
+
+def _is_mep_joint_exclusion(a: _IndexedElem, b: _IndexedElem) -> bool:
+    """Smart MEP topological joint exclusions (only between two MEP primitives)."""
+    if a.kind not in _MEP_KINDS or b.kind not in _MEP_KINDS:
+        return False
+
+    # 1. Explicit connectors[*].connected_to match
+    if any(cto == b.sync_key for _, cto in a.connectors) or any(
+        cto == a.sync_key for _, cto in b.connectors
+    ):
+        return True
+
+    # 2. Linear MEP-to-MEP node connection (elbow / continuation / tee branch)
+    if (
+        a.kind in _LINEAR_MEP_KINDS
+        and b.kind in _LINEAR_MEP_KINDS
+        and a.seg3d is not None
+        and b.seg3d is not None
+    ):
+        a0, a1 = a.seg3d
+        b0, b1 = b.seg3d
+        tol = max(a.thickness, b.thickness) * 0.65 + _MEP_NODE_CONNECT_TOL_M
+
+        # 2a. End-to-end elbow or continuation (reject collinear fold-back overlap)
+        for pa, qa in ((a0, a1), (a1, a0)):
+            for pb, qb in ((b0, b1), (b1, b0)):
+                if _dist3(pa, pb) <= tol:
+                    va = _unit_vec3(pa, qa)
+                    vb = _unit_vec3(pb, qb)
+                    if va is None or vb is None:
+                        return True
+                    dot_out = va[0] * vb[0] + va[1] * vb[1] + va[2] * vb[2]
+                    if dot_out <= 0.85:
+                        return True
+
+        # 2b. End-to-midspan tee / wye branch (reject mid-span crossing and collinear overlap)
+        for stem, main in ((a, b), (b, a)):
+            assert stem.seg3d is not None and main.seg3d is not None
+            s0, s1 = stem.seg3d
+            m0, m1 = main.seg3d
+            far_limit = main.thickness * 0.5 + 0.025
+            for p, q in ((s0, s1), (s1, s0)):
+                d_p, _, proj_p = _point_to_segment_3d(p, m0, m1)
+                if d_p <= tol:
+                    d_q, _, proj_q = _point_to_segment_3d(q, m0, m1)
+                    if d_q <= max(stem.thickness, main.thickness) * 0.5:
+                        continue
+                    vp = (p[0] - proj_p[0], p[1] - proj_p[1], p[2] - proj_p[2])
+                    vq = (q[0] - proj_q[0], q[1] - proj_q[1], q[2] - proj_q[2])
+                    dot_pq = vp[0] * vq[0] + vp[1] * vq[1] + vp[2] * vq[2]
+                    if dot_pq < 0.0 and d_p > far_limit:
+                        continue
+                    return True
+        return False
+
+    # 3. Linear MEP endpoint terminating on/inside mep_equipment nozzle or footprint
+    if a.kind in _LINEAR_MEP_KINDS and b.kind == "mep_equipment":
+        lin, equip = a, b
+    elif b.kind in _LINEAR_MEP_KINDS and a.kind == "mep_equipment":
+        lin, equip = b, a
+    else:
+        return False
+
+    if lin.seg3d is None:
+        return False
+    p0, p1 = lin.seg3d
+    tol = lin.thickness * 0.65 + _MEP_NODE_CONNECT_TOL_M
+
+    for cpt, _ in equip.connectors:
+        if _dist3(p0, cpt) <= tol or _dist3(p1, cpt) <= tol:
+            return True
+
+    equip_obb = (
+        equip.obb
+        if equip.obb is not None
+        else _obb_from_aabb_xy(equip.aabb[0], equip.aabb[1], equip.aabb[3], equip.aabb[4])
+    )
+    d0 = _dist_point_to_obb_3d(p0, equip_obb, equip.z0, equip.z1)
+    d1 = _dist_point_to_obb_3d(p1, equip_obb, equip.z0, equip.z1)
+    return min(d0, d1) <= tol
 
 
 def _extract_loop_xy_m(
@@ -1467,6 +1779,72 @@ def rect_loop(
     return poly_loop(pts)
 
 
+def mep_connector(
+    point: Sequence[float],
+    *,
+    id: str | None = None,
+    direction: Sequence[float] | None = None,
+    domain: str | None = None,
+    shape: str | None = None,
+    diameter_mm: float | None = None,
+    width_mm: float | None = None,
+    height_mm: float | None = None,
+    flow_direction: str | None = None,
+    connected_to: str | None = None,
+) -> dict[str, Any]:
+    """Build a Scene/BIM IR v0.2 MEP connector dictionary (#/$defs/mep_connector)."""
+    conn: dict[str, Any] = {"point": _pt3(point)}
+    if id is not None:
+        cid = str(id)
+        if not cid:
+            raise ValueError("mep_connector 'id' must be non-empty when specified.")
+        conn["id"] = cid
+    if direction is not None:
+        conn["direction"] = _pt3(direction)
+    if domain is not None:
+        dom = str(domain)
+        if dom not in _MEP_CONNECTOR_DOMAINS:
+            raise ValueError(
+                f"Unsupported MEP connector domain '{dom}'; expected one of {sorted(_MEP_CONNECTOR_DOMAINS)}."
+            )
+        conn["domain"] = dom
+    if shape is not None:
+        shp = str(shape)
+        if shp not in _MEP_CONNECTOR_SHAPES:
+            raise ValueError(
+                f"Unsupported MEP connector shape '{shp}'; expected one of {sorted(_MEP_CONNECTOR_SHAPES)}."
+            )
+        conn["shape"] = shp
+    if diameter_mm is not None:
+        d = _num(diameter_mm)
+        if d <= 0.0:
+            raise ValueError("mep_connector 'diameter_mm' must be > 0.")
+        conn["diameter_mm"] = d
+    if width_mm is not None:
+        w = _num(width_mm)
+        if w <= 0.0:
+            raise ValueError("mep_connector 'width_mm' must be > 0.")
+        conn["width_mm"] = w
+    if height_mm is not None:
+        h = _num(height_mm)
+        if h <= 0.0:
+            raise ValueError("mep_connector 'height_mm' must be > 0.")
+        conn["height_mm"] = h
+    if flow_direction is not None:
+        fd = str(flow_direction)
+        if fd not in _MEP_FLOW_DIRECTIONS:
+            raise ValueError(
+                f"Unsupported MEP flow_direction '{fd}'; expected one of {sorted(_MEP_FLOW_DIRECTIONS)}."
+            )
+        conn["flow_direction"] = fd
+    if connected_to is not None:
+        cto = str(connected_to)
+        if not _SYNC_KEY_RE.match(cto) or len(cto) > 200:
+            raise ValueError(f"Invalid connected_to sync_key '{cto}'.")
+        conn["connected_to"] = cto
+    return conn
+
+
 def box_mesh(
     origin: Sequence[float] = (0.0, 0.0, 0.0),
     size: Sequence[float] = (1000.0, 1000.0, 1000.0),
@@ -1570,7 +1948,7 @@ def extract_mesh(
 
 
 class Scene:
-    """Fluent Scene/BIM IR v0.1 container for Python parametric BIM scripts."""
+    """Fluent Scene/BIM IR v0.1 / v0.2 container for Python parametric BIM & MEP scripts."""
 
     def __init__(
         self,
@@ -1584,9 +1962,13 @@ class Scene:
         catalog: dict[str, Any] | str | Path | None = None,
         strict_guardrail: bool = False,
         ignore_construction_joints: bool = True,
+        schema_version: str = "0.1",
     ) -> None:
         if units not in ("mm", "m"):
             raise ValueError(f"Unsupported units '{units}'; expected 'mm' or 'm'.")
+        if schema_version not in ("0.1", "0.2"):
+            raise ValueError(f"Unsupported schema_version '{schema_version}'; expected '0.1' or '0.2'.")
+        self.schema_version: str = schema_version
         self.units = units
         self._scale = 1.0 if units == "m" else 0.001
         self.origin = origin
@@ -1686,7 +2068,8 @@ class Scene:
         host_sk = str(host_sk_raw) if host_sk_raw else None
         lvl_key = str(el.get("level") or "").strip().lower()
         lvl_z = self._levels_z.get(lvl_key)
-        default_h_m = 3.0
+        default_wall_h_m = _WALL_DEFAULT_HEIGHT_M
+        default_col_h_m = _COLUMN_DEFAULT_HEIGHT_M
 
         if kind == "wall":
             thick = self._dim_hints.wall_thickness(el, scale)
@@ -1708,7 +2091,7 @@ class Scene:
                     z1 = self._levels_z[top_key] + float(el.get("top_offset", 0.0)) * scale
                 else:
                     h_raw = el.get("height")
-                    h_m = float(h_raw) * scale if h_raw is not None else default_h_m
+                    h_m = float(h_raw) * scale if h_raw is not None else default_wall_h_m
                     z1 = z0 + h_m
                 if z1 < z0:
                     z0, z1 = z1, z0
@@ -1813,7 +2196,7 @@ class Scene:
                 z1 = self._levels_z[top_key] + float(el.get("top_offset", 0.0)) * scale
             else:
                 h_raw = el.get("height")
-                h_m = float(h_raw) * scale if h_raw is not None else default_h_m
+                h_m = float(h_raw) * scale if h_raw is not None else default_col_h_m
                 z1 = z0 + h_m
             if z1 < z0:
                 z0, z1 = z1, z0
@@ -1931,6 +2314,65 @@ class Scene:
                     center_xy=(loc[0], loc[1]),
                 )
             return None
+
+        if kind in _LINEAR_MEP_KINDS:
+            eps = _curve_endpoints_m(el.get("curve"), scale)
+            if eps is None:
+                return None
+            p0, p1 = eps
+            w_m, h_m = _mep_linear_dims_m(kind, el)
+            len_xy = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+            len_z = abs(p1[2] - p0[2])
+            len_3d = math.hypot(len_xy, len_z)
+            z_pad = (h_m * 0.5) * (len_xy / len_3d) if len_3d > 1e-9 else (h_m * 0.5)
+            z_bot = min(p0[2], p1[2]) - z_pad
+            z_top = max(p0[2], p1[2]) + z_pad
+            seg = ((p0[0], p0[1]), (p1[0], p1[1]))
+            if len_xy < 1e-6:
+                side_xy = max(w_m, h_m)
+                obb = _obb_from_center(p0[0], p0[1], side_xy, side_xy, 0.0)
+            else:
+                obb = _obb_from_segment(seg[0], seg[1], w_m)
+            xs = (obb[0][0], obb[1][0], obb[2][0], obb[3][0])
+            ys = (obb[0][1], obb[1][1], obb[2][1], obb[3][1])
+            conns = _parse_mep_connectors_m(el, scale)
+            return _IndexedElem(
+                sync_key=sk,
+                kind=kind,
+                host_sync_key=host_sk,
+                aabb=(min(xs), min(ys), z_bot, max(xs), max(ys), z_top),
+                thickness=max(w_m, h_m),
+                seg=seg,
+                seg3d=(p0, p1),
+                obb=obb,
+                connectors=conns,
+            )
+
+        if kind == "mep_equipment":
+            loc = _pt3_m(el.get("location"), scale)
+            if loc is None:
+                return None
+            eq_w, eq_d, eq_h = _mep_equipment_dims_m(el)
+            if abs(loc[2]) < 1e-6 and lvl_z is not None:
+                z0 = lvl_z
+            else:
+                z0 = loc[2]
+            z1 = z0 + eq_h
+            rot_deg = float(el.get("rotation_deg", 0.0))
+            obb = _obb_from_center(loc[0], loc[1], eq_w, eq_d, rot_deg)
+            xs = (obb[0][0], obb[1][0], obb[2][0], obb[3][0])
+            ys = (obb[0][1], obb[1][1], obb[2][1], obb[3][1])
+            conns = _parse_mep_connectors_m(el, scale)
+            return _IndexedElem(
+                sync_key=sk,
+                kind="mep_equipment",
+                host_sync_key=host_sk,
+                aabb=(min(xs), min(ys), z0, max(xs), max(ys), z1),
+                thickness=max(eq_w, eq_d),
+                obb=obb,
+                center_xy=(loc[0], loc[1]),
+                connectors=conns,
+            )
 
         return None
 
@@ -2176,6 +2618,8 @@ class Scene:
 
                 xy_pen = _xy_penetration_m(cur, other)
                 if xy_pen <= 1e-6:
+                    if self.ignore_construction_joints and _is_mep_joint_exclusion(cur, other):
+                        excluded_joints += 1
                     continue
 
                 # Exclusion 2: Flush Z contact (<= 2 mm)
@@ -2205,8 +2649,11 @@ class Scene:
                     )
                     continue
 
-                # Exclusions 3-5: Wall L-corner, Wall T-junction, Beam-Column/Wall End Bearing
-                if self.ignore_construction_joints and _is_structural_joint_exclusion(cur, other):
+                # Exclusions 3-5 & MEP: Wall L/T, Beam End-Bearing, MEP elbows/tees/nozzles
+                if self.ignore_construction_joints and (
+                    _is_structural_joint_exclusion(cur, other)
+                    or _is_mep_joint_exclusion(cur, other)
+                ):
                     excluded_joints += 1
                     continue
 
@@ -2341,6 +2788,7 @@ class Scene:
         name: str | None = None,
         layer: str | None = None,
         parameters: dict[str, Any] | None = None,
+        type_parameters: dict[str, Any] | None = None,
         annotations: list[dict[str, Any]] | None = None,
         extensions: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -2350,6 +2798,8 @@ class Scene:
             elem["layer"] = layer
         if parameters:
             elem["parameters"] = dict(parameters)
+        if type_parameters:
+            elem["type_parameters"] = dict(type_parameters)
         if annotations:
             elem["annotations"] = list(annotations)
         if extensions:
@@ -2726,6 +3176,902 @@ class Scene:
             **common,
         )
 
+    # ---- Native MEP primitives (Scene/BIM IR v0.2) ----
+
+    @staticmethod
+    def _build_mep_linear_elem(
+        sync_key: str,
+        kind: str,
+        start: Sequence[float],
+        end: Sequence[float],
+        level: str,
+        *,
+        diameter_mm: float | None = None,
+        width_mm: float | None = None,
+        height_mm: float | None = None,
+        shape: str = "rectangular",
+        system_type: str | None = None,
+        service_type: str | None = None,
+        type_name: str | None = None,
+        insulation_mm: float = 0.0,
+        insulation_type: str | None = None,
+        slope: float | None = None,
+        connectors: Sequence[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        if kind not in _LINEAR_MEP_KINDS:
+            raise ValueError(
+                f"Unsupported linear MEP kind '{kind}'; expected one of {sorted(_LINEAR_MEP_KINDS)}."
+            )
+        el: dict[str, Any] = {
+            "sync_key": sync_key,
+            "kind": kind,
+            "curve": line(start, end),
+            "level": level,
+        }
+        if kind == "pipe":
+            d = _num(float(_GEOM_DEFAULTS["pipe_diameter_mm"]) if diameter_mm is None else diameter_mm)
+            if d <= 0.0:
+                raise ValueError("add_pipe 'diameter_mm' must be > 0.")
+            ins = _num(insulation_mm)
+            if ins < 0.0:
+                raise ValueError("add_pipe 'insulation_mm' must be >= 0.")
+            el["diameter_mm"] = d
+            el["insulation_mm"] = ins
+            if insulation_type:
+                el["insulation_type"] = insulation_type
+            if slope is not None:
+                el["slope"] = _num(slope)
+        elif kind == "duct":
+            shp = str(shape or "rectangular").strip().lower()
+            if shp not in _MEP_CONNECTOR_SHAPES:
+                raise ValueError(
+                    f"Unsupported duct shape '{shp}'; expected one of {sorted(_MEP_CONNECTOR_SHAPES)}."
+                )
+            el["shape"] = shp
+            if shp == "round":
+                d = _num(float(_GEOM_DEFAULTS["duct_diameter_mm"]) if diameter_mm is None else diameter_mm)
+                if d <= 0.0:
+                    raise ValueError("add_duct 'diameter_mm' must be > 0.")
+                el["diameter_mm"] = d
+                if width_mm is not None:
+                    w = _num(width_mm)
+                    if w <= 0.0:
+                        raise ValueError("add_duct 'width_mm' must be > 0.")
+                    el["width_mm"] = w
+                if height_mm is not None:
+                    h = _num(height_mm)
+                    if h <= 0.0:
+                        raise ValueError("add_duct 'height_mm' must be > 0.")
+                    el["height_mm"] = h
+            else:
+                w = _num(float(_GEOM_DEFAULTS["duct_width_mm"]) if width_mm is None else width_mm)
+                h = _num(float(_GEOM_DEFAULTS["duct_height_mm"]) if height_mm is None else height_mm)
+                if w <= 0.0 or h <= 0.0:
+                    raise ValueError("add_duct 'width_mm' and 'height_mm' must be > 0.")
+                el["width_mm"] = w
+                el["height_mm"] = h
+                if diameter_mm is not None:
+                    d = _num(diameter_mm)
+                    if d <= 0.0:
+                        raise ValueError("add_duct 'diameter_mm' must be > 0.")
+                    el["diameter_mm"] = d
+            ins = _num(insulation_mm)
+            if ins < 0.0:
+                raise ValueError("add_duct 'insulation_mm' must be >= 0.")
+            el["insulation_mm"] = ins
+            if insulation_type:
+                el["insulation_type"] = insulation_type
+            if slope is not None:
+                el["slope"] = _num(slope)
+        elif kind == "cable_tray":
+            w = _num(float(_GEOM_DEFAULTS["cable_tray_width_mm"]) if width_mm is None else width_mm)
+            h = _num(float(_GEOM_DEFAULTS["cable_tray_height_mm"]) if height_mm is None else height_mm)
+            if w <= 0.0 or h <= 0.0:
+                raise ValueError("add_cable_tray 'width_mm' and 'height_mm' must be > 0.")
+            el["width_mm"] = w
+            el["height_mm"] = h
+            if service_type:
+                el["service_type"] = service_type
+        elif kind == "conduit":
+            d = _num(float(_GEOM_DEFAULTS["conduit_diameter_mm"]) if diameter_mm is None else diameter_mm)
+            if d <= 0.0:
+                raise ValueError("add_conduit 'diameter_mm' must be > 0.")
+            el["diameter_mm"] = d
+
+        if system_type:
+            el["system_type"] = system_type
+        if type_name:
+            el["type_name"] = type_name
+        if connectors:
+            el["connectors"] = [dict(c) for c in connectors]
+        return el
+
+    def add_pipe(
+        self,
+        sync_key: str,
+        start: Sequence[float],
+        end: Sequence[float],
+        level: str,
+        diameter_mm: float = float(_GEOM_DEFAULTS["pipe_diameter_mm"]),
+        system_type: str | None = None,
+        type_name: str | None = None,
+        insulation_mm: float = 0.0,
+        insulation_type: str | None = None,
+        slope: float | None = None,
+        connectors: Sequence[dict[str, Any]] | None = None,
+        **common: Any,
+    ) -> Scene:
+        el = self._build_mep_linear_elem(
+            sync_key,
+            "pipe",
+            start,
+            end,
+            level,
+            diameter_mm=diameter_mm,
+            system_type=system_type,
+            type_name=type_name,
+            insulation_mm=insulation_mm,
+            insulation_type=insulation_type,
+            slope=slope,
+            connectors=connectors,
+        )
+        self._attach_common(el, **common)
+        return self
+
+    def add_duct(
+        self,
+        sync_key: str,
+        start: Sequence[float],
+        end: Sequence[float],
+        level: str,
+        width_mm: float | None = None,
+        height_mm: float | None = None,
+        diameter_mm: float | None = None,
+        shape: str = "rectangular",
+        system_type: str | None = None,
+        type_name: str | None = None,
+        insulation_mm: float = 0.0,
+        insulation_type: str | None = None,
+        slope: float | None = None,
+        connectors: Sequence[dict[str, Any]] | None = None,
+        **common: Any,
+    ) -> Scene:
+        el = self._build_mep_linear_elem(
+            sync_key,
+            "duct",
+            start,
+            end,
+            level,
+            width_mm=width_mm,
+            height_mm=height_mm,
+            diameter_mm=diameter_mm,
+            shape=shape,
+            system_type=system_type,
+            type_name=type_name,
+            insulation_mm=insulation_mm,
+            insulation_type=insulation_type,
+            slope=slope,
+            connectors=connectors,
+        )
+        self._attach_common(el, **common)
+        return self
+
+    def add_cable_tray(
+        self,
+        sync_key: str,
+        start: Sequence[float],
+        end: Sequence[float],
+        level: str,
+        width_mm: float = float(_GEOM_DEFAULTS["cable_tray_width_mm"]),
+        height_mm: float = float(_GEOM_DEFAULTS["cable_tray_height_mm"]),
+        system_type: str | None = None,
+        service_type: str | None = None,
+        type_name: str | None = None,
+        connectors: Sequence[dict[str, Any]] | None = None,
+        **common: Any,
+    ) -> Scene:
+        el = self._build_mep_linear_elem(
+            sync_key,
+            "cable_tray",
+            start,
+            end,
+            level,
+            width_mm=width_mm,
+            height_mm=height_mm,
+            system_type=system_type,
+            service_type=service_type,
+            type_name=type_name,
+            connectors=connectors,
+        )
+        self._attach_common(el, **common)
+        return self
+
+    def add_conduit(
+        self,
+        sync_key: str,
+        start: Sequence[float],
+        end: Sequence[float],
+        level: str,
+        diameter_mm: float = float(_GEOM_DEFAULTS["conduit_diameter_mm"]),
+        system_type: str | None = None,
+        type_name: str | None = None,
+        connectors: Sequence[dict[str, Any]] | None = None,
+        **common: Any,
+    ) -> Scene:
+        el = self._build_mep_linear_elem(
+            sync_key,
+            "conduit",
+            start,
+            end,
+            level,
+            diameter_mm=diameter_mm,
+            system_type=system_type,
+            type_name=type_name,
+            connectors=connectors,
+        )
+        self._attach_common(el, **common)
+        return self
+
+    def add_mep_equipment(
+        self,
+        sync_key: str,
+        location: Sequence[float],
+        level: str,
+        family_name: str | None = None,
+        type_name: str | None = None,
+        category: str = "OST_MechanicalEquipment",
+        system_type: str | None = None,
+        width_mm: float | None = None,
+        depth_mm: float | None = None,
+        height_mm: float | None = None,
+        rotation_deg: float = 0.0,
+        connectors: Sequence[dict[str, Any]] | None = None,
+        **common: Any,
+    ) -> Scene:
+        el: dict[str, Any] = {
+            "sync_key": sync_key,
+            "kind": "mep_equipment",
+            "location": _pt3(location),
+            "level": level,
+            "rotation_deg": _num(rotation_deg),
+            "category": category,
+        }
+        if family_name:
+            el["family_name"] = family_name
+        if type_name:
+            el["type_name"] = type_name
+        if system_type:
+            el["system_type"] = system_type
+        if width_mm is not None:
+            w = _num(width_mm)
+            if w <= 0.0:
+                raise ValueError("add_mep_equipment 'width_mm' must be > 0.")
+            el["width_mm"] = w
+        if depth_mm is not None:
+            d = _num(depth_mm)
+            if d <= 0.0:
+                raise ValueError("add_mep_equipment 'depth_mm' must be > 0.")
+            el["depth_mm"] = d
+        if height_mm is not None:
+            h = _num(height_mm)
+            if h <= 0.0:
+                raise ValueError("add_mep_equipment 'height_mm' must be > 0.")
+            el["height_mm"] = h
+        if connectors:
+            el["connectors"] = [dict(c) for c in connectors]
+        self._attach_common(el, **common)
+        return self
+
+    # ---- Obstacle-aware incremental MEP router ----
+
+    @staticmethod
+    def _obs_footprint_xy(obs: _IndexedElem) -> list[tuple[float, float]]:
+        if obs.obb is not None:
+            return list(obs.obb)
+        if obs.poly is not None and len(obs.poly) >= 3:
+            return list(obs.poly)
+        return list(_obb_from_aabb_xy(obs.aabb[0], obs.aabb[1], obs.aabb[3], obs.aabb[4]))
+
+    @staticmethod
+    def _build_routed_connectors(
+        el: dict[str, Any], prev_sk: str | None, next_sk: str | None
+    ) -> list[dict[str, Any]]:
+        curve = el["curve"]
+        p0 = curve["start"]
+        p1 = curve["end"]
+        dx, dy, dz = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+        length = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if length > 1e-9:
+            ux, uy, uz = dx / length, dy / length, dz / length
+        else:
+            ux, uy, uz = 1.0, 0.0, 0.0
+
+        kind = str(el["kind"])
+        domain_map = {
+            "pipe": "piping",
+            "duct": "hvac",
+            "cable_tray": "cable_tray",
+            "conduit": "conduit",
+        }
+        domain = domain_map.get(kind, "other")
+        port_kwargs: dict[str, Any] = {"domain": domain}
+        if kind in ("pipe", "conduit"):
+            port_kwargs["shape"] = "round"
+            if el.get("diameter_mm") is not None:
+                port_kwargs["diameter_mm"] = el["diameter_mm"]
+        elif kind == "duct":
+            shp = str(el.get("shape") or "rectangular")
+            port_kwargs["shape"] = shp
+            if shp == "round" and el.get("diameter_mm") is not None:
+                port_kwargs["diameter_mm"] = el["diameter_mm"]
+            else:
+                if el.get("width_mm") is not None:
+                    port_kwargs["width_mm"] = el["width_mm"]
+                if el.get("height_mm") is not None:
+                    port_kwargs["height_mm"] = el["height_mm"]
+        elif kind == "cable_tray":
+            port_kwargs["shape"] = "rectangular"
+            if el.get("width_mm") is not None:
+                port_kwargs["width_mm"] = el["width_mm"]
+            if el.get("height_mm") is not None:
+                port_kwargs["height_mm"] = el["height_mm"]
+
+        c_start = mep_connector(
+            p0,
+            id="start",
+            direction=(-ux, -uy, -uz),
+            connected_to=prev_sk,
+            **port_kwargs,
+        )
+        c_end = mep_connector(
+            p1,
+            id="end",
+            direction=(ux, uy, uz),
+            connected_to=next_sk,
+            **port_kwargs,
+        )
+        return [c_start, c_end]
+
+    def _m_to_doc_pt(self, p_m: tuple[float, float, float]) -> tuple[float, float, float]:
+        inv = 1.0 / self._scale
+        return (p_m[0] * inv, p_m[1] * inv, p_m[2] * inv)
+
+    def _make_probe_mep_elem(
+        self,
+        sync_key: str,
+        kind: str,
+        p0_m: tuple[float, float, float],
+        p1_m: tuple[float, float, float],
+        level: str,
+        spec_kwargs: dict[str, Any],
+    ) -> dict[str, Any]:
+        kw = dict(spec_kwargs)
+        len_xy = math.hypot(p1_m[0] - p0_m[0], p1_m[1] - p0_m[1])
+        if len_xy < 1e-6 and "slope" in kw:
+            kw.pop("slope", None)
+        return self._build_mep_linear_elem(
+            sync_key,
+            kind,
+            self._m_to_doc_pt(p0_m),
+            self._m_to_doc_pt(p1_m),
+            level,
+            **kw,
+        )
+
+    def _probe_detour_candidate(
+        self,
+        segs_m: list[tuple[tuple[float, float, float], tuple[float, float, float]]],
+        probe_prefix: str,
+        kind: str,
+        level: str,
+        spec_kwargs: dict[str, Any],
+    ) -> tuple[bool, float, list[str]]:
+        """Check every sub-segment of a candidate detour without mutating Scene."""
+        if not segs_m:
+            return (False, float("inf"), [])
+        total_len = 0.0
+        extra_obs: list[str] = []
+        for idx, (a, b) in enumerate(segs_m):
+            seg_len = _dist3(a, b)
+            if seg_len < _MIN_SEGMENT_M:
+                return (False, float("inf"), extra_obs)
+            total_len += seg_len
+            cand = self._make_probe_mep_elem(
+                f"{probe_prefix}_probe_{idx}",
+                kind,
+                a,
+                b,
+                level,
+                spec_kwargs,
+            )
+            rep = self.check_incremental(cand)
+            if not rep["ok"]:
+                for err in rep["errors"]:
+                    other_sk = err.get("other_sync_key")
+                    if other_sk and other_sk not in extra_obs:
+                        extra_obs.append(str(other_sk))
+                return (False, float("inf"), extra_obs)
+        return (True, total_len, [])
+
+    def _generate_detour_polylines(
+        self,
+        p0_m: tuple[float, float, float],
+        p1_m: tuple[float, float, float],
+        obstacles: Sequence[_IndexedElem],
+        *,
+        half_w_m: float,
+        half_h_m: float,
+        clear_m: float,
+        max_dz_m: float,
+        max_dxy_m: float,
+    ) -> list[list[tuple[tuple[float, float, float], tuple[float, float, float]]]]:
+        """Build orthogonal 3-to-5-segment U-detour candidates around colliding obstacles."""
+        candidates: list[list[tuple[tuple[float, float, float], tuple[float, float, float]]]] = []
+        x0, y0, z0 = p0_m
+        x1, y1, z1 = p1_m
+        dx, dy, dz = x1 - x0, y1 - y0, z1 - z0
+        len_xy = math.hypot(dx, dy)
+
+        obs_z_min = min(obs.z0 for obs in obstacles)
+        obs_z_max = max(obs.z1 for obs in obstacles)
+
+        def _build_segs(pts: list[tuple[float, float, float]]) -> list[tuple[tuple[float, float, float], tuple[float, float, float]]]:
+            out: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = []
+            for i in range(len(pts) - 1):
+                if _dist3(pts[i], pts[i + 1]) > 1e-6:
+                    out.append((pts[i], pts[i + 1]))
+            return out
+
+        if len_xy > 1e-6:
+            ux, uy = dx / len_xy, dy / len_xy
+            nx, ny = -uy, ux
+
+            s_vals: list[float] = []
+            t_vals: list[float] = []
+            for obs in obstacles:
+                for vx, vy in self._obs_footprint_xy(obs):
+                    rx, ry = vx - x0, vy - y0
+                    s_vals.append(rx * ux + ry * uy)
+                    t_vals.append(rx * nx + ry * ny)
+            if not s_vals:
+                return candidates
+
+            s_min, s_max = min(s_vals), max(s_vals)
+            t_min, t_max = min(t_vals), max(t_vals)
+
+            def _pt_stz(s: float, t: float, z: float) -> tuple[float, float, float]:
+                return (x0 + s * ux + t * nx, y0 + s * uy + t * ny, z)
+
+            def _z_along(s: float) -> float:
+                frac = max(0.0, min(1.0, s / len_xy))
+                return z0 + frac * dz
+
+            # 1 & 2. Vertical U-detours (drop below soffit / rise above top)
+            riser_proj_half = max(half_w_m, half_h_m) * (abs(ux) + abs(uy))
+            margin_s_z = riser_proj_half + clear_m
+            s_before_z = s_min - margin_s_z
+            s_after_z = s_max + margin_s_z
+            if s_before_z <= _MIN_SEGMENT_M:
+                s_before_z = 0.0
+            if s_after_z >= len_xy - _MIN_SEGMENT_M:
+                s_after_z = len_xy
+
+            if s_after_z - s_before_z >= _MIN_SEGMENT_M:
+                z_enter = _z_along(s_before_z)
+                z_exit = _z_along(s_after_z)
+
+                # Candidate 1: Drop below obstacle soffit
+                z_below = obs_z_min - half_h_m - clear_m
+                if (
+                    z_below <= min(z_enter, z_exit) - _MIN_SEGMENT_M
+                    and max(abs(z_enter - z_below), abs(z_exit - z_below)) <= max_dz_m + 1e-6
+                ):
+                    pts = [
+                        p0_m,
+                        _pt_stz(s_before_z, 0.0, z_enter),
+                        _pt_stz(s_before_z, 0.0, z_below),
+                        _pt_stz(s_after_z, 0.0, z_below),
+                        _pt_stz(s_after_z, 0.0, z_exit),
+                        p1_m,
+                    ]
+                    segs = _build_segs(pts)
+                    if segs:
+                        candidates.append(segs)
+
+                # Candidate 2: Rise above obstacle top
+                z_above = obs_z_max + half_h_m + clear_m
+                if (
+                    z_above >= max(z_enter, z_exit) + _MIN_SEGMENT_M
+                    and max(abs(z_above - z_enter), abs(z_above - z_exit)) <= max_dz_m + 1e-6
+                ):
+                    pts = [
+                        p0_m,
+                        _pt_stz(s_before_z, 0.0, z_enter),
+                        _pt_stz(s_before_z, 0.0, z_above),
+                        _pt_stz(s_after_z, 0.0, z_above),
+                        _pt_stz(s_after_z, 0.0, z_exit),
+                        p1_m,
+                    ]
+                    segs = _build_segs(pts)
+                    if segs:
+                        candidates.append(segs)
+
+            # 3 & 4. Lateral XY jogs (+perp / -perp) around vertical obstacles (e.g. columns)
+            margin_s_xy = half_w_m + clear_m
+            s_before_xy = s_min - margin_s_xy
+            s_after_xy = s_max + margin_s_xy
+            if s_before_xy <= _MIN_SEGMENT_M:
+                s_before_xy = 0.0
+            if s_after_xy >= len_xy - _MIN_SEGMENT_M:
+                s_after_xy = len_xy
+
+            if s_after_xy - s_before_xy >= _MIN_SEGMENT_M:
+                z_enter_xy = _z_along(s_before_xy)
+                z_exit_xy = _z_along(s_after_xy)
+                for t_detour in (
+                    t_max + half_w_m + clear_m,
+                    t_min - half_w_m - clear_m,
+                ):
+                    if _MIN_SEGMENT_M <= abs(t_detour) <= max_dxy_m + 1e-6:
+                        pts = [
+                            p0_m,
+                            _pt_stz(s_before_xy, 0.0, z_enter_xy),
+                            _pt_stz(s_before_xy, t_detour, z_enter_xy),
+                            _pt_stz(s_after_xy, t_detour, z_exit_xy),
+                            _pt_stz(s_after_xy, 0.0, z_exit_xy),
+                            p1_m,
+                        ]
+                        segs = _build_segs(pts)
+                        if segs:
+                            candidates.append(segs)
+            return candidates
+
+        # Purely vertical leg: try cardinal lateral XY jogs around obstacle AABB
+        if abs(dz) < _MIN_SEGMENT_M:
+            return candidates
+        obs_x0 = min(obs.aabb[0] for obs in obstacles)
+        obs_y0 = min(obs.aabb[1] for obs in obstacles)
+        obs_x1 = max(obs.aabb[3] for obs in obstacles)
+        obs_y1 = max(obs.aabb[4] for obs in obstacles)
+        going_up = z1 >= z0
+        margin_z = half_h_m + clear_m
+        if going_up:
+            z_before = obs_z_min - margin_z
+            z_after = obs_z_max + margin_z
+            if z_before <= z0 + _MIN_SEGMENT_M:
+                z_before = z0
+            if z_after >= z1 - _MIN_SEGMENT_M:
+                z_after = z1
+            valid_span = z_after - z_before >= _MIN_SEGMENT_M
+        else:
+            z_before = obs_z_max + margin_z
+            z_after = obs_z_min - margin_z
+            if z_before >= z0 - _MIN_SEGMENT_M:
+                z_before = z0
+            if z_after <= z1 + _MIN_SEGMENT_M:
+                z_after = z1
+            valid_span = z_before - z_after >= _MIN_SEGMENT_M
+
+        if valid_span:
+            r_xy = max(half_w_m, half_h_m) + clear_m
+            offsets = (
+                ((obs_x1 + r_xy) - x0, 0.0),
+                ((obs_x0 - r_xy) - x0, 0.0),
+                (0.0, (obs_y1 + r_xy) - y0),
+                (0.0, (obs_y0 - r_xy) - y0),
+            )
+            for ox, oy in offsets:
+                dist_xy = math.hypot(ox, oy)
+                if _MIN_SEGMENT_M <= dist_xy <= max_dxy_m + 1e-6:
+                    pts = [
+                        p0_m,
+                        (x0, y0, z_before),
+                        (x0 + ox, y0 + oy, z_before),
+                        (x0 + ox, y0 + oy, z_after),
+                        (x0, y0, z_after),
+                        p1_m,
+                    ]
+                    segs = _build_segs(pts)
+                    if segs:
+                        candidates.append(segs)
+        return candidates
+
+    def _route_leg_m(
+        self,
+        p0_m: tuple[float, float, float],
+        p1_m: tuple[float, float, float],
+        probe_prefix: str,
+        kind: str,
+        level: str,
+        spec_kwargs: dict[str, Any],
+        *,
+        half_w_m: float,
+        half_h_m: float,
+        clear_m: float,
+        max_dz_m: float,
+        max_dxy_m: float,
+        depth: int = 0,
+    ) -> list[tuple[tuple[float, float, float], tuple[float, float, float]]]:
+        """Resolve one waypoint leg into 1+ collision-free meter-space segments."""
+        direct_cand = self._make_probe_mep_elem(
+            f"{probe_prefix}_direct", kind, p0_m, p1_m, level, spec_kwargs
+        )
+        rep = self.check_incremental(direct_cand)
+        if rep["ok"]:
+            return [(p0_m, p1_m)]
+
+        clash_errs = [
+            err
+            for err in rep["errors"]
+            if err.get("code") in ("CLASH_3D", "DUPLICATE_OVERLAP") and err.get("other_sync_key")
+        ]
+        if not clash_errs:
+            raise GuardrailError(rep)
+
+        obs_keys_seen: list[str] = []
+        obstacles: list[_IndexedElem] = []
+        for err in clash_errs:
+            osk = str(err["other_sync_key"])
+            if osk not in obs_keys_seen and osk in self._indexed_by_key:
+                obs_keys_seen.append(osk)
+                obstacles.append(self._indexed_by_key[osk])
+        if not obstacles:
+            raise GuardrailError(rep)
+
+        def _pick_best(
+            obs_subset: Sequence[_IndexedElem],
+        ) -> tuple[list[tuple[tuple[float, float, float], tuple[float, float, float]]] | None, list[str]]:
+            cands = self._generate_detour_polylines(
+                p0_m,
+                p1_m,
+                obs_subset,
+                half_w_m=half_w_m,
+                half_h_m=half_h_m,
+                clear_m=clear_m,
+                max_dz_m=max_dz_m,
+                max_dxy_m=max_dxy_m,
+            )
+            best_segs: list[tuple[tuple[float, float, float], tuple[float, float, float]]] | None = None
+            best_len = float("inf")
+            seen_extra: list[str] = []
+            for c_idx, segs in enumerate(cands):
+                ok, length, extra = self._probe_detour_candidate(
+                    segs, f"{probe_prefix}_d{depth}_c{c_idx}", kind, level, spec_kwargs
+                )
+                if ok and length < best_len - 1e-9:
+                    best_len = length
+                    best_segs = segs
+                else:
+                    for ek in extra:
+                        if ek not in seen_extra:
+                            seen_extra.append(ek)
+            return best_segs, seen_extra
+
+        # Pass 1: single U-detour around all colliding obstacles together
+        best, extra_keys = _pick_best(obstacles)
+        if best is not None:
+            return best
+
+        # Pass 2: if detour hit secondary adjacent obstacle(s), try union once
+        if depth < 2 and extra_keys:
+            expanded = list(obstacles)
+            added_any = False
+            for ek in extra_keys:
+                if ek not in obs_keys_seen and ek in self._indexed_by_key:
+                    expanded.append(self._indexed_by_key[ek])
+                    obs_keys_seen.append(ek)
+                    added_any = True
+            if added_any:
+                best2, _ = _pick_best(expanded)
+                if best2 is not None:
+                    return best2
+
+        # Pass 3: sequential obstacles along a long horizontal leg -> split past the nearest obstacle
+        dx, dy, dz = p1_m[0] - p0_m[0], p1_m[1] - p0_m[1], p1_m[2] - p0_m[2]
+        len_xy = math.hypot(dx, dy)
+        if depth < 4 and len(obstacles) > 1 and len_xy > 1e-6:
+            ux, uy = dx / len_xy, dy / len_xy
+
+            def _obs_s_span(obs: _IndexedElem) -> tuple[float, float]:
+                ss = [
+                    (vx - p0_m[0]) * ux + (vy - p0_m[1]) * uy
+                    for vx, vy in self._obs_footprint_xy(obs)
+                ]
+                return (min(ss), max(ss))
+
+            ordered = sorted(obstacles, key=lambda o: _obs_s_span(o)[0])
+            first_obs = ordered[0]
+            _, first_s_max = _obs_s_span(first_obs)
+            margin_split = max(half_w_m, half_h_m) * (abs(ux) + abs(uy)) + clear_m + 0.05
+            s_split = first_s_max + margin_split
+            if _MIN_SEGMENT_M < s_split < len_xy - _MIN_SEGMENT_M:
+                frac = s_split / len_xy
+                p_mid = (p0_m[0] + s_split * ux, p0_m[1] + s_split * uy, p0_m[2] + frac * dz)
+                try:
+                    head = self._route_leg_m(
+                        p0_m,
+                        p_mid,
+                        f"{probe_prefix}_h{depth}",
+                        kind,
+                        level,
+                        spec_kwargs,
+                        half_w_m=half_w_m,
+                        half_h_m=half_h_m,
+                        clear_m=clear_m,
+                        max_dz_m=max_dz_m,
+                        max_dxy_m=max_dxy_m,
+                        depth=depth + 1,
+                    )
+                    tail = self._route_leg_m(
+                        p_mid,
+                        p1_m,
+                        f"{probe_prefix}_t{depth}",
+                        kind,
+                        level,
+                        spec_kwargs,
+                        half_w_m=half_w_m,
+                        half_h_m=half_h_m,
+                        clear_m=clear_m,
+                        max_dz_m=max_dz_m,
+                        max_dxy_m=max_dxy_m,
+                        depth=depth + 1,
+                    )
+                    return head + tail
+                except GuardrailError:
+                    pass
+
+        fail_errors = list(rep["errors"])
+        fail_errors.append(
+            {
+                "code": "MEP_ROUTING_FAILED",
+                "severity": "error",
+                "sync_key": probe_prefix,
+                "message": (
+                    f"No collision-free {kind} detour found around {obs_keys_seen} within "
+                    f"max_detour_z_mm={round(max_dz_m * 1000.0, 1)}, "
+                    f"max_detour_xy_mm={round(max_dxy_m * 1000.0, 1)}."
+                ),
+                "hint": (
+                    "Increase max_detour_z_mm/max_detour_xy_mm, adjust waypoint elevation, "
+                    "or add an intermediate waypoint clear of obstacles."
+                ),
+                "metrics": {
+                    "obstacles": obs_keys_seen,
+                    "max_detour_z_mm": round(max_dz_m * 1000.0, 1),
+                    "max_detour_xy_mm": round(max_dxy_m * 1000.0, 1),
+                },
+            }
+        )
+        fail_report: dict[str, Any] = {
+            "ok": False,
+            "status": "error",
+            "sync_key": probe_prefix,
+            "errors": fail_errors,
+            "warnings": list(rep.get("warnings") or []),
+            "excluded_joints": int(rep.get("excluded_joints") or 0),
+            "elapsed_ms": float(rep.get("elapsed_ms") or 0.0),
+        }
+        raise GuardrailError(fail_report)
+
+    def route_mep_path(
+        self,
+        prefix_key: str,
+        waypoints: Sequence[Sequence[float]],
+        kind: str,
+        level: str,
+        *,
+        clearance_mm: float = 50.0,
+        max_detour_z_mm: float = 900.0,
+        max_detour_xy_mm: float = 1200.0,
+        **mep_kwargs: Any,
+    ) -> list[str]:
+        """Obstacle-aware incremental MEP router generating clash-free IR v0.2 segments.
+
+        Probes each waypoint leg against the spatial index (base_scene + existing elements).
+        On collision with structural or MEP obstacles, evaluates orthogonal drop/rise (Z)
+        and lateral (+perp/-perp XY) U-detours, commits the shortest clash-free polyline
+        with deterministic ``{prefix_key}/seg_XX`` keys and wired ``connectors[]``, and
+        returns the list of added ``sync_key``s. Raises ``GuardrailError`` (with full
+        rollback) if no collision-free detour exists within bounds.
+        """
+        if kind not in _LINEAR_MEP_KINDS:
+            raise ValueError(
+                f"Unsupported MEP routing kind '{kind}'; expected one of {sorted(_LINEAR_MEP_KINDS)}."
+            )
+        if len(waypoints) < 2:
+            raise ValueError("route_mep_path requires at least 2 waypoints.")
+
+        prefix_clean = str(prefix_key).rstrip("/")
+        if not prefix_clean or not _SYNC_KEY_RE.match(f"{prefix_clean}/seg_01"):
+            raise ValueError(f"Invalid prefix_key '{prefix_key}' for route_mep_path.")
+
+        common_keys = {"name", "layer", "parameters", "type_parameters", "annotations", "extensions"}
+        common_kwargs: dict[str, Any] = {}
+        spec_kwargs: dict[str, Any] = {}
+        for k, v in mep_kwargs.items():
+            if k == "connectors":
+                continue
+            if k in common_keys:
+                common_kwargs[k] = v
+            else:
+                spec_kwargs[k] = v
+
+        # Resolve effective cross-section dimensions (including 2 * insulation_mm)
+        sample_el = self._build_mep_linear_elem(
+            f"{prefix_clean}/seg_00",
+            kind,
+            (0.0, 0.0, 0.0),
+            (1000.0 if self.units == "mm" else 1.0, 0.0, 0.0),
+            level,
+            **spec_kwargs,
+        )
+        w_m, h_m = _mep_linear_dims_m(kind, sample_el)
+        half_w_m = w_m * 0.5
+        half_h_m = h_m * 0.5
+        clear_m = max(0.0, float(clearance_mm)) * 0.001
+        max_dz_m = max(0.0, float(max_detour_z_mm)) * 0.001
+        max_dxy_m = max(0.0, float(max_detour_xy_mm)) * 0.001
+
+        pts_m: list[tuple[float, float, float]] = []
+        for wp in waypoints:
+            p_m = _pt3_m(_pt3(wp), self._scale)
+            if p_m is None:
+                raise ValueError(f"Invalid waypoint {wp!r}.")
+            pts_m.append(p_m)
+
+        self._ensure_index_synced()
+        prev_elem_count = len(self.elements)
+        prev_findings_count = len(self.guardrail_findings)
+        added_elems: list[dict[str, Any]] = []
+        seg_idx = 1
+
+        try:
+            for leg_i in range(len(pts_m) - 1):
+                p0_m = pts_m[leg_i]
+                p1_m = pts_m[leg_i + 1]
+                leg_segs = self._route_leg_m(
+                    p0_m,
+                    p1_m,
+                    f"{prefix_clean}/leg_{leg_i + 1:02d}",
+                    kind,
+                    level,
+                    spec_kwargs,
+                    half_w_m=half_w_m,
+                    half_h_m=half_h_m,
+                    clear_m=clear_m,
+                    max_dz_m=max_dz_m,
+                    max_dxy_m=max_dxy_m,
+                )
+                for seg_a, seg_b in leg_segs:
+                    sk = f"{prefix_clean}/seg_{seg_idx:02d}"
+                    seg_idx += 1
+                    el = self._make_probe_mep_elem(sk, kind, seg_a, seg_b, level, spec_kwargs)
+                    committed = self._attach_common(el, **common_kwargs)
+                    added_elems.append(committed)
+                    # Ensure index tracks newly committed sub-segment even when guardrail=False
+                    self._ensure_index_synced()
+
+            # Wire topological connectors[] across consecutive elbow/continuation nodes
+            n_added = len(added_elems)
+            for i, el in enumerate(added_elems):
+                prev_sk = added_elems[i - 1]["sync_key"] if i > 0 else None
+                next_sk = added_elems[i + 1]["sync_key"] if i + 1 < n_added else None
+                el["connectors"] = self._build_routed_connectors(el, prev_sk, next_sk)
+                if self.guardrail or self._index_initialized:
+                    self._index_element(el, self._scale)
+        except Exception:
+            # Roll back all segments committed during this route_mep_path call
+            for el in added_elems:
+                sk = str(el["sync_key"])
+                self._seen_keys.discard(sk)
+                self._remove_from_grid(sk)
+            del self.elements[prev_elem_count:]
+            del self.guardrail_findings[prev_findings_count:]
+            self._indexed_elem_count = len(self.elements)
+            raise
+
+        return [str(el["sync_key"]) for el in added_elems]
+
     def add_diagnostic(
         self,
         message: str,
@@ -2749,8 +4095,13 @@ class Scene:
     # ---- Serialization & CLI integration ----
 
     def to_dict(self) -> dict[str, Any]:
+        effective_version = self.schema_version
+        if effective_version == "0.1" and any(
+            str(el.get("kind") or "").lower() in _MEP_KINDS for el in self.elements
+        ):
+            effective_version = "0.2"
         doc: dict[str, Any] = {
-            "schema_version": "0.1",
+            "schema_version": effective_version,
             "units": self.units,
             "coord_system": {"origin": self.origin},
             "source": dict(self.source),
@@ -2788,6 +4139,7 @@ class Scene:
             origin=str(cs.get("origin") or "project_base"),
             tool=str(src.get("tool") or "bimpipe-py"),
             file=src.get("file"),
+            schema_version=str(data.get("schema_version") or "0.1"),
         )
         scene.source.update(src)
         for el in data.get("elements") or []:

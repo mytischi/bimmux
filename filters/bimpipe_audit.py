@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """bimpipe-audit: Deterministic 3D spatial & topology sanity checker ('calipers' for AI agents).
 
-Reads Scene/BIM IR v0.1 JSON from stdin (or file), checks for common 3D modeling defects
+Reads Scene/BIM IR v0.1/v0.2 JSON from stdin (or file), checks for common 3D modeling defects
 (floating elements, Z-gaps to slabs, unclosed wall corners, duplicates, 3D clashes, invalid
-slab/opening loops, clear height violations, and geometric deltas vs --prev), appends structured
-annotations[] with exact 3D defect coordinates, and writes enriched IR to stdout (or --report).
+slab/opening loops, clear height violations, BIM-ready & MEP guardrails, and geometric deltas
+vs --prev), appends structured annotations[] with exact 3D defect coordinates, and writes
+enriched IR to stdout (or --report).
 """
 
 from __future__ import annotations
@@ -26,9 +27,83 @@ STATUS_RGB = {
     "ok": [76, 183, 130],
 }
 
+_EMBEDDED_GEOMETRY_DEFAULTS: dict[str, Any] = {
+    "schema_version": "0.2",
+    "wall_thickness_mm": 200.0,
+    "wall_default_height_mm": 3000.0,
+    "floor_thickness_mm": 200.0,
+    "roof_thickness_mm": 200.0,
+    "ceiling_thickness_mm": 100.0,
+    "column_width_mm": 400.0,
+    "column_depth_mm": 400.0,
+    "column_default_height_mm": 3000.0,
+    "beam_width_mm": 300.0,
+    "beam_height_mm": 450.0,
+    "pipe_diameter_mm": 100.0,
+    "duct_width_mm": 400.0,
+    "duct_height_mm": 250.0,
+    "duct_diameter_mm": 315.0,
+    "cable_tray_width_mm": 300.0,
+    "cable_tray_height_mm": 100.0,
+    "conduit_diameter_mm": 32.0,
+    "mep_equipment_size_mm": [800.0, 600.0, 800.0],
+    "short_segment_min_mm": 5.0,
+    "loop_closure_max_gap_mm": 0.5,
+    "large_coord_max_m": 500.0,
+    "hard_clash_error_penetration_mm": 15.0,
+    "flush_z_tolerance_mm": 2.0,
+    "mep_node_connect_tolerance_mm": 50.0,
+}
+
+
+def load_geometry_defaults(path: Path | None = None) -> dict[str, Any]:
+    """Load offline geometry defaults & guardrail thresholds from schema/geometry-defaults.json."""
+    merged = dict(_EMBEDDED_GEOMETRY_DEFAULTS)
+    defaults_path = path or (Path(__file__).resolve().parent.parent / "schema" / "geometry-defaults.json")
+    try:
+        if defaults_path.is_file():
+            loaded = json.loads(defaults_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                merged.update(loaded)
+    except Exception:
+        pass
+    return merged
+
+
+GEOMETRY_DEFAULTS: dict[str, Any] = load_geometry_defaults()
+
 VALID_PROFILES = ("standard", "bim-ready")
-MAX_ORIGIN_DISTANCE_M = 500.0
-MIN_SEGMENT_LENGTH_M = 0.005
+MAX_ORIGIN_DISTANCE_M = float(GEOMETRY_DEFAULTS["large_coord_max_m"])
+MIN_SEGMENT_LENGTH_MM = float(GEOMETRY_DEFAULTS["short_segment_min_mm"])
+MIN_SEGMENT_LENGTH_M = MIN_SEGMENT_LENGTH_MM / 1000.0
+LOOP_CLOSURE_MAX_GAP_MM = float(GEOMETRY_DEFAULTS["loop_closure_max_gap_mm"])
+LOOP_CLOSURE_MAX_GAP_M = LOOP_CLOSURE_MAX_GAP_MM / 1000.0
+
+WALL_THICKNESS_M = float(GEOMETRY_DEFAULTS["wall_thickness_mm"]) / 1000.0
+WALL_DEFAULT_HEIGHT_MM = float(GEOMETRY_DEFAULTS["wall_default_height_mm"])
+FLOOR_THICKNESS_M = float(GEOMETRY_DEFAULTS["floor_thickness_mm"]) / 1000.0
+ROOF_THICKNESS_M = float(GEOMETRY_DEFAULTS["roof_thickness_mm"]) / 1000.0
+CEILING_THICKNESS_M = float(GEOMETRY_DEFAULTS["ceiling_thickness_mm"]) / 1000.0
+COLUMN_WIDTH_M = float(GEOMETRY_DEFAULTS["column_width_mm"]) / 1000.0
+COLUMN_DEPTH_M = float(GEOMETRY_DEFAULTS["column_depth_mm"]) / 1000.0
+COLUMN_DEFAULT_HEIGHT_MM = float(GEOMETRY_DEFAULTS["column_default_height_mm"])
+BEAM_WIDTH_M = float(GEOMETRY_DEFAULTS["beam_width_mm"]) / 1000.0
+BEAM_HEIGHT_M = float(GEOMETRY_DEFAULTS["beam_height_mm"]) / 1000.0
+PIPE_DIAMETER_M = float(GEOMETRY_DEFAULTS["pipe_diameter_mm"]) / 1000.0
+DUCT_WIDTH_M = float(GEOMETRY_DEFAULTS["duct_width_mm"]) / 1000.0
+DUCT_HEIGHT_M = float(GEOMETRY_DEFAULTS["duct_height_mm"]) / 1000.0
+DUCT_DIAMETER_M = float(GEOMETRY_DEFAULTS["duct_diameter_mm"]) / 1000.0
+CABLE_TRAY_WIDTH_M = float(GEOMETRY_DEFAULTS["cable_tray_width_mm"]) / 1000.0
+CABLE_TRAY_HEIGHT_M = float(GEOMETRY_DEFAULTS["cable_tray_height_mm"]) / 1000.0
+CONDUIT_DIAMETER_M = float(GEOMETRY_DEFAULTS["conduit_diameter_mm"]) / 1000.0
+MEP_EQUIPMENT_SIZE_M: tuple[float, float, float] = (
+    float(GEOMETRY_DEFAULTS["mep_equipment_size_mm"][0]) / 1000.0,
+    float(GEOMETRY_DEFAULTS["mep_equipment_size_mm"][1]) / 1000.0,
+    float(GEOMETRY_DEFAULTS["mep_equipment_size_mm"][2]) / 1000.0,
+)
+
+MEP_LINEAR_KINDS = frozenset({"pipe", "duct", "cable_tray", "conduit"})
+MEP_KINDS = frozenset({"pipe", "duct", "cable_tray", "conduit", "mep_equipment"})
 _FLOAT_EPS_M = 1e-9
 
 _UUID_RE = re.compile(
@@ -77,7 +152,7 @@ _DEFAULT_HINTS: dict[str, str] = {
     "TINY_ELEMENT": "Verify wall segment length; merge or remove sliver walls below 100 mm.",
     "FLOATING_ELEMENT": "Snap element base elevation to its declared level or specify an intentional base_offset / support.",
     "CLEAR_HEIGHT": "Increase wall height or top_level elevation to meet the 2400 mm architectural clear height.",
-    "SLAB_GEOMETRY": "Ensure slab boundary and opening loops are closed (< 5 mm gap), non-self-intersecting, and openings lie strictly inside the parent boundary.",
+    "SLAB_GEOMETRY": f"Ensure slab boundary and opening loops are closed (< {LOOP_CLOSURE_MAX_GAP_MM:g} mm gap), non-self-intersecting, and openings lie strictly inside the parent boundary.",
     "Z_GAP_TO_SLAB": "Bind wall top_level to the overhead slab level or extend wall height to close the vertical Z-gap.",
     "CLASH_3D": "Trim wall top or bind top_level to the overhead slab so it does not protrude through the slab.",
     "DUPLICATE_OVERLAP": "Remove duplicate or overlapping element definitions sharing the same footprint.",
@@ -187,6 +262,14 @@ def _iter_element_points_m(el: dict[str, Any], idx: int, scale: float) -> list[t
             pt = _as_point3_m(bv, scale)
             if pt is not None:
                 pts.append((f"{base}.bbox[{bi}]", pt))
+
+    connectors = el.get("connectors")
+    if isinstance(connectors, list):
+        for ci, conn in enumerate(connectors):
+            if isinstance(conn, dict):
+                pt = _as_point3_m(conn.get("point"), scale)
+                if pt is not None:
+                    pts.append((f"{base}.connectors[{ci}].point", pt))
 
     return pts
 
@@ -345,11 +428,13 @@ def element_bbox_m(el: dict[str, Any], levels_z: dict[str, float], scale: float,
         if tk in levels_z and el.get("height") is None:
             z1 = levels_z[tk] + float(el.get("top_offset", 0.0)) * scale
         else:
-            h_m = float(el.get("height", 3600.0 if units == "mm" else 3.6)) * scale
+            default_wall_h = WALL_DEFAULT_HEIGHT_MM if units == "mm" else (WALL_DEFAULT_HEIGHT_MM / 1000.0)
+            h_m = float(el.get("height", default_wall_h)) * scale
             z1 = z0 + h_m
+        half_w = WALL_THICKNESS_M * 0.5
         for p in cpts:
-            pts.append(np.array([p[0] - 0.1, p[1] - 0.1, z0]))
-            pts.append(np.array([p[0] + 0.1, p[1] + 0.1, z1]))
+            pts.append(np.array([p[0] - half_w, p[1] - half_w, z0]))
+            pts.append(np.array([p[0] + half_w, p[1] + half_w, z1]))
 
     elif kind in ("floor", "roof", "ceiling"):
         for seg in el.get("boundary") or []:
@@ -357,8 +442,13 @@ def element_bbox_m(el: dict[str, Any], levels_z: dict[str, float], scale: float,
         if not pts:
             return None
         z_lvl = levels_z.get(str(el.get("level", "")).lower(), float(pts[0][2])) + float(el.get("offset", 0.0)) * scale
+        slab_thick_m = {
+            "floor": FLOOR_THICKNESS_M,
+            "roof": ROOF_THICKNESS_M,
+            "ceiling": CEILING_THICKNESS_M,
+        }.get(kind, FLOOR_THICKNESS_M)
         arr = np.vstack(pts)
-        return np.array([arr[:, 0].min(), arr[:, 1].min(), z_lvl - 0.25]), np.array([arr[:, 0].max(), arr[:, 1].max(), z_lvl])
+        return np.array([arr[:, 0].min(), arr[:, 1].min(), z_lvl - slab_thick_m]), np.array([arr[:, 0].max(), arr[:, 1].max(), z_lvl])
 
     elif kind == "column":
         raw_base = el.get("base_point") if el.get("base_point") is not None else el.get("base")
@@ -373,9 +463,12 @@ def element_bbox_m(el: dict[str, Any], levels_z: dict[str, float], scale: float,
         elif tk in levels_z:
             p1 = np.array([p0[0], p0[1], levels_z[tk]], dtype=float)
         else:
-            p1 = np.array([p0[0], p0[1], p0[2] + float(el.get("height", 3600.0 if units == "mm" else 3.6)) * scale])
-        return np.array([min(p0[0], p1[0]) - 0.2, min(p0[1], p1[1]) - 0.2, min(p0[2], p1[2])]), np.array(
-            [max(p0[0], p1[0]) + 0.2, max(p0[1], p1[1]) + 0.2, max(p0[2], p1[2])]
+            default_col_h = COLUMN_DEFAULT_HEIGHT_MM if units == "mm" else (COLUMN_DEFAULT_HEIGHT_MM / 1000.0)
+            p1 = np.array([p0[0], p0[1], p0[2] + float(el.get("height", default_col_h)) * scale])
+        half_w = COLUMN_WIDTH_M * 0.5
+        half_d = COLUMN_DEPTH_M * 0.5
+        return np.array([min(p0[0], p1[0]) - half_w, min(p0[1], p1[1]) - half_d, min(p0[2], p1[2])]), np.array(
+            [max(p0[0], p1[0]) + half_w, max(p0[1], p1[1]) + half_d, max(p0[2], p1[2])]
         )
 
     elif kind == "beam":
@@ -383,7 +476,52 @@ def element_bbox_m(el: dict[str, Any], levels_z: dict[str, float], scale: float,
         if len(cpts) < 2:
             return None
         arr = np.vstack(cpts)
-        return arr.min(axis=0) - np.array([0.15, 0.15, 0.35]), arr.max(axis=0) + np.array([0.15, 0.15, 0.05])
+        half_w = BEAM_WIDTH_M * 0.5
+        return arr.min(axis=0) - np.array([half_w, half_w, BEAM_HEIGHT_M]), arr.max(axis=0) + np.array([half_w, half_w, 0.0])
+
+    elif kind in MEP_LINEAR_KINDS:
+        cpts = curve_pts_m(el.get("curve") or {}, scale)
+        if len(cpts) < 2:
+            p0 = _as_point3_m(el.get("start"), scale)
+            p1 = _as_point3_m(el.get("end"), scale)
+            if p0 is not None and p1 is not None:
+                cpts = [p0, p1]
+        if len(cpts) < 2:
+            return None
+        arr = np.vstack(cpts)
+        insul_m = float(el.get("insulation_mm") or 0.0) / 1000.0
+        if kind == "pipe":
+            r_m = (float(el.get("diameter_mm")) / 1000.0 if el.get("diameter_mm") is not None else PIPE_DIAMETER_M) * 0.5 + insul_m
+            pad = np.array([r_m, r_m, r_m])
+        elif kind == "conduit":
+            r_m = (float(el.get("diameter_mm")) / 1000.0 if el.get("diameter_mm") is not None else CONDUIT_DIAMETER_M) * 0.5
+            pad = np.array([r_m, r_m, r_m])
+        elif kind == "duct":
+            shape = str(el.get("shape") or "rectangular").lower()
+            if shape == "round":
+                r_m = (float(el.get("diameter_mm")) / 1000.0 if el.get("diameter_mm") is not None else DUCT_DIAMETER_M) * 0.5 + insul_m
+                pad = np.array([r_m, r_m, r_m])
+            else:
+                hw = (float(el.get("width_mm")) / 1000.0 if el.get("width_mm") is not None else DUCT_WIDTH_M) * 0.5 + insul_m
+                hh = (float(el.get("height_mm")) / 1000.0 if el.get("height_mm") is not None else DUCT_HEIGHT_M) * 0.5 + insul_m
+                pad = np.array([hw, hw, hh])
+        else:  # cable_tray
+            hw = (float(el.get("width_mm")) / 1000.0 if el.get("width_mm") is not None else CABLE_TRAY_WIDTH_M) * 0.5
+            hh = (float(el.get("height_mm")) / 1000.0 if el.get("height_mm") is not None else CABLE_TRAY_HEIGHT_M) * 0.5
+            pad = np.array([hw, hw, hh])
+        return arr.min(axis=0) - pad, arr.max(axis=0) + pad
+
+    elif kind == "mep_equipment":
+        p = _as_point3_m(el.get("location"), scale)
+        if p is None:
+            return None
+        def_w, def_d, def_h = MEP_EQUIPMENT_SIZE_M
+        w_m = float(el.get("width_mm")) / 1000.0 if el.get("width_mm") is not None else def_w
+        d_m = float(el.get("depth_mm")) / 1000.0 if el.get("depth_mm") is not None else def_d
+        h_m = float(el.get("height_mm")) / 1000.0 if el.get("height_mm") is not None else def_h
+        return np.array([p[0] - w_m * 0.5, p[1] - d_m * 0.5, p[2]]), np.array(
+            [p[0] + w_m * 0.5, p[1] + d_m * 0.5, p[2] + h_m]
+        )
 
     elif kind == "direct_shape":
         m = el.get("mesh") or (el.get("geometry_ref") or {}).get("fallback_mesh")
@@ -465,6 +603,11 @@ def audit_scene(
             return (bboxes[sk_][0] + bboxes[sk_][1]) * 0.5
         for field in ("location", "base_point", "base", "start", "center"):
             pt = _as_point3_m(el.get(field), scale)
+            if pt is not None:
+                return pt
+        curve = el.get("curve")
+        if isinstance(curve, dict):
+            pt = _as_point3_m(curve.get("start"), scale)
             if pt is not None:
                 return pt
         return None
@@ -551,7 +694,8 @@ def audit_scene(
                 if tk in levels_z and el.get("height") is None:
                     top_z = levels_z[tk] + float(el.get("top_offset", 0.0)) * scale
                 else:
-                    h_m = float(el.get("height", 3600.0 if units == "mm" else 3.6)) * scale
+                    default_wall_h = WALL_DEFAULT_HEIGHT_MM if units == "mm" else (WALL_DEFAULT_HEIGHT_MM / 1000.0)
+                    h_m = float(el.get("height", default_wall_h)) * scale
                     top_z = (lvl_z if lvl_z is not None else base_z) + float(el.get("base_offset", 0.0)) * scale + h_m
 
                 walls.append({"el": el, "p0": p0, "p1": p1, "L": L, "base_z": base_z, "top_z": top_z, "lvl_z": lvl_z})
@@ -588,7 +732,7 @@ def audit_scene(
             poly, gap = loop_to_polygon_2d(el.get("boundary") or [], scale)
             z_lvl = levels_z.get(str(el.get("level", "")).lower(), 0.0) + float(el.get("offset", 0.0)) * scale
             ctr = np.array([poly.centroid.x, poly.centroid.y, z_lvl]) if poly is not None else np.array([0.0, 0.0, z_lvl])
-            if gap > 0.005:
+            if gap > LOOP_CLOSURE_MAX_GAP_M + _FLOAT_EPS_M:
                 record(el, "SLAB_GEOMETRY", "fail", ctr, f"Slab boundary loop has open gap of {gap*1000:.1f}mm.", {"gap_mm": round(gap * 1000, 1)})
             if poly is not None:
                 if not poly.is_valid:
@@ -601,7 +745,7 @@ def audit_scene(
                     for oi, op in enumerate(el.get("openings") or []):
                         op_poly, op_gap = loop_to_polygon_2d(op, scale)
                         if op_poly is not None:
-                            if op_gap > 0.005 or not op_poly.is_valid:
+                            if op_gap > LOOP_CLOSURE_MAX_GAP_M + _FLOAT_EPS_M or not op_poly.is_valid:
                                 record(el, "SLAB_GEOMETRY", "fail", ctr, f"Opening #{oi} loop is invalid or unclosed (gap={op_gap*1000:.1f}mm).", {})
                             elif not poly.contains(op_poly.buffer(-0.01)):
                                 record(el, "SLAB_GEOMETRY", "fail", np.array([op_poly.centroid.x, op_poly.centroid.y, z_lvl]), f"Opening #{oi} lies outside parent slab boundary.", {})
@@ -620,7 +764,8 @@ def audit_scene(
                 if p1_explicit is not None:
                     p1 = p1_explicit
                 else:
-                    z_top = levels_z[tk] if tk in levels_z else (p0[2] + float(el.get("height", 3600.0 if units == "mm" else 3.6)) * scale)
+                    default_col_h = COLUMN_DEFAULT_HEIGHT_MM if units == "mm" else (COLUMN_DEFAULT_HEIGHT_MM / 1000.0)
+                    z_top = levels_z[tk] if tk in levels_z else (p0[2] + float(el.get("height", default_col_h)) * scale)
                     p1 = np.array([p0[0], p0[1], z_top], dtype=float)
                 columns.append({"el": el, "p0": p0, "p1": p1})
                 if lvl_z is not None and abs(p0[2] - lvl_z) > 0.05:
@@ -823,12 +968,12 @@ def audit_scene(
                     hint="Use a deterministic, hierarchical sync_key (e.g. 'arch/L1/wall/north_01') so Revit ExtensibleStorage tracking stays idempotent.",
                 )
 
-            # 5.3 SHORT_SEGMENT (fail): any curve/axis/polygon/opening/profile segment < 5 mm (0.005 m)
+            # 5.3 SHORT_SEGMENT (fail): any curve/axis/polygon/opening/profile segment < short_segment_min_mm
             short_hits: list[tuple[str, float, np.ndarray]] = []
             curve = el.get("curve")
             if isinstance(curve, dict):
                 short_hits.extend(_check_curve_short_segments(curve, f"{base}.curve", scale))
-            elif kind in ("wall", "beam", "grid"):
+            elif kind in ("wall", "beam", "grid") or kind in MEP_LINEAR_KINDS:
                 p0 = _as_point3_m(el.get("start"), scale)
                 p1 = _as_point3_m(el.get("end"), scale)
                 if p0 is not None and p1 is not None:
@@ -888,10 +1033,10 @@ def audit_scene(
                     "SHORT_SEGMENT",
                     "fail",
                     seg_loc_m,
-                    f"Segment at {seg_path} has length {len_mm:.3f}mm (< 5.0mm BIM-ready minimum).",
-                    {"length_mm": len_mm, "min_mm": 5.0},
+                    f"Segment at {seg_path} has length {len_mm:.3f}mm (< {MIN_SEGMENT_LENGTH_MM:.1f}mm BIM-ready minimum).",
+                    {"length_mm": len_mm, "min_mm": MIN_SEGMENT_LENGTH_MM},
                     path=seg_path,
-                    hint="Remove degenerate micro-segments or increase segment length to >= 5 mm (0.005 m), comfortably above Revit's ShortCurveTolerance (~0.8 mm).",
+                    hint=f"Remove degenerate micro-segments or increase segment length to >= {MIN_SEGMENT_LENGTH_MM:g} mm ({MIN_SEGMENT_LENGTH_M:g} m), comfortably above Revit's ShortCurveTolerance (~0.8 mm).",
                 )
 
             # 5.4 MISSING_LEVEL_DECLARATION (warn): referenced level/top_level not declared as kind='level'

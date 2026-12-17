@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://archplusplus.com/schemas/bimpipe/export-preset.v0.1.json",
+  "title": "bimpipe / bimplot Shared Export Preset v0.1",
+  "description": "Shared publishing/export preset contract defining the clean product boundary between bimpipe (headless UNIX CLI / Revit RPC runner) and bimplot (interactive sheet-set & print preset manager).",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "preset_version": {
+      "type": "string",
+      "const": "0.1",
+      "default": "0.1"
+    },
+    "producer": {
+      "type": "string",
+      "enum": ["bimpipe", "bimplot"],
+      "description": "Tool that authored this preset."
+    },
+    "name": {
+      "type": "string",
+      "description": "Human-readable preset name."
+    },
+    "out_dir": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Destination output directory (absolute or relative to the preset file)."
+    },
+    "dry_run": {
+      "type": "boolean",
+      "default": false
+    },
+    "expected_doc": {
+      "type": "string",
+      "description": "Optional safety guard requiring active Revit document title to match."
+    },
+    "select": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["sheets", "views", "3d", "all"],
+          "default": "sheets"
+        },
+        "view_set": { "type": "string" },
+        "sort_by": { "type": "string" },
+        "include_links": { "type": "boolean", "default": false },
+        "where": {
+          "oneOf": [
+            { "type": "array", "items": { "type": "string" } },
+            { "type": "object" }
+          ]
+        }
+      }
+    },
+    "naming": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "pattern": { "type": "string" },
+        "folder_by": { "type": "string" },
+        "translit": { "type": "boolean", "default": false }
+      }
+    },
+    "formats": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "pdf": { "type": "object" },
+        "dwg": { "type": "object" },
+        "ifc": { "type": "object" },
+        "nwc": { "type": "object" },
+        "dwf": { "type": "object" }
+      }
+    },
+    "package": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "zip": { "type": "boolean", "default": false },
+        "manifest": { "type": "boolean", "default": true }
+      }
+    }
+  }
+}
