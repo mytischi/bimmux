@@ -1,0 +1,387 @@
+{
+  "schema_version": "0.2",
+  "units": "mm",
+  "coord_system": {
+    "origin": "project_base",
+    "offset": [0, 0, 0],
+    "rotation_deg": 0
+  },
+  "source": {
+    "id": "example:mep-clash-demo",
+    "tool": "bimpipe-demo",
+    "generated_at": "2026-12-17T00:00:00Z"
+  },
+  "elements": [
+    {
+      "sync_key": "level/L01",
+      "kind": "level",
+      "name": "Level 1",
+      "elevation": 0
+    },
+    {
+      "sync_key": "level/L02",
+      "kind": "level",
+      "name": "Level 2",
+      "elevation": 3600
+    },
+    {
+      "sync_key": "str/L1/col/A1",
+      "kind": "column",
+      "name": "Column A1",
+      "level": "Level 1",
+      "top_level": "Level 2",
+      "base_point": [0, 0, 0],
+      "height": 3600,
+      "width_mm": 400,
+      "depth_mm": 400,
+      "family_name": "Concrete-Rectangular-Column",
+      "type_name": "400 x 400mm",
+      "structural": true,
+      "parameters": {
+        "Mark": "C-A1"
+      }
+    },
+    {
+      "sync_key": "str/L1/col/B1",
+      "kind": "column",
+      "name": "Column B1",
+      "level": "Level 1",
+      "top_level": "Level 2",
+      "base_point": [6000, 0, 0],
+      "height": 3600,
+      "width_mm": 400,
+      "depth_mm": 400,
+      "family_name": "Concrete-Rectangular-Column",
+      "type_name": "400 x 400mm",
+      "structural": true,
+      "parameters": {
+        "Mark": "C-B1"
+      }
+    },
+    {
+      "sync_key": "str/L1/col/A2",
+      "kind": "column",
+      "name": "Column A2",
+      "level": "Level 1",
+      "top_level": "Level 2",
+      "base_point": [0, 6000, 0],
+      "height": 3600,
+      "width_mm": 400,
+      "depth_mm": 400,
+      "family_name": "Concrete-Rectangular-Column",
+      "type_name": "400 x 400mm",
+      "structural": true,
+      "parameters": {
+        "Mark": "C-A2"
+      }
+    },
+    {
+      "sync_key": "str/L1/col/B2",
+      "kind": "column",
+      "name": "Column B2",
+      "level": "Level 1",
+      "top_level": "Level 2",
+      "base_point": [6000, 6000, 0],
+      "height": 3600,
+      "width_mm": 400,
+      "depth_mm": 400,
+      "family_name": "Concrete-Rectangular-Column",
+      "type_name": "400 x 400mm",
+      "structural": true,
+      "parameters": {
+        "Mark": "C-B2"
+      }
+    },
+    {
+      "sync_key": "str/L2/beam/south_01",
+      "kind": "beam",
+      "name": "South Girder B1",
+      "level": "Level 2",
+      "curve": {
+        "type": "line",
+        "start": [0, 0, 3600],
+        "end": [6000, 0, 3600]
+      },
+      "width_mm": 300,
+      "height_mm": 500,
+      "family_name": "Concrete-Rectangular Beam",
+      "type_name": "300x500mm",
+      "parameters": {
+        "Mark": "B-S1"
+      }
+    },
+    {
+      "sync_key": "str/L2/beam/north_01",
+      "kind": "beam",
+      "name": "North Girder B2",
+      "level": "Level 2",
+      "curve": {
+        "type": "line",
+        "start": [0, 6000, 3600],
+        "end": [6000, 6000, 3600]
+      },
+      "width_mm": 300,
+      "height_mm": 500,
+      "family_name": "Concrete-Rectangular Beam",
+      "type_name": "300x500mm",
+      "parameters": {
+        "Mark": "B-N1"
+      }
+    },
+    {
+      "sync_key": "str/L2/beam/east_01",
+      "kind": "beam",
+      "name": "East Edge Beam B3",
+      "level": "Level 2",
+      "curve": {
+        "type": "line",
+        "start": [6000, 200, 3600],
+        "end": [6000, 5800, 3600]
+      },
+      "width_mm": 300,
+      "height_mm": 500,
+      "family_name": "Concrete-Rectangular Beam",
+      "type_name": "300x500mm",
+      "parameters": {
+        "Mark": "B-E1"
+      }
+    },
+    {
+      "sync_key": "arch/L1/wall/west_01",
+      "kind": "wall",
+      "name": "Perimeter Wall West",
+      "level": "Level 1",
+      "height": 3100,
+      "thickness_mm": 200,
+      "curve": {
+        "type": "line",
+        "start": [-300, -300, 0],
+        "end": [-300, 6200, 0]
+      },
+      "type_name": "Generic - 200mm",
+      "structural": false,
+      "parameters": {
+        "Mark": "W-W1"
+      }
+    },
+    {
+      "sync_key": "arch/L1/wall/south_01",
+      "kind": "wall",
+      "name": "Perimeter Wall South",
+      "level": "Level 1",
+      "height": 3100,
+      "thickness_mm": 200,
+      "curve": {
+        "type": "line",
+        "start": [-300, -300, 0],
+        "end": [6200, -300, 0]
+      },
+      "type_name": "Generic - 200mm",
+      "structural": false,
+      "parameters": {
+        "Mark": "W-S1"
+      }
+    },
+    {
+      "sync_key": "str/L1/floor/slab_01",
+      "kind": "floor",
+      "name": "Level 1 Structural Slab",
+      "level": "Level 1",
+      "offset": 0,
+      "thickness_mm": 200,
+      "type_name": "Concrete Slab 200mm",
+      "structural": true,
+      "boundary": [
+        { "type": "line", "start": [-400, -400, 0], "end": [6400, -400, 0] },
+        { "type": "line", "start": [6400, -400, 0], "end": [6400, 6400, 0] },
+        { "type": "line", "start": [6400, 6400, 0], "end": [-400, 6400, 0] },
+        { "type": "line", "start": [-400, 6400, 0], "end": [-400, -400, 0] }
+      ]
+    },
+    {
+      "sync_key": "str/L2/floor/slab_02",
+      "kind": "floor",
+      "name": "Level 2 Structural Slab",
+      "level": "Level 2",
+      "offset": 200,
+      "thickness_mm": 200,
+      "type_name": "Concrete Slab 200mm",
+      "structural": true,
+      "boundary": [
+        { "type": "line", "start": [-400, -400, 3600], "end": [6400, -400, 3600] },
+        { "type": "line", "start": [6400, -400, 3600], "end": [6400, 6400, 3600] },
+        { "type": "line", "start": [6400, 6400, 3600], "end": [-400, 6400, 3600] },
+        { "type": "line", "start": [-400, 6400, 3600], "end": [-400, -400, 3600] }
+      ],
+      "openings": [
+        [
+          { "type": "line", "start": [600, 4200, 3600], "end": [600, 5200, 3600] },
+          { "type": "line", "start": [600, 5200, 3600], "end": [1800, 5200, 3600] },
+          { "type": "line", "start": [1800, 5200, 3600], "end": [1800, 4200, 3600] },
+          { "type": "line", "start": [1800, 4200, 3600], "end": [600, 4200, 3600] }
+        ]
+      ]
+    },
+    {
+      "sync_key": "mep/L1/equip/ahu_01",
+      "kind": "mep_equipment",
+      "name": "AHU-01 Supply Air Unit",
+      "level": "Level 1",
+      "location": [1400, 1400, 0],
+      "rotation_deg": 0,
+      "category": "OST_MechanicalEquipment",
+      "family_name": "AHU-Horizontal",
+      "type_name": "AHU-4000",
+      "system_type": "Supply Air",
+      "width_mm": 1200,
+      "depth_mm": 900,
+      "height_mm": 1600,
+      "connectors": [
+        {
+          "id": "supply_out",
+          "point": [2000, 1400, 1200],
+          "direction": [1, 0, 0],
+          "domain": "hvac",
+          "shape": "rectangular",
+          "width_mm": 400,
+          "height_mm": 250,
+          "flow_direction": "out",
+          "connected_to": "mep/L1/duct/supply_riser_01"
+        }
+      ],
+      "parameters": {
+        "Mark": "AHU-01"
+      }
+    },
+    {
+      "sync_key": "mep/L1/duct/supply_riser_01",
+      "kind": "duct",
+      "name": "Supply Air Riser",
+      "level": "Level 1",
+      "curve": {
+        "type": "line",
+        "start": [2000, 1400, 1200],
+        "end": [2000, 1400, 2750]
+      },
+      "shape": "rectangular",
+      "width_mm": 400,
+      "height_mm": 250,
+      "insulation_mm": 20,
+      "insulation_type": "Duct Wrap 20mm",
+      "system_type": "Supply Air",
+      "type_name": "Rectangular Duct - Mitered Elbows",
+      "connectors": [
+        {
+          "id": "start",
+          "point": [2000, 1400, 1200],
+          "direction": [0, 0, -1],
+          "domain": "hvac",
+          "shape": "rectangular",
+          "width_mm": 400,
+          "height_mm": 250,
+          "flow_direction": "in",
+          "connected_to": "mep/L1/equip/ahu_01"
+        },
+        {
+          "id": "end",
+          "point": [2000, 1400, 2750],
+          "direction": [0, 0, 1],
+          "domain": "hvac",
+          "shape": "rectangular",
+          "width_mm": 400,
+          "height_mm": 250,
+          "flow_direction": "out",
+          "connected_to": "mep/L1/duct/supply_trunk_01"
+        }
+      ]
+    },
+    {
+      "sync_key": "mep/L1/duct/supply_trunk_01",
+      "kind": "duct",
+      "name": "Supply Air Main Trunk",
+      "level": "Level 1",
+      "curve": {
+        "type": "line",
+        "start": [2000, 1400, 2750],
+        "end": [4600, 1400, 2750]
+      },
+      "shape": "rectangular",
+      "width_mm": 400,
+      "height_mm": 250,
+      "insulation_mm": 20,
+      "insulation_type": "Duct Wrap 20mm",
+      "system_type": "Supply Air",
+      "type_name": "Rectangular Duct - Mitered Elbows",
+      "connectors": [
+        {
+          "id": "start",
+          "point": [2000, 1400, 2750],
+          "direction": [-1, 0, 0],
+          "domain": "hvac",
+          "shape": "rectangular",
+          "width_mm": 400,
+          "height_mm": 250,
+          "flow_direction": "in",
+          "connected_to": "mep/L1/duct/supply_riser_01"
+        }
+      ]
+    },
+    {
+      "sync_key": "mep/L1/pipe/chw_pierce_beam",
+      "kind": "pipe",
+      "name": "Chilled Water Main (Beam Pierce)",
+      "level": "Level 1",
+      "curve": {
+        "type": "line",
+        "start": [3000, 2200, 3350],
+        "end": [3000, 6800, 3350]
+      },
+      "diameter_mm": 150,
+      "insulation_mm": 25,
+      "insulation_type": "Mineral Wool",
+      "system_type": "Hydronic Supply",
+      "type_name": "Standard",
+      "parameters": {
+        "Mark": "CHW-01"
+      }
+    },
+    {
+      "sync_key": "mep/L1/duct/exhaust_hit_col",
+      "kind": "duct",
+      "name": "Exhaust Duct (Column Clash)",
+      "level": "Level 1",
+      "curve": {
+        "type": "line",
+        "start": [3600, 6000, 2400],
+        "end": [6600, 6000, 2400]
+      },
+      "shape": "rectangular",
+      "width_mm": 450,
+      "height_mm": 300,
+      "system_type": "Exhaust Air",
+      "type_name": "Rectangular Duct - Exhaust",
+      "parameters": {
+        "Mark": "EXH-01"
+      }
+    },
+    {
+      "sync_key": "mep/L1/cable_tray/power_cross_pipe",
+      "kind": "cable_tray",
+      "name": "Power Feeder Tray (Pipe Crossing)",
+      "level": "Level 1",
+      "curve": {
+        "type": "line",
+        "start": [1000, 3800, 3350],
+        "end": [5000, 3800, 3350]
+      },
+      "width_mm": 300,
+      "height_mm": 100,
+      "system_type": "Power",
+      "service_type": "Main Feeder",
+      "type_name": "Ladder Cable Tray",
+      "parameters": {
+        "Mark": "CT-01"
+      }
+    }
+  ]
+}

@@ -1,0 +1,4377 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>__BIMPIPE_TITLE__</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet" />
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+<style>
+  :root {
+    --r-sm: 6px;
+    --r-md: 8px;
+    --r-lg: 10px;
+
+    --bg-canvas: #08090a;
+    --bg-panel: rgba(14, 15, 18, 0.86);
+    --bg-elevated: #15171b;
+    --bg-hover: rgba(255, 255, 255, 0.06);
+    --bg-active: rgba(255, 255, 255, 0.10);
+
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.16);
+    --panel-shadow: 0 12px 32px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+
+    --fg-1: #f7f8f8;
+    --fg-2: #d0d6e0;
+    --fg-3: #8a8f98;
+    --fg-4: #5a5f69;
+
+    --highlight: #EA4335;
+    --highlight-soft: rgba(234, 67, 53, 0.14);
+    --highlight-border: rgba(234, 67, 53, 0.36);
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --cyan: #38bdf8;
+
+    --vc-face: rgba(21, 23, 27, 0.82);
+    --vc-face-hover: rgba(234, 67, 53, 0.22);
+
+    --font-sans: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+    color-scheme: dark;
+  }
+
+  html.light {
+    --bg-canvas: #f5f6f8;
+    --bg-panel: rgba(255, 255, 255, 0.88);
+    --bg-elevated: #eceef2;
+    --bg-hover: rgba(0, 0, 0, 0.045);
+    --bg-active: rgba(0, 0, 0, 0.08);
+
+    --border: rgba(0, 0, 0, 0.09);
+    --border-strong: rgba(0, 0, 0, 0.18);
+    --panel-shadow: 0 10px 28px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.72);
+
+    --fg-1: #141518;
+    --fg-2: #3c414a;
+    --fg-3: #6e7480;
+    --fg-4: #9aa0aa;
+
+    --highlight: #EA4335;
+    --highlight-soft: rgba(234, 67, 53, 0.10);
+    --highlight-border: rgba(234, 67, 53, 0.32);
+    --ok: #16a34a;
+    --warn: #d97706;
+    --cyan: #0284c7;
+
+    --vc-face: rgba(244, 245, 248, 0.90);
+    --vc-face-hover: rgba(234, 67, 53, 0.16);
+
+    color-scheme: light;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; width: 100%; overflow: hidden; }
+  body {
+    background: var(--bg-canvas);
+    color: var(--fg-1);
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+  .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .tnum { font-variant-numeric: tabular-nums; }
+
+  /* Slim Linear Scrollbars */
+  ::-webkit-scrollbar { width: 5px; height: 5px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; }
+  ::-webkit-scrollbar-thumb:hover { background: var(--fg-4); }
+
+  /* Full-bleed 100vw x 100vh 3D Canvas */
+  #stage-mount {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    z-index: 1;
+    background: var(--bg-canvas);
+  }
+  #stage-mount canvas { display: block; width: 100%; height: 100%; outline: none; }
+
+  /* Shared Frosted Glass Floating Panel */
+  .glass-panel {
+    background: var(--bg-panel);
+    backdrop-filter: blur(18px) saturate(140%);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+    border: 1px solid var(--border);
+    box-shadow: var(--panel-shadow);
+  }
+
+  .v-sep {
+    width: 1px;
+    height: 12px;
+    background: var(--border-strong);
+    flex: 0 0 1px;
+  }
+
+  /* =========================================================================
+     Top-Left Brand & Status Capsule
+     ========================================================================= */
+  .top-capsule {
+    position: fixed;
+    top: 14px;
+    left: 14px;
+    z-index: 25;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 10px;
+    border-radius: var(--r-md);
+    max-width: calc(100vw - 128px);
+    height: 34px;
+  }
+  body.embedded .top-capsule { display: none; }
+
+  .brand-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--fg-1);
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    font-weight: 500;
+    letter-spacing: -0.02em;
+    cursor: pointer;
+    padding: 2px 2px;
+    border-radius: var(--r-sm);
+    transition: color 0.14s ease;
+    white-space: nowrap;
+  }
+  .brand-btn:hover { color: var(--highlight); }
+  .brand-glyph { width: 18px; height: 18px; flex: 0 0 18px; display: block; }
+
+  .scene-title {
+    color: var(--fg-3);
+    font-size: 12px;
+    letter-spacing: -0.01em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 220px;
+  }
+
+  .stat-els {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--fg-2);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .status-pill-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 6px;
+    border-radius: var(--r-sm);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    color: var(--fg-3);
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease;
+    white-space: nowrap;
+  }
+  .status-pill-btn:hover { background: var(--bg-hover); color: var(--fg-1); }
+  .status-pill-btn.has-fail { color: var(--highlight); }
+  .status-pill-btn.has-warn { color: var(--warn); }
+  .status-pill-btn.is-clean { color: var(--ok); }
+
+  .status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--fg-3);
+    flex: 0 0 6px;
+  }
+  .status-pill-btn.has-fail .status-dot {
+    background: var(--highlight);
+    box-shadow: 0 0 0 0 rgba(234, 67, 53, 0.55);
+    animation: clash-pulse 1.9s infinite;
+  }
+  .status-pill-btn.has-warn .status-dot { background: var(--warn); }
+  .status-pill-btn.is-clean .status-dot { background: var(--ok); }
+
+  @keyframes clash-pulse {
+    0% { box-shadow: 0 0 0 0 rgba(234, 67, 53, 0.58); }
+    70% { box-shadow: 0 0 0 6px rgba(234, 67, 53, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(234, 67, 53, 0); }
+  }
+
+  .theme-toggle {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--fg-3);
+    width: 24px;
+    height: 24px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--r-sm);
+    cursor: pointer;
+    transition: color 0.14s ease, background 0.14s ease;
+    flex-shrink: 0;
+  }
+  .theme-toggle:hover { color: var(--highlight); background: var(--bg-hover); }
+  .theme-svg { width: 14px; height: 14px; }
+  html.dark [data-theme-icon="moon"] { display: none; }
+  html.dark [data-theme-icon="sun"] { display: block; }
+  html.light [data-theme-icon="moon"] { display: block; }
+  html.light [data-theme-icon="sun"] { display: none; }
+
+  .offline-wrap { display: none; align-items: center; gap: 8px; }
+  .offline-wrap.visible { display: inline-flex; }
+  .offline-badge {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--warn);
+    background: rgba(245, 158, 11, 0.12);
+    padding: 1.5px 5px;
+    border-radius: 4px;
+    white-space: nowrap;
+  }
+
+  /* =========================================================================
+     Top-Right Interactive 3D ViewCube + Micro-Controls
+     ========================================================================= */
+  .viewcube-hud {
+    position: fixed;
+    top: 14px;
+    right: 14px;
+    z-index: 25;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+    user-select: none;
+  }
+  body.embedded .viewcube-hud {
+    top: 10px;
+    right: 10px;
+    transform: scale(0.86);
+    transform-origin: top right;
+  }
+
+  .vc-stage {
+    width: 84px;
+    height: 84px;
+    border-radius: var(--r-md);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    perspective: 260px;
+    overflow: hidden;
+  }
+
+  .vc-cube {
+    width: 48px;
+    height: 48px;
+    position: relative;
+    transform-style: preserve-3d;
+    will-change: transform;
+  }
+
+  .vc-face {
+    position: absolute;
+    inset: 0;
+    width: 48px;
+    height: 48px;
+    background: var(--vc-face);
+    border: 1px solid var(--border-strong);
+    color: var(--fg-2);
+    font-family: var(--font-mono);
+    font-size: 8.5px;
+    font-weight: 500;
+    letter-spacing: 0.06em;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    backface-visibility: hidden;
+    -webkit-backface-visibility: hidden;
+    transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+    padding: 0;
+  }
+  .vc-face:hover {
+    border-color: var(--highlight);
+    background: var(--vc-face-hover);
+    color: var(--fg-1);
+  }
+  .vc-front  { transform: translateZ(24px); }
+  .vc-back   { transform: rotateY(180deg) translateZ(24px); }
+  .vc-right  { transform: rotateY(90deg) translateZ(24px); }
+  .vc-left   { transform: rotateY(-90deg) translateZ(24px); }
+  .vc-top    { transform: rotateX(90deg) translateZ(24px); }
+  .vc-bottom { transform: rotateX(-90deg) translateZ(24px); }
+
+  .cam-micro {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px 4px;
+    border-radius: var(--r-sm);
+  }
+  .micro-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--fg-3);
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    letter-spacing: 0.04em;
+    padding: 2px 5px;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: color 0.12s ease, background 0.12s ease;
+  }
+  .micro-btn:hover { color: var(--fg-1); background: var(--bg-hover); }
+  .micro-btn.active { color: var(--highlight); background: var(--highlight-soft); }
+  .micro-dot { color: var(--fg-4); font-size: 9px; pointer-events: none; }
+
+  /* =========================================================================
+     Floating Left Drawer (Model | Clashes)
+     ========================================================================= */
+  .left-drawer {
+    position: fixed;
+    top: 58px;
+    left: 14px;
+    bottom: 76px;
+    width: 292px;
+    max-width: calc(100vw - 28px);
+    z-index: 20;
+    border-radius: var(--r-md);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    transform: translateX(0);
+    opacity: 1;
+    transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.16s ease;
+  }
+  .left-drawer.collapsed {
+    transform: translateX(-316px);
+    opacity: 0;
+    pointer-events: none;
+  }
+  body.embedded .left-drawer {
+    top: 10px;
+    left: 10px;
+    bottom: 62px;
+    width: 256px;
+  }
+
+  .drawer-tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .drawer-tab {
+    flex: 1;
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--fg-3);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    padding: 5px 8px;
+    border-radius: var(--r-sm);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    transition: color 0.14s ease, background 0.14s ease;
+  }
+  .drawer-tab:hover { color: var(--fg-1); background: var(--bg-hover); }
+  .drawer-tab.active { color: var(--fg-1); background: var(--bg-active); }
+
+  .tab-count {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
+    padding: 1px 5px;
+    border-radius: 99px;
+    background: var(--bg-elevated);
+    color: var(--fg-3);
+    line-height: 1.3;
+  }
+  .tab-count.fail { background: var(--highlight-soft); color: var(--highlight); }
+  .tab-count.warn { background: rgba(245, 158, 11, 0.16); color: var(--warn); }
+  .tab-count.ok { background: rgba(34, 197, 94, 0.14); color: var(--ok); }
+
+  .drawer-panel {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    display: none;
+    flex-direction: column;
+  }
+  .drawer-panel.active { display: flex; }
+
+  /* Model Tab */
+  .search-wrap {
+    padding: 9px 10px 7px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .search-box-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    padding: 0 8px;
+    height: 30px;
+    transition: border-color 0.14s ease;
+  }
+  .search-box-row:focus-within { border-color: var(--border-strong); }
+  .search-icon { width: 13px; height: 13px; color: var(--fg-4); flex-shrink: 0; }
+  .search-input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    color: var(--fg-1);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    outline: none;
+  }
+  .search-input::placeholder { color: var(--fg-4); }
+  .kbd-hint {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--fg-4);
+    background: var(--bg-hover);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 0 4px;
+    line-height: 1.5;
+    flex-shrink: 0;
+  }
+  .search-clear {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--fg-3);
+    cursor: pointer;
+    font-size: 13px;
+    line-height: 1;
+    padding: 2px;
+    display: none;
+  }
+  .search-clear.visible { display: inline-flex; }
+  .search-clear:hover { color: var(--fg-1); }
+
+  .filter-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 2px;
+  }
+  .link-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--fg-3);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    cursor: pointer;
+    padding: 2px 4px;
+    border-radius: 4px;
+    transition: color 0.12s ease, background 0.12s ease;
+  }
+  .link-btn:hover { color: var(--fg-1); background: var(--bg-hover); }
+
+  .tree-scroll {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: 4px 0 8px;
+  }
+
+  details.filter-group {
+    border-bottom: 1px solid var(--border);
+  }
+  details.filter-group:last-child { border-bottom: none; }
+  details.filter-group summary {
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 12px;
+    cursor: pointer;
+    user-select: none;
+    color: var(--fg-3);
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 500;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    transition: color 0.12s ease;
+  }
+  details.filter-group summary::-webkit-details-marker { display: none; }
+  details.filter-group summary:hover { color: var(--fg-2); }
+  .group-chev {
+    width: 12px;
+    height: 12px;
+    color: var(--fg-4);
+    transition: transform 0.15s ease;
+  }
+  details.filter-group[open] .group-chev { transform: rotate(90deg); }
+
+  .check-list {
+    display: flex;
+    flex-direction: column;
+    padding: 0 6px 8px;
+    gap: 1px;
+  }
+  .check-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 6px;
+    border-radius: var(--r-sm);
+    cursor: pointer;
+    user-select: none;
+    transition: background 0.12s ease;
+  }
+  .check-row:hover { background: var(--bg-hover); }
+  .check-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
+
+  /* Custom Linear Checkbox */
+  .lin-chk {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 13px;
+    height: 13px;
+    border-radius: 3.5px;
+    border: 1px solid var(--border-strong);
+    background: transparent;
+    cursor: pointer;
+    position: relative;
+    flex: 0 0 13px;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+  .lin-chk:hover { border-color: var(--fg-2); }
+  .lin-chk:checked {
+    background: var(--fg-1);
+    border-color: var(--fg-1);
+  }
+  .lin-chk:checked::after {
+    content: "";
+    position: absolute;
+    left: 3.5px;
+    top: 1px;
+    width: 4px;
+    height: 7px;
+    border: solid var(--bg-canvas);
+    border-width: 0 1.6px 1.6px 0;
+    transform: rotate(42deg);
+  }
+
+  .swatch {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex: 0 0 7px;
+    display: inline-block;
+  }
+  .check-label {
+    font-size: 12px;
+    color: var(--fg-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .check-row.unchecked .check-label { color: var(--fg-4); text-decoration: line-through; }
+  .check-count {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--fg-4);
+    flex-shrink: 0;
+  }
+
+  /* =========================================================================
+     Clashes Tab (Hairline Linear Issue Stream)
+     ========================================================================= */
+  .clash-action-bar {
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .btn-run-clash {
+    appearance: none;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-elevated);
+    color: var(--fg-1);
+    border-radius: var(--r-sm);
+    padding: 5px 10px;
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    transition: border-color 0.14s ease, background 0.14s ease;
+    white-space: nowrap;
+  }
+  .btn-run-clash:hover { border-color: var(--highlight); background: var(--highlight-soft); }
+  .btn-run-clash:disabled { opacity: 0.5; cursor: wait; }
+  .btn-run-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--highlight);
+    flex-shrink: 0;
+  }
+  .btn-run-clash.running .btn-run-dot {
+    animation: clash-pulse 0.9s infinite;
+  }
+
+  .joints-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--fg-3);
+    cursor: pointer;
+    user-select: none;
+    white-space: nowrap;
+  }
+  .joints-toggle:hover { color: var(--fg-2); }
+
+  .clash-metrics {
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--border);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--fg-3);
+    display: none;
+    flex-wrap: wrap;
+    gap: 5px;
+    align-items: center;
+    flex-shrink: 0;
+  }
+  .clash-metrics.visible { display: flex; }
+  .metric-hard { color: var(--highlight); font-weight: 500; }
+  .metric-warn { color: var(--warn); font-weight: 500; }
+  .metric-ok { color: var(--ok); font-weight: 500; }
+  .metric-sep { color: var(--fg-4); }
+
+  .active-clash-banner {
+    display: none;
+    flex-direction: column;
+    gap: 6px;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border);
+    border-left: 2px solid var(--highlight);
+    background: var(--highlight-soft);
+    flex-shrink: 0;
+  }
+  .active-clash-banner.visible { display: flex; }
+  .acb-pair {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--fg-1);
+    word-break: break-all;
+    line-height: 1.35;
+  }
+  .acb-a { color: var(--highlight); font-weight: 500; }
+  .acb-b { color: var(--warn); font-weight: 500; }
+  .acb-meta {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--fg-3);
+    font-variant-numeric: tabular-nums;
+  }
+  .acb-actions { display: flex; align-items: center; gap: 6px; }
+  .mini-btn {
+    appearance: none;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-panel);
+    color: var(--fg-2);
+    border-radius: var(--r-sm);
+    padding: 3px 8px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    cursor: pointer;
+    transition: border-color 0.12s ease, color 0.12s ease, background 0.12s ease;
+  }
+  .mini-btn:hover { color: var(--fg-1); border-color: var(--fg-2); }
+  .mini-btn.active {
+    background: var(--highlight);
+    border-color: var(--highlight);
+    color: #ffffff;
+  }
+
+  .clashes-list {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .clash-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border);
+    cursor: pointer;
+    transition: background 0.12s ease;
+    position: relative;
+  }
+  .clash-row:hover { background: var(--bg-hover); }
+  .clash-row.selected {
+    background: var(--bg-active);
+    box-shadow: inset 2px 0 0 var(--highlight);
+  }
+  .clash-sev-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    margin-top: 5px;
+    flex: 0 0 7px;
+  }
+  .clash-sev-dot.fail { background: var(--highlight); }
+  .clash-sev-dot.warn { background: var(--warn); }
+
+  .clash-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+  .clash-row-pair {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--fg-1);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .pair-arrow { color: var(--fg-4); margin: 0 3px; }
+  .clash-row-sub {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--fg-3);
+  }
+  .clash-pen.fail { color: var(--highlight); font-weight: 500; }
+  .clash-pen.warn { color: var(--warn); font-weight: 500; }
+  .clash-id { color: var(--fg-4); font-size: 10px; flex-shrink: 0; }
+
+  .clash-subhead {
+    padding: 7px 12px 5px;
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--fg-4);
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-hover);
+  }
+
+  .clash-empty {
+    padding: 28px 16px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 8px;
+  }
+  .clash-empty-icon {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg-elevated);
+    color: var(--fg-3);
+  }
+  .clash-empty-icon.ok { background: rgba(34, 197, 94, 0.14); color: var(--ok); }
+  .clash-empty-title { font-size: 12.5px; font-weight: 500; color: var(--fg-1); }
+  .clash-empty-sub { font-family: var(--font-mono); font-size: 11px; color: var(--fg-3); line-height: 1.45; }
+  .cli-copy-box {
+    margin-top: 4px;
+    width: 100%;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    padding: 7px 9px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    text-align: left;
+  }
+  .cli-copy-code {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--fg-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* =========================================================================
+     Floating Right Inspector (Closed by default, opens on click)
+     ========================================================================= */
+  .inspector {
+    position: fixed;
+    top: 138px;
+    right: 14px;
+    bottom: 76px;
+    width: 296px;
+    max-width: calc(100vw - 28px);
+    z-index: 20;
+    border-radius: var(--r-md);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    transform: translateX(320px);
+    opacity: 0;
+    pointer-events: none;
+    transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.16s ease;
+  }
+  .inspector.open {
+    transform: translateX(0);
+    opacity: 1;
+    pointer-events: auto;
+  }
+  body.embedded .inspector {
+    top: 124px;
+    right: 10px;
+    bottom: 62px;
+    width: 264px;
+  }
+
+  .insp-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .insp-title-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex: 1;
+    text-align: left;
+    cursor: pointer;
+    padding: 2px 4px;
+    border-radius: var(--r-sm);
+    color: var(--fg-1);
+    transition: background 0.12s ease;
+  }
+  .insp-title-btn:hover { background: var(--bg-hover); }
+  .insp-title-text {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .insp-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+  .icon-btn-sm {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--fg-3);
+    width: 24px;
+    height: 24px;
+    border-radius: var(--r-sm);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: color 0.12s ease, background 0.12s ease;
+  }
+  .icon-btn-sm:hover { color: var(--fg-1); background: var(--bg-hover); }
+  .icon-btn-sm.active { color: var(--highlight); background: var(--highlight-soft); }
+
+  .insp-body {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: 10px 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .insp-clash-alert {
+    border-left: 2px solid var(--highlight);
+    background: var(--highlight-soft);
+    border-radius: 0 var(--r-sm) var(--r-sm) 0;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .insp-clash-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 500;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--highlight);
+  }
+  .insp-clash-entry {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding-top: 6px;
+    border-top: 1px solid var(--highlight-border);
+  }
+  .insp-clash-entry:first-of-type { padding-top: 0; border-top: none; }
+  .insp-peer-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    padding: 0;
+    text-align: left;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--fg-1);
+    cursor: pointer;
+    word-break: break-all;
+    text-decoration: underline;
+    text-decoration-color: var(--border-strong);
+    text-underline-offset: 2px;
+  }
+  .insp-peer-btn:hover { color: var(--highlight); text-decoration-color: var(--highlight); }
+  .insp-clash-meta {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--fg-3);
+  }
+
+  .insp-section { display: flex; flex-direction: column; gap: 4px; }
+  .insp-section-title {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 500;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--fg-4);
+    padding-bottom: 4px;
+    border-bottom: 1px solid var(--border);
+  }
+  .kv-list { display: flex; flex-direction: column; }
+  .kv-row {
+    display: grid;
+    grid-template-columns: 92px 1fr;
+    gap: 8px;
+    padding: 5px 0;
+    border-bottom: 1px solid var(--border);
+    align-items: baseline;
+  }
+  .kv-row:last-child { border-bottom: none; }
+  .kv-k {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--fg-3);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .kv-v {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    color: var(--fg-1);
+    word-break: break-word;
+  }
+
+  .conn-row {
+    padding: 6px 0;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+  }
+  .conn-row:last-child { border-bottom: none; }
+  .conn-link {
+    color: var(--cyan);
+    cursor: pointer;
+    text-decoration: none;
+  }
+  .conn-link:hover { text-decoration: underline; }
+
+  .ann-row {
+    padding: 6px 8px;
+    border-left: 2px solid var(--warn);
+    background: var(--bg-hover);
+    border-radius: 0 var(--r-sm) var(--r-sm) 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 11px;
+  }
+  .ann-row.fail { border-left-color: var(--highlight); }
+  .ann-head { font-family: var(--font-mono); font-size: 10px; color: var(--fg-2); }
+  .ann-msg { color: var(--fg-3); word-break: break-word; }
+
+  /* =========================================================================
+     Floating Section Box Popover (Above Bottom Dock)
+     ========================================================================= */
+  .section-popover {
+    position: fixed;
+    bottom: 68px;
+    left: 50%;
+    transform: translate(-50%, 8px);
+    width: 310px;
+    max-width: calc(100vw - 24px);
+    z-index: 26;
+    border-radius: var(--r-md);
+    padding: 10px 12px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.15s ease, transform 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .section-popover.open {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translate(-50%, 0);
+  }
+  body.embedded .section-popover { bottom: 58px; }
+
+  .sec-pop-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 7px;
+    border-bottom: 1px solid var(--border);
+  }
+  .sec-pop-title {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 500;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--fg-2);
+  }
+  .sec-pop-right { display: flex; align-items: center; gap: 8px; }
+
+  /* Sleek toggle switch */
+  .switch {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--fg-3);
+  }
+  .switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+  .switch-track {
+    width: 28px;
+    height: 16px;
+    border-radius: 99px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    position: relative;
+    transition: background 0.14s ease, border-color 0.14s ease;
+  }
+  .switch-track::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--fg-3);
+    transition: transform 0.14s ease, background 0.14s ease;
+  }
+  .switch input:checked + .switch-track {
+    background: var(--highlight);
+    border-color: var(--highlight);
+  }
+  .switch input:checked + .switch-track::after {
+    transform: translateX(12px);
+    background: #ffffff;
+  }
+
+  .clip-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px 12px;
+  }
+  .clip-row { display: flex; flex-direction: column; gap: 3px; }
+  .clip-head {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
+    color: var(--fg-3);
+  }
+  .clip-head .clip-val { color: var(--fg-1); }
+
+  input[type=range].lin-range {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 4px;
+    border-radius: 99px;
+    background: var(--bg-elevated);
+    outline: none;
+    cursor: pointer;
+  }
+  input[type=range].lin-range::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: var(--fg-1);
+    border: 1.5px solid var(--bg-canvas);
+    cursor: pointer;
+    transition: transform 0.1s ease, background 0.12s ease;
+  }
+  input[type=range].lin-range::-webkit-slider-thumb:hover {
+    transform: scale(1.15);
+    background: var(--highlight);
+  }
+  input[type=range].lin-range::-moz-range-thumb {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: var(--fg-1);
+    border: 1.5px solid var(--bg-canvas);
+    cursor: pointer;
+  }
+
+  /* =========================================================================
+     Floating Bottom Tool Dock
+     ========================================================================= */
+  .bottom-dock {
+    position: fixed;
+    bottom: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 25;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 6px;
+    border-radius: var(--r-lg);
+    max-width: calc(100vw - 20px);
+  }
+  body.embedded .bottom-dock {
+    bottom: 10px;
+    padding: 3px 5px;
+  }
+
+  .seg-track {
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    background: var(--bg-elevated);
+    border-radius: var(--r-sm);
+    padding: 2px;
+  }
+  .seg-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--fg-3);
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    padding: 4px 9px;
+    border-radius: 4.5px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: color 0.12s ease, background 0.12s ease;
+    white-space: nowrap;
+  }
+  .seg-btn:hover { color: var(--fg-1); }
+  .seg-btn.active {
+    background: var(--bg-active);
+    color: var(--fg-1);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  }
+  html.light .seg-btn.active {
+    background: #ffffff;
+    color: var(--fg-1);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  }
+  .seg-btn.dimmed { opacity: 0.42; }
+  .seg-btn.dimmed:hover { opacity: 0.8; }
+  .seg-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: transparent;
+    display: none;
+  }
+  .seg-dot.fail { display: inline-block; background: var(--highlight); }
+  .seg-dot.warn { display: inline-block; background: var(--warn); }
+
+  .dock-tools { display: inline-flex; align-items: center; gap: 2px; }
+
+  .dock-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--fg-3);
+    width: 30px;
+    height: 30px;
+    border-radius: var(--r-sm);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    position: relative;
+    transition: color 0.12s ease, background 0.12s ease;
+  }
+  .dock-btn:hover { color: var(--fg-1); background: var(--bg-hover); }
+  .dock-btn.active { color: var(--fg-1); background: var(--bg-active); }
+  .dock-btn.active::after {
+    content: "";
+    position: absolute;
+    bottom: 3px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 4px;
+    height: 2px;
+    border-radius: 99px;
+    background: var(--fg-1);
+  }
+  .dock-btn.accent-active { color: var(--highlight); background: var(--highlight-soft); }
+  .dock-btn.accent-active::after {
+    content: "";
+    position: absolute;
+    bottom: 3px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 4px;
+    height: 2px;
+    border-radius: 99px;
+    background: var(--highlight);
+  }
+  .dock-btn.spinning svg { animation: spin 0.9s linear infinite; }
+  @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+
+  .dock-btn svg { width: 15px; height: 15px; flex-shrink: 0; }
+
+  /* Crisp CSS Tooltip above dock buttons */
+  .dock-btn[data-tip]::before {
+    content: attr(data-tip);
+    position: absolute;
+    bottom: calc(100% + 9px);
+    left: 50%;
+    transform: translateX(-50%) translateY(3px);
+    background: var(--bg-elevated);
+    color: var(--fg-1);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-sm);
+    padding: 3px 7px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    white-space: nowrap;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.12s ease, transform 0.12s ease;
+    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.35);
+    z-index: 40;
+  }
+  .dock-btn[data-tip]:hover::before {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+
+  .cmd-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--fg-3);
+    height: 28px;
+    padding: 0 8px;
+    border-radius: var(--r-sm);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    transition: color 0.12s ease, background 0.12s ease;
+    white-space: nowrap;
+  }
+  .cmd-btn:hover { color: var(--fg-1); background: var(--bg-hover); }
+
+  /* =========================================================================
+     Whisper-Quiet Bottom-Left Readout
+     ========================================================================= */
+  .vp-readout {
+    position: fixed;
+    bottom: 18px;
+    left: 16px;
+    z-index: 12;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--fg-4);
+    pointer-events: none;
+  }
+  .legend-inline { display: flex; align-items: center; gap: 8px; }
+  .legend-chip { display: inline-flex; align-items: center; gap: 4px; color: var(--fg-3); }
+  body.embedded .vp-readout { display: none; }
+  @media (max-width: 1080px) { .vp-readout { display: none; } }
+
+  /* =========================================================================
+     Linear ⌘K Command Palette
+     ========================================================================= */
+  .cmd-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    background: rgba(0, 0, 0, 0.48);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+    display: none;
+    align-items: flex-start;
+    justify-content: center;
+    padding-top: min(14vh, 110px);
+  }
+  .cmd-overlay.open { display: flex; }
+
+  .cmd-modal {
+    width: calc(100vw - 28px);
+    max-width: 520px;
+    border-radius: var(--r-lg);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .cmd-input-row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  .cmd-input {
+    flex: 1;
+    border: none;
+    background: transparent;
+    color: var(--fg-1);
+    font-family: var(--font-sans);
+    font-size: 13.5px;
+    outline: none;
+  }
+  .cmd-input::placeholder { color: var(--fg-4); }
+
+  .cmd-list {
+    max-height: 360px;
+    overflow-y: auto;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .cmd-group-label {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    font-weight: 500;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--fg-4);
+    padding: 7px 8px 3px;
+  }
+  .cmd-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 9px;
+    border-radius: var(--r-sm);
+    cursor: pointer;
+    color: var(--fg-2);
+    font-size: 12.5px;
+    transition: background 0.08s ease, color 0.08s ease;
+  }
+  .cmd-item.active,
+  .cmd-item:hover {
+    background: var(--bg-active);
+    color: var(--fg-1);
+  }
+  .cmd-item-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .cmd-item-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cmd-item-sub {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--fg-4);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cmd-empty {
+    padding: 24px 12px;
+    text-align: center;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--fg-4);
+  }
+
+  /* =========================================================================
+     Toast Notification
+     ========================================================================= */
+  .toast {
+    position: fixed;
+    top: 14px;
+    left: 50%;
+    transform: translate(-50%, -10px);
+    z-index: 70;
+    padding: 6px 12px;
+    border-radius: var(--r-sm);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--fg-1);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.16s ease, transform 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+    white-space: nowrap;
+  }
+  .toast.visible { opacity: 1; transform: translate(-50%, 0); }
+  .toast.err { border-color: var(--highlight-border); color: var(--highlight); }
+
+  @media (max-width: 680px) {
+    .scene-title { display: none; }
+    .seg-btn { padding: 4px 6px; font-size: 11px; }
+  }
+</style>
+</head>
+<body>
+
+<div id="stage-mount"></div>
+
+<!-- Top-Left Brand & Status Capsule -->
+<header class="top-capsule glass-panel" id="top-capsule">
+  <button type="button" class="brand-btn" id="brand-reset-btn" title="Fit isometric view">
+    <svg class="brand-glyph" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="4.2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+      <path d="M16 14 H12 V28 L8 32 L12 36 V50 H16" />
+      <path d="M21 32 H31 M26 27 V37" />
+      <path d="M35 32 H45 M40 27 V37" />
+      <path d="M48 14 H52 V28 L56 32 L52 36 V50 H48" />
+    </svg>
+    <span>bimpipe</span>
+  </button>
+  <span class="v-sep" aria-hidden="true"></span>
+  <span class="scene-title" id="scene-title">Loading…</span>
+  <span class="v-sep" aria-hidden="true"></span>
+  <span class="stat-els" id="stat-elements">0 els</span>
+  <span class="v-sep" aria-hidden="true"></span>
+  <button type="button" class="status-pill-btn" id="clash-status-btn" title="Inspect or run clash check">
+    <span class="status-dot" aria-hidden="true"></span>
+    <span id="clash-status-label">Clash</span>
+  </button>
+  <span class="v-sep" aria-hidden="true"></span>
+  <button type="button" class="theme-toggle" id="theme-btn" title="Switch light / dark theme" aria-label="Switch theme">
+    <svg data-theme-icon="moon" class="theme-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+    </svg>
+    <svg data-theme-icon="sun" class="theme-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+    </svg>
+  </button>
+  <span class="offline-wrap" id="offline-wrap">
+    <span class="v-sep" aria-hidden="true"></span>
+    <span class="offline-badge" id="stat-renderer">Canvas</span>
+  </span>
+</header>
+
+<!-- Top-Right Interactive 3D ViewCube + Micro-Controls -->
+<div class="viewcube-hud" id="viewcube-hud">
+  <div class="vc-stage glass-panel">
+    <div class="vc-cube" id="vc-cube">
+      <button type="button" class="vc-face vc-front" data-cam="front">FRONT</button>
+      <button type="button" class="vc-face vc-back" data-cam="back">BACK</button>
+      <button type="button" class="vc-face vc-right" data-cam="right">RIGHT</button>
+      <button type="button" class="vc-face vc-left" data-cam="left">LEFT</button>
+      <button type="button" class="vc-face vc-top" data-cam="top">TOP</button>
+      <button type="button" class="vc-face vc-bottom" data-cam="bottom">BOT</button>
+    </div>
+  </div>
+  <div class="cam-micro glass-panel">
+    <button type="button" class="micro-btn" data-cam="iso" title="Isometric view">ISO</button>
+    <span class="micro-dot" aria-hidden="true">·</span>
+    <button type="button" class="micro-btn" id="btn-proj" title="Toggle Perspective / Orthographic (O)">PERSP</button>
+    <span class="micro-dot" aria-hidden="true">·</span>
+    <button type="button" class="micro-btn" data-cam="fit" title="Fit view (F)">FIT</button>
+  </div>
+</div>
+
+<!-- Floating Left Drawer (Model | Clashes) -->
+<aside class="left-drawer glass-panel" id="left-drawer">
+  <div class="drawer-tabs" role="tablist">
+    <button type="button" class="drawer-tab active" data-tab="model" role="tab" aria-selected="true">Model</button>
+    <button type="button" class="drawer-tab" data-tab="clashes" id="tab-btn-clashes" role="tab" aria-selected="false">
+      <span>Clashes</span>
+      <span class="tab-count" id="clashes-tab-badge" style="display:none;">0</span>
+    </button>
+  </div>
+
+  <!-- Model Tab -->
+  <div class="drawer-panel active" id="panel-model">
+    <div class="search-wrap">
+      <div class="search-box-row">
+        <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="7" />
+          <path d="M20 20l-3.5-3.5" />
+        </svg>
+        <input type="text" class="search-input" id="search-box" placeholder="Filter sync_key, type…" autocomplete="off" />
+        <button type="button" class="search-clear" id="btn-search-clear" title="Clear search">×</button>
+        <span class="kbd-hint" id="search-kbd">/</span>
+      </div>
+      <div class="filter-actions">
+        <button type="button" class="link-btn" id="btn-show-all">Show all</button>
+        <button type="button" class="link-btn" id="btn-clear-search">Reset filters</button>
+      </div>
+    </div>
+
+    <div class="tree-scroll">
+      <details class="filter-group" id="diff-filter-block" open style="display:none;">
+        <summary>
+          <span>3D Diff</span>
+          <svg class="group-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4l4 4-4 4" /></svg>
+        </summary>
+        <div class="check-list" id="filter-diff"></div>
+      </details>
+
+      <details class="filter-group" open>
+        <summary>
+          <span>Discipline</span>
+          <svg class="group-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4l4 4-4 4" /></svg>
+        </summary>
+        <div class="check-list" id="filter-discipline"></div>
+      </details>
+
+      <details class="filter-group" open>
+        <summary>
+          <span>Level</span>
+          <svg class="group-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4l4 4-4 4" /></svg>
+        </summary>
+        <div class="check-list" id="filter-level"></div>
+      </details>
+
+      <details class="filter-group" open>
+        <summary>
+          <span>Kind</span>
+          <svg class="group-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4l4 4-4 4" /></svg>
+        </summary>
+        <div class="check-list" id="filter-kind"></div>
+      </details>
+    </div>
+  </div>
+
+  <!-- Clashes Tab -->
+  <div class="drawer-panel" id="panel-clashes">
+    <div class="clash-action-bar" id="clash-action-bar">
+      <button type="button" class="btn-run-clash" id="btn-drawer-run-clash">
+        <span class="btn-run-dot" aria-hidden="true"></span>
+        <span id="btn-drawer-run-label">Run Clash</span>
+      </button>
+      <label class="joints-toggle" title="Exclude legitimate structural & MEP joints">
+        <input type="checkbox" class="lin-chk" id="chk-exclude-joints" checked />
+        <span>Exclude joints</span>
+      </label>
+    </div>
+
+    <div class="clash-metrics" id="clash-metrics-strip"></div>
+
+    <div class="active-clash-banner" id="active-clash-banner">
+      <div class="acb-pair" id="acb-pair"></div>
+      <div class="acb-meta" id="acb-meta"></div>
+      <div class="acb-actions">
+        <button type="button" class="mini-btn" id="btn-isolate-pair">Isolate Pair</button>
+        <button type="button" class="mini-btn" id="btn-clear-clash">Clear</button>
+      </div>
+    </div>
+
+    <div class="clashes-list" id="clashes-list"></div>
+  </div>
+</aside>
+
+<!-- Floating Right Inspector (Slides open on element or clash selection) -->
+<aside class="inspector glass-panel" id="inspector">
+  <div class="insp-head">
+    <button type="button" class="insp-title-btn" id="insp-title-btn" title="Click to copy sync_key">
+      <span class="swatch" id="insp-swatch"></span>
+      <span class="insp-title-text" id="insp-title">—</span>
+    </button>
+    <div class="insp-actions">
+      <button type="button" class="icon-btn-sm" id="insp-focus" title="Focus element">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3" />
+          <path d="M12 2v3M12 19v3M2 12h3M19 12h3" />
+        </svg>
+      </button>
+      <button type="button" class="icon-btn-sm" id="insp-isolate" title="Isolate (I)">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4" />
+          <rect x="9" y="9" width="6" height="6" rx="1" />
+        </svg>
+      </button>
+      <button type="button" class="icon-btn-sm" id="insp-close" title="Close (Esc)">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M18 6L6 18M6 6l12 12" />
+        </svg>
+      </button>
+    </div>
+  </div>
+  <div class="insp-body" id="insp-body"></div>
+</aside>
+
+<!-- Floating Section Box Popover -->
+<div class="section-popover glass-panel" id="section-popover">
+  <div class="sec-pop-head">
+    <span class="sec-pop-title">Section Box (m)</span>
+    <div class="sec-pop-right">
+      <label class="switch">
+        <input type="checkbox" id="clip-enabled" />
+        <span class="switch-track"></span>
+      </label>
+      <button type="button" class="link-btn" id="btn-clip-reset">Reset</button>
+      <button type="button" class="icon-btn-sm" id="btn-clip-close" title="Close">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6L6 18M6 6l12 12" /></svg>
+      </button>
+    </div>
+  </div>
+  <div class="clip-grid">
+    <div class="clip-row">
+      <div class="clip-head"><span>X min</span><span class="clip-val" id="clip-xmin-val">0.00</span></div>
+      <input type="range" class="lin-range" id="clip-xmin" step="0.05" />
+    </div>
+    <div class="clip-row">
+      <div class="clip-head"><span>X max</span><span class="clip-val" id="clip-xmax-val">0.00</span></div>
+      <input type="range" class="lin-range" id="clip-xmax" step="0.05" />
+    </div>
+    <div class="clip-row">
+      <div class="clip-head"><span>Y min</span><span class="clip-val" id="clip-ymin-val">0.00</span></div>
+      <input type="range" class="lin-range" id="clip-ymin" step="0.05" />
+    </div>
+    <div class="clip-row">
+      <div class="clip-head"><span>Y max</span><span class="clip-val" id="clip-ymax-val">0.00</span></div>
+      <input type="range" class="lin-range" id="clip-ymax" step="0.05" />
+    </div>
+    <div class="clip-row">
+      <div class="clip-head"><span>Z min</span><span class="clip-val" id="clip-zmin-val">0.00</span></div>
+      <input type="range" class="lin-range" id="clip-zmin" step="0.05" />
+    </div>
+    <div class="clip-row">
+      <div class="clip-head"><span>Z max</span><span class="clip-val" id="clip-zmax-val">0.00</span></div>
+      <input type="range" class="lin-range" id="clip-zmax" step="0.05" />
+    </div>
+  </div>
+</div>
+
+<!-- Whisper-Quiet Bottom-Left Readout -->
+<div class="vp-readout" id="vp-readout">
+  <span id="hud-bbox">bbox —</span>
+  <div class="legend-inline" id="hud-legend"></div>
+</div>
+
+<!-- Floating Bottom Tool Dock -->
+<nav class="bottom-dock glass-panel" id="bottom-dock" aria-label="Viewport Tools">
+  <div class="seg-track" id="mode-tabs" role="tablist" aria-label="Color Mode">
+    <button type="button" class="seg-btn active" data-mode="kind" title="Color by element kind (1)">Kind</button>
+    <button type="button" class="seg-btn" data-mode="annotations" title="Clash & Audit mode (2)">
+      <span>Clash</span>
+      <span class="seg-dot" id="mode-clash-dot"></span>
+    </button>
+    <button type="button" class="seg-btn" data-mode="diff" id="btn-mode-diff" title="3D Diff mode (3)">Diff</button>
+    <button type="button" class="seg-btn" data-mode="level" title="Color by level (4)">Level</button>
+  </div>
+
+  <span class="v-sep" aria-hidden="true"></span>
+
+  <div class="dock-tools">
+    <button type="button" class="dock-btn active" id="btn-toggle-sidebar" data-tip="Sidebar  T" aria-label="Toggle Sidebar">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="4" width="18" height="16" rx="2" />
+        <path d="M9 4v16" />
+      </svg>
+    </button>
+    <button type="button" class="dock-btn" id="btn-run-clash" data-tip="Run Clash  C" aria-label="Run Clash Check">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="8" />
+        <circle cx="12" cy="12" r="3" />
+        <path d="M12 2v3M12 19v3M2 12h3M19 12h3" />
+      </svg>
+    </button>
+    <button type="button" class="dock-btn" id="btn-section-box" data-tip="Section Box  S" aria-label="Toggle Section Box">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M21 8l-9-5-9 5v8l9 5 9-5V8z" />
+        <path d="M3 12h18" stroke-dasharray="2.5 2.5" />
+      </svg>
+    </button>
+    <button type="button" class="dock-btn" id="btn-xray" data-tip="X-Ray  X" aria-label="Toggle X-Ray">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 3l9 4.5-9 4.5-9-4.5L12 3z" />
+        <path d="M3 12l9 4.5 9-4.5" />
+        <path d="M3 16.5L12 21l9-4.5" />
+      </svg>
+    </button>
+    <button type="button" class="dock-btn active" id="btn-edges" data-tip="Edges  E" aria-label="Toggle Edges">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z" />
+        <path d="M12 12l8-4.5M12 12v9M12 12L4 7.5" />
+      </svg>
+    </button>
+    <button type="button" class="dock-btn" id="btn-isolate" data-tip="Isolate  I" aria-label="Isolate Selection">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4" />
+        <rect x="9" y="9" width="6" height="6" rx="1" />
+      </svg>
+    </button>
+    <button type="button" class="dock-btn" id="btn-png" data-tip="PNG  P" aria-label="Export PNG Screenshot">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 8a2 2 0 0 1 2-2h2l1.5-2h5L16 6h2a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8z" />
+        <circle cx="12" cy="13" r="3.5" />
+      </svg>
+    </button>
+  </div>
+
+  <span class="v-sep" aria-hidden="true"></span>
+
+  <button type="button" class="cmd-btn" id="btn-cmd-palette" title="Command Palette (⌘K / Ctrl+K)">⌘K</button>
+</nav>
+
+<!-- ⌘K Command Palette -->
+<div class="cmd-overlay" id="cmd-overlay" role="dialog" aria-modal="true" aria-label="Command Palette">
+  <div class="cmd-modal glass-panel">
+    <div class="cmd-input-row">
+      <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="11" cy="11" r="7" />
+        <path d="M20 20l-3.5-3.5" />
+      </svg>
+      <input type="text" class="cmd-input" id="cmd-input" placeholder="Run command, jump to clash ID, or search sync_key…" autocomplete="off" />
+      <span class="kbd-hint">ESC</span>
+    </div>
+    <div class="cmd-list" id="cmd-list"></div>
+  </div>
+</div>
+
+<!-- Toast -->
+<div class="toast glass-panel" id="toast" role="status" aria-live="polite"></div>
+
+<script id="bimpipe-bootstrap" type="application/json">__BIMPIPE_BOOTSTRAP__</script>
+
+<script type="module">
+const BOOT = (() => {
+  try {
+    const el = document.getElementById("bimpipe-bootstrap");
+    return el ? JSON.parse(el.textContent || "{}") : {};
+  } catch {
+    return {};
+  }
+})();
+
+const URL_PARAMS = new URLSearchParams(window.location.search);
+const IS_EMBEDDED = Boolean(BOOT.embeddedMode) || URL_PARAMS.get("embedded") === "1";
+
+const LEVEL_PALETTE = [
+  [56, 189, 248],
+  [74, 222, 128],
+  [251, 191, 36],
+  [192, 132, 252],
+  [244, 114, 182],
+  [251, 146, 60],
+  [45, 212, 191],
+  [163, 230, 53],
+];
+
+const DIFF_COLORS = {
+  added: [34, 197, 94],
+  modified_geom: [245, 158, 11],
+  modified_meta: [56, 189, 248],
+  removed: [234, 67, 53],
+  unchanged: [100, 116, 139],
+};
+
+const DISCIPLINE_COLORS = {
+  arch: [226, 228, 233],
+  struct: [245, 185, 66],
+  mep: [59, 130, 246],
+  datum: [148, 163, 184],
+  other: [163, 163, 163],
+};
+
+const STATE = {
+  scene: null,
+  elMap: new Map(),
+  clashes: [],
+  clashMap: new Map(),
+  clashByElement: new Map(),
+  clashElementSeverity: new Map(),
+  mode: "kind",
+  isOrtho: false,
+  xray: false,
+  showEdges: true,
+  isolated: false,
+  sidebarOpen: !IS_EMBEDDED,
+  activeTab: "model",
+  sectionPopOpen: false,
+  selectedKey: null,
+  selectedClashId: null,
+  selectedClashPair: null,
+  clashRunning: false,
+  excludeJoints: true,
+  search: "",
+  hiddenDisciplines: new Set(),
+  hiddenLevels: new Set(),
+  hiddenKinds: new Set(),
+  hiddenDiffs: new Set(),
+  levelColorMap: new Map(),
+  clip: { enabled: false, min: [0, 0, 0], max: [10, 10, 10], boundsMin: [0, 0, 0], boundsMax: [10, 10, 10] },
+  hasLoadedOnce: false,
+  lastEtag: "",
+  cmdOpen: false,
+  cmdItems: [],
+  cmdIndex: 0,
+};
+
+if (IS_EMBEDDED) {
+  document.body.classList.add("embedded");
+  document.getElementById("left-drawer").classList.add("collapsed");
+  document.getElementById("btn-toggle-sidebar").classList.remove("active");
+}
+
+function rgbToHex(rgb) {
+  const r = Math.max(0, Math.min(255, Math.round(rgb[0] || 0)));
+  const g = Math.max(0, Math.min(255, Math.round(rgb[1] || 0)));
+  const b = Math.max(0, Math.min(255, Math.round(rgb[2] || 0)));
+  return (r << 16) | (g << 8) | b;
+}
+
+function rgbToCss(rgb, alpha = 1) {
+  const r = Math.round(rgb[0] || 0);
+  const g = Math.round(rgb[1] || 0);
+  const b = Math.round(rgb[2] || 0);
+  return alpha < 0.999 ? `rgba(${r},${g},${b},${alpha})` : `rgb(${r},${g},${b})`;
+}
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+let toastTimer = null;
+function showToast(msg, { isError = false } = {}) {
+  const el = document.getElementById("toast");
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.toggle("err", Boolean(isError));
+  el.classList.add("visible");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("visible"), 2300);
+}
+
+async function copyText(text, label = "Copied") {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    showToast(label);
+  } catch {
+    showToast("Copy unavailable", { isError: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Clash Data Normalization (handles new scene.clashes + legacy scene.issues)
+// ---------------------------------------------------------------------------
+
+function normalizeSceneClashes(payload) {
+  const rawClashes = Array.isArray(payload && payload.clashes) ? payload.clashes : [];
+  const list = [];
+  for (let i = 0; i < rawClashes.length; i++) {
+    const c = rawClashes[i];
+    if (!c || typeof c !== "object") continue;
+    const sev = c.severity === "warn" ? "warn" : "fail";
+    list.push({
+      id: String(c.id || `CL-${String(i + 1).padStart(3, "0")}`),
+      sync_key_a: String(c.sync_key_a || ""),
+      sync_key_b: String(c.sync_key_b || ""),
+      kind_a: String(c.kind_a || ""),
+      kind_b: String(c.kind_b || ""),
+      clash_type: String(c.clash_type || "hard_clash"),
+      severity: sev,
+      penetration_mm: typeof c.penetration_mm === "number" ? c.penetration_mm : null,
+      point_m: Array.isArray(c.point_m) && c.point_m.length === 3 ? c.point_m : null,
+      bbox_m: c.bbox_m || null,
+      message: String(c.message || ""),
+      fromLegacyIssue: false,
+    });
+  }
+
+  // Fallback for legacy clash issues when scene.clashes is absent/empty
+  if (list.length === 0 && Array.isArray(payload && payload.issues)) {
+    const legacyIssues = payload.issues.filter((it) => it && it.domain === "clash");
+    legacyIssues.forEach((it, idx) => {
+      const metrics = it.metrics || {};
+      const peer = String(metrics.other_sync_key || metrics.peer_sync_key || "");
+      const pen = typeof metrics.penetration_mm === "number" ? metrics.penetration_mm : null;
+      list.push({
+        id: `CL-${String(idx + 1).padStart(3, "0")}`,
+        sync_key_a: String(it.sync_key || ""),
+        sync_key_b: peer,
+        kind_a: "",
+        kind_b: "",
+        clash_type: String(metrics.clash_type || "clash"),
+        severity: it.status === "warn" ? "warn" : "fail",
+        penetration_mm: pen,
+        point_m: Array.isArray(it.point_m) && it.point_m.length === 3 ? it.point_m : null,
+        bbox_m: null,
+        message: String(it.message || ""),
+        fromLegacyIssue: true,
+      });
+    });
+  }
+
+  STATE.clashes = list;
+  STATE.clashMap = new Map();
+  STATE.clashByElement = new Map();
+  STATE.clashElementSeverity = new Map();
+
+  for (const c of list) {
+    STATE.clashMap.set(c.id, c);
+    for (const sk of [c.sync_key_a, c.sync_key_b]) {
+      if (!sk) continue;
+      if (!STATE.clashByElement.has(sk)) STATE.clashByElement.set(sk, []);
+      STATE.clashByElement.get(sk).push(c);
+      const prev = STATE.clashElementSeverity.get(sk);
+      if (prev !== "fail") {
+        STATE.clashElementSeverity.set(sk, c.severity === "fail" ? "fail" : "warn");
+      }
+    }
+  }
+}
+
+function getEffectiveClashSummary() {
+  const cs = STATE.scene && STATE.scene.clash_status;
+  if (cs && typeof cs === "object") {
+    return {
+      checked: Boolean(cs.checked),
+      total: Number(cs.total || 0),
+      errors: Number(cs.errors || 0),
+      warnings: Number(cs.warnings || 0),
+      excluded_joints: Number(cs.excluded_joints || 0),
+      elapsed_ms: typeof cs.elapsed_ms === "number" ? cs.elapsed_ms : null,
+      engine: cs.engine ? String(cs.engine) : "",
+    };
+  }
+  if (STATE.clashes.length > 0) {
+    const errors = STATE.clashes.filter((c) => c.severity === "fail").length;
+    const warnings = STATE.clashes.length - errors;
+    return { checked: true, total: STATE.clashes.length, errors, warnings, excluded_joints: 0, elapsed_ms: null, engine: "" };
+  }
+  const iss = STATE.scene && STATE.scene.summary && STATE.scene.summary.issues;
+  if (iss && Number(iss.total || 0) > 0) {
+    return {
+      checked: true,
+      total: Number(iss.total || 0),
+      errors: Number(iss.fail || 0),
+      warnings: Number(iss.warn || 0),
+      excluded_joints: 0,
+      elapsed_ms: null,
+      engine: "",
+    };
+  }
+  return { checked: false, total: 0, errors: 0, warnings: 0, excluded_joints: 0, elapsed_ms: null, engine: "" };
+}
+
+function getActiveIsolatedKeys() {
+  if (!STATE.isolated) return null;
+  if (STATE.selectedClashPair && STATE.selectedClashPair.length > 0) {
+    return new Set(STATE.selectedClashPair.filter(Boolean));
+  }
+  if (STATE.selectedKey) {
+    return new Set([STATE.selectedKey]);
+  }
+  return null;
+}
+
+function resolveElementVisual(el, role = "solid") {
+  let rgb = el.color_rgb || [180, 180, 180];
+  let opacity = typeof el.opacity === "number" ? el.opacity : 1.0;
+  let emissive = null;
+
+  const pair = STATE.selectedClashPair;
+  if (pair && pair.length > 0) {
+    if (el.sync_key === pair[0]) {
+      rgb = [234, 67, 53];
+      opacity = 0.96;
+      emissive = rgb;
+    } else if (pair[1] && el.sync_key === pair[1]) {
+      rgb = [245, 158, 11];
+      opacity = 0.96;
+      emissive = rgb;
+    } else {
+      rgb = [100, 116, 139];
+      opacity = 0.10;
+      emissive = null;
+    }
+  } else if (STATE.mode === "annotations") {
+    const clashSev = STATE.clashElementSeverity.get(el.sync_key);
+    const annSt = el.annotation_status;
+    const effSev = clashSev === "fail" || annSt === "fail"
+      ? "fail"
+      : (clashSev === "warn" || annSt === "warn" ? "warn" : "none");
+    if (effSev === "fail" || effSev === "warn") {
+      rgb = effSev === "fail"
+        ? [234, 67, 53]
+        : (el.annotation_color_rgb || [245, 158, 11]);
+      opacity = 0.96;
+      emissive = rgb;
+    } else {
+      rgb = [100, 116, 139];
+      opacity = 0.14;
+    }
+  } else if (STATE.mode === "diff") {
+    const st = el.diff_status || "unchanged";
+    rgb = DIFF_COLORS[st] || DIFF_COLORS.unchanged;
+    if (st === "unchanged") {
+      opacity = 0.14;
+    } else if (st === "removed") {
+      opacity = 0.46;
+    } else {
+      opacity = 0.95;
+      emissive = rgb;
+    }
+  } else if (STATE.mode === "level") {
+    const lk = el.level || "(none)";
+    rgb = STATE.levelColorMap.get(lk) || [148, 163, 184];
+  }
+
+  if (role === "insulation") {
+    opacity = Math.min(opacity, 0.30);
+    rgb = [
+      Math.min(255, rgb[0] + 45),
+      Math.min(255, rgb[1] + 45),
+      Math.min(255, rgb[2] + 45),
+    ];
+  } else if (role === "connector") {
+    rgb = STATE.mode === "kind" && !pair ? [250, 204, 21] : rgb;
+    opacity = Math.max(opacity, pair ? opacity : 0.85);
+  }
+
+  const isPairMember = pair && (el.sync_key === pair[0] || el.sync_key === pair[1]);
+  if (STATE.xray && el.sync_key !== STATE.selectedKey && !isPairMember) {
+    opacity = Math.min(opacity, 0.24);
+  }
+
+  return { rgb, opacity, emissive };
+}
+
+function isElementVisible(el) {
+  const isoKeys = getActiveIsolatedKeys();
+  if (isoKeys && isoKeys.size > 0) {
+    return isoKeys.has(el.sync_key);
+  }
+  if (STATE.hiddenDisciplines.has(el.discipline || "other")) return false;
+  if (STATE.hiddenLevels.has(el.level || "(none)")) return false;
+  if (STATE.hiddenKinds.has(el.kind || "other")) return false;
+  if (STATE.scene && STATE.scene.has_diff && STATE.hiddenDiffs.has(el.diff_status || "unchanged")) return false;
+  if (STATE.search) {
+    const q = STATE.search;
+    const hay = `${el.sync_key || ""} ${el.name || ""} ${el.type_name || ""} ${el.family_name || ""} ${el.system_type || ""} ${el.kind || ""}`.toLowerCase();
+    if (!hay.includes(q)) return false;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// ViewCube Exact Z-Up Camera Basis -> CSS3D matrix3d Sync
+// ---------------------------------------------------------------------------
+
+const VC_CUBE_EL = document.getElementById("vc-cube");
+let _lastVcMatrix = "";
+
+function updateViewCubeFromBasis(rx, ry, rz, ux, uy, uz, bx, by, bz) {
+  if (!VC_CUBE_EL) return;
+  const f = (n) => (Math.abs(n) < 1e-5 ? "0" : n.toFixed(5));
+  const m = `matrix3d(${f(rx)},${f(-ux)},${f(bx)},0,${f(-rz)},${f(uz)},${f(-bz)},0,${f(-ry)},${f(uy)},${f(-by)},0,0,0,0,1)`;
+  if (m !== _lastVcMatrix) {
+    _lastVcMatrix = m;
+    VC_CUBE_EL.style.transform = m;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Primary Three.js WebGL Engine
+// ---------------------------------------------------------------------------
+
+class ThreeWebGLViewer {
+  constructor(mountEl, THREE, OrbitControls) {
+    this.mountEl = mountEl;
+    this.THREE = THREE;
+    this.OrbitControls = OrbitControls;
+    THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
+
+    this.scene = new THREE.Scene();
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.localClippingEnabled = true;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.06;
+    mountEl.innerHTML = "";
+    mountEl.appendChild(this.renderer.domElement);
+
+    const w = Math.max(1, mountEl.clientWidth);
+    const h = Math.max(1, mountEl.clientHeight);
+    this.perspCamera = new THREE.PerspectiveCamera(42, w / h, 0.05, 5000);
+    this.perspCamera.up.set(0, 0, 1);
+    this.orthoCamera = new THREE.OrthographicCamera(-10, 10, 10, -10, -2000, 5000);
+    this.orthoCamera.up.set(0, 0, 1);
+    this.camera = this.perspCamera;
+
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.08;
+    this.controls.screenSpacePanning = true;
+
+    this.hemiLight = new THREE.HemisphereLight(0xf8fafc, 0x1e293b, 0.96);
+    this.scene.add(this.hemiLight);
+    this.keyLight = new THREE.DirectionalLight(0xffffff, 1.08);
+    this.keyLight.position.set(24, -18, 36);
+    this.scene.add(this.keyLight);
+    this.fillLight = new THREE.DirectionalLight(0xcbd5e1, 0.46);
+    this.fillLight.position.set(-22, 26, 14);
+    this.scene.add(this.fillLight);
+
+    this.modelRoot = new THREE.Group();
+    this.scene.add(this.modelRoot);
+
+    this.beaconGroup = new THREE.Group();
+    this.scene.add(this.beaconGroup);
+    this.beaconRecords = new Map();
+    this.beaconPickables = [];
+
+    this.gridHelper = null;
+    this.clipBoxHelper = null;
+
+    this.clipPlanes = [
+      new THREE.Plane(new THREE.Vector3(1, 0, 0), 1e6),
+      new THREE.Plane(new THREE.Vector3(-1, 0, 0), 1e6),
+      new THREE.Plane(new THREE.Vector3(0, 1, 0), 1e6),
+      new THREE.Plane(new THREE.Vector3(0, -1, 0), 1e6),
+      new THREE.Plane(new THREE.Vector3(0, 0, 1), 1e6),
+      new THREE.Plane(new THREE.Vector3(0, 0, -1), 1e6),
+    ];
+
+    this.elementRecords = new Map();
+    this.pickables = [];
+    this.raycaster = new THREE.Raycaster();
+    this.pointerDown = null;
+    this.anim = null;
+    this.lastBBox = { min: [0, 0, 0], max: [10, 10, 3], center: [5, 5, 1.5], size: [10, 10, 3] };
+
+    this._bindEvents();
+    this.applyTheme();
+    this.resize();
+    this._loop();
+  }
+
+  _bindEvents() {
+    const dom = this.renderer.domElement;
+    dom.addEventListener("pointerdown", (e) => {
+      if (e.button === 0) this.pointerDown = { x: e.clientX, y: e.clientY };
+    });
+    dom.addEventListener("pointerup", (e) => {
+      if (e.button !== 0 || !this.pointerDown) return;
+      const dist = Math.hypot(e.clientX - this.pointerDown.x, e.clientY - this.pointerDown.y);
+      this.pointerDown = null;
+      if (dist > 5) return;
+      this._pickAt(e.clientX, e.clientY);
+    });
+  }
+
+  _pickAt(clientX, clientY) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const ndc = new this.THREE.Vector2(
+      ((clientX - rect.left) / rect.width) * 2 - 1,
+      -((clientY - rect.top) / rect.height) * 2 + 1
+    );
+    this.raycaster.setFromCamera(ndc, this.camera);
+
+    // Check 3D clash beacons FIRST when beacons are visible
+    if (this.beaconGroup.visible && this.beaconPickables.length > 0) {
+      const bHits = this.raycaster.intersectObjects(this.beaconPickables, false);
+      if (bHits.length > 0 && bHits[0].object.userData.clashId) {
+        selectClash(bHits[0].object.userData.clashId);
+        return;
+      }
+    }
+
+    const activePickables = this.pickables.filter((m) => m.visible && m.parent && m.parent.visible);
+    const hits = this.raycaster.intersectObjects(activePickables, false);
+    for (const hit of hits) {
+      if (STATE.clip.enabled) {
+        const p = hit.point;
+        const cmin = STATE.clip.min;
+        const cmax = STATE.clip.max;
+        if (
+          p.x < cmin[0] - 1e-3 || p.x > cmax[0] + 1e-3 ||
+          p.y < cmin[1] - 1e-3 || p.y > cmax[1] + 1e-3 ||
+          p.z < cmin[2] - 1e-3 || p.z > cmax[2] + 1e-3
+        ) {
+          continue;
+        }
+      }
+      const sk = hit.object.userData.sync_key;
+      if (sk) {
+        clearClashSelection(false);
+        selectElement(sk);
+        return;
+      }
+    }
+    clearClashSelection(false);
+    selectElement(null);
+  }
+
+  applyTheme() {
+    const isLight = document.documentElement.classList.contains("light");
+    this.scene.background = new this.THREE.Color(isLight ? 0xf5f6f8 : 0x08090a);
+    this._rebuildGrid();
+    this.refreshStyles();
+  }
+
+  _rebuildGrid() {
+    const THREE = this.THREE;
+    if (this.gridHelper) {
+      this.scene.remove(this.gridHelper);
+      this.gridHelper.geometry.dispose();
+      if (Array.isArray(this.gridHelper.material)) {
+        this.gridHelper.material.forEach((m) => m.dispose());
+      } else {
+        this.gridHelper.material.dispose();
+      }
+      this.gridHelper = null;
+    }
+    const isLight = document.documentElement.classList.contains("light");
+    const sz = this.lastBBox.size;
+    const span = Math.max(12, Math.ceil(Math.max(sz[0], sz[1]) * 1.65));
+    const divs = Math.min(80, Math.max(12, Math.round(span)));
+    const grid = new THREE.GridHelper(
+      span,
+      divs,
+      isLight ? 0xd2d7e0 : 0x20242c,
+      isLight ? 0xe5e8ef : 0x13161b
+    );
+    grid.rotation.x = Math.PI / 2;
+    grid.position.set(this.lastBBox.center[0], this.lastBBox.center[1], this.lastBBox.min[2] - 0.005);
+    this.scene.add(grid);
+    this.gridHelper = grid;
+  }
+
+  _disposeBeacons() {
+    for (const rec of this.beaconRecords.values()) {
+      rec.core.geometry.dispose();
+      rec.core.material.dispose();
+      rec.halo.geometry.dispose();
+      rec.halo.material.dispose();
+    }
+    this.beaconGroup.clear();
+    this.beaconRecords.clear();
+    this.beaconPickables = [];
+  }
+
+  _rebuildBeacons() {
+    const THREE = this.THREE;
+    this._disposeBeacons();
+
+    const sz = this.lastBBox.size || [10, 10, 3];
+    const sceneRadius = Math.max(1.0, 0.5 * Math.hypot(sz[0], sz[1], sz[2]));
+    const r = Math.max(0.08, Math.min(0.35, sceneRadius * 0.012));
+
+    for (const c of STATE.clashes) {
+      if (!c.point_m) continue;
+      const colorHex = c.severity === "warn" ? 0xf59e0b : 0xea4335;
+      const g = new THREE.Group();
+      g.position.set(c.point_m[0], c.point_m[1], c.point_m[2]);
+
+      const coreGeo = new THREE.SphereGeometry(r, 16, 12);
+      const coreMat = new THREE.MeshBasicMaterial({
+        color: colorHex,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.94,
+      });
+      const core = new THREE.Mesh(coreGeo, coreMat);
+      core.renderOrder = 999;
+      core.userData = { clashId: c.id, sync_key_a: c.sync_key_a, sync_key_b: c.sync_key_b };
+
+      const haloGeo = new THREE.IcosahedronGeometry(r * 1.75, 1);
+      const haloMat = new THREE.MeshBasicMaterial({
+        color: colorHex,
+        wireframe: true,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.45,
+      });
+      const halo = new THREE.Mesh(haloGeo, haloMat);
+      halo.renderOrder = 998;
+
+      g.add(core);
+      g.add(halo);
+      this.beaconGroup.add(g);
+      this.beaconPickables.push(core);
+      this.beaconRecords.set(c.id, { group: g, core, halo, clash: c });
+    }
+    this._refreshBeaconVisibility();
+  }
+
+  _refreshBeaconVisibility() {
+    const show = STATE.mode === "annotations" || STATE.selectedClashId !== null;
+    this.beaconGroup.visible = show && this.beaconRecords.size > 0;
+    for (const [id, rec] of this.beaconRecords.entries()) {
+      const isSel = id === STATE.selectedClashId;
+      rec.group.visible = !STATE.selectedClashId || isSel || STATE.mode === "annotations";
+      rec.halo.material.opacity = isSel ? 0.82 : 0.36;
+      if (!isSel) rec.group.scale.set(1, 1, 1);
+    }
+  }
+
+  _updateClipBoxVisual() {
+    const THREE = this.THREE;
+    if (this.clipBoxHelper) {
+      this.scene.remove(this.clipBoxHelper);
+      this.clipBoxHelper.geometry.dispose();
+      this.clipBoxHelper.material.dispose();
+      this.clipBoxHelper = null;
+    }
+    if (!STATE.clip.enabled) return;
+    const c = STATE.clip;
+    const sx = Math.max(0.02, c.max[0] - c.min[0]);
+    const sy = Math.max(0.02, c.max[1] - c.min[1]);
+    const sz = Math.max(0.02, c.max[2] - c.min[2]);
+    const boxGeo = new THREE.BoxGeometry(sx, sy, sz);
+    const edges = new THREE.EdgesGeometry(boxGeo);
+    boxGeo.dispose();
+    const mat = new THREE.LineBasicMaterial({
+      color: 0xea4335,
+      transparent: true,
+      opacity: 0.38,
+    });
+    const lines = new THREE.LineSegments(edges, mat);
+    lines.position.set((c.min[0] + c.max[0]) * 0.5, (c.min[1] + c.max[1]) * 0.5, (c.min[2] + c.max[2]) * 0.5);
+    this.scene.add(lines);
+    this.clipBoxHelper = lines;
+  }
+
+  _disposeScene() {
+    for (const rec of this.elementRecords.values()) {
+      for (const m of rec.meshes) { m.geometry.dispose(); m.material.dispose(); }
+      for (const e of rec.edges) { e.geometry.dispose(); e.material.dispose(); }
+      for (const l of rec.lines) { l.geometry.dispose(); l.material.dispose(); }
+    }
+    this.modelRoot.clear();
+    this.elementRecords.clear();
+    this.pickables = [];
+    this._disposeBeacons();
+  }
+
+  setScene(payload, { preserveCamera = false } = {}) {
+    const THREE = this.THREE;
+    this._disposeScene();
+    this.lastBBox = payload.bbox_m || this.lastBBox;
+    this._rebuildGrid();
+
+    const activeClip = STATE.clip.enabled ? this.clipPlanes : [];
+
+    for (const el of payload.elements || []) {
+      const group = new THREE.Group();
+      group.userData.sync_key = el.sync_key;
+      const rec = { el, group, meshes: [], edges: [], lines: [] };
+
+      for (const md of el.meshes || []) {
+        if (!md.vertices || !md.indices || md.indices.length < 3) continue;
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute("position", new THREE.Float32BufferAttribute(md.vertices, 3));
+        geo.setIndex(md.indices);
+        geo.computeVertexNormals();
+
+        const role = md.role || "solid";
+        const vis = resolveElementVisual(el, role);
+        const mat = new THREE.MeshStandardMaterial({
+          color: rgbToHex(vis.rgb),
+          roughness: role === "insulation" ? 0.85 : 0.56,
+          metalness: el.discipline === "mep" && role === "solid" ? 0.18 : 0.06,
+          transparent: vis.opacity < 0.99,
+          opacity: vis.opacity,
+          depthWrite: vis.opacity >= 0.9,
+          side: THREE.DoubleSide,
+          clippingPlanes: activeClip,
+          clipShadows: true,
+          polygonOffset: true,
+          polygonOffsetFactor: 1,
+          polygonOffsetUnits: 1,
+        });
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.userData = { sync_key: el.sync_key, role };
+        group.add(mesh);
+        rec.meshes.push(mesh);
+        if (role !== "insulation") {
+          this.pickables.push(mesh);
+        }
+
+        if (role === "solid" && md.indices.length <= 75000) {
+          const edgeGeo = new THREE.EdgesGeometry(geo, 24);
+          const edgeMat = new THREE.LineBasicMaterial({
+            color: 0x0f172a,
+            transparent: true,
+            opacity: 0.34,
+            clippingPlanes: activeClip,
+          });
+          const edgeLines = new THREE.LineSegments(edgeGeo, edgeMat);
+          edgeLines.visible = STATE.showEdges;
+          edgeLines.userData = { sync_key: el.sync_key };
+          group.add(edgeLines);
+          rec.edges.push(edgeLines);
+        }
+      }
+
+      if (el.lines && el.lines.length > 0) {
+        const pos = [];
+        for (const seg of el.lines) {
+          if (seg && seg.length === 2) {
+            pos.push(seg[0][0], seg[0][1], seg[0][2], seg[1][0], seg[1][1], seg[1][2]);
+          }
+        }
+        if (pos.length >= 6) {
+          const lGeo = new THREE.BufferGeometry();
+          lGeo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+          const lMat = new THREE.LineBasicMaterial({
+            color: rgbToHex(el.color_rgb || [148, 163, 184]),
+            transparent: true,
+            opacity: el.kind === "level" ? 0.25 : 0.62,
+            clippingPlanes: activeClip,
+          });
+          const lineObj = new THREE.LineSegments(lGeo, lMat);
+          lineObj.userData = { sync_key: el.sync_key };
+          group.add(lineObj);
+          rec.lines.push(lineObj);
+        }
+      }
+
+      this.modelRoot.add(group);
+      this.elementRecords.set(el.sync_key, rec);
+    }
+
+    this._rebuildBeacons();
+    this.refreshVisibility();
+    this.refreshStyles();
+    this.updateClipping();
+
+    if (!preserveCamera) {
+      this.setPreset("iso", false);
+    }
+  }
+
+  refreshVisibility() {
+    for (const rec of this.elementRecords.values()) {
+      rec.group.visible = isElementVisible(rec.el);
+      for (const e of rec.edges) {
+        e.visible = STATE.showEdges || rec.el.sync_key === STATE.selectedKey;
+      }
+    }
+    this._refreshBeaconVisibility();
+  }
+
+  refreshStyles() {
+    const isLight = document.documentElement.classList.contains("light");
+    const edgeBaseColor = isLight ? 0x1e293b : 0x09090b;
+    const edgeSelectedColor = 0x38bdf8;
+    const pair = STATE.selectedClashPair;
+
+    for (const rec of this.elementRecords.values()) {
+      const el = rec.el;
+      const isPairA = pair && el.sync_key === pair[0];
+      const isPairB = pair && pair[1] && el.sync_key === pair[1];
+      const isSel = !pair && el.sync_key === STATE.selectedKey;
+
+      for (const mesh of rec.meshes) {
+        const role = mesh.userData.role || "solid";
+        const vis = resolveElementVisual(el, role);
+        const mat = mesh.material;
+        mat.color.setHex(rgbToHex(vis.rgb));
+        const op = (isSel || isPairA || isPairB) && role === "solid" ? Math.max(vis.opacity, 0.94) : vis.opacity;
+        mat.opacity = op;
+        mat.transparent = op < 0.99;
+        mat.depthWrite = op >= 0.85;
+        if (isPairA) {
+          mat.emissive.setHex(0xea4335);
+          mat.emissiveIntensity = 0.28;
+        } else if (isPairB) {
+          mat.emissive.setHex(0xf59e0b);
+          mat.emissiveIntensity = 0.26;
+        } else if (isSel) {
+          mat.emissive.setHex(0x38bdf8);
+          mat.emissiveIntensity = 0.34;
+        } else if (vis.emissive) {
+          mat.emissive.setHex(rgbToHex(vis.emissive));
+          mat.emissiveIntensity = 0.16;
+        } else {
+          mat.emissive.setHex(0x000000);
+          mat.emissiveIntensity = 0.0;
+        }
+        mat.needsUpdate = true;
+      }
+
+      const highlightEdge = isPairA ? 0xea4335 : (isPairB ? 0xf59e0b : (isSel ? edgeSelectedColor : edgeBaseColor));
+      const forceEdge = isPairA || isPairB || isSel;
+      for (const e of rec.edges) {
+        e.material.color.setHex(highlightEdge);
+        e.material.opacity = forceEdge ? 0.92 : (pair ? 0.08 : (STATE.xray ? 0.16 : 0.34));
+        e.visible = forceEdge || STATE.showEdges;
+      }
+      for (const l of rec.lines) {
+        l.material.color.setHex(forceEdge ? highlightEdge : rgbToHex(el.color_rgb || [148, 163, 184]));
+      }
+    }
+    this._refreshBeaconVisibility();
+  }
+
+  updateClipping() {
+    const c = STATE.clip;
+    this.clipPlanes[0].constant = -c.min[0];
+    this.clipPlanes[1].constant = c.max[0];
+    this.clipPlanes[2].constant = -c.min[1];
+    this.clipPlanes[3].constant = c.max[1];
+    this.clipPlanes[4].constant = -c.min[2];
+    this.clipPlanes[5].constant = c.max[2];
+
+    const planes = c.enabled ? this.clipPlanes : [];
+    for (const rec of this.elementRecords.values()) {
+      for (const m of rec.meshes) m.material.clippingPlanes = planes;
+      for (const e of rec.edges) e.material.clippingPlanes = planes;
+      for (const l of rec.lines) l.material.clippingPlanes = planes;
+    }
+    this._updateClipBoxVisual();
+  }
+
+  setProjection(isOrtho) {
+    const prevCam = this.camera;
+    const target = this.controls.target.clone();
+    const pos = prevCam.position.clone();
+    this.camera = isOrtho ? this.orthoCamera : this.perspCamera;
+    this.camera.position.copy(pos);
+    this.camera.up.set(0, 0, 1);
+    this.controls.object = this.camera;
+    this.controls.target.copy(target);
+    this._syncOrthoFrustum();
+    this.controls.update();
+  }
+
+  _syncOrthoFrustum() {
+    const w = Math.max(1, this.mountEl.clientWidth);
+    const h = Math.max(1, this.mountEl.clientHeight);
+    const aspect = w / h;
+    const dist = this.camera.position.distanceTo(this.controls.target);
+    const halfH = Math.max(0.5, dist * Math.tan(this.THREE.MathUtils.degToRad(this.perspCamera.fov * 0.5)));
+    this.orthoCamera.left = -halfH * aspect;
+    this.orthoCamera.right = halfH * aspect;
+    this.orthoCamera.top = halfH;
+    this.orthoCamera.bottom = -halfH;
+    this.orthoCamera.updateProjectionMatrix();
+  }
+
+  _animateTo(posArr, targetArr, durationMs = 340) {
+    const THREE = this.THREE;
+    const startPos = this.camera.position.clone();
+    const startTgt = this.controls.target.clone();
+    const endPos = new THREE.Vector3(posArr[0], posArr[1], posArr[2]);
+    const endTgt = new THREE.Vector3(targetArr[0], targetArr[1], targetArr[2]);
+    if (durationMs <= 0) {
+      this.camera.position.copy(endPos);
+      this.controls.target.copy(endTgt);
+      this._syncOrthoFrustum();
+      this.controls.update();
+      return;
+    }
+    this.anim = {
+      t0: performance.now(),
+      dur: durationMs,
+      startPos,
+      startTgt,
+      endPos,
+      endTgt,
+    };
+  }
+
+  _computeVisibleBBox() {
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    let count = 0;
+    for (const rec of this.elementRecords.values()) {
+      if (!rec.group.visible) continue;
+      const b = rec.el.bbox_m;
+      if (!b || !b.min || !b.max) continue;
+      if (b.min[0] < minX) minX = b.min[0];
+      if (b.min[1] < minY) minY = b.min[1];
+      if (b.min[2] < minZ) minZ = b.min[2];
+      if (b.max[0] > maxX) maxX = b.max[0];
+      if (b.max[1] > maxY) maxY = b.max[1];
+      if (b.max[2] > maxZ) maxZ = b.max[2];
+      count++;
+    }
+    if (count === 0) return this.lastBBox;
+    return {
+      min: [minX, minY, minZ],
+      max: [maxX, maxY, maxZ],
+      center: [(minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5],
+      size: [maxX - minX, maxY - minY, maxZ - minZ],
+    };
+  }
+
+  setPreset(preset, animate = true) {
+    const bb = preset === "fit" ? this._computeVisibleBBox() : this.lastBBox;
+    const c = bb.center;
+    const diag = Math.max(2.0, Math.hypot(bb.size[0], bb.size[1], bb.size[2]));
+    const d = diag * 1.25;
+
+    let pos = [c[0] + d * 0.72, c[1] - d * 0.72, c[2] + d * 0.58];
+    if (preset === "fit") {
+      const dir = this.camera.position.clone().sub(this.controls.target);
+      if (dir.lengthSq() < 1e-4) dir.set(0.72, -0.72, 0.58);
+      dir.normalize().multiplyScalar(d);
+      pos = [c[0] + dir.x, c[1] + dir.y, c[2] + dir.z];
+    } else if (preset === "top") {
+      pos = [c[0], c[1] - d * 0.002, c[2] + d * 1.15];
+    } else if (preset === "bottom") {
+      pos = [c[0], c[1] - d * 0.002, c[2] - d * 1.15];
+    } else if (preset === "front") {
+      pos = [c[0], c[1] - d * 1.15, c[2] + d * 0.02];
+    } else if (preset === "back") {
+      pos = [c[0], c[1] + d * 1.15, c[2] + d * 0.02];
+    } else if (preset === "right") {
+      pos = [c[0] + d * 1.15, c[1], c[2] + d * 0.02];
+    } else if (preset === "left") {
+      pos = [c[0] - d * 1.15, c[1], c[2] + d * 0.02];
+    }
+    this._animateTo(pos, c, animate ? 320 : 0);
+  }
+
+  focusPoint(pt, radius = 2.4) {
+    const dir = this.camera.position.clone().sub(this.controls.target);
+    if (dir.lengthSq() < 1e-4) dir.set(0.72, -0.72, 0.58);
+    dir.normalize().multiplyScalar(Math.max(2.0, radius * 2.2));
+    const endPos = [pt[0] + dir.x, pt[1] + dir.y, pt[2] + dir.z];
+    this._animateTo(endPos, pt, 360);
+  }
+
+  exportPngDataUrl() {
+    this.renderer.render(this.scene, this.camera);
+    return this.renderer.domElement.toDataURL("image/png");
+  }
+
+  resize() {
+    const w = Math.max(1, this.mountEl.clientWidth);
+    const h = Math.max(1, this.mountEl.clientHeight);
+    this.perspCamera.aspect = w / h;
+    this.perspCamera.updateProjectionMatrix();
+    this._syncOrthoFrustum();
+    this.renderer.setSize(w, h, false);
+  }
+
+  _loop() {
+    requestAnimationFrame(() => this._loop());
+    const now = performance.now();
+    if (this.anim) {
+      const t = Math.min(1, (now - this.anim.t0) / this.anim.dur);
+      const e = 1 - Math.pow(1 - t, 3);
+      this.camera.position.lerpVectors(this.anim.startPos, this.anim.endPos, e);
+      this.controls.target.lerpVectors(this.anim.startTgt, this.anim.endTgt, e);
+      if (STATE.isOrtho) this._syncOrthoFrustum();
+      if (t >= 1) this.anim = null;
+    }
+
+    if (STATE.selectedClashId && this.beaconRecords.has(STATE.selectedClashId)) {
+      const rec = this.beaconRecords.get(STATE.selectedClashId);
+      const pulse = 1.24 + 0.16 * Math.sin(now * 0.0055);
+      rec.group.scale.set(pulse, pulse, pulse);
+    }
+
+    this.controls.update();
+    this.camera.updateMatrixWorld();
+    const me = this.camera.matrixWorld.elements;
+    updateViewCubeFromBasis(me[0], me[1], me[2], me[4], me[5], me[6], me[8], me[9], me[10]);
+
+    this.renderer.render(this.scene, this.camera);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Air-Gapped Fallback Renderer (Pure JS Painter's Algorithm on 2D Canvas)
+// ---------------------------------------------------------------------------
+
+class OfflineCanvas3DRenderer {
+  constructor(mountEl) {
+    this.mountEl = mountEl;
+    this.canvas = document.createElement("canvas");
+    mountEl.innerHTML = "";
+    mountEl.appendChild(this.canvas);
+    this.ctx = this.canvas.getContext("2d");
+
+    this.yaw = -0.75;
+    this.pitch = 0.52;
+    this.dist = 16;
+    this.target = [0, 0, 0];
+    this.lastBBox = { min: [0, 0, 0], max: [10, 10, 3], center: [5, 5, 1.5], size: [10, 10, 3] };
+    this.payload = null;
+    this.screenTris = [];
+    this.screenBeacons = [];
+    this.drag = null;
+
+    this._bindEvents();
+    this.resize();
+  }
+
+  _bindEvents() {
+    const c = this.canvas;
+    c.addEventListener("pointerdown", (e) => {
+      c.setPointerCapture(e.pointerId);
+      this.drag = {
+        x: e.clientX,
+        y: e.clientY,
+        sx: e.clientX,
+        sy: e.clientY,
+        pan: e.button === 2 || e.shiftKey,
+      };
+    });
+    c.addEventListener("contextmenu", (e) => e.preventDefault());
+    c.addEventListener("pointermove", (e) => {
+      if (!this.drag) return;
+      const dx = e.clientX - this.drag.x;
+      const dy = e.clientY - this.drag.y;
+      this.drag.x = e.clientX;
+      this.drag.y = e.clientY;
+      if (this.drag.pan) {
+        const s = this.dist * 0.0022;
+        const cy = Math.cos(this.yaw);
+        const sy = Math.sin(this.yaw);
+        this.target[0] -= (dx * cy) * s;
+        this.target[1] -= (dx * sy) * s;
+        this.target[2] += dy * s;
+      } else {
+        this.yaw -= dx * 0.008;
+        this.pitch = Math.max(-1.48, Math.min(1.48, this.pitch + dy * 0.008));
+      }
+      this.render();
+    });
+    c.addEventListener("pointerup", (e) => {
+      if (!this.drag) return;
+      const moved = Math.hypot(e.clientX - this.drag.sx, e.clientY - this.drag.sy);
+      this.drag = null;
+      if (moved < 5) {
+        const rect = c.getBoundingClientRect();
+        this._pickAt(e.clientX - rect.left, e.clientY - rect.top);
+      }
+    });
+    c.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      this.dist = Math.max(0.5, Math.min(2000, this.dist * (e.deltaY > 0 ? 1.12 : 0.89)));
+      this.render();
+    }, { passive: false });
+  }
+
+  _pickAt(px, py) {
+    for (let i = this.screenBeacons.length - 1; i >= 0; i--) {
+      const b = this.screenBeacons[i];
+      if (Math.hypot(px - b.x, py - b.y) <= b.r + 5) {
+        selectClash(b.clashId);
+        return;
+      }
+    }
+    for (let i = this.screenTris.length - 1; i >= 0; i--) {
+      const t = this.screenTris[i];
+      const [ax, ay, bx, by, cx, cy] = t.xy;
+      const d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by);
+      const d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy);
+      const d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay);
+      const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
+      const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
+      if (!(hasNeg && hasPos)) {
+        clearClashSelection(false);
+        selectElement(t.sync_key);
+        return;
+      }
+    }
+    clearClashSelection(false);
+    selectElement(null);
+  }
+
+  setScene(payload, { preserveCamera = false } = {}) {
+    this.payload = payload;
+    this.lastBBox = payload.bbox_m || this.lastBBox;
+    if (!preserveCamera) {
+      this.setPreset("iso");
+    } else {
+      this.render();
+    }
+  }
+
+  applyTheme() { this.render(); }
+  refreshVisibility() { this.render(); }
+  refreshStyles() { this.render(); }
+  updateClipping() { this.render(); }
+  setProjection() { this.render(); }
+
+  setPreset(preset) {
+    const bb = this.lastBBox;
+    this.target = [...bb.center];
+    const diag = Math.max(2.0, Math.hypot(bb.size[0], bb.size[1], bb.size[2]));
+    this.dist = diag * 1.3;
+    if (preset === "top") { this.yaw = 0; this.pitch = 1.48; }
+    else if (preset === "bottom") { this.yaw = 0; this.pitch = -1.48; }
+    else if (preset === "front") { this.yaw = 0; this.pitch = 0.04; }
+    else if (preset === "back") { this.yaw = Math.PI; this.pitch = 0.04; }
+    else if (preset === "right") { this.yaw = Math.PI / 2; this.pitch = 0.04; }
+    else if (preset === "left") { this.yaw = -Math.PI / 2; this.pitch = 0.04; }
+    else if (preset !== "fit") { this.yaw = -0.75; this.pitch = 0.52; }
+    this.render();
+  }
+
+  focusPoint(pt, radius = 2.4) {
+    this.target = [...pt];
+    this.dist = Math.max(2.2, radius * 2.3);
+    this.render();
+  }
+
+  exportPngDataUrl() {
+    this.render();
+    return this.canvas.toDataURL("image/png");
+  }
+
+  resize() {
+    const w = Math.max(1, this.mountEl.clientWidth);
+    const h = Math.max(1, this.mountEl.clientHeight);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    this.canvas.width = Math.floor(w * dpr);
+    this.canvas.height = Math.floor(h * dpr);
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.render();
+  }
+
+  render() {
+    const ctx = this.ctx;
+    const w = this.mountEl.clientWidth || 640;
+    const h = this.mountEl.clientHeight || 400;
+    const isLight = document.documentElement.classList.contains("light");
+    ctx.fillStyle = isLight ? "#f5f6f8" : "#08090a";
+    ctx.fillRect(0, 0, w, h);
+
+    const cy = Math.cos(this.yaw);
+    const sy = Math.sin(this.yaw);
+    const cp = Math.cos(this.pitch);
+    const sp = Math.sin(this.pitch);
+
+    const camX = this.target[0] + this.dist * cp * sy;
+    const camY = this.target[1] - this.dist * cp * cy;
+    const camZ = this.target[2] + this.dist * sp;
+
+    let fx = this.target[0] - camX;
+    let fy = this.target[1] - camY;
+    let fz = this.target[2] - camZ;
+    const fl = Math.hypot(fx, fy, fz) || 1;
+    fx /= fl; fy /= fl; fz /= fl;
+
+    const rx = cy, ry = sy, rz = 0;
+    const ux = fy * rz - fz * ry;
+    const uy = fz * rx - fx * rz;
+    const uz = fx * ry - fy * rx;
+
+    updateViewCubeFromBasis(rx, ry, rz, ux, uy, uz, -fx, -fy, -fz);
+
+    if (!this.payload) return;
+
+    const focal = Math.min(w, h) * 0.92;
+    const cx0 = w * 0.5;
+    const cy0 = h * 0.5;
+
+    const project = (x, y, z) => {
+      const dx = x - camX;
+      const dy = y - camY;
+      const dz = z - camZ;
+      const vx = dx * rx + dy * ry + dz * rz;
+      const vy = dx * ux + dy * uy + dz * uz;
+      const vz = dx * fx + dy * fy + dz * fz;
+      if (vz <= 0.05) return null;
+      const scale = STATE.isOrtho ? focal / Math.max(1, this.dist) : focal / vz;
+      return [cx0 + vx * scale, cy0 - vy * scale, vz];
+    };
+
+    const tris = [];
+    const clip = STATE.clip;
+    const lx = 0.45, ly = -0.35, lz = 0.82;
+    const pair = STATE.selectedClashPair;
+
+    for (const el of this.payload.elements || []) {
+      if (!isElementVisible(el)) continue;
+      const isPairA = pair && el.sync_key === pair[0];
+      const isPairB = pair && pair[1] && el.sync_key === pair[1];
+      const isSel = !pair && el.sync_key === STATE.selectedKey;
+
+      for (const md of el.meshes || []) {
+        const verts = md.vertices || [];
+        const idxs = md.indices || [];
+        const vis = resolveElementVisual(el, md.role || "solid");
+        const baseRgb = isSel ? [56, 189, 248] : vis.rgb;
+        const alpha = (isSel || isPairA || isPairB) ? 0.94 : vis.opacity;
+
+        for (let i = 0; i < idxs.length; i += 3) {
+          const i0 = idxs[i] * 3;
+          const i1 = idxs[i + 1] * 3;
+          const i2 = idxs[i + 2] * 3;
+          const x0 = verts[i0], y0 = verts[i0 + 1], z0 = verts[i0 + 2];
+          const x1 = verts[i1], y1 = verts[i1 + 1], z1 = verts[i1 + 2];
+          const x2 = verts[i2], y2 = verts[i2 + 1], z2 = verts[i2 + 2];
+
+          const mx = (x0 + x1 + x2) / 3;
+          const my = (y0 + y1 + y2) / 3;
+          const mz = (z0 + z1 + z2) / 3;
+          if (clip.enabled) {
+            if (
+              mx < clip.min[0] || mx > clip.max[0] ||
+              my < clip.min[1] || my > clip.max[1] ||
+              mz < clip.min[2] || mz > clip.max[2]
+            ) {
+              continue;
+            }
+          }
+
+          const p0 = project(x0, y0, z0);
+          const p1 = project(x1, y1, z1);
+          const p2 = project(x2, y2, z2);
+          if (!p0 || !p1 || !p2) continue;
+
+          const e1x = x1 - x0, e1y = y1 - y0, e1z = z1 - z0;
+          const e2x = x2 - x0, e2y = y2 - y0, e2z = z2 - z0;
+          let nx = e1y * e2z - e1z * e2y;
+          let ny = e1z * e2x - e1x * e2z;
+          let nz = e1x * e2y - e1y * e2x;
+          const nl = Math.hypot(nx, ny, nz) || 1;
+          nx /= nl; ny /= nl; nz /= nl;
+          const shade = 0.48 + 0.52 * Math.abs(nx * lx + ny * ly + nz * lz);
+
+          tris.push({
+            sync_key: el.sync_key,
+            z: (p0[2] + p1[2] + p2[2]) / 3,
+            xy: [p0[0], p0[1], p1[0], p1[1], p2[0], p2[1]],
+            fill: rgbToCss([baseRgb[0] * shade, baseRgb[1] * shade, baseRgb[2] * shade], alpha),
+            sel: isSel,
+            pairColor: isPairA ? "#EA4335" : (isPairB ? "#f59e0b" : null),
+          });
+        }
+      }
+
+      if (el.lines && el.lines.length) {
+        ctx.strokeStyle = rgbToCss(el.color_rgb || [148, 163, 184], el.kind === "level" ? 0.25 : 0.6);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        for (const seg of el.lines) {
+          const a = project(seg[0][0], seg[0][1], seg[0][2]);
+          const b = project(seg[1][0], seg[1][1], seg[1][2]);
+          if (a && b) {
+            ctx.moveTo(a[0], a[1]);
+            ctx.lineTo(b[0], b[1]);
+          }
+        }
+        ctx.stroke();
+      }
+    }
+
+    tris.sort((a, b) => b.z - a.z);
+    this.screenTris = tris;
+
+    const edgeCol = isLight ? "rgba(15,23,42,0.22)" : "rgba(0,0,0,0.34)";
+    for (const t of tris) {
+      const [x0, y0, x1, y1, x2, y2] = t.xy;
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.closePath();
+      ctx.fillStyle = t.fill;
+      ctx.fill();
+      if (STATE.showEdges || t.sel || t.pairColor) {
+        ctx.strokeStyle = t.pairColor || (t.sel ? "#38bdf8" : edgeCol);
+        ctx.lineWidth = (t.sel || t.pairColor) ? 1.25 : 0.6;
+        ctx.stroke();
+      }
+    }
+
+    // Draw 3D Clash Beacons on top when in Clash mode or a clash is selected
+    this.screenBeacons = [];
+    if (STATE.mode === "annotations" || STATE.selectedClashId !== null) {
+      for (const c of STATE.clashes) {
+        if (!c.point_m) continue;
+        const p = project(c.point_m[0], c.point_m[1], c.point_m[2]);
+        if (!p) continue;
+        const isSel = c.id === STATE.selectedClashId;
+        const rad = isSel ? 8 : 5.5;
+        const col = c.severity === "warn" ? "#f59e0b" : "#EA4335";
+        ctx.beginPath();
+        ctx.arc(p[0], p[1], rad + 4.5, 0, Math.PI * 2);
+        ctx.strokeStyle = col;
+        ctx.lineWidth = isSel ? 1.8 : 1.1;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(p[0], p[1], rad, 0, Math.PI * 2);
+        ctx.fillStyle = col;
+        ctx.fill();
+
+        this.screenBeacons.push({ clashId: c.id, x: p[0], y: p[1], r: rad + 4 });
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Engine Bootstrap (Three.js ESM with automatic air-gapped Canvas 3D fallback)
+// ---------------------------------------------------------------------------
+
+let VIEWER = null;
+
+async function createViewerEngine() {
+  const mount = document.getElementById("stage-mount");
+  const timeout = new Promise((_, rej) => setTimeout(() => rej(new Error("Three.js CDN timeout")), 4500));
+  try {
+    const [THREE, controlsMod] = await Promise.race([
+      Promise.all([import("three"), import("three/addons/controls/OrbitControls.js")]),
+      timeout,
+    ]);
+    const inst = new ThreeWebGLViewer(mount, THREE, controlsMod.OrbitControls);
+    setOfflineIndicator(false);
+    return inst;
+  } catch (err) {
+    console.warn("Falling back to offline Canvas 3D renderer:", err);
+    const inst = new OfflineCanvas3DRenderer(mount);
+    setOfflineIndicator(true);
+    return inst;
+  }
+}
+
+function setOfflineIndicator(isOffline) {
+  const wrap = document.getElementById("offline-wrap");
+  if (wrap) wrap.classList.toggle("visible", Boolean(isOffline));
+}
+
+// ---------------------------------------------------------------------------
+// Drawer, Section Box Popover, Color Modes, Isolation, Clashes
+// ---------------------------------------------------------------------------
+
+function setSidebarOpen(open) {
+  STATE.sidebarOpen = Boolean(open);
+  document.getElementById("left-drawer").classList.toggle("collapsed", !STATE.sidebarOpen);
+  document.getElementById("btn-toggle-sidebar").classList.toggle("active", STATE.sidebarOpen);
+}
+
+function setDrawerTab(tab) {
+  STATE.activeTab = tab === "clashes" ? "clashes" : "model";
+  document.querySelectorAll(".drawer-tab").forEach((b) => {
+    const on = b.dataset.tab === STATE.activeTab;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  document.getElementById("panel-model").classList.toggle("active", STATE.activeTab === "model");
+  document.getElementById("panel-clashes").classList.toggle("active", STATE.activeTab === "clashes");
+}
+
+function setSectionPopoverOpen(open) {
+  STATE.sectionPopOpen = Boolean(open);
+  document.getElementById("section-popover").classList.toggle("open", STATE.sectionPopOpen);
+  updateSectionDockState();
+}
+
+function updateSectionDockState() {
+  const btn = document.getElementById("btn-section-box");
+  btn.classList.toggle("active", STATE.sectionPopOpen && !STATE.clip.enabled);
+  btn.classList.toggle("accent-active", STATE.clip.enabled);
+}
+
+function setColorMode(mode) {
+  const norm = mode === "clash" ? "annotations" : mode;
+  STATE.mode = norm;
+  document.querySelectorAll("#mode-tabs [data-mode]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.mode === norm);
+  });
+  renderLegend();
+  if (VIEWER) VIEWER.refreshStyles();
+}
+
+function updateIsolateButtons() {
+  const dockBtn = document.getElementById("btn-isolate");
+  const inspBtn = document.getElementById("insp-isolate");
+  const pairBtn = document.getElementById("btn-isolate-pair");
+  if (dockBtn) dockBtn.classList.toggle("accent-active", STATE.isolated);
+  if (inspBtn) inspBtn.classList.toggle("active", STATE.isolated);
+  if (pairBtn) {
+    pairBtn.classList.toggle("active", STATE.isolated);
+    pairBtn.textContent = STATE.isolated ? "Show All" : "Isolate Pair";
+  }
+}
+
+function toggleIsolate(forceState = null) {
+  const target = forceState === null ? !STATE.isolated : Boolean(forceState);
+  if (target && !STATE.selectedKey && !STATE.selectedClashPair) {
+    showToast("Select an element or clash pair to isolate");
+    return;
+  }
+  STATE.isolated = target;
+  updateIsolateButtons();
+  if (VIEWER) {
+    VIEWER.refreshVisibility();
+    VIEWER.refreshStyles();
+  }
+}
+
+function renderLegend() {
+  const box = document.getElementById("hud-legend");
+  if (!box) return;
+  let items = [];
+  if (STATE.selectedClashPair) {
+    items = [
+      ["Element A", [234, 67, 53]],
+      ["Element B", [245, 158, 11]],
+    ];
+  } else if (STATE.mode === "annotations") {
+    items = [
+      ["Hard", [234, 67, 53]],
+      ["Warn", [245, 158, 11]],
+      ["Clean", [100, 116, 139]],
+    ];
+  } else if (STATE.mode === "diff") {
+    items = [
+      ["Added", DIFF_COLORS.added],
+      ["Geom", DIFF_COLORS.modified_geom],
+      ["Meta", DIFF_COLORS.modified_meta],
+      ["Removed", DIFF_COLORS.removed],
+    ];
+  } else if (STATE.mode === "level") {
+    for (const [lv, rgb] of STATE.levelColorMap.entries()) {
+      items.push([lv, rgb]);
+    }
+  } else {
+    items = [
+      ["Arch", [226, 228, 233]],
+      ["Struct", [245, 185, 66]],
+      ["Pipe", [59, 130, 246]],
+      ["Duct", [45, 212, 191]],
+    ];
+  }
+  box.innerHTML = items
+    .slice(0, 5)
+    .map(
+      ([label, rgb]) =>
+        `<span class="legend-chip"><span class="swatch" style="background:${rgbToCss(rgb)}"></span>${escapeHtml(label)}</span>`
+    )
+    .join("");
+}
+
+function updateClashStatusUI() {
+  const cs = getEffectiveClashSummary();
+  const pill = document.getElementById("clash-status-btn");
+  const label = document.getElementById("clash-status-label");
+  const tabBadge = document.getElementById("clashes-tab-badge");
+  const modeDot = document.getElementById("mode-clash-dot");
+  const dockRunBtn = document.getElementById("btn-run-clash");
+
+  pill.classList.remove("has-fail", "has-warn", "is-clean");
+  tabBadge.classList.remove("fail", "warn", "ok");
+  modeDot.className = "seg-dot";
+
+  if (cs.errors > 0) {
+    pill.classList.add("has-fail");
+    label.textContent = cs.errors === 1 ? "1 clash" : `${cs.errors} clashes`;
+    tabBadge.style.display = "";
+    tabBadge.textContent = String(cs.total || cs.errors);
+    tabBadge.classList.add("fail");
+    modeDot.classList.add("fail");
+  } else if (cs.warnings > 0) {
+    pill.classList.add("has-warn");
+    label.textContent = `${cs.warnings} warn`;
+    tabBadge.style.display = "";
+    tabBadge.textContent = String(cs.total || cs.warnings);
+    tabBadge.classList.add("warn");
+    modeDot.classList.add("warn");
+  } else if (cs.checked) {
+    pill.classList.add("is-clean");
+    label.textContent = "0 clashes";
+    tabBadge.style.display = "";
+    tabBadge.textContent = "0";
+    tabBadge.classList.add("ok");
+  } else {
+    label.textContent = "Clash";
+    tabBadge.style.display = "none";
+  }
+
+  if (dockRunBtn) {
+    dockRunBtn.classList.toggle("accent-active", cs.errors > 0 && !STATE.clashRunning);
+  }
+}
+
+function renderCheckboxGroup(containerId, entries, hiddenSet) {
+  const box = document.getElementById(containerId);
+  if (!box) return;
+  box.innerHTML = "";
+  for (const { key, label, count, color } of entries) {
+    const row = document.createElement("label");
+    const isChecked = !hiddenSet.has(key);
+    row.className = "check-row" + (isChecked ? "" : " unchecked");
+    const left = document.createElement("span");
+    left.className = "check-left";
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    chk.className = "lin-chk";
+    chk.checked = isChecked;
+    chk.addEventListener("change", () => {
+      if (chk.checked) hiddenSet.delete(key);
+      else hiddenSet.add(key);
+      row.classList.toggle("unchecked", !chk.checked);
+      if (VIEWER) VIEWER.refreshVisibility();
+    });
+    const sw = document.createElement("span");
+    sw.className = "swatch";
+    sw.style.background = rgbToCss(color);
+    const lbl = document.createElement("span");
+    lbl.className = "check-label";
+    lbl.textContent = label;
+    left.appendChild(chk);
+    left.appendChild(sw);
+    left.appendChild(lbl);
+
+    const cnt = document.createElement("span");
+    cnt.className = "check-count";
+    cnt.textContent = String(count);
+
+    row.appendChild(left);
+    row.appendChild(cnt);
+    box.appendChild(row);
+  }
+}
+
+function renderSidebarTree() {
+  const s = STATE.scene;
+  if (!s) return;
+  const summary = s.summary || {};
+
+  const diffBlock = document.getElementById("diff-filter-block");
+  const diffModeBtn = document.getElementById("btn-mode-diff");
+  if (s.has_diff) {
+    diffBlock.style.display = "";
+    if (diffModeBtn) {
+      diffModeBtn.classList.remove("dimmed");
+      diffModeBtn.title = "3D Diff mode (3)";
+    }
+    const dc = summary.diff || {};
+    const diffEntries = [
+      { key: "added", label: "Added", count: dc.added || 0, color: DIFF_COLORS.added },
+      { key: "modified_geom", label: "Modified Geom", count: dc.modified_geom || 0, color: DIFF_COLORS.modified_geom },
+      { key: "modified_meta", label: "Modified Meta", count: dc.modified_meta || 0, color: DIFF_COLORS.modified_meta },
+      { key: "removed", label: "Removed", count: dc.removed || 0, color: DIFF_COLORS.removed },
+      { key: "unchanged", label: "Unchanged", count: dc.unchanged || 0, color: DIFF_COLORS.unchanged },
+    ];
+    renderCheckboxGroup("filter-diff", diffEntries, STATE.hiddenDiffs);
+  } else {
+    diffBlock.style.display = "none";
+    if (diffModeBtn) {
+      diffModeBtn.classList.add("dimmed");
+      diffModeBtn.title = "Load --compare to inspect 3D Diff";
+    }
+  }
+
+  const discMap = summary.by_discipline || {};
+  const discOrder = ["arch", "struct", "mep", "datum", "other"];
+  const discLabels = { arch: "Arch", struct: "Struct", mep: "MEP", datum: "Datum", other: "Other" };
+  const discEntries = discOrder
+    .filter((k) => discMap[k] > 0)
+    .map((k) => ({ key: k, label: discLabels[k] || k, count: discMap[k], color: DISCIPLINE_COLORS[k] || [163, 163, 163] }));
+  renderCheckboxGroup("filter-discipline", discEntries, STATE.hiddenDisciplines);
+
+  const lvMap = summary.by_level || {};
+  const lvEntries = Object.entries(lvMap).map(([k, count]) => ({
+    key: k,
+    label: k,
+    count,
+    color: STATE.levelColorMap.get(k) || [148, 163, 184],
+  }));
+  renderCheckboxGroup("filter-level", lvEntries, STATE.hiddenLevels);
+
+  const kindColors = new Map();
+  for (const el of s.elements || []) {
+    if (!kindColors.has(el.kind)) kindColors.set(el.kind, el.color_rgb || [163, 163, 163]);
+  }
+  const kindEntries = Object.entries(summary.by_kind || {})
+    .sort((a, b) => b[1] - a[1])
+    .map(([k, count]) => ({ key: k, label: k, count, color: kindColors.get(k) || [163, 163, 163] }));
+  renderCheckboxGroup("filter-kind", kindEntries, STATE.hiddenKinds);
+}
+
+function renderActiveClashBanner() {
+  const banner = document.getElementById("active-clash-banner");
+  const pairEl = document.getElementById("acb-pair");
+  const metaEl = document.getElementById("acb-meta");
+  const clash = STATE.selectedClashId ? STATE.clashMap.get(STATE.selectedClashId) : null;
+  if (!clash) {
+    banner.classList.remove("visible");
+    return;
+  }
+  const bLabel = clash.sync_key_b ? `<span class="pair-arrow">↔</span> <span class="acb-b">${escapeHtml(clash.sync_key_b)}</span>` : "";
+  pairEl.innerHTML = `<span class="acb-a">${escapeHtml(clash.sync_key_a)}</span> ${bLabel}`;
+  const parts = [clash.id, clash.clash_type];
+  if (typeof clash.penetration_mm === "number") parts.push(`${clash.penetration_mm.toFixed(1)} mm`);
+  metaEl.textContent = parts.filter(Boolean).join(" · ");
+  banner.classList.add("visible");
+  updateIsolateButtons();
+}
+
+function renderClashesPanel() {
+  const actionBar = document.getElementById("clash-action-bar");
+  const metricsEl = document.getElementById("clash-metrics-strip");
+  const listEl = document.getElementById("clashes-list");
+  const hasLiveApi = Boolean(BOOT.clashApiUrl);
+
+  actionBar.style.display = hasLiveApi ? "flex" : "none";
+
+  const cs = getEffectiveClashSummary();
+  if (cs.checked) {
+    const segs = [];
+    segs.push(`<span class="${cs.errors > 0 ? "metric-hard" : "metric-ok"}">${cs.errors} hard</span>`);
+    segs.push(`<span class="${cs.warnings > 0 ? "metric-warn" : ""}">${cs.warnings} warn</span>`);
+    if (cs.excluded_joints > 0) segs.push(`<span>${cs.excluded_joints} joints excl</span>`);
+    if (typeof cs.elapsed_ms === "number") segs.push(`<span>${cs.elapsed_ms.toFixed(1)} ms</span>`);
+    metricsEl.innerHTML = segs.join(`<span class="metric-sep">·</span>`);
+    metricsEl.classList.add("visible");
+  } else {
+    metricsEl.classList.remove("visible");
+  }
+
+  renderActiveClashBanner();
+  listEl.innerHTML = "";
+
+  const nonClashIssues = ((STATE.scene && STATE.scene.issues) || []).filter((it) => it && it.domain !== "clash");
+
+  if (STATE.clashes.length === 0 && nonClashIssues.length === 0) {
+    if (cs.checked) {
+      const exclNote = cs.excluded_joints > 0
+        ? `(${cs.excluded_joints} legitimate joint${cs.excluded_joints === 1 ? "" : "s"} excluded)`
+        : "All modeled elements clear";
+      listEl.innerHTML = `
+        <div class="clash-empty">
+          <div class="clash-empty-icon ok">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5" /></svg>
+          </div>
+          <div class="clash-empty-title">0 clashes detected</div>
+          <div class="clash-empty-sub">${escapeHtml(exclNote)}</div>
+        </div>
+      `;
+    } else if (hasLiveApi) {
+      listEl.innerHTML = `
+        <div class="clash-empty">
+          <div class="clash-empty-icon">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="3" /></svg>
+          </div>
+          <div class="clash-empty-title">No clash results loaded</div>
+          <div class="clash-empty-sub">Run live 3D clash detection against the current model.</div>
+          <button type="button" class="btn-run-clash" id="btn-empty-run-clash" style="margin-top:4px;">
+            <span class="btn-run-dot"></span><span>Run Clash Now</span>
+          </button>
+        </div>
+      `;
+      const runNow = document.getElementById("btn-empty-run-clash");
+      if (runNow) runNow.addEventListener("click", () => runClashCheck());
+    } else {
+      const cliCmd = "bimpipe clash --filter model.ir.json | bimpipe-view -";
+      listEl.innerHTML = `
+        <div class="clash-empty">
+          <div class="clash-empty-icon">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="3" /></svg>
+          </div>
+          <div class="clash-empty-title">No clash results loaded</div>
+          <div class="clash-empty-sub">Pipe clash annotations into the viewer CLI:</div>
+          <div class="cli-copy-box">
+            <span class="cli-copy-code" title="${escapeHtml(cliCmd)}">${escapeHtml(cliCmd)}</span>
+            <button type="button" class="link-btn" id="btn-copy-cli">Copy</button>
+          </div>
+        </div>
+      `;
+      const copyBtn = document.getElementById("btn-copy-cli");
+      if (copyBtn) copyBtn.addEventListener("click", () => copyText(cliCmd, "Copied CLI command"));
+    }
+    return;
+  }
+
+  for (const c of STATE.clashes) {
+    const row = document.createElement("div");
+    row.className = "clash-row" + (c.id === STATE.selectedClashId ? " selected" : "");
+    const sevCls = c.severity === "warn" ? "warn" : "fail";
+    const pairHtml = c.sync_key_b
+      ? `${escapeHtml(c.sync_key_a)}<span class="pair-arrow">↔</span>${escapeHtml(c.sync_key_b)}`
+      : escapeHtml(c.sync_key_a);
+    const penHtml = typeof c.penetration_mm === "number"
+      ? `<span class="clash-pen ${sevCls}">${c.penetration_mm.toFixed(1)} mm</span>`
+      : "";
+    const subLeft = [escapeHtml(c.clash_type), penHtml].filter(Boolean).join(" · ");
+
+    row.innerHTML = `
+      <span class="clash-sev-dot ${sevCls}"></span>
+      <div class="clash-row-main">
+        <div class="clash-row-pair" title="${escapeHtml(c.sync_key_a)}${c.sync_key_b ? " ↔ " + escapeHtml(c.sync_key_b) : ""}">${pairHtml}</div>
+        <div class="clash-row-sub">
+          <span>${subLeft}</span>
+          <span class="clash-id">${escapeHtml(c.id)}</span>
+        </div>
+      </div>
+    `;
+    row.addEventListener("click", () => selectClash(c.id));
+    listEl.appendChild(row);
+  }
+
+  if (nonClashIssues.length > 0) {
+    const sh = document.createElement("div");
+    sh.className = "clash-subhead";
+    sh.textContent = `Audit Issues (${nonClashIssues.length})`;
+    listEl.appendChild(sh);
+
+    for (const iss of nonClashIssues) {
+      const row = document.createElement("div");
+      row.className = "clash-row" + (iss.sync_key === STATE.selectedKey && !STATE.selectedClashId ? " selected" : "");
+      const sevCls = iss.status === "fail" ? "fail" : "warn";
+      row.innerHTML = `
+        <span class="clash-sev-dot ${sevCls}"></span>
+        <div class="clash-row-main">
+          <div class="clash-row-pair">${escapeHtml(iss.sync_key)}</div>
+          <div class="clash-row-sub">
+            <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(iss.message)}</span>
+            <span class="clash-id">${escapeHtml(iss.domain)}</span>
+          </div>
+        </div>
+      `;
+      row.addEventListener("click", () => {
+        clearClashSelection(false);
+        selectElement(iss.sync_key);
+        if (VIEWER && iss.point_m) VIEWER.focusPoint(iss.point_m, 2.2);
+      });
+      listEl.appendChild(row);
+    }
+  }
+}
+
+function clearClashSelection(refresh = true) {
+  if (!STATE.selectedClashId && !STATE.selectedClashPair) return;
+  STATE.selectedClashId = null;
+  STATE.selectedClashPair = null;
+  if (STATE.isolated && !STATE.selectedKey) {
+    STATE.isolated = false;
+  }
+  renderActiveClashBanner();
+  updateIsolateButtons();
+  renderLegend();
+  if (refresh) {
+    renderClashesPanel();
+    if (VIEWER) {
+      VIEWER.refreshVisibility();
+      VIEWER.refreshStyles();
+    }
+  }
+}
+
+function selectClash(clashId) {
+  const clash = STATE.clashMap.get(clashId);
+  if (!clash) return;
+  STATE.selectedClashId = clash.id;
+  STATE.selectedClashPair = [clash.sync_key_a, clash.sync_key_b].filter(Boolean);
+  STATE.selectedKey = clash.sync_key_a || clash.sync_key_b || null;
+
+  if (STATE.mode !== "annotations") {
+    STATE.mode = "annotations";
+    document.querySelectorAll("#mode-tabs [data-mode]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.mode === "annotations");
+    });
+  }
+
+  renderClashesPanel();
+  renderLegend();
+  if (STATE.selectedKey && STATE.elMap.has(STATE.selectedKey)) {
+    renderInspector(STATE.elMap.get(STATE.selectedKey));
+  }
+  if (VIEWER) {
+    VIEWER.refreshVisibility();
+    VIEWER.refreshStyles();
+    if (clash.point_m) {
+      let radius = 2.0;
+      if (clash.bbox_m && clash.bbox_m.min && clash.bbox_m.max) {
+        const d = Math.hypot(
+          clash.bbox_m.max[0] - clash.bbox_m.min[0],
+          clash.bbox_m.max[1] - clash.bbox_m.min[1],
+          clash.bbox_m.max[2] - clash.bbox_m.min[2]
+        );
+        radius = Math.max(1.4, Math.min(4.5, d * 1.4));
+      }
+      VIEWER.focusPoint(clash.point_m, radius);
+    }
+  }
+}
+
+function selectElement(syncKey) {
+  STATE.selectedKey = syncKey;
+  if (!syncKey) {
+    if (STATE.isolated) {
+      STATE.isolated = false;
+      updateIsolateButtons();
+    }
+    document.getElementById("inspector").classList.remove("open");
+    if (VIEWER) {
+      VIEWER.refreshVisibility();
+      VIEWER.refreshStyles();
+    }
+    return;
+  }
+  if (!STATE.elMap.has(syncKey)) {
+    document.getElementById("inspector").classList.remove("open");
+    return;
+  }
+  const el = STATE.elMap.get(syncKey);
+  renderInspector(el);
+  if (VIEWER) {
+    VIEWER.refreshVisibility();
+    VIEWER.refreshStyles();
+  }
+}
+
+function renderInspector(el) {
+  const insp = document.getElementById("inspector");
+  const titleEl = document.getElementById("insp-title");
+  const swEl = document.getElementById("insp-swatch");
+  const body = document.getElementById("insp-body");
+
+  titleEl.textContent = el.sync_key;
+  swEl.style.background = rgbToCss(el.color_rgb || [180, 180, 180]);
+  updateIsolateButtons();
+
+  let html = "";
+
+  // Clash Alert Block if element participates in any clashes
+  const elClashes = STATE.clashByElement.get(el.sync_key) || [];
+  if (elClashes.length > 0) {
+    html += `<div class="insp-clash-alert">`;
+    html += `<div class="insp-clash-head"><span>Clash Alert (${elClashes.length})</span><span>${escapeHtml(elClashes[0].severity)}</span></div>`;
+    for (const c of elClashes) {
+      const peer = c.sync_key_a === el.sync_key ? c.sync_key_b : c.sync_key_a;
+      const pen = typeof c.penetration_mm === "number" ? `${c.penetration_mm.toFixed(1)} mm` : "";
+      const meta = [c.id, c.clash_type, pen].filter(Boolean).join(" · ");
+      html += `<div class="insp-clash-entry">`;
+      if (peer) {
+        html += `<button type="button" class="insp-peer-btn" data-jump="${escapeHtml(peer)}" title="Jump to colliding peer">↔ ${escapeHtml(peer)}</button>`;
+      }
+      html += `<div class="insp-clash-meta">${escapeHtml(meta)}</div>`;
+      html += `<div class="acb-actions">
+        <button type="button" class="mini-btn" data-clash-isolate="${escapeHtml(c.id)}">Isolate Pair</button>
+        <button type="button" class="mini-btn" data-clash-focus="${escapeHtml(c.id)}">Focus</button>
+      </div>`;
+      html += `</div>`;
+    }
+    html += `</div>`;
+  }
+
+  const metaRows = [
+    ["kind", el.kind],
+    ["discipline", el.discipline],
+    ["name", el.name],
+    ["level", el.level],
+    ["top_level", el.top_level],
+    ["family", el.family_name],
+    ["type", el.type_name],
+    ["system", el.system_type],
+    ["diff", el.diff_status && el.diff_status !== "unchanged" ? el.diff_status : (STATE.scene && STATE.scene.has_diff ? el.diff_status : null)],
+    ["audit", el.annotation_status && el.annotation_status !== "none" ? el.annotation_status : null],
+  ].filter(([, v]) => v !== null && v !== undefined && String(v) !== "");
+
+  html += `<div class="insp-section"><div class="insp-section-title">Identity</div><div class="kv-list">`;
+  for (const [k, v] of metaRows) {
+    html += `<div class="kv-row"><div class="kv-k">${escapeHtml(k)}</div><div class="kv-v">${escapeHtml(v)}</div></div>`;
+  }
+  html += `</div></div>`;
+
+  const dims = el.dimensions || {};
+  if (Object.keys(dims).length > 0) {
+    html += `<div class="insp-section"><div class="insp-section-title">Dimensions</div><div class="kv-list">`;
+    for (const [k, v] of Object.entries(dims)) {
+      html += `<div class="kv-row"><div class="kv-k">${escapeHtml(k)}</div><div class="kv-v">${escapeHtml(v)}</div></div>`;
+    }
+    html += `</div></div>`;
+  }
+
+  if (el.connectors && el.connectors.length > 0) {
+    html += `<div class="insp-section"><div class="insp-section-title">Connectors (${el.connectors.length})</div><div>`;
+    for (const c of el.connectors) {
+      const sz = c.diameter_mm ? `Ø${c.diameter_mm}mm` : (c.width_mm ? `${c.width_mm}×${c.height_mm || 0}mm` : "");
+      const peer = c.connected_to
+        ? `<span class="conn-link" data-jump="${escapeHtml(c.connected_to)}">${escapeHtml(c.connected_to)}</span>`
+        : `<span style="color:var(--fg-4);">open</span>`;
+      html += `<div class="conn-row">
+        <div style="color:var(--fg-2);">${escapeHtml(c.id || "port")} · ${escapeHtml(c.domain || "")} ${escapeHtml(sz)} ${escapeHtml(c.flow_direction || "")}</div>
+        <div style="color:var(--fg-3);">→ ${peer}</div>
+      </div>`;
+    }
+    html += `</div></div>`;
+  }
+
+  const params = el.parameters || {};
+  if (Object.keys(params).length > 0) {
+    html += `<div class="insp-section"><div class="insp-section-title">Parameters</div><div class="kv-list">`;
+    for (const [k, v] of Object.entries(params)) {
+      const vs = typeof v === "object" && v !== null ? JSON.stringify(v) : String(v);
+      html += `<div class="kv-row"><div class="kv-k">${escapeHtml(k)}</div><div class="kv-v">${escapeHtml(vs)}</div></div>`;
+    }
+    html += `</div></div>`;
+  }
+
+  if (el.annotations && el.annotations.length > 0) {
+    html += `<div class="insp-section"><div class="insp-section-title">Annotations (${el.annotations.length})</div><div style="display:flex;flex-direction:column;gap:5px;">`;
+    for (const ann of el.annotations) {
+      const cls = ann.status === "fail" ? "fail" : "warn";
+      html += `<div class="ann-row ${cls}">
+        <div class="ann-head">${escapeHtml(ann.status)} · ${escapeHtml(ann.domain)} · ${escapeHtml(ann.filter)}</div>
+        <div class="ann-msg">${escapeHtml(ann.message)}</div>
+      </div>`;
+    }
+    html += `</div></div>`;
+  }
+
+  body.innerHTML = html;
+
+  body.querySelectorAll("[data-jump]").forEach((lnk) => {
+    lnk.addEventListener("click", () => {
+      const targetKey = lnk.getAttribute("data-jump");
+      if (targetKey && STATE.elMap.has(targetKey)) {
+        clearClashSelection(false);
+        selectElement(targetKey);
+        const tel = STATE.elMap.get(targetKey);
+        if (VIEWER && tel.center_m) VIEWER.focusPoint(tel.center_m, 2.2);
+      }
+    });
+  });
+
+  body.querySelectorAll("[data-clash-isolate]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cid = btn.getAttribute("data-clash-isolate");
+      selectClash(cid);
+      toggleIsolate(true);
+    });
+  });
+
+  body.querySelectorAll("[data-clash-focus]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cid = btn.getAttribute("data-clash-focus");
+      selectClash(cid);
+    });
+  });
+
+  insp.classList.add("open");
+}
+
+function initSectionSliders(bbox) {
+  const pad = 0.25;
+  const bmin = [bbox.min[0] - pad, bbox.min[1] - pad, bbox.min[2] - pad];
+  const bmax = [bbox.max[0] + pad, bbox.max[1] + pad, bbox.max[2] + pad];
+  STATE.clip.boundsMin = bmin;
+  STATE.clip.boundsMax = bmax;
+  STATE.clip.min = [...bmin];
+  STATE.clip.max = [...bmax];
+
+  const cfg = [
+    ["xmin", 0, "min"], ["xmax", 0, "max"],
+    ["ymin", 1, "min"], ["ymax", 1, "max"],
+    ["zmin", 2, "min"], ["zmax", 2, "max"],
+  ];
+  for (const [id, axis, bound] of cfg) {
+    const inp = document.getElementById(`clip-${id}`);
+    const val = document.getElementById(`clip-${id}-val`);
+    inp.min = bmin[axis].toFixed(2);
+    inp.max = bmax[axis].toFixed(2);
+    inp.value = (bound === "min" ? bmin[axis] : bmax[axis]).toFixed(2);
+    val.textContent = Number(inp.value).toFixed(2);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Live Clash Execution (GET /api/clash)
+// ---------------------------------------------------------------------------
+
+async function runClashCheck() {
+  if (!BOOT.clashApiUrl) {
+    setSidebarOpen(true);
+    setDrawerTab("clashes");
+    showToast("Live clash requires bimpipe-view server");
+    return;
+  }
+  if (STATE.clashRunning) return;
+
+  STATE.clashRunning = true;
+  const dockBtn = document.getElementById("btn-run-clash");
+  const drawerBtn = document.getElementById("btn-drawer-run-clash");
+  const drawerLbl = document.getElementById("btn-drawer-run-label");
+  if (dockBtn) dockBtn.classList.add("spinning");
+  if (drawerBtn) { drawerBtn.disabled = true; drawerBtn.classList.add("running"); }
+  if (drawerLbl) drawerLbl.textContent = "Checking…";
+
+  try {
+    let url = BOOT.clashApiUrl;
+    if (!STATE.excludeJoints) {
+      url += (url.includes("?") ? "&" : "?") + "no_joint_exclusions=1";
+    }
+    const res = await fetch(url);
+    const data = await res.json();
+    if (!res.ok || data.ok === false || !Array.isArray(data.elements)) {
+      const msg = (data && data.error && data.error.message) || `HTTP ${res.status}`;
+      showToast(`Clash failed: ${msg}`, { isError: true });
+      return;
+    }
+    const etag = res.headers.get("ETag") || data._etag || "";
+    if (etag) STATE.lastEtag = etag;
+    clearClashSelection(false);
+    loadScene(data, { preserveCamera: true });
+    setColorMode("annotations");
+    setSidebarOpen(true);
+    setDrawerTab("clashes");
+    const cs = getEffectiveClashSummary();
+    if (cs.total > 0) {
+      const ms = typeof cs.elapsed_ms === "number" ? ` (${cs.elapsed_ms.toFixed(1)} ms)` : "";
+      showToast(`${cs.total} clash${cs.total === 1 ? "" : "es"} detected${ms}`);
+    } else {
+      showToast("0 clashes — model clean");
+    }
+  } catch (err) {
+    showToast(`Clash error: ${err.message || err}`, { isError: true });
+  } finally {
+    STATE.clashRunning = false;
+    if (dockBtn) dockBtn.classList.remove("spinning");
+    if (drawerBtn) { drawerBtn.disabled = false; drawerBtn.classList.remove("running"); }
+    if (drawerLbl) drawerLbl.textContent = "Run Clash";
+    updateClashStatusUI();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Command Palette (⌘K / Ctrl+K)
+// ---------------------------------------------------------------------------
+
+function buildCommandItems(query) {
+  const q = query.trim().toLowerCase();
+  const items = [];
+
+  const actions = [
+    { group: "Actions", title: "Run Clash Check", sub: BOOT.clashApiUrl ? "Live /api/clash" : "Open Clashes tab", kbd: "C", run: () => runClashCheck() },
+    { group: "Actions", title: "Mode: Kind", sub: "Color by BIM element kind", kbd: "1", run: () => setColorMode("kind") },
+    { group: "Actions", title: "Mode: Clash", sub: "Highlight clashes & beacons", kbd: "2", run: () => setColorMode("annotations") },
+    { group: "Actions", title: "Mode: 3D Diff", sub: "Compare added / modified / removed", kbd: "3", run: () => setColorMode("diff") },
+    { group: "Actions", title: "Mode: Level", sub: "Color by building story", kbd: "4", run: () => setColorMode("level") },
+    { group: "Actions", title: "Camera: Isometric", sub: "Reset 3D iso view", kbd: "", run: () => VIEWER && VIEWER.setPreset("iso") },
+    { group: "Actions", title: "Camera: Top Plan", sub: "Look down +Z", kbd: "", run: () => VIEWER && VIEWER.setPreset("top") },
+    { group: "Actions", title: "Camera: Front", sub: "South elevation", kbd: "", run: () => VIEWER && VIEWER.setPreset("front") },
+    { group: "Actions", title: "Camera: Right", sub: "East elevation", kbd: "", run: () => VIEWER && VIEWER.setPreset("right") },
+    { group: "Actions", title: "Camera: Fit View", sub: "Frame visible elements", kbd: "F", run: () => VIEWER && VIEWER.setPreset("fit") },
+    { group: "Actions", title: "Toggle Section Box", sub: "3D clipping planes", kbd: "S", run: () => setSectionPopoverOpen(!STATE.sectionPopOpen) },
+    { group: "Actions", title: "Toggle X-Ray", sub: "Translucent ghost geometry", kbd: "X", run: () => toggleXRay() },
+    { group: "Actions", title: "Toggle Edges", sub: "Crisp architectural outlines", kbd: "E", run: () => toggleEdges() },
+    { group: "Actions", title: "Toggle Perspective / Orthographic", sub: "Switch projection", kbd: "O", run: () => toggleProjection() },
+    { group: "Actions", title: "Toggle Isolate Selection", sub: "Focus selected element or clash pair", kbd: "I", run: () => toggleIsolate() },
+    { group: "Actions", title: "Toggle Left Drawer", sub: "Model & Clashes sidebar", kbd: "T", run: () => setSidebarOpen(!STATE.sidebarOpen) },
+    { group: "Actions", title: "Switch Light / Dark Theme", sub: "Toggle studio theme", kbd: "", run: () => toggleTheme() },
+    { group: "Actions", title: "Export PNG Screenshot", sub: "Save current viewport", kbd: "P", run: () => exportPng() },
+  ];
+
+  for (const act of actions) {
+    if (!q || `${act.title} ${act.sub} ${act.kbd}`.toLowerCase().includes(q)) {
+      items.push(act);
+    }
+  }
+
+  for (const c of STATE.clashes) {
+    const title = `${c.id} · ${c.sync_key_a}${c.sync_key_b ? " ↔ " + c.sync_key_b : ""}`;
+    const pen = typeof c.penetration_mm === "number" ? `${c.penetration_mm.toFixed(1)} mm` : "";
+    const sub = [c.clash_type, pen].filter(Boolean).join(" · ");
+    if (!q || `${title} ${sub} ${c.message}`.toLowerCase().includes(q)) {
+      items.push({
+        group: "Clashes",
+        title,
+        sub,
+        dot: c.severity === "warn" ? "#f59e0b" : "#EA4335",
+        run: () => {
+          setSidebarOpen(true);
+          setDrawerTab("clashes");
+          selectClash(c.id);
+        },
+      });
+    }
+  }
+
+  if (STATE.scene && Array.isArray(STATE.scene.elements)) {
+    let matched = 0;
+    const limit = q ? 24 : 10;
+    for (const el of STATE.scene.elements) {
+      if (matched >= limit) break;
+      const hay = `${el.sync_key || ""} ${el.name || ""} ${el.type_name || ""} ${el.kind || ""} ${el.level || ""}`.toLowerCase();
+      if (!q || hay.includes(q)) {
+        matched++;
+        items.push({
+          group: "Elements",
+          title: el.sync_key,
+          sub: [el.kind, el.level, el.type_name].filter(Boolean).join(" · "),
+          dot: rgbToCss(el.color_rgb || [160, 160, 160]),
+          run: () => {
+            clearClashSelection(false);
+            selectElement(el.sync_key);
+            if (VIEWER && el.center_m) VIEWER.focusPoint(el.center_m, 2.2);
+          },
+        });
+      }
+    }
+  }
+
+  return items;
+}
+
+function renderCommandList() {
+  const listEl = document.getElementById("cmd-list");
+  const q = document.getElementById("cmd-input").value;
+  STATE.cmdItems = buildCommandItems(q);
+  STATE.cmdIndex = Math.min(STATE.cmdIndex, Math.max(0, STATE.cmdItems.length - 1));
+
+  if (STATE.cmdItems.length === 0) {
+    listEl.innerHTML = `<div class="cmd-empty">No matching commands, clashes, or elements.</div>`;
+    return;
+  }
+
+  listEl.innerHTML = "";
+  let lastGroup = "";
+  STATE.cmdItems.forEach((item, idx) => {
+    if (item.group !== lastGroup) {
+      lastGroup = item.group;
+      const gl = document.createElement("div");
+      gl.className = "cmd-group-label";
+      gl.textContent = item.group;
+      listEl.appendChild(gl);
+    }
+    const row = document.createElement("div");
+    row.className = "cmd-item" + (idx === STATE.cmdIndex ? " active" : "");
+    row.dataset.idx = String(idx);
+    const dotHtml = item.dot ? `<span class="swatch" style="background:${item.dot}"></span>` : "";
+    const kbdHtml = item.kbd ? `<span class="kbd-hint">${escapeHtml(item.kbd)}</span>` : "";
+    row.innerHTML = `
+      <div class="cmd-item-left">
+        ${dotHtml}
+        <span class="cmd-item-title">${escapeHtml(item.title)}</span>
+        <span class="cmd-item-sub">${escapeHtml(item.sub || "")}</span>
+      </div>
+      ${kbdHtml}
+    `;
+    row.addEventListener("mouseenter", () => {
+      STATE.cmdIndex = idx;
+      listEl.querySelectorAll(".cmd-item").forEach((n, i) => n.classList.toggle("active", i === idx));
+    });
+    row.addEventListener("click", () => executeCommandItem(idx));
+    listEl.appendChild(row);
+  });
+}
+
+function executeCommandItem(idx) {
+  const item = STATE.cmdItems[idx];
+  closeCommandPalette();
+  if (item && typeof item.run === "function") item.run();
+}
+
+function openCommandPalette() {
+  STATE.cmdOpen = true;
+  STATE.cmdIndex = 0;
+  const overlay = document.getElementById("cmd-overlay");
+  const inp = document.getElementById("cmd-input");
+  inp.value = "";
+  overlay.classList.add("open");
+  renderCommandList();
+  setTimeout(() => inp.focus(), 10);
+}
+
+function closeCommandPalette() {
+  STATE.cmdOpen = false;
+  document.getElementById("cmd-overlay").classList.remove("open");
+}
+
+// ---------------------------------------------------------------------------
+// Scene Loading & Core Toggle Actions
+// ---------------------------------------------------------------------------
+
+function toggleProjection() {
+  STATE.isOrtho = !STATE.isOrtho;
+  const btn = document.getElementById("btn-proj");
+  btn.textContent = STATE.isOrtho ? "ORTHO" : "PERSP";
+  btn.classList.toggle("active", STATE.isOrtho);
+  if (VIEWER) VIEWER.setProjection(STATE.isOrtho);
+}
+
+function toggleXRay() {
+  STATE.xray = !STATE.xray;
+  document.getElementById("btn-xray").classList.toggle("active", STATE.xray);
+  if (VIEWER) VIEWER.refreshStyles();
+}
+
+function toggleEdges() {
+  STATE.showEdges = !STATE.showEdges;
+  document.getElementById("btn-edges").classList.toggle("active", STATE.showEdges);
+  if (VIEWER) VIEWER.refreshStyles();
+}
+
+function toggleTheme(forceLight = null) {
+  const isLight = forceLight === null
+    ? document.documentElement.classList.toggle("light")
+    : (document.documentElement.classList.toggle("light", forceLight), forceLight);
+  document.documentElement.classList.toggle("dark", !isLight);
+  if (VIEWER) VIEWER.applyTheme();
+}
+
+function exportPng() {
+  if (!VIEWER) return;
+  const url = VIEWER.exportPngDataUrl();
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "bimpipe-3d-view.png";
+  a.click();
+  showToast("Screenshot saved");
+}
+
+function loadScene(payload, { preserveCamera = false } = {}) {
+  if (!payload || !Array.isArray(payload.elements)) return;
+  STATE.scene = payload;
+  STATE.elMap = new Map(payload.elements.map((e) => [e.sync_key, e]));
+  normalizeSceneClashes(payload);
+
+  STATE.levelColorMap.clear();
+  const levelNames = Object.keys((payload.summary && payload.summary.by_level) || {});
+  levelNames.forEach((lv, i) => {
+    STATE.levelColorMap.set(lv, LEVEL_PALETTE[i % LEVEL_PALETTE.length]);
+  });
+
+  if (!preserveCamera) {
+    STATE.mode = payload.default_mode || "kind";
+    initSectionSliders(payload.bbox_m || { min: [0, 0, 0], max: [10, 10, 3] });
+  }
+
+  document.getElementById("scene-title").textContent = payload.title || BOOT.title || "bimpipe 3D Viewer";
+  document.getElementById("stat-elements").textContent = `${payload.elements.length} els`;
+
+  const bb = payload.bbox_m || { size: [0, 0, 0] };
+  document.getElementById("hud-bbox").textContent =
+    `bbox ${bb.size[0].toFixed(1)} × ${bb.size[1].toFixed(1)} × ${bb.size[2].toFixed(1)} m`;
+
+  updateClashStatusUI();
+  renderSidebarTree();
+  renderClashesPanel();
+  setColorMode(STATE.mode);
+
+  if (VIEWER) {
+    VIEWER.setScene(payload, { preserveCamera });
+  }
+  if (STATE.selectedClashId && STATE.clashMap.has(STATE.selectedClashId)) {
+    selectClash(STATE.selectedClashId);
+  } else if (STATE.selectedKey && STATE.elMap.has(STATE.selectedKey)) {
+    selectElement(STATE.selectedKey);
+  } else if (STATE.selectedKey) {
+    selectElement(null);
+  }
+
+  STATE.hasLoadedOnce = true;
+}
+
+// ---------------------------------------------------------------------------
+// Wire All Controls & Keyboard Shortcuts
+// ---------------------------------------------------------------------------
+
+function wireControls() {
+  document.getElementById("brand-reset-btn").addEventListener("click", () => {
+    if (VIEWER) VIEWER.setPreset("iso");
+  });
+
+  document.getElementById("clash-status-btn").addEventListener("click", () => {
+    const cs = getEffectiveClashSummary();
+    if (!cs.checked && BOOT.clashApiUrl) {
+      runClashCheck();
+      return;
+    }
+    setSidebarOpen(true);
+    setDrawerTab("clashes");
+    if (cs.total > 0) setColorMode("annotations");
+  });
+
+  document.getElementById("theme-btn").addEventListener("click", () => toggleTheme());
+
+  document.querySelectorAll("#mode-tabs [data-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => setColorMode(btn.dataset.mode));
+  });
+
+  document.querySelectorAll(".drawer-tab").forEach((tab) => {
+    tab.addEventListener("click", () => setDrawerTab(tab.dataset.tab));
+  });
+
+  document.getElementById("btn-toggle-sidebar").addEventListener("click", () => setSidebarOpen(!STATE.sidebarOpen));
+  document.getElementById("btn-run-clash").addEventListener("click", () => runClashCheck());
+  document.getElementById("btn-drawer-run-clash").addEventListener("click", () => runClashCheck());
+
+  const jointsChk = document.getElementById("chk-exclude-joints");
+  jointsChk.addEventListener("change", () => {
+    STATE.excludeJoints = jointsChk.checked;
+    const cs = getEffectiveClashSummary();
+    if (cs.checked && BOOT.clashApiUrl) {
+      runClashCheck();
+    }
+  });
+
+  document.getElementById("btn-isolate-pair").addEventListener("click", () => toggleIsolate());
+  document.getElementById("btn-clear-clash").addEventListener("click", () => {
+    clearClashSelection(true);
+    selectElement(null);
+  });
+
+  document.getElementById("btn-section-box").addEventListener("click", () => setSectionPopoverOpen(!STATE.sectionPopOpen));
+  document.getElementById("btn-clip-close").addEventListener("click", () => setSectionPopoverOpen(false));
+
+  document.querySelectorAll("[data-cam]").forEach((btn) => {
+    btn.addEventListener("click", () => VIEWER && VIEWER.setPreset(btn.dataset.cam));
+  });
+
+  document.getElementById("btn-proj").addEventListener("click", () => toggleProjection());
+  document.getElementById("btn-xray").addEventListener("click", () => toggleXRay());
+  document.getElementById("btn-edges").addEventListener("click", () => toggleEdges());
+  document.getElementById("btn-isolate").addEventListener("click", () => toggleIsolate());
+  document.getElementById("btn-png").addEventListener("click", () => exportPng());
+  document.getElementById("btn-cmd-palette").addEventListener("click", () => openCommandPalette());
+
+  // Search box
+  const searchBox = document.getElementById("search-box");
+  const clearBtn = document.getElementById("btn-search-clear");
+  const kbdHint = document.getElementById("search-kbd");
+  searchBox.addEventListener("input", () => {
+    STATE.search = searchBox.value.trim().toLowerCase();
+    const hasVal = searchBox.value.length > 0;
+    clearBtn.classList.toggle("visible", hasVal);
+    kbdHint.style.display = hasVal ? "none" : "";
+    if (VIEWER) VIEWER.refreshVisibility();
+  });
+  clearBtn.addEventListener("click", () => {
+    searchBox.value = "";
+    STATE.search = "";
+    clearBtn.classList.remove("visible");
+    kbdHint.style.display = "";
+    if (VIEWER) VIEWER.refreshVisibility();
+    searchBox.focus();
+  });
+
+  document.getElementById("btn-show-all").addEventListener("click", () => {
+    STATE.isolated = false;
+    updateIsolateButtons();
+    STATE.hiddenDisciplines.clear();
+    STATE.hiddenLevels.clear();
+    STATE.hiddenKinds.clear();
+    STATE.hiddenDiffs.clear();
+    renderSidebarTree();
+    if (VIEWER) VIEWER.refreshVisibility();
+  });
+
+  document.getElementById("btn-clear-search").addEventListener("click", () => {
+    STATE.search = "";
+    searchBox.value = "";
+    clearBtn.classList.remove("visible");
+    kbdHint.style.display = "";
+    STATE.isolated = false;
+    updateIsolateButtons();
+    STATE.hiddenDisciplines.clear();
+    STATE.hiddenLevels.clear();
+    STATE.hiddenKinds.clear();
+    STATE.hiddenDiffs.clear();
+    renderSidebarTree();
+    if (VIEWER) VIEWER.refreshVisibility();
+  });
+
+  // Clipping sliders
+  const clipChk = document.getElementById("clip-enabled");
+  clipChk.addEventListener("change", () => {
+    STATE.clip.enabled = clipChk.checked;
+    updateSectionDockState();
+    if (VIEWER) VIEWER.updateClipping();
+  });
+
+  const clipBindings = [
+    ["xmin", 0, "min"], ["xmax", 0, "max"],
+    ["ymin", 1, "min"], ["ymax", 1, "max"],
+    ["zmin", 2, "min"], ["zmax", 2, "max"],
+  ];
+  for (const [id, axis, bound] of clipBindings) {
+    const inp = document.getElementById(`clip-${id}`);
+    const val = document.getElementById(`clip-${id}-val`);
+    inp.addEventListener("input", () => {
+      const v = Number(inp.value);
+      val.textContent = v.toFixed(2);
+      if (bound === "min") STATE.clip.min[axis] = v;
+      else STATE.clip.max[axis] = v;
+      if (!STATE.clip.enabled) {
+        STATE.clip.enabled = true;
+        clipChk.checked = true;
+        updateSectionDockState();
+      }
+      if (VIEWER) VIEWER.updateClipping();
+    });
+  }
+
+  document.getElementById("btn-clip-reset").addEventListener("click", () => {
+    STATE.clip.enabled = false;
+    clipChk.checked = false;
+    updateSectionDockState();
+    if (STATE.scene && STATE.scene.bbox_m) initSectionSliders(STATE.scene.bbox_m);
+    if (VIEWER) VIEWER.updateClipping();
+  });
+
+  // Inspector controls
+  document.getElementById("insp-title-btn").addEventListener("click", () => {
+    if (STATE.selectedKey) copyText(STATE.selectedKey, `Copied ${STATE.selectedKey}`);
+  });
+  document.getElementById("insp-close").addEventListener("click", () => {
+    clearClashSelection(false);
+    selectElement(null);
+  });
+  document.getElementById("insp-isolate").addEventListener("click", () => toggleIsolate());
+  document.getElementById("insp-focus").addEventListener("click", () => {
+    if (!STATE.selectedKey || !STATE.elMap.has(STATE.selectedKey)) return;
+    const el = STATE.elMap.get(STATE.selectedKey);
+    const sz = el.bbox_m
+      ? Math.hypot(
+          el.bbox_m.max[0] - el.bbox_m.min[0],
+          el.bbox_m.max[1] - el.bbox_m.min[1],
+          el.bbox_m.max[2] - el.bbox_m.min[2]
+        )
+      : 2.0;
+    if (VIEWER && el.center_m) VIEWER.focusPoint(el.center_m, Math.max(1.5, sz * 0.8));
+  });
+
+  // Command palette events
+  const cmdOverlay = document.getElementById("cmd-overlay");
+  const cmdInput = document.getElementById("cmd-input");
+  cmdOverlay.addEventListener("click", (e) => {
+    if (e.target === cmdOverlay) closeCommandPalette();
+  });
+  cmdInput.addEventListener("input", () => {
+    STATE.cmdIndex = 0;
+    renderCommandList();
+  });
+  cmdInput.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (STATE.cmdItems.length > 0) {
+        STATE.cmdIndex = (STATE.cmdIndex + 1) % STATE.cmdItems.length;
+        renderCommandList();
+        const active = document.querySelector("#cmd-list .cmd-item.active");
+        if (active) active.scrollIntoView({ block: "nearest" });
+      }
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (STATE.cmdItems.length > 0) {
+        STATE.cmdIndex = (STATE.cmdIndex - 1 + STATE.cmdItems.length) % STATE.cmdItems.length;
+        renderCommandList();
+        const active = document.querySelector("#cmd-list .cmd-item.active");
+        if (active) active.scrollIntoView({ block: "nearest" });
+      }
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      executeCommandItem(STATE.cmdIndex);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      closeCommandPalette();
+    }
+  });
+
+  // Global keyboard shortcuts
+  window.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      if (STATE.cmdOpen) closeCommandPalette();
+      else openCommandPalette();
+      return;
+    }
+
+    if (e.key === "Escape") {
+      if (STATE.cmdOpen) { closeCommandPalette(); return; }
+      if (STATE.sectionPopOpen) { setSectionPopoverOpen(false); return; }
+      if (STATE.isolated) { toggleIsolate(false); return; }
+      if (STATE.selectedClashId || STATE.selectedKey) {
+        clearClashSelection(false);
+        selectElement(null);
+      }
+      return;
+    }
+
+    const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
+    if (tag === "input" || tag === "textarea" || tag === "select" || (e.target && e.target.isContentEditable)) {
+      return;
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+    const k = e.key.toLowerCase();
+    if (k === "/") {
+      e.preventDefault();
+      setSidebarOpen(true);
+      setDrawerTab("model");
+      searchBox.focus();
+    } else if (k === "1") setColorMode("kind");
+    else if (k === "2") setColorMode("annotations");
+    else if (k === "3") setColorMode("diff");
+    else if (k === "4") setColorMode("level");
+    else if (k === "c") runClashCheck();
+    else if (k === "t") setSidebarOpen(!STATE.sidebarOpen);
+    else if (k === "s") setSectionPopoverOpen(!STATE.sectionPopOpen);
+    else if (k === "x") toggleXRay();
+    else if (k === "e") toggleEdges();
+    else if (k === "i") toggleIsolate();
+    else if (k === "o") toggleProjection();
+    else if (k === "f") { if (VIEWER) VIEWER.setPreset("fit"); }
+    else if (k === "p") exportPng();
+  });
+
+  // Live parent iframe postMessage integration
+  window.addEventListener("message", (ev) => {
+    const msg = ev.data;
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "bimpipe:scene" && msg.payload) {
+      loadScene(msg.payload, { preserveCamera: STATE.hasLoadedOnce });
+    } else if (msg.type === "bimpipe:theme") {
+      toggleTheme(msg.theme === "light");
+    }
+  });
+
+  window.addEventListener("resize", () => VIEWER && VIEWER.resize());
+}
+
+async function fetchSceneFromApi(isPoll = false) {
+  if (!BOOT.apiUrl) return;
+  const sep = BOOT.apiUrl.includes("?") ? "&" : "?";
+  const url = STATE.lastEtag ? `${BOOT.apiUrl}${sep}etag=${encodeURIComponent(STATE.lastEtag)}` : BOOT.apiUrl;
+  try {
+    const res = await fetch(url, { headers: STATE.lastEtag ? { "If-None-Match": STATE.lastEtag } : {} });
+    if (res.status === 304) return;
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data && data.unchanged) return;
+    const etag = res.headers.get("ETag") || data._etag || "";
+    if (etag) STATE.lastEtag = etag;
+    loadScene(data, { preserveCamera: isPoll && STATE.hasLoadedOnce });
+  } catch {
+    // Ignore transient network poll hiccups
+  }
+}
+
+async function main() {
+  wireControls();
+  VIEWER = await createViewerEngine();
+
+  if (BOOT.scene) {
+    loadScene(BOOT.scene, { preserveCamera: false });
+  } else if (BOOT.apiUrl) {
+    await fetchSceneFromApi(false);
+  }
+
+  if (BOOT.apiUrl && Number(BOOT.watchPollMs) > 0) {
+    setInterval(() => fetchSceneFromApi(true), Math.max(350, Number(BOOT.watchPollMs)));
+  }
+}
+
+main();
+</script>
+</body>
+</html>

@@ -15,7 +15,7 @@
       - bimpipe_bridge.rb live Ruby daemon for detected SketchUp 2021-2026
       - Python CLI wrappers (bimpipe-rhino, bimpipe-blender, bimpipe-sketchup, bimpipe-import,
         bimpipe-struct, bimpipe-insolation, bimpipe-agr, bimpipe-report, bimpipe-audit,
-        bimpipe-inspect, bimpipe-ui, bimpipe-mcp) + bimpipe_py SDK (if Python 3 is found)
+        bimpipe-inspect, bimpipe-ui, bimpipe-view, bimpipe-mcp) + bimpipe_py SDK (if Python 3 is found)
       - Agent SKILL.md -> %USERPROFILE%\.agents\skills\bimpipe\SKILL.md
       - Adds %LOCALAPPDATA%\bimpipe\bin to User PATH (no administrator privileges required).
 #>
@@ -109,7 +109,7 @@ try {
     # 2. Copy payload into %LOCALAPPDATA%\bimpipe\app & bin
     Write-Host '[2/6] Installing bimpipe.exe and runtime scripts...' -ForegroundColor Yellow
     if ((Resolve-Path $StageDir).Path.TrimEnd('\') -ne (Resolve-Path $AppDir).Path.TrimEnd('\')) {
-        foreach ($folder in @('adapters', 'filters', 'ui', 'mcp', 'schema', 'skill', 'docs', 'revit-daemon')) {
+        foreach ($folder in @('adapters', 'filters', 'ui', 'mcp', 'schema', 'skill', 'docs', 'examples', 'revit-daemon')) {
             $srcF = Join-Path $StageDir $folder
             $dstF = Join-Path $AppDir $folder
             if (Test-Path $srcF) {
@@ -346,6 +346,7 @@ try {
                 @{ Name = 'bimpipe-audit';      Rel = 'filters\bimpipe_audit.py' },
                 @{ Name = 'bimpipe-inspect';    Rel = 'filters\bimpipe_inspect.py' },
                 @{ Name = 'bimpipe-ui';         Rel = 'ui\bimpipe_ui.py' },
+                @{ Name = 'bimpipe-view';       Rel = 'ui\bimpipe_view.py' },
                 @{ Name = 'bimpipe-mcp';        Rel = 'mcp\bimpipe_mcp.py' }
             )
             foreach ($s in $shims) {
@@ -367,7 +368,7 @@ try {
                     }
                 } catch {}
             }
-            Write-Host "      Installed 12 Python CLI shims (python=$runtimePy)"
+            Write-Host "      Installed 13 Python CLI shims (python=$runtimePy)"
         } else {
             Write-Host '      Python 3 not found in PATH — bimpipe.exe + Revit/SketchUp plugins are ready!' -ForegroundColor DarkGray
             Write-Host '      Tip: Install Python 3.11+ (winget install Python.Python.3.12) and re-run to enable adapters & bimpipe-ui.' -ForegroundColor DarkGray

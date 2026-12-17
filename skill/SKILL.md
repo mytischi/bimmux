@@ -165,7 +165,27 @@ For other operations (`pull`, `clash`, `guard`, `up`, or shell pipelines), prefe
 
 ---
 
-## 6. Ephemeral Micro-UI (When the Architect Wants Manual Sliders)
+## 6. Interactive WebGL 3D Viewer (`bimpipe-view`) & Ephemeral Micro-UI (`bimpipe-ui`)
+
+### `bimpipe-view` — Interactive WebGL 3D Viewer & 3D Diff
+Inspect any Scene/BIM IR v0.1/v0.2 stream interactively in the browser (orbit/pan/zoom, section clipping, clash & MEP visualization, 3D diff) or export a single-file offline HTML snapshot:
+
+```powershell
+# Live pipe review (inspect clash-annotated IR straight from stdin)
+python gen.py | bimpipe clash --base frame.ir.json --filter - | bimpipe-view -
+
+# Visual 3D diff before apply (added / modified / removed elements)
+bimpipe-view curr.ir.json --compare prev.ir.json
+
+# Standalone offline HTML snapshot for sharing (zero external server required)
+bimpipe-view model.ir.json --out preview.html --no-browser
+
+# Live file watching during agent iterations + optional team LAN preview
+bimpipe-view model.ir.json --watch
+bimpipe-view model.ir.json --watch --allow-lan
+```
+
+### `bimpipe-ui` — Ephemeral Micro-UI (When the Architect Wants Manual Sliders)
 
 Instead of building a fragile Grasshopper graph, spin up a task-specific local slider UI that drives your exact parametric Python script + `bimpipe plan`/`apply`/`capture`, then commits the final `params.json` to Git:
 
@@ -176,7 +196,7 @@ bimpipe-ui --schema params.schema.json `
   --apply-args "--fallback-types --prune" `
   --out params.saved.json
 ```
-The user adjusts sliders in the browser with instant 2D/isometric preview, audit badges, live Revit `Plan`/`Apply`/`3D Capture`, and saves `params.saved.json` when happy.
+The user adjusts sliders in the browser with an embedded interactive WebGL 3D viewport (plus Wireframe fallback, full-screen `Open 3D`, one-click standalone `Export HTML`, Plan XY, audit badges, and live Revit `Plan`/`Apply`/`3D Capture`), and saves `params.saved.json` when happy.
 
 ---
 

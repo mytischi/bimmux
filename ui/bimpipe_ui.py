@@ -7,9 +7,10 @@ Usage:
     --apply-args "--fallback-types --prune" `
     --out params.saved.json
 
-Launches a local {arch++} monochrome web UI with real-time sliders, 2D+3D isometric canvas preview,
-live bimpipe-audit checks, dry-run `bimpipe plan`, idempotent `bimpipe apply`, native Revit 3D
-`bimpipe capture`, and Git-ready `params.json` persistence.
+Launches a local {arch++} monochrome web UI with real-time sliders, embedded interactive WebGL 3D
+viewport (with wireframe fallback + standalone HTML export), live bimpipe-audit checks, dry-run
+`bimpipe plan`, idempotent `bimpipe apply`, native Revit 3D `bimpipe capture`, and Git-ready
+`params.json` persistence.
 """
 
 from __future__ import annotations
@@ -31,6 +32,18 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+_UI_DIR = str(Path(__file__).resolve().parent)
+if _UI_DIR not in sys.path:
+    sys.path.insert(0, _UI_DIR)
+
+try:
+    import viewer_engine  # type: ignore[import-not-found]
+    _HAS_VIEWER_ENGINE = True
+except ImportError:
+    viewer_engine = None  # type: ignore[assignment]
+    _HAS_VIEWER_ENGINE = False
 
 _PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
@@ -400,8 +413,18 @@ class MicroUiContext:
             except Exception:
                 pass
         self.last_ir: dict[str, Any] | None = None
+        self.last_ir_doc: dict[str, Any] | None = None
+        self.last_viewer_scene: dict[str, Any] | None = None
         self.last_sync_keys: list[str] = []
         self._lock = threading.Lock()
+
+    def _build_viewer_scene(self, ir_doc: dict[str, Any]) -> dict[str, Any] | None:
+        if not _HAS_VIEWER_ENGINE or viewer_engine is None:
+            return None
+        return viewer_engine.ir_to_viewer_scene(
+            ir_doc,
+            title=self.schema.get("title") or None,
+        )
 
     def _render_producer_argv(self, params: dict[str, Any], params_file: Path) -> list[str]:
         fmt_map: dict[str, Any] = dict(params)
@@ -470,13 +493,16 @@ class MicroUiContext:
             self.current_params.update(params)
             ir_doc, ms = self._run_producer(self.current_params)
             self.last_ir = ir_doc
+            self.last_ir_doc = ir_doc
+            viewer_scene = self._build_viewer_scene(ir_doc)
+            self.last_viewer_scene = viewer_scene
             self.last_sync_keys = [el["sync_key"] for el in ir_doc.get("elements") or [] if el.get("sync_key")]
             kinds: dict[str, int] = {}
             for el in ir_doc.get("elements") or []:
                 k = el.get("kind", "other")
                 kinds[k] = kinds.get(k, 0) + 1
             audit = self._run_audit(ir_doc) if self.run_audit else None
-            return {
+            payload: dict[str, Any] = {
                 "ok": True,
                 "latency_ms": ms,
                 "params": dict(self.current_params),
@@ -488,12 +514,43 @@ class MicroUiContext:
                 "geometry_lite": _extract_lite_geometry(ir_doc),
                 "audit": audit,
             }
+            if viewer_scene is not None:
+                payload["viewer_scene"] = viewer_scene
+            return payload
+
+    def build_standalone_viewer_html(self) -> str:
+        if not _HAS_VIEWER_ENGINE or viewer_engine is None:
+            raise RuntimeError("WebGL viewer engine (viewer_engine.py) is not available.")
+        if self.last_viewer_scene is None:
+            self.preview({})
+        with self._lock:
+            scene = self.last_viewer_scene
+        return viewer_engine.render_viewer_html(
+            scene,
+            title=self.schema.get("title") or "bimpipe 3D Preview",
+            embedded_mode=False,
+        )
+
+    def export_viewer_html(self, out_path: Path | None = None) -> dict[str, Any]:
+        html = self.build_standalone_viewer_html()
+        with self._lock:
+            dest = (
+                Path(out_path)
+                if out_path is not None
+                else self.out_path.parent / f"{self.out_path.stem}.preview.html"
+            )
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            raw = html.encode("utf-8")
+            dest.write_bytes(raw)
+            return {"ok": True, "path": str(dest.resolve()), "bytes": len(raw)}
 
     def run_revit_sync(self, mode: str, params: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             self.current_params.update(params)
             ir_doc, prod_ms = self._run_producer(self.current_params)
             self.last_ir = ir_doc
+            self.last_ir_doc = ir_doc
+            self.last_viewer_scene = self._build_viewer_scene(ir_doc)
             self.last_sync_keys = [el["sync_key"] for el in ir_doc.get("elements") or [] if el.get("sync_key")]
 
             bimpipe_exe = shutil.which("bimpipe") or "bimpipe"
@@ -570,67 +627,110 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 <link href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet" />
 <style>
   :root {
-    --bg: #000000; --surface: #0a0a0a; --border: rgba(255,255,255,0.12);
-    --fg: #f2f2f2; --muted: rgba(255,255,255,0.52); --accent: #f2f2f2;
-    --ok: #4ade80; --warn: #fbbf24; --err: #fb7185; --cyan: #58d1ff;
+    --r-sm: 6px; --r-md: 8px;
+    --bg: #08090a; --surface: #0e0f12; --surface-2: #15171b;
+    --border: rgba(255,255,255,0.08); --border-strong: rgba(255,255,255,0.16);
+    --hover: rgba(255,255,255,0.06); --active: rgba(255,255,255,0.10);
+    --fg: #f7f8f8; --fg-2: #d0d6e0; --muted: #8a8f98; --accent: #f7f8f8;
+    --highlight: #EA4335; --ok: #22c55e; --warn: #f59e0b; --err: #EA4335; --cyan: #38bdf8;
+    color-scheme: dark;
   }
   html.light {
-    --bg: #fcfcfc; --surface: #f4f4f5; --border: rgba(0,0,0,0.12);
-    --fg: #171717; --muted: rgba(0,0,0,0.52); --accent: #171717;
-    --ok: #15803d; --warn: #b45309; --err: #e11d48; --cyan: #0284c7;
+    --bg: #f5f6f8; --surface: #ffffff; --surface-2: #eceef2;
+    --border: rgba(0,0,0,0.09); --border-strong: rgba(0,0,0,0.18);
+    --hover: rgba(0,0,0,0.045); --active: rgba(0,0,0,0.08);
+    --fg: #141518; --fg-2: #3c414a; --muted: #6e7480; --accent: #141518;
+    --highlight: #EA4335; --ok: #16a34a; --warn: #d97706; --err: #EA4335; --cyan: #0284c7;
+    color-scheme: light;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { background: var(--bg); color: var(--fg); font-family: 'Geist', system-ui, sans-serif; font-size: 13px; line-height: 1.45; }
-  .mono { font-family: 'Geist Mono', ui-monospace, monospace; }
-  header { display: flex; align-items: center; justify-content: space-between; padding: 14px 22px; border-bottom: 1px solid var(--border); }
-  .brand { font-family: 'Geist Mono', monospace; font-weight: 500; font-size: 14px; letter-spacing: -0.02em; }
-  .brand span { color: var(--muted); font-weight: 400; margin-left: 10px; }
+  body { background: var(--bg); color: var(--fg); font-family: 'Geist', -apple-system, BlinkMacSystemFont, system-ui, sans-serif; font-size: 13px; line-height: 1.45; -webkit-font-smoothing: antialiased; }
+  .mono { font-family: 'Geist Mono', ui-monospace, monospace; font-variant-numeric: tabular-nums; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 22px; border-bottom: 1px solid var(--border); background: var(--surface); }
+  .brand { display: inline-flex; align-items: center; gap: 8px; font-family: 'Geist Mono', monospace; font-weight: 500; font-size: 13.5px; letter-spacing: -0.02em; color: var(--fg); transition: color .14s ease; }
+  .brand:hover { color: var(--highlight); }
+  .brand-glyph { width: 18px; height: 18px; flex: 0 0 18px; display: block; }
+  .brand span { color: var(--muted); font-weight: 400; font-size: 12px; }
   .header-meta { display: flex; gap: 10px; align-items: center; }
-  .pill { font-family: 'Geist Mono', monospace; font-size: 11px; padding: 3px 8px; border: 1px solid var(--border); border-radius: 4px; color: var(--muted); }
-  .layout { display: grid; grid-template-columns: 340px 1fr; min-height: calc(100vh - 51px); }
+  .v-sep { width: 1px; height: 12px; background: var(--border-strong); flex-shrink: 0; }
+  .pill { font-family: 'Geist Mono', monospace; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .hdr-btn { appearance: none; border: none; background: transparent; color: var(--muted); display: inline-flex; align-items: center; gap: 6px; padding: 4px 6px; border-radius: var(--r-sm); font-family: 'Geist Mono', monospace; font-size: 11px; cursor: pointer; transition: color .14s ease, background .14s ease; }
+  .hdr-btn:hover { color: var(--highlight); background: var(--hover); }
+  .theme-svg { width: 14px; height: 14px; }
+  html.dark [data-theme-icon="moon"] { display: none; }
+  html.dark [data-theme-icon="sun"] { display: block; }
+  html.light [data-theme-icon="moon"] { display: block; }
+  html.light [data-theme-icon="sun"] { display: none; }
+  .layout { display: grid; grid-template-columns: 336px 1fr; min-height: calc(100vh - 49px); }
   @media (max-width: 900px) { .layout { grid-template-columns: 1fr; } }
-  .sidebar { border-right: 1px solid var(--border); padding: 18px 20px; display: flex; flex-direction: column; gap: 14px; overflow-y: auto; }
+  .sidebar { background: var(--surface); border-right: 1px solid var(--border); padding: 18px 20px; display: flex; flex-direction: column; gap: 14px; overflow-y: auto; }
   .main { padding: 18px 22px; display: flex; flex-direction: column; gap: 14px; }
-  h1 { font-size: 16px; font-weight: 500; letter-spacing: -0.02em; }
-  .desc { color: var(--muted); font-size: 12px; }
+  h1 { font-size: 15.5px; font-weight: 500; letter-spacing: -0.02em; color: var(--fg); }
+  .desc { color: var(--muted); font-size: 12px; margin-top: 3px; }
   .presets { display: flex; flex-wrap: wrap; gap: 6px; }
-  .btn { background: transparent; color: var(--fg); border: 1px solid var(--border); border-radius: 5px; padding: 6px 11px; font-family: 'Geist Mono', monospace; font-size: 11.5px; cursor: pointer; transition: border-color .15s, background .15s; }
-  .btn:hover { border-color: var(--fg); }
+  .btn { background: var(--surface-2); color: var(--fg-2); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 6px 11px; font-family: 'Geist Mono', monospace; font-size: 11.5px; cursor: pointer; transition: border-color .14s ease, background .14s ease, color .14s ease; }
+  .btn:hover { border-color: var(--border-strong); color: var(--fg); background: var(--hover); }
   .btn.primary { background: var(--fg); color: var(--bg); border-color: var(--fg); font-weight: 500; }
-  .btn.primary:hover { opacity: 0.88; }
+  .btn.primary:hover { opacity: 0.9; background: var(--fg); color: var(--bg); }
+  .btn.active { border-color: var(--border-strong); color: var(--fg); background: var(--active); }
+  .btn.head-link { background: transparent; border: none; padding: 3px 7px; font-size: 10.5px; color: var(--muted); text-decoration: none; border-radius: var(--r-sm); }
+  .btn.head-link:hover { color: var(--highlight); background: var(--hover); }
+  .btn.head-link.active { color: var(--fg); background: var(--active); }
   .btn:disabled { opacity: 0.4; cursor: wait; }
-  .controls { display: flex; flex-direction: column; gap: 12px; }
-  .ctrl { display: flex; flex-direction: column; gap: 5px; }
-  .ctrl-head { display: flex; justify-content: space-between; font-size: 12px; }
-  .ctrl-val { font-family: 'Geist Mono', monospace; color: var(--fg); font-size: 12px; }
-  input[type=range] { width: 100%; accent-color: var(--fg); cursor: pointer; }
+  .controls { display: flex; flex-direction: column; gap: 13px; }
+  .ctrl { display: flex; flex-direction: column; gap: 6px; }
+  .ctrl-head { display: flex; justify-content: space-between; font-size: 12px; color: var(--fg-2); }
+  .ctrl-val { font-family: 'Geist Mono', monospace; font-variant-numeric: tabular-nums; color: var(--fg); font-size: 11.5px; }
+  input[type=range] { -webkit-appearance: none; appearance: none; width: 100%; height: 4px; border-radius: 99px; background: var(--surface-2); outline: none; cursor: pointer; }
+  input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 13px; height: 13px; border-radius: 50%; background: var(--fg); border: 1.5px solid var(--bg); cursor: pointer; transition: background .12s ease; }
+  input[type=range]::-webkit-slider-thumb:hover { background: var(--highlight); }
   input[type=number], input[type=text], select {
-    width: 100%; background: var(--surface); color: var(--fg); border: 1px solid var(--border);
-    border-radius: 4px; padding: 5px 8px; font-family: 'Geist Mono', monospace; font-size: 12px;
+    width: 100%; background: var(--surface-2); color: var(--fg); border: 1px solid var(--border);
+    border-radius: var(--r-sm); padding: 6px 9px; font-family: 'Geist Mono', monospace; font-size: 12px; outline: none;
   }
+  input[type=number]:focus, input[type=text]:focus, select:focus { border-color: var(--border-strong); }
   .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
   .toolbar-group { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .stage-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   @media (max-width: 1100px) { .stage-grid { grid-template-columns: 1fr; } }
-  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; overflow: hidden; display: flex; flex-direction: column; }
-  .card-head { padding: 8px 12px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; font-family: 'Geist Mono', monospace; font-size: 11px; color: var(--muted); }
-  canvas { width: 100%; height: 340px; display: block; background: var(--bg); }
-  .capture-box { min-height: 340px; display: flex; align-items: center; justify-content: center; background: var(--bg); padding: 8px; }
-  .capture-box img { max-width: 100%; max-height: 340px; border-radius: 3px; }
-  pre.console { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; font-family: 'Geist Mono', monospace; font-size: 11.5px; max-height: 200px; overflow: auto; white-space: pre-wrap; color: var(--muted); }
-  .badge { font-family: 'Geist Mono', monospace; font-size: 11px; padding: 2px 7px; border-radius: 3px; border: 1px solid var(--border); }
-  .badge.ok { color: var(--ok); border-color: var(--ok); }
-  .badge.warn { color: var(--warn); border-color: var(--warn); }
-  .badge.err { color: var(--err); border-color: var(--err); }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-md); overflow: hidden; display: flex; flex-direction: column; box-shadow: inset 0 1px 0 rgba(255,255,255,0.03); }
+  .card-head { padding: 8px 12px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; font-family: 'Geist Mono', monospace; font-size: 10.5px; letter-spacing: 0.03em; color: var(--muted); }
+  canvas { width: 100%; height: 440px; display: block; background: var(--bg); }
+  .capture-box { min-height: 440px; display: flex; align-items: center; justify-content: center; background: var(--bg); padding: 8px; }
+  .capture-box img { max-width: 100%; max-height: 440px; border-radius: var(--r-sm); }
+  pre.console { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-md); padding: 10px 12px; font-family: 'Geist Mono', monospace; font-size: 11.5px; max-height: 200px; overflow: auto; white-space: pre-wrap; color: var(--muted); }
+  .badge { font-family: 'Geist Mono', monospace; font-variant-numeric: tabular-nums; font-size: 11px; padding: 3px 8px; border-radius: var(--r-sm); border: 1px solid var(--border); background: var(--surface); color: var(--fg-2); }
+  .badge.ok { color: var(--ok); border-color: rgba(34,197,94,0.35); }
+  .badge.warn { color: var(--warn); border-color: rgba(245,158,11,0.35); }
+  .badge.err { color: var(--err); border-color: rgba(234,67,53,0.40); }
 </style>
 </head>
 <body>
 <header>
-  <div class="brand">{arch++} <span>/ bimpipe ephemeral micro-ui</span></div>
+  <div class="brand">
+    <svg class="brand-glyph" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="4.2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+      <path d="M16 14 H12 V28 L8 32 L12 36 V50 H16" />
+      <path d="M21 32 H31 M26 27 V37" />
+      <path d="M35 32 H45 M40 27 V37" />
+      <path d="M48 14 H52 V28 L56 32 L52 36 V50 H48" />
+    </svg>
+    bimpipe <span>/ ephemeral micro-ui</span>
+  </div>
   <div class="header-meta">
     <span class="pill" id="meta-target">target: —</span>
+    <span class="v-sep" aria-hidden="true"></span>
     <span class="pill" id="meta-doc">doc: —</span>
-    <button class="btn" id="theme-btn">light</button>
+    <span class="v-sep" aria-hidden="true"></span>
+    <button type="button" class="hdr-btn" id="theme-btn" aria-label="Switch theme">
+      <svg data-theme-icon="moon" class="theme-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+      </svg>
+      <svg data-theme-icon="sun" class="theme-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="4" />
+        <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+      </svg>
+      <span id="theme-label">light</span>
+    </button>
   </div>
 </header>
 <div class="layout">
@@ -641,7 +741,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
     </div>
     <div class="presets" id="presets-box"></div>
     <div class="controls" id="controls-box"></div>
-    <div style="margin-top:auto; display:flex; gap:8px; flex-wrap:wrap; padding-top:8px; border-top:1px solid var(--border);">
+    <div style="margin-top:auto; display:flex; gap:8px; flex-wrap:wrap; padding-top:10px; border-top:1px solid var(--border);">
       <button class="btn" id="save-btn">Save params.json</button>
       <span class="mono" id="save-status" style="font-size:11px; color:var(--muted); align-self:center;"></span>
     </div>
@@ -662,17 +762,24 @@ _HTML_PAGE = r"""<!DOCTYPE html>
     <div class="stage-grid">
       <div class="card">
         <div class="card-head">
-          <span>LIVE SCENE IR · ISO 3D</span>
-          <label style="display:flex; gap:6px; align-items:center;">orbit <input type="range" id="orbit-slider" min="0" max="360" value="38" style="width:90px;"></label>
+          <span id="stage-3d-title">LIVE SCENE IR · WEBGL 3D</span>
+          <div style="display:flex; gap:4px; align-items:center; flex-wrap:wrap;">
+            <label id="orbit-wrap" style="display:none; gap:6px; align-items:center;">orbit <input type="range" id="orbit-slider" min="0" max="360" value="38" style="width:80px;"></label>
+            <button class="btn head-link active" id="tab-webgl">3D WebGL</button>
+            <button class="btn head-link" id="tab-wire">Wireframe</button>
+            <a class="btn head-link" id="open-3d-btn" href="/viewer" target="_blank" rel="noopener">Open 3D</a>
+            <a class="btn head-link" id="export-html-btn" href="/viewer/download" download="bimpipe-preview.html">Export HTML</a>
+          </div>
         </div>
-        <canvas id="iso-canvas"></canvas>
+        <iframe id="webgl-frame" src="/viewer?embedded=1" style="width:100%; height:440px; border:0; display:block; background:var(--bg);"></iframe>
+        <canvas id="iso-canvas" style="display:none;"></canvas>
       </div>
       <div class="card">
         <div class="card-head">
           <span>PLAN XY / REVIT 3D CAPTURE</span>
-          <div style="display:flex; gap:6px;">
-            <button class="btn" id="tab-plan" style="padding:2px 7px; font-size:10.5px;">Plan XY</button>
-            <button class="btn" id="tab-revit" style="padding:2px 7px; font-size:10.5px;">Revit PNG</button>
+          <div style="display:flex; gap:4px;">
+            <button class="btn head-link active" id="tab-plan">Plan XY</button>
+            <button class="btn head-link" id="tab-revit">Revit PNG</button>
           </div>
         </div>
         <canvas id="plan-canvas"></canvas>
@@ -687,9 +794,51 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 </div>
 
 <script>
-let STATE = { schema: {}, params: {}, geom: null };
+let STATE = { schema: {}, params: {}, geom: null, viewerScene: null, view3dMode: "webgl" };
 let debounceTimer = null;
 let orbitDeg = 38;
+
+function currentTheme() {
+  return document.documentElement.classList.contains("light") ? "light" : "dark";
+}
+
+function postToViewer(msg) {
+  const frame = document.getElementById("webgl-frame");
+  if (frame && frame.contentWindow) {
+    try {
+      frame.contentWindow.postMessage(msg, window.location.origin);
+    } catch (_e) {}
+  }
+}
+
+function syncViewerFrame() {
+  postToViewer({ type: "bimpipe:theme", theme: currentTheme() });
+  if (STATE.viewerScene) {
+    postToViewer({ type: "bimpipe:scene", payload: STATE.viewerScene });
+  }
+}
+
+function set3DMode(mode) {
+  STATE.view3dMode = mode;
+  const isWebgl = mode === "webgl";
+  const frame = document.getElementById("webgl-frame");
+  const iso = document.getElementById("iso-canvas");
+  const orbitWrap = document.getElementById("orbit-wrap");
+  const titleEl = document.getElementById("stage-3d-title");
+  const btnWebgl = document.getElementById("tab-webgl");
+  const btnWire = document.getElementById("tab-wire");
+  if (frame) frame.style.display = isWebgl ? "block" : "none";
+  if (iso) iso.style.display = isWebgl ? "none" : "block";
+  if (orbitWrap) orbitWrap.style.display = isWebgl ? "none" : "flex";
+  if (titleEl) titleEl.textContent = isWebgl ? "LIVE SCENE IR · WEBGL 3D" : "LIVE SCENE IR · ISO WIREFRAME";
+  if (btnWebgl) btnWebgl.classList.toggle("active", isWebgl);
+  if (btnWire) btnWire.classList.toggle("active", !isWebgl);
+  if (isWebgl) {
+    syncViewerFrame();
+  } else {
+    drawViewport("iso-canvas", "iso");
+  }
+}
 
 const KIND_COLORS_DARK = { wall: "#ededed", floor: "#58d1ff", roof: "#c084fc", ceiling: "#94a3b8", column: "#fbbf24", beam: "#4ade80", direct_shape: "#a3a3a3", pipe: "#3b82f6", duct: "#2dd4bf", cable_tray: "#f97316", conduit: "#a3e635", mep_equipment: "#f472b6" };
 const KIND_COLORS_LIGHT = { wall: "#171717", floor: "#0284c7", roof: "#7e22ce", ceiling: "#64748b", column: "#b45309", beam: "#15803d", direct_shape: "#525252", pipe: "#2563eb", duct: "#0d9488", cable_tray: "#ea580c", conduit: "#65a30d", mep_equipment: "#db2777" };
@@ -716,7 +865,7 @@ function drawViewport(canvasId, mode) {
   const ctx = canvas.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   const dark = !document.documentElement.classList.contains("light");
-  ctx.fillStyle = dark ? "#000000" : "#fcfcfc";
+  ctx.fillStyle = dark ? "#08090a" : "#f5f6f8";
   ctx.fillRect(0, 0, rect.width, rect.height);
 
   const bb = STATE.geom.bbox;
@@ -770,13 +919,20 @@ function drawViewport(canvasId, mode) {
   ctx.fillText(`bbox ${dx} × ${dy} × ${dz} ${STATE.geom.units}`, 10, rect.height - 10);
 }
 
-function redrawAll() { drawViewport("iso-canvas", "iso"); drawViewport("plan-canvas", "plan"); }
+function redrawAll() {
+  if (STATE.view3dMode === "wireframe") drawViewport("iso-canvas", "iso");
+  drawViewport("plan-canvas", "plan");
+}
 
 async function refreshPreview() {
   try {
     const res = await api("/api/preview", { params: STATE.params });
     if (!res.ok) { setConsole("Preview error: " + JSON.stringify(res, null, 2)); return; }
     STATE.geom = res.geometry_lite;
+    if (res.viewer_scene) {
+      STATE.viewerScene = res.viewer_scene;
+      postToViewer({ type: "bimpipe:scene", payload: res.viewer_scene });
+    }
     redrawAll();
     const s = res.summary;
     document.getElementById("summary-badge").textContent = `elements: ${s.elements} (${res.latency_ms} ms)`;
@@ -869,24 +1025,40 @@ async function init() {
     pbox.appendChild(b);
   }
 
+  if (st.has_webgl_viewer === false) {
+    set3DMode("wireframe");
+  }
   renderControls();
   await refreshPreview();
 }
 
+const webglFrameEl = document.getElementById("webgl-frame");
+if (webglFrameEl) {
+  webglFrameEl.addEventListener("load", () => { syncViewerFrame(); });
+}
+document.getElementById("tab-webgl").addEventListener("click", () => set3DMode("webgl"));
+document.getElementById("tab-wire").addEventListener("click", () => set3DMode("wireframe"));
 document.getElementById("orbit-slider").addEventListener("input", (e) => { orbitDeg = Number(e.target.value); drawViewport("iso-canvas", "iso"); });
-document.getElementById("theme-btn").addEventListener("click", (e) => {
+document.getElementById("theme-btn").addEventListener("click", () => {
   const isLight = document.documentElement.classList.toggle("light");
-  e.target.textContent = isLight ? "dark" : "light";
+  document.documentElement.classList.toggle("dark", !isLight);
+  const lbl = document.getElementById("theme-label");
+  if (lbl) lbl.textContent = isLight ? "dark" : "light";
+  postToViewer({ type: "bimpipe:theme", theme: isLight ? "light" : "dark" });
   redrawAll();
 });
 document.getElementById("tab-plan").addEventListener("click", () => {
   document.getElementById("plan-canvas").style.display = "block";
   document.getElementById("revit-box").style.display = "none";
+  document.getElementById("tab-plan").classList.add("active");
+  document.getElementById("tab-revit").classList.remove("active");
   drawViewport("plan-canvas", "plan");
 });
 document.getElementById("tab-revit").addEventListener("click", () => {
   document.getElementById("plan-canvas").style.display = "none";
   document.getElementById("revit-box").style.display = "flex";
+  document.getElementById("tab-plan").classList.remove("active");
+  document.getElementById("tab-revit").classList.add("active");
 });
 document.getElementById("plan-btn").addEventListener("click", async (e) => {
   e.target.disabled = true; setConsole("Running bimpipe plan...");
@@ -942,15 +1114,22 @@ def make_handler(ctx: MicroUiContext) -> type[BaseHTTPRequestHandler]:
                 return {}
             return json.loads(self.rfile.read(n).decode("utf-8"))
 
+        def _send_html(self, html: str, status: int = HTTPStatus.OK, *, download_name: str | None = None) -> None:
+            body = html.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            if download_name:
+                self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self) -> None:
-            if self.path == "/" or self.path.startswith("/?"):
-                body = _HTML_PAGE.encode("utf-8")
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-            elif self.path == "/api/state":
+            parsed = urlsplit(self.path)
+            path = parsed.path
+            if path == "/":
+                self._send_html(_HTML_PAGE)
+            elif path == "/api/state":
                 self._send_json({
                     "ok": True,
                     "schema": ctx.schema,
@@ -958,7 +1137,39 @@ def make_handler(ctx: MicroUiContext) -> type[BaseHTTPRequestHandler]:
                     "revit_target": ctx.revit_target,
                     "doc": ctx.doc,
                     "out_path": str(ctx.out_path),
+                    "has_webgl_viewer": _HAS_VIEWER_ENGINE,
                 })
+            elif path == "/viewer":
+                if not _HAS_VIEWER_ENGINE or viewer_engine is None:
+                    self._send_html(
+                        "<!DOCTYPE html><html><body><p>WebGL viewer engine (viewer_engine.py) is not available.</p></body></html>",
+                        status=HTTPStatus.SERVICE_UNAVAILABLE,
+                    )
+                    return
+                qs = parse_qs(parsed.query)
+                embedded = any(v.lower() in ("1", "true", "yes") for v in qs.get("embedded", []))
+                with ctx._lock:
+                    scene = ctx.last_viewer_scene
+                html = viewer_engine.render_viewer_html(
+                    scene,
+                    api_url="/api/viewer-scene",
+                    embedded_mode=embedded,
+                    title=ctx.schema.get("title") or "bimpipe 3D Viewer",
+                )
+                self._send_html(html)
+            elif path == "/viewer/download":
+                try:
+                    html = ctx.build_standalone_viewer_html()
+                    self._send_html(html, download_name="bimpipe-preview.html")
+                except Exception as ex:
+                    self._send_json({"ok": False, "error": {"code": "VIEWER_EXPORT_ERROR", "message": str(ex)}}, status=500)
+            elif path == "/api/viewer-scene":
+                with ctx._lock:
+                    scene = ctx.last_viewer_scene
+                if scene is not None:
+                    self._send_json(scene)
+                else:
+                    self._send_json({"ok": False, "error": "No scene rendered yet"})
             else:
                 self._send_json({"ok": False, "error": "Not found"}, status=404)
 
@@ -985,17 +1196,20 @@ def make_handler(ctx: MicroUiContext) -> type[BaseHTTPRequestHandler]:
                 )
                 return
             try:
+                path = urlsplit(self.path).path
                 body = self._read_body()
-                if self.path == "/api/preview":
+                if path == "/api/preview":
                     self._send_json(ctx.preview(body.get("params") or {}))
-                elif self.path == "/api/plan":
+                elif path == "/api/plan":
                     self._send_json(ctx.run_revit_sync("plan", body.get("params") or {}))
-                elif self.path == "/api/apply":
+                elif path == "/api/apply":
                     self._send_json(ctx.run_revit_sync("apply", body.get("params") or {}))
-                elif self.path == "/api/capture":
+                elif path == "/api/capture":
                     self._send_json(ctx.capture_revit(str(body.get("view") or "iso3d"), int(body.get("width") or 1200)))
-                elif self.path == "/api/save":
+                elif path == "/api/save":
                     self._send_json(ctx.save_params(body.get("params") or {}))
+                elif path == "/api/export-html":
+                    self._send_json(ctx.export_viewer_html())
                 else:
                     self._send_json({"ok": False, "error": "Not found"}, status=404)
             except Exception as ex:
