@@ -77,8 +77,11 @@ jobs:
         working-directory: cli
         run: cargo build --release
 
-      - name: Build C# Revit Daemon (net48 + net8.0-windows via NuGet Revit API)
-        run: dotnet build revit-daemon/Bimpipe.RevitDaemon.csproj -c Release -p:UseNuGetRevitApi=true -p:Version=${{ steps.ver.outputs.version }}
+      - name: Build C# Revit Daemon (Revit 2024 net48, Revit 2025, Revit 2026 net8.0-windows via NuGet Revit API)
+        run: |
+          dotnet build revit-daemon/Bimpipe.RevitDaemon.csproj -c Release -p:UseNuGetRevitApi=true -p:Version=${{ steps.ver.outputs.version }}
+          dotnet build revit-daemon/Bimpipe.RevitDaemon.csproj -c Release -p:UseNuGetRevitApi=true -p:RevitVersion=2025 -p:Version=${{ steps.ver.outputs.version }}
+          dotnet test revit-daemon/tests/Bimpipe.RevitDaemon.Tests/Bimpipe.RevitDaemon.Tests.csproj -c Release -p:UseNuGetRevitApi=true --nologo
 
       - name: Package Windows x64 release ZIP + SHA-256
         shell: pwsh
@@ -135,7 +138,7 @@ jobs:
               "bimpipe update",
               '```',
               "",
-              'Includes `bimpipe.exe` (Rust Core CLI + `parry3d-f64` clash engine + BCF 2.1 + batch export), `Bimpipe.RevitDaemon.dll` (`net48` for Revit 2024 & `net8.0-windows` for Revit 2025-2026), SketchUp Live Ruby Bridge, Python adapters & UNIX filters, `bimpipe-ui`, `bimpipe-mcp`, and agent `SKILL.md`.'
+              'Includes `bimpipe.exe` (Rust Core CLI + `parry3d-f64` clash engine with `--incremental`/`--filter` + BCF 2.1 + batch export), `Bimpipe.RevitDaemon.dll` (dedicated builds for Revit 2024 `net48`, Revit 2025 `revit2025`, and Revit 2026 `net8.0-windows` with `SketchEditScope` in-place sync & native IR v0.2 MEP), SketchUp Live Ruby Bridge, modular Rhino/Blender/Python adapters, `bimpipe-audit --profile bim-ready`, `bimpipe-ui`, `bimpipe-mcp`, `docs/agent-cad-guideline.md`, and agent `SKILL.md`.'
             )
             $notesText = $notesLines -join "`n"
             gh release create $tag @assets --title "bimpipe $tag" --notes $notesText --generate-notes

@@ -32,15 +32,18 @@ if (-not $SkipBuild) {
         Pop-Location
     }
 
-    Write-Host '[2/3] Building C# Revit Daemon (net48 + net8.0-windows Release)...' -ForegroundColor Yellow
+    Write-Host '[2/3] Building C# Revit Daemon (Revit 2024 net48, Revit 2025, Revit 2026 net8.0-windows Release)...' -ForegroundColor Yellow
     dotnet build (Join-Path $Root 'revit-daemon\Bimpipe.RevitDaemon.csproj') -c Release "-p:Version=$Version"
-    if ($LASTEXITCODE -ne 0) { throw "dotnet build failed ($LASTEXITCODE)" }
+    if ($LASTEXITCODE -ne 0) { throw "dotnet build (2024/2026) failed ($LASTEXITCODE)" }
+    dotnet build (Join-Path $Root 'revit-daemon\Bimpipe.RevitDaemon.csproj') -c Release -p:RevitVersion=2025 "-p:Version=$Version"
+    if ($LASTEXITCODE -ne 0) { throw "dotnet build (Revit 2025) failed ($LASTEXITCODE)" }
 }
 
 $cliExe   = Join-Path $Root 'cli\target\release\bimpipe.exe'
 $dllNet48 = Join-Path $Root 'revit-daemon\bin\Release\net48\Bimpipe.RevitDaemon.dll'
+$dllR25   = Join-Path $Root 'revit-daemon\bin\Release\revit2025\Bimpipe.RevitDaemon.dll'
 $dllNet8  = Join-Path $Root 'revit-daemon\bin\Release\net8.0-windows\Bimpipe.RevitDaemon.dll'
-foreach ($req in @($cliExe, $dllNet48, $dllNet8)) {
+foreach ($req in @($cliExe, $dllNet48, $dllR25, $dllNet8)) {
     if (-not (Test-Path $req)) { throw "Required release binary missing: $req" }
 }
 
@@ -48,7 +51,7 @@ Write-Host "[3/3] Staging bimpipe v$Version release bundle..." -ForegroundColor 
 $stageName = "bimpipe-v$Version-windows-x64"
 $stageRoot = Join-Path $OutDir $stageName
 if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
-New-Item -ItemType Directory -Force -Path (Join-Path $stageRoot 'bin'), (Join-Path $stageRoot 'revit-daemon\net48'), (Join-Path $stageRoot 'revit-daemon\net8.0-windows') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $stageRoot 'bin'), (Join-Path $stageRoot 'revit-daemon\net48'), (Join-Path $stageRoot 'revit-daemon\revit2025'), (Join-Path $stageRoot 'revit-daemon\net8.0-windows') | Out-Null
 
 [System.IO.File]::WriteAllText((Join-Path $stageRoot 'VERSION'), "$Version`n", [System.Text.UTF8Encoding]::new($false))
 foreach ($f in @('LICENSE', 'README.md', 'install.ps1', 'uninstall.ps1')) {
@@ -56,9 +59,10 @@ foreach ($f in @('LICENSE', 'README.md', 'install.ps1', 'uninstall.ps1')) {
 }
 Copy-Item -Force $cliExe (Join-Path $stageRoot 'bin\bimpipe.exe')
 Copy-Item -Force $dllNet48 (Join-Path $stageRoot 'revit-daemon\net48\Bimpipe.RevitDaemon.dll')
+Copy-Item -Force $dllR25   (Join-Path $stageRoot 'revit-daemon\revit2025\Bimpipe.RevitDaemon.dll')
 Copy-Item -Force $dllNet8  (Join-Path $stageRoot 'revit-daemon\net8.0-windows\Bimpipe.RevitDaemon.dll')
 
-foreach ($folder in @('adapters', 'filters', 'ui', 'mcp', 'schema', 'skill')) {
+foreach ($folder in @('adapters', 'filters', 'ui', 'mcp', 'schema', 'docs', 'examples', 'skill')) {
     $src = Join-Path $Root $folder
     $dst = Join-Path $stageRoot $folder
     robocopy $src $dst /E /XD __pycache__ .bimpipe target bin obj /XF *.pyc *.pyo /NFL /NDL /NJH /NJS | Out-Null

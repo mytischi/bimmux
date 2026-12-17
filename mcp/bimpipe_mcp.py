@@ -34,7 +34,7 @@ _FORBIDDEN_SHELL_PATTERNS: tuple[str, ...] = (
     "\x00",
 )
 
-SERVER_INFO = {"name": "bimpipe-mcp", "version": "0.1.0"}
+SERVER_INFO = {"name": "bimpipe-mcp", "version": "0.3.0"}
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
