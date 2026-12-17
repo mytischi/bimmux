@@ -430,6 +430,18 @@ struct ClashArgs {
     #[arg(long)]
     set_b: Option<PathBuf>,
 
+    /// Frozen base Scene/BIM IR JSON scene for fast O(log N) incremental spawn clash checking
+    #[arg(long)]
+    base: Option<PathBuf>,
+
+    /// Explicit incremental spawn clash checking mode (requires --base)
+    #[arg(long)]
+    incremental: bool,
+
+    /// Disable smart architectural/structural construction joint exclusions (wall corners, T-junctions, beam end bearings, hosted inserts)
+    #[arg(long)]
+    no_joint_exclusions: bool,
+
     /// Optional YAML or JSON multi-discipline clash matrix file
     #[arg(short, long)]
     matrix: Option<PathBuf>,
@@ -1268,6 +1280,15 @@ fn output_rpc(resp: &Value, json_mode: bool, label: &str) -> Result<u8, CliError
 }
 
 fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliError> {
+    if c.incremental && c.base.is_none() {
+        return Err(CliError::validation(
+            "MISSING_BASE_IR",
+            "--incremental requires --base <BASE_IR_PATH>.",
+            "Pass --base <frozen_base.ir.json> alongside --incremental (and a candidate IR file or '-' for stdin).",
+            None,
+        ));
+    }
+
     let mut cfg = if let Some(mat_path) = &c.matrix {
         clash::load_matrix_file(mat_path)?
     } else {
@@ -1275,17 +1296,52 @@ fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliError> 
             cluster_radius_mm: c.cluster_radius_mm,
             ignore_joined: !c.include_joined,
             ignore_hosted: true,
+            ignore_construction_joints: !c.no_joint_exclusions,
             rules: Vec::new(),
         }
     };
     if c.include_joined {
         cfg.ignore_joined = false;
     }
+    if c.no_joint_exclusions {
+        cfg.ignore_construction_joints = false;
+    }
 
     let dim_hints = match &c.catalog {
         Some(cat_path) => Some(clash::load_catalog_dimensions(cat_path)?),
         None => None,
     };
+
+    if let Some(base_path) = &c.base {
+        if cfg.rules.is_empty() {
+            let mode = c.mode.clone().unwrap_or_else(|| "all".into());
+            cfg.rules.push(clash::ClashRule {
+                name: "Default All".into(),
+                mode,
+                tolerance_mm: c.tolerance_mm,
+                clearance_mm: c.clearance_mm,
+                severity: None,
+                set_a: clash::SetFilter::default(),
+                set_b: clash::SetFilter::default(),
+            });
+        }
+        let base_loaded = ir::load_ir(Some(base_path.as_path()))?;
+        let new_loaded = ir::load_ir(c.input.as_deref())?;
+        let base_bodies = clash::bodies_from_ir_with_hints(&base_loaded.doc, "base", dim_hints.as_ref());
+        let new_bodies = clash::bodies_from_ir_with_hints(&new_loaded.doc, "candidate", dim_hints.as_ref());
+        let report = clash::run_incremental_clash(&base_bodies, &new_bodies, &cfg);
+
+        if json_mode {
+            println!("{}", serde_json::to_string(&report).unwrap());
+        } else {
+            clash::print_incremental_clash_human(&report);
+        }
+
+        if c.fail_on_clash && !report.errors.is_empty() {
+            return Ok(EXIT_VALIDATION_OR_DIFF);
+        }
+        return Ok(EXIT_OK);
+    }
 
     let mut bodies: Vec<clash::ClashBody> = Vec::new();
     let mut live_pipe_name: Option<String> = None;
@@ -1371,6 +1427,7 @@ fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliError> 
                 mode,
                 tolerance_mm: c.tolerance_mm,
                 clearance_mm: c.clearance_mm,
+                severity: None,
                 set_a: clash::SetFilter {
                     sources: vec!["set_a".into()],
                     ..Default::default()
@@ -1397,6 +1454,7 @@ fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliError> 
             mode,
             tolerance_mm: c.tolerance_mm,
             clearance_mm: c.clearance_mm,
+            severity: None,
             set_a: clash::SetFilter::default(),
             set_b: clash::SetFilter::default(),
         });

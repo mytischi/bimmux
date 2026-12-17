@@ -1,6 +1,9 @@
 """bimpipe-py: Thin Python / CadQuery / build123d parametric SDK for Scene/BIM IR v0.1."""
 
 from .scene import (
+    GuardrailError,
+    GuardrailFinding,
+    GuardrailReport,
     Scene,
     arc,
     box_mesh,
@@ -13,6 +16,9 @@ from .scene import (
 )
 
 __all__ = [
+    "GuardrailError",
+    "GuardrailFinding",
+    "GuardrailReport",
     "Scene",
     "arc",
     "box_mesh",

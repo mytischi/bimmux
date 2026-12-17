@@ -47,6 +47,8 @@ bimpipe --target 2024 --doc MyModel pull --catalog --out catalog.json
 Always use real level and type names from `catalog.json` (or pass `--fallback-types` during concept massing).
 
 ### Step B — Produce Scene/BIM IR v0.1 from Any 3D Source
+Follow the **Universal BIM-Ready CAD Modeling Contract** in [`docs/agent-cad-guideline.md`](../docs/agent-cad-guideline.md) across Rhino, Blender, SketchUp, CadQuery, and `bimpipe_py` (closed loops/solids, shared datum levels, flush joints, real catalog thicknesses, zero micro-segments or overlaps).
+
 | Source | Command | Notes |
 | --- | --- | --- |
 | **Python / `build123d` / `CadQuery`** | `python gen.py \| bimpipe ...` | `from bimpipe_py import Scene, rect_loop`; use `Scene.add_cad()` for OCCT/trimesh solids. |
@@ -56,15 +58,42 @@ Always use real level and type names from `catalog.json` (or pass `--fallback-ty
 | **SketchUp (`.skp` headless & live)** | `bimpipe-sketchup read model.skp` / `live pull` | Headless via `SketchUpAPI.dll` (0 GUI) or live TCP Ruby bridge (`live push --zoom`, `live capture --iso`). |
 | **OBJ / STL / GLB / IFC** | `bimpipe-import read file.ifc` | Use `bimpipe-import inspect <file>` first to see classes/bbox without bloating context. |
 
-### Step C — Deterministic + Visual Self-Verification BEFORE `apply`
+### Step C — Two-Loop Agent Verification Workflow BEFORE `apply`
+
+#### Loop 1 — Instant Incremental Spawn Guardrail (`< 5 ms`)
+Validate every newly generated element immediately against a frozen base IR model and Revit catalog so bad geometry fails fast and rolls back before polluting the scene:
+```python
+from bimpipe_py import Scene, GuardrailError
+
+s = Scene(
+    "floor-02",
+    units="mm",
+    guardrail=True,
+    base_scene="frozen.ir.json",
+    catalog="catalog.json",
+    strict_guardrail=True,
+)
+# Automatically blocks SHORT_SEGMENT (<5mm), UNCLOSED_LOOP, DUPLICATE_OVERLAP, and CLASH_3D (>15mm),
+# warns on FLOATING_ELEMENT, rolls back rejected elements, and excludes valid construction joints
+# (wall L/T-joints, beam end-bearings, hosted inserts, flush Z contacts).
+```
+For exact Rust triangle-mesh incremental verification of a generated patch against a frozen base model:
+```powershell
+python gen_patch.py | bimpipe clash --base frozen.ir.json --incremental - --catalog catalog.json --fail-on-clash --json
+```
+*(Smart construction joint exclusions are on by default; pass `--no-joint-exclusions` to inspect every geometric contact.)*
+
+#### Loop 2 — Floor/Section Stage Gate (Before `bimpipe apply`)
 ```powershell
 python gen.py `
-  | bimpipe-audit - --prev prev.ir.json --report audit.json --fail-on fail `
+  | bimpipe-audit - --profile bim-ready --prev prev.ir.json --report audit.json --fail-on fail `
   | bimpipe-inspect - --diff prev.ir.json --out inspect_6view.png --manifest inspect.json --passthrough `
   | bimpipe --target 2024 --doc MyModel plan - --fallback-types --json
+bimpipe clash out.ir.json --catalog catalog.json --fail-on-clash --json
 ```
-- `bimpipe-audit` catches `FLOATING_ELEMENT`, `Z_GAP_TO_SLAB`, `WALL_CORNER_GAP`, `DUPLICATE_OVERLAP`, `CLASH_3D`, `CLEAR_HEIGHT` deterministically (`exit 2` on fail).
-- `bimpipe-inspect` renders a 6-view Set-of-Mark (`[1]..[N]`) PNG + Before/After `--diff` so you can visually verify geometry with 1 image read.
+- `bimpipe-audit --profile bim-ready` catches `FLOATING_ELEMENT`, `Z_GAP_TO_SLAB`, `WALL_CORNER_GAP`, `DUPLICATE_OVERLAP`, `CLASH_3D`, `CLEAR_HEIGHT` deterministically (`exit 2` on fail).
+- `bimpipe clash --fail-on-clash` verifies zero hard 3D clashes across the complete floor/section.
+- `bimpipe-inspect` renders a 6-view Set-of-Mark (`[1]..[N]`) PNG + Before/After `--diff` so you can visually verify geometry with 1 image read before `bimpipe apply`.
 
 ### Step D — Optional Engineering & Compliance Filters (Composable Pipes)
 ```powershell
@@ -97,6 +126,9 @@ bimpipe --target 2024 --doc MyModel clash --revit --capture-dir snaps --bcf clas
 
 # Offline cross-model IR / IFC4 clash gate (exits 2 if any clash found)
 bimpipe clash --set-a ar.ir.json --set-b kr.ir.json --clearance-mm 50 --bcf ar_vs_kr.bcfzip --fail-on-clash --json
+
+# Fast incremental clash check of a patch stream against a frozen base IR (excludes valid joints unless --no-joint-exclusions)
+python gen_patch.py | bimpipe clash --base frozen.ir.json --incremental - --fail-on-clash --json
 ```
 
 ---

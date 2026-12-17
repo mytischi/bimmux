@@ -17,6 +17,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -33,11 +34,14 @@ pub struct ClashBody {
     pub source_set: String,
     pub link_name: String,
     pub host_id: Option<String>,
+    pub host_sync_key: Option<String>,
     pub joined_ids: HashSet<String>,
     pub mesh: TriMesh,
     pub aabb_min: [f64; 3],
     pub aabb_max: [f64; 3],
     pub centroid: [f64; 3],
+    pub axis_endpoints: Option<([f64; 3], [f64; 3])>,
+    pub thickness_mm: f64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -110,6 +114,8 @@ pub struct ClashRule {
     pub tolerance_mm: f64,
     #[serde(default)]
     pub clearance_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
     #[serde(default)]
     pub set_a: SetFilter,
     #[serde(default)]
@@ -132,6 +138,8 @@ pub struct ClashMatrixConfig {
     pub ignore_joined: bool,
     #[serde(default = "default_true")]
     pub ignore_hosted: bool,
+    #[serde(default = "default_true")]
+    pub ignore_construction_joints: bool,
     #[serde(default)]
     pub rules: Vec<ClashRule>,
 }
@@ -150,12 +158,13 @@ impl Default for ClashMatrixConfig {
             cluster_radius_mm: 1500.0,
             ignore_joined: true,
             ignore_hosted: true,
+            ignore_construction_joints: true,
             rules: Vec::new(),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClashElementRef {
     pub id: String,
     pub sync_key: String,
@@ -189,7 +198,7 @@ impl ClashElementRef {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClashFinding {
     pub id: String,
     pub cluster_id: String,
@@ -229,6 +238,7 @@ pub struct ClashSummary {
     pub broad_phase_pairs: usize,
     pub total_clashes: usize,
     pub clusters: usize,
+    pub excluded_joints: usize,
     pub by_type: HashMap<String, usize>,
     pub by_rule: HashMap<String, usize>,
     pub by_severity: HashMap<String, usize>,
@@ -243,6 +253,18 @@ pub struct ClashReport {
     pub summary: ClashSummary,
     pub clusters: Vec<ClashCluster>,
     pub clashes: Vec<ClashFinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IncrementalClashReport {
+    pub ok: bool,
+    pub status: String, // "ok" | "warn" | "error"
+    pub checked_new: usize,
+    pub base_bodies: usize,
+    pub errors: Vec<ClashFinding>,
+    pub warnings: Vec<ClashFinding>,
+    pub excluded_joints: usize,
+    pub elapsed_ms: f64,
 }
 
 // ---------------------------------------------------------------------------
@@ -1859,6 +1881,8 @@ fn default_category_for_kind(kind: &str) -> &'static str {
         "toposolid" => "OST_Toposolid",
         "column" => "OST_StructuralColumns",
         "beam" => "OST_StructuralFraming",
+        "door" => "OST_Doors",
+        "window" => "OST_Windows",
         _ => "OST_GenericModel",
     }
 }
@@ -1957,11 +1981,15 @@ pub fn bodies_from_ir_with_hints(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let host_id = el.get("host_sync_key").and_then(Value::as_str).map(|s| s.to_string());
+        let host_sync_key = el.get("host_sync_key").and_then(Value::as_str).map(|s| s.to_string());
+        let host_id = host_sync_key.clone();
+        let mut axis_endpoints: Option<([f64; 3], [f64; 3])> = None;
+        let mut thickness_mm: f64 = 0.0;
 
         let geom: Option<RawMesh> = match kind.as_str() {
             "wall" => {
                 let wall_thick = resolve_wall_thickness_mm(el, scale, hints);
+                thickness_mm = wall_thick;
                 if let Some(curve) = el.get("curve") {
                     if let Some((mut p0, mut p1)) = parse_curve_endpoints(curve, scale) {
                         let base_off = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
@@ -1971,6 +1999,7 @@ pub fn bodies_from_ir_with_hints(
                         }
                         p0[2] += base_off;
                         p1[2] += base_off;
+                        axis_endpoints = Some((p0, p1));
                         let h = el.get("height").and_then(Value::as_f64).map(|v| v * scale).unwrap_or(3000.0);
                         box_prism_along_segment(p0, p1, wall_thick, 0.0, h)
                     } else {
@@ -2050,6 +2079,7 @@ pub fn bodies_from_ir_with_hints(
                         bp[2]
                     };
                     let (col_w, col_d) = resolve_column_dims_mm(el, scale, hints);
+                    thickness_mm = col_w.max(col_d);
                     let hw = col_w * 0.5;
                     let hd = col_d * 0.5;
                     let rot_deg = el.get("rotation_deg").and_then(Value::as_f64).unwrap_or(0.0);
@@ -2072,6 +2102,8 @@ pub fn bodies_from_ir_with_hints(
                 if let Some(curve) = el.get("curve") {
                     if let Some((p0, p1)) = parse_curve_endpoints(curve, scale) {
                         let (beam_w, beam_d) = resolve_beam_dims_mm(el, scale, hints);
+                        axis_endpoints = Some((p0, p1));
+                        thickness_mm = beam_w;
                         box_prism_along_segment(p0, p1, beam_w, -beam_d, 0.0)
                     } else {
                         None
@@ -2086,7 +2118,7 @@ pub fn bodies_from_ir_with_hints(
                     .or_else(|| el.get("geometry_ref").and_then(|g| g.get("fallback_mesh")));
                 m_val.and_then(|m| parse_inline_mesh(m, scale))
             }
-            "family_instance" => el
+            "family_instance" | "door" | "window" => el
                 .get("location")
                 .and_then(|p| parse_pt3(p, scale))
                 .map(|loc| {
@@ -2113,11 +2145,14 @@ pub fn bodies_from_ir_with_hints(
                     source_set: source_set.to_string(),
                     link_name,
                     host_id,
+                    host_sync_key,
                     joined_ids: HashSet::new(),
                     mesh: bm.mesh,
                     aabb_min: bm.min,
                     aabb_max: bm.max,
                     centroid: bm.centroid,
+                    axis_endpoints,
+                    thickness_mm,
                 });
             }
         }
@@ -2204,11 +2239,14 @@ pub fn bodies_from_revit_cache(path: &Path) -> Result<Vec<ClashBody>, CliError> 
                 source_set: src,
                 link_name: el.link_name,
                 host_id: el.host_id,
+                host_sync_key: None,
                 joined_ids: el.joined_ids.into_iter().collect(),
                 mesh: bm.mesh,
                 aabb_min: bm.min,
                 aabb_max: bm.max,
                 centroid: bm.centroid,
+                axis_endpoints: None,
+                thickness_mm: 0.0,
             });
         }
     }
@@ -2369,23 +2407,223 @@ fn rule_matches_pair(rule: &ClashRule, a: &ClashBody, b: &ClashBody) -> bool {
     ab || ba
 }
 
-fn is_excluded_pair(cfg: &ClashMatrixConfig, a: &ClashBody, b: &ClashBody) -> bool {
-    if a.id == b.id {
-        return true;
+fn dist_2d(a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn closest_point_on_segment_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let len_sq = abx * abx + aby * aby;
+    if len_sq < 1e-9 {
+        return a;
     }
-    if cfg.ignore_joined && (a.joined_ids.contains(&b.id) || b.joined_ids.contains(&a.id)) {
-        return true;
+    let t = (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / len_sq).clamp(0.0, 1.0);
+    [a[0] + t * abx, a[1] + t * aby]
+}
+
+fn closest_point_on_aabb_2d(p: [f64; 2], mn: [f64; 3], mx: [f64; 3]) -> [f64; 2] {
+    [p[0].clamp(mn[0], mx[0]), p[1].clamp(mn[1], mx[1])]
+}
+
+fn is_wall_t_junction_one_way(
+    stem_p0: [f64; 2],
+    stem_p1: [f64; 2],
+    cross_q0: [f64; 2],
+    cross_q1: [f64; 2],
+    cross_thick: f64,
+) -> bool {
+    let cx = cross_q1[0] - cross_q0[0];
+    let cy = cross_q1[1] - cross_q0[1];
+    let lc = (cx * cx + cy * cy).sqrt();
+    if lc < 1e-3 {
+        return false;
     }
-    if cfg.ignore_hosted {
-        if let Some(ha) = &a.host_id {
-            if ha == &b.id || ha == &b.sync_key || ha == &b.unique_id {
+    let dc = [cx / lc, cy / lc];
+    let nc = [-dc[1], dc[0]];
+    let tol = cross_thick.max(100.0) * 0.65 + 25.0;
+
+    for (end_pt, other_pt) in [(stem_p0, stem_p1), (stem_p1, stem_p0)] {
+        let vx = end_pt[0] - cross_q0[0];
+        let vy = end_pt[1] - cross_q0[1];
+        let proj = vx * dc[0] + vy * dc[1];
+        let perp_end = vx * nc[0] + vy * nc[1];
+
+        if proj >= -25.0 && proj <= lc + 25.0 && perp_end.abs() <= tol {
+            let ox = other_pt[0] - cross_q0[0];
+            let oy = other_pt[1] - cross_q0[1];
+            let perp_other = ox * nc[0] + oy * nc[1];
+            // Stem must extend away from the cross wall on one side (reject X-crossings & straddling stubs)
+            if perp_other.abs() > tol {
                 return true;
             }
         }
-        if let Some(hb) = &b.host_id {
-            if hb == &a.id || hb == &a.sync_key || hb == &a.unique_id {
-                return true;
+    }
+    false
+}
+
+fn is_beam_end_bearing(beam: &ClashBody, support: &ClashBody) -> bool {
+    let Some((b0, b1)) = beam.axis_endpoints else {
+        return false;
+    };
+    let z_overlaps = beam.aabb_min[2] <= support.aabb_max[2] + 1.0
+        && support.aabb_min[2] <= beam.aabb_max[2] + 1.0;
+    if !z_overlaps {
+        return false;
+    }
+
+    let b0_xy = [b0[0], b0[1]];
+    let b1_xy = [b1[0], b1[1]];
+    let dx = b1_xy[0] - b0_xy[0];
+    let dy = b1_xy[1] - b0_xy[1];
+    let beam_len = (dx * dx + dy * dy).sqrt();
+    if beam_len < 1e-3 {
+        return false;
+    }
+    let dir = [dx / beam_len, dy / beam_len];
+    let beam_thick = beam.thickness_mm.max(100.0);
+
+    if support.kind == "column" {
+        let support_ref = [support.centroid[0], support.centroid[1]];
+        let col_footprint = if support.thickness_mm > 0.0 {
+            support.thickness_mm
+        } else {
+            (support.aabb_max[0] - support.aabb_min[0])
+                .max(support.aabb_max[1] - support.aabb_min[1])
+        };
+        let support_tol = beam_thick.max(col_footprint).max(100.0) * 0.65 + 50.0;
+        let d0 = dist_2d(b0_xy, support_ref);
+        let d1 = dist_2d(b1_xy, support_ref);
+        if d0 > support_tol && d1 > support_tol {
+            return false;
+        }
+        let u = ((support_ref[0] - b0_xy[0]) * dir[0] + (support_ref[1] - b0_xy[1]) * dir[1])
+            / beam_len;
+        // Reject beams extending through the middle interior across the support
+        !(0.25..=0.75).contains(&u)
+    } else if support.kind == "wall" {
+        let wall_thick = if support.thickness_mm > 0.0 {
+            support.thickness_mm
+        } else {
+            (support.aabb_max[0] - support.aabb_min[0])
+                .min(support.aabb_max[1] - support.aabb_min[1])
+        };
+        let support_tol = beam_thick.max(wall_thick).max(100.0) * 0.65 + 50.0;
+        let (c0, c1) = if let Some((w0, w1)) = support.axis_endpoints {
+            let w0_xy = [w0[0], w0[1]];
+            let w1_xy = [w1[0], w1[1]];
+            (
+                closest_point_on_segment_2d(b0_xy, w0_xy, w1_xy),
+                closest_point_on_segment_2d(b1_xy, w0_xy, w1_xy),
+            )
+        } else {
+            (
+                closest_point_on_aabb_2d(b0_xy, support.aabb_min, support.aabb_max),
+                closest_point_on_aabb_2d(b1_xy, support.aabb_min, support.aabb_max),
+            )
+        };
+        let d0 = dist_2d(b0_xy, c0);
+        let d1 = dist_2d(b1_xy, c1);
+        // Exactly one end of the beam bears on the wall; reject beams running embedded along the wall
+        let support_ref = if d0 <= support_tol && d1 > support_tol {
+            c0
+        } else if d1 <= support_tol && d0 > support_tol {
+            c1
+        } else {
+            return false;
+        };
+        let u = ((support_ref[0] - b0_xy[0]) * dir[0] + (support_ref[1] - b0_xy[1]) * dir[1])
+            / beam_len;
+        !(0.25..=0.75).contains(&u)
+    } else {
+        false
+    }
+}
+
+/// Detect standard architectural/structural construction joints that should not be flagged as clashes:
+/// - Hosted inserts (`door`/`window`/`family_instance` hosted on their `host_sync_key` wall)
+/// - Wall–Wall L-corners and T-junctions (never parallel/collinear overlaps or X-crossings)
+/// - Beam–Column and Beam–Wall end bearings (never midspan piercings)
+fn is_construction_joint(a: &ClashBody, b: &ClashBody) -> Option<&'static str> {
+    // 1. Host–Insert pair
+    if (!b.sync_key.is_empty() && a.host_sync_key.as_deref() == Some(b.sync_key.as_str()))
+        || (!a.sync_key.is_empty() && b.host_sync_key.as_deref() == Some(a.sync_key.as_str()))
+    {
+        return Some("hosted_insert");
+    }
+
+    // 2. Wall–Wall L-Corner & T-Junction
+    if a.kind == "wall" && b.kind == "wall" {
+        if let (Some((p0, p1)), Some((q0, q1))) = (a.axis_endpoints, b.axis_endpoints) {
+            let z_overlaps = a.aabb_min[2] < b.aabb_max[2] && b.aabb_min[2] < a.aabb_max[2];
+            if z_overlaps {
+                let p0_xy = [p0[0], p0[1]];
+                let p1_xy = [p1[0], p1[1]];
+                let q0_xy = [q0[0], q0[1]];
+                let q1_xy = [q1[0], q1[1]];
+
+                let ax = p1_xy[0] - p0_xy[0];
+                let ay = p1_xy[1] - p0_xy[1];
+                let la = (ax * ax + ay * ay).sqrt();
+                let bx = q1_xy[0] - q0_xy[0];
+                let by = q1_xy[1] - q0_xy[1];
+                let lb = (bx * bx + by * by).sqrt();
+
+                if la >= 1e-3 && lb >= 1e-3 {
+                    let da = [ax / la, ay / la];
+                    let db = [bx / lb, by / lb];
+                    let cos_10_deg = 10.0_f64.to_radians().cos();
+                    // Parallel or near-collinear walls within 10° are NEVER a joint (keep parallel/duplicate clashes!)
+                    if (da[0] * db[0] + da[1] * db[1]).abs() <= cos_10_deg {
+                        let t_max = a.thickness_mm.max(b.thickness_mm).max(100.0);
+                        let corner_tol = t_max * 0.75 + 50.0;
+                        for pe in [p0_xy, p1_xy] {
+                            for qe in [q0_xy, q1_xy] {
+                                if dist_2d(pe, qe) <= corner_tol {
+                                    return Some("wall_corner_joint");
+                                }
+                            }
+                        }
+
+                        if is_wall_t_junction_one_way(p0_xy, p1_xy, q0_xy, q1_xy, b.thickness_mm)
+                            || is_wall_t_junction_one_way(
+                                q0_xy,
+                                q1_xy,
+                                p0_xy,
+                                p1_xy,
+                                a.thickness_mm,
+                            )
+                        {
+                            return Some("wall_t_junction");
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    // 3. Beam–Column / Beam–Wall End Bearing
+    if a.kind == "beam" && (b.kind == "column" || b.kind == "wall") && is_beam_end_bearing(a, b) {
+        return Some("beam_end_bearing");
+    }
+    if b.kind == "beam" && (a.kind == "column" || a.kind == "wall") && is_beam_end_bearing(b, a) {
+        return Some("beam_end_bearing");
+    }
+
+    None
+}
+
+fn is_hosted_pair(a: &ClashBody, b: &ClashBody) -> bool {
+    if let Some(ha) = &a.host_id {
+        if ha == &b.id || ha == &b.sync_key || ha == &b.unique_id {
+            return true;
+        }
+    }
+    if let Some(hb) = &b.host_id {
+        if hb == &a.id || hb == &a.sync_key || hb == &a.unique_id {
+            return true;
         }
     }
     false
@@ -2408,21 +2646,252 @@ fn classify_severity(clash_type: &str, penetration_mm: f64) -> &'static str {
     }
 }
 
-/// Run the full broad-phase (`rstar`) + parallel narrow-phase (`parry3d-f64` + `rayon`) clash engine.
-pub fn run_clash_detection(bodies: &[ClashBody], cfg: &ClashMatrixConfig) -> ClashReport {
-    let t0 = Instant::now();
-    let rules: Vec<ClashRule> = if cfg.rules.is_empty() {
+fn default_rules(cfg: &ClashMatrixConfig) -> Vec<ClashRule> {
+    if cfg.rules.is_empty() {
         vec![ClashRule {
             name: "All Elements".to_string(),
             mode: "all".to_string(),
             tolerance_mm: 5.0,
             clearance_mm: 0.0,
+            severity: None,
             set_a: SetFilter::default(),
             set_b: SetFilter::default(),
         }]
     } else {
         cfg.rules.clone()
+    }
+}
+
+fn evaluate_pair(a: &ClashBody, b: &ClashBody, matching_rule: &ClashRule) -> Option<ClashFinding> {
+    let mode = matching_rule.mode.to_lowercase();
+    let tol = matching_rule.tolerance_mm.max(0.5);
+    let req_clr = matching_rule.clearance_mm.max(0.0);
+    let want_dup = mode == "duplicate" || mode == "all";
+    let want_hard = mode == "hard" || mode == "all";
+    let want_clr = (mode == "clearance" || mode == "all") && req_clr > 0.0;
+
+    let resolve_severity = |default_sev: &str| -> String {
+        matching_rule
+            .severity
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| default_sev.to_string())
     };
+
+    let (ov_min, ov_max, ov_dims) = aabb_overlap(a, b);
+    let min_ov_axis = ov_dims[0].min(ov_dims[1]).min(ov_dims[2]);
+
+    // A. Duplicate check (very high AABB IoU + same kind/category)
+    if want_dup && a.kind == b.kind && a.category == b.category {
+        let iou = aabb_iou(a, b);
+        if iou >= 0.90 {
+            let ctr = [
+                round2((a.centroid[0] + b.centroid[0]) * 0.5),
+                round2((a.centroid[1] + b.centroid[1]) * 0.5),
+                round2((a.centroid[2] + b.centroid[2]) * 0.5),
+            ];
+            let pen = round2(min_ov_axis);
+            return Some(ClashFinding {
+                id: String::new(),
+                cluster_id: String::new(),
+                rule: matching_rule.name.clone(),
+                clash_type: "duplicate".into(),
+                severity: resolve_severity("critical"),
+                penetration_mm: pen,
+                clearance_mm: Some(0.0),
+                required_clearance_mm: None,
+                location_mm: ctr,
+                bbox_min_mm: [round2(ov_min[0]), round2(ov_min[1]), round2(ov_min[2])],
+                bbox_max_mm: [round2(ov_max[0]), round2(ov_max[1]), round2(ov_max[2])],
+                element_a: ClashElementRef::from_body(a),
+                element_b: ClashElementRef::from_body(b),
+                message: format!(
+                    "Duplicate {} '{}' overlaps '{}' (AABB IoU={:.0}%).",
+                    a.kind,
+                    a.name,
+                    b.name,
+                    iou * 100.0
+                ),
+                snapshot_path: None,
+            });
+        }
+    }
+
+    // B. Hard Clash (Surface Intersection + Containment)
+    if want_hard && min_ov_axis > tol {
+        let intersects = query::intersection_test(&Pose::IDENTITY, &a.mesh, &Pose::IDENTITY, &b.mesh)
+            .map(|si| si.intersecting)
+            .unwrap_or(false);
+
+        if intersects {
+            let (pen, pt) = measure_penetration_mm(a, b, ov_min, ov_max, ov_dims);
+            if pen > tol {
+                let sev = resolve_severity(classify_severity("hard", pen));
+                return Some(ClashFinding {
+                    id: String::new(),
+                    cluster_id: String::new(),
+                    rule: matching_rule.name.clone(),
+                    clash_type: "hard".into(),
+                    severity: sev,
+                    penetration_mm: round2(pen),
+                    clearance_mm: Some(0.0),
+                    required_clearance_mm: None,
+                    location_mm: [round2(pt[0]), round2(pt[1]), round2(pt[2])],
+                    bbox_min_mm: [round2(ov_min[0]), round2(ov_min[1]), round2(ov_min[2])],
+                    bbox_max_mm: [round2(ov_max[0]), round2(ov_max[1]), round2(ov_max[2])],
+                    element_a: ClashElementRef::from_body(a),
+                    element_b: ClashElementRef::from_body(b),
+                    message: format!(
+                        "Hard clash ({:.1} mm penetration) between {} '{}' and {} '{}'.",
+                        pen, a.kind, a.name, b.kind, b.name
+                    ),
+                    snapshot_path: None,
+                });
+            }
+        } else {
+            // Check full containment (one solid completely inside the other without touching faces).
+            // Use AABB enclosure + an actual mesh vertex (never AABB centroid, which can fall inside a hole or concave notch).
+            let aabb_contains = |outer: &ClashBody, inner: &ClashBody| -> bool {
+                (0..3).all(|k| {
+                    inner.aabb_min[k] >= outer.aabb_min[k] - 1e-3
+                        && inner.aabb_max[k] <= outer.aabb_max[k] + 1e-3
+                })
+            };
+            let sample_vertex_inside = |inner: &ClashBody, outer: &ClashBody| -> Option<[f64; 3]> {
+                if !aabb_contains(outer, inner) {
+                    return None;
+                }
+                let v = *inner.mesh.vertices().first()?;
+                if point_inside_mesh(&outer.mesh, outer.aabb_min, outer.aabb_max, v) {
+                    Some([v.x, v.y, v.z])
+                } else {
+                    None
+                }
+            };
+            let a_in_b_pt = sample_vertex_inside(a, b);
+            let b_in_a_pt = if a_in_b_pt.is_none() {
+                sample_vertex_inside(b, a)
+            } else {
+                None
+            };
+            if let Some(pt) = a_in_b_pt.or(b_in_a_pt) {
+                let a_in_b = a_in_b_pt.is_some();
+                let pen = min_ov_axis;
+                return Some(ClashFinding {
+                    id: String::new(),
+                    cluster_id: String::new(),
+                    rule: matching_rule.name.clone(),
+                    clash_type: "containment".into(),
+                    severity: resolve_severity("critical"),
+                    penetration_mm: round2(pen),
+                    clearance_mm: Some(0.0),
+                    required_clearance_mm: None,
+                    location_mm: [round2(pt[0]), round2(pt[1]), round2(pt[2])],
+                    bbox_min_mm: [round2(ov_min[0]), round2(ov_min[1]), round2(ov_min[2])],
+                    bbox_max_mm: [round2(ov_max[0]), round2(ov_max[1]), round2(ov_max[2])],
+                    element_a: ClashElementRef::from_body(a),
+                    element_b: ClashElementRef::from_body(b),
+                    message: format!(
+                        "Full containment clash: '{}' is completely enclosed inside '{}' ({:.1} mm).",
+                        if a_in_b { &a.name } else { &b.name },
+                        if a_in_b { &b.name } else { &a.name },
+                        pen
+                    ),
+                    snapshot_path: None,
+                });
+            }
+        }
+    }
+
+    // C. Clearance / Soft Clash (exact minimum surface distance < req_clr)
+    if want_clr {
+        if let Ok(sd) = query::distance(&Pose::IDENTITY, &a.mesh, &Pose::IDENTITY, &b.mesh) {
+            // Require > 0.5 mm so flush-touching structural supports aren't flagged as clearance violations
+            if sd.distance > 0.5 && sd.distance < req_clr {
+                let ta = a.mesh.triangle(sd.subshape1);
+                let tb = b.mesh.triangle(sd.subshape2);
+                let mid = (ta.center() + tb.center()) * 0.5;
+                let mn = [
+                    a.aabb_min[0].min(b.aabb_min[0]),
+                    a.aabb_min[1].min(b.aabb_min[1]),
+                    a.aabb_min[2].min(b.aabb_min[2]),
+                ];
+                let mx = [
+                    a.aabb_max[0].max(b.aabb_max[0]),
+                    a.aabb_max[1].max(b.aabb_max[1]),
+                    a.aabb_max[2].max(b.aabb_max[2]),
+                ];
+                return Some(ClashFinding {
+                    id: String::new(),
+                    cluster_id: String::new(),
+                    rule: matching_rule.name.clone(),
+                    clash_type: "clearance".into(),
+                    severity: resolve_severity("minor"),
+                    penetration_mm: 0.0,
+                    clearance_mm: Some(round2(sd.distance)),
+                    required_clearance_mm: Some(round2(req_clr)),
+                    location_mm: [round2(mid.x), round2(mid.y), round2(mid.z)],
+                    bbox_min_mm: [round2(mn[0]), round2(mn[1]), round2(mn[2])],
+                    bbox_max_mm: [round2(mx[0]), round2(mx[1]), round2(mx[2])],
+                    element_a: ClashElementRef::from_body(a),
+                    element_b: ClashElementRef::from_body(b),
+                    message: format!(
+                        "Clearance violation ({:.1} mm < {:.1} mm required) between {} '{}' and {} '{}'.",
+                        sd.distance, req_clr, a.kind, a.name, b.kind, b.name
+                    ),
+                    snapshot_path: None,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+fn check_pair_with_exclusions(
+    cfg: &ClashMatrixConfig,
+    rules: &[ClashRule],
+    a: &ClashBody,
+    b: &ClashBody,
+    excluded_joints: &AtomicUsize,
+) -> Option<ClashFinding> {
+    if a.id == b.id {
+        return None;
+    }
+    let matching_rule = rules.iter().find(|r| rule_matches_pair(r, a, b))?;
+    if cfg.ignore_joined && (a.joined_ids.contains(&b.id) || b.joined_ids.contains(&a.id)) {
+        return None;
+    }
+    if cfg.ignore_construction_joints && is_construction_joint(a, b).is_some() {
+        excluded_joints.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    if cfg.ignore_hosted && is_hosted_pair(a, b) {
+        return None;
+    }
+    evaluate_pair(a, b, matching_rule)
+}
+
+fn sort_findings_deterministic(findings: &mut [ClashFinding]) {
+    findings.sort_by(|x, y| {
+        severity_rank(&y.severity)
+            .cmp(&severity_rank(&x.severity))
+            .then_with(|| {
+                y.penetration_mm
+                    .partial_cmp(&x.penetration_mm)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| x.element_a.id.cmp(&y.element_a.id))
+            .then_with(|| x.element_b.id.cmp(&y.element_b.id))
+    });
+}
+
+/// Run the full broad-phase (`rstar`) + parallel narrow-phase (`parry3d-f64` + `rayon`) clash engine.
+pub fn run_clash_detection(bodies: &[ClashBody], cfg: &ClashMatrixConfig) -> ClashReport {
+    let t0 = Instant::now();
+    let rules = default_rules(cfg);
 
     let max_clearance = rules
         .iter()
@@ -2464,203 +2933,23 @@ pub fn run_clash_detection(bodies: &[ClashBody], cfg: &ClashMatrixConfig) -> Cla
     let broad_phase_pairs = candidate_pairs.len();
 
     // 3. Multithreaded narrow-phase via Rayon + parry3d-f64
+    let excluded_joints_counter = AtomicUsize::new(0);
     let mut findings: Vec<ClashFinding> = candidate_pairs
         .par_iter()
         .filter_map(|&(i, j)| {
-            let a = &bodies[i];
-            let b = &bodies[j];
-            if is_excluded_pair(cfg, a, b) {
-                return None;
-            }
-
-            // Pick first matching rule
-            let matching_rule = rules.iter().find(|r| rule_matches_pair(r, a, b))?;
-            let mode = matching_rule.mode.to_lowercase();
-            let tol = matching_rule.tolerance_mm.max(0.5);
-            let req_clr = matching_rule.clearance_mm.max(0.0);
-            let want_dup = mode == "duplicate" || mode == "all";
-            let want_hard = mode == "hard" || mode == "all";
-            let want_clr = (mode == "clearance" || mode == "all") && req_clr > 0.0;
-
-            let (ov_min, ov_max, ov_dims) = aabb_overlap(a, b);
-            let min_ov_axis = ov_dims[0].min(ov_dims[1]).min(ov_dims[2]);
-
-            // A. Duplicate check (very high AABB IoU + same kind/category)
-            if want_dup && a.kind == b.kind && a.category == b.category {
-                let iou = aabb_iou(a, b);
-                if iou >= 0.90 {
-                    let ctr = [
-                        round2((a.centroid[0] + b.centroid[0]) * 0.5),
-                        round2((a.centroid[1] + b.centroid[1]) * 0.5),
-                        round2((a.centroid[2] + b.centroid[2]) * 0.5),
-                    ];
-                    let pen = round2(min_ov_axis);
-                    return Some(ClashFinding {
-                        id: String::new(),
-                        cluster_id: String::new(),
-                        rule: matching_rule.name.clone(),
-                        clash_type: "duplicate".into(),
-                        severity: "critical".into(),
-                        penetration_mm: pen,
-                        clearance_mm: Some(0.0),
-                        required_clearance_mm: None,
-                        location_mm: ctr,
-                        bbox_min_mm: [round2(ov_min[0]), round2(ov_min[1]), round2(ov_min[2])],
-                        bbox_max_mm: [round2(ov_max[0]), round2(ov_max[1]), round2(ov_max[2])],
-                        element_a: ClashElementRef::from_body(a),
-                        element_b: ClashElementRef::from_body(b),
-                        message: format!(
-                            "Duplicate {} '{}' overlaps '{}' (AABB IoU={:.0}%).",
-                            a.kind,
-                            a.name,
-                            b.name,
-                            iou * 100.0
-                        ),
-                        snapshot_path: None,
-                    });
-                }
-            }
-
-            // B. Hard Clash (Surface Intersection + Containment)
-            if want_hard && min_ov_axis > tol {
-                let intersects = query::intersection_test(&Pose::IDENTITY, &a.mesh, &Pose::IDENTITY, &b.mesh)
-                    .map(|si| si.intersecting)
-                    .unwrap_or(false);
-
-                if intersects {
-                    let (pen, pt) = measure_penetration_mm(a, b, ov_min, ov_max, ov_dims);
-                    if pen > tol {
-                        let sev = classify_severity("hard", pen);
-                        return Some(ClashFinding {
-                            id: String::new(),
-                            cluster_id: String::new(),
-                            rule: matching_rule.name.clone(),
-                            clash_type: "hard".into(),
-                            severity: sev.into(),
-                            penetration_mm: round2(pen),
-                            clearance_mm: Some(0.0),
-                            required_clearance_mm: None,
-                            location_mm: [round2(pt[0]), round2(pt[1]), round2(pt[2])],
-                            bbox_min_mm: [round2(ov_min[0]), round2(ov_min[1]), round2(ov_min[2])],
-                            bbox_max_mm: [round2(ov_max[0]), round2(ov_max[1]), round2(ov_max[2])],
-                            element_a: ClashElementRef::from_body(a),
-                            element_b: ClashElementRef::from_body(b),
-                            message: format!(
-                                "Hard clash ({:.1} mm penetration) between {} '{}' and {} '{}'.",
-                                pen, a.kind, a.name, b.kind, b.name
-                            ),
-                            snapshot_path: None,
-                        });
-                    }
-                } else {
-                    // Check full containment (one solid completely inside the other without touching faces).
-                    // Use AABB enclosure + an actual mesh vertex (never AABB centroid, which can fall inside a hole or concave notch).
-                    let aabb_contains = |outer: &ClashBody, inner: &ClashBody| -> bool {
-                        (0..3).all(|k| {
-                            inner.aabb_min[k] >= outer.aabb_min[k] - 1e-3
-                                && inner.aabb_max[k] <= outer.aabb_max[k] + 1e-3
-                        })
-                    };
-                    let sample_vertex_inside = |inner: &ClashBody, outer: &ClashBody| -> Option<[f64; 3]> {
-                        if !aabb_contains(outer, inner) {
-                            return None;
-                        }
-                        let v = *inner.mesh.vertices().first()?;
-                        if point_inside_mesh(&outer.mesh, outer.aabb_min, outer.aabb_max, v) {
-                            Some([v.x, v.y, v.z])
-                        } else {
-                            None
-                        }
-                    };
-                    let a_in_b_pt = sample_vertex_inside(a, b);
-                    let b_in_a_pt = if a_in_b_pt.is_none() {
-                        sample_vertex_inside(b, a)
-                    } else {
-                        None
-                    };
-                    if let Some(pt) = a_in_b_pt.or(b_in_a_pt) {
-                        let a_in_b = a_in_b_pt.is_some();
-                        let pen = min_ov_axis;
-                        return Some(ClashFinding {
-                            id: String::new(),
-                            cluster_id: String::new(),
-                            rule: matching_rule.name.clone(),
-                            clash_type: "containment".into(),
-                            severity: "critical".into(),
-                            penetration_mm: round2(pen),
-                            clearance_mm: Some(0.0),
-                            required_clearance_mm: None,
-                            location_mm: [round2(pt[0]), round2(pt[1]), round2(pt[2])],
-                            bbox_min_mm: [round2(ov_min[0]), round2(ov_min[1]), round2(ov_min[2])],
-                            bbox_max_mm: [round2(ov_max[0]), round2(ov_max[1]), round2(ov_max[2])],
-                            element_a: ClashElementRef::from_body(a),
-                            element_b: ClashElementRef::from_body(b),
-                            message: format!(
-                                "Full containment clash: '{}' is completely enclosed inside '{}' ({:.1} mm).",
-                                if a_in_b { &a.name } else { &b.name },
-                                if a_in_b { &b.name } else { &a.name },
-                                pen
-                            ),
-                            snapshot_path: None,
-                        });
-                    }
-                }
-            }
-
-            // C. Clearance / Soft Clash (exact minimum surface distance < req_clr)
-            if want_clr {
-                if let Ok(sd) = query::distance(&Pose::IDENTITY, &a.mesh, &Pose::IDENTITY, &b.mesh) {
-                    // Require > 0.5 mm so flush-touching structural supports aren't flagged as clearance violations
-                    if sd.distance > 0.5 && sd.distance < req_clr {
-                        let ta = a.mesh.triangle(sd.subshape1);
-                        let tb = b.mesh.triangle(sd.subshape2);
-                        let mid = (ta.center() + tb.center()) * 0.5;
-                        let mn = [
-                            a.aabb_min[0].min(b.aabb_min[0]),
-                            a.aabb_min[1].min(b.aabb_min[1]),
-                            a.aabb_min[2].min(b.aabb_min[2]),
-                        ];
-                        let mx = [
-                            a.aabb_max[0].max(b.aabb_max[0]),
-                            a.aabb_max[1].max(b.aabb_max[1]),
-                            a.aabb_max[2].max(b.aabb_max[2]),
-                        ];
-                        return Some(ClashFinding {
-                            id: String::new(),
-                            cluster_id: String::new(),
-                            rule: matching_rule.name.clone(),
-                            clash_type: "clearance".into(),
-                            severity: "minor".into(),
-                            penetration_mm: 0.0,
-                            clearance_mm: Some(round2(sd.distance)),
-                            required_clearance_mm: Some(round2(req_clr)),
-                            location_mm: [round2(mid.x), round2(mid.y), round2(mid.z)],
-                            bbox_min_mm: [round2(mn[0]), round2(mn[1]), round2(mn[2])],
-                            bbox_max_mm: [round2(mx[0]), round2(mx[1]), round2(mx[2])],
-                            element_a: ClashElementRef::from_body(a),
-                            element_b: ClashElementRef::from_body(b),
-                            message: format!(
-                                "Clearance violation ({:.1} mm < {:.1} mm required) between {} '{}' and {} '{}'.",
-                                sd.distance, req_clr, a.kind, a.name, b.kind, b.name
-                            ),
-                            snapshot_path: None,
-                        });
-                    }
-                }
-            }
-
-            None
+            check_pair_with_exclusions(
+                cfg,
+                &rules,
+                &bodies[i],
+                &bodies[j],
+                &excluded_joints_counter,
+            )
         })
         .collect();
+    let excluded_joints = excluded_joints_counter.load(Ordering::Relaxed);
 
     // Deterministic sort (critical first, then largest penetration, then element_a/b id)
-    findings.sort_by(|x, y| {
-        severity_rank(&y.severity)
-            .cmp(&severity_rank(&x.severity))
-            .then_with(|| y.penetration_mm.partial_cmp(&x.penetration_mm).unwrap_or(std::cmp::Ordering::Equal))
-            .then_with(|| x.element_a.id.cmp(&y.element_a.id))
-            .then_with(|| x.element_b.id.cmp(&y.element_b.id))
-    });
+    sort_findings_deterministic(&mut findings);
     for (idx, f) in findings.iter_mut().enumerate() {
         f.id = format!("C-{:04}", idx + 1);
     }
@@ -2687,6 +2976,7 @@ pub fn run_clash_detection(bodies: &[ClashBody], cfg: &ClashMatrixConfig) -> Cla
             broad_phase_pairs,
             total_clashes: findings.len(),
             clusters: clusters.len(),
+            excluded_joints,
             by_type,
             by_rule,
             by_severity,
@@ -2698,9 +2988,175 @@ pub fn run_clash_detection(bodies: &[ClashBody], cfg: &ClashMatrixConfig) -> Cla
     }
 }
 
+fn is_incremental_error(f: &ClashFinding) -> bool {
+    let sev = f.severity.to_ascii_lowercase();
+    if sev == "error" || sev == "critical" {
+        return true;
+    }
+    match f.clash_type.as_str() {
+        "duplicate" | "containment" => true,
+        "hard" => f.penetration_mm >= 15.0,
+        _ => false,
+    }
+}
+
+fn aabbs_within_pad(a: &ClashBody, b: &ClashBody, pad: f64) -> bool {
+    a.aabb_min[0] <= b.aabb_max[0] + pad
+        && b.aabb_min[0] <= a.aabb_max[0] + pad
+        && a.aabb_min[1] <= b.aabb_max[1] + pad
+        && b.aabb_min[1] <= a.aabb_max[1] + pad
+        && a.aabb_min[2] <= b.aabb_max[2] + pad
+        && b.aabb_min[2] <= a.aabb_max[2] + pad
+}
+
+/// Fast O(M log N) incremental clash check of candidate `new_bodies` against a frozen `base_bodies` scene.
+/// Replaces any base body whose `sync_key` appears in `new_bodies`, checks `new_bodies` against `base_bodies`
+/// via R*-tree spatial queries, checks `new_bodies` pairwise among themselves, applies matrix rules &
+/// construction joint exclusions, and partitions findings into blocking `errors` vs non-blocking `warnings`.
+pub fn run_incremental_clash(
+    base_bodies: &[ClashBody],
+    new_bodies: &[ClashBody],
+    cfg: &ClashMatrixConfig,
+) -> IncrementalClashReport {
+    let t0 = Instant::now();
+    let rules = default_rules(cfg);
+    let max_clearance = rules
+        .iter()
+        .map(|r| r.clearance_mm.max(0.0))
+        .fold(0.0f64, f64::max);
+    let pad = max_clearance + 1.0;
+
+    // Exclude base bodies whose sync_key is being updated/replaced by a candidate in new_bodies
+    let replaced_sync_keys: HashSet<&str> = new_bodies
+        .iter()
+        .filter(|b| !b.sync_key.is_empty())
+        .map(|b| b.sync_key.as_str())
+        .collect();
+
+    // 1. Build R*-tree over non-replaced base bodies
+    let base_entries: Vec<IndexedBody> = base_bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.sync_key.is_empty() || !replaced_sync_keys.contains(b.sync_key.as_str()))
+        .map(|(i, b)| IndexedBody {
+            index: i,
+            envelope: AABB::from_corners(b.aabb_min, b.aabb_max),
+        })
+        .collect();
+    let base_rtree = RTree::bulk_load(base_entries);
+
+    // 2. Collect O(log N) broad-phase candidates: (New vs Base) + (New vs New)
+    #[derive(Clone, Copy)]
+    enum IncPair {
+        NewVsBase(usize, usize),
+        NewVsNew(usize, usize),
+    }
+
+    let mut candidates: Vec<IncPair> = Vec::new();
+    for (ni, nb) in new_bodies.iter().enumerate() {
+        let query_env = AABB::from_corners(
+            [nb.aabb_min[0] - pad, nb.aabb_min[1] - pad, nb.aabb_min[2] - pad],
+            [nb.aabb_max[0] + pad, nb.aabb_max[1] + pad, nb.aabb_max[2] + pad],
+        );
+        for cand in base_rtree.locate_in_envelope_intersecting(query_env) {
+            candidates.push(IncPair::NewVsBase(ni, cand.index));
+        }
+    }
+
+    if new_bodies.len() > 32 {
+        let new_entries: Vec<IndexedBody> = new_bodies
+            .iter()
+            .enumerate()
+            .map(|(i, b)| IndexedBody {
+                index: i,
+                envelope: AABB::from_corners(b.aabb_min, b.aabb_max),
+            })
+            .collect();
+        let new_rtree = RTree::bulk_load(new_entries);
+        for (i, bi) in new_bodies.iter().enumerate() {
+            let query_env = AABB::from_corners(
+                [bi.aabb_min[0] - pad, bi.aabb_min[1] - pad, bi.aabb_min[2] - pad],
+                [bi.aabb_max[0] + pad, bi.aabb_max[1] + pad, bi.aabb_max[2] + pad],
+            );
+            for cand in new_rtree.locate_in_envelope_intersecting(query_env) {
+                if cand.index > i {
+                    candidates.push(IncPair::NewVsNew(i, cand.index));
+                }
+            }
+        }
+    } else if new_bodies.len() > 1 {
+        for i in 0..new_bodies.len() {
+            for j in (i + 1)..new_bodies.len() {
+                if aabbs_within_pad(&new_bodies[i], &new_bodies[j], pad) {
+                    candidates.push(IncPair::NewVsNew(i, j));
+                }
+            }
+        }
+    }
+
+    // 3. Narrow-phase evaluation (parallel for larger batches, zero-overhead sequential for tiny spawns)
+    let excluded_joints_counter = AtomicUsize::new(0);
+    let eval = |pair: &IncPair| -> Option<ClashFinding> {
+        let (a, b) = match *pair {
+            IncPair::NewVsBase(ni, bi) => (&new_bodies[ni], &base_bodies[bi]),
+            IncPair::NewVsNew(i, j) => (&new_bodies[i], &new_bodies[j]),
+        };
+        check_pair_with_exclusions(cfg, &rules, a, b, &excluded_joints_counter)
+    };
+
+    let all_findings: Vec<ClashFinding> = if candidates.len() >= 16 {
+        candidates.par_iter().filter_map(eval).collect()
+    } else {
+        candidates.iter().filter_map(eval).collect()
+    };
+    let excluded_joints = excluded_joints_counter.load(Ordering::Relaxed);
+
+    // 4. Partition into errors vs warnings and assign deterministic IDs
+    let mut errors: Vec<ClashFinding> = Vec::new();
+    let mut warnings: Vec<ClashFinding> = Vec::new();
+    for f in all_findings {
+        if is_incremental_error(&f) {
+            errors.push(f);
+        } else {
+            warnings.push(f);
+        }
+    }
+    sort_findings_deterministic(&mut errors);
+    sort_findings_deterministic(&mut warnings);
+    for (idx, f) in errors.iter_mut().enumerate() {
+        f.id = format!("C-{:04}", idx + 1);
+    }
+    let err_len = errors.len();
+    for (idx, f) in warnings.iter_mut().enumerate() {
+        f.id = format!("C-{:04}", err_len + idx + 1);
+    }
+
+    let ok = errors.is_empty();
+    let status = if !errors.is_empty() {
+        "error"
+    } else if !warnings.is_empty() {
+        "warn"
+    } else {
+        "ok"
+    }
+    .to_string();
+    let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+
+    IncrementalClashReport {
+        ok,
+        status,
+        checked_new: new_bodies.len(),
+        base_bodies: base_bodies.len(),
+        errors,
+        warnings,
+        excluded_joints,
+        elapsed_ms,
+    }
+}
+
 fn severity_rank(s: &str) -> u8 {
-    match s {
-        "critical" => 3,
+    match s.to_ascii_lowercase().as_str() {
+        "critical" | "error" => 3,
         "major" => 2,
         _ => 1,
     }
@@ -2795,9 +3251,20 @@ fn cluster_findings(findings: &mut [ClashFinding], radius_mm: f64) -> Vec<ClashC
 
 pub fn print_clash_human(report: &ClashReport) {
     let s = &report.summary;
+    let joint_note = if s.excluded_joints > 0 {
+        format!(", {} joints excluded", s.excluded_joints)
+    } else {
+        String::new()
+    };
     println!(
-        "Clash Check [{}] ({:.2} ms): {} bodies, {} pairs -> {} clashes in {} clusters",
-        s.engine, s.elapsed_ms, s.bodies_checked, s.broad_phase_pairs, s.total_clashes, s.clusters
+        "Clash Check [{}] ({:.2} ms): {} bodies, {} pairs -> {} clashes in {} clusters{}",
+        s.engine,
+        s.elapsed_ms,
+        s.bodies_checked,
+        s.broad_phase_pairs,
+        s.total_clashes,
+        s.clusters,
+        joint_note
     );
     if !s.by_type.is_empty() {
         println!("  By type    : {:?}", s.by_type);
@@ -2829,6 +3296,51 @@ pub fn print_clash_human(report: &ClashReport) {
     }
     if report.clashes.len() > 20 {
         println!("  ... and {} more clashes (use --json, --html, or --bcf)", report.clashes.len() - 20);
+    }
+}
+
+pub fn print_incremental_clash_human(report: &IncrementalClashReport) {
+    println!(
+        "Incremental Clash [{}] ({:.2} ms): {} new vs {} base -> {} errors, {} warnings, {} joints excluded",
+        report.status.to_uppercase(),
+        report.elapsed_ms,
+        report.checked_new,
+        report.base_bodies,
+        report.errors.len(),
+        report.warnings.len(),
+        report.excluded_joints
+    );
+    let print_list = |label: &str, items: &[ClashFinding]| {
+        for f in items.iter().take(10) {
+            let metric = if f.clash_type == "clearance" {
+                format!("clearance={:.1}mm", f.clearance_mm.unwrap_or(0.0))
+            } else {
+                format!("pen={:.1}mm", f.penetration_mm)
+            };
+            println!(
+                "  [{} {} {}] {} ({}) <-> {} ({}) @ [{:.0}, {:.0}, {:.0}] ({})",
+                label,
+                f.id,
+                f.clash_type.to_uppercase(),
+                f.element_a.name,
+                f.element_a.kind,
+                f.element_b.name,
+                f.element_b.kind,
+                f.location_mm[0],
+                f.location_mm[1],
+                f.location_mm[2],
+                metric
+            );
+        }
+        if items.len() > 10 {
+            println!("  ... and {} more {} (use --json for full output)", items.len() - 10, label.to_lowercase());
+        }
+    };
+    if !report.errors.is_empty() {
+        print_list("ERR", &report.errors);
+    }
+    if !report.warnings.is_empty() {
+        print_list("WARN", &report.warnings);
     }
 }
 
@@ -2903,11 +3415,14 @@ mod tests {
                 source_set: "unit".into(),
                 link_name: String::new(),
                 host_id: None,
+                host_sync_key: None,
                 joined_ids: joined.into_iter().map(String::from).collect(),
                 mesh: bm.mesh,
                 aabb_min: bm.min,
                 aabb_max: bm.max,
                 centroid: bm.centroid,
+                axis_endpoints: None,
+                thickness_mm: 0.0,
             }
         };
 
@@ -2927,11 +3442,13 @@ mod tests {
             cluster_radius_mm: 1500.0,
             ignore_joined: true,
             ignore_hosted: true,
+            ignore_construction_joints: true,
             rules: vec![ClashRule {
                 name: "All + 50mm Clearance".into(),
                 mode: "all".into(),
                 tolerance_mm: 5.0,
                 clearance_mm: 50.0,
+                severity: None,
                 set_a: SetFilter::default(),
                 set_b: SetFilter::default(),
             }],
@@ -3405,5 +3922,448 @@ mod tests {
             c.element_a.sync_key,
             c.element_b.sync_key
         );
+    }
+
+    #[test]
+    fn corner_and_t_junction_walls_excluded_while_parallel_and_x_crossing_clash() {
+        // 1. L-corner + T-junction + hosted door -> MUST produce 0 clashes and excluded_joints >= 3
+        let ir_joints = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [
+                {
+                    "sync_key": "wall/south",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "thickness_mm": 200,
+                    "curve": {"type": "line", "start": [0, 0, 0], "end": [6000, 0, 0]},
+                    "height": 3000
+                },
+                {
+                    "sync_key": "wall/east",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "thickness_mm": 200,
+                    "curve": {"type": "line", "start": [6000, 0, 0], "end": [6000, 5000, 0]},
+                    "height": 3000
+                },
+                {
+                    "sync_key": "wall/partition_t",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "thickness_mm": 150,
+                    "curve": {"type": "line", "start": [3000, 0, 0], "end": [3000, 4000, 0]},
+                    "height": 3000
+                },
+                {
+                    "sync_key": "door/main",
+                    "kind": "door",
+                    "level": "Level 1",
+                    "host_sync_key": "wall/south",
+                    "location": [1500, 0, 0]
+                }
+            ]
+        });
+        let bodies_joints = bodies_from_ir(&ir_joints, "test");
+        let rep_default = run_clash_detection(&bodies_joints, &ClashMatrixConfig::default());
+        assert_eq!(
+            rep_default.clashes.len(),
+            0,
+            "L-corner, T-junction, and hosted door must produce 0 clashes, got {:?}",
+            rep_default.clashes
+        );
+        assert!(
+            rep_default.summary.excluded_joints >= 3,
+            "Expected >= 3 excluded construction joints (L-corner + T-junction + hosted door), got {}",
+            rep_default.summary.excluded_joints
+        );
+
+        // Turning ignore_construction_joints = false MUST report both wall corner & T-junction contacts
+        let cfg_no_exclusions = ClashMatrixConfig {
+            ignore_construction_joints: false,
+            ..ClashMatrixConfig::default()
+        };
+        let rep_raw = run_clash_detection(&bodies_joints, &cfg_no_exclusions);
+        assert!(
+            rep_raw.clashes.len() >= 2,
+            "Disabling ignore_construction_joints must report L-corner and T-junction contacts, got {:?}",
+            rep_raw.clashes
+        );
+        assert_eq!(rep_raw.summary.excluded_joints, 0);
+
+        // 2. Parallel overlapping walls MUST still report hard clash
+        let ir_parallel = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [
+                {
+                    "sync_key": "wall/par_a",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "thickness_mm": 200,
+                    "curve": {"type": "line", "start": [0, 0, 0], "end": [5000, 0, 0]},
+                    "height": 3000
+                },
+                {
+                    "sync_key": "wall/par_b",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "thickness_mm": 200,
+                    "curve": {"type": "line", "start": [0, 120, 0], "end": [5000, 120, 0]},
+                    "height": 3000
+                }
+            ]
+        });
+        let rep_par = run_clash_detection(&bodies_from_ir(&ir_parallel, "test"), &ClashMatrixConfig::default());
+        assert_eq!(
+            rep_par.clashes.len(),
+            1,
+            "Parallel overlapping walls must still clash, got {:?}",
+            rep_par.clashes
+        );
+        assert_eq!(rep_par.clashes[0].clash_type, "hard");
+
+        // 3. X-crossing walls (both endpoints extend well past both sides) MUST still report hard clash
+        let ir_x = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [
+                {
+                    "sync_key": "wall/x_h",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "thickness_mm": 200,
+                    "curve": {"type": "line", "start": [0, 2500, 0], "end": [5000, 2500, 0]},
+                    "height": 3000
+                },
+                {
+                    "sync_key": "wall/x_v",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "thickness_mm": 200,
+                    "curve": {"type": "line", "start": [2500, 0, 0], "end": [2500, 5000, 0]},
+                    "height": 3000
+                }
+            ]
+        });
+        let rep_x = run_clash_detection(&bodies_from_ir(&ir_x, "test"), &ClashMatrixConfig::default());
+        assert_eq!(
+            rep_x.clashes.len(),
+            1,
+            "X-crossing walls must report a hard clash, got {:?}",
+            rep_x.clashes
+        );
+        assert_eq!(rep_x.clashes[0].clash_type, "hard");
+        assert_eq!(rep_x.summary.excluded_joints, 0);
+    }
+
+    #[test]
+    fn beam_end_bearing_on_column_excluded_while_midspan_piercing_clashes() {
+        // 1. Beam spanning between two columns (bearing at both ends) + beam bearing on wall end -> 0 clashes
+        let ir_clean = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [
+                {
+                    "sync_key": "col/left",
+                    "kind": "column",
+                    "level": "Level 1",
+                    "base_point": [0, 0, 0],
+                    "height": 3000
+                },
+                {
+                    "sync_key": "col/right",
+                    "kind": "column",
+                    "level": "Level 1",
+                    "base_point": [6000, 0, 0],
+                    "height": 3000
+                },
+                {
+                    "sync_key": "beam/span",
+                    "kind": "beam",
+                    "level": "Level 1",
+                    "curve": {"type": "line", "start": [0, 0, 3000], "end": [6000, 0, 3000]}
+                },
+                {
+                    "sync_key": "wall/support",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "thickness_mm": 200,
+                    "curve": {"type": "line", "start": [12000, -2000, 0], "end": [12000, 2000, 0]},
+                    "height": 3000
+                },
+                {
+                    "sync_key": "beam/to_wall",
+                    "kind": "beam",
+                    "level": "Level 1",
+                    "curve": {"type": "line", "start": [6000, 0, 3000], "end": [12000, 0, 3000]}
+                }
+            ]
+        });
+        let bodies_clean = bodies_from_ir(&ir_clean, "test");
+        let rep_clean = run_clash_detection(&bodies_clean, &ClashMatrixConfig::default());
+        assert_eq!(
+            rep_clean.clashes.len(),
+            0,
+            "Beams bearing cleanly at column/wall ends must produce 0 clashes, got {:?}",
+            rep_clean.clashes
+        );
+        assert!(
+            rep_clean.summary.excluded_joints >= 3,
+            "Expected >= 3 excluded bearing joints, got {}",
+            rep_clean.summary.excluded_joints
+        );
+
+        // 2. Beam piercing midspan through a column AND a wall -> MUST produce 2 hard clashes
+        let ir_pierce = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [
+                {
+                    "sync_key": "col/mid",
+                    "kind": "column",
+                    "level": "Level 1",
+                    "base_point": [3000, 0, 0],
+                    "height": 3000
+                },
+                {
+                    "sync_key": "wall/mid",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "thickness_mm": 200,
+                    "curve": {"type": "line", "start": [6000, -2000, 0], "end": [6000, 2000, 0]},
+                    "height": 3000
+                },
+                {
+                    "sync_key": "beam/piercer",
+                    "kind": "beam",
+                    "level": "Level 1",
+                    "curve": {"type": "line", "start": [0, 0, 2000], "end": [9000, 0, 2000]}
+                }
+            ]
+        });
+        let bodies_pierce = bodies_from_ir(&ir_pierce, "test");
+        let rep_pierce = run_clash_detection(&bodies_pierce, &ClashMatrixConfig::default());
+        assert_eq!(
+            rep_pierce.clashes.len(),
+            2,
+            "Beam piercing midspan through column and wall must report 2 hard clashes, got {:?}",
+            rep_pierce.clashes
+        );
+        assert!(rep_pierce.clashes.iter().all(|c| c.clash_type == "hard"));
+    }
+
+    #[test]
+    fn incremental_clash_against_frozen_frame_catches_duplicate_and_piercing_fast() {
+        // Build a 200-element frozen structural frame:
+        // - 10x10 = 100 columns on a 6000 mm grid
+        // - 50 structural beams along X
+        // - 50 walls along Y
+        let mut base_elements = Vec::with_capacity(200);
+        for gx in 0..10 {
+            for gy in 0..10 {
+                base_elements.push(json!({
+                    "sync_key": format!("col/{}_{}", gx, gy),
+                    "kind": "column",
+                    "level": "Level 1",
+                    "base_point": [gx * 6000, gy * 6000, 0],
+                    "height": 3500
+                }));
+            }
+        }
+        for gx in 0..5 {
+            for gy in 0..10 {
+                let x0 = gx * 6000;
+                let x1 = (gx + 1) * 6000;
+                let y = gy * 6000;
+                base_elements.push(json!({
+                    "sync_key": format!("beam/x_{}_{}", gx, gy),
+                    "kind": "beam",
+                    "level": "Level 1",
+                    "curve": {"type": "line", "start": [x0, y, 3500], "end": [x1, y, 3500]}
+                }));
+            }
+        }
+        for gx in 5..10 {
+            for gy in 0..10 {
+                let x = gx * 6000;
+                let y0 = gy * 6000 + 300;
+                let y1 = gy * 6000 + 5700;
+                base_elements.push(json!({
+                    "sync_key": format!("wall/y_{}_{}", gx, gy),
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "thickness_mm": 200,
+                    "curve": {"type": "line", "start": [x, y0, 0], "end": [x, y1, 0]},
+                    "height": 3200
+                }));
+            }
+        }
+        let base_ir = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": base_elements
+        });
+        let base_bodies = bodies_from_ir(&base_ir, "base");
+        assert_eq!(base_bodies.len(), 200);
+        let cfg = ClashMatrixConfig::default();
+
+        // Case 1: 1 piercing beam straight through wall/y_5_0 at midspan -> error & fast
+        let piercing_ir = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [{
+                "sync_key": "beam/rogue_piercer",
+                "kind": "beam",
+                "level": "Level 1",
+                "curve": {"type": "line", "start": [28000, 3000, 2000], "end": [32000, 3000, 2000]}
+            }]
+        });
+        let piercing_bodies = bodies_from_ir(&piercing_ir, "candidate");
+        let rep_pierce = run_incremental_clash(&base_bodies, &piercing_bodies, &cfg);
+        assert!(!rep_pierce.ok);
+        assert_eq!(rep_pierce.status, "error");
+        assert_eq!(rep_pierce.checked_new, 1);
+        assert_eq!(rep_pierce.base_bodies, 200);
+        assert!(!rep_pierce.errors.is_empty(), "Expected piercing error, got {:?}", rep_pierce);
+        assert_eq!(rep_pierce.errors[0].clash_type, "hard");
+        assert!(
+            rep_pierce.elapsed_ms < 250.0,
+            "Incremental piercing check too slow: {} ms",
+            rep_pierce.elapsed_ms
+        );
+
+        // Case 2: 1 duplicate wall matching wall/y_5_0 -> error with duplicate finding
+        let dup_ir = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [{
+                "sync_key": "wall/dup_y_5_0",
+                "kind": "wall",
+                "level": "Level 1",
+                "thickness_mm": 200,
+                "curve": {"type": "line", "start": [30000, 300, 0], "end": [30000, 5700, 0]},
+                "height": 3200
+            }]
+        });
+        let dup_bodies = bodies_from_ir(&dup_ir, "candidate");
+        let rep_dup = run_incremental_clash(&base_bodies, &dup_bodies, &cfg);
+        assert!(!rep_dup.ok);
+        assert_eq!(rep_dup.status, "error");
+        assert!(
+            rep_dup.errors.iter().any(|e| e.clash_type == "duplicate"),
+            "Expected duplicate finding, got {:?}",
+            rep_dup.errors
+        );
+        assert!(rep_dup.elapsed_ms < 250.0);
+
+        // Case 3: 1 cleanly routed new beam spanning between existing columns col/5_0 and col/6_0
+        let clean_ir = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [{
+                "sync_key": "beam/clean_x_5_0",
+                "kind": "beam",
+                "level": "Level 1",
+                "curve": {"type": "line", "start": [30000, 0, 3500], "end": [36000, 0, 3500]}
+            }]
+        });
+        let clean_bodies = bodies_from_ir(&clean_ir, "candidate");
+        let rep_clean = run_incremental_clash(&base_bodies, &clean_bodies, &cfg);
+        assert!(
+            rep_clean.ok,
+            "Cleanly routed beam bearing on existing columns must pass, got {:?}",
+            rep_clean
+        );
+        assert_eq!(rep_clean.status, "ok");
+        assert!(rep_clean.errors.is_empty());
+        assert!(rep_clean.warnings.is_empty());
+        assert!(rep_clean.excluded_joints >= 2);
+        assert!(
+            rep_clean.elapsed_ms < 250.0,
+            "Incremental clean check too slow: {} ms",
+            rep_clean.elapsed_ms
+        );
+
+        // Case 4: Updating an existing element with the same sync_key must NOT clash with its old version
+        let update_ir = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [{
+                "sync_key": "wall/y_5_0",
+                "kind": "wall",
+                "level": "Level 1",
+                "thickness_mm": 220,
+                "curve": {"type": "line", "start": [30000, 300, 0], "end": [30000, 5700, 0]},
+                "height": 3200
+            }]
+        });
+        let update_bodies = bodies_from_ir(&update_ir, "candidate");
+        let rep_update = run_incremental_clash(&base_bodies, &update_bodies, &cfg);
+        assert!(
+            rep_update.ok,
+            "Updating existing sync_key must not clash with its previous version, got {:?}",
+            rep_update
+        );
+        assert_eq!(rep_update.status, "ok");
+        assert!(rep_update.errors.is_empty());
+
+        // Case 5: Minor grazing overlap (< 15 mm, > 5 mm tolerance) classifies as non-blocking "warn"
+        let graze_ir = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [{
+                "sync_key": "wall/graze_y_5_0",
+                "kind": "wall",
+                "level": "Level 1",
+                "thickness_mm": 200,
+                "curve": {"type": "line", "start": [30190, 300, 0], "end": [30190, 5700, 0]},
+                "height": 3200
+            }]
+        });
+        let graze_bodies = bodies_from_ir(&graze_ir, "candidate");
+        let rep_graze = run_incremental_clash(&base_bodies, &graze_bodies, &cfg);
+        assert!(rep_graze.ok, "Minor grazing (<15mm) must be warning only, got {:?}", rep_graze);
+        assert_eq!(rep_graze.status, "warn");
+        assert!(rep_graze.errors.is_empty());
+        assert_eq!(rep_graze.warnings.len(), 1);
+        assert!(rep_graze.warnings[0].penetration_mm < 15.0);
+
+        // Case 6: Two new candidate elements clashing with each other (New vs New)
+        let batch_clash_ir = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [
+                {
+                    "sync_key": "wall/new_a",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "thickness_mm": 200,
+                    "curve": {"type": "line", "start": [80000, 0, 0], "end": [85000, 0, 0]},
+                    "height": 3000
+                },
+                {
+                    "sync_key": "wall/new_b",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "thickness_mm": 200,
+                    "curve": {"type": "line", "start": [80000, 100, 0], "end": [85000, 100, 0]},
+                    "height": 3000
+                }
+            ]
+        });
+        let batch_bodies = bodies_from_ir(&batch_clash_ir, "candidate");
+        let rep_batch = run_incremental_clash(&base_bodies, &batch_bodies, &cfg);
+        assert!(!rep_batch.ok);
+        assert_eq!(rep_batch.status, "error");
+        assert_eq!(rep_batch.checked_new, 2);
+        assert_eq!(rep_batch.errors.len(), 1);
+
+        // Case 7: Verify IncrementalClashReport JSON round-trip (Serialize + Deserialize)
+        let serialized = serde_json::to_string(&rep_pierce).expect("serialize incremental report");
+        let roundtrip: IncrementalClashReport =
+            serde_json::from_str(&serialized).expect("deserialize incremental report");
+        assert_eq!(roundtrip.status, "error");
+        assert_eq!(roundtrip.errors.len(), rep_pierce.errors.len());
     }
 }
