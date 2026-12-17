@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -29,6 +30,29 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+
+_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _strip_outer_quotes(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in ('"', "'"):
+        return token[1:-1]
+    if token.startswith("-") and "=" in token:
+        flag, val = token.split("=", 1)
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            return f"{flag}={val[1:-1]}"
+    return token
+
+
+def _parse_cmd_template(cmd_template: str) -> list[str]:
+    if not cmd_template or not cmd_template.strip():
+        raise ValueError("Producer command template must not be empty.")
+    tokens = [_strip_outer_quotes(tok) for tok in shlex.split(cmd_template, posix=False)]
+    if not tokens or not tokens[0]:
+        raise ValueError("Producer command template parsed to an empty command.")
+    if _PLACEHOLDER_RE.search(tokens[0]):
+        raise ValueError("Executable token in --cmd must not contain dynamic parameter placeholders.")
+    return tokens
 
 
 def _default_params(schema: dict[str, Any]) -> dict[str, Any]:
@@ -131,6 +155,7 @@ class MicroUiContext:
     ) -> None:
         self.schema = schema
         self.cmd_template = cmd_template
+        self._cmd_tokens = _parse_cmd_template(cmd_template)
         self.revit_target = revit_target
         self.doc = doc
         self.apply_args = apply_args
@@ -148,17 +173,37 @@ class MicroUiContext:
         self.last_sync_keys: list[str] = []
         self._lock = threading.Lock()
 
+    def _render_producer_argv(self, params: dict[str, Any], params_file: Path) -> list[str]:
+        fmt_map: dict[str, Any] = dict(params)
+        fmt_map["params_file"] = str(params_file)
+
+        def _replace(match: re.Match[str]) -> str:
+            key = match.group(1)
+            if key not in fmt_map:
+                raise ValueError(f"Unknown parameter placeholder '{{{key}}}' in --cmd template.")
+            val = fmt_map[key]
+            if not isinstance(val, (str, int, float, bool)):
+                raise ValueError(f"Parameter '{key}' must be a scalar value when interpolated into --cmd.")
+            rendered_val = str(val)
+            if any(ch in rendered_val for ch in ("\x00", "\r", "\n")):
+                raise ValueError(f"Parameter '{key}' contains forbidden control characters.")
+            return rendered_val
+
+        exe = shutil.which(self._cmd_tokens[0]) or self._cmd_tokens[0]
+        argv = [exe]
+        for tok in self._cmd_tokens[1:]:
+            argv.append(_PLACEHOLDER_RE.sub(_replace, tok))
+        return argv
+
     def _run_producer(self, params: dict[str, Any]) -> tuple[dict[str, Any], float]:
         t0 = time.perf_counter()
         with tempfile.TemporaryDirectory(prefix="bimpipe_ui_") as tmp:
             pfile = Path(tmp) / "params.json"
             pfile.write_text(json.dumps(params, ensure_ascii=False, indent=2), encoding="utf-8")
-            fmt_map = {k: v for k, v in params.items()}
-            fmt_map["params_file"] = str(pfile)
-            rendered = self.cmd_template.format(**fmt_map)
+            argv = self._render_producer_argv(params, pfile)
             proc = subprocess.run(
-                rendered,
-                shell=True,
+                argv,
+                shell=False,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -687,7 +732,28 @@ def make_handler(ctx: MicroUiContext) -> type[BaseHTTPRequestHandler]:
             else:
                 self._send_json({"ok": False, "error": "Not found"}, status=404)
 
+        def _check_local_origin(self) -> tuple[bool, str]:
+            port = self.server.server_address[1]
+            allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+            host = (self.headers.get("Host") or "").strip().lower()
+            if host not in allowed_hosts:
+                return False, f"Invalid Host header: {host!r}"
+
+            origin = self.headers.get("Origin")
+            if origin is not None:
+                allowed_origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+                if origin.strip().lower() not in allowed_origins:
+                    return False, f"Cross-origin request rejected: {origin!r}"
+            return True, ""
+
         def do_POST(self) -> None:
+            ok_origin, reason = self._check_local_origin()
+            if not ok_origin:
+                self._send_json(
+                    {"ok": False, "error": {"code": "FORBIDDEN_ORIGIN", "message": reason}},
+                    status=HTTPStatus.FORBIDDEN,
+                )
+                return
             try:
                 body = self._read_body()
                 if self.path == "/api/preview":
@@ -719,11 +785,24 @@ def main() -> int:
     ap.add_argument("--doc", default=None, help="Optional --doc guard pattern for Revit safety")
     ap.add_argument("--apply-args", default="--fallback-types --prune", help="Extra flags passed to bimpipe plan/apply")
     ap.add_argument("--out", default="params.saved.json", help="Destination path for Save params.json")
-    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--host", default="127.0.0.1", help="Local loopback bind address (127.0.0.1 or localhost)")
     ap.add_argument("--port", type=int, default=0, help="HTTP port (0 = auto-pick free port)")
     ap.add_argument("--audit", action="store_true", help="Run bimpipe-audit on every slider update")
     ap.add_argument("--no-browser", action="store_true", help="Do not auto-open the system browser")
     args = ap.parse_args()
+
+    bind_host = args.host.strip().lower()
+    if bind_host not in ("127.0.0.1", "localhost"):
+        sys.stderr.write(
+            json.dumps({
+                "ok": False,
+                "error": {
+                    "code": "UNSAFE_BIND_HOST",
+                    "message": f"Refusing to bind non-loopback host {args.host!r}; use 127.0.0.1 or localhost.",
+                },
+            }) + "\n"
+        )
+        return 2
 
     schema = json.loads(Path(args.schema).read_text(encoding="utf-8"))
     ctx = MicroUiContext(
@@ -736,9 +815,9 @@ def main() -> int:
         run_audit=args.audit,
     )
 
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(ctx))
+    server = ThreadingHTTPServer((bind_host, args.port), make_handler(ctx))
     actual_port = server.server_address[1]
-    url = f"http://{args.host}:{actual_port}/"
+    url = f"http://{bind_host}:{actual_port}/"
     # Print compact machine-readable ready JSON line on stdout
     sys.stdout.write(json.dumps({"ok": True, "url": url, "port": actual_port, "out": str(ctx.out_path.resolve())}) + "\n")
     sys.stdout.flush()

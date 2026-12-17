@@ -38,7 +38,8 @@ namespace Bimpipe.RevitDaemon
             var sourceObj = JsonCodec.GetObject(ir, "source");
             var sourceId = JsonCodec.GetString(sourceObj, "id", string.Empty) ?? string.Empty;
 
-            var tracked = ElementTracker.ScanTrackedElements(doc);
+            var planWarnings = new List<Dictionary<string, object>>();
+            var tracked = ElementTracker.ScanTrackedElements(doc, planWarnings);
             var existingLevels = new HashSet<string>(
                 new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>().Select(l => l.Name),
                 StringComparer.OrdinalIgnoreCase);
@@ -68,7 +69,7 @@ namespace Bimpipe.RevitDaemon
             {
                 var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
                 var kind = (JsonCodec.GetString(el, "kind", string.Empty) ?? string.Empty).ToLowerInvariant();
-                var newHash = ElementTracker.GetOrComputeContentHash(el);
+                var hashes = ElementTracker.ComputeHashes(el, includeAnnotationWriteParams: true);
                 seenKeys.Add(syncKey);
 
                 // Preflight level/type checks
@@ -97,22 +98,57 @@ namespace Bimpipe.RevitDaemon
 
                 string action;
                 long? existingId = null;
-                if (!tracked.TryGetValue(syncKey, out var rec))
+                if (!tracked.TryGetValue(syncKey, out var rec) || rec.Element == null)
                 {
                     action = "create";
                     createCount++;
                 }
-                else if (string.Equals(rec.ContentHash, newHash, StringComparison.OrdinalIgnoreCase))
-                {
-                    action = "noop";
-                    existingId = rec.ElementId;
-                    noopCount++;
-                }
                 else
                 {
-                    action = "update";
                     existingId = rec.ElementId;
-                    updateCount++;
+                    var stored = ElementTracker.ParseStoredHash(rec.ContentHash);
+                    if (stored.IsV2)
+                    {
+                        if (string.Equals(stored.GeometryHash, hashes.GeometryHash, StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (string.Equals(stored.MetaHash, hashes.MetaHash, StringComparison.OrdinalIgnoreCase))
+                            {
+                                action = "noop";
+                                noopCount++;
+                            }
+                            else
+                            {
+                                action = "update_params";
+                                updateCount++;
+                            }
+                        }
+                        else
+                        {
+                            action = "update";
+                            updateCount++;
+                        }
+                    }
+                    else
+                    {
+                        if (string.Equals(stored.FullHash, hashes.FullHash, StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (ElementTracker.HasWriteParameters(el))
+                            {
+                                action = "update_params";
+                                updateCount++;
+                            }
+                            else
+                            {
+                                action = "noop";
+                                noopCount++;
+                            }
+                        }
+                        else
+                        {
+                            action = "update";
+                            updateCount++;
+                        }
+                    }
                 }
 
                 changes.Add(new Dictionary<string, object>(StringComparer.Ordinal)
@@ -121,7 +157,7 @@ namespace Bimpipe.RevitDaemon
                     ["kind"] = kind,
                     ["action"] = action,
                     ["element_id"] = existingId,
-                    ["content_hash"] = newHash
+                    ["content_hash"] = hashes.FullHash
                 });
             }
 
@@ -160,6 +196,7 @@ namespace Bimpipe.RevitDaemon
                 },
                 ["missing_levels"] = missingLevels,
                 ["missing_types"] = missingTypes,
+                ["warnings"] = planWarnings,
                 ["changes"] = changes
             };
         }
@@ -179,7 +216,7 @@ namespace Bimpipe.RevitDaemon
             var sourceId = JsonCodec.GetString(sourceObj, "id", "default") ?? "default";
 
             var ctx = new CoordContext(doc, ir);
-            var tracked = ElementTracker.ScanTrackedElements(doc);
+            var tracked = ElementTracker.ScanTrackedElements(doc, warnings);
             var builder = new BimBuilder(doc, ctx, fallbackTypes, baseDir, tracked, warnings);
 
             var results = new List<object>();
@@ -192,12 +229,32 @@ namespace Bimpipe.RevitDaemon
                 {
                     var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
                     var kind = (JsonCodec.GetString(el, "kind", string.Empty) ?? string.Empty).ToLowerInvariant();
-                    var newHash = ElementTracker.GetOrComputeContentHash(el);
+                    var hashes = ElementTracker.ComputeHashes(el, includeAnnotationWriteParams: applyAnnotations);
                     seenKeys.Add(syncKey);
 
                     tracked.TryGetValue(syncKey, out var existing);
+                    var stored = existing != null ? ElementTracker.ParseStoredHash(existing.ContentHash) : null;
+                    bool colorsRequested = applyColors && ElementTracker.HasAnnotationColors(el);
 
-                    if (existing != null && string.Equals(existing.ContentHash, newHash, StringComparison.OrdinalIgnoreCase))
+                    // Case A — True No-Op
+                    bool isNoop = false;
+                    if (existing != null && existing.Element != null && stored != null)
+                    {
+                        if (stored.IsV2)
+                        {
+                            isNoop = string.Equals(stored.GeometryHash, hashes.GeometryHash, StringComparison.OrdinalIgnoreCase)
+                                && string.Equals(stored.MetaHash, hashes.MetaHash, StringComparison.OrdinalIgnoreCase)
+                                && !colorsRequested;
+                        }
+                        else
+                        {
+                            isNoop = string.Equals(stored.FullHash, hashes.FullHash, StringComparison.OrdinalIgnoreCase)
+                                && !(applyAnnotations && ElementTracker.HasWriteParameters(el))
+                                && !colorsRequested;
+                        }
+                    }
+
+                    if (isNoop)
                     {
                         skipped++;
                         results.Add(new Dictionary<string, object>(StringComparer.Ordinal)
@@ -213,8 +270,35 @@ namespace Bimpipe.RevitDaemon
 
                     try
                     {
+                        // Case B — Params / Annotations / Colors Only In-Place Update (NO Geometry Rebuild!)
+                        bool isParamsOnlyUpdate = existing != null
+                            && existing.Element != null
+                            && stored != null
+                            && ((stored.IsV2 && string.Equals(stored.GeometryHash, hashes.GeometryHash, StringComparison.OrdinalIgnoreCase))
+                                || (!stored.IsV2 && string.Equals(stored.FullHash, hashes.FullHash, StringComparison.OrdinalIgnoreCase)));
+
+                        if (isParamsOnlyUpdate)
+                        {
+                            builder.ApplyParametersAndAnnotations(existing.Element, el, applyAnnotations, applyColors);
+                            ElementTracker.Write(existing.Element, syncKey, sourceId, hashes.Encoded);
+                            existing.ContentHash = hashes.Encoded;
+                            updated++;
+
+                            results.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["sync_key"] = syncKey,
+                                ["kind"] = kind,
+                                ["action"] = "updated_params_only",
+                                ["element_id"] = existing.ElementId,
+                                ["unique_id"] = existing.UniqueId,
+                                ["used_mesh_fallback"] = false
+                            });
+                            continue;
+                        }
+
+                        // Case C — Create or Full Upsert
                         var itemRes = builder.Upsert(el, existing, applyAnnotations, applyColors);
-                        ElementTracker.Write(itemRes.Element, syncKey, sourceId, newHash);
+                        ElementTracker.Write(itemRes.Element, syncKey, sourceId, hashes.Encoded);
 
                         if (itemRes.Action == "created") created++;
                         else if (itemRes.Action == "updated_in_place") updated++;

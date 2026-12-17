@@ -7,6 +7,24 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 const EXCLUDED_HASH_KEYS: &[&str] = &["revit", "layer", "extensions", "annotations", "content_hash"];
+#[allow(dead_code)]
+const EXCLUDED_GEOM_HASH_KEYS: &[&str] = &[
+    "revit",
+    "layer",
+    "extensions",
+    "annotations",
+    "content_hash",
+    "parameters",
+];
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitHashes {
+    pub full_hash: String,
+    pub geometry_hash: String,
+    pub meta_hash: String,
+    pub encoded: String,
+}
 
 pub struct LoadedIr {
     pub doc: Value,
@@ -356,26 +374,80 @@ fn validate_curve_loop(path: &str, sync_key: &str, segs: &[Value], to_mm: f64) -
     Ok(())
 }
 
-/// Computes canonical SHA-256 matching ElementTracker.cs and schema/unix-contract.md.
-pub fn compute_canonical_hash(element: &Map<String, Value>) -> String {
-    let mut out = String::with_capacity(512);
-    write_canonical_map(element, &mut out, true);
+fn sha256_hex(input: &str) -> String {
+    use std::fmt::Write;
     let mut hasher = Sha256::new();
-    hasher.update(out.as_bytes());
+    hasher.update(input.as_bytes());
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);
     for b in digest {
-        use std::fmt::Write;
         let _ = write!(&mut hex, "{:02x}", b);
     }
     hex
 }
 
-fn write_canonical_map(map: &Map<String, Value>, out: &mut String, exclude_top_level: bool) {
+/// Computes canonical SHA-256 matching ElementTracker.cs and schema/unix-contract.md.
+pub fn compute_canonical_hash(element: &Map<String, Value>) -> String {
+    let mut out = String::with_capacity(512);
+    write_canonical_map(element, &mut out, EXCLUDED_HASH_KEYS);
+    sha256_hex(&out)
+}
+
+/// Computes split canonical hashes matching ElementTracker.ComputeHashes in revit-daemon/ElementTracker.cs:
+/// - `full_hash` (64-char hex): all non-excluded fields (excluding annotations)
+/// - `geometry_hash` (32-char hex): geometry/structural/type fields (excluding parameters and annotations)
+/// - `meta_hash` (32-char hex): parameters + annotations[].write_parameters in order
+/// - `encoded`: "v2:<full64>:<geom32>:<meta32>"
+#[allow(dead_code)]
+pub fn compute_split_hashes(element: &Map<String, Value>) -> SplitHashes {
+    let full_hash = compute_canonical_hash(element);
+
+    let mut geom_out = String::with_capacity(512);
+    write_canonical_map(element, &mut geom_out, EXCLUDED_GEOM_HASH_KEYS);
+    let geometry_hash = sha256_hex(&geom_out)[..32].to_string();
+
+    let params = element
+        .get("parameters")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut write_params = Vec::new();
+    if let Some(anns) = element.get("annotations").and_then(Value::as_array) {
+        for ann in anns {
+            if let Some(wp) = ann
+                .as_object()
+                .and_then(|o| o.get("write_parameters"))
+                .and_then(Value::as_object)
+                .filter(|wp| !wp.is_empty())
+            {
+                write_params.push(Value::Object(wp.clone()));
+            }
+        }
+    }
+
+    let mut meta_map = Map::new();
+    meta_map.insert("parameters".to_string(), Value::Object(params));
+    meta_map.insert("write_parameters".to_string(), Value::Array(write_params));
+
+    let mut meta_out = String::with_capacity(256);
+    write_canonical_map(&meta_map, &mut meta_out, &[]);
+    let meta_hash = sha256_hex(&meta_out)[..32].to_string();
+
+    let encoded = format!("v2:{}:{}:{}", full_hash, geometry_hash, meta_hash);
+    SplitHashes {
+        full_hash,
+        geometry_hash,
+        meta_hash,
+        encoded,
+    }
+}
+
+fn write_canonical_map(map: &Map<String, Value>, out: &mut String, excluded_keys: &[&str]) {
     out.push('{');
     let mut keys: Vec<&String> = map
         .keys()
-        .filter(|k| !exclude_top_level || !EXCLUDED_HASH_KEYS.contains(&k.as_str()))
+        .filter(|k| !excluded_keys.contains(&k.as_str()))
         .collect();
     keys.sort();
 
@@ -424,7 +496,7 @@ fn write_canonical_value(val: &Value, out: &mut String) {
             }
             out.push(']');
         }
-        Value::Object(m) => write_canonical_map(m, out, false),
+        Value::Object(m) => write_canonical_map(m, out, &[]),
     }
 }
 
@@ -505,5 +577,132 @@ mod tests {
         let err2 = validate_and_enrich_ir(&mut open).expect_err("should catch UNCLOSED_LOOP");
         assert_eq!(err2.code, "UNCLOSED_LOOP");
         assert!(err2.context.as_ref().unwrap()["gap_mm"].as_f64().unwrap() > 100.0);
+    }
+
+    #[test]
+    fn canonical_hash_matches_cross_language_golden_vector() {
+        // Golden vector mirrored verbatim in tests/validate_schema.py and aligned with ElementTracker.cs.
+        let golden = json!({
+            "sync_key": "wall/golden_01",
+            "kind": "wall",
+            "name": "Стена наружная 200мм",
+            "height": 3600.0,
+            "base_offset": -0.0,
+            "top_offset": -0.00001,
+            "curve": {
+                "type": "line",
+                "start": [0.0, 1.00005, 0.0],
+                "end": [6000.0, -1.00005, 0.0]
+            },
+            "parameters": {
+                "Mark": "W-01",
+                "МССК": "01.02.03"
+            },
+            "layer": "A-WALL-IGNORED",
+            "revit": { "element_id": 99999 },
+            "extensions": { "custom": true },
+            "annotations": [
+                {
+                    "filter": "bimpipe-struct",
+                    "domain": "structural",
+                    "status": "warn",
+                    "color_rgb": [255, 165, 0],
+                    "write_parameters": { "Comments": "Проверка прогиба: 1.0001" }
+                }
+            ]
+        });
+
+        let split = compute_split_hashes(golden.as_object().unwrap());
+        assert_eq!(
+            split.full_hash,
+            "334d9c823dd1c09915414176bc1a852be3a7e4447b5562d9df83a5f674f47175"
+        );
+        assert_eq!(split.geometry_hash, "81895b3d457a288557f397eee696aa43");
+        assert_eq!(split.meta_hash, "c5fd4693c37d223fd7075cb9287eb4a4");
+        assert_eq!(
+            split.encoded,
+            "v2:334d9c823dd1c09915414176bc1a852be3a7e4447b5562d9df83a5f674f47175:81895b3d457a288557f397eee696aa43:c5fd4693c37d223fd7075cb9287eb4a4"
+        );
+
+        // Equivalent pre-normalized values (integer 3600, 0, rounded 1.0001 / -1.0001) must match identically.
+        let normalized_equiv = json!({
+            "kind": "wall",
+            "sync_key": "wall/golden_01",
+            "name": "Стена наружная 200мм",
+            "height": 3600,
+            "base_offset": 0,
+            "top_offset": 0,
+            "curve": {
+                "end": [6000, -1.0001, 0],
+                "start": [0, 1.0001, 0],
+                "type": "line"
+            },
+            "parameters": {
+                "МССК": "01.02.03",
+                "Mark": "W-01"
+            }
+        });
+        let equiv_split = compute_split_hashes(normalized_equiv.as_object().unwrap());
+        assert_eq!(equiv_split.full_hash, split.full_hash);
+        assert_eq!(equiv_split.geometry_hash, split.geometry_hash);
+        // annotations[].write_parameters changed -> meta_hash differs while geometry_hash stays stable!
+        assert_ne!(equiv_split.meta_hash, split.meta_hash);
+    }
+
+    #[test]
+    fn split_hashes_isolate_geometry_from_params_and_annotation_write_params() {
+        let base = json!({
+            "sync_key": "slab/L02",
+            "kind": "floor",
+            "level": "L02",
+            "boundary": [
+                { "type": "line", "start": [0, 0, 0], "end": [5000, 0, 0] },
+                { "type": "line", "start": [5000, 0, 0], "end": [5000, 4000, 0] },
+                { "type": "line", "start": [5000, 4000, 0], "end": [0, 4000, 0] },
+                { "type": "line", "start": [0, 4000, 0], "end": [0, 0, 0] }
+            ],
+            "parameters": { "Mark": "S-01" }
+        });
+        let h_base = compute_split_hashes(base.as_object().unwrap());
+
+        // Adding annotation without write_parameters leaves all hashes unchanged.
+        let mut with_info_ann = base.clone();
+        with_info_ann["annotations"] = json!([{
+            "filter": "bimpipe-insolation",
+            "domain": "insolation",
+            "status": "ok",
+            "color_rgb": [0, 200, 0]
+        }]);
+        let h_info = compute_split_hashes(with_info_ann.as_object().unwrap());
+        assert_eq!(h_info, h_base);
+
+        // Adding write_parameters changes meta_hash only; geometry_hash and full_hash remain unchanged.
+        let mut with_wp = base.clone();
+        with_wp["annotations"] = json!([{
+            "filter": "bimpipe-agr",
+            "domain": "agr",
+            "status": "ok",
+            "write_parameters": { "Comments": "АГР ОК" }
+        }]);
+        let h_wp = compute_split_hashes(with_wp.as_object().unwrap());
+        assert_eq!(h_wp.geometry_hash, h_base.geometry_hash);
+        assert_eq!(h_wp.full_hash, h_base.full_hash);
+        assert_ne!(h_wp.meta_hash, h_base.meta_hash);
+
+        // Changing parameters changes meta_hash and full_hash, keeping geometry_hash stable.
+        let mut with_param = base.clone();
+        with_param["parameters"]["Mark"] = json!("S-02");
+        let h_param = compute_split_hashes(with_param.as_object().unwrap());
+        assert_eq!(h_param.geometry_hash, h_base.geometry_hash);
+        assert_ne!(h_param.meta_hash, h_base.meta_hash);
+        assert_ne!(h_param.full_hash, h_base.full_hash);
+
+        // Changing geometry changes geometry_hash and full_hash, keeping meta_hash stable.
+        let mut with_geom = base.clone();
+        with_geom["boundary"][0]["end"] = json!([6000, 0, 0]);
+        let h_geom = compute_split_hashes(with_geom.as_object().unwrap());
+        assert_ne!(h_geom.geometry_hash, h_base.geometry_hash);
+        assert_eq!(h_geom.meta_hash, h_base.meta_hash);
+        assert_ne!(h_geom.full_hash, h_base.full_hash);
     }
 }

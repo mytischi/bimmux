@@ -115,7 +115,13 @@ For desktop GUI export or Excel-free native `XLSX`/`MD` schedules, write an open
 
 ## 5. MCP Wrapper (`bimpipe-mcp`)
 
-For MCP-only hosts without shell access, run the thin stdio MCP server `bimpipe-mcp` (wraps the exact same `bimpipe` CLI commands: `targets`, `pull`, `plan`, `apply`, `capture`, `clash`, `export`, `guard`). Prefer direct CLI pipes whenever shell execution is available.
+For MCP-only hosts without shell access, run the thin stdio MCP server `bimpipe-mcp`, which exposes 4 compact tools without pushing raw geometry arrays through LLM context:
+- `bimpipe_status` — `bimpipe doctor` + recent error logs (`bimpipe logs --errors`) in one call
+- `bimpipe_sync` — `bimpipe plan` / `bimpipe apply` from an on-disk IR file (`ir_path`) or direct producer command (`producer_cmd`, executed with `shell=False`, no shell operators)
+- `bimpipe_inspect` — `bimpipe-audit`, 6-view Set-of-Mark `bimpipe-inspect`, or native Revit `bimpipe capture`
+- `bimpipe_export` — read-only-safe batch `bimpipe export` (`list`, `plan`, `run`)
+
+For other operations (`pull`, `clash`, `guard`, `up`, or shell pipelines), prefer direct CLI pipes whenever shell execution is available.
 
 ---
 

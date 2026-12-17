@@ -426,34 +426,1381 @@ fn axis_box(min: [f64; 3], max: [f64; 3]) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
     (verts, idx)
 }
 
-fn extruded_polygon_prism(pts_xy: &[[f64; 2]], z0: f64, z1: f64) -> Option<RawMesh> {
-    let n = pts_xy.len();
+// ---------------------------------------------------------------------------
+// 2D Ear-Clipping Triangulation with Holes (David Eberly Bridge-Cutting)
+// ---------------------------------------------------------------------------
+
+const POLY_DEDUP_EPS: f64 = 1e-4; // mm
+const POLY_DEDUP_EPS_SQ: f64 = POLY_DEDUP_EPS * POLY_DEDUP_EPS;
+
+fn cross2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn dist_sq_2d(a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    dx * dx + dy * dy
+}
+
+fn signed_area_2d(ring: &[[f64; 2]]) -> f64 {
+    let n = ring.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let o = ring[0];
+    let mut sum = 0.0;
+    for (i, &a) in ring.iter().enumerate() {
+        let b = ring[(i + 1) % n];
+        sum += (a[0] - o[0]) * (b[1] - o[1]) - (b[0] - o[0]) * (a[1] - o[1]);
+    }
+    0.5 * sum
+}
+
+fn clean_ring_2d(pts: &[[f64; 2]], want_ccw: bool) -> Vec<[f64; 2]> {
+    let mut ring: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        if !p[0].is_finite() || !p[1].is_finite() {
+            continue;
+        }
+        if ring
+            .last()
+            .is_some_and(|&last| dist_sq_2d(last, p) < POLY_DEDUP_EPS_SQ)
+        {
+            continue;
+        }
+        ring.push(p);
+    }
+    while ring.len() >= 2
+        && ring
+            .last()
+            .is_some_and(|&last| dist_sq_2d(ring[0], last) < POLY_DEDUP_EPS_SQ)
+    {
+        ring.pop();
+    }
+    if ring.len() < 3 {
+        return Vec::new();
+    }
+
+    // Iteratively drop degenerate / collinear vertices (redundant midpoints & zero-width spikes)
+    loop {
+        let n = ring.len();
+        if n < 3 {
+            return Vec::new();
+        }
+        let mut drop_idx: Option<usize> = None;
+        for (i, &curr) in ring.iter().enumerate() {
+            let prev = ring[(i + n - 1) % n];
+            let next = ring[(i + 1) % n];
+            let d1 = dist_sq_2d(prev, curr);
+            let d2 = dist_sq_2d(curr, next);
+            if d1 < POLY_DEDUP_EPS_SQ || d2 < POLY_DEDUP_EPS_SQ {
+                drop_idx = Some(i);
+                break;
+            }
+            let cr = cross2d(prev, curr, next).abs();
+            let scale = (d1 * d2).sqrt();
+            if cr <= 1e-7 * scale.max(1.0) {
+                drop_idx = Some(i);
+                break;
+            }
+        }
+        if let Some(idx) = drop_idx {
+            ring.remove(idx);
+        } else {
+            break;
+        }
+    }
+
+    let area = signed_area_2d(&ring);
+    if area.abs() < 1e-4 {
+        return Vec::new();
+    }
+    if (area > 0.0) != want_ccw {
+        ring.reverse();
+    }
+    ring
+}
+
+fn point_in_polygon_2d(pt: [f64; 2], ring: &[[f64; 2]]) -> bool {
+    let n = ring.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    for (i, &a) in ring.iter().enumerate() {
+        let b = ring[(i + 1) % n];
+        if (a[1] > pt[1]) != (b[1] > pt[1]) {
+            let x_inter = a[0] + (pt[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            if pt[0] < x_inter {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn point_in_triangle_inclusive(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
+    let orient = cross2d(a, b, c);
+    if orient.abs() < 1e-12 {
+        return false;
+    }
+    let (b, c) = if orient < 0.0 { (c, b) } else { (b, c) };
+    cross2d(a, b, p) >= -1e-9 && cross2d(b, c, p) >= -1e-9 && cross2d(c, a, p) >= -1e-9
+}
+
+fn in_interior_cone(prev: [f64; 2], curr: [f64; 2], next: [f64; 2], target: [f64; 2]) -> bool {
+    let ux = prev[0] - curr[0];
+    let uy = prev[1] - curr[1];
+    let wx = next[0] - curr[0];
+    let wy = next[1] - curr[1];
+    let dx = target[0] - curr[0];
+    let dy = target[1] - curr[1];
+
+    let w_cross_u = wx * uy - wy * ux;
+    let w_cross_d = wx * dy - wy * dx;
+    let d_cross_u = dx * uy - dy * ux;
+
+    if w_cross_u > 1e-12 {
+        // Convex corner: target lies inside CCW sector from w (next-curr) to u (prev-curr)
+        w_cross_d >= -1e-9 && d_cross_u >= -1e-9
+    } else if w_cross_u < -1e-12 {
+        // Reflex corner: target lies outside the exterior wedge
+        w_cross_d >= -1e-9 || d_cross_u >= -1e-9
+    } else {
+        // Straight (180 deg) or slit (360 deg)
+        let w_dot_u = wx * ux + wy * uy;
+        if w_dot_u <= 0.0 {
+            w_cross_d >= -1e-9
+        } else {
+            true
+        }
+    }
+}
+
+fn poly_cone_contains(pts: &[[f64; 2]], poly: &[usize], pos: usize, target: [f64; 2]) -> bool {
+    let n = poly.len();
+    let prev = pts[poly[(pos + n - 1) % n]];
+    let curr = pts[poly[pos]];
+    let next = pts[poly[(pos + 1) % n]];
+    in_interior_cone(prev, curr, next, target)
+}
+
+fn select_cone_occurrence(
+    pts: &[[f64; 2]],
+    poly: &[usize],
+    v_idx: usize,
+    fallback_pos: usize,
+    target: [f64; 2],
+) -> usize {
+    if poly_cone_contains(pts, poly, fallback_pos, target) {
+        return fallback_pos;
+    }
+    for (pos, &vk) in poly.iter().enumerate() {
+        if vk == v_idx && poly_cone_contains(pts, poly, pos, target) {
+            return pos;
+        }
+    }
+    fallback_pos
+}
+
+/// Find the mutually visible vertex position in `poly` for hole rightmost vertex `m_idx`
+/// using David Eberly's `+X` raycast + reflex-angle triangle test.
+fn find_bridge_vertex(pts: &[[f64; 2]], poly: &[usize], m_idx: usize) -> Option<usize> {
+    let n = poly.len();
     if n < 3 {
         return None;
     }
-    let (zb, zt) = if z0 <= z1 { (z0, z1) } else { (z1, z0) };
-    let mut verts = Vec::with_capacity(n * 2);
-    for p in pts_xy {
-        verts.push([p[0], p[1], zb]);
+    let m = pts[m_idx];
+    let eps_y = 1e-9;
+
+    // 1. Cast +X ray from M against all strictly upward edges (interior lies to -X of upward edge)
+    let mut best_ix = f64::INFINITY;
+    let mut best_edge: Option<usize> = None;
+    let mut best_exact_pos: Option<usize> = None;
+
+    for (e, &vi) in poly.iter().enumerate() {
+        let e_next = (e + 1) % n;
+        let vj = poly[e_next];
+        let a = pts[vi];
+        let b = pts[vj];
+
+        if a[1] <= m[1] + eps_y && b[1] >= m[1] - eps_y && (b[1] - a[1]) > 1e-9 {
+            let t = ((m[1] - a[1]) / (b[1] - a[1])).clamp(0.0, 1.0);
+            let ix = a[0] + t * (b[0] - a[0]);
+            if ix < m[0] - 1e-9 {
+                continue;
+            }
+            let exact_pos = if t <= 1e-7 || dist_sq_2d([ix, m[1]], a) < 1e-10 {
+                Some(e)
+            } else if t >= 1.0 - 1e-7 || dist_sq_2d([ix, m[1]], b) < 1e-10 {
+                Some(e_next)
+            } else {
+                None
+            };
+
+            let is_better = if ix < best_ix - 1e-9 {
+                true
+            } else if (ix - best_ix).abs() <= 1e-9 {
+                match (best_exact_pos, exact_pos) {
+                    (None, Some(_)) => true,
+                    (Some(old_p), Some(new_p)) => {
+                        !poly_cone_contains(pts, poly, old_p, m)
+                            && poly_cone_contains(pts, poly, new_p, m)
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+
+            if is_better {
+                best_ix = ix;
+                best_edge = Some(e);
+                best_exact_pos = exact_pos;
+            }
+        }
     }
-    for p in pts_xy {
-        verts.push([p[0], p[1], zt]);
+
+    let edge = best_edge?;
+
+    // 2. If ray hit a vertex directly, bridge straight to it
+    if let Some(exact_pos) = best_exact_pos {
+        return Some(select_cone_occurrence(pts, poly, poly[exact_pos], exact_pos, m));
     }
-    let mut idx = Vec::new();
-    // Ear-fan triangulation for top & bottom (works cleanly for convex and mild architectural footprints)
-    let nu = n as u32;
-    for i in 1..(n - 1) {
-        let iu = i as u32;
-        idx.push([0, iu + 1, iu]); // bottom
-        idx.push([nu, nu + iu, nu + iu + 1]); // top
+
+    // 3. Otherwise pick edge endpoint P with max X (tie-break closer in Y)
+    let edge_next = (edge + 1) % n;
+    let a = pts[poly[edge]];
+    let b = pts[poly[edge_next]];
+    let p_pos = if (a[0] - b[0]).abs() > 1e-9 {
+        if a[0] > b[0] {
+            edge
+        } else {
+            edge_next
+        }
+    } else if (b[1] - m[1]).abs() <= (a[1] - m[1]).abs() {
+        edge_next
+    } else {
+        edge
+    };
+    let p_idx = poly[p_pos];
+    let p = pts[p_idx];
+    let inter = [best_ix, m[1]];
+
+    // 4. Check reflex (or collinear) vertices of `poly` inside triangle (M, I, P);
+    //    choose the one minimizing angle from +X ray (tie-break closest to M).
+    let mut best_reflex: Option<(usize, f64, f64)> = None;
+    for (k, &vk) in poly.iter().enumerate() {
+        if vk == p_idx || vk == m_idx {
+            continue;
+        }
+        let prev_pt = pts[poly[(k + n - 1) % n]];
+        let curr_pt = pts[vk];
+        let next_pt = pts[poly[(k + 1) % n]];
+        if cross2d(prev_pt, curr_pt, next_pt) > 1e-9 {
+            continue;
+        }
+        if !in_interior_cone(prev_pt, curr_pt, next_pt, m) {
+            continue;
+        }
+        if !point_in_triangle_inclusive(curr_pt, m, inter, p) {
+            continue;
+        }
+        let dx = (curr_pt[0] - m[0]).max(0.0);
+        let dy = (curr_pt[1] - m[1]).abs();
+        let angle = dy.atan2(dx);
+        let d2 = dist_sq_2d(m, curr_pt);
+        let better = match best_reflex {
+            None => true,
+            Some((_, best_ang, best_d2)) => {
+                angle < best_ang - 1e-9 || ((angle - best_ang).abs() <= 1e-9 && d2 < best_d2)
+            }
+        };
+        if better {
+            best_reflex = Some((k, angle, d2));
+        }
+    }
+
+    if let Some((rk, _, _)) = best_reflex {
+        Some(rk)
+    } else {
+        Some(select_cone_occurrence(pts, poly, p_idx, p_pos, m))
+    }
+}
+
+fn collapse_degenerate_vertices(poly: &mut Vec<usize>, pts: &[[f64; 2]]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
     }
     for i in 0..n {
+        let prev = (i + n - 1) % n;
+        let next = (i + 1) % n;
+        if poly[i] == poly[next] || dist_sq_2d(pts[poly[i]], pts[poly[next]]) < 1e-10 {
+            poly.remove(next);
+            return true;
+        }
+        if poly[prev] == poly[next] || dist_sq_2d(pts[poly[prev]], pts[poly[next]]) < 1e-10 {
+            poly.remove(i);
+            return true;
+        }
+    }
+    false
+}
+
+fn is_valid_ear(
+    pts: &[[f64; 2]],
+    poly: &[usize],
+    i: usize,
+    min_cross: f64,
+    inclusive_boundary: bool,
+) -> bool {
+    let n = poly.len();
+    let i_prev = poly[(i + n - 1) % n];
+    let i_curr = poly[i];
+    let i_next = poly[(i + 1) % n];
+    if i_prev == i_curr || i_curr == i_next || i_prev == i_next {
+        return false;
+    }
+    let a = pts[i_prev];
+    let b = pts[i_curr];
+    let c = pts[i_next];
+    if cross2d(a, b, c) <= min_cross {
+        return false;
+    }
+
+    for &vk in poly {
+        if vk == i_prev || vk == i_curr || vk == i_next {
+            continue;
+        }
+        let p = pts[vk];
+        // Ignore coincident bridge endpoints cleanly
+        if dist_sq_2d(p, a) < 1e-10 || dist_sq_2d(p, b) < 1e-10 || dist_sq_2d(p, c) < 1e-10 {
+            continue;
+        }
+        let c1 = cross2d(a, b, p);
+        let c2 = cross2d(b, c, p);
+        let c3 = cross2d(c, a, p);
+        let inside = if inclusive_boundary {
+            c1 >= -1e-9 && c2 >= -1e-9 && c3 >= -1e-9
+        } else {
+            c1 > 1e-9 && c2 > 1e-9 && c3 > 1e-9
+        };
+        if inside {
+            return false;
+        }
+    }
+    true
+}
+
+/// Deterministic 2D ear-clipping triangulation of a CCW simple (or bridge-merged) polygon
+/// indexed into `pts`. Includes degeneracy guards so it never infinite-loops on imperfect polygons.
+fn triangulate_polygon_2d(pts: &[[f64; 2]], mut poly: Vec<usize>) -> Vec<[u32; 3]> {
+    let mut triangles: Vec<[u32; 3]> = Vec::with_capacity(poly.len().saturating_sub(2));
+    let max_iters = poly.len().saturating_mul(2).saturating_add(16);
+    let mut iters = 0usize;
+
+    while poly.len() > 3 && iters < max_iters {
+        iters += 1;
+
+        if collapse_degenerate_vertices(&mut poly, pts) {
+            continue;
+        }
+        if poly.len() <= 3 {
+            break;
+        }
+
+        let n = poly.len();
+        let mut clipped = false;
+
+        // Pass 1: strict ear test (convex > 1e-9, no other vertex inside or on triangle)
+        for i in 0..n {
+            if is_valid_ear(pts, &poly, i, 1e-9, true) {
+                let i_prev = poly[(i + n - 1) % n];
+                let i_curr = poly[i];
+                let i_next = poly[(i + 1) % n];
+                triangles.push([i_prev as u32, i_curr as u32, i_next as u32]);
+                poly.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if clipped {
+            continue;
+        }
+
+        // Pass 2: relaxed ear test (strict interior containment only, smaller cross tolerance)
+        for i in 0..n {
+            if is_valid_ear(pts, &poly, i, 1e-12, false) {
+                let i_prev = poly[(i + n - 1) % n];
+                let i_curr = poly[i];
+                let i_next = poly[(i + 1) % n];
+                if cross2d(pts[i_prev], pts[i_curr], pts[i_next]) > 1e-12 {
+                    triangles.push([i_prev as u32, i_curr as u32, i_next as u32]);
+                }
+                poly.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if clipped {
+            continue;
+        }
+
+        // Pass 3: degeneracy guard — drop smallest near-collinear vertex, or clip smallest positive ear
+        let mut best_collinear: Option<(usize, f64)> = None;
+        for (i, &vi) in poly.iter().enumerate() {
+            let a = pts[poly[(i + n - 1) % n]];
+            let b = pts[vi];
+            let c = pts[poly[(i + 1) % n]];
+            let cr = cross2d(a, b, c).abs();
+            if best_collinear.is_none_or(|(_, best)| cr < best) {
+                best_collinear = Some((i, cr));
+            }
+        }
+        if let Some((idx, cr)) = best_collinear {
+            if cr <= 1e-6 {
+                poly.remove(idx);
+                continue;
+            }
+        }
+
+        let mut best_convex: Option<(usize, f64)> = None;
+        for (i, &vi) in poly.iter().enumerate() {
+            let a = pts[poly[(i + n - 1) % n]];
+            let b = pts[vi];
+            let c = pts[poly[(i + 1) % n]];
+            let cr = cross2d(a, b, c);
+            if cr > 0.0 && best_convex.is_none_or(|(_, best)| cr < best) {
+                best_convex = Some((i, cr));
+            }
+        }
+        if let Some((idx, _)) = best_convex {
+            let i_prev = poly[(idx + n - 1) % n];
+            let i_curr = poly[idx];
+            let i_next = poly[(idx + 1) % n];
+            triangles.push([i_prev as u32, i_curr as u32, i_next as u32]);
+            poly.remove(idx);
+        } else {
+            break;
+        }
+    }
+
+    if poly.len() == 3 {
+        let (i0, i1, i2) = (poly[0], poly[1], poly[2]);
+        if i0 != i1 && i1 != i2 && i0 != i2 && cross2d(pts[i0], pts[i1], pts[i2]) > 1e-12 {
+            triangles.push([i0 as u32, i1 as u32, i2 as u32]);
+        }
+    }
+    triangles
+}
+
+/// Build a closed, outward-oriented 3D extruded prism from an arbitrary (possibly concave)
+/// 2D outer polygon and zero or more 2D opening (hole) rings.
+fn extruded_polygon_prism_with_holes(
+    outer_xy: &[[f64; 2]],
+    holes_xy: &[Vec<[f64; 2]>],
+    z0: f64,
+    z1: f64,
+) -> Option<RawMesh> {
+    let outer = clean_ring_2d(outer_xy, true);
+    if outer.len() < 3 {
+        return None;
+    }
+    let (zb, zt) = if z0 <= z1 { (z0, z1) } else { (z1, z0) };
+    if (zt - zb).abs() < 1e-4 {
+        return None;
+    }
+
+    // Clean, orient CW, and validate each opening ring; retain its rightmost vertex index (max X, tie max Y)
+    let mut valid_holes: Vec<(Vec<[f64; 2]>, usize, [f64; 2])> = Vec::new();
+    for raw_hole in holes_xy {
+        let hole = clean_ring_2d(raw_hole, false);
+        if hole.len() < 3 {
+            continue;
+        }
+        let mut m_pos = 0usize;
+        let mut m_pt = hole[0];
+        for (i, &p) in hole.iter().enumerate().skip(1) {
+            if p[0] > m_pt[0] + 1e-9 || ((p[0] - m_pt[0]).abs() <= 1e-9 && p[1] > m_pt[1]) {
+                m_pos = i;
+                m_pt = p;
+            }
+        }
+        if point_in_polygon_2d(m_pt, &outer) {
+            valid_holes.push((hole, m_pos, m_pt));
+        }
+    }
+
+    // Sort holes by rightmost vertex (max X, tie-break max Y) descending
+    valid_holes.sort_by(|a, b| {
+        b.2[0]
+            .partial_cmp(&a.2[0])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.2[1].partial_cmp(&a.2[1]).unwrap_or(std::cmp::Ordering::Equal))
+    });
+
+    // Store original-coord 2D vertices (`all_pts`) and origin-shifted coords (`work_pts`) for high numerical precision
+    let origin = outer[0];
+    let mut all_pts: Vec<[f64; 2]> = Vec::with_capacity(
+        outer.len() + valid_holes.iter().map(|(h, _, _)| h.len()).sum::<usize>(),
+    );
+    let mut work_pts: Vec<[f64; 2]> = Vec::with_capacity(all_pts.capacity());
+    for &p in &outer {
+        all_pts.push(p);
+        work_pts.push([p[0] - origin[0], p[1] - origin[1]]);
+    }
+
+    // Track original ring ranges `(start, len)` for clean manifold outer + inner side walls
+    let outer_len = outer.len();
+    let mut hole_ranges: Vec<(usize, usize)> = Vec::with_capacity(valid_holes.len());
+    let mut poly: Vec<usize> = (0..outer_len).collect();
+
+    // Merge each hole into `poly` via two-way bridge
+    for (hole, m_pos, _) in valid_holes {
+        let base_idx = all_pts.len();
+        let h_len = hole.len();
+        for &p in &hole {
+            all_pts.push(p);
+            work_pts.push([p[0] - origin[0], p[1] - origin[1]]);
+        }
+        let m_global = base_idx + m_pos;
+        if let Some(vis_pos) = find_bridge_vertex(&work_pts, &poly, m_global) {
+            let mut merged = Vec::with_capacity(poly.len() + h_len + 2);
+            merged.extend_from_slice(&poly[..=vis_pos]);
+            for step in 0..h_len {
+                merged.push(base_idx + (m_pos + step) % h_len);
+            }
+            merged.push(m_global);
+            merged.push(poly[vis_pos]);
+            merged.extend_from_slice(&poly[(vis_pos + 1)..]);
+            poly = merged;
+            hole_ranges.push((base_idx, h_len));
+        } else {
+            // Roll back unmerged hole vertices so AABB stays exact
+            all_pts.truncate(base_idx);
+            work_pts.truncate(base_idx);
+        }
+    }
+
+    let tris_2d = triangulate_polygon_2d(&work_pts, poly);
+    if tris_2d.is_empty() {
+        return None;
+    }
+
+    let n_2d = all_pts.len();
+    let nu = n_2d as u32;
+    let mut verts = Vec::with_capacity(n_2d * 2);
+    for p in &all_pts {
+        verts.push([p[0], p[1], zb]);
+    }
+    for p in &all_pts {
+        verts.push([p[0], p[1], zt]);
+    }
+
+    let side_edges = outer_len + hole_ranges.iter().map(|&(_, l)| l).sum::<usize>();
+    let mut idx = Vec::with_capacity(tris_2d.len() * 2 + side_edges * 2);
+
+    // Top (+Z normal) and bottom (-Z normal) faces
+    for [a, b, c] in tris_2d {
+        idx.push([a, c, b]); // bottom (reversed winding -> -Z)
+        idx.push([nu + a, nu + b, nu + c]); // top (CCW -> +Z)
+    }
+
+    // Outer perimeter side walls (CCW outer ring -> outward normal away from solid)
+    for i in 0..outer_len {
         let a = i as u32;
-        let b = ((i + 1) % n) as u32;
+        let b = ((i + 1) % outer_len) as u32;
         idx.push([a, b, nu + b]);
         idx.push([a, nu + b, nu + a]);
     }
+
+    // Inner opening side walls (CW hole ring -> outward normal pointing into the opening)
+    for (start, len) in hole_ranges {
+        for i in 0..len {
+            let a = (start + i) as u32;
+            let b = (start + (i + 1) % len) as u32;
+            idx.push([a, b, nu + b]);
+            idx.push([a, nu + b, nu + a]);
+        }
+    }
+
     Some((verts, idx))
+}
+
+// ---------------------------------------------------------------------------
+// Real Element Dimensions & Optional Catalog Hints
+// ---------------------------------------------------------------------------
+
+const WALL_THICK_BOUNDS: (f64, f64) = (30.0, 1500.0);
+const SLAB_THICK_BOUNDS: (f64, f64) = (40.0, 2000.0);
+const SECTION_DIM_BOUNDS: (f64, f64) = (100.0, 2500.0);
+
+/// Real-world element thicknesses & cross-section sizes in millimeters keyed by lowercase
+/// `type_name` (and optionally `"family:type"`).
+#[derive(Debug, Clone, Default)]
+pub struct DimensionHints {
+    pub wall_thickness_mm: HashMap<String, f64>,
+    pub slab_thickness_mm: HashMap<String, f64>,
+    pub section_dims_mm: HashMap<String, (f64, f64)>,
+}
+
+impl DimensionHints {
+    fn lookup_wall_thickness(&self, family: &str, type_name: &str) -> Option<f64> {
+        let t = type_name.trim().to_lowercase();
+        if t.is_empty() {
+            return None;
+        }
+        let f = family.trim().to_lowercase();
+        if !f.is_empty() {
+            let key = format!("{}:{}", f, t);
+            if let Some(&v) = self.wall_thickness_mm.get(&key) {
+                return Some(v);
+            }
+        }
+        self.wall_thickness_mm.get(&t).copied()
+    }
+
+    fn lookup_slab_thickness(&self, family: &str, type_name: &str) -> Option<f64> {
+        let t = type_name.trim().to_lowercase();
+        if t.is_empty() {
+            return None;
+        }
+        let f = family.trim().to_lowercase();
+        if !f.is_empty() {
+            let key = format!("{}:{}", f, t);
+            if let Some(&v) = self.slab_thickness_mm.get(&key) {
+                return Some(v);
+            }
+        }
+        self.slab_thickness_mm.get(&t).copied()
+    }
+
+    fn lookup_section_dims(&self, family: &str, type_name: &str) -> Option<(f64, f64)> {
+        let t = type_name.trim().to_lowercase();
+        if t.is_empty() {
+            return None;
+        }
+        let f = family.trim().to_lowercase();
+        if !f.is_empty() {
+            let key = format!("{}:{}", f, t);
+            if let Some(&v) = self.section_dims_mm.get(&key) {
+                return Some(v);
+            }
+        }
+        self.section_dims_mm.get(&t).copied()
+    }
+}
+
+fn is_cross_sep(c: char) -> bool {
+    matches!(c, 'x' | 'X' | '×' | 'х' | 'Х')
+}
+
+fn parse_number_at(chars: &[char], start: usize) -> Option<(f64, usize)> {
+    if start >= chars.len() || !chars[start].is_ascii_digit() {
+        return None;
+    }
+    let mut end = start;
+    let mut seen_dot = false;
+    while end < chars.len() {
+        let c = chars[end];
+        if c.is_ascii_digit() {
+            end += 1;
+        } else if c == '.'
+            && !seen_dot
+            && end + 1 < chars.len()
+            && chars[end + 1].is_ascii_digit()
+        {
+            seen_dot = true;
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    let s: String = chars[start..end].iter().collect();
+    let val = s.parse::<f64>().ok()?;
+    if !val.is_finite() {
+        return None;
+    }
+    Some((val, end))
+}
+
+fn word_before(chars: &[char], pos: usize) -> String {
+    let mut j = pos;
+    while j > 0
+        && (chars[j - 1].is_whitespace() || matches!(chars[j - 1], '_' | '-' | ':' | '='))
+    {
+        j -= 1;
+    }
+    let end = j;
+    while j > 0 && chars[j - 1].is_alphabetic() {
+        j -= 1;
+    }
+    chars[j..end].iter().collect::<String>().to_lowercase()
+}
+
+fn word_after(chars: &[char], pos: usize) -> String {
+    let mut j = pos;
+    while j < chars.len() && chars[j].is_whitespace() {
+        j += 1;
+    }
+    let start = j;
+    while j < chars.len() && chars[j].is_alphanumeric() {
+        j += 1;
+    }
+    chars[start..j].iter().collect::<String>().to_lowercase()
+}
+
+fn has_mm_suffix(chars: &[char], after_num: usize) -> bool {
+    let unit = word_after(chars, after_num);
+    unit == "mm" || unit == "мм"
+}
+
+fn preceded_by_cross_pair(chars: &[char], num_start: usize) -> bool {
+    let mut j = num_start;
+    while j > 0 && chars[j - 1].is_whitespace() {
+        j -= 1;
+    }
+    if j == 0 || !is_cross_sep(chars[j - 1]) {
+        return false;
+    }
+    j -= 1;
+    while j > 0 && chars[j - 1].is_whitespace() {
+        j -= 1;
+    }
+    j > 0 && chars[j - 1].is_ascii_digit()
+}
+
+fn followed_by_cross_pair(chars: &[char], num_end: usize) -> bool {
+    let mut j = num_end;
+    while j < chars.len() && chars[j].is_whitespace() {
+        j += 1;
+    }
+    if j >= chars.len() || !is_cross_sep(chars[j]) {
+        return false;
+    }
+    j += 1;
+    while j < chars.len() && chars[j].is_whitespace() {
+        j += 1;
+    }
+    j < chars.len() && chars[j].is_ascii_digit()
+}
+
+fn parse_single_dim_from_name(name: &str, min_mm: f64, max_mm: f64) -> Option<f64> {
+    let chars: Vec<char> = name.chars().collect();
+    let len = chars.len();
+
+    // Pass 1: explicit "mm" / "мм" unit suffix (highest confidence)
+    let mut i = 0;
+    while i < len {
+        if let Some((val, end)) = parse_number_at(&chars, i) {
+            let bad_prev = (i > 0 && matches!(chars[i - 1], '/' | ':' | '%' | '#' | '№'))
+                || preceded_by_cross_pair(&chars, i);
+            if !bad_prev
+                && !followed_by_cross_pair(&chars, end)
+                && has_mm_suffix(&chars, end)
+                && (min_mm..=max_mm).contains(&val)
+            {
+                return Some(val);
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+
+    // Pass 2: standalone delimited number (rejects material/fire codes like B25, D500, EI120, M300)
+    const BAD_PREFIX_WORDS: &[&str] = &[
+        "type", "тип", "mark", "марка", "no", "num", "id", "rev", "ver", "level", "этаж", "gost",
+        "гост", "iso", "din", "en", "class", "класс", "grade", "rei", "ei", "fire", "огнест",
+    ];
+    const BAD_SUFFIX_WORDS: &[&str] = &[
+        "m", "cm", "см", "м", "m2", "m3", "м2", "м3", "kg", "кг", "kn", "кн", "mpa", "мпа", "db",
+        "дб", "min", "мин", "hr", "hrs", "ч",
+    ];
+
+    i = 0;
+    while i < len {
+        if let Some((val, end)) = parse_number_at(&chars, i) {
+            let prev_ch = if i > 0 { Some(chars[i - 1]) } else { None };
+            let next_ch = if end < len { Some(chars[end]) } else { None };
+
+            let attached_prev = prev_ch.is_some_and(|c| {
+                c.is_alphabetic() || matches!(c, '#' | '№' | '/' | ':' | '.' | '%')
+            });
+            let attached_next = next_ch
+                .is_some_and(|c| c.is_alphabetic() || matches!(c, '%' | '/' | ':' | '.'));
+            let is_year = (val - val.round()).abs() < 1e-9 && (1990.0..=2099.0).contains(&val);
+
+            if !attached_prev
+                && !attached_next
+                && !is_year
+                && !preceded_by_cross_pair(&chars, i)
+                && !followed_by_cross_pair(&chars, end)
+            {
+                let prev_word = word_before(&chars, i);
+                let next_word = word_after(&chars, end);
+                let bad_word = BAD_PREFIX_WORDS.contains(&prev_word.as_str())
+                    || BAD_SUFFIX_WORDS.contains(&next_word.as_str());
+                if !bad_word && (min_mm..=max_mm).contains(&val) {
+                    return Some(val);
+                }
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+
+    None
+}
+
+fn parse_section_dims_from_name(name: &str, min_mm: f64, max_mm: f64) -> Option<(f64, f64)> {
+    let chars: Vec<char> = name.chars().collect();
+    let len = chars.len();
+
+    // Tier 1: WxD pattern (e.g. "400x600", "300x300mm", "400 x 600 mm", "400×600", "400х600")
+    let mut i = 0;
+    while i < len {
+        if let Some((w, end_w)) = parse_number_at(&chars, i) {
+            let bad_prev = i > 0 && matches!(chars[i - 1], '/' | ':' | '#' | '№' | '.');
+            if !bad_prev {
+                let mut j = end_w;
+                while j < len && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                if j < len && is_cross_sep(chars[j]) {
+                    j += 1;
+                    while j < len && chars[j].is_whitespace() {
+                        j += 1;
+                    }
+                    if let Some((d, end_d)) = parse_number_at(&chars, j) {
+                        let bad_next =
+                            end_d < len && matches!(chars[end_d], '%' | '/' | ':' | '.');
+                        let next_word = word_after(&chars, end_d);
+                        let bad_unit = matches!(
+                            next_word.as_str(),
+                            "m" | "cm" | "см" | "м" | "m2" | "m3" | "kg" | "кг"
+                        );
+                        if !bad_next
+                            && !bad_unit
+                            && (min_mm..=max_mm).contains(&w)
+                            && (min_mm..=max_mm).contains(&d)
+                        {
+                            return Some((w, d));
+                        }
+                    }
+                }
+            }
+            i = end_w;
+            continue;
+        }
+        i += 1;
+    }
+
+    // Tier 2: single dimension -> square/circular cross-section
+    parse_single_dim_from_name(name, min_mm, max_mm).map(|d| (d, d))
+}
+
+fn unit_to_mm_factor(unit: &str) -> Option<f64> {
+    match unit.trim().to_lowercase().as_str() {
+        "mm" | "мм" | "millimeters" | "millimetres" => Some(1.0),
+        "cm" | "см" | "centimeters" | "centimetres" => Some(10.0),
+        "m" | "м" | "meters" | "metres" => Some(1000.0),
+        "ft" | "feet" | "foot" => Some(304.8),
+        "in" | "inch" | "inches" => Some(25.4),
+        _ => None,
+    }
+}
+
+fn parse_param_value_mm(val: &Value, doc_scale: f64) -> Option<f64> {
+    match val {
+        Value::Number(n) => {
+            let v = n.as_f64()?;
+            if !v.is_finite() || v <= 0.0 {
+                return None;
+            }
+            if doc_scale > 10.0 && v < 10.0 {
+                Some(v * 1000.0)
+            } else {
+                Some(v)
+            }
+        }
+        Value::Object(map) => {
+            let v = map.get("value").and_then(Value::as_f64)?;
+            if !v.is_finite() || v <= 0.0 {
+                return None;
+            }
+            let factor = map
+                .get("unit")
+                .and_then(Value::as_str)
+                .and_then(unit_to_mm_factor)
+                .unwrap_or(1.0);
+            Some(v * factor)
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let chars: Vec<char> = trimmed.chars().collect();
+            let (v, end) = parse_number_at(&chars, 0)?;
+            if v <= 0.0 {
+                return None;
+            }
+            let rest: String = chars[end..].iter().collect();
+            let rest_t = rest.trim();
+            if rest_t.is_empty() {
+                if doc_scale > 10.0 && v < 10.0 {
+                    Some(v * 1000.0)
+                } else {
+                    Some(v)
+                }
+            } else {
+                unit_to_mm_factor(rest_t).map(|f| v * f)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn first_bounded_f64(obj: &Value, keys: &[&str], bounds: (f64, f64)) -> Option<f64> {
+    for &k in keys {
+        if let Some(v) = obj
+            .get(k)
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && (bounds.0..=bounds.1).contains(v))
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Extract wall/slab/column/beam dimension hints from a `bimpipe pull --catalog` JSON value
+/// (or a custom `{ "wall_types": [...], "floor_types": [...], "family_symbols": [...] }` object).
+pub fn parse_catalog_dimensions(doc: &Value) -> DimensionHints {
+    let root = doc.get("result").filter(|v| v.is_object()).unwrap_or(doc);
+    let mut hints = DimensionHints::default();
+
+    if let Some(arr) = root.get("wall_types").and_then(Value::as_array) {
+        for item in arr {
+            let name = item
+                .get("name")
+                .or_else(|| item.get("type_name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if name.is_empty() {
+                continue;
+            }
+            let thick = first_bounded_f64(
+                item,
+                &["thickness_mm", "width_mm", "thickness", "width"],
+                WALL_THICK_BOUNDS,
+            )
+            .or_else(|| parse_single_dim_from_name(name, WALL_THICK_BOUNDS.0, WALL_THICK_BOUNDS.1));
+
+            if let Some(t) = thick {
+                let key = name.to_lowercase();
+                hints.wall_thickness_mm.insert(key.clone(), t);
+                let fam = item
+                    .get("family")
+                    .or_else(|| item.get("family_name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase();
+                if !fam.is_empty() {
+                    hints.wall_thickness_mm.insert(format!("{}:{}", fam, key), t);
+                }
+            }
+        }
+    }
+
+    for slab_key in [
+        "floor_types",
+        "roof_types",
+        "ceiling_types",
+        "toposolid_types",
+    ] {
+        if let Some(arr) = root.get(slab_key).and_then(Value::as_array) {
+            for item in arr {
+                let name = item
+                    .get("name")
+                    .or_else(|| item.get("type_name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if name.is_empty() {
+                    continue;
+                }
+                let thick = first_bounded_f64(
+                    item,
+                    &["thickness_mm", "depth_mm", "height_mm", "thickness"],
+                    SLAB_THICK_BOUNDS,
+                )
+                .or_else(|| {
+                    parse_single_dim_from_name(name, SLAB_THICK_BOUNDS.0, SLAB_THICK_BOUNDS.1)
+                });
+
+                if let Some(t) = thick {
+                    let key = name.to_lowercase();
+                    hints.slab_thickness_mm.insert(key.clone(), t);
+                    let fam = item
+                        .get("family")
+                        .or_else(|| item.get("family_name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_lowercase();
+                    if !fam.is_empty() {
+                        hints.slab_thickness_mm.insert(format!("{}:{}", fam, key), t);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(arr) = root.get("family_symbols").and_then(Value::as_array) {
+        for item in arr {
+            let name = item
+                .get("name")
+                .or_else(|| item.get("type_name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if name.is_empty() {
+                continue;
+            }
+            let w = first_bounded_f64(
+                item,
+                &["width_mm", "b_mm", "diameter_mm", "width"],
+                SECTION_DIM_BOUNDS,
+            );
+            let d = first_bounded_f64(
+                item,
+                &[
+                    "depth_mm",
+                    "height_mm",
+                    "h_mm",
+                    "thickness_mm",
+                    "diameter_mm",
+                    "depth",
+                    "height",
+                ],
+                SECTION_DIM_BOUNDS,
+            );
+            let dims = match (w, d) {
+                (Some(wv), Some(dv)) => Some((wv, dv)),
+                (Some(wv), None) => Some((wv, wv)),
+                (None, Some(dv)) => Some((dv, dv)),
+                (None, None) => {
+                    parse_section_dims_from_name(name, SECTION_DIM_BOUNDS.0, SECTION_DIM_BOUNDS.1)
+                }
+            };
+            if let Some(pair) = dims {
+                let key = name.to_lowercase();
+                hints.section_dims_mm.insert(key.clone(), pair);
+                let fam = item
+                    .get("family")
+                    .or_else(|| item.get("family_name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase();
+                if !fam.is_empty() {
+                    hints.section_dims_mm.insert(format!("{}:{}", fam, key), pair);
+                }
+            }
+        }
+    }
+
+    hints
+}
+
+/// Load a `bimpipe pull --catalog` JSON file (or custom catalog JSON) into `DimensionHints`.
+pub fn load_catalog_dimensions(path: &Path) -> Result<DimensionHints, CliError> {
+    let raw = fs::read_to_string(path).map_err(|e| {
+        CliError::validation(
+            "CLASH_CATALOG_READ_ERROR",
+            format!("Failed reading catalog file '{}': {}", path.display(), e),
+            "Check that --catalog points to a valid JSON file produced by 'bimpipe pull --catalog'.",
+            None,
+        )
+    })?;
+    let val: Value = serde_json::from_str(&raw).map_err(|e| {
+        CliError::validation(
+            "CLASH_CATALOG_PARSE_ERROR",
+            format!("Invalid catalog JSON '{}': {}", path.display(), e),
+            "Ensure --catalog is valid UTF-8 JSON (from 'bimpipe pull --catalog --out catalog.json').",
+            None,
+        )
+    })?;
+    Ok(parse_catalog_dimensions(&val))
+}
+
+fn lookup_element_dim_mm(
+    el: &Value,
+    top_mm_keys: &[&str],
+    top_scaled_keys: &[&str],
+    param_keys: &[&str],
+    doc_scale: f64,
+    bounds: (f64, f64),
+) -> Option<f64> {
+    if let Some(v) = first_bounded_f64(el, top_mm_keys, bounds) {
+        return Some(v);
+    }
+    for &k in top_scaled_keys {
+        if let Some(v) = el.get(k).and_then(Value::as_f64) {
+            let mm = v * doc_scale;
+            if mm.is_finite() && (bounds.0..=bounds.1).contains(&mm) {
+                return Some(mm);
+            }
+        }
+    }
+    if let Some(params) = el.get("parameters").and_then(Value::as_object) {
+        for &target in param_keys {
+            for (pk, pv) in params {
+                if pk.trim().to_lowercase() == target {
+                    if let Some(mm) = parse_param_value_mm(pv, doc_scale)
+                        .filter(|mm| (bounds.0..=bounds.1).contains(mm))
+                    {
+                        return Some(mm);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_wall_thickness_mm(el: &Value, scale: f64, hints: Option<&DimensionHints>) -> f64 {
+    if let Some(v) = lookup_element_dim_mm(
+        el,
+        &["thickness_mm", "width_mm"],
+        &["thickness", "width"],
+        &["thickness_mm", "width_mm", "thickness", "width", "толщина", "ширина"],
+        scale,
+        WALL_THICK_BOUNDS,
+    ) {
+        return v;
+    }
+    let fam = el.get("family_name").and_then(Value::as_str).unwrap_or("");
+    let typ = el.get("type_name").and_then(Value::as_str).unwrap_or("");
+    if let Some(v) = hints.and_then(|h| h.lookup_wall_thickness(fam, typ)) {
+        return v;
+    }
+    if let Some(v) = parse_single_dim_from_name(typ, WALL_THICK_BOUNDS.0, WALL_THICK_BOUNDS.1) {
+        return v;
+    }
+    200.0
+}
+
+fn resolve_slab_thickness_mm(
+    el: &Value,
+    kind: &str,
+    scale: f64,
+    hints: Option<&DimensionHints>,
+) -> f64 {
+    if let Some(v) = lookup_element_dim_mm(
+        el,
+        &["thickness_mm", "depth_mm"],
+        &["thickness", "depth"],
+        &[
+            "thickness_mm",
+            "thickness",
+            "default thickness",
+            "толщина",
+            "толщина по умолчанию",
+        ],
+        scale,
+        SLAB_THICK_BOUNDS,
+    ) {
+        return v;
+    }
+    let fam = el.get("family_name").and_then(Value::as_str).unwrap_or("");
+    let typ = el.get("type_name").and_then(Value::as_str).unwrap_or("");
+    if let Some(v) = hints.and_then(|h| h.lookup_slab_thickness(fam, typ)) {
+        return v;
+    }
+    if let Some(v) = parse_single_dim_from_name(typ, SLAB_THICK_BOUNDS.0, SLAB_THICK_BOUNDS.1) {
+        return v;
+    }
+    if kind == "toposolid" { 600.0 } else { 250.0 }
+}
+
+fn resolve_column_dims_mm(
+    el: &Value,
+    scale: f64,
+    hints: Option<&DimensionHints>,
+) -> (f64, f64) {
+    let explicit_w = lookup_element_dim_mm(
+        el,
+        &["width_mm", "diameter_mm"],
+        &["width", "diameter"],
+        &["width_mm", "width", "diameter", "b", "ширина", "диаметр"],
+        scale,
+        SECTION_DIM_BOUNDS,
+    );
+    let explicit_d = lookup_element_dim_mm(
+        el,
+        &["depth_mm", "thickness_mm", "diameter_mm"],
+        &["depth", "thickness", "diameter"],
+        &["depth_mm", "depth", "thickness", "h", "толщина", "глубина"],
+        scale,
+        SECTION_DIM_BOUNDS,
+    );
+    if let (Some(w), Some(d)) = (explicit_w, explicit_d) {
+        return (w, d);
+    }
+
+    let fam = el.get("family_name").and_then(Value::as_str).unwrap_or("");
+    let typ = el.get("type_name").and_then(Value::as_str).unwrap_or("");
+    let fallback = hints
+        .and_then(|h| h.lookup_section_dims(fam, typ))
+        .or_else(|| parse_section_dims_from_name(typ, SECTION_DIM_BOUNDS.0, SECTION_DIM_BOUNDS.1));
+
+    match (explicit_w, explicit_d, fallback) {
+        (Some(w), None, Some((_, d))) => (w, d),
+        (Some(w), None, None) => (w, w),
+        (None, Some(d), Some((w, _))) => (w, d),
+        (None, Some(d), None) => (d, d),
+        (None, None, Some(pair)) => pair,
+        _ => (400.0, 400.0),
+    }
+}
+
+fn resolve_beam_dims_mm(el: &Value, scale: f64, hints: Option<&DimensionHints>) -> (f64, f64) {
+    let explicit_w = lookup_element_dim_mm(
+        el,
+        &["width_mm", "thickness_mm"],
+        &["width", "thickness"],
+        &["width_mm", "width", "b", "ширина"],
+        scale,
+        SECTION_DIM_BOUNDS,
+    );
+    let explicit_d = lookup_element_dim_mm(
+        el,
+        &["depth_mm", "height_mm"],
+        &["depth"],
+        &["depth_mm", "depth", "height", "h", "высота", "толщина"],
+        scale,
+        SECTION_DIM_BOUNDS,
+    );
+    if let (Some(w), Some(d)) = (explicit_w, explicit_d) {
+        return (w, d);
+    }
+
+    let fam = el.get("family_name").and_then(Value::as_str).unwrap_or("");
+    let typ = el.get("type_name").and_then(Value::as_str).unwrap_or("");
+    let fallback = hints
+        .and_then(|h| h.lookup_section_dims(fam, typ))
+        .or_else(|| parse_section_dims_from_name(typ, SECTION_DIM_BOUNDS.0, SECTION_DIM_BOUNDS.1));
+
+    let (fw, fd) = fallback.unwrap_or((250.0, 350.0));
+    (explicit_w.unwrap_or(fw), explicit_d.unwrap_or(fd))
+}
+
+fn tessellate_arc_2d(
+    a: [f64; 2],
+    b: [f64; 2],
+    c: [f64; 2],
+    segments: usize,
+    out: &mut Vec<[f64; 2]>,
+) {
+    let bx = b[0] - a[0];
+    let by = b[1] - a[1];
+    let cx = c[0] - a[0];
+    let cy = c[1] - a[1];
+    let denom = 2.0 * (bx * cy - by * cx);
+    if denom.abs() < 1e-6 || segments < 2 {
+        out.push(a);
+        return;
+    }
+    let b2 = bx * bx + by * by;
+    let c2 = cx * cx + cy * cy;
+    let ux = (cy * b2 - by * c2) / denom;
+    let uy = (bx * c2 - cx * b2) / denom;
+    let center = [a[0] + ux, a[1] + uy];
+    let radius = (ux * ux + uy * uy).sqrt();
+    if !radius.is_finite() || !(1e-3..=1e8).contains(&radius) {
+        out.push(a);
+        return;
+    }
+    let tau = std::f64::consts::TAU;
+    let ang_a = (a[1] - center[1]).atan2(a[0] - center[0]);
+    let ang_b = (b[1] - center[1]).atan2(b[0] - center[0]);
+    let ang_c = (c[1] - center[1]).atan2(c[0] - center[0]);
+    let db = (ang_b - ang_a).rem_euclid(tau);
+    let dc = (ang_c - ang_a).rem_euclid(tau);
+    let sweep = if db < dc { dc } else { -(tau - dc) };
+
+    out.push(a);
+    for step in 1..segments {
+        let ang = ang_a + sweep * (step as f64 / segments as f64);
+        out.push([center[0] + radius * ang.cos(), center[1] + radius * ang.sin()]);
+    }
+}
+
+fn extract_curve_loop_xy(segs: &[Value], scale: f64) -> (Vec<[f64; 2]>, Option<f64>) {
+    let mut pts_xy = Vec::new();
+    let mut first_z = None;
+    for seg in segs {
+        let ct = seg.get("type").and_then(Value::as_str).unwrap_or("");
+        match ct {
+            "line" => {
+                if let Some(s) = seg.get("start").and_then(|v| parse_pt3(v, scale)) {
+                    if first_z.is_none() {
+                        first_z = Some(s[2]);
+                    }
+                    pts_xy.push([s[0], s[1]]);
+                }
+            }
+            "arc" => {
+                if let (Some(s), Some(e)) = (
+                    seg.get("start").and_then(|v| parse_pt3(v, scale)),
+                    seg.get("end").and_then(|v| parse_pt3(v, scale)),
+                ) {
+                    if first_z.is_none() {
+                        first_z = Some(s[2]);
+                    }
+                    if let Some(m) = seg.get("mid").and_then(|v| parse_pt3(v, scale)) {
+                        tessellate_arc_2d([s[0], s[1]], [m[0], m[1]], [e[0], e[1]], 8, &mut pts_xy);
+                    } else {
+                        pts_xy.push([s[0], s[1]]);
+                    }
+                }
+            }
+            "nurbs" => {
+                if let Some(cps) = seg.get("control_points").and_then(Value::as_array) {
+                    let take_n = if segs.len() == 1 {
+                        cps.len()
+                    } else {
+                        cps.len().saturating_sub(1)
+                    };
+                    for cp in cps.iter().take(take_n) {
+                        if let Some(p) = parse_pt3(cp, scale) {
+                            if first_z.is_none() {
+                                first_z = Some(p[2]);
+                            }
+                            pts_xy.push([p[0], p[1]]);
+                        }
+                    }
+                }
+            }
+            _ => {
+                if let Some((s, _)) = parse_curve_endpoints(seg, scale) {
+                    if first_z.is_none() {
+                        first_z = Some(s[2]);
+                    }
+                    pts_xy.push([s[0], s[1]]);
+                }
+            }
+        }
+    }
+    (pts_xy, first_z)
 }
 
 fn parse_pt3(v: &Value, scale: f64) -> Option<[f64; 3]> {
@@ -518,6 +1865,16 @@ fn default_category_for_kind(kind: &str) -> &'static str {
 
 /// Convert a Scene/BIM IR v0.1 JSON document into `ClashBody` instances in millimeters.
 pub fn bodies_from_ir(doc: &Value, source_set: &str) -> Vec<ClashBody> {
+    bodies_from_ir_with_hints(doc, source_set, None)
+}
+
+/// Convert a Scene/BIM IR v0.1 JSON document into `ClashBody` instances in millimeters,
+/// optionally using real element thicknesses/cross-sections from a Revit catalog (`--catalog`).
+pub fn bodies_from_ir_with_hints(
+    doc: &Value,
+    source_set: &str,
+    hints: Option<&DimensionHints>,
+) -> Vec<ClashBody> {
     let units = doc.get("units").and_then(Value::as_str).unwrap_or("mm");
     let scale = if units.eq_ignore_ascii_case("m") { 1000.0 } else { 1.0 };
     let elements = match doc.get("elements").and_then(Value::as_array) {
@@ -526,14 +1883,29 @@ pub fn bodies_from_ir(doc: &Value, source_set: &str) -> Vec<ClashBody> {
     };
 
     let mut level_z: HashMap<String, f64> = HashMap::new();
+    let mut hosted_openings: HashMap<String, Vec<Vec<[f64; 2]>>> = HashMap::new();
     for el in elements {
-        if el.get("kind").and_then(Value::as_str) == Some("level") {
+        let kind_str = el.get("kind").and_then(Value::as_str).unwrap_or("");
+        if kind_str.eq_ignore_ascii_case("level") {
             let z = el.get("elevation").and_then(Value::as_f64).unwrap_or(0.0) * scale;
             if let Some(n) = el.get("name").and_then(Value::as_str) {
                 level_z.insert(n.to_lowercase(), z);
             }
             if let Some(sk) = el.get("sync_key").and_then(Value::as_str) {
                 level_z.insert(sk.to_lowercase(), z);
+            }
+        } else if kind_str.eq_ignore_ascii_case("opening") {
+            if let (Some(host_sk), Some(bnd)) = (
+                el.get("host_sync_key").and_then(Value::as_str),
+                el.get("boundary").and_then(Value::as_array),
+            ) {
+                let (h_pts, _) = extract_curve_loop_xy(bnd, scale);
+                if h_pts.len() >= 3 {
+                    hosted_openings
+                        .entry(host_sk.to_lowercase())
+                        .or_default()
+                        .push(h_pts);
+                }
             }
         }
     }
@@ -589,6 +1961,7 @@ pub fn bodies_from_ir(doc: &Value, source_set: &str) -> Vec<ClashBody> {
 
         let geom: Option<RawMesh> = match kind.as_str() {
             "wall" => {
+                let wall_thick = resolve_wall_thickness_mm(el, scale, hints);
                 if let Some(curve) = el.get("curve") {
                     if let Some((mut p0, mut p1)) = parse_curve_endpoints(curve, scale) {
                         let base_off = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
@@ -599,7 +1972,7 @@ pub fn bodies_from_ir(doc: &Value, source_set: &str) -> Vec<ClashBody> {
                         p0[2] += base_off;
                         p1[2] += base_off;
                         let h = el.get("height").and_then(Value::as_f64).map(|v| v * scale).unwrap_or(3000.0);
-                        box_prism_along_segment(p0, p1, 200.0, 0.0, h)
+                        box_prism_along_segment(p0, p1, wall_thick, 0.0, h)
                     } else {
                         None
                     }
@@ -620,10 +1993,11 @@ pub fn bodies_from_ir(doc: &Value, source_set: &str) -> Vec<ClashBody> {
                                 mx[k] = mx[k].max(p[k]);
                             }
                         }
+                        let half_t = wall_thick * 0.5;
                         for k in 0..2 {
                             if (mx[k] - mn[k]) < 20.0 {
-                                mn[k] -= 100.0;
-                                mx[k] += 100.0;
+                                mn[k] -= half_t;
+                                mx[k] += half_t;
                             }
                         }
                         Some(axis_box(mn, mx))
@@ -636,15 +2010,23 @@ pub fn bodies_from_ir(doc: &Value, source_set: &str) -> Vec<ClashBody> {
             }
             "floor" | "roof" | "ceiling" | "toposolid" => {
                 if let Some(bnd) = el.get("boundary").and_then(Value::as_array) {
-                    let mut pts_xy = Vec::new();
-                    let mut first_z = None;
-                    for seg in bnd {
-                        if let Some((s, _)) = parse_curve_endpoints(seg, scale) {
-                            if first_z.is_none() {
-                                first_z = Some(s[2]);
+                    let (pts_xy, first_z) = extract_curve_loop_xy(bnd, scale);
+                    let mut holes_xy: Vec<Vec<[f64; 2]>> = Vec::new();
+                    if let Some(openings) = el.get("openings").and_then(Value::as_array) {
+                        for op in openings {
+                            let loop_arr = op
+                                .as_array()
+                                .or_else(|| op.get("boundary").and_then(Value::as_array));
+                            if let Some(segs) = loop_arr {
+                                let (h_pts, _) = extract_curve_loop_xy(segs, scale);
+                                if h_pts.len() >= 3 {
+                                    holes_xy.push(h_pts);
+                                }
                             }
-                            pts_xy.push([s[0], s[1]]);
                         }
+                    }
+                    if let Some(extra) = hosted_openings.get(&sync_key.to_lowercase()) {
+                        holes_xy.extend(extra.iter().cloned());
                     }
                     let off = el.get("offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
                     let z_top = if !level.is_empty() && level_z.contains_key(&level.to_lowercase()) {
@@ -652,9 +2034,9 @@ pub fn bodies_from_ir(doc: &Value, source_set: &str) -> Vec<ClashBody> {
                     } else {
                         first_z.unwrap_or(0.0) + off
                     };
-                    let thick = if kind == "toposolid" { 600.0 } else { 250.0 };
+                    let thick = resolve_slab_thickness_mm(el, &kind, scale, hints);
                     let (z0, z1) = if kind == "roof" { (z_top, z_top + thick) } else { (z_top - thick, z_top) };
-                    extruded_polygon_prism(&pts_xy, z0, z1)
+                    extruded_polygon_prism_with_holes(&pts_xy, &holes_xy, z0, z1)
                 } else {
                     None
                 }
@@ -667,8 +2049,21 @@ pub fn bodies_from_ir(doc: &Value, source_set: &str) -> Vec<ClashBody> {
                     } else {
                         bp[2]
                     };
-                    let hw = 200.0;
-                    Some(axis_box([bp[0] - hw, bp[1] - hw, z0], [bp[0] + hw, bp[1] + hw, z0 + h]))
+                    let (col_w, col_d) = resolve_column_dims_mm(el, scale, hints);
+                    let hw = col_w * 0.5;
+                    let hd = col_d * 0.5;
+                    let rot_deg = el.get("rotation_deg").and_then(Value::as_f64).unwrap_or(0.0);
+                    if rot_deg.abs() > 1e-4 {
+                        let (sr, cr) = rot_deg.to_radians().sin_cos();
+                        let corners = [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]];
+                        let pts_xy: Vec<[f64; 2]> = corners
+                            .iter()
+                            .map(|&[lx, ly]| [bp[0] + lx * cr - ly * sr, bp[1] + lx * sr + ly * cr])
+                            .collect();
+                        extruded_polygon_prism_with_holes(&pts_xy, &[], z0, z0 + h)
+                    } else {
+                        Some(axis_box([bp[0] - hw, bp[1] - hd, z0], [bp[0] + hw, bp[1] + hd, z0 + h]))
+                    }
                 } else {
                     None
                 }
@@ -676,7 +2071,8 @@ pub fn bodies_from_ir(doc: &Value, source_set: &str) -> Vec<ClashBody> {
             "beam" => {
                 if let Some(curve) = el.get("curve") {
                     if let Some((p0, p1)) = parse_curve_endpoints(curve, scale) {
-                        box_prism_along_segment(p0, p1, 250.0, -350.0, 0.0)
+                        let (beam_w, beam_d) = resolve_beam_dims_mm(el, scale, hints);
+                        box_prism_along_segment(p0, p1, beam_w, -beam_d, 0.0)
                     } else {
                         None
                     }
@@ -1157,13 +2553,33 @@ pub fn run_clash_detection(bodies: &[ClashBody], cfg: &ClashMatrixConfig) -> Cla
                         });
                     }
                 } else {
-                    // Check full containment (one solid completely inside the other without touching faces)
-                    let ca = Vector::new(a.centroid[0], a.centroid[1], a.centroid[2]);
-                    let cb = Vector::new(b.centroid[0], b.centroid[1], b.centroid[2]);
-                    let a_in_b = point_inside_mesh(&b.mesh, b.aabb_min, b.aabb_max, ca);
-                    let b_in_a = !a_in_b && point_inside_mesh(&a.mesh, a.aabb_min, a.aabb_max, cb);
-                    if a_in_b || b_in_a {
-                        let pt = if a_in_b { a.centroid } else { b.centroid };
+                    // Check full containment (one solid completely inside the other without touching faces).
+                    // Use AABB enclosure + an actual mesh vertex (never AABB centroid, which can fall inside a hole or concave notch).
+                    let aabb_contains = |outer: &ClashBody, inner: &ClashBody| -> bool {
+                        (0..3).all(|k| {
+                            inner.aabb_min[k] >= outer.aabb_min[k] - 1e-3
+                                && inner.aabb_max[k] <= outer.aabb_max[k] + 1e-3
+                        })
+                    };
+                    let sample_vertex_inside = |inner: &ClashBody, outer: &ClashBody| -> Option<[f64; 3]> {
+                        if !aabb_contains(outer, inner) {
+                            return None;
+                        }
+                        let v = *inner.mesh.vertices().first()?;
+                        if point_inside_mesh(&outer.mesh, outer.aabb_min, outer.aabb_max, v) {
+                            Some([v.x, v.y, v.z])
+                        } else {
+                            None
+                        }
+                    };
+                    let a_in_b_pt = sample_vertex_inside(a, b);
+                    let b_in_a_pt = if a_in_b_pt.is_none() {
+                        sample_vertex_inside(b, a)
+                    } else {
+                        None
+                    };
+                    if let Some(pt) = a_in_b_pt.or(b_in_a_pt) {
+                        let a_in_b = a_in_b_pt.is_some();
                         let pen = min_ov_axis;
                         return Some(ClashFinding {
                             id: String::new(),
@@ -1526,5 +2942,468 @@ mod tests {
         assert_eq!(rep.clashes.len(), 2, "Expected containment + clearance only, got {:?}", rep.clashes);
         assert!(types.contains(&"containment"), "Missing containment clash: {:?}", rep.clashes);
         assert!(types.contains(&"clearance"), "Missing clearance clash: {:?}", rep.clashes);
+    }
+
+    #[test]
+    fn concave_l_shaped_slab_no_false_clash_in_notch() {
+        let l_boundary = json!([
+            {"type": "line", "start": [0, 0, 0], "end": [10000, 0, 0]},
+            {"type": "line", "start": [10000, 0, 0], "end": [10000, 5000, 0]},
+            {"type": "line", "start": [10000, 5000, 0], "end": [5000, 5000, 0]},
+            {"type": "line", "start": [5000, 5000, 0], "end": [5000, 10000, 0]},
+            {"type": "line", "start": [5000, 10000, 0], "end": [0, 10000, 0]},
+            {"type": "line", "start": [0, 10000, 0], "end": [0, 0, 0]}
+        ]);
+
+        // Column A sits strictly inside the empty upper-right notch (7500, 7500) -> MUST be 0 clashes
+        let ir_notch_only = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [
+                {
+                    "sync_key": "slab/L",
+                    "kind": "floor",
+                    "level": "Level 1",
+                    "boundary": l_boundary
+                },
+                {
+                    "sync_key": "col/notch",
+                    "kind": "column",
+                    "level": "Level 1",
+                    "base_point": [7500, 7500, -1000],
+                    "height": 3000
+                }
+            ]
+        });
+        let bodies_notch = bodies_from_ir(&ir_notch_only, "test");
+        let rep_notch = run_clash_detection(&bodies_notch, &ClashMatrixConfig::default());
+        assert_eq!(
+            rep_notch.clashes.len(),
+            0,
+            "Column in concave L-slab notch must produce 0 clashes, got {:?}",
+            rep_notch.clashes
+        );
+
+        // Add Column B piercing the solid wing (2500, 2500) -> MUST produce exactly 1 hard clash
+        let ir_both = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [
+                {
+                    "sync_key": "slab/L",
+                    "kind": "floor",
+                    "level": "Level 1",
+                    "boundary": l_boundary
+                },
+                {
+                    "sync_key": "col/notch",
+                    "kind": "column",
+                    "level": "Level 1",
+                    "base_point": [7500, 7500, -1000],
+                    "height": 3000
+                },
+                {
+                    "sync_key": "col/wing",
+                    "kind": "column",
+                    "level": "Level 1",
+                    "base_point": [2500, 2500, -1000],
+                    "height": 3000
+                }
+            ]
+        });
+        let bodies_both = bodies_from_ir(&ir_both, "test");
+        let rep_both = run_clash_detection(&bodies_both, &ClashMatrixConfig::default());
+        assert_eq!(
+            rep_both.clashes.len(),
+            1,
+            "Expected exactly 1 hard clash (col/wing vs slab/L), got {:?}",
+            rep_both.clashes
+        );
+        let c = &rep_both.clashes[0];
+        assert_eq!(c.clash_type, "hard");
+        assert!(
+            (c.element_a.sync_key == "col/wing" && c.element_b.sync_key == "slab/L")
+                || (c.element_a.sync_key == "slab/L" && c.element_b.sync_key == "col/wing"),
+            "Unexpected clashing pair: {} vs {}",
+            c.element_a.sync_key,
+            c.element_b.sync_key
+        );
+        assert!(c.penetration_mm >= 200.0, "Expected ~250mm slab penetration, got {}", c.penetration_mm);
+    }
+
+    #[test]
+    fn slab_with_opening_allows_shaft_column_through_hole() {
+        let outer = json!([
+            {"type": "line", "start": [0, 0, 0], "end": [10000, 0, 0]},
+            {"type": "line", "start": [10000, 0, 0], "end": [10000, 10000, 0]},
+            {"type": "line", "start": [10000, 10000, 0], "end": [0, 10000, 0]},
+            {"type": "line", "start": [0, 10000, 0], "end": [0, 0, 0]}
+        ]);
+        // 3000x3000 square opening centered at (5000, 5000) -> [3500..6500] x [3500..6500]
+        let openings = json!([[
+            {"type": "line", "start": [3500, 3500, 0], "end": [3500, 6500, 0]},
+            {"type": "line", "start": [3500, 6500, 0], "end": [6500, 6500, 0]},
+            {"type": "line", "start": [6500, 6500, 0], "end": [6500, 3500, 0]},
+            {"type": "line", "start": [6500, 3500, 0], "end": [3500, 3500, 0]}
+        ]]);
+
+        // 400x400 shaft column passing straight vertically through the opening center -> 0 clashes
+        let ir_shaft_only = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [
+                {
+                    "sync_key": "slab/shaft",
+                    "kind": "floor",
+                    "level": "Level 1",
+                    "boundary": outer,
+                    "openings": openings
+                },
+                {
+                    "sync_key": "col/shaft",
+                    "kind": "column",
+                    "level": "Level 1",
+                    "base_point": [5000, 5000, -1000],
+                    "height": 3000
+                }
+            ]
+        });
+        let bodies_shaft = bodies_from_ir(&ir_shaft_only, "test");
+        let rep_shaft = run_clash_detection(&bodies_shaft, &ClashMatrixConfig::default());
+        assert_eq!(
+            rep_shaft.clashes.len(),
+            0,
+            "Shaft column passing cleanly through slab opening must produce 0 clashes, got {:?}",
+            rep_shaft.clashes
+        );
+
+        // Add a second column hitting the solid slab rim at (1000, 1000) -> 1 hard clash
+        let ir_both = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [
+                {
+                    "sync_key": "slab/shaft",
+                    "kind": "floor",
+                    "level": "Level 1",
+                    "boundary": outer,
+                    "openings": openings
+                },
+                {
+                    "sync_key": "col/shaft",
+                    "kind": "column",
+                    "level": "Level 1",
+                    "base_point": [5000, 5000, -1000],
+                    "height": 3000
+                },
+                {
+                    "sync_key": "col/rim",
+                    "kind": "column",
+                    "level": "Level 1",
+                    "base_point": [1000, 1000, -1000],
+                    "height": 3000
+                }
+            ]
+        });
+        let bodies_both = bodies_from_ir(&ir_both, "test");
+        let rep_both = run_clash_detection(&bodies_both, &ClashMatrixConfig::default());
+        assert_eq!(
+            rep_both.clashes.len(),
+            1,
+            "Expected exactly 1 hard clash (col/rim vs slab/shaft), got {:?}",
+            rep_both.clashes
+        );
+        let c = &rep_both.clashes[0];
+        assert_eq!(c.clash_type, "hard");
+        assert!(
+            (c.element_a.sync_key == "col/rim" && c.element_b.sync_key == "slab/shaft")
+                || (c.element_a.sync_key == "slab/shaft" && c.element_b.sync_key == "col/rim"),
+            "Unexpected clashing pair: {} vs {}",
+            c.element_a.sync_key,
+            c.element_b.sync_key
+        );
+        assert!(c.penetration_mm >= 200.0, "Expected ~250mm slab penetration, got {}", c.penetration_mm);
+    }
+
+    #[test]
+    fn custom_wall_thickness_affects_clash_detection() {
+        // Two parallel walls spaced 260 mm center-to-center:
+        // - Default 200 mm thickness -> 60 mm gap -> 0 clashes
+        let ir_default = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [
+                {
+                    "sync_key": "wall/a",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "curve": {"type": "line", "start": [0, 0, 0], "end": [5000, 0, 0]},
+                    "height": 3000
+                },
+                {
+                    "sync_key": "wall/b",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "curve": {"type": "line", "start": [0, 260, 0], "end": [5000, 260, 0]},
+                    "height": 3000
+                }
+            ]
+        });
+        let rep_default = run_clash_detection(&bodies_from_ir(&ir_default, "test"), &ClashMatrixConfig::default());
+        assert_eq!(
+            rep_default.clashes.len(),
+            0,
+            "200mm walls 260mm apart have 60mm gap and must report 0 clashes, got {:?}",
+            rep_default.clashes
+        );
+
+        // - Explicit thickness_mm: 300 -> 40 mm overlap -> 1 hard clash
+        let ir_explicit = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [
+                {
+                    "sync_key": "wall/a",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "thickness_mm": 300,
+                    "curve": {"type": "line", "start": [0, 0, 0], "end": [5000, 0, 0]},
+                    "height": 3000
+                },
+                {
+                    "sync_key": "wall/b",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "thickness_mm": 300,
+                    "curve": {"type": "line", "start": [0, 260, 0], "end": [5000, 260, 0]},
+                    "height": 3000
+                }
+            ]
+        });
+        let rep_explicit = run_clash_detection(&bodies_from_ir(&ir_explicit, "test"), &ClashMatrixConfig::default());
+        assert_eq!(
+            rep_explicit.clashes.len(),
+            1,
+            "300mm walls 260mm apart must report 1 hard clash, got {:?}",
+            rep_explicit.clashes
+        );
+        assert_eq!(rep_explicit.clashes[0].clash_type, "hard");
+        assert!(
+            rep_explicit.clashes[0].penetration_mm >= 30.0,
+            "Expected ~40mm wall overlap, got {}",
+            rep_explicit.clashes[0].penetration_mm
+        );
+
+        // - Smart type_name parsing ("Concrete - 300mm") -> 1 hard clash
+        let ir_typed = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [
+                {
+                    "sync_key": "wall/a",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "type_name": "Concrete - 300mm",
+                    "curve": {"type": "line", "start": [0, 0, 0], "end": [5000, 0, 0]},
+                    "height": 3000
+                },
+                {
+                    "sync_key": "wall/b",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "type_name": "Concrete - 300mm",
+                    "curve": {"type": "line", "start": [0, 260, 0], "end": [5000, 260, 0]},
+                    "height": 3000
+                }
+            ]
+        });
+        let rep_typed = run_clash_detection(&bodies_from_ir(&ir_typed, "test"), &ClashMatrixConfig::default());
+        assert_eq!(
+            rep_typed.clashes.len(),
+            1,
+            "Walls with type_name 'Concrete - 300mm' 260mm apart must report 1 hard clash, got {:?}",
+            rep_typed.clashes
+        );
+        assert_eq!(rep_typed.clashes[0].clash_type, "hard");
+
+        // - Parameter override ("Толщина": "300 мм") -> 1 hard clash
+        let ir_param = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [
+                {
+                    "sync_key": "wall/a",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "parameters": {"Толщина": "300 мм"},
+                    "curve": {"type": "line", "start": [0, 0, 0], "end": [5000, 0, 0]},
+                    "height": 3000
+                },
+                {
+                    "sync_key": "wall/b",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "parameters": {"Thickness": 300},
+                    "curve": {"type": "line", "start": [0, 260, 0], "end": [5000, 260, 0]},
+                    "height": 3000
+                }
+            ]
+        });
+        let rep_param = run_clash_detection(&bodies_from_ir(&ir_param, "test"), &ClashMatrixConfig::default());
+        assert_eq!(
+            rep_param.clashes.len(),
+            1,
+            "Walls with Thickness/Толщина parameter 300mm spaced 260mm apart must report 1 hard clash, got {:?}",
+            rep_param.clashes
+        );
+        assert_eq!(rep_param.clashes[0].clash_type, "hard");
+    }
+
+    #[test]
+    fn catalog_dimensions_and_smart_name_parsing() {
+        let catalog = json!({
+            "wall_types": [
+                {"id": 1, "family": "Basic Wall", "name": "Generic - 300mm"},
+                {"id": 2, "family": "Basic Wall", "name": "Wall_150"},
+                {"id": 3, "family": "Basic Wall", "name": "Heavy Shear Wall", "thickness_mm": 400},
+                {"id": 4, "family": "Basic Wall", "name": "Wall EI120"}
+            ],
+            "floor_types": [
+                {"id": 10, "family": "Floor", "name": "Slab_320"},
+                {"id": 11, "family": "Floor", "name": "Acoustic Deck", "thickness_mm": 400}
+            ],
+            "family_symbols": [
+                {"id": 20, "category": "Structural Columns", "family": "RC Column", "name": "400x600"},
+                {"id": 21, "category": "Structural Framing", "family": "RC Beam", "name": "300x300mm"},
+                {"id": 22, "category": "Structural Columns", "family": "Custom Col", "name": "Heavy", "width_mm": 600, "depth_mm": 800}
+            ]
+        });
+        let hints = parse_catalog_dimensions(&catalog);
+
+        assert_eq!(hints.lookup_wall_thickness("Basic Wall", "Generic - 300mm"), Some(300.0));
+        assert_eq!(hints.lookup_wall_thickness("", "Wall_150"), Some(150.0));
+        assert_eq!(hints.lookup_wall_thickness("", "Heavy Shear Wall"), Some(400.0));
+        assert_eq!(hints.lookup_wall_thickness("", "Wall EI120"), None);
+        assert_eq!(hints.lookup_slab_thickness("", "Slab_320"), Some(320.0));
+        assert_eq!(hints.lookup_slab_thickness("", "Acoustic Deck"), Some(400.0));
+        assert_eq!(hints.lookup_section_dims("RC Column", "400x600"), Some((400.0, 600.0)));
+        assert_eq!(hints.lookup_section_dims("", "300x300mm"), Some((300.0, 300.0)));
+        assert_eq!(hints.lookup_section_dims("Custom Col", "Heavy"), Some((600.0, 800.0)));
+
+        // Guard against false positive matches on fire ratings, concrete grades, IDs, and tile sizes
+        assert_eq!(parse_single_dim_from_name("Wall EI120", 30.0, 1500.0), None);
+        assert_eq!(parse_single_dim_from_name("Concrete B25", 30.0, 1500.0), None);
+        assert_eq!(parse_single_dim_from_name("Aerated D500", 30.0, 1500.0), None);
+        assert_eq!(parse_single_dim_from_name("Wall Type 200", 30.0, 1500.0), None);
+        assert_eq!(parse_single_dim_from_name("Wall #150", 30.0, 1500.0), None);
+        assert_eq!(parse_single_dim_from_name("Tile 300x300mm", 30.0, 1500.0), None);
+
+        // Two "Heavy Shear Wall" elements spaced 260mm apart:
+        // - Without catalog hints: default 200mm -> 60mm gap -> 0 clashes
+        // - With catalog hints (400mm): 140mm overlap -> 1 hard clash
+        let ir = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [
+                {
+                    "sync_key": "wall/shear_a",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "type_name": "Heavy Shear Wall",
+                    "curve": {"type": "line", "start": [0, 0, 0], "end": [4000, 0, 0]},
+                    "height": 3000
+                },
+                {
+                    "sync_key": "wall/shear_b",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "type_name": "Heavy Shear Wall",
+                    "curve": {"type": "line", "start": [0, 260, 0], "end": [4000, 260, 0]},
+                    "height": 3000
+                }
+            ]
+        });
+        let rep_no_cat = run_clash_detection(&bodies_from_ir(&ir, "test"), &ClashMatrixConfig::default());
+        assert_eq!(rep_no_cat.clashes.len(), 0, "Without catalog, default 200mm walls should not clash");
+
+        let bodies_with_cat = bodies_from_ir_with_hints(&ir, "test", Some(&hints));
+        let rep_cat = run_clash_detection(&bodies_with_cat, &ClashMatrixConfig::default());
+        assert_eq!(rep_cat.clashes.len(), 1, "Expected 1 hard clash with 400mm catalog hints, got {:?}", rep_cat.clashes);
+        assert_eq!(rep_cat.clashes[0].clash_type, "hard");
+        assert!(rep_cat.clashes[0].penetration_mm >= 130.0, "Expected ~140mm overlap, got {}", rep_cat.clashes[0].penetration_mm);
+    }
+
+    #[test]
+    fn slab_with_two_openings_and_reversed_winding() {
+        // Outer boundary intentionally CW; Opening 1 intentionally CCW; Opening 2 CW
+        let ir = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [
+                {
+                    "sync_key": "slab/multi",
+                    "kind": "floor",
+                    "level": "Level 1",
+                    "boundary": [
+                        {"type": "line", "start": [0, 0, 0], "end": [0, 6000, 0]},
+                        {"type": "line", "start": [0, 6000, 0], "end": [12000, 6000, 0]},
+                        {"type": "line", "start": [12000, 6000, 0], "end": [12000, 0, 0]},
+                        {"type": "line", "start": [12000, 0, 0], "end": [0, 0, 0]}
+                    ],
+                    "openings": [
+                        [
+                            {"type": "line", "start": [1000, 1500, 0], "end": [4000, 1500, 0]},
+                            {"type": "line", "start": [4000, 1500, 0], "end": [4000, 4500, 0]},
+                            {"type": "line", "start": [4000, 4500, 0], "end": [1000, 4500, 0]},
+                            {"type": "line", "start": [1000, 4500, 0], "end": [1000, 1500, 0]}
+                        ],
+                        [
+                            {"type": "line", "start": [8000, 1500, 0], "end": [8000, 4500, 0]},
+                            {"type": "line", "start": [8000, 4500, 0], "end": [11000, 4500, 0]},
+                            {"type": "line", "start": [11000, 4500, 0], "end": [11000, 1500, 0]},
+                            {"type": "line", "start": [11000, 1500, 0], "end": [8000, 1500, 0]}
+                        ]
+                    ]
+                },
+                {
+                    "sync_key": "col/hole1",
+                    "kind": "column",
+                    "level": "Level 1",
+                    "base_point": [2500, 3000, -1000],
+                    "height": 3000
+                },
+                {
+                    "sync_key": "col/hole2",
+                    "kind": "column",
+                    "level": "Level 1",
+                    "base_point": [9500, 3000, -1000],
+                    "height": 3000
+                },
+                {
+                    "sync_key": "col/mid",
+                    "kind": "column",
+                    "level": "Level 1",
+                    "base_point": [6000, 3000, -1000],
+                    "height": 3000
+                }
+            ]
+        });
+        let bodies = bodies_from_ir(&ir, "test");
+        let rep = run_clash_detection(&bodies, &ClashMatrixConfig::default());
+        assert_eq!(
+            rep.clashes.len(),
+            1,
+            "Only col/mid between the two openings should clash, got {:?}",
+            rep.clashes
+        );
+        let c = &rep.clashes[0];
+        assert_eq!(c.clash_type, "hard");
+        assert!(
+            (c.element_a.sync_key == "col/mid" && c.element_b.sync_key == "slab/multi")
+                || (c.element_a.sync_key == "slab/multi" && c.element_b.sync_key == "col/mid"),
+            "Unexpected clashing pair: {} vs {}",
+            c.element_a.sync_key,
+            c.element_b.sync_key
+        );
     }
 }

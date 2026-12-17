@@ -12,12 +12,27 @@ Protocol: MCP stdio JSON-RPC 2.0 (newline-delimited JSON per MCP 2024-11-05 / 20
 from __future__ import annotations
 
 import json
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+
+_FORBIDDEN_SHELL_PATTERNS: tuple[str, ...] = (
+    "&&",
+    "||",
+    ";",
+    "|",
+    ">",
+    "<",
+    "`",
+    "$(",
+    "\n",
+    "\r",
+    "\x00",
+)
 
 SERVER_INFO = {"name": "bimpipe-mcp", "version": "0.1.0"}
 PROTOCOL_VERSION = "2024-11-05"
@@ -35,14 +50,14 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "bimpipe_sync",
-        "description": "Run `bimpipe plan` or `bimpipe apply` against Revit using an on-disk Scene/BIM IR file OR a shell producer command (keeps raw geometry out-of-band).",
+        "description": "Run `bimpipe plan` or `bimpipe apply` against Revit using an on-disk Scene/BIM IR file OR a direct producer CLI command (keeps raw geometry out-of-band).",
         "inputSchema": {
             "type": "object",
             "required": ["mode"],
             "properties": {
                 "mode": {"type": "string", "enum": ["plan", "apply"]},
                 "ir_path": {"type": "string", "description": "Path to an existing Scene/BIM IR v0.1 JSON file on disk."},
-                "producer_cmd": {"type": "string", "description": "Shell command emitting Scene/BIM IR JSON on stdout (e.g. `python gen.py` or `bimpipe-rhino read a.3dm`)."},
+                "producer_cmd": {"type": "string", "description": "Direct producer CLI command emitting Scene/BIM IR JSON on stdout (no shell operators; e.g. `python gen.py` or `bimpipe-rhino read a.3dm`)."},
                 "target": {"type": "string", "description": "Revit target selector (e.g. '2024', '2026', 'pid:12345')."},
                 "doc": {"type": "string", "description": "Required active Revit document substring/wildcard (--doc safety guard)."},
                 "prune": {"type": "boolean", "default": False},
@@ -91,6 +106,72 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+def _strip_outer_quotes(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in ('"', "'"):
+        return token[1:-1]
+    if token.startswith("-") and "=" in token:
+        flag, val = token.split("=", 1)
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            return f"{flag}={val[1:-1]}"
+    return token
+
+
+def _parse_safe_producer_cmd(prod_cmd: Any) -> tuple[list[str] | None, dict[str, Any] | None]:
+    if not isinstance(prod_cmd, str) or not prod_cmd.strip():
+        return None, {
+            "ok": False,
+            "error": {"code": "UNSAFE_PRODUCER_CMD", "message": "producer_cmd must be a non-empty command string."},
+        }
+
+    for pattern in _FORBIDDEN_SHELL_PATTERNS:
+        if pattern in prod_cmd:
+            return None, {
+                "ok": False,
+                "error": {
+                    "code": "UNSAFE_PRODUCER_CMD",
+                    "message": f"Shell operator or metacharacter {pattern!r} is forbidden in producer_cmd; pass a single direct executable and arguments.",
+                },
+            }
+
+    try:
+        raw_tokens = shlex.split(prod_cmd, posix=False)
+    except ValueError as exc:
+        return None, {
+            "ok": False,
+            "error": {"code": "UNSAFE_PRODUCER_CMD", "message": f"Failed to parse producer_cmd: {exc}"},
+        }
+
+    argv = [_strip_outer_quotes(tok) for tok in raw_tokens]
+    if not argv or not argv[0]:
+        return None, {
+            "ok": False,
+            "error": {"code": "UNSAFE_PRODUCER_CMD", "message": "producer_cmd parsed to an empty command."},
+        }
+
+    if any(tok == "&" for tok in argv):
+        return None, {
+            "ok": False,
+            "error": {
+                "code": "UNSAFE_PRODUCER_CMD",
+                "message": "Shell operator '&' is forbidden in producer_cmd; pass a single direct executable and arguments.",
+            },
+        }
+
+    resolved_exe = shutil.which(argv[0])
+    if resolved_exe:
+        argv[0] = resolved_exe
+    elif not Path(argv[0]).is_file():
+        return None, {
+            "ok": False,
+            "error": {
+                "code": "PRODUCER_NOT_FOUND",
+                "message": f"Producer executable not found on PATH: {argv[0]!r}",
+            },
+        }
+
+    return argv, None
+
+
 def _run_cli(cmd: list[str], stdin_text: str | None = None, timeout: int = 120) -> tuple[int, Any, str]:
     resolved = [shutil.which(cmd[0]) or cmd[0], *cmd[1:]]
     proc = subprocess.run(
@@ -123,7 +204,18 @@ def handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         prod_cmd = args.get("producer_cmd")
         stdin_ir: str | None = None
         if prod_cmd:
-            p = subprocess.run(prod_cmd, shell=True, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
+            argv, parse_err = _parse_safe_producer_cmd(prod_cmd)
+            if parse_err is not None or argv is None:
+                return parse_err or {"ok": False, "error": {"code": "UNSAFE_PRODUCER_CMD", "message": "Invalid producer_cmd."}}
+            p = subprocess.run(
+                argv,
+                shell=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=90,
+            )
             if p.returncode != 0:
                 return {"ok": False, "error": {"code": "PRODUCER_FAILED", "message": p.stderr.strip() or p.stdout.strip()}}
             stdin_ir = p.stdout
@@ -146,7 +238,12 @@ def handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if mode == "apply" and args.get("colors"):
             cmd.append("--colors")
         rc, res, err = _run_cli(cmd, stdin_text=stdin_ir)
-        return {"exit_code": rc, "response": res, "stderr": err} if err else {"exit_code": rc, "response": res}
+        out: dict[str, Any] = {"exit_code": rc, "response": res}
+        if rc == 5:
+            out["partial_apply"] = True
+        if err:
+            out["stderr"] = err
+        return out
 
     if name == "bimpipe_inspect":
         mode = str(args["mode"])
@@ -244,6 +341,9 @@ def dispatch(req: dict[str, Any]) -> dict[str, Any] | None:
         tool_args = params.get("arguments") or {}
         try:
             payload = handle_tool(tool_name, tool_args)
+            # Exit code 5 = partial apply (per schema/unix-contract.md): intentionally kept
+            # non-fatal (isError=False) with partial_apply=True so callers inspect per-element
+            # failures in response.result.results[] instead of blindly retrying applied mutations.
             is_err = bool(payload.get("ok") is False or (payload.get("exit_code", 0) not in (0, 5)))
             return {
                 "jsonrpc": "2.0",

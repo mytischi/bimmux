@@ -180,6 +180,145 @@ namespace Bimpipe.RevitDaemon
             }
         }
 
+        private static readonly HashSet<string> SafeTaskDialogIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "TaskDialog_Unresolved_References",
+            "TaskDialog_Missing_Third_Party_Updater",
+            "TaskDialog_Audit_Warning",
+            "TaskDialog_Room_Not_In_Properly_Enclosed_Region",
+            "TaskDialog_Highlighted_Walls_Overlap",
+            "TaskDialog_Identical_Instances",
+            "TaskDialog_Slightly_Off_Axis",
+            "TaskDialog_Cannot_Keep_Elements_Joined",
+            "TaskDialog_Duplicate_Mark_Values",
+            "TaskDialog_Imported_Geometry_Too_Small"
+        };
+
+        private static readonly HashSet<string> ClosePreferredTaskDialogIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "TaskDialog_Unresolved_References",
+            "TaskDialog_Missing_Third_Party_Updater"
+        };
+
+        // Hard safety boundary: dialogs matching any of these DialogId or Message fragments
+        // must NEVER be auto-dismissed (even when BIMPIPE_ALLOW_LEGACY_DIALOG_OVERRIDE=1).
+        private static readonly string[] DangerDialogPatterns = new[]
+        {
+            // Unsigned add-ins / security / certificate / trust
+            "unsigned",
+            "security",
+            "certificate",
+            "untrusted",
+            "digital signature",
+            "publisher",
+            "always load",
+            "load once",
+            "do not load",
+            "add-in trust",
+            "addin trust",
+            "trust this add-in",
+            // License / login / sign in
+            "license",
+            "licensing",
+            "sign in",
+            "sign-in",
+            "login",
+            "log in",
+            "autodesk id",
+            "activation",
+            "subscription",
+            "trial expired",
+            // Save changes / save reminders
+            "taskdialog_save",
+            "save_file",
+            "save_as",
+            "save changes",
+            "save the project",
+            "save the model",
+            "save your changes",
+            "without saving",
+            "reminder to save",
+            "unsaved",
+            "close_project_without_saving",
+            // Relinquish / synchronize / central
+            "relinquish",
+            "synchronize",
+            "sync with central",
+            "central model",
+            "central file",
+            "worksharing",
+            "borrow element",
+            // Overwrite / replace existing
+            "overwrite",
+            "replace existing",
+            "already exists",
+            "replace it",
+            // Delete / remove / purge
+            "delete",
+            "remove",
+            "erase",
+            "purge",
+            "permanently",
+            // Detach
+            "detach",
+            "discard worksets",
+            "preserve worksets",
+            // Upgrade central / model
+            "upgrade",
+            "older version",
+            "newer version",
+            "saved in a later",
+            // Coordinates / shared site
+            "shared coordinates",
+            "shared site",
+            "acquire coordinates",
+            "publish coordinates",
+            "survey point",
+            "project base point",
+            "coordinates",
+            "location has changed",
+            // Russian UI equivalents
+            "неподписан",
+            "сертификат",
+            "безопасност",
+            "лиценз",
+            "войдите",
+            "сохранить изменения",
+            "сохранить файл",
+            "освободить",
+            "синхрониз",
+            "перезаписать",
+            "заменить существующ",
+            "удалить",
+            "отсоединить",
+            "обновление модели",
+            "общие координаты"
+        };
+
+        private static bool MatchesDangerBlocklist(string dialogId, string message, out string matchedPattern)
+        {
+            for (int i = 0; i < DangerDialogPatterns.Length; i++)
+            {
+                string pattern = DangerDialogPatterns[i];
+                if ((!string.IsNullOrEmpty(dialogId) && dialogId.IndexOf(pattern, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                    (!string.IsNullOrEmpty(message) && message.IndexOf(pattern, StringComparison.OrdinalIgnoreCase) >= 0))
+                {
+                    matchedPattern = pattern;
+                    return true;
+                }
+            }
+            matchedPattern = null;
+            return false;
+        }
+
+        private static bool IsLegacyDialogOverrideEnabled()
+        {
+            return string.Equals(
+                Environment.GetEnvironmentVariable("BIMPIPE_ALLOW_LEGACY_DIALOG_OVERRIDE"),
+                "1",
+                StringComparison.Ordinal);
+        }
+
         public void OnDialogBoxShowing(object sender, DialogBoxShowingEventArgs e)
         {
             lock (_dialogLock)
@@ -187,30 +326,102 @@ namespace Bimpipe.RevitDaemon
                 if (!_suppressDialogsActive)
                     return;
 
+                string dialogId = e.DialogId ?? string.Empty;
+                bool legacyOptIn = IsLegacyDialogOverrideEnabled();
+
                 var record = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["source"] = "revit_dialog_showing",
-                    ["dialog_id"] = e.DialogId ?? string.Empty
+                    ["dialog_id"] = dialogId
                 };
 
                 if (e is TaskDialogShowingEventArgs td)
                 {
-                    record["message"] = td.Message ?? string.Empty;
-                    if (e.Cancellable)
+                    string message = td.Message ?? string.Empty;
+                    record["message"] = message;
+
+                    if (MatchesDangerBlocklist(dialogId, message, out string dangerRule))
                     {
-                        // Dismiss informational/warning dialogs safely during RPC batches.
+                        record["action"] = "escalated_unsafe_dialog";
+                        record["reason"] = "danger_blocklist:" + dangerRule;
+                        _registry.Log($"WARN Escalated unsafe TaskDialog '{dialogId}' (matched '{dangerRule}'): {message}");
+                    }
+                    else if (!e.Cancellable)
+                    {
+                        record["action"] = "escalated_unsafe_dialog";
+                        record["reason"] = "not_cancellable";
+                        _registry.Log($"WARN Escalated non-cancellable TaskDialog '{dialogId}': {message}");
+                    }
+                    else if (!string.IsNullOrEmpty(dialogId) && SafeTaskDialogIds.Contains(dialogId))
+                    {
+                        var overrideResult = ClosePreferredTaskDialogIds.Contains(dialogId)
+                            ? TaskDialogResult.Close
+                            : TaskDialogResult.Ok;
+                        e.OverrideResult((int)overrideResult);
+                        record["action"] = overrideResult == TaskDialogResult.Close ? "override_close" : "override_ok";
+                    }
+                    else if (legacyOptIn)
+                    {
+                        // Explicit opt-in legacy fallback for unlisted non-danger dialogs only.
                         e.OverrideResult((int)TaskDialogResult.Ok);
-                        record["action"] = "override_ok";
+                        record["action"] = "override_ok_legacy_opt_in";
+                    }
+                    else
+                    {
+                        record["action"] = "escalated_unsafe_dialog";
+                        record["reason"] = "unlisted_task_dialog";
+                        _registry.Log($"WARN Escalated unlisted TaskDialog '{dialogId}': {message}");
                     }
                 }
                 else if (e is MessageBoxShowingEventArgs mb)
                 {
-                    record["message"] = mb.Message ?? string.Empty;
-                    if (e.Cancellable)
+                    string message = mb.Message ?? string.Empty;
+                    record["message"] = message;
+
+                    if (MatchesDangerBlocklist(dialogId, message, out string dangerRule))
                     {
-                        e.OverrideResult(1); // IDOK
+                        record["action"] = "escalated_unsafe_dialog";
+                        record["reason"] = "danger_blocklist:" + dangerRule;
+                        _registry.Log($"WARN Escalated unsafe MessageBox '{dialogId}' (matched '{dangerRule}'): {message}");
+                    }
+                    else if (!e.Cancellable)
+                    {
+                        record["action"] = "escalated_unsafe_dialog";
+                        record["reason"] = "not_cancellable";
+                        _registry.Log($"WARN Escalated non-cancellable MessageBox '{dialogId}': {message}");
+                    }
+                    else if (message.IndexOf('?') >= 0)
+                    {
+                        // Never auto-confirm question/confirmation prompts.
+                        record["action"] = "escalated_unsafe_dialog";
+                        record["reason"] = "confirmation_prompt";
+                        _registry.Log($"WARN Escalated confirmation MessageBox '{dialogId}': {message}");
+                    }
+                    else if (string.IsNullOrWhiteSpace(message))
+                    {
+                        if (legacyOptIn)
+                        {
+                            e.OverrideResult(1); // IDOK
+                            record["action"] = "override_ok_legacy_opt_in";
+                        }
+                        else
+                        {
+                            record["action"] = "escalated_unsafe_dialog";
+                            record["reason"] = "empty_message_box";
+                            _registry.Log($"WARN Escalated empty MessageBox '{dialogId}'.");
+                        }
+                    }
+                    else
+                    {
+                        e.OverrideResult(1); // IDOK (benign informational alert without '?')
                         record["action"] = "override_ok";
                     }
+                }
+                else
+                {
+                    record["action"] = "escalated_unsafe_dialog";
+                    record["reason"] = "unknown_dialog_type";
+                    _registry.Log($"WARN Escalated unknown dialog type '{e.GetType().Name}' (id='{dialogId}').");
                 }
 
                 _activeWarnings?.Add(record);

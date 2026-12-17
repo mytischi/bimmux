@@ -7,6 +7,7 @@ require 'json'
 require 'fileutils'
 require 'stringio'
 require 'time'
+require 'securerandom'
 
 module BimpipeBridge
   INCH_TO_MM = 25.4
@@ -19,6 +20,7 @@ module BimpipeBridge
       return if @running
 
       @running = true
+      @auth_token = SecureRandom.hex(24)
       @server = TCPServer.new('127.0.0.1', 0)
       @port = @server.addr[1]
       @cached_model_title = ''
@@ -60,6 +62,7 @@ module BimpipeBridge
     end
 
     def write_discovery_file
+      @auth_token ||= SecureRandom.hex(24)
       local = ENV['LOCALAPPDATA'] || Dir.tmpdir
       dir = File.join(local, 'bimpipe', 'sketchup')
       FileUtils.mkdir_p(dir)
@@ -68,12 +71,17 @@ module BimpipeBridge
         schema_version: '0.1',
         pid: Process.pid,
         port: @port,
+        token: @auth_token,
         sketchup_version: Sketchup.version,
         active_model: @cached_model_title,
         model_path: @cached_model_path,
         started_at: Time.now.utc.iso8601
       }
       File.write(@discovery_file, JSON.generate(meta), mode: 'wb')
+      begin
+        File.chmod(0o600, @discovery_file)
+      rescue => _chmod_err
+      end
     rescue => _e
     end
 
@@ -122,11 +130,39 @@ module BimpipeBridge
       end
     end
 
+    def valid_token?(candidate)
+      return false unless candidate.is_a?(String) && @auth_token.is_a?(String) && !@auth_token.empty?
+
+      a = candidate.b
+      b = @auth_token.b
+      return false unless a.bytesize == b.bytesize
+
+      diff = 0
+      a.bytesize.times { |i| diff |= a.getbyte(i) ^ b.getbyte(i) }
+      diff == 0
+    end
+
     def dispatch_on_main_thread(req)
+      t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      req_id = '0'
+      raise 'Request must be a JSON object.' unless req.is_a?(Hash)
+
       req_id = (req['id'] || '0').to_s
       method = (req['method'] || '').to_s
       params = req['params'].is_a?(Hash) ? req['params'] : {}
-      t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+      unless valid_token?(req['token'])
+        ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0) * 1000.0).round(2)
+        return {
+          id: req_id,
+          ok: false,
+          error: {
+            code: 'UNAUTHORIZED',
+            message: 'Invalid or missing bridge auth token.'
+          },
+          latency_ms: ms
+        }
+      end
 
       result =
         case method
@@ -516,6 +552,10 @@ module BimpipeBridge
     end
 
     def handle_exec(params)
+      unless ENV['BIMPIPE_SKETCHUP_ALLOW_EXEC'] == '1'
+        raise 'exec is disabled by default for security; set BIMPIPE_SKETCHUP_ALLOW_EXEC=1 before starting SketchUp to opt in.'
+      end
+
       model = Sketchup.active_model
       raise 'No active SketchUp model.' unless model
 

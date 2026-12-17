@@ -3,6 +3,10 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
+#if !NET8_0_OR_GREATER
+using System.Security.AccessControl;
+using System.Security.Principal;
+#endif
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -20,6 +24,9 @@ namespace Bimpipe.RevitDaemon
         private readonly RevitExecutor _executor;
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
         private Task _acceptTask;
+#if !NET8_0_OR_GREATER
+        private bool _loggedAclFallback;
+#endif
 
         public PipeServer(InstanceRegistry registry, RevitExecutor executor)
         {
@@ -33,6 +40,68 @@ namespace Bimpipe.RevitDaemon
             _registry.Log("PipeServer started on \\\\.\\pipe\\" + _registry.PipeName);
         }
 
+        private NamedPipeServerStream CreateServerStream()
+        {
+#if NET8_0_OR_GREATER
+            return new NamedPipeServerStream(
+                _registry.PipeName,
+                PipeDirection.InOut,
+                NamedPipeServerStream.MaxAllowedServerInstances,
+                PipeTransmissionMode.Byte,
+                PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+#else
+            PipeSecurity pipeSecurity = null;
+            try
+            {
+                using (var identity = WindowsIdentity.GetCurrent())
+                {
+                    if (identity?.User != null)
+                    {
+                        pipeSecurity = new PipeSecurity();
+                        pipeSecurity.AddAccessRule(new PipeAccessRule(
+                            identity.User,
+                            PipeAccessRights.FullControl,
+                            AccessControlType.Allow));
+                    }
+                    else if (!_loggedAclFallback)
+                    {
+                        _loggedAclFallback = true;
+                        _registry.Log("WARN PipeServer could not resolve current WindowsIdentity user; falling back to default pipe ACL.");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                pipeSecurity = null;
+                if (!_loggedAclFallback)
+                {
+                    _loggedAclFallback = true;
+                    _registry.Log("WARN PipeServer PipeSecurity setup failed (" + ex.Message + "); falling back to default pipe ACL.");
+                }
+            }
+
+            if (pipeSecurity != null)
+            {
+                return new NamedPipeServerStream(
+                    _registry.PipeName,
+                    PipeDirection.InOut,
+                    NamedPipeServerStream.MaxAllowedServerInstances,
+                    PipeTransmissionMode.Byte,
+                    PipeOptions.Asynchronous,
+                    65536,
+                    65536,
+                    pipeSecurity);
+            }
+
+            return new NamedPipeServerStream(
+                _registry.PipeName,
+                PipeDirection.InOut,
+                NamedPipeServerStream.MaxAllowedServerInstances,
+                PipeTransmissionMode.Byte,
+                PipeOptions.Asynchronous);
+#endif
+        }
+
         private async Task AcceptLoopAsync(CancellationToken ct)
         {
             while (!ct.IsCancellationRequested)
@@ -40,12 +109,7 @@ namespace Bimpipe.RevitDaemon
                 NamedPipeServerStream server = null;
                 try
                 {
-                    server = new NamedPipeServerStream(
-                        _registry.PipeName,
-                        PipeDirection.InOut,
-                        NamedPipeServerStream.MaxAllowedServerInstances,
-                        PipeTransmissionMode.Byte,
-                        PipeOptions.Asynchronous);
+                    server = CreateServerStream();
 
                     await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
                     var connected = server;
@@ -176,7 +240,7 @@ namespace Bimpipe.RevitDaemon
                         response = ErrorResponse(
                             reqId,
                             "METHOD_NOT_FOUND",
-                            $"Unknown RPC method '{method}'. Supported: ping, info, catalog, pull, plan, apply, capture_views, export_catalog, batch_export, new_document, open_document, save_document.",
+                            $"Unknown RPC method '{method}'. Supported: ping, info, catalog, pull, plan, apply, capture_views, export_catalog, batch_export, pull_clash_geometry, new_document, open_document, save_document.",
                             null,
                             sw,
                             hint: "Update Bimpipe.RevitDaemon.dll via revit-daemon/install.ps1 if CLI and daemon versions differ.");

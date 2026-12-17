@@ -418,6 +418,10 @@ struct ClashArgs {
     #[arg(short, long)]
     matrix: Option<PathBuf>,
 
+    /// Optional Revit catalog JSON (from 'bimpipe pull --catalog') for real wall/slab/column/beam dimensions in offline IR clash runs
+    #[arg(long)]
+    catalog: Option<PathBuf>,
+
     /// Clash mode when --matrix is omitted: hard, clearance, duplicate, or all
     #[arg(long)]
     mode: Option<String>,
@@ -1224,6 +1228,11 @@ fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliError> 
         cfg.ignore_joined = false;
     }
 
+    let dim_hints = match &c.catalog {
+        Some(cat_path) => Some(clash::load_catalog_dimensions(cat_path)?),
+        None => None,
+    };
+
     let mut bodies: Vec<clash::ClashBody> = Vec::new();
     let mut live_pipe_name: Option<String> = None;
 
@@ -1287,8 +1296,13 @@ fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliError> 
         })?;
         let loaded_a = ir::load_ir(Some(pa))?;
         let loaded_b = ir::load_ir(Some(pb))?;
-        bodies.extend(clash::bodies_from_ir(&loaded_a.doc, "set_a"));
-        bodies.extend(clash::bodies_from_ir(&loaded_b.doc, "set_b"));
+        if let Some(hints) = dim_hints.as_ref() {
+            bodies.extend(clash::bodies_from_ir_with_hints(&loaded_a.doc, "set_a", Some(hints)));
+            bodies.extend(clash::bodies_from_ir_with_hints(&loaded_b.doc, "set_b", Some(hints)));
+        } else {
+            bodies.extend(clash::bodies_from_ir(&loaded_a.doc, "set_a"));
+            bodies.extend(clash::bodies_from_ir(&loaded_b.doc, "set_b"));
+        }
 
         if cfg.rules.is_empty() {
             let mode = c.mode.clone().unwrap_or_else(|| {
@@ -1315,7 +1329,11 @@ fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliError> 
         }
     } else {
         let loaded = ir::load_ir(c.input.as_deref())?;
-        bodies.extend(clash::bodies_from_ir(&loaded.doc, "ir"));
+        if let Some(hints) = dim_hints.as_ref() {
+            bodies.extend(clash::bodies_from_ir_with_hints(&loaded.doc, "ir", Some(hints)));
+        } else {
+            bodies.extend(clash::bodies_from_ir(&loaded.doc, "ir"));
+        }
     }
 
     if cfg.rules.is_empty() {

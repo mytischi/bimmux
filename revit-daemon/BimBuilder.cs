@@ -961,7 +961,7 @@ namespace Bimpipe.RevitDaemon
             return string.IsNullOrEmpty(s) ? "Bimpipe_Component" : (s.Length > 64 ? s.Substring(0, 64) : s);
         }
 
-        private void ApplyParametersAndAnnotations(
+        internal void ApplyParametersAndAnnotations(
             Element elem,
             Dictionary<string, object> el,
             bool applyAnnotations,

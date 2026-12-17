@@ -1,9 +1,100 @@
 use crate::pipe::{call_pipe, probe_targets, LiveTarget};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
+
+const PS_LAUNCH_SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$taskName = 'Temp_BimpipeLaunch_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+$user = "$env:USERDOMAIN\$env:USERNAME"
+$exe = $env:BIMPIPE_LAUNCH_EXE
+$file = $env:BIMPIPE_LAUNCH_FILE
+if ([string]::IsNullOrWhiteSpace($exe)) {
+    throw 'BIMPIPE_LAUNCH_EXE is empty.'
+}
+if (-not [string]::IsNullOrEmpty($file)) {
+    $escapedFile = $file.Replace('"', '\"')
+    $action = New-ScheduledTaskAction -Execute $exe -Argument ('"' + $escapedFile + '"')
+} else {
+    $action = New-ScheduledTaskAction -Execute $exe
+}
+$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
+try {
+    Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+    Start-ScheduledTask -TaskName $taskName
+    Start-Sleep -Milliseconds 1200
+} finally {
+    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+}
+"#;
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        let n = ((bytes[i] as u32) << 16)
+            | ((bytes[i + 1] as u32) << 8)
+            | (bytes[i + 2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push(TABLE[(n & 0x3F) as usize] as char);
+        i += 3;
+    }
+    match bytes.len() - i {
+        1 => {
+            let n = (bytes[i] as u32) << 16;
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8);
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+fn encode_powershell_command(script: &str) -> String {
+    let mut utf16le = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+    }
+    base64_encode(&utf16le)
+}
+
+fn build_launch_command(exe: &Path, file: Option<&str>) -> Command {
+    let encoded = encode_powershell_command(PS_LAUNCH_SCRIPT);
+    let mut cmd = Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-EncodedCommand",
+        &encoded,
+    ]);
+    cmd.env("BIMPIPE_LAUNCH_EXE", exe.as_os_str());
+    match file {
+        Some(f) => {
+            cmd.env("BIMPIPE_LAUNCH_FILE", f);
+        }
+        None => {
+            cmd.env_remove("BIMPIPE_LAUNCH_FILE");
+        }
+    }
+    cmd
+}
 
 pub fn revit_exe_path(year: &str) -> PathBuf {
     PathBuf::from(format!(r"C:\Program Files\Autodesk\Revit {}\Revit.exe", year))
@@ -46,34 +137,7 @@ pub fn ensure_revit_up(
         .map(|t| t.meta.pid)
         .collect();
 
-    let exe_str = exe.to_string_lossy().replace('\'', "''");
-    let arg_part = match file {
-        Some(f) => format!("-Argument '\"{}\"'", f.replace('\'', "''")),
-        None => String::new(),
-    };
-
-    let ps_script = format!(
-        r#"
-$ErrorActionPreference = 'Stop'
-$taskName = 'Temp_BimpipeLaunch_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
-$user = "$env:USERDOMAIN\$env:USERNAME"
-$action = New-ScheduledTaskAction -Execute '{exe}' {arg}
-$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
-try {{
-    Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
-    Start-ScheduledTask -TaskName $taskName
-    Start-Sleep -Milliseconds 1200
-}} finally {{
-    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
-}}
-"#,
-        exe = exe_str,
-        arg = arg_part
-    );
-
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_script])
+    let output = build_launch_command(&exe, file)
         .output()
         .map_err(|e| format!("Failed invoking PowerShell Task Scheduler launcher: {}", e))?;
 
@@ -112,4 +176,77 @@ try {{
         "Timed out after {}s waiting for Revit {} daemon to initialize. Check if Revit is waiting on an add-in trust or license dialog.",
         timeout_secs, year
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn base64_encode_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn encode_powershell_command_uses_utf16le_base64() {
+        assert_eq!(encode_powershell_command("hi"), "aABpAA==");
+        assert_eq!(encode_powershell_command("А"), "EAQ=");
+        let encoded = encode_powershell_command(PS_LAUNCH_SCRIPT);
+        assert!(!encoded.is_empty());
+        assert_eq!(encoded.len() % 4, 0);
+    }
+
+    #[test]
+    fn build_launch_command_passes_paths_via_env_without_interpolation() {
+        let exe = Path::new(r"C:\Program Files\Autodesk\Revit 2026\Revit.exe");
+        let nasty_file = r#"C:\Проекты\O'Brien\$(calc)\`evil`;"model" 01.rvt"#;
+        let cmd = build_launch_command(exe, Some(nasty_file));
+
+        assert_eq!(cmd.get_program(), OsStr::new("powershell"));
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        let expected_encoded = encode_powershell_command(PS_LAUNCH_SCRIPT);
+        assert_eq!(
+            args,
+            vec![
+                OsStr::new("-NoProfile"),
+                OsStr::new("-ExecutionPolicy"),
+                OsStr::new("Bypass"),
+                OsStr::new("-EncodedCommand"),
+                OsStr::new(expected_encoded.as_str()),
+            ]
+        );
+
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+        assert_eq!(
+            envs.iter().find(|(k, _)| *k == OsStr::new("BIMPIPE_LAUNCH_EXE")),
+            Some(&(OsStr::new("BIMPIPE_LAUNCH_EXE"), Some(exe.as_os_str())))
+        );
+        assert_eq!(
+            envs.iter().find(|(k, _)| *k == OsStr::new("BIMPIPE_LAUNCH_FILE")),
+            Some(&(OsStr::new("BIMPIPE_LAUNCH_FILE"), Some(OsStr::new(nasty_file))))
+        );
+    }
+
+    #[test]
+    fn build_launch_command_clears_file_env_when_none() {
+        let exe = Path::new(r"C:\Program Files\Autodesk\Revit 2024\Revit.exe");
+        let cmd = build_launch_command(exe, None);
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+
+        assert_eq!(
+            envs.iter().find(|(k, _)| *k == OsStr::new("BIMPIPE_LAUNCH_EXE")),
+            Some(&(OsStr::new("BIMPIPE_LAUNCH_EXE"), Some(exe.as_os_str())))
+        );
+        assert_eq!(
+            envs.iter().find(|(k, _)| *k == OsStr::new("BIMPIPE_LAUNCH_FILE")),
+            Some(&(OsStr::new("BIMPIPE_LAUNCH_FILE"), None))
+        );
+    }
 }

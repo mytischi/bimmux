@@ -20,6 +20,7 @@ UNIX contract:
 from __future__ import annotations
 
 import argparse
+import base64
 import ctypes
 import json
 import os
@@ -140,9 +141,18 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
-def _rpc_call(port: int, method: str, params: dict[str, Any] | None = None, timeout: float = 30.0) -> dict[str, Any]:
+def _rpc_call(
+    port: int,
+    method: str,
+    params: dict[str, Any] | None = None,
+    timeout: float = 30.0,
+    token: str | None = None,
+) -> dict[str, Any]:
     req_id = f"su-{os.getpid()}-{int(time.time() * 1000)}"
-    payload = json.dumps({"id": req_id, "method": method, "params": params or {}}, ensure_ascii=False) + "\n"
+    req_obj: dict[str, Any] = {"id": req_id, "method": method, "params": params or {}}
+    if token:
+        req_obj["token"] = token
+    payload = json.dumps(req_obj, ensure_ascii=False) + "\n"
     with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout) as sock:
         sock.settimeout(timeout)
         sock.sendall(payload.encode("utf-8"))
@@ -161,7 +171,7 @@ def _rpc_call(port: int, method: str, params: dict[str, Any] | None = None, time
     return json.loads(first_line)
 
 
-def discover_live_instances() -> list[dict[str, Any]]:
+def discover_live_instances(include_token: bool = False) -> list[dict[str, Any]]:
     ddir = _discovery_dir()
     if not ddir.exists():
         return []
@@ -175,13 +185,15 @@ def discover_live_instances() -> list[dict[str, Any]]:
         port = int(meta.get("port") or 0)
         if port <= 0:
             continue
+        raw_token = meta.get("token")
+        token = str(raw_token) if raw_token else None
         t0 = time.perf_counter()
         try:
-            pong = _rpc_call(port, "ping", {}, timeout=6.0)
+            pong = _rpc_call(port, "ping", {}, timeout=6.0, token=token)
             ping_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             if pong.get("ok"):
                 res = pong.get("result") or {}
-                live.append({
+                entry: dict[str, Any] = {
                     "alive": True,
                     "pid": int(res.get("pid") or pid),
                     "port": port,
@@ -189,7 +201,10 @@ def discover_live_instances() -> list[dict[str, Any]]:
                     "sketchup_version": res.get("sketchup_version") or meta.get("sketchup_version", ""),
                     "active_model": res.get("active_model") or meta.get("active_model", ""),
                     "model_path": res.get("model_path") or meta.get("model_path", ""),
-                })
+                }
+                if include_token and token:
+                    entry["token"] = token
+                live.append(entry)
                 continue
         except Exception:
             pass
@@ -202,7 +217,7 @@ def discover_live_instances() -> list[dict[str, Any]]:
 
 
 def _select_live_target(pid: int | None) -> dict[str, Any]:
-    live = discover_live_instances()
+    live = discover_live_instances(include_token=True)
     if not live:
         raise ConnectionError(
             "No live SketchUp bimpipe_bridge instances found. Launch SketchUp via 'bimpipe-sketchup up' "
@@ -306,7 +321,7 @@ def cmd_write(args: argparse.Namespace) -> int:
 
 def cmd_up(args: argparse.Namespace) -> int:
     """Launch SketchUp visibly in the user's interactive desktop via Windows Task Scheduler."""
-    existing = discover_live_instances()
+    existing = discover_live_instances(include_token=True)
     if existing and not args.allow_multiple:
         target = existing[0]
         if args.file:
@@ -314,12 +329,19 @@ def cmd_up(args: argparse.Namespace) -> int:
             cur_path = str(target.get("model_path") or "")
             if cur_path.lower() != req_path.lower():
                 try:
-                    _rpc_call(target["port"], "open_file", {"path": req_path}, timeout=30.0)
+                    _rpc_call(
+                        target["port"],
+                        "open_file",
+                        {"path": req_path},
+                        timeout=30.0,
+                        token=target.get("token"),
+                    )
                     refreshed = discover_live_instances()
                     target = next((x for x in refreshed if x["pid"] == target["pid"]), target)
                 except Exception:
                     pass
-        _emit_json({"ok": True, "status": "already_running", "target": target})
+        public_target = {k: v for k, v in target.items() if k != "token"}
+        _emit_json({"ok": True, "status": "already_running", "target": public_target})
         return 0
 
     installs = discover_sketchup_installs()
@@ -334,32 +356,46 @@ def cmd_up(args: argparse.Namespace) -> int:
 
     existing_pids = {x["pid"] for x in existing}
     task_name = f"BimpipeSketchUpLaunch_{uuid.uuid4().hex[:10]}"
-    arg_str = f'"{Path(args.file).resolve()}"' if args.file else ""
+    file_arg = str(Path(args.file).resolve()) if args.file else ""
 
-    ps_exe = exe_path.replace("'", "''")
-    ps_arg = arg_str.replace("'", "''")
-    ps_script = f"""
+    ps_script = """
 $ErrorActionPreference = 'Stop'
 $user = "$env:USERDOMAIN\\$env:USERNAME"
-$exe = '{ps_exe}'
-$arg = '{ps_arg}'
-$action = if ($arg) {{ New-ScheduledTaskAction -Execute $exe -Argument $arg }} else {{ New-ScheduledTaskAction -Execute $exe }}
+$taskName = $env:BIMPIPE_SU_TASK
+$exe = $env:BIMPIPE_SU_EXE
+$file = $env:BIMPIPE_SU_FILE
+if (-not [string]::IsNullOrEmpty($file)) {
+    $escaped = $file.Replace('"', '\\"')
+    $action = New-ScheduledTaskAction -Execute $exe -Argument ('"' + $escaped + '"')
+} else {
+    $action = New-ScheduledTaskAction -Execute $exe
+}
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
-Register-ScheduledTask -TaskName '{task_name}' -Action $action -Principal $principal -Settings $settings -Force | Out-Null
-try {{
-    Start-ScheduledTask -TaskName '{task_name}'
+Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+try {
+    Start-ScheduledTask -TaskName $taskName
     Start-Sleep -Milliseconds 1200
-}} finally {{
-    Unregister-ScheduledTask -TaskName '{task_name}' -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
-}}
+} finally {
+    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+}
 """
+    encoded_ps = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+    child_env = os.environ.copy()
+    child_env["BIMPIPE_SU_TASK"] = task_name
+    child_env["BIMPIPE_SU_EXE"] = exe_path
+    if file_arg:
+        child_env["BIMPIPE_SU_FILE"] = file_arg
+    else:
+        child_env.pop("BIMPIPE_SU_FILE", None)
+
     proc = subprocess.run(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded_ps],
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
+        env=child_env,
         timeout=30,
     )
     if proc.returncode != 0:
@@ -448,6 +484,7 @@ def cmd_live_pull(args: argparse.Namespace) -> int:
                     "source_id": args.source_id or "",
                 },
                 timeout=60.0,
+                token=target.get("token"),
             )
             if not resp.get("ok"):
                 err = resp.get("error") or {}
@@ -496,6 +533,7 @@ def cmd_live_push(args: argparse.Namespace) -> int:
                     "zoom_extents": bool(args.zoom),
                 },
                 timeout=90.0,
+                token=target.get("token"),
             )
         finally:
             tmp_path.unlink(missing_ok=True)
@@ -525,6 +563,7 @@ def cmd_live_capture(args: argparse.Namespace) -> int:
                 "iso": bool(args.iso),
             },
             timeout=30.0,
+            token=target.get("token"),
         )
         if not resp.get("ok"):
             err = resp.get("error") or {}
@@ -543,7 +582,7 @@ def cmd_live_exec(args: argparse.Namespace) -> int:
         code = Path(args.file).read_text(encoding="utf-8-sig") if args.file else (args.code or "")
         if not code.strip():
             return _error_json("EMPTY_CODE", "Provide Ruby code or --file <script.rb>.", exit_code=2)
-        resp = _rpc_call(target["port"], "exec", {"code": code}, timeout=60.0)
+        resp = _rpc_call(target["port"], "exec", {"code": code}, timeout=60.0, token=target.get("token"))
         if not resp.get("ok"):
             err = resp.get("error") or {}
             return _error_json(err.get("code", "SKETCHUP_EXEC_ERROR"), err.get("message", str(resp)), exit_code=4)

@@ -20,6 +20,15 @@ namespace Bimpipe.RevitDaemon
         public Element Element { get; set; }
     }
 
+    internal sealed class ElementHashes
+    {
+        public string FullHash { get; set; }
+        public string GeometryHash { get; set; }
+        public string MetaHash { get; set; }
+        public string Encoded { get; set; }
+        public bool IsV2 => !string.IsNullOrEmpty(GeometryHash) && !string.IsNullOrEmpty(MetaHash);
+    }
+
     /// <summary>
     /// Stores and queries bimpipe element tracking metadata in Revit ExtensibleStorage
     /// so sync_key <-> UniqueId + content_hash survive restarts, crashes, and worksharing.
@@ -40,6 +49,16 @@ namespace Bimpipe.RevitDaemon
             "extensions",
             "annotations",
             "content_hash"
+        };
+
+        private static readonly HashSet<string> ExcludedGeomHashKeys = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "revit",
+            "layer",
+            "extensions",
+            "annotations",
+            "content_hash",
+            "parameters"
         };
 
         public static Schema EnsureSchema()
@@ -100,11 +119,19 @@ namespace Bimpipe.RevitDaemon
 
         public static Dictionary<string, TrackRecord> ScanTrackedElements(Document doc)
         {
+            return ScanTrackedElements(doc, null);
+        }
+
+        public static Dictionary<string, TrackRecord> ScanTrackedElements(
+            Document doc,
+            List<Dictionary<string, object>> warnings)
+        {
             var map = new Dictionary<string, TrackRecord>(StringComparer.Ordinal);
             var schema = Schema.Lookup(SchemaGuid);
             if (schema == null)
                 return map;
 
+            var grouped = new Dictionary<string, List<TrackRecord>>(StringComparer.Ordinal);
             var filter = new ExtensibleStorageFilter(SchemaGuid);
             var collector = new FilteredElementCollector(doc)
                 .WhereElementIsNotElementType()
@@ -113,8 +140,52 @@ namespace Bimpipe.RevitDaemon
             foreach (var el in collector)
             {
                 var rec = TryRead(el);
-                if (rec != null && !string.IsNullOrEmpty(rec.SyncKey))
-                    map[rec.SyncKey] = rec;
+                if (rec == null || string.IsNullOrEmpty(rec.SyncKey))
+                    continue;
+
+                if (!grouped.TryGetValue(rec.SyncKey, out var list))
+                {
+                    list = new List<TrackRecord>();
+                    grouped[rec.SyncKey] = list;
+                }
+                list.Add(rec);
+            }
+
+            foreach (var kv in grouped.OrderBy(k => k.Key, StringComparer.Ordinal))
+            {
+                var group = kv.Value;
+                if (group.Count == 1)
+                {
+                    map[kv.Key] = group[0];
+                    continue;
+                }
+
+                // Deterministically pick lowest ElementId (original tracked element) as primary.
+                group.Sort((a, b) => a.ElementId.CompareTo(b.ElementId));
+                var primary = group[0];
+                map[kv.Key] = primary;
+
+                if (warnings != null)
+                {
+                    var dupIds = new List<object>(group.Count - 1);
+                    var dupIdStrings = new List<string>(group.Count - 1);
+                    for (int i = 1; i < group.Count; i++)
+                    {
+                        dupIds.Add(group[i].ElementId);
+                        dupIdStrings.Add(group[i].ElementId.ToString(CultureInfo.InvariantCulture));
+                    }
+
+                    warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["source"] = "element_tracker",
+                        ["severity"] = "warning",
+                        ["code"] = "DUPLICATE_TRACKED_KEY",
+                        ["sync_key"] = primary.SyncKey,
+                        ["primary_element_id"] = primary.ElementId,
+                        ["duplicate_element_ids"] = dupIds,
+                        ["message"] = $"Duplicate BimpipeTrackSchema sync_key '{primary.SyncKey}' found on {group.Count} Revit elements (primary={primary.ElementId}, duplicates=[{string.Join(", ", dupIdStrings)}]). This usually happens when a tracked element is copied manually in Revit."
+                    });
+                }
             }
 
             return map;
@@ -127,20 +198,193 @@ namespace Bimpipe.RevitDaemon
         public static string GetOrComputeContentHash(Dictionary<string, object> element)
         {
             var provided = JsonCodec.GetString(element, "content_hash");
-            if (!string.IsNullOrEmpty(provided) && provided.Length == 64)
+            if (IsHexString(provided, 64))
                 return provided.ToLowerInvariant();
 
-            var sb = new StringBuilder(512);
-            WriteCanonicalDict(element, sb, excludeTopLevel: true);
+            return ComputeCanonicalHash(element, ExcludedHashKeys);
+        }
 
+        /// <summary>
+        /// Computes split canonical hashes directly from the IR element dictionary:
+        /// - FullHash (64-char hex): all non-excluded fields (excluding annotations)
+        /// - GeometryHash (32-char hex): structural/geometry/type fields (excluding parameters and annotations)
+        /// - MetaHash (32-char hex): parameters + annotations[].write_parameters in order
+        /// Encoded in backward-compatible ExtensibleStorage format: "v2:&lt;full64&gt;:&lt;geom32&gt;:&lt;meta32&gt;".
+        /// </summary>
+        public static ElementHashes ComputeHashes(
+            Dictionary<string, object> element,
+            bool includeAnnotationWriteParams = true)
+        {
+            var fullHash = ComputeCanonicalHash(element, ExcludedHashKeys);
+            var geomHash = ComputeCanonicalHash(element, ExcludedGeomHashKeys).Substring(0, 32);
+            var metaHash = ComputeMetaHash(element, includeAnnotationWriteParams).Substring(0, 32);
+            return new ElementHashes
+            {
+                FullHash = fullHash,
+                GeometryHash = geomHash,
+                MetaHash = metaHash,
+                Encoded = $"v2:{fullHash}:{geomHash}:{metaHash}"
+            };
+        }
+
+        /// <summary>
+        /// Parses either a v2 structured hash ("v2:&lt;full64&gt;:&lt;geom32&gt;:&lt;meta32&gt;")
+        /// or a legacy 64-char hex content_hash from existing .rvt ExtensibleStorage.
+        /// </summary>
+        public static ElementHashes ParseStoredHash(string stored)
+        {
+            if (string.IsNullOrWhiteSpace(stored))
+            {
+                return new ElementHashes
+                {
+                    FullHash = string.Empty,
+                    GeometryHash = null,
+                    MetaHash = null,
+                    Encoded = string.Empty
+                };
+            }
+
+            var trimmed = stored.Trim();
+            if (trimmed.StartsWith("v2:", StringComparison.OrdinalIgnoreCase))
+            {
+                var parts = trimmed.Split(':');
+                if (parts.Length == 4 &&
+                    IsHexString(parts[1], 64) &&
+                    IsHexString(parts[2], 32) &&
+                    IsHexString(parts[3], 32))
+                {
+                    var full = parts[1].ToLowerInvariant();
+                    var geom = parts[2].ToLowerInvariant();
+                    var meta = parts[3].ToLowerInvariant();
+                    return new ElementHashes
+                    {
+                        FullHash = full,
+                        GeometryHash = geom,
+                        MetaHash = meta,
+                        Encoded = $"v2:{full}:{geom}:{meta}"
+                    };
+                }
+            }
+
+            var legacy = trimmed.ToLowerInvariant();
+            return new ElementHashes
+            {
+                FullHash = legacy,
+                GeometryHash = null,
+                MetaHash = null,
+                Encoded = legacy
+            };
+        }
+
+        public static bool HasAnnotationColors(Dictionary<string, object> element)
+        {
+            if (element == null || !element.TryGetValue("annotations", out var aObj) || !(aObj is IList<object> annList))
+                return false;
+
+            foreach (var item in annList)
+            {
+                if (item is Dictionary<string, object> ann &&
+                    ann.TryGetValue("color_rgb", out var cObj) &&
+                    cObj is IList<object> rgb &&
+                    rgb.Count == 3)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public static bool HasWriteParameters(Dictionary<string, object> element)
+        {
+            if (element == null || !element.TryGetValue("annotations", out var aObj) || !(aObj is IList<object> annList))
+                return false;
+
+            foreach (var item in annList)
+            {
+                if (item is Dictionary<string, object> ann &&
+                    ann.TryGetValue("write_parameters", out var wpObj) &&
+                    wpObj is Dictionary<string, object> wpMap &&
+                    wpMap.Count > 0)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static string ComputeCanonicalHash(Dictionary<string, object> dict, HashSet<string> excludedTopLevel)
+        {
+            var sb = new StringBuilder(512);
+            WriteCanonicalDict(dict, sb, excludedTopLevel);
+            return Sha256Hex(sb.ToString());
+        }
+
+        private static string ComputeMetaHash(Dictionary<string, object> element, bool includeAnnotationWriteParams)
+        {
+            Dictionary<string, object> paramMap = null;
+            if (element != null && element.TryGetValue("parameters", out var pObj) && pObj is Dictionary<string, object> existingParams)
+                paramMap = existingParams;
+            else
+                paramMap = new Dictionary<string, object>(StringComparer.Ordinal);
+
+            var writeParamsList = new List<object>();
+            if (includeAnnotationWriteParams &&
+                element != null &&
+                element.TryGetValue("annotations", out var aObj) &&
+                aObj is IList<object> annList)
+            {
+                foreach (var item in annList)
+                {
+                    if (item is Dictionary<string, object> ann &&
+                        ann.TryGetValue("write_parameters", out var wpObj) &&
+                        wpObj is Dictionary<string, object> wpMap &&
+                        wpMap.Count > 0)
+                    {
+                        writeParamsList.Add(wpMap);
+                    }
+                }
+            }
+
+            var metaObj = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["parameters"] = paramMap,
+                ["write_parameters"] = writeParamsList
+            };
+
+            var sb = new StringBuilder(256);
+            WriteCanonicalDict(metaObj, sb, excludedTopLevel: null);
+            return Sha256Hex(sb.ToString());
+        }
+
+        private static string Sha256Hex(string input)
+        {
             using (var sha = SHA256.Create())
             {
-                var bytes = sha.ComputeHash(Encoding.UTF8.GetBytes(sb.ToString()));
+                var bytes = sha.ComputeHash(Encoding.UTF8.GetBytes(input));
                 var hex = new StringBuilder(64);
                 foreach (var b in bytes)
                     hex.Append(b.ToString("x2", CultureInfo.InvariantCulture));
                 return hex.ToString();
             }
+        }
+
+        private static bool IsHexString(string s, int expectedLength)
+        {
+            if (string.IsNullOrEmpty(s) || s.Length != expectedLength)
+                return false;
+
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                bool isHex = (c >= '0' && c <= '9')
+                    || (c >= 'a' && c <= 'f')
+                    || (c >= 'A' && c <= 'F');
+                if (!isHex)
+                    return false;
+            }
+            return true;
         }
 
         private static void WriteCanonicalValue(object value, StringBuilder sb)
@@ -171,7 +415,13 @@ namespace Bimpipe.RevitDaemon
 
             if (value is double || value is float || value is decimal)
             {
-                var d = Math.Round(Convert.ToDouble(value, CultureInfo.InvariantCulture), 4, MidpointRounding.AwayFromZero);
+                var raw = Convert.ToDouble(value, CultureInfo.InvariantCulture);
+                if (double.IsNaN(raw) || double.IsInfinity(raw))
+                {
+                    sb.Append("null");
+                    return;
+                }
+                var d = Math.Round(raw, 4, MidpointRounding.AwayFromZero);
                 if (d == 0.0) d = 0.0;
                 // Match integer formatting if exact whole number or standard invariant decimal
                 if (Math.Abs(d - Math.Truncate(d)) < 1e-9 && Math.Abs(d) < 1e15)
@@ -183,7 +433,7 @@ namespace Bimpipe.RevitDaemon
 
             if (value is Dictionary<string, object> dict)
             {
-                WriteCanonicalDict(dict, sb, excludeTopLevel: false);
+                WriteCanonicalDict(dict, sb, excludedTopLevel: null);
                 return;
             }
 
@@ -202,11 +452,17 @@ namespace Bimpipe.RevitDaemon
             WriteJsonString(Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty, sb);
         }
 
-        private static void WriteCanonicalDict(Dictionary<string, object> dict, StringBuilder sb, bool excludeTopLevel)
+        private static void WriteCanonicalDict(Dictionary<string, object> dict, StringBuilder sb, HashSet<string> excludedTopLevel)
         {
+            if (dict == null)
+            {
+                sb.Append("{}");
+                return;
+            }
+
             sb.Append('{');
             var keys = dict.Keys
-                .Where(k => !excludeTopLevel || !ExcludedHashKeys.Contains(k))
+                .Where(k => excludedTopLevel == null || !excludedTopLevel.Contains(k))
                 .OrderBy(k => k, StringComparer.Ordinal)
                 .ToList();
 
