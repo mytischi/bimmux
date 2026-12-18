@@ -2438,6 +2438,8 @@ def render_viewer_html(
     scene_payload: dict[str, Any] | None = None,
     *,
     api_url: str | None = None,
+    bin_api_url: str | None = None,
+    webgpu_asset_url: str | None = None,
     clash_api_url: str | None = None,
     watch_poll_ms: int = 0,
     title: str | None = None,
@@ -2455,6 +2457,8 @@ def render_viewer_html(
     config = {
         "scene": scene_payload,
         "apiUrl": api_url,
+        "binApiUrl": bin_api_url,
+        "webgpuAssetUrl": webgpu_asset_url,
         "clashApiUrl": clash_api_url,
         "watchPollMs": int(watch_poll_ms or 0),
         "embeddedMode": bool(embedded_mode),

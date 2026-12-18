@@ -1753,6 +1753,7 @@ body.bimpipe-hide-ui #toast {
 
 <!-- Whisper-Quiet Bottom-Left Readout -->
 <div class="vp-readout" id="vp-readout">
+  <span id="hud-engine" title="Active 3D engine (click to switch WebGPU / WebGL2)" style="cursor:pointer;pointer-events:auto;opacity:0.85;">WebGL2</span>
   <span id="hud-bbox">bbox —</span>
   <div class="legend-inline" id="hud-legend"></div>
 </div>
@@ -1858,6 +1859,7 @@ const IS_EMBEDDED = Boolean(BOOT.embeddedMode) || URL_PARAMS.get("embedded") ===
 const HIDE_UI = URL_PARAMS.get("ui") === "0";
 const INITIAL_ORTHO = URL_PARAMS.get("ortho") === "1";
 const INITIAL_THEME = (URL_PARAMS.get("theme") || "").trim().toLowerCase();
+const REQUESTED_ENGINE = (URL_PARAMS.get("engine") || "auto").trim().toLowerCase();
 const _VIEW_ALIASES = {
   iso: "iso",
   top: "top",
@@ -2231,7 +2233,7 @@ function resolvePbrProps(el, role, vis) {
   if (vis.opacity < 0.72 || /glass|glaz|стекл|витраж|pane/.test(hay)) {
     return { roughness: 0.12, metalness: 0.12, castShadow: false, receiveShadow: false };
   }
-  if (kind === "toposolid" || /tree|plant|foliage|gravel|soil|grass|зелен|гравий|грунт/.test(hay)) {
+  if (kind === "toposolid" || /\b(tree|trees|plant|planting|foliage|gravel|soil|grass)\b|зелен|гравий|грунт/.test(hay)) {
     return { roughness: 0.92, metalness: 0.0, castShadow: true, receiveShadow: true };
   }
   // Primary architectural enclosures stay matte maquette even if structural assembly mentions steel
@@ -3437,13 +3439,61 @@ class OfflineCanvas3DRenderer {
 }
 
 // ---------------------------------------------------------------------------
-// Engine Bootstrap (Three.js ESM with automatic air-gapped Canvas 3D fallback)
+// Engine Bootstrap (WebGPU @ifc-lite/renderer/core -> Three.js WebGL2 -> Offline Canvas 3D)
 // ---------------------------------------------------------------------------
 
 let VIEWER = null;
+let ACTIVE_ENGINE = "webgl2";
 
-async function createViewerEngine() {
+function updateEngineBadge(label) {
+  const el = document.getElementById("hud-engine");
+  if (el) el.textContent = label;
+}
+
+async function tryCreateWebGPUViewer(mount) {
+  if (!BOOT.webgpuAssetUrl || !BOOT.binApiUrl) return null;
+  if (typeof navigator === "undefined" || !("gpu" in navigator)) return null;
+  try {
+    const mod = await import(BOOT.webgpuAssetUrl);
+    if (!mod || typeof mod.createWebGPUViewer !== "function") return null;
+    const hooks = {
+      getState: () => STATE,
+      isLightTheme: () => document.documentElement.classList.contains("light"),
+      isElementVisible: (el) => isElementVisible(el),
+      resolveElementVisual: (el, role) => resolveElementVisual(el, role),
+      onSelectElement: (sk) => {
+        clearClashSelection(false);
+        selectElement(sk);
+      },
+      onUpdateViewCube: (rx, ry, rz, ux, uy, uz, bx, by, bz) => {
+        updateViewCubeFromBasis(rx, ry, rz, ux, uy, uz, bx, by, bz);
+      },
+      onEngineReady: (info) => {
+        const b = info && typeof info.batches === "number" ? ` · ${info.batches} batches` : "";
+        updateEngineBadge(`WebGPU${b}`);
+      },
+    };
+    const inst = await mod.createWebGPUViewer(mount, hooks);
+    if (!inst) return null;
+    ACTIVE_ENGINE = "webgpu";
+    updateEngineBadge("WebGPU");
+    setOfflineIndicator(false);
+    return inst;
+  } catch (err) {
+    console.warn("WebGPU (@ifc-lite/renderer/core) unavailable, falling back to Three.js WebGL2:", err);
+    return null;
+  }
+}
+
+async function createViewerEngine(forceEngine = null) {
   const mount = document.getElementById("stage-mount");
+  const pref = (forceEngine || REQUESTED_ENGINE || "auto").toLowerCase();
+
+  if (pref !== "webgl" && pref !== "webgl2" && !BOOT.scene) {
+    const gpuInst = await tryCreateWebGPUViewer(mount);
+    if (gpuInst) return gpuInst;
+  }
+
   const timeout = new Promise((_, rej) => setTimeout(() => rej(new Error("Three.js CDN timeout")), 4500));
   try {
     const [THREE, controlsMod] = await Promise.race([
@@ -3451,13 +3501,31 @@ async function createViewerEngine() {
       timeout,
     ]);
     const inst = new ThreeWebGLViewer(mount, THREE, controlsMod.OrbitControls);
+    ACTIVE_ENGINE = "webgl2";
+    updateEngineBadge("WebGL2");
     setOfflineIndicator(false);
     return inst;
   } catch (err) {
     console.warn("Falling back to offline Canvas 3D renderer:", err);
     const inst = new OfflineCanvas3DRenderer(mount);
+    ACTIVE_ENGINE = "canvas";
+    updateEngineBadge("Canvas2D");
     setOfflineIndicator(true);
     return inst;
+  }
+}
+
+async function switchRenderEngine() {
+  if (!BOOT.webgpuAssetUrl || !BOOT.binApiUrl || !STATE.scene) return;
+  const next = ACTIVE_ENGINE === "webgpu" ? "webgl" : "webgpu";
+  if (VIEWER && typeof VIEWER.destroy === "function") {
+    try { VIEWER.destroy(); } catch {}
+  }
+  VIEWER = await createViewerEngine(next);
+  if (VIEWER) {
+    VIEWER.applyTheme();
+    await loadScene(STATE.scene, { preserveCamera: false });
+    showToast(`Switched 3D engine -> ${ACTIVE_ENGINE.toUpperCase()}`);
   }
 }
 
@@ -4350,7 +4418,7 @@ function exportPng() {
   showToast("Screenshot saved");
 }
 
-function loadScene(payload, { preserveCamera = false } = {}) {
+async function loadScene(payload, { preserveCamera = false } = {}) {
   if (!payload || !Array.isArray(payload.elements)) return;
   STATE.scene = payload;
   STATE.elMap = new Map(payload.elements.map((e) => [e.sync_key, e]));
@@ -4380,7 +4448,21 @@ function loadScene(payload, { preserveCamera = false } = {}) {
   setColorMode(STATE.mode);
 
   if (VIEWER) {
-    VIEWER.setScene(payload, { preserveCamera });
+    try {
+      await VIEWER.setScene(payload, { preserveCamera, binApiUrl: BOOT.binApiUrl });
+    } catch (err) {
+      if (ACTIVE_ENGINE === "webgpu") {
+        console.warn("WebGPU binary scene load failed, falling back to Three.js WebGL2:", err);
+        try { if (typeof VIEWER.destroy === "function") VIEWER.destroy(); } catch {}
+        VIEWER = await createViewerEngine("webgl");
+        if (VIEWER) {
+          VIEWER.applyTheme();
+          await VIEWER.setScene(payload, { preserveCamera });
+        }
+      } else {
+        throw err;
+      }
+    }
     if (!preserveCamera && !STATE.hasLoadedOnce) {
       if (INITIAL_ORTHO && !STATE.isOrtho) toggleProjection();
       if (INITIAL_VIEW && INITIAL_VIEW !== "iso") {
@@ -4407,6 +4489,11 @@ function wireControls() {
   document.getElementById("brand-reset-btn").addEventListener("click", () => {
     if (VIEWER) VIEWER.setPreset("iso");
   });
+
+  const engineBadge = document.getElementById("hud-engine");
+  if (engineBadge) {
+    engineBadge.addEventListener("click", () => { void switchRenderEngine(); });
+  }
 
   document.getElementById("clash-status-btn").addEventListener("click", () => {
     const cs = getEffectiveClashSummary();
@@ -4677,7 +4764,7 @@ async function fetchSceneFromApi(isPoll = false) {
     if (data && data.unchanged) return;
     const etag = res.headers.get("ETag") || data._etag || "";
     if (etag) STATE.lastEtag = etag;
-    loadScene(data, { preserveCamera: isPoll && STATE.hasLoadedOnce });
+    await loadScene(data, { preserveCamera: isPoll && STATE.hasLoadedOnce });
   } catch {
     // Ignore transient network poll hiccups
   }
@@ -4691,7 +4778,7 @@ async function main() {
   else if (INITIAL_THEME === "dark") toggleTheme(false);
 
   if (BOOT.scene) {
-    loadScene(BOOT.scene, { preserveCamera: false });
+    await loadScene(BOOT.scene, { preserveCamera: false });
   } else if (BOOT.apiUrl) {
     await fetchSceneFromApi(false);
   }

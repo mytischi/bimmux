@@ -445,6 +445,9 @@ class ViewerSceneStore:
             return bpv_bytes, etag
 
 
+_WEBGPU_BUNDLE_PATH = Path(__file__).resolve().parent / "webgpu" / "dist" / "bimpipe-webgpu.js"
+
+
 def make_viewer_handler(store: ViewerSceneStore, *, watch_poll_ms: int = 0) -> type[BaseHTTPRequestHandler]:
     class ViewerHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # quiet stdout
@@ -479,15 +482,28 @@ def make_viewer_handler(store: ViewerSceneStore, *, watch_poll_ms: int = 0) -> t
             if path == "/":
                 payload, _, _ = store.snapshot()
                 embedded = qs.get("embedded", ["0"])[0] == "1"
+                has_webgpu_bundle = _WEBGPU_BUNDLE_PATH.is_file()
                 html_doc = render_viewer_html(
                     scene_payload=None,
                     api_url="/api/scene",
+                    bin_api_url="/api/scene.bin",
+                    webgpu_asset_url="/assets/bimpipe-webgpu.js" if has_webgpu_bundle else None,
                     clash_api_url="/api/clash",
                     watch_poll_ms=watch_poll_ms,
                     title=payload.get("title"),
                     embedded_mode=embedded,
                 )
                 self._send_bytes(html_doc.encode("utf-8"), "text/html; charset=utf-8")
+                return
+
+            if path == "/assets/bimpipe-webgpu.js":
+                if not _WEBGPU_BUNDLE_PATH.is_file():
+                    self._send_json(
+                        {"ok": False, "error": {"code": "WEBGPU_BUNDLE_NOT_FOUND", "message": "WebGPU bundle not built (run npm run build in ui/webgpu)."}},
+                        status=HTTPStatus.NOT_FOUND,
+                    )
+                    return
+                self._send_bytes(_WEBGPU_BUNDLE_PATH.read_bytes(), "application/javascript; charset=utf-8")
                 return
 
             if path == "/api/scene":
@@ -566,6 +582,7 @@ def make_viewer_handler(store: ViewerSceneStore, *, watch_poll_ms: int = 0) -> t
                     "ok": True,
                     "viewer_schema_version": VIEWER_SCHEMA_VERSION,
                     "binary_endpoint": "/api/scene.bin",
+                    "webgpu_bundle": _WEBGPU_BUNDLE_PATH.is_file(),
                     "elements": len(payload.get("elements") or []),
                     "clash_checked": bool((payload.get("clash_status") or {}).get("checked")),
                     "etag": etag,

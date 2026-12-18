@@ -1,6 +1,7 @@
 # Build & release artifacts
 cli/target/
 dist/
+node_modules/
 
 # .NET / C# Revit Daemon build artifacts
 revit-daemon/bin/

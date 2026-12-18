@@ -150,10 +150,21 @@ fn infer_color_and_opacity(el: &Value, kind: &str) -> ([u8; 3], f32, &'static st
     )
     .to_lowercase();
 
+    let has_token = |tok: &str| {
+        hay.split(|c: char| !c.is_alphanumeric())
+            .any(|w| w == tok)
+    };
     if hay.contains("glass") || hay.contains("glaz") || hay.contains("стекл") {
         rgb = [132, 206, 238];
         opacity = 0.42;
-    } else if hay.contains("tree") || hay.contains("plant") || hay.contains("foliage") {
+    } else if has_token("tree")
+        || has_token("trees")
+        || has_token("plant")
+        || has_token("planting")
+        || has_token("foliage")
+        || has_token("shrub")
+        || has_token("hedge")
+    {
         rgb = [148, 166, 138];
         opacity = 1.0;
     }

@@ -1385,6 +1385,17 @@ def test_arc61_binary_scene_endpoint_and_graceful_missing_binary() -> None:
         with pytest.raises(urllib.error.HTTPError) as exc304:
             urllib.request.urlopen(req, timeout=5)
         assert exc304.value.code == 304
+
+        # ARC-62: WebGPU bundle endpoint + bootstrap wiring
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp_html:
+            boot = _extract_bootstrap_json(resp_html.read().decode("utf-8"))
+        assert boot["binApiUrl"] == "/api/scene.bin"
+        if bimpipe_view._WEBGPU_BUNDLE_PATH.is_file():
+            assert boot["webgpuAssetUrl"] == "/assets/bimpipe-webgpu.js"
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/assets/bimpipe-webgpu.js", timeout=5) as resp_js:
+                assert resp_js.status == 200
+                assert "javascript" in (resp_js.headers.get("Content-Type") or "")
+                assert len(resp_js.read()) > 10000
     finally:
         srv.shutdown()
         srv.server_close()
