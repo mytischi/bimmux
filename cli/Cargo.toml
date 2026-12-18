@@ -1,6 +1,6 @@
 [package]
 name = "bimpipe"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Agent-first UNIX CLI bridge and composable pipeline between 3D tools and Autodesk Revit."
 license = "MIT"

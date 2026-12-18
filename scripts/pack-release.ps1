@@ -32,22 +32,32 @@ if (-not $SkipBuild) {
         Pop-Location
     }
 
-    Write-Host '[2/3] Building C# Revit Daemon (Revit 2024 net48, Revit 2025, Revit 2026 net8.0-windows Release)...' -ForegroundColor Yellow
+    Write-Host '[2/4] Building C# Revit Daemon (Revit 2024 net48, Revit 2025, Revit 2026 net8.0-windows Release)...' -ForegroundColor Yellow
     dotnet build (Join-Path $Root 'revit-daemon\Bimpipe.RevitDaemon.csproj') -c Release "-p:Version=$Version"
     if ($LASTEXITCODE -ne 0) { throw "dotnet build (2024/2026) failed ($LASTEXITCODE)" }
     dotnet build (Join-Path $Root 'revit-daemon\Bimpipe.RevitDaemon.csproj') -c Release -p:RevitVersion=2025 "-p:Version=$Version"
     if ($LASTEXITCODE -ne 0) { throw "dotnet build (Revit 2025) failed ($LASTEXITCODE)" }
+
+    Write-Host '[3/4] Building WebGPU viewer bundle (ui/webgpu)...' -ForegroundColor Yellow
+    Push-Location (Join-Path $Root 'ui\webgpu')
+    try {
+        npm run build
+        if ($LASTEXITCODE -ne 0) { throw "npm run build (ui/webgpu) failed ($LASTEXITCODE)" }
+    } finally {
+        Pop-Location
+    }
 }
 
-$cliExe   = Join-Path $Root 'cli\target\release\bimpipe.exe'
-$dllNet48 = Join-Path $Root 'revit-daemon\bin\Release\net48\Bimpipe.RevitDaemon.dll'
-$dllR25   = Join-Path $Root 'revit-daemon\bin\Release\revit2025\Bimpipe.RevitDaemon.dll'
-$dllNet8  = Join-Path $Root 'revit-daemon\bin\Release\net8.0-windows\Bimpipe.RevitDaemon.dll'
-foreach ($req in @($cliExe, $dllNet48, $dllR25, $dllNet8)) {
-    if (-not (Test-Path $req)) { throw "Required release binary missing: $req" }
+$cliExe       = Join-Path $Root 'cli\target\release\bimpipe.exe'
+$dllNet48     = Join-Path $Root 'revit-daemon\bin\Release\net48\Bimpipe.RevitDaemon.dll'
+$dllR25       = Join-Path $Root 'revit-daemon\bin\Release\revit2025\Bimpipe.RevitDaemon.dll'
+$dllNet8      = Join-Path $Root 'revit-daemon\bin\Release\net8.0-windows\Bimpipe.RevitDaemon.dll'
+$webgpuBundle = Join-Path $Root 'ui\webgpu\dist\bimpipe-webgpu.js'
+foreach ($req in @($cliExe, $dllNet48, $dllR25, $dllNet8, $webgpuBundle)) {
+    if (-not (Test-Path $req)) { throw "Required release artifact missing: $req" }
 }
 
-Write-Host "[3/3] Staging bimpipe v$Version release bundle..." -ForegroundColor Yellow
+Write-Host "[4/4] Staging bimpipe v$Version release bundle..." -ForegroundColor Yellow
 $stageName = "bimpipe-v$Version-windows-x64"
 $stageRoot = Join-Path $OutDir $stageName
 if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
@@ -65,7 +75,7 @@ Copy-Item -Force $dllNet8  (Join-Path $stageRoot 'revit-daemon\net8.0-windows\Bi
 foreach ($folder in @('adapters', 'filters', 'ui', 'mcp', 'schema', 'docs', 'examples', 'skill')) {
     $src = Join-Path $Root $folder
     $dst = Join-Path $stageRoot $folder
-    robocopy $src $dst /E /XD __pycache__ .bimpipe target bin obj /XF *.pyc *.pyo /NFL /NDL /NJH /NJS | Out-Null
+    robocopy $src $dst /E /XD __pycache__ .bimpipe target bin obj node_modules /XF *.pyc *.pyo /NFL /NDL /NJH /NJS | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "robocopy failed for $folder ($LASTEXITCODE)" }
     $global:LASTEXITCODE = 0
 }

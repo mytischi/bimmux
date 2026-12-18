@@ -62,6 +62,12 @@ jobs:
         with:
           python-version: "3.12"
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "ui/webgpu/package-lock.json"
+
       - name: Lint & test Rust CLI
         working-directory: cli
         run: |
@@ -76,6 +82,13 @@ jobs:
       - name: Build Rust Core CLI (release)
         working-directory: cli
         run: cargo build --release
+
+      - name: Build WebGPU viewer bundle (ui/webgpu)
+        working-directory: ui/webgpu
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
 
       - name: Build C# Revit Daemon (Revit 2024 net48, Revit 2025, Revit 2026 net8.0-windows via NuGet Revit API)
         run: |
@@ -106,6 +119,14 @@ jobs:
           Write-Host "Installed binary version: $installedVer"
           if ($installedVer -notmatch [regex]::Escape("${{ steps.ver.outputs.version }}")) {
             throw "Version mismatch in sandbox binary: $installedVer"
+          }
+          $webgpuBundle = Join-Path $sandbox "app\ui\webgpu\dist\bimpipe-webgpu.js"
+          if (-not (Test-Path $webgpuBundle)) {
+            throw "WebGPU viewer bundle missing in sandbox install: $webgpuBundle"
+          }
+          $webgpuNodeModules = Join-Path $sandbox "app\ui\webgpu\node_modules"
+          if (Test-Path $webgpuNodeModules) {
+            throw "node_modules leaked into release bundle: $webgpuNodeModules"
           }
 
       - name: Publish GitHub Release
@@ -138,7 +159,7 @@ jobs:
               "bimpipe update",
               '```',
               "",
-              'Includes `bimpipe.exe` (Rust Core CLI + `parry3d-f64` clash engine with `--incremental`/`--filter` + BCF 2.1 + batch export), `Bimpipe.RevitDaemon.dll` (dedicated builds for Revit 2024 `net48`, Revit 2025 `revit2025`, and Revit 2026 `net8.0-windows` with `SketchEditScope` in-place sync & native IR v0.2 MEP), SketchUp Live Ruby Bridge, modular Rhino/Blender/Python adapters, `bimpipe-audit --profile bim-ready`, `bimpipe-ui`, `bimpipe-mcp`, `docs/agent-cad-guideline.md`, and agent `SKILL.md`.'
+              'Includes `bimpipe.exe` (Rust Core CLI + `pack-scene` BPV1 binary scene compiler + `parry3d-f64` clash engine with `--incremental`/`--filter` + BCF 2.1 + batch export), `bimpipe-view` (WebGPU `@ifc-lite/renderer/core` backend over `BPV1` with WebGL2 fallback, Hierarchy Tree, right-click context menu, 3D magnetic-snap measurement, Parametric Lenses, 26-region ViewCube, and direct in-viewport 3D draggable & rotatable Section Box), `Bimpipe.RevitDaemon.dll` (dedicated builds for Revit 2024 `net48`, Revit 2025 `revit2025`, and Revit 2026 `net8.0-windows`), SketchUp Live Ruby Bridge, modular Rhino/Blender/Python adapters, `bimpipe-audit --profile bim-ready`, `bimpipe-ui`, `bimpipe-mcp`, and agent `SKILL.md`.'
             )
             $notesText = $notesLines -join "`n"
             gh release create $tag @assets --title "bimpipe $tag" --notes $notesText --generate-notes
