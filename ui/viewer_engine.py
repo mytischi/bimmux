@@ -1321,11 +1321,20 @@ def _compile_element(
             outer_3d = _tessellate_curve_loop(el["boundary"], to_m, segments=12)
             if len(outer_3d) >= 3:
                 off_m = float(el.get("offset") or 0.0) * to_m
-                # Prefer explicit boundary Z when present; otherwise level elevation
-                z_top = (sum(p[2] for p in outer_3d) / len(outer_3d)) + off_m
-                if abs(z_top) < 1e-9 and lvl_name.lower() in levels_z:
-                    z_top = levels_z[lvl_name.lower()] + off_m
-                z_bot = z_top - thick_m
+                # Prefer explicit non-zero boundary Z when present; otherwise level elevation + offset
+                mean_z = sum(p[2] for p in outer_3d) / len(outer_3d)
+                if abs(mean_z) < 1e-9 and lvl_name.lower() in levels_z:
+                    z_ref = levels_z[lvl_name.lower()] + off_m
+                else:
+                    z_ref = mean_z + off_m
+                # Match Revit FootPrintRoof, Rust clash engine, and bimpipe_py guardrail:
+                # roofs extrude UP [z_ref, z_ref + thick]; floors/ceilings/toposolids extrude DOWN.
+                if kind == "roof":
+                    z_bot = z_ref
+                    z_top = z_ref + thick_m
+                else:
+                    z_top = z_ref
+                    z_bot = z_ref - thick_m
                 outer_2d = [(p[0], p[1]) for p in outer_3d]
                 holes_2d: list[list[tuple[float, float]]] = []
                 for op in el.get("openings") or []:
@@ -1651,18 +1660,24 @@ def find_bimpipe_binary(bimpipe_bin: str | Path | None = None) -> Path | None:
             return Path(resolved)
         return None
 
+    repo_root = Path(__file__).resolve().parent.parent
+    local_candidates = [
+        repo_root / "cli" / "target" / "release" / "bimpipe.exe",
+        repo_root / "cli" / "target" / "release" / "bimpipe",
+    ]
+    for cand in local_candidates:
+        if cand.is_file():
+            return cand
+
     in_path = shutil.which("bimpipe")
     if in_path:
         return Path(in_path)
 
-    repo_root = Path(__file__).resolve().parent.parent
-    candidates = [
-        repo_root / "cli" / "target" / "release" / "bimpipe.exe",
-        repo_root / "cli" / "target" / "release" / "bimpipe",
+    fallback_candidates = [
         Path.home() / ".cargo" / "bin" / "bimpipe.exe",
         Path.home() / ".cargo" / "bin" / "bimpipe",
     ]
-    for cand in candidates:
+    for cand in fallback_candidates:
         if cand.is_file():
             return cand
     return None

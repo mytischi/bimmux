@@ -132,7 +132,7 @@ _MEP_FLOW_DIRECTIONS = frozenset({"in", "out", "bidirectional"})
 
 _WALL_THICK_BOUNDS_MM = (30.0, 1500.0)
 _SLAB_THICK_BOUNDS_MM = (40.0, 2000.0)
-_SECTION_DIM_BOUNDS_MM = (100.0, 2500.0)
+_SECTION_DIM_BOUNDS_MM = (20.0, 2500.0)
 
 _CROSS_SEPS = frozenset("xX×хХ")
 _BAD_PREFIX_WORDS = frozenset(

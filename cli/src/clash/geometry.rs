@@ -793,7 +793,7 @@ fn extruded_polygon_prism_with_holes(
 
 const WALL_THICK_BOUNDS: (f64, f64) = (30.0, 1500.0);
 const SLAB_THICK_BOUNDS: (f64, f64) = (40.0, 2000.0);
-const SECTION_DIM_BOUNDS: (f64, f64) = (100.0, 2500.0);
+const SECTION_DIM_BOUNDS: (f64, f64) = (20.0, 2500.0);
 
 fn is_cross_sep(c: char) -> bool {
     matches!(c, 'x' | 'X' | '×' | 'х' | 'Х')
@@ -1745,12 +1745,22 @@ pub fn bodies_from_ir_with_hints(
                     if let Some((mut p0, mut p1)) = parse_curve_endpoints(curve, scale) {
                         let base_off =
                             el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
-                        if p0[2].abs() < 1e-3 && p1[2].abs() < 1e-3 {
-                            p0[2] = lvl_z;
-                            p1[2] = lvl_z;
+                        let has_lvl =
+                            !level.is_empty() && level_z.contains_key(&level.to_lowercase());
+                        if has_lvl {
+                            let target_z = lvl_z + base_off;
+                            if (p0[2].abs() < 1e-3 && p1[2].abs() < 1e-3)
+                                || ((p0[2] - target_z).abs() < 1.0
+                                    && (p1[2] - target_z).abs() < 1.0)
+                                || base_off.abs() > 1e-3
+                            {
+                                p0[2] = target_z;
+                                p1[2] = target_z;
+                            }
+                        } else {
+                            p0[2] += base_off;
+                            p1[2] += base_off;
                         }
-                        p0[2] += base_off;
-                        p1[2] += base_off;
                         axis_endpoints = Some((p0, p1));
                         let h = el
                             .get("height")
@@ -2141,4 +2151,119 @@ pub fn bodies_from_revit_cache(path: &Path) -> Result<Vec<ClashBody>, CliError> 
         }
     }
     Ok(bodies)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn wall_with_curve_z_and_base_offset_does_not_double_z() {
+        let doc = json!({
+            "schema_version": "0.2",
+            "units": "mm",
+            "elements": [
+                { "kind": "level", "sync_key": "lvl/GL", "name": "GL", "elevation": 0.0 },
+                {
+                    "kind": "wall",
+                    "sync_key": "wall/upper",
+                    "level": "GL",
+                    "base_offset": 2400.0,
+                    "height": 2600.0,
+                    "thickness_mm": 60.0,
+                    "curve": {
+                        "type": "line",
+                        "start": [0.0, 0.0, 2400.0],
+                        "end": [3000.0, 0.0, 2400.0]
+                    }
+                }
+            ]
+        });
+        let bodies = bodies_from_ir(&doc, "test");
+        assert_eq!(bodies.len(), 1);
+        let b = &bodies[0];
+        assert!((b.aabb_min[2] - 2400.0).abs() < 1e-3, "got min_z={}", b.aabb_min[2]);
+        assert!((b.aabb_max[2] - 5000.0).abs() < 1e-3, "got max_z={}", b.aabb_max[2]);
+    }
+
+    #[test]
+    fn roof_extrudes_up_and_floor_extrudes_down() {
+        let doc = json!({
+            "schema_version": "0.2",
+            "units": "mm",
+            "elements": [
+                { "kind": "level", "sync_key": "lvl/GL", "name": "GL", "elevation": 0.0 },
+                {
+                    "kind": "floor",
+                    "sync_key": "slab/1f",
+                    "level": "GL",
+                    "offset": 3000.0,
+                    "thickness_mm": 160.0,
+                    "boundary": [
+                        { "type": "line", "start": [0.0, 0.0, 0.0], "end": [2000.0, 0.0, 0.0] },
+                        { "type": "line", "start": [2000.0, 0.0, 0.0], "end": [2000.0, 2000.0, 0.0] },
+                        { "type": "line", "start": [2000.0, 2000.0, 0.0], "end": [0.0, 2000.0, 0.0] },
+                        { "type": "line", "start": [0.0, 2000.0, 0.0], "end": [0.0, 0.0, 0.0] }
+                    ]
+                },
+                {
+                    "kind": "roof",
+                    "sync_key": "roof/top",
+                    "level": "GL",
+                    "offset": 6000.0,
+                    "thickness_mm": 160.0,
+                    "boundary": [
+                        { "type": "line", "start": [0.0, 0.0, 0.0], "end": [2000.0, 0.0, 0.0] },
+                        { "type": "line", "start": [2000.0, 0.0, 0.0], "end": [2000.0, 2000.0, 0.0] },
+                        { "type": "line", "start": [2000.0, 2000.0, 0.0], "end": [0.0, 2000.0, 0.0] },
+                        { "type": "line", "start": [0.0, 2000.0, 0.0], "end": [0.0, 0.0, 0.0] }
+                    ]
+                }
+            ]
+        });
+        let bodies = bodies_from_ir(&doc, "test");
+        let floor = bodies.iter().find(|b| b.sync_key == "slab/1f").unwrap();
+        let roof = bodies.iter().find(|b| b.sync_key == "roof/top").unwrap();
+        assert!((floor.aabb_min[2] - 2840.0).abs() < 1e-3);
+        assert!((floor.aabb_max[2] - 3000.0).abs() < 1e-3);
+        assert!((roof.aabb_min[2] - 6000.0).abs() < 1e-3);
+        assert!((roof.aabb_max[2] - 6160.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn slender_column_40x40_not_inflated_to_400mm() {
+        let doc = json!({
+            "schema_version": "0.2",
+            "units": "mm",
+            "elements": [
+                { "kind": "level", "sync_key": "lvl/GL", "name": "GL", "elevation": 0.0 },
+                {
+                    "kind": "column",
+                    "sync_key": "col/mullion_explicit",
+                    "level": "GL",
+                    "base_point": [1000.0, 1000.0, 0.0],
+                    "height": 2000.0,
+                    "width_mm": 40.0,
+                    "depth_mm": 40.0,
+                    "type_name": "Steel Mullion 40x40"
+                },
+                {
+                    "kind": "column",
+                    "sync_key": "col/mullion_byname",
+                    "level": "GL",
+                    "base_point": [2000.0, 1000.0, 0.0],
+                    "height": 2000.0,
+                    "type_name": "SHS 50x50"
+                }
+            ]
+        });
+        let bodies = bodies_from_ir(&doc, "test");
+        let c1 = bodies.iter().find(|b| b.sync_key == "col/mullion_explicit").unwrap();
+        let c2 = bodies.iter().find(|b| b.sync_key == "col/mullion_byname").unwrap();
+        assert!(((c1.aabb_max[0] - c1.aabb_min[0]) - 40.0).abs() < 1e-3);
+        assert!(((c1.aabb_max[1] - c1.aabb_min[1]) - 40.0).abs() < 1e-3);
+        assert!(((c2.aabb_max[0] - c2.aabb_min[0]) - 50.0).abs() < 1e-3);
+        assert!(((c2.aabb_max[1] - c2.aabb_min[1]) - 50.0).abs() < 1e-3);
+    }
 }

@@ -1512,6 +1512,18 @@
     .scene-title { display: none; }
     .seg-btn { padding: 4px 6px; font-size: 11px; }
   }
+/* Headless / clean architectural capture mode (?ui=0) */
+body.bimpipe-hide-ui header,
+body.bimpipe-hide-ui #viewcube-hud,
+body.bimpipe-hide-ui #left-drawer,
+body.bimpipe-hide-ui #right-inspector,
+body.bimpipe-hide-ui #section-popover,
+body.bimpipe-hide-ui #vp-readout,
+body.bimpipe-hide-ui #bottom-dock,
+body.bimpipe-hide-ui #cmd-overlay,
+body.bimpipe-hide-ui #toast {
+  display: none !important;
+}
 </style>
 </head>
 <body>
@@ -1843,6 +1855,25 @@ const BOOT = (() => {
 
 const URL_PARAMS = new URLSearchParams(window.location.search);
 const IS_EMBEDDED = Boolean(BOOT.embeddedMode) || URL_PARAMS.get("embedded") === "1";
+const HIDE_UI = URL_PARAMS.get("ui") === "0";
+const INITIAL_ORTHO = URL_PARAMS.get("ortho") === "1";
+const INITIAL_THEME = (URL_PARAMS.get("theme") || "").trim().toLowerCase();
+const _VIEW_ALIASES = {
+  iso: "iso",
+  top: "top",
+  plan: "top",
+  bottom: "bottom",
+  front: "front",
+  south: "front",
+  back: "back",
+  north: "back",
+  right: "right",
+  east: "right",
+  left: "left",
+  west: "left",
+  fit: "fit",
+};
+const INITIAL_VIEW = _VIEW_ALIASES[(URL_PARAMS.get("view") || "").trim().toLowerCase()] || "";
 
 const LEVEL_PALETTE = [
   [56, 189, 248],
@@ -4060,6 +4091,12 @@ function loadScene(payload, { preserveCamera = false } = {}) {
 
   if (VIEWER) {
     VIEWER.setScene(payload, { preserveCamera });
+    if (!preserveCamera && !STATE.hasLoadedOnce) {
+      if (INITIAL_ORTHO && !STATE.isOrtho) toggleProjection();
+      if (INITIAL_VIEW && INITIAL_VIEW !== "iso") {
+        VIEWER.setPreset(INITIAL_VIEW, false);
+      }
+    }
   }
   if (STATE.selectedClashId && STATE.clashMap.has(STATE.selectedClashId)) {
     selectClash(STATE.selectedClashId);
@@ -4357,8 +4394,11 @@ async function fetchSceneFromApi(isPoll = false) {
 }
 
 async function main() {
+  if (HIDE_UI) document.body.classList.add("bimpipe-hide-ui");
   wireControls();
   VIEWER = await createViewerEngine();
+  if (INITIAL_THEME === "light") toggleTheme(true);
+  else if (INITIAL_THEME === "dark") toggleTheme(false);
 
   if (BOOT.scene) {
     loadScene(BOOT.scene, { preserveCamera: false });

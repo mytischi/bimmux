@@ -1146,3 +1146,113 @@ def test_incremental_base_clash_and_missing_binary_error_handling() -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_roof_extrudes_up_and_floor_extrudes_down_parity() -> None:
+    """ARC-56: Roofs extrude UP [z, z+thick] and floors DOWN [z-thick, z] across viewer_engine & bimpipe_py."""
+    doc = {
+        "schema_version": "0.2",
+        "units": "mm",
+        "elements": [
+            {"kind": "level", "sync_key": "lvl/GL", "name": "GL", "elevation": 0.0},
+            {"kind": "level", "sync_key": "lvl/L2", "name": "L2", "elevation": 3000.0},
+            {
+                "kind": "floor",
+                "sync_key": "slab/L2",
+                "level": "L2",
+                "offset": 200.0,
+                "thickness_mm": 160.0,
+                "boundary": _rect_loop(0, 0, 2000, 2000, 0),
+            },
+            {
+                "kind": "roof",
+                "sync_key": "roof/top",
+                "level": "GL",
+                "offset": 6000.0,
+                "thickness_mm": 160.0,
+                "boundary": _rect_loop(0, 0, 2000, 2000, 0),
+            },
+        ],
+    }
+    scene = viewer_engine.ir_to_viewer_scene(doc)
+    by_sk = {e["sync_key"]: e for e in scene["elements"]}
+    # Floor at L2 (3.0m) + offset (0.2m) = 3.2m -> extrudes DOWN [3.04, 3.20]
+    assert by_sk["slab/L2"]["bbox_m"]["min"][2] == pytest.approx(3.04, abs=1e-4)
+    assert by_sk["slab/L2"]["bbox_m"]["max"][2] == pytest.approx(3.20, abs=1e-4)
+    # Roof at GL (0.0m) + offset (6.0m) = 6.0m -> extrudes UP [6.00, 6.16]
+    assert by_sk["roof/top"]["bbox_m"]["min"][2] == pytest.approx(6.00, abs=1e-4)
+    assert by_sk["roof/top"]["bbox_m"]["max"][2] == pytest.approx(6.16, abs=1e-4)
+
+
+def test_slender_40x40_column_and_wall_base_offset_parity() -> None:
+    """ARC-57 & ARC-58: 40x40mm steel mullions and wall curve.z+base_offset stay clash-free in Rust."""
+    _require_bimpipe_binary()
+    doc = {
+        "schema_version": "0.2",
+        "units": "mm",
+        "elements": [
+            {"kind": "level", "sync_key": "lvl/GL", "name": "GL", "elevation": 0.0},
+            {
+                "kind": "wall",
+                "sync_key": "wall/upper",
+                "level": "GL",
+                "base_offset": 2400.0,
+                "height": 2600.0,
+                "thickness_mm": 60.0,
+                "curve": _line([0, 0, 2400], [3000, 0, 2400]),
+            },
+            {
+                "kind": "column",
+                "sync_key": "col/mullion_40",
+                "level": "GL",
+                "base_point": [1000, 100, 0],
+                "height": 2350.0,
+                "width_mm": 40.0,
+                "depth_mm": 40.0,
+                "type_name": "Steel Mullion 40x40",
+            },
+        ],
+    }
+    report = viewer_engine.run_clash_subprocess(doc)
+    assert report["summary"]["total_clashes"] == 0
+
+
+def test_screenshot_cli_args_size_validation_and_missing_browser(tmp_path: Path) -> None:
+    """ARC-59: Validate --size parser, URL query hooks in template, and BROWSER_NOT_FOUND error."""
+    assert bimpipe_view.parse_screenshot_size("1440x900") == (1440, 900)
+    assert bimpipe_view.parse_screenshot_size("1920×1080") == (1920, 1080)
+    with pytest.raises(ValueError):
+        bimpipe_view.parse_screenshot_size("bad")
+    with pytest.raises(ValueError):
+        bimpipe_view.parse_screenshot_size("100x100")
+
+    html_doc = viewer_engine.render_viewer_html(scene_payload=None, api_url="/api/scene")
+    assert "bimpipe-hide-ui" in html_doc
+    assert "INITIAL_VIEW" in html_doc
+    assert "INITIAL_ORTHO" in html_doc
+
+    demo_ir = REPO_ROOT / "examples" / "mep-clash-demo.ir.json"
+    out_png = tmp_path / "shot.png"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(UI_DIR / "bimpipe_view.py"),
+            str(demo_ir),
+            "--screenshot",
+            str(out_png),
+            "--view",
+            "top",
+            "--ortho",
+            "--hide-ui",
+            "--browser-bin",
+            str(tmp_path / "nonexistent_browser_xyz.exe"),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 1
+    err = json.loads(proc.stderr.strip())
+    assert err["ok"] is False
+    assert err["error"]["code"] == "BROWSER_NOT_FOUND"

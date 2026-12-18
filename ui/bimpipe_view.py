@@ -15,14 +15,19 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import platform
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 # Support running as script (`python ui/bimpipe_view.py`), module (`ui.bimpipe_view`), or package import
 try:
@@ -45,6 +50,187 @@ except ImportError:
 
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+CAMERA_VIEWS = (
+    "iso",
+    "top",
+    "plan",
+    "bottom",
+    "front",
+    "south",
+    "back",
+    "north",
+    "right",
+    "east",
+    "left",
+    "west",
+)
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def parse_screenshot_size(raw: str) -> tuple[int, int]:
+    """Parse 'WxH' screenshot dimensions (e.g. '1440x900'), validated within 320..3840."""
+    text = (raw or "").strip().lower().replace("×", "x")
+    parts = text.split("x")
+    if len(parts) != 2:
+        raise ValueError(f"Invalid --size {raw!r}; expected WxH (e.g. 1440x900).")
+    w, h = int(parts[0]), int(parts[1])
+    if not (320 <= w <= 3840 and 240 <= h <= 2160):
+        raise ValueError(f"Screenshot --size {w}x{h} out of supported bounds (320..3840 x 240..2160).")
+    return w, h
+
+
+def find_headless_browser(browser_bin: str | Path | None = None) -> Path | None:
+    """Locate a Chromium-compatible browser (Chrome, Edge, Chromium) for headless WebGL capture."""
+    if browser_bin is not None:
+        cand = Path(browser_bin)
+        if cand.is_file():
+            return cand
+        resolved = shutil.which(str(browser_bin))
+        return Path(resolved) if resolved else None
+
+    env_override = os.environ.get("BIMPIPE_BROWSER_BIN")
+    if env_override:
+        cand = Path(env_override)
+        if cand.is_file():
+            return cand
+        resolved = shutil.which(env_override)
+        if resolved:
+            return Path(resolved)
+
+    sys_name = platform.system().lower()
+    candidates: list[Path] = []
+    if sys_name == "windows":
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        candidates.extend([
+            Path(pf) / "Google" / "Chrome" / "Application" / "chrome.exe",
+            Path(pf86) / "Google" / "Chrome" / "Application" / "chrome.exe",
+            Path(pf86) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+            Path(pf) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+        ])
+        if local_app:
+            candidates.append(Path(local_app) / "Google" / "Chrome" / "Application" / "chrome.exe")
+            candidates.append(Path(local_app) / "Chromium" / "Application" / "chrome.exe")
+    elif sys_name == "darwin":
+        candidates.extend([
+            Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            Path("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+        ])
+
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+
+    for exe_name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "chrome", "msedge"):
+        resolved = shutil.which(exe_name)
+        if resolved:
+            return Path(resolved)
+    return None
+
+
+def capture_viewer_screenshot(
+    store: ViewerSceneStore,
+    out_path: str | Path,
+    *,
+    view: str = "iso",
+    width: int = 1440,
+    height: int = 900,
+    ortho: bool = False,
+    hide_ui: bool = False,
+    theme: str = "dark",
+    browser_bin: str | Path | None = None,
+    timeout_s: int = 45,
+) -> dict[str, Any]:
+    """Spin up a temporary loopback viewer server and capture a real WebGL PNG via headless Chromium."""
+    browser = find_headless_browser(browser_bin)
+    if browser is None:
+        raise FileNotFoundError(
+            "No Chromium/Chrome/Edge browser found for --screenshot "
+            "(install Chrome/Edge/Chromium or pass --browser-bin / BIMPIPE_BROWSER_BIN)."
+        )
+
+    out = Path(out_path).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_viewer_handler(store, watch_poll_ms=0))
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    query_params: dict[str, str] = {"view": view}
+    if hide_ui:
+        query_params["ui"] = "0"
+    if ortho:
+        query_params["ortho"] = "1"
+    if theme in ("light", "dark"):
+        query_params["theme"] = theme
+    target_url = f"http://127.0.0.1:{port}/?{urlencode(query_params)}"
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="bimpipe_shot_") as prof_dir:
+            cmd = [
+                str(browser),
+                "--headless=new",
+                f"--user-data-dir={prof_dir}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-gpu-sandbox",
+                "--enable-webgl",
+                "--use-gl=angle",
+                "--use-angle=swiftshader",
+                "--enable-unsafe-swiftshader",
+                f"--window-size={width},{height}",
+                "--virtual-time-budget=6000",
+                f"--screenshot={out}",
+                target_url,
+            ]
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                shell=False,
+                timeout=timeout_s,
+                check=False,
+            )
+            if proc.returncode != 0 or not out.is_file():
+                err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+                raise RuntimeError(
+                    f"Headless browser screenshot failed (rc={proc.returncode}): {err_tail or 'output PNG not created'}"
+                )
+            head = out.read_bytes()[:8]
+            if head != _PNG_SIGNATURE:
+                raise RuntimeError(f"Captured file {out} is not a valid PNG image.")
+            size_bytes = out.stat().st_size
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+    payload, _, _ = store.snapshot()
+    return {
+        "ok": True,
+        "mode": "screenshot",
+        "out": str(out),
+        "width": width,
+        "height": height,
+        "view": view,
+        "ortho": bool(ortho),
+        "hide_ui": bool(hide_ui),
+        "theme": theme,
+        "bytes": size_bytes,
+        "browser": str(browser),
+        "elements": len(payload["elements"]),
+        "issues": payload["summary"]["issues"]["total"],
+        "clashes": payload["clash_status"]["total"],
+        "clash_errors": payload["clash_status"]["errors"],
+        "default_mode": payload["default_mode"],
+    }
 
 
 def is_loopback_host(host: str) -> bool:
@@ -371,6 +557,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Disable smart construction/MEP joint exclusions when running clash checks",
     )
     ap.add_argument("--out", default=None, help="Write self-contained offline HTML file instead of serving HTTP")
+    ap.add_argument(
+        "--screenshot",
+        default=None,
+        help="Capture a headless WebGL PNG screenshot of the 3D scene and exit (requires Chrome/Edge/Chromium)",
+    )
+    ap.add_argument(
+        "--view",
+        default="iso",
+        choices=list(CAMERA_VIEWS),
+        help="Camera preset for --screenshot (default: iso; supports top/plan, front/south, back/north, right/east, left/west)",
+    )
+    ap.add_argument("--size", default="1440x900", help="Screenshot viewport WxH in pixels (default: 1440x900)")
+    ap.add_argument("--ortho", action="store_true", help="Use orthographic projection for --screenshot")
+    ap.add_argument("--hide-ui", action="store_true", help="Hide HUD panels in --screenshot for a clean viewport render")
+    ap.add_argument(
+        "--theme",
+        default="dark",
+        choices=["dark", "light"],
+        help="Color theme for --screenshot (default: dark)",
+    )
+    ap.add_argument("--browser-bin", default=None, help="Optional path to Chrome/Edge/Chromium executable for --screenshot")
     ap.add_argument("--title", default=None, help="Custom viewer title")
     ap.add_argument(
         "--mode",
@@ -396,7 +603,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Read-only HTTP bind safety guard (only checked when serving HTTP, or always if non-loopback host specified)
     bind_host = args.host.strip()
-    if not args.out and not is_loopback_host(bind_host) and not args.allow_lan:
+    if not args.out and not args.screenshot and not is_loopback_host(bind_host) and not args.allow_lan:
         sys.stderr.write(
             json.dumps({
                 "ok": False,
@@ -468,6 +675,60 @@ def main(argv: list[str] | None = None) -> int:
 
         if not args.no_browser:
             webbrowser.open(resolved.as_uri())
+        return 0
+
+    # Headless WebGL PNG screenshot mode (for agent visual QA & automated renders)
+    if args.screenshot:
+        try:
+            shot_w, shot_h = parse_screenshot_size(args.size)
+        except ValueError as ex:
+            sys.stderr.write(
+                json.dumps({"ok": False, "error": {"code": "INVALID_ARGUMENT", "message": str(ex)}}) + "\n"
+            )
+            return 2
+
+        try:
+            store = ViewerSceneStore(
+                ir_doc,
+                compare_doc=compare_doc,
+                base_doc=base_doc,
+                auto_clash=bool(args.clash),
+                no_joint_exclusions=bool(args.no_joint_exclusions),
+                title=args.title,
+                default_mode=args.mode,
+                watch=False,
+            )
+        except Exception as ex:
+            sys.stderr.write(
+                json.dumps({"ok": False, "error": {"code": "CLASH_ERROR", "message": str(ex)}}) + "\n"
+            )
+            return 1
+
+        try:
+            meta = capture_viewer_screenshot(
+                store,
+                args.screenshot,
+                view=args.view,
+                width=shot_w,
+                height=shot_h,
+                ortho=bool(args.ortho),
+                hide_ui=bool(args.hide_ui),
+                theme=args.theme,
+                browser_bin=args.browser_bin,
+            )
+        except FileNotFoundError as ex:
+            sys.stderr.write(
+                json.dumps({"ok": False, "error": {"code": "BROWSER_NOT_FOUND", "message": str(ex)}}) + "\n"
+            )
+            return 1
+        except Exception as ex:
+            sys.stderr.write(
+                json.dumps({"ok": False, "error": {"code": "SCREENSHOT_ERROR", "message": str(ex)}}) + "\n"
+            )
+            return 1
+
+        sys.stdout.write(json.dumps(meta) + "\n")
+        sys.stdout.flush()
         return 0
 
     # Live read-only HTTP server mode
