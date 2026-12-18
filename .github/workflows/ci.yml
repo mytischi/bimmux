@@ -24,6 +24,16 @@ jobs:
         run: cargo test
       - name: Release build
         run: cargo build --release
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run WebGL viewer + live Rust clash integration tests
+        working-directory: .
+        env:
+          BIMPIPE_REQUIRE_BIN: "1"
+        run: |
+          pip install pytest jsonschema
+          pytest tests/unit/test_bimpipe_view.py -v
       - name: Upload bimpipe.exe artifact
         uses: actions/upload-artifact@v4
         with:
