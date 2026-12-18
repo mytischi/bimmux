@@ -36,6 +36,7 @@ try:
         ir_to_viewer_scene,
         render_viewer_html,
         run_clash_subprocess,
+        run_pack_scene_subprocess,
     )
 except ImportError:
     _THIS_DIR = str(Path(__file__).resolve().parent)
@@ -46,6 +47,7 @@ except ImportError:
         ir_to_viewer_scene,
         render_viewer_html,
         run_clash_subprocess,
+        run_pack_scene_subprocess,
     )
 
 
@@ -316,6 +318,7 @@ class ViewerSceneStore:
         self._payload: dict[str, Any] = {}
         self._payload_bytes: bytes = b"{}"
         self._etag: str = '""'
+        self._bpv_cache: dict[tuple[str, bool], bytes] = {}
         self._compile_locked(initial_doc, compare_doc, clash_report=self._clash_report)
 
     def _compile_locked(
@@ -340,6 +343,7 @@ class ViewerSceneStore:
         self._payload = scene
         self._payload_bytes = json.dumps(scene, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self._etag = etag
+        self._bpv_cache.clear()
 
     def maybe_reload(self) -> None:
         if not self.watch or self.input_path is None:
@@ -419,6 +423,27 @@ class ViewerSceneStore:
         with self._lock:
             return self._payload, self._payload_bytes, self._etag
 
+    def snapshot_binary(self, *, y_up: bool = False) -> tuple[bytes, str]:
+        """Return cached zero-copy BPV1 binary scene bytes compiled by Rust `bimpipe pack-scene`."""
+        self.maybe_reload()
+        with self._lock:
+            etag = self._etag
+            cache_key = (etag, bool(y_up))
+            cached = self._bpv_cache.get(cache_key)
+            if cached is not None:
+                return cached, etag
+            raw_doc = self._raw_doc
+
+        bpv_bytes = run_pack_scene_subprocess(
+            raw_doc,
+            y_up=bool(y_up),
+            bimpipe_bin=self.bimpipe_bin,
+        )
+        with self._lock:
+            if self._etag == etag:
+                self._bpv_cache[(etag, bool(y_up))] = bpv_bytes
+            return bpv_bytes, etag
+
 
 def make_viewer_handler(store: ViewerSceneStore, *, watch_poll_ms: int = 0) -> type[BaseHTTPRequestHandler]:
     class ViewerHandler(BaseHTTPRequestHandler):
@@ -480,6 +505,41 @@ def make_viewer_handler(store: ViewerSceneStore, *, watch_poll_ms: int = 0) -> t
                 self._send_bytes(body, "application/json; charset=utf-8", extra_headers={"ETag": etag})
                 return
 
+            if path == "/api/scene.bin":
+                y_up = qs.get("yup", ["0"])[0].strip().lower() in ("1", "true", "yes")
+                _, _, cur_etag = store.snapshot()
+                inm = (self.headers.get("If-None-Match") or "").strip()
+                q_etag = (qs.get("etag", [""])[0] or "").strip()
+                if (inm and inm == cur_etag) or (q_etag and q_etag == cur_etag):
+                    self.send_response(HTTPStatus.NOT_MODIFIED)
+                    self.send_header("ETag", cur_etag)
+                    self.end_headers()
+                    return
+                try:
+                    bpv_bytes, etag = store.snapshot_binary(y_up=y_up)
+                except FileNotFoundError as ex:
+                    self._send_json(
+                        {"ok": False, "error": {"code": "BIMPIPE_BINARY_NOT_FOUND", "message": str(ex)}},
+                        status=HTTPStatus.NOT_IMPLEMENTED,
+                    )
+                    return
+                except Exception as ex:
+                    self._send_json(
+                        {"ok": False, "error": {"code": "PACK_SCENE_ERROR", "message": str(ex)}},
+                        status=HTTPStatus.INTERNAL_SERVER_ERROR,
+                    )
+                    return
+                self._send_bytes(
+                    bpv_bytes,
+                    "application/octet-stream",
+                    extra_headers={
+                        "ETag": etag,
+                        "X-Bimpipe-Format": "BPV1",
+                        "X-Bimpipe-Up": "y" if y_up else "z",
+                    },
+                )
+                return
+
             if path == "/api/clash":
                 reset_flag = qs.get("reset", ["0"])[0].strip().lower() in ("1", "true", "yes")
                 if reset_flag:
@@ -505,6 +565,7 @@ def make_viewer_handler(store: ViewerSceneStore, *, watch_poll_ms: int = 0) -> t
                 self._send_json({
                     "ok": True,
                     "viewer_schema_version": VIEWER_SCHEMA_VERSION,
+                    "binary_endpoint": "/api/scene.bin",
                     "elements": len(payload.get("elements") or []),
                     "clash_checked": bool((payload.get("clash_status") or {}).get("checked")),
                     "etag": etag,

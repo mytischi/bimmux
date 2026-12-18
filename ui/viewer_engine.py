@@ -679,6 +679,32 @@ class _MeshBuilder:
         self.add_tri(i0, i1, i2)
         self.add_tri(i0, i2, i3)
 
+    def add_flat_tri(
+        self,
+        p0: tuple[float, float, float],
+        p1: tuple[float, float, float],
+        p2: tuple[float, float, float],
+    ) -> None:
+        """Append an unshared flat-shaded triangle so sharp creases never bleed normals."""
+        i0 = self.add_vertex(p0)
+        i1 = self.add_vertex(p1)
+        i2 = self.add_vertex(p2)
+        self.add_tri(i0, i1, i2)
+
+    def add_flat_quad(
+        self,
+        p0: tuple[float, float, float],
+        p1: tuple[float, float, float],
+        p2: tuple[float, float, float],
+        p3: tuple[float, float, float],
+    ) -> None:
+        """Append an unshared flat-shaded quad (2 triangles) with crisp 90° face normals."""
+        i0 = self.add_vertex(p0)
+        i1 = self.add_vertex(p1)
+        i2 = self.add_vertex(p2)
+        i3 = self.add_vertex(p3)
+        self.add_quad(i0, i1, i2, i3)
+
     def to_dict(self) -> dict[str, Any] | None:
         if not self.indices or not self.vertices:
             return None
@@ -736,28 +762,28 @@ def _add_prism_segment(
     # CCW around +dir_v: (-hw, v_lo) -> (+hw, v_lo) -> (+hw, v_hi) -> (-hw, v_hi)
     offsets = [(-hw, v_lo), (hw, v_lo), (hw, v_hi), (-hw, v_hi)]
 
-    def _ring(pt: tuple[float, float, float]) -> list[int]:
-        out: list[int] = []
-        for ou, ov in offsets:
-            q = (
+    def _ring_pts(pt: tuple[float, float, float]) -> list[tuple[float, float, float]]:
+        return [
+            (
                 pt[0] + ou * u[0] + ov * v[0],
                 pt[1] + ou * u[1] + ov * v[1],
                 pt[2] + ou * u[2] + ov * v[2],
             )
-            out.append(mb.add_vertex(q))
-        return out
+            for ou, ov in offsets
+        ]
 
-    r0 = _ring(p0)
-    r1 = _ring(p1)
+    q0 = _ring_pts(p0)
+    q1 = _ring_pts(p1)
 
+    # Emit each of the 6 orthogonal faces with dedicated vertices so vertex normals stay flat
     # Start cap (normal -dir_v): reverse of CCW
-    mb.add_quad(r0[0], r0[3], r0[2], r0[1])
+    mb.add_flat_quad(q0[0], q0[3], q0[2], q0[1])
     # End cap (normal +dir_v): CCW
-    mb.add_quad(r1[0], r1[1], r1[2], r1[3])
+    mb.add_flat_quad(q1[0], q1[1], q1[2], q1[3])
     # 4 sides (outward normals)
     for i in range(4):
         j = (i + 1) % 4
-        mb.add_quad(r0[i], r0[j], r1[j], r1[i])
+        mb.add_flat_quad(q0[i], q0[j], q1[j], q1[i])
 
 
 def _add_cylinder_segment(
@@ -777,26 +803,31 @@ def _add_cylinder_segment(
     u = _v_norm(_v_cross(ref, d))
     v = _v_cross(d, u)
 
-    r0: list[int] = []
-    r1: list[int] = []
+    ring_pts0: list[tuple[float, float, float]] = []
+    ring_pts1: list[tuple[float, float, float]] = []
     for i in range(segments):
         ang = (2.0 * math.pi * i) / segments
         ca, sa = math.cos(ang) * radius, math.sin(ang) * radius
         off = _v_add(_v_scale(u, ca), _v_scale(v, sa))
-        r0.append(mb.add_vertex(_v_add(p0, off)))
-        r1.append(mb.add_vertex(_v_add(p1, off)))
+        ring_pts0.append(_v_add(p0, off))
+        ring_pts1.append(_v_add(p1, off))
 
-    c0 = mb.add_vertex(p0)
-    c1 = mb.add_vertex(p1)
-
+    # Smooth shared rings for curved side wall
+    r0 = [mb.add_vertex(pt) for pt in ring_pts0]
+    r1 = [mb.add_vertex(pt) for pt in ring_pts1]
     for i in range(segments):
         j = (i + 1) % segments
-        # Side quad (outward)
         mb.add_quad(r0[i], r0[j], r1[j], r1[i])
-        # Start cap (-d)
-        mb.add_tri(c0, r0[j], r0[i])
-        # End cap (+d)
-        mb.add_tri(c1, r1[i], r1[j])
+
+    # Dedicated flat rings for start & end caps so 90° rim normals don't darken pipe ends
+    cap0_center = mb.add_vertex(p0)
+    cap1_center = mb.add_vertex(p1)
+    cap0_ring = [mb.add_vertex(pt) for pt in ring_pts0]
+    cap1_ring = [mb.add_vertex(pt) for pt in ring_pts1]
+    for i in range(segments):
+        j = (i + 1) % segments
+        mb.add_tri(cap0_center, cap0_ring[j], cap0_ring[i])
+        mb.add_tri(cap1_center, cap1_ring[i], cap1_ring[j])
 
 
 def _add_oriented_box(
@@ -816,22 +847,22 @@ def _add_oriented_box(
     ca, sa = math.cos(rad), math.sin(rad)
     local_xy = [(-hw, -hd), (hw, -hd), (hw, hd), (-hw, hd)]
 
-    bot: list[int] = []
-    top: list[int] = []
+    bot_pts: list[tuple[float, float, float]] = []
+    top_pts: list[tuple[float, float, float]] = []
     for lx, ly in local_xy:
         wx = cx + lx * ca - ly * sa
         wy = cy + lx * sa + ly * ca
-        bot.append(mb.add_vertex((wx, wy, z0)))
-        top.append(mb.add_vertex((wx, wy, z0 + height)))
+        bot_pts.append((wx, wy, z0))
+        top_pts.append((wx, wy, z0 + height))
 
     # Bottom (-Z)
-    mb.add_quad(bot[0], bot[3], bot[2], bot[1])
+    mb.add_flat_quad(bot_pts[0], bot_pts[3], bot_pts[2], bot_pts[1])
     # Top (+Z)
-    mb.add_quad(top[0], top[1], top[2], top[3])
-    # Sides (outward)
+    mb.add_flat_quad(top_pts[0], top_pts[1], top_pts[2], top_pts[3])
+    # 4 sides (outward, crisp flat normals)
     for i in range(4):
         j = (i + 1) % 4
-        mb.add_quad(bot[i], bot[j], top[j], top[i])
+        mb.add_flat_quad(bot_pts[i], bot_pts[j], top_pts[j], top_pts[i])
 
 
 def _add_octahedron(
@@ -841,18 +872,18 @@ def _add_octahedron(
 ) -> None:
     """Append an 8-sided diamond/octahedron marker centered at `center`."""
     cx, cy, cz = center
-    v_top = mb.add_vertex((cx, cy, cz + radius))
-    v_bot = mb.add_vertex((cx, cy, cz - radius))
+    p_top = (cx, cy, cz + radius)
+    p_bot = (cx, cy, cz - radius)
     ring = [
-        mb.add_vertex((cx + radius, cy, cz)),
-        mb.add_vertex((cx, cy + radius, cz)),
-        mb.add_vertex((cx - radius, cy, cz)),
-        mb.add_vertex((cx, cy - radius, cz)),
+        (cx + radius, cy, cz),
+        (cx, cy + radius, cz),
+        (cx - radius, cy, cz),
+        (cx, cy - radius, cz),
     ]
     for i in range(4):
         j = (i + 1) % 4
-        mb.add_tri(ring[i], ring[j], v_top)
-        mb.add_tri(ring[j], ring[i], v_bot)
+        mb.add_flat_tri(ring[i], ring[j], p_top)
+        mb.add_flat_tri(ring[j], ring[i], p_bot)
 
 
 def _add_extruded_polygon_z(
@@ -880,11 +911,11 @@ def _add_extruded_polygon_z(
         if _signed_area_2d(outer_clean) < 0.0:
             outer_clean = list(reversed(outer_clean))
         n = len(outer_clean)
-        ob = [mb.add_vertex((x, y, z_bot)) for x, y in outer_clean]
-        ot = [mb.add_vertex((x, y, z_top)) for x, y in outer_clean]
         for i in range(n):
             j = (i + 1) % n
-            mb.add_quad(ob[i], ob[j], ot[j], ot[i])
+            x0, y0 = outer_clean[i]
+            x1, y1 = outer_clean[j]
+            mb.add_flat_quad((x0, y0, z_bot), (x1, y1, z_bot), (x1, y1, z_top), (x0, y0, z_top))
 
     # Inner opening side walls (ensure CW so outward normal points into the hole)
     for h_raw in holes_2d:
@@ -894,11 +925,11 @@ def _add_extruded_polygon_z(
         if _signed_area_2d(h_clean) > 0.0:
             h_clean = list(reversed(h_clean))
         nh = len(h_clean)
-        hb = [mb.add_vertex((x, y, z_bot)) for x, y in h_clean]
-        ht = [mb.add_vertex((x, y, z_top)) for x, y in h_clean]
         for i in range(nh):
             j = (i + 1) % nh
-            mb.add_quad(hb[i], hb[j], ht[j], ht[i])
+            x0, y0 = h_clean[i]
+            x1, y1 = h_clean[j]
+            mb.add_flat_quad((x0, y0, z_bot), (x1, y1, z_bot), (x1, y1, z_top), (x0, y0, z_top))
 
 
 def _add_extruded_planar_3d_polygon(
@@ -952,11 +983,14 @@ def _add_extruded_planar_3d_polygon(
         if _signed_area_2d(ring) < 0.0:
             ring = list(reversed(ring))
         rn = len(ring)
-        rb = [mb.add_vertex(_lift(xy, off_neg)) for xy in ring]
-        rt = [mb.add_vertex(_lift(xy, off_pos)) for xy in ring]
         for i in range(rn):
             j = (i + 1) % rn
-            mb.add_quad(rb[i], rb[j], rt[j], rt[i])
+            mb.add_flat_quad(
+                _lift(ring[i], off_neg),
+                _lift(ring[j], off_neg),
+                _lift(ring[j], off_pos),
+                _lift(ring[i], off_pos),
+            )
 
 
 def _add_inline_mesh(mb: _MeshBuilder, raw_mesh: dict[str, Any], scale: float) -> None:
@@ -1751,6 +1785,57 @@ def run_clash_subprocess(
     if not isinstance(report, dict):
         raise RuntimeError("bimpipe clash output must be a JSON object.")
     return report
+
+
+def run_pack_scene_subprocess(
+    ir_doc: dict[str, Any],
+    *,
+    y_up: bool = False,
+    crease_deg: float = 32.0,
+    no_rebase: bool = False,
+    force_rebase: bool = False,
+    bimpipe_bin: str | Path | None = None,
+    timeout_s: int = 60,
+) -> bytes:
+    """Invoke `bimpipe pack-scene - --out -` to compile IR JSON into zero-copy BPV1 binary bytes."""
+    exe = find_bimpipe_binary(bimpipe_bin)
+    if exe is None:
+        raise FileNotFoundError(
+            "bimpipe CLI binary not found (install bimpipe in PATH, build cli/target/release/bimpipe, or set BIMPIPE_BIN)."
+        )
+
+    cmd = [
+        str(exe),
+        "pack-scene",
+        "-",
+        "--out",
+        "-",
+        "--crease-deg",
+        f"{float(crease_deg):.2f}",
+    ]
+    if y_up:
+        cmd.append("--y-up")
+    if no_rebase:
+        cmd.append("--no-rebase")
+    if force_rebase:
+        cmd.append("--force-rebase")
+
+    payload = json.dumps(ir_doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    proc = subprocess.run(
+        cmd,
+        input=payload,
+        capture_output=True,
+        shell=False,
+        timeout=timeout_s,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err_text = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"bimpipe pack-scene failed (rc={proc.returncode}): {err_text[:400]}")
+    data = proc.stdout or b""
+    if len(data) < 104 or data[:4] != b"BPV1":
+        raise RuntimeError(f"bimpipe pack-scene returned invalid BPV1 payload ({len(data)} bytes).")
+    return data
 
 
 def _is_vec3(val: Any) -> bool:

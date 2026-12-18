@@ -9,6 +9,7 @@ mod export;
 mod ir;
 mod launch;
 mod logs;
+mod pack_scene;
 mod paths;
 mod pipe;
 mod update;
@@ -94,6 +95,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
         Commands::Capture(c) => cmd_sync::run_capture(cli, c, json_mode),
         Commands::Export(e) => cmd_misc::run_export(cli, e, json_mode),
         Commands::Clash(c) => cmd_clash::run_clash(cli, c, json_mode),
+        Commands::PackScene(p) => pack_scene::run_pack_scene(p, json_mode),
         Commands::Logs {
             tail,
             errors,

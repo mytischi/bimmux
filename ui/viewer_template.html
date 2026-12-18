@@ -2216,6 +2216,216 @@ function updateViewCubeFromBasis(rx, ry, rz, ux, uy, uz, bx, by, bz) {
 }
 
 // ---------------------------------------------------------------------------
+// Architectural PBR & Crease-Normal Helpers
+// ---------------------------------------------------------------------------
+
+function resolvePbrProps(el, role, vis) {
+  const hay = `${el.material || ""} ${el.type_name || ""} ${el.family_name || ""} ${el.name || ""} ${el.sync_key || ""}`.toLowerCase();
+  const kind = (el.kind || "").toLowerCase();
+  if (role === "insulation") {
+    return { roughness: 0.88, metalness: 0.0, castShadow: false, receiveShadow: false };
+  }
+  if (role === "connector") {
+    return { roughness: 0.35, metalness: 0.35, castShadow: false, receiveShadow: false };
+  }
+  if (vis.opacity < 0.72 || /glass|glaz|стекл|витраж|pane/.test(hay)) {
+    return { roughness: 0.12, metalness: 0.12, castShadow: false, receiveShadow: false };
+  }
+  if (kind === "toposolid" || /tree|plant|foliage|gravel|soil|grass|зелен|гравий|грунт/.test(hay)) {
+    return { roughness: 0.92, metalness: 0.0, castShadow: true, receiveShadow: true };
+  }
+  // Primary architectural enclosures stay matte maquette even if structural assembly mentions steel
+  if (kind === "wall" || kind === "floor" || kind === "roof" || kind === "ceiling") {
+    return { roughness: 0.84, metalness: 0.03, castShadow: true, receiveShadow: true };
+  }
+  if (
+    el.discipline === "mep" ||
+    kind === "railing" || kind === "beam" ||
+    /mullion|frame|railing|handrail|pipe|duct|tray|alum|алюм/.test(hay)
+  ) {
+    return { roughness: 0.42, metalness: 0.32, castShadow: true, receiveShadow: true };
+  }
+  if (/wood|timber|oak|cedar|bench|furniture|дерев|шпон/.test(hay) || kind === "door") {
+    return { roughness: 0.72, metalness: 0.02, castShadow: true, receiveShadow: true };
+  }
+  return { roughness: 0.82, metalness: 0.04, castShadow: true, receiveShadow: true };
+}
+
+function buildCreaseGeometry(THREE, vertices, indices, creaseDeg = 32) {
+  const nVerts = (vertices.length / 3) | 0;
+  const nTris = (indices.length / 3) | 0;
+  if (nVerts < 3 || nTris < 1 || nTris > 50000) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.Float32BufferAttribute(vertices, 3));
+    geo.setIndex(indices);
+    geo.computeVertexNormals();
+    return geo;
+  }
+
+  // Compute area-weighted face normals and unit face normals
+  const fNx = new Float32Array(nTris);
+  const fNy = new Float32Array(nTris);
+  const fNz = new Float32Array(nTris);
+  const uNx = new Float32Array(nTris);
+  const uNy = new Float32Array(nTris);
+  const uNz = new Float32Array(nTris);
+  const vTris = Array.from({ length: nVerts }, () => []);
+
+  for (let t = 0; t < nTris; t++) {
+    const i0 = indices[t * 3];
+    const i1 = indices[t * 3 + 1];
+    const i2 = indices[t * 3 + 2];
+    const ax = vertices[i0 * 3], ay = vertices[i0 * 3 + 1], az = vertices[i0 * 3 + 2];
+    const bx = vertices[i1 * 3] - ax, by = vertices[i1 * 3 + 1] - ay, bz = vertices[i1 * 3 + 2] - az;
+    const cx = vertices[i2 * 3] - ax, cy = vertices[i2 * 3 + 1] - ay, cz = vertices[i2 * 3 + 2] - az;
+    const nx = by * cz - bz * cy;
+    const ny = bz * cx - bx * cz;
+    const nz = bx * cy - by * cx;
+    fNx[t] = nx; fNy[t] = ny; fNz[t] = nz;
+    const len = Math.hypot(nx, ny, nz);
+    if (len > 1e-12) {
+      uNx[t] = nx / len; uNy[t] = ny / len; uNz[t] = nz / len;
+    }
+    vTris[i0].push(t);
+    vTris[i1].push(t);
+    vTris[i2].push(t);
+  }
+
+  const cosThresh = Math.cos((creaseDeg * Math.PI) / 180);
+  let hasCrease = false;
+  for (let v = 0; v < nVerts; v++) {
+    const list = vTris[v];
+    if (list.length <= 1) continue;
+    const t0 = list[0];
+    const x0 = uNx[t0], y0 = uNy[t0], z0 = uNz[t0];
+    for (let k = 1; k < list.length; k++) {
+      const tk = list[k];
+      if (x0 * uNx[tk] + y0 * uNy[tk] + z0 * uNz[tk] < cosThresh) {
+        hasCrease = true;
+        break;
+      }
+    }
+    if (hasCrease) break;
+  }
+
+  // Fast path: already split across sharp creases (e.g. prisms, boxes, caps, cylinders)
+  if (!hasCrease) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.Float32BufferAttribute(vertices, 3));
+    geo.setIndex(indices);
+    geo.computeVertexNormals();
+    return geo;
+  }
+
+  // Crease-split path: emit non-indexed vertices with per-corner crease-averaged normals
+  const outPos = new Float32Array(nTris * 9);
+  const outNor = new Float32Array(nTris * 9);
+  for (let t = 0; t < nTris; t++) {
+    const ux = uNx[t], uy = uNy[t], uz = uNz[t];
+    for (let c = 0; c < 3; c++) {
+      const vi = indices[t * 3 + c];
+      const base = (t * 3 + c) * 3;
+      outPos[base] = vertices[vi * 3];
+      outPos[base + 1] = vertices[vi * 3 + 1];
+      outPos[base + 2] = vertices[vi * 3 + 2];
+
+      let sx = 0, sy = 0, sz = 0;
+      const list = vTris[vi];
+      for (let k = 0; k < list.length; k++) {
+        const tk = list[k];
+        if (ux * uNx[tk] + uy * uNy[tk] + uz * uNz[tk] >= cosThresh) {
+          sx += fNx[tk]; sy += fNy[tk]; sz += fNz[tk];
+        }
+      }
+      const slen = Math.hypot(sx, sy, sz);
+      if (slen > 1e-12) {
+        outNor[base] = sx / slen;
+        outNor[base + 1] = sy / slen;
+        outNor[base + 2] = sz / slen;
+      } else {
+        outNor[base] = ux; outNor[base + 1] = uy; outNor[base + 2] = uz;
+      }
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(outPos, 3));
+  geo.setAttribute("normal", new THREE.BufferAttribute(outNor, 3));
+  return geo;
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Copy BPV1 Binary Scene Decoder (Rust `bimpipe pack-scene` -> MeshData[])
+// ---------------------------------------------------------------------------
+
+function parseBpv1Buffer(buffer) {
+  const dv = new DataView(buffer);
+  if (buffer.byteLength < 104) throw new Error("BPV1 buffer too short");
+  const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+  if (magic !== "BPV1") throw new Error(`Invalid BPV1 magic: ${magic}`);
+  const version = dv.getUint32(4, true);
+  const flags = dv.getUint32(8, true);
+  const meshCount = dv.getUint32(12, true);
+  const totalVerts = dv.getUint32(16, true);
+  const totalIndices = dv.getUint32(20, true);
+  const metaLen = dv.getUint32(24, true);
+  const originM = [dv.getFloat64(32, true), dv.getFloat64(40, true), dv.getFloat64(48, true)];
+  const bboxMinM = [dv.getFloat64(56, true), dv.getFloat64(64, true), dv.getFloat64(72, true)];
+  const bboxMaxM = [dv.getFloat64(80, true), dv.getFloat64(88, true), dv.getFloat64(96, true)];
+
+  const descOffset = 104;
+  const posOffset = descOffset + meshCount * 44;
+  const norOffset = posOffset + totalVerts * 12;
+  const idxOffset = norOffset + totalVerts * 12;
+  const metaOffset = idxOffset + totalIndices * 4;
+
+  const positionsAll = new Float32Array(buffer, posOffset, totalVerts * 3);
+  const normalsAll = new Float32Array(buffer, norOffset, totalVerts * 3);
+  const indicesAll = new Uint32Array(buffer, idxOffset, totalIndices);
+
+  const metaBytes = new Uint8Array(buffer, metaOffset, metaLen);
+  const meta = JSON.parse(new TextDecoder("utf-8").decode(metaBytes));
+
+  const meshes = new Array(meshCount);
+  for (let i = 0; i < meshCount; i++) {
+    const o = descOffset + i * 44;
+    const expressId = dv.getUint32(o, true);
+    const vOff = dv.getUint32(o + 4, true);
+    const vCnt = dv.getUint32(o + 8, true);
+    const iOff = dv.getUint32(o + 12, true);
+    const iCnt = dv.getUint32(o + 16, true);
+    const color = [
+      dv.getFloat32(o + 20, true),
+      dv.getFloat32(o + 24, true),
+      dv.getFloat32(o + 28, true),
+      dv.getFloat32(o + 32, true),
+    ];
+    const roleFlags = dv.getUint32(o + 36, true);
+    meshes[i] = {
+      expressId,
+      roleFlags,
+      color,
+      positions: positionsAll.subarray(vOff * 3, (vOff + vCnt) * 3),
+      normals: normalsAll.subarray(vOff * 3, (vOff + vCnt) * 3),
+      indices: indicesAll.subarray(iOff, iOff + iCnt),
+    };
+  }
+  return {
+    version,
+    flags,
+    yUp: (flags & 4) !== 0,
+    originRebased: (flags & 2) !== 0,
+    originM,
+    bboxMinM,
+    bboxMaxM,
+    meta,
+    meshes,
+  };
+}
+
+window.BimpipeBpv1 = { parseBpv1Buffer };
+
+// ---------------------------------------------------------------------------
 // Primary Three.js WebGL Engine
 // ---------------------------------------------------------------------------
 
@@ -2231,7 +2441,10 @@ class ThreeWebGLViewer {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.localClippingEnabled = true;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.06;
+    this.renderer.toneMappingExposure = 1.04;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.autoUpdate = false;
     mountEl.innerHTML = "";
     mountEl.appendChild(this.renderer.domElement);
 
@@ -2248,14 +2461,26 @@ class ThreeWebGLViewer {
     this.controls.dampingFactor = 0.08;
     this.controls.screenSpacePanning = true;
 
-    this.hemiLight = new THREE.HemisphereLight(0xf8fafc, 0x1e293b, 0.96);
+    this.hemiLight = new THREE.HemisphereLight(0xf8fafc, 0x334155, 0.78);
     this.scene.add(this.hemiLight);
-    this.keyLight = new THREE.DirectionalLight(0xffffff, 1.08);
-    this.keyLight.position.set(24, -18, 36);
+
+    this.keyLight = new THREE.DirectionalLight(0xfffaf0, 1.38);
+    this.keyLight.position.set(24, -22, 38);
+    this.keyLight.castShadow = true;
+    this.keyLight.shadow.mapSize.set(2048, 2048);
+    this.keyLight.shadow.bias = -0.00035;
+    this.keyLight.shadow.normalBias = 0.022;
+    this.keyLight.shadow.radius = 2.2;
     this.scene.add(this.keyLight);
-    this.fillLight = new THREE.DirectionalLight(0xcbd5e1, 0.46);
-    this.fillLight.position.set(-22, 26, 14);
+    this.scene.add(this.keyLight.target);
+
+    this.fillLight = new THREE.DirectionalLight(0xdbeafe, 0.44);
+    this.fillLight.position.set(-26, 24, 16);
     this.scene.add(this.fillLight);
+
+    this.rimLight = new THREE.DirectionalLight(0xe2e8f0, 0.24);
+    this.rimLight.position.set(0, 32, 20);
+    this.scene.add(this.rimLight);
 
     this.modelRoot = new THREE.Group();
     this.scene.add(this.modelRoot);
@@ -2266,6 +2491,7 @@ class ThreeWebGLViewer {
     this.beaconPickables = [];
 
     this.gridHelper = null;
+    this.shadowPlane = null;
     this.clipBoxHelper = null;
 
     this.clipPlanes = [
@@ -2347,11 +2573,49 @@ class ThreeWebGLViewer {
     selectElement(null);
   }
 
+  _markShadowsDirty() {
+    if (this.renderer && this.renderer.shadowMap) {
+      this.renderer.shadowMap.needsUpdate = true;
+    }
+  }
+
+  _fitLightingToBBox() {
+    const bb = this.lastBBox || { min: [0, 0, 0], max: [10, 10, 3], center: [5, 5, 1.5], size: [10, 10, 3] };
+    const c = bb.center;
+    const sz = bb.size;
+    const diag = Math.max(4.0, Math.hypot(sz[0], sz[1], sz[2]));
+    const r = diag * 0.72;
+
+    this.keyLight.target.position.set(c[0], c[1], c[2]);
+    // Cross-axis architectural sun angle (~55 deg off iso camera) for crisp courtyard & facade shadows
+    this.keyLight.position.set(c[0] + diag * 0.36, c[1] - diag * 1.18, c[2] + diag * 1.05);
+    const sc = this.keyLight.shadow.camera;
+    sc.left = -r;
+    sc.right = r;
+    sc.top = r;
+    sc.bottom = -r;
+    sc.near = Math.max(0.2, diag * 0.15);
+    sc.far = diag * 4.5;
+    sc.updateProjectionMatrix();
+    this.keyLight.target.updateMatrixWorld();
+
+    this.fillLight.position.set(c[0] - diag * 0.95, c[1] + diag * 0.85, c[2] + diag * 0.65);
+    this.rimLight.position.set(c[0] - diag * 0.55, c[1] + diag * 1.05, c[2] + diag * 0.85);
+    this._markShadowsDirty();
+  }
+
   applyTheme() {
     const isLight = document.documentElement.classList.contains("light");
     this.scene.background = new this.THREE.Color(isLight ? 0xf5f6f8 : 0x08090a);
+    this.hemiLight.color.setHex(isLight ? 0xffffff : 0xf1f5f9);
+    this.hemiLight.groundColor.setHex(isLight ? 0x94a3b8 : 0x273244);
+    this.hemiLight.intensity = isLight ? 0.84 : 0.74;
+    this.keyLight.intensity = isLight ? 1.42 : 1.32;
+    this.fillLight.intensity = isLight ? 0.42 : 0.46;
+    this.renderer.toneMappingExposure = isLight ? 1.02 : 1.06;
     this._rebuildGrid();
     this.refreshStyles();
+    this._markShadowsDirty();
   }
 
   _rebuildGrid() {
@@ -2365,6 +2629,12 @@ class ThreeWebGLViewer {
         this.gridHelper.material.dispose();
       }
       this.gridHelper = null;
+    }
+    if (this.shadowPlane) {
+      this.scene.remove(this.shadowPlane);
+      this.shadowPlane.geometry.dispose();
+      this.shadowPlane.material.dispose();
+      this.shadowPlane = null;
     }
     const isLight = document.documentElement.classList.contains("light");
     const sz = this.lastBBox.size;
@@ -2380,6 +2650,19 @@ class ThreeWebGLViewer {
     grid.position.set(this.lastBBox.center[0], this.lastBBox.center[1], this.lastBBox.min[2] - 0.005);
     this.scene.add(grid);
     this.gridHelper = grid;
+
+    // Ground shadow-catcher plane so architectural volumes cast crisp grounded shadows
+    const spGeo = new THREE.PlaneGeometry(span * 1.4, span * 1.4);
+    const spMat = new THREE.ShadowMaterial({
+      color: 0x000000,
+      opacity: isLight ? 0.16 : 0.34,
+      depthWrite: false,
+    });
+    const sp = new THREE.Mesh(spGeo, spMat);
+    sp.position.set(this.lastBBox.center[0], this.lastBBox.center[1], this.lastBBox.min[2] - 0.004);
+    sp.receiveShadow = true;
+    this.scene.add(sp);
+    this.shadowPlane = sp;
   }
 
   _disposeBeacons() {
@@ -2494,6 +2777,7 @@ class ThreeWebGLViewer {
     this._disposeScene();
     this.lastBBox = payload.bbox_m || this.lastBBox;
     this._rebuildGrid();
+    this._fitLightingToBBox();
 
     const activeClip = STATE.clip.enabled ? this.clipPlanes : [];
 
@@ -2504,17 +2788,15 @@ class ThreeWebGLViewer {
 
       for (const md of el.meshes || []) {
         if (!md.vertices || !md.indices || md.indices.length < 3) continue;
-        const geo = new THREE.BufferGeometry();
-        geo.setAttribute("position", new THREE.Float32BufferAttribute(md.vertices, 3));
-        geo.setIndex(md.indices);
-        geo.computeVertexNormals();
+        const geo = buildCreaseGeometry(THREE, md.vertices, md.indices, 32);
 
         const role = md.role || "solid";
         const vis = resolveElementVisual(el, role);
+        const pbr = resolvePbrProps(el, role, vis);
         const mat = new THREE.MeshStandardMaterial({
           color: rgbToHex(vis.rgb),
-          roughness: role === "insulation" ? 0.85 : 0.56,
-          metalness: el.discipline === "mep" && role === "solid" ? 0.18 : 0.06,
+          roughness: pbr.roughness,
+          metalness: pbr.metalness,
           transparent: vis.opacity < 0.99,
           opacity: vis.opacity,
           depthWrite: vis.opacity >= 0.9,
@@ -2526,7 +2808,9 @@ class ThreeWebGLViewer {
           polygonOffsetUnits: 1,
         });
         const mesh = new THREE.Mesh(geo, mat);
-        mesh.userData = { sync_key: el.sync_key, role };
+        mesh.castShadow = pbr.castShadow;
+        mesh.receiveShadow = pbr.receiveShadow;
+        mesh.userData = { sync_key: el.sync_key, role, pbr };
         group.add(mesh);
         rec.meshes.push(mesh);
         if (role !== "insulation") {
@@ -2538,7 +2822,7 @@ class ThreeWebGLViewer {
           const edgeMat = new THREE.LineBasicMaterial({
             color: 0x0f172a,
             transparent: true,
-            opacity: 0.34,
+            opacity: 0.24,
             clippingPlanes: activeClip,
           });
           const edgeLines = new THREE.LineSegments(edgeGeo, edgeMat);
@@ -2594,11 +2878,13 @@ class ThreeWebGLViewer {
       }
     }
     this._refreshBeaconVisibility();
+    this._markShadowsDirty();
   }
 
   refreshStyles() {
     const isLight = document.documentElement.classList.contains("light");
     const edgeBaseColor = isLight ? 0x1e293b : 0x09090b;
+    const edgeBaseOpacity = isLight ? 0.24 : 0.22;
     const edgeSelectedColor = 0x38bdf8;
     const pair = STATE.selectedClashPair;
 
@@ -2611,12 +2897,14 @@ class ThreeWebGLViewer {
       for (const mesh of rec.meshes) {
         const role = mesh.userData.role || "solid";
         const vis = resolveElementVisual(el, role);
+        const pbr = mesh.userData.pbr || resolvePbrProps(el, role, vis);
         const mat = mesh.material;
         mat.color.setHex(rgbToHex(vis.rgb));
         const op = (isSel || isPairA || isPairB) && role === "solid" ? Math.max(vis.opacity, 0.94) : vis.opacity;
         mat.opacity = op;
         mat.transparent = op < 0.99;
         mat.depthWrite = op >= 0.85;
+        mesh.castShadow = pbr.castShadow && op >= 0.72;
         if (isPairA) {
           mat.emissive.setHex(0xea4335);
           mat.emissiveIntensity = 0.28;
@@ -2640,7 +2928,7 @@ class ThreeWebGLViewer {
       const forceEdge = isPairA || isPairB || isSel;
       for (const e of rec.edges) {
         e.material.color.setHex(highlightEdge);
-        e.material.opacity = forceEdge ? 0.92 : (pair ? 0.08 : (STATE.xray ? 0.16 : 0.34));
+        e.material.opacity = forceEdge ? 0.92 : (pair ? 0.08 : (STATE.xray ? 0.14 : edgeBaseOpacity));
         e.visible = forceEdge || STATE.showEdges;
       }
       for (const l of rec.lines) {
@@ -2648,6 +2936,7 @@ class ThreeWebGLViewer {
       }
     }
     this._refreshBeaconVisibility();
+    this._markShadowsDirty();
   }
 
   updateClipping() {
@@ -2666,6 +2955,7 @@ class ThreeWebGLViewer {
       for (const l of rec.lines) l.material.clippingPlanes = planes;
     }
     this._updateClipBoxVisual();
+    this._markShadowsDirty();
   }
 
   setProjection(isOrtho) {

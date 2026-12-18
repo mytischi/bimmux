@@ -67,7 +67,7 @@ pub(crate) fn build_trimesh(verts: Vec<[f64; 3]>, indices: Vec<[u32; 3]>) -> Opt
     })
 }
 
-fn box_prism_along_segment(
+pub(crate) fn box_prism_along_segment(
     p0: [f64; 3],
     p1: [f64; 3],
     width: f64,
@@ -111,7 +111,7 @@ fn box_prism_along_segment(
 
 /// Build a closed outward-oriented 3D rectangular prism centered along any 3D segment
 /// `p0 -> p1` (handles horizontal, sloped, AND vertical MEP risers seamlessly).
-fn oriented_prism_along_segment_3d(
+pub(crate) fn oriented_prism_along_segment_3d(
     p0: [f64; 3],
     p1: [f64; 3],
     width: f64,
@@ -665,7 +665,7 @@ fn triangulate_polygon_2d(pts: &[[f64; 2]], mut poly: Vec<usize>) -> Vec<[u32; 3
     triangles
 }
 
-fn extruded_polygon_prism_with_holes(
+pub(crate) fn extruded_polygon_prism_with_holes(
     outer_xy: &[[f64; 2]],
     holes_xy: &[Vec<[f64; 2]>],
     z0: f64,
@@ -1076,12 +1076,12 @@ fn first_bounded_f64(obj: &Value, keys: &[&str], bounds: (f64, f64)) -> Option<f
     None
 }
 
-fn positive_f64(val: Option<&Value>) -> Option<f64> {
+pub(crate) fn positive_f64(val: Option<&Value>) -> Option<f64> {
     val.and_then(Value::as_f64)
         .filter(|v| v.is_finite() && *v > 0.0)
 }
 
-fn non_neg_f64(val: Option<&Value>) -> Option<f64> {
+pub(crate) fn non_neg_f64(val: Option<&Value>) -> Option<f64> {
     val.and_then(Value::as_f64)
         .filter(|v| v.is_finite() && *v >= 0.0)
 }
@@ -1283,7 +1283,7 @@ fn lookup_element_dim_mm(
     None
 }
 
-fn resolve_wall_thickness_mm(el: &Value, scale: f64, hints: Option<&DimensionHints>) -> f64 {
+pub(crate) fn resolve_wall_thickness_mm(el: &Value, scale: f64, hints: Option<&DimensionHints>) -> f64 {
     if let Some(v) = lookup_element_dim_mm(
         el,
         &["thickness_mm", "width_mm"],
@@ -1305,7 +1305,7 @@ fn resolve_wall_thickness_mm(el: &Value, scale: f64, hints: Option<&DimensionHin
     geometry_defaults().wall_thickness_mm
 }
 
-fn resolve_slab_thickness_mm(
+pub(crate) fn resolve_slab_thickness_mm(
     el: &Value,
     kind: &str,
     scale: f64,
@@ -1344,7 +1344,7 @@ fn resolve_slab_thickness_mm(
     }
 }
 
-fn resolve_column_dims_mm(
+pub(crate) fn resolve_column_dims_mm(
     el: &Value,
     scale: f64,
     hints: Option<&DimensionHints>,
@@ -1386,7 +1386,7 @@ fn resolve_column_dims_mm(
     }
 }
 
-fn resolve_beam_dims_mm(el: &Value, scale: f64, hints: Option<&DimensionHints>) -> (f64, f64) {
+pub(crate) fn resolve_beam_dims_mm(el: &Value, scale: f64, hints: Option<&DimensionHints>) -> (f64, f64) {
     let explicit_w = lookup_element_dim_mm(
         el,
         &["width_mm", "thickness_mm"],
@@ -1462,7 +1462,7 @@ fn tessellate_arc_2d(
     }
 }
 
-fn extract_curve_loop_xy(segs: &[Value], scale: f64) -> (Vec<[f64; 2]>, Option<f64>) {
+pub(crate) fn extract_curve_loop_xy(segs: &[Value], scale: f64) -> (Vec<[f64; 2]>, Option<f64>) {
     let mut pts_xy = Vec::new();
     let mut first_z = None;
     for seg in segs {
@@ -1527,7 +1527,7 @@ fn extract_curve_loop_xy(segs: &[Value], scale: f64) -> (Vec<[f64; 2]>, Option<f
     (pts_xy, first_z)
 }
 
-fn parse_pt3(v: &Value, scale: f64) -> Option<[f64; 3]> {
+pub(crate) fn parse_pt3(v: &Value, scale: f64) -> Option<[f64; 3]> {
     let arr = v.as_array()?;
     if arr.len() < 3 {
         return None;
@@ -1539,7 +1539,7 @@ fn parse_pt3(v: &Value, scale: f64) -> Option<[f64; 3]> {
     ])
 }
 
-fn parse_curve_endpoints(c: &Value, scale: f64) -> Option<([f64; 3], [f64; 3])> {
+pub(crate) fn parse_curve_endpoints(c: &Value, scale: f64) -> Option<([f64; 3], [f64; 3])> {
     let ct = c.get("type").and_then(Value::as_str)?;
     match ct {
         "line" | "arc" => Some((
@@ -1560,7 +1560,7 @@ fn parse_curve_endpoints(c: &Value, scale: f64) -> Option<([f64; 3], [f64; 3])> 
     }
 }
 
-fn parse_inline_mesh(m: &Value, scale: f64) -> Option<RawMesh> {
+pub(crate) fn parse_inline_mesh(m: &Value, scale: f64) -> Option<RawMesh> {
     let raw_v = m.get("vertices")?.as_array()?;
     let raw_f = m.get("faces")?.as_array()?;
     let mut verts = Vec::with_capacity(raw_v.len());

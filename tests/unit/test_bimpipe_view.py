@@ -1256,3 +1256,136 @@ def test_screenshot_cli_args_size_validation_and_missing_browser(tmp_path: Path)
     err = json.loads(proc.stderr.strip())
     assert err["ok"] is False
     assert err["error"]["code"] == "BROWSER_NOT_FOUND"
+
+
+def test_arc60_flat_face_normals_and_shadow_pbr_template() -> None:
+    """ARC-60: Prisms, boxes, slabs & cylinder caps split sharp 90-degree edges so normals never bleed."""
+    doc: dict[str, Any] = {
+        "schema_version": "0.2",
+        "units": "mm",
+        "elements": [
+            {"kind": "level", "sync_key": "lvl/0", "name": "L0", "elevation": 0.0},
+            {
+                "kind": "wall",
+                "sync_key": "wall/W1",
+                "level": "L0",
+                "height": 3000.0,
+                "thickness_mm": 200.0,
+                "curve": _line([0, 0, 0], [4000, 0, 0]),
+            },
+            {
+                "kind": "column",
+                "sync_key": "col/C1",
+                "level": "L0",
+                "height": 3000.0,
+                "width_mm": 300.0,
+                "depth_mm": 300.0,
+                "base_point": [1000, 1000, 0],
+            },
+            {
+                "kind": "pipe",
+                "sync_key": "pipe/P1",
+                "level": "L0",
+                "curve": _line([0, 2000, 2000], [3000, 2000, 2000]),
+                "diameter_mm": 100.0,
+            },
+        ],
+    }
+    scene = viewer_engine.ir_to_viewer_scene(doc)
+    by_key = {e["sync_key"]: e for e in scene["elements"]}
+
+    # Rectangular prism (wall) & oriented box (column): 6 flat faces * 4 vertices = 24 vertices, 12 tris
+    for sk in ("wall/W1", "col/C1"):
+        mesh = by_key[sk]["meshes"][0]
+        _assert_valid_mesh(mesh)
+        assert len(mesh["vertices"]) // 3 == 24
+        assert len(mesh["indices"]) // 3 == 12
+
+    # Cylinder (pipe, 12 segments): 24 side ring verts + 2 cap centers + 24 cap ring verts = 50 vertices
+    pipe_mesh = by_key["pipe/P1"]["meshes"][0]
+    _assert_valid_mesh(pipe_mesh)
+    assert len(pipe_mesh["vertices"]) // 3 == 50
+
+    html_doc = viewer_engine.render_viewer_html(scene_payload=None, api_url="/api/scene")
+    assert "buildCreaseGeometry" in html_doc
+    assert "resolvePbrProps" in html_doc
+    assert "PCFSoftShadowMap" in html_doc
+    assert "_fitLightingToBBox" in html_doc
+    assert "parseBpv1Buffer" in html_doc
+
+
+def test_arc61_binary_scene_endpoint_and_graceful_missing_binary() -> None:
+    """ARC-61: /api/scene.bin streams zero-copy BPV1 (Z-up & ?yup=1) with ETag caching, or 501 without binary."""
+    doc: dict[str, Any] = {
+        "schema_version": "0.2",
+        "units": "mm",
+        "elements": [
+            {"kind": "level", "sync_key": "lvl/0", "name": "L0", "elevation": 0.0},
+            {
+                "kind": "wall",
+                "sync_key": "wall/W1",
+                "level": "L0",
+                "height": 3000.0,
+                "thickness_mm": 200.0,
+                "curve": _line([0, 0, 0], [4000, 0, 0]),
+            },
+        ],
+    }
+
+    # 1. Missing binary path -> clean 501 JSON error
+    store_no_bin = bimpipe_view.ViewerSceneStore(doc, bimpipe_bin="__nonexistent_bimpipe_bin__")
+    srv_no_bin = ThreadingHTTPServer(("127.0.0.1", 0), bimpipe_view.make_viewer_handler(store_no_bin))
+    th_no_bin = threading.Thread(target=srv_no_bin.serve_forever, daemon=True)
+    th_no_bin.start()
+    try:
+        port = srv_no_bin.server_address[1]
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/scene.bin", timeout=5)
+        assert exc_info.value.code == 501
+        err_body = json.loads(exc_info.value.read().decode("utf-8"))
+        assert err_body["error"]["code"] == "BIMPIPE_BINARY_NOT_FOUND"
+    finally:
+        srv_no_bin.shutdown()
+        srv_no_bin.server_close()
+        th_no_bin.join(timeout=3)
+
+    # 2. Live Rust binary test (skip gracefully on CI environments without Rust binary)
+    if viewer_engine.find_bimpipe_binary() is None:
+        pytest.skip("bimpipe Rust binary not built in this environment")
+
+    store = bimpipe_view.ViewerSceneStore(doc)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), bimpipe_view.make_viewer_handler(store))
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        port = srv.server_address[1]
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/scene.bin", timeout=10) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("X-Bimpipe-Format") == "BPV1"
+            assert resp.headers.get("X-Bimpipe-Up") == "z"
+            etag = resp.headers.get("ETag")
+            data_z = resp.read()
+        assert data_z[:4] == b"BPV1"
+        assert len(data_z) > 104
+
+        # Y-up variant for @ifc-lite/renderer/core
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/scene.bin?yup=1", timeout=10) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("X-Bimpipe-Up") == "y"
+            data_y = resp.read()
+        assert data_y[:4] == b"BPV1"
+        flags_y = int.from_bytes(data_y[8:12], "little")
+        assert (flags_y & 4) != 0
+
+        # Conditional GET ETag -> 304 Not Modified
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/scene.bin",
+            headers={"If-None-Match": etag or ""},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc304:
+            urllib.request.urlopen(req, timeout=5)
+        assert exc304.value.code == 304
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=3)

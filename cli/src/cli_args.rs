@@ -133,6 +133,9 @@ pub enum Commands {
     /// Multithreaded 3D BIM clash detection (parry3d-f64 + rstar + rayon) on Scene IR, IFC, or live Revit + links -> JSON/CSV/HTML/BCF 2.1 or UNIX --filter IR
     Clash(Box<ClashArgs>),
 
+    /// Compile Scene/BIM IR v0.1/v0.2 into zero-copy BPV1 binary meshes (rayon parallel + crease normals + RTE rebasing)
+    PackScene(PackSceneArgs),
+
     /// View structured RPC/CLI audit logs (%LOCALAPPDATA%\bimpipe\events.jsonl) or raw daemon.log
     Logs {
         /// Show last N matching entries
@@ -530,6 +533,32 @@ pub enum DocAction {
     },
 }
 
+#[derive(Args)]
+pub struct PackSceneArgs {
+    /// Input Scene/BIM IR JSON file path, or '-' to read from stdin
+    pub input: Option<PathBuf>,
+
+    /// Output .bpv file path, or '-' to write raw BPV1 binary stream directly to stdout
+    #[arg(short, long)]
+    pub out: Option<PathBuf>,
+
+    /// Convert Z-up BIM coordinates to right-handed Y-up (x, z, -y) for WebGPU renderers (@ifc-lite/renderer/core)
+    #[arg(long)]
+    pub y_up: bool,
+
+    /// Crease angle threshold in degrees for sharp vs smooth vertex normals (default: 32.0)
+    #[arg(long, default_value_t = 32.0)]
+    pub crease_deg: f32,
+
+    /// Disable automatic f64 -> f32 centroid origin rebasing for far survey coordinates
+    #[arg(long)]
+    pub no_rebase: bool,
+
+    /// Always rebase vertex coordinates around the model centroid in f64
+    #[arg(long)]
+    pub force_rebase: bool,
+}
+
 pub fn command_name(cmd: &Commands) -> &'static str {
     match cmd {
         Commands::Targets => "targets",
@@ -557,6 +586,7 @@ pub fn command_name(cmd: &Commands) -> &'static str {
             }
         }
         Commands::Clash(_) => "clash",
+        Commands::PackScene(_) => "pack-scene",
         Commands::Logs { .. } => "logs",
         Commands::Watch { .. } => "watch",
         Commands::Update(_) => "update",
