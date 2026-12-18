@@ -283,19 +283,24 @@
   }
 
   .vc-stage {
-    width: 84px;
-    height: 84px;
-    border-radius: var(--r-md);
+    width: 102px;
+    height: 102px;
     display: flex;
     align-items: center;
     justify-content: center;
-    perspective: 260px;
-    overflow: hidden;
+    perspective: 320px;
+    cursor: grab;
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
   }
+  .vc-stage.dragging { cursor: grabbing; }
 
   .vc-cube {
-    width: 48px;
-    height: 48px;
+    width: 64px;
+    height: 64px;
     position: relative;
     transform-style: preserve-3d;
     will-change: transform;
@@ -304,35 +309,60 @@
   .vc-face {
     position: absolute;
     inset: 0;
-    width: 48px;
-    height: 48px;
+    width: 64px;
+    height: 64px;
     background: var(--vc-face);
     border: 1px solid var(--border-strong);
-    color: var(--fg-2);
-    font-family: var(--font-mono);
-    font-size: 8.5px;
-    font-weight: 500;
-    letter-spacing: 0.06em;
+    display: grid;
+    grid-template-columns: 14px 1fr 14px;
+    grid-template-rows: 14px 1fr 14px;
+    backface-visibility: hidden;
+    -webkit-backface-visibility: hidden;
+    box-sizing: border-box;
+    padding: 0;
+  }
+  .vc-face-label {
+    position: absolute;
+    inset: 0;
     display: flex;
     align-items: center;
     justify-content: center;
-    cursor: pointer;
-    backface-visibility: hidden;
-    -webkit-backface-visibility: hidden;
-    transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+    pointer-events: none;
+    color: var(--fg-2);
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    z-index: 2;
+    transition: color 0.1s ease;
+  }
+  .vc-zone {
+    appearance: none;
+    border: 0.5px solid transparent;
+    background: transparent;
     padding: 0;
+    margin: 0;
+    cursor: pointer;
+    transition: background 0.1s ease, border-color 0.1s ease;
   }
-  .vc-face:hover {
-    border-color: var(--highlight);
-    background: var(--vc-face-hover);
-    color: var(--fg-1);
+  .vc-stage:hover .vc-zone {
+    border-color: rgba(148, 163, 184, 0.12);
   }
-  .vc-front  { transform: translateZ(24px); }
-  .vc-back   { transform: rotateY(180deg) translateZ(24px); }
-  .vc-right  { transform: rotateY(90deg) translateZ(24px); }
-  .vc-left   { transform: rotateY(-90deg) translateZ(24px); }
-  .vc-top    { transform: rotateX(90deg) translateZ(24px); }
-  .vc-bottom { transform: rotateX(-90deg) translateZ(24px); }
+  .vc-zone.vc-hot {
+    background: rgba(148, 163, 184, 0.42);
+    border-color: rgba(248, 250, 252, 0.65) !important;
+  }
+  html.light .vc-zone.vc-hot {
+    background: rgba(30, 41, 59, 0.24);
+    border-color: rgba(15, 23, 42, 0.55) !important;
+  }
+  .vc-face.vc-face-hot .vc-face-label { color: var(--fg-1); }
+  .vc-front  { transform: translateZ(32px); }
+  .vc-back   { transform: rotateY(180deg) translateZ(32px); }
+  .vc-right  { transform: rotateY(90deg) translateZ(32px); }
+  .vc-left   { transform: rotateY(-90deg) translateZ(32px); }
+  .vc-top    { transform: rotateX(90deg) translateZ(32px); }
+  .vc-bottom { transform: rotateX(-90deg) translateZ(32px); }
 
   .cam-micro {
     display: inline-flex;
@@ -1508,6 +1538,309 @@
   .toast.visible { opacity: 1; transform: translate(-50%, 0); }
   .toast.err { border-color: var(--highlight-border); color: var(--highlight); }
 
+  /* =========================================================================
+     ARC-63: Hierarchy Tree, Context Menu, Lenses Popover & 3D Measure Overlay
+     ========================================================================= */
+  .model-subtabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 2px;
+    margin: 8px 10px 4px;
+    padding: 2px;
+    border-radius: var(--r-sm);
+    background: var(--bg-inset);
+    border: 1px solid var(--border-1);
+  }
+  .model-subtab {
+    border: 0;
+    background: transparent;
+    color: var(--fg-3);
+    font-size: 11px;
+    font-weight: 500;
+    padding: 4px 6px;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: background 0.12s, color 0.12s;
+  }
+  .model-subtab.active {
+    background: var(--bg-elev);
+    color: var(--fg-1);
+  }
+  .hier-node { margin: 2px 0; }
+  .hier-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px;
+    border-radius: 5px;
+    font-size: 11.5px;
+    color: var(--fg-2);
+    cursor: pointer;
+    user-select: none;
+  }
+  .hier-row:hover { background: var(--bg-hover); color: var(--fg-1); }
+  .hier-row.selected { background: var(--accent-soft); color: var(--fg-1); }
+  .hier-row.hidden-item { opacity: 0.42; text-decoration: line-through; }
+  .hier-row .hier-label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-size: 11px;
+  }
+  .hier-row .hier-count { font-size: 10px; color: var(--fg-3); font-family: var(--font-mono); }
+  .hier-eye {
+    border: 0;
+    background: transparent;
+    color: var(--fg-3);
+    cursor: pointer;
+    padding: 1px 3px;
+    font-size: 11px;
+    line-height: 1;
+    border-radius: 3px;
+  }
+  .hier-eye:hover { color: var(--fg-1); background: var(--bg-hover); }
+  .hier-children { padding-left: 12px; border-left: 1px solid var(--border-1); margin-left: 8px; }
+
+  .ctx-menu {
+    position: fixed;
+    z-index: 85;
+    min-width: 204px;
+    padding: 4px;
+    border-radius: var(--r-md);
+    display: none;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .ctx-menu.open { display: flex; }
+  .ctx-hdr {
+    padding: 5px 8px 4px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--fg-3);
+    border-bottom: 1px solid var(--border-1);
+    margin-bottom: 2px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 240px;
+  }
+  .ctx-item {
+    border: 0;
+    background: transparent;
+    color: var(--fg-1);
+    font-size: 12px;
+    padding: 6px 8px;
+    border-radius: 5px;
+    text-align: left;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .ctx-item:hover { background: var(--bg-hover); }
+  .ctx-item.danger { color: var(--highlight); }
+  .ctx-sep { height: 1px; background: var(--border-1); margin: 3px 4px; }
+
+  .lens-popover {
+    position: fixed;
+    bottom: 64px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 55;
+    width: 280px;
+    padding: 10px 12px;
+    border-radius: var(--r-md);
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .lens-popover.open { display: flex; }
+  .lens-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--fg-1);
+  }
+  .lens-select {
+    width: 100%;
+    padding: 5px 8px;
+    border-radius: var(--r-sm);
+    border: 1px solid var(--border-1);
+    background: var(--bg-inset);
+    color: var(--fg-1);
+    font-family: var(--font-mono);
+    font-size: 11px;
+  }
+  .lens-legend-list {
+    max-height: 150px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 11px;
+    color: var(--fg-2);
+  }
+  .lens-legend-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+  }
+  .lens-legend-row span:nth-child(2) {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  #measure-svg, #section-svg {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 25;
+    pointer-events: none;
+  }
+  #section-svg { z-index: 26; }
+  .sec-handle {
+    pointer-events: auto;
+    cursor: grab;
+  }
+  .sec-handle:active { cursor: grabbing; }
+  .sec-rot-handle {
+    pointer-events: auto;
+    cursor: alias;
+  }
+  .section-pill {
+    position: fixed;
+    top: 56px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 58;
+    padding: 5px 10px;
+    border-radius: var(--r-sm);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--fg-1);
+    display: none;
+    align-items: center;
+    gap: 8px;
+  }
+  .section-pill.visible { display: flex; }
+  .section-pill button {
+    border: 1px solid var(--border-1);
+    background: var(--bg-inset);
+    color: var(--fg-2);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .section-pill button:hover { color: var(--fg-1); border-color: var(--border-strong); }
+  .measure-pill {
+    position: fixed;
+    top: 56px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 60;
+    padding: 5px 10px;
+    border-radius: var(--r-sm);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--fg-1);
+    display: none;
+    align-items: center;
+    gap: 10px;
+  }
+  .measure-pill.visible { display: flex; }
+  .measure-pill button {
+    border: 1px solid var(--border-1);
+    background: var(--bg-inset);
+    color: var(--fg-2);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .measure-pill button:hover { color: var(--fg-1); border-color: var(--border-2); }
+  .hud-hidden-badge {
+    display: none;
+    pointer-events: auto;
+    cursor: pointer;
+    color: var(--highlight);
+    border: 1px solid var(--highlight-border);
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 10.5px;
+  }
+  .hud-hidden-badge.visible { display: inline-flex; align-items: center; gap: 4px; }
+
+  /* Enhanced Section Tool (Plane + Box + Story Quick-Cuts) */
+  .sec-mode-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 2px;
+    padding: 2px;
+    margin-bottom: 8px;
+    border-radius: var(--r-sm);
+    background: var(--bg-inset);
+    border: 1px solid var(--border-1);
+  }
+  .sec-pill-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-bottom: 8px;
+    flex-wrap: wrap;
+  }
+  .sec-pill {
+    border: 1px solid var(--border-1);
+    background: var(--bg-inset);
+    color: var(--fg-2);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 3px 7px;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: background 0.12s, color 0.12s, border-color 0.12s;
+  }
+  .sec-pill:hover { color: var(--fg-1); border-color: var(--border-strong); }
+  .sec-pill.active { background: var(--bg-elev); color: var(--fg-1); border-color: var(--highlight-border); }
+  .sec-nudge-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+  .sec-nudge-row input[type="range"] { flex: 1; }
+  .sec-flags-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 6px;
+    font-size: 11px;
+    color: var(--fg-2);
+  }
+  .sec-flags-row label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+  .sec-stories-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-1);
+  }
+
   @media (max-width: 680px) {
     .scene-title { display: none; }
     .seg-btn { padding: 4px 6px; font-size: 11px; }
@@ -1517,7 +1850,11 @@ body.bimpipe-hide-ui header,
 body.bimpipe-hide-ui #viewcube-hud,
 body.bimpipe-hide-ui #left-drawer,
 body.bimpipe-hide-ui #right-inspector,
-body.bimpipe-hide-ui #section-popover,
+body.bimpipe-hide-ui #section-pill,
+body.bimpipe-hide-ui #section-svg,
+body.bimpipe-hide-ui #lens-popover,
+body.bimpipe-hide-ui #ctx-menu,
+body.bimpipe-hide-ui #measure-pill,
 body.bimpipe-hide-ui #vp-readout,
 body.bimpipe-hide-ui #bottom-dock,
 body.bimpipe-hide-ui #cmd-overlay,
@@ -1529,6 +1866,35 @@ body.bimpipe-hide-ui #toast {
 <body>
 
 <div id="stage-mount"></div>
+<svg id="measure-svg" aria-hidden="true"></svg>
+<svg id="section-svg" aria-hidden="true"></svg>
+<div class="measure-pill glass-panel" id="measure-pill">
+  <span id="measure-status">Measure · click 2 points (magnetic snap)</span>
+  <button type="button" id="btn-measure-clear">Clear</button>
+  <button type="button" id="btn-measure-done">Esc</button>
+</div>
+<div class="section-pill glass-panel" id="section-pill">
+  <span id="sec-pill-label">Section Box · 0°</span>
+  <button type="button" id="btn-sec-bx" title="Fit Section Box to selected element (BX)">BX Sel</button>
+  <button type="button" id="btn-sec-reset" title="Reset Section Box to full model">Reset</button>
+  <button type="button" id="btn-sec-off" title="Turn off Section Box (S)">Off</button>
+</div>
+<div class="ctx-menu glass-panel" id="ctx-menu" role="menu"></div>
+<div class="lens-popover glass-panel" id="lens-popover">
+  <div class="lens-hdr">
+    <span>Parametric Lens</span>
+    <button type="button" class="link-btn" id="btn-lens-close">Close</button>
+  </div>
+  <select class="lens-select" id="lens-rule-select">
+    <option value="type">Color by Type (type_name)</option>
+    <option value="level">Color by Level (story)</option>
+    <option value="material">Color by Material</option>
+    <option value="param">Color by Parameter Value</option>
+    <option value="param_missing">Audit Missing Parameter (AGR / IDS)</option>
+  </select>
+  <select class="lens-select" id="lens-param-select" style="display:none;"></select>
+  <div class="lens-legend-list" id="lens-legend-list"></div>
+</div>
 
 <!-- Top-Left Brand & Status Capsule -->
 <header class="top-capsule glass-panel" id="top-capsule">
@@ -1566,24 +1932,15 @@ body.bimpipe-hide-ui #toast {
   </span>
 </header>
 
-<!-- Top-Right Interactive 3D ViewCube + Micro-Controls -->
+<!-- Top-Right Interactive 26-Region 3D ViewCube + Micro-Controls -->
 <div class="viewcube-hud" id="viewcube-hud">
-  <div class="vc-stage glass-panel">
-    <div class="vc-cube" id="vc-cube">
-      <button type="button" class="vc-face vc-front" data-cam="front">FRONT</button>
-      <button type="button" class="vc-face vc-back" data-cam="back">BACK</button>
-      <button type="button" class="vc-face vc-right" data-cam="right">RIGHT</button>
-      <button type="button" class="vc-face vc-left" data-cam="left">LEFT</button>
-      <button type="button" class="vc-face vc-top" data-cam="top">TOP</button>
-      <button type="button" class="vc-face vc-bottom" data-cam="bottom">BOT</button>
-    </div>
+  <div class="vc-stage" id="vc-stage" title="Click face/edge/corner or drag to orbit">
+    <div class="vc-cube" id="vc-cube"></div>
   </div>
   <div class="cam-micro glass-panel">
-    <button type="button" class="micro-btn" data-cam="iso" title="Isometric view">ISO</button>
-    <span class="micro-dot" aria-hidden="true">·</span>
     <button type="button" class="micro-btn" id="btn-proj" title="Toggle Perspective / Orthographic (O)">PERSP</button>
     <span class="micro-dot" aria-hidden="true">·</span>
-    <button type="button" class="micro-btn" data-cam="fit" title="Fit view (F)">FIT</button>
+    <button type="button" class="micro-btn" data-cam="fit" title="Fit all visible geometry on screen (F)">FIT</button>
   </div>
 </div>
 
@@ -1599,6 +1956,10 @@ body.bimpipe-hide-ui #toast {
 
   <!-- Model Tab -->
   <div class="drawer-panel active" id="panel-model">
+    <div class="model-subtabs" role="tablist">
+      <button type="button" class="model-subtab active" data-subtab="filters">Filters</button>
+      <button type="button" class="model-subtab" data-subtab="tree">Hierarchy Tree</button>
+    </div>
     <div class="search-wrap">
       <div class="search-box-row">
         <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1615,7 +1976,7 @@ body.bimpipe-hide-ui #toast {
       </div>
     </div>
 
-    <div class="tree-scroll">
+    <div class="tree-scroll" id="model-filters-wrap">
       <details class="filter-group" id="diff-filter-block" open style="display:none;">
         <summary>
           <span>3D Diff</span>
@@ -1648,6 +2009,7 @@ body.bimpipe-hide-ui #toast {
         <div class="check-list" id="filter-kind"></div>
       </details>
     </div>
+    <div class="tree-scroll" id="model-tree-wrap" style="display:none;"></div>
   </div>
 
   <!-- Clashes Tab -->
@@ -1708,53 +2070,13 @@ body.bimpipe-hide-ui #toast {
   <div class="insp-body" id="insp-body"></div>
 </aside>
 
-<!-- Floating Section Box Popover -->
-<div class="section-popover glass-panel" id="section-popover">
-  <div class="sec-pop-head">
-    <span class="sec-pop-title">Section Box (m)</span>
-    <div class="sec-pop-right">
-      <label class="switch">
-        <input type="checkbox" id="clip-enabled" />
-        <span class="switch-track"></span>
-      </label>
-      <button type="button" class="link-btn" id="btn-clip-reset">Reset</button>
-      <button type="button" class="icon-btn-sm" id="btn-clip-close" title="Close">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6L6 18M6 6l12 12" /></svg>
-      </button>
-    </div>
-  </div>
-  <div class="clip-grid">
-    <div class="clip-row">
-      <div class="clip-head"><span>X min</span><span class="clip-val" id="clip-xmin-val">0.00</span></div>
-      <input type="range" class="lin-range" id="clip-xmin" step="0.05" />
-    </div>
-    <div class="clip-row">
-      <div class="clip-head"><span>X max</span><span class="clip-val" id="clip-xmax-val">0.00</span></div>
-      <input type="range" class="lin-range" id="clip-xmax" step="0.05" />
-    </div>
-    <div class="clip-row">
-      <div class="clip-head"><span>Y min</span><span class="clip-val" id="clip-ymin-val">0.00</span></div>
-      <input type="range" class="lin-range" id="clip-ymin" step="0.05" />
-    </div>
-    <div class="clip-row">
-      <div class="clip-head"><span>Y max</span><span class="clip-val" id="clip-ymax-val">0.00</span></div>
-      <input type="range" class="lin-range" id="clip-ymax" step="0.05" />
-    </div>
-    <div class="clip-row">
-      <div class="clip-head"><span>Z min</span><span class="clip-val" id="clip-zmin-val">0.00</span></div>
-      <input type="range" class="lin-range" id="clip-zmin" step="0.05" />
-    </div>
-    <div class="clip-row">
-      <div class="clip-head"><span>Z max</span><span class="clip-val" id="clip-zmax-val">0.00</span></div>
-      <input type="range" class="lin-range" id="clip-zmax" step="0.05" />
-    </div>
-  </div>
-</div>
+<!-- Direct 3D Section Box replaces old cluttered slider popover -->
 
 <!-- Whisper-Quiet Bottom-Left Readout -->
 <div class="vp-readout" id="vp-readout">
   <span id="hud-engine" title="Active 3D engine (click to switch WebGPU / WebGL2)" style="cursor:pointer;pointer-events:auto;opacity:0.85;">WebGL2</span>
   <span id="hud-bbox">bbox —</span>
+  <span class="hud-hidden-badge" id="hud-hidden-badge" title="Click to unhide all hidden elements"></span>
   <div class="legend-inline" id="hud-legend"></div>
 </div>
 
@@ -1767,7 +2089,7 @@ body.bimpipe-hide-ui #toast {
       <span class="seg-dot" id="mode-clash-dot"></span>
     </button>
     <button type="button" class="seg-btn" data-mode="diff" id="btn-mode-diff" title="3D Diff mode (3)">Diff</button>
-    <button type="button" class="seg-btn" data-mode="level" title="Color by level (4)">Level</button>
+    <button type="button" class="seg-btn" data-mode="lens" id="btn-mode-lens" title="Parametric Lenses: Type, Level, Material, Parameters (4)">Lens</button>
   </div>
 
   <span class="v-sep" aria-hidden="true"></span>
@@ -1790,6 +2112,12 @@ body.bimpipe-hide-ui #toast {
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
         <path d="M21 8l-9-5-9 5v8l9 5 9-5V8z" />
         <path d="M3 12h18" stroke-dasharray="2.5 2.5" />
+      </svg>
+    </button>
+    <button type="button" class="dock-btn" id="btn-measure" data-tip="Measure  M" aria-label="3D Magnetic Snap Measurement">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3 17L17 3l4 4L7 21H3v-4z" />
+        <path d="M10 10l2 2M13 7l2 2M7 13l2 2" />
       </svg>
     </button>
     <button type="button" class="dock-btn" id="btn-xray" data-tip="X-Ray  X" aria-label="Toggle X-Ray">
@@ -1929,8 +2257,32 @@ const STATE = {
   hiddenLevels: new Set(),
   hiddenKinds: new Set(),
   hiddenDiffs: new Set(),
+  hiddenKeys: new Set(),
+  hiddenTypes: new Set(),
+  expandedTreeNodes: new Set(),
+  modelSubTab: "filters",
+  measureMode: false,
+  measureStart: null,
+  measureHover: null,
+  measurements: [],
+  lensPopOpen: false,
+  lensRule: "type",
+  lensParamKey: "",
+  lensColorMap: new Map(),
+  lensParamKeys: [],
   levelColorMap: new Map(),
-  clip: { enabled: false, min: [0, 0, 0], max: [10, 10, 10], boundsMin: [0, 0, 0], boundsMax: [10, 10, 10] },
+  clip: {
+    enabled: false,
+    center: [5, 5, 1.5],
+    half: [6, 6, 3],
+    yawDeg: 0,
+    min: [0, 0, 0],
+    max: [10, 10, 10],
+    boundsMin: [0, 0, 0],
+    boundsMax: [10, 10, 10],
+    hoverFace: null,
+    activeDrag: null,
+  },
   hasLoadedOnce: false,
   lastEtag: "",
   cmdOpen: false,
@@ -2161,6 +2513,10 @@ function resolveElementVisual(el, role = "solid") {
   } else if (STATE.mode === "level") {
     const lk = el.level || "(none)";
     rgb = STATE.levelColorMap.get(lk) || [148, 163, 184];
+  } else if (STATE.mode === "lens") {
+    const lv = resolveLensColor(el);
+    rgb = lv.rgb;
+    if (typeof lv.opacity === "number") opacity = lv.opacity;
   }
 
   if (role === "insulation") {
@@ -2191,6 +2547,9 @@ function isElementVisible(el) {
   if (STATE.hiddenDisciplines.has(el.discipline || "other")) return false;
   if (STATE.hiddenLevels.has(el.level || "(none)")) return false;
   if (STATE.hiddenKinds.has(el.kind || "other")) return false;
+  if (STATE.hiddenKeys.has(el.sync_key)) return false;
+  const tKey = el.type_name || el.family_name || el.kind || "other";
+  if (STATE.hiddenTypes.has(tKey)) return false;
   if (STATE.scene && STATE.scene.has_diff && STATE.hiddenDiffs.has(el.diff_status || "unchanged")) return false;
   if (STATE.search) {
     const q = STATE.search;
@@ -2215,6 +2574,128 @@ function updateViewCubeFromBasis(rx, ry, rz, ux, uy, uz, bx, by, bz) {
     _lastVcMatrix = m;
     VC_CUBE_EL.style.transform = m;
   }
+}
+
+function initViewCube26() {
+  const cube = document.getElementById("vc-cube");
+  const stage = document.getElementById("vc-stage");
+  if (!cube || !stage) return;
+
+  // 6 faces x 3x3 cells -> exact 26 distinct Z-up view directions matching across all 90° seams
+  const faces = [
+    { id: "front", label: "FRONT", dir: (r, c) => [c, -1, -r] },
+    { id: "back", label: "BACK", dir: (r, c) => [-c, 1, -r] },
+    { id: "right", label: "RIGHT", dir: (r, c) => [1, c, -r] },
+    { id: "left", label: "LEFT", dir: (r, c) => [-1, -c, -r] },
+    { id: "top", label: "TOP", dir: (r, c) => [c, -r, 1] },
+    { id: "bottom", label: "BOT", dir: (r, c) => [c, r, -1] },
+  ];
+
+  cube.innerHTML = "";
+  const zonesByDir = new Map();
+  const faceEls = new Map();
+
+  for (const f of faces) {
+    const faceEl = document.createElement("div");
+    faceEl.className = `vc-face vc-${f.id}`;
+    const lbl = document.createElement("span");
+    lbl.className = "vc-face-label";
+    lbl.textContent = f.label;
+    faceEl.appendChild(lbl);
+    faceEls.set(f.id, faceEl);
+
+    for (const r of [-1, 0, 1]) {
+      for (const c of [-1, 0, 1]) {
+        const d = f.dir(r, c);
+        const key = `${d[0]},${d[1]},${d[2]}`;
+        const isCenter = r === 0 && c === 0;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "vc-zone";
+        btn.dataset.dir = key;
+        if (isCenter) btn.dataset.face = f.id;
+        btn.setAttribute("aria-label", isCenter ? `${f.label} view` : `View direction ${key}`);
+        if (!zonesByDir.has(key)) zonesByDir.set(key, []);
+        zonesByDir.get(key).push({ btn, faceEl, isCenter });
+        faceEl.appendChild(btn);
+      }
+    }
+    cube.appendChild(faceEl);
+  }
+
+  let activeHotKey = null;
+  const setHotDir = (key) => {
+    if (activeHotKey === key) return;
+    if (activeHotKey && zonesByDir.has(activeHotKey)) {
+      for (const item of zonesByDir.get(activeHotKey)) {
+        item.btn.classList.remove("vc-hot");
+        item.faceEl.classList.remove("vc-face-hot");
+      }
+    }
+    activeHotKey = key;
+    if (key && zonesByDir.has(key)) {
+      for (const item of zonesByDir.get(key)) {
+        item.btn.classList.add("vc-hot");
+        if (item.isCenter) item.faceEl.classList.add("vc-face-hot");
+      }
+    }
+  };
+
+  let dragStart = null;
+  let lastPt = null;
+  let didDrag = false;
+
+  stage.addEventListener("pointermove", (e) => {
+    if (dragStart && lastPt) {
+      const dx = e.clientX - lastPt.x;
+      const dy = e.clientY - lastPt.y;
+      lastPt = { x: e.clientX, y: e.clientY };
+      if (!didDrag && Math.hypot(e.clientX - dragStart.x, e.clientY - dragStart.y) > 4) {
+        didDrag = true;
+        stage.classList.add("dragging");
+        setHotDir(null);
+      }
+      if (didDrag && VIEWER && typeof VIEWER.orbitBy === "function") {
+        VIEWER.orbitBy(dx * 1.4, dy * 1.4);
+      }
+      return;
+    }
+    const zone = e.target && e.target.closest ? e.target.closest(".vc-zone") : null;
+    setHotDir(zone ? zone.dataset.dir : null);
+  });
+
+  stage.addEventListener("pointerleave", () => {
+    if (!dragStart) setHotDir(null);
+  });
+
+  stage.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    stage.setPointerCapture(e.pointerId);
+    dragStart = { x: e.clientX, y: e.clientY };
+    lastPt = { x: e.clientX, y: e.clientY };
+    didDrag = false;
+  });
+
+  stage.addEventListener("pointerup", (e) => {
+    if (!dragStart) return;
+    const wasDrag = didDrag;
+    dragStart = null;
+    lastPt = null;
+    didDrag = false;
+    stage.classList.remove("dragging");
+    if (stage.hasPointerCapture(e.pointerId)) stage.releasePointerCapture(e.pointerId);
+    if (wasDrag) return;
+    const elUnder = document.elementFromPoint(e.clientX, e.clientY);
+    const zone = elUnder && elUnder.closest ? elUnder.closest(".vc-zone") : null;
+    if (zone && zone.dataset.dir && VIEWER) {
+      const [dx, dy, dz] = zone.dataset.dir.split(",").map(Number);
+      if (typeof VIEWER.setDirection === "function") {
+        VIEWER.setDirection([dx, dy, dz], true);
+      } else if (zone.dataset.face) {
+        VIEWER.setPreset(zone.dataset.face, true);
+      }
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -2520,16 +3001,103 @@ class ThreeWebGLViewer {
 
   _bindEvents() {
     const dom = this.renderer.domElement;
+    dom.addEventListener("contextmenu", (e) => e.preventDefault());
     dom.addEventListener("pointerdown", (e) => {
-      if (e.button === 0) this.pointerDown = { x: e.clientX, y: e.clientY };
+      if (e.button === 0 || e.button === 2) {
+        this.pointerDown = { x: e.clientX, y: e.clientY, btn: e.button };
+      }
+    });
+    dom.addEventListener("pointermove", (e) => {
+      if (STATE.measureMode && !this.pointerDown) {
+        handleMeasureHover(this.pickPointSnap(e.clientX, e.clientY));
+      }
     });
     dom.addEventListener("pointerup", (e) => {
-      if (e.button !== 0 || !this.pointerDown) return;
+      if (!this.pointerDown) return;
       const dist = Math.hypot(e.clientX - this.pointerDown.x, e.clientY - this.pointerDown.y);
+      const btn = this.pointerDown.btn;
       this.pointerDown = null;
       if (dist > 5) return;
+      if (btn === 2) {
+        const snap = this.pickPointSnap(e.clientX, e.clientY);
+        openContextMenu(snap ? snap.syncKey : null, e.clientX, e.clientY, snap ? snap.pointZup : null);
+        return;
+      }
+      if (btn !== 0) return;
+      if (STATE.measureMode) {
+        handleMeasureClick(this.pickPointSnap(e.clientX, e.clientY));
+        return;
+      }
       this._pickAt(e.clientX, e.clientY);
     });
+  }
+
+  pickPointSnap(clientX, clientY) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    if (x < 0 || y < 0 || x > rect.width || y > rect.height) return null;
+    const ndc = new this.THREE.Vector2((x / rect.width) * 2 - 1, -(y / rect.height) * 2 + 1);
+    this.raycaster.setFromCamera(ndc, this.camera);
+    const activePickables = this.pickables.filter((m) => m.visible && m.parent && m.parent.visible);
+    const hits = this.raycaster.intersectObjects(activePickables, false);
+    for (const hit of hits) {
+      if (STATE.clip.enabled) {
+        const p = hit.point;
+        const cmin = STATE.clip.min;
+        const cmax = STATE.clip.max;
+        if (
+          p.x < cmin[0] - 1e-3 || p.x > cmax[0] + 1e-3 ||
+          p.y < cmin[1] - 1e-3 || p.y > cmax[1] + 1e-3 ||
+          p.z < cmin[2] - 1e-3 || p.z > cmax[2] + 1e-3
+        ) continue;
+      }
+      let bestPt = [hit.point.x, hit.point.y, hit.point.z];
+      let snapType = "face";
+      // Magnetic vertex snap on hit triangle within 16px screen radius
+      if (hit.face && hit.object && hit.object.geometry) {
+        const posAttr = hit.object.geometry.getAttribute("position");
+        if (posAttr) {
+          const idxs = [hit.face.a, hit.face.b, hit.face.c];
+          let bestDist = 16;
+          const v = new this.THREE.Vector3();
+          for (const vi of idxs) {
+            v.fromBufferAttribute(posAttr, vi).applyMatrix4(hit.object.matrixWorld);
+            const pr = this.projectPointZup([v.x, v.y, v.z]);
+            if (pr.visible) {
+              const dPx = Math.hypot(pr.x - x, pr.y - y);
+              if (dPx < bestDist) {
+                bestDist = dPx;
+                bestPt = [v.x, v.y, v.z];
+                snapType = "vertex";
+              }
+            }
+          }
+        }
+      }
+      const pr = this.projectPointZup(bestPt);
+      return {
+        pointZup: bestPt,
+        screenX: pr.visible ? pr.x : x,
+        screenY: pr.visible ? pr.y : y,
+        snapType,
+        syncKey: (hit.object.userData && hit.object.userData.sync_key) || null,
+      };
+    }
+    return null;
+  }
+
+  projectPointZup(ptZup) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const v = new this.THREE.Vector3(ptZup[0], ptZup[1], ptZup[2]).project(this.camera);
+    if (!Number.isFinite(v.x) || !Number.isFinite(v.y) || v.z < -1 || v.z > 1) {
+      return { x: 0, y: 0, visible: false };
+    }
+    return {
+      x: (v.x * 0.5 + 0.5) * rect.width,
+      y: (-v.y * 0.5 + 0.5) * rect.height,
+      visible: true,
+    };
   }
 
   _pickAt(clientX, clientY) {
@@ -2736,30 +3304,12 @@ class ThreeWebGLViewer {
   }
 
   _updateClipBoxVisual() {
-    const THREE = this.THREE;
     if (this.clipBoxHelper) {
       this.scene.remove(this.clipBoxHelper);
       this.clipBoxHelper.geometry.dispose();
       this.clipBoxHelper.material.dispose();
       this.clipBoxHelper = null;
     }
-    if (!STATE.clip.enabled) return;
-    const c = STATE.clip;
-    const sx = Math.max(0.02, c.max[0] - c.min[0]);
-    const sy = Math.max(0.02, c.max[1] - c.min[1]);
-    const sz = Math.max(0.02, c.max[2] - c.min[2]);
-    const boxGeo = new THREE.BoxGeometry(sx, sy, sz);
-    const edges = new THREE.EdgesGeometry(boxGeo);
-    boxGeo.dispose();
-    const mat = new THREE.LineBasicMaterial({
-      color: 0xea4335,
-      transparent: true,
-      opacity: 0.38,
-    });
-    const lines = new THREE.LineSegments(edges, mat);
-    lines.position.set((c.min[0] + c.max[0]) * 0.5, (c.min[1] + c.max[1]) * 0.5, (c.min[2] + c.max[2]) * 0.5);
-    this.scene.add(lines);
-    this.clipBoxHelper = lines;
   }
 
   _disposeScene() {
@@ -2943,14 +3493,31 @@ class ThreeWebGLViewer {
 
   updateClipping() {
     const c = STATE.clip;
-    this.clipPlanes[0].constant = -c.min[0];
-    this.clipPlanes[1].constant = c.max[0];
-    this.clipPlanes[2].constant = -c.min[1];
-    this.clipPlanes[3].constant = c.max[1];
-    this.clipPlanes[4].constant = -c.min[2];
-    this.clipPlanes[5].constant = c.max[2];
+    let planes = [];
+    if (c.enabled) {
+      const THREE = this.THREE;
+      const rad = ((c.yawDeg || 0) * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      const cx = c.center[0], cy = c.center[1], cz = c.center[2];
+      const hx = c.half[0], hy = c.half[1], hz = c.half[2];
+      // 6 outward normals in Z-up; Three.js keeps dot(P, -n_out) + (dot(C, n_out) + h) >= 0
+      const defs = [
+        [cos, sin, 0, hx],
+        [-cos, -sin, 0, hx],
+        [-sin, cos, 0, hy],
+        [sin, -cos, 0, hy],
+        [0, 0, 1, hz],
+        [0, 0, -1, hz],
+      ];
+      for (let i = 0; i < 6; i++) {
+        const [nx, ny, nz, h] = defs[i];
+        const dotC = cx * nx + cy * ny + cz * nz;
+        this.clipPlanes[i].set(new THREE.Vector3(-nx, -ny, -nz), dotC + h);
+      }
+      planes = this.clipPlanes;
+    }
 
-    const planes = c.enabled ? this.clipPlanes : [];
     for (const rec of this.elementRecords.values()) {
       for (const m of rec.meshes) m.material.clippingPlanes = planes;
       for (const e of rec.edges) e.material.clippingPlanes = planes;
@@ -2958,6 +3525,43 @@ class ThreeWebGLViewer {
     }
     this._updateClipBoxVisual();
     this._markShadowsDirty();
+    renderSectionGizmo();
+  }
+
+  orbitBy(dx, dy) {
+    const THREE = this.THREE;
+    const offset = this.camera.position.clone().sub(this.controls.target);
+    const radius = Math.max(0.5, offset.length());
+    let theta = Math.atan2(offset.y, offset.x);
+    let phi = Math.acos(Math.max(-1, Math.min(1, offset.z / radius)));
+    theta -= dx * 0.009;
+    phi = Math.max(0.04, Math.min(Math.PI - 0.04, phi - dy * 0.009));
+    offset.set(
+      radius * Math.sin(phi) * Math.cos(theta),
+      radius * Math.sin(phi) * Math.sin(theta),
+      radius * Math.cos(phi)
+    );
+    this.camera.position.copy(this.controls.target).add(offset);
+    this.camera.lookAt(this.controls.target);
+    this.controls.update();
+  }
+
+  setDirection(dirZup, animate = true) {
+    const bb = this.lastBBox;
+    const c = bb.center;
+    const diag = Math.max(2.0, Math.hypot(bb.size[0], bb.size[1], bb.size[2]));
+    const d = diag * 1.25;
+    const len = Math.hypot(dirZup[0], dirZup[1], dirZup[2]) || 1;
+    const ux = dirZup[0] / len;
+    const uy = dirZup[1] / len;
+    const uz = dirZup[2] / len;
+    const isPole = Math.abs(uz) > 0.99;
+    const pos = [
+      c[0] + ux * d,
+      c[1] + (isPole ? -d * 0.002 : uy * d),
+      c[2] + uz * d,
+    ];
+    this._animateTo(pos, c, animate ? 300 : 0);
   }
 
   setProjection(isOrtho) {
@@ -3042,10 +3646,33 @@ class ThreeWebGLViewer {
 
     let pos = [c[0] + d * 0.72, c[1] - d * 0.72, c[2] + d * 0.58];
     if (preset === "fit") {
+      const THREE = this.THREE;
       const dir = this.camera.position.clone().sub(this.controls.target);
       if (dir.lengthSq() < 1e-4) dir.set(0.72, -0.72, 0.58);
-      dir.normalize().multiplyScalar(d);
-      pos = [c[0] + dir.x, c[1] + dir.y, c[2] + dir.z];
+      dir.normalize();
+      const upRef = Math.abs(dir.z) > 0.98 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(0, 0, 1);
+      const right = new THREE.Vector3().crossVectors(upRef, dir).normalize();
+      const camUp = new THREE.Vector3().crossVectors(dir, right).normalize();
+
+      let maxR = 0.25, maxU = 0.25, maxF = 0.25;
+      for (const x of [bb.min[0], bb.max[0]]) {
+        for (const y of [bb.min[1], bb.max[1]]) {
+          for (const z of [bb.min[2], bb.max[2]]) {
+            const rel = new THREE.Vector3(x - c[0], y - c[1], z - c[2]);
+            maxR = Math.max(maxR, Math.abs(rel.dot(right)));
+            maxU = Math.max(maxU, Math.abs(rel.dot(camUp)));
+            maxF = Math.max(maxF, Math.abs(rel.dot(dir)));
+          }
+        }
+      }
+      const w = Math.max(1, this.mountEl.clientWidth);
+      const h = Math.max(1, this.mountEl.clientHeight);
+      const aspect = w / h;
+      const vFov = THREE.MathUtils.degToRad(this.perspCamera.fov);
+      const tanHalfV = Math.tan(vFov * 0.5);
+      const pad = 1.18;
+      const fitDist = Math.max((maxU * pad) / tanHalfV, (maxR * pad) / (tanHalfV * aspect)) + maxF * 0.85;
+      pos = [c[0] + dir.x * fitDist, c[1] + dir.y * fitDist, c[2] + dir.z * fitDist];
     } else if (preset === "top") {
       pos = [c[0], c[1] - d * 0.002, c[2] + d * 1.15];
     } else if (preset === "bottom") {
@@ -3108,6 +3735,12 @@ class ThreeWebGLViewer {
     updateViewCubeFromBasis(me[0], me[1], me[2], me[4], me[5], me[6], me[8], me[9], me[10]);
 
     this.renderer.render(this.scene, this.camera);
+    if (STATE.measurements.length > 0 || STATE.measureMode) {
+      renderMeasurementsOverlay();
+    }
+    if (STATE.clip.enabled) {
+      renderSectionGizmo();
+    }
   }
 }
 
@@ -3465,6 +4098,23 @@ async function tryCreateWebGPUViewer(mount) {
         clearClashSelection(false);
         selectElement(sk);
       },
+      onContextMenu: (sk, cx, cy, ptZup) => {
+        openContextMenu(sk, cx, cy, ptZup);
+      },
+      onMeasureHover: (hit) => {
+        handleMeasureHover(hit);
+      },
+      onMeasureClick: (hit) => {
+        handleMeasureClick(hit);
+      },
+      onAfterRender: () => {
+        if (STATE.measurements.length > 0 || STATE.measureMode) {
+          renderMeasurementsOverlay();
+        }
+        if (STATE.clip.enabled) {
+          renderSectionGizmo();
+        }
+      },
       onUpdateViewCube: (rx, ry, rz, ux, uy, uz, bx, by, bz) => {
         updateViewCubeFromBasis(rx, ry, rz, ux, uy, uz, bx, by, bz);
       },
@@ -3556,25 +4206,609 @@ function setDrawerTab(tab) {
 }
 
 function setSectionPopoverOpen(open) {
-  STATE.sectionPopOpen = Boolean(open);
-  document.getElementById("section-popover").classList.toggle("open", STATE.sectionPopOpen);
-  updateSectionDockState();
+  toggleSectionBox(open);
 }
 
 function updateSectionDockState() {
   const btn = document.getElementById("btn-section-box");
-  btn.classList.toggle("active", STATE.sectionPopOpen && !STATE.clip.enabled);
-  btn.classList.toggle("accent-active", STATE.clip.enabled);
+  if (btn) {
+    btn.classList.remove("active");
+    btn.classList.toggle("accent-active", STATE.clip.enabled);
+  }
+  const pill = document.getElementById("section-pill");
+  const lbl = document.getElementById("sec-pill-label");
+  if (pill) pill.classList.toggle("visible", STATE.clip.enabled);
+  if (lbl) {
+    const ang = Math.round(((STATE.clip.yawDeg || 0) % 360 + 360) % 360);
+    lbl.textContent = `Section Box · ${ang}°`;
+  }
+}
+
+function toggleSectionBox(force = null) {
+  const next = force === null ? !STATE.clip.enabled : Boolean(force);
+  STATE.clip.enabled = next;
+  STATE.sectionPopOpen = next;
+  updateSectionDockState();
+  if (VIEWER) VIEWER.updateClipping();
+  renderSectionGizmo();
 }
 
 function setColorMode(mode) {
-  const norm = mode === "clash" ? "annotations" : mode;
+  let norm = mode === "clash" ? "annotations" : mode;
+  if (norm === "level") {
+    STATE.lensRule = "level";
+    norm = "lens";
+  }
   STATE.mode = norm;
   document.querySelectorAll("#mode-tabs [data-mode]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.mode === norm);
   });
+  if (norm === "lens") {
+    rebuildLensMap();
+    setLensPopoverOpen(true);
+  } else {
+    setLensPopoverOpen(false);
+  }
   renderLegend();
   if (VIEWER) VIEWER.refreshStyles();
+}
+
+// ---------------------------------------------------------------------------
+// ARC-63: Parametric Lenses, Spatial Hierarchy Tree, Context Menu & 3D Measure
+// ---------------------------------------------------------------------------
+
+const LENS_PALETTE = [
+  [56, 189, 248], [167, 139, 250], [52, 211, 153], [251, 191, 36],
+  [244, 114, 182], [251, 146, 60], [96, 165, 250], [74, 222, 128],
+  [45, 212, 191], [248, 113, 113], [192, 132, 252], [250, 204, 21],
+];
+
+function extractElementParamValue(el, key) {
+  if (!el || !key) return "";
+  if (el.parameters && Object.prototype.hasOwnProperty.call(el.parameters, key)) {
+    const v = el.parameters[key];
+    return v === null || v === undefined ? "" : String(v).trim();
+  }
+  if (el.type_parameters && Object.prototype.hasOwnProperty.call(el.type_parameters, key)) {
+    const v = el.type_parameters[key];
+    return v === null || v === undefined ? "" : String(v).trim();
+  }
+  if (Object.prototype.hasOwnProperty.call(el, key)) {
+    const v = el[key];
+    return v === null || v === undefined ? "" : String(v).trim();
+  }
+  return "";
+}
+
+function collectModelParamKeys() {
+  const counts = new Map();
+  for (const el of (STATE.scene && STATE.scene.elements) || []) {
+    for (const src of [el.parameters, el.type_parameters]) {
+      if (!src || typeof src !== "object") continue;
+      for (const k of Object.keys(src)) {
+        counts.set(k, (counts.get(k) || 0) + 1);
+      }
+    }
+  }
+  const baseKeys = ["type_name", "family_name", "material", "system_type", "level", "category"];
+  const extra = Array.from(counts.keys()).sort((a, b) => a.localeCompare(b));
+  return [...extra, ...baseKeys.filter((k) => !counts.has(k))];
+}
+
+function rebuildLensMap() {
+  STATE.lensColorMap.clear();
+  STATE.lensParamKeys = collectModelParamKeys();
+  if (!STATE.lensParamKey || !STATE.lensParamKeys.includes(STATE.lensParamKey)) {
+    STATE.lensParamKey = STATE.lensParamKeys[0] || "type_name";
+  }
+
+  const rule = STATE.lensRule;
+  const counts = new Map();
+  for (const el of (STATE.scene && STATE.scene.elements) || []) {
+    let key = "";
+    if (rule === "type") key = el.type_name || el.family_name || el.kind || "(none)";
+    else if (rule === "level") key = el.level || "(none)";
+    else if (rule === "material") key = el.material || "(none)";
+    else if (rule === "param") key = extractElementParamValue(el, STATE.lensParamKey) || "(empty)";
+    else if (rule === "param_missing") key = extractElementParamValue(el, STATE.lensParamKey) ? "Filled" : "Missing";
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+
+  if (rule === "param_missing") {
+    STATE.lensColorMap.set("Filled", [52, 211, 153]);
+    STATE.lensColorMap.set("Missing", [234, 67, 53]);
+  } else {
+    const sortedKeys = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]).map(([k]) => k);
+    sortedKeys.forEach((k, idx) => {
+      STATE.lensColorMap.set(k, k === "(none)" || k === "(empty)" ? [100, 116, 139] : LENS_PALETTE[idx % LENS_PALETTE.length]);
+    });
+  }
+  renderLensPopover(counts);
+}
+
+function resolveLensColor(el) {
+  const rule = STATE.lensRule;
+  let key = "(none)";
+  if (rule === "type") key = el.type_name || el.family_name || el.kind || "(none)";
+  else if (rule === "level") key = el.level || "(none)";
+  else if (rule === "material") key = el.material || "(none)";
+  else if (rule === "param") key = extractElementParamValue(el, STATE.lensParamKey) || "(empty)";
+  else if (rule === "param_missing") key = extractElementParamValue(el, STATE.lensParamKey) ? "Filled" : "Missing";
+
+  const rgb = STATE.lensColorMap.get(key) || [148, 163, 184];
+  const opacity = rule === "param_missing" && key === "Filled" ? 0.35 : undefined;
+  return { rgb, opacity };
+}
+
+function setLensPopoverOpen(open) {
+  STATE.lensPopOpen = Boolean(open);
+  const pop = document.getElementById("lens-popover");
+  if (pop) pop.classList.toggle("open", STATE.lensPopOpen);
+}
+
+function renderLensPopover(countsMap) {
+  const ruleSel = document.getElementById("lens-rule-select");
+  const paramSel = document.getElementById("lens-param-select");
+  const listEl = document.getElementById("lens-legend-list");
+  if (!ruleSel || !paramSel || !listEl) return;
+
+  ruleSel.value = STATE.lensRule;
+  const needParam = STATE.lensRule === "param" || STATE.lensRule === "param_missing";
+  paramSel.style.display = needParam ? "" : "none";
+  if (needParam) {
+    paramSel.innerHTML = STATE.lensParamKeys
+      .map((k) => `<option value="${escapeHtml(k)}"${k === STATE.lensParamKey ? " selected" : ""}>${escapeHtml(k)}</option>`)
+      .join("");
+  }
+
+  listEl.innerHTML = "";
+  const entries = Array.from(STATE.lensColorMap.entries()).slice(0, 24);
+  for (const [label, rgb] of entries) {
+    const cnt = countsMap ? (countsMap.get(label) || 0) : "";
+    const row = document.createElement("div");
+    row.className = "lens-legend-row";
+    row.innerHTML = `<span class="swatch" style="background:${rgbToCss(rgb)}"></span><span title="${escapeHtml(label)}">${escapeHtml(label)}</span><span class="hier-count">${cnt}</span>`;
+    listEl.appendChild(row);
+  }
+}
+
+function setModelSubTab(tab) {
+  STATE.modelSubTab = tab === "tree" ? "tree" : "filters";
+  document.querySelectorAll(".model-subtab").forEach((b) => {
+    b.classList.toggle("active", b.dataset.subtab === STATE.modelSubTab);
+  });
+  const fw = document.getElementById("model-filters-wrap");
+  const tw = document.getElementById("model-tree-wrap");
+  if (fw) fw.style.display = STATE.modelSubTab === "filters" ? "" : "none";
+  if (tw) tw.style.display = STATE.modelSubTab === "tree" ? "" : "none";
+  if (STATE.modelSubTab === "tree") renderHierarchyTree();
+}
+
+function updateHiddenHudBadge() {
+  const badge = document.getElementById("hud-hidden-badge");
+  if (!badge) return;
+  let hiddenCount = 0;
+  for (const el of (STATE.scene && STATE.scene.elements) || []) {
+    if (STATE.hiddenKeys.has(el.sync_key) || STATE.hiddenTypes.has(el.type_name || el.family_name || el.kind || "other")) {
+      hiddenCount++;
+    }
+  }
+  badge.textContent = `Hidden: ${hiddenCount} · Unhide`;
+  badge.classList.toggle("visible", hiddenCount > 0);
+}
+
+function renderHierarchyTree() {
+  const wrap = document.getElementById("model-tree-wrap");
+  if (!wrap || !STATE.scene) return;
+  const prevScroll = wrap.scrollTop;
+  const q = STATE.search;
+  const byLevel = new Map();
+  for (const el of STATE.scene.elements || []) {
+    if (q) {
+      const hay = `${el.sync_key || ""} ${el.name || ""} ${el.type_name || ""} ${el.kind || ""} ${el.level || ""}`.toLowerCase();
+      if (!hay.includes(q)) continue;
+    }
+    const lv = el.level || "(none)";
+    if (!byLevel.has(lv)) byLevel.set(lv, new Map());
+    const byKind = byLevel.get(lv);
+    const kd = el.kind || "other";
+    if (!byKind.has(kd)) byKind.set(kd, []);
+    byKind.get(kd).push(el);
+  }
+
+  wrap.innerHTML = "";
+  const sortedLevels = Array.from(byLevel.keys()).sort((a, b) => a.localeCompare(b));
+  const useDefaultOpen = STATE.expandedTreeNodes.size === 0 && !q;
+  for (const lv of sortedLevels) {
+    const byKind = byLevel.get(lv);
+    let lvTotal = 0;
+    for (const arr of byKind.values()) lvTotal += arr.length;
+
+    const lvKey = `lvl:${lv}`;
+    const lvDetails = document.createElement("details");
+    lvDetails.className = "hier-node";
+    if (Boolean(q) || STATE.expandedTreeNodes.has(lvKey) || (useDefaultOpen && sortedLevels.length <= 4)) {
+      lvDetails.open = true;
+      if (!q) STATE.expandedTreeNodes.add(lvKey);
+    }
+    lvDetails.addEventListener("toggle", () => {
+      if (lvDetails.open) STATE.expandedTreeNodes.add(lvKey);
+      else STATE.expandedTreeNodes.delete(lvKey);
+    });
+
+    const lvSum = document.createElement("summary");
+    lvSum.className = "hier-row";
+    const lvHidden = STATE.hiddenLevels.has(lv);
+    if (lvHidden) lvSum.classList.add("hidden-item");
+    lvSum.innerHTML = `<span class="hier-label">${escapeHtml(lv)}</span><span class="hier-count">${lvTotal}</span>`;
+    const lvEye = document.createElement("button");
+    lvEye.type = "button";
+    lvEye.className = "hier-eye";
+    lvEye.title = lvHidden ? "Show level" : "Hide level";
+    lvEye.textContent = lvHidden ? "○" : "●";
+    lvEye.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (STATE.hiddenLevels.has(lv)) STATE.hiddenLevels.delete(lv);
+      else STATE.hiddenLevels.add(lv);
+      const nowHid = STATE.hiddenLevels.has(lv);
+      lvSum.classList.toggle("hidden-item", nowHid);
+      lvEye.textContent = nowHid ? "○" : "●";
+      lvEye.title = nowHid ? "Show level" : "Hide level";
+      renderSidebarTree();
+      if (VIEWER) VIEWER.refreshVisibility();
+    });
+    lvSum.appendChild(lvEye);
+    lvDetails.appendChild(lvSum);
+
+    const lvChildren = document.createElement("div");
+    lvChildren.className = "hier-children";
+
+    const sortedKinds = Array.from(byKind.keys()).sort((a, b) => a.localeCompare(b));
+    for (const kd of sortedKinds) {
+      const items = byKind.get(kd);
+      const kdKey = `kind:${lv}::${kd}`;
+      const kdDetails = document.createElement("details");
+      kdDetails.className = "hier-node";
+      kdDetails.open = Boolean(q) || STATE.expandedTreeNodes.has(kdKey);
+      kdDetails.addEventListener("toggle", () => {
+        if (kdDetails.open) STATE.expandedTreeNodes.add(kdKey);
+        else STATE.expandedTreeNodes.delete(kdKey);
+      });
+
+      const kdSum = document.createElement("summary");
+      kdSum.className = "hier-row";
+      kdSum.innerHTML = `<span class="hier-label">${escapeHtml(kd)}</span><span class="hier-count">${items.length}</span>`;
+      kdDetails.appendChild(kdSum);
+
+      const kdChildren = document.createElement("div");
+      kdChildren.className = "hier-children";
+      const cap = Math.min(items.length, 200);
+      for (let i = 0; i < cap; i++) {
+        const el = items[i];
+        const row = document.createElement("div");
+        const isHidden = STATE.hiddenKeys.has(el.sync_key) || STATE.hiddenTypes.has(el.type_name || el.family_name || el.kind || "other");
+        row.className = "hier-row" + (STATE.selectedKey === el.sync_key ? " selected" : "") + (isHidden ? " hidden-item" : "");
+        row.dataset.syncKey = el.sync_key;
+        row.innerHTML = `<span class="swatch" style="background:${rgbToCss(el.color_rgb || [160, 160, 160])}"></span><span class="hier-label" title="${escapeHtml(el.sync_key)}">${escapeHtml(el.name || el.sync_key)}</span>`;
+        const eye = document.createElement("button");
+        eye.type = "button";
+        eye.className = "hier-eye";
+        eye.title = isHidden ? "Show element" : "Hide element";
+        eye.textContent = isHidden ? "○" : "●";
+        eye.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          toggleHideElement(el.sync_key, row, eye);
+        });
+        row.appendChild(eye);
+        row.addEventListener("click", () => {
+          clearClashSelection(false);
+          selectElement(el.sync_key);
+          wrap.querySelectorAll(".hier-row.selected").forEach((n) => n.classList.remove("selected"));
+          row.classList.add("selected");
+        });
+        row.addEventListener("dblclick", () => {
+          focusElementByKey(el.sync_key);
+        });
+        row.addEventListener("contextmenu", (ev) => {
+          ev.preventDefault();
+          openContextMenu(el.sync_key, ev.clientX, ev.clientY, el.center_m || null);
+        });
+        kdChildren.appendChild(row);
+      }
+      if (items.length > cap) {
+        const more = document.createElement("div");
+        more.className = "hier-row";
+        more.innerHTML = `<span class="hier-count">+${items.length - cap} more (use search filter)</span>`;
+        kdChildren.appendChild(more);
+      }
+      kdDetails.appendChild(kdChildren);
+      lvChildren.appendChild(kdDetails);
+    }
+    lvDetails.appendChild(lvChildren);
+    wrap.appendChild(lvDetails);
+  }
+  wrap.scrollTop = prevScroll;
+  updateHiddenHudBadge();
+}
+
+function focusElementByKey(syncKey) {
+  if (!syncKey || !STATE.elMap.has(syncKey) || !VIEWER) return;
+  if (typeof VIEWER.focusElement === "function") {
+    VIEWER.focusElement(syncKey);
+    return;
+  }
+  const el = STATE.elMap.get(syncKey);
+  const sz = el.bbox_m
+    ? Math.hypot(
+        el.bbox_m.max[0] - el.bbox_m.min[0],
+        el.bbox_m.max[1] - el.bbox_m.min[1],
+        el.bbox_m.max[2] - el.bbox_m.min[2]
+      )
+    : 2.0;
+  if (el.center_m) VIEWER.focusPoint(el.center_m, Math.max(1.5, sz * 0.8));
+}
+
+function toggleHideElement(syncKey, rowEl = null, eyeEl = null) {
+  if (!syncKey) return;
+  if (STATE.hiddenKeys.has(syncKey)) STATE.hiddenKeys.delete(syncKey);
+  else STATE.hiddenKeys.add(syncKey);
+  const nowHidden = STATE.hiddenKeys.has(syncKey);
+  updateHiddenHudBadge();
+  if (rowEl && eyeEl) {
+    rowEl.classList.toggle("hidden-item", nowHidden);
+    eyeEl.textContent = nowHidden ? "○" : "●";
+    eyeEl.title = nowHidden ? "Show element" : "Hide element";
+  } else if (STATE.modelSubTab === "tree") {
+    renderHierarchyTree();
+  }
+  if (VIEWER) VIEWER.refreshVisibility();
+}
+
+function hideElementType(syncKey) {
+  const el = STATE.elMap.get(syncKey);
+  if (!el) return;
+  const tKey = el.type_name || el.family_name || el.kind || "other";
+  STATE.hiddenTypes.add(tKey);
+  updateHiddenHudBadge();
+  if (STATE.modelSubTab === "tree") renderHierarchyTree();
+  if (VIEWER) VIEWER.refreshVisibility();
+  showToast(`Hidden type: ${tKey}`);
+}
+
+function unhideAllElements() {
+  STATE.hiddenKeys.clear();
+  STATE.hiddenTypes.clear();
+  STATE.hiddenDisciplines.clear();
+  STATE.hiddenLevels.clear();
+  STATE.hiddenKinds.clear();
+  STATE.hiddenDiffs.clear();
+  STATE.isolated = false;
+  updateIsolateButtons();
+  updateHiddenHudBadge();
+  renderSidebarTree();
+  if (STATE.modelSubTab === "tree") renderHierarchyTree();
+  if (VIEWER) VIEWER.refreshVisibility();
+}
+
+function closeContextMenu() {
+  const menu = document.getElementById("ctx-menu");
+  if (menu) menu.classList.remove("open");
+}
+
+function openContextMenu(syncKey, clientX, clientY, pointZup) {
+  const menu = document.getElementById("ctx-menu");
+  if (!menu) return;
+  const el = syncKey ? STATE.elMap.get(syncKey) : null;
+  if (el) {
+    clearClashSelection(false);
+    selectElement(syncKey);
+  }
+
+  menu.innerHTML = "";
+  const addItem = (label, kbd, onClick, isDanger = false) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "ctx-item" + (isDanger ? " danger" : "");
+    b.innerHTML = `<span>${escapeHtml(label)}</span>${kbd ? `<span class="kbd-hint">${escapeHtml(kbd)}</span>` : ""}`;
+    b.addEventListener("click", () => {
+      closeContextMenu();
+      onClick();
+    });
+    menu.appendChild(b);
+  };
+  const addSep = () => {
+    const s = document.createElement("div");
+    s.className = "ctx-sep";
+    menu.appendChild(s);
+  };
+
+  if (el) {
+    const hdr = document.createElement("div");
+    hdr.className = "ctx-hdr";
+    hdr.textContent = el.sync_key;
+    menu.appendChild(hdr);
+    addItem("Focus element", "F", () => focusElementByKey(el.sync_key));
+    addItem(STATE.isolated ? "Show all" : "Isolate element", "I", () => toggleIsolate());
+    addItem("Section Box to element", "BX", () => cutSectionBoxToSelection(el.sync_key));
+    addItem("Hide element", "H", () => { toggleHideElement(el.sync_key); showToast(`Hidden ${el.sync_key}`); });
+    const tKey = el.type_name || el.family_name || el.kind || "other";
+    addItem(`Hide all "${tKey.slice(0, 22)}"`, "", () => hideElementType(el.sync_key));
+    addSep();
+    if (pointZup) {
+      addItem("Measure from here", "M", () => {
+        toggleMeasureMode(true);
+        STATE.measureStart = { pointZup: [...pointZup], snapType: "face", syncKey: el.sync_key };
+        updateMeasurePill();
+        renderMeasurementsOverlay();
+      });
+    }
+    addItem("Copy sync_key", "", () => copyText(el.sync_key, `Copied ${el.sync_key}`));
+  } else {
+    const hdr = document.createElement("div");
+    hdr.className = "ctx-hdr";
+    hdr.textContent = "Viewport";
+    menu.appendChild(hdr);
+    addItem("Fit view", "F", () => VIEWER && VIEWER.setPreset("fit"));
+    addItem("Isometric view", "", () => VIEWER && VIEWER.setPreset("iso"));
+    addItem(STATE.measureMode ? "Exit Measure" : "Start 3D Measure", "M", () => toggleMeasureMode());
+  }
+
+  if (STATE.hiddenKeys.size > 0 || STATE.hiddenTypes.size > 0 || STATE.isolated) {
+    addSep();
+    addItem("Unhide all hidden", "⇧H", () => unhideAllElements());
+  }
+
+  menu.classList.add("open");
+  const mw = menu.offsetWidth || 210;
+  const mh = menu.offsetHeight || 220;
+  const left = Math.min(window.innerWidth - mw - 10, Math.max(8, clientX));
+  const top = Math.min(window.innerHeight - mh - 10, Math.max(8, clientY));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+}
+
+// ---------------------------------------------------------------------------
+// ARC-63: 3D Magnetic-Snap Measurement Overlay (WebGPU + WebGL2)
+// ---------------------------------------------------------------------------
+
+function formatDimMm(meters) {
+  const mm = Math.abs(meters * 1000);
+  if (mm >= 1000) return `${(mm / 1000).toFixed(3)} m (${Math.round(mm)} mm)`;
+  return `${Math.round(mm)} mm`;
+}
+
+function updateMeasurePill() {
+  const pill = document.getElementById("measure-pill");
+  const st = document.getElementById("measure-status");
+  const btn = document.getElementById("btn-measure");
+  if (btn) btn.classList.toggle("accent-active", STATE.measureMode);
+  if (!pill || !st) return;
+  pill.classList.toggle("visible", STATE.measureMode || STATE.measurements.length > 0);
+  if (!STATE.measureMode) {
+    st.textContent = `${STATE.measurements.length} measurement${STATE.measurements.length === 1 ? "" : "s"}`;
+  } else if (STATE.measureStart) {
+    st.textContent = "Measure · pick second point (magnetic snap)";
+  } else {
+    st.textContent = "Measure · pick first point (vertex / edge / face snap)";
+  }
+}
+
+function toggleMeasureMode(force = null) {
+  STATE.measureMode = force === null ? !STATE.measureMode : Boolean(force);
+  if (!STATE.measureMode) {
+    STATE.measureStart = null;
+    STATE.measureHover = null;
+  }
+  document.body.style.cursor = STATE.measureMode ? "crosshair" : "";
+  updateMeasurePill();
+  renderMeasurementsOverlay();
+}
+
+function clearMeasurements() {
+  STATE.measurements = [];
+  STATE.measureStart = null;
+  STATE.measureHover = null;
+  updateMeasurePill();
+  renderMeasurementsOverlay();
+}
+
+function handleMeasureHover(hit) {
+  STATE.measureHover = hit;
+  renderMeasurementsOverlay();
+}
+
+function handleMeasureClick(hit) {
+  if (!hit) return;
+  if (!STATE.measureStart) {
+    STATE.measureStart = hit;
+    updateMeasurePill();
+    renderMeasurementsOverlay();
+    return;
+  }
+  const a = STATE.measureStart.pointZup;
+  const b = hit.pointZup;
+  const dx = b[0] - a[0];
+  const dy = b[1] - a[1];
+  const dz = b[2] - a[2];
+  const dist = Math.hypot(dx, dy, dz);
+  STATE.measurements.push({ a, b, dx, dy, dz, dist });
+  STATE.measureStart = null;
+  updateMeasurePill();
+  renderMeasurementsOverlay();
+  showToast(`Measured ${formatDimMm(dist)}`);
+}
+
+function renderMeasurementsOverlay() {
+  const svg = document.getElementById("measure-svg");
+  if (!svg) return;
+  if (!VIEWER || typeof VIEWER.projectPointZup !== "function") {
+    svg.innerHTML = "";
+    return;
+  }
+  if (!STATE.measureMode && STATE.measurements.length === 0) {
+    svg.innerHTML = "";
+    return;
+  }
+
+  const isLight = document.documentElement.classList.contains("light");
+  const lineCol = isLight ? "#0284c7" : "#38bdf8";
+  const pillBg = isLight ? "rgba(255,255,255,0.94)" : "rgba(14,16,20,0.92)";
+  const pillText = isLight ? "#0f172a" : "#f8fafc";
+  const pillBorder = isLight ? "rgba(2,132,199,0.45)" : "rgba(56,189,248,0.55)";
+
+  const parts = [];
+  const drawSegment = (a, b, isPreview) => {
+    const pa = VIEWER.projectPointZup(a);
+    const pb = VIEWER.projectPointZup(b);
+    if (!pa.visible || !pb.visible) return;
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const dz = b[2] - a[2];
+    const dist = Math.hypot(dx, dy, dz);
+    const dash = isPreview ? ' stroke-dasharray="5 4"' : "";
+    parts.push(`<line x1="${pa.x.toFixed(1)}" y1="${pa.y.toFixed(1)}" x2="${pb.x.toFixed(1)}" y2="${pb.y.toFixed(1)}" stroke="${lineCol}" stroke-width="2"${dash} />`);
+    parts.push(`<circle cx="${pa.x.toFixed(1)}" cy="${pa.y.toFixed(1)}" r="4" fill="${lineCol}" stroke="${pillBg}" stroke-width="1.5" />`);
+    parts.push(`<circle cx="${pb.x.toFixed(1)}" cy="${pb.y.toFixed(1)}" r="4" fill="${lineCol}" stroke="${pillBg}" stroke-width="1.5" />`);
+
+    const mx = (pa.x + pb.x) * 0.5;
+    const my = (pa.y + pb.y) * 0.5 - 12;
+    const mainTxt = formatDimMm(dist);
+    const subTxt = `ΔX ${Math.round(Math.abs(dx * 1000))} · ΔY ${Math.round(Math.abs(dy * 1000))} · ΔZ ${Math.round(Math.abs(dz * 1000))} mm`;
+    const w = Math.max(150, Math.max(mainTxt.length * 7.2, subTxt.length * 6.0) + 18);
+    parts.push(
+      `<g transform="translate(${(mx - w * 0.5).toFixed(1)},${(my - 22).toFixed(1)})">` +
+      `<rect width="${w.toFixed(0)}" height="32" rx="6" fill="${pillBg}" stroke="${pillBorder}" stroke-width="1" />` +
+      `<text x="${(w * 0.5).toFixed(1)}" y="13" text-anchor="middle" fill="${pillText}" font-family="ui-monospace,Consolas,monospace" font-size="11" font-weight="600">${escapeHtml(mainTxt)}</text>` +
+      `<text x="${(w * 0.5).toFixed(1)}" y="25" text-anchor="middle" fill="${lineCol}" font-family="ui-monospace,Consolas,monospace" font-size="9.5">${escapeHtml(subTxt)}</text>` +
+      `</g>`
+    );
+  };
+
+  for (const m of STATE.measurements) {
+    drawSegment(m.a, m.b, false);
+  }
+  if (STATE.measureMode && STATE.measureStart && STATE.measureHover) {
+    drawSegment(STATE.measureStart.pointZup, STATE.measureHover.pointZup, true);
+  }
+  if (STATE.measureMode && STATE.measureStart) {
+    const ps = VIEWER.projectPointZup(STATE.measureStart.pointZup);
+    if (ps.visible) {
+      parts.push(`<circle cx="${ps.x.toFixed(1)}" cy="${ps.y.toFixed(1)}" r="6" fill="none" stroke="${lineCol}" stroke-width="2" />`);
+    }
+  }
+  if (STATE.measureMode && STATE.measureHover) {
+    const h = STATE.measureHover;
+    const col = h.snapType === "vertex" ? "#22c55e" : (h.snapType === "edge" ? "#f59e0b" : lineCol);
+    parts.push(`<circle cx="${h.screenX.toFixed(1)}" cy="${h.screenY.toFixed(1)}" r="7" fill="none" stroke="${col}" stroke-width="2" />`);
+    parts.push(`<circle cx="${h.screenX.toFixed(1)}" cy="${h.screenY.toFixed(1)}" r="2.2" fill="${col}" />`);
+    parts.push(
+      `<rect x="${(h.screenX + 10).toFixed(1)}" y="${(h.screenY - 10).toFixed(1)}" width="48" height="16" rx="3" fill="${pillBg}" stroke="${col}" stroke-width="1" />` +
+      `<text x="${(h.screenX + 34).toFixed(1)}" y="${(h.screenY + 1).toFixed(1)}" text-anchor="middle" fill="${col}" font-family="ui-monospace,Consolas,monospace" font-size="9" font-weight="600">${h.snapType.toUpperCase()}</text>`
+    );
+  }
+  svg.innerHTML = parts.join("");
 }
 
 function updateIsolateButtons() {
@@ -4157,20 +5391,347 @@ function initSectionSliders(bbox) {
   STATE.clip.boundsMax = bmax;
   STATE.clip.min = [...bmin];
   STATE.clip.max = [...bmax];
-
-  const cfg = [
-    ["xmin", 0, "min"], ["xmax", 0, "max"],
-    ["ymin", 1, "min"], ["ymax", 1, "max"],
-    ["zmin", 2, "min"], ["zmax", 2, "max"],
+  STATE.clip.center = [
+    (bmin[0] + bmax[0]) * 0.5,
+    (bmin[1] + bmax[1]) * 0.5,
+    (bmin[2] + bmax[2]) * 0.5,
   ];
-  for (const [id, axis, bound] of cfg) {
-    const inp = document.getElementById(`clip-${id}`);
-    const val = document.getElementById(`clip-${id}-val`);
-    inp.min = bmin[axis].toFixed(2);
-    inp.max = bmax[axis].toFixed(2);
-    inp.value = (bound === "min" ? bmin[axis] : bmax[axis]).toFixed(2);
-    val.textContent = Number(inp.value).toFixed(2);
+  STATE.clip.half = [
+    Math.max(0.25, (bmax[0] - bmin[0]) * 0.5),
+    Math.max(0.25, (bmax[1] - bmin[1]) * 0.5),
+    Math.max(0.25, (bmax[2] - bmin[2]) * 0.5),
+  ];
+  STATE.clip.yawDeg = 0;
+  updateSectionDockState();
+  renderSectionGizmo();
+}
+
+function resetSectionBox() {
+  if (STATE.scene && STATE.scene.bbox_m) {
+    initSectionSliders(STATE.scene.bbox_m);
   }
+  if (VIEWER) VIEWER.updateClipping();
+  renderSectionGizmo();
+}
+
+function cutSectionBoxToSelection(syncKey = null) {
+  const sk = syncKey || STATE.selectedKey;
+  if (!sk || !STATE.elMap.has(sk)) {
+    showToast("Select an element first for BX Section Box");
+    return;
+  }
+  const el = STATE.elMap.get(sk);
+  if (!el.bbox_m || !el.bbox_m.min || !el.bbox_m.max) return;
+  const pad = 1.2;
+  const c = [
+    (el.bbox_m.min[0] + el.bbox_m.max[0]) * 0.5,
+    (el.bbox_m.min[1] + el.bbox_m.max[1]) * 0.5,
+    (el.bbox_m.min[2] + el.bbox_m.max[2]) * 0.5,
+  ];
+  const h = [
+    Math.max(0.4, (el.bbox_m.max[0] - el.bbox_m.min[0]) * 0.5 + pad),
+    Math.max(0.4, (el.bbox_m.max[1] - el.bbox_m.min[1]) * 0.5 + pad),
+    Math.max(0.4, (el.bbox_m.max[2] - el.bbox_m.min[2]) * 0.5 + pad),
+  ];
+  STATE.clip.center = c;
+  STATE.clip.half = h;
+  STATE.clip.yawDeg = 0;
+  STATE.clip.min = [c[0] - h[0], c[1] - h[1], c[2] - h[2]];
+  STATE.clip.max = [c[0] + h[0], c[1] + h[1], c[2] + h[2]];
+  STATE.clip.enabled = true;
+  updateSectionDockState();
+  if (VIEWER) {
+    VIEWER.updateClipping();
+    focusElementByKey(sk);
+  }
+  renderSectionGizmo();
+  showToast(`Section Box fitted to ${sk}`);
+}
+
+// ---------------------------------------------------------------------------
+// Direct In-Viewport 3D Draggable & Rotatable Section Box Gizmo (WebGPU + WebGL2)
+// ---------------------------------------------------------------------------
+
+function getSectionBoxBasis() {
+  const rad = ((STATE.clip.yawDeg || 0) * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  return {
+    u: [cos, sin, 0],
+    v: [-sin, cos, 0],
+    w: [0, 0, 1],
+  };
+}
+
+function sectionLocalToWorld(lx, ly, lz) {
+  const { u, v, w } = getSectionBoxBasis();
+  const c = STATE.clip.center;
+  return [
+    c[0] + lx * u[0] + ly * v[0] + lz * w[0],
+    c[1] + lx * u[1] + ly * v[1] + lz * w[1],
+    c[2] + lx * u[2] + ly * v[2] + lz * w[2],
+  ];
+}
+
+const SECTION_FACE_DEFS = [
+  { id: "px", axis: 0, sign: 1, label: "+X", corners: [1, 2, 6, 5] },
+  { id: "nx", axis: 0, sign: -1, label: "−X", corners: [0, 4, 7, 3] },
+  { id: "py", axis: 1, sign: 1, label: "+Y", corners: [2, 3, 7, 6] },
+  { id: "ny", axis: 1, sign: -1, label: "−Y", corners: [0, 1, 5, 4] },
+  { id: "pz", axis: 2, sign: 1, label: "+Z", corners: [4, 5, 6, 7] },
+  { id: "nz", axis: 2, sign: -1, label: "−Z", corners: [0, 3, 2, 1] },
+];
+
+const SECTION_BOX_EDGES = [
+  [0, 1], [1, 2], [2, 3], [3, 0],
+  [4, 5], [5, 6], [6, 7], [7, 4],
+  [0, 4], [1, 5], [2, 6], [3, 7],
+];
+
+function renderSectionGizmo() {
+  const svg = document.getElementById("section-svg");
+  if (!svg) return;
+  if (!STATE.clip.enabled || !VIEWER || typeof VIEWER.projectPointZup !== "function") {
+    svg.innerHTML = "";
+    return;
+  }
+
+  const [hx, hy, hz] = STATE.clip.half;
+  const cornerLocal = [
+    [-hx, -hy, -hz], [hx, -hy, -hz], [hx, hy, -hz], [-hx, hy, -hz],
+    [-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz],
+  ];
+  const pts2d = cornerLocal.map(([x, y, z]) => VIEWER.projectPointZup(sectionLocalToWorld(x, y, z)));
+
+  const isLight = document.documentElement.classList.contains("light");
+  const edgeCol = isLight ? "rgba(15,23,42,0.58)" : "rgba(226,232,240,0.55)";
+  const accentCol = isLight ? "#0284c7" : "#38bdf8";
+  const handleBg = isLight ? "rgba(255,255,255,0.96)" : "rgba(17,19,23,0.94)";
+  const handleFg = isLight ? "#0f172a" : "#f8fafc";
+  const activeId = (STATE.clip.activeDrag && STATE.clip.activeDrag.faceId) || STATE.clip.hoverFace;
+
+  const out = [];
+
+  // Highlighted face polygon when hovering or dragging a face handle
+  if (activeId && activeId !== "rot") {
+    const fd = SECTION_FACE_DEFS.find((f) => f.id === activeId);
+    if (fd) {
+      const polyPts = fd.corners.map((ci) => pts2d[ci]);
+      if (polyPts.every((p) => p.visible)) {
+        const dStr = polyPts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+        out.push(`<polygon points="${dStr}" fill="${isLight ? "rgba(2,132,199,0.12)" : "rgba(56,189,248,0.14)"}" stroke="${accentCol}" stroke-width="1.6" />`);
+      }
+    }
+  }
+
+  // 12 crisp 3D wireframe edges
+  for (const [i0, i1] of SECTION_BOX_EDGES) {
+    const p0 = pts2d[i0];
+    const p1 = pts2d[i1];
+    if (!p0.visible || !p1.visible) continue;
+    out.push(`<line x1="${p0.x.toFixed(1)}" y1="${p0.y.toFixed(1)}" x2="${p1.x.toFixed(1)}" y2="${p1.y.toFixed(1)}" stroke="${edgeCol}" stroke-width="1.35" stroke-dasharray="4 3" />`);
+  }
+
+  // 6 draggable face handles directly on the model faces
+  const { u, v, w } = getSectionBoxBasis();
+  const axes = [u, v, w];
+  for (const fd of SECTION_FACE_DEFS) {
+    const off = [0, 0, 0];
+    off[fd.axis] = fd.sign * STATE.clip.half[fd.axis];
+    const faceWorld = sectionLocalToWorld(off[0], off[1], off[2]);
+    const pf = VIEWER.projectPointZup(faceWorld);
+    if (!pf.visible) continue;
+
+    // Tiny outward normal tick arrow
+    const nVec = axes[fd.axis].map((k) => k * fd.sign);
+    const tipWorld = [faceWorld[0] + nVec[0] * 0.45, faceWorld[1] + nVec[1] * 0.45, faceWorld[2] + nVec[2] * 0.45];
+    const ptTip = VIEWER.projectPointZup(tipWorld);
+    const isHot = activeId === fd.id;
+    const strokeC = isHot ? accentCol : (isLight ? "rgba(15,23,42,0.75)" : "rgba(226,232,240,0.8)");
+
+    if (ptTip.visible) {
+      const dx = ptTip.x - pf.x;
+      const dy = ptTip.y - pf.y;
+      const l = Math.hypot(dx, dy);
+      if (l > 2) {
+        const s = Math.min(18, Math.max(10, l)) / l;
+        out.push(`<line x1="${pf.x.toFixed(1)}" y1="${pf.y.toFixed(1)}" x2="${(pf.x + dx * s).toFixed(1)}" y2="${(pf.y + dy * s).toFixed(1)}" stroke="${strokeC}" stroke-width="${isHot ? 2.2 : 1.5}" />`);
+      }
+    }
+
+    const r = isHot ? 8.5 : 6.5;
+    out.push(
+      `<g class="sec-handle" data-sec-face="${fd.id}">` +
+      `<circle cx="${pf.x.toFixed(1)}" cy="${pf.y.toFixed(1)}" r="${r}" fill="${isHot ? accentCol : handleBg}" stroke="${strokeC}" stroke-width="1.5" />` +
+      `<circle cx="${pf.x.toFixed(1)}" cy="${pf.y.toFixed(1)}" r="2" fill="${isHot ? "#ffffff" : strokeC}" />` +
+      `</g>`
+    );
+
+    if (isHot) {
+      const span = (STATE.clip.half[fd.axis] * 2).toFixed(2);
+      const txt = `${fd.label} · ${span} m`;
+      const tw = txt.length * 6.8 + 14;
+      out.push(
+        `<g transform="translate(${(pf.x + 12).toFixed(1)},${(pf.y - 11).toFixed(1)})">` +
+        `<rect width="${tw.toFixed(0)}" height="20" rx="4" fill="${handleBg}" stroke="${accentCol}" stroke-width="1" />` +
+        `<text x="${(tw * 0.5).toFixed(1)}" y="13.5" text-anchor="middle" fill="${handleFg}" font-family="ui-monospace,Consolas,monospace" font-size="10.5">${txt}</text>` +
+        `</g>`
+      );
+    }
+  }
+
+  // 3D Rotation handle above front-top edge (drag to rotate Section Box to any angle!)
+  const topCenterWorld = sectionLocalToWorld(0, 0, hz);
+  const rotWorld = sectionLocalToWorld(0, -hy - Math.max(0.8, Math.min(2.4, hy * 0.25)), hz);
+  const pTopC = VIEWER.projectPointZup(topCenterWorld);
+  const pRot = VIEWER.projectPointZup(rotWorld);
+  if (pTopC.visible && pRot.visible) {
+    const isRotHot = activeId === "rot";
+    const rc = isRotHot ? accentCol : (isLight ? "rgba(15,23,42,0.72)" : "rgba(226,232,240,0.8)");
+    out.push(`<line x1="${pTopC.x.toFixed(1)}" y1="${pTopC.y.toFixed(1)}" x2="${pRot.x.toFixed(1)}" y2="${pRot.y.toFixed(1)}" stroke="${rc}" stroke-width="1.2" stroke-dasharray="3 3" />`);
+    out.push(
+      `<g class="sec-rot-handle" data-sec-rot="1">` +
+      `<circle cx="${pRot.x.toFixed(1)}" cy="${pRot.y.toFixed(1)}" r="${isRotHot ? 11 : 9.5}" fill="${isRotHot ? accentCol : handleBg}" stroke="${rc}" stroke-width="1.5" />` +
+      `<text x="${pRot.x.toFixed(1)}" y="${(pRot.y + 3.5).toFixed(1)}" text-anchor="middle" fill="${isRotHot ? "#ffffff" : handleFg}" font-size="11" font-weight="600">↻</text>` +
+      `</g>`
+    );
+    if (isRotHot) {
+      const ang = Math.round(((STATE.clip.yawDeg || 0) % 360 + 360) % 360);
+      const txt = `${ang}° (Shift = 15°)`;
+      const tw = txt.length * 6.5 + 14;
+      out.push(
+        `<g transform="translate(${(pRot.x + 14).toFixed(1)},${(pRot.y - 10).toFixed(1)})">` +
+        `<rect width="${tw.toFixed(0)}" height="20" rx="4" fill="${handleBg}" stroke="${accentCol}" stroke-width="1" />` +
+        `<text x="${(tw * 0.5).toFixed(1)}" y="13.5" text-anchor="middle" fill="${handleFg}" font-family="ui-monospace,Consolas,monospace" font-size="10.5">${txt}</text>` +
+        `</g>`
+      );
+    }
+  }
+
+  svg.innerHTML = out.join("");
+}
+
+function initSectionGizmoEvents() {
+  const svg = document.getElementById("section-svg");
+  if (!svg) return;
+
+  svg.addEventListener("pointerover", (e) => {
+    if (STATE.clip.activeDrag) return;
+    const h = e.target && e.target.closest ? e.target.closest("[data-sec-face],[data-sec-rot]") : null;
+    const next = h ? (h.dataset.secFace || "rot") : null;
+    if (STATE.clip.hoverFace !== next) {
+      STATE.clip.hoverFace = next;
+      renderSectionGizmo();
+    }
+  });
+
+  svg.addEventListener("pointerout", (e) => {
+    if (STATE.clip.activeDrag) return;
+    const rel = e.relatedTarget && e.relatedTarget.closest ? e.relatedTarget.closest("[data-sec-face],[data-sec-rot]") : null;
+    if (!rel && STATE.clip.hoverFace !== null) {
+      STATE.clip.hoverFace = null;
+      renderSectionGizmo();
+    }
+  });
+
+  svg.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || !STATE.clip.enabled || !VIEWER || typeof VIEWER.projectPointZup !== "function") return;
+    const h = e.target && e.target.closest ? e.target.closest("[data-sec-face],[data-sec-rot]") : null;
+    if (!h) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (h.dataset.secRot) {
+      const pCenter = VIEWER.projectPointZup(STATE.clip.center);
+      const startAngle = Math.atan2(e.clientY - pCenter.y, e.clientX - pCenter.x);
+      STATE.clip.activeDrag = {
+        faceId: "rot",
+        pCenter,
+        startAngle,
+        origYawDeg: STATE.clip.yawDeg || 0,
+      };
+      renderSectionGizmo();
+      return;
+    }
+
+    const faceId = h.dataset.secFace;
+    const fd = SECTION_FACE_DEFS.find((f) => f.id === faceId);
+    if (!fd) return;
+    const { u, v, w } = getSectionBoxBasis();
+    const nVec = [u, v, w][fd.axis].map((k) => k * fd.sign);
+    const off = [0, 0, 0];
+    off[fd.axis] = fd.sign * STATE.clip.half[fd.axis];
+    const p0World = sectionLocalToWorld(off[0], off[1], off[2]);
+    const p1World = [p0World[0] + nVec[0], p0World[1] + nVec[1], p0World[2] + nVec[2]];
+    const s0 = VIEWER.projectPointZup(p0World);
+    const s1 = VIEWER.projectPointZup(p1World);
+    const sdx = s1.x - s0.x;
+    const sdy = s1.y - s0.y;
+    const pxPerM = Math.max(4, Math.hypot(sdx, sdy));
+    STATE.clip.activeDrag = {
+      faceId,
+      fd,
+      nVec,
+      startX: e.clientX,
+      startY: e.clientY,
+      sDirX: sdx / pxPerM,
+      sDirY: sdy / pxPerM,
+      pxPerM,
+      origCenter: [...STATE.clip.center],
+      origHalf: [...STATE.clip.half],
+    };
+    renderSectionGizmo();
+  });
+
+  window.addEventListener("pointermove", (e) => {
+    const drag = STATE.clip.activeDrag;
+    if (!drag) return;
+    e.preventDefault();
+
+    if (drag.faceId === "rot") {
+      const curAngle = Math.atan2(e.clientY - drag.pCenter.y, e.clientX - drag.pCenter.x);
+      // Screen Y goes down while Z-up CCW goes counter-clockwise from top -> negate delta for intuitive drag
+      let deg = drag.origYawDeg - ((curAngle - drag.startAngle) * 180) / Math.PI;
+      if (e.shiftKey) deg = Math.round(deg / 15) * 15;
+      STATE.clip.yawDeg = deg;
+      updateSectionDockState();
+      if (VIEWER) VIEWER.updateClipping();
+      renderSectionGizmo();
+      return;
+    }
+
+    const mdx = e.clientX - drag.startX;
+    const mdy = e.clientY - drag.startY;
+    const deltaM = (mdx * drag.sDirX + mdy * drag.sDirY) / drag.pxPerM;
+    const ax = drag.fd.axis;
+    const newHalf = Math.max(0.2, drag.origHalf[ax] + deltaM * 0.5);
+    const actualDelta = (newHalf - drag.origHalf[ax]) * 2.0;
+
+    STATE.clip.half[ax] = newHalf;
+    STATE.clip.center = [
+      drag.origCenter[0] + drag.nVec[0] * actualDelta * 0.5,
+      drag.origCenter[1] + drag.nVec[1] * actualDelta * 0.5,
+      drag.origCenter[2] + drag.nVec[2] * actualDelta * 0.5,
+    ];
+    STATE.clip.min = [
+      STATE.clip.center[0] - STATE.clip.half[0],
+      STATE.clip.center[1] - STATE.clip.half[1],
+      STATE.clip.center[2] - STATE.clip.half[2],
+    ];
+    STATE.clip.max = [
+      STATE.clip.center[0] + STATE.clip.half[0],
+      STATE.clip.center[1] + STATE.clip.half[1],
+      STATE.clip.center[2] + STATE.clip.half[2],
+    ];
+    if (VIEWER) VIEWER.updateClipping();
+    renderSectionGizmo();
+  });
+
+  window.addEventListener("pointerup", () => {
+    if (!STATE.clip.activeDrag) return;
+    STATE.clip.activeDrag = null;
+    renderSectionGizmo();
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -4244,7 +5805,14 @@ function buildCommandItems(query) {
     { group: "Actions", title: "Mode: Kind", sub: "Color by BIM element kind", kbd: "1", run: () => setColorMode("kind") },
     { group: "Actions", title: "Mode: Clash", sub: "Highlight clashes & beacons", kbd: "2", run: () => setColorMode("annotations") },
     { group: "Actions", title: "Mode: 3D Diff", sub: "Compare added / modified / removed", kbd: "3", run: () => setColorMode("diff") },
-    { group: "Actions", title: "Mode: Level", sub: "Color by building story", kbd: "4", run: () => setColorMode("level") },
+    { group: "Actions", title: "Mode: Lens (Level)", sub: "Color by building story inside Lens", kbd: "4", run: () => { STATE.lensRule = "level"; setColorMode("lens"); } },
+    { group: "Actions", title: "Mode: Parametric Lens", sub: "Color by Type, Level, Material, or Parameter (AGR/IDS)", kbd: "5", run: () => setColorMode("lens") },
+    { group: "Actions", title: "Section Box to Selection (BX)", sub: "Fit 3D clipping box around selected element", kbd: "", run: () => cutSectionBoxToSelection() },
+    { group: "Actions", title: "3D Measure (Magnetic Snap)", sub: "Measure distance + ΔX/ΔY/ΔZ between corners", kbd: "M", run: () => toggleMeasureMode() },
+    { group: "Actions", title: "Clear Measurements", sub: "Remove all pinned 3D dimensions", kbd: "", run: () => clearMeasurements() },
+    { group: "Actions", title: "Open Spatial Hierarchy Tree", sub: "Browse Level -> Kind -> Elements", kbd: "", run: () => { setSidebarOpen(true); setDrawerTab("model"); setModelSubTab("tree"); } },
+    { group: "Actions", title: "Unhide All Hidden Elements", sub: "Restore manually hidden elements/types", kbd: "⇧H", run: () => unhideAllElements() },
+    { group: "Actions", title: "Switch 3D Engine (WebGPU / WebGL2)", sub: `Current: ${ACTIVE_ENGINE.toUpperCase()}`, kbd: "", run: () => { void switchRenderEngine(); } },
     { group: "Actions", title: "Camera: Isometric", sub: "Reset 3D iso view", kbd: "", run: () => VIEWER && VIEWER.setPreset("iso") },
     { group: "Actions", title: "Camera: Top Plan", sub: "Look down +Z", kbd: "", run: () => VIEWER && VIEWER.setPreset("top") },
     { group: "Actions", title: "Camera: Front", sub: "South elevation", kbd: "", run: () => VIEWER && VIEWER.setPreset("front") },
@@ -4384,7 +5952,7 @@ function toggleProjection() {
   STATE.isOrtho = !STATE.isOrtho;
   const btn = document.getElementById("btn-proj");
   btn.textContent = STATE.isOrtho ? "ORTHO" : "PERSP";
-  btn.classList.toggle("active", STATE.isOrtho);
+  btn.classList.remove("active");
   if (VIEWER) VIEWER.setProjection(STATE.isOrtho);
 }
 
@@ -4444,7 +6012,10 @@ async function loadScene(payload, { preserveCamera = false } = {}) {
 
   updateClashStatusUI();
   renderSidebarTree();
+  if (STATE.modelSubTab === "tree") renderHierarchyTree();
+  updateHiddenHudBadge();
   renderClashesPanel();
+  if (STATE.mode === "lens") rebuildLensMap();
   setColorMode(STATE.mode);
 
   if (VIEWER) {
@@ -4535,8 +6106,37 @@ function wireControls() {
     selectElement(null);
   });
 
-  document.getElementById("btn-section-box").addEventListener("click", () => setSectionPopoverOpen(!STATE.sectionPopOpen));
-  document.getElementById("btn-clip-close").addEventListener("click", () => setSectionPopoverOpen(false));
+  document.getElementById("btn-section-box").addEventListener("click", () => toggleSectionBox());
+  document.getElementById("btn-sec-bx").addEventListener("click", () => cutSectionBoxToSelection());
+  document.getElementById("btn-sec-reset").addEventListener("click", () => resetSectionBox());
+  document.getElementById("btn-sec-off").addEventListener("click", () => toggleSectionBox(false));
+  document.getElementById("btn-measure").addEventListener("click", () => toggleMeasureMode());
+  document.getElementById("btn-measure-clear").addEventListener("click", () => clearMeasurements());
+  document.getElementById("btn-measure-done").addEventListener("click", () => toggleMeasureMode(false));
+  document.getElementById("btn-lens-close").addEventListener("click", () => setLensPopoverOpen(false));
+  document.getElementById("hud-hidden-badge").addEventListener("click", () => unhideAllElements());
+
+  document.querySelectorAll(".model-subtab").forEach((btn) => {
+    btn.addEventListener("click", () => setModelSubTab(btn.dataset.subtab));
+  });
+
+  document.getElementById("lens-rule-select").addEventListener("change", (e) => {
+    STATE.lensRule = e.target.value;
+    rebuildLensMap();
+    if (VIEWER) VIEWER.refreshStyles();
+  });
+  document.getElementById("lens-param-select").addEventListener("change", (e) => {
+    STATE.lensParamKey = e.target.value;
+    rebuildLensMap();
+    if (VIEWER) VIEWER.refreshStyles();
+  });
+
+  window.addEventListener("pointerdown", (e) => {
+    const menu = document.getElementById("ctx-menu");
+    if (menu && menu.classList.contains("open") && !menu.contains(e.target)) {
+      closeContextMenu();
+    }
+  });
 
   document.querySelectorAll("[data-cam]").forEach((btn) => {
     btn.addEventListener("click", () => VIEWER && VIEWER.setPreset(btn.dataset.cam));
@@ -4558,6 +6158,7 @@ function wireControls() {
     const hasVal = searchBox.value.length > 0;
     clearBtn.classList.toggle("visible", hasVal);
     kbdHint.style.display = hasVal ? "none" : "";
+    if (STATE.modelSubTab === "tree") renderHierarchyTree();
     if (VIEWER) VIEWER.refreshVisibility();
   });
   clearBtn.addEventListener("click", () => {
@@ -4565,19 +6166,13 @@ function wireControls() {
     STATE.search = "";
     clearBtn.classList.remove("visible");
     kbdHint.style.display = "";
+    if (STATE.modelSubTab === "tree") renderHierarchyTree();
     if (VIEWER) VIEWER.refreshVisibility();
     searchBox.focus();
   });
 
   document.getElementById("btn-show-all").addEventListener("click", () => {
-    STATE.isolated = false;
-    updateIsolateButtons();
-    STATE.hiddenDisciplines.clear();
-    STATE.hiddenLevels.clear();
-    STATE.hiddenKinds.clear();
-    STATE.hiddenDiffs.clear();
-    renderSidebarTree();
-    if (VIEWER) VIEWER.refreshVisibility();
+    unhideAllElements();
   });
 
   document.getElementById("btn-clear-search").addEventListener("click", () => {
@@ -4585,53 +6180,11 @@ function wireControls() {
     searchBox.value = "";
     clearBtn.classList.remove("visible");
     kbdHint.style.display = "";
-    STATE.isolated = false;
-    updateIsolateButtons();
-    STATE.hiddenDisciplines.clear();
-    STATE.hiddenLevels.clear();
-    STATE.hiddenKinds.clear();
-    STATE.hiddenDiffs.clear();
-    renderSidebarTree();
-    if (VIEWER) VIEWER.refreshVisibility();
+    unhideAllElements();
   });
 
-  // Clipping sliders
-  const clipChk = document.getElementById("clip-enabled");
-  clipChk.addEventListener("change", () => {
-    STATE.clip.enabled = clipChk.checked;
-    updateSectionDockState();
-    if (VIEWER) VIEWER.updateClipping();
-  });
-
-  const clipBindings = [
-    ["xmin", 0, "min"], ["xmax", 0, "max"],
-    ["ymin", 1, "min"], ["ymax", 1, "max"],
-    ["zmin", 2, "min"], ["zmax", 2, "max"],
-  ];
-  for (const [id, axis, bound] of clipBindings) {
-    const inp = document.getElementById(`clip-${id}`);
-    const val = document.getElementById(`clip-${id}-val`);
-    inp.addEventListener("input", () => {
-      const v = Number(inp.value);
-      val.textContent = v.toFixed(2);
-      if (bound === "min") STATE.clip.min[axis] = v;
-      else STATE.clip.max[axis] = v;
-      if (!STATE.clip.enabled) {
-        STATE.clip.enabled = true;
-        clipChk.checked = true;
-        updateSectionDockState();
-      }
-      if (VIEWER) VIEWER.updateClipping();
-    });
-  }
-
-  document.getElementById("btn-clip-reset").addEventListener("click", () => {
-    STATE.clip.enabled = false;
-    clipChk.checked = false;
-    updateSectionDockState();
-    if (STATE.scene && STATE.scene.bbox_m) initSectionSliders(STATE.scene.bbox_m);
-    if (VIEWER) VIEWER.updateClipping();
-  });
+  // Direct 3D Section Box gizmo handles live clipping & rotation in the viewport
+  initSectionGizmoEvents();
 
   // Inspector controls
   document.getElementById("insp-title-btn").addEventListener("click", () => {
@@ -4701,8 +6254,11 @@ function wireControls() {
     }
 
     if (e.key === "Escape") {
+      closeContextMenu();
       if (STATE.cmdOpen) { closeCommandPalette(); return; }
-      if (STATE.sectionPopOpen) { setSectionPopoverOpen(false); return; }
+      if (STATE.measureMode) { toggleMeasureMode(false); return; }
+      if (STATE.lensPopOpen) { setLensPopoverOpen(false); return; }
+      if (STATE.clip.enabled) { toggleSectionBox(false); return; }
       if (STATE.isolated) { toggleIsolate(false); return; }
       if (STATE.selectedClashId || STATE.selectedKey) {
         clearClashSelection(false);
@@ -4727,6 +6283,10 @@ function wireControls() {
     else if (k === "2") setColorMode("annotations");
     else if (k === "3") setColorMode("diff");
     else if (k === "4") setColorMode("level");
+    else if (k === "5") setColorMode("lens");
+    else if (k === "m") toggleMeasureMode();
+    else if (k === "h" && e.shiftKey) unhideAllElements();
+    else if (k === "h" && STATE.selectedKey) { toggleHideElement(STATE.selectedKey); showToast(`Hidden ${STATE.selectedKey}`); }
     else if (k === "c") runClashCheck();
     else if (k === "t") setSidebarOpen(!STATE.sidebarOpen);
     else if (k === "s") setSectionPopoverOpen(!STATE.sectionPopOpen);
@@ -4772,6 +6332,7 @@ async function fetchSceneFromApi(isPoll = false) {
 
 async function main() {
   if (HIDE_UI) document.body.classList.add("bimpipe-hide-ui");
+  initViewCube26();
   wireControls();
   VIEWER = await createViewerEngine();
   if (INITIAL_THEME === "light") toggleTheme(true);

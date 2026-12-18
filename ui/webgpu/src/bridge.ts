@@ -5,7 +5,7 @@
  * cleanly across the package boundary without copying upstream source files.
  */
 
-import { Renderer, type RenderOptions, type ClipBox } from '@ifc-lite/renderer/core';
+import { Renderer, type RenderOptions, type ClipBox, type SectionPlane } from '@ifc-lite/renderer/core';
 import type { MeshData } from '@ifc-lite/geometry';
 
 export interface HostVisualResult {
@@ -14,11 +14,20 @@ export interface HostVisualResult {
   emissive?: [number, number, number] | null;
 }
 
+export interface SnapHitZup {
+  pointZup: [number, number, number];
+  screenX: number;
+  screenY: number;
+  snapType: 'vertex' | 'edge' | 'face';
+  syncKey: string | null;
+}
+
 export interface HostHooks {
   getState: () => {
     mode: string;
     xray: boolean;
     showEdges: boolean;
+    measureMode?: boolean;
     selectedKey: string | null;
     selectedClashId: string | null;
     selectedClashPair: [string, string] | null;
@@ -28,12 +37,23 @@ export interface HostHooks {
       sync_key_b: string;
       bbox_m?: { min: [number, number, number]; max: [number, number, number] };
     }>;
-    clip: { enabled: boolean; min: [number, number, number]; max: [number, number, number] };
+    clip: {
+      enabled: boolean;
+      center?: [number, number, number];
+      half?: [number, number, number];
+      yawDeg?: number;
+      min: [number, number, number];
+      max: [number, number, number];
+    };
   };
   isLightTheme: () => boolean;
   isElementVisible: (el: Record<string, unknown>) => boolean;
   resolveElementVisual: (el: Record<string, unknown>, role: string) => HostVisualResult;
   onSelectElement: (syncKey: string | null) => void;
+  onContextMenu?: (syncKey: string | null, clientX: number, clientY: number, pointZup: [number, number, number] | null) => void;
+  onMeasureHover?: (hit: SnapHitZup | null) => void;
+  onMeasureClick?: (hit: SnapHitZup | null) => void;
+  onAfterRender?: () => void;
   onUpdateViewCube: (
     rx: number, ry: number, rz: number,
     ux: number, uy: number, uz: number,
@@ -75,6 +95,10 @@ function zUpToYUpVec(p: readonly [number, number, number], origin: readonly [num
   const ry = p[1] - origin[1];
   const rz = p[2] - origin[2];
   return { x: rx, y: rz, z: -ry };
+}
+
+function yUpToZUpTuple(p: { x: number; y: number; z: number }, origin: readonly [number, number, number]): [number, number, number] {
+  return [p.x + origin[0], -p.z + origin[1], p.y + origin[2]];
 }
 
 function inferMaterialFinish(ent: BpvEntityMeta, opacity: number): { metallic: number; roughness: number } {
@@ -212,6 +236,8 @@ export class BimpipeWebGPUViewer {
   private ghostAlpha = 0.14;
   private emphasizeOverrides = false;
   private activeClipBox: ClipBox | undefined = undefined;
+  private activeSectionPlane: SectionPlane | undefined = undefined;
+  private activeExtraSectionPlanes: SectionPlane[] | undefined = undefined;
 
   private isInteracting = false;
   private interactTimer: number | null = null;
@@ -291,7 +317,13 @@ export class BimpipeWebGPUViewer {
     });
 
     dom.addEventListener('pointermove', (e) => {
-      if (this.dragMode === 'none' || !this.lastPointer) return;
+      if (this.dragMode === 'none') {
+        if (this.hooks.getState().measureMode && this.hooks.onMeasureHover) {
+          this.hooks.onMeasureHover(this.pickPointSnap(e.clientX, e.clientY));
+        }
+        return;
+      }
+      if (!this.lastPointer) return;
       const dx = e.clientX - this.lastPointer.x;
       const dy = e.clientY - this.lastPointer.y;
       this.lastPointer = { x: e.clientX, y: e.clientY };
@@ -306,20 +338,41 @@ export class BimpipeWebGPUViewer {
 
     dom.addEventListener('pointerup', async (e) => {
       const start = this.pointerStart;
-      const wasLeft = e.button === 0;
+      const btn = e.button;
       this.dragMode = 'none';
       this.pointerStart = null;
       this.lastPointer = null;
       if (dom.hasPointerCapture(e.pointerId)) {
         dom.releasePointerCapture(e.pointerId);
       }
-      if (!wasLeft || !start) return;
+      if (!start) return;
       const dist = Math.hypot(e.clientX - start.x, e.clientY - start.y);
       if (dist > 5) return;
 
       const rect = dom.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
+
+      if (btn === 2) {
+        if (this.hooks.onContextMenu) {
+          const snap = this.pickPointSnap(e.clientX, e.clientY);
+          const hit = await this.renderer.pick(x, y, {
+            hiddenIds: this.hiddenIds.size > 0 ? this.hiddenIds : undefined,
+            isolatedIds: this.isolatedIds,
+          });
+          const sk = hit?.expressId ? (this.idToSyncKey.get(hit.expressId) ?? null) : (snap?.syncKey ?? null);
+          this.hooks.onContextMenu(sk, e.clientX, e.clientY, snap ? snap.pointZup : null);
+        }
+        return;
+      }
+
+      if (btn !== 0) return;
+
+      if (this.hooks.getState().measureMode && this.hooks.onMeasureClick) {
+        this.hooks.onMeasureClick(this.pickPointSnap(e.clientX, e.clientY));
+        return;
+      }
+
       const hit = await this.renderer.pick(x, y, {
         hiddenIds: this.hiddenIds.size > 0 ? this.hiddenIds : undefined,
         isolatedIds: this.isolatedIds,
@@ -346,6 +399,54 @@ export class BimpipeWebGPUViewer {
       },
       { passive: false }
     );
+  }
+
+  pickPointSnap(clientX: number, clientY: number): SnapHitZup | null {
+    if (!this.initialized || !this.renderer.isReady()) return null;
+    const rect = this.canvas.getBoundingClientRect();
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    if (x < 0 || y < 0 || x > rect.width || y > rect.height) return null;
+    try {
+      const res = this.renderer.raycastScene(x, y, {
+        hiddenIds: this.hiddenIds.size > 0 ? this.hiddenIds : undefined,
+        isolatedIds: this.isolatedIds,
+        snapOptions: {
+          snapToVertices: true,
+          snapToEdges: true,
+          snapToFaces: true,
+          screenSnapRadius: 16,
+        },
+      });
+      if (!res) return null;
+      const snap = res.snap;
+      const posY = snap ? snap.position : res.intersection.point;
+      const rawType = snap ? String(snap.type) : 'face';
+      const snapType: 'vertex' | 'edge' | 'face' =
+        rawType === 'vertex' ? 'vertex' : rawType === 'edge' ? 'edge' : 'face';
+      const eid = snap ? snap.expressId : res.intersection.expressId;
+      const proj = this.renderer.getCamera().projectToScreen(posY, rect.width, rect.height);
+      return {
+        pointZup: yUpToZUpTuple(posY, this.originM),
+        screenX: proj ? proj.x : x,
+        screenY: proj ? proj.y : y,
+        snapType,
+        syncKey: this.idToSyncKey.get(eid) ?? null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  projectPointZup(ptZup: readonly [number, number, number]): { x: number; y: number; visible: boolean } {
+    if (!this.initialized) return { x: 0, y: 0, visible: false };
+    const rect = this.canvas.getBoundingClientRect();
+    const posY = zUpToYUpVec(ptZup, this.originM);
+    const p = this.renderer.getCamera().projectToScreen(posY, rect.width, rect.height);
+    if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) {
+      return { x: 0, y: 0, visible: false };
+    }
+    return { x: p.x, y: p.y, visible: true };
   }
 
   private getYBounds(): { min: { x: number; y: number; z: number }; max: { x: number; y: number; z: number } } {
@@ -537,14 +638,113 @@ export class BimpipeWebGPUViewer {
     const clip = this.hooks.getState().clip;
     if (!clip.enabled) {
       this.activeClipBox = undefined;
-    } else {
-      const a = zUpToYUpVec(clip.min, this.originM);
-      const b = zUpToYUpVec(clip.max, this.originM);
+      this.activeSectionPlane = undefined;
+      this.activeExtraSectionPlanes = undefined;
+      this.dirty = true;
+      return;
+    }
+
+    const yawDeg = typeof clip.yawDeg === 'number' ? clip.yawDeg : 0;
+    const hasOriented = Array.isArray(clip.center) && Array.isArray(clip.half);
+
+    // Axis-aligned fast path when yaw == 0 (uses native ClipBox)
+    if (!hasOriented || Math.abs(yawDeg % 360) < 1e-3) {
+      this.activeSectionPlane = undefined;
+      this.activeExtraSectionPlanes = undefined;
+      const minZ = hasOriented
+        ? [clip.center![0] - clip.half![0], clip.center![1] - clip.half![1], clip.center![2] - clip.half![2]] as [number, number, number]
+        : clip.min;
+      const maxZ = hasOriented
+        ? [clip.center![0] + clip.half![0], clip.center![1] + clip.half![1], clip.center![2] + clip.half![2]] as [number, number, number]
+        : clip.max;
+      const a = zUpToYUpVec(minZ, this.originM);
+      const b = zUpToYUpVec(maxZ, this.originM);
       this.activeClipBox = {
         enabled: true,
         min: [Math.min(a.x, b.x), Math.min(a.y, b.y), Math.min(a.z, b.z)],
         max: [Math.max(a.x, b.x), Math.max(a.y, b.y), Math.max(a.z, b.z)],
       };
+      this.dirty = true;
+      return;
+    }
+
+    // Rotated 3D Section Box: 6 arbitrary world-space planes (1 primary + 5 extra)
+    this.activeClipBox = undefined;
+    const c = zUpToYUpVec(clip.center!, this.originM);
+    const [hx, hy, hz] = clip.half!;
+    const rad = (yawDeg * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    // BIM +X rotated by yawDeg around +Z -> (cos, sin, 0)_Z -> (cos, 0, -sin)_Y
+    const u: [number, number, number] = [cos, 0, -sin];
+    // BIM +Y rotated by yawDeg around +Z -> (-sin, cos, 0)_Z -> (-sin, 0, -cos)_Y
+    const w: [number, number, number] = [-sin, 0, -cos];
+    // BIM +Z -> (0, 1, 0)_Y
+    const v: [number, number, number] = [0, 1, 0];
+
+    const dotC = (n: [number, number, number]) => c.x * n[0] + c.y * n[1] + c.z * n[2];
+    const mkPlane = (id: string, n: [number, number, number], h: number): SectionPlane => ({
+      id,
+      axis: 'down',
+      position: 50,
+      enabled: true,
+      flipped: false,
+      showGizmo: false,
+      showCap: true,
+      showOutlines: true,
+      normal: n,
+      distance: dotC(n) + h,
+    });
+
+    this.activeSectionPlane = mkPlane('box_pz', v, hz);
+    this.activeExtraSectionPlanes = [
+      mkPlane('box_nz', [0, -1, 0], hz),
+      mkPlane('box_px', u, hx),
+      mkPlane('box_nx', [-u[0], -u[1], -u[2]], hx),
+      mkPlane('box_py', w, hy),
+      mkPlane('box_ny', [-w[0], -w[1], -w[2]], hy),
+    ];
+    this.dirty = true;
+  }
+
+  orbitBy(dx: number, dy: number): void {
+    if (!this.initialized) return;
+    this.renderer.getCamera().orbit(dx, dy, false);
+    this.markInteracting();
+  }
+
+  setDirection(dirZup: readonly [number, number, number], animate = true): void {
+    const cam = this.renderer.getCamera();
+    const bounds = this.getYBounds();
+    // Convert Z-up direction (dx, dy, dz) -> Y-up direction (dx, dz, -dy)
+    const dyVec = { x: dirZup[0], y: dirZup[2], z: -dirZup[1] };
+    const len = Math.hypot(dyVec.x, dyVec.y, dyVec.z);
+    if (len < 1e-6) return;
+    const cx = (bounds.min.x + bounds.max.x) * 0.5;
+    const cy = (bounds.min.y + bounds.max.y) * 0.5;
+    const cz = (bounds.min.z + bounds.max.z) * 0.5;
+    const diag = Math.max(
+      2.0,
+      Math.hypot(bounds.max.x - bounds.min.x, bounds.max.y - bounds.min.y, bounds.max.z - bounds.min.z)
+    );
+    const d = diag * 1.25;
+    const ux = dyVec.x / len;
+    const uy = dyVec.y / len;
+    const uz = dyVec.z / len;
+    const isPole = Math.abs(uy) > 0.99;
+    const target = { x: cx, y: cy, z: cz };
+    const pos = {
+      x: cx + ux * d,
+      y: cy + uy * d,
+      z: cz + (isPole ? d * 0.002 : uz * d),
+    };
+    const upVec = isPole ? { x: 0, y: 0, z: uy > 0 ? -1 : 1 } : { x: 0, y: 1, z: 0 };
+    if (animate) {
+      void cam.animateToWithUp(pos, target, upVec, 300);
+    } else {
+      cam.setUp(upVec.x, upVec.y, upVec.z);
+      cam.setTarget(target.x, target.y, target.z);
+      cam.setPosition(pos.x, pos.y, pos.z);
     }
     this.dirty = true;
   }
@@ -554,8 +754,39 @@ export class BimpipeWebGPUViewer {
     this.dirty = true;
   }
 
+  private getVisibleYBounds(): { min: { x: number; y: number; z: number }; max: { x: number; y: number; z: number } } {
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    let count = 0;
+    for (const [id, bb] of this.idToEntityBBoxZ.entries()) {
+      if (this.hiddenIds.has(id)) continue;
+      if (this.isolatedIds && !this.isolatedIds.has(id)) continue;
+      const a = zUpToYUpVec(bb.min, this.originM);
+      const b = zUpToYUpVec(bb.max, this.originM);
+      minX = Math.min(minX, a.x, b.x);
+      minY = Math.min(minY, a.y, b.y);
+      minZ = Math.min(minZ, a.z, b.z);
+      maxX = Math.max(maxX, a.x, b.x);
+      maxY = Math.max(maxY, a.y, b.y);
+      maxZ = Math.max(maxZ, a.z, b.z);
+      count++;
+    }
+    if (count === 0) return this.getYBounds();
+    return {
+      min: { x: minX, y: minY, z: minZ },
+      max: { x: maxX, y: maxY, z: maxZ },
+    };
+  }
+
   setPreset(preset: string, animate = true): void {
     const cam = this.renderer.getCamera();
+    if (preset === 'fit') {
+      const vb = this.getVisibleYBounds();
+      void cam.frameBounds(vb.min, vb.max, animate ? 280 : 0, 1.15);
+      this.dirty = true;
+      return;
+    }
+
     const bounds = this.getYBounds();
     const cx = (bounds.min.x + bounds.max.x) * 0.5;
     const cy = (bounds.min.y + bounds.max.y) * 0.5;
@@ -566,7 +797,7 @@ export class BimpipeWebGPUViewer {
     );
     const d = diag * 1.25;
 
-    if (preset === 'iso' || preset === 'fit') {
+    if (preset === 'iso') {
       const target = { x: cx, y: cy, z: cz };
       const pos = { x: cx + d * 0.72, y: cy + d * 0.58, z: cz + d * 0.72 };
       if (animate) {
@@ -673,6 +904,8 @@ export class BimpipeWebGPUViewer {
       ghostAlpha: this.ghostAlpha,
       emphasizeOverrides: this.emphasizeOverrides,
       clipBox: this.activeClipBox,
+      sectionPlane: this.activeSectionPlane,
+      extraSectionPlanes: this.activeExtraSectionPlanes,
       isInteracting: this.isInteracting,
       sunShadows: {
         enabled: true,
@@ -695,6 +928,7 @@ export class BimpipeWebGPUViewer {
     };
     this.renderer.render(opts);
     this.syncViewCube();
+    this.hooks.onAfterRender?.();
   }
 
   private startLoop(): void {

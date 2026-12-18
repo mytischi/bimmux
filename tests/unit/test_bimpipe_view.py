@@ -1312,6 +1312,15 @@ def test_arc60_flat_face_normals_and_shadow_pbr_template() -> None:
     assert "PCFSoftShadowMap" in html_doc
     assert "_fitLightingToBBox" in html_doc
     assert "parseBpv1Buffer" in html_doc
+    # ARC-63: Hierarchy Tree, Context Menu, Parametric Lenses & 3D Magnetic-Snap Measurements
+    assert "model-tree-wrap" in html_doc
+    assert "ctx-menu" in html_doc
+    assert "lens-popover" in html_doc
+    assert "measure-svg" in html_doc
+    assert "renderHierarchyTree" in html_doc
+    assert "openContextMenu" in html_doc
+    assert "renderMeasurementsOverlay" in html_doc
+    assert "rebuildLensMap" in html_doc
 
 
 def test_arc61_binary_scene_endpoint_and_graceful_missing_binary() -> None:
