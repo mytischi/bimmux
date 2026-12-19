@@ -1754,6 +1754,194 @@
         }
       }
     },
+    "parametric_form": {
+      "type": "object",
+      "required": [
+        "id",
+        "kind"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "box_extrusion",
+            "polygon_extrusion"
+          ]
+        },
+        "is_void": {
+          "type": "boolean",
+          "default": false
+        },
+        "cuts_form_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "x0": {
+          "type": [
+            "string",
+            "number"
+          ]
+        },
+        "x1": {
+          "type": [
+            "string",
+            "number"
+          ]
+        },
+        "y0": {
+          "type": [
+            "string",
+            "number"
+          ]
+        },
+        "y1": {
+          "type": [
+            "string",
+            "number"
+          ]
+        },
+        "z0": {
+          "type": [
+            "string",
+            "number"
+          ]
+        },
+        "z1": {
+          "type": [
+            "string",
+            "number"
+          ]
+        },
+        "visible": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "material_param": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "material": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "subcategory": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hide_in_plan_cut": {
+          "type": "boolean"
+        },
+        "fallback_mesh": {
+          "$ref": "#/$defs/inline_mesh"
+        }
+      }
+    },
+    "parametric_symbol_2d": {
+      "type": "object",
+      "required": [
+        "type"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "line",
+            "arc"
+          ]
+        },
+        "x0": {
+          "type": [
+            "string",
+            "number"
+          ]
+        },
+        "y0": {
+          "type": [
+            "string",
+            "number"
+          ]
+        },
+        "x1": {
+          "type": [
+            "string",
+            "number"
+          ]
+        },
+        "y1": {
+          "type": [
+            "string",
+            "number"
+          ]
+        },
+        "cx": {
+          "type": [
+            "string",
+            "number"
+          ]
+        },
+        "cy": {
+          "type": [
+            "string",
+            "number"
+          ]
+        },
+        "radius": {
+          "type": [
+            "string",
+            "number"
+          ]
+        },
+        "start_deg": {
+          "type": "number"
+        },
+        "end_deg": {
+          "type": "number"
+        },
+        "subcategory": {
+          "type": "string"
+        }
+      }
+    },
+    "parametric_family_spec": {
+      "type": "object",
+      "description": "Tier-2 native parametric family geometry specification lowered to Revit ReferencePlanes, Extrusions, Voids, and SymbolicCurves.",
+      "additionalProperties": true,
+      "properties": {
+        "forms": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/parametric_form"
+          }
+        },
+        "symbols_2d": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/parametric_symbol_2d"
+          }
+        },
+        "flex_tolerance_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 5.0
+        }
+      }
+    },
     "family_definition": {
       "type": "object",
       "required": [
@@ -1851,6 +2039,9 @@
           "items": {
             "$ref": "#/$defs/symbolic_curve_2d"
           }
+        },
+        "parametric": {
+          "$ref": "#/$defs/parametric_family_spec"
         },
         "baked": {
           "type": "object",

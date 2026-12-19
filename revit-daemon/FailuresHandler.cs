@@ -12,6 +12,7 @@ namespace Bimmux.RevitDaemon
     {
         private readonly bool _autoResolveErrors;
         public List<Dictionary<string, object>> CapturedWarnings { get; } = new List<Dictionary<string, object>>();
+        public List<Dictionary<string, object>> CapturedErrors { get; } = new List<Dictionary<string, object>>();
 
         public BimmuxFailuresPreprocessor(bool autoResolveErrors = false)
         {
@@ -56,7 +57,7 @@ namespace Bimmux.RevitDaemon
                     }
                 }
 
-                CapturedWarnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                var record = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["source"] = "revit_failure_preprocessor",
                     ["severity"] = severity.ToString().ToLowerInvariant(),
@@ -64,7 +65,10 @@ namespace Bimmux.RevitDaemon
                     ["message"] = fma.GetDescriptionText() ?? string.Empty,
                     ["element_ids"] = failingIds,
                     ["action"] = actionTaken
-                });
+                };
+                CapturedWarnings.Add(record);
+                if (severity != FailureSeverity.Warning)
+                    CapturedErrors.Add(record);
             }
 
             if (hasUnresolvedError)

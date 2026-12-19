@@ -1,0 +1,2148 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using Autodesk.Revit.DB;
+
+namespace Bimmux.RevitDaemon
+{
+    /// <summary>
+    /// Pure-managed formula AST, evaluator, dimensional unit annotator, and Revit formula transpiler
+    /// for BIMCraft -> Revit Tier-2 parametric family compilation (ARC-67).
+    /// Zero RevitAPI references so all methods execute directly in headless xUnit tests.
+    /// </summary>
+    internal static class ParametricFormulaEngine
+    {
+        internal enum CanonicalDatum
+        {
+            None,
+            Zero,
+            NegHalfWidth,
+            PosHalfWidth,
+            NegHalfWallThickness,
+            PosHalfWallThickness
+        }
+
+        internal abstract class ExprNode
+        {
+        }
+
+        internal sealed class NumNode : ExprNode
+        {
+            public double Value { get; }
+            public NumNode(double value) { Value = value; }
+        }
+
+        internal sealed class ParamNode : ExprNode
+        {
+            public string Name { get; }
+            public ParamNode(string name) { Name = name; }
+        }
+
+        internal sealed class UnaryNode : ExprNode
+        {
+            public string Op { get; }
+            public ExprNode Operand { get; }
+            public UnaryNode(string op, ExprNode operand) { Op = op; Operand = operand; }
+        }
+
+        internal sealed class BinaryNode : ExprNode
+        {
+            public string Op { get; }
+            public ExprNode Left { get; }
+            public ExprNode Right { get; }
+            public BinaryNode(string op, ExprNode left, ExprNode right) { Op = op; Left = left; Right = right; }
+        }
+
+        internal sealed class FuncNode : ExprNode
+        {
+            public string Name { get; }
+            public List<ExprNode> Args { get; }
+            public FuncNode(string name, List<ExprNode> args) { Name = name; Args = args; }
+        }
+
+        private enum TokKind
+        {
+            Number,
+            Param,
+            Func,
+            Plus,
+            Minus,
+            Star,
+            Slash,
+            LParen,
+            RParen,
+            Comma,
+            Lt,
+            Le,
+            Gt,
+            Ge,
+            Eq,
+            Ne,
+            Eof
+        }
+
+        private readonly struct Token
+        {
+            public TokKind Kind { get; }
+            public string Text { get; }
+            public double Num { get; }
+            public Token(TokKind kind, string text, double num = 0.0) { Kind = kind; Text = text; Num = num; }
+        }
+
+        private static readonly HashSet<string> KnownFunctions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "min", "max", "abs", "sqrt"
+        };
+
+        internal static string NormalizeExprKey(string expr)
+        {
+            if (string.IsNullOrWhiteSpace(expr))
+                return "0";
+            var sb = new StringBuilder(expr.Length);
+            bool prevSpace = false;
+            foreach (char c in expr.Trim())
+            {
+                if (char.IsWhiteSpace(c))
+                {
+                    if (!prevSpace)
+                    {
+                        sb.Append(' ');
+                        prevSpace = true;
+                    }
+                }
+                else
+                {
+                    sb.Append(c);
+                    prevSpace = false;
+                }
+            }
+            return sb.ToString();
+        }
+
+        internal static CanonicalDatum DetectCanonicalDatum(string expr)
+        {
+            if (string.IsNullOrWhiteSpace(expr))
+                return CanonicalDatum.Zero;
+
+            string compact = StripOuterParens(expr.Trim()).Replace(" ", string.Empty).ToLowerInvariant();
+            if (compact == "0" || compact == "0.0" || compact == "-0" || compact == "-0.0")
+                return CanonicalDatum.Zero;
+            if (compact == "-width/2" || compact == "-(width)/2" || compact == "-(width/2)")
+                return CanonicalDatum.NegHalfWidth;
+            if (compact == "width/2" || compact == "(width)/2")
+                return CanonicalDatum.PosHalfWidth;
+            if (compact == "-wallthickness/2" || compact == "-(wallthickness)/2" || compact == "-(wallthickness/2)")
+                return CanonicalDatum.NegHalfWallThickness;
+            if (compact == "wallthickness/2" || compact == "(wallthickness)/2")
+                return CanonicalDatum.PosHalfWallThickness;
+            return CanonicalDatum.None;
+        }
+
+        private static string StripOuterParens(string s)
+        {
+            while (s.Length >= 2 && s[0] == '(' && s[s.Length - 1] == ')')
+            {
+                int depth = 0;
+                bool wrapsWhole = true;
+                for (int i = 0; i < s.Length; i++)
+                {
+                    if (s[i] == '(') depth++;
+                    else if (s[i] == ')') depth--;
+                    if (depth == 0 && i < s.Length - 1)
+                    {
+                        wrapsWhole = false;
+                        break;
+                    }
+                }
+                if (!wrapsWhole) break;
+                s = s.Substring(1, s.Length - 2).Trim();
+            }
+            return s;
+        }
+
+        internal static ExprNode Parse(string expr, IEnumerable<string> knownParamNames = null)
+        {
+            if (string.IsNullOrWhiteSpace(expr))
+                return new NumNode(0.0);
+
+            var sortedParams = new List<string>();
+            if (knownParamNames != null)
+            {
+                foreach (var p in knownParamNames)
+                {
+                    if (!string.IsNullOrWhiteSpace(p))
+                        sortedParams.Add(p.Trim());
+                }
+            }
+            if (!sortedParams.Any(p => p.Equals("Wall Thickness", StringComparison.OrdinalIgnoreCase)))
+                sortedParams.Add("Wall Thickness");
+            sortedParams = sortedParams
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderByDescending(p => p.Length)
+                .ToList();
+
+            var tokens = Tokenize(expr, sortedParams);
+            int pos = 0;
+            var node = ParseComparison(tokens, ref pos);
+            if (pos >= tokens.Count || tokens[pos].Kind != TokKind.Eof)
+                throw new FormatException($"Unexpected token '{(pos < tokens.Count ? tokens[pos].Text : "")}' in expression '{expr}'.");
+            return node;
+        }
+
+        private static List<Token> Tokenize(string s, List<string> sortedParams)
+        {
+            var tokens = new List<Token>();
+            int i = 0;
+            int n = s.Length;
+
+            while (i < n)
+            {
+                char c = s[i];
+                if (char.IsWhiteSpace(c)) { i++; continue; }
+
+                // Two-character comparison operators
+                if (i + 1 < n)
+                {
+                    string two = s.Substring(i, 2);
+                    if (two == "<=") { tokens.Add(new Token(TokKind.Le, two)); i += 2; continue; }
+                    if (two == ">=") { tokens.Add(new Token(TokKind.Ge, two)); i += 2; continue; }
+                    if (two == "==") { tokens.Add(new Token(TokKind.Eq, two)); i += 2; continue; }
+                    if (two == "!=") { tokens.Add(new Token(TokKind.Ne, two)); i += 2; continue; }
+                }
+
+                // Single-character operators
+                switch (c)
+                {
+                    case '+': tokens.Add(new Token(TokKind.Plus, "+")); i++; continue;
+                    case '-': tokens.Add(new Token(TokKind.Minus, "-")); i++; continue;
+                    case '*': tokens.Add(new Token(TokKind.Star, "*")); i++; continue;
+                    case '/': tokens.Add(new Token(TokKind.Slash, "/")); i++; continue;
+                    case '(': tokens.Add(new Token(TokKind.LParen, "(")); i++; continue;
+                    case ')': tokens.Add(new Token(TokKind.RParen, ")")); i++; continue;
+                    case ',': tokens.Add(new Token(TokKind.Comma, ",")); i++; continue;
+                    case '<': tokens.Add(new Token(TokKind.Lt, "<")); i++; continue;
+                    case '>': tokens.Add(new Token(TokKind.Gt, ">")); i++; continue;
+                    case '=': tokens.Add(new Token(TokKind.Eq, "=")); i++; continue;
+                }
+
+                // Number literal
+                if (char.IsDigit(c) || (c == '.' && i + 1 < n && char.IsDigit(s[i + 1])))
+                {
+                    int start = i;
+                    while (i < n && (char.IsDigit(s[i]) || s[i] == '.')) i++;
+                    string numStr = s.Substring(start, i - start);
+                    if (!double.TryParse(numStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double val))
+                        throw new FormatException($"Invalid number '{numStr}' in expression '{s}'.");
+                    tokens.Add(new Token(TokKind.Number, numStr, val));
+                    continue;
+                }
+
+                // Longest-match known parameter name (handles multi-word names like "Frame Width", "Wall Thickness")
+                string matchedParam = null;
+                foreach (var p in sortedParams)
+                {
+                    if (i + p.Length <= n && string.Compare(s, i, p, 0, p.Length, StringComparison.OrdinalIgnoreCase) == 0)
+                    {
+                        bool boundaryOk = (i + p.Length == n) || !IsIdentChar(s[i + p.Length]);
+                        if (boundaryOk)
+                        {
+                            matchedParam = p;
+                            break;
+                        }
+                    }
+                }
+                if (matchedParam != null)
+                {
+                    tokens.Add(new Token(TokKind.Param, matchedParam));
+                    i += matchedParam.Length;
+                    continue;
+                }
+
+                // Function keyword or uncatalogued identifier
+                if (char.IsLetter(c) || c == '_')
+                {
+                    int start = i;
+                    while (i < n && IsIdentChar(s[i])) i++;
+                    string word = s.Substring(start, i - start);
+                    int look = i;
+                    while (look < n && char.IsWhiteSpace(s[look])) look++;
+                    if (look < n && s[look] == '(' && KnownFunctions.Contains(word))
+                    {
+                        tokens.Add(new Token(TokKind.Func, word.ToLowerInvariant()));
+                    }
+                    else
+                    {
+                        tokens.Add(new Token(TokKind.Param, word));
+                    }
+                    continue;
+                }
+
+                throw new FormatException($"Unexpected character '{c}' at index {i} in expression '{s}'.");
+            }
+
+            tokens.Add(new Token(TokKind.Eof, string.Empty));
+            return tokens;
+        }
+
+        private static bool IsIdentChar(char c) => char.IsLetterOrDigit(c) || c == '_';
+
+        private static ExprNode ParseComparison(List<Token> toks, ref int pos)
+        {
+            var left = ParseAddSub(toks, ref pos);
+            if (pos < toks.Count)
+            {
+                var k = toks[pos].Kind;
+                if (k == TokKind.Lt || k == TokKind.Le || k == TokKind.Gt || k == TokKind.Ge || k == TokKind.Eq || k == TokKind.Ne)
+                {
+                    string op = toks[pos].Text;
+                    pos++;
+                    var right = ParseAddSub(toks, ref pos);
+                    return new BinaryNode(op, left, right);
+                }
+            }
+            return left;
+        }
+
+        private static ExprNode ParseAddSub(List<Token> toks, ref int pos)
+        {
+            var lhs = ParseMulDiv(toks, ref pos);
+            while (pos < toks.Count && (toks[pos].Kind == TokKind.Plus || toks[pos].Kind == TokKind.Minus))
+            {
+                string op = toks[pos].Text;
+                pos++;
+                var rhs = ParseMulDiv(toks, ref pos);
+                lhs = new BinaryNode(op, lhs, rhs);
+            }
+            return lhs;
+        }
+
+        private static ExprNode ParseMulDiv(List<Token> toks, ref int pos)
+        {
+            var lhs = ParseUnary(toks, ref pos);
+            while (pos < toks.Count && (toks[pos].Kind == TokKind.Star || toks[pos].Kind == TokKind.Slash))
+            {
+                string op = toks[pos].Text;
+                pos++;
+                var rhs = ParseUnary(toks, ref pos);
+                lhs = new BinaryNode(op, lhs, rhs);
+            }
+            return lhs;
+        }
+
+        private static ExprNode ParseUnary(List<Token> toks, ref int pos)
+        {
+            if (pos >= toks.Count)
+                throw new FormatException("Unexpected end of expression.");
+
+            var t = toks[pos];
+            if (t.Kind == TokKind.Plus)
+            {
+                pos++;
+                return ParseUnary(toks, ref pos);
+            }
+            if (t.Kind == TokKind.Minus)
+            {
+                pos++;
+                return new UnaryNode("-", ParseUnary(toks, ref pos));
+            }
+            if (t.Kind == TokKind.Number)
+            {
+                pos++;
+                return new NumNode(t.Num);
+            }
+            if (t.Kind == TokKind.Param)
+            {
+                pos++;
+                return new ParamNode(t.Text);
+            }
+            if (t.Kind == TokKind.Func)
+            {
+                string fn = t.Text;
+                pos++;
+                if (pos >= toks.Count || toks[pos].Kind != TokKind.LParen)
+                    throw new FormatException($"Expected '(' after function '{fn}'.");
+                pos++;
+                var args = new List<ExprNode>();
+                if (pos < toks.Count && toks[pos].Kind != TokKind.RParen)
+                {
+                    args.Add(ParseComparison(toks, ref pos));
+                    while (pos < toks.Count && toks[pos].Kind == TokKind.Comma)
+                    {
+                        pos++;
+                        args.Add(ParseComparison(toks, ref pos));
+                    }
+                }
+                if (pos >= toks.Count || toks[pos].Kind != TokKind.RParen)
+                    throw new FormatException($"Expected ')' closing function '{fn}'.");
+                pos++;
+                return new FuncNode(fn, args);
+            }
+            if (t.Kind == TokKind.LParen)
+            {
+                pos++;
+                var inner = ParseComparison(toks, ref pos);
+                if (pos >= toks.Count || toks[pos].Kind != TokKind.RParen)
+                    throw new FormatException("Unclosed '(' in expression.");
+                pos++;
+                return inner;
+            }
+
+            throw new FormatException($"Unexpected token '{t.Text}' in expression.");
+        }
+
+        internal static bool IsConstant(ExprNode node, out double value)
+        {
+            if (node is NumNode nn) { value = nn.Value; return true; }
+            if (node is UnaryNode un && un.Op == "-" && IsConstant(un.Operand, out double iv)) { value = -iv; return true; }
+            if (node is BinaryNode bn && IsConstant(bn.Left, out double l) && IsConstant(bn.Right, out double r))
+            {
+                switch (bn.Op)
+                {
+                    case "+": value = l + r; return true;
+                    case "-": value = l - r; return true;
+                    case "*": value = l * r; return true;
+                    case "/" when Math.Abs(r) > 1e-12: value = l / r; return true;
+                }
+            }
+            value = 0.0;
+            return false;
+        }
+
+        internal static string TryGetSingleParamName(ExprNode node)
+        {
+            return node is ParamNode pn ? pn.Name : null;
+        }
+
+        internal static double Evaluate(ExprNode node, IReadOnlyDictionary<string, double> vars)
+        {
+            if (node is NumNode nn) return nn.Value;
+            if (node is ParamNode pn)
+            {
+                if (vars != null && vars.TryGetValue(pn.Name, out double v))
+                    return v;
+                if (vars != null)
+                {
+                    foreach (var kv in vars)
+                    {
+                        if (string.Equals(kv.Key, pn.Name, StringComparison.OrdinalIgnoreCase))
+                            return kv.Value;
+                    }
+                }
+                throw new KeyNotFoundException($"Undefined parameter '{pn.Name}' during expression evaluation.");
+            }
+            if (node is UnaryNode un)
+            {
+                double val = Evaluate(un.Operand, vars);
+                return un.Op == "-" ? -val : val;
+            }
+            if (node is BinaryNode bn)
+            {
+                double l = Evaluate(bn.Left, vars);
+                double r = Evaluate(bn.Right, vars);
+                switch (bn.Op)
+                {
+                    case "+": return l + r;
+                    case "-": return l - r;
+                    case "*": return l * r;
+                    case "/":
+                        if (Math.Abs(r) < 1e-12) throw new DivideByZeroException("Division by zero in family expression.");
+                        return l / r;
+                    case "<": return l < r ? 1.0 : 0.0;
+                    case "<=": return l <= r ? 1.0 : 0.0;
+                    case ">": return l > r ? 1.0 : 0.0;
+                    case ">=": return l >= r ? 1.0 : 0.0;
+                    case "==":
+                    case "=": return Math.Abs(l - r) < 1e-6 ? 1.0 : 0.0;
+                    case "!=": return Math.Abs(l - r) >= 1e-6 ? 1.0 : 0.0;
+                }
+            }
+            if (node is FuncNode fn)
+            {
+                switch (fn.Name)
+                {
+                    case "abs": return Math.Abs(Evaluate(fn.Args[0], vars));
+                    case "sqrt": return Math.Sqrt(Math.Max(0.0, Evaluate(fn.Args[0], vars)));
+                    case "min": return Math.Min(Evaluate(fn.Args[0], vars), Evaluate(fn.Args[1], vars));
+                    case "max": return Math.Max(Evaluate(fn.Args[0], vars), Evaluate(fn.Args[1], vars));
+                }
+            }
+            throw new InvalidOperationException("Unsupported AST node.");
+        }
+
+        internal static bool EvaluateBool(ExprNode node, IReadOnlyDictionary<string, double> vars)
+        {
+            return Math.Abs(Evaluate(node, vars)) > 1e-9;
+        }
+
+        internal static string FormatMmLiteral(double mm)
+        {
+            // Bare numeric length literals are interpreted by Revit FamilyManager.SetFormula
+            // in the family document's display length unit (enforced to UnitTypeId.Millimeters),
+            // making formulas 100% locale-independent across EN ("mm"), RU ("мм"), DE, ZH, JP, etc.
+            return FormatScalarLiteral(mm);
+        }
+
+        internal static string FormatScalarLiteral(double val)
+        {
+            if (Math.Abs(val - Math.Round(val)) < 1e-6)
+                return ((long)Math.Round(val)).ToString(CultureInfo.InvariantCulture);
+            return val.ToString("0.######", CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>
+        /// Transpiles a parsed BIMCraft expression into valid Autodesk Revit Family Formula syntax:
+        /// - Substitutes localized built-in Revit parameter names (e.g. Width -> Ширина, Wall Thickness -> _bm_wt).
+        /// - Annotates bare length literals with ` mm` while keeping dimensionless factors/divisors unitless.
+        /// - Rewrites `min(a,b)` / `max(a,b)` into Revit `if(...)` expressions.
+        /// - Rewrites `<=`, `>=`, `==`, `!=` into Revit-legal `not(a > b)`, `not(a < b)`, `a = b`, `not(a = b)`.
+        /// </summary>
+        internal static string TranspileToRevitFormula(
+            ExprNode node,
+            IReadOnlyDictionary<string, string> paramNameMap,
+            IReadOnlyDictionary<string, bool> paramIsLength,
+            bool expectLength,
+            out bool usesWallThickness)
+        {
+            usesWallThickness = false;
+            return EmitNode(node, paramNameMap, paramIsLength, expectLength, ref usesWallThickness);
+        }
+
+        private static bool InferIsLength(ExprNode node, IReadOnlyDictionary<string, bool> paramIsLength)
+        {
+            if (node is NumNode) return false;
+            if (node is ParamNode pn)
+            {
+                if (pn.Name.Equals("Wall Thickness", StringComparison.OrdinalIgnoreCase))
+                    return true;
+                if (paramIsLength != null)
+                {
+                    if (paramIsLength.TryGetValue(pn.Name, out bool isLen))
+                        return isLen;
+                    foreach (var kv in paramIsLength)
+                    {
+                        if (string.Equals(kv.Key, pn.Name, StringComparison.OrdinalIgnoreCase))
+                            return kv.Value;
+                    }
+                }
+                return true; // Default BIMCraft parameter spec is Length
+            }
+            if (node is UnaryNode un) return InferIsLength(un.Operand, paramIsLength);
+            if (node is FuncNode fn)
+            {
+                if (fn.Name == "min" || fn.Name == "max" || fn.Name == "abs")
+                    return fn.Args.Any(a => InferIsLength(a, paramIsLength));
+                return false;
+            }
+            if (node is BinaryNode bn)
+            {
+                bool l = InferIsLength(bn.Left, paramIsLength);
+                bool r = InferIsLength(bn.Right, paramIsLength);
+                if (bn.Op == "+" || bn.Op == "-") return l || r;
+                if (bn.Op == "*") return l ^ r;
+                if (bn.Op == "/") return l && !r;
+                return false;
+            }
+            return false;
+        }
+
+        private static string EmitNode(
+            ExprNode node,
+            IReadOnlyDictionary<string, string> paramNameMap,
+            IReadOnlyDictionary<string, bool> paramIsLength,
+            bool expectLength,
+            ref bool usesWallThickness)
+        {
+            if (node is NumNode nn)
+                return expectLength ? FormatMmLiteral(nn.Value) : FormatScalarLiteral(nn.Value);
+
+            if (node is ParamNode pn)
+            {
+                if (pn.Name.Equals("Wall Thickness", StringComparison.OrdinalIgnoreCase))
+                    usesWallThickness = true;
+                if (paramNameMap != null)
+                {
+                    if (paramNameMap.TryGetValue(pn.Name, out string mapped))
+                        return mapped;
+                    foreach (var kv in paramNameMap)
+                    {
+                        if (string.Equals(kv.Key, pn.Name, StringComparison.OrdinalIgnoreCase))
+                            return kv.Value;
+                    }
+                }
+                return pn.Name;
+            }
+
+            if (node is UnaryNode un)
+            {
+                string inner = EmitNode(un.Operand, paramNameMap, paramIsLength, expectLength, ref usesWallThickness);
+                if (un.Operand is BinaryNode)
+                    return $"{un.Op}({inner})";
+                return $"{un.Op}{inner}";
+            }
+
+            if (node is FuncNode fn)
+            {
+                if (fn.Name == "min" && fn.Args.Count == 2)
+                {
+                    bool argLen = expectLength || InferIsLength(fn.Args[0], paramIsLength) || InferIsLength(fn.Args[1], paramIsLength);
+                    string a = EmitNode(fn.Args[0], paramNameMap, paramIsLength, argLen, ref usesWallThickness);
+                    string b = EmitNode(fn.Args[1], paramNameMap, paramIsLength, argLen, ref usesWallThickness);
+                    return $"if(({a}) < ({b}), {a}, {b})";
+                }
+                if (fn.Name == "max" && fn.Args.Count == 2)
+                {
+                    bool argLen = expectLength || InferIsLength(fn.Args[0], paramIsLength) || InferIsLength(fn.Args[1], paramIsLength);
+                    string a = EmitNode(fn.Args[0], paramNameMap, paramIsLength, argLen, ref usesWallThickness);
+                    string b = EmitNode(fn.Args[1], paramNameMap, paramIsLength, argLen, ref usesWallThickness);
+                    return $"if(({a}) > ({b}), {a}, {b})";
+                }
+                if ((fn.Name == "abs" || fn.Name == "sqrt") && fn.Args.Count == 1)
+                {
+                    bool argLen = fn.Name == "abs" && (expectLength || InferIsLength(fn.Args[0], paramIsLength));
+                    string a = EmitNode(fn.Args[0], paramNameMap, paramIsLength, argLen, ref usesWallThickness);
+                    return $"{fn.Name}({a})";
+                }
+                throw new NotSupportedException($"Unsupported Revit formula function '{fn.Name}'.");
+            }
+
+            if (node is BinaryNode bn)
+            {
+                if (bn.Op == "<" || bn.Op == "<=" || bn.Op == ">" || bn.Op == ">=" || bn.Op == "==" || bn.Op == "=" || bn.Op == "!=")
+                {
+                    bool cmpLen = InferIsLength(bn.Left, paramIsLength) || InferIsLength(bn.Right, paramIsLength);
+                    string l = EmitNode(bn.Left, paramNameMap, paramIsLength, cmpLen, ref usesWallThickness);
+                    string r = EmitNode(bn.Right, paramNameMap, paramIsLength, cmpLen, ref usesWallThickness);
+                    switch (bn.Op)
+                    {
+                        case "<": return $"({l}) < ({r})";
+                        case ">": return $"({l}) > ({r})";
+                        case "<=": return $"not(({l}) > ({r}))";
+                        case ">=": return $"not(({l}) < ({r}))";
+                        case "==":
+                        case "=": return $"({l}) = ({r})";
+                        case "!=": return $"not(({l}) = ({r}))";
+                    }
+                }
+
+                if (bn.Op == "+" || bn.Op == "-")
+                {
+                    bool sideLen = expectLength || InferIsLength(bn.Left, paramIsLength) || InferIsLength(bn.Right, paramIsLength);
+                    string l = EmitNode(bn.Left, paramNameMap, paramIsLength, sideLen, ref usesWallThickness);
+                    string r = EmitNode(bn.Right, paramNameMap, paramIsLength, sideLen, ref usesWallThickness);
+                    if (bn.Op == "-" && bn.Right is BinaryNode rbn && (rbn.Op == "+" || rbn.Op == "-"))
+                        return $"({l}) - ({r})";
+                    return $"({l} {bn.Op} {r})";
+                }
+
+                if (bn.Op == "*")
+                {
+                    bool lLen = InferIsLength(bn.Left, paramIsLength);
+                    bool rLen = InferIsLength(bn.Right, paramIsLength);
+                    bool emitLeftLen = lLen || (expectLength && !rLen && !(bn.Left is NumNode));
+                    bool emitRightLen = rLen || (expectLength && !emitLeftLen);
+                    string l = EmitNode(bn.Left, paramNameMap, paramIsLength, emitLeftLen, ref usesWallThickness);
+                    string r = EmitNode(bn.Right, paramNameMap, paramIsLength, emitRightLen, ref usesWallThickness);
+                    return $"({l} * {r})";
+                }
+
+                if (bn.Op == "/")
+                {
+                    bool lLen = InferIsLength(bn.Left, paramIsLength);
+                    bool rLen = InferIsLength(bn.Right, paramIsLength);
+                    bool emitLeftLen = lLen || expectLength;
+                    bool emitRightLen = rLen && !expectLength;
+                    string l = EmitNode(bn.Left, paramNameMap, paramIsLength, emitLeftLen, ref usesWallThickness);
+                    string r = EmitNode(bn.Right, paramNameMap, paramIsLength, emitRightLen, ref usesWallThickness);
+                    return $"({l} / {r})";
+                }
+            }
+
+            throw new InvalidOperationException("Unsupported AST node during Revit formula emission.");
+        }
+    }
+
+    internal static partial class BimBuilder
+    {
+        private const double Tier2AnchorOffsetMm = 5000.0;
+        private const double Tier2MmToFt = 1.0 / 304.8;
+        private const double Tier2FtToMm = 304.8;
+
+        /// <summary>
+        /// Compiles a Tier-2 native parametric .rfa family from `def["parametric"]`:
+        /// - Geometric (locale-independent) template datum discovery &amp; trim cleanup
+        /// - Deduplicated star-topology ReferencePlanes anchored at -5000 mm (never flips sign or chains)
+        /// - Native Extrusions + Void cuts + Z parameter associations + Material &amp; Subcategory binding
+        /// - Conditional Yes/No visibility formulas + ARC-66 cut-plane visibility rules
+        /// - Flexing 2D SymbolicCurves aligned to lowered ReferencePlanes
+        /// - Per-form SubTransaction fallback to FreeFormElement if any single form fails
+        /// - Strict multi-type + wall-thickness (120/250/400 mm) Flex Gate before saving to rfa-cache
+        /// Returns saved cachePath on PASS, or null (with structured failure reason) to trigger Tier-3 fallback.
+        /// </summary>
+        private static string CompileTier2FamilyRfa(
+            BimBuildContext b,
+            Dictionary<string, object> def,
+            string famName,
+            string category,
+            string hosting,
+            string cachePath,
+            out Dictionary<string, object> report)
+        {
+            report = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["attempted"] = true,
+                ["passed"] = false
+            };
+
+            var paramSpec = JsonCodec.GetObject(def, "parametric");
+            if (paramSpec == null)
+            {
+                report["reason"] = "no_parametric_spec";
+                return null;
+            }
+
+            var formDefs = new List<Dictionary<string, object>>();
+            if (paramSpec.TryGetValue("forms", out var fObj) && fObj is IList<object> fList)
+                formDefs.AddRange(fList.OfType<Dictionary<string, object>>());
+            if (formDefs.Count == 0)
+            {
+                report["reason"] = "no_parametric_forms";
+                return null;
+            }
+
+            string key = JsonCodec.GetString(def, "key", famName) ?? famName;
+            bool isWallOpening =
+                hosting.Equals("wall_opening", StringComparison.OrdinalIgnoreCase) ||
+                category.Equals("OST_Doors", StringComparison.OrdinalIgnoreCase) ||
+                category.Equals("OST_Windows", StringComparison.OrdinalIgnoreCase);
+            bool isWindow = category.Equals("OST_Windows", StringComparison.OrdinalIgnoreCase);
+            bool isDoor = category.Equals("OST_Doors", StringComparison.OrdinalIgnoreCase);
+
+            // Doors/Windows require dedicated wall-opening .rft; non-wall-opening categories use clean Generic Model.rft
+            // + OwnerFamily.FamilyCategory so hidden Casework/Furniture template constraints never interfere.
+            string rftPath = isWallOpening
+                ? ResolveFamilyTemplatePathForDef(b, def, category, hosting)
+                : ResolveFamilyTemplatePath(JsonCodec.GetString(def, "template_path", string.Empty), b.Doc);
+            if (string.IsNullOrEmpty(rftPath) || !File.Exists(rftPath))
+                rftPath = ResolveFamilyTemplatePathForDef(b, def, category, hosting);
+            if (string.IsNullOrEmpty(rftPath) || !File.Exists(rftPath))
+            {
+                report["reason"] = "missing_rft_template";
+                return null;
+            }
+
+            string cacheDir = Path.GetDirectoryName(cachePath);
+            if (!string.IsNullOrEmpty(cacheDir))
+                Directory.CreateDirectory(cacheDir);
+
+            // Scan SharedParameterElements in host document once to preserve exact studio/AGR GUIDs
+            var docSharedNames = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase);
+            foreach (SharedParameterElement spe in new FilteredElementCollector(b.Doc).OfClass(typeof(SharedParameterElement)))
+            {
+                try
+                {
+                    var guid = spe.GuidValue;
+                    var pName = spe.GetDefinition()?.Name;
+                    if (guid != Guid.Empty && !string.IsNullOrWhiteSpace(pName) && !docSharedNames.ContainsKey(pName))
+                        docSharedNames[pName] = guid;
+                }
+                catch { }
+            }
+
+            double flexTolMm = GetDouble(paramSpec, "flex_tolerance_mm", 5.0);
+            if (flexTolMm < 1.0) flexTolMm = 5.0;
+
+            var famDoc = b.Doc.Application.NewFamilyDocument(rftPath);
+            try
+            {
+                var famMgr = famDoc.FamilyManager;
+
+                // Discover views, level, dummy host wall, and core planes purely geometrically (zero localized strings)
+                var planView = new FilteredElementCollector(famDoc)
+                    .OfClass(typeof(View))
+                    .Cast<View>()
+                    .FirstOrDefault(v => !v.IsTemplate && v.ViewType == ViewType.FloorPlan);
+                var refLevel = new FilteredElementCollector(famDoc)
+                    .OfClass(typeof(Level))
+                    .Cast<Level>()
+                    .OrderBy(l => Math.Abs(l.Elevation))
+                    .FirstOrDefault();
+                if (planView == null || refLevel == null)
+                {
+                    report["reason"] = "template_missing_plan_or_level";
+                    return null;
+                }
+
+                var dummyWall = new FilteredElementCollector(famDoc).OfClass(typeof(Wall)).Cast<Wall>().FirstOrDefault();
+                double dummyWallWidthMm = dummyWall != null ? dummyWall.Width * Tier2FtToMm : 200.0;
+                double halfWallFt = dummyWall != null ? dummyWall.Width * 0.5 : 100.0 * Tier2MmToFt;
+
+                var allTemplatePlanes = new FilteredElementCollector(famDoc)
+                    .OfClass(typeof(ReferencePlane))
+                    .Cast<ReferencePlane>()
+                    .ToList();
+
+                ReferencePlane FindTemplatePlane(Func<ReferencePlane, bool> pred)
+                {
+                    foreach (var rp in allTemplatePlanes)
+                    {
+                        try { if (pred(rp)) return rp; } catch { }
+                    }
+                    return null;
+                }
+
+                var rpCenterLR = FindTemplatePlane(rp => Math.Abs(rp.GetPlane().Normal.X) > 0.99 && Math.Abs(rp.GetPlane().Origin.X) < 1e-4);
+                var rpCenterFB = FindTemplatePlane(rp => Math.Abs(rp.GetPlane().Normal.Y) > 0.99 && Math.Abs(rp.GetPlane().Origin.Y) < 1e-4);
+                var rpLeft     = FindTemplatePlane(rp => Math.Abs(rp.GetPlane().Normal.X) > 0.99 && rp.GetPlane().Origin.X < -0.1);
+                var rpRight    = FindTemplatePlane(rp => Math.Abs(rp.GetPlane().Normal.X) > 0.99 && rp.GetPlane().Origin.X > 0.1);
+                var rpExtWall  = dummyWall != null
+                    ? FindTemplatePlane(rp => Math.Abs(rp.GetPlane().Normal.Y) > 0.99 && Math.Abs(rp.GetPlane().Origin.Y - halfWallFt) < 5.0 * Tier2MmToFt)
+                    : null;
+                var rpIntWall  = dummyWall != null
+                    ? FindTemplatePlane(rp => Math.Abs(rp.GetPlane().Normal.Y) > 0.99 && Math.Abs(rp.GetPlane().Origin.Y + halfWallFt) < 5.0 * Tier2MmToFt)
+                    : null;
+                var rpSill = isWindow
+                    ? FindTemplatePlane(rp => Math.Abs(rp.GetPlane().Normal.Z) > 0.99 && rp.GetPlane().Origin.Z > 100.0 * Tier2MmToFt && rp.GetPlane().Origin.Z < 1500.0 * Tier2MmToFt)
+                    : null;
+
+                if (rpCenterLR == null || rpCenterFB == null)
+                {
+                    report["reason"] = "template_missing_center_planes";
+                    return null;
+                }
+
+                // Discover built-in Width / Height / Window Default Sill Height parameters (locale-independent!)
+                FamilyParameter pBuiltInWidth = isWallOpening
+                    ? (famMgr.get_Parameter(BuiltInParameter.DOOR_WIDTH) ?? famMgr.get_Parameter(BuiltInParameter.FAMILY_WIDTH_PARAM))
+                    : null;
+                FamilyParameter pBuiltInHeight = isWallOpening
+                    ? (famMgr.get_Parameter(BuiltInParameter.DOOR_HEIGHT) ?? famMgr.get_Parameter(BuiltInParameter.FAMILY_HEIGHT_PARAM) ?? famMgr.get_Parameter(BuiltInParameter.FURNITURE_HEIGHT))
+                    : null;
+
+                FamilyParameter pBuiltInSill = null;
+                if (isWindow)
+                {
+                    // Match the Dimension labeling rpSill (e.g. "Default Sill Height" / "Высота подоконника по умолчанию")
+                    if (rpSill != null)
+                    {
+                        foreach (Dimension dim in new FilteredElementCollector(famDoc).OfClass(typeof(Dimension)).Cast<Dimension>())
+                        {
+                            try
+                            {
+                                if (dim.FamilyLabel != null && dim.Value.HasValue &&
+                                    Math.Abs(dim.Value.Value - rpSill.GetPlane().Origin.Z) < 5.0 * Tier2MmToFt)
+                                {
+                                    pBuiltInSill = dim.FamilyLabel;
+                                    break;
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                    if (pBuiltInSill == null)
+                    {
+                        foreach (FamilyParameter fp in famMgr.Parameters)
+                        {
+                            string n = fp?.Definition?.Name ?? string.Empty;
+                            if (fp.StorageType == StorageType.Double &&
+                                (n.IndexOf("Sill", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 n.IndexOf("подоконник", StringComparison.OrdinalIgnoreCase) >= 0))
+                            {
+                                pBuiltInSill = fp;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // Parse IR parameter definitions & default numeric variables (mm)
+                var paramDefs = new List<Dictionary<string, object>>();
+                if (def.TryGetValue("parameters", out var pObj) && pObj is IList<object> pList)
+                    paramDefs.AddRange(pList.OfType<Dictionary<string, object>>());
+
+                var defaultVarsMm = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["Wall Thickness"] = dummyWallWidthMm
+                };
+                var paramIsLength = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["Wall Thickness"] = true
+                };
+                foreach (var pd in paramDefs)
+                {
+                    string pn = JsonCodec.GetString(pd, "name")?.Trim();
+                    if (string.IsNullOrEmpty(pn)) continue;
+                    string spec = (JsonCodec.GetString(pd, "spec", "length") ?? "length").Trim().ToLowerInvariant();
+                    paramIsLength[pn] = (spec == "length");
+                    if (pd.TryGetValue("default", out var defVal) && TryExtractNumericMm(defVal, out double mm))
+                        defaultVarsMm[pn] = mm;
+                }
+
+                var typeDefs = new List<Dictionary<string, object>>();
+                if (def.TryGetValue("types", out var tObj) && tObj is IList<object> tList)
+                    typeDefs.AddRange(tList.OfType<Dictionary<string, object>>());
+                if (typeDefs.Count == 0)
+                {
+                    typeDefs.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["key"] = famName,
+                        ["name"] = famName,
+                        ["values"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                    });
+                }
+
+                // Choose initial build type: prefer the type whose Width matches defaultVarsMm["Width"] (or first type)
+                var firstTypeDef = typeDefs[0];
+                if (defaultVarsMm.TryGetValue("Width", out double defW))
+                {
+                    var matching = typeDefs.FirstOrDefault(td =>
+                    {
+                        var v = JsonCodec.GetObject(td, "values");
+                        return v != null && v.TryGetValue("Width", out var wObj) && TryExtractNumericMm(wObj, out double tw) && Math.Abs(tw - defW) < 1.0;
+                    });
+                    if (matching != null)
+                        firstTypeDef = matching;
+                }
+
+                // Compute buildVarsMm = defaultVarsMm overlaid with firstTypeDef["values"]
+                var buildVarsMm = new Dictionary<string, double>(defaultVarsMm, StringComparer.OrdinalIgnoreCase);
+                var firstTypeVals = JsonCodec.GetObject(firstTypeDef, "values");
+                if (firstTypeVals != null)
+                {
+                    foreach (var kv in firstTypeVals)
+                    {
+                        if (TryExtractNumericMm(kv.Value, out double mm))
+                            buildVarsMm[kv.Key] = mm;
+                    }
+                }
+
+                // Resolve subcategories for Doors / Windows
+                Category subFrame = null, subPanel = null, subGlass = null, subPlanSwing = null;
+                if (isDoor || isWindow)
+                {
+                    var catObj = famDoc.Settings.Categories.get_Item(isDoor ? BuiltInCategory.OST_Doors : BuiltInCategory.OST_Windows);
+                    if (catObj != null)
+                    {
+                        foreach (Category sc in catObj.SubCategories)
+                        {
+                            long sid = sc.Id.Value;
+                            if (sid == (long)BuiltInCategory.OST_DoorsFrameMullionProjection || sid == (long)BuiltInCategory.OST_WindowsFrameMullionProjection)
+                                subFrame = sc;
+                            else if (sid == (long)BuiltInCategory.OST_DoorsPanelProjection)
+                                subPanel = sc;
+                            else if (sid == (long)BuiltInCategory.OST_DoorsGlassProjection || sid == (long)BuiltInCategory.OST_WindowsGlassProjection)
+                                subGlass = sc;
+                            else if (sc.Name.IndexOf("Swing", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                     sc.Name.IndexOf("Поворот плана", StringComparison.OrdinalIgnoreCase) >= 0)
+                                subPlanSwing = sc;
+                        }
+                    }
+                }
+
+                var paramSyms = new List<Dictionary<string, object>>();
+                if (paramSpec.TryGetValue("symbols_2d", out var psObj) && psObj is IList<object> psList)
+                    paramSyms.AddRange(psList.OfType<Dictionary<string, object>>());
+                bool has2DSymbols = paramSyms.Count > 0;
+
+                int compiledParametricForms = 0;
+                int fallbackBakedForms = 0;
+                int compiledSymbols = 0;
+                var buildPrep = new BimmuxFailuresPreprocessor(autoResolveErrors: false);
+
+                // ------------------------------------------------------------------
+                // Transaction 1: Build parametric ReferencePlanes, Extrusions, Voids,
+                //                SymbolicCurves, and all FamilyTypes
+                // ------------------------------------------------------------------
+                using (var ftx = new Transaction(famDoc, "bimmux: compile Tier 2 parametric family " + famName))
+                {
+                    var fopts = ftx.GetFailureHandlingOptions();
+                    fopts.SetFailuresPreprocessor(buildPrep);
+                    fopts.SetClearAfterRollback(true);
+                    ftx.SetFailureHandlingOptions(fopts);
+                    ftx.Start();
+
+                    // Enforce millimeters display unit so bare numeric formula literals are 100% locale-independent (EN/RU/DE/JP/ZH)
+                    try
+                    {
+                        var units = famDoc.GetUnits();
+                        var lenFmt = units.GetFormatOptions(SpecTypeId.Length);
+                        if (lenFmt.GetUnitTypeId() != UnitTypeId.Millimeters)
+                        {
+                            lenFmt.SetUnitTypeId(UnitTypeId.Millimeters);
+                            units.SetFormatOptions(SpecTypeId.Length, lenFmt);
+                            famDoc.SetUnits(units);
+                        }
+                    }
+                    catch { }
+
+                    // 1a. Set category on clean Generic Model template for non-wall-opening categories
+                    if (!isWallOpening && Enum.TryParse<BuiltInCategory>(category, true, out var targetBic) &&
+                        targetBic != BuiltInCategory.OST_GenericModel &&
+                        targetBic != BuiltInCategory.OST_Doors &&
+                        targetBic != BuiltInCategory.OST_Windows)
+                    {
+                        try
+                        {
+                            var targetCat = famDoc.Settings.Categories.get_Item(targetBic);
+                            if (targetCat != null && famDoc.OwnerFamily != null && famDoc.OwnerFamily.FamilyCategory?.Id != targetCat.Id)
+                                famDoc.OwnerFamily.FamilyCategory = targetCat;
+                        }
+                        catch { }
+                    }
+
+                    // 1b. Strip pre-existing template trim extrusions (keep Opening, dummy Wall, core ReferencePlanes)
+                    var oldForms = new FilteredElementCollector(famDoc).OfClass(typeof(GenericForm)).Cast<GenericForm>().Select(g => g.Id).ToList();
+                    if (oldForms.Count > 0)
+                        famDoc.Delete(oldForms);
+
+                    // 1c. Create/rename initial type (avoiding ghost blank " " type in Door/Window .rft)
+                    string firstTypeName = JsonCodec.GetString(firstTypeDef, "name")?.Trim();
+                    if (string.IsNullOrEmpty(firstTypeName)) firstTypeName = famName;
+                    if (famMgr.CurrentType == null)
+                        famMgr.NewType(firstTypeName);
+                    else if (famMgr.Types.Size == 1 && string.IsNullOrWhiteSpace(famMgr.CurrentType.Name))
+                        famMgr.RenameCurrentType(firstTypeName);
+                    else
+                    {
+                        FamilyType foundFirst = null;
+                        foreach (FamilyType ft in famMgr.Types)
+                            if (string.Equals(ft.Name, firstTypeName, StringComparison.OrdinalIgnoreCase)) { foundFirst = ft; break; }
+                        famMgr.CurrentType = foundFirst ?? famMgr.NewType(firstTypeName);
+                    }
+
+                    // 1d. Bind parameters (aliasing Width/Height/Sill Height to built-in template params on Doors/Windows!)
+                    var aliasDefs = new List<Dictionary<string, object>>();
+                    var paramMap = new Dictionary<string, FamilyParameter>(StringComparer.OrdinalIgnoreCase);
+                    var revitNameMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+                    if (pBuiltInWidth != null)
+                    {
+                        paramMap["Width"] = pBuiltInWidth;
+                        revitNameMap["Width"] = pBuiltInWidth.Definition.Name;
+                    }
+                    if (pBuiltInHeight != null)
+                    {
+                        paramMap["Height"] = pBuiltInHeight;
+                        revitNameMap["Height"] = pBuiltInHeight.Definition.Name;
+                    }
+                    if (pBuiltInSill != null)
+                    {
+                        paramMap["Sill Height"] = pBuiltInSill;
+                        revitNameMap["Sill Height"] = pBuiltInSill.Definition.Name;
+                    }
+
+                    foreach (var pd in paramDefs)
+                    {
+                        string pn = JsonCodec.GetString(pd, "name")?.Trim();
+                        if (string.IsNullOrEmpty(pn)) continue;
+                        if (paramMap.ContainsKey(pn)) continue; // Already aliased to built-in template param
+                        aliasDefs.Add(pd);
+                    }
+
+                    var boundCustom = BindFamilyParametersSafe(b, famDoc, famMgr, aliasDefs, docSharedNames, key);
+                    foreach (var kv in boundCustom)
+                    {
+                        if (!paramMap.ContainsKey(kv.Key))
+                            paramMap[kv.Key] = kv.Value;
+                        if (!revitNameMap.ContainsKey(kv.Key) && kv.Value?.Definition?.Name != null)
+                            revitNameMap[kv.Key] = kv.Value.Definition.Name;
+                    }
+
+                    // Apply default + first-type values before creating constrained geometry
+                    ApplyTypeValuesToFamilyManager(b, famDoc, famMgr, paramDefs, paramMap, firstTypeVals, key);
+                    famDoc.Regenerate();
+
+                    // Read actual dummy wall width / sill after regen
+                    if (dummyWall != null)
+                    {
+                        halfWallFt = dummyWall.Width * 0.5;
+                        buildVarsMm["Wall Thickness"] = dummyWall.Width * Tier2FtToMm;
+                    }
+
+                    // 1e. Create star-topology anchor planes at X = -5000 mm and Y = -5000 mm (locked to CenterLR / CenterFB)
+                    double anchorFt = Tier2AnchorOffsetMm * Tier2MmToFt;
+                    var rpAnchorX = famDoc.FamilyCreate.NewReferencePlane(
+                        new XYZ(-anchorFt, -10.0, 0.0), new XYZ(-anchorFt, 10.0, 0.0), XYZ.BasisZ, planView);
+                    rpAnchorX.Name = "_bm_anchor_x";
+                    rpAnchorX.get_Parameter(BuiltInParameter.ELEM_REFERENCE_NAME)?.Set(12);
+
+                    var rpAnchorY = famDoc.FamilyCreate.NewReferencePlane(
+                        new XYZ(-10.0, -anchorFt, 0.0), new XYZ(10.0, -anchorFt, 0.0), XYZ.BasisZ, planView);
+                    rpAnchorY.Name = "_bm_anchor_y";
+                    rpAnchorY.get_Parameter(BuiltInParameter.ELEM_REFERENCE_NAME)?.Set(12);
+
+                    famDoc.Regenerate();
+
+                    var raAx = new ReferenceArray();
+                    raAx.Append(rpAnchorX.GetReference());
+                    raAx.Append(rpCenterLR.GetReference());
+                    var dimAx = famDoc.FamilyCreate.NewDimension(planView, Line.CreateBound(new XYZ(-anchorFt, 8.0, 0.0), new XYZ(0.0, 8.0, 0.0)), raAx);
+                    dimAx.IsLocked = true;
+
+                    var raAy = new ReferenceArray();
+                    raAy.Append(rpAnchorY.GetReference());
+                    raAy.Append(rpCenterFB.GetReference());
+                    var dimAy = famDoc.FamilyCreate.NewDimension(planView, Line.CreateBound(new XYZ(-8.0, -anchorFt, 0.0), new XYZ(-8.0, 0.0, 0.0)), raAy);
+                    dimAy.IsLocked = true;
+
+                    // Eagerly create Instance Reporting Parameter for `Wall Thickness` directly on Host Wall faces
+                    // (Revit ONLY allows Reporting Parameters in formulas when dimensioned to Host Wall faces,
+                    // NOT ReferencePlanes! Creating it before the per-form SubTransaction loop also guarantees
+                    // a rolled-back SubTransaction can never invalidate it.)
+                    FamilyParameter pWallThickReport = null;
+                    if (dummyWall != null)
+                    {
+                        try
+                        {
+                            var extFaces = HostObjectUtils.GetSideFaces(dummyWall, ShellLayerType.Exterior);
+                            var intFaces = HostObjectUtils.GetSideFaces(dummyWall, ShellLayerType.Interior);
+                            if (extFaces != null && extFaces.Count > 0 && intFaces != null && intFaces.Count > 0)
+                            {
+                                pWallThickReport = famMgr.AddParameter("_bm_wall_thick", GroupTypeId.Geometry, SpecTypeId.Length, isInstance: true);
+                                var raWt = new ReferenceArray();
+                                raWt.Append(intFaces[0]);
+                                raWt.Append(extFaces[0]);
+                                var dimWt = famDoc.FamilyCreate.NewDimension(planView, Line.CreateBound(new XYZ(-6.0, -halfWallFt, 0.0), new XYZ(-6.0, halfWallFt, 0.0)), raWt);
+                                dimWt.FamilyLabel = pWallThickReport;
+                                famMgr.MakeReporting(pWallThickReport);
+                                revitNameMap["Wall Thickness"] = pWallThickReport.Definition.Name;
+                            }
+                        }
+                        catch { pWallThickReport = null; }
+                    }
+
+                    void EnsureWallThicknessReportingParam()
+                    {
+                        if (pWallThickReport == null)
+                            throw new InvalidOperationException("Wall Thickness reporting parameter unavailable on this family template.");
+                    }
+
+                    // Deduplicated lowered ReferencePlane and Z/Vis formula parameter caches
+                    var xPlanes = new Dictionary<string, ReferencePlane>(StringComparer.OrdinalIgnoreCase);
+                    var yPlanes = new Dictionary<string, ReferencePlane>(StringComparer.OrdinalIgnoreCase);
+                    var zParams = new Dictionary<string, FamilyParameter>(StringComparer.OrdinalIgnoreCase);
+                    var visParams = new Dictionary<string, FamilyParameter>(StringComparer.OrdinalIgnoreCase);
+                    int helperSeq = 0;
+
+                    var knownNames = paramMap.Keys.Concat(buildVarsMm.Keys).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+
+                    ReferencePlane GetOrCreateAxisPlane(char axis, string rawExpr, out double evalMm)
+                    {
+                        string normKey = ParametricFormulaEngine.NormalizeExprKey(rawExpr);
+                        var ast = ParametricFormulaEngine.Parse(rawExpr, knownNames);
+                        evalMm = ParametricFormulaEngine.Evaluate(ast, buildVarsMm);
+
+                        // Reuse exact template datums whenever possible
+                        var canon = ParametricFormulaEngine.DetectCanonicalDatum(rawExpr);
+                        if (axis == 'x')
+                        {
+                            if (canon == ParametricFormulaEngine.CanonicalDatum.Zero) return rpCenterLR;
+                            if (canon == ParametricFormulaEngine.CanonicalDatum.NegHalfWidth && rpLeft != null) return rpLeft;
+                            if (canon == ParametricFormulaEngine.CanonicalDatum.PosHalfWidth && rpRight != null) return rpRight;
+                            if (xPlanes.TryGetValue(normKey, out var cachedX)) return cachedX;
+                        }
+                        else
+                        {
+                            if (canon == ParametricFormulaEngine.CanonicalDatum.Zero) return rpCenterFB;
+                            if (canon == ParametricFormulaEngine.CanonicalDatum.NegHalfWallThickness && rpIntWall != null) return rpIntWall;
+                            if (canon == ParametricFormulaEngine.CanonicalDatum.PosHalfWallThickness && rpExtWall != null) return rpExtWall;
+                            if (yPlanes.TryGetValue(normKey, out var cachedY)) return cachedY;
+                        }
+
+                        // Pre-check if formula references Wall Thickness so `_bm_wall_thick` exists before SetFormula
+                        string previewRevit = ParametricFormulaEngine.TranspileToRevitFormula(
+                            ast, revitNameMap, paramIsLength, expectLength: true, out bool usesWt);
+                        if (usesWt)
+                        {
+                            EnsureWallThicknessReportingParam();
+                            previewRevit = ParametricFormulaEngine.TranspileToRevitFormula(
+                                ast, revitNameMap, paramIsLength, expectLength: true, out usesWt);
+                        }
+
+                        double coordFt = evalMm * Tier2MmToFt;
+                        if (Tier2AnchorOffsetMm + evalMm <= 10.0)
+                            throw new InvalidOperationException($"Coordinate {evalMm:F1} mm exceeds -5000 mm anchor envelope.");
+
+                        helperSeq++;
+                        ReferencePlane rp;
+                        Dimension dim;
+                        if (axis == 'x')
+                        {
+                            rp = famDoc.FamilyCreate.NewReferencePlane(
+                                new XYZ(coordFt, -4.0, 0.0), new XYZ(coordFt, 4.0, 0.0), XYZ.BasisZ, planView);
+                            rp.Name = $"_bm_x_{helperSeq}";
+                            rp.get_Parameter(BuiltInParameter.ELEM_REFERENCE_NAME)?.Set(12);
+                            famDoc.Regenerate();
+
+                            double dimY = 3.0 + (helperSeq % 8) * 0.4;
+                            var ra = new ReferenceArray();
+                            ra.Append(rpAnchorX.GetReference());
+                            ra.Append(rp.GetReference());
+                            dim = famDoc.FamilyCreate.NewDimension(planView, Line.CreateBound(new XYZ(-anchorFt, dimY, 0.0), new XYZ(coordFt, dimY, 0.0)), ra);
+                        }
+                        else
+                        {
+                            rp = famDoc.FamilyCreate.NewReferencePlane(
+                                new XYZ(-4.0, coordFt, 0.0), new XYZ(4.0, coordFt, 0.0), XYZ.BasisZ, planView);
+                            rp.Name = $"_bm_y_{helperSeq}";
+                            rp.get_Parameter(BuiltInParameter.ELEM_REFERENCE_NAME)?.Set(12);
+                            famDoc.Regenerate();
+
+                            double dimX = -3.0 - (helperSeq % 8) * 0.4;
+                            var ra = new ReferenceArray();
+                            ra.Append(rpAnchorY.GetReference());
+                            ra.Append(rp.GetReference());
+                            dim = famDoc.FamilyCreate.NewDimension(planView, Line.CreateBound(new XYZ(dimX, -anchorFt, 0.0), new XYZ(dimX, coordFt, 0.0)), ra);
+                        }
+
+                        if (ParametricFormulaEngine.IsConstant(ast, out _))
+                        {
+                            dim.IsLocked = true;
+                        }
+                        else
+                        {
+                            string pName = $"_bm_{axis}_{helperSeq}";
+                            var hp = famMgr.AddParameter(pName, GroupTypeId.Constraints, SpecTypeId.Length, isInstance: usesWt);
+                            string formula = $"{ParametricFormulaEngine.FormatMmLiteral(Tier2AnchorOffsetMm)} + ({previewRevit})";
+                            famMgr.SetFormula(hp, formula);
+                            dim.FamilyLabel = hp;
+                        }
+
+                        if (axis == 'x') xPlanes[normKey] = rp;
+                        else yPlanes[normKey] = rp;
+                        return rp;
+                    }
+
+                    FamilyParameter GetOrCreateZFormulaParam(string rawExpr, out double evalZFt)
+                    {
+                        string normKey = ParametricFormulaEngine.NormalizeExprKey(rawExpr);
+                        var ast = ParametricFormulaEngine.Parse(rawExpr, knownNames);
+                        double evalMm = ParametricFormulaEngine.Evaluate(ast, buildVarsMm);
+
+                        double sillMm = 0.0;
+                        if (isWindow && pBuiltInSill != null)
+                        {
+                            double? curSill = famMgr.CurrentType?.AsDouble(pBuiltInSill);
+                            sillMm = (curSill ?? (800.0 * Tier2MmToFt)) * Tier2FtToMm;
+                        }
+                        evalZFt = (evalMm + sillMm) * Tier2MmToFt;
+
+                        if (!isWindow)
+                        {
+                            if (ParametricFormulaEngine.IsConstant(ast, out _))
+                                return null; // Use constant StartOffset/EndOffset directly
+                            string single = ParametricFormulaEngine.TryGetSingleParamName(ast);
+                            if (single != null && paramMap.TryGetValue(single, out var directFp))
+                                return directFp;
+                        }
+                        else if (pBuiltInSill != null && ParametricFormulaEngine.DetectCanonicalDatum(rawExpr) == ParametricFormulaEngine.CanonicalDatum.Zero)
+                        {
+                            return pBuiltInSill;
+                        }
+
+                        if (zParams.TryGetValue(normKey, out var cachedZ))
+                            return cachedZ;
+
+                        string revitExpr = ParametricFormulaEngine.TranspileToRevitFormula(
+                            ast, revitNameMap, paramIsLength, expectLength: true, out bool usesWt);
+                        if (usesWt)
+                        {
+                            EnsureWallThicknessReportingParam();
+                            revitExpr = ParametricFormulaEngine.TranspileToRevitFormula(
+                                ast, revitNameMap, paramIsLength, expectLength: true, out usesWt);
+                        }
+
+                        helperSeq++;
+                        string zpName = $"_bm_z_{helperSeq}";
+                        var zp = famMgr.AddParameter(zpName, GroupTypeId.Constraints, SpecTypeId.Length, isInstance: usesWt);
+                        string finalFormula = (isWindow && pBuiltInSill != null)
+                            ? $"{pBuiltInSill.Definition.Name} + ({revitExpr})"
+                            : revitExpr;
+                        famMgr.SetFormula(zp, finalFormula);
+                        zParams[normKey] = zp;
+                        return zp;
+                    }
+
+                    FamilyParameter GetOrCreateVisibilityParam(string rawVisExpr)
+                    {
+                        string normKey = ParametricFormulaEngine.NormalizeExprKey(rawVisExpr);
+                        if (visParams.TryGetValue(normKey, out var cachedV))
+                            return cachedV;
+
+                        var ast = ParametricFormulaEngine.Parse(rawVisExpr, knownNames);
+                        string revitExpr = ParametricFormulaEngine.TranspileToRevitFormula(
+                            ast, revitNameMap, paramIsLength, expectLength: false, out bool usesWt);
+                        if (usesWt)
+                        {
+                            EnsureWallThicknessReportingParam();
+                            revitExpr = ParametricFormulaEngine.TranspileToRevitFormula(
+                                ast, revitNameMap, paramIsLength, expectLength: false, out usesWt);
+                        }
+
+                        helperSeq++;
+                        string vpName = $"_bm_vis_{helperSeq}";
+                        var vp = famMgr.AddParameter(vpName, GroupTypeId.Visibility, SpecTypeId.Boolean.YesNo, isInstance: usesWt);
+                        famMgr.SetFormula(vp, revitExpr);
+                        visParams[normKey] = vp;
+                        return vp;
+                    }
+
+                    // 1f. Create SketchPlane on Ref. Level and compile every form with per-form SubTransaction fallback!
+                    var refSketchPlane = SketchPlane.Create(famDoc, refLevel.GetPlaneReference());
+                    var localCtx = b.Ctx.CreateLocalZeroOrigin();
+                    var compiledFormsById = new Dictionary<string, CombinableElement>(StringComparer.OrdinalIgnoreCase);
+
+                    foreach (var fd in formDefs)
+                    {
+                        string formId = JsonCodec.GetString(fd, "id", "form");
+                        string formKind = (JsonCodec.GetString(fd, "kind", "box_extrusion") ?? "box_extrusion").Trim().ToLowerInvariant();
+                        bool isVoid = JsonCodec.GetBool(fd, "is_void", false);
+                        string matParamName = JsonCodec.GetString(fd, "material_param");
+                        string fixedMatName = JsonCodec.GetString(fd, "material");
+                        string subcatTag = (JsonCodec.GetString(fd, "subcategory", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
+                        string visExpr = JsonCodec.GetString(fd, "visible");
+
+                        bool formCompiled = false;
+                        if (formKind == "box_extrusion")
+                        {
+                            // Snapshot deduplication maps so a rolled-back SubTransaction never leaves deleted elements cached
+                            var snapX = new HashSet<string>(xPlanes.Keys, StringComparer.OrdinalIgnoreCase);
+                            var snapY = new HashSet<string>(yPlanes.Keys, StringComparer.OrdinalIgnoreCase);
+                            var snapZ = new HashSet<string>(zParams.Keys, StringComparer.OrdinalIgnoreCase);
+                            var snapV = new HashSet<string>(visParams.Keys, StringComparer.OrdinalIgnoreCase);
+
+                            using (var stx = new SubTransaction(famDoc))
+                            {
+                                stx.Start();
+                                try
+                                {
+                                    string x0Expr = ReadExprString(fd, "x0");
+                                    string x1Expr = ReadExprString(fd, "x1");
+                                    string y0Expr = ReadExprString(fd, "y0");
+                                    string y1Expr = ReadExprString(fd, "y1");
+                                    string z0Expr = ReadExprString(fd, "z0");
+                                    string z1Expr = ReadExprString(fd, "z1");
+
+                                    var rpX0 = GetOrCreateAxisPlane('x', x0Expr, out double x0Mm);
+                                    var rpX1 = GetOrCreateAxisPlane('x', x1Expr, out double x1Mm);
+                                    var rpY0 = GetOrCreateAxisPlane('y', y0Expr, out double y0Mm);
+                                    var rpY1 = GetOrCreateAxisPlane('y', y1Expr, out double y1Mm);
+
+                                    if (x0Mm > x1Mm) { var tp = rpX0; rpX0 = rpX1; rpX1 = tp; double tv = x0Mm; x0Mm = x1Mm; x1Mm = tv; }
+                                    if (y0Mm > y1Mm) { var tp = rpY0; rpY0 = rpY1; rpY1 = tp; double tv = y0Mm; y0Mm = y1Mm; y1Mm = tv; }
+
+                                    var fpZ0 = GetOrCreateZFormulaParam(z0Expr, out double z0Ft);
+                                    var fpZ1 = GetOrCreateZFormulaParam(z1Expr, out double z1Ft);
+                                    if (z0Ft > z1Ft) { var tf = fpZ0; fpZ0 = fpZ1; fpZ1 = tf; double tv = z0Ft; z0Ft = z1Ft; z1Ft = tv; }
+
+                                    double x0Ft = x0Mm * Tier2MmToFt;
+                                    double x1Ft = x1Mm * Tier2MmToFt;
+                                    double y0Ft = y0Mm * Tier2MmToFt;
+                                    double y1Ft = y1Mm * Tier2MmToFt;
+
+                                    if ((x1Ft - x0Ft) < famDoc.Application.ShortCurveTolerance ||
+                                        (y1Ft - y0Ft) < famDoc.Application.ShortCurveTolerance ||
+                                        (z1Ft - z0Ft) < famDoc.Application.ShortCurveTolerance)
+                                    {
+                                        throw new InvalidOperationException($"Degenerate box dimensions on {formId}.");
+                                    }
+
+                                    var profile = MakeRectCurveArrArray(x0Ft, y0Ft, x1Ft, y1Ft, 0.0);
+                                    var ext = famDoc.FamilyCreate.NewExtrusion(!isVoid, profile, refSketchPlane, z1Ft);
+                                    ext.StartOffset = z0Ft;
+                                    ext.EndOffset = z1Ft;
+
+                                    if (fpZ0 != null)
+                                        famMgr.AssociateElementParameterToFamilyParameter(ext.get_Parameter(BuiltInParameter.EXTRUSION_START_PARAM), fpZ0);
+                                    if (fpZ1 != null)
+                                        famMgr.AssociateElementParameterToFamilyParameter(ext.get_Parameter(BuiltInParameter.EXTRUSION_END_PARAM), fpZ1);
+
+                                    if (!isVoid)
+                                    {
+                                        if (subcatTag == "frame" && subFrame != null) ext.Subcategory = subFrame;
+                                        else if (subcatTag == "panel" && subPanel != null) ext.Subcategory = subPanel;
+                                        else if (subcatTag == "glass" && subGlass != null) ext.Subcategory = subGlass;
+
+                                        if (!string.IsNullOrWhiteSpace(matParamName) && paramMap.TryGetValue(matParamName, out var matFp))
+                                        {
+                                            var mp = ext.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
+                                            if (mp != null)
+                                                famMgr.AssociateElementParameterToFamilyParameter(mp, matFp);
+                                        }
+                                        else if (!string.IsNullOrWhiteSpace(fixedMatName))
+                                        {
+                                            var matId = ResolveOrCreateFamilyMaterial(b, famDoc, fixedMatName, key);
+                                            if (matId != null && matId != ElementId.InvalidElementId)
+                                                ext.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM)?.Set(matId);
+                                        }
+
+                                        // Conditional visibility formula (e.g. Bed single vs double pillows)
+                                        if (!string.IsNullOrWhiteSpace(visExpr))
+                                        {
+                                            var visFp = GetOrCreateVisibilityParam(visExpr);
+                                            var ivp = ext.get_Parameter(BuiltInParameter.IS_VISIBLE_PARAM);
+                                            if (ivp != null)
+                                                famMgr.AssociateElementParameterToFamilyParameter(ivp, visFp);
+                                        }
+
+                                        // ARC-66 Visual QA cut-plane visibility rules for Doors & Windows:
+                                        // 1) Any Door/Window solid above cut plane (z0 >= 1200 mm relative to sill/floor, e.g. HeadJamb)
+                                        //    must set IsShownInPlanRCPCut = false so it doesn't mask side jambs in Floor Plan HLR.
+                                        // 2) On Doors with 2D Plan Swing, hide closed 3D Door Leaf and Handles in Plan/RCP cut.
+                                        double relZ0Mm = ParametricFormulaEngine.Evaluate(ParametricFormulaEngine.Parse(z0Expr, knownNames), buildVarsMm);
+                                        double relZ1Mm = ParametricFormulaEngine.Evaluate(ParametricFormulaEngine.Parse(z1Expr, knownNames), buildVarsMm);
+                                        bool explicitHide = fd.ContainsKey("hide_in_plan_cut") && JsonCodec.GetBool(fd, "hide_in_plan_cut", false);
+                                        bool hideHeadAboveCut = (isDoor || isWindow) && relZ0Mm >= 1200.0;
+                                        bool hideDoorLeafOrHandle = isDoor && has2DSymbols &&
+                                            (subcatTag == "panel" || (string.IsNullOrEmpty(subcatTag) && relZ0Mm >= 500.0 && relZ1Mm <= 1500.0));
+
+                                        if (explicitHide || hideHeadAboveCut || hideDoorLeafOrHandle)
+                                        {
+                                            var fev = ext.GetVisibility();
+                                            fev.IsShownInPlanRCPCut = false;
+                                            ext.SetVisibility(fev);
+                                        }
+                                    }
+
+                                    famDoc.Regenerate();
+
+                                    // Lock all 4 vertical planar side faces of the Extrusion to the lowered ReferencePlanes
+                                    AlignExtrusionSideFaces(famDoc, planView, ext, rpX0, rpX1, rpY0, rpY1, x0Ft, x1Ft, y0Ft, y1Ft, formId);
+
+                                    // In Revit Family API, NewExtrusion(isSolid: false) creates an uncut Void until
+                                    // explicitly combined with its target solid(s) via Document.CombineElements.
+                                    GeomCombination voidCutResult = null;
+                                    var cutTargetKeys = new List<string>();
+                                    if (isVoid)
+                                    {
+                                        var targetElems = new List<CombinableElement>();
+                                        var seenTargetIds = new HashSet<long>();
+                                        if (fd.TryGetValue("cuts_form_ids", out var cutsObj) && cutsObj is IList<object> cutsList && cutsList.Count > 0)
+                                        {
+                                            foreach (var cidObj in cutsList)
+                                            {
+                                                string cid = Convert.ToString(cidObj)?.Trim();
+                                                if (!string.IsNullOrEmpty(cid) &&
+                                                    compiledFormsById.TryGetValue(cid, out var targetCe) &&
+                                                    targetCe != null && targetCe.IsValidObject &&
+                                                    seenTargetIds.Add(targetCe.Id.Value))
+                                                {
+                                                    targetElems.Add(targetCe);
+                                                    cutTargetKeys.Add(cid);
+                                                }
+                                            }
+                                        }
+                                        else
+                                        {
+                                            // Fallback when cuts_form_ids is omitted: combine with any prior solid whose bbox overlaps this void
+                                            var vBb = ext.get_BoundingBox(null);
+                                            if (vBb != null)
+                                            {
+                                                foreach (var kv in compiledFormsById)
+                                                {
+                                                    var ce = kv.Value;
+                                                    if (ce == null || !ce.IsValidObject || !seenTargetIds.Add(ce.Id.Value))
+                                                        continue;
+                                                    var sBb = ce.get_BoundingBox(null);
+                                                    if (sBb != null &&
+                                                        sBb.Min.X < vBb.Max.X && sBb.Max.X > vBb.Min.X &&
+                                                        sBb.Min.Y < vBb.Max.Y && sBb.Max.Y > vBb.Min.Y &&
+                                                        sBb.Min.Z < vBb.Max.Z && sBb.Max.Z > vBb.Min.Z)
+                                                    {
+                                                        targetElems.Add(ce);
+                                                        cutTargetKeys.Add(kv.Key);
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if (targetElems.Count > 0)
+                                        {
+                                            var ca = new CombinableElementArray();
+                                            foreach (var te in targetElems)
+                                                ca.Append(te);
+                                            ca.Append(ext);
+                                            voidCutResult = famDoc.CombineElements(ca);
+                                            famDoc.Regenerate();
+                                        }
+                                    }
+
+                                    stx.Commit();
+                                    if (!isVoid)
+                                    {
+                                        compiledFormsById[formId] = ext;
+                                    }
+                                    else if (voidCutResult != null && voidCutResult.IsValidObject)
+                                    {
+                                        foreach (var tk in cutTargetKeys)
+                                            compiledFormsById[tk] = voidCutResult;
+                                    }
+                                    compiledParametricForms++;
+                                    formCompiled = true;
+                                }
+                                catch (Exception ex)
+                                {
+                                    stx.RollBack();
+                                    foreach (var k in xPlanes.Keys.Where(k => !snapX.Contains(k)).ToList()) xPlanes.Remove(k);
+                                    foreach (var k in yPlanes.Keys.Where(k => !snapY.Contains(k)).ToList()) yPlanes.Remove(k);
+                                    foreach (var k in zParams.Keys.Where(k => !snapZ.Contains(k)).ToList()) zParams.Remove(k);
+                                    foreach (var k in visParams.Keys.Where(k => !snapV.Contains(k)).ToList()) visParams.Remove(k);
+                                    b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                    {
+                                        ["source"] = "tier2_per_form_fallback",
+                                        ["severity"] = "warning",
+                                        ["sync_key"] = key,
+                                        ["message"] = $"Form '{formId}' in '{famName}' fell back to FreeFormElement: {ex.Message}"
+                                    });
+                                }
+                            }
+                        }
+
+                        // Per-form fallback: emit single form as FreeFormElement solid so sibling forms stay 100% parametric!
+                        if (!formCompiled && !isVoid && fd.TryGetValue("fallback_mesh", out var fbMeshObj) && fbMeshObj is Dictionary<string, object> fbMesh)
+                        {
+                            try
+                            {
+                                double zShiftMm = 0.0;
+                                if (isWindow && pBuiltInSill != null)
+                                    zShiftMm = (famMgr.CurrentType?.AsDouble(pBuiltInSill) ?? (800.0 * Tier2MmToFt)) * Tier2FtToMm;
+
+                                var meshWrapper = new Dictionary<string, object>(StringComparer.Ordinal) { ["mesh"] = fbMesh };
+                                ElementId matId = !string.IsNullOrWhiteSpace(fixedMatName)
+                                    ? ResolveOrCreateFamilyMaterial(b, famDoc, fixedMatName, key)
+                                    : ElementId.InvalidElementId;
+                                var geomObjs = GeometryConverter.BuildDirectShapeGeometry(famDoc, meshWrapper, localCtx, b.BaseDir, b.Warnings, out _, matId);
+                                foreach (var g in geomObjs)
+                                {
+                                    if (g is Solid solid && solid.Volume > 1e-9)
+                                    {
+                                        Solid placed = Math.Abs(zShiftMm) > 1e-3
+                                            ? SolidUtils.CreateTransformed(solid, Transform.CreateTranslation(new XYZ(0, 0, zShiftMm * Tier2MmToFt)))
+                                            : solid;
+                                        var ffe = FreeFormElement.Create(famDoc, placed);
+                                        if (ffe != null && matId != null && matId != ElementId.InvalidElementId)
+                                            ffe.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM)?.Set(matId);
+                                        fallbackBakedForms++;
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+
+                    // 1g. Compile parametric 2D SymbolicCurves (e.g. flexing Door Plan Swing!)
+                    foreach (var sym in paramSyms)
+                    {
+                        var snapSx = new HashSet<string>(xPlanes.Keys, StringComparer.OrdinalIgnoreCase);
+                        var snapSy = new HashSet<string>(yPlanes.Keys, StringComparer.OrdinalIgnoreCase);
+                        using (var stx = new SubTransaction(famDoc))
+                        {
+                            stx.Start();
+                            try
+                            {
+                                string sType = (JsonCodec.GetString(sym, "type", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
+                                GraphicsStyle gs = subPlanSwing?.GetGraphicsStyle(GraphicsStyleType.Projection);
+
+                                if (sType == "line")
+                                {
+                                    string x0e = ReadExprString(sym, "x0");
+                                    string y0e = ReadExprString(sym, "y0");
+                                    string x1e = ReadExprString(sym, "x1");
+                                    string y1e = ReadExprString(sym, "y1");
+                                    var rpX0 = GetOrCreateAxisPlane('x', x0e, out double x0Mm);
+                                    var rpY0 = GetOrCreateAxisPlane('y', y0e, out double y0Mm);
+                                    var rpX1 = GetOrCreateAxisPlane('x', x1e, out double x1Mm);
+                                    var rpY1 = GetOrCreateAxisPlane('y', y1e, out double y1Mm);
+                                    var p0 = new XYZ(x0Mm * Tier2MmToFt, y0Mm * Tier2MmToFt, 0.0);
+                                    var p1 = new XYZ(x1Mm * Tier2MmToFt, y1Mm * Tier2MmToFt, 0.0);
+                                    if (p0.DistanceTo(p1) > famDoc.Application.ShortCurveTolerance)
+                                    {
+                                        var sc = famDoc.FamilyCreate.NewSymbolicCurve(Line.CreateBound(p0, p1), refSketchPlane);
+                                        if (gs != null) sc.Subcategory = gs;
+                                        if (Math.Abs(x0Mm - x1Mm) < 0.2)
+                                        {
+                                            var al = famDoc.FamilyCreate.NewAlignment(planView, rpX0.GetReference(), sc.GeometryCurve.Reference);
+                                            al.IsLocked = true;
+                                            var a0 = famDoc.FamilyCreate.NewAlignment(planView, rpY0.GetReference(), sc.GeometryCurve.GetEndPointReference(0));
+                                            a0.IsLocked = true;
+                                            var a1 = famDoc.FamilyCreate.NewAlignment(planView, rpY1.GetReference(), sc.GeometryCurve.GetEndPointReference(1));
+                                            a1.IsLocked = true;
+                                        }
+                                        else if (Math.Abs(y0Mm - y1Mm) < 0.2)
+                                        {
+                                            var al = famDoc.FamilyCreate.NewAlignment(planView, rpY0.GetReference(), sc.GeometryCurve.Reference);
+                                            al.IsLocked = true;
+                                            var a0 = famDoc.FamilyCreate.NewAlignment(planView, rpX0.GetReference(), sc.GeometryCurve.GetEndPointReference(0));
+                                            a0.IsLocked = true;
+                                            var a1 = famDoc.FamilyCreate.NewAlignment(planView, rpX1.GetReference(), sc.GeometryCurve.GetEndPointReference(1));
+                                            a1.IsLocked = true;
+                                        }
+                                        compiledSymbols++;
+                                    }
+                                }
+                                else if (sType == "arc")
+                                {
+                                    string cxe = ReadExprString(sym, "cx");
+                                    string cye = ReadExprString(sym, "cy");
+                                    string re = ReadExprString(sym, "radius");
+                                    double a0Deg = GetDouble(sym, "start_deg", 0.0);
+                                    double a1Deg = GetDouble(sym, "end_deg", 90.0);
+                                    double a0Rad = a0Deg * Math.PI / 180.0;
+                                    double a1Rad = a1Deg * Math.PI / 180.0;
+
+                                    double cxMm = ParametricFormulaEngine.Evaluate(ParametricFormulaEngine.Parse(cxe, knownNames), buildVarsMm);
+                                    double cyMm = ParametricFormulaEngine.Evaluate(ParametricFormulaEngine.Parse(cye, knownNames), buildVarsMm);
+                                    double rMm = ParametricFormulaEngine.Evaluate(ParametricFormulaEngine.Parse(re, knownNames), buildVarsMm);
+
+                                    if (rMm > 5.0 && Math.Abs(a1Deg - a0Deg) > 1.0)
+                                    {
+                                        double midRad = (a0Rad + a1Rad) * 0.5;
+                                        var pStart = new XYZ((cxMm + rMm * Math.Cos(a0Rad)) * Tier2MmToFt, (cyMm + rMm * Math.Sin(a0Rad)) * Tier2MmToFt, 0.0);
+                                        var pEnd   = new XYZ((cxMm + rMm * Math.Cos(a1Rad)) * Tier2MmToFt, (cyMm + rMm * Math.Sin(a1Rad)) * Tier2MmToFt, 0.0);
+                                        var pMid   = new XYZ((cxMm + rMm * Math.Cos(midRad)) * Tier2MmToFt, (cyMm + rMm * Math.Sin(midRad)) * Tier2MmToFt, 0.0);
+                                        var sc = famDoc.FamilyCreate.NewSymbolicCurve(Arc.Create(pStart, pEnd, pMid), refSketchPlane);
+                                        if (gs != null) sc.Subcategory = gs;
+
+                                        if (Math.Abs(Math.Abs(a1Deg - a0Deg) - 90.0) < 0.5 &&
+                                            Math.Abs(a0Deg % 90.0) < 0.5 && Math.Abs(a1Deg % 90.0) < 0.5)
+                                        {
+                                            string sxExpr = Math.Abs(Math.Cos(a0Rad)) > 0.5 ? $"({cxe}) + ({(Math.Cos(a0Rad) > 0 ? "" : "-")}{re})" : cxe;
+                                            string syExpr = Math.Abs(Math.Sin(a0Rad)) > 0.5 ? $"({cye}) + ({(Math.Sin(a0Rad) > 0 ? "" : "-")}{re})" : cye;
+                                            string exExpr = Math.Abs(Math.Cos(a1Rad)) > 0.5 ? $"({cxe}) + ({(Math.Cos(a1Rad) > 0 ? "" : "-")}{re})" : cxe;
+                                            string eyExpr = Math.Abs(Math.Sin(a1Rad)) > 0.5 ? $"({cye}) + ({(Math.Sin(a1Rad) > 0 ? "" : "-")}{re})" : cye;
+
+                                            var rpSx = GetOrCreateAxisPlane('x', sxExpr, out _);
+                                            var rpSy = GetOrCreateAxisPlane('y', syExpr, out _);
+                                            var rpEx = GetOrCreateAxisPlane('x', exExpr, out _);
+                                            var rpEy = GetOrCreateAxisPlane('y', eyExpr, out _);
+
+                                            famDoc.FamilyCreate.NewAlignment(planView, rpSx.GetReference(), sc.GeometryCurve.GetEndPointReference(0)).IsLocked = true;
+                                            famDoc.FamilyCreate.NewAlignment(planView, rpSy.GetReference(), sc.GeometryCurve.GetEndPointReference(0)).IsLocked = true;
+                                            famDoc.FamilyCreate.NewAlignment(planView, rpEx.GetReference(), sc.GeometryCurve.GetEndPointReference(1)).IsLocked = true;
+                                            famDoc.FamilyCreate.NewAlignment(planView, rpEy.GetReference(), sc.GeometryCurve.GetEndPointReference(1)).IsLocked = true;
+                                        }
+                                        compiledSymbols++;
+                                    }
+                                }
+                                stx.Commit();
+                            }
+                            catch (Exception ex)
+                            {
+                                stx.RollBack();
+                                foreach (var k in xPlanes.Keys.Where(k => !snapSx.Contains(k)).ToList()) xPlanes.Remove(k);
+                                foreach (var k in yPlanes.Keys.Where(k => !snapSy.Contains(k)).ToList()) yPlanes.Remove(k);
+                                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                {
+                                    ["source"] = "tier2_symbols_2d",
+                                    ["severity"] = "warning",
+                                    ["sync_key"] = key,
+                                    ["message"] = $"Skipped parametric 2D symbol in '{famName}': {ex.Message}"
+                                });
+                            }
+                        }
+                    }
+
+                    // 1h. Create all remaining FamilyTypes and apply their parameter overrides
+                    foreach (var td in typeDefs)
+                    {
+                        string tName = JsonCodec.GetString(td, "name")?.Trim();
+                        if (string.IsNullOrEmpty(tName)) continue;
+                        if (string.Equals(tName, firstTypeName, StringComparison.OrdinalIgnoreCase)) continue;
+
+                        FamilyType ft = null;
+                        foreach (FamilyType existingFt in famMgr.Types)
+                            if (string.Equals(existingFt.Name, tName, StringComparison.OrdinalIgnoreCase)) { ft = existingFt; break; }
+                        if (ft == null)
+                            ft = famMgr.NewType(tName);
+                        famMgr.CurrentType = ft;
+
+                        ApplyTypeValuesToFamilyManager(b, famDoc, famMgr, paramDefs, paramMap, JsonCodec.GetObject(td, "values"), key);
+                    }
+
+                    // Restore current type to firstTypeName
+                    foreach (FamilyType ft in famMgr.Types)
+                        if (string.Equals(ft.Name, firstTypeName, StringComparison.OrdinalIgnoreCase)) { famMgr.CurrentType = ft; break; }
+
+                    famDoc.Regenerate();
+                    var buildStatus = ftx.Commit();
+                    if (buildStatus != TransactionStatus.Committed || buildPrep.CapturedErrors.Count > 0)
+                    {
+                        report["reason"] = "build_transaction_failed";
+                        report["errors"] = buildPrep.CapturedErrors;
+                        return null;
+                    }
+                }
+
+                if (compiledParametricForms == 0)
+                {
+                    report["reason"] = "zero_parametric_forms_compiled";
+                    return null;
+                }
+
+                // ------------------------------------------------------------------
+                // Transaction 2: STRICT FLEX GATE (every FamilyType + wall widths 120/250/400 mm)
+                // ------------------------------------------------------------------
+                var flexDetails = new List<object>();
+                foreach (var td in typeDefs)
+                {
+                    string tName = JsonCodec.GetString(td, "name")?.Trim();
+                    if (string.IsNullOrEmpty(tName)) continue;
+
+                    var flexPrep = new BimmuxFailuresPreprocessor(autoResolveErrors: false);
+                    using (var ftx = new Transaction(famDoc, "bimmux: flex gate " + tName))
+                    {
+                        var fopts = ftx.GetFailureHandlingOptions();
+                        fopts.SetFailuresPreprocessor(flexPrep);
+                        fopts.SetClearAfterRollback(true);
+                        ftx.SetFailureHandlingOptions(fopts);
+                        ftx.Start();
+
+                        var targetFt = famMgr.Types.Cast<FamilyType>().FirstOrDefault(t => string.Equals(t.Name, tName, StringComparison.OrdinalIgnoreCase));
+                        if (targetFt == null)
+                        {
+                            report["reason"] = $"flex_missing_type:{tName}";
+                            return null;
+                        }
+                        famMgr.CurrentType = targetFt;
+                        famDoc.Regenerate();
+
+                        // Measure compiled solid extrusions bounding box vs AST-evaluated expectation
+                        var expectedVars = new Dictionary<string, double>(defaultVarsMm, StringComparer.OrdinalIgnoreCase);
+                        var tv = JsonCodec.GetObject(td, "values");
+                        if (tv != null)
+                        {
+                            foreach (var kv in tv)
+                                if (TryExtractNumericMm(kv.Value, out double mm)) expectedVars[kv.Key] = mm;
+                        }
+                        if (dummyWall != null)
+                            expectedVars["Wall Thickness"] = dummyWall.Width * Tier2FtToMm;
+
+                        double? expSpanX = null, expSpanZ = null;
+                        ComputeExpectedFormSpanMm(formDefs, expectedVars, out expSpanX, out expSpanZ);
+
+                        var solids = new FilteredElementCollector(famDoc)
+                            .OfClass(typeof(Extrusion))
+                            .Cast<Extrusion>()
+                            .Where(e => e.IsSolid)
+                            .ToList();
+
+                        double minX = double.MaxValue, maxX = double.MinValue;
+                        double minZ = double.MaxValue, maxZ = double.MinValue;
+                        foreach (var ex in solids)
+                        {
+                            var bb = ex.get_BoundingBox(null);
+                            if (bb == null) continue;
+                            minX = Math.Min(minX, bb.Min.X); maxX = Math.Max(maxX, bb.Max.X);
+                            minZ = Math.Min(minZ, bb.Min.Z); maxZ = Math.Max(maxZ, bb.Max.Z);
+                        }
+                        double actualX = solids.Count > 0 ? Math.Round((maxX - minX) * Tier2FtToMm, 2) : 0.0;
+                        double actualZ = solids.Count > 0 ? Math.Round((maxZ - minZ) * Tier2FtToMm, 2) : 0.0;
+
+                        var st = ftx.Commit();
+                        if (st != TransactionStatus.Committed || flexPrep.CapturedErrors.Count > 0)
+                        {
+                            report["reason"] = $"flex_failed_type:{tName}";
+                            report["errors"] = flexPrep.CapturedErrors;
+                            return null;
+                        }
+
+                        if (expSpanX.HasValue && Math.Abs(actualX - expSpanX.Value) > flexTolMm)
+                        {
+                            report["reason"] = $"flex_bbox_x_mismatch:{tName}:actual={actualX},expected={expSpanX.Value:F1}";
+                            return null;
+                        }
+                        if (expSpanZ.HasValue && Math.Abs(actualZ - expSpanZ.Value) > flexTolMm)
+                        {
+                            report["reason"] = $"flex_bbox_z_mismatch:{tName}:actual={actualZ},expected={expSpanZ.Value:F1}";
+                            return null;
+                        }
+
+                        flexDetails.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["type"] = tName,
+                            ["span_x_mm"] = actualX,
+                            ["span_z_mm"] = actualZ,
+                            ["ok"] = true
+                        });
+                    }
+                }
+
+                // Wall thickness flex gate (120 / 250 / 400 mm) for wall-hosted Doors & Windows
+                if (isWallOpening && dummyWall != null)
+                {
+                    var wtPrep = new BimmuxFailuresPreprocessor(autoResolveErrors: false);
+                    using (var ftx = new Transaction(famDoc, "bimmux: flex wall thicknesses"))
+                    {
+                        var fopts = ftx.GetFailureHandlingOptions();
+                        fopts.SetFailuresPreprocessor(wtPrep);
+                        fopts.SetClearAfterRollback(true);
+                        ftx.SetFailureHandlingOptions(fopts);
+                        ftx.Start();
+
+                        var wt = famDoc.GetElement(dummyWall.GetTypeId()) as WallType;
+                        if (wt != null && wt.GetCompoundStructure() != null)
+                        {
+                            var origCs = wt.GetCompoundStructure();
+                            foreach (double testWallMm in new[] { 120.0, 250.0, 400.0 })
+                            {
+                                var cs = wt.GetCompoundStructure();
+                                cs.SetLayerWidth(0, testWallMm * Tier2MmToFt);
+                                wt.SetCompoundStructure(cs);
+                                famDoc.Regenerate();
+                            }
+                            wt.SetCompoundStructure(origCs);
+                            famDoc.Regenerate();
+                        }
+
+                        var st = ftx.Commit();
+                        if (st != TransactionStatus.Committed || wtPrep.CapturedErrors.Count > 0)
+                        {
+                            report["reason"] = "flex_wall_thickness_failed";
+                            report["errors"] = wtPrep.CapturedErrors;
+                            return null;
+                        }
+                    }
+                }
+
+                // Restore initial default type before saving
+                using (var ftx = new Transaction(famDoc, "bimmux: restore default type"))
+                {
+                    ftx.Start();
+                    string firstName = JsonCodec.GetString(firstTypeDef, "name")?.Trim();
+                    foreach (FamilyType ft in famMgr.Types)
+                    {
+                        if (string.Equals(ft.Name, firstName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            famMgr.CurrentType = ft;
+                            break;
+                        }
+                    }
+                    famDoc.Regenerate();
+                    ftx.Commit();
+                }
+
+                famDoc.SaveAs(cachePath, new SaveAsOptions { OverwriteExistingFile = true });
+
+                report["passed"] = true;
+                report["compiled_forms"] = compiledParametricForms;
+                report["fallback_forms"] = fallbackBakedForms;
+                report["compiled_symbols"] = compiledSymbols;
+                report["flex_types"] = flexDetails;
+                return cachePath;
+            }
+            catch (Exception ex)
+            {
+                report["reason"] = "exception:" + ex.Message;
+                return null;
+            }
+            finally
+            {
+                try { famDoc.Close(false); } catch { }
+            }
+        }
+
+        private static string ReadExprString(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.TryGetValue(key, out var val) || val == null)
+                return "0";
+            if (val is string s) return string.IsNullOrWhiteSpace(s) ? "0" : s.Trim();
+            return Convert.ToDouble(val, CultureInfo.InvariantCulture).ToString("0.####", CultureInfo.InvariantCulture);
+        }
+
+        private static bool TryExtractNumericMm(object rawVal, out double mm)
+        {
+            mm = 0.0;
+            if (rawVal == null) return false;
+            object inner = rawVal;
+            string unit = null;
+            if (rawVal is Dictionary<string, object> dict && dict.TryGetValue("value", out var v))
+            {
+                inner = v;
+                unit = JsonCodec.GetString(dict, "unit", string.Empty);
+            }
+            if (inner == null || inner is bool || inner is string) return false;
+            try
+            {
+                double val = Convert.ToDouble(inner, CultureInfo.InvariantCulture);
+                if (double.IsNaN(val) || double.IsInfinity(val)) return false;
+                if (string.Equals(unit, "m", StringComparison.OrdinalIgnoreCase)) val *= 1000.0;
+                else if (string.Equals(unit, "cm", StringComparison.OrdinalIgnoreCase)) val *= 10.0;
+                else if (string.Equals(unit, "ft", StringComparison.OrdinalIgnoreCase)) val *= 304.8;
+                mm = val;
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static void ComputeExpectedFormSpanMm(
+            List<Dictionary<string, object>> formDefs,
+            Dictionary<string, double> varsMm,
+            out double? spanX,
+            out double? spanZ)
+        {
+            spanX = null;
+            spanZ = null;
+            double minX = double.MaxValue, maxX = double.MinValue;
+            double minZ = double.MaxValue, maxZ = double.MinValue;
+            int count = 0;
+            var known = varsMm.Keys.ToList();
+
+            foreach (var fd in formDefs)
+            {
+                if (JsonCodec.GetBool(fd, "is_void", false)) continue;
+                if (!string.Equals(JsonCodec.GetString(fd, "kind", "box_extrusion"), "box_extrusion", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                try
+                {
+                    double x0 = ParametricFormulaEngine.Evaluate(ParametricFormulaEngine.Parse(ReadExprString(fd, "x0"), known), varsMm);
+                    double x1 = ParametricFormulaEngine.Evaluate(ParametricFormulaEngine.Parse(ReadExprString(fd, "x1"), known), varsMm);
+                    double z0 = ParametricFormulaEngine.Evaluate(ParametricFormulaEngine.Parse(ReadExprString(fd, "z0"), known), varsMm);
+                    double z1 = ParametricFormulaEngine.Evaluate(ParametricFormulaEngine.Parse(ReadExprString(fd, "z1"), known), varsMm);
+                    minX = Math.Min(minX, Math.Min(x0, x1));
+                    maxX = Math.Max(maxX, Math.Max(x0, x1));
+                    minZ = Math.Min(minZ, Math.Min(z0, z1));
+                    maxZ = Math.Max(maxZ, Math.Max(z0, z1));
+                    count++;
+                }
+                catch { }
+            }
+            if (count > 0)
+            {
+                spanX = Math.Round(maxX - minX, 2);
+                spanZ = Math.Round(maxZ - minZ, 2);
+            }
+        }
+
+        private static CurveArrArray MakeRectCurveArrArray(double x0, double y0, double x1, double y1, double z)
+        {
+            var loop = new CurveArray();
+            var p0 = new XYZ(x0, y0, z);
+            var p1 = new XYZ(x1, y0, z);
+            var p2 = new XYZ(x1, y1, z);
+            var p3 = new XYZ(x0, y1, z);
+            loop.Append(Line.CreateBound(p0, p1));
+            loop.Append(Line.CreateBound(p1, p2));
+            loop.Append(Line.CreateBound(p2, p3));
+            loop.Append(Line.CreateBound(p3, p0));
+            var arr = new CurveArrArray();
+            arr.Append(loop);
+            return arr;
+        }
+
+        private static Reference FindExtrusionSideFace(Extrusion ext, XYZ expectedNormal, double expectedCoordFt, int axis)
+        {
+            var opt = new Options
+            {
+                ComputeReferences = true,
+                IncludeNonVisibleObjects = true,
+                DetailLevel = ViewDetailLevel.Fine
+            };
+            var geom = ext.get_Geometry(opt);
+            if (geom == null) return null;
+
+            Reference best = null;
+            double bestDist = double.MaxValue;
+            foreach (var obj in geom)
+            {
+                if (obj is Solid s && s.Faces.Size > 0)
+                {
+                    foreach (Face f in s.Faces)
+                    {
+                        // Solid extrusions have outward normals (+expectedNormal), whereas Void extrusions
+                        // in Revit have inward-pointing planar face normals (-expectedNormal). Using Math.Abs
+                        // matches both while exact coordinate filtering distinguishes opposite side faces.
+                        if (f is PlanarFace pf && Math.Abs(pf.FaceNormal.DotProduct(expectedNormal)) > 0.99)
+                        {
+                            double c = axis == 0 ? pf.Origin.X : (axis == 1 ? pf.Origin.Y : pf.Origin.Z);
+                            double d = Math.Abs(c - expectedCoordFt);
+                            if (d < bestDist && d < 5.0 * Tier2MmToFt)
+                            {
+                                bestDist = d;
+                                best = pf.Reference;
+                            }
+                        }
+                    }
+                }
+            }
+            return best;
+        }
+
+        private static void AlignExtrusionSideFaces(
+            Document famDoc,
+            View planView,
+            Extrusion ext,
+            ReferencePlane rpX0,
+            ReferencePlane rpX1,
+            ReferencePlane rpY0,
+            ReferencePlane rpY1,
+            double x0Ft,
+            double x1Ft,
+            double y0Ft,
+            double y1Ft,
+            string formId)
+        {
+            var fL = FindExtrusionSideFace(ext, -XYZ.BasisX, x0Ft, 0);
+            var fR = FindExtrusionSideFace(ext,  XYZ.BasisX, x1Ft, 0);
+            var fI = FindExtrusionSideFace(ext, -XYZ.BasisY, y0Ft, 1);
+            var fE = FindExtrusionSideFace(ext,  XYZ.BasisY, y1Ft, 1);
+
+            if (fL == null || fR == null || fI == null || fE == null)
+                throw new InvalidOperationException($"Could not locate all 4 side faces on {formId} (L={fL != null}, R={fR != null}, I={fI != null}, E={fE != null}).");
+
+            famDoc.FamilyCreate.NewAlignment(planView, rpX0.GetReference(), fL).IsLocked = true;
+            famDoc.FamilyCreate.NewAlignment(planView, rpX1.GetReference(), fR).IsLocked = true;
+            famDoc.FamilyCreate.NewAlignment(planView, rpY0.GetReference(), fI).IsLocked = true;
+            famDoc.FamilyCreate.NewAlignment(planView, rpY1.GetReference(), fE).IsLocked = true;
+        }
+
+        private static void ApplyTypeValuesToFamilyManager(
+            BimBuildContext b,
+            Document famDoc,
+            FamilyManager famMgr,
+            List<Dictionary<string, object>> paramDefs,
+            Dictionary<string, FamilyParameter> paramMap,
+            Dictionary<string, object> typeOverrides,
+            string defKey)
+        {
+            foreach (var pd in paramDefs)
+            {
+                string pn = JsonCodec.GetString(pd, "name")?.Trim();
+                if (!string.IsNullOrEmpty(pn) && pd.TryGetValue("default", out var defVal) && defVal != null &&
+                    paramMap.TryGetValue(pn, out var fp))
+                {
+                    TrySetFamilyManagerValueWithMaterial(b, famDoc, famMgr, fp, defVal, b.Ctx, defKey);
+                }
+            }
+            if (typeOverrides != null)
+            {
+                foreach (var kv in typeOverrides)
+                {
+                    if (paramMap.TryGetValue(kv.Key, out var fp))
+                        TrySetFamilyManagerValueWithMaterial(b, famDoc, famMgr, fp, kv.Value, b.Ctx, defKey);
+                }
+            }
+        }
+
+        private static void TrySetFamilyManagerValueWithMaterial(
+            BimBuildContext b,
+            Document famDoc,
+            FamilyManager famMgr,
+            FamilyParameter fp,
+            object rawVal,
+            CoordContext ctx,
+            string defKey)
+        {
+            if (fp == null || rawVal == null || fp.IsReadOnly)
+                return;
+            if (fp.StorageType == StorageType.ElementId)
+            {
+                string matName = Convert.ToString(rawVal)?.Trim();
+                if (!string.IsNullOrEmpty(matName))
+                {
+                    var matId = ResolveOrCreateFamilyMaterial(b, famDoc, matName, defKey);
+                    if (matId != null && matId != ElementId.InvalidElementId)
+                    {
+                        try { famMgr.Set(fp, matId); } catch { }
+                    }
+                }
+                return;
+            }
+            TrySetFamilyManagerValue(famMgr, fp, rawVal, ctx);
+        }
+
+        /// <summary>
+        /// After a lossless reload (`overwriteParameterValues = false`), selectively syncs ONLY IR-owned
+        /// parameter values onto loaded FamilySymbols while leaving coordinator parameters untouched
+        /// (`Type Comments`, `Fire Rating`, `Keynote`, `Cost`, `Mark`, etc.).
+        /// </summary>
+        private static void SyncIrOwnedTypeParametersOnLoadedFamily(
+            BimBuildContext b,
+            Family family,
+            Dictionary<string, object> def,
+            string defKey)
+        {
+            if (family == null || !family.IsValidObject || def == null)
+                return;
+            if (!def.TryGetValue("types", out var tObj) || !(tObj is IList<object> typesList))
+                return;
+
+            var symbols = family.GetFamilySymbolIds()
+                .Select(id => b.Doc.GetElement(id) as FamilySymbol)
+                .Where(s => s != null && s.IsValidObject)
+                .ToList();
+
+            var defaultParams = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            if (def.TryGetValue("parameters", out var pObj) && pObj is IList<object> pList)
+            {
+                foreach (var pd in pList.OfType<Dictionary<string, object>>())
+                {
+                    string pn = JsonCodec.GetString(pd, "name")?.Trim();
+                    string scope = JsonCodec.GetString(pd, "scope", "type");
+                    if (!string.IsNullOrEmpty(pn) && !string.Equals(scope, "instance", StringComparison.OrdinalIgnoreCase) &&
+                        pd.TryGetValue("default", out var dv) && dv != null)
+                    {
+                        defaultParams[pn] = dv;
+                    }
+                }
+            }
+
+            foreach (var td in typesList.OfType<Dictionary<string, object>>())
+            {
+                string tName = JsonCodec.GetString(td, "name")?.Trim();
+                if (string.IsNullOrEmpty(tName)) continue;
+                var sym = symbols.FirstOrDefault(s => string.Equals(s.Name, tName, StringComparison.OrdinalIgnoreCase));
+                if (sym == null) continue;
+
+                var merged = new Dictionary<string, object>(defaultParams, StringComparer.OrdinalIgnoreCase);
+                var overrides = JsonCodec.GetObject(td, "values");
+                if (overrides != null)
+                {
+                    foreach (var kv in overrides)
+                        merged[kv.Key] = kv.Value;
+                }
+
+                foreach (var kv in merged)
+                {
+                    TrySetSymbolParameterLocaleSafe(b, sym, kv.Key, kv.Value, $"{defKey}:{tName}");
+                }
+            }
+        }
+
+        private static void TrySetSymbolParameterLocaleSafe(
+            BimBuildContext b,
+            FamilySymbol sym,
+            string paramName,
+            object rawVal,
+            string ctxKey)
+        {
+            if (sym == null || string.IsNullOrWhiteSpace(paramName) || rawVal == null)
+                return;
+
+            Parameter p = sym.LookupParameter(paramName);
+            if (p == null)
+            {
+                if (paramName.Equals("Width", StringComparison.OrdinalIgnoreCase))
+                    p = sym.get_Parameter(BuiltInParameter.DOOR_WIDTH) ?? sym.get_Parameter(BuiltInParameter.FAMILY_WIDTH_PARAM);
+                else if (paramName.Equals("Height", StringComparison.OrdinalIgnoreCase))
+                    p = sym.get_Parameter(BuiltInParameter.DOOR_HEIGHT) ?? sym.get_Parameter(BuiltInParameter.FAMILY_HEIGHT_PARAM) ?? sym.get_Parameter(BuiltInParameter.FURNITURE_HEIGHT);
+            }
+
+            if (p == null || p.IsReadOnly)
+                return;
+
+            if (p.StorageType == StorageType.ElementId)
+            {
+                string matName = Convert.ToString(rawVal)?.Trim();
+                if (!string.IsNullOrEmpty(matName) && b.MaterialsByName.TryGetValue(matName, out var mat))
+                {
+                    try { p.Set(mat.Id); } catch { }
+                }
+                return;
+            }
+
+            TrySetParameter(b, sym, p.Definition.Name, rawVal, ctxKey);
+        }
+    }
+}

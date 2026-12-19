@@ -518,93 +518,101 @@ namespace Bimmux.RevitDaemon
 
             try
             {
-                var famDoc = b.Doc.Application.NewFamilyDocument(rftPath);
-                try
+                void BuildTempComponentRfa()
                 {
-                    using (var ftx = new Transaction(famDoc, "bimmux: build component family"))
+                    var famDoc = b.Doc.Application.NewFamilyDocument(rftPath);
+                    try
                     {
-                        // Strict failure handler inside Family Editor: never auto-resolve errors by dropping constraints.
-                        var famPrep = new BimmuxFailuresPreprocessor(autoResolveErrors: false);
-                        var famOpts = ftx.GetFailureHandlingOptions();
-                        famOpts.SetFailuresPreprocessor(famPrep);
-                        famOpts.SetClearAfterRollback(true);
-                        ftx.SetFailureHandlingOptions(famOpts);
-
-                        ftx.Start();
-
-                        if (Enum.TryParse<BuiltInCategory>(catName, true, out var bic) && bic != BuiltInCategory.OST_GenericModel)
+                        using (var ftx = new Transaction(famDoc, "bimmux: build component family"))
                         {
-                            try
-                            {
-                                var targetCat = famDoc.Settings.Categories.get_Item(bic);
-                                if (targetCat != null && famDoc.OwnerFamily != null)
-                                    famDoc.OwnerFamily.FamilyCategory = targetCat;
-                            }
-                            catch { }
-                        }
+                            // Strict failure handler inside Family Editor: never auto-resolve errors by dropping constraints.
+                            var famPrep = new BimmuxFailuresPreprocessor(autoResolveErrors: false);
+                            var famOpts = ftx.GetFailureHandlingOptions();
+                            famOpts.SetFailuresPreprocessor(famPrep);
+                            famOpts.SetClearAfterRollback(true);
+                            ftx.SetFailureHandlingOptions(famOpts);
 
-                        if (!string.IsNullOrWhiteSpace(requestedTypeName) && famDoc.FamilyManager != null)
-                        {
-                            try
+                            ftx.Start();
+
+                            if (Enum.TryParse<BuiltInCategory>(catName, true, out var bic) && bic != BuiltInCategory.OST_GenericModel)
                             {
-                                bool typeExists = false;
-                                foreach (FamilyType ft in famDoc.FamilyManager.Types)
+                                try
                                 {
-                                    if (string.Equals(ft.Name, requestedTypeName, StringComparison.OrdinalIgnoreCase))
+                                    var targetCat = famDoc.Settings.Categories.get_Item(bic);
+                                    if (targetCat != null && famDoc.OwnerFamily != null)
+                                        famDoc.OwnerFamily.FamilyCategory = targetCat;
+                                }
+                                catch { }
+                            }
+
+                            if (!string.IsNullOrWhiteSpace(requestedTypeName) && famDoc.FamilyManager != null)
+                            {
+                                try
+                                {
+                                    bool typeExists = false;
+                                    foreach (FamilyType ft in famDoc.FamilyManager.Types)
                                     {
-                                        famDoc.FamilyManager.CurrentType = ft;
-                                        typeExists = true;
-                                        break;
+                                        if (string.Equals(ft.Name, requestedTypeName, StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            famDoc.FamilyManager.CurrentType = ft;
+                                            typeExists = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!typeExists)
+                                        famDoc.FamilyManager.NewType(requestedTypeName);
+                                }
+                                catch { }
+                            }
+
+                            var localCtx = b.Ctx.CreateLocalZeroOrigin();
+                            string matName = JsonCodec.GetString(el, "material");
+                            ElementId famMatId = ResolveOrCreateFamilyMaterial(b, famDoc, matName, syncKey);
+
+                            var geomObjs = GeometryConverter.BuildDirectShapeGeometry(famDoc, el, localCtx, b.BaseDir, b.Warnings, out usedFallback, famMatId);
+
+                            var nonSolids = new List<GeometryObject>();
+                            foreach (var g in geomObjs)
+                            {
+                                if (g is Solid solid && solid.Volume > 1e-9)
+                                {
+                                    var ffe = FreeFormElement.Create(famDoc, solid);
+                                    if (ffe != null && famMatId != null && famMatId != ElementId.InvalidElementId)
+                                    {
+                                        var matParam = ffe.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
+                                        if (matParam != null && !matParam.IsReadOnly)
+                                            matParam.Set(famMatId);
                                     }
                                 }
-                                if (!typeExists)
-                                    famDoc.FamilyManager.NewType(requestedTypeName);
-                            }
-                            catch { }
-                        }
-
-                        var localCtx = b.Ctx.CreateLocalZeroOrigin();
-                        string matName = JsonCodec.GetString(el, "material");
-                        ElementId famMatId = ResolveOrCreateFamilyMaterial(b, famDoc, matName, syncKey);
-
-                        var geomObjs = GeometryConverter.BuildDirectShapeGeometry(famDoc, el, localCtx, b.BaseDir, b.Warnings, out usedFallback, famMatId);
-
-                        var nonSolids = new List<GeometryObject>();
-                        foreach (var g in geomObjs)
-                        {
-                            if (g is Solid solid && solid.Volume > 1e-9)
-                            {
-                                var ffe = FreeFormElement.Create(famDoc, solid);
-                                if (ffe != null && famMatId != null && famMatId != ElementId.InvalidElementId)
+                                else if (g != null)
                                 {
-                                    var matParam = ffe.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
-                                    if (matParam != null && !matParam.IsReadOnly)
-                                        matParam.Set(famMatId);
+                                    nonSolids.Add(g);
                                 }
                             }
-                            else if (g != null)
+
+                            if (nonSolids.Count > 0)
                             {
-                                nonSolids.Add(g);
+                                var ds = DirectShape.CreateElement(famDoc, new ElementId(BuiltInCategory.OST_GenericModel));
+                                ds.SetShape(nonSolids);
                             }
+
+                            ftx.Commit();
+                            if (famPrep.CapturedWarnings.Count > 0)
+                                b.Warnings.AddRange(famPrep.CapturedWarnings);
                         }
 
-                        if (nonSolids.Count > 0)
-                        {
-                            var ds = DirectShape.CreateElement(famDoc, new ElementId(BuiltInCategory.OST_GenericModel));
-                            ds.SetShape(nonSolids);
-                        }
-
-                        ftx.Commit();
-                        if (famPrep.CapturedWarnings.Count > 0)
-                            b.Warnings.AddRange(famPrep.CapturedWarnings);
+                        famDoc.SaveAs(rfaPath, new SaveAsOptions { OverwriteExistingFile = true });
                     }
+                    finally
+                    {
+                        try { famDoc.Close(false); } catch { }
+                    }
+                }
 
-                    famDoc.SaveAs(rfaPath, new SaveAsOptions { OverwriteExistingFile = true });
-                }
-                finally
-                {
-                    try { famDoc.Close(false); } catch { }
-                }
+                if (b.TxContext != null)
+                    b.TxContext.RunOutsideTransaction(() => { BuildTempComponentRfa(); return true; });
+                else
+                    BuildTempComponentRfa();
 
                 Family loadedFamily = null;
                 b.Doc.LoadFamily(rfaPath, new BimmuxFamilyLoadOptions(overwriteTypeParams), out loadedFamily);
@@ -742,19 +750,32 @@ namespace Bimmux.RevitDaemon
             try
             {
                 var createdId = Material.Create(famDoc, trimmed);
-                if (createdId != null && createdId != ElementId.InvalidElementId &&
-                    b.MaterialsByName.TryGetValue(trimmed, out var hostMat))
+                if (createdId != null && createdId != ElementId.InvalidElementId)
                 {
                     var famMat = famDoc.GetElement(createdId) as Material;
                     if (famMat != null)
                     {
-                        try
+                        if (b.MaterialsByName.TryGetValue(trimmed, out var hostMat))
                         {
-                            if (hostMat.Color != null && hostMat.Color.IsValid)
-                                famMat.Color = hostMat.Color;
-                            famMat.Transparency = hostMat.Transparency;
+                            try
+                            {
+                                if (hostMat.Color != null && hostMat.Color.IsValid)
+                                    famMat.Color = hostMat.Color;
+                                famMat.Transparency = hostMat.Transparency;
+                            }
+                            catch { }
                         }
-                        catch { }
+                        else if (b.IrMaterialDefs.TryGetValue(trimmed, out var irMat))
+                        {
+                            try
+                            {
+                                if (irMat.TryGetValue("color_rgb", out var rgbObj) && rgbObj is IList<object> rgb && rgb.Count == 3)
+                                    famMat.Color = new Color(Convert.ToByte(rgb[0]), Convert.ToByte(rgb[1]), Convert.ToByte(rgb[2]));
+                                if (irMat.TryGetValue("transparency", out var trObj) && trObj != null)
+                                    famMat.Transparency = Math.Max(0, Math.Min(100, Convert.ToInt32(trObj)));
+                            }
+                            catch { }
+                        }
                     }
                 }
                 return createdId ?? ElementId.InvalidElementId;

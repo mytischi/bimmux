@@ -220,6 +220,8 @@ namespace Bimmux.RevitDaemon
         public List<ConduitType> ConduitTypes =>
             _conduitTypes ??= new FilteredElementCollector(Doc).OfClass(typeof(ConduitType)).Cast<ConduitType>().ToList();
 
+        public Dictionary<string, Dictionary<string, object>> IrMaterialDefs { get; } = new Dictionary<string, Dictionary<string, object>>(StringComparer.OrdinalIgnoreCase);
+
         public BimBuildContext(
             Document doc,
             CoordContext ctx,
@@ -227,7 +229,8 @@ namespace Bimmux.RevitDaemon
             string baseDir,
             Dictionary<string, TrackRecord> existingTracked,
             List<Dictionary<string, object>> warnings,
-            BatchTransactionContext txContext = null)
+            BatchTransactionContext txContext = null,
+            Dictionary<string, object> ir = null)
         {
             Doc = doc;
             Ctx = ctx;
@@ -236,6 +239,19 @@ namespace Bimmux.RevitDaemon
             Warnings = warnings;
             TxContext = txContext;
             ShortCurveTol = doc.Application.ShortCurveTolerance;
+
+            if (ir != null && ir.TryGetValue("materials", out var mObj) && mObj is IList<object> mList)
+            {
+                foreach (var item in mList)
+                {
+                    if (item is Dictionary<string, object> md)
+                    {
+                        string mn = JsonCodec.GetString(md, "name")?.Trim();
+                        if (!string.IsNullOrEmpty(mn) && !IrMaterialDefs.ContainsKey(mn))
+                            IrMaterialDefs[mn] = md;
+                    }
+                }
+            }
 
             foreach (Level lvl in new FilteredElementCollector(doc).OfClass(typeof(Level)))
             {

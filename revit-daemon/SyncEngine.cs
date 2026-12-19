@@ -441,13 +441,23 @@ namespace Bimmux.RevitDaemon
 
             using (var txContext = new BatchTransactionContext(doc, "bimmux apply (" + sourceId + ")", warnings))
             {
-                var buildCtx = new BimBuildContext(doc, ctx, fallbackTypes, baseDir, tracked, warnings, txContext);
+                var buildCtx = new BimBuildContext(doc, ctx, fallbackTypes, baseDir, tracked, warnings, txContext, ir);
+
+                // Pre-Pass 0: Compile any missing Tier-2 / Tier-3 .rfa families OUTSIDE any Transaction / TransactionGroup on doc.
+                // Revit's Application.NewFamilyDocument triggers internal PostLoadDocument.cpp upgrade transactions that collide
+                // with an open host Transaction/UndoMgr and cause 0xc0000005 if invoked while txContext is active.
+                Dictionary<string, BimBuilder.PrecompiledFamilyInfo> precompiledFamilies = null;
+                if (ir.ContainsKey("family_definitions"))
+                {
+                    precompiledFamilies = BimBuilder.PrecompileFamilyDefinitionsOutsideTransaction(buildCtx, ir);
+                }
+
                 txContext.Start();
 
-                // IR v0.3 Pass 0: materials -> system_types (CompoundStructure) -> family_definitions (Tier 1 / Tier 3)
+                // IR v0.3 Pass 0: materials -> system_types (CompoundStructure) -> LoadFamily (Tier 1 / 2 / 3)
                 if (ir.ContainsKey("materials") || ir.ContainsKey("system_types") || ir.ContainsKey("family_definitions"))
                 {
-                    pass0Summary = BimBuilder.ApplyPass0Definitions(buildCtx, ir, sourceId);
+                    pass0Summary = BimBuilder.ApplyPass0Definitions(buildCtx, ir, sourceId, precompiledFamilies);
                 }
 
                 foreach (var el in elements)
