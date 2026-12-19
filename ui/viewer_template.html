@@ -1700,15 +1700,114 @@
     white-space: nowrap;
   }
 
-  #measure-svg, #section-svg {
+  #plan-overlay-svg, #measure-svg, #section-svg {
     position: fixed;
     inset: 0;
     width: 100%;
     height: 100%;
-    z-index: 25;
+    z-index: 24;
     pointer-events: none;
   }
+  #measure-svg { z-index: 25; }
   #section-svg { z-index: 26; }
+
+  /* ARC-55: IR v0.3 Tier Badges, Nested Tree Rows, Compound Layers & KPI Panel */
+  .tier-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 5px;
+    border-radius: 3px;
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    font-weight: 500;
+    letter-spacing: 0.02em;
+    border: 1px solid var(--border-1);
+    background: var(--bg-inset);
+    color: var(--fg-2);
+    white-space: nowrap;
+  }
+  .tier-badge.t1 { color: #34d399; border-color: rgba(52,211,153,0.35); background: rgba(52,211,153,0.08); }
+  .tier-badge.t2 { color: #38bdf8; border-color: rgba(56,189,248,0.35); background: rgba(56,189,248,0.08); }
+  .tier-badge.adp { color: #c084fc; border-color: rgba(192,132,252,0.35); background: rgba(192,132,252,0.08); }
+  .tier-badge.pg { color: #fbbf24; border-color: rgba(251,191,36,0.35); background: rgba(251,191,36,0.08); }
+  .tier-badge.t3 { color: #fb923c; border-color: rgba(251,146,60,0.35); background: rgba(251,146,60,0.08); }
+  .hier-nested-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 6px 2px 22px;
+    font-size: 11px;
+    color: var(--fg-3);
+    cursor: pointer;
+    border-radius: 4px;
+  }
+  .hier-nested-row:hover { background: var(--bg-hover); color: var(--fg-1); }
+  .hier-nested-arrow { color: var(--fg-4); font-family: var(--font-mono); font-size: 10px; }
+  .layer-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px;
+    border-radius: 4px;
+    background: var(--bg-inset);
+    border: 1px solid var(--border-1);
+    margin-bottom: 4px;
+    font-size: 11px;
+  }
+  .layer-row .layer-fn { font-family: var(--font-mono); font-size: 9.5px; color: var(--fg-3); text-transform: uppercase; min-width: 56px; }
+  .layer-row .layer-mat { flex: 1; color: var(--fg-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .layer-row .layer-thk { font-family: var(--font-mono); font-size: 10.5px; color: var(--fg-2); }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+  .kpi-card {
+    padding: 7px 9px;
+    border-radius: var(--r-sm);
+    background: var(--bg-inset);
+    border: 1px solid var(--border-1);
+  }
+  .kpi-val {
+    font-family: var(--font-mono);
+    font-size: 15px;
+    font-weight: 500;
+    color: var(--fg-1);
+    line-height: 1.2;
+  }
+  .kpi-lbl {
+    font-size: 10px;
+    color: var(--fg-3);
+    margin-top: 2px;
+  }
+  .kpi-sec-title {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--fg-3);
+    margin: 10px 0 6px;
+  }
+  .diag-card {
+    padding: 6px 8px;
+    border-radius: var(--r-sm);
+    background: var(--bg-inset);
+    border: 1px solid var(--border-1);
+    border-left: 2px solid #38bdf8;
+    margin-bottom: 6px;
+    font-size: 11px;
+    line-height: 1.4;
+    color: var(--fg-2);
+  }
+  .diag-card.warn { border-left-color: #f59e0b; }
+  .diag-card.error, .diag-card.fail { border-left-color: #ea4335; }
+  .diag-head {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--fg-3);
+    margin-bottom: 2px;
+  }
   .sec-handle {
     pointer-events: auto;
     cursor: grab;
@@ -1866,6 +1965,7 @@ body.bimmux-hide-ui #toast {
 <body>
 
 <div id="stage-mount"></div>
+<svg id="plan-overlay-svg" aria-hidden="true"></svg>
 <svg id="measure-svg" aria-hidden="true"></svg>
 <svg id="section-svg" aria-hidden="true"></svg>
 <div class="measure-pill glass-panel" id="measure-pill">
@@ -1887,6 +1987,7 @@ body.bimmux-hide-ui #toast {
   </div>
   <select class="lens-select" id="lens-rule-select">
     <option value="type">Color by Type (type_name)</option>
+    <option value="family_tier">Color by Family Tier (IR v0.3)</option>
     <option value="level">Color by Level (story)</option>
     <option value="material">Color by Material</option>
     <option value="param">Color by Parameter Value</option>
@@ -1951,6 +2052,10 @@ body.bimmux-hide-ui #toast {
     <button type="button" class="drawer-tab" data-tab="clashes" id="tab-btn-clashes" role="tab" aria-selected="false">
       <span>Clashes</span>
       <span class="tab-count" id="clashes-tab-badge" style="display:none;">0</span>
+    </button>
+    <button type="button" class="drawer-tab" data-tab="kpi" id="tab-btn-kpi" role="tab" aria-selected="false">
+      <span>KPI</span>
+      <span class="tab-count" id="kpi-tab-badge" style="display:none;">v0.3</span>
     </button>
   </div>
 
@@ -2038,6 +2143,11 @@ body.bimmux-hide-ui #toast {
 
     <div class="clashes-list" id="clashes-list"></div>
   </div>
+
+  <!-- KPI & Diagnostics Tab (IR v0.3) -->
+  <div class="drawer-panel" id="panel-kpi">
+    <div class="tree-scroll" id="kpi-body" style="padding:10px;"></div>
+  </div>
 </aside>
 
 <!-- Floating Right Inspector (Slides open on element or clash selection) -->
@@ -2120,6 +2230,19 @@ body.bimmux-hide-ui #toast {
         <path d="M10 10l2 2M13 7l2 2M7 13l2 2" />
       </svg>
     </button>
+    <button type="button" class="dock-btn" id="btn-plan-2d" data-tip="2D Plan XY  G" aria-label="Toggle 2D Plan XY & Symbols">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="3" width="18" height="18" rx="1.5" />
+        <path d="M9 3v6H3" />
+        <path d="M15 21v-6a6 6 0 0 1 6 6" />
+      </svg>
+    </button>
+    <button type="button" class="dock-btn" id="btn-connectors" data-tip="MEP Ports  K" aria-label="Toggle MEP Connectors Overlay">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="8" cy="12" r="3" />
+        <path d="M11 12h9M17 9l3 3-3 3" />
+      </svg>
+    </button>
     <button type="button" class="dock-btn" id="btn-xray" data-tip="X-Ray  X" aria-label="Toggle X-Ray">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
         <path d="M12 3l9 4.5-9 4.5-9-4.5L12 3z" />
@@ -2190,6 +2313,10 @@ const INITIAL_THEME = (URL_PARAMS.get("theme") || "").trim().toLowerCase();
 const REQUESTED_ENGINE = (URL_PARAMS.get("engine") || "auto").trim().toLowerCase();
 const _VIEW_ALIASES = {
   iso: "iso",
+  iso_se: "iso",
+  iso_ne: "iso_ne",
+  iso_nw: "iso_nw",
+  iso_sw: "iso_sw",
   top: "top",
   plan: "top",
   bottom: "bottom",
@@ -2204,6 +2331,10 @@ const _VIEW_ALIASES = {
   fit: "fit",
 };
 const INITIAL_VIEW = _VIEW_ALIASES[(URL_PARAMS.get("view") || "").trim().toLowerCase()] || "";
+const INITIAL_PLAN_2D = URL_PARAMS.get("plan") === "1" || (URL_PARAMS.get("view") || "").trim().toLowerCase() === "plan";
+const INITIAL_TAB = (URL_PARAMS.get("tab") || "").trim().toLowerCase();
+const INITIAL_SELECT = (URL_PARAMS.get("select") || "").trim();
+const INITIAL_CONNECTORS = URL_PARAMS.get("connectors");
 
 const LEVEL_PALETTE = [
   [56, 189, 248],
@@ -2243,6 +2374,8 @@ const STATE = {
   isOrtho: false,
   xray: false,
   showEdges: true,
+  showPlan2d: INITIAL_PLAN_2D,
+  showConnectors: INITIAL_CONNECTORS === null ? true : INITIAL_CONNECTORS !== "0",
   isolated: false,
   sidebarOpen: !IS_EMBEDDED,
   activeTab: "model",
@@ -2463,9 +2596,11 @@ function getActiveIsolatedKeys() {
   return null;
 }
 
-function resolveElementVisual(el, role = "solid") {
-  let rgb = el.color_rgb || [180, 180, 180];
-  let opacity = typeof el.opacity === "number" ? el.opacity : 1.0;
+function resolveElementVisual(el, role = "solid", meshPart = null) {
+  let rgb = (meshPart && Array.isArray(meshPart.color_rgb)) ? meshPart.color_rgb : (el.color_rgb || [180, 180, 180]);
+  let opacity = (meshPart && typeof meshPart.opacity === "number")
+    ? meshPart.opacity
+    : (typeof el.opacity === "number" ? el.opacity : 1.0);
   let emissive = null;
 
   const pair = STATE.selectedClashPair;
@@ -2527,8 +2662,9 @@ function resolveElementVisual(el, role = "solid") {
       Math.min(255, rgb[2] + 45),
     ];
   } else if (role === "connector") {
-    rgb = STATE.mode === "kind" && !pair ? [250, 204, 21] : rgb;
-    opacity = Math.max(opacity, pair ? opacity : 0.85);
+    const connRgb = (meshPart && Array.isArray(meshPart.color_rgb)) ? meshPart.color_rgb : [250, 204, 21];
+    rgb = STATE.mode === "kind" && !pair ? connRgb : rgb;
+    opacity = Math.max(opacity, pair ? opacity : 0.92);
   }
 
   const isPairMember = pair && (el.sync_key === pair[0] || el.sync_key === pair[1]);
@@ -2543,6 +2679,9 @@ function isElementVisible(el) {
   const isoKeys = getActiveIsolatedKeys();
   if (isoKeys && isoKeys.size > 0) {
     return isoKeys.has(el.sync_key);
+  }
+  if (STATE.showPlan2d && (el.kind === "roof" || el.kind === "ceiling")) {
+    return false;
   }
   if (STATE.hiddenDisciplines.has(el.discipline || "other")) return false;
   if (STATE.hiddenLevels.has(el.level || "(none)")) return false;
@@ -3343,7 +3482,7 @@ class ThreeWebGLViewer {
         const geo = buildCreaseGeometry(THREE, md.vertices, md.indices, 32);
 
         const role = md.role || "solid";
-        const vis = resolveElementVisual(el, role);
+        const vis = resolveElementVisual(el, role, md);
         const pbr = resolvePbrProps(el, role, vis);
         const mat = new THREE.MeshStandardMaterial({
           color: rgbToHex(vis.rgb),
@@ -3362,7 +3501,7 @@ class ThreeWebGLViewer {
         const mesh = new THREE.Mesh(geo, mat);
         mesh.castShadow = pbr.castShadow;
         mesh.receiveShadow = pbr.receiveShadow;
-        mesh.userData = { sync_key: el.sync_key, role, pbr };
+        mesh.userData = { sync_key: el.sync_key, role, pbr, meshPart: md };
         group.add(mesh);
         rec.meshes.push(mesh);
         if (role !== "insulation") {
@@ -3423,6 +3562,9 @@ class ThreeWebGLViewer {
   }
 
   refreshVisibility() {
+    if (this.keyLight) {
+      this.keyLight.castShadow = !STATE.showPlan2d;
+    }
     for (const rec of this.elementRecords.values()) {
       rec.group.visible = isElementVisible(rec.el);
       for (const e of rec.edges) {
@@ -3448,8 +3590,9 @@ class ThreeWebGLViewer {
 
       for (const mesh of rec.meshes) {
         const role = mesh.userData.role || "solid";
-        const vis = resolveElementVisual(el, role);
+        const vis = resolveElementVisual(el, role, mesh.userData.meshPart || null);
         const pbr = mesh.userData.pbr || resolvePbrProps(el, role, vis);
+        mesh.visible = role === "connector" ? STATE.showConnectors : true;
         const mat = mesh.material;
         mat.color.setHex(rgbToHex(vis.rgb));
         const op = (isSel || isPairA || isPairB) && role === "solid" ? Math.max(vis.opacity, 0.94) : vis.opacity;
@@ -3673,8 +3816,15 @@ class ThreeWebGLViewer {
       const pad = 1.18;
       const fitDist = Math.max((maxU * pad) / tanHalfV, (maxR * pad) / (tanHalfV * aspect)) + maxF * 0.85;
       pos = [c[0] + dir.x * fitDist, c[1] + dir.y * fitDist, c[2] + dir.z * fitDist];
+    } else if (preset === "iso_ne") {
+      pos = [c[0] + d * 0.72, c[1] + d * 0.72, c[2] + d * 0.56];
+    } else if (preset === "iso_nw") {
+      pos = [c[0] - d * 0.72, c[1] + d * 0.72, c[2] + d * 0.56];
+    } else if (preset === "iso_sw") {
+      pos = [c[0] - d * 0.72, c[1] - d * 0.72, c[2] + d * 0.56];
     } else if (preset === "top") {
-      pos = [c[0], c[1] - d * 0.002, c[2] + d * 1.15];
+      const topDist = STATE.showPlan2d ? d * 0.88 : d * 1.15;
+      pos = [c[0], c[1] - topDist * 0.002, c[2] + topDist];
     } else if (preset === "bottom") {
       pos = [c[0], c[1] - d * 0.002, c[2] - d * 1.15];
     } else if (preset === "front") {
@@ -3741,6 +3891,7 @@ class ThreeWebGLViewer {
     if (STATE.clip.enabled) {
       renderSectionGizmo();
     }
+    renderPlanAndConnectorsOverlay();
   }
 }
 
@@ -3866,6 +4017,9 @@ class OfflineCanvas3DRenderer {
     const diag = Math.max(2.0, Math.hypot(bb.size[0], bb.size[1], bb.size[2]));
     this.dist = diag * 1.3;
     if (preset === "top") { this.yaw = 0; this.pitch = 1.48; }
+    else if (preset === "iso_ne") { this.yaw = 0.75; this.pitch = 0.52; }
+    else if (preset === "iso_nw") { this.yaw = 2.35; this.pitch = 0.52; }
+    else if (preset === "iso_sw") { this.yaw = -2.35; this.pitch = 0.52; }
     else if (preset === "bottom") { this.yaw = 0; this.pitch = -1.48; }
     else if (preset === "front") { this.yaw = 0; this.pitch = 0.04; }
     else if (preset === "back") { this.yaw = Math.PI; this.pitch = 0.04; }
@@ -4114,6 +4268,7 @@ async function tryCreateWebGPUViewer(mount) {
         if (STATE.clip.enabled) {
           renderSectionGizmo();
         }
+        renderPlanAndConnectorsOverlay();
       },
       onUpdateViewCube: (rx, ry, rz, ux, uy, uz, bx, by, bz) => {
         updateViewCubeFromBasis(rx, ry, rz, ux, uy, uz, bx, by, bz);
@@ -4195,7 +4350,7 @@ function setSidebarOpen(open) {
 }
 
 function setDrawerTab(tab) {
-  STATE.activeTab = tab === "clashes" ? "clashes" : "model";
+  STATE.activeTab = tab === "clashes" ? "clashes" : (tab === "kpi" ? "kpi" : "model");
   document.querySelectorAll(".drawer-tab").forEach((b) => {
     const on = b.dataset.tab === STATE.activeTab;
     b.classList.toggle("active", on);
@@ -4203,6 +4358,9 @@ function setDrawerTab(tab) {
   });
   document.getElementById("panel-model").classList.toggle("active", STATE.activeTab === "model");
   document.getElementById("panel-clashes").classList.toggle("active", STATE.activeTab === "clashes");
+  const pkpi = document.getElementById("panel-kpi");
+  if (pkpi) pkpi.classList.toggle("active", STATE.activeTab === "kpi");
+  if (STATE.activeTab === "kpi") renderKpiPanel();
 }
 
 function setSectionPopoverOpen(open) {
@@ -4304,9 +4462,18 @@ function rebuildLensMap() {
 
   const rule = STATE.lensRule;
   const counts = new Map();
+  const TIER_COLORS = {
+    tier1_library: [52, 211, 153],
+    tier2_parametric: [56, 189, 248],
+    adaptive: [192, 132, 252],
+    provenance_guard: [251, 191, 36],
+    tier3_baked: [251, 146, 60],
+    "(system)": [100, 116, 139],
+  };
   for (const el of (STATE.scene && STATE.scene.elements) || []) {
     let key = "";
     if (rule === "type") key = el.type_name || el.family_name || el.kind || "(none)";
+    else if (rule === "family_tier") key = el.family_tier || "(system)";
     else if (rule === "level") key = el.level || "(none)";
     else if (rule === "material") key = el.material || "(none)";
     else if (rule === "param") key = extractElementParamValue(el, STATE.lensParamKey) || "(empty)";
@@ -4317,6 +4484,11 @@ function rebuildLensMap() {
   if (rule === "param_missing") {
     STATE.lensColorMap.set("Filled", [52, 211, 153]);
     STATE.lensColorMap.set("Missing", [234, 67, 53]);
+  } else if (rule === "family_tier") {
+    const sortedKeys = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]).map(([k]) => k);
+    sortedKeys.forEach((k, idx) => {
+      STATE.lensColorMap.set(k, TIER_COLORS[k] || LENS_PALETTE[idx % LENS_PALETTE.length]);
+    });
   } else {
     const sortedKeys = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]).map(([k]) => k);
     sortedKeys.forEach((k, idx) => {
@@ -4330,13 +4502,14 @@ function resolveLensColor(el) {
   const rule = STATE.lensRule;
   let key = "(none)";
   if (rule === "type") key = el.type_name || el.family_name || el.kind || "(none)";
+  else if (rule === "family_tier") key = el.family_tier || "(system)";
   else if (rule === "level") key = el.level || "(none)";
   else if (rule === "material") key = el.material || "(none)";
   else if (rule === "param") key = extractElementParamValue(el, STATE.lensParamKey) || "(empty)";
   else if (rule === "param_missing") key = extractElementParamValue(el, STATE.lensParamKey) ? "Filled" : "Missing";
 
   const rgb = STATE.lensColorMap.get(key) || [148, 163, 184];
-  const opacity = rule === "param_missing" && key === "Filled" ? 0.35 : undefined;
+  const opacity = (rule === "param_missing" && key === "Filled") || (rule === "family_tier" && key === "(system)") ? 0.35 : undefined;
   return { rgb, opacity };
 }
 
@@ -4395,6 +4568,212 @@ function updateHiddenHudBadge() {
   }
   badge.textContent = `Hidden: ${hiddenCount} · Unhide`;
   badge.classList.toggle("visible", hiddenCount > 0);
+}
+
+function formatTierBadge(tier, compact = false) {
+  if (!tier) return "";
+  const map = {
+    tier1_library: [compact ? "T1" : "Tier 1 Library", "t1"],
+    tier2_parametric: [compact ? "T2" : "Tier 2 Parametric", "t2"],
+    adaptive: [compact ? "ADP" : "Adaptive", "adp"],
+    provenance_guard: [compact ? "PG" : "Provenance Guard", "pg"],
+    tier3_baked: [compact ? "T3" : "Tier 3 Baked", "t3"],
+  };
+  const [label, cls] = map[tier] || [tier, ""];
+  return `<span class="tier-badge ${cls}">${escapeHtml(label)}</span>`;
+}
+
+function renderPlanAndConnectorsOverlay() {
+  const svg = document.getElementById("plan-overlay-svg");
+  if (!svg) return;
+  if (!STATE.scene || !VIEWER || typeof VIEWER.projectPointZup !== "function") {
+    svg.innerHTML = "";
+    return;
+  }
+  if (!STATE.showPlan2d && !STATE.showConnectors) {
+    svg.innerHTML = "";
+    return;
+  }
+
+  const isLight = document.documentElement.classList.contains("light");
+  const symStroke = isLight ? "#0284c7" : "#38bdf8";
+  const symArcStroke = isLight ? "rgba(2,132,199,0.72)" : "rgba(56,189,248,0.78)";
+  const pillBg = isLight ? "rgba(255,255,255,0.92)" : "rgba(14,16,20,0.88)";
+  const pillText = isLight ? "#0f172a" : "#f8fafc";
+  const parts = [];
+  const placedPills = [];
+
+  for (const el of STATE.scene.elements || []) {
+    if (!isElementVisible(el)) continue;
+
+    // 1. 2D Plan architectural symbols (`symbols_2d_world`: door swings, arcs, leaf lines)
+    if (STATE.showPlan2d && Array.isArray(el.symbols_2d_world) && el.symbols_2d_world.length > 0) {
+      for (const sym of el.symbols_2d_world) {
+        const pts = sym.points || [];
+        if (pts.length < 2) continue;
+        const proj = pts.map((p) => VIEWER.projectPointZup(p));
+        if (!proj.every((p) => p && p.visible)) continue;
+        const coordStr = proj.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+        if (sym.kind === "arc") {
+          parts.push(`<polyline points="${coordStr}" fill="none" stroke="${symArcStroke}" stroke-width="1.6" stroke-dasharray="5 3" stroke-linecap="round" />`);
+        } else {
+          parts.push(`<polyline points="${coordStr}" fill="none" stroke="${symStroke}" stroke-width="2.1" stroke-linecap="round" />`);
+        }
+      }
+    }
+
+    // 2. 3D MEP Connector markers + direction vectors + non-overlapping badges
+    if (STATE.showConnectors && Array.isArray(el.connectors) && el.connectors.length > 0) {
+      for (const c of el.connectors) {
+        if (!Array.isArray(c.point_m) || c.point_m.length < 3) continue;
+        const p0 = VIEWER.projectPointZup(c.point_m);
+        if (!p0 || !p0.visible) continue;
+        const tipPt = Array.isArray(c.tip_m) && c.tip_m.length >= 3
+          ? c.tip_m
+          : (Array.isArray(c.direction) && c.direction.length >= 3
+            ? [c.point_m[0] + c.direction[0] * 0.14, c.point_m[1] + c.direction[1] * 0.14, c.point_m[2] + c.direction[2] * 0.14]
+            : null);
+        const col = Array.isArray(c.color_rgb) ? rgbToCss(c.color_rgb) : "#facc15";
+        let anchorX = p0.x;
+        let anchorY = p0.y;
+        if (tipPt) {
+          const p1 = VIEWER.projectPointZup(tipPt);
+          if (p1 && p1.visible) {
+            parts.push(`<line x1="${p0.x.toFixed(1)}" y1="${p0.y.toFixed(1)}" x2="${p1.x.toFixed(1)}" y2="${p1.y.toFixed(1)}" stroke="${col}" stroke-width="2.2" stroke-linecap="round" />`);
+            parts.push(`<circle cx="${p1.x.toFixed(1)}" cy="${p1.y.toFixed(1)}" r="3.2" fill="${col}" />`);
+            anchorX = p1.x;
+            anchorY = p1.y;
+          }
+        }
+        parts.push(`<circle cx="${p0.x.toFixed(1)}" cy="${p0.y.toFixed(1)}" r="4.2" fill="${pillBg}" stroke="${col}" stroke-width="1.8" />`);
+        const lblParts = [];
+        if (c.diameter_mm) lblParts.push(`DN${Math.round(c.diameter_mm)}`);
+        if (c.voltage) lblParts.push(`${Math.round(c.voltage)}V`);
+        if (c.load_va) lblParts.push(`${Math.round(c.load_va)}VA`);
+        const lbl = lblParts.length > 0 ? lblParts.join("·") : (c.id || c.domain || "MEP");
+        const tw = Math.max(38, lbl.length * 6.4 + 12);
+        const th = 16;
+        let lx = anchorX + 10;
+        let ly = anchorY - 18;
+        // Avoid screen-space badge overlap when multiple ports sit on one fixture
+        for (let attempt = 0; attempt < 8; attempt++) {
+          const hit = placedPills.some(
+            (b) => lx < b.x + b.w + 4 && lx + tw + 4 > b.x && ly < b.y + b.h + 4 && ly + th + 4 > b.y
+          );
+          if (!hit) break;
+          ly += (attempt % 2 === 0 ? 20 : -20) * (Math.floor(attempt / 2) + 1);
+        }
+        placedPills.push({ x: lx, y: ly, w: tw, h: th });
+        if (Math.hypot(lx - anchorX, ly + th * 0.5 - anchorY) > 14) {
+          parts.push(`<line x1="${anchorX.toFixed(1)}" y1="${anchorY.toFixed(1)}" x2="${lx.toFixed(1)}" y2="${(ly + th * 0.5).toFixed(1)}" stroke="${col}" stroke-width="1" stroke-dasharray="2 2" opacity="0.75" />`);
+        }
+        parts.push(`<rect x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" width="${tw.toFixed(1)}" height="${th}" rx="3" fill="${pillBg}" stroke="${col}" stroke-width="1" />`);
+        parts.push(`<text x="${(lx + tw * 0.5).toFixed(1)}" y="${(ly + 11.5).toFixed(1)}" text-anchor="middle" fill="${pillText}" font-family="Geist Mono, monospace" font-size="9.5">${escapeHtml(lbl)}</text>`);
+      }
+    }
+  }
+
+  svg.innerHTML = parts.join("");
+}
+
+function togglePlan2dMode(force = null) {
+  const next = force === null ? !STATE.showPlan2d : Boolean(force);
+  STATE.showPlan2d = next;
+  const btn = document.getElementById("btn-plan-2d");
+  if (btn) btn.classList.toggle("active", STATE.showPlan2d);
+  if (VIEWER) {
+    VIEWER.refreshVisibility();
+    VIEWER.refreshStyles();
+    if (STATE.showPlan2d) {
+      if (!STATE.isOrtho) toggleProjection(true);
+      VIEWER.setPreset("top", true);
+    }
+  }
+  renderPlanAndConnectorsOverlay();
+}
+
+function toggleConnectorsOverlay(force = null) {
+  const next = force === null ? !STATE.showConnectors : Boolean(force);
+  STATE.showConnectors = next;
+  const btn = document.getElementById("btn-connectors");
+  if (btn) btn.classList.toggle("active", STATE.showConnectors);
+  if (VIEWER) VIEWER.refreshStyles();
+  renderPlanAndConnectorsOverlay();
+}
+
+function renderKpiPanel() {
+  const wrap = document.getElementById("kpi-body");
+  const badge = document.getElementById("kpi-tab-badge");
+  if (!wrap || !STATE.scene) return;
+  const sc = STATE.scene;
+  const v03 = sc.v03 || {};
+  const sum = sc.summary || {};
+  const diags = Array.isArray(sc.diagnostics) ? sc.diagnostics : [];
+  const clash = sc.clash_status || {};
+
+  if (badge) {
+    const ver = v03.schema_version || "";
+    badge.textContent = ver ? `v${ver}` : String(sum.total || 0);
+    badge.style.display = (v03.family_definitions_count > 0 || diags.length > 0) ? "" : "none";
+  }
+
+  let html = `<div class="kpi-grid">
+    <div class="kpi-card"><div class="kpi-val">${sum.total || 0}</div><div class="kpi-lbl">Elements</div></div>
+    <div class="kpi-card"><div class="kpi-val">${v03.family_definitions_count || 0}</div><div class="kpi-lbl">Families (v0.3)</div></div>
+    <div class="kpi-card"><div class="kpi-val">${v03.materials_count || 0}</div><div class="kpi-lbl">Materials</div></div>
+    <div class="kpi-card"><div class="kpi-val">${v03.system_types_count || 0}</div><div class="kpi-lbl">System Types</div></div>
+    <div class="kpi-card"><div class="kpi-val">${v03.nested_instances_count || 0}</div><div class="kpi-lbl">Nested Parts</div></div>
+    <div class="kpi-card"><div class="kpi-val">${v03.connectors_count || 0}</div><div class="kpi-lbl">MEP Connectors</div></div>
+    <div class="kpi-card"><div class="kpi-val">${v03.symbols_2d_count || 0}</div><div class="kpi-lbl">2D Plan Symbols</div></div>
+    <div class="kpi-card"><div class="kpi-val">${v03.suppressed_nested_elements || 0}</div><div class="kpi-lbl">Suppressed Nested</div></div>
+  </div>`;
+
+  const tiers = v03.family_tiers || {};
+  const tierKeys = Object.keys(tiers);
+  if (tierKeys.length > 0) {
+    html += `<div class="kpi-sec-title">Family Resolution Tiers</div><div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px;">`;
+    for (const tk of tierKeys) {
+      html += `<span style="display:inline-flex;align-items:center;gap:4px;">${formatTierBadge(tk, false)}<span class="mono" style="font-size:10.5px;color:var(--fg-2);">${tiers[tk]}</span></span>`;
+    }
+    html += `</div>`;
+  }
+
+  const auditIssues = (sum.issues && sum.issues.total) || 0;
+  html += `<div class="kpi-sec-title">QA & Clash Status</div><div class="kv-list" style="margin-bottom:8px;">
+    <div class="kv-row"><div class="kv-k">IR Schema</div><div class="kv-v">v${escapeHtml(v03.schema_version || "0.1")}</div></div>
+    <div class="kv-row"><div class="kv-k">Clashes</div><div class="kv-v">${clash.checked ? `${clash.total || 0} (${clash.errors || 0} err)` : "not run"}</div></div>
+    <div class="kv-row"><div class="kv-k">Audit Issues</div><div class="kv-v">${auditIssues}</div></div>
+  </div>`;
+
+  if (Array.isArray(v03.families) && v03.families.length > 0) {
+    html += `<div class="kpi-sec-title">Loaded Families (${v03.families.length})</div>`;
+    for (const f of v03.families) {
+      const catShort = (f.category || "").replace(/^OST_/, "").replace(/Fixtures$/, "").replace(/GenericModel$/, "Generic");
+      const meta = [catShort, `${f.types_count}t`, f.nested_count ? `${f.nested_count} nested` : "", f.connectors_count ? `${f.connectors_count} MEP` : ""].filter(Boolean).join(" · ");
+      html += `<div style="padding:5px 0;border-bottom:1px solid var(--border);">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+          <span class="layer-mat" title="${escapeHtml(f.key)}" style="font-size:11.5px;color:var(--fg-1);">${escapeHtml(f.name)}</span>
+          ${formatTierBadge(f.tier, true)}
+        </div>
+        <div class="mono" style="font-size:10px;color:var(--fg-3);margin-top:2px;">${escapeHtml(meta)}</div>
+      </div>`;
+    }
+  }
+
+  if (diags.length > 0) {
+    html += `<div class="kpi-sec-title">IR Diagnostics (${diags.length})</div>`;
+    for (const d of diags) {
+      const lvl = String(d.level || "info").toLowerCase();
+      html += `<div class="diag-card ${escapeHtml(lvl)}">
+        <div class="diag-head">${escapeHtml(d.filter || "pipeline")} · ${escapeHtml(d.code || lvl)}</div>
+        <div>${escapeHtml(d.message || "")}</div>
+      </div>`;
+    }
+  } else {
+    html += `<div class="kpi-sec-title">IR Diagnostics</div><div style="font-size:11px;color:var(--fg-3);">No diagnostic messages in IR stream.</div>`;
+  }
+
+  wrap.innerHTML = html;
 }
 
 function renderHierarchyTree() {
@@ -4490,7 +4869,8 @@ function renderHierarchyTree() {
         const isHidden = STATE.hiddenKeys.has(el.sync_key) || STATE.hiddenTypes.has(el.type_name || el.family_name || el.kind || "other");
         row.className = "hier-row" + (STATE.selectedKey === el.sync_key ? " selected" : "") + (isHidden ? " hidden-item" : "");
         row.dataset.syncKey = el.sync_key;
-        row.innerHTML = `<span class="swatch" style="background:${rgbToCss(el.color_rgb || [160, 160, 160])}"></span><span class="hier-label" title="${escapeHtml(el.sync_key)}">${escapeHtml(el.name || el.sync_key)}</span>`;
+        const tierHtml = el.family_tier ? formatTierBadge(el.family_tier, true) : "";
+        row.innerHTML = `<span class="swatch" style="background:${rgbToCss(el.color_rgb || [160, 160, 160])}"></span><span class="hier-label" title="${escapeHtml(el.sync_key)}">${escapeHtml(el.name || el.family_name || el.sync_key)}</span>${tierHtml}`;
         const eye = document.createElement("button");
         eye.type = "button";
         eye.className = "hier-eye";
@@ -4516,6 +4896,22 @@ function renderHierarchyTree() {
           openContextMenu(el.sync_key, ev.clientX, ev.clientY, el.center_m || null);
         });
         kdChildren.appendChild(row);
+
+        // ARC-55: Render nested_instances sub-rows underneath parent family_instance
+        if (Array.isArray(el.nested_children) && el.nested_children.length > 0) {
+          for (const nc of el.nested_children) {
+            const nrow = document.createElement("div");
+            nrow.className = "hier-nested-row";
+            const sharedTag = nc.shared ? `<span class="tier-badge t1">shared</span>` : "";
+            const nLabel = [nc.family_name, nc.type_name].filter(Boolean).join(" · ");
+            nrow.innerHTML = `<span class="hier-nested-arrow">↳</span><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(nLabel)}">${escapeHtml(nLabel)}</span>${sharedTag}`;
+            nrow.addEventListener("click", () => {
+              clearClashSelection(false);
+              selectElement(el.sync_key);
+            });
+            kdChildren.appendChild(nrow);
+          }
+        }
       }
       if (items.length > cap) {
         const more = document.createElement("div");
@@ -5290,20 +5686,58 @@ function renderInspector(el) {
     ["kind", el.kind],
     ["discipline", el.discipline],
     ["name", el.name],
+    ["category", el.category],
     ["level", el.level],
     ["top_level", el.top_level],
     ["family", el.family_name],
     ["type", el.type_name],
+    ["hosting", el.hosting],
+    ["material", el.material],
     ["system", el.system_type],
     ["diff", el.diff_status && el.diff_status !== "unchanged" ? el.diff_status : (STATE.scene && STATE.scene.has_diff ? el.diff_status : null)],
     ["audit", el.annotation_status && el.annotation_status !== "none" ? el.annotation_status : null],
   ].filter(([, v]) => v !== null && v !== undefined && String(v) !== "");
 
-  html += `<div class="insp-section"><div class="insp-section-title">Identity</div><div class="kv-list">`;
+  html += `<div class="insp-section"><div class="insp-section-title" style="display:flex;align-items:center;justify-content:space-between;"><span>Identity</span>${formatTierBadge(el.family_tier, false)}</div><div class="kv-list">`;
   for (const [k, v] of metaRows) {
     html += `<div class="kv-row"><div class="kv-k">${escapeHtml(k)}</div><div class="kv-v">${escapeHtml(v)}</div></div>`;
   }
+  const rmeta = el.resolve_meta || {};
+  if (rmeta.target_family || rmeta.map_id || rmeta.type_policy) {
+    if (rmeta.map_id) html += `<div class="kv-row"><div class="kv-k">map_id</div><div class="kv-v">${escapeHtml(rmeta.map_id)}</div></div>`;
+    if (rmeta.target_family) html += `<div class="kv-row"><div class="kv-k">target_family</div><div class="kv-v">${escapeHtml(rmeta.target_family)}</div></div>`;
+    if (rmeta.type_policy) html += `<div class="kv-row"><div class="kv-k">type_policy</div><div class="kv-v">${escapeHtml(rmeta.type_policy)}</div></div>`;
+  }
   html += `</div></div>`;
+
+  if (Array.isArray(el.layers) && el.layers.length > 0) {
+    html += `<div class="insp-section"><div class="insp-section-title">Compound Layers (${el.layers.length})</div>`;
+    for (const lay of el.layers) {
+      html += `<div class="layer-row">
+        <span class="swatch" style="background:${rgbToCss(lay.color_rgb || [176, 184, 196])}"></span>
+        <span class="layer-fn">${escapeHtml(lay.function || "")}</span>
+        <span class="layer-mat">${escapeHtml(lay.material || "—")}</span>
+        <span class="layer-thk">${escapeHtml(lay.thickness_mm)} mm</span>
+      </div>`;
+    }
+    html += `</div>`;
+  }
+
+  if (Array.isArray(el.nested_children) && el.nested_children.length > 0) {
+    html += `<div class="insp-section"><div class="insp-section-title">Nested Components (${el.nested_children.length})</div>`;
+    for (const nc of el.nested_children) {
+      const bindStr = Object.entries(nc.params || {}).map(([k, v]) => `${k}=${v}`).join(", ");
+      html += `<div class="conn-row">
+        <div style="display:flex;align-items:center;gap:5px;color:var(--fg-1);">
+          <span>↳ ${escapeHtml(nc.family_name)}${nc.type_name ? ` : ${escapeHtml(nc.type_name)}` : ""}</span>
+          ${nc.shared ? `<span class="tier-badge t1">shared</span>` : ""}
+        </div>
+        ${nc.label_param ? `<div style="color:var(--fg-3);font-size:10px;">selector: ${escapeHtml(nc.label_param)}</div>` : ""}
+        ${bindStr ? `<div style="color:var(--fg-3);font-size:10px;">${escapeHtml(bindStr)}</div>` : ""}
+      </div>`;
+    }
+    html += `</div>`;
+  }
 
   const dims = el.dimensions || {};
   if (Object.keys(dims).length > 0) {
@@ -5317,21 +5751,37 @@ function renderInspector(el) {
   if (el.connectors && el.connectors.length > 0) {
     html += `<div class="insp-section"><div class="insp-section-title">Connectors (${el.connectors.length})</div><div>`;
     for (const c of el.connectors) {
-      const sz = c.diameter_mm ? `Ø${c.diameter_mm}mm` : (c.width_mm ? `${c.width_mm}×${c.height_mm || 0}mm` : "");
+      const szParts = [];
+      if (c.diameter_mm) szParts.push(`Ø${c.diameter_mm}mm`);
+      if (c.width_mm) szParts.push(`${c.width_mm}×${c.height_mm || 0}mm`);
+      if (c.voltage) szParts.push(`${c.voltage}V`);
+      if (c.load_va) szParts.push(`${c.load_va}VA`);
+      const sz = szParts.join(" · ");
       const peer = c.connected_to
         ? `<span class="conn-link" data-jump="${escapeHtml(c.connected_to)}">${escapeHtml(c.connected_to)}</span>`
         : `<span style="color:var(--fg-4);">open</span>`;
+      const dotCol = Array.isArray(c.color_rgb) ? rgbToCss(c.color_rgb) : "#facc15";
       html += `<div class="conn-row">
-        <div style="color:var(--fg-2);">${escapeHtml(c.id || "port")} · ${escapeHtml(c.domain || "")} ${escapeHtml(sz)} ${escapeHtml(c.flow_direction || "")}</div>
+        <div style="display:flex;align-items:center;gap:5px;color:var(--fg-2);"><span class="swatch" style="background:${dotCol}"></span>${escapeHtml(c.id || "port")} · ${escapeHtml(c.domain || "")} ${escapeHtml(sz)} ${escapeHtml(c.flow_direction || "")}</div>
         <div style="color:var(--fg-3);">→ ${peer}</div>
       </div>`;
     }
     html += `</div></div>`;
   }
 
+  const tparams = el.type_parameters || {};
+  if (Object.keys(tparams).length > 0) {
+    html += `<div class="insp-section"><div class="insp-section-title">Type Parameters</div><div class="kv-list">`;
+    for (const [k, v] of Object.entries(tparams)) {
+      const vs = typeof v === "object" && v !== null ? JSON.stringify(v) : String(v);
+      html += `<div class="kv-row"><div class="kv-k">${escapeHtml(k)}</div><div class="kv-v">${escapeHtml(vs)}</div></div>`;
+    }
+    html += `</div></div>`;
+  }
+
   const params = el.parameters || {};
   if (Object.keys(params).length > 0) {
-    html += `<div class="insp-section"><div class="insp-section-title">Parameters</div><div class="kv-list">`;
+    html += `<div class="insp-section"><div class="insp-section-title">Instance Parameters</div><div class="kv-list">`;
     for (const [k, v] of Object.entries(params)) {
       const vs = typeof v === "object" && v !== null ? JSON.stringify(v) : String(v);
       html += `<div class="kv-row"><div class="kv-k">${escapeHtml(k)}</div><div class="kv-v">${escapeHtml(vs)}</div></div>`;
@@ -6049,6 +6499,21 @@ async function loadScene(payload, { preserveCamera = false } = {}) {
     selectElement(null);
   }
 
+  renderKpiPanel();
+  const btnPlan2d = document.getElementById("btn-plan-2d");
+  if (btnPlan2d) btnPlan2d.classList.toggle("active", STATE.showPlan2d);
+  const btnConns = document.getElementById("btn-connectors");
+  if (btnConns) btnConns.classList.toggle("active", STATE.showConnectors);
+  if (!STATE.hasLoadedOnce) {
+    if (INITIAL_TAB === "kpi") setDrawerTab("kpi");
+    else if (INITIAL_TAB === "tree") { setDrawerTab("model"); setModelSubTab("tree"); }
+    else if (INITIAL_TAB === "clashes") setDrawerTab("clashes");
+    if (INITIAL_SELECT && STATE.elMap.has(INITIAL_SELECT)) {
+      selectElement(INITIAL_SELECT);
+    }
+  }
+  renderPlanAndConnectorsOverlay();
+
   STATE.hasLoadedOnce = true;
 }
 
@@ -6143,6 +6608,8 @@ function wireControls() {
   });
 
   document.getElementById("btn-proj").addEventListener("click", () => toggleProjection());
+  document.getElementById("btn-plan-2d").addEventListener("click", () => togglePlan2dMode());
+  document.getElementById("btn-connectors").addEventListener("click", () => toggleConnectorsOverlay());
   document.getElementById("btn-xray").addEventListener("click", () => toggleXRay());
   document.getElementById("btn-edges").addEventListener("click", () => toggleEdges());
   document.getElementById("btn-isolate").addEventListener("click", () => toggleIsolate());
@@ -6291,6 +6758,8 @@ function wireControls() {
     else if (k === "t") setSidebarOpen(!STATE.sidebarOpen);
     else if (k === "s") setSectionPopoverOpen(!STATE.sectionPopOpen);
     else if (k === "x") toggleXRay();
+    else if (k === "g") togglePlan2dMode();
+    else if (k === "k") toggleConnectorsOverlay();
     else if (k === "e") toggleEdges();
     else if (k === "i") toggleIsolate();
     else if (k === "o") toggleProjection();

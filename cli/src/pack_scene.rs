@@ -13,6 +13,9 @@ use crate::clash::geometry::{
 use crate::clash::geometry_defaults;
 use crate::cli_args::PackSceneArgs;
 use crate::errors::{CliError, EXIT_INTERNAL, EXIT_VALIDATION_OR_DIFF as EXIT_INPUT_ERROR};
+use crate::pack_scene_v03::{
+    build_family_instance_v03_parts, build_wall_with_openings_meshes, IrV03Context,
+};
 use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -185,6 +188,15 @@ fn infer_color_and_opacity(el: &Value, kind: &str) -> ([u8; 3], f32, &'static st
 }
 
 /// Build a closed `segments`-sided cylinder in mm along segment `p0 -> p1`.
+pub(crate) fn cylinder_along_segment_3d_pub(
+    p0: [f64; 3],
+    p1: [f64; 3],
+    radius: f64,
+    segments: usize,
+) -> Option<RawMesh> {
+    cylinder_along_segment_3d(p0, p1, radius, segments)
+}
+
 fn cylinder_along_segment_3d(
     p0: [f64; 3],
     p1: [f64; 3],
@@ -262,6 +274,7 @@ fn build_element_meshes(
     scale: f64,
     level_z: &HashMap<String, f64>,
     hosted_openings: &HashMap<String, Vec<Vec<[f64; 2]>>>,
+    v03_ctx: &IrV03Context,
 ) -> Option<ElementBuildOutput> {
     let defs = geometry_defaults();
     let kind = el
@@ -305,7 +318,28 @@ fn build_element_meshes(
         .unwrap_or("")
         .to_string();
 
-    let (color_rgb, opacity, discipline) = infer_color_and_opacity(el, &kind);
+    let (mut color_rgb, mut opacity, discipline) = infer_color_and_opacity(el, &kind);
+    let mut effective_material = material.clone();
+    if !effective_material.is_empty() {
+        if let Some((mrgb, mop)) = v03_ctx.lookup_material(&effective_material) {
+            if el.get("color_rgb").is_none() {
+                color_rgb = mrgb;
+            }
+            if el.get("opacity").is_none() {
+                opacity = mop;
+            }
+        }
+    } else if let Some((_, Some(ext_mat))) = v03_ctx.lookup_system_type(&kind, &type_name) {
+        effective_material = ext_mat.to_string();
+        if let Some((mrgb, mop)) = v03_ctx.lookup_material(ext_mat) {
+            if el.get("color_rgb").is_none() {
+                color_rgb = mrgb;
+            }
+            if el.get("opacity").is_none() {
+                opacity = mop;
+            }
+        }
+    }
     let solid_rgba = [
         color_rgb[0] as f32 / 255.0,
         color_rgb[1] as f32 / 255.0,
@@ -323,8 +357,19 @@ fn build_element_meshes(
 
     match kind.as_str() {
         "wall" => {
-            let wall_thick = resolve_wall_thickness_mm(el, scale, None);
-            if let Some(curve) = el.get("curve") {
+            let wall_thick = v03_ctx
+                .lookup_system_type("wall", &type_name)
+                .map(|(t, _)| t)
+                .unwrap_or_else(|| resolve_wall_thickness_mm(el, scale, None));
+            let sk_lower = sync_key.trim().to_lowercase();
+            if let (Some(hw), Some(ops)) = (
+                v03_ctx.host_walls.get(&sk_lower),
+                v03_ctx.wall_openings.get(&sk_lower).filter(|o| !o.is_empty()),
+            ) {
+                for m in build_wall_with_openings_meshes(hw, ops) {
+                    parts.push((m, ROLE_SOLID, solid_rgba));
+                }
+            } else if let Some(curve) = el.get("curve") {
                 if let Some((mut p0, mut p1)) = parse_curve_endpoints(curve, scale) {
                     let base_off =
                         el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
@@ -421,7 +466,10 @@ fn build_element_meshes(
                 } else {
                     first_z.unwrap_or(0.0) + off
                 };
-                let thick = resolve_slab_thickness_mm(el, &kind, scale, None);
+                let thick = v03_ctx
+                    .lookup_system_type(&kind, &type_name)
+                    .map(|(t, _)| t)
+                    .unwrap_or_else(|| resolve_slab_thickness_mm(el, &kind, scale, None));
                 let (z0, z1) = if kind == "roof" {
                     (z_top, z_top + thick)
                 } else {
@@ -605,7 +653,18 @@ fn build_element_meshes(
             }
         }
         "family_instance" | "door" | "window" => {
-            if let Some(loc) = el.get("location").and_then(|p| parse_pt3(p, scale)) {
+            let v03_parts =
+                build_family_instance_v03_parts(el, v03_ctx, scale, lvl_z, solid_rgba);
+            if !v03_parts.is_empty() {
+                let first_c = v03_parts[0].2;
+                color_rgb = [
+                    (first_c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (first_c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (first_c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                ];
+                opacity = first_c[3];
+                parts.extend(v03_parts);
+            } else if let Some(loc) = el.get("location").and_then(|p| parse_pt3(p, scale)) {
                 let w = positive_f64(el.get("width_mm")).unwrap_or(if kind == "door" {
                     900.0
                 } else if kind == "window" {
@@ -678,7 +737,7 @@ fn build_element_meshes(
         name,
         type_name,
         family_name,
-        material,
+        material: effective_material,
         color_rgb,
         opacity,
         parts,
@@ -899,11 +958,15 @@ pub fn pack_ir_to_bpv1(doc: &Value, opts: &PackOptions) -> Result<(Vec<u8>, Pack
         }
     }
 
+    let v03_ctx = IrV03Context::from_doc(doc, scale, &level_z);
+
     // Stage 1: Parallel IR -> RawMesh extraction across all CPU cores
     let built: Vec<ElementBuildOutput> = elements
         .par_iter()
         .enumerate()
-        .filter_map(|(i, el)| build_element_meshes(i, el, scale, &level_z, &hosted_openings))
+        .filter_map(|(i, el)| {
+            build_element_meshes(i, el, scale, &level_z, &hosted_openings, &v03_ctx)
+        })
         .collect();
 
     // Compute world-space AABB in f64 meters

@@ -1409,3 +1409,528 @@ def test_arc61_binary_scene_endpoint_and_graceful_missing_binary() -> None:
         srv.shutdown()
         srv.server_close()
         th.join(timeout=3)
+
+
+def _make_ir_v03_fixture() -> dict[str, Any]:
+    """Rich IR v0.3 document matching real bimmux-bimcraft schema & exercising ARC-55 end-to-end."""
+    return {
+        "schema_version": "0.3",
+        "units": "mm",
+        "materials": [
+            {"name": "Red Brick", "color_rgb": [184, 79, 61], "transparency": 0.0},
+            {"name": "Oak Wood", "color_rgb": [148, 102, 61], "transparency": 0.0},
+            {"name": "Clear Glass", "color_rgb": [115, 184, 230], "transparency": 70.0},
+            {"name": "Brushed Steel", "color_rgb": [191, 196, 204], "transparency": 0.0},
+            {"name": "Tinted Acrylic", "color_rgb": [76, 158, 224], "transparency": 55.0},
+        ],
+        "system_types": [
+            {
+                "name": "Exterior Brick 300mm",
+                "kind": "wall",
+                "thickness_mm": 300.0,
+                "layers": [
+                    {"function": "finish1", "material": "Red Brick", "thickness_mm": 100.0},
+                    {"function": "structure", "material": "Brushed Steel", "thickness_mm": 180.0},
+                    {"function": "finish2", "material": "Oak Wood", "thickness_mm": 20.0},
+                ],
+            }
+        ],
+        "family_definitions": [
+            {
+                "key": "fam_win",
+                "name": "Casement Window",
+                "category": "OST_Windows",
+                "hosting": "wall_opening",
+                "parameters": [
+                    {"name": "Width", "spec": "length", "default": 1200.0},
+                    {"name": "Height", "spec": "length", "default": 1400.0},
+                    {"name": "FrameWidth", "spec": "length", "default": 60.0},
+                ],
+                "types": [
+                    {"key": "1200x1400", "name": "1200x1400", "values": {"Width": 1200.0, "Height": 1400.0, "FrameWidth": 60.0}},
+                ],
+                "parametric": {
+                    "forms": [
+                        {
+                            "id": "sash_outer",
+                            "kind": "box_extrusion",
+                            "is_void": False,
+                            "x0": "-Width / 2",
+                            "x1": "Width / 2",
+                            "y0": -40.0,
+                            "y1": 40.0,
+                            "z0": 0.0,
+                            "z1": "Height",
+                            "material": "Oak Wood",
+                        },
+                        {
+                            "id": "sash_void",
+                            "kind": "box_extrusion",
+                            "is_void": True,
+                            "cuts_form_ids": ["sash_outer"],
+                            "x0": "-Width / 2 + FrameWidth",
+                            "x1": "Width / 2 - FrameWidth",
+                            "y0": -50.0,
+                            "y1": 50.0,
+                            "z0": "FrameWidth",
+                            "z1": "Height - FrameWidth",
+                        },
+                        {
+                            "id": "glazing",
+                            "kind": "box_extrusion",
+                            "is_void": False,
+                            "x0": "-Width / 2 + FrameWidth",
+                            "x1": "Width / 2 - FrameWidth",
+                            "y0": -10.0,
+                            "y1": 10.0,
+                            "z0": "FrameWidth",
+                            "z1": "Height - FrameWidth",
+                            "material": "Clear Glass",
+                        },
+                    ],
+                },
+            },
+            {
+                "key": "fam_door",
+                "name": "Single Door",
+                "category": "OST_Doors",
+                "hosting": "wall_opening",
+                "parameters": [
+                    {"name": "Width", "spec": "length", "default": 900.0},
+                    {"name": "Height", "spec": "length", "default": 2100.0},
+                ],
+                "types": [
+                    {"key": "900x2100", "name": "900x2100", "values": {"Width": 900.0, "Height": 2100.0}},
+                ],
+                "parametric": {
+                    "forms": [
+                        {
+                            "id": "door_leaf",
+                            "kind": "box_extrusion",
+                            "is_void": False,
+                            "x0": "-Width / 2",
+                            "x1": "Width / 2",
+                            "y0": -25.0,
+                            "y1": 25.0,
+                            "z0": 0.0,
+                            "z1": "Height",
+                            "material": "Oak Wood",
+                        }
+                    ],
+                },
+                "symbols_2d": [
+                    {"type": "line", "subcategory": "DoorSwing", "start": ["-Width / 2", "0"], "end": ["-Width / 2", "Width"]},
+                    {
+                        "type": "arc",
+                        "subcategory": "DoorSwing",
+                        "center": ["-Width / 2", "0"],
+                        "radius": "Width",
+                        "start_deg": 0.0,
+                        "end_deg": 90.0,
+                    },
+                ],
+            },
+            {
+                "key": "fam_bed",
+                "name": "Parametric Bed",
+                "category": "OST_Furniture",
+                "hosting": "level",
+                "parameters": [
+                    {"name": "Width", "spec": "length", "default": 1600.0},
+                    {"name": "Length", "spec": "length", "default": 2000.0},
+                    {"name": "DoublePillow", "spec": "number", "default": 0.0},
+                ],
+                "types": [
+                    {"key": "Single", "name": "Single", "values": {"Width": 1000.0, "Length": 2000.0, "DoublePillow": 0.0}},
+                ],
+                "parametric": {
+                    "forms": [
+                        {
+                            "id": "mattress",
+                            "kind": "box_extrusion",
+                            "is_void": False,
+                            "x0": "-Width / 2",
+                            "x1": "Width / 2",
+                            "y0": "-Length / 2",
+                            "y1": "Length / 2",
+                            "z0": 0.0,
+                            "z1": 450.0,
+                            "material": "Oak Wood",
+                        },
+                        {
+                            "id": "second_pillow",
+                            "kind": "box_extrusion",
+                            "is_void": False,
+                            "x0": 100.0,
+                            "x1": 400.0,
+                            "y0": 400.0,
+                            "y1": 800.0,
+                            "z0": 450.0,
+                            "z1": 600.0,
+                            "visible": "DoublePillow > 0.5",
+                            "material": "Brushed Steel",
+                        },
+                    ],
+                },
+            },
+            {
+                "key": "fam_handle",
+                "name": "Stage3 Pull Handle",
+                "category": "OST_GenericModel",
+                "hosting": "level",
+                "shared": True,
+                "parameters": [{"name": "HandleLen", "spec": "length", "default": 180.0}],
+                "parametric": {
+                    "forms": [
+                        {
+                            "id": "bar",
+                            "kind": "box_extrusion",
+                            "is_void": False,
+                            "x0": "-HandleLen / 2",
+                            "x1": "HandleLen / 2",
+                            "y0": -15.0,
+                            "y1": 15.0,
+                            "z0": 0.0,
+                            "z1": 30.0,
+                            "material": "Brushed Steel",
+                        }
+                    ],
+                },
+            },
+            {
+                "key": "fam_cabinet",
+                "name": "Stage3 Cabinet",
+                "category": "OST_Casework",
+                "hosting": "level",
+                "parameters": [{"name": "Width", "spec": "length", "default": 900.0}, {"name": "Depth", "spec": "length", "default": 550.0}],
+                "types": [{"key": "900mm", "name": "900mm", "values": {"Width": 900.0, "Depth": 550.0}}],
+                "parametric": {
+                    "forms": [
+                        {
+                            "id": "carcass",
+                            "kind": "box_extrusion",
+                            "is_void": False,
+                            "x0": "-Width / 2",
+                            "x1": "Width / 2",
+                            "y0": "-Depth / 2",
+                            "y1": "Depth / 2",
+                            "z0": 0.0,
+                            "z1": 850.0,
+                            "material": "Oak Wood",
+                        }
+                    ],
+                },
+                "nested_instances": [
+                    {
+                        "id": "pull_1",
+                        "family_ref": "fam_handle",
+                        "family_name": "Stage3 Pull Handle",
+                        "shared": True,
+                        "x": 0.0,
+                        "y": 290.0,
+                        "z": 650.0,
+                        "angle_deg": 0.0,
+                        "params": {"HandleLen": "220"},
+                    }
+                ],
+            },
+            {
+                "key": "fam_sconce",
+                "name": "Stage3 Wall Sconce",
+                "category": "OST_LightingFixtures",
+                "hosting": "work_plane",
+                "parametric": {
+                    "forms": [
+                        {
+                            "id": "body",
+                            "kind": "box_extrusion",
+                            "is_void": False,
+                            "x0": -90.0,
+                            "x1": 90.0,
+                            "y0": -140.0,
+                            "y1": 140.0,
+                            "z0": 0.0,
+                            "z1": 120.0,
+                            "material": "Brushed Steel",
+                        }
+                    ],
+                },
+                "connectors": [
+                    {
+                        "name": "Drain Vent",
+                        "kind": "pipe",
+                        "domain": "Piping",
+                        "at": [0.0, 0.0, 120.0],
+                        "direction": [0.0, 0.0, 1.0],
+                        "size": 25.0,
+                    },
+                    {
+                        "name": "Power Feed",
+                        "kind": "electrical",
+                        "domain": "Electrical",
+                        "at": [0.0, -140.0, 60.0],
+                        "direction": [0.0, -1.0, 0.0],
+                        "voltage": 230.0,
+                        "load_va": 24.0,
+                    },
+                ],
+            },
+            {
+                "key": "fam_canopy",
+                "name": "Stage3 Canopy Panel",
+                "category": "OST_GenericModel",
+                "hosting": "adaptive",
+                "adaptive": {
+                    "forms": [
+                        {"distance": 60.0, "material": "Tinted Acrylic"},
+                    ],
+                },
+            },
+        ],
+        "diagnostics": [
+            {
+                "code": "BIMCRAFT_SKIPPED_NON_MODEL",
+                "level": "info",
+                "message": "Skipped 1 nested child element folded into parent family.",
+                "metrics": {"skipped": 1, "skipped_nested_elements": 1},
+            },
+            {
+                "code": "PARAM_CLAMPED",
+                "level": "warning",
+                "message": "Sill height clamped to >= 0.",
+            },
+        ],
+        "elements": [
+            {"sync_key": "lvl/L1", "kind": "level", "name": "Level 1", "elevation": 0.0},
+            {
+                "sync_key": "wall/W1",
+                "kind": "wall",
+                "level": "Level 1",
+                "type_name": "Exterior Brick 300mm",
+                "height": 3000.0,
+                "curve": _line([0, 0, 0], [8000, 0, 0]),
+            },
+            {
+                "sync_key": "door/D1",
+                "kind": "family_instance",
+                "category": "OST_Doors",
+                "level": "Level 1",
+                "host_sync_key": "wall/W1",
+                "family_ref": "fam_door",
+                "family_name": "Single Door",
+                "type_name": "900x2100",
+                "location": [2000, 0, 0],
+                "rotation_deg": 0.0,
+            },
+            {
+                "sync_key": "win/WIN1",
+                "kind": "family_instance",
+                "category": "OST_Windows",
+                "level": "Level 1",
+                "host_sync_key": "wall/W1",
+                "family_ref": "fam_win",
+                "family_name": "Casement Window",
+                "type_name": "1200x1400",
+                "location": [5200, 0, 900],
+                "rotation_deg": 0.0,
+                "sill_height": 900.0,
+            },
+            {
+                "sync_key": "furn/BED1",
+                "kind": "family_instance",
+                "category": "OST_Furniture",
+                "level": "Level 1",
+                "family_ref": "fam_bed",
+                "family_name": "Parametric Bed",
+                "type_name": "Single",
+                "location": [2500, 3000, 0],
+                "rotation_deg": 90.0,
+            },
+            {
+                "sync_key": "comp/CAB1",
+                "kind": "family_instance",
+                "category": "OST_Casework",
+                "level": "Level 1",
+                "family_ref": "fam_cabinet",
+                "family_name": "Stage3 Cabinet",
+                "type_name": "900mm",
+                "location": [6000, 2500, 0],
+                "rotation_deg": 0.0,
+            },
+            {
+                "sync_key": "comp/SCONCE1",
+                "kind": "family_instance",
+                "category": "OST_LightingFixtures",
+                "level": "Level 1",
+                "host_sync_key": "wall/W1",
+                "host_face": {"face": "exterior", "uv": [7000.0, 1900.0]},
+                "family_ref": "fam_sconce",
+                "family_name": "Stage3 Wall Sconce",
+                "type_name": "Default",
+                "location": [7000, 150, 1900],
+            },
+            {
+                "sync_key": "comp/CANOPY1",
+                "kind": "family_instance",
+                "category": "OST_GenericModel",
+                "level": "Level 1",
+                "family_ref": "fam_canopy",
+                "family_name": "Stage3 Canopy Panel",
+                "type_name": "4pt",
+                "adaptive_points": [
+                    [1000, -1500, 2800],
+                    [4000, -1500, 2950],
+                    [4000, -200, 3200],
+                    [1000, -200, 3100],
+                ],
+            },
+        ],
+    }
+
+
+def test_arc55_ir_v03_parametric_voids_openings_nested_face_adaptive_connectors_and_2d_symbols() -> None:
+    """ARC-55: IR v0.3 viewer engine compiles voids, openings, nested families, face-host, adaptive, 2D symbols & KPI."""
+    doc = _make_ir_v03_fixture()
+    scene = viewer_engine.ir_to_viewer_scene(doc)
+    by_sk = {e["sync_key"]: e for e in scene["elements"]}
+
+    # 1. Compound wall: thickness resolved from 3 layers (300 mm), brick exterior color, cut by door + window (>=3 solids)
+    wall = by_sk["wall/W1"]
+    assert len(wall["meshes"]) >= 3, "Wall with hosted door + window must be cut into multiple manifold sub-boxes"
+    for m in wall["meshes"]:
+        _assert_valid_mesh(m)
+    assert len(wall.get("layers") or []) == 3
+    assert wall["layers"][0]["thickness_mm"] == pytest.approx(100.0)
+    assert wall["layers"][0]["color_rgb"] == [184, 79, 61]
+
+    # 2. Casement Window: Void cut produces 4 sash rails + 1 translucent glass pane = 5 meshes
+    win = by_sk["win/WIN1"]
+    assert len(win["meshes"]) == 5
+    translucent = [m for m in win["meshes"] if (m.get("opacity") or 1.0) < 0.5]
+    assert len(translucent) == 1
+    assert translucent[0]["opacity"] == pytest.approx(0.30, abs=0.02)
+
+    # 3. Single Door: world-space 2D Plan symbols (1 Line + 1 Arc)
+    door = by_sk["door/D1"]
+    syms = door.get("symbols_2d_world") or []
+    assert len(syms) == 2
+    assert {s["kind"] for s in syms} == {"line", "arc"}
+    assert door.get("family_tier") == "tier2_parametric"
+    assert door.get("type_parameters", {}).get("Width") == "900 mm"
+
+    # 4. Bed: conditional visible="DoublePillow > 0.5" suppresses second_pillow -> only 1 mattress mesh
+    bed = by_sk["furn/BED1"]
+    assert len(bed["meshes"]) == 1
+
+    # 5. Cabinet + nested shared Pull Handle: carcass + handle mesh + nested_children metadata
+    cab = by_sk["comp/CAB1"]
+    assert len(cab["meshes"]) == 2
+    nested = cab.get("nested_children") or []
+    assert len(nested) == 1
+    assert nested[0]["family_name"] == "Stage3 Pull Handle"
+    assert nested[0]["shared"] is True
+
+    # 6. Face-hosted Sconce + 2 MEP connectors (Pipe DN25 at y=150+120=270mm, Power 230V/24VA)
+    sconce = by_sk["comp/SCONCE1"]
+    conns = sconce.get("connectors") or []
+    assert len(conns) == 2
+    drain = [c for c in conns if c.get("domain") == "Piping"][0]
+    assert drain["point_m"][0] == pytest.approx(7.0, abs=0.01)
+    assert drain["point_m"][1] == pytest.approx(0.27, abs=0.01)
+    assert drain["point_m"][2] == pytest.approx(1.9, abs=0.01)
+    assert any(m.get("role") == "connector" for m in sconce["meshes"])
+
+    # 7. Adaptive 4-point Canopy Panel (1 translucent slab + 4 corner nodes)
+    canopy = by_sk["comp/CANOPY1"]
+    assert canopy.get("family_tier") == "adaptive"
+    assert len(canopy["meshes"]) == 5
+    _assert_valid_mesh(canopy["meshes"][0])
+    assert canopy["meshes"][0].get("opacity", 1.0) < 0.6
+
+    # 8. Top-level v03 KPI summary
+    v03 = scene.get("v03") or {}
+    assert v03["schema_version"] == "0.3"
+    assert v03["family_definitions_count"] == 7
+    assert v03["materials_count"] == 5
+    assert v03["system_types_count"] == 1
+    assert v03["nested_instances_count"] == 1
+    assert v03["connectors_count"] == 2
+    assert v03["symbols_2d_count"] == 2
+    assert v03["suppressed_nested_elements"] == 1
+    assert len(scene.get("diagnostics") or []) == 2
+
+    # 9. Ceiling with boundary Z already equal to level + offset must NOT double-offset Z (ARC-55 Visual QA fix)
+    ceil_doc = {
+        "schema_version": "0.3",
+        "units": "mm",
+        "elements": [
+            {"sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0},
+            {
+                "sync_key": "ceil/C1",
+                "kind": "ceiling",
+                "level": "Level 1",
+                "offset": 2600.0,
+                "thickness_mm": 20.0,
+                "boundary": _rect_loop(0, 0, 4000, 3000, 2600.0),
+            },
+        ],
+    }
+    ceil_scene = viewer_engine.ir_to_viewer_scene(ceil_doc)
+    ceil_el = {e["sync_key"]: e for e in ceil_scene["elements"]}["ceil/C1"]
+    assert ceil_el["bbox_m"]["max"][2] == pytest.approx(2.6, abs=0.01)
+    assert ceil_el["bbox_m"]["min"][2] == pytest.approx(2.58, abs=0.01)
+
+    # 10. Viewer HTML template exposes ARC-55 2D Plan, Connectors, KPI & Family Tier features
+    html_doc = viewer_engine.render_viewer_html(scene_payload=None, api_url="/api/scene")
+    for marker in (
+        "plan-overlay-svg",
+        "renderPlanAndConnectorsOverlay",
+        "renderKpiPanel",
+        "tab-btn-kpi",
+        "btn-plan-2d",
+        "btn-connectors",
+        "family_tier",
+    ):
+        assert marker in html_doc
+
+
+def test_arc55_pack_scene_v03_bpv1_and_direct_bimc_loader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ARC-55: Rust pack-scene emits valid BPV1 on IR v0.3, and bimmux-view loads .bimc via bimmux bimcraft read."""
+    doc = _make_ir_v03_fixture()
+
+    # 1. Direct .bimc path detection + mocked CLI conversion (works everywhere incl. CI)
+    fake_bimc = tmp_path / "house.bimc"
+    fake_bimc.write_text("{}", encoding="utf-8")
+    assert bimmux_view._is_bimcraft_path(fake_bimc) is True
+    assert bimmux_view._is_bimcraft_path(tmp_path / "house.ir.json") is False
+
+    seen_cmd: list[str] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> Any:
+        seen_cmd.extend(cmd)
+
+        class _Proc:
+            returncode = 0
+            stdout = json.dumps(doc)
+            stderr = ""
+
+        return _Proc()
+
+    monkeypatch.setattr(bimmux_view, "find_bimmux_binary", lambda *a, **kw: "bimmux")
+    monkeypatch.setattr(bimmux_view.subprocess, "run", _fake_run)
+    loaded = bimmux_view._read_ir_json(str(fake_bimc), family_map=tmp_path / "map.yaml")
+    assert loaded["schema_version"] == "0.3"
+    assert "bimcraft" in seen_cmd and "read" in seen_cmd and "--map" in seen_cmd
+
+    # 2. Live Rust pack-scene subprocess on IR v0.3 (skip if Rust binary not built in CI)
+    monkeypatch.undo()
+    if viewer_engine.find_bimmux_binary() is None:
+        pytest.skip("bimmux Rust binary not built in this environment")
+
+    bpv1 = viewer_engine.run_pack_scene_subprocess(doc, y_up=True)
+    assert bpv1[:4] == b"BPV1"
+    mesh_count = int.from_bytes(bpv1[12:16], "little")
+    vert_count = int.from_bytes(bpv1[16:20], "little")
+    # Wall (>=3 cut segments) + Window (5) + Door (1) + Bed (1) + Cabinet+Handle (2) + Sconce+2Connectors (3) + Canopy (5)
+    assert mesh_count >= 20
+    assert vert_count >= 400

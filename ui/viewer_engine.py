@@ -18,6 +18,11 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+try:
+    from ui.viewer_v03 import V03Context
+except ImportError:
+    from viewer_v03 import V03Context
+
 VIEWER_SCHEMA_VERSION = "0.1"
 
 _EMBEDDED_GEOMETRY_DEFAULTS: dict[str, Any] = {
@@ -1288,12 +1293,38 @@ def _compile_element(
     level_min_z: float,
     gd: dict[str, Any],
     diff_status: str = "unchanged",
+    v03_ctx: V03Context | None = None,
 ) -> dict[str, Any]:
     kind = str(el.get("kind") or "other").lower()
     sk = str(el.get("sync_key") or "")
     base_rgb, discipline, default_opacity = KIND_STYLE.get(kind, ([163, 163, 163], "other", 1.0))
     color_rgb = list(base_rgb)
     opacity = default_opacity
+    material_name = str(el.get("material") or "").strip()
+    layers_meta: list[dict[str, Any]] = []
+    symbols_2d_world: list[dict[str, Any]] = []
+    nested_children: list[dict[str, Any]] = []
+    family_tier: str | None = None
+    family_category = str(el.get("category") or (el.get("revit") or {}).get("category") or "")
+    hosting = ""
+    resolve_meta: dict[str, Any] = {}
+    v03_type_params: dict[str, Any] = {}
+    v03_extra_conns: list[dict[str, Any]] = []
+
+    st_info = (
+        v03_ctx.lookup_system_type(kind, str(el.get("type_name") or ""))
+        if v03_ctx is not None
+        else None
+    )
+    if st_info is not None:
+        layers_meta = list(st_info.get("layers") or [])
+        if not material_name and st_info.get("ext_material"):
+            material_name = str(st_info["ext_material"])
+    if v03_ctx is not None and material_name:
+        m_info = v03_ctx.lookup_material(material_name)
+        if m_info is not None:
+            color_rgb = list(m_info["color_rgb"])
+            opacity = float(m_info["opacity"])
 
     if diff_status == "removed":
         color_rgb = [239, 68, 68]
@@ -1308,38 +1339,51 @@ def _compile_element(
 
     # --- WALL ---
     if kind == "wall":
-        thick_m = float(el.get("thickness_mm") or gd["wall_thickness_mm"]) * 0.001
+        default_wt = float(st_info["thickness_mm"]) if (st_info and st_info.get("thickness_mm")) else float(gd["wall_thickness_mm"])
+        thick_m = float(el.get("thickness_mm") or default_wt) * 0.001
         dimensions["thickness_mm"] = round(thick_m * 1000.0, 1)
-        mb = _MeshBuilder(role="solid", opacity=opacity)
-        if el.get("profile"):
-            prof_pts = _tessellate_curve_loop(el["profile"], to_m, segments=12)
-            _add_extruded_planar_3d_polygon(mb, prof_pts, thick_m)
-        elif el.get("curve"):
-            pts = _tessellate_curve(el["curve"], to_m, segments=12)
-            if len(pts) >= 2:
-                base_off = float(el.get("base_offset") or 0.0) * to_m
-                top_off = float(el.get("top_offset") or 0.0) * to_m
-                base_z = (levels_z[lvl_name.lower()] if lvl_name.lower() in levels_z else pts[0][2]) + base_off
-                top_k = str(el.get("top_level") or "").lower()
-                if el.get("height") is not None:
-                    h_m = float(el["height"]) * to_m
-                elif top_k in levels_z:
-                    h_m = (levels_z[top_k] + top_off) - base_z
-                else:
-                    h_m = float(gd["wall_default_height_mm"]) * 0.001
-                if h_m <= 0.01:
-                    h_m = float(gd["wall_default_height_mm"]) * 0.001
-                dimensions["height_mm"] = round(h_m * 1000.0, 1)
-                total_len = 0.0
-                for i in range(len(pts) - 1):
-                    a = (pts[i][0], pts[i][1], base_z)
-                    b = (pts[i + 1][0], pts[i + 1][1], base_z)
-                    total_len += _v_len(_v_sub(b, a))
-                    _add_prism_segment(mb, a, b, thick_m, h_m, vertical_mode="up")
-                dimensions["length_mm"] = round(total_len * 1000.0, 1)
-        m_dict = mb.to_dict()
-        if m_dict:
-            meshes.append(m_dict)
+        cut_wall_meshes = (
+            v03_ctx.build_wall_meshes_with_openings(sk, color_rgb, opacity)
+            if (v03_ctx is not None and not el.get("profile"))
+            else None
+        )
+        if cut_wall_meshes:
+            meshes.extend(cut_wall_meshes)
+            hw = v03_ctx.host_walls.get(sk.lower()) if v03_ctx else None
+            if hw:
+                dimensions["height_mm"] = round(float(hw["height_mm"]), 1)
+                dimensions["length_mm"] = round(float(hw["len_mm"]), 1)
+        else:
+            mb = _MeshBuilder(role="solid", opacity=opacity)
+            if el.get("profile"):
+                prof_pts = _tessellate_curve_loop(el["profile"], to_m, segments=12)
+                _add_extruded_planar_3d_polygon(mb, prof_pts, thick_m)
+            elif el.get("curve"):
+                pts = _tessellate_curve(el["curve"], to_m, segments=12)
+                if len(pts) >= 2:
+                    base_off = float(el.get("base_offset") or 0.0) * to_m
+                    top_off = float(el.get("top_offset") or 0.0) * to_m
+                    base_z = (levels_z[lvl_name.lower()] if lvl_name.lower() in levels_z else pts[0][2]) + base_off
+                    top_k = str(el.get("top_level") or "").lower()
+                    if el.get("height") is not None:
+                        h_m = float(el["height"]) * to_m
+                    elif top_k in levels_z:
+                        h_m = (levels_z[top_k] + top_off) - base_z
+                    else:
+                        h_m = float(gd["wall_default_height_mm"]) * 0.001
+                    if h_m <= 0.01:
+                        h_m = float(gd["wall_default_height_mm"]) * 0.001
+                    dimensions["height_mm"] = round(h_m * 1000.0, 1)
+                    total_len = 0.0
+                    for i in range(len(pts) - 1):
+                        a = (pts[i][0], pts[i][1], base_z)
+                        b = (pts[i + 1][0], pts[i + 1][1], base_z)
+                        total_len += _v_len(_v_sub(b, a))
+                        _add_prism_segment(mb, a, b, thick_m, h_m, vertical_mode="up")
+                    dimensions["length_mm"] = round(total_len * 1000.0, 1)
+            m_dict = mb.to_dict()
+            if m_dict:
+                meshes.append(m_dict)
 
     # --- FLOOR / ROOF / CEILING / TOPOSOLID ---
     elif kind in ("floor", "roof", "ceiling", "toposolid"):
@@ -1349,16 +1393,22 @@ def _compile_element(
             "ceiling": "ceiling_thickness_mm",
             "toposolid": "floor_thickness_mm",
         }[kind]
-        thick_m = float(el.get("thickness_mm") or gd[thick_key]) * 0.001
+        default_st_t = float(st_info["thickness_mm"]) if (st_info and st_info.get("thickness_mm")) else float(gd[thick_key])
+        thick_m = float(el.get("thickness_mm") or default_st_t) * 0.001
         dimensions["thickness_mm"] = round(thick_m * 1000.0, 1)
         if el.get("boundary"):
             outer_3d = _tessellate_curve_loop(el["boundary"], to_m, segments=12)
             if len(outer_3d) >= 3:
                 off_m = float(el.get("offset") or 0.0) * to_m
-                # Prefer explicit non-zero boundary Z when present; otherwise level elevation + offset
+                # Match Rust pack_scene: avoid double-adding offset when boundary Z already encodes level + offset
                 mean_z = sum(p[2] for p in outer_3d) / len(outer_3d)
-                if abs(mean_z) < 1e-9 and lvl_name.lower() in levels_z:
-                    z_ref = levels_z[lvl_name.lower()] + off_m
+                if lvl_name.lower() in levels_z:
+                    lvl_z = levels_z[lvl_name.lower()]
+                    target_z = lvl_z + off_m
+                    if abs(mean_z) < 1e-9 or abs(mean_z - target_z) < 1e-3 or abs(mean_z - lvl_z) < 1e-3:
+                        z_ref = target_z
+                    else:
+                        z_ref = mean_z + off_m
                 else:
                     z_ref = mean_z + off_m
                 # Match Revit FootPrintRoof, Rust clash engine, and bimmux_py guardrail:
@@ -1537,40 +1587,61 @@ def _compile_element(
         if md:
             meshes.append(md)
 
-    # --- MEP EQUIPMENT / FAMILY INSTANCE / COMPONENT FAMILY ---
-    elif kind in ("mep_equipment", "family_instance", "component_family"):
-        mb = _MeshBuilder(role="solid", opacity=opacity)
-        raw_mesh = el.get("mesh") or (el.get("geometry_ref") or {}).get("fallback_mesh")
-        if raw_mesh and isinstance(raw_mesh, dict) and raw_mesh.get("vertices") and raw_mesh.get("faces"):
-            _add_inline_mesh(mb, raw_mesh, to_m)
-        elif el.get("location"):
-            loc = _pt3(el["location"], to_m)
-            if kind == "mep_equipment":
-                def_w, def_d, def_h = gd["mep_equipment_size_mm"]
-            else:
-                def_w, def_d, def_h = 600.0, 600.0, 1000.0
-            w_mm = float(el.get("width_mm") or def_w)
-            d_mm = float(el.get("depth_mm") or def_d)
-            h_mm = float(el.get("height_mm") or def_h)
-            rot = float(el.get("rotation_deg") or 0.0)
-            _add_oriented_box(mb, loc[0], loc[1], loc[2], w_mm * 0.001, d_mm * 0.001, h_mm * 0.001, rotation_deg=rot)
-            dimensions.update({
-                "width_mm": round(w_mm, 1),
-                "depth_mm": round(d_mm, 1),
-                "height_mm": round(h_mm, 1),
-            })
-        elif el.get("adaptive_points"):
-            apts = [_pt3(p, to_m) for p in el["adaptive_points"]]
-            for p in apts:
-                _add_octahedron(mb, p, radius=0.08)
-            for i in range(len(apts) - 1):
-                lines.append([
-                    [_r4(apts[i][0]), _r4(apts[i][1]), _r4(apts[i][2])],
-                    [_r4(apts[i + 1][0]), _r4(apts[i + 1][1]), _r4(apts[i + 1][2])],
-                ])
-        md = mb.to_dict()
-        if md:
-            meshes.append(md)
+    # --- MEP EQUIPMENT / FAMILY INSTANCE / COMPONENT FAMILY / DOOR / WINDOW ---
+    elif kind in ("mep_equipment", "family_instance", "component_family", "door", "window"):
+        v03_built = (
+            v03_ctx.compile_family_instance(el, lvl_z, color_rgb, opacity)
+            if (v03_ctx is not None and kind in ("family_instance", "door", "window"))
+            else None
+        )
+        if v03_built and v03_built.get("meshes"):
+            meshes.extend(v03_built["meshes"])
+            symbols_2d_world = list(v03_built.get("symbols_2d_world") or [])
+            nested_children = list(v03_built.get("nested_children") or [])
+            v03_extra_conns = list(v03_built.get("connectors") or [])
+            dimensions.update(v03_built.get("dimensions") or {})
+            if diff_status != "removed":
+                color_rgb = list(v03_built["color_rgb"])
+                opacity = float(v03_built["opacity"])
+            family_tier = v03_built.get("family_tier")
+            if v03_built.get("family_category"):
+                family_category = str(v03_built["family_category"])
+            hosting = str(v03_built.get("hosting") or "")
+            resolve_meta = dict(v03_built.get("resolve_meta") or {})
+            v03_type_params = dict(v03_built.get("type_parameters") or {})
+        else:
+            mb = _MeshBuilder(role="solid", opacity=opacity)
+            raw_mesh = el.get("mesh") or (el.get("geometry_ref") or {}).get("fallback_mesh")
+            if raw_mesh and isinstance(raw_mesh, dict) and raw_mesh.get("vertices") and raw_mesh.get("faces"):
+                _add_inline_mesh(mb, raw_mesh, to_m)
+            elif el.get("location"):
+                loc = _pt3(el["location"], to_m)
+                if kind == "mep_equipment":
+                    def_w, def_d, def_h = gd["mep_equipment_size_mm"]
+                else:
+                    def_w, def_d, def_h = 600.0, 600.0, 1000.0
+                w_mm = float(el.get("width_mm") or def_w)
+                d_mm = float(el.get("depth_mm") or def_d)
+                h_mm = float(el.get("height_mm") or def_h)
+                rot = float(el.get("rotation_deg") or 0.0)
+                _add_oriented_box(mb, loc[0], loc[1], loc[2], w_mm * 0.001, d_mm * 0.001, h_mm * 0.001, rotation_deg=rot)
+                dimensions.update({
+                    "width_mm": round(w_mm, 1),
+                    "depth_mm": round(d_mm, 1),
+                    "height_mm": round(h_mm, 1),
+                })
+            elif el.get("adaptive_points"):
+                apts = [_pt3(p, to_m) for p in el["adaptive_points"]]
+                for p in apts:
+                    _add_octahedron(mb, p, radius=0.08)
+                for i in range(len(apts) - 1):
+                    lines.append([
+                        [_r4(apts[i][0]), _r4(apts[i][1]), _r4(apts[i][2])],
+                        [_r4(apts[i + 1][0]), _r4(apts[i + 1][1]), _r4(apts[i + 1][2])],
+                    ])
+            md = mb.to_dict()
+            if md:
+                meshes.append(md)
 
     # --- DIRECT SHAPE ---
     elif kind == "direct_shape":
@@ -1627,10 +1698,16 @@ def _compile_element(
         if el.get("elevation") is not None:
             dimensions["elevation_m"] = _r4(float(el["elevation"]) * to_m)
 
-    # Connectors (MEP equipment, pipes, ducts, cable trays, conduits)
+    # Connectors (MEP equipment, pipes, ducts, cable trays, conduits + IR v0.3 family_definition connectors)
     conn_mesh, norm_conns = _build_connectors_mesh(el, to_m)
     if conn_mesh:
         meshes.append(conn_mesh)
+    if v03_extra_conns:
+        norm_conns.extend(v03_extra_conns)
+
+    merged_type_params = dict(v03_type_params)
+    if isinstance(el.get("type_parameters"), dict):
+        merged_type_params.update(el["type_parameters"])
 
     # Annotations
     ann_status, ann_color, norm_anns = _extract_annotations_meta(el)
@@ -1660,7 +1737,14 @@ def _compile_element(
         "family_name": str(el.get("family_name") or ""),
         "type_name": str(el.get("type_name") or ""),
         "system_type": str(el.get("system_type") or ""),
-        "category": str(el.get("category") or (el.get("revit") or {}).get("category") or ""),
+        "material": material_name,
+        "category": family_category,
+        "hosting": hosting,
+        "family_tier": family_tier,
+        "resolve_meta": resolve_meta,
+        "layers": layers_meta,
+        "nested_children": nested_children,
+        "symbols_2d_world": symbols_2d_world,
         "color_rgb": color_rgb,
         "opacity": _r4(opacity),
         "diff_status": diff_status,
@@ -1671,7 +1755,7 @@ def _compile_element(
         "dimensions": dimensions,
         "connectors": norm_conns,
         "parameters": el.get("parameters") if isinstance(el.get("parameters"), dict) else {},
-        "type_parameters": el.get("type_parameters") if isinstance(el.get("type_parameters"), dict) else {},
+        "type_parameters": merged_type_params,
         "annotations": norm_anns,
         "meshes": meshes,
         "lines": lines,
@@ -2203,6 +2287,23 @@ def ir_to_viewer_scene(
     diff_result = compare_ir_scenes(ir_doc, compare_doc) if compare_doc is not None else None
     diff_statuses = diff_result["statuses"] if diff_result else {}
 
+    v03_ctx = V03Context(
+        ir_doc,
+        to_m,
+        levels_z,
+        default_wall_thick_mm=float(gd["wall_thickness_mm"]),
+    )
+    prev_v03_ctx = (
+        V03Context(
+            compare_doc,
+            prev_to_m,
+            levels_z,
+            default_wall_thick_mm=float(gd["wall_thickness_mm"]),
+        )
+        if compare_doc is not None
+        else None
+    )
+
     compiled_elements: list[dict[str, Any]] = []
     for el in ir_doc.get("elements") or []:
         if not isinstance(el, dict):
@@ -2217,6 +2318,7 @@ def ir_to_viewer_scene(
                 level_min_z=level_min_z,
                 gd=gd,
                 diff_status=st,
+                v03_ctx=v03_ctx,
             )
         )
 
@@ -2230,6 +2332,7 @@ def ir_to_viewer_scene(
                     level_min_z=level_min_z,
                     gd=gd,
                     diff_status="removed",
+                    v03_ctx=prev_v03_ctx,
                 )
             )
 
@@ -2420,6 +2523,7 @@ def ir_to_viewer_scene(
         "issues": issues,
         "elements": compiled_elements,
         "diagnostics": ir_doc.get("diagnostics") if isinstance(ir_doc.get("diagnostics"), list) else [],
+        "v03": v03_ctx.build_v03_summary(ir_doc, compiled_elements),
     }
 
 

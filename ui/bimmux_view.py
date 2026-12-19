@@ -33,6 +33,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 try:
     from ui.viewer_engine import (
         VIEWER_SCHEMA_VERSION,
+        find_bimmux_binary,
         ir_to_viewer_scene,
         render_viewer_html,
         run_clash_subprocess,
@@ -44,6 +45,7 @@ except ImportError:
         sys.path.insert(0, _THIS_DIR)
     from viewer_engine import (
         VIEWER_SCHEMA_VERSION,
+        find_bimmux_binary,
         ir_to_viewer_scene,
         render_viewer_html,
         run_clash_subprocess,
@@ -55,6 +57,9 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 CAMERA_VIEWS = (
     "iso",
+    "iso_ne",
+    "iso_nw",
+    "iso_sw",
     "top",
     "plan",
     "bottom",
@@ -146,6 +151,7 @@ def capture_viewer_screenshot(
     theme: str = "dark",
     browser_bin: str | Path | None = None,
     timeout_s: int = 45,
+    extra_query: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Spin up a temporary loopback viewer server and capture a real WebGL PNG via headless Chromium."""
     browser = find_headless_browser(browser_bin)
@@ -164,12 +170,19 @@ def capture_viewer_screenshot(
     thread.start()
 
     query_params: dict[str, str] = {"view": view}
+    if view == "plan":
+        query_params["plan"] = "1"
+        query_params["ortho"] = "1"
     if hide_ui:
         query_params["ui"] = "0"
     if ortho:
         query_params["ortho"] = "1"
     if theme in ("light", "dark"):
         query_params["theme"] = theme
+    if extra_query:
+        for k, v in extra_query.items():
+            if v is not None and str(v) != "":
+                query_params[str(k)] = str(v)
     target_url = f"http://127.0.0.1:{port}/?{urlencode(query_params)}"
 
     try:
@@ -239,9 +252,44 @@ def is_loopback_host(host: str) -> bool:
     return host.strip().lower() in _LOOPBACK_HOSTS
 
 
-def _read_ir_json(source: str) -> dict[str, Any]:
+def _is_bimcraft_path(source: str) -> bool:
+    if source == "-":
+        return False
+    return Path(source).suffix.lower() in (".bimc", ".bimcraft")
+
+
+def _read_ir_json(
+    source: str,
+    *,
+    bimmux_bin: str | Path | None = None,
+    family_map: str | Path | None = None,
+) -> dict[str, Any]:
     if source == "-":
         raw = sys.stdin.read()
+    elif _is_bimcraft_path(source):
+        exe = find_bimmux_binary(bimmux_bin)
+        if exe is None:
+            raise FileNotFoundError(
+                "bimmux CLI binary not found to read .bimc input (install bimmux or pass .ir.json)."
+            )
+        cmd = [str(exe), "bimcraft", "read", str(source)]
+        if family_map:
+            cmd.extend(["--map", str(family_map)])
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            shell=False,
+            timeout=60,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"bimmux bimcraft read failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[:400]}"
+            )
+        raw = proc.stdout
     else:
         raw = Path(source).read_text(encoding="utf-8")
     doc = json.loads(raw)
@@ -279,6 +327,7 @@ class ViewerSceneStore:
         auto_clash: bool = False,
         no_joint_exclusions: bool = False,
         bimmux_bin: str | Path | None = None,
+        family_map: str | Path | None = None,
         title: str | None = None,
         default_mode: str | None = None,
         watch: bool = False,
@@ -292,6 +341,7 @@ class ViewerSceneStore:
         self.auto_clash = bool(auto_clash)
         self.no_joint_exclusions = bool(no_joint_exclusions)
         self.bimmux_bin = bimmux_bin
+        self.family_map = family_map
         self.title = title
         self.default_mode = default_mode
         self.watch = watch and input_path is not None
@@ -356,9 +406,17 @@ class ViewerSceneStore:
         if cur_sig == self._last_sig:
             return
         try:
-            doc = _read_ir_json(str(self.input_path))
-            comp = _read_ir_json(str(self.compare_path)) if self.compare_path is not None else self.compare_doc
-            base = _read_ir_json(str(self.base_path)) if self.base_path is not None else self.base_doc
+            doc = _read_ir_json(str(self.input_path), bimmux_bin=self.bimmux_bin, family_map=self.family_map)
+            comp = (
+                _read_ir_json(str(self.compare_path), bimmux_bin=self.bimmux_bin, family_map=self.family_map)
+                if self.compare_path is not None
+                else self.compare_doc
+            )
+            base = (
+                _read_ir_json(str(self.base_path), bimmux_bin=self.bimmux_bin, family_map=self.family_map)
+                if self.base_path is not None
+                else self.base_doc
+            )
         except Exception:
             # File may be mid-write by producer; keep serving previous valid scene
             return
@@ -615,10 +673,11 @@ def make_viewer_handler(store: ViewerSceneStore, *, watch_poll_ms: int = 0) -> t
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="bimmux-view",
-        description="Interactive WebGL 3D viewer and offline HTML exporter for bimmux Scene/BIM IR v0.1/v0.2.",
+        description="Interactive WebGPU/WebGL 3D viewer and offline HTML exporter for bimmux Scene/BIM IR v0.1–v0.3 and BIMCraft .bimc.",
     )
-    ap.add_argument("input", help="Path to Scene/BIM IR JSON file, or '-' to read from stdin")
-    ap.add_argument("--compare", default=None, help="Optional baseline IR JSON file for 3D visual diff")
+    ap.add_argument("input", help="Path to Scene/BIM IR JSON, BIMCraft .bimc file, or '-' to read IR from stdin")
+    ap.add_argument("--map", dest="family_map", default=None, help="Optional family-map.v1.yaml profile when opening .bimc")
+    ap.add_argument("--compare", default=None, help="Optional baseline IR JSON or .bimc file for 3D visual diff")
     ap.add_argument(
         "--clash",
         action="store_true",
@@ -697,9 +756,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        ir_doc = _read_ir_json(args.input)
-        compare_doc = _read_ir_json(args.compare) if args.compare else None
-        base_doc = _read_ir_json(args.base) if args.base else None
+        ir_doc = _read_ir_json(args.input, family_map=args.family_map)
+        compare_doc = _read_ir_json(args.compare, family_map=args.family_map) if args.compare else None
+        base_doc = _read_ir_json(args.base, family_map=args.family_map) if args.base else None
     except Exception as ex:
         sys.stderr.write(
             json.dumps({"ok": False, "error": {"code": "INPUT_ERROR", "message": str(ex)}}) + "\n"
@@ -772,6 +831,7 @@ def main(argv: list[str] | None = None) -> int:
                 base_doc=base_doc,
                 auto_clash=bool(args.clash),
                 no_joint_exclusions=bool(args.no_joint_exclusions),
+                family_map=args.family_map,
                 title=args.title,
                 default_mode=args.mode,
                 watch=False,
@@ -825,6 +885,7 @@ def main(argv: list[str] | None = None) -> int:
             base_doc=base_doc,
             auto_clash=bool(args.clash),
             no_joint_exclusions=bool(args.no_joint_exclusions),
+            family_map=args.family_map,
             title=args.title,
             default_mode=args.mode,
             watch=bool(args.watch and input_path is not None),

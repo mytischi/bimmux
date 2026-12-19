@@ -12,6 +12,7 @@ mod ir;
 mod launch;
 mod logs;
 mod pack_scene;
+mod pack_scene_v03;
 mod paths;
 mod pipe;
 mod update;
