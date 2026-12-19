@@ -618,6 +618,27 @@ pub enum BimcraftAction {
         #[arg(long)]
         library_root: Option<String>,
     },
+
+    /// Convert Scene/BIM IR (from bimmux pull / stdin / file) into a BIMCraft .bimc project with read-only sync_key & revit_unique_id
+    Write {
+        /// Destination .bimc file path
+        out: PathBuf,
+
+        /// Input Scene/BIM IR JSON file or '-' for stdin (defaults to stdin)
+        input: Option<PathBuf>,
+
+        /// Optional existing .bimc project to merge Revit edits into (preserving native families, views, and sheets)
+        #[arg(long)]
+        base: Option<PathBuf>,
+
+        /// Write uncompressed plain JSON instead of BIMCraft ZIP container
+        #[arg(long)]
+        plain_json: bool,
+
+        /// Optional project name when creating a new .bimc file
+        #[arg(long)]
+        name: Option<String>,
+    },
 }
 
 pub fn command_name(cmd: &Commands) -> &'static str {

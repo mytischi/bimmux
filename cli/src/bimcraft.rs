@@ -1,11 +1,12 @@
 use crate::cli_args::{BimcraftAction, BimcraftArgs};
 use crate::errors::{CliError, EXIT_INTERNAL, EXIT_OK};
-use crate::ir::{serialize_ndjson, validate_and_enrich_ir};
+use crate::ir::{load_ir, serialize_ndjson, validate_and_enrich_ir};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 
 fn err_internal(code: &str, msg: impl Into<String>, hint: &str, ctx: Option<Value>) -> CliError {
@@ -154,6 +155,20 @@ pub fn run_bimcraft(args: &BimcraftArgs, json_mode: bool) -> Result<u8, CliError
             revit_ver,
             library_root,
         } => run_init_map(csv, out, revit_ver, library_root.as_deref(), json_mode),
+        BimcraftAction::Write {
+            out,
+            input,
+            base,
+            plain_json,
+            name,
+        } => run_bimcraft_write(
+            out,
+            input.as_deref(),
+            base.as_deref(),
+            *plain_json,
+            name.as_deref(),
+            json_mode,
+        ),
     }
 }
 
@@ -1340,7 +1355,8 @@ pub fn convert_bimc_project(
                 .unwrap_or("Level 1")
                 .to_string();
             let elev = el.get("elevation").and_then(Value::as_f64).unwrap_or(0.0);
-            let sk = format!("bimcraft/level/{}", short_guid_slug(guid, id_str));
+            let (rt_sk, _) = extract_roundtrip_identity(el, &guid_to_name);
+            let sk = rt_sk.unwrap_or_else(|| format!("bimcraft/level/{}", short_guid_slug(guid, id_str)));
             if levels_by_guid.is_empty() {
                 default_level_name = name.clone();
                 default_level_elev = elev;
@@ -1357,9 +1373,12 @@ pub fn convert_bimc_project(
     }
 
     let mut walls_by_guid: HashMap<String, WallInfo> = HashMap::new();
+    let mut host_sync_keys_by_guid: HashMap<String, String> = HashMap::new();
     for (id_str, el) in &sorted_entries {
-        if el.get("category").and_then(Value::as_str) == Some("wall") {
-            let guid = el.get("guid").and_then(Value::as_str).unwrap_or(id_str);
+        let cat = el.get("category").and_then(Value::as_str).unwrap_or("");
+        let guid = el.get("guid").and_then(Value::as_str).unwrap_or(id_str);
+        let (rt_sk, _) = extract_roundtrip_identity(el, &guid_to_name);
+        if cat == "wall" {
             let start = get_point2(el.get("start")).unwrap_or([0.0, 0.0]);
             let end = get_point2(el.get("end")).unwrap_or([1000.0, 0.0]);
             let lvl_guid = el.get("level").and_then(Value::as_str).unwrap_or("");
@@ -1368,7 +1387,8 @@ pub fn convert_bimc_project(
                 .map(|l| (l.name.clone(), l.elevation))
                 .unwrap_or_else(|| (default_level_name.clone(), default_level_elev));
             let base_offset = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0);
-            let sk = format!("bimcraft/wall/{}", short_guid_slug(guid, id_str));
+            let sk = rt_sk.unwrap_or_else(|| format!("bimcraft/wall/{}", short_guid_slug(guid, id_str)));
+            host_sync_keys_by_guid.insert(guid.to_string(), sk.clone());
             walls_by_guid.insert(
                 guid.to_string(),
                 WallInfo {
@@ -1380,6 +1400,9 @@ pub fn convert_bimc_project(
                     base_offset,
                 },
             );
+        } else if matches!(cat, "floor" | "roof" | "ceiling") {
+            let sk = rt_sk.unwrap_or_else(|| format!("bimcraft/{}/{}", cat, short_guid_slug(guid, id_str)));
+            host_sync_keys_by_guid.insert(guid.to_string(), sk);
         }
     }
 
@@ -1402,8 +1425,10 @@ pub fn convert_bimc_project(
 
     let mut elements_out: Vec<Value> = Vec::new();
     let mut referenced_families: BTreeSet<String> = BTreeSet::new();
+    let mut face_hosted_families: BTreeSet<String> = BTreeSet::new();
     let mut diagnostics_out: Vec<Value> = Vec::new();
     let mut skipped_non_model = 0usize;
+    let mut skipped_nested_elements = 0usize;
 
     for (id_str, el) in &sorted_entries {
         let cat = el
@@ -1421,33 +1446,46 @@ pub fn convert_bimc_project(
 
         let guid = el.get("guid").and_then(Value::as_str).unwrap_or(id_str);
         let slug = short_guid_slug(guid, id_str);
+        let (rt_sync_key, rt_unique_id) = extract_roundtrip_identity(el, &guid_to_name);
 
         match cat.as_str() {
             "level" => {
                 let info = &levels_by_guid[guid];
-                elements_out.push(json!({
-                    "sync_key": info.sync_key,
-                    "kind": "level",
-                    "name": info.name,
-                    "elevation": info.elevation - origin_shift[2],
-                    "extensions": { "bimcraft_id": id_str, "bimcraft_guid": guid }
-                }));
+                let mut obj = Map::new();
+                obj.insert("sync_key".to_string(), json!(info.sync_key));
+                obj.insert("kind".to_string(), json!("level"));
+                obj.insert("name".to_string(), json!(info.name));
+                obj.insert("elevation".to_string(), json!(info.elevation - origin_shift[2]));
+                attach_revit_adoption_hint(&mut obj, rt_unique_id.as_deref());
+                obj.insert(
+                    "extensions".to_string(),
+                    json!({ "bimcraft_id": id_str, "bimcraft_guid": guid }),
+                );
+                elements_out.push(Value::Object(obj));
             }
             "grid" => {
                 if let (Some(s), Some(e)) = (get_point2(el.get("start")), get_point2(el.get("end")))
                 {
                     let name = el.get("name").and_then(Value::as_str).unwrap_or(id_str);
-                    elements_out.push(json!({
-                        "sync_key": format!("bimcraft/grid/{}", slug),
-                        "kind": "grid",
-                        "name": name,
-                        "curve": {
+                    let sk = rt_sync_key.unwrap_or_else(|| format!("bimcraft/grid/{}", slug));
+                    let mut obj = Map::new();
+                    obj.insert("sync_key".to_string(), json!(sk));
+                    obj.insert("kind".to_string(), json!("grid"));
+                    obj.insert("name".to_string(), json!(name));
+                    obj.insert(
+                        "curve".to_string(),
+                        json!({
                             "type": "line",
                             "start": [s[0] - origin_shift[0], s[1] - origin_shift[1], 0.0],
                             "end": [e[0] - origin_shift[0], e[1] - origin_shift[1], 0.0],
-                        },
-                        "extensions": { "bimcraft_id": id_str, "bimcraft_guid": guid }
-                    }));
+                        }),
+                    );
+                    attach_revit_adoption_hint(&mut obj, rt_unique_id.as_deref());
+                    obj.insert(
+                        "extensions".to_string(),
+                        json!({ "bimcraft_id": id_str, "bimcraft_guid": guid }),
+                    );
+                    elements_out.push(Value::Object(obj));
                 }
             }
             "wall" => {
@@ -1521,6 +1559,7 @@ pub fn convert_bimc_project(
                     }
 
                     attach_bimcraft_params(&mut obj, el, &guid_to_name);
+                    attach_revit_adoption_hint(&mut obj, rt_unique_id.as_deref());
                     obj.insert(
                         "extensions".to_string(),
                         json!({ "bimcraft_id": id_str, "bimcraft_guid": guid }),
@@ -1553,9 +1592,10 @@ pub fn convert_bimc_project(
                         .get(type_guid)
                         .cloned()
                         .unwrap_or_else(|| format!("Generic - {}", cat));
+                    let sk = rt_sync_key.unwrap_or_else(|| format!("bimcraft/{}/{}", cat, slug));
 
                     let mut obj = Map::new();
-                    obj.insert("sync_key".to_string(), json!(format!("bimcraft/{}/{}", cat, slug)));
+                    obj.insert("sync_key".to_string(), json!(sk));
                     obj.insert("kind".to_string(), json!(cat));
                     obj.insert("name".to_string(), json!(format!("{} {}", cat, id_str)));
                     obj.insert("level".to_string(), json!(lvl_name));
@@ -1590,6 +1630,7 @@ pub fn convert_bimc_project(
                         }
                     }
                     attach_bimcraft_params(&mut obj, el, &guid_to_name);
+                    attach_revit_adoption_hint(&mut obj, rt_unique_id.as_deref());
                     obj.insert(
                         "extensions".to_string(),
                         json!({ "bimcraft_id": id_str, "bimcraft_guid": guid }),
@@ -1631,9 +1672,10 @@ pub fn convert_bimc_project(
                     // Wall exterior normal is left of start->end = (-uy, ux)
                     let f_sign = if flip_facing { -1.0 } else { 1.0 };
                     let h_sign = if flip_hand { -1.0 } else { 1.0 };
+                    let sk = rt_sync_key.unwrap_or_else(|| format!("bimcraft/{}/{}", cat, slug));
 
                     let mut obj = Map::new();
-                    obj.insert("sync_key".to_string(), json!(format!("bimcraft/{}/{}", cat, slug)));
+                    obj.insert("sync_key".to_string(), json!(sk));
                     obj.insert("kind".to_string(), json!("family_instance"));
                     obj.insert("name".to_string(), json!(format!("{} {}", fam_name, type_name)));
                     obj.insert("family_ref".to_string(), json!(fam_ref));
@@ -1647,6 +1689,7 @@ pub fn convert_bimc_project(
                     obj.insert("facing".to_string(), json!([-uy * f_sign, ux * f_sign, 0.0]));
                     obj.insert("hand".to_string(), json!([ux * h_sign, uy * h_sign, 0.0]));
                     attach_bimcraft_params(&mut obj, el, &guid_to_name);
+                    attach_revit_adoption_hint(&mut obj, rt_unique_id.as_deref());
                     obj.insert(
                         "extensions".to_string(),
                         json!({ "bimcraft_id": id_str, "bimcraft_guid": guid, "bimcraft_category": cat }),
@@ -1655,7 +1698,9 @@ pub fn convert_bimc_project(
                 }
             }
             "component" => {
-                if let Some(at) = get_point2(el.get("at")) {
+                let adaptive_pts = extract_component_adaptive_points(el, origin_shift);
+                let at_opt = get_point2(el.get("at"));
+                if at_opt.is_some() || !adaptive_pts.is_empty() {
                     let lvl_guid = el.get("level").and_then(Value::as_str).unwrap_or("");
                     let (lvl_name, lvl_elev) = levels_by_guid
                         .get(lvl_guid)
@@ -1669,17 +1714,20 @@ pub fn convert_bimc_project(
                     let fam_name = guid_to_name
                         .get(fam_guid)
                         .cloned()
+                        .or_else(|| el.get("family").and_then(Value::as_str).filter(|s| !s.contains('-')).map(str::to_string))
                         .unwrap_or_else(|| "GenericComponent".to_string());
                     let raw_type = guid_to_name
                         .get(type_guid)
                         .cloned()
+                        .or_else(|| el.get("type").and_then(Value::as_str).filter(|s| !s.contains('-')).map(str::to_string))
                         .unwrap_or_else(|| "Default".to_string());
                     let type_name = strip_family_prefix(&fam_name, &raw_type).to_string();
                     let fam_ref = format!("{}/{}", source_id, sanitize_key_token(&fam_name));
                     referenced_families.insert(fam_name.clone());
 
+                    let sk = rt_sync_key.unwrap_or_else(|| format!("bimcraft/comp/{}", slug));
                     let mut obj = Map::new();
-                    obj.insert("sync_key".to_string(), json!(format!("bimcraft/comp/{}", slug)));
+                    obj.insert("sync_key".to_string(), json!(sk));
                     obj.insert("kind".to_string(), json!("family_instance"));
                     obj.insert("name".to_string(), json!(format!("{} {}", fam_name, type_name)));
                     obj.insert("family_ref".to_string(), json!(fam_ref));
@@ -1687,19 +1735,43 @@ pub fn convert_bimc_project(
                     obj.insert("family_name".to_string(), json!(fam_name));
                     obj.insert("type_name".to_string(), json!(type_name));
                     obj.insert("level".to_string(), json!(lvl_name));
-                    obj.insert(
-                        "location".to_string(),
-                        json!([
-                            at[0] - origin_shift[0],
-                            at[1] - origin_shift[1],
-                            lvl_elev + offset - origin_shift[2]
-                        ]),
-                    );
-                    obj.insert("rotation_deg".to_string(), json!(angle));
+
+                    if !adaptive_pts.is_empty() {
+                        obj.insert("adaptive_points".to_string(), json!(adaptive_pts));
+                    } else if let Some(at) = at_opt {
+                        obj.insert(
+                            "location".to_string(),
+                            json!([
+                                at[0] - origin_shift[0],
+                                at[1] - origin_shift[1],
+                                lvl_elev + offset - origin_shift[2]
+                            ]),
+                        );
+                        obj.insert("rotation_deg".to_string(), json!(angle));
+                    }
+
+                    // HostRef::Face support (`host: { host: { face: { element, face } }, uv, offset }` or direct `{ face: ... }`)
+                    if let Some((host_guid, face_role, uv, host_offset)) = extract_component_face_host(el) {
+                        if let Some(host_sk) = host_sync_keys_by_guid.get(&host_guid) {
+                            face_hosted_families.insert(fam_name.clone());
+                            obj.insert("host_sync_key".to_string(), json!(host_sk));
+                            let mut hf = Map::new();
+                            hf.insert("face".to_string(), json!(face_role));
+                            if let Some(uv_arr) = uv {
+                                hf.insert("uv".to_string(), json!(uv_arr));
+                            }
+                            if host_offset.abs() > 1e-6 {
+                                hf.insert("offset".to_string(), json!(host_offset));
+                            }
+                            obj.insert("host_face".to_string(), Value::Object(hf));
+                        }
+                    }
+
                     if el.get("mirrored").and_then(Value::as_bool).unwrap_or(false) {
                         obj.insert("mirrored".to_string(), json!(true));
                     }
                     attach_bimcraft_params(&mut obj, el, &guid_to_name);
+                    attach_revit_adoption_hint(&mut obj, rt_unique_id.as_deref());
                     obj.insert(
                         "extensions".to_string(),
                         json!({ "bimcraft_id": id_str, "bimcraft_guid": guid, "bimcraft_category": "component" }),
@@ -1728,8 +1800,9 @@ pub fn convert_bimc_project(
                         .cloned()
                         .unwrap_or_else(|| "Rectangular 400 x 400".to_string());
 
+                    let sk = rt_sync_key.unwrap_or_else(|| format!("bimcraft/col/{}", slug));
                     let mut obj = Map::new();
-                    obj.insert("sync_key".to_string(), json!(format!("bimcraft/col/{}", slug)));
+                    obj.insert("sync_key".to_string(), json!(sk));
                     obj.insert("kind".to_string(), json!("column"));
                     obj.insert("name".to_string(), json!(format!("Column {}", id_str)));
                     obj.insert("level".to_string(), json!(lvl_name));
@@ -1749,6 +1822,7 @@ pub fn convert_bimc_project(
                         ]),
                     );
                     attach_bimcraft_params(&mut obj, el, &guid_to_name);
+                    attach_revit_adoption_hint(&mut obj, rt_unique_id.as_deref());
                     obj.insert(
                         "extensions".to_string(),
                         json!({ "bimcraft_id": id_str, "bimcraft_guid": guid }),
@@ -1775,9 +1849,10 @@ pub fn convert_bimc_project(
                         .get(type_guid)
                         .cloned()
                         .unwrap_or_else(|| "Steel Beam".to_string());
+                    let sk = rt_sync_key.unwrap_or_else(|| format!("bimcraft/beam/{}", slug));
 
                     let mut obj = Map::new();
-                    obj.insert("sync_key".to_string(), json!(format!("bimcraft/beam/{}", slug)));
+                    obj.insert("sync_key".to_string(), json!(sk));
                     obj.insert("kind".to_string(), json!("beam"));
                     obj.insert("name".to_string(), json!(format!("Beam {}", id_str)));
                     obj.insert("level".to_string(), json!(lvl_name));
@@ -1791,6 +1866,7 @@ pub fn convert_bimc_project(
                         }),
                     );
                     attach_bimcraft_params(&mut obj, el, &guid_to_name);
+                    attach_revit_adoption_hint(&mut obj, rt_unique_id.as_deref());
                     obj.insert(
                         "extensions".to_string(),
                         json!({ "bimcraft_id": id_str, "bimcraft_guid": guid }),
@@ -1814,9 +1890,10 @@ pub fn convert_bimc_project(
                         .cloned()
                         .unwrap_or_else(|| "Default".to_string());
                     let ir_kind = if cat == "cabletray" { "cable_tray" } else { cat.as_str() };
+                    let sk = rt_sync_key.unwrap_or_else(|| format!("bimcraft/{}/{}", ir_kind, slug));
 
                     let mut obj = Map::new();
-                    obj.insert("sync_key".to_string(), json!(format!("bimcraft/{}/{}", ir_kind, slug)));
+                    obj.insert("sync_key".to_string(), json!(sk));
                     obj.insert("kind".to_string(), json!(ir_kind));
                     obj.insert("name".to_string(), json!(format!("{} {}", ir_kind, id_str)));
                     obj.insert("level".to_string(), json!(lvl_name));
@@ -1824,6 +1901,11 @@ pub fn convert_bimc_project(
                     if let Some(sys) = el.get("system").and_then(Value::as_str) {
                         if !sys.is_empty() {
                             obj.insert("system_type".to_string(), json!(sys));
+                        }
+                    }
+                    if let Some(diam) = el.get("diameter").and_then(Value::as_f64) {
+                        if diam > 0.0 {
+                            obj.insert("diameter_mm".to_string(), json!(diam));
                         }
                     }
                     obj.insert(
@@ -1835,6 +1917,7 @@ pub fn convert_bimc_project(
                         }),
                     );
                     attach_bimcraft_params(&mut obj, el, &guid_to_name);
+                    attach_revit_adoption_hint(&mut obj, rt_unique_id.as_deref());
                     obj.insert(
                         "extensions".to_string(),
                         json!({ "bimcraft_id": id_str, "bimcraft_guid": guid }),
@@ -1849,8 +1932,9 @@ pub fn convert_bimc_project(
                         .get(lvl_guid)
                         .map(|l| (l.name.clone(), l.elevation))
                         .unwrap_or_else(|| (default_level_name.clone(), default_level_elev));
+                    let sk = rt_sync_key.unwrap_or_else(|| format!("bimcraft/room/{}", slug));
                     let mut obj = Map::new();
-                    obj.insert("sync_key".to_string(), json!(format!("bimcraft/room/{}", slug)));
+                    obj.insert("sync_key".to_string(), json!(sk));
                     obj.insert("kind".to_string(), json!("room"));
                     obj.insert(
                         "name".to_string(),
@@ -1869,6 +1953,7 @@ pub fn convert_bimc_project(
                             lvl_elev - origin_shift[2]
                         ]),
                     );
+                    attach_revit_adoption_hint(&mut obj, rt_unique_id.as_deref());
                     obj.insert(
                         "extensions".to_string(),
                         json!({ "bimcraft_id": id_str, "bimcraft_guid": guid }),
@@ -1878,7 +1963,11 @@ pub fn convert_bimc_project(
             }
             // Deliberately skip Element::Nested (avoid 2x schedule double-counting in Revit)
             // and 2D view/sheet/annotation objects (authored natively in Revit/bimplot).
-            "nested" | "dimension" | "tag" | "elevation" | "section" | "sheet" | "annotation"
+            "nested" => {
+                skipped_nested_elements += 1;
+                skipped_non_model += 1;
+            }
+            "dimension" | "tag" | "elevation" | "section" | "sheet" | "annotation"
             | "viewport" | "text" | "spot" | "schedule" | "view3d" => {
                 skipped_non_model += 1;
             }
@@ -1888,232 +1977,50 @@ pub fn convert_bimc_project(
         }
     }
 
-    // 5. Build decoupled `family_definitions[]` for referenced (or all) BIMCraft families
+    // 5. Build decoupled `family_definitions[]` in post-order DAG (leaves -> parents),
+    //    unifying `shared == true` nested families (`Family::unify_shared` semantics).
     let mut family_defs_out: Vec<Value> = Vec::new();
+    let mut emitted_fam_keys: HashSet<String> = HashSet::new();
+    let mut canonical_shared: BTreeMap<String, Value> = BTreeMap::new();
     if let Some(fams_obj) = root.get("families").and_then(Value::as_object) {
         let mut fam_names: Vec<&String> = fams_obj.keys().collect();
         fam_names.sort();
+
+        // Pre-pass: unify shared nested family definitions (first definition per name wins,
+        // or top-level project definition if one already exists with that name).
+        for fam_name in &fam_names {
+            if !include_unused_families && !referenced_families.contains(*fam_name) {
+                continue;
+            }
+            let fam_val = &fams_obj[*fam_name];
+            if fam_val.get("shared").and_then(Value::as_bool).unwrap_or(false) {
+                canonical_shared
+                    .entry((*fam_name).clone())
+                    .or_insert_with(|| fam_val.clone());
+            }
+            collect_canonical_shared_nested(fam_val, &mut canonical_shared, 0);
+        }
 
         for fam_name in fam_names {
             if !include_unused_families && !referenced_families.contains(fam_name) {
                 continue;
             }
             let fam_val = &fams_obj[fam_name];
-            let bc_cat = fam_val
-                .get("category")
-                .and_then(Value::as_str)
-                .unwrap_or("generic");
-            if bc_cat.eq_ignore_ascii_case("title_block")
-                || bc_cat.eq_ignore_ascii_case("annotation")
-            {
-                continue;
-            }
-
-            let (revit_cat, hosting) = map_bimcraft_category_to_revit(bc_cat);
             let def_key = format!("{}/{}", source_id, sanitize_key_token(fam_name));
-
-            // Collect parameters & default numeric vars
-            let mut default_vars: HashMap<String, f64> = HashMap::new();
-            default_vars.insert("Wall Thickness".to_string(), 200.0);
-            let mut material_param_names: HashSet<String> = HashSet::new();
-            let mut params_out: Vec<Value> = Vec::new();
-            if let Some(p_arr) = fam_val.get("parameters").and_then(Value::as_array) {
-                for p in p_arr {
-                    let Some(p_name) = p.get("name").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let p_kind = p.get("kind").and_then(Value::as_str).unwrap_or("length");
-                    if p_kind.eq_ignore_ascii_case("material") {
-                        material_param_names.insert(p_name.to_string());
-                    }
-                    let is_inst = p.get("instance").and_then(Value::as_bool).unwrap_or(false);
-                    let mut pd = Map::new();
-                    pd.insert("key".to_string(), json!(sanitize_key_token(p_name)));
-                    pd.insert("name".to_string(), json!(p_name));
-                    pd.insert("spec".to_string(), json!(p_kind));
-                    pd.insert(
-                        "scope".to_string(),
-                        json!(if is_inst { "instance" } else { "type" }),
-                    );
-                    if let Some(shared_guid) = p.get("shared").and_then(Value::as_str) {
-                        pd.insert("guid".to_string(), json!(shared_guid));
-                    }
-                    if let Some(formula) = p.get("formula").and_then(Value::as_str) {
-                        pd.insert("formula".to_string(), json!(formula));
-                    }
-                    if let Some(v) = p.get("value") {
-                        if let Some(n) = v.as_f64() {
-                            default_vars.insert(p_name.to_string(), n);
-                            if p_kind == "length" {
-                                pd.insert("default".to_string(), json!({ "value": n, "unit": "mm" }));
-                            } else {
-                                pd.insert("default".to_string(), json!(n));
-                            }
-                        } else if let Some(s) = v.as_str() {
-                            let resolved = guid_to_name.get(s).cloned().unwrap_or_else(|| s.to_string());
-                            pd.insert("default".to_string(), json!(resolved));
-                        } else if let Some(b) = v.as_bool() {
-                            pd.insert("default".to_string(), json!(b));
-                        }
-                    }
-                    params_out.push(Value::Object(pd));
-                }
-            }
-
-            // Extract Tier-2 parametric geometry spec (forms + flexing 2D symbols)
-            let parametric_val = extract_parametric_family_spec(
+            emit_family_definition_recursive(
+                fam_name,
                 fam_val,
-                bc_cat,
-                &default_vars,
-                &material_param_names,
+                &def_key,
+                &source_id,
+                fams_obj,
+                &canonical_shared,
+                &face_hosted_families,
+                family_map,
                 &guid_to_name,
+                &mut emitted_fam_keys,
+                &mut family_defs_out,
+                0,
             );
-            let plane_axes_for_baked = extract_plane_axes(fam_val);
-
-            // Collect types + per-type baked multi-form fallback geometry (Tier 3)
-            let mut types_out: Vec<Value> = Vec::new();
-            let mut baked_map = Map::new();
-            if let Some(t_map) = fam_val.get("types").and_then(Value::as_object) {
-                for (t_name, t_vals) in t_map {
-                    let mut type_vars = default_vars.clone();
-                    let mut out_vals = Map::new();
-                    if let Some(tv_obj) = t_vals.as_object() {
-                        for (k, v) in tv_obj {
-                            if let Some(n) = v.as_f64() {
-                                type_vars.insert(k.clone(), n);
-                                out_vals.insert(k.clone(), json!({ "value": n, "unit": "mm" }));
-                            } else if let Some(s) = v.as_str() {
-                                let resolved = guid_to_name.get(s).cloned().unwrap_or_else(|| s.to_string());
-                                out_vals.insert(k.clone(), json!(resolved));
-                            } else if let Some(b) = v.as_bool() {
-                                out_vals.insert(k.clone(), json!(b));
-                            }
-                        }
-                    }
-                    let mut evaluated_boxes: Vec<[f64; 6]> = Vec::new();
-                    if let Some(forms_arr) = fam_val.get("forms").and_then(Value::as_array) {
-                        for form in forms_arr {
-                            if form.get("void").and_then(Value::as_bool).unwrap_or(false) {
-                                continue;
-                            }
-                            if let Some(bb) = eval_form_box_for_vars(form, &plane_axes_for_baked, &type_vars) {
-                                evaluated_boxes.push(bb);
-                            }
-                        }
-                    }
-                    let baked_mesh = if !evaluated_boxes.is_empty() {
-                        merge_box_meshes(&evaluated_boxes)
-                    } else {
-                        let w = type_vars
-                            .get("Width")
-                            .or_else(|| type_vars.get("Diameter"))
-                            .copied()
-                            .unwrap_or(600.0);
-                        let d = type_vars
-                            .get("Depth")
-                            .or_else(|| type_vars.get("Thickness"))
-                            .or_else(|| type_vars.get("Diameter"))
-                            .copied()
-                            .unwrap_or(if bc_cat == "door" || bc_cat == "window" { 150.0 } else { 600.0 });
-                        let h = type_vars.get("Height").copied().unwrap_or(900.0);
-                        build_box_mesh(w, d, h)
-                    };
-
-                    baked_map.insert(
-                        t_name.clone(),
-                        json!({
-                            "mesh": baked_mesh,
-                        }),
-                    );
-                    types_out.push(json!({
-                        "key": t_name,
-                        "name": t_name,
-                        "values": Value::Object(out_vals),
-                    }));
-                }
-            }
-
-            // Extract 2D GOST Symbolic Curves (`symbols[]`) evaluated at default dimensions
-            let mut symbols_2d_out: Vec<Value> = Vec::new();
-            if let Some(syms) = fam_val.get("symbols").and_then(Value::as_array) {
-                for sym in syms {
-                    let subcat = sym.get("subcategory").and_then(Value::as_str);
-                    if let Some(line_arr) = sym.get("line").and_then(Value::as_array) {
-                        if line_arr.len() == 2 {
-                            let p0 = line_arr[0].as_array();
-                            let p1 = line_arr[1].as_array();
-                            if let (Some(a), Some(b)) = (p0, p1) {
-                                if a.len() >= 2 && b.len() >= 2 {
-                                    if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
-                                        eval_simple_expr(&a[0], &default_vars),
-                                        eval_simple_expr(&a[1], &default_vars),
-                                        eval_simple_expr(&b[0], &default_vars),
-                                        eval_simple_expr(&b[1], &default_vars),
-                                    ) {
-                                        let mut so = Map::new();
-                                        so.insert("type".to_string(), json!("line"));
-                                        so.insert("start".to_string(), json!([x0, y0]));
-                                        so.insert("end".to_string(), json!([x1, y1]));
-                                        if let Some(sc) = subcat {
-                                            so.insert("subcategory".to_string(), json!(sc));
-                                        }
-                                        symbols_2d_out.push(Value::Object(so));
-                                    }
-                                }
-                            }
-                        }
-                    } else if let Some(arc_obj) = sym.get("arc").and_then(Value::as_object) {
-                        if let Some(c_arr) = arc_obj.get("centre").and_then(Value::as_array) {
-                            if c_arr.len() >= 2 {
-                                if let (Some(cx), Some(cy), Some(r)) = (
-                                    eval_simple_expr(&c_arr[0], &default_vars),
-                                    eval_simple_expr(&c_arr[1], &default_vars),
-                                    arc_obj
-                                        .get("radius")
-                                        .and_then(|rv| eval_simple_expr(rv, &default_vars)),
-                                ) {
-                                    if r > 1.0 {
-                                        let a0 = arc_obj.get("from").and_then(Value::as_f64).unwrap_or(0.0);
-                                        let a1 = arc_obj.get("to").and_then(Value::as_f64).unwrap_or(90.0);
-                                        let mut so = Map::new();
-                                        so.insert("type".to_string(), json!("arc"));
-                                        so.insert("center".to_string(), json!([cx, cy]));
-                                        so.insert("radius".to_string(), json!(r));
-                                        so.insert("start_deg".to_string(), json!(a0));
-                                        so.insert("end_deg".to_string(), json!(a1));
-                                        if let Some(sc) = subcat {
-                                            so.insert("subcategory".to_string(), json!(sc));
-                                        }
-                                        symbols_2d_out.push(Value::Object(so));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Resolve Tier 1 library mapping from `--map family_map.yaml` (exact family name -> category fallback)
-            let resolve_val = build_resolve_block(fam_name, bc_cat, family_map);
-
-            let mut fd = Map::new();
-            fd.insert("key".to_string(), json!(def_key));
-            fd.insert("name".to_string(), json!(fam_name));
-            fd.insert("category".to_string(), json!(revit_cat));
-            fd.insert("hosting".to_string(), json!(hosting));
-            fd.insert("resolve".to_string(), resolve_val);
-            fd.insert("parameters".to_string(), Value::Array(params_out));
-            fd.insert("types".to_string(), Value::Array(types_out));
-            if !symbols_2d_out.is_empty() {
-                fd.insert("symbols_2d".to_string(), Value::Array(symbols_2d_out));
-            }
-            if let Some(param_spec) = parametric_val {
-                fd.insert("parametric".to_string(), param_spec);
-            }
-            if !baked_map.is_empty() {
-                fd.insert("baked".to_string(), Value::Object(baked_map));
-            }
-            family_defs_out.push(Value::Object(fd));
         }
     }
 
@@ -2122,8 +2029,8 @@ pub fn convert_bimc_project(
             "filter": "bimmux-bimcraft",
             "level": "info",
             "code": "BIMCRAFT_SKIPPED_NON_MODEL",
-            "message": format!("Skipped {} non-3D/view/annotation/nested items during BIMCraft -> IR v0.3 conversion.", skipped_non_model),
-            "metrics": { "skipped": skipped_non_model }
+            "message": format!("Skipped {} non-3D/view/annotation/nested items ({} Element::Nested suppressed to avoid 2x schedule counts) during BIMCraft -> IR v0.3 conversion.", skipped_non_model, skipped_nested_elements),
+            "metrics": { "skipped": skipped_non_model, "skipped_nested_elements": skipped_nested_elements }
         }));
     }
 
@@ -2174,6 +2081,937 @@ pub fn convert_bimc_project(
     Ok(Value::Object(ir))
 }
 
+fn is_roundtrip_meta_param(name: &str) -> bool {
+    name.eq_ignore_ascii_case("bimmux_sync_key")
+        || name.eq_ignore_ascii_case("bimpipe_sync_key")
+        || name.eq_ignore_ascii_case("revit_unique_id")
+        || name.eq_ignore_ascii_case("bimmux_revit_unique_id")
+}
+
+fn extract_roundtrip_identity(
+    src_el: &Value,
+    guid_to_name: &HashMap<String, String>,
+) -> (Option<String>, Option<String>) {
+    let mut sync_key: Option<String> = None;
+    let mut unique_id: Option<String> = None;
+    if let Some(p_obj) = src_el.get("params").and_then(Value::as_object) {
+        for (k, v) in p_obj {
+            let p_name = guid_to_name.get(k).map(String::as_str).unwrap_or(k.as_str());
+            let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if p_name.eq_ignore_ascii_case("bimmux_sync_key")
+                || (sync_key.is_none() && p_name.eq_ignore_ascii_case("bimpipe_sync_key"))
+            {
+                if s.len() <= 200
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
+                {
+                    sync_key = Some(s.to_string());
+                }
+            } else if p_name.eq_ignore_ascii_case("revit_unique_id")
+                || p_name.eq_ignore_ascii_case("bimmux_revit_unique_id")
+            {
+                unique_id = Some(s.to_string());
+            }
+        }
+    }
+    (sync_key, unique_id)
+}
+
+fn attach_revit_adoption_hint(out_el: &mut Map<String, Value>, unique_id: Option<&str>) {
+    if let Some(uid) = unique_id {
+        if !uid.trim().is_empty() {
+            out_el.insert("revit".to_string(), json!({ "unique_id": uid.trim() }));
+        }
+    }
+}
+
+fn extract_component_adaptive_points(el: &Value, origin_shift: [f64; 3]) -> Vec<[f64; 3]> {
+    let Some(frames) = el
+        .get("adaptive")
+        .and_then(|a| a.get("frames"))
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let mut numbered: Vec<(u32, [f64; 3])> = Vec::new();
+    for (k, v) in frames {
+        let Ok(num) = k.parse::<u32>() else {
+            continue;
+        };
+        let Some(orig) = v.get("origin").and_then(Value::as_array) else {
+            continue;
+        };
+        if orig.len() >= 3 {
+            if let (Some(x), Some(y), Some(z)) =
+                (orig[0].as_f64(), orig[1].as_f64(), orig[2].as_f64())
+            {
+                numbered.push((
+                    num,
+                    [x - origin_shift[0], y - origin_shift[1], z - origin_shift[2]],
+                ));
+            }
+        }
+    }
+    numbered.sort_by_key(|(n, _)| *n);
+    numbered.into_iter().map(|(_, p)| p).collect()
+}
+
+fn extract_component_face_host(el: &Value) -> Option<(String, String, Option<[f64; 2]>, f64)> {
+    let host_obj = el.get("host")?.as_object()?;
+    let uv = get_point2(host_obj.get("uv"));
+    let offset = host_obj.get("offset").and_then(Value::as_f64).unwrap_or(0.0);
+    let inner_face = host_obj
+        .get("host")
+        .and_then(|h| h.get("face"))
+        .or_else(|| host_obj.get("face"))?
+        .as_object()?;
+    let elem_guid = inner_face.get("element")?.as_str()?.trim().to_string();
+    let face_role = inner_face
+        .get("face")
+        .and_then(Value::as_str)
+        .unwrap_or("exterior")
+        .trim()
+        .to_ascii_lowercase();
+    if elem_guid.is_empty() {
+        return None;
+    }
+    Some((elem_guid, face_role, uv, offset))
+}
+
+fn collect_canonical_shared_nested(
+    fam_val: &Value,
+    canonical_shared: &mut BTreeMap<String, Value>,
+    depth: usize,
+) {
+    if depth >= 5 {
+        return;
+    }
+    if let Some(nested_arr) = fam_val.get("nested").and_then(Value::as_array) {
+        for nf in nested_arr {
+            let Some(name) = nf.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(child_fam) = nf.get("family") else {
+                continue;
+            };
+            if child_fam.get("shared").and_then(Value::as_bool).unwrap_or(false) {
+                canonical_shared
+                    .entry(name.to_string())
+                    .or_insert_with(|| child_fam.clone());
+            }
+            collect_canonical_shared_nested(child_fam, canonical_shared, depth + 1);
+        }
+    }
+}
+
+fn extract_form_triangle_meshes(fam_val: &Value) -> Option<Value> {
+    let forms_arr = fam_val.get("forms").and_then(Value::as_array)?;
+    let mut vertices: Vec<Value> = Vec::new();
+    let mut faces: Vec<Value> = Vec::new();
+    for form in forms_arr {
+        if form.get("void").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let Some(tris) = form.get("mesh").and_then(Value::as_array) else {
+            continue;
+        };
+        for tri in tris {
+            let Some(pts) = tri.as_array() else {
+                continue;
+            };
+            if pts.len() != 3 {
+                continue;
+            }
+            let base = vertices.len();
+            let mut ok = true;
+            let mut local_v = Vec::with_capacity(3);
+            for p in pts {
+                if let Some(arr) = p.as_array() {
+                    if arr.len() >= 3 {
+                        if let (Some(x), Some(y), Some(z)) =
+                            (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64())
+                        {
+                            local_v.push(json!([x, y, z]));
+                            continue;
+                        }
+                    }
+                }
+                ok = false;
+                break;
+            }
+            if ok {
+                vertices.extend(local_v);
+                faces.push(json!([base, base + 1, base + 2]));
+            }
+        }
+    }
+    if vertices.len() >= 3 && !faces.is_empty() {
+        Some(json!({ "vertices": vertices, "faces": faces }))
+    } else {
+        None
+    }
+}
+
+fn detect_family_provenance(fam_val: &Value) -> Value {
+    let source_path = fam_val
+        .get("source")
+        .and_then(|s| s.get("path").or_else(|| s.get("file")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let forms_arr = fam_val.get("forms").and_then(Value::as_array);
+    let mut mesh_forms = 0usize;
+    let mut sketch_forms = 0usize;
+    if let Some(forms) = forms_arr {
+        for f in forms {
+            let has_mesh = f
+                .get("mesh")
+                .and_then(Value::as_array)
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
+            let has_sketch = f
+                .get("sketch")
+                .and_then(Value::as_array)
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
+            if has_mesh && !has_sketch {
+                mesh_forms += 1;
+            } else if has_sketch {
+                sketch_forms += 1;
+            }
+        }
+    }
+    let has_mesh_only = mesh_forms > 0 && sketch_forms == 0;
+
+    let source_format = if let Some(sp) = source_path {
+        let low = sp.to_ascii_lowercase();
+        if low.ends_with(".rvt") || low.ends_with(".rfa") {
+            "rvt_import"
+        } else if low.ends_with(".ifc") {
+            "ifc_import"
+        } else {
+            "mesh_import"
+        }
+    } else if has_mesh_only {
+        "rvt_import"
+    } else {
+        "bimcraft"
+    };
+
+    let mut p = Map::new();
+    p.insert("source_format".to_string(), json!(source_format));
+    p.insert("has_mesh_only".to_string(), json!(has_mesh_only));
+    if let Some(sp) = source_path {
+        p.insert("original_path".to_string(), json!(sp));
+    }
+    Value::Object(p)
+}
+
+fn extract_family_connectors(fam_val: &Value, default_vars: &HashMap<String, f64>) -> Vec<Value> {
+    let mut out = Vec::new();
+    let Some(conns) = fam_val.get("connectors").and_then(Value::as_array) else {
+        return out;
+    };
+    for c in conns {
+        let kind = c
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("power")
+            .trim()
+            .to_ascii_lowercase();
+        let mut co = Map::new();
+        co.insert("kind".to_string(), json!(kind));
+        if let Some(name) = c.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            co.insert("name".to_string(), json!(name));
+        }
+        if let Some(sys) = c.get("system").and_then(Value::as_str) {
+            co.insert("system".to_string(), json!(sys));
+        }
+        if let Some(dom) = c.get("domain").and_then(Value::as_str) {
+            co.insert("domain".to_string(), json!(dom));
+        }
+        let flow = c.get("flow").and_then(Value::as_str).unwrap_or("both");
+        co.insert("flow".to_string(), json!(flow));
+        if let Some(at) = c.get("at").and_then(Value::as_array) {
+            if at.len() == 3 {
+                let evaluated: Vec<Value> = at
+                    .iter()
+                    .map(|v| {
+                        eval_simple_expr(v, default_vars)
+                            .map(|n| json!(n))
+                            .unwrap_or_else(|| v.clone())
+                    })
+                    .collect();
+                co.insert("at".to_string(), Value::Array(evaluated));
+            }
+        }
+        if let Some(dir) = c.get("direction").and_then(Value::as_array) {
+            if dir.len() == 3 {
+                let evaluated: Vec<Value> = dir
+                    .iter()
+                    .map(|v| {
+                        eval_simple_expr(v, default_vars)
+                            .map(|n| json!(n))
+                            .unwrap_or_else(|| v.clone())
+                    })
+                    .collect();
+                co.insert("direction".to_string(), Value::Array(evaluated));
+            }
+        }
+        if let Some(sz) = c.get("size") {
+            let v = eval_simple_expr(sz, default_vars)
+                .map(|n| json!(n))
+                .or_else(|| value_to_expr_string(sz).map(|s| json!(s)));
+            if let Some(val) = v {
+                co.insert("size".to_string(), val);
+            }
+        }
+        if let Some(poles) = c.get("poles").and_then(Value::as_u64) {
+            co.insert("poles".to_string(), json!(poles.clamp(1, 4)));
+        }
+        if let Some(v) = c.get("voltage").and_then(|x| eval_simple_expr(x, default_vars)) {
+            if v > 0.0 {
+                co.insert("voltage".to_string(), json!(v));
+            }
+        }
+        if let Some(lva) = c.get("load_va") {
+            if let Some(v) = eval_simple_expr(lva, default_vars) {
+                if v > 0.0 {
+                    co.insert("load_va".to_string(), json!(v));
+                }
+            } else if let Some(arr) = lva.as_array() {
+                let sum: f64 = arr
+                    .iter()
+                    .filter_map(|x| eval_simple_expr(x, default_vars))
+                    .sum();
+                if sum > 0.0 {
+                    co.insert("load_va".to_string(), json!(sum));
+                }
+            }
+        }
+        if let Some(pf) = c.get("power_factor").and_then(|x| eval_simple_expr(x, default_vars)) {
+            if pf > 0.0 && pf <= 1.0 {
+                co.insert("power_factor".to_string(), json!(pf));
+            }
+        }
+        if let Some(cls) = c
+            .get("classification")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            co.insert("classification".to_string(), json!(cls));
+        }
+        out.push(Value::Object(co));
+    }
+    out
+}
+
+fn extract_adaptive_family_spec(
+    fam_val: &Value,
+    default_vars: &HashMap<String, f64>,
+    guid_to_name: &HashMap<String, String>,
+) -> Option<Value> {
+    let adp = fam_val.get("adaptive")?.as_object()?;
+    let nodes = adp.get("nodes").and_then(Value::as_array)?;
+    if nodes.is_empty() {
+        return None;
+    }
+
+    let preview_frames = adp
+        .get("preview")
+        .and_then(|p| p.get("frames"))
+        .and_then(Value::as_object);
+
+    let mut placement_points: Vec<Value> = Vec::new();
+    let mut lines: Vec<Value> = Vec::new();
+    let mut polylines: Vec<Value> = Vec::new();
+    let mut forms: Vec<Value> = Vec::new();
+
+    for node in nodes {
+        let Some(id) = node.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(op) = node.get("operation").and_then(Value::as_object) else {
+            continue;
+        };
+        let kind = op.get("kind").and_then(Value::as_str).unwrap_or("");
+        let app = node.get("appearance");
+        let is_void = app
+            .and_then(|a| a.get("void"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mat = app
+            .and_then(|a| a.get("material"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|m| guid_to_name.get(m).cloned().unwrap_or_else(|| m.to_string()));
+
+        match kind {
+            "point" => {
+                if let Some(host) = op.get("host").and_then(Value::as_object) {
+                    if host.get("type").and_then(Value::as_str) == Some("adaptive") {
+                        let num = host.get("number").and_then(Value::as_u64).unwrap_or(1);
+                        let pos = preview_frames
+                            .and_then(|pf| pf.get(&num.to_string()))
+                            .and_then(|f| f.get("origin"))
+                            .or_else(|| host.get("frame").and_then(|f| f.get("origin")))
+                            .and_then(Value::as_array)
+                            .and_then(|a| {
+                                if a.len() >= 3 {
+                                    Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?])
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or([0.0, 0.0, 0.0]);
+                        let orients = host
+                            .get("orients")
+                            .and_then(Value::as_str)
+                            .unwrap_or("instance");
+                        placement_points.push(json!({
+                            "id": id,
+                            "number": num,
+                            "position": pos,
+                            "orients": orients
+                        }));
+                    }
+                }
+            }
+            "line" => {
+                if let (Some(a), Some(b)) = (
+                    op.get("a").and_then(Value::as_str),
+                    op.get("b").and_then(Value::as_str),
+                ) {
+                    lines.push(json!({ "id": id, "a": a, "b": b }));
+                }
+            }
+            "polyline" => {
+                if let Some(pts) = op.get("points").and_then(Value::as_array) {
+                    let p_ids: Vec<String> = pts
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                    if p_ids.len() >= 2 {
+                        let closed = op.get("closed").and_then(Value::as_bool).unwrap_or(false);
+                        polylines.push(json!({ "id": id, "points": p_ids, "closed": closed }));
+                    }
+                }
+            }
+            "patch" => {
+                if let Some(chain) = op.get("chain").and_then(Value::as_str) {
+                    let mut fo = Map::new();
+                    fo.insert("id".to_string(), json!(id));
+                    fo.insert("kind".to_string(), json!("patch"));
+                    fo.insert("profiles".to_string(), json!([chain]));
+                    fo.insert("is_void".to_string(), json!(is_void));
+                    if let Some(m) = mat {
+                        fo.insert("material".to_string(), json!(m));
+                    }
+                    forms.push(Value::Object(fo));
+                }
+            }
+            "extrude" => {
+                if let Some(chain) = op.get("chain").and_then(Value::as_str) {
+                    let mut fo = Map::new();
+                    fo.insert("id".to_string(), json!(id));
+                    fo.insert("kind".to_string(), json!("extrude"));
+                    fo.insert("profiles".to_string(), json!([chain]));
+                    if let Some(d) = op.get("distance") {
+                        let dv = eval_simple_expr(d, default_vars)
+                            .map(|n| json!(n))
+                            .or_else(|| value_to_expr_string(d).map(|s| json!(s)));
+                        if let Some(val) = dv {
+                            fo.insert("distance".to_string(), val);
+                        }
+                    }
+                    fo.insert("is_void".to_string(), json!(is_void));
+                    if let Some(m) = mat {
+                        fo.insert("material".to_string(), json!(m));
+                    }
+                    forms.push(Value::Object(fo));
+                }
+            }
+            "loft" => {
+                if let Some(profs) = op.get("profiles").and_then(Value::as_array) {
+                    let p_ids: Vec<String> = profs
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                    if !p_ids.is_empty() {
+                        let mut fo = Map::new();
+                        fo.insert("id".to_string(), json!(id));
+                        fo.insert("kind".to_string(), json!("loft"));
+                        fo.insert("profiles".to_string(), json!(p_ids));
+                        fo.insert("is_void".to_string(), json!(is_void));
+                        if let Some(m) = mat {
+                            fo.insert("material".to_string(), json!(m));
+                        }
+                        forms.push(Value::Object(fo));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if placement_points.is_empty() {
+        return None;
+    }
+
+    placement_points.sort_by_key(|p| p.get("number").and_then(Value::as_u64).unwrap_or(0));
+    let mut out = Map::new();
+    out.insert("placement_points".to_string(), Value::Array(placement_points));
+    if !lines.is_empty() {
+        out.insert("lines".to_string(), Value::Array(lines));
+    }
+    if !polylines.is_empty() {
+        out.insert("polylines".to_string(), Value::Array(polylines));
+    }
+    if !forms.is_empty() {
+        out.insert("forms".to_string(), Value::Array(forms));
+    }
+    Some(Value::Object(out))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_family_definition_recursive(
+    fam_name: &str,
+    fam_val: &Value,
+    def_key: &str,
+    source_id: &str,
+    top_level_fams: &Map<String, Value>,
+    canonical_shared: &BTreeMap<String, Value>,
+    face_hosted_families: &BTreeSet<String>,
+    family_map: Option<&FamilyMapFile>,
+    guid_to_name: &HashMap<String, String>,
+    emitted_keys: &mut HashSet<String>,
+    family_defs_out: &mut Vec<Value>,
+    depth: usize,
+) {
+    if depth > 5 || !emitted_keys.insert(def_key.to_string()) {
+        return;
+    }
+
+    let bc_cat = fam_val
+        .get("category")
+        .and_then(Value::as_str)
+        .unwrap_or("generic");
+    if bc_cat.eq_ignore_ascii_case("title_block") || bc_cat.eq_ignore_ascii_case("annotation") {
+        return;
+    }
+
+    // 1. Recursively emit nested child family definitions FIRST (post-order DAG: leaves -> parents)
+    let mut depends_on: Vec<String> = Vec::new();
+    let mut child_name_to_key: HashMap<String, (String, bool)> = HashMap::new();
+    if let Some(nested_arr) = fam_val.get("nested").and_then(Value::as_array) {
+        for nf in nested_arr {
+            let Some(child_name) = nf.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(raw_child_fam) = nf.get("family") else {
+                continue;
+            };
+            let is_shared = raw_child_fam
+                .get("shared")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let (child_key, child_def_val) = if is_shared {
+                // Shared family unification (`Family::unify_shared`): single canonical definition across project
+                let shared_key = if top_level_fams.contains_key(child_name) {
+                    format!("{}/{}", source_id, sanitize_key_token(child_name))
+                } else {
+                    format!("{}/shared_{}", source_id, sanitize_key_token(child_name))
+                };
+                let unified_val = canonical_shared
+                    .get(child_name)
+                    .unwrap_or(raw_child_fam);
+                (shared_key, unified_val)
+            } else {
+                let scoped_key = format!("{}__nested__{}", def_key, sanitize_key_token(child_name));
+                (scoped_key, raw_child_fam)
+            };
+
+            child_name_to_key.insert(child_name.to_string(), (child_key.clone(), is_shared));
+            if !depends_on.contains(&child_key) {
+                depends_on.push(child_key.clone());
+            }
+
+            emit_family_definition_recursive(
+                child_name,
+                child_def_val,
+                &child_key,
+                source_id,
+                top_level_fams,
+                canonical_shared,
+                face_hosted_families,
+                family_map,
+                guid_to_name,
+                emitted_keys,
+                family_defs_out,
+                depth + 1,
+            );
+        }
+    }
+
+    let (revit_cat, base_hosting) = map_bimcraft_category_to_revit(bc_cat);
+    let is_shared = fam_val.get("shared").and_then(Value::as_bool).unwrap_or(false);
+    let work_plane_based = fam_val
+        .get("work_plane_based")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let always_vertical = fam_val
+        .get("always_vertical")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let cut_with_voids = fam_val
+        .get("cut_with_voids_when_loaded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    // 2. Collect parameters & default numeric vars
+    let mut default_vars: HashMap<String, f64> = HashMap::new();
+    default_vars.insert("Wall Thickness".to_string(), 200.0);
+    let mut material_param_names: HashSet<String> = HashSet::new();
+    let mut params_out: Vec<Value> = Vec::new();
+    if let Some(p_arr) = fam_val.get("parameters").and_then(Value::as_array) {
+        for p in p_arr {
+            let Some(p_name) = p.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let raw_kind = p.get("kind").and_then(Value::as_str).unwrap_or("length");
+            let p_kind = if raw_kind.eq_ignore_ascii_case("familytype")
+                || raw_kind.eq_ignore_ascii_case("family_type")
+            {
+                "family_type"
+            } else {
+                raw_kind
+            };
+            if p_kind.eq_ignore_ascii_case("material") {
+                material_param_names.insert(p_name.to_string());
+            }
+            let is_inst = p.get("instance").and_then(Value::as_bool).unwrap_or(false);
+            let mut pd = Map::new();
+            pd.insert("key".to_string(), json!(sanitize_key_token(p_name)));
+            pd.insert("name".to_string(), json!(p_name));
+            pd.insert("spec".to_string(), json!(p_kind));
+            pd.insert(
+                "scope".to_string(),
+                json!(if is_inst { "instance" } else { "type" }),
+            );
+            if p_kind == "family_type" {
+                let of_cat = p.get("of").and_then(Value::as_str).unwrap_or("generic");
+                let (ft_revit_cat, _) = map_bimcraft_category_to_revit(of_cat);
+                pd.insert("family_type_category".to_string(), json!(ft_revit_cat));
+            }
+            if let Some(shared_guid) = p.get("shared").and_then(Value::as_str) {
+                pd.insert("guid".to_string(), json!(shared_guid));
+            }
+            if let Some(formula) = p.get("formula").and_then(Value::as_str) {
+                pd.insert("formula".to_string(), json!(formula));
+            }
+            if let Some(v) = p.get("value") {
+                if let Some(n) = v.as_f64() {
+                    default_vars.insert(p_name.to_string(), n);
+                    if p_kind == "length" {
+                        pd.insert("default".to_string(), json!({ "value": n, "unit": "mm" }));
+                    } else {
+                        pd.insert("default".to_string(), json!(n));
+                    }
+                } else if let Some(s) = v.as_str() {
+                    let resolved = guid_to_name.get(s).cloned().unwrap_or_else(|| s.to_string());
+                    pd.insert("default".to_string(), json!(resolved));
+                } else if let Some(b) = v.as_bool() {
+                    pd.insert("default".to_string(), json!(b));
+                }
+            }
+            params_out.push(Value::Object(pd));
+        }
+    }
+
+    // 3. Adaptive spec, connectors, nested instances, provenance
+    let adaptive_spec = extract_adaptive_family_spec(fam_val, &default_vars, guid_to_name);
+    let connectors_out = extract_family_connectors(fam_val, &default_vars);
+    let provenance_val = detect_family_provenance(fam_val);
+
+    let hosting = if adaptive_spec.is_some() {
+        "adaptive"
+    } else if base_hosting == "level" && face_hosted_families.contains(fam_name) {
+        if work_plane_based {
+            "work_plane"
+        } else {
+            "face_based"
+        }
+    } else if base_hosting == "level" && work_plane_based {
+        "work_plane"
+    } else {
+        base_hosting
+    };
+
+    // 4. Nested instances placed inside this parent family
+    let mut nested_instances_out: Vec<Value> = Vec::new();
+    if let Some(ni_arr) = fam_val.get("nested_instances").and_then(Value::as_array) {
+        for (idx, ni) in ni_arr.iter().enumerate() {
+            let Some(child_name) = ni.get("family").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some((child_key, child_shared)) = child_name_to_key.get(child_name) else {
+                continue;
+            };
+            let type_name = ni
+                .get("type")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Default");
+            let mut nio = Map::new();
+            nio.insert(
+                "id".to_string(),
+                json!(ni
+                    .get("guid")
+                    .and_then(Value::as_str)
+                    .map(|g| format!("ni_{}", short_guid_slug(g, &idx.to_string())))
+                    .unwrap_or_else(|| format!("ni_{}", idx))),
+            );
+            nio.insert("family_ref".to_string(), json!(child_key));
+            nio.insert("family_name".to_string(), json!(child_name));
+            nio.insert("type_name".to_string(), json!(type_name));
+            nio.insert("shared".to_string(), json!(*child_shared));
+
+            if let Some(at) = ni.get("at").and_then(Value::as_array) {
+                if at.len() >= 2 {
+                    if let Some(xs) = value_to_expr_string(&at[0]) {
+                        nio.insert("x".to_string(), json!(xs));
+                    }
+                    if let Some(ys) = value_to_expr_string(&at[1]) {
+                        nio.insert("y".to_string(), json!(ys));
+                    }
+                }
+            }
+            if let Some(off) = ni.get("offset").and_then(value_to_expr_string) {
+                nio.insert("z".to_string(), json!(off));
+            }
+            if let Some(ang) = ni.get("angle").and_then(value_to_expr_string) {
+                nio.insert("angle_deg".to_string(), json!(ang));
+            }
+            if let Some(vis) = ni
+                .get("visible")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                nio.insert("visible".to_string(), json!(vis));
+            }
+            if let Some(lbl) = ni
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                nio.insert("label_param".to_string(), json!(lbl));
+            }
+            if let Some(p_map) = ni.get("params").and_then(Value::as_object) {
+                let mut bound_params = Map::new();
+                for (pk, pv) in p_map {
+                    if let Some(expr_s) = value_to_expr_string(pv) {
+                        bound_params.insert(pk.clone(), json!(expr_s));
+                    } else if pv.is_boolean() {
+                        bound_params.insert(pk.clone(), pv.clone());
+                    }
+                }
+                if !bound_params.is_empty() {
+                    nio.insert("params".to_string(), Value::Object(bound_params));
+                }
+            }
+            nested_instances_out.push(Value::Object(nio));
+        }
+    }
+
+    // 5. Extract Tier-2 parametric geometry spec (forms + flexing 2D symbols)
+    let parametric_val = extract_parametric_family_spec(
+        fam_val,
+        bc_cat,
+        &default_vars,
+        &material_param_names,
+        guid_to_name,
+    );
+    let plane_axes_for_baked = extract_plane_axes(fam_val);
+    let form_triangle_mesh = extract_form_triangle_meshes(fam_val);
+
+    // 6. Collect types + per-type baked multi-form fallback geometry (Tier 3)
+    let mut types_out: Vec<Value> = Vec::new();
+    let mut baked_map = Map::new();
+    if let Some(t_map) = fam_val.get("types").and_then(Value::as_object) {
+        for (t_name, t_vals) in t_map {
+            let mut type_vars = default_vars.clone();
+            let mut out_vals = Map::new();
+            if let Some(tv_obj) = t_vals.as_object() {
+                for (k, v) in tv_obj {
+                    if let Some(n) = v.as_f64() {
+                        type_vars.insert(k.clone(), n);
+                        out_vals.insert(k.clone(), json!({ "value": n, "unit": "mm" }));
+                    } else if let Some(s) = v.as_str() {
+                        let resolved = guid_to_name.get(s).cloned().unwrap_or_else(|| s.to_string());
+                        out_vals.insert(k.clone(), json!(resolved));
+                    } else if let Some(b) = v.as_bool() {
+                        out_vals.insert(k.clone(), json!(b));
+                    }
+                }
+            }
+            let mut evaluated_boxes: Vec<[f64; 6]> = Vec::new();
+            if let Some(forms_arr) = fam_val.get("forms").and_then(Value::as_array) {
+                for form in forms_arr {
+                    if form.get("void").and_then(Value::as_bool).unwrap_or(false) {
+                        continue;
+                    }
+                    if let Some(bb) = eval_form_box_for_vars(form, &plane_axes_for_baked, &type_vars) {
+                        evaluated_boxes.push(bb);
+                    }
+                }
+            }
+            let baked_mesh = if !evaluated_boxes.is_empty() {
+                merge_box_meshes(&evaluated_boxes)
+            } else if let Some(ref tm) = form_triangle_mesh {
+                tm.clone()
+            } else {
+                let w = type_vars
+                    .get("Width")
+                    .or_else(|| type_vars.get("Diameter"))
+                    .copied()
+                    .unwrap_or(600.0);
+                let d = type_vars
+                    .get("Depth")
+                    .or_else(|| type_vars.get("Thickness"))
+                    .or_else(|| type_vars.get("Diameter"))
+                    .copied()
+                    .unwrap_or(if bc_cat == "door" || bc_cat == "window" { 150.0 } else { 600.0 });
+                let h = type_vars.get("Height").copied().unwrap_or(900.0);
+                build_box_mesh(w, d, h)
+            };
+
+            baked_map.insert(t_name.clone(), json!({ "mesh": baked_mesh }));
+            types_out.push(json!({
+                "key": t_name,
+                "name": t_name,
+                "values": Value::Object(out_vals),
+            }));
+        }
+    }
+    if types_out.is_empty() {
+        let fallback_mesh = form_triangle_mesh.unwrap_or_else(|| build_box_mesh(600.0, 600.0, 600.0));
+        baked_map.insert("Default".to_string(), json!({ "mesh": fallback_mesh }));
+        types_out.push(json!({ "key": "Default", "name": "Default", "values": {} }));
+    }
+
+    // 7. Extract 2D GOST Symbolic Curves (`symbols[]`) evaluated at default dimensions
+    let mut symbols_2d_out: Vec<Value> = Vec::new();
+    if let Some(syms) = fam_val.get("symbols").and_then(Value::as_array) {
+        for sym in syms {
+            let subcat = sym.get("subcategory").and_then(Value::as_str);
+            if let Some(line_arr) = sym.get("line").and_then(Value::as_array) {
+                if line_arr.len() == 2 {
+                    if let (Some(a), Some(b)) = (line_arr[0].as_array(), line_arr[1].as_array()) {
+                        if a.len() >= 2 && b.len() >= 2 {
+                            if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+                                eval_simple_expr(&a[0], &default_vars),
+                                eval_simple_expr(&a[1], &default_vars),
+                                eval_simple_expr(&b[0], &default_vars),
+                                eval_simple_expr(&b[1], &default_vars),
+                            ) {
+                                let mut so = Map::new();
+                                so.insert("type".to_string(), json!("line"));
+                                so.insert("start".to_string(), json!([x0, y0]));
+                                so.insert("end".to_string(), json!([x1, y1]));
+                                if let Some(sc) = subcat {
+                                    so.insert("subcategory".to_string(), json!(sc));
+                                }
+                                symbols_2d_out.push(Value::Object(so));
+                            }
+                        }
+                    }
+                }
+            } else if let Some(arc_obj) = sym.get("arc").and_then(Value::as_object) {
+                if let Some(c_arr) = arc_obj.get("centre").and_then(Value::as_array) {
+                    if c_arr.len() >= 2 {
+                        if let (Some(cx), Some(cy), Some(r)) = (
+                            eval_simple_expr(&c_arr[0], &default_vars),
+                            eval_simple_expr(&c_arr[1], &default_vars),
+                            arc_obj
+                                .get("radius")
+                                .and_then(|rv| eval_simple_expr(rv, &default_vars)),
+                        ) {
+                            if r > 1.0 {
+                                let a0 = arc_obj.get("from").and_then(Value::as_f64).unwrap_or(0.0);
+                                let a1 = arc_obj.get("to").and_then(Value::as_f64).unwrap_or(90.0);
+                                let mut so = Map::new();
+                                so.insert("type".to_string(), json!("arc"));
+                                so.insert("center".to_string(), json!([cx, cy]));
+                                so.insert("radius".to_string(), json!(r));
+                                so.insert("start_deg".to_string(), json!(a0));
+                                so.insert("end_deg".to_string(), json!(a1));
+                                if let Some(sc) = subcat {
+                                    so.insert("subcategory".to_string(), json!(sc));
+                                }
+                                symbols_2d_out.push(Value::Object(so));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let resolve_val = build_resolve_block(fam_name, bc_cat, family_map);
+
+    let mut fd = Map::new();
+    fd.insert("key".to_string(), json!(def_key));
+    fd.insert("name".to_string(), json!(fam_name));
+    fd.insert("category".to_string(), json!(revit_cat));
+    fd.insert("hosting".to_string(), json!(hosting));
+    if is_shared {
+        fd.insert("shared".to_string(), json!(true));
+    }
+    if work_plane_based || hosting == "work_plane" {
+        fd.insert("work_plane_based".to_string(), json!(true));
+    }
+    if !always_vertical {
+        fd.insert("always_vertical".to_string(), json!(false));
+    }
+    if cut_with_voids {
+        fd.insert("cut_with_voids_when_loaded".to_string(), json!(true));
+    }
+    fd.insert("provenance".to_string(), provenance_val);
+    fd.insert("resolve".to_string(), resolve_val);
+    fd.insert("parameters".to_string(), Value::Array(params_out));
+    fd.insert("types".to_string(), Value::Array(types_out));
+    if !symbols_2d_out.is_empty() {
+        fd.insert("symbols_2d".to_string(), Value::Array(symbols_2d_out));
+    }
+    if let Some(param_spec) = parametric_val {
+        fd.insert("parametric".to_string(), param_spec);
+    }
+    if !nested_instances_out.is_empty() {
+        fd.insert("nested_instances".to_string(), Value::Array(nested_instances_out));
+    }
+    if !connectors_out.is_empty() {
+        fd.insert("connectors".to_string(), Value::Array(connectors_out));
+    }
+    if let Some(adp_val) = adaptive_spec {
+        fd.insert("adaptive".to_string(), adp_val);
+    }
+    if !depends_on.is_empty() {
+        fd.insert("depends_on".to_string(), json!(depends_on));
+    }
+    if !baked_map.is_empty() {
+        fd.insert("baked".to_string(), Value::Object(baked_map));
+    }
+    family_defs_out.push(Value::Object(fd));
+}
+
 fn attach_bimcraft_params(
     out_el: &mut Map<String, Value>,
     src_el: &Value,
@@ -2188,6 +3026,9 @@ fn attach_bimcraft_params(
     if let Some(p_obj) = src_el.get("params").and_then(Value::as_object) {
         for (k, v) in p_obj {
             let p_name = guid_to_name.get(k).cloned().unwrap_or_else(|| k.clone());
+            if is_roundtrip_meta_param(&p_name) {
+                continue;
+            }
             if v.is_string() || v.is_number() || v.is_boolean() {
                 params.insert(p_name, v.clone());
             }
@@ -2438,6 +3279,1070 @@ fn parse_csv_row(line: &str) -> Vec<String> {
     fields
 }
 
+// ------------------------------------------------------------------
+// Stage 3 (ARC-68): Lossless `bimmux pull -> bimmux bimcraft write -> .bimc`
+// ------------------------------------------------------------------
+
+const ROUNDTRIP_PARAM_CATEGORIES: &[&str] = &[
+    "wall",
+    "floor",
+    "ceiling",
+    "roof",
+    "door",
+    "window",
+    "column",
+    "structuralcolumn",
+    "beam",
+    "component",
+    "pipe",
+    "duct",
+    "cabletray",
+    "conduit",
+    "room",
+];
+
+fn deterministic_guid(namespace: &str, seed: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"bimmux-bimcraft-v1:");
+    h.update(namespace.as_bytes());
+    h.update(b":");
+    h.update(seed.as_bytes());
+    let d = h.finalize();
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-5{:01x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        d[0], d[1], d[2], d[3],
+        d[4], d[5],
+        d[6] & 0x0f, d[7],
+        (d[8] & 0x3f) | 0x80, d[9],
+        d[10], d[11], d[12], d[13], d[14], d[15]
+    )
+}
+
+fn ensure_library_entry(
+    library: &mut Map<String, Value>,
+    next_id: &mut u64,
+    kind: &str,
+    name: &str,
+) -> String {
+    for entry in library.values() {
+        if entry.get("kind").and_then(Value::as_str) == Some(kind)
+            && entry.get("name").and_then(Value::as_str) == Some(name)
+        {
+            if let Some(g) = entry.get("guid").and_then(Value::as_str) {
+                return g.to_string();
+            }
+        }
+    }
+    let guid = deterministic_guid(kind, name);
+    let id = *next_id;
+    *next_id += 1;
+    library.insert(
+        id.to_string(),
+        json!({
+            "kind": kind,
+            "name": name,
+            "guid": guid,
+        }),
+    );
+    guid
+}
+
+fn ensure_readonly_roundtrip_parameters(project: &mut Map<String, Value>, next_id: &mut u64) {
+    let lib = project
+        .entry("library".to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .unwrap();
+    let _g_sync = ensure_library_entry(lib, next_id, "parameter", "bimmux_sync_key");
+    let _g_uid = ensure_library_entry(lib, next_id, "parameter", "revit_unique_id");
+
+    let params = project
+        .entry("parameters".to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .unwrap();
+
+    params.entry("bimmux_sync_key".to_string()).or_insert_with(|| {
+        json!({
+            "kind": "text",
+            "description": "Canonical bimmux sync_key preserved across Revit <-> BIMCraft round-trip (read-only).",
+            "group": "Identity Data",
+            "read_only": true,
+            "scope": "instance",
+            "categories": ROUNDTRIP_PARAM_CATEGORIES
+        })
+    });
+    params.entry("revit_unique_id".to_string()).or_insert_with(|| {
+        json!({
+            "kind": "text",
+            "description": "Revit Element UniqueId for lossless in-place adoption in SyncEngine (read-only).",
+            "group": "Identity Data",
+            "read_only": true,
+            "scope": "instance",
+            "categories": ROUNDTRIP_PARAM_CATEGORIES
+        })
+    });
+}
+
+fn read_point3_mm(val: Option<&Value>, unit_scale: f64) -> Option<[f64; 3]> {
+    let arr = val?.as_array()?;
+    if arr.len() < 3 {
+        return None;
+    }
+    Some([
+        arr[0].as_f64()? * unit_scale,
+        arr[1].as_f64()? * unit_scale,
+        arr[2].as_f64()? * unit_scale,
+    ])
+}
+
+fn curve_loop_to_pts2(loop_val: Option<&Value>, unit_scale: f64) -> Vec<[f64; 2]> {
+    let mut pts = Vec::new();
+    let Some(arr) = loop_val.and_then(Value::as_array) else {
+        return pts;
+    };
+    for seg in arr {
+        if let Some(p) = read_point3_mm(seg.get("start"), unit_scale) {
+            pts.push([p[0], p[1]]);
+        }
+    }
+    pts
+}
+
+pub fn convert_ir_to_bimc_project(
+    ir: &Value,
+    base_project: Option<Value>,
+    project_name: Option<&str>,
+) -> Result<(Value, usize, usize), CliError> {
+    let ir_obj = ir.as_object().ok_or_else(|| {
+        CliError::validation(
+            "INVALID_IR",
+            "Scene/BIM IR root must be a JSON object.",
+            "Pipe output of `bimmux pull` or a valid Scene/BIM IR JSON file.",
+            None,
+        )
+    })?;
+    let unit_scale = match ir_obj.get("units").and_then(Value::as_str).unwrap_or("mm") {
+        "m" => 1000.0,
+        _ => 1.0,
+    };
+
+    let mut project = match base_project {
+        Some(Value::Object(m)) => m,
+        _ => {
+            let mut m = Map::new();
+            let pname = project_name
+                .map(str::to_string)
+                .or_else(|| {
+                    ir_obj
+                        .get("source")
+                        .and_then(|s| s.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "Bimmux Roundtrip".to_string());
+            m.insert("format".to_string(), json!(22));
+            m.insert("name".to_string(), json!(pname));
+            m.insert("uid".to_string(), json!(deterministic_guid("project", &pname)));
+            m.insert("next_id".to_string(), json!(100000));
+            m.insert("units".to_string(), json!("mm"));
+            m.insert("materials".to_string(), Value::Object(Map::new()));
+            m.insert("types".to_string(), json!({ "wall": {}, "floor": {}, "roof": {}, "ceiling": {} }));
+            m.insert("families".to_string(), Value::Object(Map::new()));
+            m.insert("library".to_string(), Value::Object(Map::new()));
+            m.insert("parameters".to_string(), Value::Object(Map::new()));
+            m.insert("elements".to_string(), Value::Object(Map::new()));
+            m
+        }
+    };
+
+    let mut next_id: u64 = project
+        .get("next_id")
+        .and_then(Value::as_u64)
+        .unwrap_or(100000)
+        .max(100000);
+
+    ensure_readonly_roundtrip_parameters(&mut project, &mut next_id);
+
+    // Index existing elements by bimmux_sync_key and by guid (when merging onto --base)
+    let mut existing_id_by_sync_key: HashMap<String, String> = HashMap::new();
+    let mut existing_id_by_guid: HashMap<String, String> = HashMap::new();
+    let mut level_guid_by_name: HashMap<String, (String, f64)> = HashMap::new();
+    let mut wall_info_by_sync_key: HashMap<String, (String, [f64; 2], [f64; 2], f64)> = HashMap::new();
+    let mut host_guid_by_sync_key: HashMap<String, String> = HashMap::new();
+
+    if let Some(elems) = project.get("elements").and_then(Value::as_object) {
+        for (id_s, el) in elems {
+            if let Ok(n) = id_s.parse::<u64>() {
+                next_id = next_id.max(n + 1);
+            }
+            let g = el.get("guid").and_then(Value::as_str).unwrap_or("");
+            if !g.is_empty() {
+                existing_id_by_guid.insert(g.to_string(), id_s.clone());
+            }
+            if let Some(sk) = el
+                .get("params")
+                .and_then(|p| p.get("bimmux_sync_key").or_else(|| p.get("bimpipe_sync_key")))
+                .and_then(Value::as_str)
+            {
+                existing_id_by_sync_key.insert(sk.to_string(), id_s.clone());
+            }
+            if el.get("category").and_then(Value::as_str) == Some("level") {
+                if let (Some(name), Some(elev)) = (
+                    el.get("name").and_then(Value::as_str),
+                    el.get("elevation").and_then(Value::as_f64),
+                ) {
+                    if !g.is_empty() {
+                        level_guid_by_name.insert(name.to_string(), (g.to_string(), elev));
+                    }
+                }
+            }
+        }
+    }
+
+    // Ensure IR materials & system_types are present in project
+    if let Some(mats) = ir_obj.get("materials").and_then(Value::as_array) {
+        for m in mats {
+            let Some(name) = m.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let lib = project
+                .entry("library".to_string())
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .unwrap();
+            let _ = ensure_library_entry(lib, &mut next_id, "material", name);
+            let mats_map = project
+                .entry("materials".to_string())
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .unwrap();
+            mats_map.entry(name.to_string()).or_insert_with(|| {
+                let mut mo = Map::new();
+                if let Some(rgb) = m.get("color_rgb") {
+                    mo.insert("color".to_string(), rgb.clone());
+                }
+                if let Some(tr) = m.get("transparency") {
+                    mo.insert("transparency".to_string(), tr.clone());
+                }
+                Value::Object(mo)
+            });
+        }
+    }
+
+    let ir_elements = ir_obj
+        .get("elements")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut written_count = 0usize;
+    let mut updated_count = 0usize;
+
+    // Pass 1: Levels (so hosts & elements can reference level GUIDs)
+    for el in ir_elements {
+        if el.get("kind").and_then(Value::as_str) != Some("level") {
+            continue;
+        }
+        let sk = el.get("sync_key").and_then(Value::as_str).unwrap_or("");
+        let name = el.get("name").and_then(Value::as_str).unwrap_or("Level 1");
+        let elev = el.get("elevation").and_then(Value::as_f64).unwrap_or(0.0) * unit_scale;
+        let revit_uid = el
+            .get("revit")
+            .and_then(|r| r.get("unique_id"))
+            .and_then(Value::as_str);
+
+        let (id_str, guid, is_upd) = resolve_or_alloc_bimc_slot(
+            &mut project,
+            &mut next_id,
+            sk,
+            el,
+            &existing_id_by_sync_key,
+            &existing_id_by_guid,
+            "level",
+        );
+        let mut rec = project
+            .get("elements")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get(&id_str))
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        rec.insert("guid".to_string(), json!(guid));
+        rec.insert("category".to_string(), json!("level"));
+        rec.insert("name".to_string(), json!(name));
+        rec.insert("elevation".to_string(), json!(elev));
+        stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
+
+        level_guid_by_name.insert(name.to_string(), (guid, elev));
+        project
+            .get_mut("elements")
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert(id_str, Value::Object(rec));
+        written_count += 1;
+        if is_upd {
+            updated_count += 1;
+        }
+    }
+
+    // Ensure at least one default level exists
+    if level_guid_by_name.is_empty() {
+        let g = deterministic_guid("level", "Level 1");
+        let id_s = next_id.to_string();
+        next_id += 1;
+        project
+            .get_mut("elements")
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert(
+                id_s,
+                json!({
+                    "guid": g,
+                    "category": "level",
+                    "name": "Level 1",
+                    "elevation": 0.0
+                }),
+            );
+        level_guid_by_name.insert("Level 1".to_string(), (g, 0.0));
+    }
+
+    let resolve_level = |lvl_map: &HashMap<String, (String, f64)>, name: Option<&str>| -> (String, f64) {
+        if let Some(n) = name {
+            if let Some(found) = lvl_map.get(n) {
+                return found.clone();
+            }
+        }
+        lvl_map
+            .values()
+            .next()
+            .cloned()
+            .unwrap_or_else(|| (deterministic_guid("level", "Level 1"), 0.0))
+    };
+
+    // Pass 2: Grids, Walls, Floors, Roofs, Ceilings
+    for el in ir_elements {
+        let kind = el.get("kind").and_then(Value::as_str).unwrap_or("");
+        let sk = el.get("sync_key").and_then(Value::as_str).unwrap_or("");
+        let revit_uid = el
+            .get("revit")
+            .and_then(|r| r.get("unique_id"))
+            .and_then(Value::as_str);
+
+        match kind {
+            "grid" => {
+                let (Some(s), Some(e)) = (
+                    read_point3_mm(el.get("curve").and_then(|c| c.get("start")), unit_scale),
+                    read_point3_mm(el.get("curve").and_then(|c| c.get("end")), unit_scale),
+                ) else {
+                    continue;
+                };
+                let (id_str, guid, is_upd) = resolve_or_alloc_bimc_slot(
+                    &mut project,
+                    &mut next_id,
+                    sk,
+                    el,
+                    &existing_id_by_sync_key,
+                    &existing_id_by_guid,
+                    "grid",
+                );
+                let mut rec = Map::new();
+                rec.insert("guid".to_string(), json!(guid));
+                rec.insert("category".to_string(), json!("grid"));
+                rec.insert(
+                    "name".to_string(),
+                    json!(el.get("name").and_then(Value::as_str).unwrap_or("1")),
+                );
+                rec.insert("start".to_string(), json!([s[0], s[1]]));
+                rec.insert("end".to_string(), json!([e[0], e[1]]));
+                stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
+                project
+                    .get_mut("elements")
+                    .and_then(Value::as_object_mut)
+                    .unwrap()
+                    .insert(id_str, Value::Object(rec));
+                written_count += 1;
+                if is_upd {
+                    updated_count += 1;
+                }
+            }
+            "wall" => {
+                let (Some(s), Some(e)) = (
+                    read_point3_mm(el.get("curve").and_then(|c| c.get("start")), unit_scale),
+                    read_point3_mm(el.get("curve").and_then(|c| c.get("end")), unit_scale),
+                ) else {
+                    continue;
+                };
+                let (lvl_guid, lvl_elev) =
+                    resolve_level(&level_guid_by_name, el.get("level").and_then(Value::as_str));
+                let type_name = el
+                    .get("type_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Generic - 200mm");
+                let lib = project
+                    .entry("library".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()))
+                    .as_object_mut()
+                    .unwrap();
+                let type_guid = ensure_library_entry(lib, &mut next_id, "type:wall", type_name);
+
+                let (id_str, guid, is_upd) = resolve_or_alloc_bimc_slot(
+                    &mut project,
+                    &mut next_id,
+                    sk,
+                    el,
+                    &existing_id_by_sync_key,
+                    &existing_id_by_guid,
+                    "wall",
+                );
+                let base_offset = el
+                    .get("base_offset")
+                    .and_then(Value::as_f64)
+                    .map(|v| v * unit_scale)
+                    .unwrap_or(s[2] - lvl_elev);
+                let height = el
+                    .get("height")
+                    .and_then(Value::as_f64)
+                    .map(|v| v * unit_scale)
+                    .unwrap_or(3000.0);
+
+                let mut rec = project
+                    .get("elements")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get(&id_str))
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                rec.insert("guid".to_string(), json!(guid));
+                rec.insert("category".to_string(), json!("wall"));
+                rec.insert("type".to_string(), json!(type_guid));
+                rec.insert("level".to_string(), json!(lvl_guid));
+                rec.insert("start".to_string(), json!([s[0], s[1]]));
+                rec.insert("end".to_string(), json!([e[0], e[1]]));
+                rec.insert("height".to_string(), json!(height));
+                rec.insert("base_offset".to_string(), json!(base_offset));
+                if let Some(tl) = el.get("top_level").and_then(Value::as_str) {
+                    if let Some((tlg, _)) = level_guid_by_name.get(tl) {
+                        rec.insert("top_level".to_string(), json!(tlg));
+                    }
+                }
+                stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
+
+                wall_info_by_sync_key.insert(
+                    sk.to_string(),
+                    (guid.clone(), [s[0], s[1]], [e[0], e[1]], lvl_elev + base_offset),
+                );
+                host_guid_by_sync_key.insert(sk.to_string(), guid);
+                project
+                    .get_mut("elements")
+                    .and_then(Value::as_object_mut)
+                    .unwrap()
+                    .insert(id_str, Value::Object(rec));
+                written_count += 1;
+                if is_upd {
+                    updated_count += 1;
+                }
+            }
+            "floor" | "roof" | "ceiling" => {
+                let pts = curve_loop_to_pts2(el.get("boundary"), unit_scale);
+                if pts.len() < 3 {
+                    continue;
+                }
+                let (lvl_guid, _) =
+                    resolve_level(&level_guid_by_name, el.get("level").and_then(Value::as_str));
+                let type_name = el
+                    .get("type_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Generic");
+                let lib = project
+                    .entry("library".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()))
+                    .as_object_mut()
+                    .unwrap();
+                let type_guid =
+                    ensure_library_entry(lib, &mut next_id, &format!("type:{}", kind), type_name);
+
+                let (id_str, guid, is_upd) = resolve_or_alloc_bimc_slot(
+                    &mut project,
+                    &mut next_id,
+                    sk,
+                    el,
+                    &existing_id_by_sync_key,
+                    &existing_id_by_guid,
+                    kind,
+                );
+                let mut rec = project
+                    .get("elements")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get(&id_str))
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                rec.insert("guid".to_string(), json!(guid));
+                rec.insert("category".to_string(), json!(kind));
+                rec.insert("type".to_string(), json!(type_guid));
+                rec.insert("level".to_string(), json!(lvl_guid));
+                rec.insert("boundary".to_string(), json!(pts));
+                if let Some(off) = el.get("offset").and_then(Value::as_f64) {
+                    rec.insert("offset".to_string(), json!(off * unit_scale));
+                }
+                if kind == "roof" {
+                    if let Some(sl) = el.get("slope_deg").and_then(Value::as_f64) {
+                        rec.insert("slope".to_string(), json!(sl));
+                    }
+                }
+                stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
+                host_guid_by_sync_key.insert(sk.to_string(), guid);
+                project
+                    .get_mut("elements")
+                    .and_then(Value::as_object_mut)
+                    .unwrap()
+                    .insert(id_str, Value::Object(rec));
+                written_count += 1;
+                if is_upd {
+                    updated_count += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Pass 3: Hosted Doors/Windows, Components (including Face-hosted & Adaptive), Columns, Beams, MEP, Rooms
+    for el in ir_elements {
+        let kind = el.get("kind").and_then(Value::as_str).unwrap_or("");
+        let sk = el.get("sync_key").and_then(Value::as_str).unwrap_or("");
+        let revit_uid = el
+            .get("revit")
+            .and_then(|r| r.get("unique_id"))
+            .and_then(Value::as_str);
+
+        match kind {
+            "family_instance" | "mep_equipment" => {
+                let fam_name = el
+                    .get("family_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("GenericComponent");
+                let type_name = el
+                    .get("type_name")
+                    .or_else(|| el.get("type_ref"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Default");
+                let revit_cat_str = el
+                    .get("revit")
+                    .and_then(|r| r.get("category"))
+                    .or_else(|| el.get("category"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let ext_bc_cat = el
+                    .get("extensions")
+                    .and_then(|x| x.get("bimcraft_category"))
+                    .and_then(Value::as_str);
+
+                let is_door = ext_bc_cat == Some("door")
+                    || revit_cat_str.to_ascii_lowercase().contains("door")
+                    || revit_cat_str.to_ascii_lowercase().contains("двер");
+                let is_window = ext_bc_cat == Some("window")
+                    || revit_cat_str.to_ascii_lowercase().contains("window")
+                    || revit_cat_str.to_ascii_lowercase().contains("окн");
+
+                let lib = project
+                    .entry("library".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()))
+                    .as_object_mut()
+                    .unwrap();
+                let fam_guid = ensure_library_entry(lib, &mut next_id, "family", fam_name);
+                let ft_guid = ensure_library_entry(
+                    lib,
+                    &mut next_id,
+                    "family-type",
+                    &format!("{}: {}", fam_name, type_name),
+                );
+
+                // Ensure placeholder family entry exists only when missing (never overwrite native BIMCraft family!)
+                let fams_map = project
+                    .entry("families".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()))
+                    .as_object_mut()
+                    .unwrap();
+                fams_map.entry(fam_name.to_string()).or_insert_with(|| {
+                    json!({
+                        "category": if is_door { "door" } else if is_window { "window" } else { "generic" },
+                        "types": { type_name: {} }
+                    })
+                });
+
+                let host_sk = el.get("host_sync_key").and_then(Value::as_str);
+                let host_face = el.get("host_face").and_then(Value::as_object);
+
+                if (is_door || is_window) && host_face.is_none() {
+                    if let (Some(hsk), Some(loc)) = (
+                        host_sk,
+                        read_point3_mm(el.get("location"), unit_scale),
+                    ) {
+                        if let Some((w_guid, ws, we, w_base_z)) = wall_info_by_sync_key.get(hsk) {
+                            let dx = we[0] - ws[0];
+                            let dy = we[1] - ws[1];
+                            let len = dx.hypot(dy).max(1e-6);
+                            let along = ((loc[0] - ws[0]) * dx + (loc[1] - ws[1]) * dy) / len;
+                            let sill = el
+                                .get("sill_height")
+                                .and_then(Value::as_f64)
+                                .map(|v| v * unit_scale)
+                                .unwrap_or((loc[2] - w_base_z).max(0.0));
+                            let cat_s = if is_door { "door" } else { "window" };
+                            let (id_str, guid, is_upd) = resolve_or_alloc_bimc_slot(
+                                &mut project,
+                                &mut next_id,
+                                sk,
+                                el,
+                                &existing_id_by_sync_key,
+                                &existing_id_by_guid,
+                                cat_s,
+                            );
+                            let mut rec = project
+                                .get("elements")
+                                .and_then(Value::as_object)
+                                .and_then(|m| m.get(&id_str))
+                                .and_then(Value::as_object)
+                                .cloned()
+                                .unwrap_or_default();
+                            rec.insert("guid".to_string(), json!(guid));
+                            rec.insert("category".to_string(), json!(cat_s));
+                            rec.insert("family".to_string(), json!(fam_guid));
+                            rec.insert("type".to_string(), json!(ft_guid));
+                            rec.insert("host".to_string(), json!(w_guid));
+                            rec.insert("offset".to_string(), json!(along));
+                            rec.insert("sill".to_string(), json!(sill));
+                            stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
+                            project
+                                .get_mut("elements")
+                                .and_then(Value::as_object_mut)
+                                .unwrap()
+                                .insert(id_str, Value::Object(rec));
+                            written_count += 1;
+                            if is_upd {
+                                updated_count += 1;
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                // General / Face-hosted / Adaptive component
+                let (lvl_guid, lvl_elev) =
+                    resolve_level(&level_guid_by_name, el.get("level").and_then(Value::as_str));
+                let (id_str, guid, is_upd) = resolve_or_alloc_bimc_slot(
+                    &mut project,
+                    &mut next_id,
+                    sk,
+                    el,
+                    &existing_id_by_sync_key,
+                    &existing_id_by_guid,
+                    "component",
+                );
+                let mut rec = project
+                    .get("elements")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get(&id_str))
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                rec.insert("guid".to_string(), json!(guid));
+                rec.insert("category".to_string(), json!("component"));
+                rec.insert("family".to_string(), json!(fam_guid));
+                rec.insert("type".to_string(), json!(ft_guid));
+                rec.insert("level".to_string(), json!(lvl_guid));
+
+                if let Some(ap_arr) = el.get("adaptive_points").and_then(Value::as_array) {
+                    let mut frames = Map::new();
+                    for (idx, pt_val) in ap_arr.iter().enumerate() {
+                        if let Some(p) = read_point3_mm(Some(pt_val), unit_scale) {
+                            frames.insert(
+                                (idx + 1).to_string(),
+                                json!({
+                                    "origin": p,
+                                    "x": [1.0, 0.0, 0.0],
+                                    "y": [0.0, 1.0, 0.0],
+                                    "z": [0.0, 0.0, 1.0]
+                                }),
+                            );
+                        }
+                    }
+                    if !frames.is_empty() {
+                        rec.insert("adaptive".to_string(), json!({ "frames": Value::Object(frames) }));
+                    }
+                }
+                if let Some(loc) = read_point3_mm(el.get("location"), unit_scale) {
+                    rec.insert("at".to_string(), json!([loc[0], loc[1]]));
+                    rec.insert("offset".to_string(), json!(loc[2] - lvl_elev));
+                }
+                if let Some(rot) = el.get("rotation_deg").and_then(Value::as_f64) {
+                    rec.insert("angle".to_string(), json!(rot));
+                }
+                if let (Some(hsk), Some(hf)) = (host_sk, host_face) {
+                    if let Some(h_guid) = host_guid_by_sync_key.get(hsk) {
+                        let face_role = hf.get("face").and_then(Value::as_str).unwrap_or("exterior");
+                        let uv = hf.get("uv").cloned().unwrap_or_else(|| json!([0.0, 0.0]));
+                        let off = hf.get("offset").and_then(Value::as_f64).unwrap_or(0.0);
+                        rec.insert(
+                            "host".to_string(),
+                            json!({
+                                "host": { "face": { "element": h_guid, "face": face_role } },
+                                "uv": uv,
+                                "offset": off
+                            }),
+                        );
+                    }
+                }
+                if el.get("mirrored").and_then(Value::as_bool).unwrap_or(false) {
+                    rec.insert("mirrored".to_string(), json!(true));
+                }
+                stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
+                project
+                    .get_mut("elements")
+                    .and_then(Value::as_object_mut)
+                    .unwrap()
+                    .insert(id_str, Value::Object(rec));
+                written_count += 1;
+                if is_upd {
+                    updated_count += 1;
+                }
+            }
+            "column" => {
+                let Some(bp) = read_point3_mm(el.get("base_point"), unit_scale) else {
+                    continue;
+                };
+                let (lvl_guid, lvl_elev) =
+                    resolve_level(&level_guid_by_name, el.get("level").and_then(Value::as_str));
+                let is_struct = el.get("structural").and_then(Value::as_bool).unwrap_or(true);
+                let cat_s = if is_struct { "structuralcolumn" } else { "column" };
+                let type_name = el
+                    .get("type_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Rectangular 400 x 400");
+                let lib = project
+                    .entry("library".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()))
+                    .as_object_mut()
+                    .unwrap();
+                let type_guid = ensure_library_entry(lib, &mut next_id, &format!("type:{}", cat_s), type_name);
+                let (id_str, guid, is_upd) = resolve_or_alloc_bimc_slot(
+                    &mut project,
+                    &mut next_id,
+                    sk,
+                    el,
+                    &existing_id_by_sync_key,
+                    &existing_id_by_guid,
+                    cat_s,
+                );
+                let mut rec = Map::new();
+                rec.insert("guid".to_string(), json!(guid));
+                rec.insert("category".to_string(), json!(cat_s));
+                rec.insert("type".to_string(), json!(type_guid));
+                rec.insert("level".to_string(), json!(lvl_guid));
+                rec.insert("at".to_string(), json!([bp[0], bp[1]]));
+                rec.insert("base_offset".to_string(), json!(bp[2] - lvl_elev));
+                rec.insert(
+                    "height".to_string(),
+                    json!(el.get("height").and_then(Value::as_f64).unwrap_or(3000.0) * unit_scale),
+                );
+                if let Some(rot) = el.get("rotation_deg").and_then(Value::as_f64) {
+                    rec.insert("angle".to_string(), json!(rot));
+                }
+                stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
+                project
+                    .get_mut("elements")
+                    .and_then(Value::as_object_mut)
+                    .unwrap()
+                    .insert(id_str, Value::Object(rec));
+                written_count += 1;
+                if is_upd {
+                    updated_count += 1;
+                }
+            }
+            "beam" | "pipe" | "duct" | "cable_tray" | "conduit" => {
+                let (Some(s), Some(e)) = (
+                    read_point3_mm(el.get("curve").and_then(|c| c.get("start")), unit_scale),
+                    read_point3_mm(el.get("curve").and_then(|c| c.get("end")), unit_scale),
+                ) else {
+                    continue;
+                };
+                let (lvl_guid, lvl_elev) =
+                    resolve_level(&level_guid_by_name, el.get("level").and_then(Value::as_str));
+                let cat_s = if kind == "cable_tray" { "cabletray" } else { kind };
+                let type_name = el.get("type_name").and_then(Value::as_str).unwrap_or("Default");
+                let lib = project
+                    .entry("library".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()))
+                    .as_object_mut()
+                    .unwrap();
+                let type_guid = ensure_library_entry(lib, &mut next_id, &format!("type:{}", cat_s), type_name);
+                let (id_str, guid, is_upd) = resolve_or_alloc_bimc_slot(
+                    &mut project,
+                    &mut next_id,
+                    sk,
+                    el,
+                    &existing_id_by_sync_key,
+                    &existing_id_by_guid,
+                    cat_s,
+                );
+                let mut rec = Map::new();
+                rec.insert("guid".to_string(), json!(guid));
+                rec.insert("category".to_string(), json!(cat_s));
+                rec.insert("type".to_string(), json!(type_guid));
+                rec.insert("level".to_string(), json!(lvl_guid));
+                rec.insert("start".to_string(), json!([s[0], s[1]]));
+                rec.insert("end".to_string(), json!([e[0], e[1]]));
+                rec.insert("offset".to_string(), json!(s[2] - lvl_elev));
+                rec.insert("end_offset".to_string(), json!(e[2] - lvl_elev));
+                if let Some(sys) = el.get("system_type").and_then(Value::as_str) {
+                    rec.insert("system".to_string(), json!(sys));
+                }
+                if let Some(d) = el.get("diameter_mm").and_then(Value::as_f64) {
+                    rec.insert("diameter".to_string(), json!(d));
+                }
+                stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
+                project
+                    .get_mut("elements")
+                    .and_then(Value::as_object_mut)
+                    .unwrap()
+                    .insert(id_str, Value::Object(rec));
+                written_count += 1;
+                if is_upd {
+                    updated_count += 1;
+                }
+            }
+            "room" => {
+                let Some(loc) = read_point3_mm(el.get("location"), unit_scale) else {
+                    continue;
+                };
+                let (lvl_guid, _) =
+                    resolve_level(&level_guid_by_name, el.get("level").and_then(Value::as_str));
+                let (id_str, guid, is_upd) = resolve_or_alloc_bimc_slot(
+                    &mut project,
+                    &mut next_id,
+                    sk,
+                    el,
+                    &existing_id_by_sync_key,
+                    &existing_id_by_guid,
+                    "room",
+                );
+                let mut rec = Map::new();
+                rec.insert("guid".to_string(), json!(guid));
+                rec.insert("category".to_string(), json!("room"));
+                rec.insert(
+                    "name".to_string(),
+                    json!(el.get("name").and_then(Value::as_str).unwrap_or("Room")),
+                );
+                rec.insert(
+                    "number".to_string(),
+                    json!(el.get("number").and_then(Value::as_str).unwrap_or("1")),
+                );
+                rec.insert("level".to_string(), json!(lvl_guid));
+                rec.insert("point".to_string(), json!([loc[0], loc[1]]));
+                stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
+                project
+                    .get_mut("elements")
+                    .and_then(Value::as_object_mut)
+                    .unwrap()
+                    .insert(id_str, Value::Object(rec));
+                written_count += 1;
+                if is_upd {
+                    updated_count += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    project.insert("next_id".to_string(), json!(next_id));
+    Ok((Value::Object(project), written_count, updated_count))
+}
+
+fn resolve_or_alloc_bimc_slot(
+    project: &mut Map<String, Value>,
+    next_id: &mut u64,
+    sync_key: &str,
+    ir_el: &Value,
+    by_sk: &HashMap<String, String>,
+    by_guid: &HashMap<String, String>,
+    cat: &str,
+) -> (String, String, bool) {
+    if let Some(existing_id) = by_sk.get(sync_key) {
+        let g = project
+            .get("elements")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get(existing_id))
+            .and_then(|e| e.get("guid"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| deterministic_guid(cat, sync_key));
+        return (existing_id.clone(), g, true);
+    }
+    if let Some(bc_guid) = ir_el
+        .get("extensions")
+        .and_then(|x| x.get("bimcraft_guid"))
+        .and_then(Value::as_str)
+    {
+        if let Some(existing_id) = by_guid.get(bc_guid) {
+            return (existing_id.clone(), bc_guid.to_string(), true);
+        }
+    }
+    let id_str = next_id.to_string();
+    *next_id += 1;
+    let guid = ir_el
+        .get("extensions")
+        .and_then(|x| x.get("bimcraft_guid"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| deterministic_guid(cat, if sync_key.is_empty() { &id_str } else { sync_key }));
+    (id_str, guid, false)
+}
+
+fn stamp_bimc_roundtrip_params(
+    rec: &mut Map<String, Value>,
+    sync_key: &str,
+    revit_unique_id: Option<&str>,
+    ir_params: Option<&Value>,
+) {
+    let mut p_map = rec
+        .get("params")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(ip) = ir_params.and_then(Value::as_object) {
+        for (k, v) in ip {
+            if k == "Mark" {
+                if let Some(s) = v.as_str() {
+                    rec.insert("mark".to_string(), json!(s));
+                }
+            } else if !is_roundtrip_meta_param(k) && (v.is_string() || v.is_number() || v.is_boolean()) {
+                p_map.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if !sync_key.is_empty() {
+        p_map.insert("bimmux_sync_key".to_string(), json!(sync_key));
+    }
+    if let Some(uid) = revit_unique_id.map(str::trim).filter(|s| !s.is_empty()) {
+        p_map.insert("revit_unique_id".to_string(), json!(uid));
+    }
+    if !p_map.is_empty() {
+        rec.insert("params".to_string(), Value::Object(p_map));
+    }
+}
+
+pub fn write_bimc_file(path: &Path, project: &Value, plain_json: bool) -> Result<(), CliError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    let json_bytes = if plain_json {
+        serde_json::to_vec_pretty(project)
+    } else {
+        serde_json::to_vec(project)
+    }
+    .map_err(|e| {
+        err_internal(
+            "BIMC_SERIALIZE_ERROR",
+            format!("Failed serializing BIMCraft project JSON: {}", e),
+            "Check IR input for non-finite coordinates.",
+            None,
+        )
+    })?;
+
+    if plain_json {
+        fs::write(path, &json_bytes).map_err(|e| {
+            err_internal(
+                "WRITE_FAILED",
+                format!("Failed writing '{}': {}", path.display(), e),
+                "Check output path permissions.",
+                None,
+            )
+        })?;
+        return Ok(());
+    }
+
+    let file = fs::File::create(path).map_err(|e| {
+        err_internal(
+            "WRITE_FAILED",
+            format!("Failed creating '{}': {}", path.display(), e),
+            "Check output path permissions.",
+            None,
+        )
+    })?;
+    let mut zip_w = zip::ZipWriter::new(file);
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    zip_w.start_file("project.json", opts).map_err(|e| {
+        err_internal(
+            "BIMC_ZIP_ERROR",
+            format!("Failed writing project.json entry in '{}': {}", path.display(), e),
+            "Check disk space and permissions.",
+            None,
+        )
+    })?;
+    zip_w.write_all(&json_bytes).map_err(|e| {
+        err_internal(
+            "BIMC_ZIP_ERROR",
+            format!("Failed writing ZIP bytes in '{}': {}", path.display(), e),
+            "Check disk space and permissions.",
+            None,
+        )
+    })?;
+    zip_w.finish().map_err(|e| {
+        err_internal(
+            "BIMC_ZIP_ERROR",
+            format!("Failed finalizing ZIP '{}': {}", path.display(), e),
+            "Check disk space and permissions.",
+            None,
+        )
+    })?;
+    Ok(())
+}
+
+fn run_bimcraft_write(
+    out_path: &Path,
+    input: Option<&Path>,
+    base_path: Option<&Path>,
+    plain_json: bool,
+    project_name: Option<&str>,
+    json_mode: bool,
+) -> Result<u8, CliError> {
+    let loaded = load_ir(input)?;
+    let ir = loaded.doc;
+    let base_project = match base_path {
+        Some(bp) => Some(read_bimc_json(bp)?),
+        None => None,
+    };
+    let (project, written, updated) = convert_ir_to_bimc_project(&ir, base_project, project_name)?;
+    write_bimc_file(out_path, &project, plain_json)?;
+
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string(&json!({
+                "ok": true,
+                "out": out_path.display().to_string(),
+                "elements_written": written,
+                "elements_updated_in_base": updated,
+                "container": if plain_json { "json" } else { "zip" },
+                "roundtrip_params": ["bimmux_sync_key", "revit_unique_id"]
+            }))
+            .unwrap()
+        );
+    } else {
+        println!(
+            "Wrote BIMCraft project -> {} ({} elements written, {} merged into base, read-only bimmux_sync_key & revit_unique_id registered)",
+            out_path.display(),
+            written,
+            updated
+        );
+    }
+    Ok(EXIT_OK)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2680,5 +4585,268 @@ mod tests {
         assert_eq!(bforms[0]["y1"], "0");
         assert_eq!(bforms[0]["z1"], "Headboard Height");
         assert_eq!(bforms[1]["visible"], "Width > 1200");
+    }
+
+    #[test]
+    fn emits_nested_shared_dag_face_adaptive_mep_and_provenance() {
+        let shared_handle_v1 = json!({
+            "category": "generic",
+            "shared": true,
+            "parameters": [
+                { "name": "Handle Length", "kind": "length", "instance": true, "value": 120.0 }
+            ],
+            "types": { "Standard": {} },
+            "planes": [{ "guid": "p-xy", "name": "Ref. Level", "reference": "bottom", "level": true }],
+            "forms": [{
+                "host": { "plane": "p-xy" },
+                "sketch": [
+                    { "start": [-10.0, -10.0], "end": ["Handle Length", -10.0] },
+                    { "start": ["Handle Length", -10.0], "end": ["Handle Length", 10.0] },
+                    { "start": ["Handle Length", 10.0], "end": [-10.0, 10.0] },
+                    { "start": [-10.0, 10.0], "end": [-10.0, -10.0] }
+                ],
+                "from": 0.0,
+                "to": 20.0
+            }]
+        });
+
+        let project = json!({
+            "uid": 9901,
+            "library": {
+                "1": { "kind": "family", "name": "Cabinet Assembly", "guid": "f-cab" },
+                "2": { "kind": "family-type", "name": "Cabinet Assembly: 900", "guid": "ft-cab" },
+                "3": { "kind": "family", "name": "Wall Sconce", "guid": "f-sconce" },
+                "4": { "kind": "family-type", "name": "Wall Sconce: LED", "guid": "ft-sconce" },
+                "5": { "kind": "family", "name": "Adaptive Panel", "guid": "f-adp" },
+                "6": { "kind": "family-type", "name": "Adaptive Panel: Quad", "guid": "ft-adp" },
+                "7": { "kind": "family", "name": "Imported Pump", "guid": "f-pump" },
+                "8": { "kind": "family-type", "name": "Imported Pump: Default", "guid": "ft-pump" }
+            },
+            "families": {
+                "Cabinet Assembly": {
+                    "category": "casework",
+                    "parameters": [
+                        { "name": "Width", "kind": "length", "value": 900.0 },
+                        { "name": "Hardware Choice", "kind": "family_type", "of": "generic" }
+                    ],
+                    "types": { "900": { "Width": 900.0 } },
+                    "nested": [
+                        { "name": "Door Pull", "family": shared_handle_v1 }
+                    ],
+                    "nested_instances": [
+                        {
+                            "guid": "ni-pull-1",
+                            "family": "Door Pull",
+                            "type": "Standard",
+                            "at": ["Width / 2 - 50", 300.0],
+                            "offset": 800.0,
+                            "angle": 90.0,
+                            "label": "Hardware Choice",
+                            "params": { "Handle Length": "Width / 6" }
+                        }
+                    ],
+                    "forms": []
+                },
+                "Wall Sconce": {
+                    "category": "lighting",
+                    "work_plane_based": true,
+                    "always_vertical": false,
+                    "types": { "LED": {} },
+                    "connectors": [
+                        {
+                            "name": "Power",
+                            "kind": "power",
+                            "system": "power-balanced",
+                            "at": [0.0, 0.0, 100.0],
+                            "direction": [0.0, -1.0, 0.0],
+                            "poles": 1,
+                            "voltage": 230.0,
+                            "load_va": 18.0,
+                            "power_factor": 0.95
+                        },
+                        {
+                            "name": "Cold Water",
+                            "kind": "pipe",
+                            "domain": "cold",
+                            "flow": "in",
+                            "at": [0.0, 0.0, 50.0],
+                            "direction": [0.0, 0.0, -1.0],
+                            "size": 20.0
+                        }
+                    ],
+                    "forms": []
+                },
+                "Adaptive Panel": {
+                    "category": "generic",
+                    "types": { "Quad": {} },
+                    "adaptive": {
+                        "nodes": [
+                            { "id": "p1", "operation": { "kind": "point", "host": { "type": "adaptive", "number": 1, "frame": { "origin": [0.0, 0.0, 0.0] } } } },
+                            { "id": "p2", "operation": { "kind": "point", "host": { "type": "adaptive", "number": 2, "frame": { "origin": [1000.0, 0.0, 0.0] } } } },
+                            { "id": "p3", "operation": { "kind": "point", "host": { "type": "adaptive", "number": 3, "frame": { "origin": [1000.0, 1000.0, 0.0] } } } },
+                            { "id": "p4", "operation": { "kind": "point", "host": { "type": "adaptive", "number": 4, "frame": { "origin": [0.0, 1000.0, 0.0] } } } },
+                            { "id": "loop", "operation": { "kind": "polyline", "points": ["p1", "p2", "p3", "p4"], "closed": true } },
+                            { "id": "surf", "operation": { "kind": "patch", "chain": "loop" } }
+                        ]
+                    },
+                    "forms": []
+                },
+                "Imported Pump": {
+                    "category": "equipment",
+                    "source": { "path": "C:\\vendor\\pump.rvt" },
+                    "types": { "Default": {} },
+                    "forms": [{
+                        "mesh": [[[0.0,0.0,0.0],[200.0,0.0,0.0],[0.0,200.0,0.0]], [[0.0,0.0,0.0],[0.0,200.0,0.0],[0.0,0.0,200.0]]]
+                    }]
+                }
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "2": { "guid": "wall-1", "category": "wall", "level": "lvl-1", "start": [0.0, 0.0], "end": [5000.0, 0.0], "height": 3000.0 },
+                "3": { "guid": "cab-1", "category": "component", "family": "f-cab", "type": "ft-cab", "level": "lvl-1", "at": [1000.0, 1000.0] },
+                "4": { "guid": "nested-1", "category": "nested", "host": "cab-1" },
+                "5": {
+                    "guid": "sconce-1",
+                    "category": "component",
+                    "family": "f-sconce",
+                    "type": "ft-sconce",
+                    "level": "lvl-1",
+                    "at": [2000.0, 0.0],
+                    "offset": 1800.0,
+                    "host": { "host": { "face": { "element": "wall-1", "face": "exterior" } }, "uv": [2000.0, 1800.0], "offset": 0.0 }
+                },
+                "6": {
+                    "guid": "adp-1",
+                    "category": "component",
+                    "family": "f-adp",
+                    "type": "ft-adp",
+                    "level": "lvl-1",
+                    "adaptive": {
+                        "frames": {
+                            "1": { "origin": [0.0, 0.0, 0.0] },
+                            "2": { "origin": [1200.0, 0.0, 0.0] },
+                            "3": { "origin": [1200.0, 1200.0, 300.0] },
+                            "4": { "origin": [0.0, 1200.0, 300.0] }
+                        }
+                    }
+                },
+                "7": { "guid": "pump-1", "category": "component", "family": "f-pump", "type": "ft-pump", "level": "lvl-1", "at": [3500.0, 1000.0] }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+
+        let fdefs = ir["family_definitions"].as_array().unwrap();
+        // Post-order DAG: shared leaf `Door Pull` MUST appear BEFORE parent `Cabinet Assembly`!
+        let pull_idx = fdefs.iter().position(|f| f["name"] == "Door Pull").unwrap();
+        let cab_idx = fdefs.iter().position(|f| f["name"] == "Cabinet Assembly").unwrap();
+        assert!(pull_idx < cab_idx);
+        assert_eq!(fdefs[pull_idx]["shared"], true);
+        let cab = &fdefs[cab_idx];
+        assert_eq!(cab["depends_on"][0], fdefs[pull_idx]["key"]);
+        assert_eq!(cab["nested_instances"][0]["label_param"], "Hardware Choice");
+        assert_eq!(cab["nested_instances"][0]["params"]["Handle Length"], "Width / 6");
+
+        // Face-hosted work-plane-based sconce + Pipe & Power connectors
+        let sconce = fdefs.iter().find(|f| f["name"] == "Wall Sconce").unwrap();
+        assert_eq!(sconce["work_plane_based"], true);
+        assert_eq!(sconce["always_vertical"], false);
+        assert_eq!(sconce["connectors"].as_array().unwrap().len(), 2);
+        assert_eq!(sconce["connectors"][0]["kind"], "power");
+        assert_eq!(sconce["connectors"][1]["kind"], "pipe");
+
+        // Adaptive family + 4-point placement
+        let adp = fdefs.iter().find(|f| f["name"] == "Adaptive Panel").unwrap();
+        assert_eq!(adp["hosting"], "adaptive");
+        assert_eq!(adp["adaptive"]["placement_points"].as_array().unwrap().len(), 4);
+
+        // Provenance guard metadata on .rvt mesh-only import
+        let pump = fdefs.iter().find(|f| f["name"] == "Imported Pump").unwrap();
+        assert_eq!(pump["provenance"]["source_format"], "rvt_import");
+        assert_eq!(pump["provenance"]["has_mesh_only"], true);
+
+        // Element::Nested suppressed, face host + adaptive points preserved
+        let els = ir["elements"].as_array().unwrap();
+        assert_eq!(els.len(), 6); // level + wall + cab + sconce + adp + pump (no nested-1!)
+        let sconce_el = els.iter().find(|e| e["family_name"] == "Wall Sconce").unwrap();
+        assert_eq!(sconce_el["host_face"]["face"], "exterior");
+        let adp_el = els.iter().find(|e| e["family_name"] == "Adaptive Panel").unwrap();
+        assert_eq!(adp_el["adaptive_points"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn lossless_roundtrip_write_zip_and_read_back_preserves_sync_key_and_unique_id() {
+        let pulled_ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "source": { "id": "revit:tower", "tool": "revit" },
+            "elements": [
+                {
+                    "sync_key": "revit/level/1001",
+                    "kind": "level",
+                    "name": "Level 1",
+                    "elevation": 0.0,
+                    "revit": { "unique_id": "uid-lvl-001" }
+                },
+                {
+                    "sync_key": "studio/wall/core_north",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "type_name": "Exterior 300mm",
+                    "height": 3200.0,
+                    "base_offset": 0.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [6000.0, 0.0, 0.0] },
+                    "parameters": { "Mark": "W-01" },
+                    "revit": { "unique_id": "7a8b9c0d-1111-2222-3333-444455556666-0001002a" }
+                },
+                {
+                    "sync_key": "studio/door/main_entry",
+                    "kind": "family_instance",
+                    "family_name": "Single Door",
+                    "type_name": "900 x 2100",
+                    "level": "Level 1",
+                    "host_sync_key": "studio/wall/core_north",
+                    "location": [2500.0, 0.0, 0.0],
+                    "sill_height": 0.0,
+                    "revit": { "unique_id": "7a8b9c0d-1111-2222-3333-444455556666-0001009b", "category": "Doors" }
+                }
+            ]
+        });
+
+        let (project, written, updated) =
+            convert_ir_to_bimc_project(&pulled_ir, None, Some("Tower RT")).unwrap();
+        assert_eq!(written, 3);
+        assert_eq!(updated, 0);
+        assert_eq!(project["parameters"]["bimmux_sync_key"]["read_only"], true);
+        assert_eq!(project["parameters"]["revit_unique_id"]["read_only"], true);
+
+        // Write as real BIMCraft ZIP container and read back!
+        let tmp = std::env::temp_dir().join("bimmux_stage3_roundtrip_test.bimc");
+        write_bimc_file(&tmp, &project, false).unwrap();
+        let reloaded = read_bimc_json(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        let mut rt_ir = convert_bimc_project(&reloaded, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut rt_ir).unwrap();
+
+        let els = rt_ir["elements"].as_array().unwrap();
+        let wall = els.iter().find(|e| e["kind"] == "wall").unwrap();
+        assert_eq!(wall["sync_key"], "studio/wall/core_north");
+        assert_eq!(wall["revit"]["unique_id"], "7a8b9c0d-1111-2222-3333-444455556666-0001002a");
+        assert_eq!(wall["parameters"]["Mark"], "W-01");
+        assert!(wall["parameters"].get("bimmux_sync_key").is_none());
+
+        let door = els.iter().find(|e| e["kind"] == "family_instance").unwrap();
+        assert_eq!(door["sync_key"], "studio/door/main_entry");
+        assert_eq!(door["revit"]["unique_id"], "7a8b9c0d-1111-2222-3333-444455556666-0001009b");
+        assert_eq!(door["host_sync_key"], "studio/wall/core_north");
+
+        // Verify --base merge updates existing wall in-place without duplicating elements
+        let (merged, m_written, m_updated) =
+            convert_ir_to_bimc_project(&pulled_ir, Some(reloaded), None).unwrap();
+        assert_eq!(m_written, 3);
+        assert_eq!(m_updated, 3);
+        assert_eq!(merged["elements"].as_object().unwrap().len(), 3);
     }
 }

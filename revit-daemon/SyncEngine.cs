@@ -66,6 +66,102 @@ namespace Bimmux.RevitDaemon
             return !string.IsNullOrWhiteSpace(kind) && MepKinds.Contains(kind.Trim());
         }
 
+        /// <summary>
+        /// Stage 3 (ARC-68): Extracts an optional Revit UniqueId adoption hint from an IR element
+        /// (`revit_unique_id` or `revit.unique_id`) carried across a lossless BIMCraft round-trip.
+        /// </summary>
+        internal static string ExtractAdoptionUniqueId(Dictionary<string, object> el)
+        {
+            if (el == null) return null;
+            string direct = JsonCodec.GetString(el, "revit_unique_id")?.Trim();
+            if (!string.IsNullOrEmpty(direct))
+                return direct;
+            var revitObj = JsonCodec.GetObject(el, "revit");
+            string nested = JsonCodec.GetString(revitObj, "unique_id")?.Trim();
+            return string.IsNullOrEmpty(nested) ? null : nested;
+        }
+
+        /// <summary>
+        /// Pure-managed guard deciding whether an untracked IR element may safely adopt an existing
+        /// Revit element by UniqueId (preventing duplicates after Revit -> BIMCraft -> Revit round-trip).
+        /// </summary>
+        internal static bool CanAdoptElementByUniqueId(
+            bool hasTrackedMatch,
+            string candidateUniqueId,
+            bool uniqueIdExistsInDoc,
+            bool alreadyTrackedUnderDifferentKey,
+            bool categoryMatches)
+        {
+            if (hasTrackedMatch) return false;
+            if (string.IsNullOrWhiteSpace(candidateUniqueId)) return false;
+            if (!uniqueIdExistsInDoc) return false;
+            if (alreadyTrackedUnderDifferentKey) return false;
+            return categoryMatches;
+        }
+
+        private static bool IsRevitElementCompatibleWithIrKind(Element candidate, string irKind)
+        {
+            if (candidate == null || string.IsNullOrWhiteSpace(irKind)) return false;
+            switch (irKind.Trim().ToLowerInvariant())
+            {
+                case "level": return candidate is Level;
+                case "grid": return candidate is Grid;
+                case "wall": return candidate is Wall;
+                case "floor": return candidate is Floor;
+                case "roof": return candidate is RoofBase;
+                case "ceiling": return candidate is Ceiling;
+                case "toposolid": return candidate is Toposolid;
+                case "pipe": return candidate is Pipe;
+                case "duct": return candidate is Duct;
+                case "cable_tray": return candidate is CableTray;
+                case "conduit": return candidate is Conduit;
+                case "room": return candidate is Room;
+                case "area": return candidate is Area;
+                case "direct_shape": return candidate is DirectShape;
+                case "opening": return candidate is Opening;
+                case "column":
+                case "beam":
+                case "family_instance":
+                case "component_family":
+                case "mep_equipment":
+                    return candidate is FamilyInstance;
+                default:
+                    return false;
+            }
+        }
+
+        private static TrackRecord TryAdoptByUniqueId(
+            Document doc,
+            Dictionary<string, object> el,
+            string syncKey,
+            string kind,
+            Dictionary<string, TrackRecord> tracked,
+            HashSet<string> trackedUniqueIds)
+        {
+            string uid = ExtractAdoptionUniqueId(el);
+            if (string.IsNullOrWhiteSpace(uid))
+                return null;
+
+            Element candidate = null;
+            try { candidate = doc.GetElement(uid); } catch { }
+            bool exists = candidate != null && IsElementAlive(doc, candidate);
+            bool alreadyClaimed = exists && trackedUniqueIds.Contains(candidate.UniqueId);
+            bool catOk = exists && IsRevitElementCompatibleWithIrKind(candidate, kind);
+
+            if (!CanAdoptElementByUniqueId(false, uid, exists, alreadyClaimed, catOk))
+                return null;
+
+            return new TrackRecord
+            {
+                SyncKey = syncKey,
+                SourceId = string.Empty,
+                ContentHash = string.Empty,
+                ElementId = candidate.Id.Value,
+                UniqueId = candidate.UniqueId,
+                Element = candidate
+            };
+        }
+
         internal static HashSet<string> ExpandPullCategories(IEnumerable<string> rawCategories)
         {
             var cats = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -252,7 +348,10 @@ namespace Bimmux.RevitDaemon
             var missingLevels = new List<string>();
             var seenKeys = new HashSet<string>(StringComparer.Ordinal);
 
-            int createCount = 0, updateCount = 0, noopCount = 0, deleteCount = 0;
+            int createCount = 0, updateCount = 0, adoptCount = 0, noopCount = 0, deleteCount = 0;
+            var trackedUniqueIdsPlan = new HashSet<string>(
+                tracked.Values.Where(v => !string.IsNullOrEmpty(v.UniqueId)).Select(v => v.UniqueId),
+                StringComparer.Ordinal);
 
             foreach (var el in SortElementsTopologically(elements))
             {
@@ -308,8 +407,19 @@ namespace Bimmux.RevitDaemon
                 long? existingId = null;
                 if (!tracked.TryGetValue(syncKey, out var rec) || rec.Element == null)
                 {
-                    action = "create";
-                    createCount++;
+                    var adoptedRec = TryAdoptByUniqueId(doc, el, syncKey, kind, tracked, trackedUniqueIdsPlan);
+                    if (adoptedRec != null)
+                    {
+                        action = "adopt";
+                        existingId = adoptedRec.ElementId;
+                        adoptCount++;
+                        trackedUniqueIdsPlan.Add(adoptedRec.UniqueId);
+                    }
+                    else
+                    {
+                        action = "create";
+                        createCount++;
+                    }
                 }
                 else
                 {
@@ -393,11 +503,12 @@ namespace Bimmux.RevitDaemon
                 ["source_id"] = sourceId,
                 ["prune"] = prune,
                 ["fallback_types"] = fallbackTypes,
-                ["has_changes"] = (createCount + updateCount + deleteCount) > 0,
+                ["has_changes"] = (createCount + updateCount + adoptCount + deleteCount) > 0,
                 ["summary"] = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["create"] = createCount,
                     ["update"] = updateCount,
+                    ["adopt"] = adoptCount,
                     ["delete"] = deleteCount,
                     ["noop"] = noopCount,
                     ["total"] = elements.Count
@@ -433,9 +544,13 @@ namespace Bimmux.RevitDaemon
             var results = new List<object>();
             var seenKeys = new HashSet<string>(StringComparer.Ordinal);
             var mepCurveIds = new List<ElementId>();
+            var mepEquipIds = new List<ElementId>();
             bool mepMutated = false;
             int mepFittingsCreated = 0;
-            int created = 0, updated = 0, recreated = 0, skipped = 0, deleted = 0, failed = 0;
+            int created = 0, updated = 0, adopted = 0, recreated = 0, skipped = 0, deleted = 0, failed = 0;
+            var trackedUniqueIds = new HashSet<string>(
+                tracked.Values.Where(v => !string.IsNullOrEmpty(v.UniqueId)).Select(v => v.UniqueId),
+                StringComparer.Ordinal);
 
             var pass0Summary = new Dictionary<string, object>(StringComparer.Ordinal);
 
@@ -468,6 +583,19 @@ namespace Bimmux.RevitDaemon
                     seenKeys.Add(syncKey);
 
                     tracked.TryGetValue(syncKey, out var existing);
+                    bool adoptedThisElement = false;
+                    if (existing == null)
+                    {
+                        var adoptedRec = TryAdoptByUniqueId(doc, el, syncKey, kind, tracked, trackedUniqueIds);
+                        if (adoptedRec != null)
+                        {
+                            existing = adoptedRec;
+                            adoptedThisElement = true;
+                            tracked[syncKey] = adoptedRec;
+                            trackedUniqueIds.Add(adoptedRec.UniqueId);
+                            buildCtx.ElementsBySyncKey[syncKey] = adoptedRec.Element;
+                        }
+                    }
                     if (existing != null && !IsElementAlive(doc, existing.Element))
                     {
                         // Element was cascade-deleted earlier in this apply batch (e.g. its host wall was recreated).
@@ -499,6 +627,8 @@ namespace Bimmux.RevitDaemon
                     {
                         if (existing.Element is MEPCurve)
                             mepCurveIds.Add(existing.Element.Id);
+                        else if (existing.Element is FamilyInstance noopFi && noopFi.MEPModel?.ConnectorManager != null)
+                            mepEquipIds.Add(noopFi.Id);
                         skipped++;
                         results.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                         {
@@ -535,7 +665,7 @@ namespace Bimmux.RevitDaemon
                             continue;
                         }
 
-                        // Case C — Create or Full Upsert (including SketchEditScope in-place updates)
+                        // Case C — Create or Full Upsert (including SketchEditScope in-place updates & UniqueId adoption)
                         var itemRes = BimBuilder.Upsert(buildCtx, el, existing, applyAnnotations, applyColors);
                         ElementTracker.Write(itemRes.Element, syncKey, sourceId, hashes.Encoded);
 
@@ -545,16 +675,25 @@ namespace Bimmux.RevitDaemon
                             if (itemRes.Element is MEPCurve)
                                 mepCurveIds.Add(itemRes.Element.Id);
                         }
+                        if (itemRes.Element is FamilyInstance placedFi && placedFi.MEPModel?.ConnectorManager != null)
+                        {
+                            mepMutated = true;
+                            mepEquipIds.Add(placedFi.Id);
+                        }
 
-                        if (itemRes.Action == "created") created++;
-                        else if (itemRes.Action == "updated_in_place") updated++;
-                        else if (itemRes.Action == "recreated") recreated++;
+                        string reportedAction = adoptedThisElement && itemRes.Action == "updated_in_place"
+                            ? "adopted"
+                            : itemRes.Action;
+                        if (reportedAction == "adopted") adopted++;
+                        else if (reportedAction == "created") created++;
+                        else if (reportedAction == "updated_in_place") updated++;
+                        else if (reportedAction == "recreated") recreated++;
 
                         results.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                         {
                             ["sync_key"] = syncKey,
                             ["kind"] = kind,
-                            ["action"] = itemRes.Action,
+                            ["action"] = reportedAction,
                             ["element_id"] = itemRes.Element.Id.Value,
                             ["unique_id"] = itemRes.Element.UniqueId,
                             ["used_mesh_fallback"] = itemRes.UsedMeshFallback
@@ -631,14 +770,26 @@ namespace Bimmux.RevitDaemon
                     }
                 }
 
-                // Auto-connect MEP graph elbows/tees once per apply transaction when any MEP elements were created/updated
-                if (mepMutated && mepCurveIds.Count >= 2)
+                // Auto-connect MEP graph elbows/tees + equipment connectors once per apply transaction
+                if (mepMutated)
                 {
-                    mepFittingsCreated = BimBuilder.ConnectMepGraph(
-                        doc,
-                        mepCurveIds,
-                        MepTopologyMatcher.DefaultToleranceMm,
-                        warnings);
+                    if (mepCurveIds.Count >= 2)
+                    {
+                        mepFittingsCreated += BimBuilder.ConnectMepGraph(
+                            doc,
+                            mepCurveIds,
+                            MepTopologyMatcher.DefaultToleranceMm,
+                            warnings);
+                    }
+                    if (mepCurveIds.Count >= 1 && mepEquipIds.Count >= 1)
+                    {
+                        mepFittingsCreated += BimBuilder.ConnectMepCurvesToEquipment(
+                            doc,
+                            mepCurveIds,
+                            mepEquipIds,
+                            MepTopologyMatcher.DefaultToleranceMm,
+                            warnings);
+                    }
                 }
 
                 txContext.Complete();
@@ -652,6 +803,7 @@ namespace Bimmux.RevitDaemon
                 {
                     ["created"] = created,
                     ["updated"] = updated,
+                    ["adopted"] = adopted,
                     ["recreated"] = recreated,
                     ["deleted"] = deleted,
                     ["skipped"] = skipped,

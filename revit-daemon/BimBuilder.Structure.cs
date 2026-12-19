@@ -328,9 +328,52 @@ namespace Bimmux.RevitDaemon
             Level level = !string.IsNullOrEmpty(levelName) ? ResolveLevel(b, levelName, syncKey) : null;
             var hostKey = JsonCodec.GetString(el, "host_sync_key");
             Element host = (!string.IsNullOrEmpty(hostKey) && b.ElementsBySyncKey.TryGetValue(hostKey, out var h)) ? h : null;
+            var hostFaceObj = JsonCodec.GetObject(el, "host_face");
             double rotDeg = GetDouble(el, "rotation_deg", 0.0);
             XYZ desiredFacing = TryReadDirectionVector(b.Ctx, el, "facing");
             XYZ desiredHand = TryReadDirectionVector(b.Ctx, el, "hand");
+
+            // Face-hosted placement path (BIMCraft HostRef::Face -> Revit HostObjectUtils face reference)
+            if (hostFaceObj != null && hostFaceObj.Count > 0 && host is HostObject faceHostObj)
+            {
+                string faceRole = (JsonCodec.GetString(hostFaceObj, "face", "exterior") ?? "exterior").Trim().ToLowerInvariant();
+                Reference faceRef = ResolveHostFaceReference(faceHostObj, faceRole);
+                if (faceRef != null)
+                {
+                    if (existing?.Element is FamilyInstance existingFaceInst &&
+                        existingFaceInst.Host != null && existingFaceInst.Host.Id == faceHostObj.Id)
+                    {
+                        if (existingFaceInst.GetTypeId() != symbol.Id)
+                            existingFaceInst.ChangeTypeId(symbol.Id);
+                        if (existingFaceInst.Location is LocationPoint flp)
+                        {
+                            var delta = loc - flp.Point;
+                            if (delta.GetLength() > 1e-6)
+                                ElementTransformUtils.MoveElement(b.Doc, existingFaceInst.Id, delta);
+                        }
+                        return new BimApplyItemResult { Element = existingFaceInst, Action = "updated_in_place" };
+                    }
+
+                    bool faceRecreated = false;
+                    if (existing?.Element != null)
+                    {
+                        b.Doc.Delete(existing.Element.Id);
+                        faceRecreated = true;
+                    }
+
+                    XYZ refDir = ComputeFaceHostReferenceDirection(faceHostObj, faceRef, rotDeg);
+                    XYZ placePt = ProjectPointOntoHostFace(faceHostObj, faceRef, loc);
+                    var faceCreated = b.Doc.Create.NewFamilyInstance(faceRef, placePt, refDir, symbol);
+                    double faceOff = GetDouble(hostFaceObj, "offset", 0.0);
+                    if (Math.Abs(faceOff) > 1e-6)
+                    {
+                        var offP = faceCreated.get_Parameter(BuiltInParameter.INSTANCE_FREE_HOST_OFFSET_PARAM);
+                        if (offP != null && !offP.IsReadOnly)
+                            offP.Set(b.Ctx.ToFeet(faceOff));
+                    }
+                    return new BimApplyItemResult { Element = faceCreated, Action = faceRecreated ? "recreated" : "created" };
+                }
+            }
 
             bool recreated = false;
             if (existing?.Element is FamilyInstance existingInst)
@@ -424,6 +467,84 @@ namespace Bimmux.RevitDaemon
             }
 
             return new BimApplyItemResult { Element = created, Action = recreated ? "recreated" : "created" };
+        }
+
+        private static Reference ResolveHostFaceReference(HostObject hostObj, string faceRole)
+        {
+            if (hostObj == null) return null;
+            try
+            {
+                if (hostObj is Wall)
+                {
+                    var side = string.Equals(faceRole, "interior", StringComparison.OrdinalIgnoreCase)
+                        ? ShellLayerType.Interior
+                        : ShellLayerType.Exterior;
+                    var faces = HostObjectUtils.GetSideFaces(hostObj, side);
+                    return (faces != null && faces.Count > 0) ? faces[0] : null;
+                }
+                else
+                {
+                    var faces = string.Equals(faceRole, "bottom", StringComparison.OrdinalIgnoreCase)
+                        ? HostObjectUtils.GetBottomFaces(hostObj)
+                        : HostObjectUtils.GetTopFaces(hostObj);
+                    return (faces != null && faces.Count > 0) ? faces[0] : null;
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static XYZ ComputeFaceHostReferenceDirection(HostObject hostObj, Reference faceRef, double rotDeg)
+        {
+            XYZ normal = XYZ.BasisZ;
+            try
+            {
+                var geomObj = hostObj.GetGeometryObjectFromReference(faceRef);
+                if (geomObj is PlanarFace pf)
+                    normal = pf.FaceNormal.Normalize();
+            }
+            catch { }
+
+            XYZ baseRef;
+            if (Math.Abs(normal.Z) < 0.85)
+            {
+                // Vertical/wall face: horizontal tangent along the wall face (perpendicular to Z and normal)
+                baseRef = XYZ.BasisZ.CrossProduct(normal);
+                if (baseRef.GetLength() < 1e-6) baseRef = XYZ.BasisX;
+                else baseRef = baseRef.Normalize();
+            }
+            else
+            {
+                // Horizontal/sloped slab or roof face: project X onto face plane
+                baseRef = (XYZ.BasisX - normal * XYZ.BasisX.DotProduct(normal));
+                if (baseRef.GetLength() < 1e-6) baseRef = XYZ.BasisY;
+                else baseRef = baseRef.Normalize();
+            }
+
+            if (Math.Abs(rotDeg) > 1e-6)
+            {
+                var rot = Transform.CreateRotation(normal, rotDeg * Math.PI / 180.0);
+                baseRef = rot.OfVector(baseRef).Normalize();
+            }
+            return baseRef;
+        }
+
+        private static XYZ ProjectPointOntoHostFace(HostObject hostObj, Reference faceRef, XYZ pt)
+        {
+            try
+            {
+                var geomObj = hostObj.GetGeometryObjectFromReference(faceRef);
+                if (geomObj is Face face)
+                {
+                    var ir = face.Project(pt);
+                    if (ir != null)
+                        return ir.XYZPoint;
+                }
+            }
+            catch { }
+            return pt;
         }
 
         private static BimApplyItemResult UpsertDirectShape(BimBuildContext b, Dictionary<string, object> el, TrackRecord existing)

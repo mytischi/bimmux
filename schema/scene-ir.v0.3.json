@@ -1030,6 +1030,37 @@
             "host_sync_key": {
               "$ref": "#/$defs/sync_key"
             },
+            "host_face": {
+              "type": "object",
+              "description": "Face-hosted placement metadata (BIMCraft HostRef::Face -> Revit HostObjectUtils face reference).",
+              "additionalProperties": true,
+              "properties": {
+                "face": {
+                  "type": "string",
+                  "enum": [
+                    "exterior",
+                    "interior",
+                    "top",
+                    "bottom"
+                  ]
+                },
+                "uv": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "minItems": 2,
+                  "maxItems": 2
+                },
+                "offset": {
+                  "type": "number",
+                  "default": 0
+                },
+                "normal": {
+                  "$ref": "#/$defs/vector3"
+                }
+              }
+            },
             "location": {
               "$ref": "#/$defs/point3"
             },
@@ -1668,6 +1699,13 @@
             "string",
             "null"
           ]
+        },
+        "family_type_category": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Revit BuiltInCategory for <Family Type...> selector parameters when spec == 'family_type'."
         }
       }
     },
@@ -1942,6 +1980,339 @@
         }
       }
     },
+    "family_connector_def": {
+      "type": "object",
+      "description": "MEP connector defined inside a loadable family (Pipe, Electrical Power/Switch/Data/Earthing, or Duct).",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "pipe",
+            "power",
+            "switch",
+            "data",
+            "earthing",
+            "duct"
+          ]
+        },
+        "system": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "domain": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "flow": {
+          "type": "string",
+          "enum": [
+            "in",
+            "out",
+            "both"
+          ],
+          "default": "both"
+        },
+        "at": {
+          "type": "array",
+          "items": {
+            "type": [
+              "number",
+              "string"
+            ]
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "direction": {
+          "type": "array",
+          "items": {
+            "type": [
+              "number",
+              "string"
+            ]
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "size": {
+          "type": [
+            "number",
+            "string",
+            "null"
+          ]
+        },
+        "poles": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "voltage": {
+          "type": [
+            "number",
+            "string",
+            "null"
+          ]
+        },
+        "load_va": {
+          "type": [
+            "number",
+            "string",
+            "null"
+          ]
+        },
+        "power_factor": {
+          "type": [
+            "number",
+            "string",
+            "null"
+          ]
+        },
+        "classification": {
+          "type": "string"
+        }
+      }
+    },
+    "nested_instance_def": {
+      "type": "object",
+      "description": "Instance of a nested (shared or non-shared) family placed inside a parent family definition.",
+      "required": [
+        "family_ref",
+        "type_name"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "family_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "family_name": {
+          "type": "string"
+        },
+        "type_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "shared": {
+          "type": "boolean",
+          "default": false
+        },
+        "x": {
+          "type": [
+            "number",
+            "string"
+          ],
+          "default": 0
+        },
+        "y": {
+          "type": [
+            "number",
+            "string"
+          ],
+          "default": 0
+        },
+        "z": {
+          "type": [
+            "number",
+            "string"
+          ],
+          "default": 0
+        },
+        "angle_deg": {
+          "type": [
+            "number",
+            "string"
+          ],
+          "default": 0
+        },
+        "visible": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label_param": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Parent <Family Type...> parameter name controlling which nested type this instance displays."
+        },
+        "params": {
+          "type": "object",
+          "description": "Child instance parameter bindings: parent parameter names, formulas, or literals.",
+          "additionalProperties": true
+        }
+      }
+    },
+    "adaptive_family_spec": {
+      "type": "object",
+      "description": "Adaptive component family geometry (AdaptiveComponentFamilyUtils points, reference lines, and simple patches/lofts).",
+      "additionalProperties": true,
+      "properties": {
+        "placement_points": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "number",
+              "position"
+            ],
+            "additionalProperties": true,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "number": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "position": {
+                "$ref": "#/$defs/point3"
+              },
+              "orients": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "lines": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "a",
+              "b"
+            ],
+            "additionalProperties": true,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "a": {
+                "type": "string"
+              },
+              "b": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "polylines": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "points"
+            ],
+            "additionalProperties": true,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "points": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 2
+              },
+              "closed": {
+                "type": "boolean",
+                "default": false
+              }
+            }
+          }
+        },
+        "forms": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "kind"
+            ],
+            "additionalProperties": true,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "patch",
+                  "extrude",
+                  "loft"
+                ]
+              },
+              "profiles": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "distance": {
+                "type": [
+                  "number",
+                  "string",
+                  "null"
+                ]
+              },
+              "is_void": {
+                "type": "boolean",
+                "default": false
+              },
+              "material": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "family_provenance": {
+      "type": "object",
+      "description": "Origin metadata used by the Provenance Guard to prevent imported mesh-only families from overwriting native parametric .rfa families in Revit.",
+      "additionalProperties": true,
+      "properties": {
+        "source_format": {
+          "type": "string",
+          "enum": [
+            "bimcraft",
+            "rvt_import",
+            "mesh_import",
+            "ifc_import",
+            "revit_native"
+          ]
+        },
+        "has_mesh_only": {
+          "type": "boolean",
+          "default": false
+        },
+        "original_path": {
+          "type": "string"
+        }
+      }
+    },
     "family_definition": {
       "type": "object",
       "required": [
@@ -1986,6 +2357,44 @@
         "overwrite_type_params": {
           "type": "boolean",
           "default": false
+        },
+        "shared": {
+          "type": "boolean",
+          "default": false,
+          "description": "Sets BuiltInParameter.FAMILY_SHARED on compiled .rfa (for shared nested scheduling/tagging)."
+        },
+        "work_plane_based": {
+          "type": "boolean",
+          "default": false,
+          "description": "Sets BuiltInParameter.FAMILY_WORK_PLANE_BASED on compiled .rfa."
+        },
+        "always_vertical": {
+          "type": "boolean",
+          "default": true,
+          "description": "Sets BuiltInParameter.FAMILY_ALWAYS_VERTICAL on compiled .rfa."
+        },
+        "cut_with_voids_when_loaded": {
+          "type": "boolean",
+          "default": false,
+          "description": "Sets BuiltInParameter.FAMILY_ALLOW_CUT_WITH_VOIDS on compiled .rfa."
+        },
+        "provenance": {
+          "$ref": "#/$defs/family_provenance"
+        },
+        "connectors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/family_connector_def"
+          }
+        },
+        "nested_instances": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/nested_instance_def"
+          }
+        },
+        "adaptive": {
+          "$ref": "#/$defs/adaptive_family_spec"
         },
         "resolve": {
           "type": "object",

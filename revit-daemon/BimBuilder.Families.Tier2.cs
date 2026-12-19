@@ -416,6 +416,27 @@ namespace Bimmux.RevitDaemon
             return node is ParamNode pn ? pn.Name : null;
         }
 
+        internal static bool ReferencesAnyParameter(ExprNode node, ISet<string> paramNames)
+        {
+            if (node == null || paramNames == null || paramNames.Count == 0)
+                return false;
+            if (node is ParamNode pn)
+                return paramNames.Contains(pn.Name);
+            if (node is UnaryNode un)
+                return ReferencesAnyParameter(un.Operand, paramNames);
+            if (node is BinaryNode bn)
+                return ReferencesAnyParameter(bn.Left, paramNames) || ReferencesAnyParameter(bn.Right, paramNames);
+            if (node is FuncNode fn && fn.Args != null)
+            {
+                foreach (var arg in fn.Args)
+                {
+                    if (ReferencesAnyParameter(arg, paramNames))
+                        return true;
+                }
+            }
+            return false;
+        }
+
         internal static double Evaluate(ExprNode node, IReadOnlyDictionary<string, double> vars)
         {
             if (node is NumNode nn) return nn.Value;
@@ -688,7 +709,8 @@ namespace Bimmux.RevitDaemon
             string category,
             string hosting,
             string cachePath,
-            out Dictionary<string, object> report)
+            out Dictionary<string, object> report,
+            Dictionary<string, string> compiledRfaPathsByKey = null)
         {
             report = new Dictionary<string, object>(StringComparer.Ordinal)
             {
@@ -697,16 +719,13 @@ namespace Bimmux.RevitDaemon
             };
 
             var paramSpec = JsonCodec.GetObject(def, "parametric");
-            if (paramSpec == null)
-            {
-                report["reason"] = "no_parametric_spec";
-                return null;
-            }
-
             var formDefs = new List<Dictionary<string, object>>();
-            if (paramSpec.TryGetValue("forms", out var fObj) && fObj is IList<object> fList)
+            if (paramSpec != null && paramSpec.TryGetValue("forms", out var fObj) && fObj is IList<object> fList)
                 formDefs.AddRange(fList.OfType<Dictionary<string, object>>());
-            if (formDefs.Count == 0)
+
+            bool hasNested = HasNestedInstances(def);
+            bool hasConnectors = HasFamilyConnectors(def);
+            if (formDefs.Count == 0 && !hasNested && !hasConnectors)
             {
                 report["reason"] = "no_parametric_forms";
                 return null;
@@ -717,12 +736,15 @@ namespace Bimmux.RevitDaemon
                 hosting.Equals("wall_opening", StringComparison.OrdinalIgnoreCase) ||
                 category.Equals("OST_Doors", StringComparison.OrdinalIgnoreCase) ||
                 category.Equals("OST_Windows", StringComparison.OrdinalIgnoreCase);
+            bool isFaceHosted =
+                hosting.Equals("face", StringComparison.OrdinalIgnoreCase) ||
+                hosting.Equals("face_based", StringComparison.OrdinalIgnoreCase);
             bool isWindow = category.Equals("OST_Windows", StringComparison.OrdinalIgnoreCase);
             bool isDoor = category.Equals("OST_Doors", StringComparison.OrdinalIgnoreCase);
 
-            // Doors/Windows require dedicated wall-opening .rft; non-wall-opening categories use clean Generic Model.rft
-            // + OwnerFamily.FamilyCategory so hidden Casework/Furniture template constraints never interfere.
-            string rftPath = isWallOpening
+            // Doors/Windows & Face-Based families require dedicated .rft templates;
+            // level/work-plane categories use clean Generic Model.rft + OwnerFamily.FamilyCategory.
+            string rftPath = (isWallOpening || isFaceHosted)
                 ? ResolveFamilyTemplatePathForDef(b, def, category, hosting)
                 : ResolveFamilyTemplatePath(JsonCodec.GetString(def, "template_path", string.Empty), b.Doc);
             if (string.IsNullOrEmpty(rftPath) || !File.Exists(rftPath))
@@ -751,10 +773,11 @@ namespace Bimmux.RevitDaemon
                 catch { }
             }
 
-            double flexTolMm = GetDouble(paramSpec, "flex_tolerance_mm", 5.0);
+            double flexTolMm = paramSpec != null ? GetDouble(paramSpec, "flex_tolerance_mm", 5.0) : 5.0;
             if (flexTolMm < 1.0) flexTolMm = 5.0;
 
-            var famDoc = b.Doc.Application.NewFamilyDocument(rftPath);
+            var famDoc = OpenFreshFamilyDocument(b.Doc.Application, rftPath, out string tempRftCopy);
+            bool didSaveAs = false;
             try
             {
                 var famMgr = famDoc.FamilyManager;
@@ -776,6 +799,8 @@ namespace Bimmux.RevitDaemon
                 }
 
                 var dummyWall = new FilteredElementCollector(famDoc).OfClass(typeof(Wall)).Cast<Wall>().FirstOrDefault();
+                var templateExtrusionIds = new HashSet<long>(
+                    new FilteredElementCollector(famDoc).OfClass(typeof(Extrusion)).Select(e => e.Id.Value));
                 double dummyWallWidthMm = dummyWall != null ? dummyWall.Width * Tier2FtToMm : 200.0;
                 double halfWallFt = dummyWall != null ? dummyWall.Width * 0.5 : 100.0 * Tier2MmToFt;
 
@@ -942,13 +967,15 @@ namespace Bimmux.RevitDaemon
                 }
 
                 var paramSyms = new List<Dictionary<string, object>>();
-                if (paramSpec.TryGetValue("symbols_2d", out var psObj) && psObj is IList<object> psList)
+                if (paramSpec != null && paramSpec.TryGetValue("symbols_2d", out var psObj) && psObj is IList<object> psList)
                     paramSyms.AddRange(psList.OfType<Dictionary<string, object>>());
                 bool has2DSymbols = paramSyms.Count > 0;
 
                 int compiledParametricForms = 0;
                 int fallbackBakedForms = 0;
                 int compiledSymbols = 0;
+                int compiledNested = 0;
+                int compiledConnectors = 0;
                 var buildPrep = new BimmuxFailuresPreprocessor(autoResolveErrors: false);
 
                 // ------------------------------------------------------------------
@@ -992,10 +1019,16 @@ namespace Bimmux.RevitDaemon
                         catch { }
                     }
 
-                    // 1b. Strip pre-existing template trim extrusions (keep Opening, dummy Wall, core ReferencePlanes)
-                    var oldForms = new FilteredElementCollector(famDoc).OfClass(typeof(GenericForm)).Cast<GenericForm>().Select(g => g.Id).ToList();
-                    if (oldForms.Count > 0)
-                        famDoc.Delete(oldForms);
+                    // 1a-bis. Apply Stage 3 family behavior flags (Shared, Work Plane-Based, Always Vertical, Cut with Voids)
+                    ApplyFamilyOptionsFlags(famDoc, def, hosting);
+
+                    // 1b. Strip pre-existing template trim extrusions (keep Opening, dummy Wall/Host slab, core ReferencePlanes)
+                    if (!isFaceHosted)
+                    {
+                        var oldForms = new FilteredElementCollector(famDoc).OfClass(typeof(GenericForm)).Cast<GenericForm>().Select(g => g.Id).ToList();
+                        if (oldForms.Count > 0)
+                            famDoc.Delete(oldForms);
+                    }
 
                     // 1c. Create/rename initial type (avoiding ghost blank " " type in Door/Window .rft)
                     string firstTypeName = JsonCodec.GetString(firstTypeDef, "name")?.Trim();
@@ -1048,6 +1081,15 @@ namespace Bimmux.RevitDaemon
                             paramMap[kv.Key] = kv.Value;
                         if (!revitNameMap.ContainsKey(kv.Key) && kv.Value?.Definition?.Name != null)
                             revitNameMap[kv.Key] = kv.Value.Definition.Name;
+                    }
+                    BindFamilyTypeParameters(famDoc, famMgr, paramDefs, paramMap, revitNameMap);
+
+                    // Track all instance parameters (Revit forbids Type helper parameters referencing Instance parameters!)
+                    var instanceParamNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Wall Thickness" };
+                    foreach (var kv in paramMap)
+                    {
+                        if (kv.Value != null && kv.Value.IsInstance)
+                            instanceParamNames.Add(kv.Key);
                     }
 
                     // Apply default + first-type values before creating constrained geometry
@@ -1204,7 +1246,8 @@ namespace Bimmux.RevitDaemon
                         else
                         {
                             string pName = $"_bm_{axis}_{helperSeq}";
-                            var hp = famMgr.AddParameter(pName, GroupTypeId.Constraints, SpecTypeId.Length, isInstance: usesWt);
+                            bool hpIsInstance = usesWt || ParametricFormulaEngine.ReferencesAnyParameter(ast, instanceParamNames);
+                            var hp = famMgr.AddParameter(pName, GroupTypeId.Constraints, SpecTypeId.Length, isInstance: hpIsInstance);
                             string formula = $"{ParametricFormulaEngine.FormatMmLiteral(Tier2AnchorOffsetMm)} + ({previewRevit})";
                             famMgr.SetFormula(hp, formula);
                             dim.FamilyLabel = hp;
@@ -1256,7 +1299,8 @@ namespace Bimmux.RevitDaemon
 
                         helperSeq++;
                         string zpName = $"_bm_z_{helperSeq}";
-                        var zp = famMgr.AddParameter(zpName, GroupTypeId.Constraints, SpecTypeId.Length, isInstance: usesWt);
+                        bool zpIsInstance = usesWt || ParametricFormulaEngine.ReferencesAnyParameter(ast, instanceParamNames);
+                        var zp = famMgr.AddParameter(zpName, GroupTypeId.Constraints, SpecTypeId.Length, isInstance: zpIsInstance);
                         string finalFormula = (isWindow && pBuiltInSill != null)
                             ? $"{pBuiltInSill.Definition.Name} + ({revitExpr})"
                             : revitExpr;
@@ -1283,7 +1327,8 @@ namespace Bimmux.RevitDaemon
 
                         helperSeq++;
                         string vpName = $"_bm_vis_{helperSeq}";
-                        var vp = famMgr.AddParameter(vpName, GroupTypeId.Visibility, SpecTypeId.Boolean.YesNo, isInstance: usesWt);
+                        bool vpIsInstance = usesWt || ParametricFormulaEngine.ReferencesAnyParameter(ast, instanceParamNames);
+                        var vp = famMgr.AddParameter(vpName, GroupTypeId.Visibility, SpecTypeId.Boolean.YesNo, isInstance: vpIsInstance);
                         famMgr.SetFormula(vp, revitExpr);
                         visParams[normKey] = vp;
                         return vp;
@@ -1644,6 +1689,15 @@ namespace Bimmux.RevitDaemon
                         }
                     }
 
+                    // 1g-bis. Compile nested & shared child family instances with formula-driven helper parameters & <Family Type...> selectors
+                    compiledNested = CompileNestedInstancesInFamily(
+                        b, famDoc, famMgr, def, key, famName, compiledRfaPathsByKey,
+                        paramMap, revitNameMap, paramIsLength, instanceParamNames, buildVarsMm, knownNames,
+                        GetOrCreateVisibilityParam, EnsureWallThicknessReportingParam, ref helperSeq);
+
+                    // 1g-ter. Compile native Pipe / Electrical / Duct MEP Connectors inside this loadable family
+                    compiledConnectors = CompileFamilyConnectors(b, famDoc, def, key, famName, knownNames, buildVarsMm);
+
                     // 1h. Create all remaining FamilyTypes and apply their parameter overrides
                     foreach (var td in typeDefs)
                     {
@@ -1665,6 +1719,13 @@ namespace Bimmux.RevitDaemon
                     foreach (FamilyType ft in famMgr.Types)
                         if (string.Equals(ft.Name, firstTypeName, StringComparison.OrdinalIgnoreCase)) { famMgr.CurrentType = ft; break; }
 
+                    if (compiledParametricForms == 0 && compiledNested == 0 && compiledConnectors == 0)
+                    {
+                        ftx.RollBack();
+                        report["reason"] = "zero_parametric_forms_compiled";
+                        return null;
+                    }
+
                     famDoc.Regenerate();
                     var buildStatus = ftx.Commit();
                     if (buildStatus != TransactionStatus.Committed || buildPrep.CapturedErrors.Count > 0)
@@ -1673,12 +1734,6 @@ namespace Bimmux.RevitDaemon
                         report["errors"] = buildPrep.CapturedErrors;
                         return null;
                     }
-                }
-
-                if (compiledParametricForms == 0)
-                {
-                    report["reason"] = "zero_parametric_forms_compiled";
-                    return null;
                 }
 
                 // ------------------------------------------------------------------
@@ -1725,7 +1780,7 @@ namespace Bimmux.RevitDaemon
                         var solids = new FilteredElementCollector(famDoc)
                             .OfClass(typeof(Extrusion))
                             .Cast<Extrusion>()
-                            .Where(e => e.IsSolid)
+                            .Where(e => e.IsSolid && !templateExtrusionIds.Contains(e.Id.Value))
                             .ToList();
 
                         double minX = double.MaxValue, maxX = double.MinValue;
@@ -1748,12 +1803,12 @@ namespace Bimmux.RevitDaemon
                             return null;
                         }
 
-                        if (expSpanX.HasValue && Math.Abs(actualX - expSpanX.Value) > flexTolMm)
+                        if (compiledParametricForms > 0 && solids.Count > 0 && expSpanX.HasValue && Math.Abs(actualX - expSpanX.Value) > flexTolMm)
                         {
                             report["reason"] = $"flex_bbox_x_mismatch:{tName}:actual={actualX},expected={expSpanX.Value:F1}";
                             return null;
                         }
-                        if (expSpanZ.HasValue && Math.Abs(actualZ - expSpanZ.Value) > flexTolMm)
+                        if (compiledParametricForms > 0 && solids.Count > 0 && expSpanZ.HasValue && Math.Abs(actualZ - expSpanZ.Value) > flexTolMm)
                         {
                             report["reason"] = $"flex_bbox_z_mismatch:{tName}:actual={actualZ},expected={expSpanZ.Value:F1}";
                             return null;
@@ -1824,11 +1879,14 @@ namespace Bimmux.RevitDaemon
                 }
 
                 famDoc.SaveAs(cachePath, new SaveAsOptions { OverwriteExistingFile = true });
+                didSaveAs = true;
 
                 report["passed"] = true;
                 report["compiled_forms"] = compiledParametricForms;
                 report["fallback_forms"] = fallbackBakedForms;
                 report["compiled_symbols"] = compiledSymbols;
+                report["compiled_nested"] = compiledNested;
+                report["compiled_connectors"] = compiledConnectors;
                 report["flex_types"] = flexDetails;
                 return cachePath;
             }
@@ -1839,7 +1897,7 @@ namespace Bimmux.RevitDaemon
             }
             finally
             {
-                try { famDoc.Close(false); } catch { }
+                CloseFamilyDocumentSafe(famDoc, didSaveAs, tempRftCopy);
             }
         }
 

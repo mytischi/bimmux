@@ -1008,6 +1008,121 @@ namespace Bimmux.RevitDaemon
             return connectedCount;
         }
 
+        /// <summary>
+        /// Stage 3 (ARC-68): Connects open MEPCurve end connectors to matching-domain unconnected
+        /// ports on placed FamilyInstances (e.g. compiled Pipe/Electrical fixtures/equipment).
+        /// </summary>
+        internal static int ConnectMepCurvesToEquipment(
+            Document doc,
+            IEnumerable<ElementId> curveIds,
+            IEnumerable<ElementId> equipIds,
+            double toleranceMm,
+            List<Dictionary<string, object>> warnings)
+        {
+            if (doc == null || curveIds == null || equipIds == null)
+                return 0;
+
+            var curves = curveIds
+                .Where(id => id != null && id != ElementId.InvalidElementId)
+                .Select(id => doc.GetElement(id) as MEPCurve)
+                .Where(c => c != null && c.ConnectorManager != null)
+                .ToList();
+            var equips = equipIds
+                .Where(id => id != null && id != ElementId.InvalidElementId)
+                .Select(id => doc.GetElement(id) as FamilyInstance)
+                .Where(fi => fi != null && fi.MEPModel?.ConnectorManager != null)
+                .ToList();
+
+            if (curves.Count == 0 || equips.Count == 0)
+                return 0;
+
+            try { doc.Regenerate(); } catch { }
+
+            double tolFt = Math.Max(toleranceMm, 1.0) / MmPerFoot;
+            int connected = 0;
+
+            foreach (var fi in equips)
+            {
+                var eqCm = fi.MEPModel?.ConnectorManager;
+                if (eqCm?.Connectors == null) continue;
+
+                foreach (Connector eqConn in eqCm.Connectors)
+                {
+                    if (eqConn == null || eqConn.IsConnected) continue;
+                    XYZ eqOrigin;
+                    XYZ eqDir;
+                    try
+                    {
+                        eqOrigin = eqConn.Origin;
+                        eqDir = eqConn.CoordinateSystem?.BasisZ ?? XYZ.Zero;
+                    }
+                    catch { continue; }
+
+                    Connector bestCurveConn = null;
+                    double bestDist = tolFt;
+
+                    foreach (var curve in curves)
+                    {
+                        foreach (Connector c in curve.ConnectorManager.Connectors)
+                        {
+                            if (c == null || c.IsConnected || c.ConnectorType != ConnectorType.End)
+                                continue;
+                            if (c.Domain != eqConn.Domain)
+                                continue;
+                            try
+                            {
+                                double d = c.Origin.DistanceTo(eqOrigin);
+                                if (d <= bestDist)
+                                {
+                                    bestDist = d;
+                                    bestCurveConn = c;
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+
+                    if (bestCurveConn == null)
+                        continue;
+
+                    try
+                    {
+                        XYZ cDir = bestCurveConn.CoordinateSystem?.BasisZ ?? XYZ.Zero;
+                        double dot = Math.Abs(cDir.DotProduct(eqDir));
+                        if (dot >= MepTopologyMatcher.CollinearDotThreshold || eqConn.Domain == Domain.DomainElectrical)
+                        {
+                            bestCurveConn.ConnectTo(eqConn);
+                            connected++;
+                        }
+                        else
+                        {
+                            try
+                            {
+                                doc.Create.NewElbowFitting(bestCurveConn, eqConn);
+                                connected++;
+                            }
+                            catch
+                            {
+                                bestCurveConn.ConnectTo(eqConn);
+                                connected++;
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        warnings?.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["source"] = "mep_equipment_connect",
+                            ["severity"] = "warning",
+                            ["message"] = $"Could not connect MEP curve to equipment {fi.Id.Value}: {ex.Message}"
+                        });
+                    }
+                }
+            }
+
+            return connected;
+        }
+
         // ------------------------------------------------------------------
         // MEP Type / Parameter / Insulation Helpers
         // ------------------------------------------------------------------

@@ -378,7 +378,13 @@ namespace Bimmux.RevitDaemon
                 ["face_based"] = new[] { "Metric Generic Model face based.rft", "Метрическая система, типовая модель на основе грани.rft" },
                 ["wall"] = new[] { "Metric Generic Model wall based.rft", "Метрическая система, типовая модель на основе стены.rft" },
                 ["ceiling"] = new[] { "Metric Generic Model ceiling based.rft", "Метрическая система, типовая модель на основе потолка.rft" },
-                ["adaptive"] = new[] { "Metric Generic Model Adaptive.rft", "Метрическая система, типовая модель адаптивная.rft" },
+                ["adaptive"] = new[]
+                {
+                    "Metric Generic Model Adaptive.rft",
+                    "Generic Model Adaptive.rft",
+                    "Метрическая система, адаптивная типовая модель.rft",
+                    "Метрическая система, типовая модель адаптивная.rft"
+                },
                 ["profile"] = new[] { "Metric Profile.rft", "Метрическая система, профиль.rft" }
             };
 
@@ -433,6 +439,11 @@ namespace Bimmux.RevitDaemon
             {
                 if (CategoryTemplateBaseNames.TryGetValue(normCat, out var catNames))
                     AddNames(catNames);
+            }
+            else if (normHost == "adaptive")
+            {
+                if (HostingTemplateBaseNames.TryGetValue("adaptive", out var adpNames))
+                    AddNames(adpNames);
             }
             else
             {

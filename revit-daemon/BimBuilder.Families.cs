@@ -102,13 +102,19 @@ namespace Bimmux.RevitDaemon
                 return string.Empty;
 
             var subset = new Dictionary<string, object>(StringComparer.Ordinal);
-            foreach (var k in new[] { "key", "name", "category", "hosting", "parameters", "types", "symbols_2d", "parametric", "baked", "resolve", "depends_on" })
+            foreach (var k in new[]
+            {
+                "key", "name", "category", "hosting", "shared", "work_plane_based",
+                "always_vertical", "cut_with_voids_when_loaded", "parameters", "types",
+                "symbols_2d", "parametric", "nested_instances", "connectors", "adaptive",
+                "baked", "resolve", "depends_on"
+            })
             {
                 if (def.TryGetValue(k, out var val) && val != null)
                     subset[k] = val;
             }
-            if (subset.ContainsKey("parametric"))
-                subset["_compiler_version"] = "tier2-v4";
+            if (subset.ContainsKey("parametric") || subset.ContainsKey("nested_instances") || subset.ContainsKey("connectors") || subset.ContainsKey("adaptive"))
+                subset["_compiler_version"] = "tier2-v7";
 
             var canonical = ElementTracker.ComputeHashes(subset, includeAnnotationWriteParams: false);
             return canonical.FullHash;
@@ -213,7 +219,8 @@ namespace Bimmux.RevitDaemon
                 allowBaked = policies.Contains("baked");
             }
 
-            bool hasParametricSpec = HasParametricForms(def);
+            bool hasParametricSpec = HasParametricForms(def) || HasNestedInstances(def) || HasFamilyConnectors(def);
+            bool hasAdaptive = HasAdaptiveSpec(def);
 
             if (allowLibrary)
             {
@@ -227,6 +234,8 @@ namespace Bimmux.RevitDaemon
             {
                 if (hasCachedRfa)
                     return "cached_rfa";
+                if (allowParametric && hasAdaptive)
+                    return "compile_adaptive";
                 if (allowParametric && hasParametricSpec)
                     return "compile_tier2";
                 if (allowBaked)
@@ -282,6 +291,7 @@ namespace Bimmux.RevitDaemon
 
             var famDefs = rawFamList.OfType<Dictionary<string, object>>().ToList();
             string revitVer = b.Doc.Application?.VersionNumber ?? "2024";
+            var compiledRfaPathsByKey = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var def in SortFamilyDefinitionsTopologically(famDefs))
             {
@@ -302,26 +312,70 @@ namespace Bimmux.RevitDaemon
                 bool hasLibraryFile = !string.IsNullOrEmpty(libraryPath) && File.Exists(libraryPath);
                 bool hasCache = File.Exists(cachePath);
 
-                string tier = PlanFamilyResolutionTier(def, existingFam != null && !string.IsNullOrWhiteSpace(targetFamily), hasLibraryFile, hasCache);
-                if (tier == "library_loaded" || tier == "library_file" || tier == "cached_rfa" || tier == "unresolved")
+                // Provenance Guard: never compile/overwrite a native Revit family with an .rvt/mesh-only import
+                Family existingGenerated = FindLoadedFamilyByName(b.Doc, famName);
+                string existingHash = existingGenerated != null ? ElementTracker.TryRead(existingGenerated)?.ContentHash : null;
+                if (ShouldBlockProvenanceOverwrite(def, existingGenerated != null, existingHash, out _))
                     continue;
 
-                // Skip compilation if already loaded in doc with matching content hash
-                Family existingGenerated = FindLoadedFamilyByName(b.Doc, famName);
-                if (existingGenerated != null)
+                if (hasCache)
+                    compiledRfaPathsByKey[key] = cachePath;
+
+                string tier = PlanFamilyResolutionTier(def, existingFam != null && !string.IsNullOrWhiteSpace(targetFamily), hasLibraryFile, hasCache);
+                if (tier == "library_loaded" || tier == "library_file" || tier == "cached_rfa" || tier == "unresolved")
                 {
-                    var trackedFam = ElementTracker.TryRead(existingGenerated);
-                    if (trackedFam != null && string.Equals(trackedFam.ContentHash, defHash, StringComparison.OrdinalIgnoreCase))
-                        continue;
+                    if (hasLibraryFile && !compiledRfaPathsByKey.ContainsKey(key))
+                        compiledRfaPathsByKey[key] = libraryPath;
+                    continue;
                 }
+
+                // Skip compilation if already loaded in doc with matching content hash (unless needed as nested child on disk)
+                if (existingGenerated != null && DoesTrackedFamilyHashMatch(existingHash, defHash) && hasCache)
+                    continue;
 
                 try
                 {
-                    if (tier == "compile_tier2")
+                    if (tier == "compile_adaptive")
                     {
-                        var rfa = CompileTier2FamilyRfa(b, def, famName, category, hosting, cachePath, out var tier2Report);
+                        var rfa = CompileAdaptiveFamilyRfa(b, def, famName, cachePath, out var adpReport);
                         if (!string.IsNullOrEmpty(rfa) && File.Exists(rfa))
                         {
+                            compiledRfaPathsByKey[key] = rfa;
+                            precompiled[key] = new PrecompiledFamilyInfo
+                            {
+                                CachePath = rfa,
+                                ResolvedTier = "tier2_adaptive",
+                                Action = "compiled_adaptive",
+                                Tier2Report = adpReport
+                            };
+                        }
+                        else
+                        {
+                            string failReason = JsonCodec.GetString(adpReport, "reason", "unknown");
+                            b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["source"] = "tier2_adaptive",
+                                ["severity"] = "warning",
+                                ["sync_key"] = key,
+                                ["message"] = $"Adaptive compilation failed for '{famName}' ({failReason}); falling back to Tier-3 baked .rfa."
+                            });
+                            var fbRfa = CompileTier3FamilyRfa(b, def, famName, category, hosting, cachePath);
+                            if (!string.IsNullOrEmpty(fbRfa)) compiledRfaPathsByKey[key] = fbRfa;
+                            precompiled[key] = new PrecompiledFamilyInfo
+                            {
+                                CachePath = fbRfa,
+                                ResolvedTier = "tier3_fallback_from_adaptive",
+                                Action = "compiled_tier3_fallback",
+                                Tier2Report = adpReport
+                            };
+                        }
+                    }
+                    else if (tier == "compile_tier2")
+                    {
+                        var rfa = CompileTier2FamilyRfa(b, def, famName, category, hosting, cachePath, out var tier2Report, compiledRfaPathsByKey);
+                        if (!string.IsNullOrEmpty(rfa) && File.Exists(rfa))
+                        {
+                            compiledRfaPathsByKey[key] = rfa;
                             precompiled[key] = new PrecompiledFamilyInfo
                             {
                                 CachePath = rfa,
@@ -341,6 +395,7 @@ namespace Bimmux.RevitDaemon
                                 ["message"] = $"Tier-2 parametric compilation/flex failed for '{famName}' ({failReason}); falling back to Tier-3 baked .rfa."
                             });
                             var fbRfa = CompileTier3FamilyRfa(b, def, famName, category, hosting, cachePath);
+                            if (!string.IsNullOrEmpty(fbRfa)) compiledRfaPathsByKey[key] = fbRfa;
                             precompiled[key] = new PrecompiledFamilyInfo
                             {
                                 CachePath = fbRfa,
@@ -353,6 +408,7 @@ namespace Bimmux.RevitDaemon
                     else if (tier == "compile_tier3")
                     {
                         var rfa = CompileTier3FamilyRfa(b, def, famName, category, hosting, cachePath);
+                        if (!string.IsNullOrEmpty(rfa)) compiledRfaPathsByKey[key] = rfa;
                         precompiled[key] = new PrecompiledFamilyInfo
                         {
                             CachePath = rfa,
@@ -726,12 +782,37 @@ namespace Bimmux.RevitDaemon
                     }
                 }
 
-                // TIER 2 / TIER 3: Parameterized native .rfa (ExtensibleStorage hash no-op -> rfa-cache -> Tier 2 compile + flex gate -> Tier 3 fallback)
+                // TIER 2 / TIER 3: Parameterized native .rfa (Provenance Guard -> ExtensibleStorage hash no-op -> rfa-cache -> Tier 2/Adaptive -> Tier 3 fallback)
                 Family existingGenerated = FindLoadedFamilyByName(b.Doc, famName);
                 if (existingGenerated != null)
                 {
                     var trackedFam = ElementTracker.TryRead(existingGenerated);
-                    if (trackedFam != null && string.Equals(trackedFam.ContentHash, defHash, StringComparison.OrdinalIgnoreCase))
+                    string storedHash = trackedFam?.ContentHash;
+
+                    // Provenance Guard: never allow .rvt-imported / mesh-only Form::mesh to overwrite native parametric .rfa!
+                    if (ShouldBlockProvenanceOverwrite(def, existingFamilyLoaded: true, storedHash, out string provReason))
+                    {
+                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["source"] = "provenance_guard",
+                            ["severity"] = "warning",
+                            ["code"] = "PROVENANCE_GUARD_PRESERVED",
+                            ["sync_key"] = key,
+                            ["message"] = $"{provReason} Preserving loaded native Revit family '{existingGenerated.Name}'."
+                        });
+                        b.RegisterFamilySymbols(existingGenerated);
+                        RegisterFamilyTypesByDef(b, key, existingGenerated, def);
+                        return new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["key"] = key,
+                            ["family_name"] = existingGenerated.Name,
+                            ["tier"] = "provenance_guard_preserved",
+                            ["action"] = "preserved_native_rfa",
+                            ["hash"] = defHash
+                        };
+                    }
+
+                    if (trackedFam != null && DoesTrackedFamilyHashMatch(storedHash, defHash))
                     {
                         b.RegisterFamilySymbols(existingGenerated);
                         RegisterFamilyTypesByDef(b, key, existingGenerated, def);
@@ -739,7 +820,7 @@ namespace Bimmux.RevitDaemon
                         {
                             ["key"] = key,
                             ["family_name"] = existingGenerated.Name,
-                            ["tier"] = HasParametricForms(def) ? "tier2_cached_doc" : "tier3_cached_doc",
+                            ["tier"] = HasAdaptiveSpec(def) ? "tier2_adaptive_cached_doc" : (HasParametricForms(def) ? "tier2_cached_doc" : "tier3_cached_doc"),
                             ["action"] = "noop",
                             ["hash"] = defHash
                         };
@@ -842,7 +923,11 @@ namespace Bimmux.RevitDaemon
                 // parameters (Type Comments, Fire Rating, Keynote, Cost); now selectively sync IR-owned type params.
                 SyncIrOwnedTypeParametersOnLoadedFamily(b, activeFamily, def, key);
 
-                ElementTracker.Write(activeFamily, "family_def:" + key, sourceId, defHash);
+                // Tag hash with tier prefix so Provenance Guard distinguishes native/tier2 parametric vs tier3 baked
+                string hashPrefix = (resolvedTier != null && resolvedTier.StartsWith("tier3", StringComparison.OrdinalIgnoreCase))
+                    ? "tier3:"
+                    : "tier2:";
+                ElementTracker.Write(activeFamily, "family_def:" + key, sourceId, hashPrefix + defHash);
                 b.RegisterFamilySymbols(activeFamily);
                 RegisterFamilyTypesByDef(b, key, activeFamily, def);
 
@@ -1047,6 +1132,78 @@ namespace Bimmux.RevitDaemon
             return null;
         }
 
+        /// <summary>
+        /// Opens a family template from a unique temporary copy of <paramref name="rftPath"/> so Revit 2026's
+        /// internal ISL/PostLoadDocument cache never collides across sequential compilations of the same .rft.
+        /// </summary>
+        private static Document OpenFreshFamilyDocument(
+            Autodesk.Revit.ApplicationServices.Application app,
+            string rftPath,
+            out string tempRftCopy)
+        {
+            tempRftCopy = null;
+            string openPath = rftPath;
+            try
+            {
+                string tmpDir = Path.Combine(Path.GetTempPath(), "bimmux_rft_" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(tmpDir);
+                tempRftCopy = Path.Combine(tmpDir, Path.GetFileName(rftPath));
+                File.Copy(rftPath, tempRftCopy, overwrite: true);
+                openPath = tempRftCopy;
+            }
+            catch
+            {
+                tempRftCopy = null;
+                openPath = rftPath;
+            }
+            return app.NewFamilyDocument(openPath);
+        }
+
+        /// <summary>
+        /// Closes a temporary family document safely on Revit 2024-2026.
+        /// In Revit 2026.4, closing a modified unsaved NewFamilyDocument without SaveAs before opening the next
+        /// template can trigger PostLoadDocument/UndoMgr 0xc0000005; flushing dirty discarded docs to a throwaway
+        /// temp .rfa before Close(false) prevents that crash path cleanly.
+        /// </summary>
+        private static void CloseFamilyDocumentSafe(Document famDoc, bool didSaveAs, string tempRftCopy)
+        {
+            string discardRfa = null;
+            try
+            {
+                if (famDoc != null && famDoc.IsValidObject)
+                {
+                    if (!didSaveAs && famDoc.IsModified)
+                    {
+                        try
+                        {
+                            discardRfa = Path.Combine(Path.GetTempPath(), "bimmux_discard_" + Guid.NewGuid().ToString("N") + ".rfa");
+                            famDoc.SaveAs(discardRfa, new SaveAsOptions { OverwriteExistingFile = true });
+                        }
+                        catch { }
+                    }
+                    famDoc.Close(false);
+                }
+            }
+            catch { }
+            finally
+            {
+                if (!string.IsNullOrEmpty(discardRfa))
+                {
+                    try { File.Delete(discardRfa); } catch { }
+                }
+                if (!string.IsNullOrEmpty(tempRftCopy))
+                {
+                    try
+                    {
+                        string dir = Path.GetDirectoryName(tempRftCopy);
+                        if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                            Directory.Delete(dir, recursive: true);
+                    }
+                    catch { }
+                }
+            }
+        }
+
         private static string CompileTier3FamilyRfa(
             BimBuildContext b,
             Dictionary<string, object> def,
@@ -1083,7 +1240,8 @@ namespace Bimmux.RevitDaemon
                 catch { }
             }
 
-            var famDoc = b.Doc.Application.NewFamilyDocument(rftPath);
+            var famDoc = OpenFreshFamilyDocument(b.Doc.Application, rftPath, out string tempRftCopy);
+            bool didSaveAs = false;
             try
             {
                 using (var ftx = new Transaction(famDoc, "bimmux: compile Tier 3 family " + famName))
@@ -1110,6 +1268,8 @@ namespace Bimmux.RevitDaemon
                         }
                         catch { }
                     }
+
+                    ApplyFamilyOptionsFlags(famDoc, def, hosting);
 
                     // 1. Bind Family Parameters (Shared Parameter GUIDs via safe try/finally SPF + local FamilyManager params)
                     var famMgr = famDoc.FamilyManager;
@@ -1185,17 +1345,21 @@ namespace Bimmux.RevitDaemon
                     // 4. Emit Tier-3 FreeFormElement Solids (shared or per-type visibility switched)
                     EmitTier3BakedGeometry(b, famDoc, famMgr, def, createdTypes, has2DSymbols, key);
 
+                    // 5. Emit MEP Connectors on Tier-3 families if declared
+                    CompileFamilyConnectors(b, famDoc, def, key, famName, new List<string>(), new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase));
+
                     ftx.Commit();
                     if (famPrep.CapturedWarnings.Count > 0)
                         b.Warnings.AddRange(famPrep.CapturedWarnings);
                 }
 
                 famDoc.SaveAs(cachePath, new SaveAsOptions { OverwriteExistingFile = true });
+                didSaveAs = true;
                 return cachePath;
             }
             finally
             {
-                try { famDoc.Close(false); } catch { }
+                CloseFamilyDocumentSafe(famDoc, didSaveAs, tempRftCopy);
             }
         }
 
@@ -1227,6 +1391,9 @@ namespace Bimmux.RevitDaemon
                 string pName = JsonCodec.GetString(pd, "name")?.Trim();
                 if (string.IsNullOrEmpty(pName) || map.ContainsKey(pName))
                     continue;
+                string rawSpec = (JsonCodec.GetString(pd, "spec", "length") ?? "length").Trim().ToLowerInvariant();
+                if (rawSpec == "family_type" || rawSpec == "familytype")
+                    continue; // Bound separately via Category overload in BindFamilyTypeParameters
 
                 bool isInstance = string.Equals(JsonCodec.GetString(pd, "scope", "type"), "instance", StringComparison.OrdinalIgnoreCase);
                 ForgeTypeId spec = MapSpecTypeId(JsonCodec.GetString(pd, "spec", "length"));
