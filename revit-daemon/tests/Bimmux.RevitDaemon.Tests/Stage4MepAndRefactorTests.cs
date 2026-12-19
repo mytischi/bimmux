@@ -449,10 +449,11 @@ namespace Bimmux.RevitDaemon.Tests
         [InlineData("0.1", true)]
         [InlineData("0.2", true)]
         [InlineData(" 0.2 ", true)]
-        [InlineData("0.3", false)]
+        [InlineData("0.3", true)]
+        [InlineData("0.4", false)]
         [InlineData("", false)]
         [InlineData(null, false)]
-        public void SyncEngine_IsSupportedSchemaVersion_AcceptsV01AndV02Only(string version, bool expected)
+        public void SyncEngine_IsSupportedSchemaVersion_AcceptsV01ThroughV03(string version, bool expected)
         {
             Assert.Equal(expected, SyncEngine.IsSupportedSchemaVersion(version));
         }

@@ -18,7 +18,8 @@ namespace Bimmux.RevitDaemon
         private static readonly HashSet<string> SupportedSchemaVersions = new HashSet<string>(StringComparer.Ordinal)
         {
             "0.1",
-            "0.2"
+            "0.2",
+            "0.3"
         };
 
         private static readonly HashSet<string> MepKinds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -195,6 +196,57 @@ namespace Bimmux.RevitDaemon
             var conduitTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(ConduitType)).Cast<ConduitType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
             var famSymbols = new FilteredElementCollector(doc).OfClass(typeof(FamilySymbol)).Cast<FamilySymbol>().ToList();
 
+            // IR v0.3 Pass-0 awareness: count pending system_types[] and family_definitions[] as available in Plan
+            if (ir.TryGetValue("system_types", out var sysPlanObj) && sysPlanObj is IList<object> sysPlanList)
+            {
+                foreach (var st in sysPlanList.OfType<Dictionary<string, object>>())
+                {
+                    var stKind = (JsonCodec.GetString(st, "kind", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
+                    var stName = JsonCodec.GetString(st, "name")?.Trim();
+                    if (string.IsNullOrEmpty(stName)) continue;
+                    if (stKind == "wall") wallTypes.Add(stName);
+                    else if (stKind == "floor") floorTypes.Add(stName);
+                    else if (stKind == "ceiling") ceilingTypes.Add(stName);
+                    else if (stKind == "roof") roofTypes.Add(stName);
+                }
+            }
+
+            var familyPlan = new List<object>();
+            var pendingFamilyRefs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (ir.TryGetValue("family_definitions", out var famPlanObj) && famPlanObj is IList<object> famPlanList)
+            {
+                var loadedFamNames = new HashSet<string>(
+                    new FilteredElementCollector(doc).OfClass(typeof(Family)).Cast<Family>().Select(f => f.Name),
+                    StringComparer.OrdinalIgnoreCase);
+                string revitVer = doc?.Application?.VersionNumber ?? "2024";
+                foreach (var fd in BimBuilder.SortFamilyDefinitionsTopologically(famPlanList.OfType<Dictionary<string, object>>().ToList()))
+                {
+                    var fk = JsonCodec.GetString(fd, "key", string.Empty)?.Trim() ?? string.Empty;
+                    var fn = JsonCodec.GetString(fd, "name")?.Trim() ?? fk;
+                    if (!string.IsNullOrEmpty(fk)) pendingFamilyRefs.Add(fk);
+                    if (!string.IsNullOrEmpty(fn))
+                    {
+                        pendingFamilies.Add(fn);
+                        pendingFamilies.Add(BimBuilder.SanitizeFamilyName(fn));
+                    }
+                    var resolve = JsonCodec.GetObject(fd, "resolve");
+                    var tf = JsonCodec.GetString(resolve, "target_family");
+                    var lp = JsonCodec.GetString(resolve, "library_path");
+                    string defHash = BimBuilder.ComputeFamilyDefinitionHash(fd);
+                    string cachePath = BimBuilder.ResolveRfaCachePath(revitVer, defHash);
+                    bool loaded = !string.IsNullOrWhiteSpace(tf) && loadedFamNames.Contains(tf.Trim());
+                    bool hasLib = !string.IsNullOrWhiteSpace(lp) && System.IO.File.Exists(Environment.ExpandEnvironmentVariables(lp.Trim()));
+                    bool hasCache = System.IO.File.Exists(cachePath);
+                    familyPlan.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["key"] = fk,
+                        ["name"] = fn,
+                        ["tier"] = BimBuilder.PlanFamilyResolutionTier(fd, loaded, hasLib, hasCache),
+                        ["hash"] = defHash
+                    });
+                }
+            }
+
             var changes = new List<object>();
             var missingTypes = new List<object>();
             var missingLevels = new List<string>();
@@ -238,9 +290,14 @@ namespace Bimmux.RevitDaemon
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "conduit_type", ["requested"] = reqType });
                 else if ((kind == "column" || kind == "beam" || kind == "family_instance" || kind == "mep_equipment") && !string.IsNullOrEmpty(reqType))
                 {
-                    bool found = famSymbols.Any(s =>
-                        string.Equals(s.Name, reqType, StringComparison.OrdinalIgnoreCase) &&
-                        (string.IsNullOrEmpty(reqFamily) || string.Equals(s.FamilyName, reqFamily, StringComparison.OrdinalIgnoreCase)));
+                    var reqFamRef = JsonCodec.GetString(el, "family_ref");
+                    bool found = !string.IsNullOrEmpty(reqFamRef) && pendingFamilyRefs.Contains(reqFamRef);
+                    if (!found)
+                    {
+                        found = famSymbols.Any(s =>
+                            string.Equals(s.Name, reqType, StringComparison.OrdinalIgnoreCase) &&
+                            (string.IsNullOrEmpty(reqFamily) || string.Equals(s.FamilyName, reqFamily, StringComparison.OrdinalIgnoreCase)));
+                    }
                     if (!found && !string.IsNullOrEmpty(reqFamily) && pendingFamilies.Contains(reqFamily))
                         found = true;
                     if (!found)
@@ -330,7 +387,7 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
-            return new Dictionary<string, object>(StringComparer.Ordinal)
+            var planRes = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 ["document"] = doc.Title ?? string.Empty,
                 ["source_id"] = sourceId,
@@ -350,6 +407,9 @@ namespace Bimmux.RevitDaemon
                 ["warnings"] = planWarnings,
                 ["changes"] = changes
             };
+            if (familyPlan.Count > 0)
+                planRes["family_plan"] = familyPlan;
+            return planRes;
         }
 
         public static Dictionary<string, object> Apply(
@@ -377,10 +437,18 @@ namespace Bimmux.RevitDaemon
             int mepFittingsCreated = 0;
             int created = 0, updated = 0, recreated = 0, skipped = 0, deleted = 0, failed = 0;
 
+            var pass0Summary = new Dictionary<string, object>(StringComparer.Ordinal);
+
             using (var txContext = new BatchTransactionContext(doc, "bimmux apply (" + sourceId + ")", warnings))
             {
                 var buildCtx = new BimBuildContext(doc, ctx, fallbackTypes, baseDir, tracked, warnings, txContext);
                 txContext.Start();
+
+                // IR v0.3 Pass 0: materials -> system_types (CompoundStructure) -> family_definitions (Tier 1 / Tier 3)
+                if (ir.ContainsKey("materials") || ir.ContainsKey("system_types") || ir.ContainsKey("family_definitions"))
+                {
+                    pass0Summary = BimBuilder.ApplyPass0Definitions(buildCtx, ir, sourceId);
+                }
 
                 foreach (var el in elements)
                 {
@@ -566,7 +634,7 @@ namespace Bimmux.RevitDaemon
                 txContext.Complete();
             }
 
-            return new Dictionary<string, object>(StringComparer.Ordinal)
+            var applyRes = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 ["document"] = doc.Title ?? string.Empty,
                 ["source_id"] = sourceId,
@@ -583,6 +651,9 @@ namespace Bimmux.RevitDaemon
                 },
                 ["results"] = results
             };
+            if (pass0Summary.Count > 0)
+                applyRes["pass0"] = pass0Summary;
+            return applyRes;
         }
 
         public static Dictionary<string, object> Pull(Document doc, Dictionary<string, object> paramObj)

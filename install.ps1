@@ -324,6 +324,18 @@ try {
         }
     }
 
+    # 5b. Auto-install BIMCraft PyAddin if BIMCraft profile is present
+    $bcAppData = Join-Path $env:APPDATA 'BIMCraft'
+    $bcSrcAddin = Join-Path $AppDir 'adapters\bimcraft\pyaddin\Sync to Revit (bimmux).py'
+    if ((Test-Path $bcAppData) -and (Test-Path $bcSrcAddin)) {
+        $bcScripts = Join-Path $bcAppData 'pyaddins\scripts'
+        New-Item -ItemType Directory -Force -Path $bcScripts | Out-Null
+        Copy-Item -Force $bcSrcAddin (Join-Path $bcScripts 'Sync to Revit (bimmux).py')
+        $legacyBcAddin = Join-Path $bcScripts 'Sync to Revit (bimpipe).py'
+        if (Test-Path $legacyBcAddin) { Remove-Item -Force $legacyBcAddin -ErrorAction SilentlyContinue }
+        Write-Host "      BIMCraft PyAddin -> $bcScripts\Sync to Revit (bimmux).py"
+    }
+
     # 6. Install Python CLI shims & optional venv for adapters/filters/UI/MCP
     if (-not $SkipPython) {
         Write-Host '[5/6] Configuring Python adapters, filters, UI & MCP shims...' -ForegroundColor Yellow
@@ -353,6 +365,7 @@ try {
                 @{ Name = 'bimmux-rhino';      Rel = 'adapters\rhino\bimmux_rhino.py' },
                 @{ Name = 'bimmux-blender';    Rel = 'adapters\blender\bimmux_blender.py' },
                 @{ Name = 'bimmux-sketchup';   Rel = 'adapters\sketchup\bimmux_sketchup.py' },
+                @{ Name = 'bimmux-bimcraft';   Rel = 'adapters\bimcraft\bimmux_bimcraft.py' },
                 @{ Name = 'bimmux-import';     Rel = 'adapters\mesh\bimmux_import.py' },
                 @{ Name = 'bimmux-struct';     Rel = 'filters\bimmux_struct.py' },
                 @{ Name = 'bimmux-insolation'; Rel = 'filters\bimmux_insolation.py' },

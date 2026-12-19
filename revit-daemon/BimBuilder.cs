@@ -175,6 +175,7 @@ namespace Bimmux.RevitDaemon
         public Dictionary<string, Level> LevelsByName { get; } = new Dictionary<string, Level>(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, Level> LevelsBySyncKey { get; } = new Dictionary<string, Level>(StringComparer.Ordinal);
         public Dictionary<string, Element> ElementsBySyncKey { get; } = new Dictionary<string, Element>(StringComparer.Ordinal);
+        public Dictionary<string, FamilySymbol> ResolvedFamilySymbols { get; } = new Dictionary<string, FamilySymbol>(StringComparer.OrdinalIgnoreCase);
 
         public List<WallType> WallTypes { get; }
         public List<FloorType> FloorTypes { get; }

@@ -264,12 +264,27 @@ namespace Bimmux.RevitDaemon
         private static BimApplyItemResult UpsertFamilyInstance(BimBuildContext b, Dictionary<string, object> el, TrackRecord existing)
         {
             var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
-            var symbol = ResolveFamilySymbol(
-                b,
-                JsonCodec.GetString(el, "family_name"),
-                JsonCodec.GetString(el, "type_name"),
-                null,
-                syncKey);
+            FamilySymbol symbol = null;
+            string famRef = JsonCodec.GetString(el, "family_ref");
+            string typeRef = JsonCodec.GetString(el, "type_ref") ?? JsonCodec.GetString(el, "type_name");
+            if (!string.IsNullOrWhiteSpace(famRef))
+            {
+                if (!string.IsNullOrWhiteSpace(typeRef))
+                    b.ResolvedFamilySymbols.TryGetValue(MakeFamilySymbolLookupKey(famRef, typeRef), out symbol);
+                if (symbol == null)
+                    b.ResolvedFamilySymbols.TryGetValue(MakeFamilySymbolLookupKey(famRef, null), out symbol);
+                if (symbol != null && !symbol.IsValidObject)
+                    symbol = null;
+            }
+            if (symbol == null)
+            {
+                symbol = ResolveFamilySymbol(
+                    b,
+                    JsonCodec.GetString(el, "family_name"),
+                    JsonCodec.GetString(el, "type_name"),
+                    null,
+                    syncKey);
+            }
 
             if (!symbol.IsActive)
             {
@@ -357,6 +372,13 @@ namespace Bimmux.RevitDaemon
                         }
                     }
 
+                    if (el.TryGetValue("sill_height", out var sillUpdObj) && sillUpdObj != null)
+                    {
+                        var sillP = existingInst.get_Parameter(BuiltInParameter.INSTANCE_SILL_HEIGHT_PARAM);
+                        if (sillP != null && !sillP.IsReadOnly)
+                            sillP.Set(b.Ctx.ToFeet(Convert.ToDouble(sillUpdObj)));
+                    }
+
                     if (desiredFacing != null || desiredHand != null)
                         b.Doc.Regenerate();
                     ApplyFacingAndHand(existingInst, desiredFacing, desiredHand);
@@ -386,6 +408,13 @@ namespace Bimmux.RevitDaemon
             {
                 var axis = Line.CreateBound(loc, loc + XYZ.BasisZ);
                 ElementTransformUtils.RotateElement(b.Doc, created.Id, axis, rotDeg * Math.PI / 180.0);
+            }
+
+            if (el.TryGetValue("sill_height", out var sillNewObj) && sillNewObj != null)
+            {
+                var sillP = created.get_Parameter(BuiltInParameter.INSTANCE_SILL_HEIGHT_PARAM);
+                if (sillP != null && !sillP.IsReadOnly)
+                    sillP.Set(b.Ctx.ToFeet(Convert.ToDouble(sillNewObj)));
             }
 
             if (desiredFacing != null || desiredHand != null)

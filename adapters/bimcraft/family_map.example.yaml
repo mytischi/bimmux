@@ -1,0 +1,48 @@
+# Studio Tier 1 Family Mapping for `bimmux bimcraft read --map family_map.yaml`
+#
+# Generate a starter map automatically from your Revit family library CSV:
+#   bimmux bimcraft init-map --csv D:\02_BIM\Revit\Families\_index\families.csv --out family_map.yaml --revit-ver 2026
+#
+# Resolution order per BIMCraft family:
+#   1. Exact match in `families:` (case-insensitive)
+#   2. Category fallback in `categories:` (door, window, furniture, plumbing, lighting, outlet, equipment)
+#   3. Policy cascade: ["library", "baked"] -> Tier 1 ADSK/studio .rfa (if loaded/found) -> Tier 3 parameterized .rfa
+
+map_version: "0.1"
+library_root: "D:\\02_BIM\\Revit\\Families"
+revit_version: "2026"
+
+families:
+  "Single Door":
+    map_id: "door.single.adsk"
+    target_family: "ADSK_Дверь_Однопольная"
+    library_path: "2026/NWDS/Двери/NWDS_Дверь ПК.rfa"
+    policy: ["library", "baked"]
+    param_map:
+      Width: "Ширина"
+      Height: "Высота"
+
+  "Casement Window":
+    map_id: "window.1sash.studio"
+    target_family: "Window_1Sash"
+    library_path: "2026/EN/Windows/Window_1Sash.rfa"
+    policy: ["library", "baked"]
+    param_map:
+      Width: "Width"
+      Height: "Height"
+
+categories:
+  door:
+    policy: ["library", "baked"]
+    param_map:
+      Width: "Ширина"
+      Height: "Высота"
+  window:
+    policy: ["library", "baked"]
+    param_map:
+      Width: "Ширина"
+      Height: "Высота"
+  furniture:
+    policy: ["library", "baked"]
+  plumbing:
+    policy: ["library", "baked"]

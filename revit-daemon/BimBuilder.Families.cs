@@ -1,0 +1,1379 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using Autodesk.Revit.DB;
+
+namespace Bimmux.RevitDaemon
+{
+    /// <summary>
+    /// IR v0.3 Pass-0 engine (ARC-65):
+    /// - Reusable Materials &amp; Compound System Family Types (Wall/Floor/Roof/Ceiling CompoundStructure)
+    /// - Decoupled Loadable Family Definitions with Tier 1 (Library / ADSK Catalog Bind + Type Duplicate)
+    ///   and Tier 3 (Category- &amp; Hosting-correct parameterized .rfa with Shared Parameter GUIDs,
+    ///   FreeFormElement solids, 2D GOST SymbolicCurves, and %LOCALAPPDATA%\bimmux\rfa-cache).
+    /// Pure-managed helpers avoid RevitAPI types so they execute directly in headless xUnit tests.
+    /// </summary>
+    internal static partial class BimBuilder
+    {
+        // ------------------------------------------------------------------
+        // Pure-managed helpers (unit-tested headlessly without RevitAPI.dll)
+        // ------------------------------------------------------------------
+
+        internal static List<Dictionary<string, object>> SortFamilyDefinitionsTopologically(
+            List<Dictionary<string, object>> defs)
+        {
+            if (defs == null || defs.Count <= 1)
+                return defs != null ? new List<Dictionary<string, object>>(defs) : new List<Dictionary<string, object>>();
+
+            int n = defs.Count;
+            var keyToIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < n; i++)
+            {
+                var k = JsonCodec.GetString(defs[i], "key", string.Empty)?.Trim();
+                if (!string.IsNullOrEmpty(k) && !keyToIndex.ContainsKey(k))
+                    keyToIndex[k] = i;
+            }
+
+            var adj = new List<int>[n];
+            var inDegree = new int[n];
+            for (int i = 0; i < n; i++)
+                adj[i] = new List<int>();
+
+            for (int i = 0; i < n; i++)
+            {
+                if (defs[i] != null && defs[i].TryGetValue("depends_on", out var dObj) && dObj is IList<object> dList)
+                {
+                    foreach (var item in dList)
+                    {
+                        var depKey = Convert.ToString(item)?.Trim();
+                        if (!string.IsNullOrEmpty(depKey) && keyToIndex.TryGetValue(depKey, out int depIdx) && depIdx != i)
+                        {
+                            if (!adj[depIdx].Contains(i))
+                            {
+                                adj[depIdx].Add(i);
+                                inDegree[i]++;
+                            }
+                        }
+                    }
+                }
+            }
+
+            var ready = new SortedSet<int>();
+            for (int i = 0; i < n; i++)
+            {
+                if (inDegree[i] == 0)
+                    ready.Add(i);
+            }
+
+            var ordered = new List<Dictionary<string, object>>(n);
+            var emitted = new bool[n];
+            while (ready.Count > 0)
+            {
+                int idx = ready.Min;
+                ready.Remove(idx);
+                emitted[idx] = true;
+                ordered.Add(defs[idx]);
+                foreach (int next in adj[idx])
+                {
+                    inDegree[next]--;
+                    if (inDegree[next] == 0)
+                        ready.Add(next);
+                }
+            }
+
+            if (ordered.Count < n)
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    if (!emitted[i])
+                        ordered.Add(defs[i]);
+                }
+            }
+
+            return ordered;
+        }
+
+        internal static string ComputeFamilyDefinitionHash(Dictionary<string, object> def)
+        {
+            if (def == null)
+                return string.Empty;
+
+            var subset = new Dictionary<string, object>(StringComparer.Ordinal);
+            foreach (var k in new[] { "key", "name", "category", "hosting", "parameters", "types", "symbols_2d", "baked", "resolve", "depends_on" })
+            {
+                if (def.TryGetValue(k, out var val) && val != null)
+                    subset[k] = val;
+            }
+
+            var canonical = ElementTracker.ComputeHashes(subset, includeAnnotationWriteParams: false);
+            return canonical.FullHash;
+        }
+
+        internal static string ResolveRfaCachePath(string revitVersion, string defHash, string cacheRootOverride = null)
+        {
+            string ver = string.IsNullOrWhiteSpace(revitVersion) ? "2024" : revitVersion.Trim();
+            string shortHash = string.IsNullOrWhiteSpace(defHash)
+                ? "default"
+                : (defHash.Length > 24 ? defHash.Substring(0, 24) : defHash);
+
+            string root = !string.IsNullOrWhiteSpace(cacheRootOverride)
+                ? cacheRootOverride.Trim()
+                : Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "bimmux",
+                    "rfa-cache");
+
+            return Path.Combine(root, ver, shortHash + ".rfa");
+        }
+
+        internal static string MapLayerFunctionName(string bimcraftFn, bool isExteriorSide)
+        {
+            string fn = (bimcraftFn ?? string.Empty).Trim().ToLowerInvariant();
+            switch (fn)
+            {
+                case "structure":
+                    return "Structure";
+                case "substrate":
+                    return "Substrate";
+                case "thermal":
+                case "thermalair":
+                case "insulation":
+                    return "ThermalAir";
+                case "membrane":
+                    return "Membrane";
+                case "finish1":
+                    return "Finish1";
+                case "finish2":
+                    return "Finish2";
+                case "finish":
+                    return isExteriorSide ? "Finish1" : "Finish2";
+                default:
+                    return "Structure";
+            }
+        }
+
+        /// <summary>
+        /// Maps BIMCraft's layer list (ordered exterior->interior / top->bottom) into Revit
+        /// CompoundStructure exterior/interior shell counts based on the first-to-last core/structure span.
+        /// </summary>
+        internal static void ComputeCompoundShellCounts(
+            IReadOnlyList<Dictionary<string, object>> layers,
+            out int exteriorShellCount,
+            out int interiorShellCount)
+        {
+            exteriorShellCount = 0;
+            interiorShellCount = 0;
+            if (layers == null || layers.Count <= 1)
+                return;
+
+            int firstCore = -1;
+            int lastCore = -1;
+            for (int i = 0; i < layers.Count; i++)
+            {
+                var l = layers[i];
+                bool explicitCore = JsonCodec.GetBool(l, "is_core", false);
+                bool hasExplicitCore = l != null && l.ContainsKey("is_core");
+                string fn = (JsonCodec.GetString(l, "function", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
+                bool isCore = hasExplicitCore ? explicitCore : (fn == "structure");
+                if (isCore)
+                {
+                    if (firstCore < 0) firstCore = i;
+                    lastCore = i;
+                }
+            }
+
+            if (firstCore < 0)
+                return; // Keep all layers inside core when no structural/core layer was marked
+
+            exteriorShellCount = firstCore;
+            interiorShellCount = layers.Count - 1 - lastCore;
+        }
+
+        internal static string PlanFamilyResolutionTier(
+            Dictionary<string, object> def,
+            bool loadedInDoc,
+            bool libraryFileExists,
+            bool hasCachedRfa)
+        {
+            var resolve = JsonCodec.GetObject(def, "resolve");
+            bool allowLibrary = true;
+            bool allowBaked = true;
+
+            if (resolve != null && resolve.TryGetValue("policy", out var pObj) && pObj is IList<object> pList && pList.Count > 0)
+            {
+                var policies = new HashSet<string>(pList.Select(x => (Convert.ToString(x) ?? string.Empty).Trim().ToLowerInvariant()));
+                allowLibrary = policies.Contains("library");
+                allowBaked = policies.Contains("baked") || policies.Contains("parametric");
+            }
+
+            if (allowLibrary)
+            {
+                if (loadedInDoc)
+                    return "library_loaded";
+                if (libraryFileExists)
+                    return "library_file";
+            }
+
+            if (allowBaked)
+            {
+                if (hasCachedRfa)
+                    return "cached_rfa";
+                return "compile_tier3";
+            }
+
+            return "unresolved";
+        }
+
+        internal static string MakeFamilySymbolLookupKey(string familyRef, string typeRef)
+        {
+            string f = (familyRef ?? string.Empty).Trim();
+            string t = (typeRef ?? string.Empty).Trim();
+            return string.IsNullOrEmpty(t) ? f : $"{f}|{t}";
+        }
+
+        // ------------------------------------------------------------------
+        // Live Revit Pass 0a: Materials & Compound System Family Types
+        // ------------------------------------------------------------------
+
+        internal static Dictionary<string, object> ApplyPass0Definitions(
+            BimBuildContext b,
+            Dictionary<string, object> ir,
+            string sourceId)
+        {
+            int matsCreated = 0;
+            int sysTypesCreated = 0;
+            var familyResults = new List<object>();
+
+            // 1. Materials
+            if (ir.TryGetValue("materials", out var matsObj) && matsObj is IList<object> matsList)
+            {
+                foreach (var item in matsList)
+                {
+                    if (item is Dictionary<string, object> matDef)
+                    {
+                        if (EnsureProjectMaterial(b, matDef))
+                            matsCreated++;
+                    }
+                }
+            }
+
+            // 2. Compound System Family Types (WallType, FloorType, RoofType, CeilingType)
+            if (ir.TryGetValue("system_types", out var sysObj) && sysObj is IList<object> sysList)
+            {
+                foreach (var item in sysList)
+                {
+                    if (item is Dictionary<string, object> sysDef)
+                    {
+                        if (EnsureSystemFamilyType(b, sysDef))
+                            sysTypesCreated++;
+                    }
+                }
+            }
+
+            // 3. Decoupled Loadable Family Definitions (post-order DAG)
+            if (ir.TryGetValue("family_definitions", out var famObj) && famObj is IList<object> rawFamList)
+            {
+                var famDefs = rawFamList.OfType<Dictionary<string, object>>().ToList();
+                foreach (var famDef in SortFamilyDefinitionsTopologically(famDefs))
+                {
+                    familyResults.Add(ApplyFamilyDefinition(b, famDef, sourceId));
+                }
+            }
+
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["materials_created"] = matsCreated,
+                ["system_types_created"] = sysTypesCreated,
+                ["families"] = familyResults
+            };
+        }
+
+        private static bool EnsureProjectMaterial(BimBuildContext b, Dictionary<string, object> matDef)
+        {
+            string name = JsonCodec.GetString(matDef, "name")?.Trim();
+            if (string.IsNullOrEmpty(name))
+                return false;
+
+            if (b.MaterialsByName.ContainsKey(name))
+                return false;
+
+            try
+            {
+                var matId = Material.Create(b.Doc, name);
+                if (matId != null && matId != ElementId.InvalidElementId && b.Doc.GetElement(matId) is Material mat)
+                {
+                    if (matDef.TryGetValue("color_rgb", out var rgbObj) && rgbObj is IList<object> rgb && rgb.Count == 3)
+                    {
+                        try
+                        {
+                            mat.Color = new Color(
+                                Convert.ToByte(rgb[0]),
+                                Convert.ToByte(rgb[1]),
+                                Convert.ToByte(rgb[2]));
+                        }
+                        catch { }
+                    }
+
+                    if (matDef.TryGetValue("transparency", out var trObj) && trObj != null)
+                    {
+                        try
+                        {
+                            int tr = Math.Max(0, Math.Min(100, Convert.ToInt32(trObj)));
+                            mat.Transparency = tr;
+                        }
+                        catch { }
+                    }
+
+                    b.MaterialsByName[name] = mat;
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "pass0_materials",
+                    ["severity"] = "warning",
+                    ["message"] = $"Failed creating material '{name}': {ex.Message}"
+                });
+            }
+
+            return false;
+        }
+
+        private static bool EnsureSystemFamilyType(BimBuildContext b, Dictionary<string, object> sysDef)
+        {
+            string kind = (JsonCodec.GetString(sysDef, "kind", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
+            string name = JsonCodec.GetString(sysDef, "name")?.Trim();
+            if (string.IsNullOrEmpty(kind) || string.IsNullOrEmpty(name))
+                return false;
+
+            HostObjAttributes baseType = null;
+            if (kind == "wall")
+            {
+                if (b.WallTypes.Any(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase)))
+                    return false;
+                baseType = b.WallTypes.FirstOrDefault(t => t.Kind == WallKind.Basic);
+            }
+            else if (kind == "floor")
+            {
+                if (b.FloorTypes.Any(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase)))
+                    return false;
+                baseType = b.FloorTypes.FirstOrDefault(t => t.GetCompoundStructure() != null);
+            }
+            else if (kind == "roof")
+            {
+                if (b.RoofTypes.Any(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase)))
+                    return false;
+                baseType = b.RoofTypes.FirstOrDefault(t => t.GetCompoundStructure() != null);
+            }
+            else if (kind == "ceiling")
+            {
+                if (b.CeilingTypes.Any(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase)))
+                    return false;
+                baseType = b.CeilingTypes.FirstOrDefault(t => t.GetCompoundStructure() != null);
+            }
+            else
+            {
+                return false;
+            }
+
+            if (baseType == null)
+            {
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "pass0_system_types",
+                    ["severity"] = "warning",
+                    ["message"] = $"No compound base {kind} type found in template to duplicate '{name}'."
+                });
+                return false;
+            }
+
+            try
+            {
+                var dupElem = baseType.Duplicate(name) as HostObjAttributes;
+                if (dupElem == null)
+                    return false;
+
+                var layersList = new List<Dictionary<string, object>>();
+                if (sysDef.TryGetValue("layers", out var lObj) && lObj is IList<object> rawLayers)
+                {
+                    foreach (var item in rawLayers)
+                    {
+                        if (item is Dictionary<string, object> ld)
+                            layersList.Add(ld);
+                    }
+                }
+
+                if (layersList.Count > 0)
+                {
+                    ApplyCompoundStructureLayers(b, dupElem, layersList, name);
+                }
+                else if (sysDef.TryGetValue("thickness_mm", out var thObj) && thObj != null)
+                {
+                    double thMm = Convert.ToDouble(thObj);
+                    if (thMm > 0.1)
+                    {
+                        ApplyCompoundStructureLayers(b, dupElem, new List<Dictionary<string, object>>
+                        {
+                            new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["function"] = "structure",
+                                ["thickness_mm"] = thMm,
+                                ["is_core"] = true
+                            }
+                        }, name);
+                    }
+                }
+
+                if (dupElem is WallType wt) b.WallTypes.Add(wt);
+                else if (dupElem is FloorType ft) b.FloorTypes.Add(ft);
+                else if (dupElem is RoofType rt) b.RoofTypes.Add(rt);
+                else if (dupElem is CeilingType ct) b.CeilingTypes.Add(ct);
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "pass0_system_types",
+                    ["severity"] = "warning",
+                    ["message"] = $"Failed creating {kind} system type '{name}': {ex.Message}"
+                });
+                return false;
+            }
+        }
+
+        private static void ApplyCompoundStructureLayers(
+            BimBuildContext b,
+            HostObjAttributes hostType,
+            List<Dictionary<string, object>> layersList,
+            string typeName)
+        {
+            var cs = hostType.GetCompoundStructure();
+            if (cs == null)
+                return;
+
+            ComputeCompoundShellCounts(layersList, out int extShell, out int intShell);
+
+            var revitLayers = new List<CompoundStructureLayer>(layersList.Count);
+            int variableIdx = -1;
+
+            for (int i = 0; i < layersList.Count; i++)
+            {
+                var l = layersList[i];
+                bool isExteriorSide = i < extShell;
+                string fnName = MapLayerFunctionName(JsonCodec.GetString(l, "function", "structure"), isExteriorSide);
+                var fnEnum = MaterialFunctionAssignment.Structure;
+                if (fnName == "Substrate") fnEnum = MaterialFunctionAssignment.Substrate;
+                else if (fnName == "ThermalAir") fnEnum = MaterialFunctionAssignment.Insulation;
+                else if (fnName == "Membrane") fnEnum = MaterialFunctionAssignment.Membrane;
+                else if (fnName == "Finish1") fnEnum = MaterialFunctionAssignment.Finish1;
+                else if (fnName == "Finish2") fnEnum = MaterialFunctionAssignment.Finish2;
+
+                double thickMm = GetDouble(l, "thickness_mm", 0.0);
+                double widthFt = fnEnum == MaterialFunctionAssignment.Membrane
+                    ? 0.0
+                    : Math.Max(thickMm / 304.8, 0.001 / 304.8);
+
+                string matName = JsonCodec.GetString(l, "material");
+                ElementId matId = ElementId.InvalidElementId;
+                if (!string.IsNullOrWhiteSpace(matName) && b.MaterialsByName.TryGetValue(matName.Trim(), out var foundMat))
+                    matId = foundMat.Id;
+
+                revitLayers.Add(new CompoundStructureLayer(widthFt, fnEnum, matId));
+
+                if (JsonCodec.GetBool(l, "variable", false) && variableIdx < 0)
+                    variableIdx = i;
+            }
+
+            cs.SetLayers(revitLayers);
+            if (extShell > 0)
+                cs.SetNumberOfShellLayers(ShellLayerType.Exterior, extShell);
+            if (intShell > 0)
+                cs.SetNumberOfShellLayers(ShellLayerType.Interior, intShell);
+            if (variableIdx >= 0 && !(hostType is WallType))
+            {
+                try { cs.VariableLayerIndex = variableIdx; } catch { }
+            }
+
+            if (cs.IsValid(b.Doc, out var errMap, out _))
+            {
+                hostType.SetCompoundStructure(cs);
+            }
+            else
+            {
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "pass0_system_types",
+                    ["severity"] = "warning",
+                    ["message"] = $"CompoundStructure validation failed for '{typeName}' ({errMap?.Count ?? 0} issues); keeping base layers."
+                });
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Live Revit Pass 0b: Family Definitions (Tier 1 Library + Tier 3 .rfa)
+        // ------------------------------------------------------------------
+
+        private static Dictionary<string, object> ApplyFamilyDefinition(
+            BimBuildContext b,
+            Dictionary<string, object> def,
+            string sourceId)
+        {
+            string key = JsonCodec.GetString(def, "key", string.Empty) ?? string.Empty;
+            string rawName = JsonCodec.GetString(def, "name") ?? key;
+            string famName = SanitizeFamilyName(rawName);
+            string category = JsonCodec.GetString(def, "category", "OST_GenericModel") ?? "OST_GenericModel";
+            string hosting = JsonCodec.GetString(def, "hosting", "level") ?? "level";
+            bool overwriteTypeParams = JsonCodec.GetBool(def, "overwrite_type_params", false);
+            var resolve = JsonCodec.GetObject(def, "resolve");
+            string targetFamily = JsonCodec.GetString(resolve, "target_family");
+            string libraryPath = ResolveLibraryFilePath(JsonCodec.GetString(resolve, "library_path"), b.BaseDir);
+
+            string defHash = ComputeFamilyDefinitionHash(def);
+            string revitVer = b.Doc?.Application?.VersionNumber ?? "2024";
+            string cachePath = ResolveRfaCachePath(revitVer, defHash);
+
+            string lookupFamName = !string.IsNullOrWhiteSpace(targetFamily) ? targetFamily.Trim() : famName;
+            Family existingFam = FindLoadedFamilyByName(b.Doc, lookupFamName);
+            bool hasLibraryFile = !string.IsNullOrEmpty(libraryPath) && File.Exists(libraryPath);
+            bool hasCache = File.Exists(cachePath);
+
+            string tier = PlanFamilyResolutionTier(def, existingFam != null && !string.IsNullOrWhiteSpace(targetFamily), hasLibraryFile, hasCache);
+
+            try
+            {
+                Family activeFamily = null;
+                string action = "noop";
+
+                // TIER 1: Library / ADSK Catalog Bind (already loaded in project OR load .rfa from disk)
+                if (tier == "library_loaded" || tier == "library_file")
+                {
+                    activeFamily = existingFam;
+                    if (activeFamily == null && hasLibraryFile)
+                    {
+                        b.Doc.LoadFamily(libraryPath, new BimmuxFamilyLoadOptions(overwriteTypeParams), out activeFamily);
+                        if (activeFamily == null)
+                            activeFamily = FindLoadedFamilyByName(b.Doc, Path.GetFileNameWithoutExtension(libraryPath));
+                        action = "loaded_library";
+                    }
+                    else
+                    {
+                        action = "bound_library";
+                    }
+
+                    if (activeFamily != null)
+                    {
+                        b.RegisterFamilySymbols(activeFamily);
+                        EnsureLibraryFamilyTypesAndRegister(b, key, activeFamily, def, resolve, overwriteTypeParams);
+                        return new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["key"] = key,
+                            ["family_name"] = activeFamily.Name,
+                            ["tier"] = "tier1_library",
+                            ["action"] = action,
+                            ["hash"] = defHash
+                        };
+                    }
+                }
+
+                // TIER 3: Parameterized native .rfa (ExtensibleStorage hash no-op -> rfa-cache -> compile)
+                Family existingGenerated = FindLoadedFamilyByName(b.Doc, famName);
+                if (existingGenerated != null)
+                {
+                    var trackedFam = ElementTracker.TryRead(existingGenerated);
+                    if (trackedFam != null && string.Equals(trackedFam.ContentHash, defHash, StringComparison.OrdinalIgnoreCase))
+                    {
+                        b.RegisterFamilySymbols(existingGenerated);
+                        RegisterFamilyTypesByDef(b, key, existingGenerated, def);
+                        return new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["key"] = key,
+                            ["family_name"] = existingGenerated.Name,
+                            ["tier"] = "tier3_cached_doc",
+                            ["action"] = "noop",
+                            ["hash"] = defHash
+                        };
+                    }
+                }
+
+                string rfaToLoad = null;
+                if (hasCache)
+                {
+                    rfaToLoad = cachePath;
+                    action = "loaded_cache";
+                }
+                else
+                {
+                    rfaToLoad = CompileTier3FamilyRfa(b, def, famName, category, hosting, cachePath);
+                    action = "compiled_tier3";
+                }
+
+                if (string.IsNullOrEmpty(rfaToLoad) || !File.Exists(rfaToLoad))
+                {
+                    return new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["key"] = key,
+                        ["family_name"] = famName,
+                        ["tier"] = "failed",
+                        ["action"] = "failed",
+                        ["message"] = $"No metric .rft template found for category '{category}' / hosting '{hosting}'."
+                    };
+                }
+
+                // Load with sanitized family name by copying cache entry to temp <famName>.rfa so Revit uses famName
+                string loadTempDir = Path.Combine(Path.GetTempPath(), "bimmux_load_" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(loadTempDir);
+                string namedRfaPath = Path.Combine(loadTempDir, famName + ".rfa");
+                try
+                {
+                    File.Copy(rfaToLoad, namedRfaPath, overwrite: true);
+                    b.Doc.LoadFamily(namedRfaPath, new BimmuxFamilyLoadOptions(overwriteTypeParams), out activeFamily);
+                }
+                finally
+                {
+                    try { Directory.Delete(loadTempDir, recursive: true); } catch { }
+                }
+
+                if (activeFamily == null)
+                    activeFamily = FindLoadedFamilyByName(b.Doc, famName);
+
+                if (activeFamily == null)
+                    throw new InvalidOperationException($"Revit failed loading compiled family '{famName}'.");
+
+                ElementTracker.Write(activeFamily, "family_def:" + key, sourceId, defHash);
+                b.RegisterFamilySymbols(activeFamily);
+                RegisterFamilyTypesByDef(b, key, activeFamily, def);
+
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["key"] = key,
+                    ["family_name"] = activeFamily.Name,
+                    ["tier"] = action == "loaded_cache" ? "tier3_cached_disk" : "tier3_baked",
+                    ["action"] = action,
+                    ["hash"] = defHash
+                };
+            }
+            catch (Exception ex)
+            {
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "pass0_families",
+                    ["severity"] = "error",
+                    ["sync_key"] = key,
+                    ["message"] = $"Failed syncing family_definition '{key}': {ex.Message}"
+                });
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["key"] = key,
+                    ["family_name"] = famName,
+                    ["tier"] = "error",
+                    ["action"] = "failed",
+                    ["error"] = ex.Message
+                };
+            }
+        }
+
+        private static Family FindLoadedFamilyByName(Document doc, string name)
+        {
+            if (doc == null || string.IsNullOrWhiteSpace(name))
+                return null;
+            return new FilteredElementCollector(doc)
+                .OfClass(typeof(Family))
+                .Cast<Family>()
+                .FirstOrDefault(f => string.Equals(f.Name, name.Trim(), StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static string ResolveLibraryFilePath(string rawPath, string baseDir)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath))
+                return null;
+            string trimmed = Environment.ExpandEnvironmentVariables(rawPath.Trim());
+            if (Path.IsPathRooted(trimmed))
+                return trimmed;
+            if (!string.IsNullOrWhiteSpace(baseDir))
+                return Path.GetFullPath(Path.Combine(baseDir, trimmed));
+            return trimmed;
+        }
+
+        private static void EnsureLibraryFamilyTypesAndRegister(
+            BimBuildContext b,
+            string defKey,
+            Family family,
+            Dictionary<string, object> def,
+            Dictionary<string, object> resolve,
+            bool overwriteTypeParams)
+        {
+            var symbols = family.GetFamilySymbolIds()
+                .Select(id => b.Doc.GetElement(id) as FamilySymbol)
+                .Where(s => s != null && s.IsValidObject)
+                .ToList();
+            if (symbols.Count == 0)
+                return;
+
+            string defaultTargetType = JsonCodec.GetString(resolve, "target_type");
+            FamilySymbol baseSym = !string.IsNullOrWhiteSpace(defaultTargetType)
+                ? (symbols.FirstOrDefault(s => string.Equals(s.Name, defaultTargetType.Trim(), StringComparison.OrdinalIgnoreCase)) ?? symbols[0])
+                : symbols[0];
+
+            b.ResolvedFamilySymbols[MakeFamilySymbolLookupKey(defKey, null)] = baseSym;
+
+            var paramMap = JsonCodec.GetObject(resolve, "param_map");
+            if (!def.TryGetValue("types", out var tObj) || !(tObj is IList<object> typesList))
+                return;
+
+            foreach (var item in typesList)
+            {
+                if (!(item is Dictionary<string, object> tDef))
+                    continue;
+
+                string typeName = JsonCodec.GetString(tDef, "name")?.Trim();
+                string typeKey = JsonCodec.GetString(tDef, "key")?.Trim() ?? typeName;
+                if (string.IsNullOrEmpty(typeName))
+                    continue;
+
+                var sym = symbols.FirstOrDefault(s => string.Equals(s.Name, typeName, StringComparison.OrdinalIgnoreCase));
+                bool duplicated = false;
+                if (sym == null)
+                {
+                    try
+                    {
+                        sym = baseSym.Duplicate(typeName) as FamilySymbol;
+                        if (sym != null)
+                        {
+                            symbols.Add(sym);
+                            b.FamilySymbols.Add(sym);
+                            duplicated = true;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["source"] = "tier1_library",
+                            ["severity"] = "warning",
+                            ["sync_key"] = defKey,
+                            ["message"] = $"Failed duplicating library type '{family.Name}:{typeName}': {ex.Message}"
+                        });
+                        sym = baseSym;
+                    }
+                }
+
+                if (sym != null && (duplicated || overwriteTypeParams))
+                {
+                    var vals = JsonCodec.GetObject(tDef, "values");
+                    if (vals != null)
+                    {
+                        foreach (var kv in vals)
+                        {
+                            string targetParamName = kv.Key;
+                            if (paramMap != null && paramMap.TryGetValue(kv.Key, out var mapped) && mapped != null)
+                                targetParamName = Convert.ToString(mapped);
+                            TrySetParameter(b, sym, targetParamName, kv.Value, $"{defKey}:{typeKey}");
+                        }
+                    }
+                }
+
+                if (sym != null)
+                {
+                    b.ResolvedFamilySymbols[MakeFamilySymbolLookupKey(defKey, typeKey)] = sym;
+                    b.ResolvedFamilySymbols[MakeFamilySymbolLookupKey(defKey, typeName)] = sym;
+                }
+            }
+        }
+
+        private static void RegisterFamilyTypesByDef(
+            BimBuildContext b,
+            string defKey,
+            Family family,
+            Dictionary<string, object> def)
+        {
+            var symbols = family.GetFamilySymbolIds()
+                .Select(id => b.Doc.GetElement(id) as FamilySymbol)
+                .Where(s => s != null && s.IsValidObject)
+                .ToList();
+            if (symbols.Count == 0)
+                return;
+
+            b.ResolvedFamilySymbols[MakeFamilySymbolLookupKey(defKey, null)] = symbols[0];
+            foreach (var sym in symbols)
+                b.ResolvedFamilySymbols[MakeFamilySymbolLookupKey(defKey, sym.Name)] = sym;
+
+            if (def.TryGetValue("types", out var tObj) && tObj is IList<object> typesList)
+            {
+                foreach (var item in typesList)
+                {
+                    if (!(item is Dictionary<string, object> tDef)) continue;
+                    string tName = JsonCodec.GetString(tDef, "name")?.Trim();
+                    string tKey = JsonCodec.GetString(tDef, "key")?.Trim();
+                    var sym = symbols.FirstOrDefault(s => string.Equals(s.Name, tName, StringComparison.OrdinalIgnoreCase)) ?? symbols[0];
+                    if (!string.IsNullOrEmpty(tKey))
+                        b.ResolvedFamilySymbols[MakeFamilySymbolLookupKey(defKey, tKey)] = sym;
+                }
+            }
+        }
+
+        private static string ResolveFamilyTemplatePathForDef(BimBuildContext b, Dictionary<string, object> def, string category, string hosting)
+        {
+            string custom = JsonCodec.GetString(def, "template_path", string.Empty);
+            if (!string.IsNullOrWhiteSpace(custom) && custom.EndsWith(".rft", StringComparison.OrdinalIgnoreCase) && File.Exists(custom))
+                return Path.GetFullPath(custom);
+
+            string revitVer = b.Doc?.Application?.VersionNumber ?? "2024";
+            string envOverride = Environment.GetEnvironmentVariable("BIMMUX_FAMILY_TEMPLATES_DIR");
+            string appPath = null;
+            try { appPath = b.Doc?.Application?.FamilyTemplatePath; } catch { }
+            string commonData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+
+            var candidates = FindFamilyTemplateCandidatesForCategory(category, hosting, revitVer, appPath, envOverride, commonData);
+            foreach (var c in candidates)
+            {
+                if (File.Exists(c))
+                    return c;
+            }
+
+            // Last-resort generic fallback only for non-wall-opening categories
+            if (!category.Equals("OST_Doors", StringComparison.OrdinalIgnoreCase) &&
+                !category.Equals("OST_Windows", StringComparison.OrdinalIgnoreCase) &&
+                !hosting.Equals("wall_opening", StringComparison.OrdinalIgnoreCase))
+            {
+                return ResolveFamilyTemplatePath(custom, b.Doc);
+            }
+
+            return null;
+        }
+
+        private static string CompileTier3FamilyRfa(
+            BimBuildContext b,
+            Dictionary<string, object> def,
+            string famName,
+            string category,
+            string hosting,
+            string cachePath)
+        {
+            string key = JsonCodec.GetString(def, "key", famName) ?? famName;
+            string rftPath = ResolveFamilyTemplatePathForDef(b, def, category, hosting);
+            if (string.IsNullOrEmpty(rftPath) || !File.Exists(rftPath))
+                return null;
+
+            string cacheDir = Path.GetDirectoryName(cachePath);
+            if (!string.IsNullOrEmpty(cacheDir))
+                Directory.CreateDirectory(cacheDir);
+
+            // Scan SharedParameterElements in host document once to preserve exact studio/AGR GUIDs
+            var docSharedGuids = new Dictionary<Guid, string>();
+            var docSharedNames = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase);
+            foreach (SharedParameterElement spe in new FilteredElementCollector(b.Doc).OfClass(typeof(SharedParameterElement)))
+            {
+                try
+                {
+                    var guid = spe.GuidValue;
+                    var pName = spe.GetDefinition()?.Name;
+                    if (guid != Guid.Empty && !string.IsNullOrWhiteSpace(pName))
+                    {
+                        docSharedGuids[guid] = pName;
+                        if (!docSharedNames.ContainsKey(pName))
+                            docSharedNames[pName] = guid;
+                    }
+                }
+                catch { }
+            }
+
+            var famDoc = b.Doc.Application.NewFamilyDocument(rftPath);
+            try
+            {
+                using (var ftx = new Transaction(famDoc, "bimmux: compile Tier 3 family " + famName))
+                {
+                    var famPrep = new BimmuxFailuresPreprocessor(autoResolveErrors: false);
+                    var famOpts = ftx.GetFailureHandlingOptions();
+                    famOpts.SetFailuresPreprocessor(famPrep);
+                    famOpts.SetClearAfterRollback(true);
+                    ftx.SetFailureHandlingOptions(famOpts);
+
+                    ftx.Start();
+
+                    // Set category only if template isn't already dedicated (never recategorize Generic Model to Door/Window)
+                    if (Enum.TryParse<BuiltInCategory>(category, true, out var bic) &&
+                        bic != BuiltInCategory.OST_GenericModel &&
+                        bic != BuiltInCategory.OST_Doors &&
+                        bic != BuiltInCategory.OST_Windows)
+                    {
+                        try
+                        {
+                            var targetCat = famDoc.Settings.Categories.get_Item(bic);
+                            if (targetCat != null && famDoc.OwnerFamily != null && famDoc.OwnerFamily.FamilyCategory?.Id != targetCat.Id)
+                                famDoc.OwnerFamily.FamilyCategory = targetCat;
+                        }
+                        catch { }
+                    }
+
+                    // 1. Bind Family Parameters (Shared Parameter GUIDs via safe try/finally SPF + local FamilyManager params)
+                    var famMgr = famDoc.FamilyManager;
+                    var paramDefs = new List<Dictionary<string, object>>();
+                    if (def.TryGetValue("parameters", out var pObj) && pObj is IList<object> pList)
+                        paramDefs.AddRange(pList.OfType<Dictionary<string, object>>());
+
+                    var addedParams = BindFamilyParametersSafe(b, famDoc, famMgr, paramDefs, docSharedNames, key);
+
+                    // 2. Create Types (FamilyManager requires at least one current type before Set())
+                    var typeDefs = new List<Dictionary<string, object>>();
+                    if (def.TryGetValue("types", out var tObj) && tObj is IList<object> tList)
+                        typeDefs.AddRange(tList.OfType<Dictionary<string, object>>());
+
+                    if (typeDefs.Count == 0)
+                    {
+                        typeDefs.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["key"] = famName,
+                            ["name"] = famName,
+                            ["values"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                        });
+                    }
+
+                    var createdTypes = new List<(string TypeKey, string TypeName, FamilyType FamType, Dictionary<string, object> Values)>();
+                    foreach (var td in typeDefs)
+                    {
+                        string tName = JsonCodec.GetString(td, "name")?.Trim();
+                        string tKey = JsonCodec.GetString(td, "key")?.Trim() ?? tName;
+                        if (string.IsNullOrEmpty(tName)) continue;
+
+                        FamilyType ft = null;
+                        foreach (FamilyType existingFt in famMgr.Types)
+                        {
+                            if (string.Equals(existingFt.Name, tName, StringComparison.OrdinalIgnoreCase))
+                            {
+                                ft = existingFt;
+                                break;
+                            }
+                        }
+                        if (ft == null)
+                            ft = famMgr.NewType(tName);
+
+                        famMgr.CurrentType = ft;
+
+                        // Apply defaults first, then per-type overrides
+                        foreach (var pd in paramDefs)
+                        {
+                            string pName = JsonCodec.GetString(pd, "name")?.Trim();
+                            if (!string.IsNullOrEmpty(pName) && pd.TryGetValue("default", out var defVal) && defVal != null &&
+                                addedParams.TryGetValue(pName, out var fp))
+                            {
+                                TrySetFamilyManagerValue(famMgr, fp, defVal, b.Ctx);
+                            }
+                        }
+
+                        var vals = JsonCodec.GetObject(td, "values");
+                        if (vals != null)
+                        {
+                            foreach (var kv in vals)
+                            {
+                                if (addedParams.TryGetValue(kv.Key, out var fp))
+                                    TrySetFamilyManagerValue(famMgr, fp, kv.Value, b.Ctx);
+                            }
+                        }
+
+                        createdTypes.Add((tKey, tName, ft, vals));
+                    }
+
+                    // 3. Emit 2D GOST Symbolic Curves on Ref. Level (if present)
+                    bool has2DSymbols = EmitSymbolicCurves2D(b, famDoc, def, key);
+
+                    // 4. Emit Tier-3 FreeFormElement Solids (shared or per-type visibility switched)
+                    EmitTier3BakedGeometry(b, famDoc, famMgr, def, createdTypes, has2DSymbols, key);
+
+                    ftx.Commit();
+                    if (famPrep.CapturedWarnings.Count > 0)
+                        b.Warnings.AddRange(famPrep.CapturedWarnings);
+                }
+
+                famDoc.SaveAs(cachePath, new SaveAsOptions { OverwriteExistingFile = true });
+                return cachePath;
+            }
+            finally
+            {
+                try { famDoc.Close(false); } catch { }
+            }
+        }
+
+        private static Dictionary<string, FamilyParameter> BindFamilyParametersSafe(
+            BimBuildContext b,
+            Document famDoc,
+            FamilyManager famMgr,
+            List<Dictionary<string, object>> paramDefs,
+            Dictionary<string, Guid> docSharedNames,
+            string defKey)
+        {
+            var map = new Dictionary<string, FamilyParameter>(StringComparer.OrdinalIgnoreCase);
+            foreach (FamilyParameter existing in famMgr.Parameters)
+            {
+                string n = existing?.Definition?.Name;
+                if (!string.IsNullOrEmpty(n) && !map.ContainsKey(n))
+                    map[n] = existing;
+            }
+
+            if (paramDefs == null || paramDefs.Count == 0)
+                return map;
+
+            // Collect parameters needing Shared Parameter ExternalDefinition binding
+            var sharedEntries = new List<(Dictionary<string, object> Def, Guid Guid, string Name, ForgeTypeId Spec, ForgeTypeId Group, bool IsInstance)>();
+            var localEntries = new List<(Dictionary<string, object> Def, string Name, ForgeTypeId Spec, ForgeTypeId Group, bool IsInstance)>();
+
+            foreach (var pd in paramDefs)
+            {
+                string pName = JsonCodec.GetString(pd, "name")?.Trim();
+                if (string.IsNullOrEmpty(pName) || map.ContainsKey(pName))
+                    continue;
+
+                bool isInstance = string.Equals(JsonCodec.GetString(pd, "scope", "type"), "instance", StringComparison.OrdinalIgnoreCase);
+                ForgeTypeId spec = MapSpecTypeId(JsonCodec.GetString(pd, "spec", "length"));
+                ForgeTypeId grp = MapGroupTypeId(JsonCodec.GetString(pd, "group", "dimensions"));
+
+                Guid resolvedGuid = Guid.Empty;
+                var rawGuid = JsonCodec.GetString(pd, "guid");
+                if (!string.IsNullOrWhiteSpace(rawGuid) && Guid.TryParse(rawGuid.Trim(), out var parsedGuid))
+                    resolvedGuid = parsedGuid;
+                else if (docSharedNames.TryGetValue(pName, out var docGuid))
+                    resolvedGuid = docGuid;
+
+                if (resolvedGuid != Guid.Empty)
+                    sharedEntries.Add((pd, resolvedGuid, pName, spec, grp, isInstance));
+                else
+                    localEntries.Add((pd, pName, spec, grp, isInstance));
+            }
+
+            // Bind Shared Parameters using a temporary SPF with ironclad try/finally restoration of Revit.ini SharedParametersFilename
+            if (sharedEntries.Count > 0)
+            {
+                var app = famDoc.Application;
+                string prevSpf = app.SharedParametersFilename;
+                string tempSpf = Path.Combine(Path.GetTempPath(), "bimmux_spf_" + Guid.NewGuid().ToString("N") + ".txt");
+                try
+                {
+                    File.WriteAllText(tempSpf, string.Empty, Encoding.UTF8);
+                    app.SharedParametersFilename = tempSpf;
+                    var defFile = app.OpenSharedParameterFile();
+                    var defGroup = defFile?.Groups.Create("BIMMUX_SHARED");
+                    if (defGroup != null)
+                    {
+                        foreach (var se in sharedEntries)
+                        {
+                            try
+                            {
+                                var opts = new ExternalDefinitionCreationOptions(se.Name, se.Spec)
+                                {
+                                    GUID = se.Guid,
+                                    Visible = true
+                                };
+                                if (defGroup.Definitions.Create(opts) is ExternalDefinition extDef)
+                                {
+                                    var added = famMgr.AddParameter(extDef, se.Group, se.IsInstance);
+                                    if (added != null)
+                                        map[se.Name] = added;
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                {
+                                    ["source"] = "tier3_shared_params",
+                                    ["severity"] = "warning",
+                                    ["sync_key"] = defKey,
+                                    ["message"] = $"Failed binding shared parameter '{se.Name}' ({se.Guid}): {ex.Message}"
+                                });
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    try { app.SharedParametersFilename = prevSpf ?? string.Empty; } catch { }
+                    try { if (File.Exists(tempSpf)) File.Delete(tempSpf); } catch { }
+                }
+            }
+
+            // Bind remaining local family parameters
+            foreach (var le in localEntries)
+            {
+                if (map.ContainsKey(le.Name))
+                    continue;
+                try
+                {
+                    var added = famMgr.AddParameter(le.Name, le.Group, le.Spec, le.IsInstance);
+                    if (added != null)
+                        map[le.Name] = added;
+                }
+                catch { }
+            }
+
+            return map;
+        }
+
+        private static ForgeTypeId MapSpecTypeId(string spec)
+        {
+            switch ((spec ?? string.Empty).Trim().ToLowerInvariant())
+            {
+                case "length": return SpecTypeId.Length;
+                case "area": return SpecTypeId.Area;
+                case "volume": return SpecTypeId.Volume;
+                case "angle": return SpecTypeId.Angle;
+                case "integer":
+                case "int": return SpecTypeId.Int.Integer;
+                case "number":
+                case "real": return SpecTypeId.Number;
+                case "yesno":
+                case "yes_no":
+                case "bool": return SpecTypeId.Boolean.YesNo;
+                case "material": return SpecTypeId.Reference.Material;
+                case "text":
+                case "string": return SpecTypeId.String.Text;
+                default: return SpecTypeId.String.Text;
+            }
+        }
+
+        private static ForgeTypeId MapGroupTypeId(string group)
+        {
+            switch ((group ?? string.Empty).Trim().ToLowerInvariant())
+            {
+                case "dimensions": return GroupTypeId.Geometry;
+                case "materials": return GroupTypeId.Materials;
+                case "identity":
+                case "identity_data": return GroupTypeId.IdentityData;
+                case "constraints": return GroupTypeId.Constraints;
+                case "visibility": return GroupTypeId.Visibility;
+                default: return GroupTypeId.Data;
+            }
+        }
+
+        private static void TrySetFamilyManagerValue(FamilyManager famMgr, FamilyParameter fp, object rawVal, CoordContext ctx)
+        {
+            if (fp == null || rawVal == null || fp.IsReadOnly)
+                return;
+
+            object effective = rawVal;
+            string explicitUnit = null;
+            if (rawVal is Dictionary<string, object> dict && dict.TryGetValue("value", out var inner))
+            {
+                effective = inner;
+                explicitUnit = JsonCodec.GetString(dict, "unit", string.Empty);
+            }
+            if (effective == null)
+                return;
+
+            try
+            {
+                switch (fp.StorageType)
+                {
+                    case StorageType.String:
+                        famMgr.Set(fp, Convert.ToString(effective) ?? string.Empty);
+                        break;
+                    case StorageType.Integer:
+                        famMgr.Set(fp, effective is bool bv ? (bv ? 1 : 0) : Convert.ToInt32(effective));
+                        break;
+                    case StorageType.Double:
+                        double num = Convert.ToDouble(effective);
+                        if (!string.IsNullOrWhiteSpace(explicitUnit))
+                        {
+                            TryConvertUnitToRevitInternal(num, explicitUnit, out num);
+                        }
+                        else
+                        {
+                            ForgeTypeId dt = null;
+                            try { dt = fp.Definition?.GetDataType(); } catch { }
+                            if (dt == SpecTypeId.Length)
+                                num = ctx.ToFeet(num);
+                        }
+                        famMgr.Set(fp, num);
+                        break;
+                }
+            }
+            catch { }
+        }
+
+        private static bool EmitSymbolicCurves2D(
+            BimBuildContext b,
+            Document famDoc,
+            Dictionary<string, object> def,
+            string defKey)
+        {
+            if (!def.TryGetValue("symbols_2d", out var symObj) || !(symObj is IList<object> symList) || symList.Count == 0)
+                return false;
+
+            SketchPlane planSketch = new FilteredElementCollector(famDoc)
+                .OfClass(typeof(SketchPlane))
+                .Cast<SketchPlane>()
+                .FirstOrDefault(sp =>
+                {
+                    try { return Math.Abs(sp.GetPlane().Normal.DotProduct(XYZ.BasisZ)) > 0.99; }
+                    catch { return false; }
+                });
+            if (planSketch == null)
+            {
+                planSketch = SketchPlane.Create(famDoc, Plane.CreateByNormalAndOrigin(XYZ.BasisZ, XYZ.Zero));
+            }
+
+            double shortTol = famDoc.Application.ShortCurveTolerance;
+            int emitted = 0;
+
+            foreach (var item in symList)
+            {
+                if (!(item is Dictionary<string, object> sc)) continue;
+                string kind = (JsonCodec.GetString(sc, "type", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
+                try
+                {
+                    Curve curve = null;
+                    if (kind == "line" &&
+                        sc.TryGetValue("start", out var sObj) && sObj is IList<object> sArr && sArr.Count >= 2 &&
+                        sc.TryGetValue("end", out var eObj) && eObj is IList<object> eArr && eArr.Count >= 2)
+                    {
+                        var p0 = new XYZ(b.Ctx.ToFeet(Convert.ToDouble(sArr[0])), b.Ctx.ToFeet(Convert.ToDouble(sArr[1])), 0.0);
+                        var p1 = new XYZ(b.Ctx.ToFeet(Convert.ToDouble(eArr[0])), b.Ctx.ToFeet(Convert.ToDouble(eArr[1])), 0.0);
+                        if (p0.DistanceTo(p1) > shortTol)
+                            curve = Line.CreateBound(p0, p1);
+                    }
+                    else if (kind == "arc" &&
+                        sc.TryGetValue("center", out var cObj) && cObj is IList<object> cArr && cArr.Count >= 2)
+                    {
+                        double rFt = b.Ctx.ToFeet(GetDouble(sc, "radius", 0.0));
+                        double a0 = GetDouble(sc, "start_deg", 0.0) * Math.PI / 180.0;
+                        double a1 = GetDouble(sc, "end_deg", 90.0) * Math.PI / 180.0;
+                        if (rFt > shortTol && Math.Abs(a1 - a0) > 1e-4)
+                        {
+                            var center = new XYZ(b.Ctx.ToFeet(Convert.ToDouble(cArr[0])), b.Ctx.ToFeet(Convert.ToDouble(cArr[1])), 0.0);
+                            double span = a1 - a0;
+                            if (Math.Abs(span) >= 2.0 * Math.PI - 1e-4) span = Math.PI;
+                            var plane = Plane.CreateByNormalAndOrigin(XYZ.BasisZ, center);
+                            curve = Arc.Create(plane, rFt, a0, a0 + span);
+                        }
+                    }
+
+                    if (curve != null)
+                    {
+                        famDoc.FamilyCreate.NewSymbolicCurve(curve, planSketch);
+                        emitted++;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["source"] = "tier3_symbols_2d",
+                        ["severity"] = "warning",
+                        ["sync_key"] = defKey,
+                        ["message"] = $"Skipped 2D symbolic curve ({kind}): {ex.Message}"
+                    });
+                }
+            }
+
+            return emitted > 0;
+        }
+
+        private static void EmitTier3BakedGeometry(
+            BimBuildContext b,
+            Document famDoc,
+            FamilyManager famMgr,
+            Dictionary<string, object> def,
+            List<(string TypeKey, string TypeName, FamilyType FamType, Dictionary<string, object> Values)> createdTypes,
+            bool has2DSymbols,
+            string defKey)
+        {
+            var bakedMap = JsonCodec.GetObject(def, "baked");
+            if (bakedMap == null || bakedMap.Count == 0)
+                return;
+
+            var localCtx = b.Ctx.CreateLocalZeroOrigin();
+            bool multiVariant = bakedMap.Count > 1 && createdTypes.Count > 1;
+            var variantVisParams = new Dictionary<string, FamilyParameter>(StringComparer.OrdinalIgnoreCase);
+
+            if (multiVariant)
+            {
+                int vi = 0;
+                foreach (var kv in bakedMap)
+                {
+                    vi++;
+                    string visName = "_bp_vis_" + vi;
+                    var visParam = famMgr.AddParameter(visName, GroupTypeId.Visibility, SpecTypeId.Boolean.YesNo, isInstance: false);
+                    variantVisParams[kv.Key] = visParam;
+                }
+
+                foreach (var ct in createdTypes)
+                {
+                    famMgr.CurrentType = ct.FamType;
+                    string activeKey = bakedMap.ContainsKey(ct.TypeKey)
+                        ? ct.TypeKey
+                        : (bakedMap.ContainsKey(ct.TypeName) ? ct.TypeName : (bakedMap.ContainsKey("default") ? "default" : bakedMap.Keys.First()));
+                    foreach (var vkv in variantVisParams)
+                    {
+                        famMgr.Set(vkv.Value, string.Equals(vkv.Key, activeKey, StringComparison.OrdinalIgnoreCase) ? 1 : 0);
+                    }
+                }
+            }
+
+            foreach (var kv in bakedMap)
+            {
+                var payloadList = new List<Dictionary<string, object>>();
+                if (kv.Value is Dictionary<string, object> singleObj)
+                    payloadList.Add(singleObj);
+                else if (kv.Value is IList<object> listObj)
+                    payloadList.AddRange(listObj.OfType<Dictionary<string, object>>());
+
+                foreach (var geomEl in payloadList)
+                {
+                    string matName = JsonCodec.GetString(geomEl, "material");
+                    ElementId famMatId = ResolveOrCreateFamilyMaterial(b, famDoc, matName, defKey);
+                    var geomObjs = GeometryConverter.BuildDirectShapeGeometry(famDoc, geomEl, localCtx, b.BaseDir, b.Warnings, out _, famMatId);
+
+                    foreach (var g in geomObjs)
+                    {
+                        if (g is Solid solid && solid.Volume > 1e-9)
+                        {
+                            var ffe = FreeFormElement.Create(famDoc, solid);
+                            if (ffe != null)
+                            {
+                                if (famMatId != null && famMatId != ElementId.InvalidElementId)
+                                {
+                                    var mp = ffe.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
+                                    if (mp != null && !mp.IsReadOnly)
+                                        mp.Set(famMatId);
+                                }
+
+                                if (has2DSymbols)
+                                {
+                                    try
+                                    {
+                                        var fev = new FamilyElementVisibility(FamilyElementVisibilityType.Model)
+                                        {
+                                            IsShownInPlanRCPCut = false,
+                                            IsShownInFrontBack = true,
+                                            IsShownInLeftRight = true,
+                                            IsShownInCoarse = false,
+                                            IsShownInMedium = true,
+                                            IsShownInFine = true
+                                        };
+                                        ffe.SetVisibility(fev);
+                                    }
+                                    catch { }
+                                }
+
+                                if (multiVariant && variantVisParams.TryGetValue(kv.Key, out var visFp))
+                                {
+                                    try
+                                    {
+                                        var elemVisParam = ffe.get_Parameter(BuiltInParameter.IS_VISIBLE_PARAM);
+                                        if (elemVisParam != null)
+                                            famMgr.AssociateElementParameterToFamilyParameter(elemVisParam, visFp);
+                                    }
+                                    catch { }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

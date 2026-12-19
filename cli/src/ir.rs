@@ -202,11 +202,11 @@ pub fn validate_and_enrich_ir(doc: &mut Value) -> Result<(), CliError> {
     })?;
 
     let ver = obj.get("schema_version").and_then(Value::as_str).unwrap_or("");
-    if ver != "0.1" && ver != "0.2" {
+    if ver != "0.1" && ver != "0.2" && ver != "0.3" {
         return Err(CliError::validation(
             "INVALID_SCHEMA_VERSION",
-            format!("Unsupported or missing schema_version '{}'; expected '0.1' or '0.2'.", ver),
-            "Set top-level \"schema_version\": \"0.1\" or \"0.2\".",
+            format!("Unsupported or missing schema_version '{}'; expected '0.1', '0.2', or '0.3'.", ver),
+            "Set top-level \"schema_version\": \"0.1\", \"0.2\", or \"0.3\".",
             Some(json!({ "path": "$.schema_version", "got": ver })),
         ));
     }

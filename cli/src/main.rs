@@ -1,4 +1,5 @@
 mod bcf;
+mod bimcraft;
 mod clash;
 mod cli_args;
 mod cmd_clash;
@@ -96,6 +97,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
         Commands::Export(e) => cmd_misc::run_export(cli, e, json_mode),
         Commands::Clash(c) => cmd_clash::run_clash(cli, c, json_mode),
         Commands::PackScene(p) => pack_scene::run_pack_scene(p, json_mode),
+        Commands::Bimcraft(b) => bimcraft::run_bimcraft(b, json_mode),
         Commands::Logs {
             tail,
             errors,

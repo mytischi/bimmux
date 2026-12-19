@@ -1,0 +1,169 @@
+"""Unit & integration tests for ARC-65 (BIMCraft -> bimmux IR v0.3 adapter, family_map, PyAddin)."""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import shutil
+import subprocess
+import zipfile
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+SCHEMA_V03_PATH = ROOT / "schema" / "scene-ir.v0.3.json"
+PYADDIN_PATH = ROOT / "adapters" / "bimcraft" / "pyaddin" / "Sync to Revit (bimmux).py"
+WRAPPER_PATH = ROOT / "adapters" / "bimcraft" / "bimmux_bimcraft.py"
+EXAMPLE_MAP_PATH = ROOT / "adapters" / "bimcraft" / "family_map.example.yaml"
+
+
+def _find_bimmux_bin() -> Path | None:
+    env_bin = os.environ.get("BIMMUX_BIN")
+    if env_bin:
+        p = Path(env_bin)
+        return p if p.is_file() else None
+    rel = ROOT / "cli" / "target" / "release" / ("bimmux.exe" if os.name == "nt" else "bimmux")
+    if rel.is_file():
+        return rel
+    which = shutil.which("bimmux")
+    return Path(which) if which else None
+
+
+def test_pyaddin_and_wrapper_parse_and_family_map_valid_yaml():
+    ast.parse(PYADDIN_PATH.read_text(encoding="utf-8"), filename=str(PYADDIN_PATH))
+    ast.parse(WRAPPER_PATH.read_text(encoding="utf-8"), filename=str(WRAPPER_PATH))
+    cfg = yaml.safe_load(EXAMPLE_MAP_PATH.read_text(encoding="utf-8"))
+    assert isinstance(cfg, dict)
+    assert cfg.get("map_version") == "0.1"
+    assert "Single Door" in (cfg.get("families") or {})
+    assert "door" in (cfg.get("categories") or {})
+
+
+def test_schema_v03_is_valid_draft202012():
+    jsonschema = pytest.importorskip("jsonschema")
+    schema = json.loads(SCHEMA_V03_PATH.read_text(encoding="utf-8"))
+    jsonschema.Draft202012Validator.check_schema(schema)
+    assert "0.3" in schema["properties"]["schema_version"]["enum"]
+    assert "family_definitions" in schema["properties"]
+    assert "system_types" in schema["properties"]
+    assert "materials" in schema["properties"]
+
+
+def test_bimmux_bimcraft_read_zip_and_init_map_validate_against_ir_v03(tmp_path: Path):
+    exe = _find_bimmux_bin()
+    if exe is None:
+        pytest.skip("bimmux Rust binary not available in this environment")
+    jsonschema = pytest.importorskip("jsonschema")
+
+    # 1. Seed family_map.yaml from a synthetic families.csv via `bimmux bimcraft init-map`
+    csv_file = tmp_path / "families.csv"
+    csv_file.write_text(
+        "id,lib,rev,status,path,file,title,category,revit_ver\n"
+        "DR-001,NWDS,v1.0,stamped,2026/NWDS/Двери/NWDS_Door.rfa,NWDS_Door.rfa,NWDS_Door,Двери,2026\n"
+        "WN-001,EN,v1.0,stamped,2026/EN/Windows/Window_1Sash.rfa,Window_1Sash.rfa,Window_1Sash,Окна,2026\n",
+        encoding="utf-8",
+    )
+    map_out = tmp_path / "family_map.yaml"
+    r_init = subprocess.run(
+        [str(exe), "bimcraft", "init-map", "--csv", str(csv_file), "--out", str(map_out), "--revit-ver", "2026", "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    init_meta = json.loads(r_init.stdout.strip())
+    assert init_meta["ok"] is True
+    assert init_meta["categories_mapped"] == 2
+    assert map_out.is_file()
+
+    # 2. Build a ZIP-compressed .bimc (matching BIMCraft's PK\x03\x04 project.json format)
+    project = {
+        "uid": 987654321,
+        "materials": {"Concrete": {"color": [180, 180, 180], "density": 2400.0}},
+        "types": {
+            "wall": {
+                "Ext 250": {
+                    "thickness": 250.0,
+                    "layers": [
+                        {"function": "finish", "material": "m-conc", "thickness": 50.0},
+                        {"function": "structure", "material": "m-conc", "thickness": 200.0},
+                    ],
+                }
+            }
+        },
+        "library": {
+            "1": {"kind": "material", "name": "Concrete", "guid": "m-conc"},
+            "2": {"kind": "type:wall", "name": "Ext 250", "guid": "wt-250"},
+            "3": {"kind": "family", "name": "Single Door", "guid": "f-door"},
+            "4": {"kind": "family-type", "name": "Single Door: 900 x 2100", "guid": "ft-door-900"},
+        },
+        "families": {
+            "Single Door": {
+                "category": "door",
+                "parameters": [
+                    {"name": "Width", "kind": "length", "value": 900.0},
+                    {"name": "Height", "kind": "length", "value": 2100.0},
+                    {"name": "Frame Width", "kind": "length", "value": 50.0},
+                ],
+                "types": {"900 x 2100": {"Width": 900.0, "Height": 2100.0}},
+                "symbols": [
+                    {
+                        "line": [["-Width / 2 + Frame Width", "0"], ["-Width / 2 + Frame Width", "Width - 2 * Frame Width"]],
+                        "subcategory": "Opening",
+                    }
+                ],
+            }
+        },
+        "elements": {
+            "100000": {"guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0},
+            "100001": {
+                "guid": "wall-1",
+                "category": "wall",
+                "type": "wt-250",
+                "level": "lvl-1",
+                "start": [0.0, 0.0],
+                "end": [5000.0, 0.0],
+                "height": 3000.0,
+            },
+            "100002": {
+                "guid": "door-1",
+                "category": "door",
+                "family": "f-door",
+                "type": "ft-door-900",
+                "host": "wall-1",
+                "offset": 2500.0,
+                "sill": 0.0,
+                "mark": "Д-1",
+            },
+        },
+    }
+    bimc_zip = tmp_path / "test_project.bimc"
+    with zipfile.ZipFile(bimc_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("project.json", json.dumps(project))
+
+    ir_out = tmp_path / "model.ir.json"
+    r_read = subprocess.run(
+        [str(exe), "bimcraft", "read", str(bimc_zip), "--map", str(map_out), "--out", str(ir_out), "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    read_meta = json.loads(r_read.stdout.strip())
+    assert read_meta["ok"] is True
+    assert read_meta["elements"] == 3
+    assert read_meta["family_definitions"] == 1
+    assert read_meta["system_types"] == 1
+
+    ir_doc = json.loads(ir_out.read_text(encoding="utf-8"))
+    schema = json.loads(SCHEMA_V03_PATH.read_text(encoding="utf-8"))
+    validator = jsonschema.Draft202012Validator(schema)
+    errs = list(validator.iter_errors(ir_doc))
+    assert not errs, f"IR v0.3 schema errors: {[e.message for e in errs]}"
+
+    fdef = ir_doc["family_definitions"][0]
+    assert fdef["resolve"]["target_family"] == "NWDS_Door"
+    assert "NWDS_Door.rfa" in fdef["resolve"]["library_path"]

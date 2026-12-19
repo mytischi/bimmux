@@ -189,6 +189,9 @@ pub enum Commands {
         interval_ms: u64,
     },
 
+    /// Read BIMCraft .bimc projects into Scene/BIM IR v0.3 or seed a studio family_map.yaml
+    Bimcraft(BimcraftArgs),
+
     /// Check for or install bimmux updates from GitHub Releases (or a local release ZIP)
     Update(update::UpdateArgs),
 }
@@ -559,6 +562,64 @@ pub struct PackSceneArgs {
     pub force_rebase: bool,
 }
 
+#[derive(Args)]
+pub struct BimcraftArgs {
+    #[command(subcommand)]
+    pub action: BimcraftAction,
+}
+
+#[derive(Subcommand)]
+pub enum BimcraftAction {
+    /// Convert a BIMCraft .bimc project (ZIP or JSON) into Scene/BIM IR v0.3
+    Read {
+        /// Path to input .bimc (or .bimcraft) project file
+        file: PathBuf,
+
+        /// Optional studio family_map.yaml / .json for Tier 1 ADSK/library family binding
+        #[arg(long)]
+        map: Option<PathBuf>,
+
+        /// Output coordinate origin: internal (default) or project_base
+        #[arg(long, default_value = "internal")]
+        origin: String,
+
+        /// Optional comma-separated BIMCraft element IDs to export (e.g. from selection)
+        #[arg(long)]
+        only_ids: Option<String>,
+
+        /// Emit streaming NDJSON instead of a single JSON document
+        #[arg(long)]
+        ndjson: bool,
+
+        /// Include unplaced/unused BIMCraft families in family_definitions[]
+        #[arg(long)]
+        include_unused_families: bool,
+
+        /// Optional output file path (defaults to stdout)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+
+    /// Seed a starter Tier 1 family_map.yaml from a studio Revit families.csv index
+    InitMap {
+        /// Path to studio families.csv (columns: id, path, title, category, revit_ver)
+        #[arg(long)]
+        csv: PathBuf,
+
+        /// Destination family_map.yaml path
+        #[arg(short, long)]
+        out: PathBuf,
+
+        /// Target Revit version column filter in families.csv (e.g. 2024, 2026)
+        #[arg(long, default_value = "2026")]
+        revit_ver: String,
+
+        /// Optional library root directory (defaults to parent of _index/ folder)
+        #[arg(long)]
+        library_root: Option<String>,
+    },
+}
+
 pub fn command_name(cmd: &Commands) -> &'static str {
     match cmd {
         Commands::Targets => "targets",
@@ -587,6 +648,7 @@ pub fn command_name(cmd: &Commands) -> &'static str {
         }
         Commands::Clash(_) => "clash",
         Commands::PackScene(_) => "pack-scene",
+        Commands::Bimcraft(_) => "bimcraft",
         Commands::Logs { .. } => "logs",
         Commands::Watch { .. } => "watch",
         Commands::Update(_) => "update",

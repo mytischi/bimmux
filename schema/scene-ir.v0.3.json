@@ -1,0 +1,1879 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://archplusplus.com/schemas/bimmux/scene-ir.v0.3.json",
+  "title": "bimmux Scene/BIM IR v0.3",
+  "description": "Backwards-compatible superset of Scene/BIM IR v0.2 adding decoupled reusable family_definitions[], compound system_types[], materials[], and Tier 1/2/3 family resolution policies for BIMCraft and native Revit authoring.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "units",
+    "elements"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "enum": [
+        "0.1",
+        "0.2",
+        "0.3"
+      ],
+      "description": "IR wire schema version (0.3 adds materials[], system_types[], and decoupled family_definitions[])."
+    },
+    "units": {
+      "type": "string",
+      "enum": [
+        "mm",
+        "m"
+      ],
+      "description": "Linear coordinate unit for all coordinates and lengths in this document. Revit Daemon converts internally to decimal feet."
+    },
+    "coord_system": {
+      "type": "object",
+      "description": "Coordinate reference frame used when mapping between 3D tools and Revit.",
+      "additionalProperties": false,
+      "properties": {
+        "origin": {
+          "type": "string",
+          "enum": [
+            "internal",
+            "project_base",
+            "survey"
+          ],
+          "default": "project_base"
+        },
+        "offset": {
+          "$ref": "#/$defs/point3"
+        },
+        "rotation_deg": {
+          "type": "number",
+          "default": 0,
+          "description": "Counter-clockwise plan rotation around Z in degrees."
+        }
+      }
+    },
+    "source": {
+      "type": "object",
+      "description": "Provenance of the IR stream (used for element tracking namespaces and debugging).",
+      "additionalProperties": true,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Logical producer/pipeline scope (e.g. 'tower-concept', 'rhino:facade.3dm'). Pruning is scoped per source.id."
+        },
+        "tool": {
+          "type": "string"
+        },
+        "file": {
+          "type": "string"
+        },
+        "generated_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "params_hash": {
+          "type": "string"
+        }
+      }
+    },
+    "elements": {
+      "type": "array",
+      "description": "Ordered list of BIM/3D/MEP elements. Dependency order (levels -> grids -> hosts -> hosted -> MEP) is recommended; executor also resolves topological order.",
+      "items": {
+        "$ref": "#/$defs/element"
+      }
+    },
+    "diagnostics": {
+      "type": "array",
+      "description": "Pipeline-level summaries emitted by producers or UNIX analysis filters (struct, insolation, agr-check, clash).",
+      "items": {
+        "$ref": "#/$defs/diagnostic"
+      }
+    },
+    "extensions": {
+      "type": "object",
+      "description": "Reserved bag for tool-specific metadata preserved verbatim by pass-through filters."
+    },
+    "materials": {
+      "type": "array",
+      "description": "Reusable material definitions synced in Pass 0 before system_types and family_definitions.",
+      "items": {
+        "$ref": "#/$defs/material_definition"
+      }
+    },
+    "system_types": {
+      "type": "array",
+      "description": "Compound system-family type definitions (WallType, FloorType, RoofType, CeilingType, ToposolidType) synced in Pass 0.",
+      "items": {
+        "$ref": "#/$defs/system_type_definition"
+      }
+    },
+    "family_definitions": {
+      "type": "array",
+      "description": "Decoupled reusable loadable family definitions synced in Pass 0 (post-order DAG) with Tier 1 library binding or Tier 3/2 .rfa compilation.",
+      "items": {
+        "$ref": "#/$defs/family_definition"
+      }
+    }
+  },
+  "$defs": {
+    "point3": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 3,
+      "maxItems": 3,
+      "description": "[x, y, z] in document units."
+    },
+    "vector3": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 3,
+      "maxItems": 3,
+      "description": "Direction vector [dx, dy, dz]."
+    },
+    "sync_key": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:/-]+$",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "Stable, deterministic logical identifier (e.g. 'level/L01', 'mep/L1/duct/supply_main_01'). Used by ExtensibleStorage Element Tracking."
+    },
+    "line_curve": {
+      "type": "object",
+      "required": [
+        "type",
+        "start",
+        "end"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "line"
+        },
+        "start": {
+          "$ref": "#/$defs/point3"
+        },
+        "end": {
+          "$ref": "#/$defs/point3"
+        }
+      }
+    },
+    "arc_curve": {
+      "type": "object",
+      "required": [
+        "type",
+        "start",
+        "mid",
+        "end"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "arc"
+        },
+        "start": {
+          "$ref": "#/$defs/point3"
+        },
+        "mid": {
+          "$ref": "#/$defs/point3"
+        },
+        "end": {
+          "$ref": "#/$defs/point3"
+        }
+      }
+    },
+    "nurbs_curve": {
+      "type": "object",
+      "required": [
+        "type",
+        "degree",
+        "control_points",
+        "knots"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "nurbs"
+        },
+        "degree": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 7
+        },
+        "control_points": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/point3"
+          },
+          "minItems": 2
+        },
+        "weights": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          }
+        },
+        "knots": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2
+        }
+      }
+    },
+    "curve": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/line_curve"
+        },
+        {
+          "$ref": "#/$defs/arc_curve"
+        },
+        {
+          "$ref": "#/$defs/nurbs_curve"
+        }
+      ]
+    },
+    "curve_loop": {
+      "type": "array",
+      "description": "Ordered closed loop of curves (head-to-tail within tolerance). Outer loops CCW in XY, openings CW.",
+      "items": {
+        "$ref": "#/$defs/curve"
+      },
+      "minItems": 1
+    },
+    "inline_mesh": {
+      "type": "object",
+      "required": [
+        "vertices",
+        "faces"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "vertices": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/point3"
+          },
+          "minItems": 3
+        },
+        "faces": {
+          "type": "array",
+          "description": "0-based triangle [i,j,k] or quad [i,j,k,l] index tuples.",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "minItems": 3,
+            "maxItems": 4
+          },
+          "minItems": 1
+        }
+      }
+    },
+    "geometry_ref": {
+      "type": "object",
+      "description": "Out-of-band heavy geometry reference (avoids bloating JSON streams and LLM context).",
+      "required": [
+        "format",
+        "path"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "type": "string",
+          "enum": [
+            "3dm",
+            "sat",
+            "obj",
+            "stl",
+            "glb"
+          ]
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Absolute path or path relative to the IR file directory."
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-fA-F0-9]{64}$"
+        },
+        "object_id": {
+          "type": "string",
+          "description": "Optional object GUID/name inside a multi-object .3dm/.glb file."
+        },
+        "fallback_mesh": {
+          "$ref": "#/$defs/inline_mesh"
+        }
+      }
+    },
+    "parameter_value": {
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "required": [
+            "value",
+            "unit"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "value": {
+              "type": "number"
+            },
+            "unit": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ]
+    },
+    "annotation": {
+      "type": "object",
+      "description": "Analysis or compliance annotation attached by a UNIX filter (struct, insolation, agr-check, clash).",
+      "required": [
+        "filter",
+        "domain",
+        "status"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "filter": {
+          "type": "string",
+          "minLength": 1
+        },
+        "domain": {
+          "type": "string",
+          "enum": [
+            "structural",
+            "insolation",
+            "daylight",
+            "agr",
+            "ids",
+            "clash",
+            "cost",
+            "custom"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "warn",
+            "fail",
+            "info"
+          ]
+        },
+        "metrics": {
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "number",
+              "string",
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "message": {
+          "type": "string"
+        },
+        "color_rgb": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255
+          },
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "Optional RGB override for visual feedback in Revit or Rhino."
+        },
+        "write_parameters": {
+          "type": "object",
+          "description": "Optional Revit parameters to populate from this annotation during apply.",
+          "additionalProperties": {
+            "$ref": "#/$defs/parameter_value"
+          }
+        }
+      }
+    },
+    "diagnostic": {
+      "type": "object",
+      "required": [
+        "filter",
+        "level",
+        "message"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "filter": {
+          "type": "string"
+        },
+        "level": {
+          "type": "string",
+          "enum": [
+            "info",
+            "warn",
+            "error"
+          ]
+        },
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "metrics": {
+          "type": "object"
+        }
+      }
+    },
+    "mep_connector": {
+      "type": "object",
+      "description": "Topological MEP connection port (pipe/duct/cable_tray/conduit end or equipment nozzle).",
+      "required": [
+        "point"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "point": {
+          "$ref": "#/$defs/point3"
+        },
+        "direction": {
+          "$ref": "#/$defs/vector3"
+        },
+        "domain": {
+          "type": "string",
+          "enum": [
+            "hvac",
+            "piping",
+            "electrical",
+            "cable_tray",
+            "conduit",
+            "other"
+          ]
+        },
+        "shape": {
+          "type": "string",
+          "enum": [
+            "round",
+            "rectangular",
+            "oval"
+          ]
+        },
+        "diameter_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "width_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "height_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "flow_direction": {
+          "type": "string",
+          "enum": [
+            "in",
+            "out",
+            "bidirectional"
+          ]
+        },
+        "connected_to": {
+          "$ref": "#/$defs/sync_key",
+          "description": "Optional explicit peer element sync_key connected at this node."
+        }
+      }
+    },
+    "element_common": {
+      "type": "object",
+      "required": [
+        "sync_key",
+        "kind"
+      ],
+      "properties": {
+        "sync_key": {
+          "$ref": "#/$defs/sync_key"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "layer": {
+          "type": "string"
+        },
+        "content_hash": {
+          "type": "string",
+          "pattern": "^[a-fA-F0-9]{64}$",
+          "description": "Optional canonical SHA-256 hash of semantic geometry + properties (computed automatically if omitted)."
+        },
+        "revit": {
+          "type": "object",
+          "description": "Populated by bimmux pull or optional explicit Revit hints.",
+          "additionalProperties": true,
+          "properties": {
+            "unique_id": {
+              "type": "string"
+            },
+            "element_id": {
+              "type": "integer"
+            },
+            "category": {
+              "type": "string"
+            },
+            "workset": {
+              "type": "string"
+            },
+            "phase": {
+              "type": "string"
+            }
+          }
+        },
+        "parameters": {
+          "type": "object",
+          "description": "Arbitrary Revit instance parameters (e.g. Mark, Comments, RUS_*, МССК).",
+          "additionalProperties": {
+            "$ref": "#/$defs/parameter_value"
+          }
+        },
+        "type_parameters": {
+          "type": "object",
+          "description": "Arbitrary Revit type parameters applied to the element's ElementType (e.g. Type Mark, Fire Rating, Cost).",
+          "additionalProperties": {
+            "$ref": "#/$defs/parameter_value"
+          }
+        },
+        "annotations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/annotation"
+          }
+        },
+        "link_source": {
+          "type": "object",
+          "description": "Present when pulled from a linked Revit model (RevitLinkInstance).",
+          "additionalProperties": true,
+          "properties": {
+            "link_name": {
+              "type": "string"
+            },
+            "link_path": {
+              "type": "string"
+            },
+            "link_instance_id": {
+              "type": "integer"
+            }
+          }
+        },
+        "extensions": {
+          "type": "object"
+        }
+      }
+    },
+    "level_element": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/element_common"
+        },
+        {
+          "required": [
+            "elevation"
+          ],
+          "properties": {
+            "kind": {
+              "const": "level"
+            },
+            "elevation": {
+              "type": "number"
+            },
+            "create_view": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        }
+      ]
+    },
+    "grid_element": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/element_common"
+        },
+        {
+          "required": [
+            "curve"
+          ],
+          "properties": {
+            "kind": {
+              "const": "grid"
+            },
+            "curve": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/line_curve"
+                },
+                {
+                  "$ref": "#/$defs/arc_curve"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "wall_element": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/element_common"
+        },
+        {
+          "required": [
+            "level"
+          ],
+          "anyOf": [
+            {
+              "required": [
+                "curve"
+              ]
+            },
+            {
+              "required": [
+                "profile"
+              ]
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "wall"
+            },
+            "curve": {
+              "$ref": "#/$defs/curve"
+            },
+            "profile": {
+              "$ref": "#/$defs/curve_loop",
+              "description": "Optional closed vertical 3D curve loop for Wall.Create(doc, profile, ...) (RiR Add Wall Profile)."
+            },
+            "level": {
+              "type": "string",
+              "description": "Level name or sync_key."
+            },
+            "top_level": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "height": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "base_offset": {
+              "type": "number",
+              "default": 0
+            },
+            "top_offset": {
+              "type": "number",
+              "default": 0
+            },
+            "type_name": {
+              "type": "string"
+            },
+            "structural": {
+              "type": "boolean",
+              "default": false
+            },
+            "flipped": {
+              "type": "boolean",
+              "default": false
+            },
+            "curtain_u_offsets": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            },
+            "curtain_v_offsets": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            },
+            "inserts": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            },
+            "location_line": {
+              "type": "string",
+              "enum": [
+                "wall_centerline",
+                "core_centerline",
+                "finish_face_exterior",
+                "finish_face_interior",
+                "core_face_exterior",
+                "core_face_interior"
+              ],
+              "default": "wall_centerline"
+            }
+          }
+        }
+      ]
+    },
+    "toposolid_element": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/element_common"
+        },
+        {
+          "required": [
+            "boundary",
+            "level"
+          ],
+          "properties": {
+            "kind": {
+              "const": "toposolid"
+            },
+            "boundary": {
+              "$ref": "#/$defs/curve_loop"
+            },
+            "points": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/point3"
+              }
+            },
+            "sub_divisions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/curve_loop"
+              }
+            },
+            "level": {
+              "type": "string"
+            },
+            "type_name": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "component_family_element": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/element_common"
+        },
+        {
+          "required": [
+            "family_name"
+          ],
+          "anyOf": [
+            {
+              "required": [
+                "geometry_ref"
+              ]
+            },
+            {
+              "required": [
+                "mesh"
+              ]
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "component_family"
+            },
+            "family_name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "type_name": {
+              "type": "string"
+            },
+            "category": {
+              "type": "string",
+              "default": "OST_GenericModel"
+            },
+            "level": {
+              "type": "string"
+            },
+            "location": {
+              "$ref": "#/$defs/point3"
+            },
+            "rotation_deg": {
+              "type": "number",
+              "default": 0
+            },
+            "template_path": {
+              "type": "string"
+            },
+            "material": {
+              "type": "string"
+            },
+            "geometry_ref": {
+              "$ref": "#/$defs/geometry_ref"
+            },
+            "mesh": {
+              "$ref": "#/$defs/inline_mesh"
+            }
+          }
+        }
+      ]
+    },
+    "slab_element": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/element_common"
+        },
+        {
+          "required": [
+            "boundary",
+            "level"
+          ],
+          "properties": {
+            "kind": {
+              "enum": [
+                "floor",
+                "roof",
+                "ceiling"
+              ]
+            },
+            "boundary": {
+              "$ref": "#/$defs/curve_loop"
+            },
+            "openings": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/curve_loop"
+              }
+            },
+            "level": {
+              "type": "string"
+            },
+            "offset": {
+              "type": "number",
+              "default": 0
+            },
+            "type_name": {
+              "type": "string"
+            },
+            "structural": {
+              "type": "boolean",
+              "default": false
+            },
+            "slope_deg": {
+              "type": "number",
+              "minimum": 0,
+              "exclusiveMaximum": 90
+            }
+          }
+        }
+      ]
+    },
+    "column_element": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/element_common"
+        },
+        {
+          "required": [
+            "base_point",
+            "level"
+          ],
+          "properties": {
+            "kind": {
+              "const": "column"
+            },
+            "base_point": {
+              "$ref": "#/$defs/point3"
+            },
+            "top_point": {
+              "$ref": "#/$defs/point3"
+            },
+            "level": {
+              "type": "string"
+            },
+            "top_level": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "height": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "rotation_deg": {
+              "type": "number",
+              "default": 0
+            },
+            "family_name": {
+              "type": "string"
+            },
+            "type_name": {
+              "type": "string"
+            },
+            "structural": {
+              "type": "boolean",
+              "default": true
+            }
+          }
+        }
+      ]
+    },
+    "beam_element": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/element_common"
+        },
+        {
+          "required": [
+            "curve",
+            "level"
+          ],
+          "properties": {
+            "kind": {
+              "const": "beam"
+            },
+            "curve": {
+              "$ref": "#/$defs/curve"
+            },
+            "level": {
+              "type": "string"
+            },
+            "family_name": {
+              "type": "string"
+            },
+            "type_name": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "opening_element": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/element_common"
+        },
+        {
+          "required": [
+            "host_sync_key",
+            "boundary"
+          ],
+          "properties": {
+            "kind": {
+              "const": "opening"
+            },
+            "host_sync_key": {
+              "$ref": "#/$defs/sync_key"
+            },
+            "boundary": {
+              "$ref": "#/$defs/curve_loop"
+            }
+          }
+        }
+      ]
+    },
+    "family_instance_element": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/element_common"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "family_instance"
+            },
+            "family_name": {
+              "type": "string"
+            },
+            "type_name": {
+              "type": "string"
+            },
+            "level": {
+              "type": "string"
+            },
+            "host_sync_key": {
+              "$ref": "#/$defs/sync_key"
+            },
+            "location": {
+              "$ref": "#/$defs/point3"
+            },
+            "rotation_deg": {
+              "type": "number",
+              "default": 0
+            },
+            "facing": {
+              "$ref": "#/$defs/vector3"
+            },
+            "hand": {
+              "$ref": "#/$defs/vector3"
+            },
+            "adaptive_points": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/point3"
+              },
+              "minItems": 1
+            },
+            "family_ref": {
+              "type": "string",
+              "description": "Reference to a key in top-level family_definitions[]."
+            },
+            "type_ref": {
+              "type": "string",
+              "description": "Type key or name within the referenced family_definition."
+            },
+            "sill_height": {
+              "type": "number",
+              "description": "Sill height above level in document units (for wall-hosted windows/doors)."
+            },
+            "mirrored": {
+              "type": "boolean",
+              "default": false
+            },
+            "overwrite_type_params": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          "allOf": [
+            {
+              "anyOf": [
+                {
+                  "required": [
+                    "family_name",
+                    "type_name"
+                  ]
+                },
+                {
+                  "required": [
+                    "family_ref"
+                  ]
+                }
+              ]
+            },
+            {
+              "anyOf": [
+                {
+                  "required": [
+                    "location"
+                  ]
+                },
+                {
+                  "required": [
+                    "adaptive_points"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "direct_shape_element": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/element_common"
+        },
+        {
+          "required": [
+            "category"
+          ],
+          "anyOf": [
+            {
+              "required": [
+                "geometry_ref"
+              ]
+            },
+            {
+              "required": [
+                "mesh"
+              ]
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "direct_shape"
+            },
+            "category": {
+              "type": "string"
+            },
+            "material": {
+              "type": "string"
+            },
+            "geometry_ref": {
+              "$ref": "#/$defs/geometry_ref"
+            },
+            "mesh": {
+              "$ref": "#/$defs/inline_mesh"
+            }
+          }
+        }
+      ]
+    },
+    "spatial_element": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/element_common"
+        },
+        {
+          "required": [
+            "level"
+          ],
+          "properties": {
+            "kind": {
+              "enum": [
+                "room",
+                "area"
+              ]
+            },
+            "level": {
+              "type": "string"
+            },
+            "number": {
+              "type": "string"
+            },
+            "location": {
+              "$ref": "#/$defs/point3"
+            },
+            "boundary": {
+              "$ref": "#/$defs/curve_loop"
+            },
+            "area_m2": {
+              "type": "number"
+            },
+            "volume_m3": {
+              "type": "number"
+            }
+          }
+        }
+      ]
+    },
+    "pipe_element": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/element_common"
+        },
+        {
+          "required": [
+            "curve",
+            "level"
+          ],
+          "properties": {
+            "kind": {
+              "const": "pipe"
+            },
+            "curve": {
+              "$ref": "#/$defs/line_curve"
+            },
+            "level": {
+              "type": "string"
+            },
+            "system_type": {
+              "type": "string",
+              "description": "Revit PipingSystemType name (e.g. 'Domestic Cold Water', 'Sanitary', 'Hydronic Supply')."
+            },
+            "type_name": {
+              "type": "string",
+              "description": "Revit PipeType name."
+            },
+            "diameter_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "insulation_mm": {
+              "type": "number",
+              "minimum": 0,
+              "default": 0
+            },
+            "insulation_type": {
+              "type": "string"
+            },
+            "slope": {
+              "type": "number",
+              "description": "Optional slope ratio (rise/run, e.g. 0.02 for 2%)."
+            },
+            "connectors": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/mep_connector"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "duct_element": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/element_common"
+        },
+        {
+          "required": [
+            "curve",
+            "level"
+          ],
+          "properties": {
+            "kind": {
+              "const": "duct"
+            },
+            "curve": {
+              "$ref": "#/$defs/line_curve"
+            },
+            "level": {
+              "type": "string"
+            },
+            "system_type": {
+              "type": "string",
+              "description": "Revit MechanicalSystemType name (e.g. 'Supply Air', 'Return Air', 'Exhaust Air')."
+            },
+            "type_name": {
+              "type": "string",
+              "description": "Revit DuctType name."
+            },
+            "shape": {
+              "type": "string",
+              "enum": [
+                "rectangular",
+                "round",
+                "oval"
+              ],
+              "default": "rectangular"
+            },
+            "diameter_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "width_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "height_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "insulation_mm": {
+              "type": "number",
+              "minimum": 0,
+              "default": 0
+            },
+            "insulation_type": {
+              "type": "string"
+            },
+            "slope": {
+              "type": "number"
+            },
+            "connectors": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/mep_connector"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "cable_tray_element": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/element_common"
+        },
+        {
+          "required": [
+            "curve",
+            "level"
+          ],
+          "properties": {
+            "kind": {
+              "const": "cable_tray"
+            },
+            "curve": {
+              "$ref": "#/$defs/line_curve"
+            },
+            "level": {
+              "type": "string"
+            },
+            "system_type": {
+              "type": "string",
+              "description": "Logical electrical service/system (e.g. 'Power', 'Low Voltage', 'Fire Alarm')."
+            },
+            "service_type": {
+              "type": "string"
+            },
+            "type_name": {
+              "type": "string",
+              "description": "Revit CableTrayType name."
+            },
+            "width_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "height_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "connectors": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/mep_connector"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "conduit_element": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/element_common"
+        },
+        {
+          "required": [
+            "curve",
+            "level"
+          ],
+          "properties": {
+            "kind": {
+              "const": "conduit"
+            },
+            "curve": {
+              "$ref": "#/$defs/line_curve"
+            },
+            "level": {
+              "type": "string"
+            },
+            "system_type": {
+              "type": "string"
+            },
+            "type_name": {
+              "type": "string",
+              "description": "Revit ConduitType name."
+            },
+            "diameter_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "connectors": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/mep_connector"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "mep_equipment_element": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/element_common"
+        },
+        {
+          "required": [
+            "location",
+            "level"
+          ],
+          "properties": {
+            "kind": {
+              "const": "mep_equipment"
+            },
+            "location": {
+              "$ref": "#/$defs/point3"
+            },
+            "level": {
+              "type": "string"
+            },
+            "rotation_deg": {
+              "type": "number",
+              "default": 0
+            },
+            "category": {
+              "type": "string",
+              "default": "OST_MechanicalEquipment",
+              "description": "Revit MEP BuiltInCategory (e.g. OST_MechanicalEquipment, OST_ElectricalEquipment, OST_PlumbingFixtures, OST_DuctTerminal)."
+            },
+            "family_name": {
+              "type": "string"
+            },
+            "type_name": {
+              "type": "string"
+            },
+            "system_type": {
+              "type": "string"
+            },
+            "width_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "depth_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "height_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "connectors": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/mep_connector"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "element": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/level_element"
+        },
+        {
+          "$ref": "#/$defs/grid_element"
+        },
+        {
+          "$ref": "#/$defs/wall_element"
+        },
+        {
+          "$ref": "#/$defs/slab_element"
+        },
+        {
+          "$ref": "#/$defs/column_element"
+        },
+        {
+          "$ref": "#/$defs/beam_element"
+        },
+        {
+          "$ref": "#/$defs/opening_element"
+        },
+        {
+          "$ref": "#/$defs/family_instance_element"
+        },
+        {
+          "$ref": "#/$defs/component_family_element"
+        },
+        {
+          "$ref": "#/$defs/direct_shape_element"
+        },
+        {
+          "$ref": "#/$defs/toposolid_element"
+        },
+        {
+          "$ref": "#/$defs/spatial_element"
+        },
+        {
+          "$ref": "#/$defs/pipe_element"
+        },
+        {
+          "$ref": "#/$defs/duct_element"
+        },
+        {
+          "$ref": "#/$defs/cable_tray_element"
+        },
+        {
+          "$ref": "#/$defs/conduit_element"
+        },
+        {
+          "$ref": "#/$defs/mep_equipment_element"
+        }
+      ]
+    },
+    "material_definition": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "color_rgb": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "transparency": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 0
+        },
+        "density_kg_m3": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "compound_layer": {
+      "type": "object",
+      "required": [
+        "function",
+        "thickness_mm"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "function": {
+          "type": "string",
+          "enum": [
+            "structure",
+            "substrate",
+            "thermal",
+            "membrane",
+            "finish",
+            "finish1",
+            "finish2"
+          ]
+        },
+        "material": {
+          "type": "string"
+        },
+        "thickness_mm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "variable": {
+          "type": "boolean",
+          "default": false
+        },
+        "is_core": {
+          "type": "boolean"
+        }
+      }
+    },
+    "system_type_definition": {
+      "type": "object",
+      "required": [
+        "kind",
+        "name"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "wall",
+            "floor",
+            "roof",
+            "ceiling",
+            "toposolid"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "base_type": {
+          "type": "string"
+        },
+        "thickness_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "layers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/compound_layer"
+          }
+        },
+        "parameters": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/parameter_value"
+          }
+        }
+      }
+    },
+    "family_parameter_def": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "guid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "spec": {
+          "type": "string",
+          "default": "length"
+        },
+        "group": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "type",
+            "instance"
+          ],
+          "default": "type"
+        },
+        "default": {
+          "$ref": "#/$defs/parameter_value"
+        },
+        "formula": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "family_type_def": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "values": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/parameter_value"
+          }
+        }
+      }
+    },
+    "symbolic_curve_2d": {
+      "type": "object",
+      "required": [
+        "type"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "line",
+            "arc"
+          ]
+        },
+        "start": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2,
+          "maxItems": 3
+        },
+        "end": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2,
+          "maxItems": 3
+        },
+        "mid": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2,
+          "maxItems": 3
+        },
+        "center": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2,
+          "maxItems": 3
+        },
+        "radius": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "start_deg": {
+          "type": "number"
+        },
+        "end_deg": {
+          "type": "number"
+        },
+        "subcategory": {
+          "type": "string"
+        }
+      }
+    },
+    "family_definition": {
+      "type": "object",
+      "required": [
+        "key",
+        "name",
+        "category"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "key": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "category": {
+          "type": "string",
+          "default": "OST_GenericModel"
+        },
+        "hosting": {
+          "type": "string",
+          "enum": [
+            "level",
+            "wall_opening",
+            "wall",
+            "face",
+            "face_based",
+            "ceiling",
+            "work_plane",
+            "two_level",
+            "curve",
+            "adaptive",
+            "profile"
+          ],
+          "default": "level"
+        },
+        "template_path": {
+          "type": "string"
+        },
+        "overwrite_type_params": {
+          "type": "boolean",
+          "default": false
+        },
+        "resolve": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "policy": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "library",
+                  "parametric",
+                  "baked"
+                ]
+              }
+            },
+            "map_id": {
+              "type": "string"
+            },
+            "library_path": {
+              "type": "string"
+            },
+            "target_family": {
+              "type": "string"
+            },
+            "target_type": {
+              "type": "string"
+            },
+            "param_map": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "parameters": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/family_parameter_def"
+          }
+        },
+        "types": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/family_type_def"
+          }
+        },
+        "symbols_2d": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/symbolic_curve_2d"
+          }
+        },
+        "baked": {
+          "type": "object",
+          "description": "Map of type key/name (or \"default\") to inline_mesh / geometry_ref solids.",
+          "additionalProperties": true
+        },
+        "depends_on": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "hashes": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "source_meta": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      }
+    }
+  }
+}
