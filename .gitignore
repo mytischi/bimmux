@@ -1,5 +1,7 @@
 # Build & release artifacts
 cli/target/
+cockpit/src-tauri/target/
+cockpit/src-tauri/gen/
 dist/
 node_modules/
 

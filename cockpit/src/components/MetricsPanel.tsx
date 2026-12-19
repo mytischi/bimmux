@@ -1,0 +1,878 @@
+import { useState, type KeyboardEvent, type ReactNode } from "react";
+import { Check, ChevronDown, ChevronRight, Copy, Plus, Trash2 } from "lucide-react";
+import type {
+  BreakdownBucket,
+  MetricHistorySample,
+  MetricResult,
+  MetricsReport,
+  ProjectTabSummary,
+} from "../types";
+import { Sparkline } from "./AsciiMascot";
+import { getLang, metricLabel, t, useI18n } from "../i18n";
+import { Dropdown, Field, Segmented } from "./ui";
+
+interface Props {
+  project: ProjectTabSummary;
+  metrics: MetricsReport | null;
+  history: MetricHistorySample[];
+  dashboard: Record<string, unknown>;
+  readOnly: boolean;
+  activeHighlightId: string | null;
+  onIsolateElements: (id: string, keys: string[], ghostRest?: boolean) => void;
+  onSaveDashboard: (nextDashboard: Record<string, unknown>) => Promise<void>;
+}
+
+const presets = () => [
+  { id: "iso-9836", label: "ISO 9836 / IPMS" },
+  { id: "envelope", label: t("m.presetEnvelope") },
+  { id: "volumes", label: t("m.presetVolumes") },
+  { id: "qa", label: t("m.presetQa") },
+];
+
+const asOptions = (ids: string[]) => ids.map((id) => ({ id, label: id }));
+const AGGREGATES = asOptions(["sum", "count", "avg", "max", "min", "distinct"]);
+const PARAM_OPTION = { id: "__param__", label: "param:…" };
+const QUANTITIES = [
+  ...asOptions([
+    "area_plan",
+    "area_elevation_gross",
+    "area_elevation_net",
+    "area_surface",
+    "opening_area",
+    "volume",
+    "length",
+    "height",
+    "count",
+  ]),
+  PARAM_OPTION,
+];
+const GROUPINGS = [
+  { id: "storey", label: "storey" },
+  { id: "type_name", label: "type" },
+  ...asOptions(["kind", "class", "category"]),
+  PARAM_OPTION,
+  { id: "", label: "none" },
+];
+
+/** Breakdowns by type or kind can run long; the hero shows this many before "Show all". */
+const BREAKDOWN_PREVIEW = 6;
+
+export function MetricsPanel({
+  project,
+  metrics,
+  history,
+  dashboard,
+  readOnly,
+  activeHighlightId,
+  onIsolateElements,
+  onSaveDashboard,
+}: Props) {
+  useI18n();
+  const PRESETS = presets();
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [builderOpen, setBuilderOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [showAllBars, setShowAllBars] = useState(false);
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+
+  // Metric Builder form state
+  const [mId, setMId] = useState("");
+  const [mLabel, setMLabel] = useState("");
+  const [mMode, setMMode] = useState<"declarative" | "formula">("declarative");
+  const [mAgg, setMAgg] = useState("sum");
+  const [mOf, setMOf] = useState("area_plan");
+  const [mOfParam, setMOfParam] = useState("");
+  const [mClass, setMClass] = useState("");
+  const [mCategory, setMCategory] = useState("");
+  const [mKind, setMKind] = useState("");
+  const [mParamKey, setMParamKey] = useState("");
+  const [mParamVal, setMParamVal] = useState("");
+  const [mBy, setMBy] = useState("storey");
+  const [mByParam, setMByParam] = useState("");
+  const [mCoeffParam, setMCoeffParam] = useState("");
+  const [mFormula, setMFormula] = useState("");
+  const [mUnit, setMUnit] = useState("m2");
+  const [mMin, setMMin] = useState("");
+  const [mMax, setMMax] = useState("");
+  const [builderErr, setBuilderErr] = useState("");
+
+  const customMetrics = ((dashboard?.metrics as Record<string, unknown>) || {}) as Record<
+    string,
+    Record<string, unknown>
+  >;
+
+  const copyCommand = async (m: MetricResult) => {
+    if (!m.cli_command) return;
+    try {
+      await navigator.clipboard.writeText(m.cli_command);
+      setCopiedId(m.id);
+      window.setTimeout(() => setCopiedId((cur) => (cur === m.id ? null : cur)), 1400);
+    } catch {
+      // ignore
+    }
+  };
+
+  const changePreset = async (preset: string) => {
+    if (readOnly) return;
+    setSaving(true);
+    try {
+      await onSaveDashboard({ ...dashboard, schema: "bimmux.dashboard/1", preset });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const changeStoryHeight = async (val: string) => {
+    if (readOnly) return;
+    const num = Number(val);
+    if (!Number.isFinite(num) || num < 1500 || num > 12000) return;
+    setSaving(true);
+    try {
+      await onSaveDashboard({ ...dashboard, schema: "bimmux.dashboard/1", story_height_mm: num });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const addCustomMetric = async () => {
+    const cleanId = mId.trim().toLowerCase().replace(/[^a-z0-9_.]/g, "_");
+    if (!cleanId) {
+      setBuilderErr(t("mb.errId"));
+      return;
+    }
+    const spec: Record<string, unknown> = {
+      label: mLabel.trim() || cleanId,
+      unit: mUnit.trim(),
+    };
+    if (mMode === "formula") {
+      if (!mFormula.trim()) {
+        setBuilderErr(t("mb.errFormula"));
+        return;
+      }
+      spec.formula = mFormula.trim();
+    } else {
+      spec.agg = mAgg;
+      if (mOf === "__param__") {
+        if (!mOfParam.trim()) {
+          setBuilderErr(t("mb.errParam"));
+          return;
+        }
+        spec.of = `param:${mOfParam.trim()}`;
+      } else {
+        spec.of = mOf;
+      }
+      const where: Record<string, unknown> = {};
+      if (mClass.trim()) where.class = mClass.trim();
+      if (mCategory.trim()) where.category = mCategory.trim();
+      if (mKind.trim()) where.kind = mKind.trim();
+      if (mParamKey.trim() && mParamVal.trim()) {
+        where.params = { [mParamKey.trim()]: mParamVal.trim() };
+      }
+      if (Object.keys(where).length > 0) spec.where = where;
+      if (mBy === "__param__") {
+        if (mByParam.trim()) spec.by = `param:${mByParam.trim()}`;
+      } else if (mBy) {
+        spec.by = mBy;
+      }
+      if (mCoeffParam.trim() && (mAgg === "sum" || mAgg === "avg")) {
+        spec.coeff_param = mCoeffParam.trim();
+      }
+    }
+    if (mMin.trim() && Number.isFinite(Number(mMin))) spec.min = Number(mMin);
+    if (mMax.trim() && Number.isFinite(Number(mMax))) spec.max = Number(mMax);
+
+    setBuilderErr("");
+    setSaving(true);
+    try {
+      await onSaveDashboard({
+        ...dashboard,
+        schema: "bimmux.dashboard/1",
+        preset: project.preset,
+        metrics: { ...customMetrics, [cleanId]: spec },
+      });
+      setMId("");
+      setMLabel("");
+      setMOfParam("");
+      setMCategory("");
+      setMParamKey("");
+      setMParamVal("");
+      setMByParam("");
+      setMCoeffParam("");
+      setMFormula("");
+      setMMin("");
+      setMMax("");
+      setBuilderOpen(false);
+    } catch (e) {
+      setBuilderErr(String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const deleteCustomMetric = async (id: string) => {
+    if (readOnly) return;
+    const next = { ...customMetrics };
+    delete next[id];
+    setSaving(true);
+    try {
+      await onSaveDashboard({
+        ...dashboard,
+        schema: "bimmux.dashboard/1",
+        metrics: next,
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const list = metrics?.metrics || [];
+  const customIdSet = new Set(Object.keys(customMetrics));
+  const { hero, highlights, ledger } = arrange(list, customIdSet);
+
+  const isolateMetric = (m: MetricResult) => {
+    const keys = m.element_keys || [];
+    if (keys.length > 0) onIsolateElements(`metric:${m.id}`, keys, true);
+  };
+
+  /** Shared tile behaviour: whole surface isolates in 3D, from pointer or keyboard. */
+  const tileProps = (m: MetricResult, variant: string) => {
+    const clickable = (m.element_keys?.length || 0) > 0;
+    const active = activeHighlightId === `metric:${m.id}`;
+    return {
+      className: [
+        "kpi-tile",
+        variant,
+        `status-${m.status}`,
+        clickable ? "clickable" : "",
+        active ? "selected" : "",
+      ]
+        .filter(Boolean)
+        .join(" "),
+      title: describe(m),
+      ...(clickable
+        ? {
+            role: "button",
+            tabIndex: 0,
+            "aria-pressed": active,
+            onClick: () => isolateMetric(m),
+            onKeyDown: (e: KeyboardEvent) => {
+              if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+              e.preventDefault();
+              isolateMetric(m);
+            },
+          }
+        : {}),
+    };
+  };
+
+  const actions = (m: MetricResult): ReactNode => {
+    const isCustom = Boolean(customMetrics[m.id]);
+    if (!m.cli_command && !(isCustom && !readOnly)) return null;
+    return (
+      <span className="kpi-actions" onClick={(e) => e.stopPropagation()}>
+        {m.cli_command ? (
+          <button
+            type="button"
+            className="icon-btn sm"
+            title={t("m.copyHint")}
+            aria-label={t("m.copyNamed", { name: metricLabel(m.label) })}
+            onClick={() => copyCommand(m)}
+          >
+            {copiedId === m.id ? <Check size={13} /> : <Copy size={13} />}
+          </button>
+        ) : null}
+        {isCustom && !readOnly ? (
+          <button
+            type="button"
+            className="icon-btn sm danger"
+            title={t("m.remove")}
+            aria-label={t("m.removeNamed", { name: m.label })}
+            onClick={() => deleteCustomMetric(m.id)}
+          >
+            <Trash2 size={13} />
+          </button>
+        ) : null}
+      </span>
+    );
+  };
+
+  const trend = (id: string) =>
+    history
+      .map((h) => h.values[id])
+      .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+
+  const toggleBreakdown = (id: string) => {
+    setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const renderBreakdownBars = (m: MetricResult, maxPreview = BREAKDOWN_PREVIEW) => {
+    const bList = sortBuckets(m.breakdown || []);
+    if (bList.length === 0) return null;
+    const isHero = hero?.id === m.id;
+    const shown = isHero && !showAllBars ? bList.slice(0, maxPreview) : bList;
+    const mMaxVal = Math.max(0.01, ...bList.map((b) => Math.abs(b.value)));
+    const picked = Boolean(activeHighlightId?.startsWith(`bd:${m.id}:`));
+    const u = prettyUnit(m.unit);
+    return (
+      <div className={`bars ${picked ? "has-pick" : ""}`}>
+        {shown.map((b) => {
+          const bid = `bd:${m.id}:${b.key}`;
+          const keys = b.element_keys || [];
+          return (
+            <button
+              key={b.key}
+              type="button"
+              className={`bd-row ${activeHighlightId === bid ? "selected" : ""}`}
+              disabled={keys.length === 0}
+              aria-pressed={activeHighlightId === bid}
+              title={keys.length > 0 ? t("m.showIn3d", { name: b.key, n: keys.length }) : b.key}
+              onClick={() => onIsolateElements(bid, keys, false)}
+            >
+              <span className="bd-key">{b.key}</span>
+              <span className="bd-track">
+                <span
+                  className="bd-fill"
+                  style={{ width: `${((Math.abs(b.value) / mMaxVal) * 100).toFixed(1)}%` }}
+                />
+              </span>
+              <span className="bd-val num">
+                {formatNum(b.value)}
+                {u ? ` ${u}` : ""}
+              </span>
+            </button>
+          );
+        })}
+        {isHero && bList.length > maxPreview ? (
+          <button
+            type="button"
+            className="bars-more"
+            onClick={() => setShowAllBars((v) => !v)}
+          >
+            {showAllBars ? t("m.showFewer") : t("m.showAll", { n: bList.length })}
+          </button>
+        ) : null}
+      </div>
+    );
+  };
+
+  const hasEstimated = list.some((m) => m.value !== null && m.tier === "B");
+  const hasDeclared = list.some((m) => m.value !== null && m.tier === "C");
+
+  return (
+    <div className="panel-body">
+      <div className="toolbar">
+        <Dropdown
+          label={t("m.preset")}
+          value={project.preset}
+          options={PRESETS}
+          disabled={readOnly || saving}
+          onChange={changePreset}
+        />
+        {!readOnly ? (
+          <button
+            type="button"
+            className={`btn ${builderOpen ? "active" : ""}`}
+            aria-expanded={builderOpen}
+            onClick={() => setBuilderOpen((v) => !v)}
+            title={t("m.addHint")}
+          >
+            {builderOpen ? null : <Plus size={14} />}
+            <span>{builderOpen ? t("common.cancel") : t("m.add")}</span>
+          </button>
+        ) : null}
+      </div>
+
+      {/* SketchUp massing has no storeys of its own, so GFA needs a slice height */}
+      {project.source_kind === "sketchup" && !readOnly ? (
+        <label className="slice-row" title={t("m.storeyHint")}>
+          <span>{t("m.storey")}</span>
+          <span className="slice-input">
+            <input
+              key={project.story_height_mm}
+              type="number"
+              min={1500}
+              max={12000}
+              step={100}
+              defaultValue={project.story_height_mm}
+              onBlur={(e) => {
+                if (Number(e.target.value) !== project.story_height_mm)
+                  changeStoryHeight(e.target.value);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") e.currentTarget.blur();
+              }}
+              className="input num"
+            />
+            <span className="muted">{t("m.mm")}</span>
+          </span>
+        </label>
+      ) : null}
+
+      {/* Inline custom metric builder (writes .bimmux/dashboard.yaml only) */}
+      {builderOpen && !readOnly ? (
+        <section className="card form-card">
+          <div className="card-head">
+            <h2>{t("mb.title")}</h2>
+            <Segmented
+              label={t("mb.definition")}
+              value={mMode}
+              onChange={setMMode}
+              options={[
+                { id: "declarative", label: t("mb.query") },
+                { id: "formula", label: t("mb.formula") },
+              ]}
+            />
+          </div>
+
+          <div className="form-grid-2">
+            <Field label={t("mb.id")}>
+              <input
+                className="input mono"
+                placeholder="usable_ratio"
+                value={mId}
+                onChange={(e) => setMId(e.target.value)}
+              />
+            </Field>
+            <Field label={t("mb.label")}>
+              <input
+                className="input"
+                placeholder={t("mb.labelPh")}
+                value={mLabel}
+                onChange={(e) => setMLabel(e.target.value)}
+              />
+            </Field>
+          </div>
+
+          {mMode === "declarative" ? (
+            <>
+              <div className="form-grid-3">
+                <Field label={t("mb.aggregate")}>
+                  <Dropdown
+                    variant="field"
+                    label={t("mb.aggregate")}
+                    value={mAgg}
+                    options={AGGREGATES}
+                    onChange={setMAgg}
+                  />
+                </Field>
+                <Field label={t("mb.quantity")}>
+                  <Dropdown
+                    variant="field"
+                    label={t("mb.quantity")}
+                    value={mOf}
+                    options={QUANTITIES}
+                    onChange={setMOf}
+                  />
+                </Field>
+                <Field label={t("mb.groupBy")}>
+                  <Dropdown
+                    variant="field"
+                    label={t("mb.groupBy")}
+                    value={mBy}
+                    options={GROUPINGS}
+                    onChange={setMBy}
+                  />
+                </Field>
+              </div>
+              {mOf === "__param__" || mBy === "__param__" ? (
+                <div className="form-grid-2">
+                  {mOf === "__param__" ? (
+                    <Field label={t("mb.quantityParam")}>
+                      <input
+                        className="input mono"
+                        placeholder="Apt_No, ADSK_Area…"
+                        value={mOfParam}
+                        onChange={(e) => setMOfParam(e.target.value)}
+                      />
+                    </Field>
+                  ) : (
+                    <span />
+                  )}
+                  {mBy === "__param__" ? (
+                    <Field label={t("mb.groupParam")}>
+                      <input
+                        className="input mono"
+                        placeholder="Apt_Type, AreaScheme…"
+                        value={mByParam}
+                        onChange={(e) => setMByParam(e.target.value)}
+                      />
+                    </Field>
+                  ) : null}
+                </div>
+              ) : null}
+              <div className="form-grid-3">
+                <Field label={t("mb.whereKind")}>
+                  <input
+                    className="input mono"
+                    placeholder="room, area, mass…"
+                    value={mKind}
+                    onChange={(e) => setMKind(e.target.value)}
+                  />
+                </Field>
+                <Field label={t("mb.whereCategory")}>
+                  <input
+                    className="input mono"
+                    placeholder="OST_Parking…"
+                    value={mCategory}
+                    onChange={(e) => setMCategory(e.target.value)}
+                  />
+                </Field>
+                <Field label={t("mb.whereClass")}>
+                  <input
+                    className="input mono"
+                    placeholder="gfa_slab…"
+                    value={mClass}
+                    onChange={(e) => setMClass(e.target.value)}
+                  />
+                </Field>
+              </div>
+              <div className="form-grid-3">
+                <Field label={t("mb.whereParam")}>
+                  <input
+                    className="input mono"
+                    placeholder="AreaScheme"
+                    value={mParamKey}
+                    onChange={(e) => setMParamKey(e.target.value)}
+                  />
+                </Field>
+                <Field label={t("mb.equals")}>
+                  <input
+                    className="input mono"
+                    placeholder="СПП / ГНС"
+                    value={mParamVal}
+                    onChange={(e) => setMParamVal(e.target.value)}
+                  />
+                </Field>
+                <Field label={t("mb.coeff")}>
+                  <input
+                    className="input mono"
+                    placeholder="Area_Coeff"
+                    disabled={mAgg !== "sum" && mAgg !== "avg"}
+                    value={mCoeffParam}
+                    onChange={(e) => setMCoeffParam(e.target.value)}
+                  />
+                </Field>
+              </div>
+            </>
+          ) : (
+            <Field label={t("mb.formula")}>
+              <input
+                className="input mono"
+                placeholder="100 * glazing_area / facade_area"
+                value={mFormula}
+                onChange={(e) => setMFormula(e.target.value)}
+              />
+            </Field>
+          )}
+
+          <div className="form-grid-3">
+            <Field label={t("mb.unit")}>
+              <input
+                className="input mono"
+                placeholder="m2, %, m3"
+                value={mUnit}
+                onChange={(e) => setMUnit(e.target.value)}
+              />
+            </Field>
+            <Field label={t("mb.failBelow")}>
+              <input
+                className="input mono"
+                inputMode="decimal"
+                placeholder="min"
+                value={mMin}
+                onChange={(e) => setMMin(e.target.value)}
+              />
+            </Field>
+            <Field label={t("mb.failAbove")}>
+              <input
+                className="input mono"
+                inputMode="decimal"
+                placeholder="max"
+                value={mMax}
+                onChange={(e) => setMMax(e.target.value)}
+              />
+            </Field>
+          </div>
+
+          {builderErr ? (
+            <div className="note note-fail" role="alert">
+              {builderErr}
+            </div>
+          ) : null}
+
+          <div className="card-foot">
+            <span className="muted">{t("mb.saved")}</span>
+            <button type="button" className="btn solid" disabled={saving} onClick={addCustomMetric}>
+              {t("mb.save")}
+            </button>
+          </div>
+        </section>
+      ) : null}
+
+      {list.length === 0 ? (
+        <p className="empty">
+          {metrics ? t("m.empty") : t("m.measuring")}
+        </p>
+      ) : null}
+
+      {/* Primary metric with its breakdown */}
+      {hero ? (
+        <section className="card hero">
+          <div {...tileProps(hero, "hero-main")}>
+            <div className="hero-top">
+              <span className="kpi-label">{metricLabel(hero.label)}</span>
+              {actions(hero)}
+            </div>
+            <div className="hero-mid">
+              <Figure m={hero} />
+              <Sparkline values={trend(hero.id)} width={104} height={30} />
+            </div>
+            <Footnote m={hero} />
+          </div>
+          {renderBreakdownBars(hero)}
+        </section>
+      ) : null}
+
+      {/* Key highlights (with expandable breakdown support for any custom or grouped metric) */}
+      {highlights.length > 0 ? (
+        <>
+          <div className={`highlights n-${highlights.length}`}>
+            {highlights.map((m) => {
+              const hasBd = (m.breakdown?.length || 0) > 1 || (Boolean(customMetrics[m.id]) && (m.breakdown?.length || 0) > 0);
+              const isExp = Boolean(expandedIds[m.id]);
+              return (
+                <div key={m.id} {...tileProps(m, "highlight")}>
+                  <div className="hl-top">
+                    <span className="kpi-label">{metricLabel(m.label)}</span>
+                    <span className="hl-tools" onClick={(e) => e.stopPropagation()}>
+                      {hasBd ? (
+                        <button
+                          type="button"
+                          className={`bd-toggle ${isExp ? "open" : ""}`}
+                          title={isExp ? t("m.hideBreakdown") : t("m.showBreakdown", { n: m.breakdown!.length })}
+                          aria-expanded={isExp}
+                          onClick={() => toggleBreakdown(m.id)}
+                        >
+                          {isExp ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                        </button>
+                      ) : null}
+                      {actions(m)}
+                    </span>
+                  </div>
+                  <div className="hl-mid">
+                    <Figure m={m} />
+                    <Sparkline values={trend(m.id)} />
+                  </div>
+                  <Footnote m={m} />
+                </div>
+              );
+            })}
+          </div>
+          {highlights
+            .filter((m) => expandedIds[m.id] && (m.breakdown?.length || 0) > 0)
+            .map((m) => (
+              <section key={`bd-card-${m.id}`} className="card bd-expanded-card">
+                <div className="bd-card-head">
+                  <span className="kpi-label">{metricLabel(m.label)}</span>
+                  <button
+                    type="button"
+                    className="bd-toggle open"
+                    onClick={() => toggleBreakdown(m.id)}
+                    aria-label={t("m.hideBreakdownNamed", { name: metricLabel(m.label) })}
+                  >
+                    <ChevronDown size={13} />
+                  </button>
+                </div>
+                {renderBreakdownBars(m)}
+              </section>
+            ))}
+        </>
+      ) : null}
+
+      {/* Everything else, including what this model cannot answer */}
+      {ledger.length > 0 ? (
+        <section className="card ledger">
+          {ledger.map((m) => {
+            const hasBd = (m.breakdown?.length || 0) > 1 || (Boolean(customMetrics[m.id]) && (m.breakdown?.length || 0) > 0);
+            const isExp = Boolean(expandedIds[m.id]);
+            return (
+              <div key={m.id} className="ledger-item">
+                <div {...tileProps(m, "ledger-row")}>
+                  {hasBd ? (
+                    <button
+                      type="button"
+                      className={`bd-toggle ${isExp ? "open" : ""}`}
+                      title={isExp ? t("m.hideBreakdown") : t("m.showBreakdown", { n: m.breakdown!.length })}
+                      aria-expanded={isExp}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleBreakdown(m.id);
+                      }}
+                    >
+                      {isExp ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    </button>
+                  ) : null}
+                  <span className="ledger-label">{metricLabel(m.label)}</span>
+                  {actions(m)}
+                  <Footnote m={m} />
+                  <Figure m={m} />
+                </div>
+                {isExp && hasBd ? (
+                  <div className="ledger-bars">{renderBreakdownBars(m)}</div>
+                ) : null}
+              </div>
+            );
+          })}
+        </section>
+      ) : null}
+
+      {hasEstimated || hasDeclared ? (
+        <p className="legend">
+          {hasEstimated ? <span>{t("m.estimated")}</span> : null}
+          {hasDeclared ? <span>{t("m.declared")}</span> : null}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/** Number with its unit and a typographic accuracy mark (~ estimated, † declared). */
+function Figure({ m }: { m: MetricResult }) {
+  if (m.value === null) {
+    return (
+      <span className="figure none" aria-label={t("m.na")}>
+        —
+      </span>
+    );
+  }
+  const unit = prettyUnit(m.unit);
+  return (
+    <span className="figure num">
+      {m.tier === "B" ? <span className="fig-mark">~</span> : null}
+      <span className="fig-val">{formatNum(m.value)}</span>
+      {m.tier === "C" ? <span className="fig-mark sup">†</span> : null}
+      {unit ? <span className="fig-unit">{unit}</span> : null}
+    </span>
+  );
+}
+
+/** Second line of a tile: change against the compared project, or coverage when it is partial. */
+function Footnote({ m }: { m: MetricResult }) {
+  if (m.value === null) return null;
+  if (m.delta) {
+    const { abs, pct } = m.delta;
+    return (
+      <span className="kpi-note num">
+        {abs >= 0 ? "+" : "−"}
+        {formatNum(Math.abs(abs))}
+        {pct !== null && pct !== undefined ? ` (${pct >= 0 ? "+" : "−"}${Math.abs(pct).toFixed(1)}%)` : ""}
+      </span>
+    );
+  }
+  if (m.status === "fail") return <span className="kpi-note">{t("m.outside")}</span>;
+  if (m.coverage.measured < m.coverage.eligible) {
+    return (
+      <span className="kpi-note num">
+        {t("m.coverage", { n: m.coverage.measured, total: m.coverage.eligible })}
+      </span>
+    );
+  }
+  return null;
+}
+
+const isTally = (m: MetricResult) => m.unit === "count" || m.unit === "els";
+
+/**
+ * One hero, an even row of key quantities, and a ledger for the rest.
+ * Failing metrics and user-defined custom metrics from `.bimmux/dashboard.yaml`
+ * are promoted to highlights so custom TEPs (parking, СПП, apartment mix) are visible above the fold.
+ */
+function arrange(list: MetricResult[], customIds: Set<string>) {
+  const available = list.filter((m) => m.value !== null);
+  const hero =
+    available.find((m) => m.id === "gfa") ||
+    available.find((m) => (m.breakdown?.length || 0) > 0) ||
+    available[0] ||
+    null;
+
+  const rest = available.filter((m) => m !== hero);
+  const failing = rest.filter((m) => m.status === "fail");
+  const customOk = rest.filter((m) => m.status !== "fail" && customIds.has(m.id));
+  const quantities = rest.filter(
+    (m) => m.status !== "fail" && !customIds.has(m.id) && !isTally(m)
+  );
+  const tallies = rest.filter(
+    (m) => m.status !== "fail" && !customIds.has(m.id) && isTally(m)
+  );
+  let key = [...failing, ...customOk, ...quantities];
+  if (key.length < 2) key = [...key, ...tallies];
+  const highlights = key.slice(0, key.length >= 4 ? 4 : key.length >= 2 ? 2 : key.length);
+
+  const placed = new Set<MetricResult>(highlights);
+  const ledger = [
+    ...customOk.filter((m) => !placed.has(m)),
+    ...rest.filter((m) => !placed.has(m) && !customIds.has(m.id)),
+    ...list.filter((m) => m.value === null),
+  ];
+  return { hero, highlights, ledger };
+}
+
+/** Storeys labelled with an elevation, e.g. "2F (+2.4m)", read top-down like a section. */
+function sortBuckets(buckets: BreakdownBucket[]): BreakdownBucket[] {
+  const elevation = (b: BreakdownBucket) => {
+    const hit = b.key.match(/\(([+-]?\d+(?:\.\d+)?)\s*m\)/);
+    return hit ? Number(hit[1]) : null;
+  };
+  if (buckets.some((b) => elevation(b) === null)) return buckets;
+  return [...buckets].sort((a, b) => elevation(b)! - elevation(a)!);
+}
+
+function describe(m: MetricResult): string {
+  const accuracy =
+    m.value === null
+      ? t("m.accNone")
+      : m.tier === "B"
+      ? t("m.accEstimated")
+      : m.tier === "C"
+      ? t("m.accDeclared")
+      : t("m.accExact");
+  return [
+    metricLabel(m.label),
+    m.formula_note,
+    t("m.describe", {
+      accuracy,
+      tier: m.tier,
+      n: m.coverage.measured,
+      total: m.coverage.eligible,
+    }),
+    ...(m.messages || []),
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function prettyUnit(unit: string): string {
+  if (unit === "count" || unit === "els") return "";
+  const pretty = unit.replace(/2$/, "²").replace(/3$/, "³");
+  return isRu() ? pretty.replace(/^m(?=[²³]?$)/, "м").replace(/^mm$/, "мм") : pretty;
+}
+
+const isRu = () => getLang() === "ru";
+
+function formatNum(v: number): string {
+  if (isRu()) {
+    const whole = Math.abs(v - Math.round(v)) < 1e-4;
+    const digits = Math.abs(v) >= 1000 ? 1 : 2;
+    return v.toLocaleString("ru-RU", {
+      minimumFractionDigits: whole || digits === 1 ? 0 : 2,
+      maximumFractionDigits: whole ? 0 : digits,
+    });
+  }
+  if (Math.abs(v) >= 1000) {
+    return v.toLocaleString("en-US", { maximumFractionDigits: 1 });
+  }
+  if (Math.abs(v - Math.round(v)) < 1e-4) {
+    return String(Math.round(v));
+  }
+  return v.toFixed(2);
+}

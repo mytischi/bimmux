@@ -90,6 +90,19 @@ jobs:
           npm run typecheck
           npm run build
 
+      - name: Build bimmux Cockpit frontend (TypeScript + Vite)
+        working-directory: cockpit
+        run: |
+          npm ci
+          npm run build
+
+      - name: Lint, test & build bimmux Cockpit (Tauri release)
+        working-directory: cockpit/src-tauri
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          cargo build --release --features custom-protocol --bin bimmux-cockpit --bin bimmux-cockpit-server
+
       - name: Build C# Revit Daemon (Revit 2024 net48, Revit 2025, Revit 2026 net8.0-windows via NuGet Revit API)
         run: |
           dotnet build revit-daemon/Bimmux.RevitDaemon.csproj -c Release -p:UseNuGetRevitApi=true -p:Version=${{ steps.ver.outputs.version }}
@@ -123,6 +136,12 @@ jobs:
           $webgpuBundle = Join-Path $sandbox "app\ui\webgpu\dist\bimmux-webgpu.js"
           if (-not (Test-Path $webgpuBundle)) {
             throw "WebGPU viewer bundle missing in sandbox install: $webgpuBundle"
+          }
+          $cockpitExe = Join-Path $sandbox "bin\bimmux-cockpit.exe"
+          $cockpitSrv = Join-Path $sandbox "bin\bimmux-cockpit-server.exe"
+          $cockpitIdx = Join-Path $sandbox "app\cockpit\dist\index.html"
+          foreach ($cp in @($cockpitExe, $cockpitSrv, $cockpitIdx)) {
+            if (-not (Test-Path $cp)) { throw "Cockpit release artifact missing in sandbox install: $cp" }
           }
           $webgpuNodeModules = Join-Path $sandbox "app\ui\webgpu\node_modules"
           if (Test-Path $webgpuNodeModules) {
@@ -159,7 +178,7 @@ jobs:
               "bimmux update",
               '```',
               "",
-              'Adds **native parametric BIMCraft → Revit family compilation (Stages 2 & 3)**: Tier-2 parametric `.rfa` compiler with sketch-formula lowering, Void cuts (`CombineElements`), conditional visibility, flexing 2D Plan Swing, multi-type & wall-thickness (`120/250/400 mm`) Flex Gate, Pre-Pass 0 compilation + Revit 2026.4 `.rft` lifecycle hardening; Stage 3 post-order Nested & Shared family DAG (`FAMILY_SHARED`, formula-driven helper parameters, `<Family Type...>` `ELEM_TYPE_LABEL`), Face-Hosted (`HostRef::Face`) & Work-Plane-Based families, 4-point Adaptive Components (`AdaptiveComponentFamilyUtils`), native Pipe/Electrical/Duct MEP Connectors (`ConnectorElement` + `ConnectMepCurvesToEquipment`), Provenance Guard (blocking `.rvt_import` mesh overwrites of native `.rfa`), and lossless `bimmux pull → bimmux bimcraft write .bimc → bimmux apply` round-trip with `UniqueId` adoption. Includes `bimmux.exe` (Rust CLI + `pack-scene` BPV1 + `parry3d-f64` clash engine + BCF 2.1), `bimmux-view` (WebGPU `@ifc-lite/renderer/core` + WebGL2 fallback), `Bimmux.RevitDaemon.dll` (Revit 2024/2025/2026), SketchUp/Rhino/Blender/Python adapters, and `SKILL.md`.'
+              'Introduces **bimmux Cockpit** (local-first multi-project Tauri 2 + React + native **WebGPU** `@ifc-lite/renderer/core` desktop shell) and the composable **`bimmux metrics`** TEP engine (`iso-9836` / `envelope` / `volumes` / `qa` presets, custom `.bimmux/dashboard.yaml` declarative & formula queries with `by: param:<Name>`, `agg: distinct`, and `coeff_param`, plus exact 2D planar BIMCraft room area & Revit Room/Area/Parking extraction). Features IFC-Lite spatial/class/type/materials/discipline model tree, top GUID/name search (`/`), dedicated right-panel **`View`** tab (`Kind`/`Mono`/`Lens`/`Diff`, sun & shadows, projection, 2D plan, section box, 3D measure), configurable **`Ctrl`/`Shift` multi-select**, review tickets with BCF 2.1 export, read-only LAN sharing, safe 4-gate Revit sync, custom accessible dropdowns, EN/RU localization, and original `bimmux` app icon.'
             )
             $notesText = $notesLines -join "`n"
             gh release create $tag @assets --title "bimmux $tag" --notes $notesText --generate-notes

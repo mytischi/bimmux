@@ -216,10 +216,24 @@ pub enum Commands {
         #[arg(long)]
         emit_ir: Option<PathBuf>,
 
+        /// Emit IR (and optional family map) on save without connecting to Revit
+        #[arg(long)]
+        emit_only: bool,
+
+        /// Additional file(s) to watch alongside the primary input (e.g. .bimmux/family-map.yaml, params.json)
+        #[arg(long = "also")]
+        also: Vec<PathBuf>,
+
         /// Run a single sync pass immediately and exit (useful for scripts and automated checks)
         #[arg(long)]
         once: bool,
     },
+
+    /// Compute honest 3-tier architectural & BIM quantities/metrics (ISO 9836 / IPMS default preset or .bimmux/dashboard.yaml)
+    Metrics(MetricsArgs),
+
+    /// Manage .bimmux/ workspace configs (project.yaml, dashboard.yaml, issues.json)
+    Project(ProjectArgs),
 
     /// Read or write BIMCraft .bimc projects and Scene/BIM IR v0.3
     Bimcraft(BimcraftArgs),
@@ -256,6 +270,10 @@ pub struct PullArgs {
     /// Traverse RevitLinkInstance models and transform linked geometry into host coordinates
     #[arg(long)]
     pub include_links: bool,
+
+    /// Include native Revit computed SI quantities (area_m2, volume_m3, length_m) for Tier-C metrics
+    #[arg(long)]
+    pub quantities: bool,
 
     /// Comma-separated extra Revit parameter names to include on pulled elements
     #[arg(long)]
@@ -764,6 +782,99 @@ pub enum MapAction {
     },
 }
 
+#[derive(Args)]
+pub struct MetricsArgs {
+    /// Scene/BIM IR file path or '-' for stdin
+    pub input: Option<PathBuf>,
+
+    /// Additional dashboard/metric YAML spec file(s) (repeatable)
+    #[arg(long = "spec")]
+    pub specs: Vec<PathBuf>,
+
+    /// Explicit workspace directory for .bimmux/project.yaml & dashboard.yaml discovery
+    #[arg(long)]
+    pub project: Option<PathBuf>,
+
+    /// Built-in international preset: iso-9836 (default), envelope, volumes, qa
+    #[arg(long)]
+    pub preset: Option<String>,
+
+    /// Compute only these comma-separated metric IDs
+    #[arg(long)]
+    pub only: Vec<String>,
+
+    /// Previous Scene/BIM IR file to compute exact abs/% deltas against
+    #[arg(long)]
+    pub prev: Option<PathBuf>,
+
+    /// Allow running external argv[] command metrics defined in dashboard.yaml (off by default)
+    #[arg(long)]
+    pub exec: bool,
+
+    /// Unix filter mode: pass IR through to stdout with appended BIMMUX_METRICS_SUMMARY diagnostic
+    #[arg(long)]
+    pub filter: bool,
+
+    /// Optional JSON report output path (useful alongside --filter)
+    #[arg(long)]
+    pub report: Option<PathBuf>,
+
+    /// Default storey height (mm) for Z-slicing unlevelled SketchUp/direct_shape massing meshes
+    #[arg(long)]
+    pub story_height_mm: Option<f64>,
+
+    /// Omit element_keys[] arrays from output for compact reports
+    #[arg(long)]
+    pub no_keys: bool,
+
+    /// Exit with code 2 when any metric has status 'warn' or 'fail'
+    #[arg(long)]
+    pub fail_on: Option<String>,
+
+    /// Optional output file path (defaults to stdout)
+    #[arg(short, long)]
+    pub out: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct ProjectArgs {
+    #[command(subcommand)]
+    pub action: ProjectAction,
+}
+
+#[derive(Subcommand)]
+pub enum ProjectAction {
+    /// Discover and print .bimmux/project.yaml, dashboard.yaml, and issues count
+    Show {
+        /// Directory to search upward from (defaults to current working directory)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+
+    /// Scaffold a clean .bimmux/ workspace (project.yaml, dashboard.yaml, issues.json)
+    Init {
+        /// Target project directory (defaults to current working directory)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+
+        /// Project display name (defaults to directory name)
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Primary source file (.bimc, .skp, .3dm, .ir.json)
+        #[arg(long)]
+        source: Option<String>,
+
+        /// Default international metrics preset (iso-9836, envelope, volumes, qa)
+        #[arg(long, default_value = "iso-9836")]
+        preset: String,
+
+        /// Overwrite existing .bimmux/project.yaml
+        #[arg(long)]
+        force: bool,
+    },
+}
+
 pub fn command_name(cmd: &Commands) -> &'static str {
     match cmd {
         Commands::Targets => "targets",
@@ -794,6 +905,8 @@ pub fn command_name(cmd: &Commands) -> &'static str {
         Commands::PackScene(_) => "pack-scene",
         Commands::Bimcraft(_) => "bimcraft",
         Commands::Map(_) => "map",
+        Commands::Metrics(_) => "metrics",
+        Commands::Project(_) => "project",
         Commands::Logs { .. } => "logs",
         Commands::Watch { .. } => "watch",
         Commands::Update(_) => "update",

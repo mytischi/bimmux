@@ -11,10 +11,12 @@ mod family_map;
 mod ir;
 mod launch;
 mod logs;
+mod metrics;
 mod pack_scene;
 mod pack_scene_v03;
 mod paths;
 mod pipe;
+mod project;
 mod update;
 
 use clap::Parser;
@@ -109,6 +111,8 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
         Commands::PackScene(p) => pack_scene::run_pack_scene(p, json_mode),
         Commands::Bimcraft(b) => bimcraft::run_bimcraft(b, json_mode),
         Commands::Map(m) => family_map::run_map(cli, m, json_mode),
+        Commands::Metrics(m) => metrics::run_metrics(m, json_mode),
+        Commands::Project(p) => project::run_project(p, json_mode),
         Commands::Logs {
             tail,
             errors,
@@ -135,6 +139,8 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             maps,
             no_auto_map,
             emit_ir,
+            emit_only,
+            also,
             once,
         } => cmd_misc::run_watch(
             cli,
@@ -147,6 +153,8 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             maps,
             *no_auto_map,
             emit_ir.as_deref(),
+            *emit_only,
+            also,
             *once,
         ),
         Commands::Update(update_args) => cmd_misc::run_update(update_args, json_mode),

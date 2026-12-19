@@ -240,6 +240,7 @@ pub fn run_pull(cli: &Cli, p: &PullArgs) -> Result<u8, CliError> {
                 "include_inserts": p.include_inserts,
                 "inserts_as_instances": p.inserts_as_instances,
                 "include_links": p.include_links,
+                "include_quantities": p.quantities,
                 "extra_params": extra_params,
                 "units": p.units,
                 "origin": p.origin,

@@ -1,0 +1,512 @@
+import {
+  forwardRef,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
+import type { CockpitClient } from "../api";
+import { toViewerClashes } from "../checks";
+import { useI18n } from "../i18n";
+import type {
+  CameraStateZup,
+  LensRule,
+  MultiSelectKey,
+  ProjectTabSummary,
+  SceneElement,
+  SunState,
+  ViewStateZup,
+  ViewportDisplayState,
+} from "../types";
+
+type Rgba = [number, number, number, number];
+interface KeyOptions {
+  ghostRest?: boolean;
+  fit?: boolean;
+  colorRgba?: Rgba;
+}
+
+export interface ViewportHostHandle {
+  isolateKeys: (keys: string[] | null, opts?: KeyOptions) => void;
+  highlightKeys: (keys: string[], opts?: KeyOptions) => void;
+  /** Select one element and fly the camera to it. */
+  focusElement: (syncKey: string, isolate?: boolean) => void;
+  setCameraState: (state: CameraStateZup, animate?: boolean) => void;
+  setPreset: (preset: string) => void;
+  setPlan2d: (enabled: boolean) => void;
+  setColorMode: (mode: "kind" | "mono" | "diff" | "lens") => void;
+  setLensRule: (rule: LensRule, paramKey?: string) => void;
+  setLensFocus: (key: string | null) => void;
+  setSun: (sun: Partial<SunState>) => void;
+  setProjection: (ortho: boolean) => void;
+  setEdges: (enabled: boolean) => void;
+  setXRay: (enabled: boolean) => void;
+  setConnectors: (enabled: boolean) => void;
+  setSectionBox: (opts: { enabled?: boolean; action?: "reset" | "fitSelection" }) => void;
+  setMeasureMode: (enabled: boolean) => void;
+  clearMeasurements: () => void;
+  unhideAll: () => void;
+  exportPng: () => void;
+  requestCameraState: () => Promise<CameraStateZup | null>;
+}
+
+/** Presentation settings persisted across sessions by the Cockpit. */
+export interface ViewportLook {
+  monochrome: boolean;
+  sun: Partial<SunState> | null;
+}
+
+interface Props {
+  client: CockpitClient;
+  activeProject: ProjectTabSummary | null;
+  theme: "dark" | "light";
+  initialLook: ViewportLook;
+  multiSelectKey: MultiSelectKey;
+  /** Clash report of the active project, or null while it is loading or has never been run. */
+  clashReport: Record<string, unknown> | null;
+  selectedKeys: string[];
+  isolatedCount: number;
+  onSelectionChanged: (keys: string[]) => void;
+  onDisplayStateChange: (state: ViewportDisplayState) => void;
+  onClearIsolation: () => void;
+  onCreateTicketFromSelection: () => void;
+  onSceneLoaded: (projectId: string, elements: SceneElement[]) => void;
+  onSearchShortcut: () => void;
+  onEngineChange?: (engine: string) => void;
+}
+
+const RETRY_MS = 450;
+const MAX_RETRIES = 4;
+const VIEW_STATE_TIMEOUT_MS = 650;
+
+/** The server has a compiled scene for this project. Older backends do not say so explicitly. */
+function isSceneReady(p: ProjectTabSummary): boolean {
+  if (p.scene_ready !== undefined) return p.scene_ready;
+  return !p.loading && p.revision > 0;
+}
+
+const sceneKey = (p: ProjectTabSummary) =>
+  `${p.id}:${p.scene_revision ?? p.revision}:${p.geom_etag}:${p.meta_etag}`;
+
+/**
+ * Single persistent shared WebGPU/WebGL2 `bimmux-view` stage across ALL project tabs.
+ * Never destroys the iframe on tab switch -> 1x VRAM, instant CPU LRU BPV1 buffer hot-swap.
+ */
+export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function ViewportHost(
+  {
+    client,
+    activeProject,
+    theme,
+    initialLook,
+    multiSelectKey,
+    clashReport,
+    selectedKeys,
+    isolatedCount,
+    onSelectionChanged,
+    onDisplayStateChange,
+    onClearIsolation,
+    onCreateTicketFromSelection,
+    onSceneLoaded,
+    onSearchShortcut,
+    onEngineChange,
+  },
+  ref
+) {
+  const { t } = useI18n();
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const initialThemeRef = useRef(theme);
+  const initialLookRef = useRef(initialLook);
+  const appliedLookRef = useRef(false);
+  const [iframeReady, setIframeReady] = useState(false);
+  const [swapping, setSwapping] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const [drawer, setDrawer] = useState({ open: false, width: 268, collapsedWidth: 118 });
+
+  /** Project whose model is on screen right now. Lags behind `activeProject` while one loads. */
+  const [shownId, setShownId] = useState<string | null>(null);
+  const shownIdRef = useRef<string | null>(null);
+  const shownKeyRef = useRef("");
+  const lastActiveIdRef = useRef<string | null>(null);
+
+  const tabViewStatesRef = useRef<Map<string, ViewStateZup>>(new Map());
+  const pendingViewRequests = useRef<Map<string, (st: ViewStateZup | null) => void>>(new Map());
+
+  const clashReportRef = useRef(clashReport);
+  clashReportRef.current = clashReport;
+
+  const postToViewer = (msg: Record<string, unknown>, transfer?: Transferable[]) => {
+    const win = iframeRef.current?.contentWindow;
+    if (!win) return;
+    try {
+      win.postMessage(msg, client.boot.httpBase, transfer);
+    } catch {
+      try {
+        win.postMessage(msg, "*");
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  /**
+   * Camera and section box of the model on screen. Both requests go out together: a viewer
+   * that knows `requestViewState` answers it first, an older one only answers the camera.
+   */
+  const requestViewState = (): Promise<ViewStateZup | null> =>
+    new Promise((resolve) => {
+      const reqId = `view-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const finish = (st: ViewStateZup | null) => {
+        window.clearTimeout(timer);
+        pendingViewRequests.current.delete(reqId);
+        resolve(st);
+      };
+      const timer = window.setTimeout(() => finish(null), VIEW_STATE_TIMEOUT_MS);
+      pendingViewRequests.current.set(reqId, finish);
+      postToViewer({ type: "bimmux:requestViewState", reqId });
+      postToViewer({ type: "bimmux:requestCameraState", reqId });
+    });
+
+  const postKeys = (type: string, keys: string[], opts: KeyOptions) =>
+    postToViewer({
+      type,
+      syncKeys: keys,
+      ghostRest: Boolean(opts.ghostRest),
+      fit: Boolean(opts.fit),
+      colorRgba: opts.colorRgba || null,
+    });
+
+  useImperativeHandle(ref, () => ({
+    isolateKeys(keys, opts = {}) {
+      postKeys("bimmux:isolateKeys", keys || [], opts);
+    },
+    highlightKeys(keys, opts = {}) {
+      postKeys("bimmux:highlightKeys", keys, opts);
+    },
+    focusElement(syncKey, isolate = false) {
+      postToViewer({ type: "bimmux:focusElement", syncKey, isolate });
+    },
+    setCameraState(state, animate = true) {
+      postToViewer({ type: "bimmux:setCameraState", state, animate });
+    },
+    setPreset(preset) {
+      postToViewer({ type: "bimmux:setPreset", preset, animate: true });
+    },
+    setPlan2d(enabled) {
+      postToViewer({ type: "bimmux:setPlan2d", enabled });
+    },
+    setColorMode(mode) {
+      postToViewer({ type: "bimmux:setColorMode", mode });
+    },
+    setLensRule(rule, paramKey) {
+      postToViewer({ type: "bimmux:setLensRule", rule, ...(paramKey !== undefined ? { paramKey } : {}) });
+    },
+    setLensFocus(key) {
+      postToViewer({ type: "bimmux:setLensFocus", key });
+    },
+    setSun(sun) {
+      postToViewer({ type: "bimmux:setSun", ...sun });
+    },
+    setProjection(ortho) {
+      postToViewer({ type: "bimmux:setProjection", ortho });
+    },
+    setEdges(enabled) {
+      postToViewer({ type: "bimmux:setEdges", enabled });
+    },
+    setXRay(enabled) {
+      postToViewer({ type: "bimmux:setXRay", enabled });
+    },
+    setConnectors(enabled) {
+      postToViewer({ type: "bimmux:setConnectors", enabled });
+    },
+    setSectionBox(opts) {
+      postToViewer({ type: "bimmux:setSectionBox", ...opts });
+    },
+    setMeasureMode(enabled) {
+      postToViewer({ type: "bimmux:setMeasureMode", enabled });
+    },
+    clearMeasurements() {
+      postToViewer({ type: "bimmux:clearMeasurements" });
+    },
+    unhideAll() {
+      postToViewer({ type: "bimmux:unhideAll" });
+    },
+    exportPng() {
+      postToViewer({ type: "bimmux:exportPng" });
+    },
+    async requestCameraState() {
+      return (await requestViewState())?.camera ?? null;
+    },
+  }));
+
+  // Listen for outbound events from `bimmux:viewport/v1`
+  useEffect(() => {
+    const onMsg = (ev: MessageEvent) => {
+      if (ev.origin !== client.boot.httpBase && ev.origin !== window.location.origin) return;
+      const msg = ev.data;
+      if (!msg || typeof msg !== "object") return;
+      switch (msg.type) {
+        case "bimmux:engineReady":
+          setIframeReady(true);
+          onEngineChange?.(String(msg.engine || "webgpu").toLowerCase());
+          break;
+        case "bimmux:selectionChanged":
+          onSelectionChanged(Array.isArray(msg.syncKeys) ? msg.syncKeys.filter(Boolean) : []);
+          break;
+        case "bimmux:displayState":
+          if (msg.state && typeof msg.state === "object") {
+            onDisplayStateChange(msg.state as ViewportDisplayState);
+          }
+          break;
+        case "bimmux:viewState":
+          pendingViewRequests.current.get(String(msg.reqId || ""))?.(
+            (msg.state as ViewStateZup) || null
+          );
+          break;
+        case "bimmux:cameraState":
+          pendingViewRequests.current.get(String(msg.reqId || ""))?.(
+            msg.state ? { camera: msg.state as CameraStateZup } : null
+          );
+          break;
+        case "bimmux:drawerState":
+          setDrawer((prev) => ({
+            open: Boolean(msg.open),
+            width: Number(msg.width) || prev.width,
+            collapsedWidth: Number(msg.collapsedWidth) || prev.collapsedWidth,
+          }));
+          break;
+        case "bimmux:searchShortcut":
+          onSearchShortcut();
+          break;
+      }
+    };
+    window.addEventListener("message", onMsg);
+    return () => window.removeEventListener("message", onMsg);
+  }, [
+    client.boot.httpBase,
+    onSelectionChanged,
+    onDisplayStateChange,
+    onSearchShortcut,
+    onEngineChange,
+  ]);
+
+  // Handshake polling until the iframe 3D engine emits `bimmux:engineReady`
+  useEffect(() => {
+    if (iframeReady) return;
+    const id = window.setInterval(() => {
+      postToViewer({ type: "bimmux:hello" });
+    }, 150);
+    return () => window.clearInterval(id);
+  }, [iframeReady]);
+
+  // Sync theme, saved look (once on boot), multi-select key, and pull initial displayState
+  useEffect(() => {
+    if (!iframeReady) return;
+    postToViewer({ type: "bimmux:setTheme", theme });
+  }, [theme, iframeReady]);
+
+  useEffect(() => {
+    if (!iframeReady) return;
+    postToViewer({ type: "bimmux:setPreferences", multiSelectKey });
+  }, [multiSelectKey, iframeReady]);
+
+  useEffect(() => {
+    if (!iframeReady) return;
+    if (!appliedLookRef.current) {
+      appliedLookRef.current = true;
+      const saved = initialLookRef.current;
+      if (saved.monochrome) postToViewer({ type: "bimmux:setMonochrome", enabled: true });
+      if (saved.sun) postToViewer({ type: "bimmux:setSun", ...saved.sun });
+    }
+    postToViewer({ type: "bimmux:requestDisplayState" });
+  }, [iframeReady]);
+
+  // Hot-swap active project scene on the single shared viewport
+  useEffect(() => {
+    if (!iframeReady || !activeProject) return;
+    const project = activeProject;
+    const tabChanged = lastActiveIdRef.current !== project.id;
+    lastActiveIdRef.current = project.id;
+    setFailed(false);
+
+    const key = sceneKey(project);
+    if (shownKeyRef.current === key) {
+      // Came back before the other tab replaced this model: only drop leftovers of the last visit.
+      if (tabChanged) postKeys("bimmux:isolateKeys", [], {});
+      return;
+    }
+    if (!isSceneReady(project)) return;
+    // Etags move before the new binary is compiled. Keep the model on screen until it is done.
+    if (project.loading && shownIdRef.current === project.id) return;
+
+    let cancelled = false;
+    let retryTimer = 0;
+    const outgoingId = shownIdRef.current;
+    const isTabSwitch = outgoingId !== project.id;
+
+    const load = async (attempt: number) => {
+      try {
+        if (outgoingId && isTabSwitch && attempt === 0) {
+          const saved = await requestViewState();
+          if (saved) tabViewStatesRef.current.set(outgoingId, saved);
+          if (cancelled) return;
+        }
+        const { scene, bpvBuffer } = await client.fetchSceneAndBpv(
+          project.id,
+          project.loading ? "" : key
+        );
+        if (cancelled) return;
+
+        const incoming = isTabSwitch ? tabViewStatesRef.current.get(project.id) : undefined;
+        const qs = client.boot.token ? `?token=${encodeURIComponent(client.boot.token)}` : "";
+        // Clone ArrayBuffer before transfer so our CPU LRU cache retains its own copy!
+        const transferBuf = bpvBuffer ? bpvBuffer.slice(0) : null;
+        postToViewer(
+          {
+            type: "bimmux:loadScene",
+            payload: scene,
+            binApiUrl: `/api/projects/${encodeURIComponent(project.id)}/scene.bin${qs}`,
+            bpvBuffer: transferBuf,
+            preserveCamera: !isTabSwitch || Boolean(incoming?.camera),
+            resetIsolation: isTabSwitch,
+            // A reload of the same file keeps the user's cut; another tab never inherits it.
+            resetSectionBox: isTabSwitch && !incoming?.sectionBox,
+            viewState: incoming,
+          },
+          transferBuf ? [transferBuf] : undefined
+        );
+        shownIdRef.current = project.id;
+        shownKeyRef.current = key;
+        setShownId(project.id);
+        setSwapping(false);
+        onSceneLoaded(project.id, scene.elements as SceneElement[]);
+        // The scene JSON predates any clash run, so bring the 3D marks up to the Checks tab.
+        const clashes = toViewerClashes(clashReportRef.current);
+        if (clashes) postToViewer({ type: "bimmux:patchMeta", ...clashes });
+      } catch {
+        if (cancelled) return;
+        if (attempt < MAX_RETRIES) {
+          retryTimer = window.setTimeout(() => load(attempt + 1), RETRY_MS);
+        } else {
+          // The next `scene.ready` / `project.state` update runs this effect again.
+          setSwapping(false);
+          setFailed(true);
+        }
+      }
+    };
+
+    setSwapping(true);
+    load(0);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(retryTimer);
+      setSwapping(false);
+    };
+  }, [
+    iframeReady,
+    retryNonce,
+    activeProject?.id,
+    activeProject?.revision,
+    activeProject?.scene_ready,
+    activeProject?.scene_revision,
+    activeProject?.geom_etag,
+    activeProject?.meta_etag,
+    activeProject?.loading,
+    activeProject?.updated_at_ms,
+    client,
+    onSceneLoaded,
+  ]);
+
+  // Clash results that arrive or change while the model is already on screen
+  useEffect(() => {
+    if (!iframeReady || !clashReport || shownIdRef.current !== activeProject?.id) return;
+    const clashes = toViewerClashes(clashReport);
+    if (clashes) postToViewer({ type: "bimmux:patchMeta", ...clashes });
+  }, [clashReport, iframeReady, activeProject?.id]);
+
+  const qs = client.boot.token ? `&token=${encodeURIComponent(client.boot.token)}` : "";
+  const iframeSrc = `${client.boot.httpBase}/viewer?embedded=1&theme=${initialThemeRef.current}${qs}`;
+
+  // Until the active project's model is on screen, cover whatever the last tab left there
+  const covered = activeProject !== null && shownId !== activeProject.id;
+  const ready = activeProject !== null && isSceneReady(activeProject);
+  const broken =
+    failed ||
+    (activeProject !== null && !ready && !activeProject.loading && Boolean(activeProject.last_error));
+
+  const chipsLeft = drawer.open ? drawer.width + 12 : drawer.collapsedWidth + 10;
+
+  return (
+    <div className="viewport-stage">
+      <iframe
+        ref={iframeRef}
+        src={iframeSrc}
+        title="bimmux 3D Viewport"
+        className="viewport-iframe"
+        onLoad={() => {
+          postToViewer({ type: "bimmux:hello" });
+        }}
+      />
+
+      {covered ? (
+        <div className={`viewport-cover ${ready && shownId ? "late" : ""}`} role="status">
+          <div className="cover-name">{activeProject.name}</div>
+          {broken ? (
+            <>
+              <div className="cover-state">{t("view.failed")}</div>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  if (ready) setRetryNonce((n) => n + 1);
+                  else client.refreshProject(activeProject.id).catch(() => {});
+                }}
+              >
+                {t("common.retry")}
+              </button>
+            </>
+          ) : (
+            <div className="cover-state">{t("view.loading")}</div>
+          )}
+        </div>
+      ) : swapping ? (
+        <div className="viewport-veil" role="status">
+          {t("view.loading")}
+        </div>
+      ) : null}
+
+      {/* The viewer owns its camera controls (ViewCube, dock). Only transient context lives here. */}
+      {activeProject && !covered && (isolatedCount > 0 || selectedKeys.length > 0) ? (
+        <div
+          className="viewport-context stage-chips"
+          style={{ "--chips-left": `${chipsLeft}px` } as CSSProperties}
+        >
+          {isolatedCount > 0 ? (
+            <div className="ctx-chip">
+              <span>
+                {t("view.showing")} <span className="num">{isolatedCount}</span>
+              </span>
+              <button type="button" onClick={onClearIsolation} title={t("view.resetHint")}>
+                {t("common.reset")}
+              </button>
+            </div>
+          ) : null}
+          {selectedKeys.length > 0 ? (
+            <button
+              type="button"
+              className="ctx-chip ctx-action"
+              onClick={onCreateTicketFromSelection}
+              title={t("view.ticketHint")}
+            >
+              <span>
+                {t("view.ticket")} (<span className="num">{selectedKeys.length}</span>)
+              </span>
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+});

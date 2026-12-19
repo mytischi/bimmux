@@ -40,6 +40,30 @@ jobs:
           name: bimmux-cli-windows-x64
           path: cli/target/release/bimmux.exe
 
+  cockpit:
+    name: bimmux Cockpit (React + Tauri 2)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "cockpit/package-lock.json"
+      - name: Build Cockpit frontend (TypeScript + Vite)
+        working-directory: cockpit
+        run: |
+          npm ci
+          npm run build
+      - name: Lint & test Cockpit Rust backend
+        working-directory: cockpit/src-tauri
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
   revit-daemon:
     name: C# Revit Daemon (Revit 2024/2025/2026)
     runs-on: windows-latest

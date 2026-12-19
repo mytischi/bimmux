@@ -1,0 +1,1268 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Check,
+  Copy,
+  Eye,
+  FileBox,
+  FolderOpen,
+  GitCompareArrows,
+  Minus,
+  Moon,
+  PanelRight,
+  Plus,
+  Radio,
+  RefreshCw,
+  Settings,
+  Square,
+  Sun,
+  X,
+} from "lucide-react";
+import { CockpitClient, resolveBootstrap } from "./api";
+import { readClashReport, type ClashView } from "./checks";
+import { activityText, useI18n } from "./i18n";
+import type {
+  ActivityEntry,
+  BootstrapInfo,
+  IssueTicket,
+  LanShareInfo,
+  MultiSelectKey,
+  ProjectDetail,
+  ProjectTabSummary,
+  RevitTargetItem,
+  SceneElement,
+  ViewportDisplayState,
+} from "./types";
+import { AsciiMascot, type MascotMood } from "./components/AsciiMascot";
+import {
+  ViewportHost,
+  type ViewportHostHandle,
+  type ViewportLook,
+} from "./components/ViewportHost";
+import { SearchBar, type SearchBarHandle } from "./components/SearchBar";
+import { SettingsModal } from "./components/SettingsModal";
+import { TabStrip } from "./components/TabStrip";
+import { MetricsPanel } from "./components/MetricsPanel";
+import { TicketsPanel } from "./components/TicketsPanel";
+import { ChecksPanel, RevitSyncPanel } from "./components/ChecksAndRevitPanel";
+import { ViewPanel } from "./components/ViewPanel";
+import { cleanPath, useDismiss } from "./components/ui";
+
+type RightTab = "metrics" | "tickets" | "checks" | "view" | "revit";
+type Menu = "open" | "lan" | "compare";
+
+const PANEL_DEFAULT = 400;
+const clampPanel = (w: number) => Math.max(340, Math.min(600, w));
+
+const FORMAT_LABEL: Record<string, string> = {
+  bimcraft: "BIMCraft",
+  sketchup: "SketchUp",
+  rhino: "Rhino",
+  ir: "bimmux IR",
+};
+
+const ENGINE_LABEL: Record<string, string> = {
+  webgpu: "WebGPU",
+  webgl2: "WebGL2",
+  canvas: "Canvas 2D",
+};
+
+const MODEL_FORMATS = ".bimc, .skp, .3dm, .ir.json";
+
+/** Places where the browser's own context menu (copy, paste, spelling) is still useful. */
+const NATIVE_MENU_AREAS = 'input, textarea, [contenteditable="true"], code';
+const EDITABLE = 'input:not([type="checkbox"], [type="range"]), textarea, select, [contenteditable="true"]';
+
+function readLook(): ViewportLook {
+  try {
+    const saved = JSON.parse(localStorage.getItem("bimmux_cockpit_look") || "null");
+    const sun = saved?.sun;
+    return {
+      monochrome: saved?.monochrome === true,
+      sun:
+        Number.isFinite(sun?.azimuthDeg) && Number.isFinite(sun?.elevationDeg)
+          ? {
+              azimuthDeg: sun.azimuthDeg,
+              elevationDeg: sun.elevationDeg,
+              ...(typeof sun?.shadows === "boolean" ? { shadows: sun.shadows } : {}),
+            }
+          : null,
+    };
+  } catch {
+    return { monochrome: false, sun: null };
+  }
+}
+
+export function App() {
+  const { t, tn, lang } = useI18n();
+  const [boot, setBoot] = useState<BootstrapInfo | null>(null);
+  const [bootErr, setBootErr] = useState<string>("");
+  const client = useMemo(() => (boot ? new CockpitClient(boot) : null), [boot]);
+
+  const [theme, setTheme] = useState<"dark" | "light">(() =>
+    localStorage.getItem("bimmux_cockpit_theme") === "light" ? "light" : "dark"
+  );
+  const [autoWatch, setAutoWatch] = useState(
+    () => localStorage.getItem("bimmux_cockpit_autowatch") !== "0"
+  );
+  const [multiSelectKey, setMultiSelectKey] = useState<MultiSelectKey>(() =>
+    localStorage.getItem("bimmux_cockpit_multiselect") === "shift" ? "shift" : "ctrl"
+  );
+  const [initialLook] = useState<ViewportLook>(readLook);
+  const [displayState, setDisplayState] = useState<ViewportDisplayState | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [projects, setProjects] = useState<ProjectTabSummary[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [detail, setDetail] = useState<ProjectDetail | null>(null);
+  const [rightTab, setRightTab] = useState<RightTab>("metrics");
+  const [panelOpen, setPanelOpen] = useState(true);
+  const [panelWidth, setPanelWidth] = useState(PANEL_DEFAULT);
+
+  const [revitTargets, setRevitTargets] = useState<RevitTargetItem[]>([]);
+  const [lanInfo, setLanInfo] = useState<LanShareInfo>({
+    active: false,
+    url: null,
+    bind: null,
+    token: null,
+    read_only: true,
+  });
+  const [lanBusy, setLanBusy] = useState(false);
+  const [lanCopied, setLanCopied] = useState(false);
+
+  const [activities, setActivities] = useState<ActivityEntry[]>([]);
+  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const [activeHighlightId, setActiveHighlightId] = useState<string | null>(null);
+  const [isolatedCount, setIsolatedCount] = useState(0);
+  const [ticketComposerOpen, setTicketComposerOpen] = useState(false);
+  const [engine, setEngine] = useState("");
+  const [sceneIndex, setSceneIndex] = useState<{ id: string; elements: SceneElement[] } | null>(null);
+
+  // One popover at a time across header and inspector
+  const [menu, setMenu] = useState<Menu | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
+  useDismiss(menu !== null, menuRef, closeMenu);
+  const toggleMenu = (m: Menu) => setMenu((cur) => (cur === m ? null : m));
+
+  const [openModalMode, setOpenModalMode] = useState<null | "path">(null);
+  const [manualPath, setManualPath] = useState("");
+  const [manualErr, setManualErr] = useState("");
+  const [dragHover, setDragHover] = useState(false);
+
+  const viewportRef = useRef<ViewportHostHandle | null>(null);
+  const searchRef = useRef<SearchBarHandle | null>(null);
+  const activeIdRef = useRef<string | null>(null);
+  activeIdRef.current = activeId;
+
+  // Apply theme class on document root
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem("bimmux_cockpit_theme", theme);
+  }, [theme]);
+
+  useEffect(() => {
+    localStorage.setItem("bimmux_cockpit_autowatch", autoWatch ? "1" : "0");
+  }, [autoWatch]);
+  useEffect(() => {
+    localStorage.setItem("bimmux_cockpit_multiselect", multiSelectKey);
+  }, [multiSelectKey]);
+
+  const handleDisplayStateChange = useCallback((next: ViewportDisplayState) => {
+    setDisplayState(next);
+    try {
+      localStorage.setItem(
+        "bimmux_cockpit_look",
+        JSON.stringify({ monochrome: next.monochrome, sun: next.sun })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
+
+  // The WebView's own menu (Back, Refresh, Save as, Print) has no place in a desktop tool
+  useEffect(() => {
+    const onContextMenu = (e: MouseEvent) => {
+      if (!(e.target as Element | null)?.closest?.(NATIVE_MENU_AREAS)) e.preventDefault();
+    };
+    document.addEventListener("contextmenu", onContextMenu);
+    return () => document.removeEventListener("contextmenu", onContextMenu);
+  }, []);
+
+  // "/" focuses the search. `code` covers layouts such as Russian, where that key types a dot.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key !== "/" && !(e.code === "Slash" && !e.shiftKey)) return;
+      if ((e.target as Element | null)?.closest?.(`${EDITABLE}, [role="dialog"]`)) return;
+      e.preventDefault();
+      searchRef.current?.focus();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, []);
+  const focusSearch = useCallback(() => searchRef.current?.focus(), []);
+
+  // Bootstrap client (Tauri IPC or Browser / LAN auto-discovery)
+  useEffect(() => {
+    let alive = true;
+    resolveBootstrap()
+      .then((b) => {
+        if (alive) setBoot(b);
+      })
+      .catch((err) => {
+        if (alive) setBootErr(String(err));
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // WebSocket bursts start several list requests at once; only the newest answer counts
+  const listSeq = useRef(0);
+  const loadProjects = useCallback(async () => {
+    if (!client) return;
+    const seq = ++listSeq.current;
+    try {
+      const list = await client.listProjects();
+      if (seq !== listSeq.current) return;
+      setProjects(list);
+      setActiveId((prev) => {
+        if (prev && list.some((p) => p.id === prev)) return prev;
+        return list[0]?.id ?? null;
+      });
+    } catch {
+      // ignore transient startup errors
+    }
+  }, [client]);
+
+  const detailSeq = useRef(0);
+  const loadDetail = useCallback(
+    async (id: string | null) => {
+      if (!client || !id) {
+        setDetail(null);
+        return;
+      }
+      const seq = ++detailSeq.current;
+      try {
+        const d = await client.getProjectDetail(id);
+        if (activeIdRef.current === id && seq === detailSeq.current) {
+          setDetail(d);
+        }
+      } catch {
+        // ignore if tab closed mid-flight
+      }
+    },
+    [client]
+  );
+
+  // Initial fetch once client is ready
+  useEffect(() => {
+    if (!client) return;
+    loadProjects();
+    client
+      .health()
+      .then((h) => {
+        if (h.lan) setLanInfo(h.lan);
+        if (h.revit_targets?.targets) setRevitTargets(h.revit_targets.targets);
+      })
+      .catch(() => {});
+    client
+      .listActivity()
+      .then((entries) => setActivities(entries))
+      .catch(() => {});
+  }, [client, loadProjects]);
+
+  // Fetch active project detail on tab change
+  useEffect(() => {
+    setSelectedKeys([]);
+    setActiveHighlightId(null);
+    setIsolatedCount(0);
+    loadDetail(activeId);
+  }, [activeId, loadDetail]);
+
+  // Real-time WebSocket event stream (auto-reconnect)
+  useEffect(() => {
+    if (!client) return;
+    let closed = false;
+    let ws: WebSocket | null = null;
+    let retryTimer: number | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      try {
+        ws = new WebSocket(client.boot.wsUrl);
+      } catch {
+        retryTimer = window.setTimeout(connect, 1800);
+        return;
+      }
+
+      // Catch up on anything that happened before the socket was open
+      ws.onopen = () => {
+        loadProjects();
+        loadDetail(activeIdRef.current);
+      };
+
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+          const evName = String(msg.kind || msg.event || "");
+          const pid = msg.project_id ? String(msg.project_id) : null;
+          const payload = msg.payload as Record<string, unknown> | undefined;
+
+          if (evName === "revit.targets") {
+            const p = payload as { targets?: RevitTargetItem[] } | undefined;
+            setRevitTargets(p?.targets || []);
+            return;
+          }
+          if (evName === "lan.status" && payload) {
+            setLanInfo(payload as unknown as LanShareInfo);
+            return;
+          }
+          if (evName === "activity.log" && payload) {
+            setActivities((prev) => [...prev.slice(-79), payload as unknown as ActivityEntry]);
+            return;
+          }
+          if (
+            evName === "project.opened" ||
+            evName === "project.closed" ||
+            evName === "projects.reordered" ||
+            evName === "project.state" ||
+            evName === "scene.ready" ||
+            evName === "metrics.updated" ||
+            evName === "clash.updated" ||
+            evName === "issues.updated"
+          ) {
+            loadProjects();
+            if (pid && pid === activeIdRef.current) {
+              loadDetail(pid);
+            }
+          }
+        } catch {
+          // ignore malformed WS frames
+        }
+      };
+
+      ws.onclose = () => {
+        if (!closed) retryTimer = window.setTimeout(connect, 1800);
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      if (ws) ws.close();
+    };
+  }, [client, loadProjects, loadDetail]);
+
+  // Open a project path (file or folder)
+  const openProjectPath = useCallback(
+    async (path: string) => {
+      if (!client || client.boot.readOnly || !path.trim()) return;
+      const summary = await client.openProject(path.trim(), { watch: autoWatch });
+      await loadProjects();
+      setActiveId(summary.id);
+    },
+    [client, loadProjects, autoWatch]
+  );
+
+  const handleCloseProject = async (id: string) => {
+    if (!client) return;
+    if (id === activeId) {
+      const at = projects.findIndex((p) => p.id === id);
+      setActiveId((projects[at + 1] || projects[at - 1])?.id ?? null);
+    }
+    await client.closeProject(id);
+    await loadProjects();
+  };
+
+  const handleReorder = async (ids: string[]) => {
+    if (!client) return;
+    listSeq.current += 1; // a list already on its way still has the old order
+    setProjects((prev) =>
+      ids.map((id) => prev.find((p) => p.id === id)).filter((p) => p !== undefined)
+    );
+    try {
+      await client.reorderProjects(ids);
+    } catch {
+      loadProjects(); // not saved: fall back to the order the server has
+    }
+  };
+
+  // Tauri native OS file/folder drag-and-drop support
+  useEffect(() => {
+    if (!boot?.isTauri || boot.readOnly) return;
+    let unlisten: (() => void) | null = null;
+    import("@tauri-apps/api/window")
+      .then(({ getCurrentWindow }) =>
+        getCurrentWindow().onDragDropEvent((ev) => {
+          if (ev.payload.type === "over" || ev.payload.type === "enter") {
+            setDragHover(true);
+          } else if (ev.payload.type === "leave") {
+            setDragHover(false);
+          } else if (ev.payload.type === "drop") {
+            setDragHover(false);
+            const first = ev.payload.paths?.[0];
+            if (first) {
+              openProjectPath(first).catch(() => {});
+            }
+          }
+        })
+      )
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [boot, openProjectPath]);
+
+  const handleOpenDialog = async (directory: boolean) => {
+    if (!client || client.boot.readOnly) return;
+    if (client.boot.isTauri) {
+      try {
+        const { open } = await import("@tauri-apps/plugin-dialog");
+        const selected = await open({
+          directory,
+          multiple: false,
+          title: directory ? t("open.dialogFolder") : t("open.dialogFile"),
+          filters: directory
+            ? undefined
+            : [
+                {
+                  name: t("open.sources"),
+                  extensions: ["bimc", "skp", "3dm", "json"],
+                },
+              ],
+        });
+        if (typeof selected === "string" && selected) {
+          await openProjectPath(selected);
+        }
+      } catch (err) {
+        setManualErr(String(err));
+        setOpenModalMode("path");
+      }
+    } else {
+      setManualErr("");
+      setOpenModalMode("path");
+    }
+  };
+
+  const activeProject = useMemo(
+    () => projects.find((p) => p.id === activeId) || null,
+    [projects, activeId]
+  );
+
+  // Detail belongs to exactly one project; never show the previous tab's numbers
+  const activeDetail = detail && detail.summary.id === activeId ? detail : null;
+  const clashErrors = Math.max(
+    activeProject?.clashes_errors ?? 0,
+    readClashReport(activeDetail?.clash || null).summary?.errors ?? 0
+  );
+
+  // Workspace health behind the small statusbar signature
+  const mascotState = useMemo((): { mood: MascotMood; label: string } => {
+    if (!boot) return { mood: "loading", label: t("state.starting") };
+    if (boot.readOnly) return { mood: "lan", label: t("state.lanReview") };
+    if (activeProject?.loading) return { mood: "loading", label: t("state.syncing") };
+    if (activeProject?.last_error) return { mood: "error", label: t("state.syncFailed") };
+    if (!activeProject) return { mood: "idle", label: t("status.ready") };
+    if (clashErrors > 0) return { mood: "warn", label: t("state.clashes") };
+    if (activeProject.has_untrusted_scripts) return { mood: "warn", label: t("state.scripts") };
+    if (lanInfo.active) return { mood: "lan", label: t("state.sharing") };
+    return { mood: "ok", label: t("state.ok") };
+  }, [boot, activeProject, clashErrors, lanInfo.active, lang]);
+
+  // Viewport isolation helpers
+  const handleIsolateElements = useCallback(
+    (highlightId: string, keys: string[], ghostRest = true) => {
+      if (activeHighlightId === highlightId) {
+        setActiveHighlightId(null);
+        setIsolatedCount(0);
+        viewportRef.current?.isolateKeys(null);
+        return;
+      }
+      setActiveHighlightId(highlightId);
+      setIsolatedCount(keys.length);
+      viewportRef.current?.isolateKeys(keys, { ghostRest, fit: true });
+    },
+    [activeHighlightId]
+  );
+
+  const handleClearIsolation = useCallback(() => {
+    setActiveHighlightId(null);
+    setIsolatedCount(0);
+    viewportRef.current?.isolateKeys(null);
+  }, []);
+
+  const handleSceneLoaded = useCallback((id: string, elements: SceneElement[]) => {
+    setSceneIndex({ id, elements });
+  }, []);
+
+  const handleSearchPick = (syncKey: string) => {
+    // The hit may be hidden by an earlier isolation, and then there is nothing to fly to
+    if (isolatedCount > 0) handleClearIsolation();
+    viewportRef.current?.focusElement(syncKey);
+  };
+
+  const handleSearchIsolate = (query: string, keys: string[]) => {
+    setActiveHighlightId(`search:${query}`);
+    setIsolatedCount(keys.length);
+    viewportRef.current?.isolateKeys(keys, { fit: true });
+  };
+
+  const handleFocusTicket = useCallback((ticket: IssueTicket) => {
+    if (ticket.element_keys.length > 0) {
+      setActiveHighlightId(`ticket:${ticket.id}`);
+      setIsolatedCount(ticket.element_keys.length);
+      viewportRef.current?.highlightKeys(ticket.element_keys, {
+        ghostRest: true,
+        fit: !ticket.camera_state,
+        colorRgba: [248, 113, 113, 255],
+      });
+    }
+    if (ticket.camera_state) {
+      viewportRef.current?.setCameraState(ticket.camera_state, true);
+    }
+  }, []);
+
+  const handleCreateTicket = useCallback(
+    async (payload: {
+      title: string;
+      description: string;
+      priority: string;
+      author: string;
+    }) => {
+      if (!client || !activeProject) return;
+      const cam = await viewportRef.current?.requestCameraState();
+      await client.createIssue(activeProject.id, {
+        ...payload,
+        element_keys: selectedKeys,
+        camera_state: cam || undefined,
+      });
+      await loadDetail(activeProject.id);
+      await loadProjects();
+    },
+    [client, activeProject, selectedKeys, loadDetail, loadProjects]
+  );
+
+  const handlePromoteClashToTicket = useCallback(
+    async (clash: ClashView) => {
+      if (!client || !activeProject) return;
+      const { a, b } = clash;
+      const cam = await viewportRef.current?.requestCameraState();
+      await client.createIssue(activeProject.id, {
+        title: t("t.clashTitle", { a, b }),
+        description: clash.message || t("t.clashBody"),
+        priority: clash.severity === "warn" ? "medium" : "high",
+        element_keys: [a, b].filter(Boolean),
+        camera_state: cam || undefined,
+        clash_id: clash.id || null,
+      });
+      setRightTab("tickets");
+      await loadDetail(activeProject.id);
+      await loadProjects();
+    },
+    [client, activeProject, loadDetail, loadProjects, t]
+  );
+
+  // Inspector resize. Pointer capture keeps the drag alive while it crosses the 3D iframe.
+  const startPanelResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const handle = e.currentTarget;
+    const startX = e.clientX;
+    const startW = panelWidth;
+    handle.setPointerCapture(e.pointerId);
+    const onMove = (me: PointerEvent) => setPanelWidth(clampPanel(startW + (startX - me.clientX)));
+    const onEnd = () => {
+      handle.removeEventListener("pointermove", onMove);
+      handle.removeEventListener("lostpointercapture", onEnd);
+    };
+    handle.addEventListener("pointermove", onMove);
+    handle.addEventListener("lostpointercapture", onEnd);
+  };
+
+  // Tauri window controls
+  const winAction = async (kind: "min" | "max" | "close") => {
+    if (!boot?.isTauri) return;
+    try {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      const w = getCurrentWindow();
+      if (kind === "min") await w.minimize();
+      else if (kind === "max") await w.toggleMaximize();
+      else await w.close();
+    } catch {
+      // ignore
+    }
+  };
+
+  const toggleLanShare = async () => {
+    if (!client || client.boot.readOnly || lanBusy) return;
+    setLanBusy(true);
+    try {
+      const next = lanInfo.active
+        ? await client.stopLanShare()
+        : await client.startLanShare(8780);
+      setLanInfo(next);
+    } finally {
+      setLanBusy(false);
+    }
+  };
+
+  const latestActivity = activities[activities.length - 1] || null;
+  const openTicketsCount = activeProject?.issues_open ?? 0;
+  const checksCount =
+    clashErrors + (activeProject?.has_untrusted_scripts ? 1 : 0);
+
+  const submitManualPath = async () => {
+    if (!manualPath.trim()) return;
+    try {
+      await openProjectPath(manualPath);
+      setManualPath("");
+      setOpenModalMode(null);
+    } catch (err) {
+      setManualErr(String(err));
+    }
+  };
+
+  const showRevit = () => {
+    setPanelOpen(true);
+    setRightTab("revit");
+  };
+
+  if (bootErr) {
+    return (
+      <div className="boot-screen">
+        <p>{t("boot.failed")}</p>
+        <p className="mono muted">{bootErr}</p>
+      </div>
+    );
+  }
+
+  if (!client || !boot) {
+    return (
+      <div className="boot-screen">
+        <p className="muted">{t("boot.starting")}</p>
+      </div>
+    );
+  }
+
+  const revitLive = revitTargets.length > 0;
+  const compareTarget = activeProject?.compare_project_id
+    ? projects.find((p) => p.id === activeProject.compare_project_id) || null
+    : null;
+
+  const tabs: Array<{ id: RightTab; label: string; count?: number; fail?: boolean; live?: boolean }> = [
+    { id: "metrics", label: t("tab.metrics") },
+    { id: "tickets", label: t("tab.tickets"), count: openTicketsCount },
+    { id: "checks", label: t("tab.checks"), count: checksCount, fail: true },
+    { id: "view", label: t("tab.view") },
+    { id: "revit", label: t("tab.revit"), live: revitLive },
+  ];
+
+  return (
+    <div className={`cockpit-root ${dragHover ? "drag-hover" : ""}`} data-drop-hint={t("drop.hint")}>
+      {/* Top header: projects on the left, utilities on the right */}
+      <header className="topbar" data-tauri-drag-region>
+        <div className="brand" data-tauri-drag-region>
+          <span className="brand-mark mono">{"{++}"}</span>
+          <span className="brand-name">bimmux</span>
+        </div>
+
+        <TabStrip
+          projects={projects}
+          activeId={activeId}
+          readOnly={boot.readOnly}
+          onSelect={setActiveId}
+          onClose={handleCloseProject}
+          onReorder={handleReorder}
+        />
+
+        {!boot.readOnly ? (
+          <div className="anchor" ref={menu === "open" ? menuRef : undefined}>
+            <button
+              type="button"
+              className={`icon-btn ${menu === "open" ? "active" : ""}`}
+              aria-haspopup="menu"
+              aria-expanded={menu === "open"}
+              aria-label={t("open.title")}
+              title={t("open.title")}
+              onClick={() => toggleMenu("open")}
+            >
+              <Plus size={16} />
+            </button>
+            {menu === "open" ? (
+              <div className="popover menu two-line left" role="menu">
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    closeMenu();
+                    handleOpenDialog(false);
+                  }}
+                >
+                  <FileBox size={15} />
+                  <span>
+                    <span>{t("open.file")}</span>
+                    <span className="menu-hint">{t("open.fileHint")}</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    closeMenu();
+                    handleOpenDialog(true);
+                  }}
+                >
+                  <FolderOpen size={15} />
+                  <span>
+                    <span>{t("open.folder")}</span>
+                    <span className="menu-hint">{t("open.folderHint")}</span>
+                  </span>
+                </button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        <div className="topbar-space" data-tauri-drag-region />
+
+        {activeProject ? (
+          <SearchBar
+            key={activeProject.id}
+            ref={searchRef}
+            elements={sceneIndex?.id === activeProject.id ? sceneIndex.elements : null}
+            onPick={handleSearchPick}
+            onIsolate={handleSearchIsolate}
+          />
+        ) : null}
+
+        <div className="utilities">
+          <button
+            type="button"
+            className="btn quiet"
+            disabled={!activeProject}
+            onClick={showRevit}
+            title={
+              revitLive
+                ? t("revit.running", { sessions: tn("session", revitTargets.length) })
+                : t("revit.notRunning")
+            }
+          >
+            <span className={`live-dot ${revitLive ? "on" : ""}`} />
+            <span>Revit</span>
+          </button>
+
+          {boot.readOnly ? (
+            <span className="ro-label" title={t("readonly.hint")}>
+              {t("readonly.label")}
+            </span>
+          ) : (
+            <div className="anchor" ref={menu === "lan" ? menuRef : undefined}>
+              <button
+                type="button"
+                className={`btn quiet ${menu === "lan" ? "active" : ""}`}
+                aria-expanded={menu === "lan"}
+                onClick={() => toggleMenu("lan")}
+                title={t("lan.hint")}
+              >
+                <Radio size={14} className={lanInfo.active ? "txt-ok" : ""} />
+                <span>{lanInfo.active ? t("lan.buttonOn") : t("lan.button")}</span>
+              </button>
+
+              {menu === "lan" ? (
+                <div className="popover lan right">
+                  <h2>{t("lan.title")}</h2>
+                  <p className="muted">{t("lan.body")}</p>
+                  {lanInfo.active && lanInfo.url ? (
+                    <div className="url-box">
+                      <code className="mono" title={lanInfo.url}>
+                        {lanInfo.url}
+                      </code>
+                      <button
+                        type="button"
+                        className="icon-btn sm"
+                        title={t("lan.copy")}
+                        aria-label={t("lan.copy")}
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(lanInfo.url!);
+                            setLanCopied(true);
+                            window.setTimeout(() => setLanCopied(false), 1500);
+                          } catch {
+                            // ignore
+                          }
+                        }}
+                      >
+                        {lanCopied ? <Check size={13} /> : <Copy size={13} />}
+                      </button>
+                    </div>
+                  ) : null}
+                  <button
+                    type="button"
+                    className={`btn wide ${lanInfo.active ? "" : "solid"}`}
+                    disabled={lanBusy}
+                    onClick={toggleLanShare}
+                  >
+                    {lanBusy ? t("common.working") : lanInfo.active ? t("lan.stop") : t("lan.start")}
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          )}
+
+          <span className="util-sep" />
+
+          <button
+            type="button"
+            className="icon-btn"
+            data-theme-toggle
+            onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+            title={theme === "dark" ? t("theme.toLight") : t("theme.toDark")}
+            aria-label={theme === "dark" ? t("theme.toLight") : t("theme.toDark")}
+          >
+            {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+          </button>
+
+          <button
+            type="button"
+            className={`icon-btn ${settingsOpen ? "active" : ""}`}
+            data-settings-toggle
+            aria-haspopup="dialog"
+            aria-expanded={settingsOpen}
+            onClick={() => setSettingsOpen(true)}
+            title={t("settings.title")}
+            aria-label={t("settings.title")}
+          >
+            <Settings size={15} />
+          </button>
+
+          <button
+            type="button"
+            className="icon-btn"
+            disabled={!activeProject}
+            aria-pressed={panelOpen}
+            onClick={() => setPanelOpen((v) => !v)}
+            title={panelOpen ? t("inspector.hide") : t("inspector.show")}
+            aria-label={panelOpen ? t("inspector.hide") : t("inspector.show")}
+          >
+            <PanelRight size={15} />
+          </button>
+
+          {boot.isTauri ? (
+            <div className="win-controls">
+              <button type="button" aria-label={t("win.min")} onClick={() => winAction("min")}>
+                <Minus size={14} />
+              </button>
+              <button type="button" aria-label={t("win.max")} onClick={() => winAction("max")}>
+                <Square size={11} />
+              </button>
+              <button
+                type="button"
+                className="close"
+                aria-label={t("common.close")}
+                onClick={() => winAction("close")}
+              >
+                <X size={15} />
+              </button>
+            </div>
+          ) : null}
+        </div>
+      </header>
+
+      {/* Recessed shell: framed 3D stage and inspector */}
+      <main className="workspace">
+        <section className="frame stage">
+          <ViewportHost
+            ref={viewportRef}
+            client={client}
+            activeProject={activeProject}
+            theme={theme}
+            initialLook={initialLook}
+            multiSelectKey={multiSelectKey}
+            clashReport={activeDetail?.clash || null}
+            selectedKeys={selectedKeys}
+            isolatedCount={isolatedCount}
+            onSelectionChanged={setSelectedKeys}
+            onDisplayStateChange={handleDisplayStateChange}
+            onClearIsolation={handleClearIsolation}
+            onCreateTicketFromSelection={() => {
+              setPanelOpen(true);
+              setRightTab("tickets");
+              setTicketComposerOpen(true);
+            }}
+            onSceneLoaded={handleSceneLoaded}
+            onSearchShortcut={focusSearch}
+            onEngineChange={setEngine}
+          />
+
+          {!activeProject ? (
+            <div className="welcome">
+              <div className="welcome-card">
+                <AsciiMascot mood={boot.readOnly ? "lan" : "idle"} />
+                <h1>{boot.readOnly ? t("welcome.waitTitle") : t("welcome.title")}</h1>
+                <p>{boot.readOnly ? t("welcome.waitBody") : t("welcome.body")}</p>
+                {!boot.readOnly ? (
+                  <>
+                    <div className="btn-row">
+                      <button
+                        type="button"
+                        className="btn solid lg"
+                        onClick={() => handleOpenDialog(false)}
+                      >
+                        {t("welcome.file")}
+                      </button>
+                      <button type="button" className="btn lg" onClick={() => handleOpenDialog(true)}>
+                        {t("welcome.folder")}
+                      </button>
+                    </div>
+                    <p className="welcome-formats">
+                      {t(boot.isTauri ? "welcome.drop" : "welcome.reads", { formats: MODEL_FORMATS })}
+                    </p>
+                  </>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+        </section>
+
+        {activeProject && panelOpen ? (
+          <>
+            <div
+              className="resizer"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label={t("inspector.resize")}
+              aria-valuenow={panelWidth}
+              tabIndex={0}
+              onPointerDown={startPanelResize}
+              onDoubleClick={() => setPanelWidth(PANEL_DEFAULT)}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowLeft") setPanelWidth((w) => clampPanel(w + 16));
+                if (e.key === "ArrowRight") setPanelWidth((w) => clampPanel(w - 16));
+              }}
+            />
+            <aside className="frame inspector" style={{ width: `${panelWidth}px` }}>
+              <div className="context">
+                <div className="context-text">
+                  <div className="context-name" title={cleanPath(activeProject.source_path)}>
+                    {basename(activeProject.source_path)}
+                  </div>
+                  <div className="context-meta" title={t("ctx.revision", { n: activeProject.revision })}>
+                    <span>{FORMAT_LABEL[activeProject.source_kind] || activeProject.source_kind}</span>
+                    <span className="num">{tn("element", activeProject.elements_count)}</span>
+                    {activeProject.git_branch ? <span>{activeProject.git_branch}</span> : null}
+                    {compareTarget ? <span>{t("ctx.versus", { name: compareTarget.name })}</span> : null}
+                  </div>
+                </div>
+
+                {!boot.readOnly ? (
+                  <div className="context-actions">
+                    <button
+                      type="button"
+                      className="icon-btn watch"
+                      aria-pressed={activeProject.watching}
+                      aria-label={t("ctx.watch")}
+                      onClick={async () => {
+                        await client.toggleWatch(activeProject.id, !activeProject.watching);
+                        await loadProjects();
+                      }}
+                      title={activeProject.watching ? t("ctx.watchOn") : t("ctx.watchOff")}
+                    >
+                      <Eye size={15} />
+                      <span className={`live-dot ${activeProject.watching ? "on" : ""}`} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => client.refreshProject(activeProject.id)}
+                      title={t("ctx.syncHint")}
+                      aria-label={t("ctx.sync")}
+                    >
+                      <RefreshCw size={14} className={activeProject.loading ? "spin" : ""} />
+                    </button>
+                    {projects.length > 1 ? (
+                      <div className="anchor" ref={menu === "compare" ? menuRef : undefined}>
+                        <button
+                          type="button"
+                          className={`icon-btn ${menu === "compare" || compareTarget ? "active" : ""}`}
+                          aria-haspopup="menu"
+                          aria-expanded={menu === "compare"}
+                          aria-label={t("ctx.compare")}
+                          title={t("ctx.compareHint")}
+                          onClick={() => toggleMenu("compare")}
+                        >
+                          <GitCompareArrows size={15} />
+                        </button>
+                        {menu === "compare" ? (
+                          <div className="popover menu right" role="menu">
+                            {[
+                              { id: "", name: t("ctx.compareNone") },
+                              ...projects.filter((p) => p.id !== activeProject.id),
+                            ].map((p) => {
+                              const on = (activeProject.compare_project_id || "") === p.id;
+                              return (
+                                <button
+                                  key={p.id || "none"}
+                                  type="button"
+                                  role="menuitemradio"
+                                  aria-checked={on}
+                                  onClick={async () => {
+                                    closeMenu();
+                                    await client.setCompare(activeProject.id, p.id || null);
+                                    await loadProjects();
+                                    await loadDetail(activeProject.id);
+                                  }}
+                                >
+                                  <span className="menu-check">{on ? <Check size={14} /> : null}</span>
+                                  <span>{p.name}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+
+              {activeProject.last_error ? (
+                <div className="note note-fail context-error" role="alert">
+                  {cleanPath(activeProject.last_error)}
+                </div>
+              ) : null}
+
+              <nav className="ptabs" role="tablist" aria-label={t("inspector.label")}>
+                {tabs.map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    data-tab={tab.id}
+                    aria-selected={rightTab === tab.id}
+                    className={`ptab ${rightTab === tab.id ? "active" : ""}`}
+                    onClick={() => setRightTab(tab.id)}
+                  >
+                    <span>{tab.label}</span>
+                    {tab.count ? (
+                      <span className={`ptab-num num ${tab.fail ? "txt-fail" : ""}`}>{tab.count}</span>
+                    ) : null}
+                    {tab.live ? <span className="live-dot on" /> : null}
+                  </button>
+                ))}
+              </nav>
+
+              <div className="panel-scroll" key={`${activeProject.id}:${rightTab}`}>
+                {rightTab === "metrics" ? (
+                  <MetricsPanel
+                    project={activeProject}
+                    metrics={activeDetail?.metrics || null}
+                    history={activeDetail?.history || []}
+                    dashboard={activeDetail?.dashboard || {}}
+                    readOnly={boot.readOnly}
+                    activeHighlightId={activeHighlightId}
+                    onIsolateElements={handleIsolateElements}
+                    onSaveDashboard={async (nextDash) => {
+                      await client.updateDashboard(activeProject.id, nextDash);
+                      await loadProjects();
+                      await loadDetail(activeProject.id);
+                    }}
+                  />
+                ) : null}
+
+                {rightTab === "tickets" ? (
+                  <TicketsPanel
+                    issues={activeDetail?.issues || []}
+                    selectedKeys={selectedKeys}
+                    exportBcfUrl={client.exportBcfUrl(activeProject.id)}
+                    composerOpen={ticketComposerOpen}
+                    onComposerOpenChange={setTicketComposerOpen}
+                    onFocusTicket={handleFocusTicket}
+                    onCreateTicket={handleCreateTicket}
+                    onUpdateStatus={async (issueId, status) => {
+                      await client.updateIssue(activeProject.id, issueId, { status });
+                      await loadDetail(activeProject.id);
+                      await loadProjects();
+                    }}
+                    onAddComment={async (issueId, body, author) => {
+                      await client.addComment(activeProject.id, issueId, body, author);
+                      await loadDetail(activeProject.id);
+                    }}
+                  />
+                ) : null}
+
+                {rightTab === "checks" ? (
+                  <ChecksPanel
+                    project={activeProject}
+                    clashReport={activeDetail?.clash || null}
+                    mapCheckReport={activeDetail?.map_check || null}
+                    untrustedScripts={activeDetail?.untrusted_scripts || []}
+                    readOnly={boot.readOnly}
+                    onRunClash={async () => {
+                      await client.runClash(activeProject.id);
+                      await loadDetail(activeProject.id);
+                      await loadProjects();
+                    }}
+                    onRunMapCheck={async () => {
+                      await client.runMapCheck(activeProject.id);
+                      await loadDetail(activeProject.id);
+                    }}
+                    onFocusClash={(a, b) => {
+                      const keys = [a, b].filter(Boolean);
+                      setActiveHighlightId(`clash:${a}:${b}`);
+                      setIsolatedCount(keys.length);
+                      viewportRef.current?.highlightKeys(keys, {
+                        ghostRest: true,
+                        fit: true,
+                        colorRgba: [248, 113, 113, 255],
+                      });
+                    }}
+                    onPromoteClashToTicket={handlePromoteClashToTicket}
+                    onApproveScript={async (scriptId) => {
+                      await client.approveScript(activeProject.id, scriptId);
+                      await loadDetail(activeProject.id);
+                      await loadProjects();
+                    }}
+                  />
+                ) : null}
+
+                {rightTab === "view" ? (
+                  <ViewPanel
+                    display={displayState}
+                    selectedCount={selectedKeys.length}
+                    onColorMode={(mode) => viewportRef.current?.setColorMode(mode)}
+                    onLensRule={(rule, paramKey) => viewportRef.current?.setLensRule(rule, paramKey)}
+                    onLensFocus={(key) => viewportRef.current?.setLensFocus(key)}
+                    onSun={(sun) => viewportRef.current?.setSun(sun)}
+                    onProjection={(ortho) => viewportRef.current?.setProjection(ortho)}
+                    onPreset={(preset) => viewportRef.current?.setPreset(preset)}
+                    onPlan2d={(enabled) => viewportRef.current?.setPlan2d(enabled)}
+                    onEdges={(enabled) => viewportRef.current?.setEdges(enabled)}
+                    onXRay={(enabled) => viewportRef.current?.setXRay(enabled)}
+                    onConnectors={(enabled) => viewportRef.current?.setConnectors(enabled)}
+                    onSectionBox={(opts) => viewportRef.current?.setSectionBox(opts)}
+                    onMeasureMode={(enabled) => viewportRef.current?.setMeasureMode(enabled)}
+                    onClearMeasurements={() => viewportRef.current?.clearMeasurements()}
+                    onUnhideAll={() => viewportRef.current?.unhideAll()}
+                    onExportPng={() => viewportRef.current?.exportPng()}
+                  />
+                ) : null}
+
+                {rightTab === "revit" ? (
+                  <RevitSyncPanel
+                    project={activeProject}
+                    targets={revitTargets}
+                    readOnly={boot.readOnly}
+                    onRefreshTargets={async () => {
+                      setRevitTargets(await client.listRevitTargets());
+                    }}
+                    onGuard={async (action, docPattern) => {
+                      await client.revitGuard(action, docPattern);
+                      setRevitTargets(await client.listRevitTargets());
+                    }}
+                    onPlan={(req) =>
+                      client.revitPlan({
+                        project_id: activeProject.id,
+                        ...req,
+                      })
+                    }
+                    onApply={(ticket, confirmDeletes) =>
+                      client.revitApply(ticket, confirmDeletes)
+                    }
+                    onCapture={(pid, doc) => client.revitCaptureBlobUrl(pid, doc)}
+                  />
+                ) : null}
+              </div>
+            </aside>
+          </>
+        ) : null}
+      </main>
+
+      <footer className="statusbar">
+        <span className={`sb-msg level-${latestActivity?.level || "info"}`}>
+          {latestActivity ? cleanPath(activityText(latestActivity.message)) : t("status.ready")}
+        </span>
+        <div className="sb-right">
+          {engine ? (
+            <span className="hud-engine-pill">{ENGINE_LABEL[engine] || engine}</span>
+          ) : null}
+          <AsciiMascot mood={mascotState.mood} title={mascotState.label} />
+          <span className="num">v{boot.version}</span>
+        </div>
+      </footer>
+
+      {settingsOpen ? (
+        <SettingsModal
+          autoWatch={autoWatch}
+          onAutoWatchChange={setAutoWatch}
+          multiSelectKey={multiSelectKey}
+          onMultiSelectKeyChange={setMultiSelectKey}
+          readOnly={boot.readOnly}
+          onClose={() => setSettingsOpen(false)}
+        />
+      ) : null}
+
+      {/* Path prompt for browser mode, where no native file dialog exists */}
+      {openModalMode === "path" ? (
+        <div className="modal-backdrop" onPointerDown={() => setOpenModalMode(null)}>
+          <div
+            className="modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t("open.title")}
+            onPointerDown={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setOpenModalMode(null);
+              if (e.key === "Enter" && e.target instanceof HTMLInputElement) submitManualPath();
+            }}
+          >
+            <div className="card-head">
+              <h2>{t("open.title")}</h2>
+              <button
+                type="button"
+                className="icon-btn sm"
+                aria-label={t("common.close")}
+                onClick={() => setOpenModalMode(null)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <input
+              className="input mono"
+              autoFocus
+              aria-label={t("open.pathLabel")}
+              placeholder="D:\Projects\House\model.bimc"
+              value={manualPath}
+              onChange={(e) => setManualPath(e.target.value)}
+            />
+            {manualErr ? (
+              <div className="note note-fail" role="alert">
+                {manualErr}
+              </div>
+            ) : null}
+            <div className="card-foot">
+              <span className="muted">{t("open.pathHint")}</span>
+              <button
+                type="button"
+                className="btn solid"
+                disabled={!manualPath.trim()}
+                onClick={submitManualPath}
+              >
+                {t("open.submit")}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function basename(p: string): string {
+  const clean = p.replace(/[\\/]+$/, "");
+  const parts = clean.split(/[\\/]/);
+  return parts[parts.length - 1] || clean;
+}

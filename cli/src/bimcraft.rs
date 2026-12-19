@@ -1189,6 +1189,7 @@ pub fn convert_bimc_project(
     // 3. Compound System Types (`types.wall`, `types.floor`, `types.roof`, `types.ceiling`)
     let mut system_types_out: Vec<Value> = Vec::new();
     let mut curtain_wall_types: HashMap<String, (Vec<f64>, Vec<f64>)> = HashMap::new();
+    let mut wall_type_thick_mm: HashMap<String, f64> = HashMap::new();
     if let Some(types_obj) = root.get("types").and_then(Value::as_object) {
         for sys_kind in ["wall", "floor", "roof", "ceiling"] {
             if let Some(kind_map) = types_obj.get(sys_kind).and_then(Value::as_object) {
@@ -1215,13 +1216,16 @@ pub fn convert_bimc_project(
                     let mut st = Map::new();
                     st.insert("kind".to_string(), json!(sys_kind));
                     st.insert("name".to_string(), json!(t_name));
+                    let mut sum_layer_th = 0.0f64;
                     if let Some(th) = t_val.get("thickness").and_then(Value::as_f64) {
                         if th > 0.0 {
                             st.insert("thickness_mm".to_string(), json!(th));
+                            sum_layer_th = th;
                         }
                     }
                     if let Some(layers) = t_val.get("layers").and_then(Value::as_array) {
                         let mut out_layers = Vec::new();
+                        let mut layers_acc = 0.0f64;
                         for l in layers {
                             let fn_raw = l
                                 .get("function")
@@ -1235,6 +1239,7 @@ pub fn convert_bimc_project(
                                 _ => "structure".to_string(),
                             };
                             let thick = l.get("thickness").and_then(Value::as_f64).unwrap_or(0.0);
+                            layers_acc += thick.max(0.0);
                             let mut lo = Map::new();
                             lo.insert("function".to_string(), json!(norm_fn));
                             lo.insert("thickness_mm".to_string(), json!(thick.max(0.0)));
@@ -1252,6 +1257,15 @@ pub fn convert_bimc_project(
                         }
                         if !out_layers.is_empty() {
                             st.insert("layers".to_string(), Value::Array(out_layers));
+                            if sum_layer_th <= 0.0 && layers_acc > 0.0 {
+                                sum_layer_th = layers_acc;
+                            }
+                        }
+                    }
+                    if sys_kind == "wall" && sum_layer_th > 0.0 {
+                        wall_type_thick_mm.insert(t_name.clone(), sum_layer_th);
+                        if let Some(g) = t_val.get("guid").and_then(Value::as_str) {
+                            wall_type_thick_mm.insert(g.to_string(), sum_layer_th);
                         }
                     }
                     system_types_out.push(Value::Object(st));
@@ -1316,14 +1330,45 @@ pub fn convert_bimc_project(
 
     let mut walls_by_guid: HashMap<String, WallInfo> = HashMap::new();
     let mut host_sync_keys_by_guid: HashMap<String, String> = HashMap::new();
+    type RoomBoundSeg = ([f64; 2], [f64; 2], f64);
+    let mut room_bounds_by_level: HashMap<String, Vec<RoomBoundSeg>> = HashMap::new();
+    let room_area_at_finish = root
+        .get("room_area")
+        .and_then(Value::as_str)
+        .map(|s| !s.eq_ignore_ascii_case("centerline"))
+        .unwrap_or(true);
     for (id_str, el) in &sorted_entries {
         let cat = el.get("category").and_then(Value::as_str).unwrap_or("");
         let guid = el.get("guid").and_then(Value::as_str).unwrap_or(id_str);
         let (rt_sk, _) = extract_roundtrip_identity(el, &guid_to_name);
+        if cat == "roomseparator" {
+            if let (Some(s), Some(e)) = (get_point2(el.get("start")), get_point2(el.get("end"))) {
+                let lvl_guid = el.get("level").and_then(Value::as_str).unwrap_or("").to_string();
+                room_bounds_by_level.entry(lvl_guid).or_default().push((s, e, 0.0));
+            }
+            continue;
+        }
         if cat == "wall" {
             let start = get_point2(el.get("start")).unwrap_or([0.0, 0.0]);
             let end = get_point2(el.get("end")).unwrap_or([1000.0, 0.0]);
             let lvl_guid = el.get("level").and_then(Value::as_str).unwrap_or("");
+            let is_room_bounding = el
+                .get("room_bounding")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if is_room_bounding {
+                let raw_t = el.get("type").and_then(Value::as_str).unwrap_or("");
+                let resolved_t = guid_to_name.get(raw_t).map(String::as_str).unwrap_or(raw_t);
+                let thick = wall_type_thick_mm
+                    .get(raw_t)
+                    .or_else(|| wall_type_thick_mm.get(resolved_t))
+                    .copied()
+                    .unwrap_or(200.0);
+                room_bounds_by_level
+                    .entry(lvl_guid.to_string())
+                    .or_default()
+                    .push((start, end, thick));
+            }
             let (lvl_name, lvl_elev) = levels_by_guid
                 .get(lvl_guid)
                 .map(|l| (l.name.clone(), l.elevation))
@@ -1886,16 +1931,213 @@ pub fn convert_bimc_project(
                         "number".to_string(),
                         json!(el.get("number").and_then(Value::as_str).unwrap_or(id_str)),
                     );
+                    if let Some(t_ref) = el.get("type").and_then(Value::as_str) {
+                        let t_name = guid_to_name
+                            .get(t_ref)
+                            .map(String::as_str)
+                            .unwrap_or(t_ref);
+                        if !t_name.is_empty() {
+                            obj.insert("type_name".to_string(), json!(t_name));
+                        }
+                    }
                     obj.insert("level".to_string(), json!(lvl_name));
+                    let z_base = lvl_elev + el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0);
                     obj.insert(
                         "location".to_string(),
                         json!([
                             pt[0] - origin_shift[0],
                             pt[1] - origin_shift[1],
-                            lvl_elev - origin_shift[2]
+                            z_base - origin_shift[2]
                         ]),
                     );
+
+                    // Compute exact enclosed room polygon & net area from surrounding walls + roomseparators
+                    if let Some(segs) = room_bounds_by_level.get(lvl_guid) {
+                        let enclosed = compute_room_boundary_polygon(pt, segs, room_area_at_finish)
+                            .or_else(|| {
+                                if room_area_at_finish {
+                                    compute_room_boundary_polygon(pt, segs, false)
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some((poly_xy, area_m2)) = enclosed {
+                            let rounded_a = (area_m2 * 1000.0).round() / 1000.0;
+                            obj.insert("area_m2".to_string(), json!(rounded_a));
+                            let bnd_3d: Vec<Value> = poly_xy
+                                .iter()
+                                .map(|p| {
+                                    json!([
+                                        p[0] - origin_shift[0],
+                                        p[1] - origin_shift[1],
+                                        z_base - origin_shift[2]
+                                    ])
+                                })
+                                .collect();
+                            obj.insert("boundary".to_string(), Value::Array(bnd_3d));
+
+                            // Compute volume_m3 when upper limit / limit_offset yields positive height
+                            let top_z = el
+                                .get("top_level")
+                                .and_then(Value::as_str)
+                                .and_then(|tg| levels_by_guid.get(tg).map(|l| l.elevation))
+                                .unwrap_or(lvl_elev)
+                                + el.get("limit_offset").and_then(Value::as_f64).unwrap_or(2800.0);
+                            let h_m = (top_z - z_base) * 0.001;
+                            if h_m > 0.1 {
+                                let vol = (area_m2 * h_m * 1000.0).round() / 1000.0;
+                                obj.insert("volume_m3".to_string(), json!(vol));
+                            }
+                        }
+                    }
+
+                    attach_bimcraft_params(&mut obj, el, &guid_to_name);
                     attach_revit_adoption_hint(&mut obj, rt_unique_id.as_deref());
+                    obj.insert(
+                        "extensions".to_string(),
+                        json!({ "bimcraft_id": id_str, "bimcraft_guid": guid }),
+                    );
+                    elements_out.push(Value::Object(obj));
+                }
+            }
+            "mass" => {
+                let bnd_xy = extract_points2_mm(el.get("boundary"));
+                if bnd_xy.len() >= 3 {
+                    let lvl_guid = el.get("level").and_then(Value::as_str).unwrap_or("");
+                    let (lvl_name, lvl_elev) = levels_by_guid
+                        .get(lvl_guid)
+                        .map(|l| (l.name.clone(), l.elevation))
+                        .unwrap_or_else(|| (default_level_name.clone(), default_level_elev));
+                    let base_off = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0);
+                    let z_base = lvl_elev + base_off;
+                    let top_lvl_info = el
+                        .get("top_level")
+                        .and_then(Value::as_str)
+                        .and_then(|tg| levels_by_guid.get(tg));
+                    let height_mm = if let Some(tl) = top_lvl_info {
+                        (tl.elevation - z_base).max(100.0)
+                    } else {
+                        el.get("height").and_then(Value::as_f64).unwrap_or(3000.0).max(100.0)
+                    };
+                    let z_top = z_base + height_mm;
+                    let top_xy = extract_points2_mm(el.get("top"));
+                    let a_base_m2 = polygon_area_xy_mm2(&bnd_xy) * 1e-6;
+                    let a_top_m2 = if top_xy.len() == bnd_xy.len() && top_xy.len() >= 3 {
+                        polygon_area_xy_mm2(&top_xy) * 1e-6
+                    } else {
+                        a_base_m2
+                    };
+                    let h_m = height_mm * 0.001;
+                    let vol_m3 = (h_m / 3.0) * (a_base_m2 + a_top_m2 + (a_base_m2 * a_top_m2).sqrt());
+
+                    // Compute per-level mass slices between z_base and z_top (BIMCraft `mass_slices` parity)
+                    let mut sorted_lvls: Vec<&LevelInfo> = levels_by_guid.values().collect();
+                    sorted_lvls.sort_by(|a, b| {
+                        a.elevation
+                            .partial_cmp(&b.elevation)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    let mut slices_out: Vec<Value> = Vec::new();
+                    let mut total_slice_m2 = 0.0f64;
+                    for lv in sorted_lvls {
+                        if lv.elevation >= z_base - 1.0 && lv.elevation < z_top - 100.0 {
+                            let t = ((lv.elevation - z_base) / height_mm).clamp(0.0, 1.0);
+                            let slice_a = if top_xy.len() == bnd_xy.len() && top_xy.len() >= 3 {
+                                let interp: Vec<[f64; 2]> = bnd_xy
+                                    .iter()
+                                    .zip(top_xy.iter())
+                                    .map(|(p0, p1)| {
+                                        [p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t]
+                                    })
+                                    .collect();
+                                polygon_area_xy_mm2(&interp) * 1e-6
+                            } else {
+                                a_base_m2
+                            };
+                            total_slice_m2 += slice_a;
+                            slices_out.push(json!({
+                                "level": lv.name,
+                                "storey": format!("{} ({:+.1}m)", lv.name, lv.elevation * 0.001),
+                                "area_m2": (slice_a * 1000.0).round() / 1000.0,
+                            }));
+                        }
+                    }
+
+                    let sk = rt_sync_key.unwrap_or_else(|| format!("bimcraft/mass/{}", slug));
+                    let mut obj = Map::new();
+                    obj.insert("sync_key".to_string(), json!(sk));
+                    obj.insert("kind".to_string(), json!("mass"));
+                    obj.insert(
+                        "name".to_string(),
+                        json!(el.get("name").and_then(Value::as_str).unwrap_or("Mass")),
+                    );
+                    obj.insert("level".to_string(), json!(lvl_name));
+                    if let Some(tl) = top_lvl_info {
+                        obj.insert("top_level".to_string(), json!(tl.name));
+                    }
+                    obj.insert("height".to_string(), json!(height_mm));
+                    obj.insert(
+                        "area_m2".to_string(),
+                        json!(((if total_slice_m2 > 1e-4 { total_slice_m2 } else { a_base_m2 }) * 1000.0).round() / 1000.0),
+                    );
+                    obj.insert(
+                        "volume_m3".to_string(),
+                        json!((vol_m3 * 1000.0).round() / 1000.0),
+                    );
+                    let bnd_3d: Vec<Value> = bnd_xy
+                        .iter()
+                        .map(|p| {
+                            json!([
+                                p[0] - origin_shift[0],
+                                p[1] - origin_shift[1],
+                                z_base - origin_shift[2]
+                            ])
+                        })
+                        .collect();
+                    obj.insert("boundary".to_string(), Value::Array(bnd_3d));
+                    if !slices_out.is_empty() {
+                        obj.insert("mass_slices".to_string(), Value::Array(slices_out));
+                    }
+                    attach_bimcraft_params(&mut obj, el, &guid_to_name);
+                    attach_revit_adoption_hint(&mut obj, rt_unique_id.as_deref());
+                    obj.insert(
+                        "extensions".to_string(),
+                        json!({ "bimcraft_id": id_str, "bimcraft_guid": guid }),
+                    );
+                    elements_out.push(Value::Object(obj));
+                }
+            }
+            "propertyline" => {
+                let pts = extract_points2_mm(el.get("points"));
+                if pts.len() >= 3 {
+                    let lvl_guid = el.get("level").and_then(Value::as_str).unwrap_or("");
+                    let (lvl_name, lvl_elev) = levels_by_guid
+                        .get(lvl_guid)
+                        .map(|l| (l.name.clone(), l.elevation))
+                        .unwrap_or_else(|| (default_level_name.clone(), default_level_elev));
+                    let area_m2 = (polygon_area_xy_mm2(&pts) * 1e-6 * 1000.0).round() / 1000.0;
+                    let sk = rt_sync_key.unwrap_or_else(|| format!("bimcraft/property_line/{}", slug));
+                    let mut obj = Map::new();
+                    obj.insert("sync_key".to_string(), json!(sk));
+                    obj.insert("kind".to_string(), json!("property_line"));
+                    obj.insert(
+                        "name".to_string(),
+                        json!(el.get("name").and_then(Value::as_str).unwrap_or("Property Line")),
+                    );
+                    obj.insert("level".to_string(), json!(lvl_name));
+                    obj.insert("area_m2".to_string(), json!(area_m2));
+                    let bnd_3d: Vec<Value> = pts
+                        .iter()
+                        .map(|p| {
+                            json!([
+                                p[0] - origin_shift[0],
+                                p[1] - origin_shift[1],
+                                lvl_elev - origin_shift[2]
+                            ])
+                        })
+                        .collect();
+                    obj.insert("boundary".to_string(), Value::Array(bnd_3d));
+                    attach_bimcraft_params(&mut obj, el, &guid_to_name);
                     obj.insert(
                         "extensions".to_string(),
                         json!({ "bimcraft_id": id_str, "bimcraft_guid": guid }),
@@ -2981,6 +3223,257 @@ fn attach_bimcraft_params(
     if !params.is_empty() {
         out_el.insert("parameters".to_string(), Value::Object(params));
     }
+}
+
+fn extract_points2_mm(val: Option<&Value>) -> Vec<[f64; 2]> {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter().filter_map(|v| get_point2(Some(v))).collect()
+}
+
+fn polygon_area_xy_mm2(poly: &[[f64; 2]]) -> f64 {
+    if poly.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        sum += a[0] * b[1] - b[0] * a[1];
+    }
+    (sum * 0.5).abs()
+}
+
+fn signed_area_xy(poly: &[[f64; 2]]) -> f64 {
+    if poly.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        sum += a[0] * b[1] - b[0] * a[1];
+    }
+    sum * 0.5
+}
+
+fn point_in_poly_2d(pt: [f64; 2], poly: &[[f64; 2]]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut j = n - 1;
+    for i in 0..n {
+        let pi = poly[i];
+        let pj = poly[j];
+        let intersects = ((pi[1] > pt[1]) != (pj[1] > pt[1]))
+            && (pt[0] < (pj[0] - pi[0]) * (pt[1] - pi[1]) / ((pj[1] - pi[1]) + 1e-18) + pi[0]);
+        if intersects {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Compute minimal enclosed 2D room polygon & area (m²) around `pt` from wall segments + room separators.
+fn compute_room_boundary_polygon(
+    pt: [f64; 2],
+    raw_segs: &[([f64; 2], [f64; 2], f64)],
+    at_finish: bool,
+) -> Option<(Vec<[f64; 2]>, f64)> {
+    const TOL: f64 = 3.0; // 3 mm snapping tolerance
+
+    // 1. Expand walls into finish-face line segments (or centerlines)
+    let mut lines: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    for &(a, b, thick) in raw_segs {
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 1.0 {
+            continue;
+        }
+        let tx = dx / len;
+        let ty = dy / len;
+        let nx = -ty;
+        let ny = tx;
+        if at_finish && thick > 2.0 {
+            let half = thick * 0.5;
+            let ext = half + 2.0;
+            for sign in [-1.0, 1.0] {
+                let ox = nx * half * sign;
+                let oy = ny * half * sign;
+                lines.push((
+                    [a[0] + ox - tx * ext, a[1] + oy - ty * ext],
+                    [b[0] + ox + tx * ext, b[1] + oy + ty * ext],
+                ));
+            }
+        } else {
+            let ext = 2.0;
+            lines.push((
+                [a[0] - tx * ext, a[1] - ty * ext],
+                [b[0] + tx * ext, b[1] + ty * ext],
+            ));
+        }
+    }
+    if lines.len() < 3 {
+        return None;
+    }
+
+    // 2. Split every segment at all pairwise intersections & collinear endpoints
+    let n = lines.len();
+    let mut split_params: Vec<Vec<f64>> = vec![vec![0.0, 1.0]; n];
+    for i in 0..n {
+        let (a1, a2) = lines[i];
+        let dax = a2[0] - a1[0];
+        let day = a2[1] - a1[1];
+        let len_a2 = dax * dax + day * day;
+        if len_a2 < 1.0 {
+            continue;
+        }
+        for j in (i + 1)..n {
+            let (b1, b2) = lines[j];
+            let dbx = b2[0] - b1[0];
+            let dby = b2[1] - b1[1];
+            let denom = dax * dby - day * dbx;
+            if denom.abs() > 1e-6 {
+                let qpx = b1[0] - a1[0];
+                let qpy = b1[1] - a1[1];
+                let t = (qpx * dby - qpy * dbx) / denom;
+                let u = (qpx * day - qpy * dax) / denom;
+                let eps = 1e-4;
+                if t >= -eps && t <= 1.0 + eps && u >= -eps && u <= 1.0 + eps {
+                    split_params[i].push(t.clamp(0.0, 1.0));
+                    split_params[j].push(u.clamp(0.0, 1.0));
+                }
+            } else {
+                // Parallel / collinear overlap: project endpoints onto each other if within TOL
+                let dist_perp = ((b1[0] - a1[0]) * day - (b1[1] - a1[1]) * dax).abs() / len_a2.sqrt();
+                if dist_perp <= TOL {
+                    for p in [b1, b2] {
+                        let t = ((p[0] - a1[0]) * dax + (p[1] - a1[1]) * day) / len_a2;
+                        if t > 1e-4 && t < 1.0 - 1e-4 {
+                            split_params[i].push(t);
+                        }
+                    }
+                    let len_b2 = dbx * dbx + dby * dby;
+                    if len_b2 >= 1.0 {
+                        for p in [a1, a2] {
+                            let u = ((p[0] - b1[0]) * dbx + (p[1] - b1[1]) * dby) / len_b2;
+                            if u > 1e-4 && u < 1.0 - 1e-4 {
+                                split_params[j].push(u);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Snap vertices within TOL and collect unique undirected planar edges
+    let mut verts: Vec<[f64; 2]> = Vec::new();
+    let mut get_or_add_vert = |p: [f64; 2]| -> usize {
+        for (idx, v) in verts.iter().enumerate() {
+            if (v[0] - p[0]).hypot(v[1] - p[1]) <= TOL {
+                return idx;
+            }
+        }
+        verts.push(p);
+        verts.len() - 1
+    };
+
+    let mut edge_set: HashSet<(usize, usize)> = HashSet::new();
+    for i in 0..n {
+        let (a1, a2) = lines[i];
+        let mut ts = split_params[i].clone();
+        ts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+        for w in ts.windows(2) {
+            if w[1] - w[0] < 1e-5 {
+                continue;
+            }
+            let p0 = [a1[0] + (a2[0] - a1[0]) * w[0], a1[1] + (a2[1] - a1[1]) * w[0]];
+            let p1 = [a1[0] + (a2[0] - a1[0]) * w[1], a1[1] + (a2[1] - a1[1]) * w[1]];
+            if (p1[0] - p0[0]).hypot(p1[1] - p0[1]) < TOL {
+                continue;
+            }
+            let u = get_or_add_vert(p0);
+            let v = get_or_add_vert(p1);
+            if u != v {
+                edge_set.insert((u.min(v), u.max(v)));
+            }
+        }
+    }
+    if edge_set.len() < 3 {
+        return None;
+    }
+
+    // 4. Build directed half-edges & CCW-sorted outgoing adjacency around each vertex
+    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); verts.len()];
+    let mut directed_edges: Vec<(usize, usize)> = Vec::with_capacity(edge_set.len() * 2);
+    for (u, v) in edge_set {
+        let a_uv = (verts[v][1] - verts[u][1]).atan2(verts[v][0] - verts[u][0]);
+        let a_vu = (verts[u][1] - verts[v][1]).atan2(verts[u][0] - verts[v][0]);
+        adj[u].push((v, a_uv));
+        adj[v].push((u, a_vu));
+        directed_edges.push((u, v));
+        directed_edges.push((v, u));
+    }
+    for nbrs in &mut adj {
+        nbrs.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    }
+
+    // 5. Walk minimal CCW faces (at vertex `curr` arriving from `prev`, choose previous neighbor in CCW order -> sharpest left turn)
+    let mut visited: HashSet<(usize, usize)> = HashSet::new();
+    let mut best_face: Option<(Vec<[f64; 2]>, f64)> = None;
+
+    for &(start_u, start_v) in &directed_edges {
+        if visited.contains(&(start_u, start_v)) {
+            continue;
+        }
+        let mut cycle: Vec<usize> = Vec::new();
+        let mut u = start_u;
+        let mut v = start_v;
+        let mut closed = false;
+
+        for _ in 0..512 {
+            if !visited.insert((u, v)) {
+                break;
+            }
+            cycle.push(u);
+            let nbrs = &adj[v];
+            if nbrs.is_empty() {
+                break;
+            }
+            let pos = nbrs.iter().position(|&(nb, _)| nb == u);
+            let Some(idx) = pos else {
+                break;
+            };
+            let next_idx = if idx == 0 { nbrs.len() - 1 } else { idx - 1 };
+            let next_w = nbrs[next_idx].0;
+            u = v;
+            v = next_w;
+            if u == start_u && v == start_v {
+                closed = true;
+                break;
+            }
+        }
+
+        if closed && cycle.len() >= 3 {
+            let poly: Vec<[f64; 2]> = cycle.iter().map(|&vi| verts[vi]).collect();
+            let sa = signed_area_xy(&poly);
+            // Positive signed area = minimal interior CCW face (not outer unbounded face)
+            if sa > 10_000.0 && point_in_poly_2d(pt, &poly) {
+                let area_m2 = sa * 1e-6;
+                if best_face.as_ref().map(|(_, a)| area_m2 < *a).unwrap_or(true) {
+                    best_face = Some((poly, area_m2));
+                }
+            }
+        }
+    }
+
+    best_face
 }
 
 /// Generate a starter `family_map.yaml` seeded from a studio `families.csv` index
@@ -4735,5 +5228,91 @@ mod tests {
         assert_eq!(m_written, 3);
         assert_eq!(m_updated, 3);
         assert_eq!(merged["elements"].as_object().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn reads_room_areas_custom_params_mass_and_property_line() {
+        let project = json!({
+            "format": 22,
+            "room_area": "centerline",
+            "types": {
+                "wall": {
+                    "Ext200": { "thickness": 200.0 }
+                }
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "2": { "guid": "lvl-2", "category": "level", "name": "Level 2", "elevation": 3000.0 },
+                "3": { "guid": "lvl-3", "category": "level", "name": "Level 3", "elevation": 6000.0 },
+                // 6m x 4m room split into two 3m x 4m rooms by a roomseparator at x=3000
+                "10": { "guid": "w1", "category": "wall", "type": "Ext200", "level": "lvl-1", "start": [0.0, 0.0], "end": [6000.0, 0.0] },
+                "11": { "guid": "w2", "category": "wall", "type": "Ext200", "level": "lvl-1", "start": [6000.0, 0.0], "end": [6000.0, 4000.0] },
+                "12": { "guid": "w3", "category": "wall", "type": "Ext200", "level": "lvl-1", "start": [6000.0, 4000.0], "end": [0.0, 4000.0] },
+                "13": { "guid": "w4", "category": "wall", "type": "Ext200", "level": "lvl-1", "start": [0.0, 4000.0], "end": [0.0, 0.0] },
+                "14": { "guid": "rs1", "category": "roomseparator", "level": "lvl-1", "start": [3000.0, 0.0], "end": [3000.0, 4000.0] },
+                "20": {
+                    "guid": "rm1",
+                    "category": "room",
+                    "level": "lvl-1",
+                    "top_level": "lvl-2",
+                    "limit_offset": 0.0,
+                    "point": [1500.0, 2000.0],
+                    "name": "Living",
+                    "number": "101",
+                    "params": { "Apt_No": "A-01", "Apt_Type": "1К", "Area_Coeff": 1.0 }
+                },
+                "21": {
+                    "guid": "rm2",
+                    "category": "room",
+                    "level": "lvl-1",
+                    "top_level": "lvl-2",
+                    "limit_offset": 0.0,
+                    "point": [4500.0, 2000.0],
+                    "name": "Loggia",
+                    "number": "102",
+                    "params": { "Apt_No": "A-01", "Apt_Type": "1К", "Area_Coeff": 0.5 }
+                },
+                "30": {
+                    "guid": "ms1",
+                    "category": "mass",
+                    "name": "Tower A",
+                    "level": "lvl-1",
+                    "top_level": "lvl-3",
+                    "boundary": [[0.0, 0.0], [10000.0, 0.0], [10000.0, 10000.0], [0.0, 10000.0]],
+                    "params": { "Zone_Purpose": "Residential" }
+                },
+                "40": {
+                    "guid": "pl1",
+                    "category": "propertyline",
+                    "name": "Site Lot 1",
+                    "level": "lvl-1",
+                    "points": [[0.0, 0.0], [20000.0, 0.0], [20000.0, 15000.0], [0.0, 15000.0]]
+                }
+            }
+        });
+
+        let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        let els = ir["elements"].as_array().unwrap();
+
+        let rm1 = els.iter().find(|e| e["kind"] == "room" && e["name"] == "Living").unwrap();
+        assert!((rm1["area_m2"].as_f64().unwrap() - 12.0).abs() < 0.05, "rm1={:?}", rm1);
+        assert!((rm1["volume_m3"].as_f64().unwrap() - 36.0).abs() < 0.1);
+        assert_eq!(rm1["parameters"]["Apt_No"], "A-01");
+        assert_eq!(rm1["parameters"]["Apt_Type"], "1К");
+        assert_eq!(rm1["parameters"]["Area_Coeff"], 1.0);
+
+        let rm2 = els.iter().find(|e| e["kind"] == "room" && e["name"] == "Loggia").unwrap();
+        assert!((rm2["area_m2"].as_f64().unwrap() - 12.0).abs() < 0.05);
+        assert_eq!(rm2["parameters"]["Area_Coeff"], 0.5);
+
+        let mass = els.iter().find(|e| e["kind"] == "mass").unwrap();
+        // 10m x 10m across 2 levels (0m, 3m) = 200 m2 total slices, 600 m3 volume
+        assert!((mass["area_m2"].as_f64().unwrap() - 200.0).abs() < 0.1);
+        assert!((mass["volume_m3"].as_f64().unwrap() - 600.0).abs() < 0.1);
+        assert_eq!(mass["mass_slices"].as_array().unwrap().len(), 2);
+        assert_eq!(mass["parameters"]["Zone_Purpose"], "Residential");
+
+        let plot = els.iter().find(|e| e["kind"] == "property_line").unwrap();
+        assert!((plot["area_m2"].as_f64().unwrap() - 300.0).abs() < 0.1);
     }
 }

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <title>bimmux</title>
+  <style>@media (max-width: 47px) { .reveal { display: none } }</style>
+  <rect width="32" height="32" rx="6" fill="#262626"/>
+  <rect x=".25" y=".25" width="31.5" height="31.5" rx="5.75" fill="#121212"/>
+  <path fill="#e5484d" d="M16 3L28 9L16 15L4 9Z"/>
+  <path class="reveal" fill="#737373" d="M8 17L9.5 17.75L9.5 24.25L8 25Z"/>
+  <path class="reveal" fill="#737373" d="M24 17L22.5 17.75L22.5 24.25L24 25Z"/>
+  <path fill="#f4f4f4" d="M4 11L16 17L28 11L28 23L24 25L24 17L18 20L18 28L16 29L14 28L14 20L8 17L8 25L4 23Z"/>
+</svg>

@@ -38,7 +38,7 @@ if (-not $SkipBuild) {
     dotnet build (Join-Path $Root 'revit-daemon\Bimmux.RevitDaemon.csproj') -c Release -p:RevitVersion=2025 "-p:Version=$Version"
     if ($LASTEXITCODE -ne 0) { throw "dotnet build (Revit 2025) failed ($LASTEXITCODE)" }
 
-    Write-Host '[3/4] Building WebGPU viewer bundle (ui/webgpu)...' -ForegroundColor Yellow
+    Write-Host '[3/5] Building WebGPU viewer bundle (ui/webgpu)...' -ForegroundColor Yellow
     Push-Location (Join-Path $Root 'ui\webgpu')
     try {
         npm run build
@@ -46,28 +46,50 @@ if (-not $SkipBuild) {
     } finally {
         Pop-Location
     }
+
+    Write-Host '[4/5] Building bimmux Cockpit (frontend + Tauri release)...' -ForegroundColor Yellow
+    Push-Location (Join-Path $Root 'cockpit')
+    try {
+        npm run build
+        if ($LASTEXITCODE -ne 0) { throw "npm run build (cockpit) failed ($LASTEXITCODE)" }
+    } finally {
+        Pop-Location
+    }
+    Push-Location (Join-Path $Root 'cockpit\src-tauri')
+    try {
+        cargo build --release --features custom-protocol --bin bimmux-cockpit --bin bimmux-cockpit-server
+        if ($LASTEXITCODE -ne 0) { throw "cargo build cockpit failed ($LASTEXITCODE)" }
+    } finally {
+        Pop-Location
+    }
 }
 
-$cliExe       = Join-Path $Root 'cli\target\release\bimmux.exe'
-$dllNet48     = Join-Path $Root 'revit-daemon\bin\Release\net48\Bimmux.RevitDaemon.dll'
-$dllR25       = Join-Path $Root 'revit-daemon\bin\Release\revit2025\Bimmux.RevitDaemon.dll'
-$dllNet8      = Join-Path $Root 'revit-daemon\bin\Release\net8.0-windows\Bimmux.RevitDaemon.dll'
-$webgpuBundle = Join-Path $Root 'ui\webgpu\dist\bimmux-webgpu.js'
-foreach ($req in @($cliExe, $dllNet48, $dllR25, $dllNet8, $webgpuBundle)) {
+$cliExe          = Join-Path $Root 'cli\target\release\bimmux.exe'
+$cockpitExe      = Join-Path $Root 'cockpit\src-tauri\target\release\bimmux-cockpit.exe'
+$cockpitSrvExe   = Join-Path $Root 'cockpit\src-tauri\target\release\bimmux-cockpit-server.exe'
+$cockpitDistIdx  = Join-Path $Root 'cockpit\dist\index.html'
+$dllNet48        = Join-Path $Root 'revit-daemon\bin\Release\net48\Bimmux.RevitDaemon.dll'
+$dllR25          = Join-Path $Root 'revit-daemon\bin\Release\revit2025\Bimmux.RevitDaemon.dll'
+$dllNet8         = Join-Path $Root 'revit-daemon\bin\Release\net8.0-windows\Bimmux.RevitDaemon.dll'
+$webgpuBundle    = Join-Path $Root 'ui\webgpu\dist\bimmux-webgpu.js'
+foreach ($req in @($cliExe, $cockpitExe, $cockpitSrvExe, $cockpitDistIdx, $dllNet48, $dllR25, $dllNet8, $webgpuBundle)) {
     if (-not (Test-Path $req)) { throw "Required release artifact missing: $req" }
 }
 
-Write-Host "[4/4] Staging bimmux v$Version release bundle..." -ForegroundColor Yellow
+Write-Host "[5/5] Staging bimmux v$Version release bundle..." -ForegroundColor Yellow
 $stageName = "bimmux-v$Version-windows-x64"
 $stageRoot = Join-Path $OutDir $stageName
 if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
-New-Item -ItemType Directory -Force -Path (Join-Path $stageRoot 'bin'), (Join-Path $stageRoot 'revit-daemon\net48'), (Join-Path $stageRoot 'revit-daemon\revit2025'), (Join-Path $stageRoot 'revit-daemon\net8.0-windows') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $stageRoot 'bin'), (Join-Path $stageRoot 'cockpit\dist'), (Join-Path $stageRoot 'revit-daemon\net48'), (Join-Path $stageRoot 'revit-daemon\revit2025'), (Join-Path $stageRoot 'revit-daemon\net8.0-windows') | Out-Null
 
 [System.IO.File]::WriteAllText((Join-Path $stageRoot 'VERSION'), "$Version`n", [System.Text.UTF8Encoding]::new($false))
 foreach ($f in @('LICENSE', 'README.md', 'install.ps1', 'uninstall.ps1')) {
     Copy-Item -Force (Join-Path $Root $f) (Join-Path $stageRoot $f)
 }
-Copy-Item -Force $cliExe (Join-Path $stageRoot 'bin\bimmux.exe')
+Copy-Item -Force $cliExe        (Join-Path $stageRoot 'bin\bimmux.exe')
+Copy-Item -Force $cockpitExe    (Join-Path $stageRoot 'bin\bimmux-cockpit.exe')
+Copy-Item -Force $cockpitSrvExe (Join-Path $stageRoot 'bin\bimmux-cockpit-server.exe')
+Copy-Item -Recurse -Force (Join-Path $Root 'cockpit\dist\*') (Join-Path $stageRoot 'cockpit\dist')
 Copy-Item -Force $dllNet48 (Join-Path $stageRoot 'revit-daemon\net48\Bimmux.RevitDaemon.dll')
 Copy-Item -Force $dllR25   (Join-Path $stageRoot 'revit-daemon\revit2025\Bimmux.RevitDaemon.dll')
 Copy-Item -Force $dllNet8  (Join-Path $stageRoot 'revit-daemon\net8.0-windows\Bimmux.RevitDaemon.dll')

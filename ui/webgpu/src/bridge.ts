@@ -18,8 +18,17 @@ export interface SnapHitZup {
   pointZup: [number, number, number];
   screenX: number;
   screenY: number;
-  snapType: 'vertex' | 'edge' | 'face';
+  snapType: 'vertex' | 'midpoint' | 'edge' | 'face';
   syncKey: string | null;
+}
+
+export interface CameraStateZup {
+  pos: [number, number, number];
+  target: [number, number, number];
+  up: [number, number, number];
+  ortho: boolean;
+  /** Half-height of the orthographic frustum, metres. */
+  orthoSize?: number;
 }
 
 export interface HostHooks {
@@ -27,8 +36,20 @@ export interface HostHooks {
     mode: string;
     xray: boolean;
     showEdges: boolean;
+    showPlan2d?: boolean;
+    isOrtho?: boolean;
+    monochrome?: boolean;
+    sun?: { azimuthDeg: number; elevationDeg: number; shadows: boolean };
+    lensFocus?: string | null;
     measureMode?: boolean;
+    isolated?: boolean;
+    isolatedKeys?: Set<string> | null;
+    hostHighlightKeys?: Set<string> | null;
+    hostHighlightColor?: [number, number, number, number] | null;
+    hostGhostRest?: boolean;
+    hostColorOverrides?: Map<string, [number, number, number, number]> | null;
     selectedKey: string | null;
+    selectedKeys?: Set<string>;
     selectedClashId: string | null;
     selectedClashPair: [string, string] | null;
     clashes: Array<{
@@ -49,11 +70,20 @@ export interface HostHooks {
   isLightTheme: () => boolean;
   isElementVisible: (el: Record<string, unknown>) => boolean;
   resolveElementVisual: (el: Record<string, unknown>, role: string) => HostVisualResult;
-  onSelectElement: (syncKey: string | null) => void;
+  /** Monochrome look of one mesh part (plaster or frosted glass). */
+  clayFinish?: (el: Record<string, unknown>, role: string, meshPart: { mixed: boolean } | null, opacity: number) => HostVisualResult;
+  /** Flips inside-out closed shells in place; returns how many were flipped. */
+  orientMeshOutward?: (positions: Float32Array, indices: Uint32Array, normals: Float32Array) => number;
+  onSelectElement: (
+    syncKey: string | null,
+    modifiers?: { ctrlKey: boolean; shiftKey: boolean; metaKey: boolean }
+  ) => void;
   onContextMenu?: (syncKey: string | null, clientX: number, clientY: number, pointZup: [number, number, number] | null) => void;
   onMeasureHover?: (hit: SnapHitZup | null) => void;
   onMeasureClick?: (hit: SnapHitZup | null) => void;
   onAfterRender?: () => void;
+  /** The restored camera uses the other projection; the host owns that switch. */
+  onProjectionChange?: (isOrtho: boolean) => void;
   onUpdateViewCube: (
     rx: number, ry: number, rz: number,
     ux: number, uy: number, uz: number,
@@ -88,6 +118,8 @@ interface ParsedBpv1 {
     stats?: { elements: number; meshes: number; vertices: number; triangles: number };
   };
   meshes: MeshData[];
+  /** Per mesh, 1 where the part is an insulation sleeve. */
+  sleeves: Uint8Array;
 }
 
 function zUpToYUpVec(p: readonly [number, number, number], origin: readonly [number, number, number]): { x: number; y: number; z: number } {
@@ -100,6 +132,14 @@ function zUpToYUpVec(p: readonly [number, number, number], origin: readonly [num
 function yUpToZUpTuple(p: { x: number; y: number; z: number }, origin: readonly [number, number, number]): [number, number, number] {
   return [p.x + origin[0], -p.z + origin[1], p.y + origin[2]];
 }
+
+const ROLE_INSULATION = 1;
+
+/** Plaster reads matte; the glass keeps a little sheen. */
+const CLAY_MATERIAL = { metallic: 0, roughness: 1 };
+const CLAY_GLASS_MATERIAL = { metallic: 0, roughness: 0.55 };
+/** The renderer shades anything translucent as glass; insulation must not mirror the sky. */
+const INSULATION_MATERIAL = { metallic: 0, roughness: 1 };
 
 function inferMaterialFinish(ent: BpvEntityMeta, opacity: number): { metallic: number; roughness: number } {
   const kind = (ent.kind || '').toLowerCase();
@@ -166,6 +206,7 @@ export function parseBpv1ToMeshData(buffer: ArrayBuffer): ParsedBpv1 {
   }
 
   const meshes: MeshData[] = new Array(meshCount);
+  const sleeves = new Uint8Array(meshCount);
   for (let i = 0; i < meshCount; i++) {
     const o = descOffset + i * 44;
     const expressId = dv.getUint32(o, true);
@@ -180,6 +221,7 @@ export function parseBpv1ToMeshData(buffer: ArrayBuffer): ParsedBpv1 {
       dv.getFloat32(o + 32, true),
     ];
     const ent = entById.get(expressId);
+    sleeves[i] = dv.getUint32(o + 36, true) === ROLE_INSULATION ? 1 : 0;
     meshes[i] = {
       expressId,
       ifcType: ent ? `Bimmux_${ent.kind}` : undefined,
@@ -187,7 +229,7 @@ export function parseBpv1ToMeshData(buffer: ArrayBuffer): ParsedBpv1 {
       normals: normalsAll.subarray(vOff * 3, (vOff + vCnt) * 3),
       indices: indicesAll.subarray(iOff, iOff + iCnt),
       color,
-      material: ent ? inferMaterialFinish(ent, color[3]) : undefined,
+      material: sleeves[i] ? INSULATION_MATERIAL : ent ? inferMaterialFinish(ent, color[3]) : undefined,
     };
   }
 
@@ -199,6 +241,7 @@ export function parseBpv1ToMeshData(buffer: ArrayBuffer): ParsedBpv1 {
     bboxMaxM,
     meta,
     meshes,
+    sleeves,
   };
 }
 
@@ -249,6 +292,10 @@ export class BimmuxWebGPUViewer {
   private pointerStart: { x: number; y: number } | null = null;
   private lastPointer: { x: number; y: number } | null = null;
   private loadedMeshCount = 0;
+
+  /** The parsed scene in its own colours; monochrome uploads a recoloured shallow copy of it. */
+  private source: { meshes: MeshData[]; sleeves: Uint8Array } | null = null;
+  private uploadedPalette = '';
 
   constructor(mountEl: HTMLElement, hooks: HostHooks) {
     this.mountEl = mountEl;
@@ -324,6 +371,9 @@ export class BimmuxWebGPUViewer {
         return;
       }
       if (!this.lastPointer) return;
+      if (this.pointerStart && Math.hypot(e.clientX - this.pointerStart.x, e.clientY - this.pointerStart.y) > 5) {
+        this.hooks.onMeasureHover?.(null); // orbiting, not picking
+      }
       const dx = e.clientX - this.lastPointer.x;
       const dy = e.clientY - this.lastPointer.y;
       this.lastPointer = { x: e.clientX, y: e.clientY };
@@ -334,6 +384,10 @@ export class BimmuxWebGPUViewer {
         cam.pan(dx, dy, false);
       }
       this.markInteracting();
+    });
+
+    dom.addEventListener('pointerleave', () => {
+      if (this.hooks.getState().measureMode) this.hooks.onMeasureHover?.(null);
     });
 
     dom.addEventListener('pointerup', async (e) => {
@@ -373,15 +427,16 @@ export class BimmuxWebGPUViewer {
         return;
       }
 
+      const mods = { ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, metaKey: e.metaKey };
       const hit = await this.renderer.pick(x, y, {
         hiddenIds: this.hiddenIds.size > 0 ? this.hiddenIds : undefined,
         isolatedIds: this.isolatedIds,
       });
       if (hit && hit.expressId) {
         const sk = this.idToSyncKey.get(hit.expressId) ?? null;
-        this.hooks.onSelectElement(sk);
+        this.hooks.onSelectElement(sk, mods);
       } else {
-        this.hooks.onSelectElement(null);
+        this.hooks.onSelectElement(null, mods);
       }
     });
 
@@ -419,13 +474,35 @@ export class BimmuxWebGPUViewer {
         },
       });
       if (!res) return null;
-      const snap = res.snap;
-      const posY = snap ? snap.position : res.intersection.point;
-      const rawType = snap ? String(snap.type) : 'face';
-      const snapType: 'vertex' | 'edge' | 'face' =
-        rawType === 'vertex' ? 'vertex' : rawType === 'edge' ? 'edge' : 'face';
+      // A triangle's centroid is not a point anyone can aim at; treat it as a plain face hit
+      const snap = res.snap && String(res.snap.type) !== 'face_center' ? res.snap : null;
+      const camera = this.renderer.getCamera();
+      let posY = snap ? snap.position : res.intersection.point;
+      let snapType: SnapHitZup['snapType'] = 'face';
+      if (snap && String(snap.type) === 'vertex') {
+        snapType = 'vertex';
+      } else if (snap && String(snap.type) === 'edge') {
+        snapType = 'edge';
+        // The renderer only reports "on an edge"; ends and the middle are what people measure from
+        const [a, b] = snap.metadata?.vertices ?? [];
+        if (a && b) {
+          const pxTo = (p: { x: number; y: number; z: number }) => {
+            const s = camera.projectToScreen(p, rect.width, rect.height);
+            return s ? Math.hypot(s.x - x, s.y - y) : Infinity;
+          };
+          const mid = { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5, z: (a.z + b.z) * 0.5 };
+          const end = pxTo(a) <= pxTo(b) ? a : b;
+          if (pxTo(end) <= 14) {
+            posY = end;
+            snapType = 'vertex';
+          } else if (pxTo(mid) <= 10) {
+            posY = mid;
+            snapType = 'midpoint';
+          }
+        }
+      }
       const eid = snap ? snap.expressId : res.intersection.expressId;
-      const proj = this.renderer.getCamera().projectToScreen(posY, rect.width, rect.height);
+      const proj = camera.projectToScreen(posY, rect.width, rect.height);
       return {
         pointZup: yUpToZUpTuple(posY, this.originM),
         screenX: proj ? proj.x : x,
@@ -468,6 +545,14 @@ export class BimmuxWebGPUViewer {
       throw new Error(`Binary scene HTTP ${resp.status}`);
     }
     const buf = await resp.arrayBuffer();
+    this.loadFromBinaryBuffer(buf, scenePayload, opts);
+  }
+
+  loadFromBinaryBuffer(
+    buf: ArrayBuffer,
+    scenePayload: Record<string, unknown>,
+    opts: { preserveCamera?: boolean } = {}
+  ): void {
     const parsed = parseBpv1ToMeshData(buf);
     this.uploadParsedScene(parsed, scenePayload, opts);
   }
@@ -507,16 +592,13 @@ export class BimmuxWebGPUViewer {
       }
     }
 
-    const scene = this.renderer.getScene();
-    scene.clearColorOverrides();
-    scene.clear();
-    this.renderer.clearCaches();
-    this.renderer.loadGeometry(parsed.meshes);
+    // The renderer draws both sides but lights by vertex normal, so an inside-out solid comes out dark
+    if (this.hooks.orientMeshOutward) {
+      for (const m of parsed.meshes) this.hooks.orientMeshOutward(m.positions, m.indices, m.normals);
+    }
+    this.source = { meshes: parsed.meshes, sleeves: parsed.sleeves };
     this.loadedMeshCount = parsed.meshes.length;
-
-    const yBounds = this.getYBounds();
-    this.renderer.setModelBounds(yBounds);
-    this.renderer.getCamera().setSceneBounds(yBounds);
+    this.uploadMeshes();
 
     this.refreshVisibility();
     this.refreshStyles();
@@ -539,12 +621,55 @@ export class BimmuxWebGPUViewer {
     this.renderNow();
   }
 
+  /** 'color', or the clay palette of the current theme. */
+  private palette(): string {
+    const st = this.hooks.getState();
+    if (!st.monochrome || st.mode !== 'kind' || !this.hooks.clayFinish) return 'color';
+    return this.hooks.isLightTheme() ? 'clay-light' : 'clay-dark';
+  }
+
+  private uploadMeshes(): void {
+    if (!this.source) return;
+    this.uploadedPalette = this.palette();
+    const scene = this.renderer.getScene();
+    scene.clearColorOverrides();
+    scene.clear();
+    this.renderer.clearCaches();
+    this.renderer.loadGeometry(this.uploadedPalette === 'color' ? this.source.meshes : this.clayMeshes());
+    const yBounds = this.getYBounds();
+    this.renderer.setModelBounds(yBounds);
+    this.renderer.getCamera().setSceneBounds(yBounds);
+  }
+
+  // Colour overrides work per element, but a window needs an opaque frame and clear glass at once,
+  // so monochrome recolours the meshes themselves. Vertex data is shared, not copied.
+  private clayMeshes(): MeshData[] {
+    const { meshes, sleeves } = this.source!;
+    const hasGlass = new Set<number>();
+    for (const m of meshes) if (m.color[3] < 0.72) hasGlass.add(m.expressId);
+    return meshes.map((m, i) => {
+      const el = this.sceneElementsByKey.get(this.idToSyncKey.get(m.expressId) ?? '') ?? {};
+      const role = sleeves[i] ? 'insulation' : 'solid';
+      const { rgb, opacity } = this.hooks.clayFinish!(el, role, { mixed: hasGlass.has(m.expressId) }, m.color[3]);
+      return {
+        ...m,
+        color: [rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, opacity] as [number, number, number, number],
+        material: opacity < 0.72 && !sleeves[i] ? CLAY_GLASS_MATERIAL : CLAY_MATERIAL,
+      };
+    });
+  }
+
+  applySun(): void {
+    this.dirty = true;
+  }
+
   applyTheme(): void {
     this.refreshStyles();
     this.dirty = true;
   }
 
   refreshVisibility(): void {
+    const st = this.hooks.getState();
     const hidden = new Set<number>();
     for (const [sk, id] of this.syncKeyToId.entries()) {
       const el = this.sceneElementsByKey.get(sk);
@@ -553,19 +678,40 @@ export class BimmuxWebGPUViewer {
       }
     }
     this.hiddenIds = hidden;
-    this.isolatedIds = null;
+    if (st.isolated && st.isolatedKeys && st.isolatedKeys.size > 0) {
+      const iso = new Set<number>();
+      for (const sk of st.isolatedKeys) {
+        const id = this.syncKeyToId.get(sk);
+        if (id !== undefined) iso.add(id);
+      }
+      this.isolatedIds = iso.size > 0 ? iso : null;
+    } else {
+      this.isolatedIds = null;
+    }
     this.dirty = true;
   }
 
   refreshStyles(): void {
     const st = this.hooks.getState();
+    if (this.palette() !== this.uploadedPalette) this.uploadMeshes();
     const pair = st.selectedClashPair;
     const device = this.renderer.getGPUDevice();
     const pipeline = this.renderer.getPipeline();
     const scene = this.renderer.getScene();
 
-    this.selectedId = !pair && st.selectedKey ? (this.syncKeyToId.get(st.selectedKey) ?? null) : null;
-    this.selectedIds = undefined;
+    const selSet = !pair && st.selectedKeys && st.selectedKeys.size > 0 ? st.selectedKeys : null;
+    if (selSet && selSet.size > 1) {
+      const multiSel = new Set<number>();
+      for (const sk of selSet) {
+        const id = this.syncKeyToId.get(sk);
+        if (id !== undefined) multiSel.add(id);
+      }
+      this.selectedId = null;
+      this.selectedIds = multiSel.size > 0 ? multiSel : undefined;
+    } else {
+      this.selectedId = !pair && st.selectedKey ? (this.syncKeyToId.get(st.selectedKey) ?? null) : null;
+      this.selectedIds = undefined;
+    }
 
     const overrides = new Map<number, [number, number, number, number]>();
     let ghostExcept: Set<number> | null = null;
@@ -584,11 +730,42 @@ export class BimmuxWebGPUViewer {
         ghostExcept.add(idB);
         overrides.set(idB, [245 / 255, 158 / 255, 11 / 255, 0.98]);
       }
+    } else if (st.hostColorOverrides && st.hostColorOverrides.size > 0) {
+      emphasize = true;
+      for (const [sk, rgba] of st.hostColorOverrides.entries()) {
+        const id = this.syncKeyToId.get(sk);
+        if (id !== undefined) {
+          overrides.set(id, rgba);
+        }
+      }
+      if (st.hostGhostRest) {
+        ghostExcept = new Set<number>(overrides.keys());
+      }
+    } else if (st.hostHighlightKeys && st.hostHighlightKeys.size > 0) {
+      emphasize = true;
+      const hc = st.hostHighlightColor || [56 / 255, 189 / 255, 248 / 255, 0.98];
+      ghostExcept = st.hostGhostRest ? new Set<number>() : null;
+      const multiSel = new Set<number>();
+      for (const sk of st.hostHighlightKeys) {
+        const id = this.syncKeyToId.get(sk);
+        if (id !== undefined) {
+          overrides.set(id, hc);
+          multiSel.add(id);
+          if (ghostExcept) ghostExcept.add(id);
+        }
+      }
+      if (multiSel.size > 0) this.selectedIds = multiSel;
     } else if (st.mode !== 'kind') {
+      const focusing = st.mode === 'lens' && st.lensFocus != null;
+      if (focusing) ghostExcept = new Set<number>();
       for (const [sk, id] of this.syncKeyToId.entries()) {
         const el = this.sceneElementsByKey.get(sk);
         if (!el) continue;
         const vis = this.hooks.resolveElementVisual(el, 'solid');
+        if (focusing) {
+          if (vis.opacity < 0.2) continue; // left to the ghost pass
+          ghostExcept!.add(id);
+        }
         overrides.set(id, [vis.rgb[0] / 255, vis.rgb[1] / 255, vis.rgb[2] / 255, vis.opacity]);
       }
       if (st.mode === 'annotations' || st.mode === 'diff') {
@@ -599,10 +776,11 @@ export class BimmuxWebGPUViewer {
     if (st.xray && !ghostExcept) {
       ghostExcept = new Set<number>();
       if (this.selectedId !== null) ghostExcept.add(this.selectedId);
+      if (this.selectedIds) for (const id of this.selectedIds) ghostExcept.add(id);
     }
 
     this.ghostExceptIds = ghostExcept;
-    this.ghostAlpha = pair ? 0.10 : 0.22;
+    this.ghostAlpha = pair || st.lensFocus != null ? 0.10 : 0.22;
     this.emphasizeOverrides = emphasize;
 
     if (device && pipeline) {
@@ -797,9 +975,15 @@ export class BimmuxWebGPUViewer {
     );
     const d = diag * 1.25;
 
-    if (preset === 'iso') {
+    if (preset === 'iso' || preset === 'iso_ne' || preset === 'iso_nw' || preset === 'iso_sw') {
       const target = { x: cx, y: cy, z: cz };
-      const pos = { x: cx + d * 0.72, y: cy + d * 0.58, z: cz + d * 0.72 };
+      // Z-up (x, y, z) -> Y-up (x, z, -y)
+      const [sx, sy] =
+        preset === 'iso_ne' ? [0.72, -0.72] :
+        preset === 'iso_nw' ? [-0.72, -0.72] :
+        preset === 'iso_sw' ? [-0.72, 0.72] :
+        [0.72, 0.72];
+      const pos = { x: cx + d * sx, y: cy + d * 0.58, z: cz + d * sy };
       if (animate) {
         void cam.animateTo(pos, target, 320);
       } else {
@@ -838,15 +1022,68 @@ export class BimmuxWebGPUViewer {
   }
 
   focusElement(syncKey: string): void {
-    const id = this.syncKeyToId.get(syncKey);
-    if (id === undefined) return;
-    const bb = this.idToEntityBBoxZ.get(id);
-    if (!bb) return;
-    const a = zUpToYUpVec(bb.min, this.originM);
-    const b = zUpToYUpVec(bb.max, this.originM);
-    const min = { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), z: Math.min(a.z, b.z) };
-    const max = { x: Math.max(a.x, b.x), y: Math.max(a.y, b.y), z: Math.max(a.z, b.z) };
-    void this.renderer.getCamera().frameBounds(min, max, 340, 1.5);
+    this.focusElements([syncKey]);
+  }
+
+  focusElements(syncKeys: string[]): void {
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    let found = 0;
+    for (const sk of syncKeys) {
+      const id = this.syncKeyToId.get(sk);
+      if (id === undefined) continue;
+      const bb = this.idToEntityBBoxZ.get(id);
+      if (!bb) continue;
+      const a = zUpToYUpVec(bb.min, this.originM);
+      const b = zUpToYUpVec(bb.max, this.originM);
+      minX = Math.min(minX, a.x, b.x);
+      minY = Math.min(minY, a.y, b.y);
+      minZ = Math.min(minZ, a.z, b.z);
+      maxX = Math.max(maxX, a.x, b.x);
+      maxY = Math.max(maxY, a.y, b.y);
+      maxZ = Math.max(maxZ, a.z, b.z);
+      found++;
+    }
+    if (found === 0) return;
+    const min = { x: minX, y: minY, z: minZ };
+    const max = { x: maxX, y: maxY, z: maxZ };
+    void this.renderer.getCamera().frameBounds(min, max, 340, 1.35);
+    this.dirty = true;
+  }
+
+  getCameraState(): CameraStateZup {
+    const cam = this.renderer.getCamera();
+    const p = cam.getPosition();
+    const t = cam.getTarget();
+    const u = cam.getUp();
+    return {
+      pos: yUpToZUpTuple(p, this.originM),
+      target: yUpToZUpTuple(t, this.originM),
+      up: [u.x, -u.z, u.y],
+      ortho: Boolean(this.hooks.getState().isOrtho),
+      orthoSize: cam.getOrthoSize(),
+    };
+  }
+
+  setCameraState(state: CameraStateZup, animate = false): void {
+    if (!state || !Array.isArray(state.pos) || !Array.isArray(state.target)) return;
+    const cam = this.renderer.getCamera();
+    const pos = zUpToYUpVec(state.pos, this.originM);
+    const target = zUpToYUpVec(state.target, this.originM);
+    const upZ = Array.isArray(state.up) && state.up.length >= 3 ? state.up : [0, 0, 1];
+    const upY = { x: upZ[0], y: upZ[2], z: -upZ[1] };
+    if (typeof state.ortho === 'boolean' && state.ortho !== Boolean(this.hooks.getState().isOrtho)) {
+      this.hooks.onProjectionChange?.(state.ortho);
+    }
+    const orthoSize = Number(state.orthoSize);
+    if (Number.isFinite(orthoSize) && orthoSize > 0) cam.setOrthoSize(orthoSize);
+    if (animate) {
+      void cam.animateToWithUp(pos, target, upY, 280);
+    } else {
+      cam.setUp(upY.x, upY.y, upY.z);
+      cam.setTarget(target.x, target.y, target.z);
+      cam.setPosition(pos.x, pos.y, pos.z);
+    }
     this.dirty = true;
   }
 
@@ -890,8 +1127,12 @@ export class BimmuxWebGPUViewer {
     const st = this.hooks.getState();
     const isLight = this.hooks.isLightTheme();
     const clearColor: [number, number, number, number] = isLight
-      ? [0.961, 0.965, 0.973, 1.0]
-      : [0.031, 0.035, 0.039, 1.0];
+      ? [245 / 255, 245 / 255, 245 / 255, 1.0]
+      : [13 / 255, 13 / 255, 13 / 255, 1.0];
+    const clay = this.uploadedPalette !== 'color';
+    const sun = st.sun ?? { azimuthDeg: 163, elevationDeg: 42, shadows: true };
+    const az = (sun.azimuthDeg * Math.PI) / 180;
+    const alt = (sun.elevationDeg * Math.PI) / 180;
 
     const opts: RenderOptions = {
       clearColor,
@@ -907,9 +1148,17 @@ export class BimmuxWebGPUViewer {
       sectionPlane: this.activeSectionPlane,
       extraSectionPlanes: this.activeExtraSectionPlanes,
       isInteracting: this.isInteracting,
+      environment: {
+        // Azimuth runs clockwise from north (+Y in BIM, -Z here)
+        sunDirection: [Math.sin(az) * Math.cos(alt), Math.sin(alt), -Math.cos(az) * Math.cos(alt)],
+        sunColor: [1, 1, 1],
+        skyColor: [0.35, 0.35, 0.35],
+        groundColor: [0.22, 0.22, 0.22],
+        sunIntensity: clay ? 0.55 : 0.4,
+      },
       sunShadows: {
-        enabled: true,
-        sunAngleDeg: 1.4,
+        enabled: sun.shadows && !st.showPlan2d,
+        sunAngleDeg: clay ? 2.4 : 1.4,
       },
       visualEnhancement: {
         enabled: true,
@@ -920,8 +1169,9 @@ export class BimmuxWebGPUViewer {
         },
         separationLines: {
           enabled: st.showEdges,
-          quality: 'high',
-          intensity: isLight ? 0.52 : 0.48,
+          // 'low' draws the thinnest line the renderer has; the radius cannot go below 1 px
+          quality: clay ? 'low' : 'high',
+          intensity: clay ? 0.62 : (isLight ? 0.52 : 0.48),
           radius: 1.0,
         },
       },
@@ -955,8 +1205,12 @@ export class BimmuxWebGPUViewer {
 
   async setScene(
     scenePayload: Record<string, unknown>,
-    opts: { preserveCamera?: boolean; binApiUrl?: string } = {}
+    opts: { preserveCamera?: boolean; binApiUrl?: string; bpvBuffer?: ArrayBuffer } = {}
   ): Promise<void> {
+    if (opts.bpvBuffer && opts.bpvBuffer.byteLength > 0) {
+      this.loadFromBinaryBuffer(opts.bpvBuffer, scenePayload, { preserveCamera: opts.preserveCamera });
+      return;
+    }
     const baseUrl = opts.binApiUrl || '/api/scene.bin';
     const sep = baseUrl.includes('?') ? '&' : '?';
     const url = `${baseUrl}${sep}yup=1`;

@@ -293,6 +293,8 @@ pub fn run_watch(
     maps: &[PathBuf],
     no_auto_map: bool,
     emit_ir: Option<&Path>,
+    emit_only: bool,
+    also: &[PathBuf],
     once: bool,
 ) -> Result<u8, CliError> {
     if !path.exists() {
@@ -305,7 +307,7 @@ pub fn run_watch(
     }
     let is_bimc = cmd.is_none() && is_bimc_file(path);
     eprintln!(
-        "Watching '{}' (input={}, mode={}, interval={}ms{}).{}",
+        "Watching '{}' (input={}, mode={}, interval={}ms{}, +{} extra).{}",
         path.display(),
         if is_bimc {
             "bimcraft"
@@ -314,22 +316,32 @@ pub fn run_watch(
         } else {
             "ir"
         },
-        if apply { "apply" } else { "plan" },
+        if emit_only {
+            "emit-only"
+        } else if apply {
+            "apply"
+        } else {
+            "plan"
+        },
         interval_ms,
         if once { ", once" } else { "" },
+        also.len(),
         if once { "" } else { " Press Ctrl+C to stop." }
     );
-    let mut last_sig: Option<(u64, u64)> = None;
+    let mut last_sigs: Option<Vec<Option<(u64, u64)>>> = None;
     loop {
-        let sig = file_signature(path);
-        if let Some(cur_sig) = sig {
-            if Some(cur_sig) != last_sig {
-                let stable_sig = if last_sig.is_some() && !once {
-                    wait_for_stable_file(path, cur_sig)
-                } else {
-                    Some(cur_sig)
-                };
-                last_sig = stable_sig;
+        let mut cur_sigs: Vec<Option<(u64, u64)>> = Vec::with_capacity(1 + also.len());
+        cur_sigs.push(file_signature(path));
+        for extra in also {
+            cur_sigs.push(file_signature(extra));
+        }
+        if cur_sigs[0].is_some() && Some(&cur_sigs) != last_sigs.as_ref() {
+            if last_sigs.is_some() && !once {
+                if let Some(p_sig) = cur_sigs[0] {
+                    cur_sigs[0] = wait_for_stable_file(path, p_sig);
+                }
+            }
+            last_sigs = Some(cur_sigs);
             eprintln!("[watch] Change detected -> running sync...");
             let mut ir_res: Result<ir::LoadedIr, CliError> = match cmd {
                 Some(shell_cmd) => {
@@ -423,6 +435,15 @@ pub fn run_watch(
             }
 
             let mut once_err: Option<CliError> = None;
+            if emit_only {
+                if let Err(e) = ir_res {
+                    eprintln!("[watch] IR error [{}]: {}", e.code, e.message);
+                    if let Some(h) = &e.hint {
+                        eprintln!("  hint: {}", h);
+                    }
+                    once_err = Some(e);
+                }
+            } else {
             match ir_res {
                 Ok(loaded) => match pipe::resolve_target(cli.target.as_deref()) {
                     Ok(target) => {
@@ -499,13 +520,13 @@ pub fn run_watch(
                     once_err = Some(e);
                 }
             }
+            }
 
             if once {
                 if let Some(err) = once_err {
                     return Err(err);
                 }
                 return Ok(EXIT_OK);
-            }
             }
         }
         if once {

@@ -826,6 +826,7 @@ namespace Bimmux.RevitDaemon
             bool includeInserts = JsonCodec.GetBool(paramObj, "include_inserts", false);
             bool insertsAsInstances = JsonCodec.GetBool(paramObj, "inserts_as_instances", false);
             bool includeLinks = JsonCodec.GetBool(paramObj, "include_links", false);
+            bool includeQuantities = JsonCodec.GetBool(paramObj, "include_quantities", false);
 
             var extraParams = new List<string>();
             if (paramObj != null && paramObj.TryGetValue("extra_params", out var epObj) && epObj is IList<object> epList)
@@ -856,9 +857,10 @@ namespace Bimmux.RevitDaemon
             };
             var ctx = new CoordContext(doc, headerIr);
             var outElements = new List<object>();
+            var outDiagnostics = new List<object>();
             bool pulledAnyMep = false;
 
-            PullFromDocument(doc, ctx, null, null, cats, trackedOnly, includeInserts, insertsAsInstances, extraParams, outElements, ref pulledAnyMep);
+            PullFromDocument(doc, ctx, null, null, cats, trackedOnly, includeInserts, insertsAsInstances, includeQuantities, extraParams, outElements, outDiagnostics, ref pulledAnyMep);
 
             int linksIncluded = 0;
             if (includeLinks)
@@ -875,12 +877,12 @@ namespace Bimmux.RevitDaemon
                         ["link_instance_id"] = linkInst.Id.Value
                     };
                     // Linked elements are usually untracked in host ES, so always pull all requested categories from links
-                    PullFromDocument(linkDoc, ctx, xf, linkMeta, cats, trackedOnly: false, includeInserts: includeInserts, insertsAsInstances: insertsAsInstances, extraParams: extraParams, outElements: outElements, ref pulledAnyMep);
+                    PullFromDocument(linkDoc, ctx, xf, linkMeta, cats, trackedOnly: false, includeInserts: includeInserts, insertsAsInstances: insertsAsInstances, includeQuantities: includeQuantities, extraParams: extraParams, outElements: outElements, outDiagnostics: outDiagnostics, ref pulledAnyMep);
                     linksIncluded++;
                 }
             }
 
-            return new Dictionary<string, object>(StringComparer.Ordinal)
+            var resultDoc = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 ["schema_version"] = pulledAnyMep ? "0.2" : "0.1",
                 ["units"] = units,
@@ -899,10 +901,14 @@ namespace Bimmux.RevitDaemon
                     ["include_inserts"] = includeInserts,
                     ["inserts_as_instances"] = insertsAsInstances,
                     ["include_links"] = includeLinks,
+                    ["include_quantities"] = includeQuantities,
                     ["links_included"] = linksIncluded
                 },
                 ["elements"] = outElements
             };
+            if (outDiagnostics.Count > 0)
+                resultDoc["diagnostics"] = outDiagnostics;
+            return resultDoc;
         }
 
         private static void PullFromDocument(
@@ -914,8 +920,10 @@ namespace Bimmux.RevitDaemon
             bool trackedOnly,
             bool includeInserts,
             bool insertsAsInstances,
+            bool includeQuantities,
             IList<string> extraParams,
             List<object> outElements,
+            List<object> outDiagnostics,
             ref bool pulledAnyMep)
         {
             bool Want(string name) => cats.Contains("all") || cats.Contains(name);
@@ -931,7 +939,7 @@ namespace Bimmux.RevitDaemon
 
             Dictionary<string, object> Wrap(Element el, string kind, TrackRecord track, Dictionary<string, object> fields)
             {
-                var obj = BuildPulledBase(el, kind, track, fields, extraParams);
+                var obj = BuildPulledBase(el, kind, track, fields, extraParams, includeQuantities);
                 if (isLink)
                 {
                     obj["sync_key"] = $"link/{linkSlug}/{kind}/{el.Id.Value}";
@@ -980,15 +988,23 @@ namespace Bimmux.RevitDaemon
                     var baseLvl = targetDoc.GetElement(w.LevelId) as Level;
                     var topLvlId = w.get_Parameter(BuiltInParameter.WALL_HEIGHT_TYPE)?.AsElementId();
                     var topLvl = (topLvlId != null && topLvlId != ElementId.InvalidElementId) ? targetDoc.GetElement(topLvlId) as Level : null;
-                    double heightFt = w.get_Parameter(BuiltInParameter.WALL_USER_HEIGHT_PARAM)?.AsDouble() ?? 0.0;
                     double baseOffsetFt = w.get_Parameter(BuiltInParameter.WALL_BASE_OFFSET)?.AsDouble() ?? 0.0;
                     double topOffsetFt = w.get_Parameter(BuiltInParameter.WALL_TOP_OFFSET)?.AsDouble() ?? 0.0;
+                    double heightFt = w.get_Parameter(BuiltInParameter.WALL_USER_HEIGHT_PARAM)?.AsDouble() ?? 0.0;
+                    if (topLvl != null && baseLvl != null)
+                    {
+                        double constrainedFt = (topLvl.Elevation + topOffsetFt) - (baseLvl.Elevation + baseOffsetFt);
+                        if (constrainedFt > 1e-4)
+                            heightFt = constrainedFt;
+                    }
+                    double thicknessMm = Math.Round(UnitUtils.ConvertFromInternalUnits(w.Width, UnitTypeId.Millimeters), 1);
 
                     var fields = new Dictionary<string, object>(StringComparer.Ordinal)
                     {
                         ["level"] = baseLvl?.Name ?? string.Empty,
                         ["top_level"] = topLvl?.Name,
                         ["height"] = ctx.FromFeet(heightFt),
+                        ["thickness_mm"] = thicknessMm,
                         ["base_offset"] = ctx.FromFeet(baseOffsetFt),
                         ["top_offset"] = ctx.FromFeet(topOffsetFt),
                         ["type_name"] = w.WallType?.Name ?? string.Empty,
@@ -1510,6 +1526,7 @@ namespace Bimmux.RevitDaemon
                         ["level"] = lvl?.Name ?? string.Empty,
                         ["location"] = ctx.FromRevitXyz(XfPt(lp.Point)),
                         ["rotation_deg"] = NormalizePullRotationDeg(lp.Rotation, ctx, linkXf),
+                        ["category"] = fi.Category != null ? ((BuiltInCategory)fi.Category.Id.Value).ToString() : string.Empty,
                         ["family_name"] = fi.Symbol?.FamilyName ?? string.Empty,
                         ["type_name"] = fi.Symbol?.Name ?? string.Empty
                     };
@@ -1532,12 +1549,17 @@ namespace Bimmux.RevitDaemon
 
             if (Want("Rooms"))
             {
+                int unenclosedRooms = 0;
                 foreach (SpatialElement se in new FilteredElementCollector(targetDoc).OfCategory(BuiltInCategory.OST_Rooms).WhereElementIsNotElementType())
                 {
                     if (!(se is Room r)) continue;
                     var track = ElementTracker.TryRead(r);
                     if (trackedOnly && track == null) continue;
-                    if (r.Location == null || (track == null && r.Area <= 0)) continue;
+                    if (r.Location == null || (track == null && r.Area <= 0))
+                    {
+                        unenclosedRooms++;
+                        continue;
+                    }
 
                     var roomName = r.get_Parameter(BuiltInParameter.ROOM_NAME)?.AsString() ?? r.Name ?? string.Empty;
                     var fields = new Dictionary<string, object>(StringComparer.Ordinal)
@@ -1547,9 +1569,22 @@ namespace Bimmux.RevitDaemon
                         ["level"] = (targetDoc.GetElement(r.LevelId) as Level)?.Name ?? string.Empty,
                         ["area_m2"] = Math.Round(UnitUtils.ConvertFromInternalUnits(r.Area, UnitTypeId.SquareMeters), 3)
                     };
+                    if (r.Volume > 1e-6)
+                        fields["volume_m3"] = Math.Round(UnitUtils.ConvertFromInternalUnits(r.Volume, UnitTypeId.CubicMeters), 3);
                     if (r.Location is LocationPoint rlp)
                         fields["location"] = ctx.FromRevitXyz(XfPt(rlp.Point));
                     outElements.Add(Wrap(r, "room", track, fields));
+                }
+                if (unenclosedRooms > 0 && outDiagnostics != null)
+                {
+                    outDiagnostics.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["filter"] = "bimmux-revit-daemon",
+                        ["level"] = "warning",
+                        ["code"] = "REVIT_ROOMS_UNENCLOSED",
+                        ["message"] = $"Skipped {unenclosedRooms} unplaced, unenclosed, or redundant Revit room(s) with Area <= 0.",
+                        ["metrics"] = new Dictionary<string, object>(StringComparer.Ordinal) { ["unenclosed_rooms"] = unenclosedRooms }
+                    });
                 }
             }
 
@@ -1563,6 +1598,7 @@ namespace Bimmux.RevitDaemon
                     if (a.Location == null || (track == null && a.Area <= 0)) continue;
 
                     var areaName = a.get_Parameter(BuiltInParameter.ROOM_NAME)?.AsString() ?? a.Name ?? string.Empty;
+                    var schemeName = a.AreaScheme?.Name ?? string.Empty;
                     var fields = new Dictionary<string, object>(StringComparer.Ordinal)
                     {
                         ["name"] = areaName,
@@ -1570,6 +1606,8 @@ namespace Bimmux.RevitDaemon
                         ["level"] = (targetDoc.GetElement(a.LevelId) as Level)?.Name ?? string.Empty,
                         ["area_m2"] = Math.Round(UnitUtils.ConvertFromInternalUnits(a.Area, UnitTypeId.SquareMeters), 3)
                     };
+                    if (!string.IsNullOrEmpty(schemeName))
+                        fields["area_scheme"] = schemeName;
                     if (a.Location is LocationPoint alp)
                         fields["location"] = ctx.FromRevitXyz(XfPt(alp.Point));
                     outElements.Add(Wrap(a, "area", track, fields));
@@ -1631,14 +1669,67 @@ namespace Bimmux.RevitDaemon
                     rec["center"] = ctx.FromRevitXyz(center);
                     rec["bbox_min"] = ctx.FromRevitXyz(bmin);
                     rec["bbox_max"] = ctx.FromRevitXyz(bmax);
-                    rec["width"] = ctx.FromFeet(Math.Sqrt(Math.Pow(bmax.X - bmin.X, 2) + Math.Pow(bmax.Y - bmin.Y, 2)));
-                    rec["height"] = ctx.FromFeet(bmax.Z - bmin.Z);
+
+                    // ARC-70: Prefer explicit family width/height parameters; otherwise project onto host wall tangent
+                    // instead of taking world XY bounding-box diagonal (which inflated width by wall thickness).
+                    double widthFt = TryReadInsertDimensionFt(ins, isHeight: false);
+                    double heightFt = TryReadInsertDimensionFt(ins, isHeight: true);
+                    if (widthFt <= 1e-4)
+                    {
+                        XYZ wallDir = null;
+                        if (wall.Location is LocationCurve wlc && wlc.Curve is Line wline)
+                        {
+                            var d = wline.Direction;
+                            if (linkXf != null && !linkXf.IsIdentity) d = linkXf.OfVector(d);
+                            double xyLen = Math.Sqrt(d.X * d.X + d.Y * d.Y);
+                            if (xyLen > 1e-6) wallDir = new XYZ(d.X / xyLen, d.Y / xyLen, 0);
+                        }
+                        if (wallDir != null)
+                        {
+                            double dx = bmax.X - bmin.X;
+                            double dy = bmax.Y - bmin.Y;
+                            double ax = Math.Abs(wallDir.X);
+                            double ay = Math.Abs(wallDir.Y);
+                            // World AABB of W x T rotated by theta: dx = W*ax + T*ay, dy = W*ay + T*ax
+                            // => dx*ax + dy*ay = W*(ax^2 + ay^2) + 2*T*ax*ay = W + 2*T*ax*ay
+                            double projected = dx * ax + dy * ay - 2.0 * wall.Width * ax * ay;
+                            widthFt = projected > 1e-3 ? projected : Math.Max(dx, dy);
+                        }
+                        else
+                        {
+                            widthFt = Math.Max(bmax.X - bmin.X, bmax.Y - bmin.Y);
+                        }
+                    }
+                    if (heightFt <= 1e-4)
+                        heightFt = bmax.Z - bmin.Z;
+
+                    rec["width"] = ctx.FromFeet(widthFt);
+                    rec["height"] = ctx.FromFeet(heightFt);
                 }
 
                 list.Add(rec);
             }
 
             return list;
+        }
+
+        private static double TryReadInsertDimensionFt(Element ins, bool isHeight)
+        {
+            var bips = isHeight
+                ? new[] { BuiltInParameter.DOOR_HEIGHT, BuiltInParameter.WINDOW_HEIGHT, BuiltInParameter.FAMILY_HEIGHT_PARAM, BuiltInParameter.GENERIC_HEIGHT }
+                : new[] { BuiltInParameter.DOOR_WIDTH, BuiltInParameter.WINDOW_WIDTH, BuiltInParameter.FAMILY_WIDTH_PARAM, BuiltInParameter.GENERIC_WIDTH };
+
+            Element typeEl = (ins is FamilyInstance fi) ? fi.Symbol : null;
+            foreach (var bip in bips)
+            {
+                var p = ins.get_Parameter(bip) ?? typeEl?.get_Parameter(bip);
+                if (p != null && p.HasValue && p.StorageType == StorageType.Double)
+                {
+                    double v = p.AsDouble();
+                    if (v > 1e-4) return v;
+                }
+            }
+            return 0.0;
         }
 
         private static string SlugifyKey(string raw)
@@ -1654,7 +1745,8 @@ namespace Bimmux.RevitDaemon
             string kind,
             TrackRecord track,
             Dictionary<string, object> fields,
-            IList<string> extraParams = null)
+            IList<string> extraParams = null,
+            bool includeQuantities = false)
         {
             var obj = new Dictionary<string, object>(StringComparer.Ordinal)
             {
@@ -1665,15 +1757,36 @@ namespace Bimmux.RevitDaemon
             foreach (var kv in fields)
                 obj[kv.Key] = kv.Value;
 
+            if (includeQuantities)
+            {
+                var qty = ExtractRevitSiQuantities(el);
+                if (qty.Count > 0)
+                    obj["quantities"] = qty;
+            }
+
             var parameters = new Dictionary<string, object>(StringComparer.Ordinal);
             var mark = el.get_Parameter(BuiltInParameter.ALL_MODEL_MARK)?.AsString();
             if (!string.IsNullOrEmpty(mark)) parameters["Mark"] = mark;
             var comments = el.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)?.AsString();
             if (!string.IsNullOrEmpty(comments)) parameters["Comments"] = comments;
 
+            bool isSpatialTep = kind == "room" || kind == "area";
+            if (isSpatialTep)
+            {
+                if (fields.TryGetValue("area_scheme", out var schemeObj) && schemeObj is string schemeStr && !string.IsNullOrEmpty(schemeStr))
+                    parameters["AreaScheme"] = schemeStr;
+                var dept = el.get_Parameter(BuiltInParameter.ROOM_DEPARTMENT)?.AsString();
+                if (!string.IsNullOrEmpty(dept)) parameters["Department"] = dept;
+                var occ = el.get_Parameter(BuiltInParameter.ROOM_OCCUPANCY)?.AsString();
+                if (!string.IsNullOrEmpty(occ)) parameters["Occupancy"] = occ;
+                var areaType = el.get_Parameter(BuiltInParameter.AREA_TYPE)?.AsValueString();
+                if (!string.IsNullOrEmpty(areaType)) parameters["AreaType"] = areaType;
+            }
+
             bool hasExtra = extraParams != null && extraParams.Count > 0;
 
-            // Include RUS_* / МССК parameters automatically for AGR workflows, plus any requested extra_params
+            // Include RUS_* / МССК parameters, all non-empty Shared/Project parameters on Rooms & Areas
+            // (for apartment mix / TEP schedules), plus any explicitly requested extra_params
             foreach (Parameter p in el.Parameters)
             {
                 var pName = p?.Definition?.Name;
@@ -1688,6 +1801,19 @@ namespace Bimmux.RevitDaemon
                     if (!string.IsNullOrEmpty(val))
                         parameters[pName] = val;
                     continue;
+                }
+
+                if (isSpatialTep && !parameters.ContainsKey(pName) && p.HasValue)
+                {
+                    bool isCustomSharedOrProject = p.IsShared ||
+                        (p.Definition is InternalDefinition idef && idef.BuiltInParameter == BuiltInParameter.INVALID);
+                    if (isCustomSharedOrProject)
+                    {
+                        var val = ReadPulledParameterValue(p);
+                        if (val != null)
+                            parameters[pName] = val;
+                        continue;
+                    }
                 }
 
                 if (hasExtra && !parameters.ContainsKey(pName) && MatchesExtraParam(pName, extraParams))
@@ -1782,6 +1908,35 @@ namespace Bimmux.RevitDaemon
             return false;
         }
 
+        private static Dictionary<string, object> ExtractRevitSiQuantities(Element el)
+        {
+            var q = new Dictionary<string, object>(StringComparer.Ordinal);
+            if (el == null) return q;
+
+            var pArea = el.get_Parameter(BuiltInParameter.HOST_AREA_COMPUTED);
+            if (pArea != null && pArea.HasValue && pArea.StorageType == StorageType.Double)
+            {
+                double areaM2 = UnitUtils.ConvertFromInternalUnits(pArea.AsDouble(), UnitTypeId.SquareMeters);
+                if (areaM2 > 1e-6) q["area_m2"] = Math.Round(areaM2, 4);
+            }
+
+            var pVol = el.get_Parameter(BuiltInParameter.HOST_VOLUME_COMPUTED);
+            if (pVol != null && pVol.HasValue && pVol.StorageType == StorageType.Double)
+            {
+                double volM3 = UnitUtils.ConvertFromInternalUnits(pVol.AsDouble(), UnitTypeId.CubicMeters);
+                if (volM3 > 1e-6) q["volume_m3"] = Math.Round(volM3, 4);
+            }
+
+            var pLen = el.get_Parameter(BuiltInParameter.CURVE_ELEM_LENGTH);
+            if (pLen != null && pLen.HasValue && pLen.StorageType == StorageType.Double)
+            {
+                double lenM = UnitUtils.ConvertFromInternalUnits(pLen.AsDouble(), UnitTypeId.Meters);
+                if (lenM > 1e-6) q["length_m"] = Math.Round(lenM, 4);
+            }
+
+            return q;
+        }
+
         private static object ReadPulledParameterValue(Parameter p)
         {
             if (p == null || !p.HasValue) return null;
@@ -1804,7 +1959,36 @@ namespace Bimmux.RevitDaemon
                     return p.AsInteger();
                 }
                 case StorageType.Double:
-                    return Math.Round(p.AsDouble(), 6);
+                {
+                    double raw = p.AsDouble();
+                    try
+                    {
+                        var dt = p.Definition?.GetDataType();
+                        if (dt != null)
+                        {
+                            if (dt.Equals(SpecTypeId.Area))
+                                return new Dictionary<string, object>(StringComparer.Ordinal)
+                                {
+                                    ["value"] = Math.Round(UnitUtils.ConvertFromInternalUnits(raw, UnitTypeId.SquareMeters), 4),
+                                    ["unit"] = "m2"
+                                };
+                            if (dt.Equals(SpecTypeId.Volume))
+                                return new Dictionary<string, object>(StringComparer.Ordinal)
+                                {
+                                    ["value"] = Math.Round(UnitUtils.ConvertFromInternalUnits(raw, UnitTypeId.CubicMeters), 4),
+                                    ["unit"] = "m3"
+                                };
+                            if (dt.Equals(SpecTypeId.Length))
+                                return new Dictionary<string, object>(StringComparer.Ordinal)
+                                {
+                                    ["value"] = Math.Round(UnitUtils.ConvertFromInternalUnits(raw, UnitTypeId.Millimeters), 2),
+                                    ["unit"] = "mm"
+                                };
+                        }
+                    }
+                    catch { }
+                    return Math.Round(raw, 6);
+                }
                 case StorageType.ElementId:
                 {
                     var vs = p.AsValueString();

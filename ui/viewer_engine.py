@@ -721,6 +721,98 @@ class _MeshBuilder:
         }
 
 
+def _inset_run_ends(
+    pts: list[tuple[float, float, float]],
+    inset: float = 0.002,
+) -> list[tuple[float, float, float]]:
+    """Pull both ends of an insulation run inward (<= 10% of the end segment).
+
+    Coplanar end caps on a pipe/duct and its sleeve z-fight, which makes the run read as an
+    inside-out, open-ended tube. Interior joints of tessellated arcs are left untouched.
+    """
+    if len(pts) < 2:
+        return pts
+
+    def _pull(end: tuple[float, float, float], nxt: tuple[float, float, float]) -> tuple[float, float, float]:
+        d = _v_sub(nxt, end)
+        seg_len = _v_len(d)
+        return end if seg_len < 1e-6 else _v_add(end, _v_scale(d, min(inset / seg_len, 0.1)))
+
+    return [_pull(pts[0], pts[1]), *pts[1:-1], _pull(pts[-1], pts[-2])]
+
+
+def _orient_closed_shells_outward(vertices: list[float], indices: list[int]) -> None:
+    """Re-wind (in place) every closed shell of a mesh so its triangles face outward.
+
+    Mirrors Rust `pack_scene::orient_closed_shells_outward`. Open or non-orientable patches have no
+    defined outside and keep their authored winding; a shell nested in an oppositely wound one is a
+    cavity and stays facing into the void.
+    """
+    pos = [tuple(vertices[i : i + 3]) for i in range(0, len(vertices), 3)]
+    weld: dict[tuple[float, ...], int] = {}
+    welded = [weld.setdefault(p, len(weld)) for p in pos]
+    n_tris = len(indices) // 3
+    corners = [tuple(welded[i] for i in indices[t * 3 : t * 3 + 3]) for t in range(n_tris)]
+
+    # Undirected edge -> [(triangle, runs low->high)]
+    edges: dict[tuple[int, int], list[tuple[int, bool]]] = {}
+    for t, c in enumerate(corners):
+        if len(set(c)) == 3:
+            for k in range(3):
+                a, b = c[k], c[(k + 1) % 3]
+                edges.setdefault((min(a, b), max(a, b)), []).append((t, a < b))
+
+    shells: list[tuple[list[tuple[int, bool]], float, float, list[float], list[float]]] = []
+    seen = [len(set(c)) != 3 for c in corners]
+    for seed in range(n_tris):
+        if seen[seed]:
+            continue
+        # Flood across 2-manifold edges, flipping neighbours that disagree with the seed
+        seen[seed] = True
+        patch = [(seed, False)]
+        balance: dict[tuple[int, int], int] = {}
+        for t, flip in patch:  # grows while iterating
+            c = corners[t]
+            for k in range(3):
+                a, b = c[k], c[(k + 1) % 3]
+                key = (min(a, b), max(a, b))
+                balance[key] = balance.get(key, 0) + (1 if (a < b) != flip else -1)
+                inc = edges[key]
+                if len(inc) == 2:
+                    other, forward = inc[1] if inc[0][0] == t else inc[0]
+                    if not seen[other]:
+                        seen[other] = True
+                        patch.append((other, flip ^ (forward == (a < b))))
+        if any(balance.values()):
+            continue
+
+        origin = pos[indices[seed * 3]]
+        authored = volume = 0.0
+        pts = []
+        for t, flip in patch:
+            tri = [pos[i] for i in indices[t * 3 : t * 3 + 3]]
+            pts.extend(tri)
+            pa, pb, pc = (_v_sub(p, origin) for p in tri)
+            v = _v_dot(pa, _v_cross(pb, pc)) / 6.0
+            authored += v
+            volume += -v if flip else v
+        if abs(volume) > 1e-15:
+            lo = [min(p[k] for p in pts) for k in range(3)]
+            hi = [max(p[k] for p in pts) for k in range(3)]
+            shells.append((patch, authored, volume, lo, hi))
+
+    for patch, authored, volume, lo, hi in shells:
+        is_cavity = any(
+            o_auth * authored < 0.0 and all(o_lo[k] < lo[k] and o_hi[k] > hi[k] for k in range(3))
+            for _, o_auth, _, o_lo, o_hi in shells
+        )
+        invert = (volume > 0.0) == is_cavity
+        for t, flip in patch:
+            if flip != invert:
+                i = t * 3
+                indices[i + 1], indices[i + 2] = indices[i + 2], indices[i + 1]
+
+
 def _add_prism_segment(
     mb: _MeshBuilder,
     p0: tuple[float, float, float],
@@ -846,6 +938,8 @@ def _add_oriented_box(
     rotation_deg: float = 0.0,
 ) -> None:
     """Append a rotated 3D box centered in XY around (cx, cy), Z in [z0, z0 + height]."""
+    if height < 0.0:  # authored downward: keep z0 as the lower face so the box is not inside-out
+        z0, height = z0 + height, -height
     hw = width * 0.5
     hd = depth * 0.5
     rad = math.radians(rotation_deg)
@@ -1365,10 +1459,11 @@ def _compile_element(
                     top_off = float(el.get("top_offset") or 0.0) * to_m
                     base_z = (levels_z[lvl_name.lower()] if lvl_name.lower() in levels_z else pts[0][2]) + base_off
                     top_k = str(el.get("top_level") or "").lower()
-                    if el.get("height") is not None:
+                    constrained_h = ((levels_z[top_k] + top_off) - base_z) if top_k in levels_z else 0.0
+                    if constrained_h > 0.01:
+                        h_m = constrained_h
+                    elif el.get("height") is not None:
                         h_m = float(el["height"]) * to_m
-                    elif top_k in levels_z:
-                        h_m = (levels_z[top_k] + top_off) - base_z
                     else:
                         h_m = float(gd["wall_default_height_mm"]) * 0.001
                     if h_m <= 0.01:
@@ -1498,12 +1593,13 @@ def _compile_element(
 
         mb_solid = _MeshBuilder(role="solid", opacity=opacity)
         mb_insul = _MeshBuilder(role="insulation", opacity=min(0.35, opacity)) if insul_mm > 0 else None
+        ins_pts = _inset_run_ends(pts)
         total_len = 0.0
         for i in range(len(pts) - 1):
             total_len += _v_len(_v_sub(pts[i + 1], pts[i]))
             _add_cylinder_segment(mb_solid, pts[i], pts[i + 1], rad_m, segments=12)
             if mb_insul is not None:
-                _add_cylinder_segment(mb_insul, pts[i], pts[i + 1], rad_m + insul_mm * 0.001, segments=12)
+                _add_cylinder_segment(mb_insul, ins_pts[i], ins_pts[i + 1], rad_m + insul_mm * 0.001, segments=12)
 
         dimensions["diameter_mm"] = round(diam_mm, 1)
         dimensions["length_mm"] = round(total_len * 1000.0, 1)
@@ -1525,6 +1621,7 @@ def _compile_element(
         pts = _tessellate_curve(el["curve"], to_m, segments=12)
         mb_solid = _MeshBuilder(role="solid", opacity=opacity)
         mb_insul = _MeshBuilder(role="insulation", opacity=min(0.35, opacity)) if insul_mm > 0 else None
+        ins_pts = _inset_run_ends(pts)
         total_len = 0.0
 
         if shape == "round":
@@ -1534,7 +1631,7 @@ def _compile_element(
                 total_len += _v_len(_v_sub(pts[i + 1], pts[i]))
                 _add_cylinder_segment(mb_solid, pts[i], pts[i + 1], rad_m, segments=12)
                 if mb_insul is not None:
-                    _add_cylinder_segment(mb_insul, pts[i], pts[i + 1], rad_m + insul_mm * 0.001, segments=12)
+                    _add_cylinder_segment(mb_insul, ins_pts[i], ins_pts[i + 1], rad_m + insul_mm * 0.001, segments=12)
             dimensions["shape"] = "round"
             dimensions["diameter_mm"] = round(diam_mm, 1)
         else:
@@ -1548,8 +1645,8 @@ def _compile_element(
                 if mb_insul is not None:
                     _add_prism_segment(
                         mb_insul,
-                        pts[i],
-                        pts[i + 1],
+                        ins_pts[i],
+                        ins_pts[i + 1],
                         w_m + 2.0 * ins_m,
                         h_m + 2.0 * ins_m,
                         vertical_mode="centered",
@@ -1698,6 +1795,11 @@ def _compile_element(
         if el.get("elevation") is not None:
             dimensions["elevation_m"] = _r4(float(el["elevation"]) * to_m)
 
+    # Winding of inline, baked and adaptive geometry comes from outside the generators above
+    if kind in ("direct_shape", "component_family", "family_instance", "mep_equipment", "door", "window"):
+        for md in meshes:
+            _orient_closed_shells_outward(md["vertices"], md["indices"])
+
     # Connectors (MEP equipment, pipes, ducts, cable trays, conduits + IR v0.3 family_definition connectors)
     conn_mesh, norm_conns = _build_connectors_mesh(el, to_m)
     if conn_mesh:
@@ -1727,8 +1829,12 @@ def _compile_element(
         center = [0.0, 0.0, z_ref]
         bbox_dict = {"min": list(center), "max": list(center)}
 
+    revit_meta = el.get("revit") if isinstance(el.get("revit"), dict) else {}
+    unique_id = str(revit_meta.get("unique_id") or el.get("unique_id") or el.get("guid") or "")
+
     return {
         "sync_key": sk,
+        "unique_id": unique_id,
         "kind": kind,
         "discipline": discipline,
         "name": str(el.get("name") or ""),

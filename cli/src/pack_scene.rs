@@ -19,7 +19,7 @@ use crate::pack_scene_v03::{
 use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::time::Instant;
@@ -37,6 +37,10 @@ const ROLE_SOLID: u32 = 0;
 const ROLE_INSULATION: u32 = 1;
 
 const AUTO_REBASE_THRESHOLD_M: f64 = 500.0;
+
+/// Insulation sleeves stop this far short of the pipe/duct ends. Coplanar end caps on the solid and
+/// its sleeve z-fight, which makes the run read as an inside-out, open-ended tube.
+const INSULATION_END_INSET_MM: f64 = 2.0;
 
 #[derive(Debug, Clone)]
 pub struct PackOptions {
@@ -268,6 +272,147 @@ fn cylinder_along_segment_3d(
     Some((verts, indices))
 }
 
+/// Shorten a segment at both ends (see [`INSULATION_END_INSET_MM`]), by at most 10% per end.
+fn inset_segment_ends(p0: [f64; 3], p1: [f64; 3], inset: f64) -> ([f64; 3], [f64; 3]) {
+    let d = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if len < 1e-3 {
+        return (p0, p1);
+    }
+    let t = (inset / len).min(0.1);
+    (
+        [p0[0] + d[0] * t, p0[1] + d[1] * t, p0[2] + d[2] * t],
+        [p1[0] - d[0] * t, p1[1] - d[1] * t, p1[2] - d[2] * t],
+    )
+}
+
+/// Re-wind every closed shell of a mesh so its triangles face outward.
+///
+/// Needed for geometry whose winding comes from outside the parametric generators (inline IR
+/// meshes, baked family meshes, adaptive slabs). Open or non-orientable patches have no defined
+/// outside and keep their authored winding. A shell nested in an oppositely wound one is a cavity
+/// and stays facing into the void.
+fn orient_closed_shells_outward(mesh: &mut RawMesh) {
+    struct Shell {
+        tris: Vec<(usize, bool)>,
+        authored_volume: f64,
+        volume: f64,
+        min: [f64; 3],
+        max: [f64; 3],
+    }
+
+    let (verts, tris) = mesh;
+    let n_verts = verts.len();
+    if tris.iter().flatten().any(|&i| i as usize >= n_verts)
+        || verts.iter().flatten().any(|c| !c.is_finite())
+    {
+        return;
+    }
+
+    // Weld coincident positions (0.01 mm) so flat-shaded split vertices still share edges.
+    let mut weld: HashMap<[i64; 3], u32> = HashMap::with_capacity(n_verts);
+    let mut welded: Vec<u32> = Vec::with_capacity(n_verts);
+    for v in verts.iter() {
+        let next = weld.len() as u32;
+        let key = v.map(|c| (c * 100.0).round() as i64);
+        welded.push(*weld.entry(key).or_insert(next));
+    }
+    let corners: Vec<[u32; 3]> = tris.iter().map(|t| t.map(|i| welded[i as usize])).collect();
+    let is_degenerate = |c: &[u32; 3]| c[0] == c[1] || c[1] == c[2] || c[0] == c[2];
+
+    // Undirected edge -> (triangle, runs low->high)
+    let mut edges: HashMap<(u32, u32), Vec<(usize, bool)>> = HashMap::with_capacity(tris.len() * 2);
+    for (t, c) in corners.iter().enumerate() {
+        if is_degenerate(c) {
+            continue;
+        }
+        for k in 0..3 {
+            let (a, b) = (c[k], c[(k + 1) % 3]);
+            edges.entry((a.min(b), a.max(b))).or_default().push((t, a < b));
+        }
+    }
+
+    let signed_volume = |t: [u32; 3], o: [f64; 3]| -> f64 {
+        let [a, b, c] = t.map(|i| {
+            let v = verts[i as usize];
+            [v[0] - o[0], v[1] - o[1], v[2] - o[2]]
+        });
+        (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+            + a[2] * (b[0] * c[1] - b[1] * c[0]))
+            / 6.0
+    };
+
+    let mut seen = vec![false; tris.len()];
+    let mut shells: Vec<Shell> = Vec::new();
+    for seed in 0..tris.len() {
+        if seen[seed] || is_degenerate(&corners[seed]) {
+            continue;
+        }
+        // Flood across 2-manifold edges, flipping neighbours that disagree with the seed.
+        seen[seed] = true;
+        let mut patch = vec![(seed, false)];
+        let mut balance: BTreeMap<(u32, u32), i32> = BTreeMap::new();
+        let mut cursor = 0;
+        while cursor < patch.len() {
+            let (t, flip) = patch[cursor];
+            cursor += 1;
+            let c = corners[t];
+            for k in 0..3 {
+                let (a, b) = (c[k], c[(k + 1) % 3]);
+                let key = (a.min(b), a.max(b));
+                *balance.entry(key).or_default() += if (a < b) != flip { 1 } else { -1 };
+                if let [x, y] = edges[&key][..] {
+                    let other = if x.0 == t { y } else { x };
+                    if !seen[other.0] {
+                        seen[other.0] = true;
+                        patch.push((other.0, flip ^ (other.1 == (a < b))));
+                    }
+                }
+            }
+        }
+        if balance.values().any(|&n| n != 0) {
+            continue;
+        }
+
+        let origin = verts[tris[seed][0] as usize];
+        let mut shell = Shell {
+            tris: patch,
+            authored_volume: 0.0,
+            volume: 0.0,
+            min: origin,
+            max: origin,
+        };
+        for &(t, flip) in &shell.tris {
+            let v = signed_volume(tris[t], origin);
+            shell.authored_volume += v;
+            shell.volume += if flip { -v } else { v };
+            for i in tris[t] {
+                let p = verts[i as usize];
+                for (k, &c) in p.iter().enumerate() {
+                    shell.min[k] = shell.min[k].min(c);
+                    shell.max[k] = shell.max[k].max(c);
+                }
+            }
+        }
+        if shell.volume.abs() > 1e-6 {
+            shells.push(shell);
+        }
+    }
+
+    for s in &shells {
+        let is_cavity = shells.iter().any(|o| {
+            o.authored_volume * s.authored_volume < 0.0
+                && (0..3).all(|k| o.min[k] < s.min[k] && o.max[k] > s.max[k])
+        });
+        let invert = (s.volume > 0.0) == is_cavity;
+        for &(t, flip) in &s.tris {
+            if flip != invert {
+                tris[t].swap(1, 2);
+            }
+        }
+    }
+}
+
 fn build_element_meshes(
     idx: usize,
     el: &Value,
@@ -388,24 +533,22 @@ fn build_element_meshes(
                         p0[2] += base_off;
                         p1[2] += base_off;
                     }
-                    let h = el
-                        .get("height")
-                        .and_then(Value::as_f64)
-                        .map(|v| v * scale)
+                    let constrained_h = el.get("top_level").and_then(Value::as_str).and_then(|top_lvl| {
+                        let tz = level_z.get(&top_lvl.to_lowercase()).copied()?;
+                        let top_off = el
+                            .get("top_offset")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0)
+                            * scale;
+                        let dh = (tz + top_off) - p0[2];
+                        (dh > 10.0).then_some(dh)
+                    });
+                    let h = constrained_h
                         .or_else(|| {
-                            let top_lvl = el.get("top_level").and_then(Value::as_str)?;
-                            let tz = level_z.get(&top_lvl.to_lowercase()).copied()?;
-                            let top_off = el
-                                .get("top_offset")
+                            el.get("height")
                                 .and_then(Value::as_f64)
-                                .unwrap_or(0.0)
-                                * scale;
-                            let dh = (tz + top_off) - p0[2];
-                            if dh > 10.0 {
-                                Some(dh)
-                            } else {
-                                None
-                            }
+                                .map(|v| v * scale)
+                                .filter(|v| *v > 10.0)
                         })
                         .unwrap_or(defs.wall_default_height_mm);
                     if let Some(m) = box_prism_along_segment(p0, p1, wall_thick, 0.0, h) {
@@ -521,9 +664,10 @@ fn build_element_meshes(
                     }
                 } else {
                     parts.push((
+                        // min/max: a column authored downward (h < 0) must not turn inside-out
                         axis_box(
-                            [bp[0] - hw, bp[1] - hd, z0],
-                            [bp[0] + hw, bp[1] + hd, z0 + h],
+                            [bp[0] - hw, bp[1] - hd, z0.min(z0 + h)],
+                            [bp[0] + hw, bp[1] + hd, z0.max(z0 + h)],
                         ),
                         ROLE_SOLID,
                         solid_rgba,
@@ -550,8 +694,9 @@ fn build_element_meshes(
                         parts.push((m, ROLE_SOLID, solid_rgba));
                     }
                     if ins > 1.0 {
+                        let (i0, i1) = inset_segment_ends(p0, p1, INSULATION_END_INSET_MM);
                         if let Some(im) =
-                            cylinder_along_segment_3d(p0, p1, diam * 0.5 + ins, 12)
+                            cylinder_along_segment_3d(i0, i1, diam * 0.5 + ins, 12)
                         {
                             parts.push((im, ROLE_INSULATION, insul_rgba));
                         }
@@ -567,6 +712,7 @@ fn build_element_meshes(
                         .and_then(Value::as_str)
                         .unwrap_or("rectangular");
                     let ins = non_neg_f64(el.get("insulation_mm")).unwrap_or(0.0);
+                    let (i0, i1) = inset_segment_ends(p0, p1, INSULATION_END_INSET_MM);
                     if shape.eq_ignore_ascii_case("round") {
                         let d =
                             positive_f64(el.get("diameter_mm")).unwrap_or(defs.duct_diameter_mm);
@@ -575,7 +721,7 @@ fn build_element_meshes(
                         }
                         if ins > 1.0 {
                             if let Some(im) =
-                                cylinder_along_segment_3d(p0, p1, d * 0.5 + ins, 12)
+                                cylinder_along_segment_3d(i0, i1, d * 0.5 + ins, 12)
                             {
                                 parts.push((im, ROLE_INSULATION, insul_rgba));
                             }
@@ -588,8 +734,8 @@ fn build_element_meshes(
                         }
                         if ins > 1.0 {
                             if let Some(im) = oriented_prism_along_segment_3d(
-                                p0,
-                                p1,
+                                i0,
+                                i1,
                                 bw + 2.0 * ins,
                                 bh + 2.0 * ins,
                             ) {
@@ -701,6 +847,14 @@ fn build_element_meshes(
 
     if parts.is_empty() {
         return None;
+    }
+    if matches!(
+        kind.as_str(),
+        "direct_shape" | "component_family" | "family_instance" | "door" | "window"
+    ) {
+        for (mesh, _, _) in &mut parts {
+            orient_closed_shells_outward(mesh);
+        }
     }
 
     let mut mn = [f64::INFINITY; 3];
@@ -1448,5 +1602,237 @@ mod tests {
         }
         // In Y-up mode, Z-height (3.0 m) maps to Y span = 3.0 m!
         assert!(((max_y - min_y) - 3.0).abs() < 1e-4);
+    }
+
+    fn build_parts(el: Value, defs: Value) -> Vec<(RawMesh, u32, [f32; 4])> {
+        let doc = json!({ "units": "mm", "family_definitions": defs, "elements": [el.clone()] });
+        let level_z = HashMap::new();
+        let ctx = IrV03Context::from_doc(&doc, 1.0, &level_z);
+        build_element_meshes(0, &el, 1.0, &level_z, &HashMap::new(), &ctx)
+            .expect("element produced no mesh")
+            .parts
+    }
+
+    /// First vertex and (unnormalized) right-hand normal of a triangle.
+    fn face(mesh: &RawMesh, t: [u32; 3]) -> ([f64; 3], [f64; 3]) {
+        let [a, b, c] = t.map(|i| mesh.0[i as usize]);
+        let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        (
+            a,
+            [
+                u[1] * w[2] - u[2] * w[1],
+                u[2] * w[0] - u[0] * w[2],
+                u[0] * w[1] - u[1] * w[0],
+            ],
+        )
+    }
+
+    /// Convex solids: every single face must satisfy `(p0 - centroid) . n > 0`.
+    fn assert_convex_outward(label: &str, mesh: &RawMesh) {
+        let n = mesh.0.len() as f64;
+        let c = [0, 1, 2].map(|k| mesh.0.iter().map(|v| v[k]).sum::<f64>() / n);
+        for &t in &mesh.1 {
+            let (p, nrm) = face(mesh, t);
+            let dot: f64 = (0..3).map(|k| (p[k] - c[k]) * nrm[k]).sum();
+            assert!(dot > 0.0, "{label}: inward triangle {t:?} (dot={dot})");
+        }
+    }
+
+    /// Any solid: watertight, coherently wound, and enclosing exactly `volume` (positive = outward).
+    fn assert_closed_with_volume(label: &str, mesh: &RawMesh, volume: f64) {
+        let key = |i: u32| mesh.0[i as usize].map(|c| (c * 100.0).round() as i64);
+        let mut balance: HashMap<([i64; 3], [i64; 3]), i32> = HashMap::new();
+        let mut vol = 0.0;
+        for &t in &mesh.1 {
+            let (p, nrm) = face(mesh, t);
+            vol += (0..3).map(|k| p[k] * nrm[k]).sum::<f64>() / 6.0;
+            for k in 0..3 {
+                let (a, b) = (key(t[k]), key(t[(k + 1) % 3]));
+                *balance.entry((a.min(b), a.max(b))).or_default() += if a < b { 1 } else { -1 };
+            }
+        }
+        assert!(balance.values().all(|&n| n == 0), "{label}: open or incoherent winding");
+        assert!((vol - volume).abs() < volume * 1e-6, "{label}: volume {vol} != {volume}");
+    }
+
+    const DIRECTIONS: [[f64; 3]; 10] = [
+        [1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0],
+        [1.0, 2.0, 0.5],
+        [-1.0, 1.0, -2.0],
+        [0.1, 0.0, 5.0],
+        [0.0, -0.1, -5.0],
+    ];
+
+    #[test]
+    fn linear_elements_face_outward_in_every_direction() {
+        for d in DIRECTIONS {
+            let curve = json!({
+                "type": "line",
+                "start": [500.0, -300.0, 1000.0],
+                "end": [500.0 + d[0] * 900.0, -300.0 + d[1] * 900.0, 1000.0 + d[2] * 900.0]
+            });
+            let mut specs = vec![
+                ("pipe", json!({ "diameter_mm": 150, "insulation_mm": 25 }), 2),
+                ("conduit", json!({ "diameter_mm": 32 }), 1),
+                ("duct", json!({ "shape": "round", "diameter_mm": 315, "insulation_mm": 20 }), 2),
+                ("duct", json!({ "width_mm": 400, "height_mm": 250, "insulation_mm": 20 }), 2),
+                ("cable_tray", json!({ "width_mm": 300, "height_mm": 100 }), 1),
+            ];
+            if d[0] != 0.0 || d[1] != 0.0 {
+                specs.push(("beam", json!({ "width_mm": 300, "height_mm": 500 }), 1));
+                specs.push(("wall", json!({ "thickness_mm": 200, "height": 3000 }), 1));
+            }
+            for (kind, mut el, want_parts) in specs {
+                el["kind"] = json!(kind);
+                el["sync_key"] = json!("t");
+                el["curve"] = curve.clone();
+                let parts = build_parts(el, Value::Null);
+                assert_eq!(parts.len(), want_parts, "{kind} {d:?}");
+                for (mesh, role, _) in &parts {
+                    assert_convex_outward(&format!("{kind} role={role} dir={d:?}"), mesh);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn insulation_end_caps_are_not_coplanar_with_the_solid() {
+        for mut el in [
+            json!({ "kind": "pipe", "diameter_mm": 150, "insulation_mm": 25 }),
+            json!({ "kind": "duct", "width_mm": 400, "height_mm": 250, "insulation_mm": 20 }),
+            json!({ "kind": "duct", "shape": "round", "diameter_mm": 315, "insulation_mm": 20 }),
+        ] {
+            el["curve"] =
+                json!({ "type": "line", "start": [0.0, 0.0, 0.0], "end": [0.0, 4600.0, 0.0] });
+            let parts = build_parts(el, Value::Null);
+            let assert_y_range = |m: &RawMesh, want_lo: f64, want_hi: f64| {
+                let lo = m.0.iter().map(|v| v[1]).fold(f64::MAX, f64::min);
+                let hi = m.0.iter().map(|v| v[1]).fold(f64::MIN, f64::max);
+                assert!((lo - want_lo).abs() < 1e-6 && (hi - want_hi).abs() < 1e-6, "{lo}..{hi}");
+            };
+            assert_y_range(&parts[0].0, 0.0, 4600.0);
+            assert_y_range(&parts[1].0, 2.0, 4598.0);
+        }
+    }
+
+    #[test]
+    fn boxes_face_outward_including_rotated_and_downward_columns() {
+        for height in [3000.0, -3000.0] {
+            for rot in [0.0, 30.0] {
+                let parts = build_parts(
+                    json!({ "kind": "column", "sync_key": "c", "base_point": [10.0, 20.0, 100.0],
+                            "width_mm": 400, "depth_mm": 300, "height": height, "rotation_deg": rot }),
+                    Value::Null,
+                );
+                assert_convex_outward(&format!("column h={height} rot={rot}"), &parts[0].0);
+            }
+        }
+        let parts = build_parts(
+            json!({ "kind": "mep_equipment", "sync_key": "e", "location": [0.0, 0.0, 0.0] }),
+            Value::Null,
+        );
+        assert_convex_outward("mep_equipment", &parts[0].0);
+    }
+
+    #[test]
+    fn slab_extrusions_face_outward_for_cw_and_ccw_loops() {
+        let lines = |pts: &[[f64; 2]]| -> Value {
+            (0..pts.len())
+                .map(|i| {
+                    let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+                    json!({ "type": "line", "start": [a[0], a[1], 0.0], "end": [b[0], b[1], 0.0] })
+                })
+                .collect::<Vec<_>>()
+                .into()
+        };
+        // Concave L (27 m2) with a 1 m2 opening; every CW/CCW combination of both loops.
+        let outer = [
+            [0.0, 0.0],
+            [6000.0, 0.0],
+            [6000.0, 3000.0],
+            [3000.0, 3000.0],
+            [3000.0, 6000.0],
+            [0.0, 6000.0],
+        ];
+        let hole = [[1000.0, 1000.0], [2000.0, 1000.0], [2000.0, 2000.0], [1000.0, 2000.0]];
+        let reversed = |p: &[[f64; 2]]| p.iter().rev().copied().collect::<Vec<_>>();
+        for kind in ["floor", "roof", "ceiling"] {
+            for o in [outer.to_vec(), reversed(&outer)] {
+                for h in [hole.to_vec(), reversed(&hole)] {
+                    let parts = build_parts(
+                        json!({ "kind": kind, "sync_key": "s", "thickness_mm": 200,
+                                "boundary": lines(&o), "openings": [lines(&h)] }),
+                        Value::Null,
+                    );
+                    assert_closed_with_volume(kind, &parts[0].0, 26.0e6 * 200.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inline_meshes_are_rewound_outward_but_cavities_and_open_shells_are_kept() {
+        let cube = |lo: f64, hi: f64, invert: bool| -> RawMesh {
+            let mut m = axis_box([lo; 3], [hi; 3]);
+            if invert {
+                m.1.iter_mut().for_each(|t| t.swap(1, 2));
+            }
+            m
+        };
+        let merge = |a: RawMesh, b: RawMesh| -> RawMesh {
+            let n = a.0.len() as u32;
+            let (mut v, mut t) = a;
+            v.extend(b.0);
+            t.extend(b.1.into_iter().map(|t| t.map(|i| i + n)));
+            (v, t)
+        };
+        let pack = |m: &RawMesh| -> RawMesh {
+            build_parts(
+                json!({ "kind": "direct_shape", "sync_key": "d",
+                        "mesh": { "vertices": m.0, "faces": m.1 } }),
+                Value::Null,
+            )
+            .remove(0)
+            .0
+        };
+
+        assert_closed_with_volume("inverted cube", &pack(&cube(0.0, 100.0, true)), 1.0e6);
+        // One flipped triangle -> incoherent input
+        let mut mixed = cube(0.0, 100.0, false);
+        mixed.1[5].swap(1, 2);
+        assert_closed_with_volume("mixed cube", &pack(&mixed), 1.0e6);
+        // Two disjoint solids, only one inverted
+        let two = merge(cube(0.0, 100.0, false), cube(500.0, 600.0, true));
+        assert_closed_with_volume("two solids", &pack(&two), 2.0e6);
+        // Hollow box: 100^3 - 50^3, authored correctly and fully inside-out
+        for inv in [false, true] {
+            let hollow = merge(cube(0.0, 100.0, inv), cube(25.0, 75.0, !inv));
+            assert_closed_with_volume("hollow", &pack(&hollow), 1.0e6 - 125_000.0);
+        }
+        let mut open = cube(0.0, 100.0, true);
+        open.1.truncate(10);
+        assert_eq!(pack(&open), open);
+    }
+
+    #[test]
+    fn adaptive_slab_faces_outward_for_cw_and_ccw_points() {
+        let defs = json!([{ "key": "fam/panel", "name": "Panel", "adaptive": { "forms": [] } }]);
+        let ccw = [[0.0, 0.0, 0.0], [2000.0, 0.0, 0.0], [2000.0, 1000.0, 0.0], [0.0, 1000.0, 0.0]];
+        let mut cw = ccw;
+        cw.reverse();
+        for pts in [ccw, cw] {
+            let parts = build_parts(
+                json!({ "kind": "family_instance", "sync_key": "p", "family_ref": "fam/panel",
+                        "adaptive_points": pts }),
+                defs.clone(),
+            );
+            assert_convex_outward("adaptive slab", &parts[0].0);
+        }
     }
 }

@@ -109,7 +109,7 @@ try {
     # 2. Copy payload into %LOCALAPPDATA%\bimmux\app & bin
     Write-Host '[2/6] Installing bimmux.exe and runtime scripts...' -ForegroundColor Yellow
     if ((Resolve-Path $StageDir).Path.TrimEnd('\') -ne (Resolve-Path $AppDir).Path.TrimEnd('\')) {
-        foreach ($folder in @('adapters', 'filters', 'ui', 'mcp', 'schema', 'skill', 'docs', 'examples', 'revit-daemon')) {
+        foreach ($folder in @('adapters', 'filters', 'ui', 'cockpit', 'mcp', 'schema', 'skill', 'docs', 'examples', 'revit-daemon')) {
             $srcF = Join-Path $StageDir $folder
             $dstF = Join-Path $AppDir $folder
             if (Test-Path $srcF) {
@@ -133,6 +133,20 @@ try {
             if (Test-Path $oldExe) { Remove-Item -Force $oldExe -ErrorAction SilentlyContinue }
             Move-Item -Force $destExe $oldExe
             Copy-Item -Force $srcExe $destExe
+        }
+    }
+    foreach ($extraBin in @('bimmux-cockpit.exe', 'bimmux-cockpit-server.exe')) {
+        $srcExtra = Join-Path $StageDir "bin\$extraBin"
+        if (Test-Path $srcExtra) {
+            $dstExtra = Join-Path $BinDir $extraBin
+            try {
+                Copy-Item -Force $srcExtra $dstExtra
+            } catch {
+                $oldExtra = "$dstExtra.old"
+                if (Test-Path $oldExtra) { Remove-Item -Force $oldExtra -ErrorAction SilentlyContinue }
+                Move-Item -Force $dstExtra $oldExtra
+                Copy-Item -Force $srcExtra $dstExtra
+            }
         }
     }
     $installedVer = if (Test-Path (Join-Path $AppDir 'VERSION')) { (Get-Content (Join-Path $AppDir 'VERSION') -Raw).Trim() } else { '0.1.0' }
