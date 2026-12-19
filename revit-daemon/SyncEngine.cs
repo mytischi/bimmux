@@ -163,14 +163,25 @@ namespace Bimpipe.RevitDaemon
             var existingLevels = new HashSet<string>(
                 new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>().Select(l => l.Name),
                 StringComparer.OrdinalIgnoreCase);
+            var pendingFamilies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var el in elements)
             {
-                if (string.Equals(JsonCodec.GetString(el, "kind"), "level", StringComparison.OrdinalIgnoreCase))
+                var elKind = JsonCodec.GetString(el, "kind");
+                if (string.Equals(elKind, "level", StringComparison.OrdinalIgnoreCase))
                 {
                     var lvlName = JsonCodec.GetString(el, "name");
                     if (!string.IsNullOrEmpty(lvlName)) existingLevels.Add(lvlName);
                     var sk = JsonCodec.GetString(el, "sync_key");
                     if (!string.IsNullOrEmpty(sk)) existingLevels.Add(sk);
+                }
+                else if (string.Equals(elKind, "component_family", StringComparison.OrdinalIgnoreCase))
+                {
+                    var fn = JsonCodec.GetString(el, "family_name") ?? JsonCodec.GetString(el, "name") ?? JsonCodec.GetString(el, "sync_key");
+                    if (!string.IsNullOrWhiteSpace(fn))
+                    {
+                        pendingFamilies.Add(fn.Trim());
+                        pendingFamilies.Add(BimBuilder.SanitizeFamilyName(fn));
+                    }
                 }
             }
 
@@ -230,6 +241,8 @@ namespace Bimpipe.RevitDaemon
                     bool found = famSymbols.Any(s =>
                         string.Equals(s.Name, reqType, StringComparison.OrdinalIgnoreCase) &&
                         (string.IsNullOrEmpty(reqFamily) || string.Equals(s.FamilyName, reqFamily, StringComparison.OrdinalIgnoreCase)));
+                    if (!found && !string.IsNullOrEmpty(reqFamily) && pendingFamilies.Contains(reqFamily))
+                        found = true;
                     if (!found)
                         missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "family_symbol", ["requested"] = $"{reqFamily}:{reqType}" });
                 }
@@ -377,28 +390,34 @@ namespace Bimpipe.RevitDaemon
                     seenKeys.Add(syncKey);
 
                     tracked.TryGetValue(syncKey, out var existing);
-                    var stored = existing != null ? ElementTracker.ParseStoredHash(existing.ContentHash) : null;
-                    bool colorsRequested = applyColors && ElementTracker.HasAnnotationColors(el);
-
-                    // Case A — True No-Op
-                    bool isNoop = false;
-                    if (existing != null && existing.Element != null && stored != null)
+                    if (existing != null && !IsElementAlive(doc, existing.Element))
                     {
-                        if (stored.IsV2)
+                        // Element was cascade-deleted earlier in this apply batch (e.g. its host wall was recreated).
+                        // Treat as missing so Case C cleanly recreates it instead of returning a ghost "noop".
+                        warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                         {
-                            isNoop = string.Equals(stored.GeometryHash, hashes.GeometryHash, StringComparison.OrdinalIgnoreCase)
-                                && string.Equals(stored.MetaHash, hashes.MetaHash, StringComparison.OrdinalIgnoreCase)
-                                && !colorsRequested;
-                        }
-                        else
-                        {
-                            isNoop = string.Equals(stored.FullHash, hashes.FullHash, StringComparison.OrdinalIgnoreCase)
-                                && !(applyAnnotations && ElementTracker.HasWriteParameters(el))
-                                && !colorsRequested;
-                        }
+                            ["source"] = "sync_engine",
+                            ["severity"] = "warning",
+                            ["sync_key"] = syncKey,
+                            ["kind"] = kind,
+                            ["message"] = "Previously tracked element was invalidated earlier in this batch (e.g. host recreated); recreating element."
+                        });
+                        buildCtx.ElementsBySyncKey.Remove(syncKey);
+                        existing = null;
                     }
 
-                    if (isNoop)
+                    bool colorsRequested = applyColors && ElementTracker.HasAnnotationColors(el);
+                    bool hasWriteParams = ElementTracker.HasWriteParameters(el);
+                    string plannedAction = ClassifyTrackedAction(
+                        hasLiveElement: existing != null && existing.Element != null,
+                        storedHashEncoded: existing?.ContentHash,
+                        currentHashes: hashes,
+                        applyAnnotations: applyAnnotations,
+                        hasWriteParams: hasWriteParams,
+                        colorsRequested: colorsRequested);
+
+                    // Case A — True No-Op
+                    if (plannedAction == "noop")
                     {
                         if (existing.Element is MEPCurve)
                             mepCurveIds.Add(existing.Element.Id);
@@ -417,13 +436,7 @@ namespace Bimpipe.RevitDaemon
                     try
                     {
                         // Case B — Params / Annotations / Colors Only In-Place Update (NO Geometry Rebuild!)
-                        bool isParamsOnlyUpdate = existing != null
-                            && existing.Element != null
-                            && stored != null
-                            && ((stored.IsV2 && string.Equals(stored.GeometryHash, hashes.GeometryHash, StringComparison.OrdinalIgnoreCase))
-                                || (!stored.IsV2 && string.Equals(stored.FullHash, hashes.FullHash, StringComparison.OrdinalIgnoreCase)));
-
-                        if (isParamsOnlyUpdate)
+                        if (plannedAction == "updated_params_only")
                         {
                             BimBuilder.ApplyParametersAndAnnotations(buildCtx, existing.Element, el, applyAnnotations, applyColors);
                             ElementTracker.Write(existing.Element, syncKey, sourceId, hashes.Encoded);
@@ -1912,19 +1925,159 @@ namespace Bimpipe.RevitDaemon
             return list;
         }
 
-        private static List<Dictionary<string, object>> SortElementsTopologically(List<Dictionary<string, object>> elements)
+        private static bool IsElementAlive(Document doc, Element elem)
         {
-            return elements
-                .Select((el, idx) => new
+            if (elem == null || !elem.IsValidObject)
+                return false;
+            try
+            {
+                return doc != null && doc.GetElement(elem.Id) != null;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Pure-managed decision helper classifying how an IR element should be synced.
+        /// Explicitly requires <paramref name="hasLiveElement"/> to be true before returning
+        /// "noop" or "updated_params_only", preventing ghost no-ops when a host recreation
+        /// cascade-deletes hosted elements earlier in the same apply batch.
+        /// </summary>
+        internal static string ClassifyTrackedAction(
+            bool hasLiveElement,
+            string storedHashEncoded,
+            ElementHashes currentHashes,
+            bool applyAnnotations,
+            bool hasWriteParams,
+            bool colorsRequested)
+        {
+            if (!hasLiveElement || string.IsNullOrWhiteSpace(storedHashEncoded) || currentHashes == null)
+                return "upsert";
+
+            var stored = ElementTracker.ParseStoredHash(storedHashEncoded);
+            if (stored == null)
+                return "upsert";
+
+            bool isNoop;
+            if (stored.IsV2)
+            {
+                isNoop = string.Equals(stored.GeometryHash, currentHashes.GeometryHash, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(stored.MetaHash, currentHashes.MetaHash, StringComparison.OrdinalIgnoreCase)
+                    && !colorsRequested;
+            }
+            else
+            {
+                isNoop = string.Equals(stored.FullHash, currentHashes.FullHash, StringComparison.OrdinalIgnoreCase)
+                    && !(applyAnnotations && hasWriteParams)
+                    && !colorsRequested;
+            }
+
+            if (isNoop)
+                return "noop";
+
+            bool isParamsOnly = (stored.IsV2 && string.Equals(stored.GeometryHash, currentHashes.GeometryHash, StringComparison.OrdinalIgnoreCase))
+                || (!stored.IsV2 && string.Equals(stored.FullHash, currentHashes.FullHash, StringComparison.OrdinalIgnoreCase));
+
+            return isParamsOnly ? "updated_params_only" : "upsert";
+        }
+
+        /// <summary>
+        /// Orders IR elements by <see cref="KindOrder"/> AND explicit dependency references
+        /// (<c>host_sync_key</c>, <c>parent_sync_key</c>, <c>depends_on</c>) using a stable
+        /// topological sort. Cycles fall back deterministically to <see cref="KindOrder"/> + input index.
+        /// </summary>
+        internal static List<Dictionary<string, object>> SortElementsTopologically(List<Dictionary<string, object>> elements)
+        {
+            if (elements == null || elements.Count <= 1)
+                return elements != null ? new List<Dictionary<string, object>>(elements) : new List<Dictionary<string, object>>();
+
+            int n = elements.Count;
+            var orders = new int[n];
+            var keyToIndex = new Dictionary<string, int>(StringComparer.Ordinal);
+
+            for (int i = 0; i < n; i++)
+            {
+                var el = elements[i];
+                var kind = JsonCodec.GetString(el, "kind", string.Empty) ?? string.Empty;
+                orders[i] = KindOrder.TryGetValue(kind, out var o) ? o : 90;
+
+                var sk = JsonCodec.GetString(el, "sync_key", string.Empty);
+                if (!string.IsNullOrEmpty(sk) && !keyToIndex.ContainsKey(sk))
+                    keyToIndex[sk] = i;
+            }
+
+            var adj = new List<int>[n];
+            var inDegree = new int[n];
+            for (int i = 0; i < n; i++)
+                adj[i] = new List<int>();
+
+            void AddDep(int nodeIdx, string depKey)
+            {
+                if (string.IsNullOrWhiteSpace(depKey))
+                    return;
+                if (keyToIndex.TryGetValue(depKey.Trim(), out int depIdx) && depIdx != nodeIdx)
                 {
-                    Element = el,
-                    Index = idx,
-                    Order = KindOrder.TryGetValue(JsonCodec.GetString(el, "kind", string.Empty) ?? string.Empty, out var o) ? o : 90
-                })
-                .OrderBy(x => x.Order)
-                .ThenBy(x => x.Index)
-                .Select(x => x.Element)
-                .ToList();
+                    if (!adj[depIdx].Contains(nodeIdx))
+                    {
+                        adj[depIdx].Add(nodeIdx);
+                        inDegree[nodeIdx]++;
+                    }
+                }
+            }
+
+            for (int i = 0; i < n; i++)
+            {
+                var el = elements[i];
+                AddDep(i, JsonCodec.GetString(el, "host_sync_key"));
+                AddDep(i, JsonCodec.GetString(el, "parent_sync_key"));
+                if (el != null && el.TryGetValue("depends_on", out var depsObj) && depsObj is IList<object> depsList)
+                {
+                    foreach (var d in depsList)
+                        AddDep(i, Convert.ToString(d));
+                }
+            }
+
+            // Stable priority queue using (KindOrder, originalIndex)
+            var ready = new SortedSet<(int Order, int Index)>();
+            for (int i = 0; i < n; i++)
+            {
+                if (inDegree[i] == 0)
+                    ready.Add((orders[i], i));
+            }
+
+            var result = new List<Dictionary<string, object>>(n);
+            var emitted = new bool[n];
+
+            while (ready.Count > 0)
+            {
+                var next = ready.Min;
+                ready.Remove(next);
+                int idx = next.Index;
+                emitted[idx] = true;
+                result.Add(elements[idx]);
+
+                foreach (int dependent in adj[idx])
+                {
+                    inDegree[dependent]--;
+                    if (inDegree[dependent] == 0)
+                        ready.Add((orders[dependent], dependent));
+                }
+            }
+
+            // Append any remaining cyclic nodes deterministically by (KindOrder, Index)
+            if (result.Count < n)
+            {
+                var remaining = Enumerable.Range(0, n)
+                    .Where(i => !emitted[i])
+                    .OrderBy(i => orders[i])
+                    .ThenBy(i => i);
+                foreach (int idx in remaining)
+                    result.Add(elements[idx]);
+            }
+
+            return result;
         }
     }
 }

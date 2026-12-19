@@ -286,6 +286,35 @@ namespace Bimpipe.RevitDaemon
                 }
             }
         }
+
+        /// <summary>
+        /// Refreshes <see cref="FamilySymbols"/> after loading or duplicating a family mid-batch,
+        /// preventing stale-cache MISSING_TYPE errors on subsequent instances in the same apply run.
+        /// </summary>
+        public void RegisterFamilySymbols(Family loadedFamily)
+        {
+            FamilySymbols.RemoveAll(s => s == null || !s.IsValidObject);
+            if (loadedFamily == null || !loadedFamily.IsValidObject)
+                return;
+
+            var existingIds = new HashSet<long>(FamilySymbols.Select(s => s.Id.Value));
+            foreach (ElementId symId in loadedFamily.GetFamilySymbolIds())
+            {
+                if (existingIds.Contains(symId.Value))
+                    continue;
+                if (Doc.GetElement(symId) is FamilySymbol sym && sym.IsValidObject)
+                {
+                    FamilySymbols.Add(sym);
+                    existingIds.Add(symId.Value);
+                }
+            }
+        }
+
+        public void RefreshFamilySymbols()
+        {
+            FamilySymbols.Clear();
+            FamilySymbols.AddRange(new FilteredElementCollector(Doc).OfClass(typeof(FamilySymbol)).Cast<FamilySymbol>());
+        }
     }
 
     /// <summary>
@@ -298,16 +327,161 @@ namespace Bimpipe.RevitDaemon
     /// </summary>
     internal static partial class BimBuilder
     {
+        // Metric-only templates (EN/RU). Imperial templates are deliberately excluded so literal
+        // numbers in family formulas are never silently interpreted in feet (15,240 mm instead of 50 mm).
         private static readonly string[] GenericModelTemplateRelativePaths =
         {
             "Metric Generic Model.rft",
             "Метрическая система, типовая модель.rft",
-            "Generic Model.rft",
             Path.Combine("English", "Metric Generic Model.rft"),
-            Path.Combine("Russian", "Метрическая система, типовая модель.rft"),
-            Path.Combine("English-Imperial", "Generic Model.rft"),
-            Path.Combine("English_I", "Generic Model.rft")
+            Path.Combine("Russian", "Метрическая система, типовая модель.rft")
         };
+
+        private static readonly Dictionary<string, string[]> CategoryTemplateBaseNames =
+            new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["OST_Doors"] = new[] { "Metric Door.rft", "Метрическая система, дверь.rft" },
+                ["OST_Windows"] = new[] { "Metric Window.rft", "Метрическая система, окно.rft" },
+                ["OST_Furniture"] = new[] { "Metric Furniture.rft", "Метрическая система, мебель.rft" },
+                ["OST_Casework"] = new[] { "Metric Casework.rft", "Метрическая система, шкаф.rft" },
+                ["OST_PlumbingFixtures"] = new[] { "Metric Plumbing Fixture.rft", "Метрическая система, сантехнический прибор.rft" },
+                ["OST_LightingFixtures"] = new[] { "Metric Lighting Fixture.rft", "Метрическая система, осветительный прибор.rft" },
+                ["OST_ElectricalEquipment"] = new[] { "Metric Electrical Equipment.rft", "Метрическая система, электрооборудование.rft" },
+                ["OST_ElectricalFixtures"] = new[] { "Metric Electrical Fixture.rft", "Метрическая система, электрический прибор.rft" },
+                ["OST_MechanicalEquipment"] = new[] { "Metric Mechanical Equipment.rft", "Метрическая система, оборудование.rft" },
+                ["OST_StructuralColumns"] = new[] { "Metric Structural Column.rft", "Метрическая система, несущая колонна.rft" },
+                ["OST_StructuralFraming"] = new[] { "Metric Structural Framing - Beams and Braces.rft", "Метрическая система, каркас несущий - балки и раскосы.rft" },
+                ["OST_GenericModel"] = new[] { "Metric Generic Model.rft", "Метрическая система, типовая модель.rft" }
+            };
+
+        private static readonly Dictionary<string, string[]> HostingTemplateBaseNames =
+            new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["face"] = new[] { "Metric Generic Model face based.rft", "Метрическая система, типовая модель на основе грани.rft" },
+                ["face_based"] = new[] { "Metric Generic Model face based.rft", "Метрическая система, типовая модель на основе грани.rft" },
+                ["wall"] = new[] { "Metric Generic Model wall based.rft", "Метрическая система, типовая модель на основе стены.rft" },
+                ["ceiling"] = new[] { "Metric Generic Model ceiling based.rft", "Метрическая система, типовая модель на основе потолка.rft" },
+                ["adaptive"] = new[] { "Metric Generic Model Adaptive.rft", "Метрическая система, типовая модель адаптивная.rft" },
+                ["profile"] = new[] { "Metric Profile.rft", "Метрическая система, профиль.rft" }
+            };
+
+        internal static bool IsImperialTemplatePath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                return false;
+            var segments = path.Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (var seg in segments)
+            {
+                if (seg.Equals("English-Imperial", StringComparison.OrdinalIgnoreCase) ||
+                    seg.Equals("English_I", StringComparison.OrdinalIgnoreCase) ||
+                    seg.Equals("Imperial", StringComparison.OrdinalIgnoreCase) ||
+                    seg.IndexOf("Imperial", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Pure-managed metric EN/RU family template candidate resolver aware of category &amp; hosting behavior.
+        /// Wall-hosted Doors/Windows require dedicated Door/Window .rft templates (mutating Generic Model
+        /// to OST_Doors produces an unhosted family that cannot cut walls).
+        /// </summary>
+        internal static List<string> FindFamilyTemplateCandidatesForCategory(
+            string category,
+            string hosting,
+            string revitVersion,
+            string appTemplatePath,
+            string envOverride,
+            string commonAppData)
+        {
+            var baseNames = new List<string>();
+            var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void AddNames(string[] names)
+            {
+                if (names == null) return;
+                foreach (var n in names)
+                {
+                    if (!string.IsNullOrWhiteSpace(n) && seenNames.Add(n))
+                        baseNames.Add(n);
+                }
+            }
+
+            string normHost = (hosting ?? string.Empty).Trim().ToLowerInvariant();
+            string normCat = (category ?? string.Empty).Trim();
+
+            if ((normHost == "wall_opening" || normHost == "wall") &&
+                (normCat.Equals("OST_Doors", StringComparison.OrdinalIgnoreCase) ||
+                 normCat.Equals("OST_Windows", StringComparison.OrdinalIgnoreCase)))
+            {
+                if (CategoryTemplateBaseNames.TryGetValue(normCat, out var catNames))
+                    AddNames(catNames);
+            }
+            else
+            {
+                if (!string.IsNullOrEmpty(normHost) && HostingTemplateBaseNames.TryGetValue(normHost, out var hostNames))
+                    AddNames(hostNames);
+                if (!string.IsNullOrEmpty(normCat) && CategoryTemplateBaseNames.TryGetValue(normCat, out var catNames))
+                    AddNames(catNames);
+            }
+
+            // Never fall back to Generic Model for wall-hosted Doors/Windows or Profiles/Adaptive
+            bool allowGenericFallback =
+                !normCat.Equals("OST_Doors", StringComparison.OrdinalIgnoreCase) &&
+                !normCat.Equals("OST_Windows", StringComparison.OrdinalIgnoreCase) &&
+                normHost != "wall_opening" &&
+                normHost != "profile" &&
+                normHost != "adaptive";
+
+            if (baseNames.Count == 0 || allowGenericFallback)
+                AddNames(CategoryTemplateBaseNames["OST_GenericModel"]);
+
+            var relPaths = new List<string>();
+            foreach (var bn in baseNames)
+            {
+                relPaths.Add(bn);
+                relPaths.Add(Path.Combine("English", bn));
+                relPaths.Add(Path.Combine("Russian", bn));
+            }
+
+            var results = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void AddCandidate(string candidatePath)
+            {
+                if (string.IsNullOrWhiteSpace(candidatePath))
+                    return;
+                string normalized = candidatePath.Trim();
+                if (IsImperialTemplatePath(normalized))
+                    return;
+                if (seen.Add(normalized))
+                    results.Add(normalized);
+            }
+
+            void ExpandRoot(string rootPath)
+            {
+                if (string.IsNullOrWhiteSpace(rootPath))
+                    return;
+                string trimmed = rootPath.Trim();
+                if (trimmed.EndsWith(".rft", StringComparison.OrdinalIgnoreCase))
+                {
+                    AddCandidate(trimmed);
+                    return;
+                }
+                foreach (var rel in relPaths)
+                    AddCandidate(Path.Combine(trimmed, rel));
+            }
+
+            ExpandRoot(envOverride);
+            ExpandRoot(appTemplatePath);
+            if (!string.IsNullOrWhiteSpace(commonAppData))
+            {
+                var ver = string.IsNullOrWhiteSpace(revitVersion) ? "2024" : revitVersion.Trim();
+                ExpandRoot(Path.Combine(commonAppData.Trim(), "Autodesk", $"RVT {ver}", "Family Templates"));
+            }
+
+            return results;
+        }
 
         public static BimApplyItemResult Upsert(
             BimBuildContext b,
@@ -480,8 +654,10 @@ namespace Bimpipe.RevitDaemon
                 {
                     try
                     {
-                        var found = Directory.GetFiles(root, "*Generic Model.rft", SearchOption.AllDirectories).FirstOrDefault()
-                            ?? Directory.GetFiles(root, "*типовая модель.rft", SearchOption.AllDirectories).FirstOrDefault();
+                        var found = Directory.GetFiles(root, "*Generic Model.rft", SearchOption.AllDirectories)
+                                .FirstOrDefault(p => !IsImperialTemplatePath(p))
+                            ?? Directory.GetFiles(root, "*типовая модель.rft", SearchOption.AllDirectories)
+                                .FirstOrDefault(p => !IsImperialTemplatePath(p));
                         if (!string.IsNullOrEmpty(found))
                             return found;
                     }
@@ -707,22 +883,134 @@ namespace Bimpipe.RevitDaemon
             }
         }
 
+        internal static bool TryExtractParameterGuid(string name, object value, out Guid guid)
+        {
+            guid = Guid.Empty;
+            if (value is Dictionary<string, object> dict)
+            {
+                var rawGuid = JsonCodec.GetString(dict, "guid");
+                if (!string.IsNullOrWhiteSpace(rawGuid) && Guid.TryParse(rawGuid.Trim(), out guid))
+                    return true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(name))
+            {
+                string trimmed = name.Trim();
+                if (trimmed.StartsWith("guid:", StringComparison.OrdinalIgnoreCase))
+                    trimmed = trimmed.Substring(5).Trim();
+                if (Guid.TryParse(trimmed, out guid))
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Pure-managed unit converter from IR parameter units to Revit internal units
+        /// (feet, sq ft, cu ft, radians). Returns <c>false</c> for unrecognized/dimensionless units.
+        /// </summary>
+        internal static bool TryConvertUnitToRevitInternal(double rawValue, string unit, out double internalValue)
+        {
+            const double MetersPerFoot = 0.3048;
+            const double MmPerFoot = 304.8;
+            const double CmPerFoot = 30.48;
+            const double InchesPerFoot = 12.0;
+
+            string u = (unit ?? string.Empty).Trim().ToLowerInvariant();
+            switch (u)
+            {
+                case "mm":
+                    internalValue = rawValue / MmPerFoot;
+                    return true;
+                case "cm":
+                    internalValue = rawValue / CmPerFoot;
+                    return true;
+                case "m":
+                    internalValue = rawValue / MetersPerFoot;
+                    return true;
+                case "ft":
+                    internalValue = rawValue;
+                    return true;
+                case "in":
+                    internalValue = rawValue / InchesPerFoot;
+                    return true;
+                case "mm2":
+                case "mm²":
+                    internalValue = rawValue / (MmPerFoot * MmPerFoot);
+                    return true;
+                case "m2":
+                case "m²":
+                    internalValue = rawValue / (MetersPerFoot * MetersPerFoot);
+                    return true;
+                case "mm3":
+                case "mm³":
+                    internalValue = rawValue / (MmPerFoot * MmPerFoot * MmPerFoot);
+                    return true;
+                case "m3":
+                case "m³":
+                    internalValue = rawValue / (MetersPerFoot * MetersPerFoot * MetersPerFoot);
+                    return true;
+                case "deg":
+                    internalValue = rawValue * Math.PI / 180.0;
+                    return true;
+                case "rad":
+                    internalValue = rawValue;
+                    return true;
+                default:
+                    internalValue = rawValue;
+                    return false;
+            }
+        }
+
+        private static Parameter ResolveElementParameter(Element elem, string name, object value)
+        {
+            // 1. Explicit Shared Parameter GUID (bypasses duplicate-name shadowing on ADSK_*/RUS_*)
+            if (TryExtractParameterGuid(name, value, out Guid paramGuid))
+            {
+                var byGuid = elem.get_Parameter(paramGuid);
+                if (byGuid != null)
+                    return byGuid;
+            }
+
+            // 2. Name lookup — when duplicate-name parameters exist, prefer Shared Parameter (ФОП) over local
+            if (!string.IsNullOrEmpty(name))
+            {
+                var matches = elem.GetParameters(name);
+                if (matches != null && matches.Count > 0)
+                {
+                    Parameter bestShared = null;
+                    Parameter bestAny = null;
+                    foreach (var p in matches)
+                    {
+                        if (p == null) continue;
+                        if (p.IsShared && !p.IsReadOnly)
+                            return p;
+                        if (p.IsShared && bestShared == null)
+                            bestShared = p;
+                        if (!p.IsReadOnly && bestAny == null)
+                            bestAny = p;
+                    }
+                    return bestShared ?? bestAny ?? matches[0];
+                }
+            }
+
+            // 3. BuiltIn fallback for common English keys on localized (e.g. Russian) Revit templates
+            if (string.Equals(name, "Mark", StringComparison.OrdinalIgnoreCase))
+                return elem.get_Parameter(BuiltInParameter.ALL_MODEL_MARK);
+            if (string.Equals(name, "Comments", StringComparison.OrdinalIgnoreCase))
+                return elem.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS);
+            if (string.Equals(name, "Type Mark", StringComparison.OrdinalIgnoreCase))
+                return elem.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
+            if (string.Equals(name, "Type Comments", StringComparison.OrdinalIgnoreCase))
+                return elem.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_COMMENTS);
+
+            return null;
+        }
+
         private static void TrySetParameter(BimBuildContext b, Element elem, string name, object value, string syncKey)
         {
             if (value == null) return;
-            var param = elem.LookupParameter(name);
-            if (param == null)
-            {
-                // BuiltIn fallback for common English keys on Russian Revit UI templates
-                if (name.Equals("Mark", StringComparison.OrdinalIgnoreCase))
-                    param = elem.get_Parameter(BuiltInParameter.ALL_MODEL_MARK);
-                else if (name.Equals("Comments", StringComparison.OrdinalIgnoreCase))
-                    param = elem.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS);
-                else if (name.Equals("Type Mark", StringComparison.OrdinalIgnoreCase))
-                    param = elem.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
-                else if (name.Equals("Type Comments", StringComparison.OrdinalIgnoreCase))
-                    param = elem.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_COMMENTS);
-            }
+            var param = ResolveElementParameter(elem, name, value);
 
             if (param == null || param.IsReadOnly)
             {
@@ -736,33 +1024,51 @@ namespace Bimpipe.RevitDaemon
                 return;
             }
 
+            object effectiveValue = value;
+            string explicitUnit = null;
+            if (value is Dictionary<string, object> valDict && valDict.TryGetValue("value", out var innerVal))
+            {
+                effectiveValue = innerVal;
+                explicitUnit = JsonCodec.GetString(valDict, "unit", string.Empty);
+            }
+
+            if (effectiveValue == null) return;
+
             try
             {
                 switch (param.StorageType)
                 {
                     case StorageType.String:
-                        param.Set(Convert.ToString(value) ?? string.Empty);
+                        param.Set(Convert.ToString(effectiveValue) ?? string.Empty);
                         break;
                     case StorageType.Integer:
-                        param.Set(value is bool bv ? (bv ? 1 : 0) : Convert.ToInt32(value));
+                        param.Set(effectiveValue is bool bv ? (bv ? 1 : 0) : Convert.ToInt32(effectiveValue));
                         break;
                     case StorageType.Double:
-                        if (value is Dictionary<string, object> unitVal && unitVal.TryGetValue("value", out var rawV))
+                        double num = Convert.ToDouble(effectiveValue);
+                        if (!string.IsNullOrWhiteSpace(explicitUnit))
                         {
-                            double num = Convert.ToDouble(rawV);
-                            var unit = (JsonCodec.GetString(unitVal, "unit", string.Empty) ?? string.Empty).ToLowerInvariant();
-                            if (unit == "mm") num = UnitUtils.ConvertToInternalUnits(num, UnitTypeId.Millimeters);
-                            else if (unit == "m") num = UnitUtils.ConvertToInternalUnits(num, UnitTypeId.Meters);
-                            else if (unit == "deg") num = num * Math.PI / 180.0;
-                            param.Set(num);
+                            TryConvertUnitToRevitInternal(num, explicitUnit, out num);
                         }
                         else
                         {
-                            param.Set(Convert.ToDouble(value));
+                            // Bare numbers on Length parameters use the IR document unit (mm/m)
+                            // instead of silently treating them as decimal feet.
+                            ForgeTypeId dataType = null;
+                            try { dataType = param.Definition?.GetDataType(); } catch { }
+                            if (dataType != null &&
+                                (dataType == SpecTypeId.Length ||
+                                 dataType == SpecTypeId.SectionDimension ||
+                                 dataType == SpecTypeId.PipeSize ||
+                                 dataType == SpecTypeId.DuctSize))
+                            {
+                                num = b.Ctx.ToFeet(num);
+                            }
                         }
+                        param.Set(num);
                         break;
                     case StorageType.ElementId:
-                        param.Set(new ElementId(Convert.ToInt64(value)));
+                        param.Set(new ElementId(Convert.ToInt64(effectiveValue)));
                         break;
                 }
             }
@@ -894,6 +1200,90 @@ namespace Bimpipe.RevitDaemon
             throw MissingTypeEx("RoofType", typeName, syncKey, b.RoofTypes.Select(t => t.Name));
         }
 
+        /// <summary>
+        /// Pure-managed FamilySymbol matching rule.
+        /// When both <paramref name="requestedFamily"/> and <paramref name="requestedType"/> are provided,
+        /// loose type-only or family-only matches are NEVER returned silently: they are only permitted when
+        /// <paramref name="fallbackTypes"/> is true and always set <paramref name="usedFallback"/> = true.
+        /// </summary>
+        internal static int ResolveSymbolMatchIndex(
+            IReadOnlyList<(string FamilyName, string TypeName)> candidates,
+            string requestedFamily,
+            string requestedType,
+            bool fallbackTypes,
+            out bool usedFallback)
+        {
+            usedFallback = false;
+            if (candidates == null || candidates.Count == 0)
+                return -1;
+
+            bool hasFam = !string.IsNullOrEmpty(requestedFamily);
+            bool hasType = !string.IsNullOrEmpty(requestedType);
+
+            if (hasFam && hasType)
+            {
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    if (string.Equals(candidates[i].FamilyName, requestedFamily, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(candidates[i].TypeName, requestedType, StringComparison.OrdinalIgnoreCase))
+                        return i;
+                }
+
+                if (!fallbackTypes)
+                    return -1;
+
+                // Explicit fallback only: prefer same family first, then same type, then first candidate
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    if (string.Equals(candidates[i].FamilyName, requestedFamily, StringComparison.OrdinalIgnoreCase))
+                    {
+                        usedFallback = true;
+                        return i;
+                    }
+                }
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    if (string.Equals(candidates[i].TypeName, requestedType, StringComparison.OrdinalIgnoreCase))
+                    {
+                        usedFallback = true;
+                        return i;
+                    }
+                }
+
+                usedFallback = true;
+                return 0;
+            }
+
+            if (hasType)
+            {
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    if (string.Equals(candidates[i].TypeName, requestedType, StringComparison.OrdinalIgnoreCase))
+                        return i;
+                }
+            }
+            else if (hasFam)
+            {
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    if (string.Equals(candidates[i].FamilyName, requestedFamily, StringComparison.OrdinalIgnoreCase))
+                        return i;
+                }
+            }
+            else
+            {
+                return 0;
+            }
+
+            if (fallbackTypes)
+            {
+                usedFallback = true;
+                return 0;
+            }
+
+            return -1;
+        }
+
         private static FamilySymbol ResolveFamilySymbol(
             BimBuildContext b,
             string familyName,
@@ -902,10 +1292,10 @@ namespace Bimpipe.RevitDaemon
             string syncKey,
             BuiltInCategory? altCategory = null)
         {
-            IEnumerable<FamilySymbol> candidates = b.FamilySymbols;
+            List<FamilySymbol> candidates = b.FamilySymbols.Where(s => s != null && s.IsValidObject).ToList();
             if (preferredCategory.HasValue)
             {
-                var catMatches = b.FamilySymbols.Where(s =>
+                var catMatches = candidates.Where(s =>
                     s.Category != null &&
                     (s.Category.Id.Value == (long)preferredCategory.Value ||
                      (altCategory.HasValue && s.Category.Id.Value == (long)altCategory.Value))).ToList();
@@ -913,32 +1303,14 @@ namespace Bimpipe.RevitDaemon
                     candidates = catMatches;
             }
 
-            if (!string.IsNullOrEmpty(familyName) && !string.IsNullOrEmpty(typeName))
+            var pairs = candidates.Select(s => (s.FamilyName, s.Name)).ToList();
+            int matchIdx = ResolveSymbolMatchIndex(pairs, familyName, typeName, b.FallbackTypes, out bool usedFallback);
+            if (matchIdx >= 0)
             {
-                var exact = candidates.FirstOrDefault(s =>
-                    string.Equals(s.FamilyName, familyName, StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(s.Name, typeName, StringComparison.OrdinalIgnoreCase));
-                if (exact != null) return exact;
-            }
-
-            if (!string.IsNullOrEmpty(typeName))
-            {
-                var byType = candidates.FirstOrDefault(s => string.Equals(s.Name, typeName, StringComparison.OrdinalIgnoreCase));
-                if (byType != null) return byType;
-            }
-
-            if (!string.IsNullOrEmpty(familyName))
-            {
-                var byFam = candidates.FirstOrDefault(s => string.Equals(s.FamilyName, familyName, StringComparison.OrdinalIgnoreCase));
-                if (byFam != null) return byFam;
-            }
-
-            var fb = candidates.FirstOrDefault();
-            if ((b.FallbackTypes || (string.IsNullOrEmpty(familyName) && string.IsNullOrEmpty(typeName))) && fb != null)
-            {
-                if (!string.IsNullOrEmpty(familyName) || !string.IsNullOrEmpty(typeName))
-                    AddFallbackWarning(b, syncKey, "FamilySymbol", $"{familyName}:{typeName}", $"{fb.FamilyName}:{fb.Name}");
-                return fb;
+                var chosen = candidates[matchIdx];
+                if (usedFallback)
+                    AddFallbackWarning(b, syncKey, "FamilySymbol", $"{familyName}:{typeName}", $"{chosen.FamilyName}:{chosen.Name}");
+                return chosen;
             }
 
             throw MissingTypeEx(

@@ -139,25 +139,69 @@ namespace Bimpipe.RevitDaemon
             double topOffsetFt = b.Ctx.ToFeet(GetDouble(el, "top_offset", 0.0));
 
             // Wall (Profile) path — RiR Add Wall (Profile): Wall.Create(doc, IList<Curve> profile, ...)
+            // Attempts in-place SketchEditScope update on existing walls first so hosted doors/windows & tags survive.
             if (el.TryGetValue("profile", out var profObj) && profObj is IList<object> rawProfile && rawProfile.Count > 0)
             {
                 var profileLoop = GeometryConverter.ToRevitCurveLoop(rawProfile, b.Ctx, b.ShortCurveTol);
                 var profileCurves = profileLoop.ToList();
+                var baseLevelId = baseLevel.Id;
+                var wallTypeId = wallType.Id;
+                var locLineProf = JsonCodec.GetString(el, "location_line");
 
                 bool recreated = false;
-                if (existing?.Element is Wall oldProfileWall)
+                if (existing?.Element is Wall oldProfileWall && oldProfileWall.IsValidObject)
                 {
-                    b.Doc.Delete(oldProfileWall.Id);
+                    var oldWallId = oldProfileWall.Id;
+                    ElementId wallSketchId = oldProfileWall.SketchId;
+                    if (b.TxContext != null && (wallSketchId == null || wallSketchId == ElementId.InvalidElementId) && oldProfileWall.CanHaveProfileSketch())
+                    {
+                        try
+                        {
+                            var createdSketch = oldProfileWall.CreateProfileSketch();
+                            if (createdSketch != null)
+                                wallSketchId = createdSketch.Id;
+                        }
+                        catch { }
+                    }
+
+                    if (b.TxContext != null && wallSketchId != null && wallSketchId != ElementId.InvalidElementId && !hasCurtainLines)
+                    {
+                        bool sketchOk = b.TxContext.RunOutsideTransaction(() =>
+                            TryUpdateSketchInPlace(b.Doc, wallSketchId, new List<CurveLoop> { profileLoop }, syncKey, b.Warnings));
+
+                        if (sketchOk)
+                        {
+                            var updatedWall = b.Doc.GetElement(oldWallId) as Wall;
+                            if (updatedWall != null && updatedWall.IsValidObject)
+                            {
+                                if (updatedWall.GetTypeId() != wallTypeId)
+                                    updatedWall.ChangeTypeId(wallTypeId);
+                                if (updatedWall.Flipped != flipped)
+                                {
+                                    try { updatedWall.Flip(); } catch { }
+                                }
+                                if (!string.IsNullOrEmpty(locLineProf))
+                                {
+                                    int? val = MapWallLocationLine(locLineProf);
+                                    if (val.HasValue)
+                                        updatedWall.get_Parameter(BuiltInParameter.WALL_KEY_REF_PARAM)?.Set(val.Value);
+                                }
+                                return new BimApplyItemResult { Element = updatedWall, Action = "updated_in_place" };
+                            }
+                        }
+                    }
+
+                    if (b.Doc.GetElement(oldWallId) != null)
+                        b.Doc.Delete(oldWallId);
                     recreated = true;
                 }
 
-                var profileWall = Wall.Create(b.Doc, profileCurves, wallType.Id, baseLevel.Id, structural);
+                var profileWall = Wall.Create(b.Doc, profileCurves, wallTypeId, baseLevelId, structural);
                 if (flipped)
                 {
                     try { profileWall.Flip(); } catch { }
                 }
 
-                var locLineProf = JsonCodec.GetString(el, "location_line");
                 if (!string.IsNullOrEmpty(locLineProf))
                 {
                     int? val = MapWallLocationLine(locLineProf);

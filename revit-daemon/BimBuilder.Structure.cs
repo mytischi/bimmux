@@ -438,16 +438,23 @@ namespace Bimpipe.RevitDaemon
 
         private sealed class BimpipeFamilyLoadOptions : IFamilyLoadOptions
         {
+            private readonly bool _overwriteParameterValues;
+
+            public BimpipeFamilyLoadOptions(bool overwriteParameterValues = false)
+            {
+                _overwriteParameterValues = overwriteParameterValues;
+            }
+
             public bool OnFamilyFound(bool familyInUse, out bool overwriteParameterValues)
             {
-                overwriteParameterValues = true;
+                overwriteParameterValues = _overwriteParameterValues;
                 return true;
             }
 
             public bool OnSharedFamilyFound(Family sharedFamily, bool familyInUse, out FamilySource source, out bool overwriteParameterValues)
             {
-                source = FamilySource.Family;
-                overwriteParameterValues = true;
+                source = _overwriteParameterValues ? FamilySource.Family : FamilySource.Project;
+                overwriteParameterValues = _overwriteParameterValues;
                 return true;
             }
         }
@@ -457,8 +464,10 @@ namespace Bimpipe.RevitDaemon
             var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
             string rawFamName = JsonCodec.GetString(el, "family_name") ?? JsonCodec.GetString(el, "name") ?? syncKey;
             string famName = SanitizeFamilyName(rawFamName);
+            string requestedTypeName = JsonCodec.GetString(el, "type_name")?.Trim();
             string catName = JsonCodec.GetString(el, "category", "OST_GenericModel");
             string customTemplate = JsonCodec.GetString(el, "template_path", string.Empty);
+            bool overwriteTypeParams = JsonCodec.GetBool(el, "overwrite_type_params", false);
 
             string rftPath = ResolveFamilyTemplatePath(customTemplate, b.Doc);
             if (string.IsNullOrEmpty(rftPath) || !File.Exists(rftPath))
@@ -468,7 +477,7 @@ namespace Bimpipe.RevitDaemon
                     ["source"] = "component_family",
                     ["severity"] = "warning",
                     ["sync_key"] = syncKey,
-                    ["message"] = "No Generic Model .rft family template found; falling back to DirectShape."
+                    ["message"] = "No metric Generic Model .rft family template found; falling back to DirectShape."
                 });
                 return UpsertDirectShape(b, el, existing);
             }
@@ -485,6 +494,13 @@ namespace Bimpipe.RevitDaemon
                 {
                     using (var ftx = new Transaction(famDoc, "bimpipe: build component family"))
                     {
+                        // Strict failure handler inside Family Editor: never auto-resolve errors by dropping constraints.
+                        var famPrep = new BimpipeFailuresPreprocessor(autoResolveErrors: false);
+                        var famOpts = ftx.GetFailureHandlingOptions();
+                        famOpts.SetFailuresPreprocessor(famPrep);
+                        famOpts.SetClearAfterRollback(true);
+                        ftx.SetFailureHandlingOptions(famOpts);
+
                         ftx.Start();
 
                         if (Enum.TryParse<BuiltInCategory>(catName, true, out var bic) && bic != BuiltInCategory.OST_GenericModel)
@@ -494,6 +510,26 @@ namespace Bimpipe.RevitDaemon
                                 var targetCat = famDoc.Settings.Categories.get_Item(bic);
                                 if (targetCat != null && famDoc.OwnerFamily != null)
                                     famDoc.OwnerFamily.FamilyCategory = targetCat;
+                            }
+                            catch { }
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(requestedTypeName) && famDoc.FamilyManager != null)
+                        {
+                            try
+                            {
+                                bool typeExists = false;
+                                foreach (FamilyType ft in famDoc.FamilyManager.Types)
+                                {
+                                    if (string.Equals(ft.Name, requestedTypeName, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        famDoc.FamilyManager.CurrentType = ft;
+                                        typeExists = true;
+                                        break;
+                                    }
+                                }
+                                if (!typeExists)
+                                    famDoc.FamilyManager.NewType(requestedTypeName);
                             }
                             catch { }
                         }
@@ -530,6 +566,8 @@ namespace Bimpipe.RevitDaemon
                         }
 
                         ftx.Commit();
+                        if (famPrep.CapturedWarnings.Count > 0)
+                            b.Warnings.AddRange(famPrep.CapturedWarnings);
                     }
 
                     famDoc.SaveAs(rfaPath, new SaveAsOptions { OverwriteExistingFile = true });
@@ -540,7 +578,7 @@ namespace Bimpipe.RevitDaemon
                 }
 
                 Family loadedFamily = null;
-                b.Doc.LoadFamily(rfaPath, new BimpipeFamilyLoadOptions(), out loadedFamily);
+                b.Doc.LoadFamily(rfaPath, new BimpipeFamilyLoadOptions(overwriteTypeParams), out loadedFamily);
                 if (loadedFamily == null)
                 {
                     loadedFamily = new FilteredElementCollector(b.Doc)
@@ -552,8 +590,28 @@ namespace Bimpipe.RevitDaemon
                 if (loadedFamily == null)
                     throw new InvalidOperationException($"Failed loading generated component family '{famName}' from '{rfaPath}'.");
 
-                var symId = loadedFamily.GetFamilySymbolIds().FirstOrDefault();
-                var symbol = symId != null ? b.Doc.GetElement(symId) as FamilySymbol : null;
+                // Refresh FamilySymbols cache immediately so later family_instances in this batch resolve it cleanly.
+                b.RegisterFamilySymbols(loadedFamily);
+
+                FamilySymbol symbol = null;
+                var symIds = loadedFamily.GetFamilySymbolIds();
+                if (!string.IsNullOrWhiteSpace(requestedTypeName))
+                {
+                    foreach (var sid in symIds)
+                    {
+                        if (b.Doc.GetElement(sid) is FamilySymbol cand &&
+                            string.Equals(cand.Name, requestedTypeName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            symbol = cand;
+                            break;
+                        }
+                    }
+                }
+                if (symbol == null)
+                {
+                    var symId = symIds.FirstOrDefault();
+                    symbol = symId != null ? b.Doc.GetElement(symId) as FamilySymbol : null;
+                }
                 if (symbol == null)
                     throw new InvalidOperationException($"Generated family '{famName}' contains no FamilySymbol.");
 
@@ -571,8 +629,46 @@ namespace Bimpipe.RevitDaemon
                 Level level = !string.IsNullOrEmpty(levelName) ? ResolveLevel(b, levelName, syncKey) : null;
                 double rotDeg = GetDouble(el, "rotation_deg", 0.0);
 
+                // Preserve existing FamilyInstance in-place whenever possible so 2D tags, dimensions,
+                // ElementId and UniqueId survive geometry updates.
+                if (existing?.Element is FamilyInstance existingInst && existingInst.IsValidObject)
+                {
+                    if (existingInst.GetTypeId() != symbol.Id)
+                        existingInst.ChangeTypeId(symbol.Id);
+
+                    if (level != null)
+                    {
+                        var lvlParam = existingInst.get_Parameter(BuiltInParameter.FAMILY_LEVEL_PARAM);
+                        if (lvlParam != null && !lvlParam.IsReadOnly && existingInst.LevelId != level.Id)
+                            lvlParam.Set(level.Id);
+                    }
+
+                    if (existingInst.Location is LocationPoint lp)
+                    {
+                        XYZ delta = loc - lp.Point;
+                        if (delta.GetLength() > 1e-6)
+                            ElementTransformUtils.MoveElement(b.Doc, existingInst.Id, delta);
+
+                        double targetRad = rotDeg * Math.PI / 180.0;
+                        double deltaRad = NormalizeAngleRad(targetRad - lp.Rotation);
+                        if (Math.Abs(deltaRad) > 1e-6)
+                        {
+                            var curPt = (existingInst.Location as LocationPoint)?.Point ?? loc;
+                            var axis = Line.CreateBound(curPt, curPt + XYZ.BasisZ);
+                            ElementTransformUtils.RotateElement(b.Doc, existingInst.Id, axis, deltaRad);
+                        }
+                    }
+
+                    return new BimApplyItemResult
+                    {
+                        Element = existingInst,
+                        Action = "updated_in_place",
+                        UsedMeshFallback = usedFallback
+                    };
+                }
+
                 bool recreated = false;
-                if (existing?.Element != null)
+                if (existing?.Element != null && existing.Element.IsValidObject)
                 {
                     b.Doc.Delete(existing.Element.Id);
                     recreated = true;
@@ -647,12 +743,18 @@ namespace Bimpipe.RevitDaemon
             }
         }
 
-        private static string SanitizeFamilyName(string raw)
+        /// <summary>
+        /// Sanitizes a Revit family name by removing only characters forbidden by Revit
+        /// (<c>\ : { } [ ] | ; &lt; &gt; ? ` ~</c>, <c>/</c>, <c>"</c>, <c>*</c> and control chars),
+        /// preserving valid GOST/ADSK punctuation such as <c>(</c>, <c>)</c>, <c>.</c>, <c>,</c>, <c>-</c>.
+        /// </summary>
+        internal static string SanitizeFamilyName(string raw)
         {
             if (string.IsNullOrWhiteSpace(raw)) return "Bimpipe_Component";
-            var chars = raw.Select(c => (char.IsLetterOrDigit(c) || c == '_' || c == '-' || c == ' ') ? c : '_').ToArray();
-            var s = new string(chars).Trim('_', ' ');
-            return string.IsNullOrEmpty(s) ? "Bimpipe_Component" : (s.Length > 64 ? s.Substring(0, 64) : s);
+            const string forbidden = "\\/:{}[]|;<>?`~\"*";
+            var chars = raw.Select(c => (char.IsControl(c) || forbidden.IndexOf(c) >= 0) ? '_' : c).ToArray();
+            var s = new string(chars).Trim('_', ' ', '.');
+            return string.IsNullOrEmpty(s) ? "Bimpipe_Component" : (s.Length > 128 ? s.Substring(0, 128).TrimEnd(' ', '.') : s);
         }
 
         private static XYZ TryReadDirectionVector(CoordContext ctx, Dictionary<string, object> dict, string key)
