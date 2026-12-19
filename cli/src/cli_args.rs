@@ -8,7 +8,7 @@ use std::path::PathBuf;
 #[command(
     name = "bimmux",
     version,
-    about = "Agent-first UNIX CLI bridge and composable pipeline between 3D software and Autodesk Revit."
+    about = "CLI bridge and BIM pipeline between 3D authoring tools and Autodesk Revit."
 )]
 pub struct Cli {
     /// Emit compact machine-readable JSON on stdout
@@ -96,6 +96,14 @@ pub enum Commands {
         /// Exit with code 2 when plan contains changes or missing levels/types
         #[arg(long)]
         detailed_exitcode: bool,
+
+        /// Optional family mapping profile(s) (repeatable YAML/JSON; extends auto-discovered .bimmux/family-map.yaml)
+        #[arg(long = "map")]
+        maps: Vec<PathBuf>,
+
+        /// Disable auto-discovery of %BIMMUX_FAMILY_MAP% and .bimmux/family-map.yaml
+        #[arg(long)]
+        no_auto_map: bool,
     },
 
     /// Idempotently apply Scene/BIM IR to the active Revit document
@@ -122,6 +130,14 @@ pub enum Commands {
         /// Exit with code 5 if any element fails or falls back to mesh
         #[arg(long)]
         strict: bool,
+
+        /// Optional family mapping profile(s) (repeatable YAML/JSON; extends auto-discovered .bimmux/family-map.yaml)
+        #[arg(long = "map")]
+        maps: Vec<PathBuf>,
+
+        /// Disable auto-discovery of %BIMMUX_FAMILY_MAP% and .bimmux/family-map.yaml
+        #[arg(long)]
+        no_auto_map: bool,
     },
 
     /// Capture a PNG screenshot of a Revit 3D inspection view or the active view
@@ -163,12 +179,12 @@ pub enum Commands {
         clear: bool,
     },
 
-    /// Watch a file and automatically run a producer command -> plan/apply on save
+    /// Watch a file (.bimc, .ir.json, .3dm, .py, .blend) and automatically sync changes to Revit on save
     Watch {
-        /// File to watch (.3dm, .py, .ir.json, .blend)
+        /// File to watch (.bimc, .bimcraft, .ir.json, .3dm, .py, .blend)
         path: PathBuf,
 
-        /// Optional shell command producing Scene/BIM IR JSON on stdout (if omitted, reads path directly as IR)
+        /// Optional shell command producing Scene/BIM IR JSON on stdout (if omitted, reads .bimc or IR directly)
         #[arg(long)]
         cmd: Option<String>,
 
@@ -187,10 +203,29 @@ pub enum Commands {
         /// Poll interval in milliseconds
         #[arg(long, default_value_t = 500)]
         interval_ms: u64,
+
+        /// Optional family mapping profile(s) (repeatable YAML/JSON)
+        #[arg(long = "map")]
+        maps: Vec<PathBuf>,
+
+        /// Disable auto-discovery of %BIMMUX_FAMILY_MAP% and .bimmux/family-map.yaml
+        #[arg(long)]
+        no_auto_map: bool,
+
+        /// Also write the latest Scene/BIM IR JSON to this path on every sync (for bimmux-view --watch lockstep)
+        #[arg(long)]
+        emit_ir: Option<PathBuf>,
+
+        /// Run a single sync pass immediately and exit (useful for scripts and automated checks)
+        #[arg(long)]
+        once: bool,
     },
 
-    /// Read BIMCraft .bimc projects into Scene/BIM IR v0.3 or seed a studio family_map.yaml
+    /// Read or write BIMCraft .bimc projects and Scene/BIM IR v0.3
     Bimcraft(BimcraftArgs),
+
+    /// Manage company-agnostic family mapping profiles (init from Revit/folder/CSV, check coverage, apply to IR)
+    Map(MapArgs),
 
     /// Check for or install bimmux updates from GitHub Releases (or a local release ZIP)
     Update(update::UpdateArgs),
@@ -575,9 +610,13 @@ pub enum BimcraftAction {
         /// Path to input .bimc (or .bimcraft) project file
         file: PathBuf,
 
-        /// Optional studio family_map.yaml / .json for Tier 1 ADSK/library family binding
+        /// Optional studio family-map YAML/JSON file(s) (repeatable; extends auto-discovered .bimmux/family-map.yaml)
+        #[arg(long = "map")]
+        maps: Vec<PathBuf>,
+
+        /// Disable auto-discovery of %BIMMUX_FAMILY_MAP% and .bimmux/family-map.yaml
         #[arg(long)]
-        map: Option<PathBuf>,
+        no_auto_map: bool,
 
         /// Output coordinate origin: internal (default) or project_base
         #[arg(long, default_value = "internal")]
@@ -641,6 +680,90 @@ pub enum BimcraftAction {
     },
 }
 
+#[derive(Args)]
+pub struct MapArgs {
+    #[command(subcommand)]
+    pub action: MapAction,
+}
+
+#[derive(Subcommand)]
+pub enum MapAction {
+    /// Generate a starter family-map.v1.yaml from a live Revit session, saved catalog JSON, .rfa/.gsm folder, or CSV index
+    Init {
+        /// Destination YAML file path (e.g. .bimmux/family-map.yaml)
+        #[arg(short, long)]
+        out: PathBuf,
+
+        /// Offline Revit catalog JSON produced by `bimmux pull --catalog`
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+
+        /// Local or network directory containing .rfa and/or .gsm family files
+        #[arg(long)]
+        dir: Option<PathBuf>,
+
+        /// Studio families.csv index (columns: id, path, title, category, revit_ver)
+        #[arg(long)]
+        csv: Option<PathBuf>,
+
+        /// Optional human-readable profile name
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Target Revit version tag (default: 2026)
+        #[arg(long, default_value = "2026")]
+        revit_ver: String,
+
+        /// Optional library_root override when generating from --dir or --csv
+        #[arg(long)]
+        library_root: Option<String>,
+    },
+
+    /// Dry-run audit of family mapping rules against a .bimc or .ir.json file (and optional live Revit or catalog JSON)
+    Check {
+        /// Input .bimc, .bimcraft, or .ir.json file
+        input: PathBuf,
+
+        /// Family mapping profile(s) to check (repeatable; extends auto-discovered .bimmux/family-map.yaml)
+        #[arg(long = "map")]
+        maps: Vec<PathBuf>,
+
+        /// Disable auto-discovery of %BIMMUX_FAMILY_MAP% and .bimmux/family-map.yaml
+        #[arg(long)]
+        no_auto_map: bool,
+
+        /// Offline Revit catalog JSON to verify loaded families, types, and parameters
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+
+        /// Query live Revit session catalog to verify loaded families, types, and parameters
+        #[arg(long)]
+        live: bool,
+
+        /// Exit with code 2 if any missing library files, unmapped params, or match_only gaps are found
+        #[arg(long)]
+        strict: bool,
+    },
+
+    /// Composable filter: apply family mapping cascade to Scene/BIM IR (or .bimc) and emit enriched IR JSON
+    Apply {
+        /// Input .ir.json, .bimc, or '-' for stdin
+        input: Option<PathBuf>,
+
+        /// Family mapping profile(s) to apply (repeatable)
+        #[arg(long = "map")]
+        maps: Vec<PathBuf>,
+
+        /// Disable auto-discovery of %BIMMUX_FAMILY_MAP% and .bimmux/family-map.yaml
+        #[arg(long)]
+        no_auto_map: bool,
+
+        /// Optional output IR JSON file (defaults to stdout)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+}
+
 pub fn command_name(cmd: &Commands) -> &'static str {
     match cmd {
         Commands::Targets => "targets",
@@ -670,6 +793,7 @@ pub fn command_name(cmd: &Commands) -> &'static str {
         Commands::Clash(_) => "clash",
         Commands::PackScene(_) => "pack-scene",
         Commands::Bimcraft(_) => "bimcraft",
+        Commands::Map(_) => "map",
         Commands::Logs { .. } => "logs",
         Commands::Watch { .. } => "watch",
         Commands::Update(_) => "update",

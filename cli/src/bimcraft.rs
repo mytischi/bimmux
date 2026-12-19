@@ -1,7 +1,10 @@
 use crate::cli_args::{BimcraftAction, BimcraftArgs};
 use crate::errors::{CliError, EXIT_INTERNAL, EXIT_OK};
+use crate::family_map::{
+    apply_family_map_to_ir, resolve_family_map_cascade, FamilyMapFile, LegacyFamilyMapRule,
+    ResolvedFamilyMap,
+};
 use crate::ir::{load_ir, serialize_ndjson, validate_and_enrich_ir};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -17,59 +20,29 @@ fn err_internal(code: &str, msg: impl Into<String>, hint: &str, ctx: Option<Valu
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct FamilyMapFile {
-    #[serde(default = "default_map_version")]
-    pub map_version: String,
-    #[serde(default)]
-    pub library_root: Option<String>,
-    #[serde(default)]
-    pub revit_version: Option<String>,
-    #[serde(default)]
-    pub families: BTreeMap<String, FamilyMapRule>,
-    #[serde(default)]
-    pub categories: BTreeMap<String, FamilyMapRule>,
-}
-
-fn default_map_version() -> String {
-    "0.1".to_string()
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct FamilyMapRule {
-    #[serde(default)]
-    pub map_id: Option<String>,
-    #[serde(default)]
-    pub target_family: Option<String>,
-    #[serde(default)]
-    pub target_type: Option<String>,
-    #[serde(default)]
-    pub library_path: Option<String>,
-    #[serde(default)]
-    pub policy: Vec<String>,
-    #[serde(default)]
-    pub param_map: BTreeMap<String, String>,
-}
-
 pub fn run_bimcraft(args: &BimcraftArgs, json_mode: bool) -> Result<u8, CliError> {
     match &args.action {
         BimcraftAction::Read {
             file,
-            map,
+            maps,
+            no_auto_map,
             origin,
             only_ids,
             ndjson,
             include_unused_families,
             out,
         } => {
-            let family_map = match map {
-                Some(p) => Some(load_family_map(p)?),
-                None => None,
+            let resolved_map =
+                resolve_family_map_cascade(maps, file.parent(), *no_auto_map)?;
+            let map_opt = if resolved_map.is_empty() {
+                None
+            } else {
+                Some(&resolved_map)
             };
             let id_filter = parse_id_filter(only_ids.as_deref());
             let mut ir = convert_bimc_file(
                 file,
-                family_map.as_ref(),
+                map_opt,
                 origin,
                 id_filter.as_ref(),
                 *include_unused_families,
@@ -187,37 +160,6 @@ fn parse_id_filter(raw: Option<&str>) -> Option<HashSet<String>> {
         None
     } else {
         Some(set)
-    }
-}
-
-fn load_family_map(path: &Path) -> Result<FamilyMapFile, CliError> {
-    let raw = fs::read_to_string(path).map_err(|e| {
-        err_internal(
-            "MAP_READ_FAILED",
-            format!("Failed reading family map '{}': {}", path.display(), e),
-            "Pass a valid YAML or JSON file to --map.",
-            Some(json!({ "path": path.display().to_string() })),
-        )
-    })?;
-    let trimmed = raw.trim_start_matches('\u{feff}').trim();
-    if trimmed.starts_with('{') {
-        serde_json::from_str::<FamilyMapFile>(trimmed).map_err(|e| {
-            CliError::validation(
-                "INVALID_FAMILY_MAP",
-                format!("Invalid JSON family map '{}': {}", path.display(), e),
-                "Check family_map.yaml syntax against adapters/bimcraft/family_map.example.yaml.",
-                None,
-            )
-        })
-    } else {
-        serde_yaml_ng::from_str::<FamilyMapFile>(trimmed).map_err(|e| {
-            CliError::validation(
-                "INVALID_FAMILY_MAP",
-                format!("Invalid YAML family map '{}': {}", path.display(), e),
-                "Check family_map.yaml syntax against adapters/bimcraft/family_map.example.yaml.",
-                None,
-            )
-        })
     }
 }
 
@@ -1156,7 +1098,7 @@ fn parse_unary(toks: &[ArithTok], pos: &mut usize) -> Option<f64> {
 
 pub fn convert_bimc_file(
     path: &Path,
-    family_map: Option<&FamilyMapFile>,
+    family_map: Option<&ResolvedFamilyMap>,
     origin_mode: &str,
     only_ids: Option<&HashSet<String>>,
     include_unused_families: bool,
@@ -1175,7 +1117,7 @@ pub fn convert_bimc_file(
 pub fn convert_bimc_project(
     project: &Value,
     source_path: Option<&Path>,
-    family_map: Option<&FamilyMapFile>,
+    family_map: Option<&ResolvedFamilyMap>,
     origin_mode: &str,
     only_ids: Option<&HashSet<String>>,
     include_unused_families: bool,
@@ -2015,7 +1957,6 @@ pub fn convert_bimc_project(
                 fams_obj,
                 &canonical_shared,
                 &face_hosted_families,
-                family_map,
                 &guid_to_name,
                 &mut emitted_fam_keys,
                 &mut family_defs_out,
@@ -2078,7 +2019,12 @@ pub fn convert_bimc_project(
         ir.insert("extensions".to_string(), Value::Object(extensions));
     }
 
-    Ok(Value::Object(ir))
+    let mut ir_val = Value::Object(ir);
+    if let Some(fm) = family_map {
+        apply_family_map_to_ir(&mut ir_val, fm);
+    }
+
+    Ok(ir_val)
 }
 
 fn is_roundtrip_meta_param(name: &str) -> bool {
@@ -2587,7 +2533,6 @@ fn emit_family_definition_recursive(
     top_level_fams: &Map<String, Value>,
     canonical_shared: &BTreeMap<String, Value>,
     face_hosted_families: &BTreeSet<String>,
-    family_map: Option<&FamilyMapFile>,
     guid_to_name: &HashMap<String, String>,
     emitted_keys: &mut HashSet<String>,
     family_defs_out: &mut Vec<Value>,
@@ -2650,7 +2595,6 @@ fn emit_family_definition_recursive(
                 top_level_fams,
                 canonical_shared,
                 face_hosted_families,
-                family_map,
                 guid_to_name,
                 emitted_keys,
                 family_defs_out,
@@ -2965,7 +2909,7 @@ fn emit_family_definition_recursive(
         }
     }
 
-    let resolve_val = build_resolve_block(fam_name, bc_cat, family_map);
+    let resolve_val = json!({ "policy": ["library", "parametric", "baked"] });
 
     let mut fd = Map::new();
     fd.insert("key".to_string(), json!(def_key));
@@ -3039,63 +2983,6 @@ fn attach_bimcraft_params(
     }
 }
 
-fn build_resolve_block(
-    fam_name: &str,
-    bc_cat: &str,
-    family_map: Option<&FamilyMapFile>,
-) -> Value {
-    let matched_rule = family_map.and_then(|fm| {
-        fm.families
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(fam_name))
-            .map(|(_, r)| (fm, r))
-            .or_else(|| {
-                fm.categories
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(bc_cat))
-                    .map(|(_, r)| (fm, r))
-            })
-    });
-
-    if let Some((fm, rule)) = matched_rule {
-        let mut r = Map::new();
-        let policy: Vec<String> = if rule.policy.is_empty() {
-            vec![
-                "library".to_string(),
-                "parametric".to_string(),
-                "baked".to_string(),
-            ]
-        } else {
-            rule.policy.clone()
-        };
-        r.insert("policy".to_string(), json!(policy));
-        if let Some(mid) = &rule.map_id {
-            r.insert("map_id".to_string(), json!(mid));
-        }
-        if let Some(tf) = &rule.target_family {
-            r.insert("target_family".to_string(), json!(tf));
-        }
-        if let Some(tt) = &rule.target_type {
-            r.insert("target_type".to_string(), json!(tt));
-        }
-        if let Some(lp) = &rule.library_path {
-            let full = match &fm.library_root {
-                Some(root) if !Path::new(lp).is_absolute() => {
-                    Path::new(root).join(lp).display().to_string()
-                }
-                _ => lp.clone(),
-            };
-            r.insert("library_path".to_string(), json!(full));
-        }
-        if !rule.param_map.is_empty() {
-            r.insert("param_map".to_string(), json!(rule.param_map));
-        }
-        Value::Object(r)
-    } else {
-        json!({ "policy": ["library", "parametric", "baked"] })
-    }
-}
-
 /// Generate a starter `family_map.yaml` seeded from a studio `families.csv` index
 /// (`id,lib,rev,status,path,file,title,category,revit_ver,...`).
 fn run_init_map(
@@ -3130,8 +3017,7 @@ fn run_init_map(
             Some(inferred_root)
         },
         revit_version: Some(revit_ver.to_string()),
-        families: BTreeMap::new(),
-        categories: BTreeMap::new(),
+        ..Default::default()
     };
 
     let mut lines = raw.lines();
@@ -3186,7 +3072,7 @@ fn run_init_map(
                     param_map.insert("Width".to_string(), "Ширина".to_string());
                     param_map.insert("Height".to_string(), "Высота".to_string());
                 }
-                FamilyMapRule {
+                LegacyFamilyMapRule {
                     map_id: if id.is_empty() { None } else { Some(id.to_string()) },
                     target_family: Some(title.to_string()),
                     target_type: None,
@@ -3197,6 +3083,7 @@ fn run_init_map(
                         "baked".to_string(),
                     ],
                     param_map,
+                    ..Default::default()
                 }
             });
         }

@@ -1,0 +1,58 @@
+# Studio-neutral family mapping profile (bimmux family-map v1.0)
+#
+# Cascade discovery order (highest priority wins):
+#   1. Explicit --map <file.yaml>
+#   2. Project file: <project>/.bimmux/family-map.yaml
+#   3. Department standard: %BIMMUX_FAMILY_MAP% or %LOCALAPPDATA%\bimmux\presets\default.family-map.yaml
+#   4. Unmatched families automatically compile via Tier-2 parametric .rfa / .gsm compiler
+#
+# Seed from your own live Revit template or folder of .rfa files:
+#   bimmux map init --target 2026 --out .bimmux/family-map.yaml
+#   bimmux map init --dir "D:\Studio\BIM_Library\2026" --out .bimmux/family-map.yaml
+
+map_version: "1.0"
+name: "Generic Studio Standard"
+target_platform: "revit"
+library_root: "%STUDIO_BIM_LIBRARY%"
+default_policy: ["library", "parametric", "baked"]
+
+rules:
+  - id: "door.double.wide"
+    priority: 20
+    match:
+      category: "OST_Doors"
+      params:
+        Width: { min: 1300 }
+    target_family: "Door_Double_Flush"
+    library_path: "Doors/Door_Double_Flush.rfa"
+    type_policy: "duplicate_missing"
+    type_name_template: "{Width} x {Height}"
+    param_map:
+      Width: "Width"
+      Height: "Height"
+    computed_params:
+      "Rough Width": "Width + 40"
+      "Rough Height": "Height + 20"
+
+  - id: "door.single"
+    priority: 10
+    match:
+      category: "OST_Doors"
+      name_glob: "*Door*"
+    target_family: "Single Door"
+    type_policy: "duplicate_missing"
+    param_map:
+      Width: "Width"
+      Height: "Height"
+
+  - id: "window.casement"
+    priority: 10
+    match:
+      category: "OST_Windows"
+      name_glob: "*Window*"
+    target_family: "Casement Window"
+    type_policy: "duplicate_missing"
+    param_map:
+      Width: "Width"
+      Height: "Height"
+      "Sill Height": "Default Sill Height"

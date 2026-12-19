@@ -15,7 +15,7 @@ irm https://raw.githubusercontent.com/mytischi/bimmux/main/install.ps1 | iex
 ```
 
 What gets installed (no administrator rights needed):
-- **`bimmux.exe`** (Rust CLI: Revit sync, `bimmux bimcraft`, `bimmux clash`, `bimmux pack-scene`, `bimmux export`, `bimmux update`) → `%LOCALAPPDATA%\bimmux\bin` (added to User `PATH`).
+- **`bimmux.exe`** (Rust CLI: Revit sync, `bimmux bimcraft`, `bimmux map`, `bimmux watch`, `bimmux clash`, `bimmux pack-scene`, `bimmux export`, `bimmux update`) → `%LOCALAPPDATA%\bimmux\bin` (added to User `PATH`).
 - **`Bimmux.RevitDaemon.dll`** + `.addin` manifest for detected **Revit 2024** (`net48`), **Revit 2025**, and **Revit 2026** (`net8.0-windows`).
 - **`bimmux_bridge.rb`** live Ruby bridge for detected **SketchUp 2021–2026**.
 - **Python adapters, filters, 3D viewer (`bimmux-view`) & MCP wrapper (`bimmux-mcp`)** when Python 3 is installed.
@@ -71,7 +71,7 @@ bimmux/
 ├── cli/                            # Rust CLI (bimmux.exe: sync, bimcraft, clash, pack-scene, bcf, export, guard, update)
 ├── revit-daemon/                   # Multi-target C# Revit add-in (Revit 2024 net48, 2025, 2026 net8.0-windows)
 ├── adapters/
-│   ├── bimcraft/                   # BIMCraft PyAddin (`Sync to Revit (bimmux).py`)
+│   ├── bimcraft/                   # BIMCraft PyAddins (`Sync to Revit`, `Pull from Revit`)
 │   ├── rhino/                      # Headless rhino3dm + live Rhino 8/9 via rhinocode.exe
 │   ├── py/                         # Python / CadQuery / build123d / trimesh SDK (bimmux_py)
 │   ├── blender/                    # Headless Blender 4.x/5.x roundtrip adapter
@@ -99,11 +99,21 @@ bimmux --target 2026 --doc MyModel plan model.ir.json --fallback-types
 bimmux --target 2026 --doc MyModel apply model.ir.json --fallback-types --prune
 ```
 
-### 2. BIMCraft ↔ Revit Parametric Families & Round-Trip
+### 2. BIMCraft ↔ Revit Parametric Families, Studio Mapping & Live Watch
 ```powershell
-# Convert .bimc -> Scene/BIM IR v0.3 and apply native parametric families to Revit
+# Generate a company-agnostic family mapping profile from your Revit template or .rfa/.gsm library
+bimmux map init --target 2026 --out .bimmux/family-map.yaml
+bimmux map init --dir D:\Studio\RevitFamilies --out .bimmux/family-map.yaml
+
+# Audit coverage against live Revit (checks loaded families, parameters & type_policy)
+bimmux map check house.bimc --target 2026 --strict
+
+# Convert .bimc -> Scene/BIM IR v0.3 (auto-applies .bimmux/family-map.yaml cascade) and apply to Revit
 bimmux bimcraft read house.bimc -o house.ir.json
 bimmux --target 2026 --doc MyModel apply house.ir.json --fallback-types
+
+# Live watch: save in BIMCraft -> auto-sync Revit + update bimmux-view in lockstep
+bimmux watch house.bimc --apply --target 2026 --emit-ir live.ir.json --fallback-types
 
 # Pull back from Revit into a BIMCraft .bimc project preserving sync_key & UniqueId
 bimmux --target 2026 --doc MyModel pull --origin internal -o pulled.ir.json

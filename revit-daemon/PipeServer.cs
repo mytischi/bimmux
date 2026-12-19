@@ -490,6 +490,73 @@ namespace Bimmux.RevitDaemon
                     });
                 }
 
+                // Group loadable families with types & representative type/instance parameters (including Shared Parameter GUIDs)
+                // so `bimmux map init` and `bimmux map check` can inspect any BIM department's Revit template or project.
+                var repInstanceByFamilyId = new Dictionary<long, FamilyInstance>();
+                foreach (FamilyInstance fi in new FilteredElementCollector(doc).OfClass(typeof(FamilyInstance)))
+                {
+                    var fId = fi.Symbol?.Family?.Id?.Value ?? 0;
+                    if (fId != 0 && !repInstanceByFamilyId.ContainsKey(fId))
+                        repInstanceByFamilyId[fId] = fi;
+                }
+
+                var families = new List<object>();
+                foreach (Family fam in new FilteredElementCollector(doc).OfClass(typeof(Family)))
+                {
+                    if (families.Count >= limit) break;
+                    if (fam == null || !fam.IsValidObject || fam.IsInPlace) continue;
+
+                    var symIds = fam.GetFamilySymbolIds();
+                    if (symIds == null || symIds.Count == 0) continue;
+
+                    var typeNames = new List<string>();
+                    FamilySymbol repSym = null;
+                    foreach (var sid in symIds)
+                    {
+                        if (doc.GetElement(sid) is FamilySymbol fs && fs.IsValidObject)
+                        {
+                            if (repSym == null) repSym = fs;
+                            if (typeNames.Count < 64 && !string.IsNullOrWhiteSpace(fs.Name))
+                                typeNames.Add(fs.Name);
+                        }
+                    }
+                    if (repSym == null) continue;
+
+                    string bicName = string.Empty;
+                    if (fam.FamilyCategory != null)
+                    {
+                        var bic = (BuiltInCategory)fam.FamilyCategory.Id.Value;
+                        if (Enum.IsDefined(typeof(BuiltInCategory), bic))
+                            bicName = bic.ToString();
+                    }
+
+                    bool isShared = false;
+                    try
+                    {
+                        var sp = fam.get_Parameter(BuiltInParameter.FAMILY_SHARED);
+                        isShared = sp != null && sp.AsInteger() == 1;
+                    }
+                    catch { }
+
+                    var typeParams = ExtractCatalogParameters(repSym.Parameters);
+                    var instParams = repInstanceByFamilyId.TryGetValue(fam.Id.Value, out var repInst)
+                        ? ExtractCatalogParameters(repInst.Parameters)
+                        : new List<object>();
+
+                    families.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["id"] = fam.Id.Value,
+                        ["name"] = fam.Name ?? string.Empty,
+                        ["category"] = fam.FamilyCategory?.Name ?? string.Empty,
+                        ["built_in_category"] = bicName,
+                        ["placement_type"] = fam.FamilyPlacementType.ToString(),
+                        ["is_shared"] = isShared,
+                        ["types"] = typeNames,
+                        ["type_params"] = typeParams,
+                        ["instance_params"] = instParams
+                    });
+                }
+
                 Dictionary<string, object> basePoint = null;
                 if (!doc.IsFamilyDocument)
                 {
@@ -517,7 +584,9 @@ namespace Bimmux.RevitDaemon
                     ["floor_types_count"] = floorTypes.Count,
                     ["floor_types"] = floorTypes,
                     ["family_symbols_count"] = familySymbols.Count,
-                    ["family_symbols"] = familySymbols
+                    ["family_symbols"] = familySymbols,
+                    ["families_count"] = families.Count,
+                    ["families"] = families
                 };
             }, timeoutMs: timeoutMs, suppressDialogs: false).ConfigureAwait(false);
 
@@ -525,6 +594,52 @@ namespace Bimmux.RevitDaemon
                 return OkResponse(reqId, outcome.Result, outcome.Warnings, sw);
 
             return ErrorResponse(reqId, outcome, sw);
+        }
+
+        private static List<object> ExtractCatalogParameters(ParameterSet paramSet)
+        {
+            var result = new List<object>();
+            if (paramSet == null)
+                return result;
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var ordered = new List<Dictionary<string, object>>();
+            foreach (Parameter p in paramSet)
+            {
+                if (p == null || p.Definition == null)
+                    continue;
+                string name = p.Definition.Name;
+                if (string.IsNullOrWhiteSpace(name))
+                    continue;
+                string guidStr = string.Empty;
+                if (p.IsShared)
+                {
+                    try { guidStr = p.GUID.ToString(); } catch { }
+                }
+                string dedupeKey = name + "|" + guidStr;
+                if (!seen.Add(dedupeKey))
+                    continue;
+
+                var entry = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["name"] = name,
+                    ["storage"] = p.StorageType.ToString(),
+                    ["is_shared"] = p.IsShared,
+                    ["read_only"] = p.IsReadOnly
+                };
+                if (!string.IsNullOrEmpty(guidStr))
+                    entry["guid"] = guidStr;
+                ordered.Add(entry);
+            }
+
+            ordered.Sort((a, b) => string.Compare(
+                Convert.ToString(a["name"]),
+                Convert.ToString(b["name"]),
+                StringComparison.OrdinalIgnoreCase));
+
+            foreach (var item in ordered)
+                result.Add(item);
+            return result;
         }
 
         private async Task<Dictionary<string, object>> HandlePullAsync(

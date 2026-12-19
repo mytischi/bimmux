@@ -6,7 +6,7 @@ use crate::cmd_misc::load_guards_config;
 use crate::errors::{
     CliError, EXIT_INTERNAL, EXIT_OK, EXIT_PARTIAL, EXIT_UNREACHABLE, EXIT_VALIDATION_OR_DIFF,
 };
-use crate::{ir, paths, pipe, update};
+use crate::{family_map, ir, paths, pipe, update};
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -286,15 +286,29 @@ pub fn run_pull(cli: &Cli, p: &PullArgs) -> Result<u8, CliError> {
     Ok(EXIT_OK)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_plan(
     cli: &Cli,
     input: Option<&Path>,
     prune: bool,
     fallback_types: bool,
     detailed_exitcode: bool,
+    maps: &[PathBuf],
+    no_auto_map: bool,
     json_mode: bool,
 ) -> Result<u8, CliError> {
-    let loaded = ir::load_ir(input)?;
+    let mut loaded = ir::load_ir(input)?;
+    let hint_dir = if loaded.base_dir.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(&loaded.base_dir))
+    };
+    let resolved_map =
+        family_map::resolve_family_map_cascade(maps, hint_dir.as_deref(), no_auto_map)?;
+    if !resolved_map.is_empty() && loaded.doc.get("family_definitions").is_some() {
+        family_map::apply_family_map_to_ir(&mut loaded.doc, &resolved_map);
+        ir::validate_and_enrich_ir(&mut loaded.doc)?;
+    }
     let target = pipe::resolve_target(cli.target.as_deref())?;
     let mut base_params = Map::new();
     base_params.insert("prune".into(), Value::Bool(prune));
@@ -338,9 +352,22 @@ pub fn run_apply(
     no_annotations: bool,
     colors: bool,
     strict: bool,
+    maps: &[PathBuf],
+    no_auto_map: bool,
     json_mode: bool,
 ) -> Result<u8, CliError> {
-    let loaded = ir::load_ir(input)?;
+    let mut loaded = ir::load_ir(input)?;
+    let hint_dir = if loaded.base_dir.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(&loaded.base_dir))
+    };
+    let resolved_map =
+        family_map::resolve_family_map_cascade(maps, hint_dir.as_deref(), no_auto_map)?;
+    if !resolved_map.is_empty() && loaded.doc.get("family_definitions").is_some() {
+        family_map::apply_family_map_to_ir(&mut loaded.doc, &resolved_map);
+        ir::validate_and_enrich_ir(&mut loaded.doc)?;
+    }
     let target = pipe::resolve_target(cli.target.as_deref())?;
     let mut base_params = Map::new();
     base_params.insert("prune".into(), Value::Bool(prune));

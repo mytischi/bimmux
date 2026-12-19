@@ -16,8 +16,10 @@ SCHEMA_V02_PATH = ROOT / "schema" / "scene-ir.v0.2.json"
 SCHEMA_V03_PATH = ROOT / "schema" / "scene-ir.v0.3.json"
 GEOMETRY_DEFAULTS_PATH = ROOT / "schema" / "geometry-defaults.json"
 EXPORT_PRESET_SCHEMA_PATH = ROOT / "schema" / "export-preset.v0.1.json"
+FAMILY_MAP_SCHEMA_PATH = ROOT / "schema" / "family-map.v1.json"
 EXAMPLES_DIR = ROOT / "schema" / "examples"
 ROOT_EXAMPLES_DIR = ROOT / "examples"
+BIMCRAFT_ADAPTER_DIR = ROOT / "adapters" / "bimcraft"
 
 EXCLUDED_HASH_KEYS = {"revit", "layer", "extensions", "annotations", "content_hash"}
 EXCLUDED_GEOM_HASH_KEYS = EXCLUDED_HASH_KEYS | {"parameters"}
@@ -153,12 +155,14 @@ def main() -> int:
     schema_v02 = json.loads(SCHEMA_V02_PATH.read_text(encoding="utf-8"))
     schema_v03 = json.loads(SCHEMA_V03_PATH.read_text(encoding="utf-8"))
     export_preset_schema = json.loads(EXPORT_PRESET_SCHEMA_PATH.read_text(encoding="utf-8"))
+    family_map_schema = json.loads(FAMILY_MAP_SCHEMA_PATH.read_text(encoding="utf-8"))
     geom_defaults = json.loads(GEOMETRY_DEFAULTS_PATH.read_text(encoding="utf-8"))
 
     print(f"Loaded schema: {SCHEMA_PATH.name} ($id={schema_v01.get('$id')})")
     print(f"Loaded schema: {SCHEMA_V02_PATH.name} ($id={schema_v02.get('$id')})")
     print(f"Loaded schema: {SCHEMA_V03_PATH.name} ($id={schema_v03.get('$id')})")
     print(f"Loaded schema: {EXPORT_PRESET_SCHEMA_PATH.name} ($id={export_preset_schema.get('$id')})")
+    print(f"Loaded schema: {FAMILY_MAP_SCHEMA_PATH.name} ($id={family_map_schema.get('$id')})")
 
     # Verify geometry-defaults.json structure & required keys
     required_geom_keys = (
@@ -197,15 +201,18 @@ def main() -> int:
         validator_cls.check_schema(schema_v02)
         validator_cls.check_schema(schema_v03)
         validator_cls.check_schema(export_preset_schema)
+        validator_cls.check_schema(family_map_schema)
         validator_v01 = validator_cls(schema_v01)
         validator_v02 = validator_cls(schema_v02)
         validator_v03 = validator_cls(schema_v03)
+        validator_family_map = validator_cls(family_map_schema)
         has_jsonschema = True
-        print("Using jsonschema Draft202012Validator (v0.1, v0.2, v0.3, export-preset.v0.1)")
+        print("Using jsonschema Draft202012Validator (v0.1, v0.2, v0.3, export-preset.v0.1, family-map.v1)")
     except ImportError:
         validator_v01 = None
         validator_v02 = None
         validator_v03 = None
+        validator_family_map = None
         has_jsonschema = False
         print("WARN: 'jsonschema' package not installed; running built-in structural validation")
 
@@ -257,6 +264,35 @@ def main() -> int:
 
         checked_schemas = "v0.1+v0.2+v0.3" if ver == "0.1" else ("v0.2+v0.3" if ver == "0.2" else "v0.3")
         print(f"OK   [{rel_label}] ({checked_schemas}) {len(doc['elements'])} elements, unique sync_keys verified")
+
+    # Validate family-map YAML examples against schema/family-map.v1.json
+    family_map_examples: list[Path] = sorted(EXAMPLES_DIR.glob("family-map*.yaml"))
+    legacy_map_example = BIMCRAFT_ADAPTER_DIR / "family_map.example.yaml"
+    if legacy_map_example.is_file():
+        family_map_examples.append(legacy_map_example)
+
+    if family_map_examples:
+        try:
+            import yaml  # type: ignore
+        except ImportError:
+            yaml = None
+            print("WARN: 'PyYAML' not installed; skipping family-map YAML example validation")
+
+        if yaml is not None:
+            for fm_path in family_map_examples:
+                rel_label = str(fm_path.relative_to(ROOT)).replace("\\", "/")
+                fm_doc = yaml.safe_load(fm_path.read_text(encoding="utf-8"))
+                if not isinstance(fm_doc, dict):
+                    print(f"FAIL [{rel_label}] root must be a YAML mapping", file=sys.stderr)
+                    errors += 1
+                    continue
+                if validator_family_map is not None:
+                    errs_fm = sorted(validator_family_map.iter_errors(fm_doc), key=lambda e: list(e.path))
+                    for err in errs_fm:
+                        print(f"FAIL [{rel_label} @ family-map.v1] {list(err.path)}: {err.message}", file=sys.stderr)
+                        errors += 1
+                rules_count = len(fm_doc.get("rules", [])) + len(fm_doc.get("families", {})) + len(fm_doc.get("categories", {}))
+                print(f"OK   [{rel_label}] (family-map.v1) map_version={fm_doc.get('map_version', '0.1')} rules={rules_count}")
 
     if errors:
         print(f"\nValidation FAILED ({errors} errors)", file=sys.stderr)

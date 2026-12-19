@@ -1,12 +1,15 @@
-# Studio Tier 1 Family Mapping for `bimmux bimcraft read --map family_map.yaml`
+# Legacy v0.1 Studio Tier 1 Family Mapping (still 100% supported by bimmux).
 #
-# Generate a starter map automatically from your Revit family library CSV:
-#   bimmux bimcraft init-map --csv D:\02_BIM\Revit\Families\_index\families.csv --out family_map.yaml --revit-ver 2026
+# For the recommended company-agnostic v1.0 profile format (with glob/range matchers,
+# `extends:` cascade, `computed_params`, `value_map`, `type_policy`, and Archicad support), see:
+#   - schema/examples/family-map.generic.example.yaml
+#   - schema/examples/family-map.adsk.example.yaml
 #
-# Resolution order per BIMCraft family:
-#   1. Exact match in `families:` (case-insensitive)
-#   2. Category fallback in `categories:` (door, window, furniture, plumbing, lighting, outlet, equipment)
-#   3. Policy cascade: ["library", "baked"] -> Tier 1 ADSK/studio .rfa (if loaded/found) -> Tier 3 parameterized .rfa
+# Generate a starter v1.0 map directly from your live Revit template or family folder:
+#   bimmux map init --target 2026 --out .bimmux/family-map.yaml
+#   bimmux map init --dir D:\Studio\RevitFamilies --out .bimmux/family-map.yaml
+# Or from a CSV index:
+#   bimmux map init --csv D:\Studio\Families\_index\families.csv --out .bimmux/family-map.yaml --revit-ver 2026
 
 map_version: "0.1"
 library_root: "D:\\02_BIM\\Revit\\Families"

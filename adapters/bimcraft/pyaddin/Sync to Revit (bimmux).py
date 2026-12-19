@@ -44,8 +44,22 @@ def _resolve_active_bimc() -> tuple[Path, bool]:
     )
 
 
+def _discover_project_map(bimc_path: Path) -> str:
+    """Auto-discover .bimmux/family-map.yaml walking up from the active .bimc directory."""
+    cur = bimc_path.parent
+    for _ in range(4):
+        for name in ("family-map.yaml", "family_map.yaml", "family-map.yml"):
+            cand = cur / ".bimmux" / name
+            if cand.is_file():
+                return str(cand)
+        if (cur / ".git").exists() or cur.parent == cur:
+            break
+        cur = cur.parent
+    return ""
+
+
 def main(
-    mode: Literal["plan", "apply", "clash", "view"] = "plan",
+    mode: Literal["plan", "apply", "map_check", "clash", "view"] = "plan",
     target: Literal["2026", "2025", "2024"] = "2026",
     doc: str = "",
     family_map: str = "",
@@ -56,10 +70,11 @@ def main(
 ):
     """Push or inspect the current BIMCraft project via bimmux.
 
-    mode: plan (dry-run diff), apply (sync into live Revit), clash (Rust clash check), or view (WebGPU viewer)
+    mode: plan (dry-run diff), apply (sync into live Revit), map_check (audit studio family map against live Revit),
+          clash (Rust clash check), or view (WebGPU viewer)
     target: Revit year (2026, 2025, 2024)
     doc: Optional Revit document title substring guard (--doc)
-    family_map: Optional path to Tier 1 studio family_map.yaml
+    family_map: Optional path to family-map.v1.yaml (auto-discovers .bimmux/family-map.yaml & %BIMMUX_FAMILY_MAP% when empty)
     only_selected: Export only currently selected BIMCraft elements
     fallback_types: Allow Revit fallback types when an exact type name is missing
     prune: Remove previously synced elements deleted in BIMCraft (apply mode only)
@@ -69,11 +84,33 @@ def main(
     bimc_path, is_temp = _resolve_active_bimc()
     work_dir = Path(tempfile.mkdtemp(prefix="bimmux_ir_"))
     ir_path = work_dir / "model.ir.json"
+    effective_map = family_map.strip() or ("" if is_temp else _discover_project_map(bimc_path))
 
     try:
+        if mode == "map_check":
+            check_cmd = [bimmux_exe, "map", "check", str(bimc_path), "--target", target, "--json"]
+            if doc.strip():
+                check_cmd.extend(["--doc", doc.strip()])
+            if effective_map:
+                check_cmd.extend(["--map", effective_map])
+            r_chk = subprocess.run(
+                check_cmd, capture_output=True, text=True, encoding="utf-8", timeout=max(30, timeout_sec)
+            )
+            raw_out = (r_chk.stdout or "").strip()
+            if not raw_out:
+                return f"bimmux map check failed ({r_chk.returncode}): {(r_chk.stderr or '').strip()}"
+            report = json.loads(raw_out)
+            summary = report.get("summary") or {}
+            tiers = summary.get("tiers") or {}
+            tiers_txt = ", ".join(f"{k}={v}" for k, v in tiers.items()) if tiers else "none"
+            return (
+                f"Family map check: {summary.get('matched_rules', 0)}/{summary.get('total_families', 0)} matched, "
+                f"{summary.get('issues', 0)} issue(s) [{tiers_txt}]."
+            )
+
         read_cmd = [bimmux_exe, "bimcraft", "read", str(bimc_path), "--out", str(ir_path), "--json"]
-        if family_map.strip():
-            read_cmd.extend(["--map", family_map.strip()])
+        if effective_map:
+            read_cmd.extend(["--map", effective_map])
         if only_selected:
             sel = bc.selection()
             if not sel:

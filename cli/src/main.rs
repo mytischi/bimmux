@@ -7,6 +7,7 @@ mod cmd_misc;
 mod cmd_sync;
 mod errors;
 mod export;
+mod family_map;
 mod ir;
 mod launch;
 mod logs;
@@ -68,12 +69,16 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             prune,
             fallback_types,
             detailed_exitcode,
+            maps,
+            no_auto_map,
         } => cmd_sync::run_plan(
             cli,
             input.as_deref(),
             *prune,
             *fallback_types,
             *detailed_exitcode,
+            maps,
+            *no_auto_map,
             json_mode,
         ),
         Commands::Apply {
@@ -83,6 +88,8 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             no_annotations,
             colors,
             strict,
+            maps,
+            no_auto_map,
         } => cmd_sync::run_apply(
             cli,
             input.as_deref(),
@@ -91,6 +98,8 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             *no_annotations,
             *colors,
             *strict,
+            maps,
+            *no_auto_map,
             json_mode,
         ),
         Commands::Capture(c) => cmd_sync::run_capture(cli, c, json_mode),
@@ -98,6 +107,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
         Commands::Clash(c) => cmd_clash::run_clash(cli, c, json_mode),
         Commands::PackScene(p) => pack_scene::run_pack_scene(p, json_mode),
         Commands::Bimcraft(b) => bimcraft::run_bimcraft(b, json_mode),
+        Commands::Map(m) => family_map::run_map(cli, m, json_mode),
         Commands::Logs {
             tail,
             errors,
@@ -121,6 +131,10 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             prune,
             fallback_types,
             interval_ms,
+            maps,
+            no_auto_map,
+            emit_ir,
+            once,
         } => cmd_misc::run_watch(
             cli,
             path,
@@ -129,6 +143,10 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             *prune,
             *fallback_types,
             *interval_ms,
+            maps,
+            *no_auto_map,
+            emit_ir.as_deref(),
+            *once,
         ),
         Commands::Update(update_args) => cmd_misc::run_update(update_args, json_mode),
     }

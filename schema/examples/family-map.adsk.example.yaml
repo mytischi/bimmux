@@ -1,0 +1,57 @@
+# Example BIM department profile using ADSK / Russian naming conventions (bimmux family-map v1.0)
+# Adapt parameter names, library_root, and type_name_template to your own department standard.
+
+map_version: "1.0"
+name: "ADSK RU Department Example"
+target_platform: "revit"
+revit_version: "2026"
+library_root: "%BIMMUX_ADSK_LIBRARY%"
+default_policy: ["library", "parametric", "baked"]
+
+rules:
+  - id: "adsk.door.double"
+    priority: 25
+    match:
+      category: "OST_Doors"
+      params:
+        Width: { min: 1200 }
+    target_family: "ADSK_Дверь_Двупольная"
+    library_path: "Двери/ADSK_Дверь_Двупольная.rfa"
+    type_policy: "duplicate_missing"
+    type_name_template: "ДГ {Width}x{Height}"
+    param_map:
+      Width: "ADSK_Размер_Ширина"
+      Height: "ADSK_Размер_Высота"
+      "Frame Width": "Ширина коробки"
+    computed_params:
+      "ADSK_Проем_Ширина": "Width + 40"
+      "ADSK_Проем_Высота": "Height + 20"
+
+  - id: "adsk.door.single"
+    priority: 15
+    match:
+      category: "OST_Doors"
+    target_family: "ADSK_Дверь_Однопольная"
+    library_path: "Двери/ADSK_Дверь_Однопольная.rfa"
+    type_policy: "duplicate_missing"
+    type_name_template: "ДГ {Width}x{Height}"
+    param_map:
+      Width: "ADSK_Размер_Ширина"
+      Height: "ADSK_Размер_Высота"
+    value_map:
+      "Door Material":
+        "*Oak*": "Дерево_Дуб"
+        "*Wood*": "Дерево_Шпон"
+
+  - id: "adsk.window"
+    priority: 10
+    match:
+      category: "OST_Windows"
+    target_family: "ADSK_Окно_ПоворотноОткидное"
+    library_path: "Окна/ADSK_Окно_ПоворотноОткидное.rfa"
+    type_policy: "sync_params"
+    type_name_template: "ОК {Width}x{Height}"
+    param_map:
+      Width: "ADSK_Размер_Ширина"
+      Height: "ADSK_Размер_Высота"
+      "Sill Height": "Высота нижнего бруса"

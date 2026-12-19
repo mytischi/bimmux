@@ -2423,6 +2423,19 @@
             "target_type": {
               "type": "string"
             },
+            "type_policy": {
+              "type": "string",
+              "enum": [
+                "match_only",
+                "duplicate_missing",
+                "sync_params"
+              ],
+              "default": "duplicate_missing",
+              "description": "How Revit resolves library family types: match_only (never duplicate), duplicate_missing (default), or sync_params (also update mapped type parameters on existing types)."
+            },
+            "type_name_template": {
+              "type": "string"
+            },
             "param_map": {
               "type": "object",
               "additionalProperties": {

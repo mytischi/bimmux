@@ -985,6 +985,31 @@ namespace Bimmux.RevitDaemon
             return trimmed;
         }
 
+        /// <summary>
+        /// Pure-managed decision table for Tier 1 library <c>resolve.type_policy</c>:
+        /// <list type="bullet">
+        /// <item><c>match_only</c>: never duplicate missing types and never overwrite existing type parameters.</item>
+        /// <item><c>duplicate_missing</c> (default): duplicate missing types and populate params; only update existing types if <paramref name="overwriteTypeParams"/> is true.</item>
+        /// <item><c>sync_params</c>: duplicate missing types and always sync mapped parameters on both new and existing types.</item>
+        /// </list>
+        /// </summary>
+        internal static (bool shouldDuplicate, bool shouldWriteParams) ResolveLibraryTypePolicy(
+            string typePolicy,
+            bool typeExists,
+            bool overwriteTypeParams)
+        {
+            string norm = (typePolicy ?? "duplicate_missing").Trim().ToLowerInvariant();
+            switch (norm)
+            {
+                case "match_only":
+                    return (false, false);
+                case "sync_params":
+                    return (!typeExists, true);
+                default:
+                    return (!typeExists, !typeExists || overwriteTypeParams);
+            }
+        }
+
         private static void EnsureLibraryFamilyTypesAndRegister(
             BimBuildContext b,
             string defKey,
@@ -1001,6 +1026,7 @@ namespace Bimmux.RevitDaemon
                 return;
 
             string defaultTargetType = JsonCodec.GetString(resolve, "target_type");
+            string typePolicy = JsonCodec.GetString(resolve, "type_policy", "duplicate_missing");
             FamilySymbol baseSym = !string.IsNullOrWhiteSpace(defaultTargetType)
                 ? (symbols.FirstOrDefault(s => string.Equals(s.Name, defaultTargetType.Trim(), StringComparison.OrdinalIgnoreCase)) ?? symbols[0])
                 : symbols[0];
@@ -1022,33 +1048,50 @@ namespace Bimmux.RevitDaemon
                     continue;
 
                 var sym = symbols.FirstOrDefault(s => string.Equals(s.Name, typeName, StringComparison.OrdinalIgnoreCase));
+                bool typeExists = sym != null;
+                var (shouldDuplicate, shouldWriteParams) = ResolveLibraryTypePolicy(typePolicy, typeExists, overwriteTypeParams);
                 bool duplicated = false;
-                if (sym == null)
+
+                if (!typeExists)
                 {
-                    try
+                    if (shouldDuplicate)
                     {
-                        sym = baseSym.Duplicate(typeName) as FamilySymbol;
-                        if (sym != null)
+                        try
                         {
-                            symbols.Add(sym);
-                            b.FamilySymbols.Add(sym);
-                            duplicated = true;
+                            sym = baseSym.Duplicate(typeName) as FamilySymbol;
+                            if (sym != null)
+                            {
+                                symbols.Add(sym);
+                                b.FamilySymbols.Add(sym);
+                                duplicated = true;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["source"] = "tier1_library",
+                                ["severity"] = "warning",
+                                ["sync_key"] = defKey,
+                                ["message"] = $"Failed duplicating library type '{family.Name}:{typeName}': {ex.Message}"
+                            });
+                            sym = baseSym;
                         }
                     }
-                    catch (Exception ex)
+                    else
                     {
                         b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                         {
                             ["source"] = "tier1_library",
                             ["severity"] = "warning",
                             ["sync_key"] = defKey,
-                            ["message"] = $"Failed duplicating library type '{family.Name}:{typeName}': {ex.Message}"
+                            ["message"] = $"type_policy={typePolicy}: type '{typeName}' not found on library family '{family.Name}', using '{baseSym.Name}' without duplication."
                         });
                         sym = baseSym;
                     }
                 }
 
-                if (sym != null && (duplicated || overwriteTypeParams))
+                if (sym != null && (duplicated || (typeExists && shouldWriteParams)))
                 {
                     var vals = JsonCodec.GetObject(tDef, "values");
                     if (vals != null)

@@ -1,0 +1,155 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://archplusplus.com/schemas/bimmux/family-map.v1.json",
+  "title": "bimmux Studio Family Mapping Profile (v1.0)",
+  "description": "Company-agnostic declarative mapping profile linking Scene/BIM IR v0.3 family definitions to Revit (.rfa) or Archicad (.gsm) department libraries with parameter remapping, value translation, computed formulas, and cascade inheritance.",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "map_version": {
+      "type": "string",
+      "enum": ["0.1", "1.0"],
+      "default": "1.0"
+    },
+    "name": { "type": "string" },
+    "description": { "type": "string" },
+    "target_platform": {
+      "type": "string",
+      "enum": ["revit", "archicad", "any"],
+      "default": "revit"
+    },
+    "revit_version": { "type": "string" },
+    "library_root": {
+      "type": "string",
+      "description": "Base folder or UNC path for relative library_path entries. Supports %ENV_VAR% expansion."
+    },
+    "extends": {
+      "type": "array",
+      "description": "Parent profile path(s) inherited before this profile's rules (e.g. company standard extended by project map).",
+      "items": { "type": "string" }
+    },
+    "default_policy": {
+      "type": "array",
+      "items": { "type": "string", "enum": ["library", "parametric", "baked"] }
+    },
+    "rules": {
+      "type": "array",
+      "description": "Ordered declarative mapping rules. Highest priority (then earliest order) match wins.",
+      "items": { "$ref": "#/$defs/mapping_rule" }
+    },
+    "families": {
+      "type": "object",
+      "description": "Legacy v0.1 exact-name mapping dictionary (case-insensitive).",
+      "additionalProperties": { "$ref": "#/$defs/legacy_rule" }
+    },
+    "categories": {
+      "type": "object",
+      "description": "Legacy v0.1 category fallback mapping dictionary.",
+      "additionalProperties": { "$ref": "#/$defs/legacy_rule" }
+    }
+  },
+  "$defs": {
+    "param_range": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "min": { "type": "number" },
+        "max": { "type": "number" },
+        "eq": { "type": ["number", "string", "boolean"] }
+      }
+    },
+    "matcher": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "category": { "type": "string" },
+        "categories": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "name": { "type": "string" },
+        "name_glob": { "type": "string" },
+        "name_contains": { "type": "string" },
+        "hosting": { "type": "string" },
+        "ifc_class": { "type": "string" },
+        "mssk": { "type": "string" },
+        "params": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/param_range" }
+        }
+      }
+    },
+    "mapping_rule": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["match"],
+      "properties": {
+        "id": { "type": "string" },
+        "priority": { "type": "integer", "default": 0 },
+        "match": { "$ref": "#/$defs/matcher" },
+        "target_family": { "type": "string" },
+        "target_type": { "type": "string" },
+        "library_path": { "type": "string" },
+        "policy": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["library", "parametric", "baked"] }
+        },
+        "type_policy": {
+          "type": "string",
+          "enum": ["match_only", "duplicate_missing", "sync_params"],
+          "default": "duplicate_missing"
+        },
+        "type_name_template": { "type": "string" },
+        "param_map": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "computed_params": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "value_map": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          }
+        }
+      }
+    },
+    "legacy_rule": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "map_id": { "type": "string" },
+        "target_family": { "type": "string" },
+        "target_type": { "type": "string" },
+        "library_path": { "type": "string" },
+        "policy": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["library", "parametric", "baked"] }
+        },
+        "type_policy": {
+          "type": "string",
+          "enum": ["match_only", "duplicate_missing", "sync_params"]
+        },
+        "type_name_template": { "type": "string" },
+        "param_map": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "computed_params": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "value_map": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          }
+        }
+      }
+    }
+  }
+}

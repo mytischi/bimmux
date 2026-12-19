@@ -141,5 +141,23 @@ namespace Bimmux.RevitDaemon.Tests
             };
             Assert.Equal("unresolved", BimBuilder.PlanFamilyResolutionTier(libraryOnlyDef, loadedInDoc: false, libraryFileExists: false, hasCachedRfa: true));
         }
+
+        [Fact]
+        public void BimBuilder_ResolveLibraryTypePolicy_EnforcesMatchOnlyDuplicateMissingAndSyncParams()
+        {
+            // match_only: never duplicate, never overwrite params
+            Assert.Equal((false, false), BimBuilder.ResolveLibraryTypePolicy("match_only", typeExists: false, overwriteTypeParams: true));
+            Assert.Equal((false, false), BimBuilder.ResolveLibraryTypePolicy("match_only", typeExists: true, overwriteTypeParams: true));
+
+            // duplicate_missing (default): duplicate when missing & write params; existing writes only when overwriteTypeParams=true
+            Assert.Equal((true, true), BimBuilder.ResolveLibraryTypePolicy("duplicate_missing", typeExists: false, overwriteTypeParams: false));
+            Assert.Equal((false, false), BimBuilder.ResolveLibraryTypePolicy("duplicate_missing", typeExists: true, overwriteTypeParams: false));
+            Assert.Equal((false, true), BimBuilder.ResolveLibraryTypePolicy("duplicate_missing", typeExists: true, overwriteTypeParams: true));
+            Assert.Equal((true, true), BimBuilder.ResolveLibraryTypePolicy(null, typeExists: false, overwriteTypeParams: false));
+
+            // sync_params: duplicate missing AND sync mapped params on existing types
+            Assert.Equal((true, true), BimBuilder.ResolveLibraryTypePolicy("sync_params", typeExists: false, overwriteTypeParams: false));
+            Assert.Equal((false, true), BimBuilder.ResolveLibraryTypePolicy("sync_params", typeExists: true, overwriteTypeParams: false));
+        }
     }
 }

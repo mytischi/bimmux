@@ -324,16 +324,21 @@ try {
         }
     }
 
-    # 5b. Auto-install BIMCraft PyAddin if BIMCraft profile is present
+    # 5b. Auto-install BIMCraft PyAddins if BIMCraft profile is present
     $bcAppData = Join-Path $env:APPDATA 'BIMCraft'
-    $bcSrcAddin = Join-Path $AppDir 'adapters\bimcraft\pyaddin\Sync to Revit (bimmux).py'
-    if ((Test-Path $bcAppData) -and (Test-Path $bcSrcAddin)) {
+    $bcSrcDir = Join-Path $AppDir 'adapters\bimcraft\pyaddin'
+    if ((Test-Path $bcAppData) -and (Test-Path $bcSrcDir)) {
         $bcScripts = Join-Path $bcAppData 'pyaddins\scripts'
         New-Item -ItemType Directory -Force -Path $bcScripts | Out-Null
-        Copy-Item -Force $bcSrcAddin (Join-Path $bcScripts 'Sync to Revit (bimmux).py')
+        foreach ($pyAddin in @('Sync to Revit (bimmux).py', 'Pull from Revit (bimmux).py')) {
+            $src = Join-Path $bcSrcDir $pyAddin
+            if (Test-Path $src) {
+                Copy-Item -Force $src (Join-Path $bcScripts $pyAddin)
+                Write-Host "      BIMCraft PyAddin -> $bcScripts\$pyAddin"
+            }
+        }
         $legacyBcAddin = Join-Path $bcScripts 'Sync to Revit (bimpipe).py'
         if (Test-Path $legacyBcAddin) { Remove-Item -Force $legacyBcAddin -ErrorAction SilentlyContinue }
-        Write-Host "      BIMCraft PyAddin -> $bcScripts\Sync to Revit (bimmux).py"
     }
 
     # 6. Install Python CLI shims & optional venv for adapters/filters/UI/MCP

@@ -5,7 +5,7 @@ use crate::cmd_sync::{
     check_rpc_ok, output_rpc, pipe_err, prepare_ir_rpc_params, print_apply_human, print_plan_human,
 };
 use crate::errors::{CliError, EXIT_INTERNAL, EXIT_OK};
-use crate::{export, ir, launch, logs, paths, pipe, update};
+use crate::{bimcraft, export, family_map, ir, launch, logs, paths, pipe, update};
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -246,6 +246,41 @@ pub fn run_export(cli: &Cli, e: &ExportArgs, json_mode: bool) -> Result<u8, CliE
     Ok(EXIT_OK)
 }
 
+fn is_bimc_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("bimc") || e.eq_ignore_ascii_case("bimcraft"))
+}
+
+fn wait_for_stable_file(path: &Path, initial: (u64, u64)) -> Option<(u64, u64)> {
+    let mut sig = initial;
+    for _ in 0..4 {
+        thread::sleep(Duration::from_millis(120));
+        match file_signature(path) {
+            Some(cur) if cur == sig => return Some(cur),
+            Some(cur) => sig = cur,
+            None => return None,
+        }
+    }
+    Some(sig)
+}
+
+fn write_ir_atomic(out_path: &Path, doc: &Value) -> Result<(), String> {
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    let payload = serde_json::to_string_pretty(doc).map_err(|e| e.to_string())?;
+    let tmp_path = out_path.with_extension("ir.tmp.json");
+    fs::write(&tmp_path, payload.as_bytes()).map_err(|e| e.to_string())?;
+    if fs::rename(&tmp_path, out_path).is_err() {
+        fs::write(out_path, payload.as_bytes()).map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(&tmp_path);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_watch(
     cli: &Cli,
@@ -255,28 +290,48 @@ pub fn run_watch(
     prune: bool,
     fallback_types: bool,
     interval_ms: u64,
+    maps: &[PathBuf],
+    no_auto_map: bool,
+    emit_ir: Option<&Path>,
+    once: bool,
 ) -> Result<u8, CliError> {
     if !path.exists() {
         return Err(CliError::validation(
             "WATCH_PATH_NOT_FOUND",
             format!("Watch path '{}' does not exist.", path.display()),
-            "Pass an existing .3dm, .py, .ir.json, or .blend file path.",
+            "Pass an existing .bimc, .ir.json, .3dm, .py, or .blend file path.",
             Some(json!({ "path": path.to_string_lossy() })),
         ));
     }
+    let is_bimc = cmd.is_none() && is_bimc_file(path);
     eprintln!(
-        "Watching '{}' (mode={}, interval={}ms). Press Ctrl+C to stop.",
+        "Watching '{}' (input={}, mode={}, interval={}ms{}).{}",
         path.display(),
+        if is_bimc {
+            "bimcraft"
+        } else if cmd.is_some() {
+            "cmd"
+        } else {
+            "ir"
+        },
         if apply { "apply" } else { "plan" },
-        interval_ms
+        interval_ms,
+        if once { ", once" } else { "" },
+        if once { "" } else { " Press Ctrl+C to stop." }
     );
     let mut last_sig: Option<(u64, u64)> = None;
     loop {
         let sig = file_signature(path);
-        if sig.is_some() && sig != last_sig {
-            last_sig = sig;
+        if let Some(cur_sig) = sig {
+            if Some(cur_sig) != last_sig {
+                let stable_sig = if last_sig.is_some() && !once {
+                    wait_for_stable_file(path, cur_sig)
+                } else {
+                    Some(cur_sig)
+                };
+                last_sig = stable_sig;
             eprintln!("[watch] Change detected -> running sync...");
-            let ir_res: Result<ir::LoadedIr, CliError> = match cmd {
+            let mut ir_res: Result<ir::LoadedIr, CliError> = match cmd {
                 Some(shell_cmd) => {
                     let out = Command::new("powershell")
                         .args(["-NoProfile", "-Command", shell_cmd])
@@ -316,9 +371,58 @@ pub fn run_watch(
                         Err(e) => Err(e),
                     }
                 }
+                None if is_bimc => {
+                    bimcraft::convert_bimc_file(path, None, "internal", None, false).and_then(
+                        |mut doc| {
+                            ir::validate_and_enrich_ir(&mut doc)?;
+                            Ok(ir::LoadedIr {
+                                doc,
+                                base_dir: path
+                                    .parent()
+                                    .map(|p| p.to_string_lossy().to_string())
+                                    .unwrap_or_default(),
+                            })
+                        },
+                    )
+                }
                 None => ir::load_ir(Some(path)),
             };
 
+            // Apply 3-layer family mapping cascade (re-read on each save so edits to .bimmux/family-map.yaml take effect live)
+            if let Ok(ref mut loaded) = ir_res {
+                match family_map::resolve_family_map_cascade(maps, path.parent(), no_auto_map) {
+                    Ok(resolved_map) => {
+                        if !resolved_map.is_empty()
+                            && loaded.doc.get("family_definitions").is_some()
+                        {
+                            let report =
+                                family_map::apply_family_map_to_ir(&mut loaded.doc, &resolved_map);
+                            if let Err(e) = ir::validate_and_enrich_ir(&mut loaded.doc) {
+                                ir_res = Err(e);
+                            } else {
+                                eprintln!(
+                                    "[watch] Family map applied ({}/{} matched from {})",
+                                    report.matched_families,
+                                    report.total_families,
+                                    resolved_map.sources.join(" -> ")
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        ir_res = Err(e);
+                    }
+                }
+            }
+
+            if let (Ok(ref loaded), Some(out_ir)) = (&ir_res, emit_ir) {
+                match write_ir_atomic(out_ir, &loaded.doc) {
+                    Ok(()) => eprintln!("[watch] Emitted IR -> {}", out_ir.display()),
+                    Err(e) => eprintln!("[watch] Failed emitting IR '{}': {}", out_ir.display(), e),
+                }
+            }
+
+            let mut once_err: Option<CliError> = None;
             match ir_res {
                 Ok(loaded) => match pipe::resolve_target(cli.target.as_deref()) {
                     Ok(target) => {
@@ -362,14 +466,21 @@ pub fn run_watch(
                                         if let Some(h) = &err.hint {
                                             eprintln!("  hint: {}", h);
                                         }
+                                        once_err = Some(err);
                                     }
-                                    Err(e) => eprintln!("[watch] Pipe error: {}", e),
+                                    Err(e) => {
+                                        eprintln!("[watch] Pipe error: {}", e);
+                                        once_err = Some(pipe_err(e));
+                                    }
                                 }
                             }
-                            Err(e) => eprintln!(
-                                "[watch] IR transport error [{}]: {}",
-                                e.code, e.message
-                            ),
+                            Err(e) => {
+                                eprintln!(
+                                    "[watch] IR transport error [{}]: {}",
+                                    e.code, e.message
+                                );
+                                once_err = Some(e);
+                            }
                         }
                     }
                     Err(e) => {
@@ -377,6 +488,7 @@ pub fn run_watch(
                         if let Some(h) = &e.hint {
                             eprintln!("  hint: {}", h);
                         }
+                        once_err = Some(e);
                     }
                 },
                 Err(e) => {
@@ -384,8 +496,20 @@ pub fn run_watch(
                     if let Some(h) = &e.hint {
                         eprintln!("  hint: {}", h);
                     }
+                    once_err = Some(e);
                 }
             }
+
+            if once {
+                if let Some(err) = once_err {
+                    return Err(err);
+                }
+                return Ok(EXIT_OK);
+            }
+            }
+        }
+        if once {
+            return Ok(EXIT_OK);
         }
         thread::sleep(Duration::from_millis(interval_ms));
     }
