@@ -4,8 +4,8 @@ $BinDir = Join-Path $env:USERPROFILE '.cargo\bin'
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 
 $Tools = @(
-    @{ Name = 'bimpipe-ui';   Script = (Join-Path $Dir 'bimpipe_ui.py') },
-    @{ Name = 'bimpipe-view'; Script = (Join-Path $Dir 'bimpipe_view.py') }
+    @{ Name = 'bimmux-ui';   Script = (Join-Path $Dir 'bimmux_ui.py') },
+    @{ Name = 'bimmux-view'; Script = (Join-Path $Dir 'bimmux_view.py') }
 )
 
 foreach ($t in $Tools) {
@@ -15,7 +15,7 @@ foreach ($t in $Tools) {
     Write-Host "Installed $($t.Name) CLI wrapper -> $WrapperPath"
 }
 
-& bimpipe-ui --help
-if (Test-Path (Join-Path $Dir 'bimpipe_view.py')) {
-    & bimpipe-view --help
+& bimmux-ui --help
+if (Test-Path (Join-Path $Dir 'bimmux_view.py')) {
+    & bimmux-view --help
 }

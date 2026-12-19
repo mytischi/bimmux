@@ -1,4 +1,4 @@
-//! Clap CLI argument definitions for `bimpipe`.
+//! Clap CLI argument definitions for `bimmux`.
 
 use crate::update;
 use clap::{Args, Parser, Subcommand};
@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
-    name = "bimpipe",
+    name = "bimmux",
     version,
     about = "Agent-first UNIX CLI bridge and composable pipeline between 3D software and Autodesk Revit."
 )]
@@ -35,7 +35,7 @@ pub enum Commands {
     /// Diagnose local Revit installations, add-in manifests, live daemons, and adapters
     Doctor,
 
-    /// Ensure Revit is running interactively with an initialized Bimpipe daemon
+    /// Ensure Revit is running interactively with an initialized Bimmux daemon
     Up {
         /// Revit year version (2024, 2025, or 2026)
         #[arg(long, default_value = "2026")]
@@ -65,7 +65,7 @@ pub enum Commands {
         strict_ui: bool,
     },
 
-    /// Manage read-only protection rules (%LOCALAPPDATA%\bimpipe\guards.json) for production Revit models
+    /// Manage read-only protection rules (%LOCALAPPDATA%\bimmux\guards.json) for production Revit models
     Guard {
         #[command(subcommand)]
         action: GuardAction,
@@ -136,7 +136,7 @@ pub enum Commands {
     /// Compile Scene/BIM IR v0.1/v0.2 into zero-copy BPV1 binary meshes (rayon parallel + crease normals + RTE rebasing)
     PackScene(PackSceneArgs),
 
-    /// View structured RPC/CLI audit logs (%LOCALAPPDATA%\bimpipe\events.jsonl) or raw daemon.log
+    /// View structured RPC/CLI audit logs (%LOCALAPPDATA%\bimmux\events.jsonl) or raw daemon.log
     Logs {
         /// Show last N matching entries
         #[arg(long, default_value_t = 40)]
@@ -154,7 +154,7 @@ pub enum Commands {
         #[arg(long)]
         since: Option<String>,
 
-        /// Inspect raw %LOCALAPPDATA%\bimpipe\daemon.log instead of structured events.jsonl
+        /// Inspect raw %LOCALAPPDATA%\bimmux\daemon.log instead of structured events.jsonl
         #[arg(long)]
         daemon: bool,
 
@@ -189,7 +189,7 @@ pub enum Commands {
         interval_ms: u64,
     },
 
-    /// Check for or install bimpipe updates from GitHub Releases (or a local release ZIP)
+    /// Check for or install bimmux updates from GitHub Releases (or a local release ZIP)
     Update(update::UpdateArgs),
 }
 
@@ -203,7 +203,7 @@ pub struct PullArgs {
     #[arg(long)]
     pub categories: Option<String>,
 
-    /// Export only elements tracked by Bimpipe ExtensibleStorage
+    /// Export only elements tracked by Bimmux ExtensibleStorage
     #[arg(long)]
     pub tracked_only: bool,
 
@@ -278,7 +278,7 @@ pub struct CaptureArgs {
     #[arg(long)]
     pub no_section_box: bool,
 
-    /// Frame all model elements instead of only bimpipe-tracked elements
+    /// Frame all model elements instead of only bimmux-tracked elements
     #[arg(long)]
     pub all_elements: bool,
 }
@@ -403,7 +403,7 @@ pub struct ClashArgs {
     #[arg(long)]
     pub no_links: bool,
 
-    /// Only check bimpipe-tracked elements when running with --revit
+    /// Only check bimmux-tracked elements when running with --revit
     #[arg(long)]
     pub tracked_only: bool,
 
@@ -439,7 +439,7 @@ pub struct ClashArgs {
     #[arg(short, long)]
     pub matrix: Option<PathBuf>,
 
-    /// Optional Revit catalog JSON (from 'bimpipe pull --catalog') for real wall/slab/column/beam dimensions in offline IR clash runs
+    /// Optional Revit catalog JSON (from 'bimmux pull --catalog') for real wall/slab/column/beam dimensions in offline IR clash runs
     #[arg(long)]
     pub catalog: Option<PathBuf>,
 

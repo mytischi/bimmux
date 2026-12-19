@@ -46,15 +46,15 @@ function Invoke-PipeRpc {
     }
 }
 
-$instancesDir = Join-Path $env:LOCALAPPDATA 'bimpipe\instances'
+$instancesDir = Join-Path $env:LOCALAPPDATA 'bimmux\instances'
 if (-not (Test-Path $instancesDir)) {
-    Write-Error "No bimpipe instances directory found at $instancesDir. Start Revit 2024 or 2026 first."
+    Write-Error "No bimmux instances directory found at $instancesDir. Start Revit 2024 or 2026 first."
     exit 3
 }
 
 $files = Get-ChildItem $instancesDir -Filter '*.json' -ErrorAction SilentlyContinue
 if (-not $files) {
-    Write-Error "No active bimpipe Revit daemon instances discovered in $instancesDir."
+    Write-Error "No active bimmux Revit daemon instances discovered in $instancesDir."
     exit 3
 }
 
@@ -87,6 +87,6 @@ foreach ($f in $files) {
 }
 
 if ($aliveCount -eq 0) {
-    Write-Error "No live bimpipe Revit daemon processes matched."
+    Write-Error "No live bimmux Revit daemon processes matched."
     exit 3
 }

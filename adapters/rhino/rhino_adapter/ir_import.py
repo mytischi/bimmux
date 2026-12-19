@@ -1,4 +1,4 @@
-"""Headless Scene/BIM IR v0.1/v0.2 -> .3dm writing logic (including BIMPIPE::MEP & analysis overlays)."""
+"""Headless Scene/BIM IR v0.1/v0.2 -> .3dm writing logic (including BIMMUX::MEP & analysis overlays)."""
 
 from __future__ import annotations
 
@@ -22,25 +22,25 @@ from .geometry import (
 )
 
 KIND_LAYER_MAP: dict[str, str] = {
-    "level": "BIMPIPE::Levels",
-    "grid": "BIMPIPE::Grids",
-    "wall": "BIMPIPE::Walls",
-    "floor": "BIMPIPE::Floors",
-    "roof": "BIMPIPE::Roofs",
-    "ceiling": "BIMPIPE::Ceilings",
-    "column": "BIMPIPE::Columns",
-    "beam": "BIMPIPE::Beams",
-    "family_instance": "BIMPIPE::FamilyInstances",
-    "component_family": "BIMPIPE::FamilyInstances",
-    "direct_shape": "BIMPIPE::DirectShapes",
-    "toposolid": "BIMPIPE::Floors",
-    "room": "BIMPIPE::Rooms",
-    "area": "BIMPIPE::Rooms",
-    "pipe": "BIMPIPE::MEP",
-    "duct": "BIMPIPE::MEP",
-    "cable_tray": "BIMPIPE::MEP",
-    "conduit": "BIMPIPE::MEP",
-    "mep_equipment": "BIMPIPE::MEP",
+    "level": "BIMMUX::Levels",
+    "grid": "BIMMUX::Grids",
+    "wall": "BIMMUX::Walls",
+    "floor": "BIMMUX::Floors",
+    "roof": "BIMMUX::Roofs",
+    "ceiling": "BIMMUX::Ceilings",
+    "column": "BIMMUX::Columns",
+    "beam": "BIMMUX::Beams",
+    "family_instance": "BIMMUX::FamilyInstances",
+    "component_family": "BIMMUX::FamilyInstances",
+    "direct_shape": "BIMMUX::DirectShapes",
+    "toposolid": "BIMMUX::Floors",
+    "room": "BIMMUX::Rooms",
+    "area": "BIMMUX::Rooms",
+    "pipe": "BIMMUX::MEP",
+    "duct": "BIMMUX::MEP",
+    "cable_tray": "BIMMUX::MEP",
+    "conduit": "BIMMUX::MEP",
+    "mep_equipment": "BIMMUX::MEP",
 }
 
 
@@ -118,31 +118,31 @@ def write_ir_to_3dm(doc: dict[str, Any], out_path: Path, include_analysis: bool 
 
     for el in doc.get("elements") or []:
         kind = (el.get("kind") or "").lower()
-        layer_name = KIND_LAYER_MAP.get(kind, "BIMPIPE::Other")
+        layer_name = KIND_LAYER_MAP.get(kind, "BIMMUX::Other")
         l_idx = ensure_layer(layer_name)
 
         attrs = r.ObjectAttributes()
         attrs.LayerIndex = l_idx
         attrs.Name = str(el.get("name") or el.get("sync_key") or kind)
-        attrs.SetUserString("bimpipe_sync_key", str(el.get("sync_key", "")))
-        attrs.SetUserString("bimpipe_kind", kind)
+        attrs.SetUserString("bimmux_sync_key", str(el.get("sync_key", "")))
+        attrs.SetUserString("bimmux_kind", kind)
         if el.get("type_name"):
-            attrs.SetUserString("bimpipe_type", str(el["type_name"]))
+            attrs.SetUserString("bimmux_type", str(el["type_name"]))
         if el.get("family_name"):
-            attrs.SetUserString("bimpipe_family", str(el["family_name"]))
+            attrs.SetUserString("bimmux_family", str(el["family_name"]))
         if el.get("level"):
-            attrs.SetUserString("bimpipe_level", str(el["level"]))
+            attrs.SetUserString("bimmux_level", str(el["level"]))
         if el.get("top_level"):
-            attrs.SetUserString("bimpipe_top_level", str(el["top_level"]))
+            attrs.SetUserString("bimmux_top_level", str(el["top_level"]))
         if el.get("height") is not None:
-            attrs.SetUserString("bimpipe_height", str(el["height"]))
+            attrs.SetUserString("bimmux_height", str(el["height"]))
         if el.get("category"):
-            attrs.SetUserString("bimpipe_category", str(el["category"]))
+            attrs.SetUserString("bimmux_category", str(el["category"]))
 
         # Preserve IR v0.2 MEP metadata on UserStrings for roundtrip fidelity
         for mep_field in ("system_type", "shape", "diameter_mm", "width_mm", "depth_mm", "height_mm", "insulation_mm"):
             if el.get(mep_field) is not None:
-                attrs.SetUserString(f"bimpipe_{mep_field}", str(el[mep_field]))
+                attrs.SetUserString(f"bimmux_{mep_field}", str(el[mep_field]))
 
         revit_meta = el.get("revit") or {}
         if revit_meta.get("unique_id"):
@@ -153,7 +153,7 @@ def write_ir_to_3dm(doc: dict[str, Any], out_path: Path, include_analysis: bool 
             attrs.SetUserString("revit_category", str(revit_meta["category"]))
 
         for pk, pv in (el.get("parameters") or {}).items():
-            attrs.SetUserString(f"bimpipe_param:{pk}", str(pv))
+            attrs.SetUserString(f"bimmux_param:{pk}", str(pv))
 
         anns = el.get("annotations") or []
         applied_ann_color = False
@@ -164,9 +164,9 @@ def write_ir_to_3dm(doc: dict[str, Any], out_path: Path, include_analysis: bool 
                 applied_ann_color = True
             for ann in anns:
                 dom = ann.get("domain", "custom")
-                attrs.SetUserString(f"bimpipe_analysis:{dom}:status", str(ann.get("status", "")))
+                attrs.SetUserString(f"bimmux_analysis:{dom}:status", str(ann.get("status", "")))
                 if ann.get("message"):
-                    attrs.SetUserString(f"bimpipe_analysis:{dom}:message", str(ann["message"]))
+                    attrs.SetUserString(f"bimmux_analysis:{dom}:message", str(ann["message"]))
 
         if not applied_ann_color and kind in MEP_KIND_COLORS:
             apply_rgb(attrs, MEP_KIND_COLORS[kind])
@@ -273,12 +273,12 @@ def write_ir_to_3dm(doc: dict[str, Any], out_path: Path, include_analysis: bool 
 
                 # 1. Deformed structural centerline + deflection ticks
                 if dom == "structural" and vis.get("deformed_points"):
-                    def_l = ensure_layer("BIMPIPE::Analysis::Deformed")
+                    def_l = ensure_layer("BIMMUX::Analysis::Deformed")
                     def_attrs = r.ObjectAttributes()
                     def_attrs.LayerIndex = def_l
                     def_attrs.Name = f"{attrs.Name}_deformed"
                     apply_rgb(def_attrs, rgb)
-                    def_attrs.SetUserString("bimpipe_sync_key", str(el.get("sync_key", "")))
+                    def_attrs.SetUserString("bimmux_sync_key", str(el.get("sync_key", "")))
                     dpts = [r.Point3d(p[0], p[1], p[2]) for p in vis["deformed_points"]]
                     if len(dpts) >= 2:
                         model.Objects.AddCurve(r.PolylineCurve(dpts), def_attrs)
@@ -304,18 +304,18 @@ def write_ir_to_3dm(doc: dict[str, Any], out_path: Path, include_analysis: bool 
                         fm.Faces.AddFace(0, 1, 2, 3)
                         fm.Normals.ComputeNormals()
                         ins_attrs = r.ObjectAttributes()
-                        ins_attrs.LayerIndex = ensure_layer("BIMPIPE::Analysis::Insolation")
+                        ins_attrs.LayerIndex = ensure_layer("BIMMUX::Analysis::Insolation")
                         ins_attrs.Name = f"{attrs.Name}_insolation"
                         apply_rgb(ins_attrs, rgb)
-                        ins_attrs.SetUserString("bimpipe_sync_key", str(el.get("sync_key", "")))
+                        ins_attrs.SetUserString("bimmux_sync_key", str(el.get("sync_key", "")))
                         model.Objects.AddMesh(fm, ins_attrs)
                         written += 1
 
                     tp = vis.get("test_point")
                     if tp:
                         tp3 = r.Point3d(tp[0], tp[1], tp[2])
-                        lit_l = ensure_layer("BIMPIPE::Analysis::SunPath")
-                        blk_l = ensure_layer("BIMPIPE::Analysis::SunBlocked")
+                        lit_l = ensure_layer("BIMMUX::Analysis::SunPath")
+                        blk_l = ensure_layer("BIMMUX::Analysis::SunBlocked")
                         for tip in vis.get("rays_lit") or []:
                             ra = r.ObjectAttributes()
                             ra.LayerIndex = lit_l
@@ -333,7 +333,7 @@ def write_ir_to_3dm(doc: dict[str, Any], out_path: Path, include_analysis: bool 
                 if vis.get("label_point") and vis.get("label_text") and dom in ("structural", "insolation"):
                     lp = vis["label_point"]
                     la = r.ObjectAttributes()
-                    la.LayerIndex = ensure_layer("BIMPIPE::Analysis::Labels")
+                    la.LayerIndex = ensure_layer("BIMMUX::Analysis::Labels")
                     la.Name = f"{attrs.Name}_{dom}_label"
                     apply_rgb(la, rgb)
                     td = r.TextDot(str(vis["label_text"]), r.Point3d(lp[0], lp[1], lp[2]))
@@ -346,7 +346,7 @@ def write_ir_to_3dm(doc: dict[str, Any], out_path: Path, include_analysis: bool 
             svis = diag.get("visualization") or {}
             arc_pts = svis.get("sun_arc_points") or []
             if len(arc_pts) >= 2:
-                sp_l = ensure_layer("BIMPIPE::Analysis::SunPath")
+                sp_l = ensure_layer("BIMMUX::Analysis::SunPath")
                 sa = r.ObjectAttributes()
                 sa.LayerIndex = sp_l
                 sa.Name = "SunPath_Arc"

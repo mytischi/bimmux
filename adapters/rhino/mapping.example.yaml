@@ -1,6 +1,6 @@
-# Declarative mapping from Rhino layers / UserText / object names -> bimpipe Scene/BIM IR v0.1
+# Declarative mapping from Rhino layers / UserText / object names -> bimmux Scene/BIM IR v0.1
 # Generate a project-specific version automatically via:
-#   bimpipe-rhino init-map --target 2024 --out mapping.yaml
+#   bimmux-rhino init-map --target 2024 --out mapping.yaml
 
 schema_version: "0.1"
 units: "mm"

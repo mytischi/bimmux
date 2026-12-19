@@ -59,7 +59,7 @@ def rhinocode_run_python(
     """Run a CPython 3 script inside live Rhino via rhinocode.exe and wait for atomic status_path."""
     tmp_py = (
         Path(tempfile.gettempdir())
-        / f"bimpipe_rc_{os.getpid()}_{hashlib.sha1(script_body.encode()).hexdigest()[:8]}.py"
+        / f"bimmux_rc_{os.getpid()}_{hashlib.sha1(script_body.encode()).hexdigest()[:8]}.py"
     )
     if status_path.exists():
         status_path.unlink()
@@ -117,7 +117,7 @@ def rhino_http_post_script(endpoint: str, script: str, timeout: float = 30.0) ->
 
 
 def resolve_live_transport(args: argparse.Namespace) -> tuple[str, Path | None, list[dict[str, Any]], str]:
-    endpoint = args.endpoint or os.environ.get("BIMPIPE_RHINO_ENDPOINT") or "http://localhost:9000"
+    endpoint = args.endpoint or os.environ.get("BIMMUX_RHINO_ENDPOINT") or "http://localhost:9000"
     transport = getattr(args, "transport", "auto") or "auto"
     rc_exe = find_rhinocode_exe()
     rc_instances = rhinocode_list_instances(rc_exe) if rc_exe else []
@@ -192,8 +192,8 @@ def cmd_live(args: argparse.Namespace) -> int:
         return 3
 
     if args.live_cmd == "pull":
-        tmp_3dm = Path(tempfile.gettempdir()) / f"bimpipe_live_rhino_{os.getpid()}.3dm"
-        tmp_status = Path(tempfile.gettempdir()) / f"bimpipe_live_status_{os.getpid()}.json"
+        tmp_3dm = Path(tempfile.gettempdir()) / f"bimmux_live_rhino_{os.getpid()}.3dm"
+        tmp_status = Path(tempfile.gettempdir()) / f"bimmux_live_status_{os.getpid()}.json"
         if tmp_3dm.exists():
             tmp_3dm.unlink()
         if tmp_status.exists():
@@ -259,8 +259,8 @@ if (!ok) throw new System.Exception("Rhino doc.WriteFile failed.");
         return cmd_read(read_args)
 
     if args.live_cmd == "push":
-        tmp_3dm = Path(tempfile.gettempdir()) / f"bimpipe_live_push_{os.getpid()}.3dm"
-        tmp_status = Path(tempfile.gettempdir()) / f"bimpipe_live_push_status_{os.getpid()}.json"
+        tmp_3dm = Path(tempfile.gettempdir()) / f"bimmux_live_push_{os.getpid()}.3dm"
+        tmp_status = Path(tempfile.gettempdir()) / f"bimmux_live_push_status_{os.getpid()}.json"
         if tmp_status.exists():
             tmp_status.unlink()
 
@@ -269,7 +269,7 @@ if (!ok) throw new System.Exception("Rhino doc.WriteFile failed.");
         if rc != 0:
             return rc
 
-        prefix = (args.layer_prefix or "BIMPIPE").replace('"', "")
+        prefix = (args.layer_prefix or "BIMMUX").replace('"', "")
         if transport == "rhinocode" and rc_exe and rc_instances:
             py_script = f"""
 import json, os, System, Rhino

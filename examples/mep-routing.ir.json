@@ -8,7 +8,7 @@
   },
   "source": {
     "id": "example:mep-routing",
-    "tool": "bimpipe-py",
+    "tool": "bimmux-py",
     "generated_at": "2026-12-17T00:00:00Z"
   },
   "elements": [

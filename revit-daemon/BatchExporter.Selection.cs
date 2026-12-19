@@ -7,7 +7,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Autodesk.Revit.DB;
 
-namespace Bimpipe.RevitDaemon
+namespace Bimmux.RevitDaemon
 {
     /// <summary>
     /// BatchExporter selection, filtering (<c>where</c>), natural sorting, paper size detection,

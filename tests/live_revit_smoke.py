@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end live integration test for bimpipe CLI + C# Revit Daemon."""
+"""End-to-end live integration test for bimmux CLI + C# Revit Daemon."""
 
 from __future__ import annotations
 
@@ -11,13 +11,13 @@ import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-BIMPIPE_EXE = REPO_ROOT / "cli" / "target" / "release" / "bimpipe.exe"
+BIMMUX_EXE = REPO_ROOT / "cli" / "target" / "release" / "bimmux.exe"
 SIMPLE_BOX = REPO_ROOT / "schema" / "examples" / "simple-box.ir.json"
 DEFAULT_TEMPLATE = Path(r"C:\ProgramData\Autodesk\RVT 2024\Templates\Default_M_ENU.rte")
 
 
 def run_cli(args: list[str], stdin_json: dict | None = None, expect_codes: tuple[int, ...] = (0,)) -> tuple[int, dict]:
-    cmd = [str(BIMPIPE_EXE), *args]
+    cmd = [str(BIMMUX_EXE), *args]
     stdin_bytes = json.dumps(stdin_json).encode("utf-8") if stdin_json is not None else None
     proc = subprocess.run(cmd, input=stdin_bytes, capture_output=True, check=False)
     stdout = proc.stdout.decode("utf-8", errors="replace").strip()
@@ -33,7 +33,7 @@ def run_cli(args: list[str], stdin_json: dict | None = None, expect_codes: tuple
 
 def main() -> int:
     target_arg = ["--target", sys.argv[1] if len(sys.argv) > 1 else "2024"]
-    assert BIMPIPE_EXE.exists(), f"Missing {BIMPIPE_EXE}"
+    assert BIMMUX_EXE.exists(), f"Missing {BIMMUX_EXE}"
 
     # 1. Ping & Info
     _, ping = run_cli([*target_arg, "ping", "--json"])
@@ -41,7 +41,7 @@ def main() -> int:
     print(f"[1/7] ping OK ({ping['latency_ms']} ms) pid={ping['result']['pid']} revit={ping['result']['revit_version']}")
 
     # 2. Create and activate clean test project
-    test_rvt = Path(tempfile.gettempdir()) / "bimpipe_e2e_test.rvt"
+    test_rvt = Path(tempfile.gettempdir()) / "bimmux_e2e_test.rvt"
     new_args = [*target_arg, "doc", "new", "--save", str(test_rvt), "--json"]
     if DEFAULT_TEMPLATE.exists():
         new_args.extend(["--template", str(DEFAULT_TEMPLATE)])
@@ -101,7 +101,7 @@ def main() -> int:
     for el in ir_v2["elements"]:
         if el["sync_key"] == "core/wall/south":
             el["curve"]["end"] = [14000, 0, 0]
-            el.setdefault("parameters", {})["Comments"] = "Updated in-place by bimpipe"
+            el.setdefault("parameters", {})["Comments"] = "Updated in-place by bimmux"
 
     ir_v2["elements"].append(
         {
@@ -154,7 +154,7 @@ def main() -> int:
     assert "massing/canopy_mesh" in pulled_keys
     assert "struct/col/C1" not in pulled_keys
     south_pulled = next(e for e in pulled["elements"] if e["sync_key"] == "core/wall/south")
-    assert south_pulled["parameters"].get("Comments") == "Updated in-place by bimpipe"
+    assert south_pulled["parameters"].get("Comments") == "Updated in-place by bimmux"
     assert abs(south_pulled["curve"]["end"][0] - 14000.0) < 0.5, f"Unexpected wall end: {south_pulled['curve']['end']}"
     slab_pulled = next(e for e in pulled["elements"] if e["sync_key"] == "slab/L02")
     assert len(slab_pulled.get("openings", [])) == 1, f"Expected 1 slab opening, got: {slab_pulled}"

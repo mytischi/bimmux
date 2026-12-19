@@ -4,22 +4,22 @@ using System.IO;
 using System.Linq;
 using Autodesk.Revit.DB;
 
-namespace Bimpipe.RevitDaemon
+namespace Bimmux.RevitDaemon
 {
     /// <summary>
     /// ProSheets-class batch documentation exporter for Revit 2024/2025/2026:
     /// PDF (native ExportPaperFormat.Default incl. GOST multi-sheet formats, separate + combined),
     /// DWG (predefined setups, MergedViews, auto .pcp cleanup), PNG/JPG/TIFF, Schedules CSV,
     /// IFC, NWC, DWF/DWFx, parametric naming &amp; folder routing, dry-run planning, SHA-256 manifest, and ZIP.
-    /// Supports both legacy bimpipe YAML export profiles and shared schema/export-preset.v0.1.json (bimpipe &lt;-&gt; bimplot).
-    /// Read-only safe (no model mutations; works even under bimpipe guard lock).
+    /// Supports both legacy bimmux YAML export profiles and shared schema/export-preset.v0.1.json (bimmux &lt;-&gt; bimplot).
+    /// Read-only safe (no model mutations; works even under bimmux guard lock).
     /// </summary>
     internal static partial class BatchExporter
     {
         /// <summary>
-        /// Pure-managed normalizer bridging legacy bimpipe export profiles (<c>post: { zip, manifest }</c>)
+        /// Pure-managed normalizer bridging legacy bimmux export profiles (<c>post: { zip, manifest }</c>)
         /// and the shared <c>schema/export-preset.v0.1.json</c> contract (<c>preset_version</c>, <c>producer</c>,
-        /// <c>package: { zip, manifest }</c>) exchanged between <c>bimpipe export</c> and <c>bimplot</c>.
+        /// <c>package: { zip, manifest }</c>) exchanged between <c>bimmux export</c> and <c>bimplot</c>.
         /// Zero Revit API references so headless xUnit tests can invoke it without RevitAPI.dll.
         /// </summary>
         internal static Dictionary<string, object> NormalizeExportPreset(Dictionary<string, object> rawParams)
@@ -36,8 +36,8 @@ namespace Bimpipe.RevitDaemon
             if (string.IsNullOrEmpty(presetVersion)) presetVersion = "0.1";
             normalized["preset_version"] = presetVersion;
 
-            string producer = (JsonCodec.GetString(rawParams, "producer", "bimpipe") ?? "bimpipe").Trim().ToLowerInvariant();
-            if (string.IsNullOrEmpty(producer)) producer = "bimpipe";
+            string producer = (JsonCodec.GetString(rawParams, "producer", "bimmux") ?? "bimmux").Trim().ToLowerInvariant();
+            if (string.IsNullOrEmpty(producer)) producer = "bimmux";
             normalized["producer"] = producer;
 
             string presetName = JsonCodec.GetString(rawParams, "name", string.Empty);
@@ -234,7 +234,7 @@ namespace Bimpipe.RevitDaemon
             var paramObj = NormalizeExportPreset(rawParamObj);
 
             string presetVersion = JsonCodec.GetString(paramObj, "preset_version", "0.1");
-            string producer = JsonCodec.GetString(paramObj, "producer", "bimpipe");
+            string producer = JsonCodec.GetString(paramObj, "producer", "bimmux");
             string presetName = JsonCodec.GetString(paramObj, "name", string.Empty);
 
             bool dryRun = JsonCodec.GetBool(paramObj, "dry_run", false);

@@ -3,9 +3,9 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "bimpipe-py"
+name = "bimmux-py"
 version = "0.1.0"
-description = "Thin Python / CadQuery / build123d parametric SDK emitting Scene/BIM IR v0.1 for bimpipe."
+description = "Thin Python / CadQuery / build123d parametric SDK emitting Scene/BIM IR v0.1 for bimmux."
 requires-python = ">=3.9"
 dependencies = []
 
@@ -15,4 +15,4 @@ rhino = ["rhino3dm"]
 ifc = ["ifcopenshell"]
 
 [tool.setuptools.packages.find]
-include = ["bimpipe_py*"]
+include = ["bimmux_py*"]

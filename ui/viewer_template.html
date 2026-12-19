@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>__BIMPIPE_TITLE__</title>
+<title>__BIMMUX_TITLE__</title>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet" />
@@ -1846,19 +1846,19 @@
     .seg-btn { padding: 4px 6px; font-size: 11px; }
   }
 /* Headless / clean architectural capture mode (?ui=0) */
-body.bimpipe-hide-ui header,
-body.bimpipe-hide-ui #viewcube-hud,
-body.bimpipe-hide-ui #left-drawer,
-body.bimpipe-hide-ui #right-inspector,
-body.bimpipe-hide-ui #section-pill,
-body.bimpipe-hide-ui #section-svg,
-body.bimpipe-hide-ui #lens-popover,
-body.bimpipe-hide-ui #ctx-menu,
-body.bimpipe-hide-ui #measure-pill,
-body.bimpipe-hide-ui #vp-readout,
-body.bimpipe-hide-ui #bottom-dock,
-body.bimpipe-hide-ui #cmd-overlay,
-body.bimpipe-hide-ui #toast {
+body.bimmux-hide-ui header,
+body.bimmux-hide-ui #viewcube-hud,
+body.bimmux-hide-ui #left-drawer,
+body.bimmux-hide-ui #right-inspector,
+body.bimmux-hide-ui #section-pill,
+body.bimmux-hide-ui #section-svg,
+body.bimmux-hide-ui #lens-popover,
+body.bimmux-hide-ui #ctx-menu,
+body.bimmux-hide-ui #measure-pill,
+body.bimmux-hide-ui #vp-readout,
+body.bimmux-hide-ui #bottom-dock,
+body.bimmux-hide-ui #cmd-overlay,
+body.bimmux-hide-ui #toast {
   display: none !important;
 }
 </style>
@@ -1905,7 +1905,7 @@ body.bimpipe-hide-ui #toast {
       <path d="M35 32 H45 M40 27 V37" />
       <path d="M48 14 H52 V28 L56 32 L52 36 V50 H48" />
     </svg>
-    <span>bimpipe</span>
+    <span>bimmux</span>
   </button>
   <span class="v-sep" aria-hidden="true"></span>
   <span class="scene-title" id="scene-title">Loading…</span>
@@ -2170,12 +2170,12 @@ body.bimpipe-hide-ui #toast {
 <!-- Toast -->
 <div class="toast glass-panel" id="toast" role="status" aria-live="polite"></div>
 
-<script id="bimpipe-bootstrap" type="application/json">__BIMPIPE_BOOTSTRAP__</script>
+<script id="bimmux-bootstrap" type="application/json">__BIMMUX_BOOTSTRAP__</script>
 
 <script type="module">
 const BOOT = (() => {
   try {
-    const el = document.getElementById("bimpipe-bootstrap");
+    const el = document.getElementById("bimmux-bootstrap");
     return el ? JSON.parse(el.textContent || "{}") : {};
   } catch {
     return {};
@@ -2838,7 +2838,7 @@ function buildCreaseGeometry(THREE, vertices, indices, creaseDeg = 32) {
 }
 
 // ---------------------------------------------------------------------------
-// Zero-Copy BPV1 Binary Scene Decoder (Rust `bimpipe pack-scene` -> MeshData[])
+// Zero-Copy BPV1 Binary Scene Decoder (Rust `bimmux pack-scene` -> MeshData[])
 // ---------------------------------------------------------------------------
 
 function parseBpv1Buffer(buffer) {
@@ -2906,7 +2906,7 @@ function parseBpv1Buffer(buffer) {
   };
 }
 
-window.BimpipeBpv1 = { parseBpv1Buffer };
+window.BimmuxBpv1 = { parseBpv1Buffer };
 
 // ---------------------------------------------------------------------------
 // Primary Three.js WebGL Engine
@@ -5093,7 +5093,7 @@ function renderClashesPanel() {
       const runNow = document.getElementById("btn-empty-run-clash");
       if (runNow) runNow.addEventListener("click", () => runClashCheck());
     } else {
-      const cliCmd = "bimpipe clash --filter model.ir.json | bimpipe-view -";
+      const cliCmd = "bimmux clash --filter model.ir.json | bimmux-view -";
       listEl.innerHTML = `
         <div class="clash-empty">
           <div class="clash-empty-icon">
@@ -5742,7 +5742,7 @@ async function runClashCheck() {
   if (!BOOT.clashApiUrl) {
     setSidebarOpen(true);
     setDrawerTab("clashes");
-    showToast("Live clash requires bimpipe-view server");
+    showToast("Live clash requires bimmux-view server");
     return;
   }
   if (STATE.clashRunning) return;
@@ -5981,7 +5981,7 @@ function exportPng() {
   const url = VIEWER.exportPngDataUrl();
   const a = document.createElement("a");
   a.href = url;
-  a.download = "bimpipe-3d-view.png";
+  a.download = "bimmux-3d-view.png";
   a.click();
   showToast("Screenshot saved");
 }
@@ -6003,7 +6003,7 @@ async function loadScene(payload, { preserveCamera = false } = {}) {
     initSectionSliders(payload.bbox_m || { min: [0, 0, 0], max: [10, 10, 3] });
   }
 
-  document.getElementById("scene-title").textContent = payload.title || BOOT.title || "bimpipe 3D Viewer";
+  document.getElementById("scene-title").textContent = payload.title || BOOT.title || "bimmux 3D Viewer";
   document.getElementById("stat-elements").textContent = `${payload.elements.length} els`;
 
   const bb = payload.bbox_m || { size: [0, 0, 0] };
@@ -6302,9 +6302,9 @@ function wireControls() {
   window.addEventListener("message", (ev) => {
     const msg = ev.data;
     if (!msg || typeof msg !== "object") return;
-    if (msg.type === "bimpipe:scene" && msg.payload) {
+    if (msg.type === "bimmux:scene" && msg.payload) {
       loadScene(msg.payload, { preserveCamera: STATE.hasLoadedOnce });
-    } else if (msg.type === "bimpipe:theme") {
+    } else if (msg.type === "bimmux:theme") {
       toggleTheme(msg.theme === "light");
     }
   });
@@ -6331,7 +6331,7 @@ async function fetchSceneFromApi(isPoll = false) {
 }
 
 async function main() {
-  if (HIDE_UI) document.body.classList.add("bimpipe-hide-ui");
+  if (HIDE_UI) document.body.classList.add("bimmux-hide-ui");
   initViewCube26();
   wireControls();
   VIEWER = await createViewerEngine();

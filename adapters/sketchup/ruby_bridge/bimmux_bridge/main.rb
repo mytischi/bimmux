@@ -1,4 +1,4 @@
-# bimpipe Live Bridge — Zero-dependency SketchUp Ruby Daemon (TCP 127.0.0.1 JSON-RPC)
+# bimmux Live Bridge — Zero-dependency SketchUp Ruby Daemon (TCP 127.0.0.1 JSON-RPC)
 # Dispatches all SketchUp API calls safely on the UI main thread via UI.start_timer.
 
 require 'sketchup.rb'
@@ -9,7 +9,7 @@ require 'stringio'
 require 'time'
 require 'securerandom'
 
-module BimpipeBridge
+module BimmuxBridge
   INCH_TO_MM = 25.4
   MM_TO_INCH = 1.0 / 25.4
 
@@ -64,7 +64,7 @@ module BimpipeBridge
     def write_discovery_file
       @auth_token ||= SecureRandom.hex(24)
       local = ENV['LOCALAPPDATA'] || Dir.tmpdir
-      dir = File.join(local, 'bimpipe', 'sketchup')
+      dir = File.join(local, 'bimmux', 'sketchup')
       FileUtils.mkdir_p(dir)
       @discovery_file = File.join(dir, "#{Process.pid}.json")
       meta = {
@@ -329,12 +329,12 @@ module BimpipeBridge
         name = ent.name.to_s.empty? ? dname : ent.name.to_s
         pid = ent.respond_to?(:persistent_id) ? ent.persistent_id.to_i : ent.entityID.to_i
 
-        bp_sync = ent.get_attribute('bimpipe', 'sync_key')
-        bp_cat = ent.get_attribute('bimpipe', 'category')
-        bp_lvl = ent.get_attribute('bimpipe', 'level')
-        bp_type = ent.get_attribute('bimpipe', 'type_name')
-        bp_uid = ent.get_attribute('bimpipe', 'revit_unique_id')
-        bp_pjson = ent.get_attribute('bimpipe', 'parameters_json')
+        bp_sync = ent.get_attribute('bimmux', 'sync_key')
+        bp_cat = ent.get_attribute('bimmux', 'category')
+        bp_lvl = ent.get_attribute('bimmux', 'level')
+        bp_type = ent.get_attribute('bimmux', 'type_name')
+        bp_uid = ent.get_attribute('bimmux', 'revit_unique_id')
+        bp_pjson = ent.get_attribute('bimmux', 'parameters_json')
 
         mat_name = ent.material ? ent.material.name : ''
         mat_rgb = ent.material && ent.material.color ? [ent.material.color.red, ent.material.color.green, ent.material.color.blue] : nil
@@ -414,7 +414,7 @@ module BimpipeBridge
 
       payload_file = params['payload_file'].to_s
       payload = !payload_file.empty? ? JSON.parse(File.read(payload_file, encoding: 'UTF-8')) : (params['payload'] || {})
-      source_id = (payload['source_id'] || 'bimpipe').to_s
+      source_id = (payload['source_id'] || 'bimmux').to_s
       items = payload['items'] || []
       prune = !!params['prune']
       zoom = !!params['zoom_extents']
@@ -424,11 +424,11 @@ module BimpipeBridge
       deleted = 0
       incoming_keys = {}
 
-      model.start_operation('bimpipe push', true)
+      model.start_operation('bimmux push', true)
       begin
         existing_by_key = {}
         model.entities.grep(Sketchup::Group).each do |g|
-          sk = g.get_attribute('bimpipe', 'sync_key')
+          sk = g.get_attribute('bimmux', 'sync_key')
           existing_by_key[sk] = g if sk && !sk.empty?
         end
 
@@ -450,7 +450,7 @@ module BimpipeBridge
           grp = model.entities.add_group
           grp.name = (item['name'] || skey).to_s
 
-          tag_name = (item['tag'] || 'BIMPIPE::Geometry').to_s
+          tag_name = (item['tag'] || 'BIMMUX::Geometry').to_s
           layer = model.layers[tag_name] || model.layers.add(tag_name)
           grp.layer = layer
 
@@ -472,22 +472,22 @@ module BimpipeBridge
           # 4 = Geom::PolygonMesh::AUTO_SOFTEN (hides coplanar triangulation diagonals, keeps sharp corners)
           grp.entities.fill_from_mesh(pm, true, 4)
 
-          grp.set_attribute('bimpipe', 'sync_key', skey)
-          grp.set_attribute('bimpipe', 'source_id', source_id)
-          grp.set_attribute('bimpipe', 'kind', item['kind'].to_s)
-          grp.set_attribute('bimpipe', 'category', item['category'].to_s)
-          grp.set_attribute('bimpipe', 'level', item['level'].to_s)
-          grp.set_attribute('bimpipe', 'type_name', item['type_name'].to_s) unless item['type_name'].to_s.empty?
-          grp.set_attribute('bimpipe', 'revit_unique_id', item['revit_unique_id'].to_s) unless item['revit_unique_id'].to_s.empty?
+          grp.set_attribute('bimmux', 'sync_key', skey)
+          grp.set_attribute('bimmux', 'source_id', source_id)
+          grp.set_attribute('bimmux', 'kind', item['kind'].to_s)
+          grp.set_attribute('bimmux', 'category', item['category'].to_s)
+          grp.set_attribute('bimmux', 'level', item['level'].to_s)
+          grp.set_attribute('bimmux', 'type_name', item['type_name'].to_s) unless item['type_name'].to_s.empty?
+          grp.set_attribute('bimmux', 'revit_unique_id', item['revit_unique_id'].to_s) unless item['revit_unique_id'].to_s.empty?
           if item['parameters'].is_a?(Hash) && !item['parameters'].empty?
-            grp.set_attribute('bimpipe', 'parameters_json', JSON.generate(item['parameters']))
+            grp.set_attribute('bimmux', 'parameters_json', JSON.generate(item['parameters']))
           end
         end
 
         if prune
           existing_by_key.each do |sk, g|
             next if incoming_keys[sk] || !g.valid?
-            next unless g.get_attribute('bimpipe', 'source_id').to_s == source_id
+            next unless g.get_attribute('bimmux', 'source_id').to_s == source_id
 
             g.erase!
             deleted += 1
@@ -552,8 +552,8 @@ module BimpipeBridge
     end
 
     def handle_exec(params)
-      unless ENV['BIMPIPE_SKETCHUP_ALLOW_EXEC'] == '1'
-        raise 'exec is disabled by default for security; set BIMPIPE_SKETCHUP_ALLOW_EXEC=1 before starting SketchUp to opt in.'
+      unless ENV['BIMMUX_SKETCHUP_ALLOW_EXEC'] == '1'
+        raise 'exec is disabled by default for security; set BIMMUX_SKETCHUP_ALLOW_EXEC=1 before starting SketchUp to opt in.'
       end
 
       model = Sketchup.active_model
@@ -564,9 +564,9 @@ module BimpipeBridge
       old_stdout = $stdout
       $stdout = buf
       res = nil
-      model.start_operation('bimpipe exec', true)
+      model.start_operation('bimmux exec', true)
       begin
-        res = eval(code, TOPLEVEL_BINDING, '(bimpipe-exec)', 1)
+        res = eval(code, TOPLEVEL_BINDING, '(bimmux-exec)', 1)
         model.commit_operation
       rescue => e
         model.abort_operation
@@ -580,7 +580,7 @@ module BimpipeBridge
 
   class QuitObserver < Sketchup::AppObserver
     def onQuit
-      BimpipeBridge.stop
+      BimmuxBridge.stop
     end
   end
 

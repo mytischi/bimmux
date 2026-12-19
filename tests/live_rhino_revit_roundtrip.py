@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live roundtrip E2E test: Rhino .3dm -> bimpipe-rhino read -> bimpipe apply -> Revit -> bimpipe pull -> bimpipe-rhino write .3dm."""
+"""Live roundtrip E2E test: Rhino .3dm -> bimmux-rhino read -> bimmux apply -> Revit -> bimmux pull -> bimmux-rhino write .3dm."""
 
 from __future__ import annotations
 
@@ -46,14 +46,14 @@ def build_test_3dm(path: Path) -> None:
     model.Objects.AddCurve(r.LineCurve(r.Point3d(-2000, 0, 0), r.Point3d(14000, 0, 0)), attrs(lyr_grids, "R-1"))
 
     # 3 Straight Walls + 1 Curved Arc Wall (in mm, Z=0)
-    wall_ut = {"bimpipe_level": "L01", "bimpipe_top_level": "L02", "bimpipe_param:Comments": "Synced from Rhino .3dm"}
+    wall_ut = {"bimmux_level": "L01", "bimmux_top_level": "L02", "bimmux_param:Comments": "Synced from Rhino .3dm"}
     model.Objects.AddCurve(r.LineCurve(r.Point3d(20000, 0, 0), r.Point3d(30000, 0, 0)), attrs(lyr_walls, "RW-South", wall_ut))
     model.Objects.AddCurve(r.LineCurve(r.Point3d(30000, 0, 0), r.Point3d(30000, 8000, 0)), attrs(lyr_walls, "RW-East", wall_ut))
     model.Objects.AddCurve(r.LineCurve(r.Point3d(30000, 8000, 0), r.Point3d(20000, 8000, 0)), attrs(lyr_walls, "RW-North", wall_ut))
     arc = r.Arc(r.Point3d(20000, 8000, 0), r.Point3d(18500, 4000, 0), r.Point3d(20000, 0, 0))
     model.Objects.AddCurve(r.ArcCurve(arc), attrs(lyr_walls, "RW-WestArc", wall_ut))
 
-    # Floor outer boundary + nested inner shaft opening at Z=3600 (auto-paired by bimpipe-rhino!)
+    # Floor outer boundary + nested inner shaft opening at Z=3600 (auto-paired by bimmux-rhino!)
     outer_pts = [
         r.Point3d(20000, 0, 3600),
         r.Point3d(30000, 0, 3600),
@@ -68,15 +68,15 @@ def build_test_3dm(path: Path) -> None:
         r.Point3d(26500, 2500, 3600),
         r.Point3d(23500, 2500, 3600),
     ]
-    model.Objects.AddCurve(r.PolylineCurve(outer_pts), attrs(lyr_slabs, "RSlab-L02", {"bimpipe_level": "L02"}))
-    model.Objects.AddCurve(r.PolylineCurve(inner_pts), attrs(lyr_slabs, "RSlab-L02-Shaft", {"bimpipe_level": "L02"}))
+    model.Objects.AddCurve(r.PolylineCurve(outer_pts), attrs(lyr_slabs, "RSlab-L02", {"bimmux_level": "L02"}))
+    model.Objects.AddCurve(r.PolylineCurve(inner_pts), attrs(lyr_slabs, "RSlab-L02-Shaft", {"bimmux_level": "L02"}))
 
     # 2 Columns
-    model.Objects.AddPoint(r.Point3d(25000, 4000, 0), attrs(lyr_cols, "RCol-1", {"bimpipe_level": "L01", "bimpipe_top_level": "L02"}))
+    model.Objects.AddPoint(r.Point3d(25000, 4000, 0), attrs(lyr_cols, "RCol-1", {"bimmux_level": "L01", "bimmux_top_level": "L02"}))
 
     # Real 3D NURBS Brep solid (for native Revit ShapeImporter .3dm!)
     box_brep = r.Brep.CreateFromBox(r.BoundingBox(r.Point3d(21000, -4500, 0), r.Point3d(25000, -1500, 2800)))
-    model.Objects.AddBrep(box_brep, attrs(lyr_brep, "Pavilion-Solid-Brep", {"bimpipe_category": "OST_GenericModel"}))
+    model.Objects.AddBrep(box_brep, attrs(lyr_brep, "Pavilion-Solid-Brep", {"bimmux_category": "OST_GenericModel"}))
 
     # 3D Mesh canopy
     mesh = r.Mesh()
@@ -86,7 +86,7 @@ def build_test_3dm(path: Path) -> None:
     mesh.Vertices.Add(26000, -1000, 3600)
     mesh.Faces.AddFace(0, 1, 2)
     mesh.Faces.AddFace(0, 2, 3)
-    model.Objects.AddMesh(mesh, attrs(lyr_mesh, "Pavilion-Canopy-Mesh", {"bimpipe_category": "OST_GenericModel"}))
+    model.Objects.AddMesh(mesh, attrs(lyr_mesh, "Pavilion-Canopy-Mesh", {"bimmux_category": "OST_GenericModel"}))
 
     assert model.Write(str(path), 7), f"Failed writing {path}"
 
@@ -104,13 +104,13 @@ def run(cmd: list[str], stdin_bytes: bytes | None = None) -> subprocess.Complete
 
 def main() -> int:
     target = sys.argv[1] if len(sys.argv) > 1 else "2024"
-    work_dir = Path(tempfile.mkdtemp(prefix="bimpipe_rhino_e2e_"))
+    work_dir = Path(tempfile.mkdtemp(prefix="bimmux_rhino_e2e_"))
     src_3dm = work_dir / "tower_concept.3dm"
     map_yaml = work_dir / "mapping.yaml"
     pulled_3dm = work_dir / "pulled_context.3dm"
 
     # 1. Generate mapping.yaml directly from live Revit catalog
-    run(["bimpipe-rhino.cmd", "init-map", "--target", target, "--out", str(map_yaml)])
+    run(["bimmux-rhino.cmd", "init-map", "--target", target, "--out", str(map_yaml)])
     assert map_yaml.exists() and map_yaml.stat().st_size > 100
     print(f"[1/6] init-map from live Revit {target} catalog OK -> {map_yaml.name}")
 
@@ -118,14 +118,14 @@ def main() -> int:
     build_test_3dm(src_3dm)
     print(f"[2/6] built test Rhino .3dm ({src_3dm.stat().st_size} bytes)")
 
-    # 3. Headless bimpipe-rhino read -> validate Draft 2020-12 JSON Schema
-    read_proc = run(["bimpipe-rhino.cmd", "read", str(src_3dm), "--map", str(map_yaml), "--source-id", "rhino:e2e-test"])
+    # 3. Headless bimmux-rhino read -> validate Draft 2020-12 JSON Schema
+    read_proc = run(["bimmux-rhino.cmd", "read", str(src_3dm), "--map", str(map_yaml), "--source-id", "rhino:e2e-test"])
     ir_bytes = read_proc.stdout
     ir_doc = json.loads(ir_bytes.decode("utf-8"))
 
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     errs = list(jsonschema.Draft202012Validator(schema).iter_errors(ir_doc))
-    assert not errs, f"Schema errors in bimpipe-rhino read output: {errs}"
+    assert not errs, f"Schema errors in bimmux-rhino read output: {errs}"
 
     slabs = [e for e in ir_doc["elements"] if e["kind"] == "floor"]
     assert len(slabs) == 1 and len(slabs[0].get("openings", [])) == 1, f"Expected 1 floor with 1 auto-paired opening, got: {slabs}"
@@ -134,13 +134,13 @@ def main() -> int:
     brep_ds = [e for e in ir_doc["elements"] if e["kind"] == "direct_shape" and "geometry_ref" in e]
     assert len(brep_ds) == 1 and Path(brep_ds[0]["geometry_ref"]["path"]).exists(), "Expected out-of-band .3dm blob for Brep"
     print(
-        f"[3/6] headless bimpipe-rhino read OK: {len(ir_doc['elements'])} IR elements, "
+        f"[3/6] headless bimmux-rhino read OK: {len(ir_doc['elements'])} IR elements, "
         f"0 schema errors, arc_wall=1, floor_openings=1, brep_blob=1"
     )
 
-    # 4. Pipe IR -> bimpipe apply (native BIM + Revit ShapeImporter .3dm Brep!)
+    # 4. Pipe IR -> bimmux apply (native BIM + Revit ShapeImporter .3dm Brep!)
     apply1 = json.loads(
-        run(["bimpipe", "--target", target, "apply", "-", "--fallback-types", "--prune", "--json"], stdin_bytes=ir_bytes)
+        run(["bimmux", "--target", target, "apply", "-", "--fallback-types", "--prune", "--json"], stdin_bytes=ir_bytes)
         .stdout.decode("utf-8")
     )
     s1 = apply1["result"]["summary"]
@@ -148,37 +148,37 @@ def main() -> int:
     brep_res = next(r_item for r_item in apply1["result"]["results"] if r_item["sync_key"] == brep_ds[0]["sync_key"])
     assert brep_res["used_mesh_fallback"] is False, f"Expected native Revit ShapeImporter (.3dm), not mesh fallback: {brep_res}"
     print(
-        f"[4/6] bimpipe apply from .3dm OK ({apply1['latency_ms']} ms): +{s1['created']} created, ~{s1['updated']} updated, "
+        f"[4/6] bimmux apply from .3dm OK ({apply1['latency_ms']} ms): +{s1['created']} created, ~{s1['updated']} updated, "
         f"!{s1['failed']} failed | Brep ShapeImporter native solid ElementId={brep_res['element_id']} (mesh_fallback=False!)"
     )
 
     # 5. Idempotency check on second pass of same .3dm
     apply2 = json.loads(
-        run(["bimpipe", "--target", target, "apply", "-", "--fallback-types", "--prune", "--json"], stdin_bytes=ir_bytes)
+        run(["bimmux", "--target", target, "apply", "-", "--fallback-types", "--prune", "--json"], stdin_bytes=ir_bytes)
         .stdout.decode("utf-8")
     )
     s2 = apply2["result"]["summary"]
     assert s2["created"] == 0 and s2["updated"] == 0 and s2["deleted"] == 0 and s2["failed"] == 0, f"Not idempotent: {s2}"
     print(f"[5/6] idempotent .3dm re-apply OK ({apply2['latency_ms']} ms): 0 changes, {s2['skipped']} skipped!")
 
-    # 6. Reverse pipe: Revit -> bimpipe pull -> bimpipe-rhino write context.3dm -> verify with rhino3dm
-    pull_bytes = run(["bimpipe", "--target", target, "pull", "--tracked-only"]).stdout
-    run(["bimpipe-rhino.cmd", "write", str(pulled_3dm), "-"], stdin_bytes=pull_bytes)
+    # 6. Reverse pipe: Revit -> bimmux pull -> bimmux-rhino write context.3dm -> verify with rhino3dm
+    pull_bytes = run(["bimmux", "--target", target, "pull", "--tracked-only"]).stdout
+    run(["bimmux-rhino.cmd", "write", str(pulled_3dm), "-"], stdin_bytes=pull_bytes)
     assert pulled_3dm.exists() and pulled_3dm.stat().st_size > 500
 
     check_doc = r.File3dm.Read(str(pulled_3dm))
     assert check_doc is not None
     assert str(check_doc.Settings.ModelUnitSystem) == "UnitSystem.Millimeters"
     layer_paths = {l.FullPath for l in check_doc.Layers}
-    for req_layer in ("BIMPIPE::Walls", "BIMPIPE::Floors", "BIMPIPE::DirectShapes", "BIMPIPE::Grids"):
+    for req_layer in ("BIMMUX::Walls", "BIMMUX::Floors", "BIMMUX::DirectShapes", "BIMMUX::Grids"):
         assert req_layer in layer_paths, f"Missing layer {req_layer} in {layer_paths}"
 
     objs = list(check_doc.Objects)
     assert len(objs) >= 10
-    ut_ok = sum(1 for o in objs if o.Attributes.GetUserString("bimpipe_sync_key") and o.Attributes.GetUserString("revit_unique_id"))
+    ut_ok = sum(1 for o in objs if o.Attributes.GetUserString("bimmux_sync_key") and o.Attributes.GetUserString("revit_unique_id"))
     assert ut_ok == len(objs), f"Only {ut_ok}/{len(objs)} objects had sync_key + revit_unique_id UserText"
     print(
-        f"[6/6] reverse pipe Revit -> bimpipe pull | bimpipe-rhino write OK: "
+        f"[6/6] reverse pipe Revit -> bimmux pull | bimmux-rhino write OK: "
         f"{len(objs)} Rhino objects across {len(layer_paths)} layers, 100% UserText metadata verified -> {pulled_3dm}"
     )
 

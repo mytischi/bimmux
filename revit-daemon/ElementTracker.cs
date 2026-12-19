@@ -7,7 +7,7 @@ using System.Text;
 using Autodesk.Revit.DB;
 using Autodesk.Revit.DB.ExtensibleStorage;
 
-namespace Bimpipe.RevitDaemon
+namespace Bimmux.RevitDaemon
 {
     internal sealed class TrackRecord
     {
@@ -30,13 +30,13 @@ namespace Bimpipe.RevitDaemon
     }
 
     /// <summary>
-    /// Stores and queries bimpipe element tracking metadata in Revit ExtensibleStorage
+    /// Stores and queries bimmux element tracking metadata in Revit ExtensibleStorage
     /// so sync_key <-> UniqueId + content_hash survive restarts, crashes, and worksharing.
     /// </summary>
     internal static class ElementTracker
     {
-        public static readonly Guid SchemaGuid = new Guid("D4B19C82-7A3E-4E21-9B10-5F2A8C1D0001");
-        private const string SchemaName = "BimpipeTrackSchema";
+        public static readonly Guid SchemaGuid = new Guid("B4C28E91-7F3A-4D52-9B10-6E2A8C1D0002");
+        private const string SchemaName = "BimmuxTrackSchema";
         private const string FieldSyncKey = "sync_key";
         private const string FieldSourceId = "source_id";
         private const string FieldContentHash = "content_hash";
@@ -71,7 +71,7 @@ namespace Bimpipe.RevitDaemon
             builder.SetSchemaName(SchemaName);
             builder.SetReadAccessLevel(AccessLevel.Public);
             builder.SetWriteAccessLevel(AccessLevel.Public);
-            builder.SetDocumentation("Bimpipe element tracking metadata (sync_key, source_id, content_hash, updated_at).");
+            builder.SetDocumentation("Bimmux element tracking metadata (sync_key, source_id, content_hash, updated_at).");
             builder.AddSimpleField(FieldSyncKey, typeof(string));
             builder.AddSimpleField(FieldSourceId, typeof(string));
             builder.AddSimpleField(FieldContentHash, typeof(string));
@@ -183,7 +183,7 @@ namespace Bimpipe.RevitDaemon
                         ["sync_key"] = primary.SyncKey,
                         ["primary_element_id"] = primary.ElementId,
                         ["duplicate_element_ids"] = dupIds,
-                        ["message"] = $"Duplicate BimpipeTrackSchema sync_key '{primary.SyncKey}' found on {group.Count} Revit elements (primary={primary.ElementId}, duplicates=[{string.Join(", ", dupIdStrings)}]). This usually happens when a tracked element is copied manually in Revit."
+                        ["message"] = $"Duplicate BimmuxTrackSchema sync_key '{primary.SyncKey}' found on {group.Count} Revit elements (primary={primary.ElementId}, duplicates=[{string.Join(", ", dupIdStrings)}]). This usually happens when a tracked element is copied manually in Revit."
                     });
                 }
             }

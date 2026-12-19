@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bimpipe-audit: Deterministic 3D spatial & topology sanity checker ('calipers' for AI agents).
+"""bimmux-audit: Deterministic 3D spatial & topology sanity checker ('calipers' for AI agents).
 
 Reads Scene/BIM IR v0.1/v0.2 JSON from stdin (or file), checks for common 3D modeling defects
 (floating elements, Z-gaps to slabs, unclosed wall corners, duplicates, 3D clashes, invalid
@@ -653,7 +653,7 @@ def audit_scene(
 
         el.setdefault("annotations", []).append(
             {
-                "filter": "bimpipe-audit",
+                "filter": "bimmux-audit",
                 "domain": "clash",
                 "status": severity,
                 "code": code,
@@ -1053,7 +1053,7 @@ def audit_scene(
                                 f"Element '{sk}' references undeclared {lvl_field} '{lvl_val}' (no kind='level' element declares it).",
                                 {"field": lvl_field, "referenced_level": str(lvl_val).strip()},
                                 path=f"{base}.{lvl_field}",
-                                hint=f"Declare a kind='level' element for '{lvl_val}' before referencing it in '{lvl_field}', or use a level name from 'bimpipe pull --catalog'.",
+                                hint=f"Declare a kind='level' element for '{lvl_val}' before referencing it in '{lvl_field}', or use a level name from 'bimmux pull --catalog'.",
                             )
 
             # 5.5 DIRECT_SHAPE_OVERUSE (warn): direct_shape used for native architectural/structural category
@@ -1109,7 +1109,7 @@ def audit_scene(
                     f"Native '{kind}' element '{sk}' is missing a concrete type_name.",
                     {"missing_field": "type_name", "kind": kind},
                     path=f"{base}.type_name",
-                    hint="Query 'bimpipe pull --catalog' and bind a real Revit type_name from the target template instead of leaving type_name empty.",
+                    hint="Query 'bimmux pull --catalog' and bind a real Revit type_name from the target template instead of leaving type_name empty.",
                 )
             if kind in FAMILY_NAME_REQUIRED_KINDS and not _non_empty_str(el.get("family_name")):
                 record(
@@ -1120,7 +1120,7 @@ def audit_scene(
                     f"Native '{kind}' element '{sk}' is missing a concrete family_name.",
                     {"missing_field": "family_name", "kind": kind},
                     path=f"{base}.family_name",
-                    hint="Query 'bimpipe pull --catalog' and bind a real Revit family_name from the target template instead of leaving family_name empty.",
+                    hint="Query 'bimmux pull --catalog' and bind a real Revit family_name from the target template instead of leaving family_name empty.",
                 )
 
     # Global bounding box
@@ -1190,7 +1190,7 @@ def audit_scene(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        prog="bimpipe-audit",
+        prog="bimmux-audit",
         description="Deterministic 3D geometry & topology audit filter ('calipers' for AI agents).",
     )
     parser.add_argument("input", nargs="?", default="-", help="Input Scene/BIM IR JSON file or '-' for stdin")
@@ -1220,7 +1220,7 @@ def main() -> int:
     level = "error" if s["fail"] > 0 else ("warn" if s["warn"] > 0 else "info")
     doc.setdefault("diagnostics", []).append(
         {
-            "filter": "bimpipe-audit",
+            "filter": "bimmux-audit",
             "level": level,
             "code": "AUDIT_3D_SUMMARY",
             "message": f"3D audit [{args.profile}] ({s['elements_checked']} elements): {s['fail']} fail, {s['warn']} warn {s['by_code']}",
@@ -1240,7 +1240,7 @@ def main() -> int:
         rp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print(
-        f"[bimpipe-audit] profile={args.profile} checked={s['elements_checked']} fail={s['fail']} warn={s['warn']} "
+        f"[bimmux-audit] profile={args.profile} checked={s['elements_checked']} fail={s['fail']} warn={s['warn']} "
         f"codes={s['by_code']} walls={s['total_wall_length_m']}m area={s['total_floor_area_m2']}m2",
         file=sys.stderr,
     )

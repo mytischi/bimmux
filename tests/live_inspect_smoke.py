@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """E2E verification for ARC-35:
-1. bimpipe-audit deterministic 3D calipers + --prev geometric diff + --fail-on exit code 2
-2. bimpipe-inspect 6-view Set-of-Mark PNG + visual diff overlay + JSON manifest + --passthrough
-3. Live Revit 2024 native PNG capture via `bimpipe --target 2024 capture` (View3D + SectionBox)
+1. bimmux-audit deterministic 3D calipers + --prev geometric diff + --fail-on exit code 2
+2. bimmux-inspect 6-view Set-of-Mark PNG + visual diff overlay + JSON manifest + --passthrough
+3. Live Revit 2024 native PNG capture via `bimmux --target 2024 capture` (View3D + SectionBox)
 """
 
 from __future__ import annotations
@@ -176,7 +176,7 @@ def main() -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="bimpipe_inspect_test_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="bimmux_inspect_test_") as tmp:
         tmp_path = Path(tmp)
         prev_ir = tmp_path / "prev.ir.json"
         broken_ir = tmp_path / "broken.ir.json"
@@ -191,16 +191,16 @@ def main() -> int:
 
         # 1. Clean scene audit -> 0 fail, 0 warn, exit 0
         p_clean = run_cmd(
-            ["bimpipe-audit.cmd", str(clean_ir), "--fail-on", "warn"],
+            ["bimmux-audit.cmd", str(clean_ir), "--fail-on", "warn"],
             check=True,
         )
         assert p_clean.returncode == 0
-        print("[PASS] 1/5 clean scene bimpipe-audit: 0 defects, exit 0")
+        print("[PASS] 1/5 clean scene bimmux-audit: 0 defects, exit 0")
 
         # 2. Defective scene audit with --prev diff & --fail-on fail -> exit 2 + all 4 codes
         p_audit = run_cmd(
             [
-                "bimpipe-audit.cmd",
+                "bimmux-audit.cmd",
                 str(broken_ir),
                 "--prev",
                 str(prev_ir),
@@ -220,12 +220,12 @@ def main() -> int:
         assert "beam:orphan" in report["diff"]["added"], f"Expected beam:orphan in diff.added: {report['diff']}"
         moved_keys = {m["sync_key"] for m in report["diff"]["moved"]}
         assert "wall:north" in moved_keys, f"Expected wall:north in diff.moved: {moved_keys}"
-        print(f"[PASS] 2/5 defective scene bimpipe-audit: exit=2, codes={sorted(codes)}, diff ok")
+        print(f"[PASS] 2/5 defective scene bimmux-audit: exit=2, codes={sorted(codes)}, diff ok")
 
-        # 3. bimpipe-inspect reading audited IR via stdin + --diff + --manifest + --passthrough
+        # 3. bimmux-inspect reading audited IR via stdin + --diff + --manifest + --passthrough
         p_insp = run_cmd(
             [
-                "bimpipe-inspect.cmd",
+                "bimmux-inspect.cmd",
                 "-",
                 "--diff",
                 str(prev_ir),
@@ -251,7 +251,7 @@ def main() -> int:
         passthrough_doc = json.loads(p_insp.stdout)
         assert passthrough_doc.get("schema_version") == "0.1.0"
         print(
-            f"[PASS] 3/5 bimpipe-inspect: {inspect_png.stat().st_size} bytes PNG, "
+            f"[PASS] 3/5 bimmux-inspect: {inspect_png.stat().st_size} bytes PNG, "
             f"{len(manifest['elements'])} SoM badges, manifest & passthrough verified"
         )
 
@@ -260,7 +260,7 @@ def main() -> int:
             revit_se = out_dir / "revit_live_iso3d.png"
             p_cap1 = run_cmd(
                 [
-                    "bimpipe",
+                    "bimmux",
                     "--target",
                     args.revit_target,
                     "capture",
@@ -286,7 +286,7 @@ def main() -> int:
             revit_sw = out_dir / "revit_live_iso3d_sw.png"
             p_cap2 = run_cmd(
                 [
-                    "bimpipe",
+                    "bimmux",
                     "--target",
                     args.revit_target,
                     "capture",

@@ -1,6 +1,6 @@
 # Universal BIM-Ready CAD Modeling Contract for AI Agents
 
-> How to author 3D geometry in **Rhino 8/9**, **Blender**, **SketchUp**, **CadQuery / build123d**, and **Python (`bimpipe_py`)** so every element transfers into native **Autodesk Revit** BIM elements via `bimpipe` cleanly, idempotently, and without manual rebuilding.
+> How to author 3D geometry in **Rhino 8/9**, **Blender**, **SketchUp**, **CadQuery / build123d**, and **Python (`bimmux_py`)** so every element transfers into native **Autodesk Revit** BIM elements via `bimmux` cleanly, idempotently, and without manual rebuilding.
 
 ---
 
@@ -8,7 +8,7 @@
 
 Most CAD-to-BIM failures happen **before** Revit is ever touched: agents hand-extrude walls as triangulated meshes, export at UTM/survey coordinates `500 km` from `(0, 0, 0)`, emit random `uuid4` identifiers, or boolean-cut rectangular door holes out of solid slabs. Revit then rejects curves below `ShortCurveTolerance`, fails wall joins, or creates uneditable `DirectShape` blobs.
 
-Follow the **5 Pillars** below at generation time and enforce them mechanically with `bimpipe-audit --profile bim-ready --fail-on fail`.
+Follow the **5 Pillars** below at generation time and enforce them mechanically with `bimmux-audit --profile bim-ready --fail-on fail`.
 
 ---
 
@@ -47,7 +47,7 @@ Revit's internal geometry kernel stores coordinates in decimal feet and degrades
 
 ## Pillar 3 — Semantic Identity & Type Binding at Birth
 
-Idempotent sync (`bimpipe plan` / `bimpipe apply --prune`) tracks elements across edits via Revit `ExtensibleStorage` keyed on `sync_key`. Identity and Revit type binding must be assigned **when the geometry is created**, never guessed post-hoc.
+Idempotent sync (`bimmux plan` / `bimmux apply --prune`) tracks elements across edits via Revit `ExtensibleStorage` keyed on `sync_key`. Identity and Revit type binding must be assigned **when the geometry is created**, never guessed post-hoc.
 
 ### 1. Deterministic Hierarchical `sync_key`
 
@@ -62,43 +62,43 @@ Idempotent sync (`bimpipe plan` / `bimpipe apply --prune`) tracks elements acros
 Never invent Revit type or family names from memory. Always pull the live catalog from the target Revit template before generating geometry:
 
 ```powershell
-bimpipe --target 2024 --doc MyModel pull --catalog --out catalog.json
+bimmux --target 2024 --doc MyModel pull --catalog --out catalog.json
 ```
 
 Read real `levels[]`, `wall_types[]`, `floor_types[]`, `roof_types[]`, and `family_symbols[]` from `catalog.json` and bind concrete `type_name` (and `family_name` for `column`, `beam`, `family_instance`) on every native element (`MISSING_TYPE_NAME`).
 
 ### 3. Per-CAD Metadata Binding Conventions
 
-Attach BIM metadata directly inside each authoring tool so `bimpipe` adapters emit clean, typed IR automatically:
+Attach BIM metadata directly inside each authoring tool so `bimmux` adapters emit clean, typed IR automatically:
 
-#### Rhino 8/9 (`bimpipe-rhino read` / `bimpipe-rhino live pull`)
+#### Rhino 8/9 (`bimmux-rhino read` / `bimmux-rhino live pull`)
 - **Layer hierarchy:** `<DISCIPLINE>::<LEVEL>::<KIND>` (e.g. `ARCH::L1::WALL`, `ARCH::L1::FLOOR`, `STR::L2::COL`, `STR::L2::BEAM`, `DATUM::LEVEL`, `DATUM::GRID`).
 - **Object `UserText` keys:**
-  - Canonical contract keys: `bimpipe.sync_key`, `bimpipe.kind`, `bimpipe.type_name`, `bimpipe.family_name`, `bimpipe.level`, `bimpipe.host_sync_key`
-  - Current `bimpipe-rhino` adapter native keys (also accepted via `mapping.yaml` `match.user_text`): `bimpipe_sync_key`, `bimpipe_kind`, `bimpipe_type`, `bimpipe_family`, `bimpipe_level`, `bimpipe_top_level`, `bimpipe_height`, `bimpipe_param:<RevitParamName>`
+  - Canonical contract keys: `bimmux.sync_key`, `bimmux.kind`, `bimmux.type_name`, `bimmux.family_name`, `bimmux.level`, `bimmux.host_sync_key`
+  - Current `bimmux-rhino` adapter native keys (also accepted via `mapping.yaml` `match.user_text`): `bimmux_sync_key`, `bimmux_kind`, `bimmux_type`, `bimmux_family`, `bimmux_level`, `bimmux_top_level`, `bimmux_height`, `bimmux_param:<RevitParamName>`
 - **Geometry:** Put wall/beam/grid centerlines as clean `LineCurve`/`ArcCurve` objects, slabs as closed planar polylines, columns as `Point` or vertical axis curves, and inserts as `InstanceReferenceGeometry` (Blocks).
 
-#### Blender 4.x/5.x (`bimpipe-blender read`)
+#### Blender 4.x/5.x (`bimmux-blender read`)
 - **Collection hierarchy:** Organize by discipline/level/kind (e.g. `ARCH_L1_Walls`, `ARCH_L1_Floors`, `STR_L2_Columns`, `STR_L2_Beams`).
-- **Object Custom Properties (`bimpipe_*`):**
-  - `bimpipe_sync_key` (e.g. `arch/L1/wall/core_north`)
-  - `bimpipe_kind` (`wall`, `floor`, `roof`, `ceiling`, `beam`, `grid`, `component_family`, `direct_shape`)
-  - `bimpipe_level`, `bimpipe_type`, `bimpipe_family`, `bimpipe_category`, `bimpipe_height`, `bimpipe_host_sync_key`
+- **Object Custom Properties (`bimmux_*`):**
+  - `bimmux_sync_key` (e.g. `arch/L1/wall/core_north`)
+  - `bimmux_kind` (`wall`, `floor`, `roof`, `ceiling`, `beam`, `grid`, `component_family`, `direct_shape`)
+  - `bimmux_level`, `bimmux_type`, `bimmux_family`, `bimmux_category`, `bimmux_height`, `bimmux_host_sync_key`
 - **Geometry:** Author walls, beams, grids, and slab boundaries as Blender `CURVE` objects (not extruded `MESH` cubes). Reserve `MESH` objects strictly for `component_family` or sculptural `direct_shape`.
 
-#### SketchUp 2021–2026 (`bimpipe-sketchup read` / `bimpipe-sketchup live pull`)
+#### SketchUp 2021–2026 (`bimmux-sketchup read` / `bimmux-sketchup live pull`)
 - **Tags / Layers:** Semantic tags such as `ARCH-L1-Wall`, `ARCH-L1-Floor`, `STR-L2-Column`, `ARCH-L1-Furniture` (never leave geometry on `Untagged` / loose faces).
-- **Entity `AttributeDictionary("bimpipe")` on every `Group` or `ComponentInstance`:**
+- **Entity `AttributeDictionary("bimmux")` on every `Group` or `ComponentInstance`:**
   - `sync_key`, `kind`, `type_name`, `family_name`, `level`, `category`, `host_sync_key`, `parameters_json`
 - **Geometry:** Wrap every semantic element in a named `Group` or `ComponentInstance` with clean axis/origin placement; avoid loose ungrouped faces or deeply nested anonymous groups.
 
-#### CadQuery / build123d / Python (`bimpipe_py`)
-- **Emit Scene/BIM IR directly via `bimpipe_py.Scene`** — do **not** export parametric walls or slabs as `.step`/`.stl` meshes!
+#### CadQuery / build123d / Python (`bimmux_py`)
+- **Emit Scene/BIM IR directly via `bimmux_py.Scene`** — do **not** export parametric walls or slabs as `.step`/`.stl` meshes!
 - Use `add_level()`, `add_grid()`, `add_wall()`, `add_wall_profile()`, `add_floor()`, `add_roof()`, `add_ceiling()`, `add_column()`, `add_beam()`, `add_family_instance()` with explicit `sync_key`, `type_name`, `family_name`, `level`, `top_level`, and `host_sync_key`.
 - Reserve `Scene.add_cad(sync_key, cad_obj, category="OST_GenericModel", ...)` strictly for genuine CadQuery / build123d OCCT BRep forms (custom sculptural canopies, ornamental joints, bespoke mechanical parts).
 
 ```python
-from bimpipe_py import Scene, rect_loop
+from bimmux_py import Scene, rect_loop
 
 s = Scene("arch-building-a", units="mm")
 s.add_level("level/L01", 0, name="L01")
@@ -170,9 +170,9 @@ Never generate an entire multi-story building blindly and dump it into Revit in 
 
 Validate every generated element incrementally against the frozen model while authoring, catching spatial clashes and degenerate geometry immediately at spawn time:
 
-- **In Python (`bimpipe_py`):**
+- **In Python (`bimmux_py`):**
   ```python
-  from bimpipe_py import Scene
+  from bimmux_py import Scene
 
   frozen = Scene.load("frozen_structure.ir.json")
   s = Scene(
@@ -186,28 +186,28 @@ Validate every generated element incrementally against the frozen model while au
   ```
 - **In any CAD / CLI producer:**
   ```powershell
-  python emit_next_element.py | bimpipe clash --base frozen.ir.json --incremental - --fail-on-clash --json
+  python emit_next_element.py | bimmux clash --base frozen.ir.json --incremental - --fail-on-clash --json
   ```
 
-### Loop 2 — Floor / Section Stage Gate (Before `bimpipe apply`)
+### Loop 2 — Floor / Section Stage Gate (Before `bimmux apply`)
 
 Before synchronizing any completed floor, core, or zone to Revit, run the full deterministic + visual stage gate:
 
 ```powershell
 # 1. Strict BIM-ready CAD contract + 3D spatial/topology audit (exit 2 on fail)
 python gen_floor.py --out floor_L2.ir.json
-bimpipe-audit floor_L2.ir.json --profile bim-ready --report audit_L2.json --fail-on fail
+bimmux-audit floor_L2.ir.json --profile bim-ready --report audit_L2.json --fail-on fail
 
 # 2. Exact multithreaded Rust 3D triangle-mesh clash gate (exit 2 on clash)
-bimpipe clash --set-a floor_L2.ir.json --set-b structure.ir.json --fail-on-clash --json
+bimmux clash --set-a floor_L2.ir.json --set-b structure.ir.json --fail-on-clash --json
 
 # 3. 6-view Set-of-Mark visual verification (+ Before/After --diff)
-bimpipe-inspect floor_L2.ir.json --diff floor_L2_prev.ir.json --out inspect_L2.png --manifest inspect_L2.json
+bimmux-inspect floor_L2.ir.json --diff floor_L2_prev.ir.json --out inspect_L2.png --manifest inspect_L2.json
 
 # 4. Dry-run plan -> idempotent apply -> native Revit 3D verification screenshot
-bimpipe --target 2024 --doc MyModel plan floor_L2.ir.json --json
-bimpipe --target 2024 --doc MyModel apply floor_L2.ir.json --prune --json
-bimpipe --target 2024 --doc MyModel capture --out revit_L2.png --view iso3d
+bimmux --target 2024 --doc MyModel plan floor_L2.ir.json --json
+bimmux --target 2024 --doc MyModel apply floor_L2.ir.json --prune --json
+bimmux --target 2024 --doc MyModel capture --out revit_L2.png --view iso3d
 ```
 
 For final delivery / zero-warning sign-off, tighten step 1 to `--fail-on warn`.
@@ -216,7 +216,7 @@ For final delivery / zero-warning sign-off, tighten step 1 to `--fail-on warn`.
 
 ## Audit Rule Code Reference (`--profile bim-ready`)
 
-Running `bimpipe-audit --profile bim-ready` executes all `standard` 3D spatial/topology checks **plus** the 7 BIM-ready contract rules below. Every defect emits a structured JSON entry with `code`, `status`, exact JSONPath `path`, `location` (when derivable), `metrics`, and an actionable `hint`.
+Running `bimmux-audit --profile bim-ready` executes all `standard` 3D spatial/topology checks **plus** the 7 BIM-ready contract rules below. Every defect emits a structured JSON entry with `code`, `status`, exact JSONPath `path`, `location` (when derivable), `metrics`, and an actionable `hint`.
 
 | Rule Code | Severity | Threshold / Trigger | JSONPath Target | Fix Pattern |
 | --- | --- | --- | --- | --- |
@@ -226,7 +226,7 @@ Running `bimpipe-audit --profile bim-ready` executes all `standard` 3D spatial/t
 | `MISSING_LEVEL_DECLARATION` | `warn` | Element specifies `level` or `top_level` whose name/key is not declared by any `kind: "level"` element in `elements[]` | `$.elements[i].level` or `$.elements[i].top_level` | Declare the `kind: "level"` element first in `elements[]` with matching `name` (or `sync_key`). |
 | `DIRECT_SHAPE_OVERUSE` | `warn` | `kind: "direct_shape"` with native architectural/structural `category` (`OST_Walls`, `OST_Floors`, `OST_Roofs`, `OST_Ceilings`, `OST_Columns`, `OST_StructuralColumns`, `OST_StructuralFraming`, or readable aliases `Walls`, `Floors`, `Roofs`, `Ceilings`, `Columns`, `Structural Columns`, `Structural Framing`) | `$.elements[i].category` | Remodel as native parametric `kind` (`wall`, `floor`, `roof`, `ceiling`, `column`, `beam`); reserve `direct_shape` for freeform forms. |
 | `UNHOSTED_INSERT` | `fail` / `warn` | **`fail`:** element sets `host_sync_key` that does not exist in `elements[*].sync_key`. **`warn`:** `kind: "family_instance"` has no `host_sync_key` and matches a door/window (`OST_Doors`, `OST_Windows`, `door`, `window`, `двер`, `окн`) | `$.elements[i].host_sync_key` | Declare the target host wall in `elements[]` and bind its exact `sync_key` to `host_sync_key`. |
-| `MISSING_TYPE_NAME` | `warn` | Native element (`wall`, `floor`, `roof`, `ceiling`, `column`, `beam`, `family_instance`) missing non-empty `type_name`; or `column` / `beam` / `family_instance` missing non-empty `family_name` | `$.elements[i].type_name` or `$.elements[i].family_name` | Query `bimpipe pull --catalog` and bind concrete `type_name` / `family_name` from the target Revit project. |
+| `MISSING_TYPE_NAME` | `warn` | Native element (`wall`, `floor`, `roof`, `ceiling`, `column`, `beam`, `family_instance`) missing non-empty `type_name`; or `column` / `beam` / `family_instance` missing non-empty `family_name` | `$.elements[i].type_name` or `$.elements[i].family_name` | Query `bimmux pull --catalog` and bind concrete `type_name` / `family_name` from the target Revit project. |
 
 ### Inherited `standard` Spatial & Topology Rules
 

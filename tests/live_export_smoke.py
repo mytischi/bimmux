@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Live E2E verification for ARC-38 (`bimpipe export` — DiRoots ProSheets-class batch exporter):
-1. `bimpipe export --list` (export_catalog RPC: ViewSheetSets, DWG Setups, ProjectInfo, Sheets, Views)
+"""Live E2E verification for ARC-38 (`bimmux export` — DiRoots ProSheets-class batch exporter):
+1. `bimmux export --list` (export_catalog RPC: ViewSheetSets, DWG Setups, ProjectInfo, Sheets, Views)
 2. `--doc` mismatch guard on `export --list` (DOC_MISMATCH)
-3. Dry-run `bimpipe export --profile <yaml> --plan` under `bimpipe guard lock` (0 files written, paths resolved)
-4. Full live export under `bimpipe guard lock` (Read-Only safe!):
+3. Dry-run `bimmux export --profile <yaml> --plan` under `bimmux guard lock` (0 files written, paths resolved)
+4. Full live export under `bimmux guard lock` (Read-Only safe!):
    - Individual PDFs + Combined multi-page PDF album (%PDF- header verified)
    - DWG files (AC10 header verified) with automatic `.pcp` cleanup (0 stray .pcp files)
    - PNG images (> 10 KB)
@@ -63,14 +63,14 @@ def main() -> int:
 
     # 1. export_catalog (--list)
     p_cat = run_cmd(
-        ["bimpipe", "--target", args.revit_target, "--doc", "bimpipe_e2e_test", "export", "--list", "--json"],
+        ["bimmux", "--target", args.revit_target, "--doc", "bimmux_e2e_test", "export", "--list", "--json"],
         check=True,
     )
     cat = json.loads(p_cat.stdout)
     assert cat.get("ok") is True, f"export --list failed: {cat}"
     res = cat["result"]
     views = res.get("views") or []
-    assert len(views) >= 2, f"Expected >=2 printable views in bimpipe_e2e_test, got {len(views)}"
+    assert len(views) >= 2, f"Expected >=2 printable views in bimmux_e2e_test, got {len(views)}"
     print(
         f"[PASS] 1/5 export --list ({cat['latency_ms']} ms): "
         f"sheets={res['sheets_count']}, views={len(views)}, schedules={res['schedules_count']}, "
@@ -79,7 +79,7 @@ def main() -> int:
 
     # 2. --doc mismatch guard on export
     p_mis = run_cmd(
-        ["bimpipe", "--target", args.revit_target, "--doc", "WRONG_PROD_MODEL", "export", "--list", "--json"]
+        ["bimmux", "--target", args.revit_target, "--doc", "WRONG_PROD_MODEL", "export", "--list", "--json"]
     )
     assert p_mis.returncode != 0 and "DOC_MISMATCH" in (p_mis.stdout + p_mis.stderr), (
         f"Expected DOC_MISMATCH on export --list: {p_mis.stdout} {p_mis.stderr}"
@@ -95,7 +95,7 @@ def main() -> int:
         "select": {
             "kind": target_kind,
             "sort_by": "Sheet Number" if target_kind == "sheets" else "View Name",
-            "where": [] if target_kind == "sheets" else ["View Name~*Level*|*Bimpipe_Inspect_3D*"],
+            "where": [] if target_kind == "sheets" else ["View Name~*Level*|*Bimmux_Inspect_3D*"],
         },
         "naming": {
             "pattern": "{YYYY-MM-DD}_{Sheet Number}_{Sheet Name}" if target_kind == "sheets" else "{YYYY-MM-DD}_{View Type}_{View Name}",
@@ -134,27 +134,27 @@ def main() -> int:
             "zip": True,
         },
     }
-    # Use explicit IDs of up to 3 crisp views (preferring Level 1, Level 2, Bimpipe_Inspect_3D)
+    # Use explicit IDs of up to 3 crisp views (preferring Level 1, Level 2, Bimmux_Inspect_3D)
     if target_kind == "views":
-        preferred = [v for v in views if any(k in v["name"] for k in ("Level 1", "Level 2", "Bimpipe_Inspect_3D"))]
+        preferred = [v for v in views if any(k in v["name"] for k in ("Level 1", "Level 2", "Bimmux_Inspect_3D"))]
         chosen = preferred[:3] if preferred else views[:3]
         profile_data["select"]["where"] = []
         profile_data["select"]["ids"] = [v["id"] for v in chosen]
 
     profile_path.write_text(yaml.safe_dump(profile_data, sort_keys=False, allow_unicode=True), encoding="utf-8")
 
-    # 3 & 4. Lock document READ-ONLY via `bimpipe guard lock` to prove export works safely on protected models!
+    # 3 & 4. Lock document READ-ONLY via `bimmux guard lock` to prove export works safely on protected models!
     try:
-        run_cmd(["bimpipe", "guard", "lock", "--doc-pattern", "bimpipe_e2e_test", "--json"], check=True)
+        run_cmd(["bimmux", "guard", "lock", "--doc-pattern", "bimmux_e2e_test", "--json"], check=True)
 
         # 3. Dry-run --plan
         p_plan = run_cmd(
             [
-                "bimpipe",
+                "bimmux",
                 "--target",
                 args.revit_target,
                 "--doc",
-                "bimpipe_e2e_test",
+                "bimmux_e2e_test",
                 "export",
                 "--profile",
                 str(profile_path),
@@ -176,11 +176,11 @@ def main() -> int:
         # 4. Real batch export (PDF separate + combine, DWG w/o .pcp, PNG, manifest, ZIP) STILL under guard lock!
         p_exp = run_cmd(
             [
-                "bimpipe",
+                "bimmux",
                 "--target",
                 args.revit_target,
                 "--doc",
-                "bimpipe_e2e_test",
+                "bimmux_e2e_test",
                 "export",
                 "--profile",
                 str(profile_path),
@@ -241,7 +241,7 @@ def main() -> int:
         print(f"[PASS] 5/5 verified %PDF-/AC10/PNG headers, SHA-256 manifest, and ZIP archive ({len(names)} entries)")
 
     finally:
-        run_cmd(["bimpipe", "guard", "unlock", "--doc-pattern", "bimpipe_e2e_test", "--json"], check=True)
+        run_cmd(["bimmux", "guard", "unlock", "--doc-pattern", "bimmux_e2e_test", "--json"], check=True)
 
     print("ALL ARC-38 BATCH EXPORT CHECKS PASSED.")
     return 0

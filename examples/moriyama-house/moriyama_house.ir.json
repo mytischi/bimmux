@@ -6,7 +6,7 @@
   },
   "source": {
     "id": "moriyama-house-tokyo-2005",
-    "tool": "bimpipe-py",
+    "tool": "bimmux-py",
     "generated_at": "2026-12-18T20:00:28Z"
   },
   "elements": [

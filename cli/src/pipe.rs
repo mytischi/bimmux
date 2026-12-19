@@ -36,7 +36,7 @@ pub struct LiveTarget {
 pub fn instances_dir() -> Result<PathBuf, String> {
     let local_app_data = std::env::var("LOCALAPPDATA")
         .map_err(|_| "LOCALAPPDATA environment variable is not set.".to_string())?;
-    Ok(PathBuf::from(local_app_data).join("bimpipe").join("instances"))
+    Ok(PathBuf::from(local_app_data).join("bimmux").join("instances"))
 }
 
 pub fn discover_instances() -> Result<Vec<InstanceMeta>, String> {
@@ -105,7 +105,7 @@ pub fn probe_targets() -> Result<Vec<LiveTarget>, String> {
 
 pub fn resolve_target(selector: Option<&str>) -> Result<LiveTarget, CliError> {
     let targets: Vec<LiveTarget> = probe_targets()
-        .map_err(|e| CliError::unreachable("DISCOVERY_ERROR", e, "Check %LOCALAPPDATA%\\bimpipe\\instances permissions."))?
+        .map_err(|e| CliError::unreachable("DISCOVERY_ERROR", e, "Check %LOCALAPPDATA%\\bimmux\\instances permissions."))?
         .into_iter()
         .filter(|t| t.alive)
         .collect();
@@ -117,8 +117,8 @@ pub fn select_target(targets: &[LiveTarget], selector: Option<&str>) -> Result<L
     if targets.is_empty() {
         return Err(CliError::unreachable(
             "DAEMON_UNREACHABLE",
-            "No live Bimpipe Revit Daemon found.",
-            "Run 'bimpipe up --revit 2024' (or start Revit with the Bimpipe add-in installed), then verify with 'bimpipe targets'.",
+            "No live Bimmux Revit Daemon found.",
+            "Run 'bimmux up --revit 2024' (or start Revit with the Bimmux add-in installed), then verify with 'bimmux targets'.",
         ));
     }
 
@@ -160,7 +160,7 @@ pub fn select_target(targets: &[LiveTarget], selector: Option<&str>) -> Result<L
                     CliError::validation(
                         "INVALID_TARGET",
                         format!("Invalid target PID '{}'.", trimmed),
-                        "Pass '--target pid:<numeric_pid>' (check PIDs via 'bimpipe targets').",
+                        "Pass '--target pid:<numeric_pid>' (check PIDs via 'bimmux targets').",
                         None,
                     )
                 })?;
@@ -170,7 +170,7 @@ pub fn select_target(targets: &[LiveTarget], selector: Option<&str>) -> Result<L
                     .cloned()
                     .ok_or_else(|| {
                         CliError::new(EXIT_UNREACHABLE, "TARGET_NOT_FOUND", format!("No live Revit daemon with PID {}.", pid))
-                            .with_hint("Run 'bimpipe targets' to list running Revit PIDs.")
+                            .with_hint("Run 'bimmux targets' to list running Revit PIDs.")
                             .with_retryable(true)
                             .with_context(json!({ "requested": trimmed, "targets": targets_summary() }))
                     });
@@ -191,7 +191,7 @@ pub fn select_target(targets: &[LiveTarget], selector: Option<&str>) -> Result<L
                     "AMBIGUOUS_TARGET",
                     format!("Multiple live Revit {} instances are running.", ver),
                 )
-                .with_hint("Disambiguate with '--target pid:<n>' from 'bimpipe targets'.")
+                .with_hint("Disambiguate with '--target pid:<n>' from 'bimmux targets'.")
                 .with_context(json!({ "targets": targets_summary() })));
             }
             matches.into_iter().next().cloned().ok_or_else(|| {
@@ -201,7 +201,7 @@ pub fn select_target(targets: &[LiveTarget], selector: Option<&str>) -> Result<L
                     format!("No live Revit daemon matching target '{}'.", trimmed),
                 )
                 .with_hint(format!(
-                    "Start Revit {} via 'bimpipe up --revit {}' or pick one of the live targets.",
+                    "Start Revit {} via 'bimmux up --revit {}' or pick one of the live targets.",
                     ver, ver
                 ))
                 .with_retryable(true)
@@ -275,7 +275,7 @@ mod tests {
             meta: InstanceMeta {
                 schema_version: Some("0.1".into()),
                 pid,
-                pipe_name: format!("bimpipe-revit-{}", pid),
+                pipe_name: format!("bimmux-revit-{}", pid),
                 daemon_version: Some("0.1.0".into()),
                 target_framework: Some("net48".into()),
                 revit_version: Some(ver.into()),

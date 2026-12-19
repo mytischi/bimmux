@@ -1,16 +1,16 @@
-"""Live E2E smoke test for ARC-31: Multi-3D Adapters (bimpipe-py, build123d, Blender 5.x, OBJ, STL, GLB, IFC).
+"""Live E2E smoke test for ARC-31: Multi-3D Adapters (bimmux-py, build123d, Blender 5.x, OBJ, STL, GLB, IFC).
 
-Verifies that a SINGLE `bimpipe apply` idempotently synchronizes into Revit 2024 scenes from:
-  1. `bimpipe-py` fluent Python SDK (parametric pavilion: slab, walls, columns, beams, canopy mesh)
-  2. `bimpipe-py` + `build123d` OCCT solid (CAD venv tessellation -> DirectShape)
-  3. `bimpipe-blender` headless Blender 5.x roundtrip (`bimpipe pull | bimpipe-blender write` + `.blend -> read -> apply`)
-  4. `bimpipe-import` multi-group `.obj` -> DirectShape
-  5. `bimpipe-import` binary `.stl` (vertex welding) -> DirectShape
-  6. `bimpipe-import` glTF 2.0 binary `.glb` (TRS node transform + Y-up -> Z-up + m -> mm) -> DirectShape
-  7. `bimpipe-import` `.ifc` (ifcopenshell semantic wall + slab DirectShape + Pset metadata) -> Revit 2024 + 3D capture PNG
+Verifies that a SINGLE `bimmux apply` idempotently synchronizes into Revit 2024 scenes from:
+  1. `bimmux-py` fluent Python SDK (parametric pavilion: slab, walls, columns, beams, canopy mesh)
+  2. `bimmux-py` + `build123d` OCCT solid (CAD venv tessellation -> DirectShape)
+  3. `bimmux-blender` headless Blender 5.x roundtrip (`bimmux pull | bimmux-blender write` + `.blend -> read -> apply`)
+  4. `bimmux-import` multi-group `.obj` -> DirectShape
+  5. `bimmux-import` binary `.stl` (vertex welding) -> DirectShape
+  6. `bimmux-import` glTF 2.0 binary `.glb` (TRS node transform + Y-up -> Z-up + m -> mm) -> DirectShape
+  7. `bimmux-import` `.ifc` (ifcopenshell semantic wall + slab DirectShape + Pset metadata) -> Revit 2024 + 3D capture PNG
 
 Usage:
-  python tests/live_multi3d_smoke.py --revit-target 2024 --doc bimpipe_e2e_test
+  python tests/live_multi3d_smoke.py --revit-target 2024 --doc bimmux_e2e_test
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ import jsonschema
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_PATH = REPO_ROOT / "schema" / "scene-ir.v0.1.json"
 CAD_VENV_PY = Path(
-    os.environ.get("BIMPIPE_CAD_PYTHON")
+    os.environ.get("BIMMUX_CAD_PYTHON")
     or str(Path.home() / ".gemini" / "antigravity" / "plugin_data" / "cad" / "venv" / "Scripts" / "python.exe")
 )
 
@@ -66,7 +66,7 @@ def apply_and_verify_idempotent(
 ) -> dict[str, Any]:
     payload = json.dumps(ir_doc, ensure_ascii=False)
     rc, out, err = run_cmd(
-        ["bimpipe", "--target", target, "--doc", doc, "--json", "apply", "-", "--fallback-types", "--prune"],
+        ["bimmux", "--target", target, "--doc", doc, "--json", "apply", "-", "--fallback-types", "--prune"],
         stdin_text=payload,
     )
     assert rc == 0, f"[{label}] apply failed (rc={rc}): {out} | stderr={err}"
@@ -77,7 +77,7 @@ def apply_and_verify_idempotent(
 
     # Verify idempotency via immediate follow-up `plan`
     rc_p, out_p, err_p = run_cmd(
-        ["bimpipe", "--target", target, "--doc", doc, "--json", "plan", "-", "--fallback-types", "--prune"],
+        ["bimmux", "--target", target, "--doc", doc, "--json", "plan", "-", "--fallback-types", "--prune"],
         stdin_text=payload,
     )
     assert rc_p == 0, f"[{label}] idempotency plan failed (rc={rc_p}): {out_p} | {err_p}"
@@ -108,7 +108,7 @@ def write_sample_obj(path: Path) -> None:
             lines.append(f"f {a + v_off} {b + v_off} {c + v_off}")
         return lines
 
-    lines = ["# bimpipe ARC-31 OBJ smoke"]
+    lines = ["# bimmux ARC-31 OBJ smoke"]
     lines += box_lines("Pedestal_A", "Concrete", 10500, 22000, 0, 1500, 1500, 1200, 0)
     lines += box_lines("Pedestal_B", "Timber", 12800, 22000, 0, 1500, 1500, 1800, 8)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -127,7 +127,7 @@ def write_sample_binary_stl(path: Path) -> None:
         (0, 1, 5), (0, 5, 4), (2, 3, 7), (2, 7, 6),
         (1, 2, 6), (1, 6, 5), (3, 0, 4), (3, 4, 7),
     ]
-    buf = bytearray(b"bimpipe ARC-31 binary STL".ljust(80, b"\0"))
+    buf = bytearray(b"bimmux ARC-31 binary STL".ljust(80, b"\0"))
     buf += struct.pack("<I", len(tris))
     for a, b, c in tris:
         buf += struct.pack("<3f", 0.0, 0.0, 0.0)
@@ -159,7 +159,7 @@ def write_sample_glb(path: Path) -> None:
         bin_data += b"\x00"
 
     gltf = {
-        "asset": {"version": "2.0", "generator": "bimpipe-test"},
+        "asset": {"version": "2.0", "generator": "bimmux-test"},
         "scene": 0,
         "scenes": [{"nodes": [0]}],
         "nodes": [{
@@ -204,7 +204,7 @@ def write_sample_ifc4(path: Path) -> None:
     import ifcopenshell.api  # type: ignore
 
     model = ifcopenshell.api.run("project.create_file", version="IFC4")
-    project = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcProject", name="BimpipeARC31")
+    project = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcProject", name="BimmuxARC31")
     ifcopenshell.api.run("unit.assign_unit", model, length={"is_metric": True, "raw": "MILLIMETERS"})
     ctx = ifcopenshell.api.run("context.add_context", model, context_type="Model")
     body = ifcopenshell.api.run(
@@ -260,7 +260,7 @@ def write_sample_ifc4(path: Path) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Live multi-3D E2E smoke test for ARC-31.")
     ap.add_argument("--revit-target", default="2024")
-    ap.add_argument("--doc", default="bimpipe_e2e_test")
+    ap.add_argument("--doc", default="bimmux_e2e_test")
     ap.add_argument("--out-dir", default=None, help="Optional dir to keep capture PNG & sample .blend")
     args = ap.parse_args()
 
@@ -270,33 +270,33 @@ def main() -> int:
     passed = 0
     total = 7
 
-    with tempfile.TemporaryDirectory(prefix="bimpipe_arc31_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="bimmux_arc31_") as tmp:
         work = Path(args.out_dir).resolve() if args.out_dir else Path(tmp)
         work.mkdir(parents=True, exist_ok=True)
         captured_keys: list[str] = []
 
         # ------------------------------------------------------------------
-        # 1. bimpipe-py parametric pavilion -> Revit 2024 (idempotent)
+        # 1. bimmux-py parametric pavilion -> Revit 2024 (idempotent)
         # ------------------------------------------------------------------
-        print("[1/7] bimpipe-py parametric pavilion -> schema -> Revit 2024...")
+        print("[1/7] bimmux-py parametric pavilion -> schema -> Revit 2024...")
         ex_script = REPO_ROOT / "adapters" / "py" / "examples" / "parametric_pavilion.py"
         rc, out, err = run_cmd([sys.executable, str(ex_script), "--offset-x", "0", "--offset-y", "22000", "--level", "Level 1"])
         assert rc == 0, f"parametric_pavilion failed: {err}"
         py_ir = json.loads(out)
-        validate_ir(py_ir, schema, "bimpipe-py")
-        resp1 = apply_and_verify_idempotent(py_ir, target, doc, "bimpipe-py")
+        validate_ir(py_ir, schema, "bimmux-py")
+        resp1 = apply_and_verify_idempotent(py_ir, target, doc, "bimmux-py")
         captured_keys.extend(el["sync_key"] for el in py_ir["elements"])
         print(f"      PASS: {len(py_ir['elements'])} elements synced & idempotent ({resp1['latency_ms']:.1f} ms)")
         passed += 1
 
         # ------------------------------------------------------------------
-        # 2. bimpipe-py + build123d OCCT BRep solid (CAD venv) -> Revit 2024
+        # 2. bimmux-py + build123d OCCT BRep solid (CAD venv) -> Revit 2024
         # ------------------------------------------------------------------
-        print("[2/7] bimpipe-py + build123d OCCT solid -> schema -> Revit 2024...")
+        print("[2/7] bimmux-py + build123d OCCT solid -> schema -> Revit 2024...")
         assert CAD_VENV_PY.exists(), f"CAD venv not found at {CAD_VENV_PY}"
         cad_code = (
             "from build123d import Box, Cylinder, Location; "
-            "from bimpipe_py import Scene; "
+            "from bimmux_py import Scene; "
             "part = Box(1800, 1800, 900) - Cylinder(radius=450, height=1200); "
             "s = Scene('py:build123d-smoke', units='mm'); "
             "s.add_cad('cad/build123d/pier_cap', part, category='OST_GenericModel', "
@@ -318,21 +318,21 @@ def main() -> int:
         # ------------------------------------------------------------------
         # 3. Headless Blender 5.x roundtrip (write .blend + read .blend -> Revit)
         # ------------------------------------------------------------------
-        print("[3/7] bimpipe-blender headless Blender 5.x roundtrip (pull->write & read->apply)...")
-        rc_st, out_st, _ = run_cmd(["bimpipe-blender", "status"])
-        assert rc_st == 0, f"bimpipe-blender status failed: {out_st}"
+        print("[3/7] bimmux-blender headless Blender 5.x roundtrip (pull->write & read->apply)...")
+        rc_st, out_st, _ = run_cmd(["bimmux-blender", "status"])
+        assert rc_st == 0, f"bimmux-blender status failed: {out_st}"
         st_info = json.loads(out_st)
         assert st_info.get("ok") is True, f"Blender not ready: {st_info}"
 
-        # 3a. Live Revit pull -> bimpipe-blender write -> context.blend
-        rc_pl, out_pl, err_pl = run_cmd(["bimpipe", "--target", target, "--doc", doc, "pull", "--tracked-only"])
-        assert rc_pl == 0, f"bimpipe pull failed: {err_pl}"
+        # 3a. Live Revit pull -> bimmux-blender write -> context.blend
+        rc_pl, out_pl, err_pl = run_cmd(["bimmux", "--target", target, "--doc", doc, "pull", "--tracked-only"])
+        assert rc_pl == 0, f"bimmux pull failed: {err_pl}"
         pulled_blend = work / "revit_context.blend"
         rc_bw, out_bw, err_bw = run_cmd(
-            ["bimpipe-blender", "write", "-", "--out", str(pulled_blend)],
+            ["bimmux-blender", "write", "-", "--out", str(pulled_blend)],
             stdin_text=out_pl,
         )
-        assert rc_bw == 0, f"bimpipe-blender write failed: {out_bw} | {err_bw}"
+        assert rc_bw == 0, f"bimmux-blender write failed: {out_bw} | {err_bw}"
         bw_info = json.loads(out_bw)
         assert pulled_blend.exists() and bw_info.get("objects_created", 0) > 0, f"Bad .blend write: {bw_info}"
 
@@ -358,9 +358,9 @@ def main() -> int:
             "sp.points[0].co = (0.0, 31.0, 0.0, 1.0)\n"
             "sp.points[1].co = (8.0, 31.0, 0.0, 1.0)\n"
             "wobj = bpy.data.objects.new('Blender_Wall_01', cd)\n"
-            "wobj['bimpipe_kind'] = 'wall'\n"
-            "wobj['bimpipe_level'] = 'Level 1'\n"
-            "wobj['bimpipe_height'] = 3200.0\n"
+            "wobj['bimmux_kind'] = 'wall'\n"
+            "wobj['bimmux_level'] = 'Level 1'\n"
+            "wobj['bimmux_height'] = 3200.0\n"
             "col_w.objects.link(wobj)\n"
             f"bpy.ops.wm.save_as_mainfile(filepath=r'{author_blend}')\n",
             encoding="utf-8",
@@ -372,14 +372,14 @@ def main() -> int:
         assert rc_mk == 0 and author_blend.exists(), f"Failed authoring sample .blend: {err_mk}"
 
         rc_br, out_br, err_br = run_cmd([
-            "bimpipe-blender", "read", str(author_blend), "--level", "Level 1", "--source-id", "blender:arc31-smoke"
+            "bimmux-blender", "read", str(author_blend), "--level", "Level 1", "--source-id", "blender:arc31-smoke"
         ])
-        assert rc_br == 0, f"bimpipe-blender read failed: {out_br} | {err_br}"
+        assert rc_br == 0, f"bimmux-blender read failed: {out_br} | {err_br}"
         bl_ir = json.loads(out_br)
-        validate_ir(bl_ir, schema, "bimpipe-blender")
+        validate_ir(bl_ir, schema, "bimmux-blender")
         kinds_bl = {e["kind"] for e in bl_ir["elements"]}
         assert {"wall", "direct_shape"}.issubset(kinds_bl), f"Expected wall + direct_shape from Blender: {kinds_bl}"
-        resp3 = apply_and_verify_idempotent(bl_ir, target, doc, "bimpipe-blender")
+        resp3 = apply_and_verify_idempotent(bl_ir, target, doc, "bimmux-blender")
         captured_keys.extend(e["sync_key"] for e in bl_ir["elements"])
         print(
             f"      PASS: {st_info['version']} wrote {bw_info['objects_created']} Revit objs -> .blend, "
@@ -390,13 +390,13 @@ def main() -> int:
         # ------------------------------------------------------------------
         # 4. Universal OBJ import -> Revit 2024
         # ------------------------------------------------------------------
-        print("[4/7] bimpipe-import multi-group OBJ -> schema -> Revit 2024...")
+        print("[4/7] bimmux-import multi-group OBJ -> schema -> Revit 2024...")
         obj_file = work / "pedestals.obj"
         write_sample_obj(obj_file)
-        rc_oi, out_oi, _ = run_cmd(["bimpipe-import", "inspect", str(obj_file)])
+        rc_oi, out_oi, _ = run_cmd(["bimmux-import", "inspect", str(obj_file)])
         assert rc_oi == 0 and json.loads(out_oi)["elements_count"] == 2
         rc_or, out_or, err_or = run_cmd([
-            "bimpipe-import", "read", str(obj_file), "--source-id", "import:arc31-obj", "--category", "OST_Furniture"
+            "bimmux-import", "read", str(obj_file), "--source-id", "import:arc31-obj", "--category", "OST_Furniture"
         ])
         assert rc_or == 0, f"OBJ import failed: {err_or}"
         obj_ir = json.loads(out_or)
@@ -410,11 +410,11 @@ def main() -> int:
         # ------------------------------------------------------------------
         # 5. Universal Binary STL import (with vertex welding) -> Revit 2024
         # ------------------------------------------------------------------
-        print("[5/7] bimpipe-import binary STL (vertex welding) -> schema -> Revit 2024...")
+        print("[5/7] bimmux-import binary STL (vertex welding) -> schema -> Revit 2024...")
         stl_file = work / "block.stl"
         write_sample_binary_stl(stl_file)
         rc_sr, out_sr, err_sr = run_cmd([
-            "bimpipe-import", "read", str(stl_file), "--source-id", "import:arc31-stl", "--category", "OST_Site"
+            "bimmux-import", "read", str(stl_file), "--source-id", "import:arc31-stl", "--category", "OST_Site"
         ])
         assert rc_sr == 0, f"STL import failed: {err_sr}"
         stl_ir = json.loads(out_sr)
@@ -431,11 +431,11 @@ def main() -> int:
         # ------------------------------------------------------------------
         # 6. Universal GLB (glTF 2.0 binary, Y-up -> Z-up, m -> mm) -> Revit 2024
         # ------------------------------------------------------------------
-        print("[6/7] bimpipe-import GLB (glTF 2.0 TRS + Y-up->Z-up + m->mm) -> Revit 2024...")
+        print("[6/7] bimmux-import GLB (glTF 2.0 TRS + Y-up->Z-up + m->mm) -> Revit 2024...")
         glb_file = work / "kiosk.glb"
         write_sample_glb(glb_file)
         rc_gr, out_gr, err_gr = run_cmd([
-            "bimpipe-import", "read", str(glb_file), "--source-id", "import:arc31-glb", "--category", "OST_Mass"
+            "bimmux-import", "read", str(glb_file), "--source-id", "import:arc31-glb", "--category", "OST_Mass"
         ])
         assert rc_gr == 0, f"GLB import failed: {err_gr}"
         glb_ir = json.loads(out_gr)
@@ -456,11 +456,11 @@ def main() -> int:
         # ------------------------------------------------------------------
         # 7. Universal IFC4 semantic + geometry import -> Revit 2024 + Capture PNG
         # ------------------------------------------------------------------
-        print("[7/7] bimpipe-import IFC4 (ifcopenshell semantic wall + slab + Psets) -> Revit 2024...")
+        print("[7/7] bimmux-import IFC4 (ifcopenshell semantic wall + slab + Psets) -> Revit 2024...")
         ifc_file = work / "sample_arc31.ifc"
         write_sample_ifc4(ifc_file)
         rc_ir, out_ir, err_ir = run_cmd([
-            "bimpipe-import", "read", str(ifc_file), "--source-id", "import:arc31-ifc"
+            "bimmux-import", "read", str(ifc_file), "--source-id", "import:arc31-ifc"
         ])
         assert rc_ir == 0, f"IFC import failed: {err_ir}"
         ifc_ir = json.loads(out_ir)
@@ -481,7 +481,7 @@ def main() -> int:
         # Capture a Revit 3D screenshot framing all ARC-31 multi-3D elements
         cap_png = work / "arc31_multi3d_revit.png"
         rc_cap, out_cap, err_cap = run_cmd([
-            "bimpipe", "--target", target, "--doc", doc, "--json", "capture",
+            "bimmux", "--target", target, "--doc", doc, "--json", "capture",
             "--out", str(cap_png), "--view", "iso3d", "--width", "1600",
             "--sync-keys", ",".join(captured_keys),
         ])

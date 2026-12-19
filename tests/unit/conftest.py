@@ -1,4 +1,4 @@
-"""Shared fixtures and environment helpers for bimpipe headless unit tests."""
+"""Shared fixtures and environment helpers for bimmux headless unit tests."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ for _rel in (
 def _candidate_pythons() -> list[str]:
     """Return current Python first, followed by known local CAD/FEA venvs if present."""
     candidates: list[str] = [sys.executable]
-    env_py = os.environ.get("BIMPIPE_FILTER_PYTHON")
+    env_py = os.environ.get("BIMMUX_FILTER_PYTHON")
     if env_py and Path(env_py).is_file():
         candidates.append(env_py)
 
@@ -93,7 +93,7 @@ def _make_clean_box_ir() -> dict[str, Any]:
         "coord_system": {"origin": "project_base", "offset": [0, 0, 0], "rotation_deg": 0},
         "source": {
             "id": "unit:clean-box",
-            "tool": "bimpipe-py",
+            "tool": "bimmux-py",
             "generated_at": "2026-12-17T00:00:00Z",
         },
         "elements": [

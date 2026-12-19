@@ -120,7 +120,7 @@ def _resolve_candidate_exe(base: Path, exe_names: tuple[str, ...]) -> Path | Non
 def find_rhinocode_exe() -> Path | None:
     """Locate `rhinocode.exe` (or `rhinocode`) via env -> Registry -> PATH -> %ProgramFiles%."""
     # 1. Explicit environment overrides
-    for env_name in ("BIMPIPE_RHINOCODE_EXE", "RHINOCODE_EXE"):
+    for env_name in ("BIMMUX_RHINOCODE_EXE", "RHINOCODE_EXE"):
         raw = os.environ.get(env_name)
         if raw:
             p = Path(raw.strip().strip('"'))
@@ -130,7 +130,7 @@ def find_rhinocode_exe() -> Path | None:
             if resolved is not None:
                 return resolved
 
-    env_rhino = os.environ.get("BIMPIPE_RHINO_EXE")
+    env_rhino = os.environ.get("BIMMUX_RHINO_EXE")
     if env_rhino:
         p = Path(env_rhino.strip().strip('"'))
         resolved = _resolve_candidate_exe(p, ("rhinocode.exe", "rhinocode"))
@@ -168,7 +168,7 @@ def find_rhinocode_exe() -> Path | None:
 def find_rhino_exe() -> Path | None:
     """Locate `Rhino.exe` via env -> Registry -> PATH -> %ProgramFiles%."""
     # 1. Explicit environment overrides
-    env_rhino = os.environ.get("BIMPIPE_RHINO_EXE")
+    env_rhino = os.environ.get("BIMMUX_RHINO_EXE")
     if env_rhino:
         p = Path(env_rhino.strip().strip('"'))
         if p.is_file():
@@ -177,7 +177,7 @@ def find_rhino_exe() -> Path | None:
         if resolved is not None:
             return resolved
 
-    for env_name in ("BIMPIPE_RHINOCODE_EXE", "RHINOCODE_EXE"):
+    for env_name in ("BIMMUX_RHINOCODE_EXE", "RHINOCODE_EXE"):
         raw = os.environ.get(env_name)
         if raw:
             p = Path(raw.strip().strip('"'))

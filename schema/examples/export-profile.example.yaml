@@ -1,7 +1,7 @@
-# Example bimpipe export profile (DiRoots ProSheets-class batch deliverable release)
+# Example bimmux export profile (DiRoots ProSheets-class batch deliverable release)
 # Usage:
-#   bimpipe --target 2024 --doc MyProject export --profile export-profile.example.yaml --plan
-#   bimpipe --target 2024 --doc MyProject export --profile export-profile.example.yaml
+#   bimmux --target 2024 --doc MyProject export --profile export-profile.example.yaml --plan
+#   bimmux --target 2024 --doc MyProject export --profile export-profile.example.yaml
 
 out_dir: "./OUT/{YYYY-MM-DD}_{Document}_Release"
 

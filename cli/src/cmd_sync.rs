@@ -21,7 +21,7 @@ pub(crate) fn pipe_err(msg: String) -> CliError {
     CliError::unreachable(
         "PIPE_ERROR",
         msg,
-        "Verify Revit is running and responsive via 'bimpipe targets' or restart with 'bimpipe up'.",
+        "Verify Revit is running and responsive via 'bimmux targets' or restart with 'bimmux up'.",
     )
 }
 
@@ -74,11 +74,11 @@ pub fn run_doctor(json_mode: bool) -> Result<u8, CliError> {
             .join("Revit")
             .join("Addins")
             .join(yr);
-        let manifest = addin_dir.join(format!("Bimpipe.R{}.addin", &yr[2..]));
-        let dll = addin_dir.join("Bimpipe").join("Bimpipe.RevitDaemon.dll");
+        let manifest = addin_dir.join(format!("Bimmux.R{}.addin", &yr[2..]));
+        let dll = addin_dir.join("Bimmux").join("Bimmux.RevitDaemon.dll");
         let pending_dll = addin_dir
-            .join("Bimpipe")
-            .join("Bimpipe.RevitDaemon.dll.pending");
+            .join("Bimmux")
+            .join("Bimmux.RevitDaemon.dll.pending");
         versions.push(json!({
             "year": yr,
             "revit_installed": exe.exists(),
@@ -137,7 +137,7 @@ pub fn run_doctor(json_mode: bool) -> Result<u8, CliError> {
     if json_mode {
         println!("{}", serde_json::to_string(&report).unwrap());
     } else {
-        println!("bimpipe doctor (v{})", update::CURRENT_VERSION);
+        println!("bimmux doctor (v{})", update::CURRENT_VERSION);
         for v in report["revit_versions"].as_array().unwrap() {
             let pending_tag = if v["dll_update_pending"].as_bool() == Some(true) {
                 " [update pending restart]"
@@ -181,7 +181,7 @@ pub fn run_doctor(json_mode: bool) -> Result<u8, CliError> {
         );
         if update_status.update_available {
             if let Some(ref latest) = update_status.latest_version {
-                println!("  Update       : v{} available -> run 'bimpipe update'", latest);
+                println!("  Update       : v{} available -> run 'bimmux update'", latest);
             }
         } else if let Some(ref latest) = update_status.latest_version {
             println!("  Update       : up to date (v{})", latest);
@@ -533,7 +533,7 @@ pub(crate) fn print_apply_human(res: &Value, warnings: &Value, latency_ms: f64) 
 }
 
 fn oob_threshold_bytes() -> usize {
-    std::env::var("BIMPIPE_OOB_THRESHOLD_BYTES")
+    std::env::var("BIMMUX_OOB_THRESHOLD_BYTES")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(DEFAULT_OOB_THRESHOLD_BYTES)
@@ -566,7 +566,7 @@ pub(crate) fn prepare_ir_rpc_params_with_threshold(
             .unwrap_or(0)
             + OOB_TEMP_SEQ.fetch_add(1, Ordering::Relaxed) as u128;
         let tmp_path = std::env::temp_dir().join(format!(
-            "bimpipe_ir_{}_{}.json",
+            "bimmux_ir_{}_{}.json",
             std::process::id(),
             ts
         ));

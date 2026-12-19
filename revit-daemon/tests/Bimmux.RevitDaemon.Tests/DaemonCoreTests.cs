@@ -3,12 +3,12 @@ using System.Collections.Generic;
 using System.IO;
 using Xunit;
 
-namespace Bimpipe.RevitDaemon.Tests
+namespace Bimmux.RevitDaemon.Tests
 {
     /// <summary>
     /// Headless unit tests for pure-managed Revit daemon core logic.
     /// Deliberately exercises ONLY pure-managed methods (JsonCodec, GuardPolicy.MatchesPattern,
-    /// BimpipeException.Classify/ToErrorDict, ElementTracker hashing/parsing/annotation helpers)
+    /// BimmuxException.Classify/ToErrorDict, ElementTracker hashing/parsing/annotation helpers)
     /// so RevitAPI.dll is never loaded at runtime in CI.
     /// </summary>
     public class DaemonCoreTests
@@ -51,7 +51,7 @@ namespace Bimpipe.RevitDaemon.Tests
                 {
                     new Dictionary<string, object>(StringComparer.Ordinal)
                     {
-                        ["filter"] = "bimpipe-struct",
+                        ["filter"] = "bimmux-struct",
                         ["domain"] = "structural",
                         ["status"] = "warn",
                         ["color_rgb"] = new List<object> { 255L, 165L, 0L },
@@ -206,7 +206,7 @@ namespace Bimpipe.RevitDaemon.Tests
             var ex = new GuardViolationException(
                 "READ_ONLY_GUARD",
                 "Document is protected.",
-                hint: "Unlock via bimpipe guard unlock.",
+                hint: "Unlock via bimmux guard unlock.",
                 context: ctx);
 
             Assert.Equal("READ_ONLY_GUARD", ex.ErrorCode);
@@ -216,19 +216,19 @@ namespace Bimpipe.RevitDaemon.Tests
             Assert.Equal("READ_ONLY_GUARD", Assert.IsType<string>(dict["code"]));
             Assert.Equal("Document is protected.", Assert.IsType<string>(dict["message"]));
             Assert.False(Assert.IsType<bool>(dict["retryable"]));
-            Assert.Equal("Unlock via bimpipe guard unlock.", Assert.IsType<string>(dict["hint"]));
+            Assert.Equal("Unlock via bimmux guard unlock.", Assert.IsType<string>(dict["hint"]));
             Assert.Same(ctx, dict["context"]);
         }
 
         // ------------------------------------------------------------------
-        // BimpipeException.Classify & ToErrorDict tests
+        // BimmuxException.Classify & ToErrorDict tests
         // ------------------------------------------------------------------
 
         [Fact]
-        public void BimpipeException_Classify_PathTooLongException_MapsToMaxPathExceeded()
+        public void BimmuxException_Classify_PathTooLongException_MapsToMaxPathExceeded()
         {
             var raw = new PathTooLongException("Path exceeds OS limit.");
-            var classified = BimpipeException.Classify(raw, syncKey: "export/sheet_01");
+            var classified = BimmuxException.Classify(raw, syncKey: "export/sheet_01");
 
             Assert.Equal("MAX_PATH_EXCEEDED", classified.ErrorCode);
             Assert.False(classified.Retryable);
@@ -238,9 +238,9 @@ namespace Bimpipe.RevitDaemon.Tests
         }
 
         [Fact]
-        public void BimpipeException_Classify_NotSupportedException_MapsToUnsupportedOperation()
+        public void BimmuxException_Classify_NotSupportedException_MapsToUnsupportedOperation()
         {
-            var classified = BimpipeException.Classify(new NotSupportedException("Unsupported kind 'mesh_v2'."), "el/1");
+            var classified = BimmuxException.Classify(new NotSupportedException("Unsupported kind 'mesh_v2'."), "el/1");
 
             Assert.Equal("UNSUPPORTED_OPERATION", classified.ErrorCode);
             Assert.False(classified.Retryable);
@@ -249,9 +249,9 @@ namespace Bimpipe.RevitDaemon.Tests
         }
 
         [Fact]
-        public void BimpipeException_Classify_ArgumentException_MapsToInvalidParams()
+        public void BimmuxException_Classify_ArgumentException_MapsToInvalidParams()
         {
-            var classified = BimpipeException.Classify(new ArgumentException("Missing required 'level' field."), "wall/01");
+            var classified = BimmuxException.Classify(new ArgumentException("Missing required 'level' field."), "wall/01");
 
             Assert.Equal("INVALID_PARAMS", classified.ErrorCode);
             Assert.False(classified.Retryable);
@@ -268,12 +268,12 @@ namespace Bimpipe.RevitDaemon.Tests
         [InlineData("Target file path exceeds 260 characters.", "MAX_PATH_EXCEEDED", null)]
         [InlineData("Длина пути превышает 260 знаков.", "MAX_PATH_EXCEEDED", null)]
         [InlineData("Unexpected internal Revit failure.", "REVIT_API_ERROR", null)]
-        public void BimpipeException_Classify_InvalidOperationMessages_MapsExpectedCodes(
+        public void BimmuxException_Classify_InvalidOperationMessages_MapsExpectedCodes(
             string message,
             string expectedCode,
             string expectedField)
         {
-            var classified = BimpipeException.Classify(new InvalidOperationException(message), syncKey: "wall/test");
+            var classified = BimmuxException.Classify(new InvalidOperationException(message), syncKey: "wall/test");
 
             Assert.Equal(expectedCode, classified.ErrorCode);
             Assert.Equal(expectedField, classified.Field);
@@ -283,10 +283,10 @@ namespace Bimpipe.RevitDaemon.Tests
         }
 
         [Fact]
-        public void BimpipeException_Classify_PreservesExistingBimpipeExceptionAndAttachesSyncKey()
+        public void BimmuxException_Classify_PreservesExistingBimmuxExceptionAndAttachesSyncKey()
         {
             var ctx = new Dictionary<string, object>(StringComparer.Ordinal) { ["available_levels"] = new List<object> { "L01" } };
-            var original = new BimpipeException(
+            var original = new BimmuxException(
                 "LEVEL_NOT_FOUND",
                 "Level 'L99' not found.",
                 hint: "Use L01.",
@@ -295,7 +295,7 @@ namespace Bimpipe.RevitDaemon.Tests
                 field: "level",
                 context: ctx);
 
-            var wrapped = BimpipeException.Classify(original, syncKey: "wall/north");
+            var wrapped = BimmuxException.Classify(original, syncKey: "wall/north");
             Assert.NotSame(original, wrapped);
             Assert.Equal("LEVEL_NOT_FOUND", wrapped.ErrorCode);
             Assert.Equal("wall/north", wrapped.SyncKey);
@@ -304,15 +304,15 @@ namespace Bimpipe.RevitDaemon.Tests
             Assert.Same(ctx, wrapped.Context);
 
             // When SyncKey is already populated, Classify returns the original instance unchanged.
-            var same = BimpipeException.Classify(wrapped, syncKey: "wall/other");
+            var same = BimmuxException.Classify(wrapped, syncKey: "wall/other");
             Assert.Same(wrapped, same);
             Assert.Equal("wall/north", same.SyncKey);
         }
 
         [Fact]
-        public void BimpipeException_ToErrorDict_IncludesOptionalFieldsOnlyWhenPresent()
+        public void BimmuxException_ToErrorDict_IncludesOptionalFieldsOnlyWhenPresent()
         {
-            var minimal = new BimpipeException("  ", "Generic failure");
+            var minimal = new BimmuxException("  ", "Generic failure");
             var minDict = minimal.ToErrorDict();
 
             Assert.Equal("REVIT_API_ERROR", Assert.IsType<string>(minDict["code"]));
@@ -323,7 +323,7 @@ namespace Bimpipe.RevitDaemon.Tests
             Assert.False(minDict.ContainsKey("field"));
             Assert.False(minDict.ContainsKey("context"));
 
-            var full = new BimpipeException(
+            var full = new BimmuxException(
                 "SHORT_CURVE",
                 "Segment too short",
                 hint: "Merge tiny segments",
@@ -385,7 +385,7 @@ namespace Bimpipe.RevitDaemon.Tests
                 ""extensions"": { ""custom"": true },
                 ""annotations"": [
                     {
-                        ""filter"": ""bimpipe-struct"",
+                        ""filter"": ""bimmux-struct"",
                         ""domain"": ""structural"",
                         ""status"": ""warn"",
                         ""color_rgb"": [255, 165, 0],
@@ -460,7 +460,7 @@ namespace Bimpipe.RevitDaemon.Tests
                 {
                     new Dictionary<string, object>(StringComparer.Ordinal)
                     {
-                        ["filter"] = "bimpipe-insolation",
+                        ["filter"] = "bimmux-insolation",
                         ["domain"] = "insolation",
                         ["status"] = "ok",
                         ["color_rgb"] = new List<object> { 76, 183, 130 }
@@ -477,7 +477,7 @@ namespace Bimpipe.RevitDaemon.Tests
                 {
                     new Dictionary<string, object>(StringComparer.Ordinal)
                     {
-                        ["filter"] = "bimpipe-agr",
+                        ["filter"] = "bimmux-agr",
                         ["domain"] = "agr",
                         ["status"] = "ok",
                         ["write_parameters"] = new Dictionary<string, object>(StringComparer.Ordinal)

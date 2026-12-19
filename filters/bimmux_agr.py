@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bimpipe-agr: Moscow AGR / MSSK parameter readiness UNIX filter (bridges to ARC-24 agr-check)."""
+"""bimmux-agr: Moscow AGR / MSSK parameter readiness UNIX filter (bridges to ARC-24 agr-check)."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ MSSK_PATTERN = re.compile(r"^\d{2}(\.\d{2}){2,4}$")
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        prog="bimpipe-agr",
+        prog="bimmux-agr",
         description="AGR / RUS_* / MSSK parameter readiness UNIX filter over Scene/BIM IR v0.1.",
     )
     parser.add_argument("input", nargs="?", default="-", help="Input Scene/BIM IR JSON file or '-' for stdin")
@@ -84,7 +84,7 @@ def main() -> int:
 
         el.setdefault("annotations", []).append(
             {
-                "filter": "bimpipe-agr",
+                "filter": "bimmux-agr",
                 "domain": "agr",
                 "status": status,
                 "metrics": {"missing_count": len(missing), "missing": ", ".join(missing)},
@@ -95,7 +95,7 @@ def main() -> int:
 
     doc.setdefault("diagnostics", []).append(
         {
-            "filter": "bimpipe-agr",
+            "filter": "bimmux-agr",
             "level": "warn" if warn_c > 0 else "info",
             "code": "AGR_PRECHECK_SUMMARY",
             "message": f"AGR parameter readiness: {ok_c} ok, {warn_c} warn, {fail_c} fail (enrich={args.enrich}).",
@@ -103,7 +103,7 @@ def main() -> int:
         }
     )
 
-    print(f"[bimpipe-agr] ok={ok_c} warn={warn_c} fail={fail_c} (enrich={args.enrich})", file=sys.stderr)
+    print(f"[bimmux-agr] ok={ok_c} warn={warn_c} fail={fail_c} (enrich={args.enrich})", file=sys.stderr)
 
     out_text = json.dumps(doc, ensure_ascii=False, indent=2 if args.out else None)
     if args.out:

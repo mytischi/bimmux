@@ -1,14 +1,14 @@
 """Fluent Scene/BIM IR v0.1 / v0.2 builder, MEP router & CadQuery / build123d / trimesh bridge.
 
 Designed for AI-agent and computational design scripts:
-    from bimpipe_py import Scene, rect_loop
+    from bimmux_py import Scene, rect_loop
 
     s = Scene("tower-concept", units="mm")
     s.add_level("level/L01", 0, name="Level 1")
     s.add_wall("core/wall/south", (0, 0, 0), (8000, 0, 0), level="Level 1", height=3600)
     s.add_floor("slab/L01", rect_loop(0, 0, 8000, 6000), level="Level 1")
     s.add_duct("mep/duct/supply_01", (500, 3000, 2900), (7500, 3000, 2900), level="Level 1")
-    s.emit()  # -> stdout -> | bimpipe apply - --fallback-types
+    s.emit()  # -> stdout -> | bimmux apply - --fallback-types
 """
 
 from __future__ import annotations
@@ -29,8 +29,8 @@ _DEFAULT_GEOMETRY_DEFAULTS: dict[str, Any] = {
     "schema_version": "0.2",
     "description": (
         "Single source of truth for offline BIM geometry approximations and spatial guardrail "
-        "thresholds shared across Rust (cli/src/clash), Python (bimpipe_py, bimpipe_audit, "
-        "bimpipe_ui), and C# (Bimpipe.RevitDaemon)."
+        "thresholds shared across Rust (cli/src/clash), Python (bimmux_py, bimmux_audit, "
+        "bimmux_ui), and C# (Bimmux.RevitDaemon)."
     ),
     "wall_thickness_mm": 200.0,
     "wall_default_height_mm": 3000.0,
@@ -1955,7 +1955,7 @@ class Scene:
         source_id: str,
         units: str = "mm",
         origin: str = "project_base",
-        tool: str = "bimpipe-py",
+        tool: str = "bimmux-py",
         file: str | None = None,
         guardrail: bool = False,
         base_scene: dict[str, Any] | str | Path | None = None,
@@ -2715,11 +2715,11 @@ class Scene:
         matrix: str | Path | None = None,
         catalog: str | Path | None = None,
         no_joint_exclusions: bool = False,
-        bimpipe_bin: str = "bimpipe",
+        bimmux_bin: str = "bimmux",
     ) -> dict[str, Any]:
-        """Pipe this Scene IR to `bimpipe clash --base <base> --incremental - --json` for exact Rust 3D verification."""
+        """Pipe this Scene IR to `bimmux clash --base <base> --incremental - --json` for exact Rust 3D verification."""
         cmd: list[str] = [
-            str(bimpipe_bin),
+            str(bimmux_bin),
             "clash",
             "--base",
             str(base_path),
@@ -4078,7 +4078,7 @@ class Scene:
         level: str = "info",
         code: str | None = None,
         metrics: dict[str, Any] | None = None,
-        filter_name: str = "bimpipe-py",
+        filter_name: str = "bimmux-py",
     ) -> Scene:
         diag: dict[str, Any] = {
             "filter": filter_name,
@@ -4137,7 +4137,7 @@ class Scene:
             source_id=str(src.get("id") or "imported"),
             units=str(data.get("units") or "mm"),
             origin=str(cs.get("origin") or "project_base"),
-            tool=str(src.get("tool") or "bimpipe-py"),
+            tool=str(src.get("tool") or "bimmux-py"),
             file=src.get("file"),
             schema_version=str(data.get("schema_version") or "0.1"),
         )
@@ -4156,14 +4156,14 @@ class Scene:
             raw = Path(path).read_text(encoding="utf-8")
         return cls.from_dict(json.loads(raw))
 
-    def _run_bimpipe(
+    def _run_bimmux(
         self,
         subcommand: str,
         target: str | None = None,
         doc: str | None = None,
         extra_args: Iterable[str] = (),
     ) -> tuple[int, dict[str, Any]]:
-        cmd = ["bimpipe", "--json"]
+        cmd = ["bimmux", "--json"]
         if target:
             cmd.extend(["--target", str(target)])
         if doc:
@@ -4194,7 +4194,7 @@ class Scene:
             extra.append("--prune")
         if fallback_types:
             extra.append("--fallback-types")
-        return self._run_bimpipe("plan", target=target, doc=doc, extra_args=extra)
+        return self._run_bimmux("plan", target=target, doc=doc, extra_args=extra)
 
     def apply(
         self,
@@ -4211,4 +4211,4 @@ class Scene:
             extra.append("--fallback-types")
         if colors:
             extra.append("--colors")
-        return self._run_bimpipe("apply", target=target, doc=doc, extra_args=extra)
+        return self._run_bimmux("apply", target=target, doc=doc, extra_args=extra)

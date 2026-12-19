@@ -1,9 +1,9 @@
-"""bimpipe-blender: Headless Blender 4.x/5.x <-> Scene/BIM IR v0.1 UNIX adapter.
+"""bimmux-blender: Headless Blender 4.x/5.x <-> Scene/BIM IR v0.1 UNIX adapter.
 
 Subcommands:
-  bimpipe-blender status
-  bimpipe-blender read <model.blend> [--collection NAME] [--map mapping.yaml] [--level "Level 1"] [--out out.ir.json]
-  bimpipe-blender write <in.ir.json|-> --out <context.blend> [--template base.blend]
+  bimmux-blender status
+  bimmux-blender read <model.blend> [--collection NAME] [--map mapping.yaml] [--level "Level 1"] [--out out.ir.json]
+  bimmux-blender write <in.ir.json|-> --out <context.blend> [--template base.blend]
 
 UNIX contract:
   - stdout receives ONLY valid JSON (Scene/BIM IR for `read`, status JSON for `status`/`write`).
@@ -215,7 +215,7 @@ def discover_blenders() -> list[Path]:
             found.append(p)
 
     # 1. Explicit env overrides
-    for env_name in ("BIMPIPE_BLENDER_EXE", "BLENDER_EXE"):
+    for env_name in ("BIMMUX_BLENDER_EXE", "BLENDER_EXE"):
         env_exe = os.environ.get(env_name)
         if env_exe:
             p = Path(env_exe.strip().strip('"'))
@@ -274,7 +274,7 @@ def resolve_blender_exe(explicit: str | None) -> Path:
     exe = find_blender_exe()
     if exe is None:
         raise FileNotFoundError(
-            "Blender executable not found. Install Blender 4.x/5.x, set BIMPIPE_BLENDER_EXE, or pass --blender-exe <path>."
+            "Blender executable not found. Install Blender 4.x/5.x, set BIMMUX_BLENDER_EXE, or pass --blender-exe <path>."
         )
     return exe
 
@@ -320,7 +320,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             "error": {
                 "code": "BLENDER_NOT_FOUND",
                 "message": "No Blender installation discovered.",
-                "hint": "Install Blender 4.x/5.x or set BIMPIPE_BLENDER_EXE.",
+                "hint": "Install Blender 4.x/5.x or set BIMMUX_BLENDER_EXE.",
                 "retryable": False,
             },
         })
@@ -352,7 +352,7 @@ def cmd_read(args: argparse.Namespace) -> int:
     exe = resolve_blender_exe(args.blender_exe)
     worker = Path(__file__).resolve().parent / "blender_worker.py"
 
-    with tempfile.TemporaryDirectory(prefix="bimpipe_blender_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="bimmux_blender_") as tmp:
         out_json = Path(tmp) / "out.ir.json"
         worker_args = [
             "read",
@@ -431,7 +431,7 @@ def cmd_write(args: argparse.Namespace) -> int:
     out_blend = Path(args.out).resolve()
     out_blend.parent.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="bimpipe_blender_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="bimmux_blender_") as tmp:
         in_json = Path(tmp) / "in.ir.json"
         res_json = Path(tmp) / "res.json"
         in_json.write_text(json.dumps(ir_doc, ensure_ascii=False), encoding="utf-8")
@@ -483,7 +483,7 @@ def cmd_write(args: argparse.Namespace) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        prog="bimpipe-blender",
+        prog="bimmux-blender",
         description="Headless Blender 4.x/5.x <-> Scene/BIM IR v0.1 UNIX adapter.",
     )
     ap.add_argument("--blender-exe", default=None, help="Explicit path to blender.exe")
@@ -506,7 +506,7 @@ def main() -> int:
     p_read.add_argument("-o", "--out", default=None, help="Output IR file path (default: stdout)")
     p_read.set_defaults(func=cmd_read)
 
-    p_write = sub.add_parser("write", help="Import Scene/BIM IR (e.g. from `bimpipe pull`) into a native .blend file")
+    p_write = sub.add_parser("write", help="Import Scene/BIM IR (e.g. from `bimmux pull`) into a native .blend file")
     p_write.add_argument("input", nargs="?", default="-", help="Input IR file path or '-' for stdin")
     p_write.add_argument("-o", "--out", required=True, help="Destination .blend file path")
     p_write.add_argument("--template", default=None, help="Optional existing .blend file to append into")

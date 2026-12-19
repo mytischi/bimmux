@@ -1,4 +1,4 @@
-"""Headless unit tests for bimpipe-py, bimpipe-import, bimpipe-rhino, bimpipe-mcp, and bimpipe-ui security."""
+"""Headless unit tests for bimmux-py, bimmux-import, bimmux-rhino, bimmux-mcp, and bimmux-ui security."""
 
 from __future__ import annotations
 
@@ -15,17 +15,17 @@ from typing import Any, Callable
 
 import pytest
 
-import bimpipe_mcp
-import bimpipe_ui
-from bimpipe_py import Scene, box_mesh, poly_loop, rect_loop, sanitize_sync_key
+import bimmux_mcp
+import bimmux_ui
+from bimmux_py import Scene, box_mesh, poly_loop, rect_loop, sanitize_sync_key
 
 
 # ---------------------------------------------------------------------------
-# 1. bimpipe_py fluent builder & schema compliance
+# 1. bimmux_py fluent builder & schema compliance
 # ---------------------------------------------------------------------------
 
 
-def test_bimpipe_py_helpers_and_scene_schema_validation(validate_ir: Callable[[dict[str, Any]], None]) -> None:
+def test_bimmux_py_helpers_and_scene_schema_validation(validate_ir: Callable[[dict[str, Any]], None]) -> None:
     outer = rect_loop(0, 0, 8000, 6000, z=3600, ccw=True)
     assert len(outer) == 4
     assert outer[0]["start"] == [0.0, 0.0, 3600.0]
@@ -54,7 +54,7 @@ def test_bimpipe_py_helpers_and_scene_schema_validation(validate_ir: Callable[[d
     assert all(c.isalnum() or c in "._:/-" for c in sk)
     assert sanitize_sync_key("   ###   ") == "item"
 
-    s = Scene("unit:bimpipe-py", units="mm")
+    s = Scene("unit:bimmux-py", units="mm")
     s.add_level("level/L01", 0, name="Level 1")
     s.add_level("level/L02", 3600, name="Level 2")
     s.add_grid("grid/A", (0, -1000, 0), (0, 7000, 0), name="A")
@@ -72,10 +72,10 @@ def test_bimpipe_py_helpers_and_scene_schema_validation(validate_ir: Callable[[d
     # Round-trip via Scene.from_dict preserves all elements and source metadata
     reloaded = Scene.from_dict(ir_doc)
     assert len(reloaded.elements) == len(s.elements)
-    assert reloaded.to_dict()["source"]["id"] == "unit:bimpipe-py"
+    assert reloaded.to_dict()["source"]["id"] == "unit:bimmux-py"
 
 
-def test_bimpipe_py_rejects_duplicate_and_invalid_sync_keys() -> None:
+def test_bimmux_py_rejects_duplicate_and_invalid_sync_keys() -> None:
     s = Scene("unit:dup")
     s.add_level("level/L01", 0)
     with pytest.raises(ValueError, match="Duplicate sync_key"):
@@ -92,12 +92,12 @@ def test_bimpipe_py_rejects_duplicate_and_invalid_sync_keys() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. bimpipe_import.py (OBJ, ASCII STL, binary STL, GLB, optional IFC4)
+# 2. bimmux_import.py (OBJ, ASCII STL, binary STL, GLB, optional IFC4)
 # ---------------------------------------------------------------------------
 
 
 def _run_import(repo_root: Path, args: list[str]) -> tuple[int, dict[str, Any]]:
-    script = repo_root / "adapters" / "mesh" / "bimpipe_import.py"
+    script = repo_root / "adapters" / "mesh" / "bimmux_import.py"
     proc = subprocess.run(
         [sys.executable, str(script), *args],
         capture_output=True,
@@ -224,7 +224,7 @@ def test_import_binary_stl_and_schema(
     validate_ir: Callable[[dict[str, Any]], None],
 ) -> None:
     stl_path = tmp_path / "plate_bin.stl"
-    header = b"bimpipe binary stl test".ljust(80, b"\x00")
+    header = b"bimmux binary stl test".ljust(80, b"\x00")
     tri1 = struct.pack("<12fH", 0, 0, 1, 0, 0, 0, 500, 0, 0, 500, 500, 0, 0)
     tri2 = struct.pack("<12fH", 0, 0, 1, 0, 0, 0, 500, 500, 0, 0, 500, 0, 0)
     stl_path.write_bytes(header + struct.pack("<I", 2) + tri1 + tri2)
@@ -376,7 +376,7 @@ def test_import_ifc4_optional(
 
 
 # ---------------------------------------------------------------------------
-# 3. bimpipe_rhino.py headless .3dm round-trip (optional rhino3dm)
+# 3. bimmux_rhino.py headless .3dm round-trip (optional rhino3dm)
 # ---------------------------------------------------------------------------
 
 
@@ -386,7 +386,7 @@ def test_rhino_3dm_write_and_read_roundtrip(
 ) -> None:
     pytest.importorskip("rhino3dm")
     pytest.importorskip("yaml")
-    import bimpipe_rhino  # type: ignore
+    import bimmux_rhino  # type: ignore
 
     scene = Scene("unit:rhino-rt", units="mm")
     scene.add_level("level/L01", 0, name="L01")
@@ -400,13 +400,13 @@ def test_rhino_3dm_write_and_read_roundtrip(
     out_3dm = tmp_path / "roundtrip.3dm"
     ir_out = tmp_path / "out.ir.json"
 
-    rc_w = bimpipe_rhino.cmd_write(
+    rc_w = bimmux_rhino.cmd_write(
         argparse.Namespace(out=str(out_3dm), input=str(ir_in), no_analysis=True)
     )
     assert rc_w == 0
     assert out_3dm.is_file() and out_3dm.stat().st_size > 0
 
-    rc_r = bimpipe_rhino.cmd_read(
+    rc_r = bimmux_rhino.cmd_read(
         argparse.Namespace(
             file=str(out_3dm),
             map=None,
@@ -431,25 +431,25 @@ def test_rhino_3dm_write_and_read_roundtrip(
 
 
 # ---------------------------------------------------------------------------
-# 4. bimpipe_mcp.py JSON-RPC contract & shell injection defense
+# 4. bimmux_mcp.py JSON-RPC contract & shell injection defense
 # ---------------------------------------------------------------------------
 
 
 def test_mcp_initialize_and_tools_list() -> None:
-    init_resp = bimpipe_mcp.dispatch({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    init_resp = bimmux_mcp.dispatch({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
     assert init_resp is not None
-    assert init_resp["result"]["protocolVersion"] == bimpipe_mcp.PROTOCOL_VERSION
-    assert init_resp["result"]["serverInfo"]["name"] == "bimpipe-mcp"
+    assert init_resp["result"]["protocolVersion"] == bimmux_mcp.PROTOCOL_VERSION
+    assert init_resp["result"]["serverInfo"]["name"] == "bimmux-mcp"
 
-    list_resp = bimpipe_mcp.dispatch({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    list_resp = bimmux_mcp.dispatch({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
     assert list_resp is not None
     tool_names = [t["name"] for t in list_resp["result"]["tools"]]
-    assert tool_names == ["bimpipe_status", "bimpipe_sync", "bimpipe_inspect", "bimpipe_export"]
+    assert tool_names == ["bimmux_status", "bimmux_sync", "bimmux_inspect", "bimmux_export"]
 
-    ping_resp = bimpipe_mcp.dispatch({"jsonrpc": "2.0", "id": 3, "method": "ping", "params": {}})
+    ping_resp = bimmux_mcp.dispatch({"jsonrpc": "2.0", "id": 3, "method": "ping", "params": {}})
     assert ping_resp == {"jsonrpc": "2.0", "id": 3, "result": {}}
 
-    bad_resp = bimpipe_mcp.dispatch({"jsonrpc": "2.0", "id": 4, "method": "nonexistent", "params": {}})
+    bad_resp = bimmux_mcp.dispatch({"jsonrpc": "2.0", "id": 4, "method": "nonexistent", "params": {}})
     assert bad_resp is not None
     assert bad_resp["error"]["code"] == -32601
 
@@ -468,13 +468,13 @@ def test_mcp_initialize_and_tools_list() -> None:
     ],
 )
 def test_mcp_sync_rejects_shell_injection(malicious_cmd: str) -> None:
-    resp = bimpipe_mcp.dispatch(
+    resp = bimmux_mcp.dispatch(
         {
             "jsonrpc": "2.0",
             "id": 99,
             "method": "tools/call",
             "params": {
-                "name": "bimpipe_sync",
+                "name": "bimmux_sync",
                 "arguments": {"mode": "plan", "producer_cmd": malicious_cmd},
             },
         }
@@ -487,15 +487,15 @@ def test_mcp_sync_rejects_shell_injection(malicious_cmd: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. bimpipe_ui.py argv safety & CSRF Origin protection
+# 5. bimmux_ui.py argv safety & CSRF Origin protection
 # ---------------------------------------------------------------------------
 
 
 def test_ui_cmd_template_and_render_argv_contains_shell_metacharacters(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
-        bimpipe_ui._parse_cmd_template("")
+        bimmux_ui._parse_cmd_template("")
     with pytest.raises(ValueError):
-        bimpipe_ui._parse_cmd_template("{exe} gen.py")
+        bimmux_ui._parse_cmd_template("{exe} gen.py")
 
     schema = {
         "title": "Test UI",
@@ -504,7 +504,7 @@ def test_ui_cmd_template_and_render_argv_contains_shell_metacharacters(tmp_path:
             {"key": "span", "type": "slider", "min": 1000, "max": 12000, "default": 6000},
         ],
     }
-    ctx = bimpipe_ui.MicroUiContext(
+    ctx = bimmux_ui.MicroUiContext(
         schema=schema,
         cmd_template='python gen.py --params "{params_file}" --label "{label}" --span {span}',
         revit_target=None,
@@ -534,7 +534,7 @@ def test_ui_http_csrf_origin_protection_and_save(tmp_path: Path) -> None:
         "title": "CSRF Guard Test",
         "params": [{"key": "span", "type": "slider", "min": 2000, "max": 12000, "default": 6000}],
     }
-    ctx = bimpipe_ui.MicroUiContext(
+    ctx = bimmux_ui.MicroUiContext(
         schema=schema,
         cmd_template="python gen.py --params {params_file}",
         revit_target="2026",
@@ -544,7 +544,7 @@ def test_ui_http_csrf_origin_protection_and_save(tmp_path: Path) -> None:
         run_audit=False,
     )
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), bimpipe_ui.make_handler(ctx))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), bimmux_ui.make_handler(ctx))
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

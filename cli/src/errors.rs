@@ -185,17 +185,17 @@ impl CliError {
     }
 }
 
-pub fn bimpipe_data_dir() -> PathBuf {
+pub fn bimmux_data_dir() -> PathBuf {
     let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(local).join("bimpipe")
+    PathBuf::from(local).join("bimmux")
 }
 
 pub fn events_log_path() -> PathBuf {
-    bimpipe_data_dir().join("events.jsonl")
+    bimmux_data_dir().join("events.jsonl")
 }
 
 pub fn daemon_log_path() -> PathBuf {
-    bimpipe_data_dir().join("daemon.log")
+    bimmux_data_dir().join("daemon.log")
 }
 
 pub fn record_cli_error(command_name: &str, err: &CliError) {

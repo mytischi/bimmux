@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bimpipe-insolation: 3D solar trajectory & shadow ray-casting UNIX filter (SanPiN 1.2.3685-21).
+"""bimmux-insolation: 3D solar trajectory & shadow ray-casting UNIX filter (SanPiN 1.2.3685-21).
 
 Reads Scene/BIM IR v0.1 JSON from stdin (or file), builds a 3D trimesh occluder scene from
 walls, slabs, roofs, and DirectShapes (including .3dm Brep bounding/mesh geometry), evaluates
@@ -256,7 +256,7 @@ def compute_sun_intervals(lit_hours: list[float], step_hr: float) -> tuple[float
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        prog="bimpipe-insolation",
+        prog="bimmux-insolation",
         description="3D solar trajectory & shadow ray-casting UNIX filter (SanPiN 1.2.3685-21) over Scene/BIM IR v0.1.",
     )
     parser.add_argument("input", nargs="?", default="-", help="Input Scene/BIM IR JSON file or '-' for stdin")
@@ -450,7 +450,7 @@ def main() -> int:
 
         el.setdefault("annotations", []).append(
             {
-                "filter": "bimpipe-insolation",
+                "filter": "bimmux-insolation",
                 "domain": "insolation",
                 "status": status,
                 "metrics": {
@@ -513,7 +513,7 @@ def main() -> int:
     diag_level = "error" if fail_c > 0 else ("warn" if warn_c > 0 else "info")
     doc.setdefault("diagnostics", []).append(
         {
-            "filter": "bimpipe-insolation",
+            "filter": "bimmux-insolation",
             "level": diag_level,
             "code": "INSOLATION_SUMMARY",
             "message": (
@@ -534,7 +534,7 @@ def main() -> int:
     )
 
     print(
-        f"[bimpipe-insolation] {len(targets)} targets ({args.date}, lat={args.lat:.2f}, "
+        f"[bimmux-insolation] {len(targets)} targets ({args.date}, lat={args.lat:.2f}, "
         f"{int(len(scene_mesh.faces)) if scene_mesh is not None else 0} tris): "
         f"ok={ok_c} warn={warn_c} fail={fail_c}",
         file=sys.stderr,

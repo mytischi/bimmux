@@ -1,14 +1,14 @@
-"""Live E2E smoke test for ARC-33: Agent Skill, Ephemeral Micro-UI (bimpipe-ui), and Thin MCP Facade (bimpipe-mcp).
+"""Live E2E smoke test for ARC-33: Agent Skill, Ephemeral Micro-UI (bimmux-ui), and Thin MCP Facade (bimmux-mcp).
 
 Verifies live against Revit 2024:
   1. SKILL.md structure & installed skill copy.
-  2. Ephemeral Micro-UI (`bimpipe-ui`): GET /, GET /api/state, POST /api/preview (+ bimpipe-audit),
+  2. Ephemeral Micro-UI (`bimmux-ui`): GET /, GET /api/state, POST /api/preview (+ bimmux-audit),
      POST /api/plan, POST /api/apply (live Revit 2024), POST /api/capture (base64 PNG), POST /api/save (`params.saved.json`).
-  3. Thin MCP Facade (`bimpipe-mcp`): stdio JSON-RPC 2.0 `initialize`, `tools/list` (4 tools),
-     `bimpipe_status`, `bimpipe_sync(mode=plan)` confirming 0 drift, and `bimpipe_export(action=list)`.
+  3. Thin MCP Facade (`bimmux-mcp`): stdio JSON-RPC 2.0 `initialize`, `tools/list` (4 tools),
+     `bimmux_status`, `bimmux_sync(mode=plan)` confirming 0 drift, and `bimmux_export(action=list)`.
 
 Usage:
-  python tests/live_dx_smoke.py --revit-target 2024 --doc bimpipe_e2e_test
+  python tests/live_dx_smoke.py --revit-target 2024 --doc bimmux_e2e_test
 """
 
 from __future__ import annotations
@@ -40,9 +40,9 @@ def http_json(url: str, body: dict[str, Any] | None = None, timeout: int = 90) -
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Live E2E test for ARC-33 DX (SKILL.md, bimpipe-ui, bimpipe-mcp).")
+    ap = argparse.ArgumentParser(description="Live E2E test for ARC-33 DX (SKILL.md, bimmux-ui, bimmux-mcp).")
     ap.add_argument("--revit-target", default="2024")
-    ap.add_argument("--doc", default="bimpipe_e2e_test")
+    ap.add_argument("--doc", default="bimmux_e2e_test")
     args = ap.parse_args()
 
     target = args.revit_target
@@ -56,13 +56,13 @@ def main() -> int:
     print("[1/3] Checking Agent Skill SKILL.md...")
     skill_md = REPO_ROOT / "skill" / "SKILL.md"
     text = skill_md.read_text(encoding="utf-8")
-    assert text.startswith("---\nname: bimpipe\n"), "SKILL.md missing valid frontmatter"
-    for token in ("bimpipe targets", "bimpipe-audit", "bimpipe-ui", "bimpipe logs", "export --list"):
+    assert text.startswith("---\nname: bimmux\n"), "SKILL.md missing valid frontmatter"
+    for token in ("bimmux targets", "bimmux-audit", "bimmux-ui", "bimmux logs", "export --list"):
         assert token in text, f"SKILL.md missing section for '{token}'"
     print(f"      PASS: SKILL.md verified ({len(text)} chars)")
     passed += 1
 
-    with tempfile.TemporaryDirectory(prefix="bimpipe_arc33_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="bimmux_arc33_") as tmp:
         work = Path(tmp)
         saved_params = work / "params.saved.json"
         schema_path = REPO_ROOT / "ui" / "examples" / "pavilion_params.schema.json"
@@ -70,10 +70,10 @@ def main() -> int:
         producer_cmd = f'python "{gen_path}" --params {{params_file}}'
 
         # ------------------------------------------------------------------
-        # 2. Ephemeral Micro-UI (`bimpipe-ui`) full live Revit 2024 flow
+        # 2. Ephemeral Micro-UI (`bimmux-ui`) full live Revit 2024 flow
         # ------------------------------------------------------------------
-        print("[2/3] Testing Ephemeral Micro-UI (`bimpipe-ui`) live HTTP + Revit 2024...")
-        ui_exe = shutil.which("bimpipe-ui") or "bimpipe-ui"
+        print("[2/3] Testing Ephemeral Micro-UI (`bimmux-ui`) live HTTP + Revit 2024...")
+        ui_exe = shutil.which("bimmux-ui") or "bimmux-ui"
         proc = subprocess.Popen(
             [
                 ui_exe,
@@ -95,7 +95,7 @@ def main() -> int:
         try:
             assert proc.stdout is not None
             ready_line = proc.stdout.readline().strip()
-            assert ready_line, "bimpipe-ui did not emit ready JSON line"
+            assert ready_line, "bimmux-ui did not emit ready JSON line"
             ready = json.loads(ready_line)
             assert ready.get("ok") is True and ready.get("url"), f"Bad ready payload: {ready}"
             base = ready["url"].rstrip("/")
@@ -103,7 +103,7 @@ def main() -> int:
             # GET /
             with urllib.request.urlopen(base + "/", timeout=10) as r:
                 html = r.read().decode("utf-8")
-                assert r.status == 200 and "bimpipe ephemeral micro-ui" in html
+                assert r.status == 200 and "bimmux ephemeral micro-ui" in html
 
             # GET /api/state
             st = http_json(base + "/api/state")
@@ -124,7 +124,7 @@ def main() -> int:
             assert prev.get("ok") is True, f"preview failed: {prev}"
             assert prev["summary"]["elements"] == 11
             assert len(prev["geometry_lite"]["items"]) >= 9
-            assert prev.get("audit") is not None, "Expected bimpipe-audit result in preview"
+            assert prev.get("audit") is not None, "Expected bimmux-audit result in preview"
 
             # POST /api/plan
             pl = http_json(base + "/api/plan", {"params": tweaked})
@@ -159,20 +159,20 @@ def main() -> int:
                 proc.kill()
 
         # ------------------------------------------------------------------
-        # 3. Thin MCP Facade (`bimpipe-mcp`) stdio JSON-RPC 2.0 E2E
+        # 3. Thin MCP Facade (`bimmux-mcp`) stdio JSON-RPC 2.0 E2E
         # ------------------------------------------------------------------
-        print("[3/3] Testing Thin MCP Facade (`bimpipe-mcp`) stdio JSON-RPC 2.0...")
-        mcp_exe = shutil.which("bimpipe-mcp") or "bimpipe-mcp"
+        print("[3/3] Testing Thin MCP Facade (`bimmux-mcp`) stdio JSON-RPC 2.0...")
+        mcp_exe = shutil.which("bimmux-mcp") or "bimmux-mcp"
         mcp_reqs = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "bimpipe_status", "arguments": {"error_tail": 3}}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "bimmux_status", "arguments": {"error_tail": 3}}},
             {
                 "jsonrpc": "2.0",
                 "id": 4,
                 "method": "tools/call",
                 "params": {
-                    "name": "bimpipe_sync",
+                    "name": "bimmux_sync",
                     "arguments": {
                         "mode": "plan",
                         "producer_cmd": f'python "{gen_path}" --params "{saved_params}"',
@@ -187,7 +187,7 @@ def main() -> int:
                 "jsonrpc": "2.0",
                 "id": 5,
                 "method": "tools/call",
-                "params": {"name": "bimpipe_export", "arguments": {"action": "list", "target": target, "doc": doc}},
+                "params": {"name": "bimmux_export", "arguments": {"action": "list", "target": target, "doc": doc}},
             },
         ]
         stdin_blob = "\n".join(json.dumps(r) for r in mcp_reqs) + "\n"
@@ -200,12 +200,12 @@ def main() -> int:
             errors="replace",
             timeout=90,
         )
-        assert mcp_proc.returncode == 0, f"bimpipe-mcp exited {mcp_proc.returncode}: {mcp_proc.stderr}"
+        assert mcp_proc.returncode == 0, f"bimmux-mcp exited {mcp_proc.returncode}: {mcp_proc.stderr}"
         resps = [json.loads(line) for line in mcp_proc.stdout.strip().splitlines() if line.strip()]
         assert len(resps) == 5, f"Expected 5 MCP responses, got {len(resps)}"
 
         tool_names = [t["name"] for t in resps[1]["result"]["tools"]]
-        assert tool_names == ["bimpipe_status", "bimpipe_sync", "bimpipe_inspect", "bimpipe_export"], tool_names
+        assert tool_names == ["bimmux_status", "bimmux_sync", "bimmux_inspect", "bimmux_export"], tool_names
 
         st_payload = json.loads(resps[2]["result"]["content"][0]["text"])
         assert st_payload["ok"] is True and st_payload["doctor"]["live_daemons"] >= 1
@@ -218,7 +218,7 @@ def main() -> int:
         exp_payload = json.loads(resps[4]["result"]["content"][0]["text"])
         assert exp_payload["exit_code"] == 0 and exp_payload["response"]["ok"] is True
 
-        print(f"      PASS: bimpipe-mcp 4 tools verified (status, 0-drift sync plan, export catalog)")
+        print(f"      PASS: bimmux-mcp 4 tools verified (status, 0-drift sync plan, export catalog)")
         passed += 1
 
     print(f"\nALL {passed}/{total} ARC-33 AGENT DX / MICRO-UI / MCP CHECKS PASSED!")

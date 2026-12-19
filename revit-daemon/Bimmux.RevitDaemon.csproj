@@ -2,8 +2,8 @@
   <PropertyGroup>
     <TargetFrameworks Condition="'$(RevitVersion)' != '2025'">net48;net8.0-windows</TargetFrameworks>
     <TargetFrameworks Condition="'$(RevitVersion)' == '2025'">net8.0-windows</TargetFrameworks>
-    <AssemblyName>Bimpipe.RevitDaemon</AssemblyName>
-    <RootNamespace>Bimpipe.RevitDaemon</RootNamespace>
+    <AssemblyName>Bimmux.RevitDaemon</AssemblyName>
+    <RootNamespace>Bimmux.RevitDaemon</RootNamespace>
     <PlatformTarget>x64</PlatformTarget>
     <LangVersion>10.0</LangVersion>
     <Nullable>disable</Nullable>
@@ -111,7 +111,7 @@
 
   <ItemGroup>
     <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
-      <_Parameter1>Bimpipe.RevitDaemon.Tests</_Parameter1>
+      <_Parameter1>Bimmux.RevitDaemon.Tests</_Parameter1>
     </AssemblyAttribute>
   </ItemGroup>
 </Project>

@@ -5,7 +5,7 @@ using System.Linq;
 using Autodesk.Revit.DB;
 using Autodesk.Revit.DB.Structure;
 
-namespace Bimpipe.RevitDaemon
+namespace Bimmux.RevitDaemon
 {
     /// <summary>
     /// Structural &amp; component element builders: columns (vertical &amp; slanted), beams,
@@ -406,7 +406,7 @@ namespace Bimpipe.RevitDaemon
 
             var matId = ResolveMaterialId(b, JsonCodec.GetString(el, "material"), syncKey);
             var geom = GeometryConverter.BuildDirectShapeGeometry(b.Doc, el, b.Ctx, b.BaseDir, b.Warnings, out bool usedFallback, matId);
-            var name = JsonCodec.GetString(el, "name") ?? JsonCodec.GetString(el, "sync_key", "BimpipeShape");
+            var name = JsonCodec.GetString(el, "name") ?? JsonCodec.GetString(el, "sync_key", "BimmuxShape");
 
             DirectShape ds;
             string action;
@@ -428,7 +428,7 @@ namespace Bimpipe.RevitDaemon
                 ds = DirectShape.CreateElement(b.Doc, new ElementId(bic));
                 ds.SetShape(geom);
                 ds.Name = name;
-                ds.ApplicationId = "archplusplus.bimpipe";
+                ds.ApplicationId = "archplusplus.bimmux";
                 ds.ApplicationDataId = syncKey;
                 action = recreated ? "recreated" : "created";
             }
@@ -436,11 +436,11 @@ namespace Bimpipe.RevitDaemon
             return new BimApplyItemResult { Element = ds, Action = action, UsedMeshFallback = usedFallback };
         }
 
-        private sealed class BimpipeFamilyLoadOptions : IFamilyLoadOptions
+        private sealed class BimmuxFamilyLoadOptions : IFamilyLoadOptions
         {
             private readonly bool _overwriteParameterValues;
 
-            public BimpipeFamilyLoadOptions(bool overwriteParameterValues = false)
+            public BimmuxFamilyLoadOptions(bool overwriteParameterValues = false)
             {
                 _overwriteParameterValues = overwriteParameterValues;
             }
@@ -482,7 +482,7 @@ namespace Bimpipe.RevitDaemon
                 return UpsertDirectShape(b, el, existing);
             }
 
-            string tempDir = Path.Combine(Path.GetTempPath(), "bimpipe_rfa_" + Guid.NewGuid().ToString("N"));
+            string tempDir = Path.Combine(Path.GetTempPath(), "bimmux_rfa_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tempDir);
             string rfaPath = Path.Combine(tempDir, famName + ".rfa");
             bool usedFallback = false;
@@ -492,10 +492,10 @@ namespace Bimpipe.RevitDaemon
                 var famDoc = b.Doc.Application.NewFamilyDocument(rftPath);
                 try
                 {
-                    using (var ftx = new Transaction(famDoc, "bimpipe: build component family"))
+                    using (var ftx = new Transaction(famDoc, "bimmux: build component family"))
                     {
                         // Strict failure handler inside Family Editor: never auto-resolve errors by dropping constraints.
-                        var famPrep = new BimpipeFailuresPreprocessor(autoResolveErrors: false);
+                        var famPrep = new BimmuxFailuresPreprocessor(autoResolveErrors: false);
                         var famOpts = ftx.GetFailureHandlingOptions();
                         famOpts.SetFailuresPreprocessor(famPrep);
                         famOpts.SetClearAfterRollback(true);
@@ -578,7 +578,7 @@ namespace Bimpipe.RevitDaemon
                 }
 
                 Family loadedFamily = null;
-                b.Doc.LoadFamily(rfaPath, new BimpipeFamilyLoadOptions(overwriteTypeParams), out loadedFamily);
+                b.Doc.LoadFamily(rfaPath, new BimmuxFamilyLoadOptions(overwriteTypeParams), out loadedFamily);
                 if (loadedFamily == null)
                 {
                     loadedFamily = new FilteredElementCollector(b.Doc)
@@ -750,11 +750,11 @@ namespace Bimpipe.RevitDaemon
         /// </summary>
         internal static string SanitizeFamilyName(string raw)
         {
-            if (string.IsNullOrWhiteSpace(raw)) return "Bimpipe_Component";
+            if (string.IsNullOrWhiteSpace(raw)) return "Bimmux_Component";
             const string forbidden = "\\/:{}[]|;<>?`~\"*";
             var chars = raw.Select(c => (char.IsControl(c) || forbidden.IndexOf(c) >= 0) ? '_' : c).ToArray();
             var s = new string(chars).Trim('_', ' ', '.');
-            return string.IsNullOrEmpty(s) ? "Bimpipe_Component" : (s.Length > 128 ? s.Substring(0, 128).TrimEnd(' ', '.') : s);
+            return string.IsNullOrEmpty(s) ? "Bimmux_Component" : (s.Length > 128 ? s.Substring(0, 128).TrimEnd(' ', '.') : s);
         }
 
         private static XYZ TryReadDirectionVector(CoordContext ctx, Dictionary<string, object> dict, string key)

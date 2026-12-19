@@ -8,7 +8,7 @@
   },
   "source": {
     "id": "concept:cantilever-pavilion",
-    "tool": "bimpipe-rhino | bimpipe-struct | bimpipe-insolation",
+    "tool": "bimmux-rhino | bimmux-struct | bimmux-insolation",
     "generated_at": "2026-12-14T00:10:00Z"
   },
   "elements": [
@@ -21,7 +21,7 @@
       "curve": { "type": "line", "start": [0, 0, 4200], "end": [9000, 0, 4200] },
       "annotations": [
         {
-          "filter": "bimpipe-struct",
+          "filter": "bimmux-struct",
           "domain": "structural",
           "status": "warn",
           "metrics": {
@@ -48,7 +48,7 @@
       "area_m2": 24.6,
       "annotations": [
         {
-          "filter": "bimpipe-insolation",
+          "filter": "bimmux-insolation",
           "domain": "insolation",
           "status": "ok",
           "metrics": {
@@ -64,14 +64,14 @@
   ],
   "diagnostics": [
     {
-      "filter": "bimpipe-struct",
+      "filter": "bimmux-struct",
       "level": "warn",
       "code": "STRUCT_DEFLECTION_LIMIT",
       "message": "1 of 1 structural members exceeds L/250 serviceability deflection.",
       "metrics": { "checked": 1, "warn": 1, "fail": 0 }
     },
     {
-      "filter": "bimpipe-insolation",
+      "filter": "bimmux-insolation",
       "level": "info",
       "code": "INSOLATION_SUMMARY",
       "message": "All 1 evaluated rooms meet SanPiN 2.0h continuous insolation.",

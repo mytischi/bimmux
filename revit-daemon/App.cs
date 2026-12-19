@@ -6,10 +6,10 @@ using Autodesk.Revit.DB.Events;
 using Autodesk.Revit.UI;
 using Autodesk.Revit.UI.Events;
 
-namespace Bimpipe.RevitDaemon
+namespace Bimmux.RevitDaemon
 {
     /// <summary>
-    /// Zero-click auto-starting Revit ExternalApplication entry point for Bimpipe.
+    /// Zero-click auto-starting Revit ExternalApplication entry point for Bimmux.
     /// Starts Named Pipe RPC immediately in OnStartup and tracks Revit lifecycle events.
     /// </summary>
     public sealed class App : IExternalApplication

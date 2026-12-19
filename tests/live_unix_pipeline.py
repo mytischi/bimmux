@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Full 5-stage live UNIX pipeline test:
-Rhino .3dm -> bimpipe-rhino read | bimpipe-struct | bimpipe-insolation | bimpipe-agr --enrich | bimpipe apply --colors -> Revit 2024.
+Rhino .3dm -> bimmux-rhino read | bimmux-struct | bimmux-insolation | bimmux-agr --enrich | bimmux apply --colors -> Revit 2024.
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ def build_analysis_3dm(path: Path) -> None:
         return a
 
     # 4-wall building envelope at X=[40..50m], Y=[0..8m], Z=[0..3.6m]
-    w_ut = {"bimpipe_level": "L01", "bimpipe_top_level": "L02"}
+    w_ut = {"bimmux_level": "L01", "bimmux_top_level": "L02"}
     model.Objects.AddCurve(r.LineCurve(r.Point3d(40000, 0, 0), r.Point3d(50000, 0, 0)), attrs(lyr_walls, "Facade-South", w_ut))
     model.Objects.AddCurve(r.LineCurve(r.Point3d(50000, 0, 0), r.Point3d(50000, 8000, 0)), attrs(lyr_walls, "Facade-East-Shaded", w_ut))
     model.Objects.AddCurve(r.LineCurve(r.Point3d(50000, 8000, 0), r.Point3d(40000, 8000, 0)), attrs(lyr_walls, "Facade-North", w_ut))
@@ -63,19 +63,19 @@ def build_analysis_3dm(path: Path) -> None:
     nb.Faces.AddFace(2, 3, 7, 6)  # north
     nb.Faces.AddFace(0, 2, 6, 4)  # west (facing our East facade!)
     nb.Faces.AddFace(1, 5, 7, 3)  # east
-    model.Objects.AddMesh(nb, attrs(lyr_neighbor, "Neighbor-Tower-25m", {"bimpipe_category": "OST_Mass"}))
+    model.Objects.AddMesh(nb, attrs(lyr_neighbor, "Neighbor-Tower-25m", {"bimmux_category": "OST_Mass"}))
 
     # Structural frame: 2 columns + 1 short 4m supported beam (OK) + 1 long 6m cantilever beam (FAIL)
-    col_ut = {"bimpipe_level": "L01", "bimpipe_top_level": "L02"}
+    col_ut = {"bimmux_level": "L01", "bimmux_top_level": "L02"}
     model.Objects.AddPoint(r.Point3d(40000, -6000, 0), attrs(lyr_cols, "Col-A", col_ut))
     model.Objects.AddPoint(r.Point3d(44000, -6000, 0), attrs(lyr_cols, "Col-B", col_ut))
     model.Objects.AddCurve(
         r.LineCurve(r.Point3d(40000, -6000, 3600), r.Point3d(44000, -6000, 3600)),
-        attrs(lyr_beams, "Beam-Span-4m", {"bimpipe_level": "L02", "bimpipe_type": "IPE400"}),
+        attrs(lyr_beams, "Beam-Span-4m", {"bimmux_level": "L02", "bimmux_type": "IPE400"}),
     )
     model.Objects.AddCurve(
         r.LineCurve(r.Point3d(44000, -6000, 3600), r.Point3d(50000, -6000, 3600)),
-        attrs(lyr_beams, "Beam-Cantilever-6m", {"bimpipe_level": "L02", "bimpipe_type": "IPE300"}),
+        attrs(lyr_beams, "Beam-Cantilever-6m", {"bimmux_level": "L02", "bimmux_type": "IPE300"}),
     )
 
     assert model.Write(str(path), 7)
@@ -94,32 +94,32 @@ def run_stage(cmd: list[str], stdin_bytes: bytes | None = None, expect_rc: tuple
 
 def main() -> int:
     target = sys.argv[1] if len(sys.argv) > 1 else "2024"
-    work_dir = Path(tempfile.mkdtemp(prefix="bimpipe_unix_pipe_"))
+    work_dir = Path(tempfile.mkdtemp(prefix="bimmux_unix_pipe_"))
     src_3dm = work_dir / "site_concept.3dm"
     map_yaml = work_dir / "mapping.yaml"
 
     build_analysis_3dm(src_3dm)
-    run_stage(["bimpipe-rhino.cmd", "init-map", "--target", target, "--out", str(map_yaml)])
+    run_stage(["bimmux-rhino.cmd", "init-map", "--target", target, "--out", str(map_yaml)])
 
     # Stage 1: Rhino .3dm -> IR
-    s1 = run_stage(["bimpipe-rhino.cmd", "read", str(src_3dm), "--map", str(map_yaml), "--source-id", "unix-pipe:e2e"])
-    print(f"[1/5] bimpipe-rhino read OK ({len(s1.stdout)} bytes)")
+    s1 = run_stage(["bimmux-rhino.cmd", "read", str(src_3dm), "--map", str(map_yaml), "--source-id", "unix-pipe:e2e"])
+    print(f"[1/5] bimmux-rhino read OK ({len(s1.stdout)} bytes)")
 
     # Stage 2: OpenSeesPy 3D FEA (also test --fail-on fail returns exit 2!)
-    s2 = run_stage(["bimpipe-struct.cmd", "-", "--fail-on", "fail"], stdin_bytes=s1.stdout, expect_rc=(2,))
-    print(f"[2/5] bimpipe-struct (OpenSeesPy FEA, rc=2 on cantilever fail): {s2.stderr.decode('utf-8', errors='replace').strip()}")
+    s2 = run_stage(["bimmux-struct.cmd", "-", "--fail-on", "fail"], stdin_bytes=s1.stdout, expect_rc=(2,))
+    print(f"[2/5] bimmux-struct (OpenSeesPy FEA, rc=2 on cantilever fail): {s2.stderr.decode('utf-8', errors='replace').strip()}")
 
     # Stage 3: 3D solar ray-casting insolation (Moscow 55.75 N, March 22, --eval-walls)
     s3 = run_stage(
-        ["bimpipe-insolation.cmd", "-", "--lat", "55.7558", "--date", "03-22", "--eval-walls", "--fail-on", "fail"],
+        ["bimmux-insolation.cmd", "-", "--lat", "55.7558", "--date", "03-22", "--eval-walls", "--fail-on", "fail"],
         stdin_bytes=s2.stdout,
         expect_rc=(2,),
     )
-    print(f"[3/5] bimpipe-insolation (3D trimesh rays, rc=2 on shaded/north fail): {s3.stderr.decode('utf-8', errors='replace').strip()}")
+    print(f"[3/5] bimmux-insolation (3D trimesh rays, rc=2 on shaded/north fail): {s3.stderr.decode('utf-8', errors='replace').strip()}")
 
     # Stage 4: AGR parameter pre-check & enrichment
-    s4 = run_stage(["bimpipe-agr.cmd", "-", "--enrich"], stdin_bytes=s3.stdout)
-    print(f"[4/5] bimpipe-agr --enrich OK: {s4.stderr.decode('utf-8', errors='replace').strip()}")
+    s4 = run_stage(["bimmux-agr.cmd", "-", "--enrich"], stdin_bytes=s3.stdout)
+    print(f"[4/5] bimmux-agr --enrich OK: {s4.stderr.decode('utf-8', errors='replace').strip()}")
 
     # Validate full enriched IR against Scene/BIM IR v0.1 JSON Schema
     ir_doc = json.loads(s4.stdout.decode("utf-8"))
@@ -155,14 +155,14 @@ def main() -> int:
 
     # Stage 5: Apply enriched IR into live Revit 2024 with --colors & verify Comments written back!
     apply_proc = run_stage(
-        ["bimpipe", "--target", target, "apply", "-", "--fallback-types", "--colors", "--prune", "--json"],
+        ["bimmux", "--target", target, "apply", "-", "--fallback-types", "--colors", "--prune", "--json"],
         stdin_bytes=s4.stdout,
     )
     apply_res = json.loads(apply_proc.stdout.decode("utf-8"))
     summary = apply_res["result"]["summary"]
     assert summary["failed"] == 0, f"Apply had failures: {apply_res}"
 
-    pulled = json.loads(run_stage(["bimpipe", "--target", target, "pull", "--tracked-only"]).stdout.decode("utf-8"))
+    pulled = json.loads(run_stage(["bimmux", "--target", target, "pull", "--tracked-only"]).stdout.decode("utf-8"))
     cant_pulled = next(
         (e for e in pulled["elements"] if e["sync_key"] == beam_fail["sync_key"]),
         None,
@@ -175,7 +175,7 @@ def main() -> int:
     assert south_pulled is not None and "SUN OK" in south_pulled.get("parameters", {}).get("Comments", ""), f"SUN Comments missing in Revit: {south_pulled}"
 
     print(
-        f"[5/5] bimpipe apply --colors + Revit pull verified ({apply_res['latency_ms']} ms): "
+        f"[5/5] bimmux apply --colors + Revit pull verified ({apply_res['latency_ms']} ms): "
         f"+{summary['created']} created, !{summary['failed']} failed | "
         f"Revit Beam Comments='{cant_pulled['parameters']['Comments']}' | "
         f"Revit South Wall Comments='{south_pulled['parameters']['Comments']}'"

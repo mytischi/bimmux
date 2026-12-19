@@ -90,7 +90,7 @@ def _match_rule(rules: list[dict[str, Any]], col_name: str, obj_name: str) -> di
 def _get_custom_props(obj: Any) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k in obj.keys():
-        if k.startswith("_") or k.startswith("bimpipe_"):
+        if k.startswith("_") or k.startswith("bimmux_"):
             continue
         v = obj[k]
         if isinstance(v, (str, int, float, bool)):
@@ -191,17 +191,17 @@ def do_read(args: argparse.Namespace) -> None:
             continue
 
         rule = _match_rule(rules, col_name, obj.name)
-        explicit_key = obj.get("bimpipe_sync_key")
+        explicit_key = obj.get("bimmux_sync_key")
         base_key = str(explicit_key) if explicit_key else f"blender:{col_name}/{obj.name}"
-        kind = str(obj.get("bimpipe_kind") or rule.get("kind") or "").strip().lower()
-        level = str(obj.get("bimpipe_level") or rule.get("level") or args.level)
-        type_name = obj.get("bimpipe_type") or rule.get("type_name")
+        kind = str(obj.get("bimmux_kind") or rule.get("kind") or "").strip().lower()
+        level = str(obj.get("bimmux_level") or rule.get("level") or args.level)
+        type_name = obj.get("bimmux_type") or rule.get("type_name")
         category = str(
-            obj.get("bimpipe_category")
+            obj.get("bimmux_category")
             or rule.get("category")
             or _infer_category(col_name, args.category)
         )
-        height = float(obj.get("bimpipe_height") or rule.get("height") or (3000.0 if args.units == "mm" else 3.0))
+        height = float(obj.get("bimmux_height") or rule.get("height") or (3000.0 if args.units == "mm" else 3.0))
         mat_name = obj.active_material.name if obj.active_material else None
         params = _get_custom_props(obj)
 
@@ -265,7 +265,7 @@ def do_read(args: argparse.Namespace) -> None:
                     "kind": "component_family",
                     "name": obj.name,
                     "layer": col_name,
-                    "family_name": str(obj.get("bimpipe_family") or obj.name),
+                    "family_name": str(obj.get("bimmux_family") or obj.name),
                     "category": category,
                     "mesh": mesh_dict,
                 }
@@ -290,7 +290,7 @@ def do_read(args: argparse.Namespace) -> None:
         "coord_system": {"origin": "project_base"},
         "source": {
             "id": args.source_id,
-            "tool": f"bimpipe-blender ({bpy.app.version_string})",
+            "tool": f"bimmux-blender ({bpy.app.version_string})",
             "file": args.source_file,
             "generated_at": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         },
@@ -315,7 +315,7 @@ def _ensure_collection(parent: Any, name: str) -> Any:
 
 def _get_or_create_color_material(rgb: list[int]) -> Any:
     r, g, b = int(rgb[0]), int(rgb[1]), int(rgb[2])
-    name = f"BIMPIPE_RGB_{r:03d}_{g:03d}_{b:03d}"
+    name = f"BIMMUX_RGB_{r:03d}_{g:03d}_{b:03d}"
     if name in bpy.data.materials:
         return bpy.data.materials[name]
     mat = bpy.data.materials.new(name=name)
@@ -329,14 +329,14 @@ def _get_or_create_color_material(rgb: list[int]) -> Any:
 
 
 def _apply_element_meta(obj: Any, el: dict[str, Any]) -> None:
-    obj["bimpipe_sync_key"] = str(el.get("sync_key", ""))
-    obj["bimpipe_kind"] = str(el.get("kind", ""))
+    obj["bimmux_sync_key"] = str(el.get("sync_key", ""))
+    obj["bimmux_kind"] = str(el.get("kind", ""))
     if el.get("level"):
-        obj["bimpipe_level"] = str(el["level"])
+        obj["bimmux_level"] = str(el["level"])
     if el.get("type_name"):
-        obj["bimpipe_type"] = str(el["type_name"])
+        obj["bimmux_type"] = str(el["type_name"])
     if el.get("category"):
-        obj["bimpipe_category"] = str(el["category"])
+        obj["bimmux_category"] = str(el["category"])
     for k, v in (el.get("parameters") or {}).items():
         if isinstance(v, (str, int, float, bool)):
             obj[str(k)] = v
@@ -456,7 +456,7 @@ def do_write(args: argparse.Namespace) -> None:
     scene.unit_settings.scale_length = 1.0
     scene.unit_settings.length_unit = "MILLIMETERS" if units == "mm" else "METERS"
 
-    root_col = _ensure_collection(scene.collection, "BIMPIPE")
+    root_col = _ensure_collection(scene.collection, "BIMMUX")
     level_z: dict[str, float] = {}
     for el in ir_doc.get("elements") or []:
         if el.get("kind") == "level":
@@ -472,7 +472,7 @@ def do_write(args: argparse.Namespace) -> None:
         kind = str(el.get("kind") or "other")
         sk = str(el.get("sync_key") or f"el_{created}")
         name = str(el.get("name") or sk)
-        sub_name = str(el.get("layer") or f"BIMPIPE_{kind}")
+        sub_name = str(el.get("layer") or f"BIMMUX_{kind}")
         col = _ensure_collection(root_col, sub_name)
         col_names.add(sub_name)
         obj = None

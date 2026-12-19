@@ -1,4 +1,4 @@
-"""Unit tests for the pure-Python incremental spawn guardrail in bimpipe_py (ARC-52)."""
+"""Unit tests for the pure-Python incremental spawn guardrail in bimmux_py (ARC-52)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from bimpipe_py import (
+from bimmux_py import (
     GuardrailError,
     GuardrailFinding,
     GuardrailReport,
@@ -539,11 +539,11 @@ def test_check_with_rust_clash_builds_exact_command(monkeypatch: pytest.MonkeyPa
         matrix=mat_p,
         catalog=cat_p,
         no_joint_exclusions=True,
-        bimpipe_bin="bimpipe",
+        bimmux_bin="bimmux",
     )
     assert res["ok"] is True
     assert captured["cmd"] == [
-        "bimpipe",
+        "bimmux",
         "clash",
         "--base",
         str(base_p),

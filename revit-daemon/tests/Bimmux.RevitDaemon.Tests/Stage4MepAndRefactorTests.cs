@@ -4,7 +4,7 @@ using System.IO;
 using System.Linq;
 using Xunit;
 
-namespace Bimpipe.RevitDaemon.Tests
+namespace Bimmux.RevitDaemon.Tests
 {
     /// <summary>
     /// Headless unit tests for Stage 4 (ARC-53 &amp; ARC-54):
@@ -181,7 +181,7 @@ namespace Bimpipe.RevitDaemon.Tests
                 {
                     new Dictionary<string, object>(StringComparer.Ordinal)
                     {
-                        ["filter"] = "bimpipe-clash",
+                        ["filter"] = "bimmux-clash",
                         ["domain"] = "clash",
                         ["status"] = "ok",
                         ["color_rgb"] = new List<object> { 0, 200, 100 }
@@ -211,7 +211,7 @@ namespace Bimpipe.RevitDaemon.Tests
                 {
                     new Dictionary<string, object>(StringComparer.Ordinal)
                     {
-                        ["filter"] = "bimpipe-agr",
+                        ["filter"] = "bimmux-agr",
                         ["domain"] = "agr",
                         ["status"] = "ok",
                         ["write_parameters"] = new Dictionary<string, object>(StringComparer.Ordinal)
@@ -429,7 +429,7 @@ namespace Bimpipe.RevitDaemon.Tests
             var norm = BatchExporter.NormalizeExportPreset(legacy);
 
             Assert.Equal("0.1", JsonCodec.GetString(norm, "preset_version"));
-            Assert.Equal("bimpipe", JsonCodec.GetString(norm, "producer"));
+            Assert.Equal("bimmux", JsonCodec.GetString(norm, "producer"));
 
             var formats = JsonCodec.GetObject(norm, "formats");
             Assert.True(JsonCodec.GetBool(JsonCodec.GetObject(formats, "pdf"), "enabled", false));

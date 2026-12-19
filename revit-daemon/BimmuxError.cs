@@ -2,14 +2,14 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 
-namespace Bimpipe.RevitDaemon
+namespace Bimmux.RevitDaemon
 {
     /// <summary>
     /// Structured, agent-actionable exception carrying a machine-readable error code,
     /// concrete recovery hint, retryability flag, and optional diagnostic context
     /// (e.g. available levels/types, curve length, JSON field path).
     /// </summary>
-    internal class BimpipeException : Exception
+    internal class BimmuxException : Exception
     {
         public string ErrorCode { get; }
         public string Hint { get; }
@@ -18,7 +18,7 @@ namespace Bimpipe.RevitDaemon
         public string Field { get; }
         public Dictionary<string, object> Context { get; }
 
-        public BimpipeException(
+        public BimmuxException(
             string errorCode,
             string message,
             string hint = null,
@@ -57,22 +57,22 @@ namespace Bimpipe.RevitDaemon
         }
 
         /// <summary>
-        /// Classifies raw .NET / Revit API exceptions into structured BimpipeExceptions with concrete agent hints.
+        /// Classifies raw .NET / Revit API exceptions into structured BimmuxExceptions with concrete agent hints.
         /// </summary>
-        public static BimpipeException Classify(Exception ex, string syncKey = null)
+        public static BimmuxException Classify(Exception ex, string syncKey = null)
         {
-            if (ex is BimpipeException be)
+            if (ex is BimmuxException be)
             {
                 if (!string.IsNullOrEmpty(syncKey) && string.IsNullOrEmpty(be.SyncKey))
                 {
-                    return new BimpipeException(be.ErrorCode, be.Message, be.Hint, be.Retryable, syncKey, be.Field, be.Context, be);
+                    return new BimmuxException(be.ErrorCode, be.Message, be.Hint, be.Retryable, syncKey, be.Field, be.Context, be);
                 }
                 return be;
             }
 
             if (ex is PathTooLongException)
             {
-                return new BimpipeException(
+                return new BimmuxException(
                     "MAX_PATH_EXCEEDED",
                     ex.Message,
                     hint: "Use a shorter --out directory or shorter naming pattern (Windows .NET 4.8 MAX_PATH is 260 chars).",
@@ -83,7 +83,7 @@ namespace Bimpipe.RevitDaemon
 
             if (ex is NotSupportedException)
             {
-                return new BimpipeException(
+                return new BimmuxException(
                     "UNSUPPORTED_OPERATION",
                     ex.Message,
                     hint: "Check supported IR element kinds in schema/scene-ir.v0.1.json or schema/scene-ir.v0.2.json.",
@@ -97,10 +97,10 @@ namespace Bimpipe.RevitDaemon
 
             if (lo.Contains("no active revit document"))
             {
-                return new BimpipeException(
+                return new BimmuxException(
                     "NO_ACTIVE_DOCUMENT",
                     msg,
-                    hint: "Open or create a Revit project first via 'bimpipe doc open <file.rvt>' or 'bimpipe doc new --save <file.rvt>'.",
+                    hint: "Open or create a Revit project first via 'bimmux doc open <file.rvt>' or 'bimmux doc new --save <file.rvt>'.",
                     retryable: false,
                     syncKey: syncKey,
                     inner: ex);
@@ -108,7 +108,7 @@ namespace Bimpipe.RevitDaemon
 
             if (lo.Contains("too short") || lo.Contains("short-curve") || lo.Contains("short curve"))
             {
-                return new BimpipeException(
+                return new BimmuxException(
                     "SHORT_CURVE",
                     msg,
                     hint: "Remove or merge curve segments shorter than ~1 mm (Revit ShortCurveTolerance ~0.8 mm).",
@@ -120,7 +120,7 @@ namespace Bimpipe.RevitDaemon
 
             if (lo.Contains("curveloop") || lo.Contains("curve loop") || lo.Contains("contiguous") || lo.Contains("not closed"))
             {
-                return new BimpipeException(
+                return new BimmuxException(
                     "UNCLOSED_LOOP",
                     msg,
                     hint: "Ensure boundary/profile curves form a closed, non-self-intersecting head-to-tail loop within 1 mm tolerance.",
@@ -132,7 +132,7 @@ namespace Bimpipe.RevitDaemon
 
             if (lo.Contains("read-only") || lo.Contains("readonly") || lo.Contains("cannot be modified"))
             {
-                return new BimpipeException(
+                return new BimmuxException(
                     "DOCUMENT_READ_ONLY",
                     msg,
                     hint: "The Revit document or parameter is read-only (or locked by another worksharing user).",
@@ -143,7 +143,7 @@ namespace Bimpipe.RevitDaemon
 
             if (lo.Contains("260") && (lo.Contains("path") || lo.Contains("знаков") || lo.Contains("путь")))
             {
-                return new BimpipeException(
+                return new BimmuxException(
                     "MAX_PATH_EXCEEDED",
                     msg,
                     hint: "Shorten --out path or file naming template so full path stays below 250 characters.",
@@ -154,7 +154,7 @@ namespace Bimpipe.RevitDaemon
 
             if (ex is ArgumentException)
             {
-                return new BimpipeException(
+                return new BimmuxException(
                     "INVALID_PARAMS",
                     msg,
                     hint: "Verify required geometry/parameter fields against schema/scene-ir.v0.1.json or schema/scene-ir.v0.2.json.",
@@ -163,10 +163,10 @@ namespace Bimpipe.RevitDaemon
                     inner: ex);
             }
 
-            return new BimpipeException(
+            return new BimmuxException(
                 "REVIT_API_ERROR",
                 msg,
-                hint: "Inspect 'bimpipe logs --errors --daemon' for the full Revit stack trace.",
+                hint: "Inspect 'bimmux logs --errors --daemon' for the full Revit stack trace.",
                 retryable: false,
                 syncKey: syncKey,
                 inner: ex);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bimpipe-rhino: Headless (.3dm via rhino3dm) & crash-isolated Live Rhino 8/9 UNIX adapter for bimpipe.
+"""bimmux-rhino: Headless (.3dm via rhino3dm) & crash-isolated Live Rhino 8/9 UNIX adapter for bimmux.
 
 This entrypoint delegates implementation to the modular `rhino_adapter` package
 (`paths`, `geometry`, `ir_export`, `ir_import`, `live_bridge`) while re-exporting
@@ -99,8 +99,8 @@ __all__ = [
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="bimpipe-rhino",
-        description="Headless .3dm & live Rhino 8/9 adapter for bimpipe.",
+        prog="bimmux-rhino",
+        description="Headless .3dm & live Rhino 8/9 adapter for bimmux.",
     )
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -120,7 +120,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_init = sub.add_parser("init-map", help="Generate starter mapping.yaml from live Revit catalog.")
     p_init.add_argument("--target", help="Revit target selector (2024, 2026, pid:<n>)")
-    p_init.add_argument("--from-catalog", help="Read catalog JSON from file instead of calling bimpipe")
+    p_init.add_argument("--from-catalog", help="Read catalog JSON from file instead of calling bimmux")
     p_init.add_argument("-o", "--out", help="Write mapping.yaml to file instead of stdout")
 
     p_live = sub.add_parser(
@@ -152,8 +152,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_lpush = live_sub.add_parser("push", help="Push Scene/BIM IR v0.1/v0.2 from stdin/file into live Rhino")
     p_lpush.add_argument("input", nargs="?", default="-")
-    p_lpush.add_argument("--layer-prefix", default="BIMPIPE")
-    p_lpush.add_argument("--replace", action="store_true", help="Clear existing BIMPIPE:: context objects first")
+    p_lpush.add_argument("--layer-prefix", default="BIMMUX")
+    p_lpush.add_argument("--replace", action="store_true", help="Clear existing BIMMUX:: context objects first")
     p_lpush.add_argument("--no-analysis", action="store_true", help="Skip 3D analysis overlays")
 
     return p

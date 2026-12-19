@@ -2,9 +2,9 @@
 """Live E2E verification for ARC-36 (Rhino 9 / RiR audit upgrades):
 1. Zero-click live Rhino status via official `rhinocode.exe` CLI
 2. `--doc` active document mismatch guard (DOC_MISMATCH)
-3. Persistent `bimpipe guard lock/unlock` read-only protection (READ_ONLY_GUARD blocks writes, allows reads)
+3. Persistent `bimmux guard lock/unlock` read-only protection (READ_ONLY_GUARD blocks writes, allows reads)
 4. Live Revit 2024 apply of Wall (Profile), CurtainGrid, Toposolid + Sub-Division, and native .rfa Component Family
-5. Live `bimpipe pull --include-inserts --include-links` + Draft 2020-12 schema validation + tight SectionBox `bimpipe capture`
+5. Live `bimmux pull --include-inserts --include-links` + Draft 2020-12 schema validation + tight SectionBox `bimmux capture`
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ def make_sculpture_3dm(path: Path) -> None:
 
 
 def make_arc36_ir(sculpture_3dm: Path) -> dict[str, Any]:
-    """Place ARC-36 showcase elements cleanly at X=75..85m, Y=0..8m in bimpipe_e2e_test.rvt."""
+    """Place ARC-36 showcase elements cleanly at X=75..85m, Y=0..8m in bimmux_e2e_test.rvt."""
     return {
         "schema_version": "0.1",
         "units": "mm",
@@ -126,7 +126,7 @@ def make_arc36_ir(sculpture_3dm: Path) -> dict[str, Any]:
             {
                 "sync_key": "arc36/comp/sculpture_rfa",
                 "kind": "component_family",
-                "family_name": "Bimpipe_Sculpture_ARC36",
+                "family_name": "Bimmux_Sculpture_ARC36",
                 "category": "OST_GenericModel",
                 "level": "Level 1",
                 "location": [80000, 4000, 200],
@@ -153,18 +153,18 @@ def main() -> int:
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
 
     # 1. Zero-click Rhino live status via official rhinocode.exe
-    p_rh = run_cmd(["bimpipe-rhino.cmd", "live", "status"])
+    p_rh = run_cmd(["bimmux-rhino.cmd", "live", "status"])
     rh_data = json.loads(p_rh.stdout)
     assert rh_data.get("rhinocode_exe"), f"rhinocode.exe not detected: {rh_data}"
     if rh_data.get("ok"):
         print(
-            f"[PASS] 1/7 bimpipe-rhino live status: transport={rh_data['preferred_transport']}, "
+            f"[PASS] 1/7 bimmux-rhino live status: transport={rh_data['preferred_transport']}, "
             f"instances={len(rh_data.get('rhinocode_instances', []))}"
         )
     else:
-        print(f"[PASS] 1/7 bimpipe-rhino live status: rhinocode.exe found ({rh_data['rhinocode_exe']}), 0 open Rhino windows")
+        print(f"[PASS] 1/7 bimmux-rhino live status: rhinocode.exe found ({rh_data['rhinocode_exe']}), 0 open Rhino windows")
 
-    with tempfile.TemporaryDirectory(prefix="bimpipe_arc36_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="bimmux_arc36_") as tmp:
         tmp_path = Path(tmp)
         sculpt_3dm = tmp_path / "sculpture.3dm"
         make_sculpture_3dm(sculpt_3dm)
@@ -179,7 +179,7 @@ def main() -> int:
         # 3. Verify --doc mismatch guard rejects apply BEFORE touching Revit
         p_mis = run_cmd(
             [
-                "bimpipe",
+                "bimmux",
                 "--target",
                 args.revit_target,
                 "--doc",
@@ -196,22 +196,22 @@ def main() -> int:
 
         # 4. Verify persistent read-only guard lock blocks apply while allowing pull/info
         try:
-            run_cmd(["bimpipe", "guard", "lock", "--doc-pattern", "bimpipe_e2e_test", "--json"], check=True)
-            p_info = run_cmd(["bimpipe", "--target", args.revit_target, "info", "--json"], check=True)
+            run_cmd(["bimmux", "guard", "lock", "--doc-pattern", "bimmux_e2e_test", "--json"], check=True)
+            p_info = run_cmd(["bimmux", "--target", args.revit_target, "info", "--json"], check=True)
             info_json = json.loads(p_info.stdout)
             assert info_json["result"]["active_document_info"]["read_only_guarded"] is True, f"Expected read_only_guarded=true: {info_json}"
 
             # Read-only pull MUST still work
-            run_cmd(["bimpipe", "--target", args.revit_target, "pull", "--tracked-only", "--out", str(tmp_path / "ro_pull.json")], check=True)
+            run_cmd(["bimmux", "--target", args.revit_target, "pull", "--tracked-only", "--out", str(tmp_path / "ro_pull.json")], check=True)
 
             # Mutating apply MUST be rejected with READ_ONLY_GUARD
             p_ro = run_cmd(
                 [
-                    "bimpipe",
+                    "bimmux",
                     "--target",
                     args.revit_target,
                     "--doc",
-                    "bimpipe_e2e_test",
+                    "bimmux_e2e_test",
                     "--json",
                     "apply",
                     str(ir_path),
@@ -220,18 +220,18 @@ def main() -> int:
             )
             assert p_ro.returncode != 0, f"Expected READ_ONLY_GUARD rejection, got rc=0: {p_ro.stdout}"
             assert "READ_ONLY_GUARD" in (p_ro.stdout + p_ro.stderr), f"Expected READ_ONLY_GUARD, got: {p_ro.stdout} {p_ro.stderr}"
-            print("[PASS] 4/7 bimpipe guard lock blocked apply (READ_ONLY_GUARD) while allowing info & pull")
+            print("[PASS] 4/7 bimmux guard lock blocked apply (READ_ONLY_GUARD) while allowing info & pull")
         finally:
-            run_cmd(["bimpipe", "guard", "unlock", "--doc-pattern", "bimpipe_e2e_test", "--json"], check=True)
+            run_cmd(["bimmux", "guard", "unlock", "--doc-pattern", "bimmux_e2e_test", "--json"], check=True)
 
         # 5. Live Apply of Toposolid+SubDivision, Wall(Profile)+Opening, CurtainGrid, and .rfa Component Family
         p_apply = run_cmd(
             [
-                "bimpipe",
+                "bimmux",
                 "--target",
                 args.revit_target,
                 "--doc",
-                "bimpipe_e2e_test",
+                "bimmux_e2e_test",
                 "--json",
                 "apply",
                 str(ir_path),
@@ -254,11 +254,11 @@ def main() -> int:
         pulled_path = out_dir / "arc36_pulled.ir.json"
         run_cmd(
             [
-                "bimpipe",
+                "bimmux",
                 "--target",
                 args.revit_target,
                 "--doc",
-                "bimpipe_e2e_test",
+                "bimmux_e2e_test",
                 "pull",
                 "--tracked-only",
                 "--include-inserts",
@@ -293,11 +293,11 @@ def main() -> int:
         )
         p_cap = run_cmd(
             [
-                "bimpipe",
+                "bimmux",
                 "--target",
                 args.revit_target,
                 "--doc",
-                "bimpipe_e2e_test",
+                "bimmux_e2e_test",
                 "capture",
                 "--out",
                 str(cap_png),

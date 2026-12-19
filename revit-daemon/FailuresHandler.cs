@@ -2,18 +2,18 @@ using System;
 using System.Collections.Generic;
 using Autodesk.Revit.DB;
 
-namespace Bimpipe.RevitDaemon
+namespace Bimmux.RevitDaemon
 {
     /// <summary>
-    /// Automatically suppresses non-critical Revit warnings during bimpipe transactions
+    /// Automatically suppresses non-critical Revit warnings during bimmux transactions
     /// and collects all warnings/errors as structured records returned to the CLI.
     /// </summary>
-    internal sealed class BimpipeFailuresPreprocessor : IFailuresPreprocessor
+    internal sealed class BimmuxFailuresPreprocessor : IFailuresPreprocessor
     {
         private readonly bool _autoResolveErrors;
         public List<Dictionary<string, object>> CapturedWarnings { get; } = new List<Dictionary<string, object>>();
 
-        public BimpipeFailuresPreprocessor(bool autoResolveErrors = false)
+        public BimmuxFailuresPreprocessor(bool autoResolveErrors = false)
         {
             _autoResolveErrors = autoResolveErrors;
         }

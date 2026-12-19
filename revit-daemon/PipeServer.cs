@@ -13,10 +13,10 @@ using System.Threading.Tasks;
 using Autodesk.Revit.DB;
 using Autodesk.Revit.UI;
 
-namespace Bimpipe.RevitDaemon
+namespace Bimmux.RevitDaemon
 {
     /// <summary>
-    /// Asynchronous newline-delimited JSON-RPC server over Windows Named Pipe (\\.\pipe\bimpipe-revit-<pid>).
+    /// Asynchronous newline-delimited JSON-RPC server over Windows Named Pipe (\\.\pipe\bimmux-revit-<pid>).
     /// </summary>
     internal sealed class PipeServer : IDisposable
     {
@@ -243,7 +243,7 @@ namespace Bimpipe.RevitDaemon
                             $"Unknown RPC method '{method}'. Supported: ping, info, catalog, pull, plan, apply, capture_views, export_catalog, batch_export, pull_clash_geometry, new_document, open_document, save_document.",
                             null,
                             sw,
-                            hint: "Update Bimpipe.RevitDaemon.dll via revit-daemon/install.ps1 if CLI and daemon versions differ.");
+                            hint: "Update Bimmux.RevitDaemon.dll via revit-daemon/install.ps1 if CLI and daemon versions differ.");
                         break;
                 }
             }
@@ -415,7 +415,7 @@ namespace Bimpipe.RevitDaemon
                 {
                     new Dictionary<string, object>(StringComparer.Ordinal)
                     {
-                        ["source"] = "bimpipe_daemon",
+                        ["source"] = "bimmux_daemon",
                         ["severity"] = "warning",
                         ["message"] = "Revit UI thread did not pump ExternalEvent within timeout (likely Home Screen with 0 open documents or active modal dialog); returned cached registry state."
                     }

@@ -8,7 +8,7 @@ using Autodesk.Revit.DB.Mechanical;
 using Autodesk.Revit.DB.Plumbing;
 using Microsoft.Win32;
 
-namespace Bimpipe.RevitDaemon
+namespace Bimmux.RevitDaemon
 {
     internal sealed class BimApplyItemResult
     {
@@ -30,7 +30,7 @@ namespace Bimpipe.RevitDaemon
         private readonly bool _autoResolveErrors;
         private TransactionGroup _group;
         private Transaction _tx;
-        private BimpipeFailuresPreprocessor _preprocessor;
+        private BimmuxFailuresPreprocessor _preprocessor;
         private int _txIndex;
         private bool _completed;
 
@@ -82,7 +82,7 @@ namespace Bimpipe.RevitDaemon
             _txIndex++;
             string txName = _txIndex == 1 ? _groupName : $"{_groupName} (part {_txIndex})";
             _tx = new Transaction(_doc, txName);
-            _preprocessor = new BimpipeFailuresPreprocessor(_autoResolveErrors);
+            _preprocessor = new BimmuxFailuresPreprocessor(_autoResolveErrors);
             var opts = _tx.GetFailureHandlingOptions();
             opts.SetFailuresPreprocessor(_preprocessor);
             opts.SetClearAfterRollback(true);
@@ -539,7 +539,7 @@ namespace Bimpipe.RevitDaemon
         /// <summary>
         /// Pure-managed candidate path builder for Generic Model .rft family templates.
         /// Priority order:
-        /// 1. <paramref name="envOverride"/> (BIMPIPE_FAMILY_TEMPLATES_DIR)
+        /// 1. <paramref name="envOverride"/> (BIMMUX_FAMILY_TEMPLATES_DIR)
         /// 2. <paramref name="appTemplatePath"/> (live Revit doc.Application.FamilyTemplatePath)
         /// 3. <paramref name="commonAppData"/> + Autodesk\RVT &lt;ver&gt;\Family Templates
         /// </summary>
@@ -576,7 +576,7 @@ namespace Bimpipe.RevitDaemon
                     AddCandidate(Path.Combine(trimmed, rel));
             }
 
-            // Priority 1: explicit environment variable override (BIMPIPE_FAMILY_TEMPLATES_DIR)
+            // Priority 1: explicit environment variable override (BIMMUX_FAMILY_TEMPLATES_DIR)
             ExpandRoot(envOverride);
 
             // Priority 2: live Revit Application.FamilyTemplatePath
@@ -596,7 +596,7 @@ namespace Bimpipe.RevitDaemon
         /// <summary>
         /// Resolves a Generic Model .rft family template path in strict priority order:
         /// 1. Explicit template_path from IR element (validated)
-        /// 2. BIMPIPE_FAMILY_TEMPLATES_DIR environment variable
+        /// 2. BIMMUX_FAMILY_TEMPLATES_DIR environment variable
         /// 3. Live Revit doc.Application.FamilyTemplatePath
         /// 4. Windows Registry (HKLM\SOFTWARE\Autodesk\Revit\&lt;ver&gt; and HKCU\SOFTWARE\Autodesk\Revit\...)
         /// 5. Environment.SpecialFolder.CommonApplicationData + Autodesk\RVT &lt;ver&gt;\Family Templates
@@ -613,7 +613,7 @@ namespace Bimpipe.RevitDaemon
 
             string revitVersion = doc?.Application?.VersionNumber;
             string ver = string.IsNullOrWhiteSpace(revitVersion) ? "2024" : revitVersion.Trim();
-            string envOverride = Environment.GetEnvironmentVariable("BIMPIPE_FAMILY_TEMPLATES_DIR");
+            string envOverride = Environment.GetEnvironmentVariable("BIMMUX_FAMILY_TEMPLATES_DIR");
             string appTemplatePath = null;
             try { appTemplatePath = doc?.Application?.FamilyTemplatePath; } catch { }
             string commonAppData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
@@ -1098,7 +1098,7 @@ namespace Bimpipe.RevitDaemon
                 return fb;
             }
             var availLvls = b.LevelsByName.Keys.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).Take(15).Cast<object>().ToList();
-            throw new BimpipeException(
+            throw new BimmuxException(
                 "MISSING_LEVEL",
                 $"Level '{nameOrKey}' not found in document.",
                 hint: "Use an existing level name from context.available, define this level earlier in IR elements[], or pass --fallback-types.",
@@ -1338,7 +1338,7 @@ namespace Bimpipe.RevitDaemon
             return ElementId.InvalidElementId;
         }
 
-        private static BimpipeException MissingTypeEx(string typeKind, string requested, string syncKey, IEnumerable<string> available)
+        private static BimmuxException MissingTypeEx(string typeKind, string requested, string syncKey, IEnumerable<string> available)
         {
             var sample = available
                 .Where(n => !string.IsNullOrWhiteSpace(n))
@@ -1348,10 +1348,10 @@ namespace Bimpipe.RevitDaemon
                 .Cast<object>()
                 .ToList();
 
-            return new BimpipeException(
+            return new BimmuxException(
                 "MISSING_TYPE",
                 $"{typeKind} '{requested}' not found in document.",
-                hint: $"Pick an exact {typeKind} from context.available (or 'bimpipe pull --catalog'), or re-run with --fallback-types.",
+                hint: $"Pick an exact {typeKind} from context.available (or 'bimmux pull --catalog'), or re-run with --fallback-types.",
                 retryable: false,
                 syncKey: syncKey,
                 field: "type_name",

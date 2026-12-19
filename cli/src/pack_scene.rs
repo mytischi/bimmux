@@ -1,4 +1,4 @@
-//! Multithreaded Rust binary scene compiler (`bimpipe pack-scene`) -> `BPV1` format.
+//! Multithreaded Rust binary scene compiler (`bimmux pack-scene`) -> `BPV1` format.
 //!
 //! Compiles Scene/BIM IR v0.1/v0.2 JSON into a 4-byte-aligned binary buffer
 //! directly sliceable as zero-copy `Float32Array` / `Uint32Array` in browsers

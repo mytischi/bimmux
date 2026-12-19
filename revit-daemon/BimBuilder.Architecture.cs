@@ -4,7 +4,7 @@ using System.Linq;
 using Autodesk.Revit.DB;
 using Autodesk.Revit.DB.Architecture;
 
-namespace Bimpipe.RevitDaemon
+namespace Bimmux.RevitDaemon
 {
     /// <summary>
     /// Architecture element builders: levels, grids, walls (curve, profile, curtain),
@@ -649,7 +649,7 @@ namespace Bimpipe.RevitDaemon
             if (loops == null || loops.Count == 0)
                 return false;
 
-            using (var scope = new SketchEditScope(doc, "bimpipe edit sketch"))
+            using (var scope = new SketchEditScope(doc, "bimmux edit sketch"))
             {
                 if (!scope.IsPermitted)
                 {
@@ -680,9 +680,9 @@ namespace Bimpipe.RevitDaemon
                     double shortTol = doc.Application.ShortCurveTolerance;
                     var createdModelCurves = new List<ModelCurve>();
 
-                    using (var stx = new Transaction(doc, "bimpipe update sketch curves"))
+                    using (var stx = new Transaction(doc, "bimmux update sketch curves"))
                     {
-                        var txPrep = new BimpipeFailuresPreprocessor(false);
+                        var txPrep = new BimmuxFailuresPreprocessor(false);
                         var txOpts = stx.GetFailureHandlingOptions();
                         txOpts.SetFailuresPreprocessor(txPrep);
                         txOpts.SetClearAfterRollback(true);
@@ -727,7 +727,7 @@ namespace Bimpipe.RevitDaemon
                         }
                     }
 
-                    var commitPrep = new BimpipeFailuresPreprocessor(false);
+                    var commitPrep = new BimmuxFailuresPreprocessor(false);
                     scope.Commit(commitPrep);
                     if (commitPrep.CapturedWarnings.Count > 0)
                         warnings.AddRange(commitPrep.CapturedWarnings);
@@ -1065,7 +1065,7 @@ namespace Bimpipe.RevitDaemon
 
             if (areaPlan == null)
             {
-                throw new BimpipeException(
+                throw new BimmuxException(
                     "MISSING_AREA_PLAN",
                     $"No AreaPlan view exists on level '{level.Name}' to place area '{syncKey}'.",
                     hint: $"Create an Area Plan view for level '{level.Name}' in Revit (Architecture -> Room & Area -> Area Plan) before applying kind='area' elements on this level.",

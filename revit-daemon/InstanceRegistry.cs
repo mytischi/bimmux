@@ -4,10 +4,10 @@ using System.Diagnostics;
 using System.IO;
 using System.Text;
 
-namespace Bimpipe.RevitDaemon
+namespace Bimmux.RevitDaemon
 {
     /// <summary>
-    /// Thread-safe instance discovery metadata persisted at %LOCALAPPDATA%\bimpipe\instances\<pid>.json
+    /// Thread-safe instance discovery metadata persisted at %LOCALAPPDATA%\bimmux\instances\<pid>.json
     /// plus append-only daemon diagnostics log.
     /// </summary>
     internal sealed class InstanceRegistry
@@ -63,11 +63,11 @@ namespace Bimpipe.RevitDaemon
         public InstanceRegistry()
         {
             Pid = Process.GetCurrentProcess().Id;
-            PipeName = "bimpipe-revit-" + Pid;
+            PipeName = "bimmux-revit-" + Pid;
             StartedAtUtc = DateTime.UtcNow.ToString("O");
 
             var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            _rootDir = Path.Combine(localAppData, "bimpipe");
+            _rootDir = Path.Combine(localAppData, "bimmux");
             _instancesDir = Path.Combine(_rootDir, "instances");
             _instanceFile = Path.Combine(_instancesDir, Pid + ".json");
             _logFile = Path.Combine(_rootDir, "daemon.log");

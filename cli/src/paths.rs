@@ -270,17 +270,17 @@ pub fn candidate_revit_exes_from_dir(raw: &str, year: &str) -> Vec<PathBuf> {
 }
 
 /// Resolve an explicit Revit executable override from environment variables:
-/// 1. `BIMPIPE_REVIT_<YEAR>_EXE`
-/// 2. `BIMPIPE_REVIT_EXE`
+/// 1. `BIMMUX_REVIT_<YEAR>_EXE`
+/// 2. `BIMMUX_REVIT_EXE`
 pub fn revit_exe_from_env_with<F>(year: &str, get_env: F) -> Option<PathBuf>
 where
     F: Fn(&str) -> Option<String>,
 {
-    let year_key = format!("BIMPIPE_REVIT_{}_EXE", year.trim());
+    let year_key = format!("BIMMUX_REVIT_{}_EXE", year.trim());
     if let Some(v) = get_env(&year_key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(v));
     }
-    if let Some(v) = get_env("BIMPIPE_REVIT_EXE")
+    if let Some(v) = get_env("BIMMUX_REVIT_EXE")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     {
@@ -290,13 +290,13 @@ where
 }
 
 /// Resolve an explicit Rhino / RhinoCode executable override from environment variables:
-/// 1. `BIMPIPE_RHINO_EXE`
-/// 2. `BIMPIPE_RHINOCODE_EXE`
+/// 1. `BIMMUX_RHINO_EXE`
+/// 2. `BIMMUX_RHINOCODE_EXE`
 pub fn rhino_exe_from_env_with<F>(get_env: F) -> Option<PathBuf>
 where
     F: Fn(&str) -> Option<String>,
 {
-    for key in ["BIMPIPE_RHINO_EXE", "BIMPIPE_RHINOCODE_EXE"] {
+    for key in ["BIMMUX_RHINO_EXE", "BIMMUX_RHINOCODE_EXE"] {
         if let Some(v) = get_env(key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
             let p = PathBuf::from(&v);
             if p.file_name()
@@ -360,7 +360,7 @@ fn find_revit_exe_in_registry(year: &str) -> Option<PathBuf> {
 
 /// Auto-detect `Revit.exe` for a given year (`"2024"`, `"2025"`, `"2026"`).
 /// Resolution order:
-/// 1. `BIMPIPE_REVIT_<YEAR>_EXE` / `BIMPIPE_REVIT_EXE` env override
+/// 1. `BIMMUX_REVIT_<YEAR>_EXE` / `BIMMUX_REVIT_EXE` env override
 /// 2. Windows Registry (`HKLM\SOFTWARE\Autodesk\Revit\...` & `Uninstall`)
 /// 3. `PATH` (`Revit.exe` matching the year)
 /// 4. `%ProgramFiles%\Autodesk\Revit <Year>\Revit.exe`
@@ -441,7 +441,7 @@ fn find_rhinocode_in_registry() -> Option<PathBuf> {
 
 /// Auto-detect `rhinocode.exe` for Rhino 8/9.
 /// Resolution order:
-/// 1. `BIMPIPE_RHINO_EXE` / `BIMPIPE_RHINOCODE_EXE` env override
+/// 1. `BIMMUX_RHINO_EXE` / `BIMMUX_RHINOCODE_EXE` env override
 /// 2. Windows Registry (`HKLM\SOFTWARE\McNeel\Rhinoceros\9.0|8.0\Install`, `App Paths\Rhino.exe`)
 /// 3. `PATH` (`rhinocode.exe`)
 /// 4. `%ProgramFiles%\<Rhino 9|Rhino 9 WIP|Rhino 8>\System\rhinocode.exe`
@@ -483,18 +483,18 @@ mod tests {
     #[test]
     fn env_overrides_take_priority_for_revit_and_rhino() {
         let mut envs = HashMap::new();
-        envs.insert("BIMPIPE_REVIT_EXE", r"D:\Custom\RevitGeneric\Revit.exe");
-        envs.insert("BIMPIPE_REVIT_2026_EXE", r"E:\Apps\Revit 2026\Revit.exe");
-        envs.insert("BIMPIPE_RHINO_EXE", r"D:\Rhino 9\System\rhinocode.exe");
+        envs.insert("BIMMUX_REVIT_EXE", r"D:\Custom\RevitGeneric\Revit.exe");
+        envs.insert("BIMMUX_REVIT_2026_EXE", r"E:\Apps\Revit 2026\Revit.exe");
+        envs.insert("BIMMUX_RHINO_EXE", r"D:\Rhino 9\System\rhinocode.exe");
 
         let lookup = |k: &str| envs.get(k).map(|s| s.to_string());
 
-        // Year-specific env var beats generic BIMPIPE_REVIT_EXE
+        // Year-specific env var beats generic BIMMUX_REVIT_EXE
         assert_eq!(
             revit_exe_from_env_with("2026", lookup),
             Some(PathBuf::from(r"E:\Apps\Revit 2026\Revit.exe"))
         );
-        // Generic BIMPIPE_REVIT_EXE applies for other years
+        // Generic BIMMUX_REVIT_EXE applies for other years
         assert_eq!(
             revit_exe_from_env_with("2024", lookup),
             Some(PathBuf::from(r"D:\Custom\RevitGeneric\Revit.exe"))

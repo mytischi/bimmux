@@ -1,4 +1,4 @@
-//! Exporters for `bimpipe clash`:
+//! Exporters for `bimmux clash`:
 //! - Official buildingSMART BCF 2.1 (`.bcfzip`) with PerspectiveCamera + IfcGuid Selection/Coloring
 //! - RFC-4180 CSV spreadsheet export
 //! - Standalone interactive `{arch++}` monochrome HTML clash report
@@ -49,11 +49,11 @@ fn component_xml(ifc_guid: &str, auth_id: &str) -> String {
     }
     let inner = if !auth_id.is_empty() {
         format!(
-            "<OriginatingSystem>bimpipe</OriginatingSystem><AuthoringToolId>{}</AuthoringToolId>",
+            "<OriginatingSystem>bimmux</OriginatingSystem><AuthoringToolId>{}</AuthoringToolId>",
             xml_escape(auth_id)
         )
     } else {
-        "<OriginatingSystem>bimpipe</OriginatingSystem>".to_string()
+        "<OriginatingSystem>bimmux</OriginatingSystem>".to_string()
     };
     format!("<Component{}>{}</Component>", attrs, inner)
 }
@@ -155,7 +155,7 @@ fn build_markup_xml(topic_guid: &str, vp_guid: &str, created_iso: &str, f: &Clas
       <Label>{rule}</Label>
     </Labels>
     <CreationDate>{created_iso}</CreationDate>
-    <CreationAuthor>bimpipe-clash</CreationAuthor>
+    <CreationAuthor>bimmux-clash</CreationAuthor>
     <Description>{desc}
 Location (mm): [{lx:.1}, {ly:.1}, {lz:.1}]
 Element A: {ea_name} ({ea_cat}, id={ea_id})
@@ -348,7 +348,7 @@ pub fn write_html_report(path: &Path, report: &ClashReport) -> Result<(), CliErr
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>bimpipe clash report — {{arch++}}</title>
+<title>bimmux clash report — {{arch++}}</title>
 <style>
   :root {{ --bg:#000; --surf:#0b0b0b; --b:rgba(255,255,255,.12); --fg:#ededed; --mut:rgba(255,255,255,.5); --red:#fb7185; --amb:#fbbf24; --cyn:#58d1ff; --grn:#4ade80; }}
   * {{ box-sizing:border-box; margin:0; padding:0; }}
@@ -380,7 +380,7 @@ pub fn write_html_report(path: &Path, report: &ClashReport) -> Result<(), CliErr
 </head>
 <body>
 <header>
-  <h1>{{arch++}} <span class="muted">/ bimpipe clash report</span></h1>
+  <h1>{{arch++}} <span class="muted">/ bimmux clash report</span></h1>
   <div class="mono muted">{engine} · {ms:.2} ms</div>
 </header>
 <div class="kpis">
@@ -476,7 +476,7 @@ mod tests {
         let rep = run_clash_detection(&bodies, &ClashMatrixConfig::default());
         assert_eq!(rep.clashes.len(), 1);
 
-        let tmp = std::env::temp_dir().join("bimpipe_test_clash_bcf.bcfzip");
+        let tmp = std::env::temp_dir().join("bimmux_test_clash_bcf.bcfzip");
         write_bcf_zip(&tmp, &rep).unwrap();
         let file = File::open(&tmp).unwrap();
         let mut archive = zip::ZipArchive::new(file).unwrap();

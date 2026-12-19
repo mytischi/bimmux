@@ -8,7 +8,7 @@ using System.Text.Json;
 using System.Web.Script.Serialization;
 #endif
 
-namespace Bimpipe.RevitDaemon
+namespace Bimmux.RevitDaemon
 {
     /// <summary>
     /// Zero-external-dependency JSON codec: uses built-in System.Text.Json on .NET 8 (Revit 2026)

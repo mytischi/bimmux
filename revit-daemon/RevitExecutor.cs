@@ -7,7 +7,7 @@ using Autodesk.Revit.DB;
 using Autodesk.Revit.UI;
 using Autodesk.Revit.UI.Events;
 
-namespace Bimpipe.RevitDaemon
+namespace Bimmux.RevitDaemon
 {
     internal sealed class ExecutionOutcome
     {
@@ -65,7 +65,7 @@ namespace Bimpipe.RevitDaemon
                     Ok = false,
                     ErrorCode = "DAEMON_NOT_READY",
                     ErrorMessage = "ExternalEvent has not been initialized yet.",
-                    ErrorHint = "Wait 2-3 seconds for Revit startup to complete and retry, or check 'bimpipe targets'.",
+                    ErrorHint = "Wait 2-3 seconds for Revit startup to complete and retry, or check 'bimmux targets'.",
                     Retryable = true
                 };
             }
@@ -153,7 +153,7 @@ namespace Bimpipe.RevitDaemon
                 }
                 catch (Exception ex)
                 {
-                    var classified = BimpipeException.Classify(ex);
+                    var classified = BimmuxException.Classify(ex);
                     _registry.Log($"ERROR [{classified.ErrorCode}] UI execution failed: {ex}");
                     item.Completion.TrySetResult(new ExecutionOutcome
                     {
@@ -201,7 +201,7 @@ namespace Bimpipe.RevitDaemon
         };
 
         // Hard safety boundary: dialogs matching any of these DialogId or Message fragments
-        // must NEVER be auto-dismissed (even when BIMPIPE_ALLOW_LEGACY_DIALOG_OVERRIDE=1).
+        // must NEVER be auto-dismissed (even when BIMMUX_ALLOW_LEGACY_DIALOG_OVERRIDE=1).
         private static readonly string[] DangerDialogPatterns = new[]
         {
             // Unsigned add-ins / security / certificate / trust
@@ -314,7 +314,7 @@ namespace Bimpipe.RevitDaemon
         private static bool IsLegacyDialogOverrideEnabled()
         {
             return string.Equals(
-                Environment.GetEnvironmentVariable("BIMPIPE_ALLOW_LEGACY_DIALOG_OVERRIDE"),
+                Environment.GetEnvironmentVariable("BIMMUX_ALLOW_LEGACY_DIALOG_OVERRIDE"),
                 "1",
                 StringComparison.Ordinal);
         }
@@ -444,7 +444,7 @@ namespace Bimpipe.RevitDaemon
                 group.Start();
                 using (var tx = new Transaction(doc, groupName))
                 {
-                    var preprocessor = new BimpipeFailuresPreprocessor(autoResolveErrors);
+                    var preprocessor = new BimmuxFailuresPreprocessor(autoResolveErrors);
                     var opts = tx.GetFailureHandlingOptions();
                     opts.SetFailuresPreprocessor(preprocessor);
                     opts.SetClearAfterRollback(true);
@@ -469,7 +469,7 @@ namespace Bimpipe.RevitDaemon
 
         public string GetName()
         {
-            return "Bimpipe Revit Daemon Executor";
+            return "Bimmux Revit Daemon Executor";
         }
     }
 }

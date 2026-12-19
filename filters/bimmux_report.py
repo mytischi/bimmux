@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""bimpipe-report: Presentation-grade PNG (300 DPI), vector SVG, split-asset, and self-contained HTML
+"""bimmux-report: Presentation-grade PNG (300 DPI), vector SVG, split-asset, and self-contained HTML
 report generator from enriched Scene/BIM IR v0.1 in the minimalist {arch++} visual system.
 
 Supports --passthrough so it can sit anywhere inside a UNIX pipeline:
-  bimpipe-rhino read concept.3dm | bimpipe-struct | bimpipe-insolation --eval-walls \
-    | bimpipe-report --png slide.png --svg slide.svg --html report.html --passthrough \
-    | bimpipe-rhino write analysis.3dm
+  bimmux-rhino read concept.3dm | bimmux-struct | bimmux-insolation --eval-walls \
+    | bimmux-report --png slide.png --svg slide.svg --html report.html --passthrough \
+    | bimmux-rhino write analysis.3dm
 """
 
 from __future__ import annotations
@@ -151,9 +151,9 @@ def extract_scene_data(doc: dict[str, Any]) -> dict[str, Any]:
     struct_diag = None
     sun_diag = None
     for d in doc.get("diagnostics") or []:
-        if d.get("filter") == "bimpipe-struct":
+        if d.get("filter") == "bimmux-struct":
             struct_diag = d
-        elif d.get("filter") == "bimpipe-insolation":
+        elif d.get("filter") == "bimmux-insolation":
             sun_diag = d
             svis = d.get("visualization") or {}
             if svis.get("sun_arc_points"):
@@ -351,7 +351,7 @@ def draw_struct_bars(ax: Any, data: dict[str, Any], pal: dict[str, str], title: 
 
     items = [s for s in data["struct_items"] if s["ann"]]
     if not items:
-        ax.text(0.5, 0.5, "No bimpipe-struct annotations", ha="center", va="center", color=pal["muted"], fontsize=8.5)
+        ax.text(0.5, 0.5, "No bimmux-struct annotations", ha="center", va="center", color=pal["muted"], fontsize=8.5)
         ax.set_xticks([])
         ax.set_yticks([])
         return
@@ -396,7 +396,7 @@ def draw_insolation_bars(ax: Any, data: dict[str, Any], pal: dict[str, str], tit
 
     items = data["sun_items"]
     if not items:
-        ax.text(0.5, 0.5, "No bimpipe-insolation annotations", ha="center", va="center", color=pal["muted"], fontsize=8.5)
+        ax.text(0.5, 0.5, "No bimmux-insolation annotations", ha="center", va="center", color=pal["muted"], fontsize=8.5)
         ax.set_xticks([])
         ax.set_yticks([])
         return
@@ -474,8 +474,8 @@ def render_board(data: dict[str, Any], theme: str, title: str | None) -> plt.Fig
     gs = gridspec.GridSpec(3, 2, figure=fig, width_ratios=[1.22, 1.0], height_ratios=[1.15, 1.0, 0.95], left=0.045, right=0.975, top=0.865, bottom=0.085, wspace=0.22, hspace=0.42)
 
     # Header bar
-    src_id = title or data["source"].get("id") or "bimpipe scene"
-    fig.text(0.045, 0.956, "{arch++}  /  bimpipe analysis", fontsize=11.5, fontweight="bold", color=pal["ink"])
+    src_id = title or data["source"].get("id") or "bimmux scene"
+    fig.text(0.045, 0.956, "{arch++}  /  bimmux analysis", fontsize=11.5, fontweight="bold", color=pal["ink"])
     fig.text(0.045, 0.928, f"Source: {src_id}   ·   Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}", fontsize=8, color=pal["muted"])
 
     # KPI pills on right of header
@@ -536,7 +536,7 @@ def export_split_assets(data: dict[str, Any], split_dir: Path, theme: str, dpi: 
 
 
 def write_html_report(data: dict[str, Any], svg_markup: str, out_html: Path, theme: str, title: str | None) -> None:
-    src_id = html.escape(title or data["source"].get("id") or "bimpipe analysis")
+    src_id = html.escape(title or data["source"].get("id") or "bimmux analysis")
     rows_html = []
     for s in data["struct_items"]:
         if s["ann"]:
@@ -561,7 +561,7 @@ def write_html_report(data: dict[str, Any], svg_markup: str, out_html: Path, the
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>{{arch++}} / bimpipe — {src_id}</title>
+<title>{{arch++}} / bimmux — {src_id}</title>
 <style>
   :root {{ --bg:#fcfcfc; --panel:#f3f3f3; --ink:#222; --muted:#7a7a7a; --rule:#e5e5e5; --ok:#3da372; --warn:#df8f1c; --fail:#ea4335; }}
   html.dark {{ --bg:#000; --panel:#0b0b0b; --ink:#f2f2f2; --muted:#888; --rule:#222; }}
@@ -587,7 +587,7 @@ def write_html_report(data: dict[str, Any], svg_markup: str, out_html: Path, the
 <div class="wrap">
   <header>
     <div>
-      <div class="brand">{{arch++}} / bimpipe analysis</div>
+      <div class="brand">{{arch++}} / bimmux analysis</div>
       <div class="meta">Source: {src_id}</div>
     </div>
     <div class="actions">
@@ -609,7 +609,7 @@ def write_html_report(data: dict[str, Any], svg_markup: str, out_html: Path, the
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        prog="bimpipe-report",
+        prog="bimmux-report",
         description="Export presentation-grade PNG (300 DPI), SVG, split assets, and HTML from enriched Scene/BIM IR v0.1.",
     )
     parser.add_argument("input", nargs="?", default="-", help="Input Scene/BIM IR JSON file or '-' for stdin")
@@ -662,7 +662,7 @@ def main() -> int:
         export_split_assets(data, Path(args.split_dir), args.theme, args.dpi, args.transparent)
         exported.append(f"SPLIT={args.split_dir}")
 
-    print(f"[bimpipe-report] exported {', '.join(exported) if exported else 'none'} (theme={args.theme}, dpi={args.dpi})", file=sys.stderr)
+    print(f"[bimmux-report] exported {', '.join(exported) if exported else 'none'} (theme={args.theme}, dpi={args.dpi})", file=sys.stderr)
 
     if args.passthrough:
         sys.stdout.reconfigure(encoding="utf-8")

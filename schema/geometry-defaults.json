@@ -1,6 +1,6 @@
 {
   "schema_version": "0.2",
-  "description": "Single source of truth for offline BIM geometry approximations and spatial guardrail thresholds shared across Rust (cli/src/clash), Python (bimpipe_py, bimpipe_audit, bimpipe_ui), and C# (Bimpipe.RevitDaemon).",
+  "description": "Single source of truth for offline BIM geometry approximations and spatial guardrail thresholds shared across Rust (cli/src/clash), Python (bimmux_py, bimmux_audit, bimmux_ui), and C# (Bimmux.RevitDaemon).",
   "wall_thickness_mm": 200.0,
   "wall_default_height_mm": 3000.0,
   "floor_thickness_mm": 200.0,

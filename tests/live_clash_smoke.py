@@ -1,15 +1,15 @@
-"""Live E2E smoke test for ARC-41: Rust `bimpipe clash` (parry3d-f64 + rstar + rayon + BCF 2.1 + Live Revit).
+"""Live E2E smoke test for ARC-41: Rust `bimmux clash` (parry3d-f64 + rstar + rayon + BCF 2.1 + Live Revit).
 
 Verifies:
   1. Offline cross-model clash (`--set-a` vs `--set-b`): Hard + Containment + Clearance + BCF 2.1 + HTML + CSV + `--fail-on-clash` (exit=2).
-  2. Offline IFC4 clash (`bimpipe-import read` -> `bimpipe clash`): real 22-char `IfcGuid` preserved in `viewpoint.bcfv`.
+  2. Offline IFC4 clash (`bimmux-import read` -> `bimmux clash`): real 22-char `IfcGuid` preserved in `viewpoint.bcfv`.
   3. YAML multi-discipline clash matrix (`clash-matrix.example.yaml`).
-  4. Live Revit 2024 clash detection UNDER `bimpipe guard lock` (read-only safe!), catching real beam-vs-wall clash,
+  4. Live Revit 2024 clash detection UNDER `bimmux guard lock` (read-only safe!), catching real beam-vs-wall clash,
      ignoring clean column, capturing cluster 3D PNG and embedding `snapshot.png` into `.bcfzip`.
   5. Audit trail recording of `pull_clash_geometry` in `events.jsonl`.
 
 Usage:
-  python tests/live_clash_smoke.py --revit-target 2024 --doc bimpipe_e2e_test
+  python tests/live_clash_smoke.py --revit-target 2024 --doc bimmux_e2e_test
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "adapters" / "py"))
-from bimpipe_py import Scene, box_mesh  # noqa: E402
+from bimmux_py import Scene, box_mesh  # noqa: E402
 
 
 def run_cmd(cmd: list[str], stdin_text: str | None = None, timeout: int = 120) -> tuple[int, str, str]:
@@ -94,7 +94,7 @@ def write_ifc_wall_and_slab(ar_ifc: Path, kr_ifc: Path) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Live E2E test for ARC-41 Rust clash detection.")
     ap.add_argument("--revit-target", default="2024")
-    ap.add_argument("--doc", default="bimpipe_e2e_test")
+    ap.add_argument("--doc", default="bimmux_e2e_test")
     ap.add_argument("--out-dir", default=None, help="Optional dir to keep BCF/HTML/PNG outputs")
     args = ap.parse_args()
 
@@ -103,7 +103,7 @@ def main() -> int:
     passed = 0
     total = 5
 
-    with tempfile.TemporaryDirectory(prefix="bimpipe_arc41_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="bimmux_arc41_") as tmp:
         work = Path(args.out_dir).resolve() if args.out_dir else Path(tmp)
         work.mkdir(parents=True, exist_ok=True)
 
@@ -129,7 +129,7 @@ def main() -> int:
         html1 = work / "offline_clashes.html"
         csv1 = work / "offline_clashes.csv"
         rc, out, err = run_cmd([
-            "bimpipe", "--json", "clash",
+            "bimmux", "--json", "clash",
             "--set-a", str(ar_path),
             "--set-b", str(kr_path),
             "--clearance-mm", "50",
@@ -158,19 +158,19 @@ def main() -> int:
         # ------------------------------------------------------------------
         # 2. Offline IFC4 clash with authentic 22-char IfcGuid in BCF viewpoint
         # ------------------------------------------------------------------
-        print("[2/5] Offline IFC4 cross-model clash (bimpipe-import -> bimpipe clash -> IfcGuid BCF)...")
+        print("[2/5] Offline IFC4 cross-model clash (bimmux-import -> bimmux clash -> IfcGuid BCF)...")
         ar_ifc = work / "AR.ifc"
         kr_ifc = work / "KR.ifc"
         write_ifc_wall_and_slab(ar_ifc, kr_ifc)
         ar_ifc_ir = work / "ar_ifc.ir.json"
         kr_ifc_ir = work / "kr_ifc.ir.json"
-        rc_a, _, err_a = run_cmd(["bimpipe-import", "read", str(ar_ifc), "--out", str(ar_ifc_ir)])
-        rc_b, _, err_b = run_cmd(["bimpipe-import", "read", str(kr_ifc), "--out", str(kr_ifc_ir)])
+        rc_a, _, err_a = run_cmd(["bimmux-import", "read", str(ar_ifc), "--out", str(ar_ifc_ir)])
+        rc_b, _, err_b = run_cmd(["bimmux-import", "read", str(kr_ifc), "--out", str(kr_ifc_ir)])
         assert rc_a == 0 and rc_b == 0, f"IFC import failed: {err_a} / {err_b}"
 
         bcf_ifc = work / "ifc_clashes.bcfzip"
         rc_i, out_i, err_i = run_cmd([
-            "bimpipe", "--json", "clash",
+            "bimmux", "--json", "clash",
             "--set-a", str(ar_ifc_ir),
             "--set-b", str(kr_ifc_ir),
             "--bcf", str(bcf_ifc),
@@ -191,7 +191,7 @@ def main() -> int:
         print("[3/5] YAML clash matrix filtering (clash-matrix.example.yaml)...")
         mat_path = REPO_ROOT / "schema" / "examples" / "clash-matrix.example.yaml"
         rc_m, out_m, err_m = run_cmd([
-            "bimpipe", "--json", "clash",
+            "bimmux", "--json", "clash",
             "--set-a", str(ar_path),
             "--set-b", str(kr_path),
             "--matrix", str(mat_path),
@@ -204,7 +204,7 @@ def main() -> int:
         passed += 1
 
         # ------------------------------------------------------------------
-        # 4. Live Revit 2024 clash check UNDER `bimpipe guard lock` (Read-Only Safe!)
+        # 4. Live Revit 2024 clash check UNDER `bimmux guard lock` (Read-Only Safe!)
         # ------------------------------------------------------------------
         print("[4/5] Live Revit 2024 clash check under READ-ONLY guard + BCF 2.1 + 3D snapshot...")
         sc_revit = Scene("clash:live-revit-smoke", units="mm")
@@ -214,7 +214,7 @@ def main() -> int:
         sc_revit.add_column("clash/col/clean", (42500, 22500, 0), level="Level 1", height=3200)
 
         rc_ap, out_ap, err_ap = run_cmd(
-            ["bimpipe", "--target", target, "--doc", doc, "--json", "apply", "-", "--fallback-types", "--prune"],
+            ["bimmux", "--target", target, "--doc", doc, "--json", "apply", "-", "--fallback-types", "--prune"],
             stdin_text=sc_revit.to_json(),
         )
         assert rc_ap == 0, f"Setup Revit clash elements failed: {out_ap} | {err_ap}"
@@ -224,12 +224,12 @@ def main() -> int:
         revit_html = work / "revit_live_clashes.html"
         cap_dir = work / "clash_snaps"
         try:
-            # 4a. Strictly read-only clash under bimpipe guard lock (no View3D mutation)
-            rc_lk, _, _ = run_cmd(["bimpipe", "guard", "lock", "--doc-pattern", doc, "--json"])
+            # 4a. Strictly read-only clash under bimmux guard lock (no View3D mutation)
+            rc_lk, _, _ = run_cmd(["bimmux", "guard", "lock", "--doc-pattern", doc, "--json"])
             assert rc_lk == 0
 
             rc_ro, out_ro, err_ro = run_cmd([
-                "bimpipe", "--target", target, "--doc", doc, "--json", "clash",
+                "bimmux", "--target", target, "--doc", doc, "--json", "clash",
                 "--revit",
                 "--sync-keys", "clash/wall/01,clash/beam/pierce,clash/col/clean",
                 "--bcf", str(revit_ro_bcf),
@@ -246,11 +246,11 @@ def main() -> int:
                 f"Expected 22-char Revit ExportUtils IfcGuid: {c0['element_a']} / {c0['element_b']}"
             )
         finally:
-            run_cmd(["bimpipe", "guard", "unlock", "--doc-pattern", doc, "--json"])
+            run_cmd(["bimmux", "guard", "unlock", "--doc-pattern", doc, "--json"])
 
         # 4b. Unlocked: capture tight 3D SectionBox PNG per cluster and embed snapshot.png into BCF 2.1
         rc_rc, out_rc, err_rc = run_cmd([
-            "bimpipe", "--target", target, "--doc", doc, "--json", "clash",
+            "bimmux", "--target", target, "--doc", doc, "--json", "clash",
             "--revit",
             "--sync-keys", "clash/wall/01,clash/beam/pierce,clash/col/clean",
             "--bcf", str(revit_bcf),
@@ -274,7 +274,7 @@ def main() -> int:
         # 5. Audit trail verification in events.jsonl
         # ------------------------------------------------------------------
         print("[5/5] Verifying pull_clash_geometry recorded in events.jsonl...")
-        rc_lg, out_lg, _ = run_cmd(["bimpipe", "--json", "logs", "--method", "pull_clash_geometry", "--tail", "5"])
+        rc_lg, out_lg, _ = run_cmd(["bimmux", "--json", "logs", "--method", "pull_clash_geometry", "--tail", "5"])
         assert rc_lg == 0
         lg = json.loads(out_lg)
         assert lg.get("count", 0) >= 1, f"pull_clash_geometry missing from events.jsonl: {lg}"

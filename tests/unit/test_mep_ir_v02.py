@@ -10,7 +10,7 @@ from typing import Any
 import jsonschema
 import pytest
 
-from bimpipe_py import (
+from bimmux_py import (
     GuardrailError,
     Scene,
     load_geometry_defaults,

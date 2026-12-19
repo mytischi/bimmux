@@ -5,10 +5,10 @@ Verifies on a running Revit instance:
   2. Structured JSON error envelope on DOC_MISMATCH (exit_code=4, req_id, retryable=False, hint, context).
   3. Structured JSON error envelope on READ_ONLY_GUARD (lock -> apply rejected -> unlock).
   4. Live partial apply failure returning MISSING_TYPE & MISSING_LEVEL with real context.available[] & hint (exit_code=5).
-  5. Unified audit log (%LOCALAPPDATA%\\bimpipe\\events.jsonl) & `bimpipe logs` CLI filters (--tail, --errors, --method, --since, --daemon).
+  5. Unified audit log (%LOCALAPPDATA%\\bimmux\\events.jsonl) & `bimmux logs` CLI filters (--tail, --errors, --method, --since, --daemon).
 
 Usage:
-  python tests/live_observability_smoke.py --revit-target 2024 --doc bimpipe_e2e_test
+  python tests/live_observability_smoke.py --revit-target 2024 --doc bimmux_e2e_test
 """
 
 from __future__ import annotations
@@ -24,10 +24,10 @@ from pathlib import Path
 from typing import Any
 
 
-def run_bimpipe(args: list[str]) -> tuple[int, dict[str, Any], str, float]:
+def run_bimmux(args: list[str]) -> tuple[int, dict[str, Any], str, float]:
     t0 = time.perf_counter()
     proc = subprocess.run(
-        ["bimpipe"] + args,
+        ["bimmux"] + args,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -52,7 +52,7 @@ def write_json(path: Path, payload: dict[str, Any]) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Live E2E test for ARC-40 observability & agent-actionable errors.")
     parser.add_argument("--revit-target", default="2024", help="Revit year or pid (default: 2024)")
-    parser.add_argument("--doc", default="bimpipe_e2e_test", help="Expected active Revit document title")
+    parser.add_argument("--doc", default="bimmux_e2e_test", help="Expected active Revit document title")
     args = parser.parse_args()
 
     target = args.revit_target
@@ -60,7 +60,7 @@ def main() -> int:
     passed = 0
     total = 5
 
-    with tempfile.TemporaryDirectory(prefix="bimpipe_arc40_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="bimmux_arc40_") as tmp:
         tmp_dir = Path(tmp)
 
         # ------------------------------------------------------------------
@@ -80,7 +80,7 @@ def main() -> int:
                 "height": 3000,
             }],
         })
-        rc1, d1, err1, ms1 = run_bimpipe(["--target", target, "--json", "plan", str(short_ir)])
+        rc1, d1, err1, ms1 = run_bimmux(["--target", target, "--json", "plan", str(short_ir)])
         assert rc1 == 2, f"Expected exit_code=2 for SHORT_CURVE, got {rc1}: {d1} / {err1}"
         assert d1.get("ok") is False, f"Expected ok=False: {d1}"
         assert d1.get("error", {}).get("code") == "SHORT_CURVE", f"Wrong error code: {d1}"
@@ -104,7 +104,7 @@ def main() -> int:
                 ],
             }],
         })
-        rc2, d2, err2, ms2 = run_bimpipe(["--target", target, "--json", "plan", str(unclosed_ir)])
+        rc2, d2, err2, ms2 = run_bimmux(["--target", target, "--json", "plan", str(unclosed_ir)])
         assert rc2 == 2, f"Expected exit_code=2 for UNCLOSED_LOOP, got {rc2}: {d2} / {err2}"
         assert d2.get("error", {}).get("code") == "UNCLOSED_LOOP", f"Wrong error code: {d2}"
         assert float(d2.get("error", {}).get("context", {}).get("gap_mm", 0)) > 100.0
@@ -116,7 +116,7 @@ def main() -> int:
         # 2. Structured JSON error envelope on DOC_MISMATCH
         # ------------------------------------------------------------------
         print("[2/5] Structured JSON error envelope on DOC_MISMATCH...")
-        rc, d_mis, err, ms = run_bimpipe([
+        rc, d_mis, err, ms = run_bimmux([
             "--target", target, "--doc", "WRONG_NONEXISTENT_DOC_XYZ", "--json", "pull", "--catalog"
         ])
         assert rc == 4, f"Expected exit_code=4 for DOC_MISMATCH, got {rc}: {d_mis} / {err}"
@@ -143,9 +143,9 @@ def main() -> int:
             "elements": [],
         })
         try:
-            rc_lk, _, _, _ = run_bimpipe(["guard", "lock", "--doc-pattern", doc, "--json"])
+            rc_lk, _, _, _ = run_bimmux(["guard", "lock", "--doc-pattern", doc, "--json"])
             assert rc_lk == 0
-            rc_ro, d_ro, err_ro, ms_ro = run_bimpipe([
+            rc_ro, d_ro, err_ro, ms_ro = run_bimmux([
                 "--target", target, "--doc", doc, "--json", "apply", str(valid_small_ir)
             ])
             assert rc_ro == 4, f"Expected exit_code=4 for READ_ONLY_GUARD, got {rc_ro}: {d_ro} / {err_ro}"
@@ -155,7 +155,7 @@ def main() -> int:
             print(f"      PASS: READ_ONLY_GUARD blocked apply ({ms_ro:.0f} ms) with actionable unlock hint")
             passed += 1
         finally:
-            run_bimpipe(["guard", "unlock", "--doc-pattern", doc, "--json"])
+            run_bimmux(["guard", "unlock", "--doc-pattern", doc, "--json"])
 
         # ------------------------------------------------------------------
         # 4. Live partial apply -> MISSING_TYPE & MISSING_LEVEL with available[]
@@ -184,7 +184,7 @@ def main() -> int:
                 },
             ],
         })
-        rc_ap, d_ap, err_ap, ms_ap = run_bimpipe([
+        rc_ap, d_ap, err_ap, ms_ap = run_bimmux([
             "--target", target, "--doc", doc, "--json", "apply", str(missing_ir)
         ])
         assert rc_ap == 5, f"Expected exit_code=5 (EXIT_PARTIAL), got {rc_ap}: {d_ap} / {err_ap}"
@@ -215,10 +215,10 @@ def main() -> int:
         passed += 1
 
         # ------------------------------------------------------------------
-        # 5. Unified events.jsonl audit trail & `bimpipe logs` CLI filters
+        # 5. Unified events.jsonl audit trail & `bimmux logs` CLI filters
         # ------------------------------------------------------------------
-        print("[5/5] Unified events.jsonl audit trail & `bimpipe logs` filters...")
-        rc_l1, d_l1, _, _ = run_bimpipe(["logs", "--tail", "30", "--json"])
+        print("[5/5] Unified events.jsonl audit trail & `bimmux logs` filters...")
+        rc_l1, d_l1, _, _ = run_bimmux(["logs", "--tail", "30", "--json"])
         assert rc_l1 == 0 and d_l1.get("ok") is True, f"logs failed: {d_l1}"
         entries = d_l1.get("entries", [])
         req_ids = {e.get("req_id") for e in entries}
@@ -232,7 +232,7 @@ def main() -> int:
         cli_codes = {e.get("error_code") for e in entries if e.get("source") == "cli"}
         assert "SHORT_CURVE" in cli_codes and "UNCLOSED_LOOP" in cli_codes, f"CLI preflight errors missing: {cli_codes}"
 
-        rc_le, d_le, _, _ = run_bimpipe(["logs", "--errors", "--since", "1h", "--json"])
+        rc_le, d_le, _, _ = run_bimmux(["logs", "--errors", "--since", "1h", "--json"])
         assert rc_le == 0 and d_le.get("count", 0) >= 4, f"logs --errors --since 1h unexpected: {d_le}"
         for ev in d_le["entries"]:
             assert (
@@ -241,11 +241,11 @@ def main() -> int:
                 or len(ev.get("failed_keys", [])) > 0
             ), f"Non-error entry returned by --errors: {ev}"
 
-        rc_lm, d_lm, _, _ = run_bimpipe(["logs", "--method", "apply", "--json"])
+        rc_lm, d_lm, _, _ = run_bimmux(["logs", "--method", "apply", "--json"])
         assert rc_lm == 0 and d_lm.get("count", 0) >= 1
         assert all(str(ev.get("method", "")).lower() == "apply" for ev in d_lm["entries"])
 
-        rc_ld, d_ld, _, _ = run_bimpipe(["logs", "--daemon", "--tail", "10", "--json"])
+        rc_ld, d_ld, _, _ = run_bimmux(["logs", "--daemon", "--tail", "10", "--json"])
         assert rc_ld == 0 and d_ld.get("count", 0) > 0, f"logs --daemon empty: {d_ld}"
 
         print(

@@ -20,7 +20,7 @@ __pycache__/
 .pytest_cache/
 
 # Out-of-band temporary geometry blobs & test outputs
-.bimpipe/
+.bimmux/
 *.bcfzip
 *.rvt
 *.3dm

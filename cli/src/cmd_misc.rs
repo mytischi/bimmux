@@ -19,7 +19,7 @@ pub fn run_targets(json_mode: bool) -> Result<u8, CliError> {
     if json_mode {
         println!("{}", serde_json::to_string(&targets).unwrap());
     } else if targets.is_empty() {
-        println!("No Bimpipe Revit daemon instances discovered.");
+        println!("No Bimmux Revit daemon instances discovered.");
     } else {
         println!(
             "{:<8} {:<8} {:<7} {:<10} {:<10} DOCUMENT",
@@ -58,7 +58,7 @@ pub fn run_up(
             CliError::unreachable(
                 "LAUNCH_FAILED",
                 e,
-                "Check Revit installation and Bimpipe add-in manifest via 'bimpipe doctor', or inspect 'bimpipe logs --daemon'.",
+                "Check Revit installation and Bimmux add-in manifest via 'bimmux doctor', or inspect 'bimmux logs --daemon'.",
             )
         },
     )?;
@@ -428,7 +428,7 @@ fn file_signature(p: &Path) -> Option<(u64, u64)> {
 
 fn guards_file_path() -> PathBuf {
     let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(local).join("bimpipe").join("guards.json")
+    PathBuf::from(local).join("bimmux").join("guards.json")
 }
 
 fn empty_guards_config() -> Value {

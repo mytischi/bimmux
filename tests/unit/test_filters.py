@@ -1,4 +1,4 @@
-"""Headless unit tests for bimpipe UNIX analysis, audit, inspection, and report filters."""
+"""Headless unit tests for bimmux UNIX analysis, audit, inspection, and report filters."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
-import bimpipe_audit
-from bimpipe_py import box_mesh
+import bimmux_audit
+from bimmux_py import box_mesh
 
 
 def _run_script(
@@ -33,12 +33,12 @@ def _run_script(
 
 
 # ---------------------------------------------------------------------------
-# 1. bimpipe_audit.py
+# 1. bimmux_audit.py
 # ---------------------------------------------------------------------------
 
 
 def test_audit_clean_box_passes(clean_box_ir: dict[str, Any], repo_root: Path) -> None:
-    report = bimpipe_audit.audit_scene(clean_box_ir)
+    report = bimmux_audit.audit_scene(clean_box_ir)
     assert report["ok"] is True
     assert report["summary"]["fail"] == 0
     assert report["summary"]["warn"] == 0
@@ -48,7 +48,7 @@ def test_audit_clean_box_passes(clean_box_ir: dict[str, Any], repo_root: Path) -
 
     # Repository example simple-box.ir.json must also pass cleanly with zero defects.
     example_doc = json.loads((repo_root / "schema" / "examples" / "simple-box.ir.json").read_text(encoding="utf-8"))
-    example_rep = bimpipe_audit.audit_scene(example_doc)
+    example_rep = bimmux_audit.audit_scene(example_doc)
     assert example_rep["ok"] is True
     assert example_rep["summary"]["fail"] == 0
     assert example_rep["summary"]["warn"] == 0
@@ -62,7 +62,7 @@ def test_audit_detects_floating_wall_and_column(clean_box_ir: dict[str, Any]) ->
         elif el["sync_key"] == "col/C1":
             el["base_point"][2] = 300
 
-    report = bimpipe_audit.audit_scene(clean_box_ir)
+    report = bimmux_audit.audit_scene(clean_box_ir)
     assert report["ok"] is False
     floating = [d for d in report["defects"] if d["code"] == "FLOATING_ELEMENT"]
     by_key = {d["sync_key"]: d for d in floating}
@@ -78,7 +78,7 @@ def test_audit_detects_wall_corner_gap(clean_box_ir: dict[str, Any]) -> None:
         if el["sync_key"] == "wall/east":
             el["curve"]["start"] = [12000, 120, 0]
 
-    report = bimpipe_audit.audit_scene(clean_box_ir)
+    report = bimmux_audit.audit_scene(clean_box_ir)
     gaps = [d for d in report["defects"] if d["code"] == "WALL_CORNER_GAP"]
     assert len(gaps) >= 1
     assert gaps[0]["status"] == "warn"
@@ -94,7 +94,7 @@ def test_audit_detects_z_gap_to_slab_and_protrusion(clean_box_ir: dict[str, Any]
             el.pop("top_level", None)
             el["height"] = 4000  # 400mm protrusion above L02 slab
 
-    report = bimpipe_audit.audit_scene(clean_box_ir)
+    report = bimmux_audit.audit_scene(clean_box_ir)
     z_gaps = [d for d in report["defects"] if d["code"] == "Z_GAP_TO_SLAB"]
     clashes = [d for d in report["defects"] if d["code"] == "CLASH_3D"]
 
@@ -119,7 +119,7 @@ def test_audit_detects_duplicate_overlapping_wall(clean_box_ir: dict[str, Any]) 
         }
     )
 
-    report = bimpipe_audit.audit_scene(clean_box_ir)
+    report = bimmux_audit.audit_scene(clean_box_ir)
     assert report["ok"] is False
     dups = [d for d in report["defects"] if d["code"] == "DUPLICATE_OVERLAP"]
     assert len(dups) == 1
@@ -146,7 +146,7 @@ def test_audit_detects_invalid_and_outside_slab_openings(clean_box_ir: dict[str,
     ]
     slab["openings"] = [outside_opening, bowtie_opening]
 
-    report = bimpipe_audit.audit_scene(clean_box_ir)
+    report = bimmux_audit.audit_scene(clean_box_ir)
     assert report["ok"] is False
     slab_defects = [d for d in report["defects"] if d["code"] == "SLAB_GEOMETRY"]
     assert len(slab_defects) == 2
@@ -164,7 +164,7 @@ def test_audit_detects_unsupported_beam(clean_box_ir: dict[str, Any]) -> None:
         }
     )
 
-    report = bimpipe_audit.audit_scene(clean_box_ir)
+    report = bimmux_audit.audit_scene(clean_box_ir)
     assert report["ok"] is False
     beam_fails = [d for d in report["defects"] if d["sync_key"] == "beam/floating_B2" and d["code"] == "FLOATING_ELEMENT"]
     assert len(beam_fails) == 1
@@ -190,7 +190,7 @@ def test_audit_prev_geometric_diff(clean_box_ir: dict[str, Any]) -> None:
         }
     )
 
-    report = bimpipe_audit.audit_scene(cur_doc, prev_doc=prev_doc)
+    report = bimmux_audit.audit_scene(cur_doc, prev_doc=prev_doc)
     assert report["diff"] is not None
     assert report["diff"]["added"] == ["col/C2"]
     assert report["diff"]["removed"] == ["beam/B1"]
@@ -204,7 +204,7 @@ def test_audit_cli_fail_on_exit_codes(
     tmp_path: Path,
     validate_ir: Callable[[dict[str, Any]], None],
 ) -> None:
-    script = repo_root / "filters" / "bimpipe_audit.py"
+    script = repo_root / "filters" / "bimmux_audit.py"
     clean_file = tmp_path / "clean.ir.json"
     clean_file.write_text(json.dumps(clean_box_ir), encoding="utf-8")
     clean_rep = tmp_path / "clean_report.json"
@@ -235,18 +235,18 @@ def test_audit_cli_fail_on_exit_codes(
 
 
 # ---------------------------------------------------------------------------
-# 2. bimpipe_agr.py
+# 2. bimmux_agr.py
 # ---------------------------------------------------------------------------
 
 
 def test_agr_missing_params_warns_and_exits_2(clean_box_ir: dict[str, Any], repo_root: Path) -> None:
-    script = repo_root / "filters" / "bimpipe_agr.py"
+    script = repo_root / "filters" / "bimmux_agr.py"
     proc = _run_script(sys.executable, script, ["-", "--fail-on", "warn"], stdin_doc=clean_box_ir)
     assert proc.returncode == 2
 
     out_doc = json.loads(proc.stdout)
     wall = next(el for el in out_doc["elements"] if el["sync_key"] == "wall/south")
-    agr_ann = next(a for a in wall["annotations"] if a["filter"] == "bimpipe-agr")
+    agr_ann = next(a for a in wall["annotations"] if a["filter"] == "bimmux-agr")
     assert agr_ann["status"] == "warn"
     assert "RUS_Stage" in agr_ann["metrics"]["missing"]
     assert "RUS_MSSK_Code" in agr_ann["metrics"]["missing"]
@@ -257,7 +257,7 @@ def test_agr_enrich_populates_params_and_passes(
     repo_root: Path,
     validate_ir: Callable[[dict[str, Any]], None],
 ) -> None:
-    script = repo_root / "filters" / "bimpipe_agr.py"
+    script = repo_root / "filters" / "bimmux_agr.py"
     proc = _run_script(sys.executable, script, ["-", "--enrich", "--fail-on", "warn"], stdin_doc=clean_box_ir)
     assert proc.returncode == 0, proc.stderr
 
@@ -272,12 +272,12 @@ def test_agr_enrich_populates_params_and_passes(
     assert by_key["beam/B1"]["parameters"]["RUS_MSSK_Code"] == "02.05.00.00"
 
     for sk in ("wall/south", "slab/L02", "col/C1", "beam/B1"):
-        ann = next(a for a in by_key[sk]["annotations"] if a["filter"] == "bimpipe-agr")
+        ann = next(a for a in by_key[sk]["annotations"] if a["filter"] == "bimmux-agr")
         assert ann["status"] == "ok"
 
 
 def test_agr_invalid_mssk_format_flagged(clean_box_ir: dict[str, Any], repo_root: Path) -> None:
-    script = repo_root / "filters" / "bimpipe_agr.py"
+    script = repo_root / "filters" / "bimmux_agr.py"
     doc = {
         "schema_version": "0.1",
         "units": "mm",
@@ -298,13 +298,13 @@ def test_agr_invalid_mssk_format_flagged(clean_box_ir: dict[str, Any], repo_root
     assert proc.returncode == 2
     out_doc = json.loads(proc.stdout)
     wall = next(el for el in out_doc["elements"] if el["sync_key"] == "wall/bad_mssk")
-    ann = next(a for a in wall["annotations"] if a["filter"] == "bimpipe-agr")
+    ann = next(a for a in wall["annotations"] if a["filter"] == "bimmux-agr")
     assert ann["status"] == "warn"
     assert "RUS_MSSK_Code(invalid:BAD-CODE)" in ann["metrics"]["missing"]
 
 
 # ---------------------------------------------------------------------------
-# 3. bimpipe_insolation.py
+# 3. bimmux_insolation.py
 # ---------------------------------------------------------------------------
 
 
@@ -314,7 +314,7 @@ def test_insolation_south_vs_north_and_obstacle_shadow(
     python_for_modules: Callable[..., str],
 ) -> None:
     py = python_for_modules(("numpy", "shapely", "trimesh"), optional=False)
-    script = repo_root / "filters" / "bimpipe_insolation.py"
+    script = repo_root / "filters" / "bimmux_insolation.py"
 
     base_doc: dict[str, Any] = {
         "schema_version": "0.1",
@@ -367,8 +367,8 @@ def test_insolation_south_vs_north_and_obstacle_shadow(
     assert len(open_out["elements"]) == len(base_doc["elements"])
 
     open_by_key = {el["sync_key"]: el for el in open_out["elements"]}
-    south_open = next(a for a in open_by_key["wall/south"]["annotations"] if a["filter"] == "bimpipe-insolation")
-    north_open = next(a for a in open_by_key["wall/north"]["annotations"] if a["filter"] == "bimpipe-insolation")
+    south_open = next(a for a in open_by_key["wall/south"]["annotations"] if a["filter"] == "bimmux-insolation")
+    north_open = next(a for a in open_by_key["wall/north"]["annotations"] if a["filter"] == "bimmux-insolation")
     assert south_open["status"] == "ok"
     assert south_open["metrics"]["continuous_hours"] >= 4.0
     assert len(south_open["visualization"]["rays_lit"]) > 0
@@ -402,14 +402,14 @@ def test_insolation_south_vs_north_and_obstacle_shadow(
     assert len(blk_out["elements"]) == len(blocked_doc["elements"])
 
     blk_by_key = {el["sync_key"]: el for el in blk_out["elements"]}
-    south_blk = next(a for a in blk_by_key["wall/south"]["annotations"] if a["filter"] == "bimpipe-insolation")
+    south_blk = next(a for a in blk_by_key["wall/south"]["annotations"] if a["filter"] == "bimmux-insolation")
     assert south_blk["metrics"]["continuous_hours"] < south_open["metrics"]["continuous_hours"]
     assert south_blk["status"] == "fail"
     assert len(south_blk["visualization"]["rays_blocked"]) > 0
 
 
 # ---------------------------------------------------------------------------
-# 4. bimpipe_inspect.py
+# 4. bimmux_inspect.py
 # ---------------------------------------------------------------------------
 
 
@@ -420,7 +420,7 @@ def test_inspect_renders_png_manifest_and_diff(
     python_for_modules: Callable[..., str],
 ) -> None:
     py = python_for_modules(("numpy", "matplotlib"), optional=False)
-    script = repo_root / "filters" / "bimpipe_inspect.py"
+    script = repo_root / "filters" / "bimmux_inspect.py"
 
     in_path = tmp_path / "scene.ir.json"
     in_path.write_text(json.dumps(clean_box_ir), encoding="utf-8")
@@ -491,7 +491,7 @@ def test_inspect_renders_png_manifest_and_diff(
 
 
 # ---------------------------------------------------------------------------
-# 5. bimpipe_report.py
+# 5. bimmux_report.py
 # ---------------------------------------------------------------------------
 
 
@@ -502,7 +502,7 @@ def test_report_renders_png_svg_html_and_passthrough(
     python_for_modules: Callable[..., str],
 ) -> None:
     py = python_for_modules(("numpy", "matplotlib"), optional=False)
-    script = repo_root / "filters" / "bimpipe_report.py"
+    script = repo_root / "filters" / "bimmux_report.py"
 
     # Enrich clean box with realistic structural + insolation annotations & diagnostics.
     doc = copy.deepcopy(clean_box_ir)
@@ -510,7 +510,7 @@ def test_report_renders_png_svg_html_and_passthrough(
         if el["sync_key"] == "beam/B1":
             el["annotations"] = [
                 {
-                    "filter": "bimpipe-struct",
+                    "filter": "bimmux-struct",
                     "domain": "structural",
                     "status": "ok",
                     "metrics": {
@@ -531,7 +531,7 @@ def test_report_renders_png_svg_html_and_passthrough(
         elif el["sync_key"] == "wall/south":
             el["annotations"] = [
                 {
-                    "filter": "bimpipe-insolation",
+                    "filter": "bimmux-insolation",
                     "domain": "insolation",
                     "status": "ok",
                     "metrics": {
@@ -552,13 +552,13 @@ def test_report_renders_png_svg_html_and_passthrough(
 
     doc["diagnostics"] = [
         {
-            "filter": "bimpipe-struct",
+            "filter": "bimmux-struct",
             "level": "info",
             "message": "FEA OK",
             "metrics": {"ok": 1, "warn": 0, "fail": 0, "equilibrium_error_pct": 0.0},
         },
         {
-            "filter": "bimpipe-insolation",
+            "filter": "bimmux-insolation",
             "level": "info",
             "message": "SUN OK",
             "metrics": {"ok": 1, "fail": 0, "date": "03-22", "latitude_deg": 55.76},
@@ -605,13 +605,13 @@ def test_report_renders_png_svg_html_and_passthrough(
 
 
 # ---------------------------------------------------------------------------
-# 6. bimpipe_struct.py (syntax unconditional + real OpenSeesPy FEA if installed)
+# 6. bimmux_struct.py (syntax unconditional + real OpenSeesPy FEA if installed)
 # ---------------------------------------------------------------------------
 
 
 def test_struct_source_syntax_and_exports(repo_root: Path) -> None:
-    src = (repo_root / "filters" / "bimpipe_struct.py").read_text(encoding="utf-8")
-    tree = ast.parse(src, filename="bimpipe_struct.py")
+    src = (repo_root / "filters" / "bimmux_struct.py").read_text(encoding="utf-8")
+    tree = ast.parse(src, filename="bimmux_struct.py")
     func_names = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
     assert {"parse_section", "run_opensees_frame", "main"}.issubset(func_names)
 
@@ -622,7 +622,7 @@ def test_struct_opensees_cli_and_frame_fea(
     python_for_modules: Callable[..., str],
 ) -> None:
     py = python_for_modules(("numpy", "openseespy"), optional=True)
-    script = repo_root / "filters" / "bimpipe_struct.py"
+    script = repo_root / "filters" / "bimmux_struct.py"
 
     help_proc = _run_script(py, script, ["--help"])
     assert help_proc.returncode == 0
@@ -671,6 +671,6 @@ def test_struct_opensees_cli_and_frame_fea(
     assert diag["metrics"]["equilibrium_error_pct"] < 1.0
 
     beam = next(el for el in out_doc["elements"] if el["sync_key"] == "beam/span")
-    ann = next(a for a in beam["annotations"] if a["filter"] == "bimpipe-struct")
+    ann = next(a for a in beam["annotations"] if a["filter"] == "bimmux-struct")
     assert ann["domain"] == "structural"
     assert ann["metrics"]["max_deflection_mm"] > 0.0

@@ -1,4 +1,4 @@
-"""Unit tests for the M7.1 BIM-ready CAD guideline and bimpipe-audit --profile bim-ready."""
+"""Unit tests for the M7.1 BIM-ready CAD guideline and bimmux-audit --profile bim-ready."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ from typing import Any, Callable
 
 import pytest
 
-import bimpipe_audit
-from bimpipe_py import box_mesh
+import bimmux_audit
+from bimmux_py import box_mesh
 
 BIM_READY_RULE_CODES = {
     "LARGE_COORDINATES",
@@ -30,7 +30,7 @@ def _run_audit_cli(
     args: list[str],
     stdin_doc: dict[str, Any] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    script = repo_root / "filters" / "bimpipe_audit.py"
+    script = repo_root / "filters" / "bimmux_audit.py"
     return subprocess.run(
         [sys.executable, str(script), *args],
         input=json.dumps(stdin_doc, ensure_ascii=False) if stdin_doc is not None else None,
@@ -98,7 +98,7 @@ def test_clean_bim_ready_scene_passes(
     )
     validate_ir(doc)
 
-    report = bimpipe_audit.audit_scene(doc, profile="bim-ready")
+    report = bimmux_audit.audit_scene(doc, profile="bim-ready")
     assert report["ok"] is True
     assert report["profile"] == "bim-ready"
     assert report["summary"]["profile"] == "bim-ready"
@@ -108,7 +108,7 @@ def test_clean_bim_ready_scene_passes(
 
     # Repository example simple-box.ir.json also passes bim-ready cleanly.
     example_doc = json.loads((repo_root / "schema" / "examples" / "simple-box.ir.json").read_text(encoding="utf-8"))
-    example_rep = bimpipe_audit.audit_scene(example_doc, profile="bim-ready")
+    example_rep = bimmux_audit.audit_scene(example_doc, profile="bim-ready")
     assert example_rep["ok"] is True
     assert example_rep["summary"]["fail"] == 0
     assert example_rep["summary"]["warn"] == 0
@@ -132,7 +132,7 @@ def test_clean_bim_ready_scene_in_meters_passes(validate_ir: Callable[[dict[str,
         ],
     }
     validate_ir(doc)
-    report = bimpipe_audit.audit_scene(doc, profile="bim-ready")
+    report = bimmux_audit.audit_scene(doc, profile="bim-ready")
     assert report["ok"] is True
     assert report["summary"]["fail"] == 0
     assert report["summary"]["warn"] == 0
@@ -171,7 +171,7 @@ def test_rule_large_coordinates_mm_and_m(clean_box_ir: dict[str, Any]) -> None:
     )
     far_idx = len(doc["elements"]) - 1
 
-    report = bimpipe_audit.audit_scene(doc, profile="bim-ready")
+    report = bimmux_audit.audit_scene(doc, profile="bim-ready")
     assert report["ok"] is False
     hits = _defects_by_code(report, "LARGE_COORDINATES")
     by_key = {d["sync_key"]: d for d in hits}
@@ -204,7 +204,7 @@ def test_rule_large_coordinates_mm_and_m(clean_box_ir: dict[str, Any]) -> None:
             },
         ],
     }
-    bbox_rep = bimpipe_audit.audit_scene(bbox_doc, profile="bim-ready")
+    bbox_rep = bimmux_audit.audit_scene(bbox_doc, profile="bim-ready")
     bbox_hits = _defects_by_code(bbox_rep, "LARGE_COORDINATES")
     assert len(bbox_hits) == 1
     assert bbox_hits[0]["status"] == "fail"
@@ -226,7 +226,7 @@ def test_rule_large_coordinates_mm_and_m(clean_box_ir: dict[str, Any]) -> None:
             },
         ],
     }
-    m_rep = bimpipe_audit.audit_scene(m_doc, profile="bim-ready")
+    m_rep = bimmux_audit.audit_scene(m_doc, profile="bim-ready")
     m_hits = _defects_by_code(m_rep, "LARGE_COORDINATES")
     assert len(m_hits) == 1
     assert m_hits[0]["status"] == "fail"
@@ -258,7 +258,7 @@ def test_rule_non_deterministic_key(clean_box_ir: dict[str, Any]) -> None:
             }
         )
 
-    report = bimpipe_audit.audit_scene(doc, profile="bim-ready")
+    report = bimmux_audit.audit_scene(doc, profile="bim-ready")
     hits = _defects_by_code(report, "NON_DETERMINISTIC_KEY")
     assert len(hits) == len(bad_keys)
     for k_idx, bad_key in enumerate(bad_keys):
@@ -369,7 +369,7 @@ def test_rule_short_segment_across_geometries(clean_box_ir: dict[str, Any]) -> N
     )
     raw_poly_idx = len(doc["elements"]) - 1
 
-    report = bimpipe_audit.audit_scene(doc, profile="bim-ready")
+    report = bimmux_audit.audit_scene(doc, profile="bim-ready")
     assert report["ok"] is False
     hits = _defects_by_code(report, "SHORT_SEGMENT")
     by_path = {d["path"]: d for d in hits}
@@ -405,7 +405,7 @@ def test_rule_missing_level_declaration(clean_box_ir: dict[str, Any]) -> None:
     doc["elements"][wall_idx]["level"] = "L99_Ghost"
     doc["elements"][wall_idx]["top_level"] = "L100_Roof"
 
-    report = bimpipe_audit.audit_scene(doc, profile="bim-ready")
+    report = bimmux_audit.audit_scene(doc, profile="bim-ready")
     hits = _defects_by_code(report, "MISSING_LEVEL_DECLARATION")
     by_path = {d["path"]: d for d in hits}
 
@@ -444,7 +444,7 @@ def test_rule_direct_shape_overuse(clean_box_ir: dict[str, Any]) -> None:
         ]
     )
 
-    report = bimpipe_audit.audit_scene(doc, profile="bim-ready")
+    report = bimmux_audit.audit_scene(doc, profile="bim-ready")
     hits = _defects_by_code(report, "DIRECT_SHAPE_OVERUSE")
     by_key = {d["sync_key"]: d for d in hits}
 
@@ -517,7 +517,7 @@ def test_rule_unhosted_insert_fail_and_warn(clean_box_ir: dict[str, Any]) -> Non
         ]
     )
 
-    report = bimpipe_audit.audit_scene(doc, profile="bim-ready")
+    report = bimmux_audit.audit_scene(doc, profile="bim-ready")
     assert report["ok"] is False
     hits = _defects_by_code(report, "UNHOSTED_INSERT")
     by_key = {d["sync_key"]: d for d in hits}
@@ -548,7 +548,7 @@ def test_rule_missing_type_and_family_name(clean_box_ir: dict[str, Any]) -> None
     doc["elements"][beam_idx]["family_name"] = "   "
     doc["elements"][beam_idx].pop("type_name", None)
 
-    report = bimpipe_audit.audit_scene(doc, profile="bim-ready")
+    report = bimmux_audit.audit_scene(doc, profile="bim-ready")
     hits = _defects_by_code(report, "MISSING_TYPE_NAME")
     by_path = {d["path"]: d for d in hits}
 
@@ -597,18 +597,18 @@ def test_standard_profile_does_not_emit_bim_ready_rules(clean_box_ir: dict[str, 
         ]
     )
 
-    std_report = bimpipe_audit.audit_scene(copy.deepcopy(doc))  # default profile="standard"
+    std_report = bimmux_audit.audit_scene(copy.deepcopy(doc))  # default profile="standard"
     assert std_report["profile"] == "standard"
     std_codes = {d["code"] for d in std_report["defects"]}
     assert std_codes.isdisjoint(BIM_READY_RULE_CODES)
 
-    bim_report = bimpipe_audit.audit_scene(copy.deepcopy(doc), profile="bim-ready")
+    bim_report = bimmux_audit.audit_scene(copy.deepcopy(doc), profile="bim-ready")
     assert bim_report["profile"] == "bim-ready"
     bim_codes = {d["code"] for d in bim_report["defects"]}
     assert BIM_READY_RULE_CODES.issubset(bim_codes)
 
     with pytest.raises(ValueError, match="Unsupported profile"):
-        bimpipe_audit.audit_scene(doc, profile="unknown-profile")
+        bimmux_audit.audit_scene(doc, profile="unknown-profile")
 
 
 # ---------------------------------------------------------------------------
@@ -700,8 +700,8 @@ def test_agent_cad_guideline_doc_completeness(repo_root: Path) -> None:
     for tool_name in ("Rhino", "Blender", "SketchUp", "CadQuery", "Revit"):
         assert tool_name in text, f"Guideline must reference {tool_name}"
 
-    assert "bimpipe-audit --profile bim-ready" in text or (
-        "bimpipe-audit" in text and "--profile bim-ready" in text
+    assert "bimmux-audit --profile bim-ready" in text or (
+        "bimmux-audit" in text and "--profile bim-ready" in text
     )
 
     for code in sorted(BIM_READY_RULE_CODES):

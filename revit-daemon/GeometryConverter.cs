@@ -4,7 +4,7 @@ using System.Globalization;
 using System.IO;
 using Autodesk.Revit.DB;
 
-namespace Bimpipe.RevitDaemon
+namespace Bimmux.RevitDaemon
 {
     /// <summary>
     /// Coordinate frame & geometry conversion layer between Scene/BIM IR v0.1 (mm/m)
@@ -202,7 +202,7 @@ namespace Bimpipe.RevitDaemon
                     {
                         double lenMm = Math.Round(UnitUtils.ConvertFromInternalUnits(lenFt, UnitTypeId.Millimeters), 3);
                         double minMm = Math.Round(UnitUtils.ConvertFromInternalUnits(shortCurveTol, UnitTypeId.Millimeters), 3);
-                        throw new BimpipeException(
+                        throw new BimmuxException(
                             "SHORT_CURVE",
                             $"Line curve length ({lenMm} mm) is below Revit short-curve tolerance ({minMm} mm).",
                             hint: $"Remove or extend curve segments shorter than {Math.Ceiling(minMm + 0.5)} mm.",
@@ -277,7 +277,7 @@ namespace Bimpipe.RevitDaemon
                 if (gap > snapTol)
                 {
                     double gapMm = Math.Round(UnitUtils.ConvertFromInternalUnits(gap, UnitTypeId.Millimeters), 2);
-                    throw new BimpipeException(
+                    throw new BimmuxException(
                         "UNCLOSED_LOOP",
                         $"Curve loop has an open gap of {gapMm} mm between segment {i} end and segment {next} start.",
                         hint: "Close the head-to-tail loop so consecutive curve endpoints match within 1.5 mm.",

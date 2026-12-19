@@ -1,4 +1,4 @@
-"""Unit tests for Stage 1 bimpipe WebGL 3D Viewer (viewer_engine, viewer_template, bimpipe_view)."""
+"""Unit tests for Stage 1 bimmux WebGL 3D Viewer (viewer_engine, viewer_template, bimmux_view)."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ UI_DIR = REPO_ROOT / "ui"
 if str(UI_DIR) not in sys.path:
     sys.path.insert(0, str(UI_DIR))
 
-import bimpipe_view  # noqa: E402
+import bimmux_view  # noqa: E402
 import viewer_engine  # noqa: E402
 
 
@@ -56,11 +56,11 @@ def _triangle_area_2d(
 
 def _extract_bootstrap_json(html_str: str) -> dict[str, Any]:
     m = re.search(
-        r'<script id="bimpipe-bootstrap" type="application/json">(.*?)</script>',
+        r'<script id="bimmux-bootstrap" type="application/json">(.*?)</script>',
         html_str,
         flags=re.DOTALL,
     )
-    assert m is not None, "Missing bimpipe-bootstrap JSON script block"
+    assert m is not None, "Missing bimmux-bootstrap JSON script block"
     return json.loads(m.group(1))
 
 
@@ -461,7 +461,7 @@ def test_annotations_and_issues_extraction() -> None:
         if el["sync_key"] == "struct/col/C1":
             el["annotations"] = [
                 {
-                    "filter": "bimpipe-agr",
+                    "filter": "bimmux-agr",
                     "domain": "agr",
                     "status": "warn",
                     "message": "Missing RUS_MSSK code",
@@ -471,7 +471,7 @@ def test_annotations_and_issues_extraction() -> None:
         elif el["sync_key"] == "core/wall/east":
             el["annotations"] = [
                 {
-                    "filter": "bimpipe-clash",
+                    "filter": "bimmux-clash",
                     "domain": "clash",
                     "status": "fail",
                     "message": "Hard clash with duct D1 (42 mm penetration)",
@@ -506,7 +506,7 @@ def test_cli_html_export_and_xss_escaping(tmp_path: Path) -> None:
     mep_ir = REPO_ROOT / "examples" / "mep-routing.ir.json"
     out_html = tmp_path / "mep.html"
     proc = subprocess.run(
-        [sys.executable, str(UI_DIR / "bimpipe_view.py"), str(mep_ir), "--out", str(out_html), "--no-browser"],
+        [sys.executable, str(UI_DIR / "bimmux_view.py"), str(mep_ir), "--out", str(out_html), "--no-browser"],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -530,7 +530,7 @@ def test_cli_html_export_and_xss_escaping(tmp_path: Path) -> None:
     proc2 = subprocess.run(
         [
             sys.executable,
-            str(UI_DIR / "bimpipe_view.py"),
+            str(UI_DIR / "bimmux_view.py"),
             "-",
             "--compare",
             str(mep_ir),
@@ -579,7 +579,7 @@ def test_cli_html_export_and_xss_escaping(tmp_path: Path) -> None:
 def test_unsafe_bind_host_rejected_without_allow_lan() -> None:
     mep_ir = REPO_ROOT / "examples" / "mep-routing.ir.json"
     proc = subprocess.run(
-        [sys.executable, str(UI_DIR / "bimpipe_view.py"), str(mep_ir), "--host", "0.0.0.0", "--no-browser"],
+        [sys.executable, str(UI_DIR / "bimmux_view.py"), str(mep_ir), "--host", "0.0.0.0", "--no-browser"],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -596,13 +596,13 @@ def test_live_http_server_endpoints_watch_and_readonly(tmp_path: Path) -> None:
     doc = json.loads((REPO_ROOT / "examples" / "mep-routing.ir.json").read_text(encoding="utf-8"))
     src_file.write_text(json.dumps(doc), encoding="utf-8")
 
-    store = bimpipe_view.ViewerSceneStore(
+    store = bimmux_view.ViewerSceneStore(
         doc,
         input_path=src_file,
         title="Live Test",
         watch=True,
     )
-    server = ThreadingHTTPServer(("127.0.0.1", 0), bimpipe_view.make_viewer_handler(store, watch_poll_ms=500))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), bimmux_view.make_viewer_handler(store, watch_poll_ms=500))
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -831,12 +831,12 @@ def test_ir_to_viewer_scene_with_clash_report_and_incremental_report() -> None:
 
 def test_symmetric_preannotated_clash_dedup_and_bbox_intersection() -> None:
     doc = json.loads((REPO_ROOT / "examples" / "mep-clash-demo.ir.json").read_text(encoding="utf-8"))
-    # Inject symmetric bimpipe-clash annotations on beam & pipe (as `bimpipe clash --filter` does)
+    # Inject symmetric bimmux-clash annotations on beam & pipe (as `bimmux clash --filter` does)
     for el in doc["elements"]:
         if el["sync_key"] == "str/L2/beam/north_01":
             el["annotations"] = [
                 {
-                    "filter": "bimpipe-clash",
+                    "filter": "bimmux-clash",
                     "domain": "clash",
                     "status": "fail",
                     "message": "Hard clash (108.0 mm) beam <-> pipe",
@@ -850,7 +850,7 @@ def test_symmetric_preannotated_clash_dedup_and_bbox_intersection() -> None:
         elif el["sync_key"] == "mep/L1/pipe/chw_pierce_beam":
             el["annotations"] = [
                 {
-                    "filter": "bimpipe-clash",
+                    "filter": "bimmux-clash",
                     "domain": "clash",
                     "status": "fail",
                     "message": "Hard clash (108.0 mm) pipe <-> beam",
@@ -863,7 +863,7 @@ def test_symmetric_preannotated_clash_dedup_and_bbox_intersection() -> None:
             ]
     doc["diagnostics"] = [
         {
-            "filter": "bimpipe-clash",
+            "filter": "bimmux-clash",
             "level": "error",
             "code": "CLASH_SUMMARY",
             "message": "Clash check found 1 clash(es): 1 error(s), 0 warning(s) (9 joints excluded).",
@@ -897,12 +897,12 @@ def test_symmetric_preannotated_clash_dedup_and_bbox_intersection() -> None:
     assert cl["bbox_m"]["max"] == pytest.approx([3.1, 6.15, 3.45], abs=0.01)
 
 
-def _require_bimpipe_binary() -> Path:
-    exe = viewer_engine.find_bimpipe_binary()
+def _require_bimmux_binary() -> Path:
+    exe = viewer_engine.find_bimmux_binary()
     if exe is None:
-        if os.environ.get("BIMPIPE_REQUIRE_BIN") == "1":
-            pytest.fail("BIMPIPE_REQUIRE_BIN=1 is set, but bimpipe CLI binary was not found")
-        pytest.skip("bimpipe CLI binary not built in this environment (verified in Windows rust-cli job)")
+        if os.environ.get("BIMMUX_REQUIRE_BIN") == "1":
+            pytest.fail("BIMMUX_REQUIRE_BIN=1 is set, but bimmux CLI binary was not found")
+        pytest.skip("bimmux CLI binary not built in this environment (verified in Windows rust-cli job)")
     return exe
 
 
@@ -923,14 +923,14 @@ def test_http_api_clash_readonly_guard_and_missing_binary_error() -> None:
     demo_path = REPO_ROOT / "examples" / "mep-clash-demo.ir.json"
     doc = json.loads(demo_path.read_text(encoding="utf-8"))
 
-    bad_store = bimpipe_view.ViewerSceneStore(
+    bad_store = bimmux_view.ViewerSceneStore(
         doc,
         input_path=demo_path,
         title="Readonly & Missing Binary Guard Test",
         watch=False,
-        bimpipe_bin=REPO_ROOT / "nonexistent_bimpipe_binary_xyz.exe",
+        bimmux_bin=REPO_ROOT / "nonexistent_bimmux_binary_xyz.exe",
     )
-    server = ThreadingHTTPServer(("127.0.0.1", 0), bimpipe_view.make_viewer_handler(bad_store, watch_poll_ms=0))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), bimmux_view.make_viewer_handler(bad_store, watch_poll_ms=0))
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -968,13 +968,13 @@ def test_http_api_clash_readonly_guard_and_missing_binary_error() -> None:
 
 
 def test_mep_clash_demo_schema_and_real_clash_engine() -> None:
-    exe = _require_bimpipe_binary()
+    exe = _require_bimmux_binary()
     demo_path = REPO_ROOT / "examples" / "mep-clash-demo.ir.json"
     assert demo_path.is_file()
     demo_doc = json.loads(demo_path.read_text(encoding="utf-8"))
 
-    # Verify real bimpipe clash subprocess detects >= 3 hard clashes and >= 1 excluded joint
-    report = viewer_engine.run_clash_subprocess(demo_doc, bimpipe_bin=exe)
+    # Verify real bimmux clash subprocess detects >= 3 hard clashes and >= 1 excluded joint
+    report = viewer_engine.run_clash_subprocess(demo_doc, bimmux_bin=exe)
     assert report["summary"]["total_clashes"] >= 3
     assert report["summary"]["excluded_joints"] >= 1
     hard_clashes = [c for c in report["clashes"] if c["clash_type"] == "hard"]
@@ -990,14 +990,14 @@ def test_mep_clash_demo_schema_and_real_clash_engine() -> None:
 
 
 def test_cli_clash_flag_standalone_html_export(tmp_path: Path) -> None:
-    _require_bimpipe_binary()
+    _require_bimmux_binary()
     demo_ir = REPO_ROOT / "examples" / "mep-clash-demo.ir.json"
     out_html = tmp_path / "clash_demo.html"
 
     proc = subprocess.run(
         [
             sys.executable,
-            str(UI_DIR / "bimpipe_view.py"),
+            str(UI_DIR / "bimmux_view.py"),
             str(demo_ir),
             "--clash",
             "--out",
@@ -1028,17 +1028,17 @@ def test_cli_clash_flag_standalone_html_export(tmp_path: Path) -> None:
 
 
 def test_live_http_api_clash_endpoint_and_readonly_guard() -> None:
-    _require_bimpipe_binary()
+    _require_bimmux_binary()
     demo_path = REPO_ROOT / "examples" / "mep-clash-demo.ir.json"
     doc = json.loads(demo_path.read_text(encoding="utf-8"))
 
-    store = bimpipe_view.ViewerSceneStore(
+    store = bimmux_view.ViewerSceneStore(
         doc,
         input_path=demo_path,
         title="Live Clash Test",
         watch=False,
     )
-    server = ThreadingHTTPServer(("127.0.0.1", 0), bimpipe_view.make_viewer_handler(store, watch_poll_ms=0))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), bimmux_view.make_viewer_handler(store, watch_poll_ms=0))
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -1102,7 +1102,7 @@ def test_live_http_api_clash_endpoint_and_readonly_guard() -> None:
 
 
 def test_incremental_base_clash_and_missing_binary_error_handling() -> None:
-    _require_bimpipe_binary()
+    _require_bimmux_binary()
     demo_doc = json.loads((REPO_ROOT / "examples" / "mep-clash-demo.ir.json").read_text(encoding="utf-8"))
     # Split demo into frozen structural/arch base vs new MEP candidate elements
     base_doc = copy.deepcopy(demo_doc)
@@ -1125,13 +1125,13 @@ def test_incremental_base_clash_and_missing_binary_error_handling() -> None:
     assert scene["clash_status"]["errors"] >= 3
     assert "incremental" in scene["clash_status"]["engine"].lower()
 
-    # Missing bimpipe executable -> HTTP 500 CLASH_ERROR JSON on GET /api/clash
-    bad_store = bimpipe_view.ViewerSceneStore(
+    # Missing bimmux executable -> HTTP 500 CLASH_ERROR JSON on GET /api/clash
+    bad_store = bimmux_view.ViewerSceneStore(
         cand_doc,
         base_doc=base_doc,
-        bimpipe_bin=REPO_ROOT / "nonexistent_bimpipe_binary_xyz.exe",
+        bimmux_bin=REPO_ROOT / "nonexistent_bimmux_binary_xyz.exe",
     )
-    server = ThreadingHTTPServer(("127.0.0.1", 0), bimpipe_view.make_viewer_handler(bad_store))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), bimmux_view.make_viewer_handler(bad_store))
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -1149,7 +1149,7 @@ def test_incremental_base_clash_and_missing_binary_error_handling() -> None:
 
 
 def test_roof_extrudes_up_and_floor_extrudes_down_parity() -> None:
-    """ARC-56: Roofs extrude UP [z, z+thick] and floors DOWN [z-thick, z] across viewer_engine & bimpipe_py."""
+    """ARC-56: Roofs extrude UP [z, z+thick] and floors DOWN [z-thick, z] across viewer_engine & bimmux_py."""
     doc = {
         "schema_version": "0.2",
         "units": "mm",
@@ -1186,7 +1186,7 @@ def test_roof_extrudes_up_and_floor_extrudes_down_parity() -> None:
 
 def test_slender_40x40_column_and_wall_base_offset_parity() -> None:
     """ARC-57 & ARC-58: 40x40mm steel mullions and wall curve.z+base_offset stay clash-free in Rust."""
-    _require_bimpipe_binary()
+    _require_bimmux_binary()
     doc = {
         "schema_version": "0.2",
         "units": "mm",
@@ -1219,15 +1219,15 @@ def test_slender_40x40_column_and_wall_base_offset_parity() -> None:
 
 def test_screenshot_cli_args_size_validation_and_missing_browser(tmp_path: Path) -> None:
     """ARC-59: Validate --size parser, URL query hooks in template, and BROWSER_NOT_FOUND error."""
-    assert bimpipe_view.parse_screenshot_size("1440x900") == (1440, 900)
-    assert bimpipe_view.parse_screenshot_size("1920×1080") == (1920, 1080)
+    assert bimmux_view.parse_screenshot_size("1440x900") == (1440, 900)
+    assert bimmux_view.parse_screenshot_size("1920×1080") == (1920, 1080)
     with pytest.raises(ValueError):
-        bimpipe_view.parse_screenshot_size("bad")
+        bimmux_view.parse_screenshot_size("bad")
     with pytest.raises(ValueError):
-        bimpipe_view.parse_screenshot_size("100x100")
+        bimmux_view.parse_screenshot_size("100x100")
 
     html_doc = viewer_engine.render_viewer_html(scene_payload=None, api_url="/api/scene")
-    assert "bimpipe-hide-ui" in html_doc
+    assert "bimmux-hide-ui" in html_doc
     assert "INITIAL_VIEW" in html_doc
     assert "INITIAL_ORTHO" in html_doc
 
@@ -1236,7 +1236,7 @@ def test_screenshot_cli_args_size_validation_and_missing_browser(tmp_path: Path)
     proc = subprocess.run(
         [
             sys.executable,
-            str(UI_DIR / "bimpipe_view.py"),
+            str(UI_DIR / "bimmux_view.py"),
             str(demo_ir),
             "--screenshot",
             str(out_png),
@@ -1342,8 +1342,8 @@ def test_arc61_binary_scene_endpoint_and_graceful_missing_binary() -> None:
     }
 
     # 1. Missing binary path -> clean 501 JSON error
-    store_no_bin = bimpipe_view.ViewerSceneStore(doc, bimpipe_bin="__nonexistent_bimpipe_bin__")
-    srv_no_bin = ThreadingHTTPServer(("127.0.0.1", 0), bimpipe_view.make_viewer_handler(store_no_bin))
+    store_no_bin = bimmux_view.ViewerSceneStore(doc, bimmux_bin="__nonexistent_bimmux_bin__")
+    srv_no_bin = ThreadingHTTPServer(("127.0.0.1", 0), bimmux_view.make_viewer_handler(store_no_bin))
     th_no_bin = threading.Thread(target=srv_no_bin.serve_forever, daemon=True)
     th_no_bin.start()
     try:
@@ -1352,26 +1352,26 @@ def test_arc61_binary_scene_endpoint_and_graceful_missing_binary() -> None:
             urllib.request.urlopen(f"http://127.0.0.1:{port}/api/scene.bin", timeout=5)
         assert exc_info.value.code == 501
         err_body = json.loads(exc_info.value.read().decode("utf-8"))
-        assert err_body["error"]["code"] == "BIMPIPE_BINARY_NOT_FOUND"
+        assert err_body["error"]["code"] == "BIMMUX_BINARY_NOT_FOUND"
     finally:
         srv_no_bin.shutdown()
         srv_no_bin.server_close()
         th_no_bin.join(timeout=3)
 
     # 2. Live Rust binary test (skip gracefully on CI environments without Rust binary)
-    if viewer_engine.find_bimpipe_binary() is None:
-        pytest.skip("bimpipe Rust binary not built in this environment")
+    if viewer_engine.find_bimmux_binary() is None:
+        pytest.skip("bimmux Rust binary not built in this environment")
 
-    store = bimpipe_view.ViewerSceneStore(doc)
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), bimpipe_view.make_viewer_handler(store))
+    store = bimmux_view.ViewerSceneStore(doc)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), bimmux_view.make_viewer_handler(store))
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
     try:
         port = srv.server_address[1]
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/scene.bin", timeout=10) as resp:
             assert resp.status == 200
-            assert resp.headers.get("X-Bimpipe-Format") == "BPV1"
-            assert resp.headers.get("X-Bimpipe-Up") == "z"
+            assert resp.headers.get("X-Bimmux-Format") == "BPV1"
+            assert resp.headers.get("X-Bimmux-Up") == "z"
             etag = resp.headers.get("ETag")
             data_z = resp.read()
         assert data_z[:4] == b"BPV1"
@@ -1380,7 +1380,7 @@ def test_arc61_binary_scene_endpoint_and_graceful_missing_binary() -> None:
         # Y-up variant for @ifc-lite/renderer/core
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/scene.bin?yup=1", timeout=10) as resp:
             assert resp.status == 200
-            assert resp.headers.get("X-Bimpipe-Up") == "y"
+            assert resp.headers.get("X-Bimmux-Up") == "y"
             data_y = resp.read()
         assert data_y[:4] == b"BPV1"
         flags_y = int.from_bytes(data_y[8:12], "little")
@@ -1399,9 +1399,9 @@ def test_arc61_binary_scene_endpoint_and_graceful_missing_binary() -> None:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp_html:
             boot = _extract_bootstrap_json(resp_html.read().decode("utf-8"))
         assert boot["binApiUrl"] == "/api/scene.bin"
-        if bimpipe_view._WEBGPU_BUNDLE_PATH.is_file():
-            assert boot["webgpuAssetUrl"] == "/assets/bimpipe-webgpu.js"
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/assets/bimpipe-webgpu.js", timeout=5) as resp_js:
+        if bimmux_view._WEBGPU_BUNDLE_PATH.is_file():
+            assert boot["webgpuAssetUrl"] == "/assets/bimmux-webgpu.js"
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/assets/bimmux-webgpu.js", timeout=5) as resp_js:
                 assert resp_js.status == 200
                 assert "javascript" in (resp_js.headers.get("Content-Type") or "")
                 assert len(resp_js.read()) > 10000

@@ -7,7 +7,7 @@ using Autodesk.Revit.DB.Electrical;
 using Autodesk.Revit.DB.Mechanical;
 using Autodesk.Revit.DB.Plumbing;
 
-namespace Bimpipe.RevitDaemon
+namespace Bimmux.RevitDaemon
 {
     /// <summary>
     /// Terraform-style plan / apply / pull engine backed by ExtensibleStorage Element Tracking.
@@ -133,7 +133,7 @@ namespace Bimpipe.RevitDaemon
             var ver = JsonCodec.GetString(ir, "schema_version");
             if (!string.IsNullOrWhiteSpace(ver) && !IsSupportedSchemaVersion(ver))
             {
-                throw new BimpipeException(
+                throw new BimmuxException(
                     "INVALID_SCHEMA_VERSION",
                     $"Unsupported schema_version '{ver}'; supported versions are '0.1' and '0.2'.",
                     hint: "Set top-level \"schema_version\": \"0.1\" or \"0.2\".",
@@ -377,7 +377,7 @@ namespace Bimpipe.RevitDaemon
             int mepFittingsCreated = 0;
             int created = 0, updated = 0, recreated = 0, skipped = 0, deleted = 0, failed = 0;
 
-            using (var txContext = new BatchTransactionContext(doc, "bimpipe apply (" + sourceId + ")", warnings))
+            using (var txContext = new BatchTransactionContext(doc, "bimmux apply (" + sourceId + ")", warnings))
             {
                 var buildCtx = new BimBuildContext(doc, ctx, fallbackTypes, baseDir, tracked, warnings, txContext);
                 txContext.Start();
@@ -485,7 +485,7 @@ namespace Bimpipe.RevitDaemon
                     catch (Exception ex)
                     {
                         failed++;
-                        var be = BimpipeException.Classify(ex, syncKey);
+                        var be = BimmuxException.Classify(ex, syncKey);
                         var warnRec = new Dictionary<string, object>(StringComparer.Ordinal)
                         {
                             ["source"] = "bim_builder",
@@ -660,7 +660,7 @@ namespace Bimpipe.RevitDaemon
                 ["source"] = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["id"] = "revit:" + (doc.Title ?? "untitled"),
-                    ["tool"] = "bimpipe-revit-daemon",
+                    ["tool"] = "bimmux-revit-daemon",
                     ["file"] = doc.PathName ?? string.Empty,
                     ["generated_at"] = DateTime.UtcNow.ToString("O"),
                     ["include_inserts"] = includeInserts,

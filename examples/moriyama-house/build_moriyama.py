@@ -6,7 +6,7 @@ gypsum -> ~60 mm ultra-thin steel-plate walls), MoMA 1:50 acrylic scale model, a
 published photographs.
 
 Supports progressive `--stage 1..4` builds with atomic JSON writes so
-`bimpipe-view moriyama_house.ir.json --watch` hot-reloads smoothly in real time.
+`bimmux-view moriyama_house.ir.json --watch` hot-reloads smoothly in real time.
 
 Published architectural metrics vs reconstructed model:
   - Site area:          290.07 m2  (22.46 m x 12.95 m plot = 290.86 m2)
@@ -31,7 +31,7 @@ PY_ADAPTER_DIR = REPO_ROOT / "adapters" / "py"
 if str(PY_ADAPTER_DIR) not in sys.path:
     sys.path.insert(0, str(PY_ADAPTER_DIR))
 
-from bimpipe_py import Scene, rect_loop  # noqa: E402
+from bimmux_py import Scene, rect_loop  # noqa: E402
 
 
 # ---------------------------------------------------------------------------

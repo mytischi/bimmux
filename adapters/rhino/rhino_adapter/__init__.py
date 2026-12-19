@@ -1,4 +1,4 @@
-"""Modular Rhino 8/9 headless (.3dm) and live bridge adapter package for bimpipe."""
+"""Modular Rhino 8/9 headless (.3dm) and live bridge adapter package for bimmux."""
 
 from __future__ import annotations
 

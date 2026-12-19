@@ -2,14 +2,14 @@
 
 Zero external Python dependencies, zero SketchUp GUI required.
 Supports:
-  - Auto-discovery of installed SketchUpAPI.dll (SketchUp 2021..2026 or BIMPIPE_SKETCHUP_API_DLL)
+  - Auto-discovery of installed SketchUpAPI.dll (SketchUp 2021..2026 or BIMMUX_SKETCHUP_API_DLL)
   - Hierarchical Group & ComponentInstance traversal with 4x4 column-major SUTransformation
   - Reflection detection (det < 0 -> automatic triangle winding flip)
   - SUMeshHelper face triangulation + vertex welding
   - Tag/Layer, Material (RGB + opacity), Group/Component Name, PersistentID, and
-    AttributeDictionary("bimpipe") roundtrip metadata (sync_key, kind, category, level, type_name)
+    AttributeDictionary("bimmux") roundtrip metadata (sync_key, kind, category, level, type_name)
   - Headless .skp generation from Scene/BIM IR v0.1 (walls, floors, roofs, ceilings, columns,
-    beams, toposolids, direct_shape meshes, family_instance boxes) with BIMPIPE::* tags and
+    beams, toposolids, direct_shape meshes, family_instance boxes) with BIMMUX::* tags and
     analysis annotation RGB materials.
 """
 
@@ -290,8 +290,8 @@ def discover_sketchup_installs() -> list[dict[str, str]]:
         })
 
     # 1. Explicit environment overrides
-    env_dll = os.environ.get("BIMPIPE_SKETCHUP_API_DLL")
-    env_exe = os.environ.get("BIMPIPE_SKETCHUP_EXE")
+    env_dll = os.environ.get("BIMMUX_SKETCHUP_API_DLL")
+    env_exe = os.environ.get("BIMMUX_SKETCHUP_EXE")
     env_dll_path = Path(env_dll.strip().strip('"')) if env_dll else None
     env_exe_path = Path(env_exe.strip().strip('"')) if env_exe else None
 
@@ -353,7 +353,7 @@ def resolve_sdk_dll(explicit: str | None = None) -> Path:
         if item.get("sdk_dll"):
             return Path(item["sdk_dll"])
     raise FileNotFoundError(
-        "SketchUpAPI.dll not found. Install SketchUp 2021-2026 or set BIMPIPE_SKETCHUP_API_DLL."
+        "SketchUpAPI.dll not found. Install SketchUp 2021-2026 or set BIMMUX_SKETCHUP_API_DLL."
     )
 
 
@@ -542,10 +542,10 @@ class SketchUpCApi:
             rgb = [int(col.red), int(col.green), int(col.blue)]
         return name, rgb
 
-    def get_bimpipe_attrs(self, entity: ctypes.c_void_p) -> dict[str, str]:
+    def get_bimmux_attrs(self, entity: ctypes.c_void_p) -> dict[str, str]:
         ad = ctypes.c_void_p()
         # Note: SUEntityGetAttributeDictionary returns SU_ERROR_NO_DATA (8) if absent
-        if self.dll.SUEntityGetAttributeDictionary(entity, b"bimpipe", ctypes.byref(ad)) != 0 or not ad.value:
+        if self.dll.SUEntityGetAttributeDictionary(entity, b"bimmux", ctypes.byref(ad)) != 0 or not ad.value:
             return {}
         n_keys = ctypes.c_size_t()
         if self.dll.SUAttributeDictionaryGetNumKeys(ad, ctypes.byref(n_keys)) != 0 or n_keys.value == 0:
@@ -578,11 +578,11 @@ class SketchUpCApi:
                 self.dll.SUStringRelease(ctypes.byref(s))
         return out
 
-    def set_bimpipe_attrs(self, entity: ctypes.c_void_p, attrs: dict[str, str]) -> None:
+    def set_bimmux_attrs(self, entity: ctypes.c_void_p, attrs: dict[str, str]) -> None:
         if not attrs:
             return
         ad = ctypes.c_void_p()
-        if self.dll.SUEntityGetAttributeDictionary(entity, b"bimpipe", ctypes.byref(ad)) != 0 or not ad.value:
+        if self.dll.SUEntityGetAttributeDictionary(entity, b"bimmux", ctypes.byref(ad)) != 0 or not ad.value:
             return
         for k, v in attrs.items():
             if v is None:
@@ -892,7 +892,7 @@ def inspect_skp(skp_path: Path, sdk_dll: Path | None = None) -> dict[str, Any]:
                         "name": api._read_su_string(dll.SUGroupGetName, g),
                         "tag": api.get_layer_name(de),
                         "persistent_id": int(pid.value),
-                        "bimpipe": api.get_bimpipe_attrs(ent),
+                        "bimmux": api.get_bimmux_attrs(ent),
                     })
             if ni.value > 0:
                 c_arr = (ctypes.c_void_p * ni.value)()
@@ -913,7 +913,7 @@ def inspect_skp(skp_path: Path, sdk_dll: Path | None = None) -> dict[str, Any]:
                         "definition": dname,
                         "tag": api.get_layer_name(de),
                         "persistent_id": int(pid.value),
-                        "bimpipe": api.get_bimpipe_attrs(ent),
+                        "bimmux": api.get_bimmux_attrs(ent),
                     })
 
             return {
@@ -1055,7 +1055,7 @@ def read_skp(
                     mat_name, mat_rgb = api.get_material_info(de)
                     pid = ctypes.c_int64()
                     dll.SUEntityGetPersistentID(ent, ctypes.byref(pid))
-                    bp_attrs = api.get_bimpipe_attrs(ent)
+                    bp_attrs = api.get_bimmux_attrs(ent)
                     tr = SUTransformation()
                     dll.SUGroupGetTransform(g, ctypes.byref(tr))
                     sub_e = ctypes.c_void_p()
@@ -1086,7 +1086,7 @@ def read_skp(
                     mat_name, mat_rgb = api.get_material_info(de)
                     pid = ctypes.c_int64()
                     dll.SUEntityGetPersistentID(ent, ctypes.byref(pid))
-                    bp_attrs = api.get_bimpipe_attrs(ent)
+                    bp_attrs = api.get_bimmux_attrs(ent)
                     tr = SUTransformation()
                     dll.SUComponentInstanceGetTransform(inst, ctypes.byref(tr))
                     mb = _MeshBuilder()
@@ -1363,7 +1363,7 @@ def write_skp(ir_doc: dict[str, Any], out_path: Path, sdk_dll: Path | None = Non
     dll_path = sdk_dll or resolve_sdk_dll()
     scale = 1000.0 if str(ir_doc.get("units", "mm")).lower() == "m" else 1.0
     elements = ir_doc.get("elements") or []
-    source_id = str((ir_doc.get("source") or {}).get("id", "bimpipe"))
+    source_id = str((ir_doc.get("source") or {}).get("id", "bimmux"))
 
     level_elevs: dict[str, float] = {}
     for el in elements:
@@ -1421,7 +1421,7 @@ def write_skp(ir_doc: dict[str, Any], out_path: Path, sdk_dll: Path | None = Non
 
                 sync_key = str(el.get("sync_key", f"el_{written}"))
                 kind = str(el.get("kind", "direct_shape"))
-                tag_name = str(el.get("layer") or f"BIMPIPE::{kind.capitalize()}")
+                tag_name = str(el.get("layer") or f"BIMMUX::{kind.capitalize()}")
                 rgb = resolve_element_color(el)
                 mat_label = str(el.get("material") or f"bp_{kind}")
 
@@ -1451,7 +1451,7 @@ def write_skp(ir_doc: dict[str, Any], out_path: Path, sdk_dll: Path | None = Non
                     attrs["revit_unique_id"] = str(revit_meta["unique_id"])
                 if isinstance(el.get("parameters"), dict) and el["parameters"]:
                     attrs["parameters_json"] = json.dumps(el["parameters"], ensure_ascii=False)
-                api.set_bimpipe_attrs(ent, attrs)
+                api.set_bimmux_attrs(ent, attrs)
 
                 gents = ctypes.c_void_p()
                 dll.SUGroupGetEntities(grp, ctypes.byref(gents))

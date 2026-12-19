@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://archplusplus.com/schemas/bimpipe/scene-ir.v0.2.json",
-  "title": "bimpipe Scene/BIM IR v0.2",
+  "$id": "https://archplusplus.com/schemas/bimmux/scene-ir.v0.2.json",
+  "title": "bimmux Scene/BIM IR v0.2",
   "description": "Backwards-compatible superset of Scene/BIM IR v0.1 adding native MEP primitives (pipe, duct, cable_tray, conduit, mep_equipment) and topological connectors for automated engineering routing and clash guardrails.",
   "type": "object",
   "required": ["schema_version", "units", "elements"],
@@ -302,7 +302,7 @@
         },
         "revit": {
           "type": "object",
-          "description": "Populated by bimpipe pull or optional explicit Revit hints.",
+          "description": "Populated by bimmux pull or optional explicit Revit hints.",
           "additionalProperties": true,
           "properties": {
             "unique_id": { "type": "string" },

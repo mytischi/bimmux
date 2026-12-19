@@ -1,16 +1,16 @@
-"""bimpipe-sketchup: Headless (.skp via SketchUpAPI.dll) & Live SketchUp 2021-2026 UNIX adapter.
+"""bimmux-sketchup: Headless (.skp via SketchUpAPI.dll) & Live SketchUp 2021-2026 UNIX adapter.
 
 Subcommands:
-  bimpipe-sketchup status
-  bimpipe-sketchup inspect <model.skp>
-  bimpipe-sketchup read <model.skp> [--map mapping.yaml] [--level "Level 1"] [--tag FILTER] [--out out.ir.json]
-  bimpipe-sketchup write [in.ir.json|-] --out <context.skp>
-  bimpipe-sketchup up [--file model.skp] [--timeout 60]
-  bimpipe-sketchup live status [--pid PID]
-  bimpipe-sketchup live pull [--pid PID] [--map mapping.yaml] [--level "Level 1"] [--tag FILTER] [--out out.ir.json]
-  bimpipe-sketchup live push [in.ir.json|-] [--pid PID] [--prune] [--zoom]
-  bimpipe-sketchup live capture --out <shot.png> [--pid PID] [--width 1400] [--height 900] [--iso]
-  bimpipe-sketchup live exec "<ruby_code>" [--pid PID]
+  bimmux-sketchup status
+  bimmux-sketchup inspect <model.skp>
+  bimmux-sketchup read <model.skp> [--map mapping.yaml] [--level "Level 1"] [--tag FILTER] [--out out.ir.json]
+  bimmux-sketchup write [in.ir.json|-] --out <context.skp>
+  bimmux-sketchup up [--file model.skp] [--timeout 60]
+  bimmux-sketchup live status [--pid PID]
+  bimmux-sketchup live pull [--pid PID] [--map mapping.yaml] [--level "Level 1"] [--tag FILTER] [--out out.ir.json]
+  bimmux-sketchup live push [in.ir.json|-] [--pid PID] [--prune] [--zoom]
+  bimmux-sketchup live capture --out <shot.png> [--pid PID] [--width 1400] [--height 900] [--iso]
+  bimmux-sketchup live exec "<ruby_code>" [--pid PID]
 
 UNIX contract:
   - stdout receives ONLY valid JSON (Scene/BIM IR for read/pull, status/result JSON for other commands).
@@ -109,7 +109,7 @@ def _load_ir(path: str | None) -> dict[str, Any]:
 
 def _discovery_dir() -> Path:
     local = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
-    return Path(local) / "bimpipe" / "sketchup"
+    return Path(local) / "bimmux" / "sketchup"
 
 
 def _pid_alive(pid: int) -> bool:
@@ -220,7 +220,7 @@ def _select_live_target(pid: int | None) -> dict[str, Any]:
     live = discover_live_instances(include_token=True)
     if not live:
         raise ConnectionError(
-            "No live SketchUp bimpipe_bridge instances found. Launch SketchUp via 'bimpipe-sketchup up' "
+            "No live SketchUp bimmux_bridge instances found. Launch SketchUp via 'bimmux-sketchup up' "
             "or install the bridge via adapters/sketchup/install.ps1 and restart SketchUp."
         )
     if pid is not None:
@@ -244,8 +244,8 @@ def _bridge_plugin_status() -> list[dict[str, Any]]:
     for ver_dir in sorted(su_root.glob("SketchUp *"), reverse=True):
         plugins = ver_dir / "SketchUp" / "Plugins"
         if plugins.exists():
-            loader = plugins / "bimpipe_bridge.rb"
-            main_rb = plugins / "bimpipe_bridge" / "main.rb"
+            loader = plugins / "bimmux_bridge.rb"
+            main_rb = plugins / "bimmux_bridge" / "main.rb"
             out.append({
                 "version_dir": ver_dir.name,
                 "plugins_dir": str(plugins),
@@ -355,15 +355,15 @@ def cmd_up(args: argparse.Namespace) -> int:
         )
 
     existing_pids = {x["pid"] for x in existing}
-    task_name = f"BimpipeSketchUpLaunch_{uuid.uuid4().hex[:10]}"
+    task_name = f"BimmuxSketchUpLaunch_{uuid.uuid4().hex[:10]}"
     file_arg = str(Path(args.file).resolve()) if args.file else ""
 
     ps_script = """
 $ErrorActionPreference = 'Stop'
 $user = "$env:USERDOMAIN\\$env:USERNAME"
-$taskName = $env:BIMPIPE_SU_TASK
-$exe = $env:BIMPIPE_SU_EXE
-$file = $env:BIMPIPE_SU_FILE
+$taskName = $env:BIMMUX_SU_TASK
+$exe = $env:BIMMUX_SU_EXE
+$file = $env:BIMMUX_SU_FILE
 if (-not [string]::IsNullOrEmpty($file)) {
     $escaped = $file.Replace('"', '\\"')
     $action = New-ScheduledTaskAction -Execute $exe -Argument ('"' + $escaped + '"')
@@ -382,12 +382,12 @@ try {
 """
     encoded_ps = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
     child_env = os.environ.copy()
-    child_env["BIMPIPE_SU_TASK"] = task_name
-    child_env["BIMPIPE_SU_EXE"] = exe_path
+    child_env["BIMMUX_SU_TASK"] = task_name
+    child_env["BIMMUX_SU_EXE"] = exe_path
     if file_arg:
-        child_env["BIMPIPE_SU_FILE"] = file_arg
+        child_env["BIMMUX_SU_FILE"] = file_arg
     else:
-        child_env.pop("BIMPIPE_SU_FILE", None)
+        child_env.pop("BIMMUX_SU_FILE", None)
 
     proc = subprocess.run(
         ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded_ps],
@@ -412,8 +412,8 @@ try {
 
     return _error_json(
         "SKETCHUP_BRIDGE_TIMEOUT",
-        f"Timed out after {args.timeout}s waiting for SketchUp bimpipe_bridge to respond.",
-        "Ensure bimpipe_bridge.rb is installed (adapters/sketchup/install.ps1) and dismiss any SketchUp Welcome/Template dialog.",
+        f"Timed out after {args.timeout}s waiting for SketchUp bimmux_bridge to respond.",
+        "Ensure bimmux_bridge.rb is installed (adapters/sketchup/install.ps1) and dismiss any SketchUp Welcome/Template dialog.",
         retryable=True,
         exit_code=3,
     )
@@ -423,7 +423,7 @@ def _prepare_push_payload(ir_doc: dict[str, Any]) -> dict[str, Any]:
     """Pre-tessellate IR elements into triangle meshes + colors + attrs for fast Ruby fill_from_mesh."""
     scale = 1000.0 if str(ir_doc.get("units", "mm")).lower() == "m" else 1.0
     elements = ir_doc.get("elements") or []
-    source_id = str((ir_doc.get("source") or {}).get("id", "bimpipe"))
+    source_id = str((ir_doc.get("source") or {}).get("id", "bimmux"))
 
     level_elevs: dict[str, float] = {}
     for el in elements:
@@ -439,7 +439,7 @@ def _prepare_push_payload(ir_doc: dict[str, Any]) -> dict[str, Any]:
             continue
         sync_key = str(el.get("sync_key", f"el_{len(items)}"))
         kind = str(el.get("kind", "direct_shape"))
-        tag_name = str(el.get("layer") or f"BIMPIPE::{kind.capitalize()}")
+        tag_name = str(el.get("layer") or f"BIMMUX::{kind.capitalize()}")
         rgb = list(resolve_element_color(el))
         revit_meta = el.get("revit") or {}
         items.append({
@@ -472,7 +472,7 @@ def cmd_live_pull(args: argparse.Namespace) -> int:
     try:
         target = _select_live_target(args.pid)
         mapping = _load_mapping(args.map)
-        tmp_path = Path(tempfile.gettempdir()) / f"bimpipe_su_pull_{os.getpid()}_{uuid.uuid4().hex[:8]}.json"
+        tmp_path = Path(tempfile.gettempdir()) / f"bimmux_su_pull_{os.getpid()}_{uuid.uuid4().hex[:8]}.json"
         try:
             resp = _rpc_call(
                 target["port"],
@@ -511,7 +511,7 @@ def cmd_live_pull(args: argparse.Namespace) -> int:
         _emit_json(ir_doc, out=args.out)
         return 0
     except ConnectionError as exc:
-        return _error_json("SKETCHUP_UNREACHABLE", str(exc), "Run 'bimpipe-sketchup up'.", retryable=True, exit_code=3)
+        return _error_json("SKETCHUP_UNREACHABLE", str(exc), "Run 'bimmux-sketchup up'.", retryable=True, exit_code=3)
     except Exception as exc:
         return _error_json("SKETCHUP_PULL_ERROR", str(exc), exit_code=4)
 
@@ -521,7 +521,7 @@ def cmd_live_push(args: argparse.Namespace) -> int:
         target = _select_live_target(args.pid)
         ir_doc = _load_ir(args.input)
         payload = _prepare_push_payload(ir_doc)
-        tmp_path = Path(tempfile.gettempdir()) / f"bimpipe_su_push_{os.getpid()}_{uuid.uuid4().hex[:8]}.json"
+        tmp_path = Path(tempfile.gettempdir()) / f"bimmux_su_push_{os.getpid()}_{uuid.uuid4().hex[:8]}.json"
         tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         try:
             resp = _rpc_call(
@@ -543,7 +543,7 @@ def cmd_live_push(args: argparse.Namespace) -> int:
         _emit_json({"ok": True, "pid": target["pid"], "result": resp.get("result")})
         return 0
     except ConnectionError as exc:
-        return _error_json("SKETCHUP_UNREACHABLE", str(exc), "Run 'bimpipe-sketchup up'.", retryable=True, exit_code=3)
+        return _error_json("SKETCHUP_UNREACHABLE", str(exc), "Run 'bimmux-sketchup up'.", retryable=True, exit_code=3)
     except Exception as exc:
         return _error_json("SKETCHUP_PUSH_ERROR", str(exc), exit_code=4)
 
@@ -571,7 +571,7 @@ def cmd_live_capture(args: argparse.Namespace) -> int:
         _emit_json({"ok": True, "pid": target["pid"], "result": resp.get("result")})
         return 0
     except ConnectionError as exc:
-        return _error_json("SKETCHUP_UNREACHABLE", str(exc), "Run 'bimpipe-sketchup up'.", retryable=True, exit_code=3)
+        return _error_json("SKETCHUP_UNREACHABLE", str(exc), "Run 'bimmux-sketchup up'.", retryable=True, exit_code=3)
     except Exception as exc:
         return _error_json("SKETCHUP_CAPTURE_ERROR", str(exc), exit_code=4)
 
@@ -589,7 +589,7 @@ def cmd_live_exec(args: argparse.Namespace) -> int:
         _emit_json({"ok": True, "pid": target["pid"], "result": resp.get("result")})
         return 0
     except ConnectionError as exc:
-        return _error_json("SKETCHUP_UNREACHABLE", str(exc), "Run 'bimpipe-sketchup up'.", retryable=True, exit_code=3)
+        return _error_json("SKETCHUP_UNREACHABLE", str(exc), "Run 'bimmux-sketchup up'.", retryable=True, exit_code=3)
     except Exception as exc:
         return _error_json("SKETCHUP_EXEC_ERROR", str(exc), exit_code=4)
 
@@ -601,8 +601,8 @@ def cmd_live_exec(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        prog="bimpipe-sketchup",
-        description="Headless (.skp via SketchUpAPI.dll) & Live SketchUp 2021-2026 adapter for bimpipe.",
+        prog="bimmux-sketchup",
+        description="Headless (.skp via SketchUpAPI.dll) & Live SketchUp 2021-2026 adapter for bimmux.",
     )
     ap.add_argument("--sdk-dll", default=None, help="Explicit path to SketchUpAPI.dll")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -636,10 +636,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--allow-multiple", action="store_true", help="Start a new instance even if one is running")
     p_up.set_defaults(func=cmd_up)
 
-    p_live = sub.add_parser("live", help="Interact with a live running SketchUp session via bimpipe_bridge.rb.")
+    p_live = sub.add_parser("live", help="Interact with a live running SketchUp session via bimmux_bridge.rb.")
     lsub = p_live.add_subparsers(dest="live_cmd", required=True)
 
-    p_ls = lsub.add_parser("status", help="List and ping live SketchUp bimpipe_bridge sessions.")
+    p_ls = lsub.add_parser("status", help="List and ping live SketchUp bimmux_bridge sessions.")
     p_ls.add_argument("--pid", type=int, default=None)
     p_ls.set_defaults(func=cmd_live_status)
 

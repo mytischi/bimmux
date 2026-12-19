@@ -1,4 +1,4 @@
-"""bimpipe 3D Viewer Engine — Pure-Python solid-mesh compiler, 3D-diff engine, and HTML renderer.
+"""bimmux 3D Viewer Engine — Pure-Python solid-mesh compiler, 3D-diff engine, and HTML renderer.
 
 Zero external dependencies (Python standard library only).
 Compiles Scene/BIM IR v0.1 & v0.2 documents into compact meter-normalized 3D triangle meshes
@@ -100,13 +100,13 @@ CLASH_FAIL_RGB: list[int] = [234, 67, 53]   # #EA4335
 CLASH_WARN_RGB: list[int] = [245, 158, 11]  # #F59E0B
 
 _BOOTSTRAP_MARKER = (
-    '<script id="bimpipe-bootstrap" type="application/json">'
-    '{"scene":null,"apiUrl":null,"watchPollMs":0,"title":"bimpipe 3D Viewer","embeddedMode":false}'
+    '<script id="bimmux-bootstrap" type="application/json">'
+    '{"scene":null,"apiUrl":null,"watchPollMs":0,"title":"bimmux 3D Viewer","embeddedMode":false}'
     "</script>"
 )
 
 _BOOTSTRAP_TAG_RE = re.compile(
-    r'<script\s+[^>]*id=["\']bimpipe-bootstrap["\'][^>]*>.*?</script>',
+    r'<script\s+[^>]*id=["\']bimmux-bootstrap["\'][^>]*>.*?</script>',
     flags=re.DOTALL,
 )
 
@@ -1361,7 +1361,7 @@ def _compile_element(
                     z_ref = levels_z[lvl_name.lower()] + off_m
                 else:
                     z_ref = mean_z + off_m
-                # Match Revit FootPrintRoof, Rust clash engine, and bimpipe_py guardrail:
+                # Match Revit FootPrintRoof, Rust clash engine, and bimmux_py guardrail:
                 # roofs extrude UP [z_ref, z_ref + thick]; floors/ceilings/toposolids extrude DOWN.
                 if kind == "roof":
                     z_bot = z_ref
@@ -1683,33 +1683,33 @@ def _compile_element(
 # ---------------------------------------------------------------------------
 
 
-def find_bimpipe_binary(bimpipe_bin: str | Path | None = None) -> Path | None:
-    """Locate the `bimpipe` CLI executable in explicit arg, PATH, repo target, or ~/.cargo/bin."""
-    if bimpipe_bin is not None:
-        cand = Path(bimpipe_bin)
+def find_bimmux_binary(bimmux_bin: str | Path | None = None) -> Path | None:
+    """Locate the `bimmux` CLI executable in explicit arg, PATH, repo target, or ~/.cargo/bin."""
+    if bimmux_bin is not None:
+        cand = Path(bimmux_bin)
         if cand.is_file():
             return cand
-        resolved = shutil.which(str(bimpipe_bin))
+        resolved = shutil.which(str(bimmux_bin))
         if resolved:
             return Path(resolved)
         return None
 
     repo_root = Path(__file__).resolve().parent.parent
     local_candidates = [
-        repo_root / "cli" / "target" / "release" / "bimpipe.exe",
-        repo_root / "cli" / "target" / "release" / "bimpipe",
+        repo_root / "cli" / "target" / "release" / "bimmux.exe",
+        repo_root / "cli" / "target" / "release" / "bimmux",
     ]
     for cand in local_candidates:
         if cand.is_file():
             return cand
 
-    in_path = shutil.which("bimpipe")
+    in_path = shutil.which("bimmux")
     if in_path:
         return Path(in_path)
 
     fallback_candidates = [
-        Path.home() / ".cargo" / "bin" / "bimpipe.exe",
-        Path.home() / ".cargo" / "bin" / "bimpipe",
+        Path.home() / ".cargo" / "bin" / "bimmux.exe",
+        Path.home() / ".cargo" / "bin" / "bimmux",
     ]
     for cand in fallback_candidates:
         if cand.is_file():
@@ -1722,14 +1722,14 @@ def run_clash_subprocess(
     *,
     base_doc: dict[str, Any] | None = None,
     no_joint_exclusions: bool = False,
-    bimpipe_bin: str | Path | None = None,
+    bimmux_bin: str | Path | None = None,
     timeout_s: int = 60,
 ) -> dict[str, Any]:
-    """Run `bimpipe clash --json -` (or incremental `--base`) purely in memory via stdin/stdout."""
-    exe = find_bimpipe_binary(bimpipe_bin)
+    """Run `bimmux clash --json -` (or incremental `--base`) purely in memory via stdin/stdout."""
+    exe = find_bimmux_binary(bimmux_bin)
     if exe is None:
         raise RuntimeError(
-            "bimpipe executable not found (checked bimpipe_bin, PATH, cli/target/release, and ~/.cargo/bin)."
+            "bimmux executable not found (checked bimmux_bin, PATH, cli/target/release, and ~/.cargo/bin)."
         )
 
     payload_str = json.dumps(ir_doc, ensure_ascii=False)
@@ -1747,12 +1747,12 @@ def run_clash_subprocess(
                 check=False,
             )
         except subprocess.TimeoutExpired as ex:
-            raise RuntimeError(f"bimpipe clash timed out after {timeout_s}s.") from ex
+            raise RuntimeError(f"bimmux clash timed out after {timeout_s}s.") from ex
         except OSError as ex:
-            raise RuntimeError(f"Failed to execute bimpipe clash ({exe}): {ex}") from ex
+            raise RuntimeError(f"Failed to execute bimmux clash ({exe}): {ex}") from ex
 
     if base_doc is not None:
-        with tempfile.TemporaryDirectory(prefix="bimpipe_clash_") as tmpdir:
+        with tempfile.TemporaryDirectory(prefix="bimmux_clash_") as tmpdir:
             base_file = Path(tmpdir) / "base.ir.json"
             base_file.write_text(json.dumps(base_doc, ensure_ascii=False), encoding="utf-8")
             cmd = [str(exe), "clash", "--base", str(base_file), "--incremental", "--json"]
@@ -1769,21 +1769,21 @@ def run_clash_subprocess(
 
     if proc.returncode != 0:
         err_detail = (proc.stderr or proc.stdout or "").strip()
-        raise RuntimeError(f"bimpipe clash exited with code {proc.returncode}: {err_detail}")
+        raise RuntimeError(f"bimmux clash exited with code {proc.returncode}: {err_detail}")
 
     raw_out = (proc.stdout or "").strip()
     if not raw_out:
         err_detail = (proc.stderr or "").strip()
-        raise RuntimeError(f"bimpipe clash returned empty stdout. {err_detail}".strip())
+        raise RuntimeError(f"bimmux clash returned empty stdout. {err_detail}".strip())
 
     try:
         report = json.loads(raw_out)
     except json.JSONDecodeError as ex:
         err_detail = (proc.stderr or "").strip()
-        raise RuntimeError(f"bimpipe clash returned invalid JSON: {ex}. stderr={err_detail!r}") from ex
+        raise RuntimeError(f"bimmux clash returned invalid JSON: {ex}. stderr={err_detail!r}") from ex
 
     if not isinstance(report, dict):
-        raise RuntimeError("bimpipe clash output must be a JSON object.")
+        raise RuntimeError("bimmux clash output must be a JSON object.")
     return report
 
 
@@ -1794,14 +1794,14 @@ def run_pack_scene_subprocess(
     crease_deg: float = 32.0,
     no_rebase: bool = False,
     force_rebase: bool = False,
-    bimpipe_bin: str | Path | None = None,
+    bimmux_bin: str | Path | None = None,
     timeout_s: int = 60,
 ) -> bytes:
-    """Invoke `bimpipe pack-scene - --out -` to compile IR JSON into zero-copy BPV1 binary bytes."""
-    exe = find_bimpipe_binary(bimpipe_bin)
+    """Invoke `bimmux pack-scene - --out -` to compile IR JSON into zero-copy BPV1 binary bytes."""
+    exe = find_bimmux_binary(bimmux_bin)
     if exe is None:
         raise FileNotFoundError(
-            "bimpipe CLI binary not found (install bimpipe in PATH, build cli/target/release/bimpipe, or set BIMPIPE_BIN)."
+            "bimmux CLI binary not found (install bimmux in PATH, build cli/target/release/bimmux, or set BIMMUX_BIN)."
         )
 
     cmd = [
@@ -1831,10 +1831,10 @@ def run_pack_scene_subprocess(
     )
     if proc.returncode != 0:
         err_text = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"bimpipe pack-scene failed (rc={proc.returncode}): {err_text[:400]}")
+        raise RuntimeError(f"bimmux pack-scene failed (rc={proc.returncode}): {err_text[:400]}")
     data = proc.stdout or b""
     if len(data) < 104 or data[:4] != b"BPV1":
-        raise RuntimeError(f"bimpipe pack-scene returned invalid BPV1 payload ({len(data)} bytes).")
+        raise RuntimeError(f"bimmux pack-scene returned invalid BPV1 payload ({len(data)} bytes).")
     return data
 
 
@@ -2040,7 +2040,7 @@ def _extract_clashes_from_ir(
             continue
         flt = str(diag.get("filter") or "").strip().lower()
         code = str(diag.get("code") or "").strip().upper()
-        if flt == "bimpipe-clash" or code == "CLASH_SUMMARY":
+        if flt == "bimmux-clash" or code == "CLASH_SUMMARY":
             checked = True
             metrics = diag.get("metrics") if isinstance(diag.get("metrics"), dict) else {}
             if "excluded_joints" in metrics:
@@ -2055,7 +2055,7 @@ def _extract_clashes_from_ir(
         for ann in cel["annotations"]:
             dom = str(ann.get("domain") or "").lower()
             flt = str(ann.get("filter") or "").lower()
-            if dom != "clash" and flt != "bimpipe-clash":
+            if dom != "clash" and flt != "bimmux-clash":
                 continue
             checked = True
             if not engine:
@@ -2147,7 +2147,7 @@ def _apply_clash_overlay_to_elements(
             )
             if not already_present:
                 cel["annotations"].append({
-                    "filter": "bimpipe-clash",
+                    "filter": "bimmux-clash",
                     "domain": "clash",
                     "status": sev,
                     "message": c["message"],
@@ -2366,7 +2366,7 @@ def ir_to_viewer_scene(
         resolved_mode = "kind"
 
     source_id = str((ir_doc.get("source") or {}).get("id") or "")
-    resolved_title = title or (f"bimpipe · {source_id}" if source_id else "bimpipe 3D Viewer")
+    resolved_title = title or (f"bimmux · {source_id}" if source_id else "bimmux 3D Viewer")
 
     bbox_m = {
         "min": [_r4(s_min[0]), _r4(s_min[1]), _r4(s_min[2])],
@@ -2452,7 +2452,7 @@ def render_viewer_html(
     effective_title = (
         title
         or (scene_payload.get("title") if isinstance(scene_payload, dict) else None)
-        or "bimpipe 3D Viewer"
+        or "bimmux 3D Viewer"
     )
     config = {
         "scene": scene_payload,
@@ -2465,16 +2465,16 @@ def render_viewer_html(
         "title": effective_title,
     }
     config_json = _safe_json_for_html_script(config)
-    replacement = f'<script id="bimpipe-bootstrap" type="application/json">{config_json}</script>'
+    replacement = f'<script id="bimmux-bootstrap" type="application/json">{config_json}</script>'
 
     if _BOOTSTRAP_MARKER in tpl:
         rendered = tpl.replace(_BOOTSTRAP_MARKER, replacement, 1)
     elif _BOOTSTRAP_TAG_RE.search(tpl):
         rendered = _BOOTSTRAP_TAG_RE.sub(lambda _m: replacement, tpl, count=1)
-    elif "__BIMPIPE_BOOTSTRAP__" in tpl:
-        rendered = tpl.replace("__BIMPIPE_BOOTSTRAP__", replacement, 1)
+    elif "__BIMMUX_BOOTSTRAP__" in tpl:
+        rendered = tpl.replace("__BIMMUX_BOOTSTRAP__", replacement, 1)
     else:
-        raise RuntimeError("viewer_template.html is missing the bimpipe-bootstrap placeholder.")
+        raise RuntimeError("viewer_template.html is missing the bimmux-bootstrap placeholder.")
 
-    rendered = rendered.replace("__BIMPIPE_TITLE__", html.escape(str(effective_title), quote=True))
+    rendered = rendered.replace("__BIMMUX_TITLE__", html.escape(str(effective_title), quote=True))
     return rendered

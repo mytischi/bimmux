@@ -7,12 +7,12 @@ use std::time::{Duration, Instant};
 
 const PS_LAUNCH_SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
-$taskName = 'Temp_BimpipeLaunch_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+$taskName = 'Temp_BimmuxLaunch_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
 $user = "$env:USERDOMAIN\$env:USERNAME"
-$exe = $env:BIMPIPE_LAUNCH_EXE
-$file = $env:BIMPIPE_LAUNCH_FILE
+$exe = $env:BIMMUX_LAUNCH_EXE
+$file = $env:BIMMUX_LAUNCH_FILE
 if ([string]::IsNullOrWhiteSpace($exe)) {
-    throw 'BIMPIPE_LAUNCH_EXE is empty.'
+    throw 'BIMMUX_LAUNCH_EXE is empty.'
 }
 if (-not [string]::IsNullOrEmpty($file)) {
     $escapedFile = $file.Replace('"', '\"')
@@ -84,13 +84,13 @@ fn build_launch_command(exe: &Path, file: Option<&str>) -> Command {
         "-EncodedCommand",
         &encoded,
     ]);
-    cmd.env("BIMPIPE_LAUNCH_EXE", exe.as_os_str());
+    cmd.env("BIMMUX_LAUNCH_EXE", exe.as_os_str());
     match file {
         Some(f) => {
-            cmd.env("BIMPIPE_LAUNCH_FILE", f);
+            cmd.env("BIMMUX_LAUNCH_FILE", f);
         }
         None => {
-            cmd.env_remove("BIMPIPE_LAUNCH_FILE");
+            cmd.env_remove("BIMMUX_LAUNCH_FILE");
         }
     }
     cmd
@@ -101,7 +101,7 @@ pub fn revit_exe_path(year: &str) -> PathBuf {
 }
 
 /// Launches Revit visibly inside the user's interactive Windows session via a temporary
-/// Scheduled Task (LogonType = Interactive) and waits until Bimpipe.RevitDaemon reports initialized=true.
+/// Scheduled Task (LogonType = Interactive) and waits until Bimmux.RevitDaemon reports initialized=true.
 pub fn ensure_revit_up(
     year: &str,
     file: Option<&str>,
@@ -225,12 +225,12 @@ mod tests {
 
         let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
         assert_eq!(
-            envs.iter().find(|(k, _)| *k == OsStr::new("BIMPIPE_LAUNCH_EXE")),
-            Some(&(OsStr::new("BIMPIPE_LAUNCH_EXE"), Some(exe.as_os_str())))
+            envs.iter().find(|(k, _)| *k == OsStr::new("BIMMUX_LAUNCH_EXE")),
+            Some(&(OsStr::new("BIMMUX_LAUNCH_EXE"), Some(exe.as_os_str())))
         );
         assert_eq!(
-            envs.iter().find(|(k, _)| *k == OsStr::new("BIMPIPE_LAUNCH_FILE")),
-            Some(&(OsStr::new("BIMPIPE_LAUNCH_FILE"), Some(OsStr::new(nasty_file))))
+            envs.iter().find(|(k, _)| *k == OsStr::new("BIMMUX_LAUNCH_FILE")),
+            Some(&(OsStr::new("BIMMUX_LAUNCH_FILE"), Some(OsStr::new(nasty_file))))
         );
     }
 
@@ -241,12 +241,12 @@ mod tests {
         let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
 
         assert_eq!(
-            envs.iter().find(|(k, _)| *k == OsStr::new("BIMPIPE_LAUNCH_EXE")),
-            Some(&(OsStr::new("BIMPIPE_LAUNCH_EXE"), Some(exe.as_os_str())))
+            envs.iter().find(|(k, _)| *k == OsStr::new("BIMMUX_LAUNCH_EXE")),
+            Some(&(OsStr::new("BIMMUX_LAUNCH_EXE"), Some(exe.as_os_str())))
         );
         assert_eq!(
-            envs.iter().find(|(k, _)| *k == OsStr::new("BIMPIPE_LAUNCH_FILE")),
-            Some(&(OsStr::new("BIMPIPE_LAUNCH_FILE"), None))
+            envs.iter().find(|(k, _)| *k == OsStr::new("BIMMUX_LAUNCH_FILE")),
+            Some(&(OsStr::new("BIMMUX_LAUNCH_FILE"), None))
         );
     }
 }

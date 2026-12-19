@@ -4,7 +4,7 @@ using System.IO;
 using System.Linq;
 using Xunit;
 
-namespace Bimpipe.RevitDaemon.Tests
+namespace Bimmux.RevitDaemon.Tests
 {
     /// <summary>
     /// Headless unit tests for ARC-64 (BIMCraft -> Revit Stage 0 foundation fixes):

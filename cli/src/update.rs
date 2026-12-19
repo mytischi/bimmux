@@ -1,4 +1,4 @@
-use crate::errors::{bimpipe_data_dir, CliError, EXIT_INTERNAL, EXIT_OK, EXIT_PARTIAL};
+use crate::errors::{bimmux_data_dir, CliError, EXIT_INTERNAL, EXIT_OK, EXIT_PARTIAL};
 use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const DEFAULT_REPO: &str = "mytischi/bimpipe";
+pub const DEFAULT_REPO: &str = "mytischi/bimmux";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CACHE_TTL_SECS: u64 = 24 * 60 * 60;
 const REVIT_YEARS: [&str; 3] = ["2024", "2025", "2026"];
@@ -41,11 +41,11 @@ pub struct UpdateArgs {
     #[arg(long)]
     pub apply_pending: bool,
 
-    /// Override installation root directory (defaults to current bimpipe install dir or %LOCALAPPDATA%\bimpipe)
+    /// Override installation root directory (defaults to current bimmux install dir or %LOCALAPPDATA%\bimmux)
     #[arg(long)]
     pub install_dir: Option<PathBuf>,
 
-    /// Override GitHub repository in owner/name form (defaults to mytischi/bimpipe or BIMPIPE_REPO)
+    /// Override GitHub repository in owner/name form (defaults to mytischi/bimmux or BIMMUX_REPO)
     #[arg(long)]
     pub repo: Option<String>,
 
@@ -57,7 +57,7 @@ pub struct UpdateArgs {
     #[arg(long)]
     pub skip_sketchup: bool,
 
-    /// Skip updating Python shims and bimpipe_py path
+    /// Skip updating Python shims and bimmux_py path
     #[arg(long)]
     pub skip_python: bool,
 
@@ -178,13 +178,13 @@ fn old_exe_path(exe: &Path) -> PathBuf {
     let mut name = exe
         .file_name()
         .map(|n| n.to_os_string())
-        .unwrap_or_else(|| "bimpipe.exe".into());
+        .unwrap_or_else(|| "bimmux.exe".into());
     name.push(".old");
     exe.with_file_name(name)
 }
 
 fn update_cache_path() -> PathBuf {
-    bimpipe_data_dir().join("update-check.json")
+    bimmux_data_dir().join("update-check.json")
 }
 
 fn now_unix_secs() -> u64 {
@@ -201,7 +201,7 @@ pub fn default_repo(override_repo: Option<&str>) -> String {
             return t.to_string();
         }
     }
-    if let Ok(env_r) = std::env::var("BIMPIPE_REPO") {
+    if let Ok(env_r) = std::env::var("BIMMUX_REPO") {
         let t = env_r.trim();
         if !t.is_empty() {
             return t.to_string();
@@ -220,14 +220,14 @@ fn revit_addins_dll_paths(year: &str) -> Option<(PathBuf, PathBuf)> {
         .join("Revit")
         .join("Addins")
         .join(year)
-        .join("Bimpipe");
+        .join("Bimmux");
     Some((
-        dir.join("Bimpipe.RevitDaemon.dll"),
-        dir.join("Bimpipe.RevitDaemon.dll.pending"),
+        dir.join("Bimmux.RevitDaemon.dll"),
+        dir.join("Bimmux.RevitDaemon.dll.pending"),
     ))
 }
 
-/// Applies any staged `Bimpipe.RevitDaemon.dll.pending` files whose Revit process is no longer locking them.
+/// Applies any staged `Bimmux.RevitDaemon.dll.pending` files whose Revit process is no longer locking them.
 pub fn apply_pending_revit_dlls() -> PendingRevitReport {
     let mut report = PendingRevitReport::default();
     for year in REVIT_YEARS {
@@ -262,10 +262,10 @@ pub fn list_pending_revit_years() -> Vec<String> {
     years
 }
 
-/// Non-intrusive 24h-cached version check for `bimpipe doctor`. Never fails or blocks indefinitely.
+/// Non-intrusive 24h-cached version check for `bimmux doctor`. Never fails or blocks indefinitely.
 pub fn cached_update_check(repo_override: Option<&str>, force_refresh: bool) -> UpdateCheckStatus {
     let repo = default_repo(repo_override);
-    let disabled = std::env::var("BIMPIPE_NO_UPDATE_CHECK")
+    let disabled = std::env::var("BIMMUX_NO_UPDATE_CHECK")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
 
@@ -296,7 +296,7 @@ pub fn cached_update_check(repo_override: Option<&str>, force_refresh: bool) -> 
             update_available: false,
             release_url: None,
             from_cache: false,
-            error: Some("disabled via BIMPIPE_NO_UPDATE_CHECK".to_string()),
+            error: Some("disabled via BIMMUX_NO_UPDATE_CHECK".to_string()),
         };
     }
 
@@ -354,7 +354,7 @@ fn save_update_cache(repo: &str, rel: &ReleaseInfo) {
 }
 
 fn fetch_text_http(url: &str, timeout_secs: u64) -> Result<String, String> {
-    let ua = format!("bimpipe/{}", CURRENT_VERSION);
+    let ua = format!("bimmux/{}", CURRENT_VERSION);
     let max_time = timeout_secs.max(3).to_string();
     let connect_time = timeout_secs.clamp(2, 10).to_string();
     let out = Command::new("curl.exe")
@@ -404,7 +404,7 @@ fn fetch_text_http(url: &str, timeout_secs: u64) -> Result<String, String> {
 }
 
 fn download_file_http(url: &str, dest: &Path, timeout_secs: u64) -> Result<(), String> {
-    let ua = format!("bimpipe/{}", CURRENT_VERSION);
+    let ua = format!("bimmux/{}", CURRENT_VERSION);
     let max_time = timeout_secs.max(15).to_string();
     let dest_str = dest.to_string_lossy().to_string();
     let out = Command::new("curl.exe")
@@ -486,9 +486,9 @@ fn fetch_github_release(repo: &str, version: Option<&str>, timeout_secs: u64) ->
             if dl.is_empty() {
                 continue;
             }
-            if name == "bimpipe-windows-x64.zip" {
+            if name == "bimmux-windows-x64.zip" {
                 zip_url = Some(dl.to_string());
-            } else if name == "bimpipe-windows-x64.zip.sha256" {
+            } else if name == "bimmux-windows-x64.zip.sha256" {
                 sha_url = Some(dl.to_string());
             }
         }
@@ -507,7 +507,7 @@ fn fetch_github_release(repo: &str, version: Option<&str>, timeout_secs: u64) ->
 
     let final_zip = zip_url.unwrap_or_else(|| {
         format!(
-            "https://github.com/{}/releases/download/{}/bimpipe-windows-x64.zip",
+            "https://github.com/{}/releases/download/{}/bimmux-windows-x64.zip",
             repo, tag_name
         )
     });
@@ -596,13 +596,13 @@ pub fn extract_zip_safe(zip_path: &Path, dest_dir: &Path) -> Result<(), String> 
 }
 
 pub fn find_bundle_root(extract_dir: &Path) -> Option<PathBuf> {
-    if extract_dir.join("bin").join("bimpipe.exe").exists() {
+    if extract_dir.join("bin").join("bimmux.exe").exists() {
         return Some(extract_dir.to_path_buf());
     }
     let entries = fs::read_dir(extract_dir).ok()?;
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir() && p.join("bin").join("bimpipe.exe").exists() {
+        if p.is_dir() && p.join("bin").join("bimmux.exe").exists() {
             return Some(p);
         }
     }
@@ -613,7 +613,7 @@ fn resolve_install_dir(explicit: Option<&Path>) -> PathBuf {
     if let Some(p) = explicit {
         return p.to_path_buf();
     }
-    if let Ok(home) = std::env::var("BIMPIPE_HOME") {
+    if let Ok(home) = std::env::var("BIMMUX_HOME") {
         let t = home.trim();
         if !t.is_empty() {
             return PathBuf::from(t);
@@ -635,7 +635,7 @@ fn resolve_install_dir(explicit: Option<&Path>) -> PathBuf {
             }
         }
     }
-    bimpipe_data_dir()
+    bimmux_data_dir()
 }
 
 /// Performs safe Windows self-swap: renames existing `dest_exe` to `.old` (valid even while running),
@@ -706,7 +706,7 @@ pub fn run_update(args: &UpdateArgs, json_mode: bool) -> Result<u8, CliError> {
             }
             if !pending_before.still_pending.is_empty() {
                 eprintln!(
-                    "Still locked by running Revit ({}): close Revit and re-run 'bimpipe update --apply-pending'.",
+                    "Still locked by running Revit ({}): close Revit and re-run 'bimmux update --apply-pending'.",
                     pending_before.still_pending.join(", ")
                 );
             } else if pending_before.applied.is_empty() {
@@ -726,7 +726,7 @@ pub fn run_update(args: &UpdateArgs, json_mode: bool) -> Result<u8, CliError> {
             CliError::unreachable(
                 "UPDATE_CHECK_FAILED",
                 format!("Failed checking GitHub releases for '{}': {}", repo, e),
-                "Check internet access or install from a local release ZIP via 'bimpipe update --from bimpipe-windows-x64.zip'.",
+                "Check internet access or install from a local release ZIP via 'bimmux update --from bimmux-windows-x64.zip'.",
             )
         })?;
         if args.version.is_none() {
@@ -755,14 +755,14 @@ pub fn run_update(args: &UpdateArgs, json_mode: bool) -> Result<u8, CliError> {
             } else {
                 if newer {
                     println!(
-                        "Update available: bimpipe v{} -> v{}",
+                        "Update available: bimmux v{} -> v{}",
                         CURRENT_VERSION, rel.version
                     );
                     println!("  release : {}", rel.release_url);
-                    println!("  run     : bimpipe update");
+                    println!("  run     : bimmux update");
                 } else {
                     println!(
-                        "bimpipe v{} is up to date (latest: v{}).",
+                        "bimmux v{} is up to date (latest: v{}).",
                         CURRENT_VERSION, rel.version
                     );
                 }
@@ -793,7 +793,7 @@ pub fn run_update(args: &UpdateArgs, json_mode: bool) -> Result<u8, CliError> {
                 );
             } else {
                 println!(
-                    "bimpipe v{} is already up to date (use --force to reinstall).",
+                    "bimmux v{} is already up to date (use --force to reinstall).",
                     CURRENT_VERSION
                 );
                 if !pending_before.applied.is_empty() {
@@ -811,7 +811,7 @@ pub fn run_update(args: &UpdateArgs, json_mode: bool) -> Result<u8, CliError> {
 
     // 2. Prepare temp workspace
     let temp_root = std::env::temp_dir().join(format!(
-        "bimpipe_update_{}_{}",
+        "bimmux_update_{}_{}",
         std::process::id(),
         now_unix_secs()
     ));
@@ -851,7 +851,7 @@ fn perform_update_in_temp(
             return Err(CliError::validation(
                 "ARCHIVE_NOT_FOUND",
                 format!("Local archive '{}' does not exist.", local_zip.display()),
-                "Pass a valid path to bimpipe-windows-x64.zip.",
+                "Pass a valid path to bimmux-windows-x64.zip.",
                 Some(json!({ "path": local_zip.to_string_lossy() })),
             ));
         }
@@ -873,14 +873,14 @@ fn perform_update_in_temp(
     } else {
         let rel = release_info.expect("release_info must exist when --from is omitted");
         if !json_mode {
-            eprintln!("Downloading bimpipe v{} from {}...", rel.version, rel.zip_url);
+            eprintln!("Downloading bimmux v{} from {}...", rel.version, rel.zip_url);
         }
-        let dl_zip = temp_root.join("bimpipe-windows-x64.zip");
+        let dl_zip = temp_root.join("bimmux-windows-x64.zip");
         download_file_http(&rel.zip_url, &dl_zip, 180).map_err(|e| {
             CliError::unreachable(
                 "DOWNLOAD_FAILED",
                 format!("Failed downloading release archive: {}", e),
-                "Verify network access to github.com or retry 'bimpipe update'.",
+                "Verify network access to github.com or retry 'bimmux update'.",
             )
         })?;
 
@@ -913,7 +913,7 @@ fn perform_update_in_temp(
                     exp, actual_sha
                 ),
             )
-            .with_hint("Re-run 'bimpipe update' or verify the downloaded release checksum."));
+            .with_hint("Re-run 'bimmux update' or verify the downloaded release checksum."));
         }
         true
     } else {
@@ -924,14 +924,14 @@ fn perform_update_in_temp(
     let extract_dir = temp_root.join("extracted");
     extract_zip_safe(&zip_path, &extract_dir).map_err(|e| {
         CliError::new(EXIT_INTERNAL, "EXTRACT_FAILED", e)
-            .with_hint("Ensure the downloaded archive is a valid bimpipe Windows release ZIP.")
+            .with_hint("Ensure the downloaded archive is a valid bimmux Windows release ZIP.")
     })?;
 
     let bundle_root = find_bundle_root(&extract_dir).ok_or_else(|| {
         CliError::new(
             EXIT_INTERNAL,
             "INVALID_ARCHIVE",
-            "Release archive is missing bin\\bimpipe.exe.",
+            "Release archive is missing bin\\bimmux.exe.",
         )
     })?;
 
@@ -968,12 +968,12 @@ fn perform_update_in_temp(
         return Ok(EXIT_OK);
     }
 
-    // 5. Safe in-place Windows self-swap of bin\bimpipe.exe
-    let src_exe = bundle_root.join("bin").join("bimpipe.exe");
-    let dest_exe = install_dir.join("bin").join("bimpipe.exe");
+    // 5. Safe in-place Windows self-swap of bin\bimmux.exe
+    let src_exe = bundle_root.join("bin").join("bimmux.exe");
+    let dest_exe = install_dir.join("bin").join("bimmux.exe");
     replace_binary_safely(&src_exe, &dest_exe).map_err(|e| {
         CliError::new(EXIT_INTERNAL, "BINARY_SWAP_FAILED", e)
-            .with_hint("Ensure no other bimpipe.exe process is locked and you have write access to the install directory.")
+            .with_hint("Ensure no other bimmux.exe process is locked and you have write access to the install directory.")
     })?;
 
     // 6. Run extracted install.ps1 to update app scripts, Revit add-ins, SketchUp bridge, Python shims, and SKILL.md
@@ -1059,7 +1059,7 @@ fn perform_update_in_temp(
         );
     } else {
         println!(
-            "Updated bimpipe: v{} -> v{} ({})",
+            "Updated bimmux: v{} -> v{} ({})",
             CURRENT_VERSION,
             new_version,
             dest_exe.display()
@@ -1074,7 +1074,7 @@ fn perform_update_in_temp(
         }
         if !pending_after.is_empty() {
             println!(
-                "  revit  : Revit {} is running — new daemon DLL staged; close Revit and run 'bimpipe up' (or 'bimpipe update --apply-pending') to activate.",
+                "  revit  : Revit {} is running — new daemon DLL staged; close Revit and run 'bimmux up' (or 'bimmux update --apply-pending') to activate.",
                 pending_after.join(", ")
             );
         } else if !args.skip_revit {
@@ -1105,14 +1105,14 @@ mod tests {
     #[test]
     fn parse_sha256_manifest_formats() {
         let h = "a".repeat(64);
-        assert_eq!(parse_sha256_text(&format!("{}  bimpipe-windows-x64.zip\n", h)), Some(h.clone()));
-        assert_eq!(parse_sha256_text(&format!("{} *bimpipe.zip", h.to_uppercase())), Some(h.clone()));
+        assert_eq!(parse_sha256_text(&format!("{}  bimmux-windows-x64.zip\n", h)), Some(h.clone()));
+        assert_eq!(parse_sha256_text(&format!("{} *bimmux.zip", h.to_uppercase())), Some(h.clone()));
         assert_eq!(parse_sha256_text("not-a-hash"), None);
     }
 
     #[test]
     fn sha256_and_safe_zip_extract() {
-        let tmp = std::env::temp_dir().join(format!("bimpipe_upd_test_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("bimmux_upd_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
@@ -1121,9 +1121,9 @@ mod tests {
             let f = fs::File::create(&zip_path).unwrap();
             let mut zw = zip::ZipWriter::new(f);
             let opts = zip::write::SimpleFileOptions::default();
-            zw.start_file("bimpipe-v0.2.0/bin/bimpipe.exe", opts).unwrap();
+            zw.start_file("bimmux-v0.2.0/bin/bimmux.exe", opts).unwrap();
             zw.write_all(b"fake-exe").unwrap();
-            zw.start_file("bimpipe-v0.2.0/VERSION", opts).unwrap();
+            zw.start_file("bimmux-v0.2.0/VERSION", opts).unwrap();
             zw.write_all(b"0.2.0\n").unwrap();
             zw.finish().unwrap();
         }

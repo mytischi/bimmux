@@ -6,11 +6,11 @@ using System.Linq;
 using System.Text;
 using Autodesk.Revit.DB;
 
-namespace Bimpipe.RevitDaemon
+namespace Bimmux.RevitDaemon
 {
     /// <summary>
     /// Read-only world-space triangulated mesh + topology extractor for the Rust
-    /// `bimpipe clash` engine (parry3d-f64 + rstar + rayon).
+    /// `bimmux clash` engine (parry3d-f64 + rstar + rayon).
     /// Streams meshes directly to a local temp JSON file so large models never hit
     /// Named Pipe or .NET 4.8 JavaScriptSerializer size limits.
     /// </summary>
@@ -54,11 +54,11 @@ namespace Bimpipe.RevitDaemon
             Dictionary<string, object> paramObj)
         {
             if (hostDoc == null)
-                throw new BimpipeException("NO_ACTIVE_DOCUMENT", "No active Revit document is open.", "Open a Revit project before running `bimpipe clash --revit`.");
+                throw new BimmuxException("NO_ACTIVE_DOCUMENT", "No active Revit document is open.", "Open a Revit project before running `bimmux clash --revit`.");
 
             string outPath = JsonCodec.GetString(paramObj, "out_path", string.Empty);
             if (string.IsNullOrWhiteSpace(outPath))
-                outPath = Path.Combine(Path.GetTempPath(), $"bimpipe_clash_{Guid.NewGuid():N}.json");
+                outPath = Path.Combine(Path.GetTempPath(), $"bimmux_clash_{Guid.NewGuid():N}.json");
 
             bool includeLinks = JsonCodec.GetBool(paramObj, "include_links", true);
             bool trackedOnly = JsonCodec.GetBool(paramObj, "tracked_only", false);
@@ -84,7 +84,7 @@ namespace Bimpipe.RevitDaemon
             long trianglesTotal = 0;
             int linksScanned = 0;
 
-            // Pre-load bimpipe track map for host doc
+            // Pre-load bimmux track map for host doc
             var trackById = new Dictionary<long, string>();
             try
             {

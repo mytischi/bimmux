@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Cleanly uninstalls bimpipe binaries, User PATH entry, Revit/SketchUp plugins, and SKILL.md.
+    Cleanly uninstalls bimmux binaries, User PATH entry, Revit/SketchUp plugins, and SKILL.md.
 #>
 param(
     [string]$InstallDir = '',
@@ -9,13 +9,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if (-not $InstallDir) {
-    $InstallDir = if ($env:BIMPIPE_HOME) { $env:BIMPIPE_HOME } else { Join-Path $env:LOCALAPPDATA 'bimpipe' }
+    $InstallDir = if ($env:BIMMUX_HOME) { $env:BIMMUX_HOME } else { Join-Path $env:LOCALAPPDATA 'bimmux' }
 }
 $BinDir = Join-Path $InstallDir 'bin'
 $AppDir = Join-Path $InstallDir 'app'
 $VenvDir = Join-Path $InstallDir 'venv'
 
-Write-Host '=== {arch++} bimpipe uninstaller ===' -ForegroundColor Cyan
+Write-Host '=== {arch++} bimmux uninstaller ===' -ForegroundColor Cyan
 
 # 1. Remove User PATH entry
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
@@ -29,13 +29,13 @@ if ($userPath) {
 
 # 2. Remove Revit add-ins
 foreach ($entry in @(
-    @{ Year = '2024'; File = 'Bimpipe.R24.addin' },
-    @{ Year = '2025'; File = 'Bimpipe.R25.addin' },
-    @{ Year = '2026'; File = 'Bimpipe.R26.addin' }
+    @{ Year = '2024'; File = 'Bimmux.R24.addin' },
+    @{ Year = '2025'; File = 'Bimmux.R25.addin' },
+    @{ Year = '2026'; File = 'Bimmux.R26.addin' }
 )) {
     $addins = Join-Path $env:APPDATA "Autodesk\Revit\Addins\$($entry.Year)"
     $manifest = Join-Path $addins $entry.File
-    $dllDir = Join-Path $addins 'Bimpipe'
+    $dllDir = Join-Path $addins 'Bimmux'
     if (Test-Path $manifest) { Remove-Item -Force $manifest -ErrorAction SilentlyContinue; Write-Host "Removed $manifest" }
     if (Test-Path $dllDir)   { Remove-Item -Recurse -Force $dllDir -ErrorAction SilentlyContinue; Write-Host "Removed $dllDir" }
 }
@@ -45,15 +45,15 @@ $suRoot = Join-Path $env:APPDATA 'SketchUp'
 if (Test-Path $suRoot) {
     Get-ChildItem -Path $suRoot -Directory -Filter 'SketchUp *' -ErrorAction SilentlyContinue | ForEach-Object {
         $plugins = Join-Path $_.FullName 'SketchUp\Plugins'
-        $loader = Join-Path $plugins 'bimpipe_bridge.rb'
-        $dir = Join-Path $plugins 'bimpipe_bridge'
+        $loader = Join-Path $plugins 'bimmux_bridge.rb'
+        $dir = Join-Path $plugins 'bimmux_bridge'
         if (Test-Path $loader) { Remove-Item -Force $loader -ErrorAction SilentlyContinue; Write-Host "Removed $loader" }
         if (Test-Path $dir)    { Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue; Write-Host "Removed $dir" }
     }
 }
 
 # 4. Remove Agent Skill
-$skillDir = Join-Path $env:USERPROFILE '.agents\skills\bimpipe'
+$skillDir = Join-Path $env:USERPROFILE '.agents\skills\bimmux'
 if (Test-Path $skillDir) { Remove-Item -Recurse -Force $skillDir -ErrorAction SilentlyContinue; Write-Host "Removed $skillDir" }
 
 # 5. Remove installed app/bin/venv (keep logs/guards unless -PurgeData)
@@ -65,4 +65,4 @@ if ($PurgeData -and (Test-Path $InstallDir)) {
     Write-Host "Purged $InstallDir (including logs & guards)"
 }
 
-Write-Host 'bimpipe uninstalled.' -ForegroundColor Green
+Write-Host 'bimmux uninstalled.' -ForegroundColor Green

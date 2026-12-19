@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bimpipe-inspect: VLM-optimized 6-view Set-of-Mark (SoM) 3D inspection sheet + visual diff ('eyes' for AI agents).
+"""bimmux-inspect: VLM-optimized 6-view Set-of-Mark (SoM) 3D inspection sheet + visual diff ('eyes' for AI agents).
 
 Generates a single canonical 2x3 architectural inspection PNG + numbered SoM legend rail ([1]..[N] -> sync_key):
   [V1] Plan (Top XY)          [V2] South Elevation (XZ)     [V3] East Elevation (YZ)
@@ -92,7 +92,7 @@ def extract_primitives(doc: dict[str, Any]) -> tuple[list[dict[str, Any]], list[
         sk = el.get("sync_key", "")
         el_defects: list[dict[str, Any]] = []
         for ann in el.get("annotations") or []:
-            if ann.get("filter") == "bimpipe-audit" or ann.get("domain") == "clash":
+            if ann.get("filter") == "bimmux-audit" or ann.get("domain") == "clash":
                 vis = ann.get("visualization") or {}
                 loc = vis.get("location")
                 d_item = {
@@ -551,7 +551,7 @@ def draw_som_legend(ax: Any, items: list[dict[str, Any]], deleted_items: list[di
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        prog="bimpipe-inspect",
+        prog="bimmux-inspect",
         description="Generate VLM-optimized 6-view Set-of-Mark 3D inspection PNG & manifest from Scene/BIM IR v0.1.",
     )
     parser.add_argument("input", nargs="?", default="-", help="Input Scene/BIM IR JSON file or '-' for stdin")
@@ -630,10 +630,10 @@ def main() -> int:
     fig = plt.figure(figsize=(18, 10.5), facecolor=PAL["bg"])
     gs = gridspec.GridSpec(2, 4, figure=fig, width_ratios=[1.0, 1.0, 1.0, 0.92], left=0.04, right=0.985, top=0.89, bottom=0.06, wspace=0.22, hspace=0.30)
 
-    src_label = args.title or (doc.get("source") or {}).get("id") or "bimpipe scene"
+    src_label = args.title or (doc.get("source") or {}).get("id") or "bimmux scene"
     fail_cnt = sum(1 for d in defects if d["status"] == "fail")
     warn_cnt = sum(1 for d in defects if d["status"] == "warn")
-    fig.text(0.04, 0.952, f"{{arch++}}  /  bimpipe-inspect (6-view Set-of-Mark)", fontsize=11.5, fontweight="bold", color=PAL["ink"])
+    fig.text(0.04, 0.952, f"{{arch++}}  /  bimmux-inspect (6-view Set-of-Mark)", fontsize=11.5, fontweight="bold", color=PAL["ink"])
     fig.text(0.04, 0.926, f"Source: {src_label}   ·   Elements: {len(items)}   ·   Diff mode: {'ON' if has_diff else 'OFF'}", fontsize=8.0, color=PAL["muted"])
     fig.text(0.985, 0.940, f"AUDIT: {fail_cnt} FAIL / {warn_cnt} WARN   |   DELETED: {len(deleted_items)}", fontsize=8.5, fontweight="bold", color=PAL["fail"] if fail_cnt else (PAL["warn"] if warn_cnt else PAL["added"]), ha="right", family="monospace")
     fig.add_artist(plt.Line2D([0.04, 0.985], [0.912, 0.912], color=PAL["rule"], linewidth=0.9))
@@ -714,7 +714,7 @@ def main() -> int:
         mp.parent.mkdir(parents=True, exist_ok=True)
         mp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    print(f"[bimpipe-inspect] wrote 6-view SoM sheet ({len(items)} marks, {len(defects)} defects) -> {out_path}", file=sys.stderr)
+    print(f"[bimmux-inspect] wrote 6-view SoM sheet ({len(items)} marks, {len(defects)} defects) -> {out_path}", file=sys.stderr)
 
     if args.passthrough:
         sys.stdout.reconfigure(encoding="utf-8")

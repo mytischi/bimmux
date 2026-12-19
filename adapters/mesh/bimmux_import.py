@@ -1,8 +1,8 @@
-"""bimpipe-import: Universal OBJ / STL / GLB / glTF / IFC -> Scene/BIM IR v0.1 UNIX producer.
+"""bimmux-import: Universal OBJ / STL / GLB / glTF / IFC -> Scene/BIM IR v0.1 UNIX producer.
 
 Subcommands:
-  bimpipe-import read <file.{obj,stl,glb,gltf,ifc}> [options]   -> Scene/BIM IR v0.1 on stdout (or --out)
-  bimpipe-import inspect <file.{obj,stl,glb,gltf,ifc}>          -> Compact JSON metadata/bbox/class summary
+  bimmux-import read <file.{obj,stl,glb,gltf,ifc}> [options]   -> Scene/BIM IR v0.1 on stdout (or --out)
+  bimmux-import inspect <file.{obj,stl,glb,gltf,ifc}>          -> Compact JSON metadata/bbox/class summary
 
 Zero external dependencies for OBJ, STL (binary & ASCII), and glTF 2.0 / GLB.
 Uses `ifcopenshell` for semantic + tessellated IFC2x3 / IFC4 import.
@@ -1871,7 +1871,7 @@ def _ifc_try_beam_semantic(
             if abs(bh - h_mid) > tol_trans or abs(bv - v_mid) > tol_trans:
                 return None
 
-        # Place beam curve at top-center (matches Revit Z Justification = Top and bimpipe clash)
+        # Place beam curve at top-center (matches Revit Z Justification = Top and bimmux clash)
         start_pt = _v3_add(_v3_add(_v3_scale(u_ax, t_min), _v3_scale(v_h, h_mid)), _v3_scale(v_v, v_max))
         end_pt = _v3_add(_v3_add(_v3_scale(u_ax, t_max), _v3_scale(v_h, h_mid)), _v3_scale(v_v, v_max))
         width_mm = w_mm
@@ -1936,7 +1936,7 @@ def parse_ifc(
     except Exception:
         angle_to_rad = 1.0
 
-    resolved_blobs_dir = blobs_dir if blobs_dir is not None else (path.parent / ".bimpipe" / "blobs")
+    resolved_blobs_dir = blobs_dir if blobs_dir is not None else (path.parent / ".bimmux" / "blobs")
 
     elements: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
@@ -2157,7 +2157,7 @@ def _build_ir_from_file(
     blobs_dir = (
         Path(args.blobs_dir).resolve()
         if getattr(args, "blobs_dir", None)
-        else (path.parent / ".bimpipe" / "blobs")
+        else (path.parent / ".bimmux" / "blobs")
     )
     inline_face_limit = int(getattr(args, "inline_mesh_faces", 2000))
     mesh_stats = _new_mesh_stats()
@@ -2246,7 +2246,7 @@ def _build_ir_from_file(
         "coord_system": {"origin": "project_base"},
         "source": {
             "id": source_id,
-            "tool": f"bimpipe-import ({ext.lstrip('.')})",
+            "tool": f"bimmux-import ({ext.lstrip('.')})",
             "file": str(path),
             "generated_at": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         },
@@ -2352,7 +2352,7 @@ def _add_common_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--blobs-dir",
         default=None,
-        help="Directory for out-of-band .obj mesh blobs (default: <input_dir>/.bimpipe/blobs)",
+        help="Directory for out-of-band .obj mesh blobs (default: <input_dir>/.bimmux/blobs)",
     )
     p.add_argument(
         "--inline-mesh-faces",
@@ -2364,7 +2364,7 @@ def _add_common_flags(p: argparse.ArgumentParser) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        prog="bimpipe-import",
+        prog="bimmux-import",
         description="Universal OBJ / STL / GLB / glTF / IFC -> Scene/BIM IR v0.1 producer.",
     )
     sub = ap.add_subparsers(dest="cmd", required=True)

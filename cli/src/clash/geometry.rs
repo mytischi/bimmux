@@ -1086,7 +1086,7 @@ pub(crate) fn non_neg_f64(val: Option<&Value>) -> Option<f64> {
         .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
-/// Extract wall/slab/column/beam dimension hints from a `bimpipe pull --catalog` JSON value.
+/// Extract wall/slab/column/beam dimension hints from a `bimmux pull --catalog` JSON value.
 pub fn parse_catalog_dimensions(doc: &Value) -> DimensionHints {
     let root = doc.get("result").filter(|v| v.is_object()).unwrap_or(doc);
     let mut hints = DimensionHints::default();
@@ -1227,13 +1227,13 @@ pub fn parse_catalog_dimensions(doc: &Value) -> DimensionHints {
     hints
 }
 
-/// Load a `bimpipe pull --catalog` JSON file (or custom catalog JSON) into `DimensionHints`.
+/// Load a `bimmux pull --catalog` JSON file (or custom catalog JSON) into `DimensionHints`.
 pub fn load_catalog_dimensions(path: &Path) -> Result<DimensionHints, CliError> {
     let raw = fs::read_to_string(path).map_err(|e| {
         CliError::validation(
             "CLASH_CATALOG_READ_ERROR",
             format!("Failed reading catalog file '{}': {}", path.display(), e),
-            "Check that --catalog points to a valid JSON file produced by 'bimpipe pull --catalog'.",
+            "Check that --catalog points to a valid JSON file produced by 'bimmux pull --catalog'.",
             None,
         )
     })?;
@@ -1241,7 +1241,7 @@ pub fn load_catalog_dimensions(path: &Path) -> Result<DimensionHints, CliError> 
         CliError::validation(
             "CLASH_CATALOG_PARSE_ERROR",
             format!("Invalid catalog JSON '{}': {}", path.display(), e),
-            "Ensure --catalog is valid UTF-8 JSON (from 'bimpipe pull --catalog --out catalog.json').",
+            "Ensure --catalog is valid UTF-8 JSON (from 'bimmux pull --catalog --out catalog.json').",
             None,
         )
     })?;

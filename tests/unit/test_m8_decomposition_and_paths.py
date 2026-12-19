@@ -22,10 +22,10 @@ for _rel in ("adapters/rhino", "adapters/blender", "adapters/sketchup", "filters
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import bimpipe_audit  # noqa: E402
-import bimpipe_blender  # noqa: E402
-import bimpipe_rhino  # noqa: E402
-import bimpipe_ui  # noqa: E402
+import bimmux_audit  # noqa: E402
+import bimmux_blender  # noqa: E402
+import bimmux_rhino  # noqa: E402
+import bimmux_ui  # noqa: E402
 import skp_capi  # noqa: E402
 
 
@@ -203,7 +203,7 @@ def test_rhino_adapter_submodules_and_lean_entrypoint() -> None:
     assert callable(live_bridge.cmd_live)
     assert callable(live_bridge.resolve_live_transport)
 
-    # Backwards-compatible symbols remain re-exported from bimpipe_rhino
+    # Backwards-compatible symbols remain re-exported from bimmux_rhino
     for sym in (
         "UNIT_TO_MM",
         "LAYER_COLORS",
@@ -225,17 +225,17 @@ def test_rhino_adapter_submodules_and_lean_entrypoint() -> None:
         "build_parser",
         "main",
     ):
-        assert hasattr(bimpipe_rhino, sym), f"Missing re-export bimpipe_rhino.{sym}"
+        assert hasattr(bimmux_rhino, sym), f"Missing re-export bimmux_rhino.{sym}"
 
-    assert bimpipe_rhino.find_rhinocode_exe is paths.find_rhinocode_exe
-    assert bimpipe_rhino.cmd_read is ir_export.cmd_read
-    assert bimpipe_rhino.cmd_write is ir_import.cmd_write
-    assert bimpipe_rhino.cmd_live is live_bridge.cmd_live
-    assert "BIMPIPE::MEP" in rhino_adapter.LAYER_COLORS
+    assert bimmux_rhino.find_rhinocode_exe is paths.find_rhinocode_exe
+    assert bimmux_rhino.cmd_read is ir_export.cmd_read
+    assert bimmux_rhino.cmd_write is ir_import.cmd_write
+    assert bimmux_rhino.cmd_live is live_bridge.cmd_live
+    assert "BIMMUX::MEP" in rhino_adapter.LAYER_COLORS
 
     # Entrypoint stays lean (~150-250 LOC)
-    entry_lines = (REPO_ROOT / "adapters" / "rhino" / "bimpipe_rhino.py").read_text(encoding="utf-8").splitlines()
-    assert len(entry_lines) <= 250, f"bimpipe_rhino.py should be <= 250 LOC, got {len(entry_lines)}"
+    entry_lines = (REPO_ROOT / "adapters" / "rhino" / "bimmux_rhino.py").read_text(encoding="utf-8").splitlines()
+    assert len(entry_lines) <= 250, f"bimmux_rhino.py should be <= 250 LOC, got {len(entry_lines)}"
 
 
 def test_rhino_3dm_mep_v02_export_to_mep_layer_and_roundtrip(tmp_path: Path) -> None:
@@ -253,25 +253,25 @@ def test_rhino_3dm_mep_v02_export_to_mep_layer_and_roundtrip(tmp_path: Path) -> 
     out_3dm = tmp_path / "mep_out.3dm"
     out_json = tmp_path / "mep_rt.ir.json"
 
-    rc_w = bimpipe_rhino.cmd_write(argparse.Namespace(out=str(out_3dm), input=str(in_json), no_analysis=True))
+    rc_w = bimmux_rhino.cmd_write(argparse.Namespace(out=str(out_3dm), input=str(in_json), no_analysis=True))
     assert rc_w == 0
     assert out_3dm.is_file()
 
-    # Inspect .3dm directly: all 5 MEP objects are placed on BIMPIPE::MEP
+    # Inspect .3dm directly: all 5 MEP objects are placed on BIMMUX::MEP
     model = rhino3dm.File3dm.Read(str(out_3dm))
     assert model is not None
     layer_by_idx = {lyr.Index: lyr.FullPath for lyr in model.Layers}
-    mep_objs = [obj for obj in model.Objects if layer_by_idx.get(obj.Attributes.LayerIndex) == "BIMPIPE::MEP"]
+    mep_objs = [obj for obj in model.Objects if layer_by_idx.get(obj.Attributes.LayerIndex) == "BIMMUX::MEP"]
     assert len(mep_objs) == 5
 
     # Curves for pipe/duct/cable_tray/conduit and Mesh box for mep_equipment
-    mep_by_kind = {obj.Attributes.GetUserString("bimpipe_kind"): obj.Geometry for obj in mep_objs}
+    mep_by_kind = {obj.Attributes.GetUserString("bimmux_kind"): obj.Geometry for obj in mep_objs}
     for lin_kind in ("pipe", "duct", "cable_tray", "conduit"):
         assert isinstance(mep_by_kind[lin_kind], rhino3dm.Curve)
     assert isinstance(mep_by_kind["mep_equipment"], rhino3dm.Mesh)
 
     # Read back into IR v0.2 and validate against scene-ir.v0.2.json
-    rc_r = bimpipe_rhino.cmd_read(
+    rc_r = bimmux_rhino.cmd_read(
         argparse.Namespace(
             file=str(out_3dm),
             map=None,
@@ -302,11 +302,11 @@ def test_rhino_paths_env_registry_which_and_fallback(tmp_path: Path, monkeypatch
     from rhino_adapter import paths as rhino_paths
 
     # Clear env overrides & isolate ProgramFiles
-    for var in ("BIMPIPE_RHINO_EXE", "BIMPIPE_RHINOCODE_EXE", "RHINOCODE_EXE", "ProgramFiles", "ProgramW6432"):
+    for var in ("BIMMUX_RHINO_EXE", "BIMMUX_RHINOCODE_EXE", "RHINOCODE_EXE", "ProgramFiles", "ProgramW6432"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(shutil, "which", lambda _name: None)
 
-    # 1. Env override precedence (BIMPIPE_RHINOCODE_EXE & RHINOCODE_EXE & BIMPIPE_RHINO_EXE)
+    # 1. Env override precedence (BIMMUX_RHINOCODE_EXE & RHINOCODE_EXE & BIMMUX_RHINO_EXE)
     env_dir = tmp_path / "env_rhino"
     env_dir.mkdir()
     env_rc = env_dir / "rhinocode.exe"
@@ -320,10 +320,10 @@ def test_rhino_paths_env_registry_which_and_fallback(tmp_path: Path, monkeypatch
     assert rhino_paths.find_rhino_exe() == env_rh
 
     monkeypatch.delenv("RHINOCODE_EXE")
-    monkeypatch.setenv("BIMPIPE_RHINO_EXE", str(env_rh))
+    monkeypatch.setenv("BIMMUX_RHINO_EXE", str(env_rh))
     assert rhino_paths.find_rhino_exe() == env_rh
     assert rhino_paths.find_rhinocode_exe() == env_rc
-    monkeypatch.delenv("BIMPIPE_RHINO_EXE")
+    monkeypatch.delenv("BIMMUX_RHINO_EXE")
 
     # 2. Mocked Windows Registry (prefers Rhino 9.0 over 8.0, handles InstallPath + Path + App Paths)
     r8_sys = tmp_path / "reg" / "Rhino 8" / "System"
@@ -381,21 +381,21 @@ def test_rhino_paths_env_registry_which_and_fallback(tmp_path: Path, monkeypatch
 
 
 def test_blender_paths_env_registry_and_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    for var in ("BIMPIPE_BLENDER_EXE", "BLENDER_EXE", "ProgramFiles", "ProgramW6432", "LOCALAPPDATA", "LocalAppData"):
+    for var in ("BIMMUX_BLENDER_EXE", "BLENDER_EXE", "ProgramFiles", "ProgramW6432", "LOCALAPPDATA", "LocalAppData"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(shutil, "which", lambda _name: None)
-    monkeypatch.setattr(bimpipe_blender, "winreg", None)
+    monkeypatch.setattr(bimmux_blender, "winreg", None)
 
-    # 1. Env var override (BIMPIPE_BLENDER_EXE and BLENDER_EXE)
+    # 1. Env var override (BIMMUX_BLENDER_EXE and BLENDER_EXE)
     env_b = tmp_path / "env_blender" / "blender.exe"
     env_b.parent.mkdir()
     env_b.write_bytes(b"")
-    monkeypatch.setenv("BIMPIPE_BLENDER_EXE", str(env_b))
-    assert bimpipe_blender.find_blender_exe() == env_b
-    monkeypatch.delenv("BIMPIPE_BLENDER_EXE")
+    monkeypatch.setenv("BIMMUX_BLENDER_EXE", str(env_b))
+    assert bimmux_blender.find_blender_exe() == env_b
+    monkeypatch.delenv("BIMMUX_BLENDER_EXE")
 
     monkeypatch.setenv("BLENDER_EXE", str(env_b))
-    assert bimpipe_blender.find_blender_exe() == env_b
+    assert bimmux_blender.find_blender_exe() == env_b
     monkeypatch.delenv("BLENDER_EXE")
 
     # 2. Mocked Registry: BlenderFoundation + Uninstall + App Paths
@@ -420,28 +420,28 @@ def test_blender_paths_env_registry_and_fallback(tmp_path: Path, monkeypatch: py
             },
         }
     )
-    monkeypatch.setattr(bimpipe_blender, "winreg", fake_reg)
+    monkeypatch.setattr(bimmux_blender, "winreg", fake_reg)
     # Newest version (5.0) is preferred over 4.2
-    assert bimpipe_blender.find_blender_exe() == b50
-    discovered = bimpipe_blender.discover_blenders()
+    assert bimmux_blender.find_blender_exe() == b50
+    discovered = bimmux_blender.discover_blenders()
     assert discovered == [b50, b42]
 
     # 3. Dynamic %ProgramFiles% / %LocalAppData% fallback when winreg=None
-    monkeypatch.setattr(bimpipe_blender, "winreg", None)
+    monkeypatch.setattr(bimmux_blender, "winreg", None)
     la_root = tmp_path / "LocalApp"
     la_b = la_root / "Programs" / "Blender Foundation" / "Blender 4.3" / "blender.exe"
     la_b.parent.mkdir(parents=True)
     la_b.write_bytes(b"")
     monkeypatch.setenv("LOCALAPPDATA", str(la_root))
-    assert bimpipe_blender.find_blender_exe() == la_b
+    assert bimmux_blender.find_blender_exe() == la_b
 
 
 def test_sketchup_paths_env_registry_and_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    for var in ("BIMPIPE_SKETCHUP_API_DLL", "BIMPIPE_SKETCHUP_EXE", "ProgramFiles", "ProgramW6432"):
+    for var in ("BIMMUX_SKETCHUP_API_DLL", "BIMMUX_SKETCHUP_EXE", "ProgramFiles", "ProgramW6432"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(skp_capi, "winreg", None)
 
-    # 1. Env var overrides (BIMPIPE_SKETCHUP_API_DLL & BIMPIPE_SKETCHUP_EXE)
+    # 1. Env var overrides (BIMMUX_SKETCHUP_API_DLL & BIMMUX_SKETCHUP_EXE)
     env_su = tmp_path / "env_su"
     env_su.mkdir()
     env_dll = env_su / "SketchUpAPI.dll"
@@ -449,15 +449,15 @@ def test_sketchup_paths_env_registry_and_fallback(tmp_path: Path, monkeypatch: p
     env_dll.write_bytes(b"")
     env_exe.write_bytes(b"")
 
-    monkeypatch.setenv("BIMPIPE_SKETCHUP_API_DLL", str(env_dll))
-    monkeypatch.setenv("BIMPIPE_SKETCHUP_EXE", str(env_exe))
+    monkeypatch.setenv("BIMMUX_SKETCHUP_API_DLL", str(env_dll))
+    monkeypatch.setenv("BIMMUX_SKETCHUP_EXE", str(env_exe))
     assert skp_capi.resolve_sdk_dll() == env_dll
     installs = skp_capi.discover_sketchup_installs()
     assert installs[0]["sdk_dll"] == str(env_dll)
     assert installs[0]["exe"] == str(env_exe)
 
-    monkeypatch.delenv("BIMPIPE_SKETCHUP_API_DLL")
-    monkeypatch.delenv("BIMPIPE_SKETCHUP_EXE")
+    monkeypatch.delenv("BIMMUX_SKETCHUP_API_DLL")
+    monkeypatch.delenv("BIMMUX_SKETCHUP_EXE")
 
     # 2. Mocked Registry: HKLM\SOFTWARE\SketchUp, HKLM\SOFTWARE\Trimble, Uninstall
     su24_dir = tmp_path / "reg_su" / "SketchUp 2024" / "SketchUp"
@@ -531,18 +531,18 @@ def test_geometry_defaults_single_source_of_truth() -> None:
         "large_coord_max_m",
     ]
     for k in numeric_keys:
-        assert bimpipe_audit.GEOMETRY_DEFAULTS[k] == canonical[k], f"audit mismatch on {k}"
-        assert bimpipe_ui.GEOMETRY_DEFAULTS[k] == canonical[k], f"ui mismatch on {k}"
+        assert bimmux_audit.GEOMETRY_DEFAULTS[k] == canonical[k], f"audit mismatch on {k}"
+        assert bimmux_ui.GEOMETRY_DEFAULTS[k] == canonical[k], f"ui mismatch on {k}"
         assert rhino_geom.GEOMETRY_DEFAULTS[k] == canonical[k], f"rhino mismatch on {k}"
 
-    assert bimpipe_audit.MAX_ORIGIN_DISTANCE_M == canonical["large_coord_max_m"]
-    assert bimpipe_audit.MIN_SEGMENT_LENGTH_M == pytest.approx(canonical["short_segment_min_mm"] / 1000.0)
-    assert bimpipe_audit.LOOP_CLOSURE_MAX_GAP_M == pytest.approx(canonical["loop_closure_max_gap_mm"] / 1000.0)
-    assert bimpipe_audit.WALL_THICKNESS_M == pytest.approx(canonical["wall_thickness_mm"] / 1000.0)
-    assert bimpipe_audit.FLOOR_THICKNESS_M == pytest.approx(canonical["floor_thickness_mm"] / 1000.0)
-    assert bimpipe_audit.COLUMN_WIDTH_M == pytest.approx(canonical["column_width_mm"] / 1000.0)
-    assert bimpipe_audit.BEAM_WIDTH_M == pytest.approx(canonical["beam_width_mm"] / 1000.0)
-    assert bimpipe_audit.BEAM_HEIGHT_M == pytest.approx(canonical["beam_height_mm"] / 1000.0)
+    assert bimmux_audit.MAX_ORIGIN_DISTANCE_M == canonical["large_coord_max_m"]
+    assert bimmux_audit.MIN_SEGMENT_LENGTH_M == pytest.approx(canonical["short_segment_min_mm"] / 1000.0)
+    assert bimmux_audit.LOOP_CLOSURE_MAX_GAP_M == pytest.approx(canonical["loop_closure_max_gap_mm"] / 1000.0)
+    assert bimmux_audit.WALL_THICKNESS_M == pytest.approx(canonical["wall_thickness_mm"] / 1000.0)
+    assert bimmux_audit.FLOOR_THICKNESS_M == pytest.approx(canonical["floor_thickness_mm"] / 1000.0)
+    assert bimmux_audit.COLUMN_WIDTH_M == pytest.approx(canonical["column_width_mm"] / 1000.0)
+    assert bimmux_audit.BEAM_WIDTH_M == pytest.approx(canonical["beam_width_mm"] / 1000.0)
+    assert bimmux_audit.BEAM_HEIGHT_M == pytest.approx(canonical["beam_height_mm"] / 1000.0)
 
 
 def test_ui_renders_mep_v02_elements_with_shared_defaults_and_distinct_colors() -> None:
@@ -565,7 +565,7 @@ def test_ui_renders_mep_v02_elements_with_shared_defaults_and_distinct_colors() 
         ]
     )
 
-    lite = bimpipe_ui._extract_lite_geometry(mep_doc)
+    lite = bimmux_ui._extract_lite_geometry(mep_doc)
     by_key = {it["sync_key"]: it for it in lite["items"]}
 
     mep_keys = [
@@ -586,25 +586,25 @@ def test_ui_renders_mep_v02_elements_with_shared_defaults_and_distinct_colors() 
 
     # Verify wall default thickness/height and column default width/height match geometry-defaults.json
     wall_pts = [pt for seg in by_key["arch/L1/wall/sample"]["segments"] for pt in seg]
-    assert max(p[2] for p in wall_pts) == pytest.approx(bimpipe_ui.GEOMETRY_DEFAULTS["wall_default_height_mm"])
+    assert max(p[2] for p in wall_pts) == pytest.approx(bimmux_ui.GEOMETRY_DEFAULTS["wall_default_height_mm"])
     assert max(p[1] for p in wall_pts) - min(p[1] for p in wall_pts) == pytest.approx(
-        bimpipe_ui.GEOMETRY_DEFAULTS["wall_thickness_mm"]
+        bimmux_ui.GEOMETRY_DEFAULTS["wall_thickness_mm"]
     )
 
     col_pts = [pt for seg in by_key["str/L1/col/sample"]["segments"] for pt in seg]
     assert max(p[0] for p in col_pts) - min(p[0] for p in col_pts) == pytest.approx(
-        bimpipe_ui.GEOMETRY_DEFAULTS["column_width_mm"]
+        bimmux_ui.GEOMETRY_DEFAULTS["column_width_mm"]
     )
-    assert max(p[2] for p in col_pts) == pytest.approx(bimpipe_ui.GEOMETRY_DEFAULTS["column_default_height_mm"])
+    assert max(p[2] for p in col_pts) == pytest.approx(bimmux_ui.GEOMETRY_DEFAULTS["column_default_height_mm"])
 
     # Also verify units="m" scales mm dimensions cleanly without blowing up bbox
-    lite_m = bimpipe_ui._extract_lite_geometry(_make_clean_mep_v02_ir("m"))
+    lite_m = bimmux_ui._extract_lite_geometry(_make_clean_mep_v02_ir("m"))
     assert lite_m["bbox"]["max"][0] < 20.0
     assert lite_m["bbox"]["max"][2] < 5.0
 
 
 # ---------------------------------------------------------------------------
-# 4. bimpipe_audit --profile bim-ready on IR v0.2 MEP scenes
+# 4. bimmux_audit --profile bim-ready on IR v0.2 MEP scenes
 # ---------------------------------------------------------------------------
 
 
@@ -615,21 +615,21 @@ def test_audit_bim_ready_passes_on_clean_mep_v02_scene_and_cli() -> None:
     assert list(validator_v02.iter_errors(doc)) == []
 
     # Standard profile
-    std_rep = bimpipe_audit.audit_scene(copy.deepcopy(doc), profile="standard")
+    std_rep = bimmux_audit.audit_scene(copy.deepcopy(doc), profile="standard")
     assert std_rep["ok"] is True
     assert std_rep["summary"]["fail"] == 0
     assert std_rep["summary"]["warn"] == 0
     assert std_rep["summary"]["scene_bbox_m"] is not None
 
     # BIM-ready profile
-    bim_rep = bimpipe_audit.audit_scene(copy.deepcopy(doc), profile="bim-ready")
+    bim_rep = bimmux_audit.audit_scene(copy.deepcopy(doc), profile="bim-ready")
     assert bim_rep["ok"] is True
     assert bim_rep["summary"]["fail"] == 0
     assert bim_rep["summary"]["warn"] == 0
     assert bim_rep["defects"] == []
 
     # CLI execution with --profile bim-ready --fail-on warn -> exit 0
-    script = REPO_ROOT / "filters" / "bimpipe_audit.py"
+    script = REPO_ROOT / "filters" / "bimmux_audit.py"
     proc = subprocess.run(
         [sys.executable, str(script), "-", "--profile", "bim-ready", "--fail-on", "warn"],
         input=json.dumps(doc),
@@ -680,7 +680,7 @@ def test_audit_bim_ready_catches_mep_short_segment_large_coords_key_and_level() 
         ]
     )
 
-    rep = bimpipe_audit.audit_scene(doc, profile="bim-ready")
+    rep = bimmux_audit.audit_scene(doc, profile="bim-ready")
     assert rep["ok"] is False
 
     short_hits = [d for d in rep["defects"] if d["code"] == "SHORT_SEGMENT"]

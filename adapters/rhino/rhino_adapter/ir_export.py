@@ -149,7 +149,7 @@ def cmd_read(args: argparse.Namespace) -> int:
     coord_system = mapping.get("coord_system") or {"origin": "project_base", "offset": [0, 0, 0], "rotation_deg": 0}
     rules: list[dict[str, Any]] = mapping.get("rules") or []
 
-    blobs_dir = Path(args.blobs_dir) if args.blobs_dir else (src_path.parent / ".bimpipe" / "blobs")
+    blobs_dir = Path(args.blobs_dir) if args.blobs_dir else (src_path.parent / ".bimmux" / "blobs")
 
     # Layer index -> (full_path, visible)
     layers_by_idx: dict[int, tuple[str, bool]] = {}
@@ -201,16 +201,16 @@ def cmd_read(args: argparse.Namespace) -> int:
         user_text = extract_user_text(attrs)
         gtype = geom_category_tag(obj.Geometry)
         rule = match_rule(rules, layer_path, attrs.Name or "", gtype, user_text)
-        kind = user_text.get("bimpipe_kind") or (rule.get("kind") if rule else None)
+        kind = user_text.get("bimmux_kind") or (rule.get("kind") if rule else None)
         if not kind and "LEVEL" in layer_path.upper():
             kind = "level"
         if kind == "level":
             bb = obj.Geometry.GetBoundingBox(True)
             z = round(bb.Min.Z * scale, 4)
-            lname = attrs.Name or user_text.get("bimpipe_level") or f"L_{int(round(z))}"
+            lname = attrs.Name or user_text.get("bimmux_level") or f"L_{int(round(z))}"
             if not any(existing[0].lower() == lname.lower() for existing in levels_catalog):
                 levels_catalog.append((lname, z))
-                sk = unique_key(user_text.get("bimpipe_sync_key") or f"level/{slugify(lname)}")
+                sk = unique_key(user_text.get("bimmux_sync_key") or f"level/{slugify(lname)}")
                 elements.append({"sync_key": sk, "kind": "level", "name": lname, "elevation": z, "layer": layer_path})
 
     # 3. Convert all remaining Rhino objects
@@ -228,30 +228,30 @@ def cmd_read(args: argparse.Namespace) -> int:
         is_closed = bool(isinstance(geom, r.Curve) and geom.IsClosed)
 
         rule = match_rule(rules, layer_path, name, gtype, user_text)
-        if rule is None and "bimpipe_kind" not in user_text:
+        if rule is None and "bimmux_kind" not in user_text:
             rule = infer_default_rule(layer_path, gtype, is_closed)
 
-        kind = (user_text.get("bimpipe_kind") or (rule.get("kind") if rule else "") or "").lower()
+        kind = (user_text.get("bimmux_kind") or (rule.get("kind") if rule else "") or "").lower()
         if not kind or kind == "level" or kind == "ignore":
             continue
 
         rule = rule or {}
-        base_sync_key = user_text.get("bimpipe_sync_key") or f"{slugify(layer_path)}/{slugify(name) if name else obj_id[:8]}"
+        base_sync_key = user_text.get("bimmux_sync_key") or f"{slugify(layer_path)}/{slugify(name) if name else obj_id[:8]}"
 
-        # Collect parameters from rule + UserText (bimpipe_param:<Name>)
+        # Collect parameters from rule + UserText (bimmux_param:<Name>)
         params: dict[str, Any] = dict(rule.get("parameters") or {})
         for uk, uv in user_text.items():
-            if uk.startswith("bimpipe_param:"):
-                params[uk[len("bimpipe_param:") :]] = uv
+            if uk.startswith("bimmux_param:"):
+                params[uk[len("bimmux_param:") :]] = uv
         if "Mark" not in params and name:
             params["Mark"] = name
 
         bb = geom.GetBoundingBox(True)
         min_z = round(bb.Min.Z * scale, 4)
-        lvl_name = user_text.get("bimpipe_level") or rule.get("level") or nearest_level_name(min_z, levels_catalog)
-        top_lvl = user_text.get("bimpipe_top_level") or rule.get("top_level")
-        type_name = user_text.get("bimpipe_type") or rule.get("type_name")
-        family_name = user_text.get("bimpipe_family") or rule.get("family_name")
+        lvl_name = user_text.get("bimmux_level") or rule.get("level") or nearest_level_name(min_z, levels_catalog)
+        top_lvl = user_text.get("bimmux_top_level") or rule.get("top_level")
+        type_name = user_text.get("bimmux_type") or rule.get("type_name")
+        family_name = user_text.get("bimmux_family") or rule.get("family_name")
 
         if kind in ("wall", "beam", "grid"):
             if not isinstance(geom, r.Curve):
@@ -266,8 +266,8 @@ def cmd_read(args: argparse.Namespace) -> int:
                     item["level"] = lvl_name
                     if top_lvl:
                         item["top_level"] = top_lvl
-                    if "bimpipe_height" in user_text:
-                        item["height"] = float(user_text["bimpipe_height"])
+                    if "bimmux_height" in user_text:
+                        item["height"] = float(user_text["bimmux_height"])
                     elif "height" in rule:
                         item["height"] = float(rule["height"])
                     if type_name:
@@ -306,14 +306,14 @@ def cmd_read(args: argparse.Namespace) -> int:
                     mep_item["name"] = name if len(segs) == 1 else f"{name}_{si}"
                 if type_name:
                     mep_item["type_name"] = type_name
-                sys_type = user_text.get("bimpipe_system_type") or rule.get("system_type")
+                sys_type = user_text.get("bimmux_system_type") or rule.get("system_type")
                 if sys_type:
                     mep_item["system_type"] = str(sys_type)
-                shape = user_text.get("bimpipe_shape") or rule.get("shape")
+                shape = user_text.get("bimmux_shape") or rule.get("shape")
                 if shape and kind == "duct":
                     mep_item["shape"] = str(shape)
                 for dim_field in ("diameter_mm", "width_mm", "height_mm", "insulation_mm"):
-                    val = _float_or_none(user_text.get(f"bimpipe_{dim_field}") or rule.get(dim_field))
+                    val = _float_or_none(user_text.get(f"bimmux_{dim_field}") or rule.get(dim_field))
                     if val is not None and val > 0:
                         mep_item[dim_field] = val
                 if params:
@@ -343,14 +343,14 @@ def cmd_read(args: argparse.Namespace) -> int:
                 eq_item["family_name"] = family_name
             if type_name:
                 eq_item["type_name"] = type_name
-            cat = user_text.get("bimpipe_category") or rule.get("category")
+            cat = user_text.get("bimmux_category") or rule.get("category")
             if cat:
                 eq_item["category"] = str(cat)
-            sys_type = user_text.get("bimpipe_system_type") or rule.get("system_type")
+            sys_type = user_text.get("bimmux_system_type") or rule.get("system_type")
             if sys_type:
                 eq_item["system_type"] = str(sys_type)
             for dim_field in ("width_mm", "depth_mm", "height_mm"):
-                val = _float_or_none(user_text.get(f"bimpipe_{dim_field}") or rule.get(dim_field))
+                val = _float_or_none(user_text.get(f"bimmux_{dim_field}") or rule.get(dim_field))
                 if val is not None and val > 0:
                     eq_item[dim_field] = val
             if params:
@@ -463,7 +463,7 @@ def cmd_read(args: argparse.Namespace) -> int:
                 "kind": "direct_shape",
                 "layer": layer_path,
                 "name": name or base_sync_key,
-                "category": user_text.get("bimpipe_category") or rule.get("category") or "OST_GenericModel",
+                "category": user_text.get("bimmux_category") or rule.get("category") or "OST_GenericModel",
             }
             if rule.get("material"):
                 ds["material"] = str(rule["material"])
@@ -501,7 +501,7 @@ def cmd_read(args: argparse.Namespace) -> int:
         "coord_system": coord_system,
         "source": {
             "id": source_id,
-            "tool": "bimpipe-rhino",
+            "tool": "bimmux-rhino",
             "file": str(src_path),
             "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         },
@@ -528,13 +528,13 @@ def cmd_init_map(args: argparse.Namespace) -> int:
     if args.from_catalog:
         catalog = json.loads(Path(args.from_catalog).read_text(encoding="utf-8"))
     else:
-        cmd = ["bimpipe"]
+        cmd = ["bimmux"]
         if args.target:
             cmd.extend(["--target", args.target])
         cmd.extend(["pull", "--catalog"])
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
         if proc.returncode != 0:
-            print(f"error: bimpipe pull --catalog failed: {proc.stderr.strip()}", file=sys.stderr)
+            print(f"error: bimmux pull --catalog failed: {proc.stderr.strip()}", file=sys.stderr)
             return proc.returncode
         catalog = json.loads(proc.stdout)
 

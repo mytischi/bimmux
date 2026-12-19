@@ -8,7 +8,7 @@ using Autodesk.Revit.DB.Mechanical;
 using Autodesk.Revit.DB.Plumbing;
 using Autodesk.Revit.DB.Structure;
 
-namespace Bimpipe.RevitDaemon
+namespace Bimmux.RevitDaemon
 {
     /// <summary>
     /// Pure-managed MEP connector endpoint snapshot in millimeters for headless topological matching.
@@ -1038,7 +1038,7 @@ namespace Bimpipe.RevitDaemon
             {
                 double lenMm = Math.Round(lenFt * MmPerFoot, 3);
                 double minMm = Math.Round(shortCurveTol * MmPerFoot, 3);
-                throw new BimpipeException(
+                throw new BimmuxException(
                     "SHORT_CURVE",
                     $"MEP curve length ({lenMm} mm) is below Revit short-curve tolerance ({minMm} mm).",
                     hint: $"Remove or extend MEP curve segments shorter than {Math.Ceiling(minMm + 0.5)} mm.",

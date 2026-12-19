@@ -1,15 +1,15 @@
-"""bimpipe-ui: Zero-dependency Ephemeral Micro-UI generator replacing Grasshopper manual sliders.
+"""bimmux-ui: Zero-dependency Ephemeral Micro-UI generator replacing Grasshopper manual sliders.
 
 Usage:
-  bimpipe-ui --schema params.schema.json `
+  bimmux-ui --schema params.schema.json `
     --cmd "python gen.py --params {params_file}" `
-    --revit-target 2024 --doc bimpipe_e2e_test `
+    --revit-target 2024 --doc bimmux_e2e_test `
     --apply-args "--fallback-types --prune" `
     --out params.saved.json
 
 Launches a local {arch++} monochrome web UI with real-time sliders, embedded interactive WebGL 3D
-viewport (with wireframe fallback + standalone HTML export), live bimpipe-audit checks, dry-run
-`bimpipe plan`, idempotent `bimpipe apply`, native Revit 3D `bimpipe capture`, and Git-ready
+viewport (with wireframe fallback + standalone HTML export), live bimmux-audit checks, dry-run
+`bimmux plan`, idempotent `bimmux apply`, native Revit 3D `bimmux capture`, and Git-ready
 `params.json` persistence.
 """
 
@@ -450,7 +450,7 @@ class MicroUiContext:
 
     def _run_producer(self, params: dict[str, Any]) -> tuple[dict[str, Any], float]:
         t0 = time.perf_counter()
-        with tempfile.TemporaryDirectory(prefix="bimpipe_ui_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="bimmux_ui_") as tmp:
             pfile = Path(tmp) / "params.json"
             pfile.write_text(json.dumps(params, ensure_ascii=False, indent=2), encoding="utf-8")
             argv = self._render_producer_argv(params, pfile)
@@ -470,10 +470,10 @@ class MicroUiContext:
             return ir_doc, ms
 
     def _run_audit(self, ir_doc: dict[str, Any]) -> dict[str, Any] | None:
-        exe = shutil.which("bimpipe-audit")
+        exe = shutil.which("bimmux-audit")
         if not exe:
             return None
-        with tempfile.TemporaryDirectory(prefix="bimpipe_ui_aud_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="bimmux_ui_aud_") as tmp:
             rep = Path(tmp) / "audit.json"
             proc = subprocess.run(
                 [exe, "-", "--report", str(rep)],
@@ -527,7 +527,7 @@ class MicroUiContext:
             scene = self.last_viewer_scene
         return viewer_engine.render_viewer_html(
             scene,
-            title=self.schema.get("title") or "bimpipe 3D Preview",
+            title=self.schema.get("title") or "bimmux 3D Preview",
             embedded_mode=False,
         )
 
@@ -553,8 +553,8 @@ class MicroUiContext:
             self.last_viewer_scene = self._build_viewer_scene(ir_doc)
             self.last_sync_keys = [el["sync_key"] for el in ir_doc.get("elements") or [] if el.get("sync_key")]
 
-            bimpipe_exe = shutil.which("bimpipe") or "bimpipe"
-            cmd = [bimpipe_exe, "--json"]
+            bimmux_exe = shutil.which("bimmux") or "bimmux"
+            cmd = [bimmux_exe, "--json"]
             if self.revit_target:
                 cmd.extend(["--target", self.revit_target])
             if self.doc:
@@ -582,10 +582,10 @@ class MicroUiContext:
 
     def capture_revit(self, view: str = "iso3d", width: int = 1200) -> dict[str, Any]:
         with self._lock:
-            bimpipe_exe = shutil.which("bimpipe") or "bimpipe"
-            with tempfile.TemporaryDirectory(prefix="bimpipe_ui_cap_") as tmp:
+            bimmux_exe = shutil.which("bimmux") or "bimmux"
+            with tempfile.TemporaryDirectory(prefix="bimmux_ui_cap_") as tmp:
                 png_path = Path(tmp) / "capture.png"
-                cmd = [bimpipe_exe, "--json"]
+                cmd = [bimmux_exe, "--json"]
                 if self.revit_target:
                     cmd.extend(["--target", self.revit_target])
                 if self.doc:
@@ -621,7 +621,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>bimpipe — Ephemeral Micro-UI</title>
+<title>bimmux — Ephemeral Micro-UI</title>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet" />
@@ -714,7 +714,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
       <path d="M35 32 H45 M40 27 V37" />
       <path d="M48 14 H52 V28 L56 32 L52 36 V50 H48" />
     </svg>
-    bimpipe <span>/ ephemeral micro-ui</span>
+    bimmux <span>/ ephemeral micro-ui</span>
   </div>
   <div class="header-meta">
     <span class="pill" id="meta-target">target: —</span>
@@ -768,7 +768,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
             <button class="btn head-link active" id="tab-webgl">3D WebGL</button>
             <button class="btn head-link" id="tab-wire">Wireframe</button>
             <a class="btn head-link" id="open-3d-btn" href="/viewer" target="_blank" rel="noopener">Open 3D</a>
-            <a class="btn head-link" id="export-html-btn" href="/viewer/download" download="bimpipe-preview.html">Export HTML</a>
+            <a class="btn head-link" id="export-html-btn" href="/viewer/download" download="bimmux-preview.html">Export HTML</a>
           </div>
         </div>
         <iframe id="webgl-frame" src="/viewer?embedded=1" style="width:100%; height:440px; border:0; display:block; background:var(--bg);"></iframe>
@@ -812,9 +812,9 @@ function postToViewer(msg) {
 }
 
 function syncViewerFrame() {
-  postToViewer({ type: "bimpipe:theme", theme: currentTheme() });
+  postToViewer({ type: "bimmux:theme", theme: currentTheme() });
   if (STATE.viewerScene) {
-    postToViewer({ type: "bimpipe:scene", payload: STATE.viewerScene });
+    postToViewer({ type: "bimmux:scene", payload: STATE.viewerScene });
   }
 }
 
@@ -931,7 +931,7 @@ async function refreshPreview() {
     STATE.geom = res.geometry_lite;
     if (res.viewer_scene) {
       STATE.viewerScene = res.viewer_scene;
-      postToViewer({ type: "bimpipe:scene", payload: res.viewer_scene });
+      postToViewer({ type: "bimmux:scene", payload: res.viewer_scene });
     }
     redrawAll();
     const s = res.summary;
@@ -1012,7 +1012,7 @@ async function init() {
   const st = await api("/api/state");
   STATE.schema = st.schema || {};
   STATE.params = st.params || {};
-  document.getElementById("ui-title").textContent = STATE.schema.title || "bimpipe Micro-UI";
+  document.getElementById("ui-title").textContent = STATE.schema.title || "bimmux Micro-UI";
   document.getElementById("ui-desc").textContent = STATE.schema.description || "";
   document.getElementById("meta-target").textContent = "target: " + (st.revit_target || "auto");
   document.getElementById("meta-doc").textContent = "doc: " + (st.doc || "any");
@@ -1044,7 +1044,7 @@ document.getElementById("theme-btn").addEventListener("click", () => {
   document.documentElement.classList.toggle("dark", !isLight);
   const lbl = document.getElementById("theme-label");
   if (lbl) lbl.textContent = isLight ? "dark" : "light";
-  postToViewer({ type: "bimpipe:theme", theme: isLight ? "light" : "dark" });
+  postToViewer({ type: "bimmux:theme", theme: isLight ? "light" : "dark" });
   redrawAll();
 });
 document.getElementById("tab-plan").addEventListener("click", () => {
@@ -1061,7 +1061,7 @@ document.getElementById("tab-revit").addEventListener("click", () => {
   document.getElementById("tab-revit").classList.add("active");
 });
 document.getElementById("plan-btn").addEventListener("click", async (e) => {
-  e.target.disabled = true; setConsole("Running bimpipe plan...");
+  e.target.disabled = true; setConsole("Running bimmux plan...");
   const r = await api("/api/plan", { params: STATE.params });
   setConsole(JSON.stringify(r, null, 2)); e.target.disabled = false;
 });
@@ -1154,13 +1154,13 @@ def make_handler(ctx: MicroUiContext) -> type[BaseHTTPRequestHandler]:
                     scene,
                     api_url="/api/viewer-scene",
                     embedded_mode=embedded,
-                    title=ctx.schema.get("title") or "bimpipe 3D Viewer",
+                    title=ctx.schema.get("title") or "bimmux 3D Viewer",
                 )
                 self._send_html(html)
             elif path == "/viewer/download":
                 try:
                     html = ctx.build_standalone_viewer_html()
-                    self._send_html(html, download_name="bimpipe-preview.html")
+                    self._send_html(html, download_name="bimmux-preview.html")
                 except Exception as ex:
                     self._send_json({"ok": False, "error": {"code": "VIEWER_EXPORT_ERROR", "message": str(ex)}}, status=500)
             elif path == "/api/viewer-scene":
@@ -1220,18 +1220,18 @@ def make_handler(ctx: MicroUiContext) -> type[BaseHTTPRequestHandler]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        prog="bimpipe-ui",
-        description="Ephemeral local slider Micro-UI for bimpipe parametric scripts (replaces Grasshopper sliders).",
+        prog="bimmux-ui",
+        description="Ephemeral local slider Micro-UI for bimmux parametric scripts (replaces Grasshopper sliders).",
     )
     ap.add_argument("--schema", required=True, help="Path to parameter schema JSON")
     ap.add_argument("--cmd", required=True, help="Producer shell command (supports {params_file} and {param_key} tokens)")
     ap.add_argument("--revit-target", default=None, help="Optional Revit target year/pid for Plan/Apply/Capture")
     ap.add_argument("--doc", default=None, help="Optional --doc guard pattern for Revit safety")
-    ap.add_argument("--apply-args", default="--fallback-types --prune", help="Extra flags passed to bimpipe plan/apply")
+    ap.add_argument("--apply-args", default="--fallback-types --prune", help="Extra flags passed to bimmux plan/apply")
     ap.add_argument("--out", default="params.saved.json", help="Destination path for Save params.json")
     ap.add_argument("--host", default="127.0.0.1", help="Local loopback bind address (127.0.0.1 or localhost)")
     ap.add_argument("--port", type=int, default=0, help="HTTP port (0 = auto-pick free port)")
-    ap.add_argument("--audit", action="store_true", help="Run bimpipe-audit on every slider update")
+    ap.add_argument("--audit", action="store_true", help="Run bimmux-audit on every slider update")
     ap.add_argument("--no-browser", action="store_true", help="Do not auto-open the system browser")
     args = ap.parse_args()
 

@@ -1,11 +1,11 @@
-"""bimpipe-view: Standalone UNIX consumer CLI for interactive 3D WebGL viewing of Scene/BIM IR.
+"""bimmux-view: Standalone UNIX consumer CLI for interactive 3D WebGL viewing of Scene/BIM IR.
 
 Usage:
-  bimpipe-view examples/mep-routing.ir.json
-  bimpipe-view examples/mep-clash-demo.ir.json --clash
-  bimpipe-view model_v2.ir.json --compare model_v1.ir.json
-  cat model.ir.json | bimpipe-view - --out preview.html --no-browser
-  bimpipe-view live.ir.json --watch --port 8765
+  bimmux-view examples/mep-routing.ir.json
+  bimmux-view examples/mep-clash-demo.ir.json --clash
+  bimmux-view model_v2.ir.json --compare model_v1.ir.json
+  cat model.ir.json | bimmux-view - --out preview.html --no-browser
+  bimmux-view live.ir.json --watch --port 8765
 
 Read-only viewer: serves zero mutation endpoints (GET only) or exports a self-contained HTML file.
 """
@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
-# Support running as script (`python ui/bimpipe_view.py`), module (`ui.bimpipe_view`), or package import
+# Support running as script (`python ui/bimmux_view.py`), module (`ui.bimmux_view`), or package import
 try:
     from ui.viewer_engine import (
         VIEWER_SCHEMA_VERSION,
@@ -92,7 +92,7 @@ def find_headless_browser(browser_bin: str | Path | None = None) -> Path | None:
         resolved = shutil.which(str(browser_bin))
         return Path(resolved) if resolved else None
 
-    env_override = os.environ.get("BIMPIPE_BROWSER_BIN")
+    env_override = os.environ.get("BIMMUX_BROWSER_BIN")
     if env_override:
         cand = Path(env_override)
         if cand.is_file():
@@ -152,7 +152,7 @@ def capture_viewer_screenshot(
     if browser is None:
         raise FileNotFoundError(
             "No Chromium/Chrome/Edge browser found for --screenshot "
-            "(install Chrome/Edge/Chromium or pass --browser-bin / BIMPIPE_BROWSER_BIN)."
+            "(install Chrome/Edge/Chromium or pass --browser-bin / BIMMUX_BROWSER_BIN)."
         )
 
     out = Path(out_path).resolve()
@@ -173,7 +173,7 @@ def capture_viewer_screenshot(
     target_url = f"http://127.0.0.1:{port}/?{urlencode(query_params)}"
 
     try:
-        with tempfile.TemporaryDirectory(prefix="bimpipe_shot_") as prof_dir:
+        with tempfile.TemporaryDirectory(prefix="bimmux_shot_") as prof_dir:
             cmd = [
                 str(browser),
                 "--headless=new",
@@ -278,7 +278,7 @@ class ViewerSceneStore:
         base_doc: dict[str, Any] | None = None,
         auto_clash: bool = False,
         no_joint_exclusions: bool = False,
-        bimpipe_bin: str | Path | None = None,
+        bimmux_bin: str | Path | None = None,
         title: str | None = None,
         default_mode: str | None = None,
         watch: bool = False,
@@ -291,7 +291,7 @@ class ViewerSceneStore:
         self.base_doc = base_doc
         self.auto_clash = bool(auto_clash)
         self.no_joint_exclusions = bool(no_joint_exclusions)
-        self.bimpipe_bin = bimpipe_bin
+        self.bimmux_bin = bimmux_bin
         self.title = title
         self.default_mode = default_mode
         self.watch = watch and input_path is not None
@@ -303,7 +303,7 @@ class ViewerSceneStore:
                 initial_doc,
                 base_doc=base_doc,
                 no_joint_exclusions=self.no_joint_exclusions,
-                bimpipe_bin=self.bimpipe_bin,
+                bimmux_bin=self.bimmux_bin,
             )
 
         self._last_sig: tuple[
@@ -370,7 +370,7 @@ class ViewerSceneStore:
                     doc,
                     base_doc=base,
                     no_joint_exclusions=self.no_joint_exclusions,
-                    bimpipe_bin=self.bimpipe_bin,
+                    bimmux_bin=self.bimmux_bin,
                 )
             except Exception:
                 new_clash_report = None
@@ -387,7 +387,7 @@ class ViewerSceneStore:
         *,
         no_joint_exclusions: bool | None = None,
     ) -> tuple[dict[str, Any], bytes, str]:
-        """Run `bimpipe clash` in memory on current IR, cache the report, and return updated scene."""
+        """Run `bimmux clash` in memory on current IR, cache the report, and return updated scene."""
         self.maybe_reload()
         with self._lock:
             raw_doc = self._raw_doc
@@ -402,7 +402,7 @@ class ViewerSceneStore:
             raw_doc,
             base_doc=base_doc,
             no_joint_exclusions=use_no_joints,
-            bimpipe_bin=self.bimpipe_bin,
+            bimmux_bin=self.bimmux_bin,
         )
 
         with self._lock:
@@ -424,7 +424,7 @@ class ViewerSceneStore:
             return self._payload, self._payload_bytes, self._etag
 
     def snapshot_binary(self, *, y_up: bool = False) -> tuple[bytes, str]:
-        """Return cached zero-copy BPV1 binary scene bytes compiled by Rust `bimpipe pack-scene`."""
+        """Return cached zero-copy BPV1 binary scene bytes compiled by Rust `bimmux pack-scene`."""
         self.maybe_reload()
         with self._lock:
             etag = self._etag
@@ -437,7 +437,7 @@ class ViewerSceneStore:
         bpv_bytes = run_pack_scene_subprocess(
             raw_doc,
             y_up=bool(y_up),
-            bimpipe_bin=self.bimpipe_bin,
+            bimmux_bin=self.bimmux_bin,
         )
         with self._lock:
             if self._etag == etag:
@@ -445,7 +445,7 @@ class ViewerSceneStore:
             return bpv_bytes, etag
 
 
-_WEBGPU_BUNDLE_PATH = Path(__file__).resolve().parent / "webgpu" / "dist" / "bimpipe-webgpu.js"
+_WEBGPU_BUNDLE_PATH = Path(__file__).resolve().parent / "webgpu" / "dist" / "bimmux-webgpu.js"
 
 
 def make_viewer_handler(store: ViewerSceneStore, *, watch_poll_ms: int = 0) -> type[BaseHTTPRequestHandler]:
@@ -487,7 +487,7 @@ def make_viewer_handler(store: ViewerSceneStore, *, watch_poll_ms: int = 0) -> t
                     scene_payload=None,
                     api_url="/api/scene",
                     bin_api_url="/api/scene.bin",
-                    webgpu_asset_url="/assets/bimpipe-webgpu.js" if has_webgpu_bundle else None,
+                    webgpu_asset_url="/assets/bimmux-webgpu.js" if has_webgpu_bundle else None,
                     clash_api_url="/api/clash",
                     watch_poll_ms=watch_poll_ms,
                     title=payload.get("title"),
@@ -496,7 +496,7 @@ def make_viewer_handler(store: ViewerSceneStore, *, watch_poll_ms: int = 0) -> t
                 self._send_bytes(html_doc.encode("utf-8"), "text/html; charset=utf-8")
                 return
 
-            if path == "/assets/bimpipe-webgpu.js":
+            if path == "/assets/bimmux-webgpu.js":
                 if not _WEBGPU_BUNDLE_PATH.is_file():
                     self._send_json(
                         {"ok": False, "error": {"code": "WEBGPU_BUNDLE_NOT_FOUND", "message": "WebGPU bundle not built (run npm run build in ui/webgpu)."}},
@@ -535,7 +535,7 @@ def make_viewer_handler(store: ViewerSceneStore, *, watch_poll_ms: int = 0) -> t
                     bpv_bytes, etag = store.snapshot_binary(y_up=y_up)
                 except FileNotFoundError as ex:
                     self._send_json(
-                        {"ok": False, "error": {"code": "BIMPIPE_BINARY_NOT_FOUND", "message": str(ex)}},
+                        {"ok": False, "error": {"code": "BIMMUX_BINARY_NOT_FOUND", "message": str(ex)}},
                         status=HTTPStatus.NOT_IMPLEMENTED,
                     )
                     return
@@ -550,8 +550,8 @@ def make_viewer_handler(store: ViewerSceneStore, *, watch_poll_ms: int = 0) -> t
                     "application/octet-stream",
                     extra_headers={
                         "ETag": etag,
-                        "X-Bimpipe-Format": "BPV1",
-                        "X-Bimpipe-Up": "y" if y_up else "z",
+                        "X-Bimmux-Format": "BPV1",
+                        "X-Bimmux-Up": "y" if y_up else "z",
                     },
                 )
                 return
@@ -593,7 +593,7 @@ def make_viewer_handler(store: ViewerSceneStore, *, watch_poll_ms: int = 0) -> t
 
         def _reject_mutation(self) -> None:
             self._send_json(
-                {"ok": False, "error": {"code": "READ_ONLY", "message": "bimpipe-view is strictly read-only (GET only)."}},
+                {"ok": False, "error": {"code": "READ_ONLY", "message": "bimmux-view is strictly read-only (GET only)."}},
                 status=HTTPStatus.METHOD_NOT_ALLOWED,
             )
 
@@ -614,15 +614,15 @@ def make_viewer_handler(store: ViewerSceneStore, *, watch_poll_ms: int = 0) -> t
 
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        prog="bimpipe-view",
-        description="Interactive WebGL 3D viewer and offline HTML exporter for bimpipe Scene/BIM IR v0.1/v0.2.",
+        prog="bimmux-view",
+        description="Interactive WebGL 3D viewer and offline HTML exporter for bimmux Scene/BIM IR v0.1/v0.2.",
     )
     ap.add_argument("input", help="Path to Scene/BIM IR JSON file, or '-' to read from stdin")
     ap.add_argument("--compare", default=None, help="Optional baseline IR JSON file for 3D visual diff")
     ap.add_argument(
         "--clash",
         action="store_true",
-        help="Run bimpipe clash automatically at startup against the input IR (and --base if supplied)",
+        help="Run bimmux clash automatically at startup against the input IR (and --base if supplied)",
     )
     ap.add_argument(
         "--base",

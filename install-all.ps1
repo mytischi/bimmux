@@ -8,15 +8,15 @@ $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BinDir = Join-Path $env:USERPROFILE '.cargo\bin'
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 
-Write-Host "=== {arch++} bimpipe — Full Suite Installer ===" -ForegroundColor Cyan
+Write-Host "=== {arch++} bimmux — Full Suite Installer ===" -ForegroundColor Cyan
 
 if (-not $SkipCli) {
-    Write-Host "[1/6] Building & installing Rust Core CLI (bimpipe.exe)..." -ForegroundColor Yellow
+    Write-Host "[1/6] Building & installing Rust Core CLI (bimmux.exe)..." -ForegroundColor Yellow
     Push-Location (Join-Path $Root 'cli')
     try {
         cargo build --release
         if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed ($LASTEXITCODE)" }
-        Copy-Item -Force (Join-Path $Root 'cli\target\release\bimpipe.exe') (Join-Path $BinDir 'bimpipe.exe')
+        Copy-Item -Force (Join-Path $Root 'cli\target\release\bimmux.exe') (Join-Path $BinDir 'bimmux.exe')
     } finally {
         Pop-Location
     }
@@ -38,11 +38,11 @@ Write-Host "[4/6] Installing UNIX Analysis, Self-Check & Presentation Filters...
 powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'filters\install.ps1')
 if ($LASTEXITCODE -ne 0) { throw "Filters install failed ($LASTEXITCODE)" }
 
-Write-Host "[5/6] Installing Ephemeral Micro-UI (bimpipe-ui) & Thin MCP Facade (bimpipe-mcp)..." -ForegroundColor Yellow
+Write-Host "[5/6] Installing Ephemeral Micro-UI (bimmux-ui) & Thin MCP Facade (bimmux-mcp)..." -ForegroundColor Yellow
 powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'ui\install.ps1')
-if ($LASTEXITCODE -ne 0) { throw "bimpipe-ui install failed ($LASTEXITCODE)" }
+if ($LASTEXITCODE -ne 0) { throw "bimmux-ui install failed ($LASTEXITCODE)" }
 powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'mcp\install.ps1')
-if ($LASTEXITCODE -ne 0) { throw "bimpipe-mcp install failed ($LASTEXITCODE)" }
+if ($LASTEXITCODE -ne 0) { throw "bimmux-mcp install failed ($LASTEXITCODE)" }
 
 if (-not $SkipSkill) {
     Write-Host "[6/6] Installing Agent Skill (SKILL.md)..." -ForegroundColor Yellow
@@ -50,5 +50,5 @@ if (-not $SkipSkill) {
     if ($LASTEXITCODE -ne 0) { throw "SKILL.md install failed ($LASTEXITCODE)" }
 }
 
-Write-Host "`nRunning bimpipe doctor..." -ForegroundColor Green
-& bimpipe doctor
+Write-Host "`nRunning bimmux doctor..." -ForegroundColor Green
+& bimmux doctor

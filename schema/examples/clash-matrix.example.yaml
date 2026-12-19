@@ -1,7 +1,7 @@
-# bimpipe clash — Multi-Discipline Clash Matrix Example (ARC-41)
-# Run offline: bimpipe clash model.ir.json --matrix clash-matrix.example.yaml --bcf clashes.bcfzip --html report.html
+# bimmux clash — Multi-Discipline Clash Matrix Example (ARC-41)
+# Run offline: bimmux clash model.ir.json --matrix clash-matrix.example.yaml --bcf clashes.bcfzip --html report.html
 # Run on live Revit (read-only safe, incl. linked KR/MEP models):
-#   bimpipe --target 2024 --doc MyProject clash --revit --include-links --matrix clash-matrix.example.yaml --bcf clashes.bcfzip --html report.html
+#   bimmux --target 2024 --doc MyProject clash --revit --include-links --matrix clash-matrix.example.yaml --bcf clashes.bcfzip --html report.html
 
 cluster_radius_mm: 1500.0
 ignore_joined: true

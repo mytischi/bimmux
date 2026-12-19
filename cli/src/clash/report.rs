@@ -1,5 +1,5 @@
 //! Human reporting, BCF/HTML/CSV side-artifact bridge, and UNIX filter Scene/BIM IR
-//! annotation & diagnostic injection (`bimpipe clash --filter`).
+//! annotation & diagnostic injection (`bimmux clash --filter`).
 
 use super::engine::{cluster_findings, is_blocking_clash};
 use super::types::{ClashFinding, ClashReport, ClashSummary, IncrementalClashReport};
@@ -78,7 +78,7 @@ fn build_element_annotation(f: &ClashFinding, other_sync_key: &str, is_error: bo
         ("warn", COLOR_WARN_RGB)
     };
     json!({
-        "filter": "bimpipe-clash",
+        "filter": "bimmux-clash",
         "domain": "clash",
         "status": status,
         "metrics": {
@@ -163,7 +163,7 @@ fn inject_annotations_and_summary(
         )
     };
     let diag = json!({
-        "filter": "bimpipe-clash",
+        "filter": "bimmux-clash",
         "level": level,
         "code": "CLASH_SUMMARY",
         "message": message,

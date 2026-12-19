@@ -1,10 +1,10 @@
-"""bimpipe-mcp: Ultra-thin, zero-dependency stdio MCP facade over the bimpipe UNIX CLI.
+"""bimmux-mcp: Ultra-thin, zero-dependency stdio MCP facade over the bimmux UNIX CLI.
 
 Exposes only 4 compact tools without ever pushing raw geometry arrays through LLM context:
-  1. bimpipe_status  — doctor + live targets + recent error logs in one call
-  2. bimpipe_sync    — plan or apply an on-disk IR file or producer CLI command to Revit
-  3. bimpipe_inspect — run bimpipe-audit / bimpipe-inspect (6-view SoM PNG) or Revit `bimpipe capture`
-  4. bimpipe_export  — ProSheets-class batch PDF/DWG/PNG/CSV/IFC/NWC export (list/plan/run)
+  1. bimmux_status  — doctor + live targets + recent error logs in one call
+  2. bimmux_sync    — plan or apply an on-disk IR file or producer CLI command to Revit
+  3. bimmux_inspect — run bimmux-audit / bimmux-inspect (6-view SoM PNG) or Revit `bimmux capture`
+  4. bimmux_export  — ProSheets-class batch PDF/DWG/PNG/CSV/IFC/NWC export (list/plan/run)
 
 Protocol: MCP stdio JSON-RPC 2.0 (newline-delimited JSON per MCP 2024-11-05 / 2025-03-26).
 """
@@ -34,13 +34,13 @@ _FORBIDDEN_SHELL_PATTERNS: tuple[str, ...] = (
     "\x00",
 )
 
-SERVER_INFO = {"name": "bimpipe-mcp", "version": "0.3.0"}
+SERVER_INFO = {"name": "bimmux-mcp", "version": "0.3.0"}
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
     {
-        "name": "bimpipe_status",
-        "description": "Inspect live Revit targets, bimpipe doctor diagnostics, read-only guards, and recent audit error logs in one compact call.",
+        "name": "bimmux_status",
+        "description": "Inspect live Revit targets, bimmux doctor diagnostics, read-only guards, and recent audit error logs in one compact call.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -49,15 +49,15 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "bimpipe_sync",
-        "description": "Run `bimpipe plan` or `bimpipe apply` against Revit using an on-disk Scene/BIM IR file OR a direct producer CLI command (keeps raw geometry out-of-band).",
+        "name": "bimmux_sync",
+        "description": "Run `bimmux plan` or `bimmux apply` against Revit using an on-disk Scene/BIM IR file OR a direct producer CLI command (keeps raw geometry out-of-band).",
         "inputSchema": {
             "type": "object",
             "required": ["mode"],
             "properties": {
                 "mode": {"type": "string", "enum": ["plan", "apply"]},
                 "ir_path": {"type": "string", "description": "Path to an existing Scene/BIM IR v0.1 JSON file on disk."},
-                "producer_cmd": {"type": "string", "description": "Direct producer CLI command emitting Scene/BIM IR JSON on stdout (no shell operators; e.g. `python gen.py` or `bimpipe-rhino read a.3dm`)."},
+                "producer_cmd": {"type": "string", "description": "Direct producer CLI command emitting Scene/BIM IR JSON on stdout (no shell operators; e.g. `python gen.py` or `bimmux-rhino read a.3dm`)."},
                 "target": {"type": "string", "description": "Revit target selector (e.g. '2024', '2026', 'pid:12345')."},
                 "doc": {"type": "string", "description": "Required active Revit document substring/wildcard (--doc safety guard)."},
                 "prune": {"type": "boolean", "default": False},
@@ -67,8 +67,8 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "bimpipe_inspect",
-        "description": "Self-verify 3D geometry via `bimpipe-audit`, 6-view Set-of-Mark `bimpipe-inspect`, or native Revit `bimpipe capture` PNG.",
+        "name": "bimmux_inspect",
+        "description": "Self-verify 3D geometry via `bimmux-audit`, 6-view Set-of-Mark `bimmux-inspect`, or native Revit `bimmux capture` PNG.",
         "inputSchema": {
             "type": "object",
             "required": ["mode"],
@@ -85,7 +85,7 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "bimpipe_export",
+        "name": "bimmux_export",
         "description": "ProSheets-class read-only-safe batch documentation export from Revit (PDF, DWG, PNG, CSV, IFC, NWC, ZIP).",
         "inputSchema": {
             "type": "object",
@@ -192,13 +192,13 @@ def _run_cli(cmd: list[str], stdin_text: str | None = None, timeout: int = 120) 
 
 
 def handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
-    if name == "bimpipe_status":
+    if name == "bimmux_status":
         tail = int(args.get("error_tail", 5))
-        rc_d, doc_res, _ = _run_cli(["bimpipe", "--json", "doctor"])
-        _, logs_res, _ = _run_cli(["bimpipe", "--json", "logs", "--errors", "--tail", str(tail)])
+        rc_d, doc_res, _ = _run_cli(["bimmux", "--json", "doctor"])
+        _, logs_res, _ = _run_cli(["bimmux", "--json", "logs", "--errors", "--tail", str(tail)])
         return {"ok": rc_d == 0, "doctor": doc_res, "recent_errors": logs_res.get("entries", [])}
 
-    if name == "bimpipe_sync":
+    if name == "bimmux_sync":
         mode = str(args["mode"])
         ir_path = args.get("ir_path")
         prod_cmd = args.get("producer_cmd")
@@ -225,7 +225,7 @@ def handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         else:
             return {"ok": False, "error": {"code": "INVALID_PARAMS", "message": "Pass either ir_path or producer_cmd."}}
 
-        cmd = ["bimpipe", "--json"]
+        cmd = ["bimmux", "--json"]
         if args.get("target"):
             cmd.extend(["--target", str(args["target"])])
         if args.get("doc"):
@@ -245,11 +245,11 @@ def handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             out["stderr"] = err
         return out
 
-    if name == "bimpipe_inspect":
+    if name == "bimmux_inspect":
         mode = str(args["mode"])
         if mode == "revit_capture":
-            out_png = str(args.get("out_png") or (Path(tempfile.gettempdir()) / "bimpipe_mcp_capture.png"))
-            cmd = ["bimpipe", "--json"]
+            out_png = str(args.get("out_png") or (Path(tempfile.gettempdir()) / "bimmux_mcp_capture.png"))
+            cmd = ["bimmux", "--json"]
             if args.get("target"):
                 cmd.extend(["--target", str(args["target"])])
             if args.get("doc"):
@@ -265,9 +265,9 @@ def handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             return {"ok": False, "error": {"code": "INVALID_PARAMS", "message": "ir_path is required for audit/inspect_6view."}}
 
         if mode == "audit":
-            with tempfile.TemporaryDirectory(prefix="bimpipe_mcp_aud_") as tmp:
+            with tempfile.TemporaryDirectory(prefix="bimmux_mcp_aud_") as tmp:
                 rep = Path(tmp) / "audit.json"
-                cmd = ["bimpipe-audit", str(ir_path), "--report", str(rep)]
+                cmd = ["bimmux-audit", str(ir_path), "--report", str(rep)]
                 if args.get("prev_ir_path"):
                     cmd.extend(["--prev", str(args["prev_ir_path"])])
                 rc, _, err = _run_cli(cmd)
@@ -275,18 +275,18 @@ def handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 return {"exit_code": rc, "audit": report}
 
         # inspect_6view
-        out_png = str(args.get("out_png") or (Path(tempfile.gettempdir()) / "bimpipe_mcp_6view.png"))
+        out_png = str(args.get("out_png") or (Path(tempfile.gettempdir()) / "bimmux_mcp_6view.png"))
         manifest = str(Path(out_png).with_suffix(".json"))
-        cmd = ["bimpipe-inspect", str(ir_path), "--out", out_png, "--manifest", manifest]
+        cmd = ["bimmux-inspect", str(ir_path), "--out", out_png, "--manifest", manifest]
         if args.get("prev_ir_path"):
             cmd.extend(["--diff", str(args["prev_ir_path"])])
         rc, _, err = _run_cli(cmd)
         man = json.loads(Path(manifest).read_text(encoding="utf-8")) if Path(manifest).exists() else {}
         return {"exit_code": rc, "out_png": out_png, "manifest_path": manifest, "summary": man.get("summary"), "stderr": err}
 
-    if name == "bimpipe_export":
+    if name == "bimmux_export":
         action = str(args["action"])
-        cmd = ["bimpipe", "--json"]
+        cmd = ["bimmux", "--json"]
         if args.get("target"):
             cmd.extend(["--target", str(args["target"])])
         if args.get("doc"):

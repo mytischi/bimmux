@@ -116,7 +116,7 @@ def test_volatile_fields_and_annotation_write_parameters_isolation() -> None:
     volatile["extensions"] = {"source_tag": "v1"}
     volatile["content_hash"] = "0" * 64
     volatile["annotations"] = [
-        {"filter": "bimpipe-insolation", "domain": "insolation", "status": "ok", "color_rgb": [0, 200, 0]}
+        {"filter": "bimmux-insolation", "domain": "insolation", "status": "ok", "color_rgb": [0, 200, 0]}
     ]
     assert vs.compute_split_hashes(volatile) == (f0, g0, m0)
 
@@ -124,7 +124,7 @@ def test_volatile_fields_and_annotation_write_parameters_isolation() -> None:
     with_wp = copy.deepcopy(base)
     with_wp["annotations"] = [
         {
-            "filter": "bimpipe-agr",
+            "filter": "bimmux-agr",
             "domain": "agr",
             "status": "ok",
             "write_parameters": {"Comments": "АГР ОК"},

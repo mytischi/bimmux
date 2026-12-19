@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate bimpipe Scene/BIM IR v0.1 & v0.2 JSON Schemas, examples, auxiliary schemas, and sync_key invariants."""
+"""Validate bimmux Scene/BIM IR v0.1 & v0.2 JSON Schemas, examples, auxiliary schemas, and sync_key invariants."""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ GOLDEN_VECTOR_ELEMENT = {
     "extensions": {"custom": True},
     "annotations": [
         {
-            "filter": "bimpipe-struct",
+            "filter": "bimmux-struct",
             "domain": "structural",
             "status": "warn",
             "color_rgb": [255, 165, 0],

@@ -1232,7 +1232,7 @@ fn filter_mode_injects_valid_ir_v02_annotations_and_diagnostics() {
                 "level": "L1",
                 "curve": {"type": "line", "start": [1500, 3000, 2000], "end": [4500, 3000, 2000]},
                 "annotations": [
-                    { "filter": "bimpipe-struct", "domain": "structural", "status": "ok" }
+                    { "filter": "bimmux-struct", "domain": "structural", "status": "ok" }
                 ]
             },
             {
@@ -1276,7 +1276,7 @@ fn filter_mode_injects_valid_ir_v02_annotations_and_diagnostics() {
     let diags = doc["diagnostics"].as_array().unwrap();
     assert_eq!(diags.len(), 2);
     assert_eq!(diags[0]["filter"], "prior-check");
-    assert_eq!(diags[1]["filter"], "bimpipe-clash");
+    assert_eq!(diags[1]["filter"], "bimmux-clash");
     assert_eq!(diags[1]["level"], "error");
     assert_eq!(diags[1]["code"], "CLASH_SUMMARY");
     assert_eq!(diags[1]["metrics"]["total"], 2);
@@ -1292,9 +1292,9 @@ fn filter_mode_injects_valid_ir_v02_annotations_and_diagnostics() {
         .unwrap();
     let beam_anns = beam["annotations"].as_array().unwrap();
     assert_eq!(beam_anns.len(), 2);
-    assert_eq!(beam_anns[0]["filter"], "bimpipe-struct");
+    assert_eq!(beam_anns[0]["filter"], "bimmux-struct");
     let clash_ann = &beam_anns[1];
-    assert_eq!(clash_ann["filter"], "bimpipe-clash");
+    assert_eq!(clash_ann["filter"], "bimmux-clash");
     assert_eq!(clash_ann["domain"], "clash");
     assert_eq!(clash_ann["status"], "fail");
     assert_eq!(clash_ann["color_rgb"], json!([220, 38, 38]));

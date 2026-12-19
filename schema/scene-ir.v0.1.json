@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://archplusplus.com/schemas/bimpipe/scene-ir.v0.1.json",
-  "title": "bimpipe Scene/BIM IR v0.1",
+  "$id": "https://archplusplus.com/schemas/bimmux/scene-ir.v0.1.json",
+  "title": "bimmux Scene/BIM IR v0.1",
   "description": "Neutral, composable intermediate representation for 3D geometry, native BIM semantics, element tracking, and engineering/compliance annotations across UNIX pipelines.",
   "type": "object",
   "required": ["schema_version", "units", "elements"],
@@ -271,7 +271,7 @@
         },
         "revit": {
           "type": "object",
-          "description": "Populated by bimpipe pull or optional explicit Revit hints.",
+          "description": "Populated by bimmux pull or optional explicit Revit hints.",
           "additionalProperties": true,
           "properties": {
             "unique_id": { "type": "string" },
@@ -374,7 +374,7 @@
             },
             "inserts": {
               "type": "array",
-              "description": "Hosted openings/windows/doors populated by bimpipe pull --include-inserts.",
+              "description": "Hosted openings/windows/doors populated by bimmux pull --include-inserts.",
               "items": {
                 "type": "object",
                 "additionalProperties": true

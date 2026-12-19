@@ -1,6 +1,6 @@
 {
   "title": "Parametric Pavilion — Ephemeral Micro-UI",
-  "description": "Adjust architectural spans, column grid, clear height, and canopy undulation in real time, dry-run `bimpipe plan`, apply idempotently to Revit, and save `params.json` to Git.",
+  "description": "Adjust architectural spans, column grid, clear height, and canopy undulation in real time, dry-run `bimmux plan`, apply idempotently to Revit, and save `params.json` to Git.",
   "presets": [
     {
       "name": "Compact (8×6m)",

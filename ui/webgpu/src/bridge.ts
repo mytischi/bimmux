@@ -1,5 +1,5 @@
 /**
- * BimpipeWebGPUViewer — Zero-copy BPV1 -> @ifc-lite/renderer/core WebGPU bridge.
+ * BimmuxWebGPUViewer — Zero-copy BPV1 -> @ifc-lite/renderer/core WebGPU bridge.
  *
  * MIT-licensed host wrapper consuming `@ifc-lite/renderer/core` (MPL-2.0 npm dependency)
  * cleanly across the package boundary without copying upstream source files.
@@ -116,7 +116,7 @@ function inferMaterialFinish(ent: BpvEntityMeta, opacity: number): { metallic: n
   return { roughness: 0.78, metallic: 0.05 };
 }
 
-/** Zero-copy decode of a Rust `bimpipe pack-scene --y-up` BPV1 buffer into `@ifc-lite` `MeshData[]`. */
+/** Zero-copy decode of a Rust `bimmux pack-scene --y-up` BPV1 buffer into `@ifc-lite` `MeshData[]`. */
 export function parseBpv1ToMeshData(buffer: ArrayBuffer): ParsedBpv1 {
   const dv = new DataView(buffer);
   if (buffer.byteLength < 104) {
@@ -182,7 +182,7 @@ export function parseBpv1ToMeshData(buffer: ArrayBuffer): ParsedBpv1 {
     const ent = entById.get(expressId);
     meshes[i] = {
       expressId,
-      ifcType: ent ? `Bimpipe_${ent.kind}` : undefined,
+      ifcType: ent ? `Bimmux_${ent.kind}` : undefined,
       positions: positionsAll.subarray(vOff * 3, (vOff + vCnt) * 3),
       normals: normalsAll.subarray(vOff * 3, (vOff + vCnt) * 3),
       indices: indicesAll.subarray(iOff, iOff + iCnt),
@@ -202,7 +202,7 @@ export function parseBpv1ToMeshData(buffer: ArrayBuffer): ParsedBpv1 {
   };
 }
 
-export class BimpipeWebGPUViewer {
+export class BimmuxWebGPUViewer {
   private mountEl: HTMLElement;
   private hooks: HostHooks;
   private canvas: HTMLCanvasElement;
@@ -977,8 +977,8 @@ export class BimpipeWebGPUViewer {
   }
 }
 
-export async function createWebGPUViewer(mountEl: HTMLElement, hooks: HostHooks): Promise<BimpipeWebGPUViewer | null> {
-  const viewer = new BimpipeWebGPUViewer(mountEl, hooks);
+export async function createWebGPUViewer(mountEl: HTMLElement, hooks: HostHooks): Promise<BimmuxWebGPUViewer | null> {
+  const viewer = new BimmuxWebGPUViewer(mountEl, hooks);
   const ok = await viewer.init();
   if (!ok) {
     viewer.destroy();

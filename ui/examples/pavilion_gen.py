@@ -1,7 +1,7 @@
-"""Parametric pavilion generator driven by a JSON params file (for bimpipe-ui Ephemeral Micro-UI).
+"""Parametric pavilion generator driven by a JSON params file (for bimmux-ui Ephemeral Micro-UI).
 
 Usage:
-  python ui/examples/pavilion_gen.py --params params.json | bimpipe plan -
+  python ui/examples/pavilion_gen.py --params params.json | bimmux plan -
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ _PY_ADAPTER = Path(__file__).resolve().parents[2] / "adapters" / "py"
 if str(_PY_ADAPTER) not in sys.path:
     sys.path.insert(0, str(_PY_ADAPTER))
 
-from bimpipe_py import Scene, box_mesh, rect_loop
+from bimmux_py import Scene, box_mesh, rect_loop
 
 
 def generate(params: dict) -> Scene:

@@ -52,10 +52,10 @@ pub fn build_export_params(opts: &ExportCliOpts<'_>) -> Result<Value, String> {
     if let Some(prod) = root.get("producer") {
         let p = prod
             .as_str()
-            .ok_or_else(|| "Invalid 'producer': expected 'bimpipe' or 'bimplot'.".to_string())?;
-        if !p.eq_ignore_ascii_case("bimpipe") && !p.eq_ignore_ascii_case("bimplot") {
+            .ok_or_else(|| "Invalid 'producer': expected 'bimmux' or 'bimplot'.".to_string())?;
+        if !p.eq_ignore_ascii_case("bimmux") && !p.eq_ignore_ascii_case("bimplot") {
             return Err(format!(
-                "Unsupported export preset producer '{}'; expected 'bimpipe' or 'bimplot'.",
+                "Unsupported export preset producer '{}'; expected 'bimmux' or 'bimplot'.",
                 p
             ));
         }
@@ -439,7 +439,7 @@ mod tests {
     #[test]
     fn parses_bimplot_export_preset_v01_and_maps_package_to_post() {
         let tmp = std::env::temp_dir().join(format!(
-            "bimpipe_bimplot_preset_{}.json",
+            "bimmux_bimplot_preset_{}.json",
             std::process::id()
         ));
         let preset_json = json!({

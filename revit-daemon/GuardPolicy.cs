@@ -6,9 +6,9 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Autodesk.Revit.DB;
 
-namespace Bimpipe.RevitDaemon
+namespace Bimmux.RevitDaemon
 {
-    internal sealed class GuardViolationException : BimpipeException
+    internal sealed class GuardViolationException : BimmuxException
     {
         public GuardViolationException(string errorCode, string message, string hint = null, Dictionary<string, object> context = null)
             : base(errorCode, message, hint: hint, retryable: false, context: context)
@@ -18,7 +18,7 @@ namespace Bimpipe.RevitDaemon
 
     /// <summary>
     /// Enforces document targeting (--doc / expected_doc) and persistent read-only protection
-    /// rules (%LOCALAPPDATA%\bimpipe\guards.json) so agents can never accidentally mutate
+    /// rules (%LOCALAPPDATA%\bimmux\guards.json) so agents can never accidentally mutate
     /// production Revit models when multiple Revit sessions are open.
     /// </summary>
     internal static class GuardPolicy
@@ -30,7 +30,7 @@ namespace Bimpipe.RevitDaemon
             get
             {
                 var root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-                return Path.Combine(root, "bimpipe", "guards.json");
+                return Path.Combine(root, "bimmux", "guards.json");
             }
         }
 
@@ -82,7 +82,7 @@ namespace Bimpipe.RevitDaemon
                 throw new GuardViolationException(
                     "DOC_MISMATCH",
                     $"Expected active document matching '{expectedDoc}', but no Revit document is open.",
-                    hint: "Open the target .rvt project first via 'bimpipe doc open <path>' or select another --target.",
+                    hint: "Open the target .rvt project first via 'bimmux doc open <path>' or select another --target.",
                     context: new Dictionary<string, object>(StringComparer.Ordinal) { ["expected_doc"] = expectedDoc });
 
             string title = doc.Title ?? string.Empty;
@@ -96,7 +96,7 @@ namespace Bimpipe.RevitDaemon
                 throw new GuardViolationException(
                     "DOC_MISMATCH",
                     $"Active Revit document '{title}' (path='{path}') does not match required --doc '{expectedDoc}'. Operation aborted before touching the model.",
-                    hint: $"Switch active tab in Revit or pass --doc \"{title}\" (or check 'bimpipe targets' for another Revit instance).",
+                    hint: $"Switch active tab in Revit or pass --doc \"{title}\" (or check 'bimmux targets' for another Revit instance).",
                     context: new Dictionary<string, object>(StringComparer.Ordinal)
                     {
                         ["expected_doc"] = expectedDoc,
@@ -125,7 +125,7 @@ namespace Bimpipe.RevitDaemon
                 throw new GuardViolationException(
                     "READ_ONLY_GUARD",
                     $"Revit instance PID {pid} is locked read-only by {GuardsFilePath}.",
-                    hint: $"Run 'bimpipe guard unlock --pid {pid}' to allow writes, or use read-only commands (pull/plan/export).",
+                    hint: $"Run 'bimmux guard unlock --pid {pid}' to allow writes, or use read-only commands (pull/plan/export).",
                     context: new Dictionary<string, object>(StringComparer.Ordinal) { ["pid"] = pid });
             }
 
@@ -136,7 +136,7 @@ namespace Bimpipe.RevitDaemon
                 throw new GuardViolationException(
                     "READ_ONLY_GUARD",
                     $"Revit {revitVersion} is locked read-only by {GuardsFilePath}.",
-                    hint: $"Run 'bimpipe guard unlock --revit {revitVersion}' to allow writes.",
+                    hint: $"Run 'bimmux guard unlock --revit {revitVersion}' to allow writes.",
                     context: new Dictionary<string, object>(StringComparer.Ordinal) { ["revit_version"] = revitVersion });
             }
 
@@ -151,7 +151,7 @@ namespace Bimpipe.RevitDaemon
                         throw new GuardViolationException(
                             "READ_ONLY_GUARD",
                             $"Document '{title}' matches read-only guard rule '{pat}' in {GuardsFilePath}. Mutating RPC aborted.",
-                            hint: $"Run 'bimpipe guard unlock --doc-pattern \"{pat}\"' to allow writes, or use read-only commands (pull/plan/export).",
+                            hint: $"Run 'bimmux guard unlock --doc-pattern \"{pat}\"' to allow writes, or use read-only commands (pull/plan/export).",
                             context: new Dictionary<string, object>(StringComparer.Ordinal)
                             {
                                 ["active_document"] = title,

@@ -781,7 +781,7 @@ mod tests {
             "extensions": { "custom": true },
             "annotations": [
                 {
-                    "filter": "bimpipe-struct",
+                    "filter": "bimmux-struct",
                     "domain": "structural",
                     "status": "warn",
                     "color_rgb": [255, 165, 0],
@@ -846,7 +846,7 @@ mod tests {
         // Adding annotation without write_parameters leaves all hashes unchanged.
         let mut with_info_ann = base.clone();
         with_info_ann["annotations"] = json!([{
-            "filter": "bimpipe-insolation",
+            "filter": "bimmux-insolation",
             "domain": "insolation",
             "status": "ok",
             "color_rgb": [0, 200, 0]
@@ -857,7 +857,7 @@ mod tests {
         // Adding write_parameters changes meta_hash only; geometry_hash and full_hash remain unchanged.
         let mut with_wp = base.clone();
         with_wp["annotations"] = json!([{
-            "filter": "bimpipe-agr",
+            "filter": "bimmux-agr",
             "domain": "agr",
             "status": "ok",
             "write_parameters": { "Comments": "АГР ОК" }
@@ -918,7 +918,7 @@ mod tests {
                     "category": "OST_GenericModel",
                     "geometry_ref": {
                         "format": "obj",
-                        "path": ".bimpipe/blobs/deadbeef.obj",
+                        "path": ".bimmux/blobs/deadbeef.obj",
                         "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                     }
                 }

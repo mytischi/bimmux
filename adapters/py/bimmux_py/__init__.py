@@ -1,4 +1,4 @@
-"""bimpipe-py: Thin Python / CadQuery / build123d parametric SDK for Scene/BIM IR v0.1 / v0.2."""
+"""bimmux-py: Thin Python / CadQuery / build123d parametric SDK for Scene/BIM IR v0.1 / v0.2."""
 
 from .scene import (
     GuardrailError,

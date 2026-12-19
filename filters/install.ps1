@@ -8,12 +8,12 @@ $CadPy = Join-Path $env:USERPROFILE '.gemini\antigravity\plugin_data\cad\venv\Sc
 $PyExe = if (Test-Path $CadPy) { $CadPy } else { 'python' }
 
 $Filters = @(
-    @{ Name = 'bimpipe-struct';     Script = (Join-Path $Dir 'bimpipe_struct.py') },
-    @{ Name = 'bimpipe-insolation'; Script = (Join-Path $Dir 'bimpipe_insolation.py') },
-    @{ Name = 'bimpipe-agr';        Script = (Join-Path $Dir 'bimpipe_agr.py') },
-    @{ Name = 'bimpipe-report';     Script = (Join-Path $Dir 'bimpipe_report.py') },
-    @{ Name = 'bimpipe-audit';      Script = (Join-Path $Dir 'bimpipe_audit.py') },
-    @{ Name = 'bimpipe-inspect';    Script = (Join-Path $Dir 'bimpipe_inspect.py') }
+    @{ Name = 'bimmux-struct';     Script = (Join-Path $Dir 'bimmux_struct.py') },
+    @{ Name = 'bimmux-insolation'; Script = (Join-Path $Dir 'bimmux_insolation.py') },
+    @{ Name = 'bimmux-agr';        Script = (Join-Path $Dir 'bimmux_agr.py') },
+    @{ Name = 'bimmux-report';     Script = (Join-Path $Dir 'bimmux_report.py') },
+    @{ Name = 'bimmux-audit';      Script = (Join-Path $Dir 'bimmux_audit.py') },
+    @{ Name = 'bimmux-inspect';    Script = (Join-Path $Dir 'bimmux_inspect.py') }
 )
 
 foreach ($f in $Filters) {

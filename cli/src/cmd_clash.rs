@@ -42,7 +42,7 @@ pub fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliErr
         return Err(CliError::validation(
             "FILTER_REQUIRES_IR_INPUT",
             "--filter operates on a Scene/BIM IR stream from [FILE | -] (optionally with --base), not --revit or --set-a/--set-b.",
-            "Pipe IR into 'bimpipe clash --filter -' or pass 'bimpipe clash --filter model.ir.json [--base frozen.ir.json]'.",
+            "Pipe IR into 'bimmux clash --filter -' or pass 'bimmux clash --filter model.ir.json [--base frozen.ir.json]'.",
             None,
         ));
     }
@@ -153,7 +153,7 @@ pub fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliErr
         let target = pipe::resolve_target(cli.target.as_deref())?;
         live_pipe_name = Some(target.meta.pipe_name.clone());
         let cache_path = std::env::temp_dir().join(format!(
-            "bimpipe_clash_cache_{}_{}.json",
+            "bimmux_clash_cache_{}_{}.json",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(UNIX_EPOCH)

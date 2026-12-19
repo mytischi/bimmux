@@ -8,7 +8,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Autodesk.Revit.DB;
 
-namespace Bimpipe.RevitDaemon
+namespace Bimmux.RevitDaemon
 {
     /// <summary>
     /// BatchExporter format workers (PDF, DWG, DWF/DWFx, PNG/JPG/TIFF, CSV, IFC, NWC),
@@ -302,7 +302,7 @@ namespace Bimpipe.RevitDaemon
                 }
 
                 // IFC export requires an active transaction in Revit API; rollback afterwards keeps .rvt 100% unmodified
-                using (var tx = new Transaction(doc, "bimpipe: export IFC (read-only rollback)"))
+                using (var tx = new Transaction(doc, "bimmux: export IFC (read-only rollback)"))
                 {
                     tx.Start();
                     doc.Export(tempDir, "out.ifc", opts);
@@ -462,7 +462,7 @@ namespace Bimpipe.RevitDaemon
 
         private static string CreateTempDir(string tag)
         {
-            string d = Path.Combine(Path.GetTempPath(), $"bimpipe_exp_{tag}_" + Guid.NewGuid().ToString("N"));
+            string d = Path.Combine(Path.GetTempPath(), $"bimmux_exp_{tag}_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(d);
             return d;
         }

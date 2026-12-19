@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://archplusplus.com/schemas/bimpipe/export-preset.v0.1.json",
-  "title": "bimpipe / bimplot Shared Export Preset v0.1",
-  "description": "Shared publishing/export preset contract defining the clean product boundary between bimpipe (headless UNIX CLI / Revit RPC runner) and bimplot (interactive sheet-set & print preset manager).",
+  "$id": "https://archplusplus.com/schemas/bimmux/export-preset.v0.1.json",
+  "title": "bimmux / bimplot Shared Export Preset v0.1",
+  "description": "Shared publishing/export preset contract defining the clean product boundary between bimmux (headless UNIX CLI / Revit RPC runner) and bimplot (interactive sheet-set & print preset manager).",
   "type": "object",
   "additionalProperties": true,
   "properties": {
@@ -13,7 +13,7 @@
     },
     "producer": {
       "type": "string",
-      "enum": ["bimpipe", "bimplot"],
+      "enum": ["bimmux", "bimplot"],
       "description": "Tool that authored this preset."
     },
     "name": {

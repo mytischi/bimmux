@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bimpipe-struct: Conceptual 3D OpenSeesPy FEA UNIX filter over Scene/BIM IR v0.1.
+"""bimmux-struct: Conceptual 3D OpenSeesPy FEA UNIX filter over Scene/BIM IR v0.1.
 
 Reads Scene/BIM IR JSON from stdin (or file), runs real 3D elasticBeamColumn finite element
 analysis via OpenSeesPy with static equilibrium verification, annotates beams/columns/slabs
@@ -463,7 +463,7 @@ def run_opensees_frame(
         label_text = f"{m['section_label']} | u={max_defl_mm:.1f}mm (L/{l_over_f}) | util={util_overall:.2f} {status.upper()}"
 
         results[sk] = {
-            "filter": "bimpipe-struct",
+            "filter": "bimmux-struct",
             "domain": "structural",
             "status": status,
             "metrics": {
@@ -512,7 +512,7 @@ def run_opensees_frame(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        prog="bimpipe-struct",
+        prog="bimmux-struct",
         description="UNIX FEA pre-check filter (OpenSeesPy) reading/writing Scene/BIM IR v0.1.",
     )
     parser.add_argument("input", nargs="?", default="-", help="Input Scene/BIM IR JSON file or '-' for stdin")
@@ -636,7 +636,7 @@ def main() -> int:
     diag_level = "error" if summary.get("fail", 0) > 0 else ("warn" if summary.get("warn", 0) > 0 else "info")
     doc.setdefault("diagnostics", []).append(
         {
-            "filter": "bimpipe-struct",
+            "filter": "bimmux-struct",
             "level": diag_level,
             "code": "STRUCT_PRECHECK_SUMMARY",
             "message": (
@@ -650,7 +650,7 @@ def main() -> int:
 
     # Human summary on stderr (strictly keeping stdout pure Scene/BIM IR JSON!)
     print(
-        f"[bimpipe-struct] OpenSeesPy solved {summary['members_analyzed']} members "
+        f"[bimmux-struct] OpenSeesPy solved {summary['members_analyzed']} members "
         f"(eq_err={summary.get('equilibrium_error_pct', 0):.3f}%): "
         f"ok={summary.get('ok', 0)} warn={summary.get('warn', 0)} fail={summary.get('fail', 0)}",
         file=sys.stderr,

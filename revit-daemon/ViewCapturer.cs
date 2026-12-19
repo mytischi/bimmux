@@ -5,7 +5,7 @@ using System.Linq;
 using Autodesk.Revit.DB;
 using Autodesk.Revit.UI;
 
-namespace Bimpipe.RevitDaemon
+namespace Bimmux.RevitDaemon
 {
     /// <summary>
     /// Captures crisp PNG screenshots of Revit views (auto-configured isometric 3D view with optional
@@ -13,7 +13,7 @@ namespace Bimpipe.RevitDaemon
     /// </summary>
     internal static class ViewCapturer
     {
-        private const string DefaultInspectViewName = "Bimpipe_Inspect_3D";
+        private const string DefaultInspectViewName = "Bimmux_Inspect_3D";
 
         public static Dictionary<string, object> Capture(
             UIApplication uiapp,
@@ -70,7 +70,7 @@ namespace Bimpipe.RevitDaemon
                 var targetElements = ResolveFramingElements(doc, syncKeys, trackedOnlyBox);
                 BoundingBoxXYZ rawBox = ComputeCombinedBoundingBox(targetElements, out framedCount);
 
-                using (var tx = new Transaction(doc, "bimpipe: configure inspect 3D view"))
+                using (var tx = new Transaction(doc, "bimmux: configure inspect 3D view"))
                 {
                     tx.Start();
 
@@ -156,7 +156,7 @@ namespace Bimpipe.RevitDaemon
             if (!string.IsNullOrEmpty(outDir))
                 Directory.CreateDirectory(outDir);
 
-            string tempDir = Path.Combine(Path.GetTempPath(), "bimpipe_cap_" + Guid.NewGuid().ToString("N"));
+            string tempDir = Path.Combine(Path.GetTempPath(), "bimmux_cap_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tempDir);
 
             try
