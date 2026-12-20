@@ -25,3 +25,9 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+[profile.release.package.parry3d-f64]
+opt-level = 3
+
+[profile.release.package.rstar]
+opt-level = 3
