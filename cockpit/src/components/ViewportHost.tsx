@@ -115,6 +115,8 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
 ) {
   const { t } = useI18n();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const chipsRef = useRef<HTMLDivElement | null>(null);
   const initialThemeRef = useRef(theme);
   const initialLookRef = useRef(initialLook);
   const appliedLookRef = useRef(false);
@@ -122,7 +124,15 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
   const [swapping, setSwapping] = useState(false);
   const [failed, setFailed] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
-  const [drawer, setDrawer] = useState({ open: false, width: 268, collapsedWidth: 118 });
+  const [stageWidth, setStageWidth] = useState(0);
+  const [drawer, setDrawer] = useState({
+    open: false,
+    width: 268,
+    collapsedWidth: 118,
+    pillsBottom: 0,
+    pillsLeft: 0,
+    pillsRight: 0,
+  });
 
   /** Project whose model is on screen right now. Lags behind `activeProject` while one loads. */
   const [shownId, setShownId] = useState<string | null>(null);
@@ -274,6 +284,9 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
             open: Boolean(msg.open),
             width: Number(msg.width) || prev.width,
             collapsedWidth: Number(msg.collapsedWidth) || prev.collapsedWidth,
+            pillsBottom: typeof msg.pillsBottom === "number" ? msg.pillsBottom : prev.pillsBottom,
+            pillsLeft: typeof msg.pillsLeft === "number" ? msg.pillsLeft : prev.pillsLeft,
+            pillsRight: typeof msg.pillsRight === "number" ? msg.pillsRight : prev.pillsRight,
           }));
           break;
         case "bimmux:searchShortcut":
@@ -426,6 +439,18 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     if (clashes) postToViewer({ type: "bimmux:patchMeta", ...clashes });
   }, [clashReport, iframeReady, activeProject?.id]);
 
+  // Track stage width so floating host chips dodge ViewCube and viewer tool pills on narrow viewports
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const sync = () => setStageWidth(el.clientWidth);
+    sync();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
   const qs = client.boot.token ? `&token=${encodeURIComponent(client.boot.token)}` : "";
   const iframeSrc = `${client.boot.httpBase}/viewer?embedded=1&theme=${initialThemeRef.current}${qs}`;
 
@@ -436,10 +461,56 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     failed ||
     (activeProject !== null && !ready && !activeProject.loading && Boolean(activeProject.last_error));
 
+  const showChips = Boolean(activeProject && !covered && (isolatedCount > 0 || selectedKeys.length > 0));
   const chipsLeft = drawer.open ? drawer.width + 12 : drawer.collapsedWidth + 10;
+  const availTopWidth = stageWidth > 0 ? stageWidth - chipsLeft - 112 : 999;
+  const dockChipsBottom = availTopWidth < 156;
+  const pillsOverlapTop =
+    !dockChipsBottom &&
+    drawer.pillsBottom > 0 &&
+    drawer.pillsRight > drawer.pillsLeft &&
+    chipsLeft + 216 > drawer.pillsLeft - 6;
+  const chipsTop = pillsOverlapTop ? drawer.pillsBottom + 6 : 10;
+
+  // Report live host chip rects to the 3D iframe so section-box/measure/MEP overlays never sit under them
+  useEffect(() => {
+    if (!iframeReady) return;
+    const send = () => {
+      const stage = stageRef.current;
+      const chips = chipsRef.current;
+      if (!showChips || !stage || !chips) {
+        postToViewer({ type: "bimmux:setHostOccluders", rects: [] });
+        return;
+      }
+      const sr = stage.getBoundingClientRect();
+      const rects = Array.from(chips.querySelectorAll<HTMLElement>(".ctx-chip"))
+        .map((c) => {
+          const r = c.getBoundingClientRect();
+          return {
+            left: Math.round(r.left - sr.left),
+            top: Math.round(r.top - sr.top),
+            right: Math.round(r.right - sr.left),
+            bottom: Math.round(r.bottom - sr.top),
+          };
+        })
+        .filter((r) => r.right > r.left && r.bottom > r.top);
+      postToViewer({ type: "bimmux:setHostOccluders", rects });
+    };
+    const id = window.requestAnimationFrame(send);
+    return () => window.cancelAnimationFrame(id);
+  }, [
+    iframeReady,
+    showChips,
+    isolatedCount,
+    selectedKeys.length,
+    chipsLeft,
+    chipsTop,
+    dockChipsBottom,
+    stageWidth,
+  ]);
 
   return (
-    <div className="viewport-stage">
+    <div className="viewport-stage" ref={stageRef}>
       <iframe
         ref={iframeRef}
         src={iframeSrc}
@@ -478,10 +549,18 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
       ) : null}
 
       {/* The viewer owns its camera controls (ViewCube, dock). Only transient context lives here. */}
-      {activeProject && !covered && (isolatedCount > 0 || selectedKeys.length > 0) ? (
+      {showChips ? (
         <div
-          className="viewport-context stage-chips"
-          style={{ "--chips-left": `${chipsLeft}px` } as CSSProperties}
+          ref={chipsRef}
+          className={`viewport-context stage-chips ${dockChipsBottom ? "compact-bottom" : ""}`}
+          style={
+            dockChipsBottom
+              ? undefined
+              : ({
+                  "--chips-left": `${chipsLeft}px`,
+                  "--chips-top": `${chipsTop}px`,
+                } as CSSProperties)
+          }
         >
           {isolatedCount > 0 ? (
             <div className="ctx-chip">
