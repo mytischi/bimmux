@@ -88,7 +88,11 @@ export interface ViewportDisplayState {
   measureMode: boolean;
   measureCount: number;
   isolated: boolean;
+  isolatedCount?: number;
   hiddenCount: number;
+  allSelectedHidden?: boolean;
+  selectionIsolated?: boolean;
+  hasHostHighlight?: boolean;
 }
 
 /** Modifier that adds elements to the 3D selection. */

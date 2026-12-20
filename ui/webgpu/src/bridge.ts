@@ -69,6 +69,7 @@ export interface HostHooks {
   };
   isLightTheme: () => boolean;
   isElementVisible: (el: Record<string, unknown>) => boolean;
+  getActiveIsolatedKeys?: () => Set<string> | null;
   resolveElementVisual: (el: Record<string, unknown>, role: string) => HostVisualResult;
   /** Monochrome look of one mesh part (plaster or frosted glass). */
   clayFinish?: (el: Record<string, unknown>, role: string, meshPart: { mixed: boolean } | null, opacity: number) => HostVisualResult;
@@ -847,25 +848,51 @@ export class BimmuxWebGPUViewer {
 
   refreshVisibility(): void {
     const st = this.hooks.getState();
+    let activeIsoKeys: Set<string> | null = null;
+    if (this.hooks.getActiveIsolatedKeys) {
+      activeIsoKeys = this.hooks.getActiveIsolatedKeys();
+    } else if (st.isolated) {
+      if (st.isolatedKeys && st.isolatedKeys.size > 0) {
+        activeIsoKeys = st.isolatedKeys;
+      } else if (st.selectedClashPair && st.selectedClashPair.length > 0) {
+        activeIsoKeys = new Set(st.selectedClashPair.filter(Boolean));
+      } else if (st.selectedKeys && st.selectedKeys.size > 0) {
+        activeIsoKeys = st.selectedKeys;
+      } else if (st.selectedKey) {
+        activeIsoKeys = new Set([st.selectedKey]);
+      }
+    }
+
+    if (activeIsoKeys && activeIsoKeys.size > 0) {
+      const iso = new Set<number>();
+      for (const sk of activeIsoKeys) {
+        const id = this.syncKeyToId.get(sk);
+        if (id !== undefined) iso.add(id);
+      }
+      // Keep an empty non-null Set when isolated keys have no 3D meshes so all meshes stay hidden.
+      this.isolatedIds = iso;
+    } else {
+      this.isolatedIds = null;
+    }
+
     const hidden = new Set<number>();
     for (const [sk, id] of this.syncKeyToId.entries()) {
+      if (this.isolatedIds !== null && !this.isolatedIds.has(id)) {
+        continue;
+      }
       const el = this.sceneElementsByKey.get(sk);
       if (el && !this.hooks.isElementVisible(el)) {
         hidden.add(id);
       }
     }
     this.hiddenIds = hidden;
-    if (st.isolated && st.isolatedKeys && st.isolatedKeys.size > 0) {
-      const iso = new Set<number>();
-      for (const sk of st.isolatedKeys) {
-        const id = this.syncKeyToId.get(sk);
-        if (id !== undefined) iso.add(id);
-      }
-      this.isolatedIds = iso.size > 0 ? iso : null;
-    } else {
-      this.isolatedIds = null;
-    }
     this.dirty = true;
+  }
+
+  private isIdVisible(id: number): boolean {
+    if (this.hiddenIds.has(id)) return false;
+    if (this.isolatedIds !== null && !this.isolatedIds.has(id)) return false;
+    return true;
   }
 
   refreshStyles(): void {
@@ -881,12 +908,13 @@ export class BimmuxWebGPUViewer {
       const multiSel = new Set<number>();
       for (const sk of selSet) {
         const id = this.syncKeyToId.get(sk);
-        if (id !== undefined) multiSel.add(id);
+        if (id !== undefined && this.isIdVisible(id)) multiSel.add(id);
       }
       this.selectedId = null;
       this.selectedIds = multiSel.size > 0 ? multiSel : undefined;
     } else {
-      this.selectedId = !pair && st.selectedKey ? (this.syncKeyToId.get(st.selectedKey) ?? null) : null;
+      const rawSelId = !pair && st.selectedKey ? (this.syncKeyToId.get(st.selectedKey) ?? null) : null;
+      this.selectedId = rawSelId !== null && this.isIdVisible(rawSelId) ? rawSelId : null;
       this.selectedIds = undefined;
     }
 
