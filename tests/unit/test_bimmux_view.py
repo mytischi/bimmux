@@ -1934,3 +1934,68 @@ def test_arc55_pack_scene_v03_bpv1_and_direct_bimc_loader(tmp_path: Path, monkey
     # Wall (>=3 cut segments) + Window (5) + Door (1) + Bed (1) + Cabinet+Handle (2) + Sconce+2Connectors (3) + Canopy (5)
     assert mesh_count >= 20
     assert vert_count >= 400
+
+
+def test_arc77_section_box_overlay_layering_and_occlusion_guards() -> None:
+    """ARC-77: 3D SVG overlays stay isolated below UI panels, clip w<=0/frustum, and mask under open panels."""
+    html_doc = viewer_engine.render_viewer_html(scene_payload=None, api_url="/api/scene")
+
+    # 1. Isolated viewport stacking context wrapping stage + all 3D SVG overlays
+    vp_layer_match = re.search(
+        r'<div id="viewport-layer">(.*?)</div>\s*<div class="tool-pills"',
+        html_doc,
+        flags=re.DOTALL,
+    )
+    assert vp_layer_match is not None, "Missing isolated #viewport-layer wrapper"
+    vp_inner = vp_layer_match.group(1)
+    for overlay_id in ("stage-mount", "plan-overlay-svg", "measure-svg", "section-svg"):
+        assert f'id="{overlay_id}"' in vp_inner, f"{overlay_id} must live inside #viewport-layer"
+
+    # 2. CSS stacking isolation and strict z-index ordering: overlays < UI panels
+    def _css_z(selector_re: str) -> int:
+        m = re.search(selector_re + r"[^{]*\{[^}]*?z-index:\s*(\d+)", html_doc, flags=re.DOTALL)
+        assert m is not None, f"Missing z-index for {selector_re}"
+        return int(m.group(1))
+
+    assert re.search(r"#viewport-layer\s*\{[^}]*isolation:\s*isolate", html_doc, flags=re.DOTALL)
+    z_viewport = _css_z(r"#viewport-layer")
+    z_plan = _css_z(r"#plan-overlay-svg,\s*#measure-svg,\s*#section-svg")
+    z_measure = _css_z(r"#measure-svg\s*")
+    z_section = _css_z(r"#section-svg\s*")
+    z_drawer = _css_z(r"\.left-drawer\s*")
+    z_inspector = _css_z(r"\.inspector\s*")
+    z_dock = _css_z(r"\.bottom-dock\s*")
+    z_viewcube = _css_z(r"\.viewcube-hud\s*")
+
+    min_ui_z = min(z_drawer, z_inspector, z_dock, z_viewcube)
+    assert z_viewport < min_ui_z
+    assert max(z_plan, z_measure, z_section) < min_ui_z
+
+    # 3. Behind-camera (w<=0) + frustum segment/polygon clipping + UI panel occlusion masking
+    for marker in (
+        "_projectToClipZup",
+        "projectSegmentZup",
+        "projectPolygonZup",
+        "getVisibleUiOccluderRects",
+        "buildUiCutoutMaskDef",
+        "isPointOccludedByUi",
+        "placeFloatingLabel",
+        "updateOverlayChromeBounds",
+        "bimmux:setHostOccluders",
+        "sec-ui-mask",
+        "meas-ui-mask",
+        "plan-ui-mask",
+    ):
+        assert marker in html_doc, f"Missing ARC-77 guard {marker} in viewer_template.html"
+
+    # 4. WebGPU bridge exposes matching clip-space projection & frustum segment/polygon clippers
+    bridge_ts = (REPO_ROOT / "ui" / "webgpu" / "src" / "bridge.ts").read_text(encoding="utf-8")
+    for marker in ("projectToClipZup", "projectPointZup", "projectSegmentZup", "projectPolygonZup"):
+        assert marker in bridge_ts, f"Missing {marker} in ui/webgpu/src/bridge.ts"
+
+    # 5. Clean capture mode hides #inspector (not stale #right-inspector) and all 3D overlays
+    assert "body.bimmux-hide-ui #inspector" in html_doc
+    assert "body.bimmux-hide-ui #plan-overlay-svg" in html_doc
+    assert "body.bimmux-hide-ui #measure-svg" in html_doc
+    assert "body.bimmux-hide-ui #section-svg" in html_doc
+

@@ -515,15 +515,192 @@ export class BimmuxWebGPUViewer {
     }
   }
 
-  projectPointZup(ptZup: readonly [number, number, number]): { x: number; y: number; visible: boolean } {
-    if (!this.initialized) return { x: 0, y: 0, visible: false };
-    const rect = this.canvas.getBoundingClientRect();
+  private projectToClipZup(ptZup: readonly [number, number, number]): { x: number; y: number; z: number; w: number; isOrtho: boolean } | null {
+    if (!this.initialized) return null;
+    const cam = this.renderer.getCamera();
+    const frame = cam.getRelativeToEyeFrame();
+    if (!frame.isAvailable()) return null;
     const posY = zUpToYUpVec(ptZup, this.originM);
-    const p = this.renderer.getCamera().projectToScreen(posY, rect.width, rect.height);
-    if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) {
-      return { x: 0, y: 0, visible: false };
+    const [rx, ry, rz] = frame.worldToRelative([posY.x, posY.y, posY.z]);
+    if (!Number.isFinite(rx) || !Number.isFinite(ry) || !Number.isFinite(rz)) return null;
+    const m = frame.getViewProjection().m;
+    const x = m[0] * rx + m[4] * ry + m[8] * rz + m[12];
+    const y = m[1] * rx + m[5] * ry + m[9] * rz + m[13];
+    const z = m[2] * rx + m[6] * ry + m[10] * rz + m[14];
+    const w = m[3] * rx + m[7] * ry + m[11] * rz + m[15];
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z) || !Number.isFinite(w)) {
+      return null;
     }
-    return { x: p.x, y: p.y, visible: true };
+    return { x, y, z, w, isOrtho: cam.getProjectionMode() === 'orthographic' };
+  }
+
+  projectPointZup(
+    ptZup: readonly [number, number, number],
+    opts?: { clipToViewport?: boolean }
+  ): { x: number; y: number; visible: boolean; inFront: boolean; w: number; depth: number } {
+    const fail = { x: 0, y: 0, visible: false, inFront: false, w: 0, depth: Infinity };
+    if (!this.initialized) return fail;
+    const rect = this.canvas.getBoundingClientRect();
+    if (!(rect.width > 0 && rect.height > 0)) return fail;
+    const clip = this.projectToClipZup(ptZup);
+    if (!clip || clip.w <= 1e-5) return fail;
+
+    const ndcX = clip.x / clip.w;
+    const ndcY = clip.y / clip.w;
+    const ndcZ = clip.z / clip.w;
+    if (!Number.isFinite(ndcX) || !Number.isFinite(ndcY) || !Number.isFinite(ndcZ)) return fail;
+
+    // Perspective uses Reverse-Z (near=1, far=0); orthographic has no eye-plane singularity
+    // and uses tight scene-sphere near/far, so allow generous depth slack for gizmo handles.
+    const depthOk = clip.isOrtho ? ndcZ >= -2.5 && ndcZ <= 3.5 : ndcZ >= 0 && ndcZ <= 1;
+    if (!depthOk) return { x: 0, y: 0, visible: false, inFront: false, w: clip.w, depth: Infinity };
+
+    const sx = (ndcX + 1) * 0.5 * rect.width;
+    const sy = (1 - ndcY) * 0.5 * rect.height;
+    const inViewport = ndcX >= -1 && ndcX <= 1 && ndcY >= -1 && ndcY <= 1;
+    const clipToViewport = opts?.clipToViewport !== false;
+    // Unified depth: smaller means closer to camera (Reverse-Z is inverted so negate ndcZ)
+    return {
+      x: sx,
+      y: sy,
+      visible: clipToViewport ? inViewport : true,
+      inFront: true,
+      w: clip.w,
+      depth: -ndcZ,
+    };
+  }
+
+  projectSegmentZup(
+    aZup: readonly [number, number, number],
+    bZup: readonly [number, number, number]
+  ): { x0: number; y0: number; x1: number; y1: number; t0: number; t1: number } | null {
+    if (!this.initialized) return null;
+    const rect = this.canvas.getBoundingClientRect();
+    if (!(rect.width > 0 && rect.height > 0)) return null;
+    const ca = this.projectToClipZup(aZup);
+    const cb = this.projectToClipZup(bZup);
+    if (!ca || !cb) return null;
+
+    const W_EPS = 1e-5;
+    const planes: Array<[number, number]> = [
+      [ca.w - W_EPS, cb.w - W_EPS],
+      [ca.x + ca.w, cb.x + cb.w],
+      [ca.w - ca.x, cb.w - cb.x],
+      [ca.y + ca.w, cb.y + cb.w],
+      [ca.w - ca.y, cb.w - cb.y],
+    ];
+    if (!ca.isOrtho) {
+      planes.push([ca.z, cb.z], [ca.w - ca.z, cb.w - cb.z]);
+    }
+
+    let t0 = 0;
+    let t1 = 1;
+    for (const [da, db] of planes) {
+      if (da < 0 && db < 0) return null;
+      if (da < 0 || db < 0) {
+        const denom = da - db;
+        if (Math.abs(denom) < 1e-12) return null;
+        const t = da / denom;
+        if (da < 0) {
+          if (t > t0) t0 = t;
+        } else if (t < t1) {
+          t1 = t;
+        }
+        if (t0 > t1) return null;
+      }
+    }
+
+    const lerp = (u: number, v: number, t: number) => u + (v - u) * t;
+    const w0 = lerp(ca.w, cb.w, t0);
+    const w1 = lerp(ca.w, cb.w, t1);
+    if (w0 <= W_EPS * 0.5 || w1 <= W_EPS * 0.5) return null;
+
+    const nx0 = lerp(ca.x, cb.x, t0) / w0;
+    const ny0 = lerp(ca.y, cb.y, t0) / w0;
+    const nx1 = lerp(ca.x, cb.x, t1) / w1;
+    const ny1 = lerp(ca.y, cb.y, t1) / w1;
+    if (![nx0, ny0, nx1, ny1].every(Number.isFinite)) return null;
+
+    return {
+      x0: (nx0 + 1) * 0.5 * rect.width,
+      y0: (1 - ny0) * 0.5 * rect.height,
+      x1: (nx1 + 1) * 0.5 * rect.width,
+      y1: (1 - ny1) * 0.5 * rect.height,
+      t0,
+      t1,
+    };
+  }
+
+  projectPolygonZup(ptsZup: ReadonlyArray<readonly [number, number, number]>): Array<{ x: number; y: number }> | null {
+    if (!this.initialized || ptsZup.length < 3) return null;
+    const rect = this.canvas.getBoundingClientRect();
+    if (!(rect.width > 0 && rect.height > 0)) return null;
+
+    type ClipV = { x: number; y: number; z: number; w: number };
+    let poly: ClipV[] = [];
+    let isOrtho = false;
+    for (const pt of ptsZup) {
+      const c = this.projectToClipZup(pt);
+      if (!c) return null;
+      isOrtho = c.isOrtho;
+      poly.push({ x: c.x, y: c.y, z: c.z, w: c.w });
+    }
+
+    const W_EPS = 1e-5;
+    const evals: Array<(v: ClipV) => number> = [
+      (v) => v.w - W_EPS,
+      (v) => v.x + v.w,
+      (v) => v.w - v.x,
+      (v) => v.y + v.w,
+      (v) => v.w - v.y,
+    ];
+    if (!isOrtho) {
+      evals.push((v) => v.z, (v) => v.w - v.z);
+    }
+
+    for (const dist of evals) {
+      if (poly.length < 3) return null;
+      const next: ClipV[] = [];
+      let prev = poly[poly.length - 1];
+      let dp = dist(prev);
+      for (const cur of poly) {
+        const dc = dist(cur);
+        if (dc >= 0) {
+          if (dp < 0) {
+            const t = dp / (dp - dc);
+            next.push({
+              x: prev.x + (cur.x - prev.x) * t,
+              y: prev.y + (cur.y - prev.y) * t,
+              z: prev.z + (cur.z - prev.z) * t,
+              w: prev.w + (cur.w - prev.w) * t,
+            });
+          }
+          next.push(cur);
+        } else if (dp >= 0) {
+          const t = dp / (dp - dc);
+          next.push({
+            x: prev.x + (cur.x - prev.x) * t,
+            y: prev.y + (cur.y - prev.y) * t,
+            z: prev.z + (cur.z - prev.z) * t,
+            w: prev.w + (cur.w - prev.w) * t,
+          });
+        }
+        prev = cur;
+        dp = dc;
+      }
+      poly = next;
+    }
+
+    if (poly.length < 3) return null;
+    const out: Array<{ x: number; y: number }> = [];
+    for (const v of poly) {
+      if (v.w <= W_EPS * 0.5) return null;
+      const nx = v.x / v.w;
+      const ny = v.y / v.w;
+      if (!Number.isFinite(nx) || !Number.isFinite(ny)) return null;
+      out.push({ x: (nx + 1) * 0.5 * rect.width, y: (1 - ny) * 0.5 * rect.height });
+    }
+    return out;
   }
 
   private getYBounds(): { min: { x: number; y: number; z: number }; max: { x: number; y: number; z: number } } {

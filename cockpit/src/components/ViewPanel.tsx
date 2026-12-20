@@ -294,22 +294,23 @@ export function ViewPanel({
         </Row>
 
         <div className="cam-row">
-          <button type="button" className="btn" onClick={() => onPreset("fit")}>
-            {t("v.fit")}
+          <button type="button" className="btn" onClick={() => onPreset("fit")} title={t("v.fit")}>
+            <span className="ellipsis">{t("v.fit")}</span>
           </button>
-          <button type="button" className="btn" onClick={() => onPreset("iso")}>
-            {t("v.iso")}
+          <button type="button" className="btn" onClick={() => onPreset("iso")} title={t("v.iso")}>
+            <span className="ellipsis">{t("v.iso")}</span>
           </button>
-          <button type="button" className="btn" onClick={() => onPreset("top")}>
-            {t("v.top")}
+          <button type="button" className="btn" onClick={() => onPreset("top")} title={t("v.top")}>
+            <span className="ellipsis">{t("v.top")}</span>
           </button>
           <button
             type="button"
             className="btn"
             aria-pressed={display.plan2d}
+            title={t("v.plan")}
             onClick={() => onPlan2d(!display.plan2d)}
           >
-            {t("v.plan")}
+            <span className="ellipsis">{t("v.plan")}</span>
           </button>
         </div>
 
@@ -325,17 +326,18 @@ export function ViewPanel({
                 type="button"
                 className="btn"
                 disabled={selectedCount === 0}
-                title={selectedCount === 0 ? t("v.sectionFitOff") : undefined}
+                title={selectedCount === 0 ? t("v.sectionFitOff") : t("v.sectionFit")}
                 onClick={() => onSectionBox({ action: "fitSelection" })}
               >
-                {t("v.sectionFit")}
+                <span className="ellipsis">{t("v.sectionFit")}</span>
               </button>
               <button
                 type="button"
                 className="btn"
+                title={t("common.reset")}
                 onClick={() => onSectionBox({ action: "reset" })}
               >
-                {t("common.reset")}
+                <span className="ellipsis">{t("common.reset")}</span>
               </button>
             </div>
           ) : null}

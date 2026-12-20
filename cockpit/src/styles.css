@@ -307,6 +307,7 @@ h2 {
   padding: 2px;
   border-radius: var(--r-ctl);
   background: var(--card);
+  max-width: 100%;
 }
 .card .seg {
   background: var(--well);
@@ -315,6 +316,7 @@ h2 {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  min-width: 0;
   height: 26px;
   padding: 0 10px;
   border-radius: var(--r-in);
@@ -322,7 +324,12 @@ h2 {
   font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
+  overflow: hidden;
   transition: background 0.12s, color 0.12s;
+}
+.seg-item > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .seg-item:hover {
   color: var(--fg-0);
@@ -1085,6 +1092,8 @@ input[type="checkbox"] {
   position: relative;
   width: 100%;
   height: 100%;
+  isolation: isolate;
+  overflow: hidden;
 }
 .viewport-iframe {
   display: block;
@@ -1147,15 +1156,23 @@ input[type="checkbox"] {
 /* Starts right of the viewer's model tree (button or open drawer) and stops short of the ViewCube */
 .viewport-context {
   position: absolute;
-  top: 10px;
+  top: var(--chips-top, 10px);
   left: var(--chips-left, 12px);
   z-index: 20;
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  max-width: calc(100% - var(--chips-left, 12px) - 120px);
-  transition: left 0.18s ease;
+  max-width: max(0px, calc(100% - var(--chips-left, 12px) - 112px));
+  transition: left 0.18s ease, top 0.16s ease;
   pointer-events: none;
+}
+.viewport-context.compact-bottom {
+  top: auto;
+  bottom: 54px;
+  left: 10px;
+  right: 10px;
+  max-width: none;
+  justify-content: center;
 }
 .viewport-context > * {
   pointer-events: auto;
@@ -1164,6 +1181,8 @@ input[type="checkbox"] {
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
+  max-width: 100%;
+  overflow: hidden;
   height: 32px;
   padding: 0 12px;
   border-radius: 8px;
@@ -1271,7 +1290,8 @@ input[type="checkbox"] {
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
-  max-width: 60vw;
+  min-width: 0;
+  max-width: min(60vw, max(280px, calc(100vw - 340px)));
   min-height: 0;
 }
 
@@ -1336,6 +1356,11 @@ input[type="checkbox"] {
   padding: 3px;
   border-radius: 9px;
   background: var(--card);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.ptabs::-webkit-scrollbar {
+  display: none;
 }
 .ptab {
   flex: 1 1 auto;
@@ -1343,15 +1368,19 @@ input[type="checkbox"] {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 4px;
   height: 28px;
-  padding: 0 6px;
+  padding: 0 5px;
   border-radius: 6px;
   color: var(--fg-2);
   font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
   transition: background 0.12s, color 0.12s;
+}
+.ptab > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .ptab:hover {
   color: var(--fg-0);
@@ -1384,14 +1413,16 @@ input[type="checkbox"] {
 
 .toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px 8px;
   min-height: 30px;
 }
 .toolbar-end {
   display: flex;
   gap: 2px;
+  margin-left: auto;
 }
 
 .card {
@@ -1409,9 +1440,13 @@ section.card:not(.hero, .ledger) {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  min-width: 0;
   min-height: 30px;
 }
 .card-head h2 {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 section.card > p {
@@ -1657,6 +1692,8 @@ section.card > p {
   display: grid;
   grid-row: span 3;
   grid-template-rows: subgrid;
+  min-width: 0;
+  overflow: hidden;
   padding: 13px 14px;
   border-radius: var(--r-card);
   background: var(--card);
@@ -2029,6 +2066,9 @@ section.card > p {
    View
    ---------------------------------------------------------------------------- */
 
+.view-card {
+  container-type: inline-size;
+}
 .view-card .card-head {
   min-height: 24px;
 }
@@ -2042,7 +2082,7 @@ section.card > p {
   display: flex;
 }
 .view-card > .seg .seg-item {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   justify-content: center;
   padding: 0 4px;
 }
@@ -2055,15 +2095,42 @@ section.card > p {
   min-height: 32px;
 }
 .set-rows .btn-row {
+  flex-wrap: wrap;
   padding: 2px 0 8px;
+}
+.view-card .set-rows .btn-row .btn {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 .cam-row {
   display: grid;
-  grid-template-columns: repeat(4, auto);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 6px;
 }
 .cam-row .btn {
-  padding: 0 4px;
+  min-width: 0;
+  padding: 0 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@container (max-width: 316px) {
+  .cam-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .view-card .set-row .seg {
+    flex: 1 1 100%;
+    display: flex;
+    margin-left: 0;
+  }
+  .view-card .set-row .seg .seg-item {
+    flex: 1 1 0;
+    justify-content: center;
+  }
+}
+@container (max-width: 286px) {
+  .view-card .slider {
+    flex: 1 1 100%;
+  }
 }
 .card .btn[aria-pressed="true"] {
   background: var(--fg-0);
@@ -2105,6 +2172,7 @@ section.card > p {
   flex: 1;
 }
 .lens-row .num {
+  flex-shrink: 0;
   color: var(--fg-2);
 }
 .lens-list.has-pick .lens-row:not(.selected) {
@@ -2235,9 +2303,10 @@ section.card > p {
 }
 .set-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 6px 12px;
   min-height: 38px;
   font-size: 12.5px;
 }
@@ -2251,6 +2320,11 @@ section.card > p {
 }
 .set-row .seg {
   flex-shrink: 0;
+  margin-left: auto;
+  max-width: 100%;
+}
+.set-row .seg .seg-item {
+  padding: 0 8px;
 }
 .settings .seg {
   background: var(--well);
@@ -2295,7 +2369,7 @@ section.card > p {
   display: flex;
   align-items: center;
   gap: 10px;
-  min-width: 0;
+  min-width: 120px;
 }
 .slider output {
   flex: 0 0 50px;
@@ -2337,9 +2411,41 @@ input[type="range"]::-webkit-slider-thumb {
   }
 }
 
+@media (max-width: 960px) {
+  .brand {
+    margin-right: 8px;
+  }
+  .topbar-space {
+    min-width: 4px;
+  }
+  .search {
+    flex-basis: 180px;
+    min-width: 110px;
+  }
+}
+
 @media (max-width: 860px) {
   .utilities .anchor .btn > span {
     display: none;
+  }
+  .utilities .btn {
+    padding: 0 8px;
+  }
+}
+
+@media (max-width: 680px) {
+  .topbar {
+    padding: 0 6px 0 10px;
+  }
+  .brand-name {
+    display: none;
+  }
+  .utilities .btn > span:not(.live-dot) {
+    display: none;
+  }
+  .search {
+    min-width: 80px;
+    margin-right: 4px;
   }
 }
 

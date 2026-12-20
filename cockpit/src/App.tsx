@@ -51,7 +51,12 @@ type RightTab = "metrics" | "tickets" | "checks" | "view" | "revit";
 type Menu = "open" | "lan" | "compare";
 
 const PANEL_DEFAULT = 400;
-const clampPanel = (w: number) => Math.max(340, Math.min(600, w));
+const clampPanel = (w: number) => {
+  const maxW =
+    typeof window !== "undefined" ? Math.min(600, Math.max(280, window.innerWidth - 340)) : 600;
+  const minW = Math.min(340, maxW);
+  return Math.max(minW, Math.min(maxW, w));
+};
 
 const FORMAT_LABEL: Record<string, string> = {
   bimcraft: "BIMCraft",

@@ -107,12 +107,21 @@
   ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; }
   ::-webkit-scrollbar-thumb:hover { background: var(--fg-4); }
 
-  /* Full-bleed 100vw x 100vh 3D Canvas */
-  #stage-mount {
+  /* Isolated stacking context for the 3D canvas + 3D SVG overlays so they stay strictly below UI panels */
+  #viewport-layer {
     position: fixed;
     inset: 0;
     width: 100vw;
     height: 100vh;
+    z-index: 1;
+    isolation: isolate;
+    overflow: hidden;
+  }
+  #stage-mount {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
     z-index: 1;
     background: var(--bg-canvas);
   }
@@ -147,6 +156,7 @@
     border-radius: var(--r-md);
     max-width: calc(100vw - 128px);
     height: 34px;
+    overflow: hidden;
   }
   body.embedded .top-capsule { display: none; }
 
@@ -448,15 +458,23 @@
     opacity: 0;
     pointer-events: none;
   }
-  /* Embedded footprint is exactly 268px (8 + 260), as reported in bimmux:drawerState */
+  /* Embedded footprint defaults to 268px (8 + 260); actual right edge is reported in bimmux:drawerState */
   body.embedded .left-drawer {
     top: 8px;
     left: 8px;
     bottom: 8px;
-    width: 260px;
+    width: min(260px, calc(100vw - 16px));
   }
   @media (max-width: 1080px) {
     body.embedded .left-drawer { bottom: 58px; }
+  }
+  @media (max-width: 720px) {
+    .left-drawer { width: min(248px, calc(100vw - 28px)); }
+    body.embedded .left-drawer { width: min(232px, calc(100vw - 16px)); }
+  }
+  @media (max-width: 560px) {
+    .left-drawer { width: min(220px, calc(100vw - 20px)); }
+    body.embedded .left-drawer { width: min(216px, calc(100vw - 16px)); }
   }
   /* Cockpit owns Checks, Metrics, and View display controls */
   body.embedded .drawer-tabs,
@@ -1076,7 +1094,7 @@
      ========================================================================= */
   .inspector {
     position: fixed;
-    top: 138px;
+    top: 150px;
     right: 14px;
     bottom: 76px;
     width: 296px;
@@ -1097,10 +1115,18 @@
     pointer-events: auto;
   }
   body.embedded .inspector {
-    top: 124px;
+    top: 126px;
     right: 10px;
     bottom: 62px;
-    width: 264px;
+    width: min(264px, calc(100vw - 20px));
+  }
+  @media (max-width: 720px) {
+    .inspector { width: min(252px, calc(100vw - 28px)); }
+    body.embedded .inspector { width: min(236px, calc(100vw - 20px)); }
+  }
+  @media (max-width: 560px) {
+    .inspector { width: min(232px, calc(100vw - 20px)); z-index: 22; }
+    body.embedded .inspector { width: min(224px, calc(100vw - 20px)); z-index: 22; }
   }
 
   .insp-head {
@@ -1287,7 +1313,10 @@
     position: fixed;
     bottom: 64px;
     left: 50%;
-    z-index: 30;
+    z-index: 35;
+    max-width: calc(100vw - 16px);
+    max-height: calc(100vh - 96px);
+    overflow-y: auto;
     border-radius: var(--r-md);
     display: none;
     flex-direction: column;
@@ -1802,16 +1831,18 @@
     color: var(--fg-3);
   }
 
+  /* 3D SVG overlays live inside #viewport-layer (z-index: 1, isolated) strictly below UI chrome */
   #plan-overlay-svg, #measure-svg, #section-svg {
-    position: fixed;
+    position: absolute;
     inset: 0;
     width: 100%;
     height: 100%;
-    z-index: 24;
+    z-index: 2;
     pointer-events: none;
+    overflow: hidden;
   }
-  #measure-svg { z-index: 25; }
-  #section-svg { z-index: 26; }
+  #measure-svg { z-index: 3; }
+  #section-svg { z-index: 4; }
 
   /* ARC-55: IR v0.3 Tier Badges, Nested Tree Rows, Compound Layers & KPI Panel */
   .tier-badge {
@@ -1905,34 +1936,37 @@
     pointer-events: auto;
     cursor: alias;
   }
-  /* Tool status pills: centred, stacked when both tools are on */
+  /* Tool status pills: centred inside the unobstructed corridor between left drawer and ViewCube */
   .tool-pills {
     position: fixed;
     top: 56px;
-    left: 50%;
-    transform: translateX(-50%);
-    z-index: 58;
+    left: var(--pills-left, 14px);
+    right: var(--pills-right, 126px);
+    z-index: 28;
     display: flex;
     flex-direction: column;
     align-items: center;
     gap: 6px;
     pointer-events: none;
+    transition: left 0.18s ease, right 0.18s ease;
   }
   body.embedded .tool-pills { top: 8px; }
   .measure-pill, .section-pill {
     display: none;
+    flex-wrap: wrap;
     align-items: center;
+    justify-content: center;
     gap: 2px;
-    height: 34px;
-    padding: 0 4px 0 12px;
+    min-height: 34px;
+    max-width: 100%;
+    padding: 3px 4px 3px 12px;
     border-radius: var(--r-md);
     font-size: 12px;
     color: var(--fg-1);
-    white-space: nowrap;
     pointer-events: auto;
   }
   .measure-pill.visible, .section-pill.visible { display: flex; }
-  .measure-pill > span, .section-pill > span { margin-right: 8px; font-variant-numeric: tabular-nums; }
+  .measure-pill > span, .section-pill > span { margin-right: 6px; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .measure-pill button, .section-pill button {
     appearance: none;
     border: none;
@@ -1944,6 +1978,7 @@
     padding: 0 8px;
     border-radius: 5px;
     cursor: pointer;
+    white-space: nowrap;
   }
   .measure-pill button:hover, .section-pill button:hover { color: var(--fg-1); background: var(--bg-hover); }
   .hud-hidden-badge {
@@ -1959,16 +1994,28 @@
   .hud-hidden-badge.visible { display: inline-flex; align-items: center; gap: 4px; }
 
   @media (max-width: 680px) {
-    .scene-title { display: none; }
+    .scene-title, .sep-title { display: none; }
     .seg-btn { padding: 4px 6px; font-size: 11px; }
+    .bottom-dock { gap: 3px; padding: 3px 5px; }
+    .dock-btn { width: 27px; height: 27px; }
+    .cmd-btn { padding: 0 6px; font-size: 11px; }
+  }
+  @media (max-width: 560px) {
+    .bottom-dock { overflow-x: auto; scrollbar-width: none; }
+    .bottom-dock::-webkit-scrollbar { display: none; }
+    .bottom-dock .v-sep { display: none; }
+    .stat-els, .sep-els { display: none; }
   }
 /* Headless / clean architectural capture mode (?ui=0) */
 body.bimmux-hide-ui header,
 body.bimmux-hide-ui #viewcube-hud,
 body.bimmux-hide-ui #left-drawer,
 body.bimmux-hide-ui #sun-popover,
-body.bimmux-hide-ui #right-inspector,
+body.bimmux-hide-ui #inspector,
+body.bimmux-hide-ui .tool-pills,
 body.bimmux-hide-ui #section-pill,
+body.bimmux-hide-ui #plan-overlay-svg,
+body.bimmux-hide-ui #measure-svg,
 body.bimmux-hide-ui #section-svg,
 body.bimmux-hide-ui #lens-popover,
 body.bimmux-hide-ui #ctx-menu,
@@ -1983,11 +2030,13 @@ body.bimmux-hide-ui #toast {
 </head>
 <body>
 
-<div id="stage-mount"></div>
-<svg id="plan-overlay-svg" aria-hidden="true"></svg>
-<svg id="measure-svg" aria-hidden="true"></svg>
-<svg id="section-svg" aria-hidden="true"></svg>
-<div class="tool-pills">
+<div id="viewport-layer">
+  <div id="stage-mount"></div>
+  <svg id="plan-overlay-svg" aria-hidden="true"></svg>
+  <svg id="measure-svg" aria-hidden="true"></svg>
+  <svg id="section-svg" aria-hidden="true"></svg>
+</div>
+<div class="tool-pills" id="tool-pills">
   <div class="section-pill glass-panel" id="section-pill">
     <span id="sec-pill-label">Section box</span>
     <button type="button" id="btn-sec-bx" title="Fit the box around the selected element">Fit to selection</button>
@@ -2064,9 +2113,9 @@ body.bimmux-hide-ui #toast {
     </svg>
     <span>bimmux</span>
   </button>
-  <span class="v-sep" aria-hidden="true"></span>
+  <span class="v-sep sep-title" aria-hidden="true"></span>
   <span class="scene-title" id="scene-title">Loading…</span>
-  <span class="v-sep" aria-hidden="true"></span>
+  <span class="v-sep sep-els" aria-hidden="true"></span>
   <span class="stat-els" id="stat-elements">0 els</span>
   <span class="v-sep" aria-hidden="true"></span>
   <button type="button" class="status-pill-btn" id="clash-status-btn" title="Inspect or run clash check">
@@ -2446,6 +2495,7 @@ const STATE = {
   hostHighlightColor: null,
   hostGhostRest: false,
   hostColorOverrides: null,
+  hostOccluders: [],
   expandedTreeNodes: new Set(),
   treeMode: "spatial",
   measureMode: false,
@@ -3479,17 +3529,167 @@ class ThreeWebGLViewer {
     return best;
   }
 
-  projectPointZup(ptZup) {
-    const rect = this.renderer.domElement.getBoundingClientRect();
-    const v = new this.THREE.Vector3(ptZup[0], ptZup[1], ptZup[2]).project(this.camera);
-    if (!Number.isFinite(v.x) || !Number.isFinite(v.y) || v.z < -1 || v.z > 1) {
-      return { x: 0, y: 0, visible: false };
+  _projectToClipZup(ptZup) {
+    const cam = this.camera;
+    if (!cam) return null;
+    cam.updateMatrixWorld();
+    const v = new this.THREE.Vector4(ptZup[0], ptZup[1], ptZup[2], 1.0);
+    v.applyMatrix4(cam.matrixWorldInverse).applyMatrix4(cam.projectionMatrix);
+    if (!Number.isFinite(v.x) || !Number.isFinite(v.y) || !Number.isFinite(v.z) || !Number.isFinite(v.w)) {
+      return null;
     }
+    return { x: v.x, y: v.y, z: v.z, w: v.w, isOrtho: Boolean(cam.isOrthographicCamera) };
+  }
+
+  projectPointZup(ptZup, opts = null) {
+    const fail = { x: 0, y: 0, visible: false, inFront: false, w: 0, depth: Infinity };
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (!(rect.width > 0 && rect.height > 0)) return fail;
+    const clip = this._projectToClipZup(ptZup);
+    if (!clip || clip.w <= 1e-5) return fail;
+
+    const ndcX = clip.x / clip.w;
+    const ndcY = clip.y / clip.w;
+    const ndcZ = clip.z / clip.w;
+    if (!Number.isFinite(ndcX) || !Number.isFinite(ndcY) || !Number.isFinite(ndcZ)) return fail;
+    if (ndcZ < -1 || ndcZ > 1) return { x: 0, y: 0, visible: false, inFront: false, w: clip.w, depth: Infinity };
+
+    const sx = (ndcX * 0.5 + 0.5) * rect.width;
+    const sy = (-ndcY * 0.5 + 0.5) * rect.height;
+    const inViewport = ndcX >= -1 && ndcX <= 1 && ndcY >= -1 && ndcY <= 1;
+    const clipToViewport = !(opts && opts.clipToViewport === false);
     return {
-      x: (v.x * 0.5 + 0.5) * rect.width,
-      y: (-v.y * 0.5 + 0.5) * rect.height,
-      visible: true,
+      x: sx,
+      y: sy,
+      visible: clipToViewport ? inViewport : true,
+      inFront: true,
+      w: clip.w,
+      depth: ndcZ,
     };
+  }
+
+  projectSegmentZup(aZup, bZup) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (!(rect.width > 0 && rect.height > 0)) return null;
+    const ca = this._projectToClipZup(aZup);
+    const cb = this._projectToClipZup(bZup);
+    if (!ca || !cb) return null;
+
+    const W_EPS = 1e-5;
+    const planes = [
+      [ca.w - W_EPS, cb.w - W_EPS],
+      [ca.x + ca.w, cb.x + cb.w],
+      [ca.w - ca.x, cb.w - cb.x],
+      [ca.y + ca.w, cb.y + cb.w],
+      [ca.w - ca.y, cb.w - cb.y],
+      [ca.z + ca.w, cb.z + cb.w],
+      [ca.w - ca.z, cb.w - cb.z],
+    ];
+
+    let t0 = 0;
+    let t1 = 1;
+    for (const [da, db] of planes) {
+      if (da < 0 && db < 0) return null;
+      if (da < 0 || db < 0) {
+        const denom = da - db;
+        if (Math.abs(denom) < 1e-12) return null;
+        const t = da / denom;
+        if (da < 0) {
+          if (t > t0) t0 = t;
+        } else if (t < t1) {
+          t1 = t;
+        }
+        if (t0 > t1) return null;
+      }
+    }
+
+    const lerp = (u, v, t) => u + (v - u) * t;
+    const w0 = lerp(ca.w, cb.w, t0);
+    const w1 = lerp(ca.w, cb.w, t1);
+    if (w0 <= W_EPS * 0.5 || w1 <= W_EPS * 0.5) return null;
+
+    const nx0 = lerp(ca.x, cb.x, t0) / w0;
+    const ny0 = lerp(ca.y, cb.y, t0) / w0;
+    const nx1 = lerp(ca.x, cb.x, t1) / w1;
+    const ny1 = lerp(ca.y, cb.y, t1) / w1;
+    if (![nx0, ny0, nx1, ny1].every(Number.isFinite)) return null;
+
+    return {
+      x0: (nx0 * 0.5 + 0.5) * rect.width,
+      y0: (-ny0 * 0.5 + 0.5) * rect.height,
+      x1: (nx1 * 0.5 + 0.5) * rect.width,
+      y1: (-ny1 * 0.5 + 0.5) * rect.height,
+      t0,
+      t1,
+    };
+  }
+
+  projectPolygonZup(ptsZup) {
+    if (!Array.isArray(ptsZup) || ptsZup.length < 3) return null;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (!(rect.width > 0 && rect.height > 0)) return null;
+
+    let poly = [];
+    for (const pt of ptsZup) {
+      const c = this._projectToClipZup(pt);
+      if (!c) return null;
+      poly.push({ x: c.x, y: c.y, z: c.z, w: c.w });
+    }
+
+    const W_EPS = 1e-5;
+    const evals = [
+      (v) => v.w - W_EPS,
+      (v) => v.x + v.w,
+      (v) => v.w - v.x,
+      (v) => v.y + v.w,
+      (v) => v.w - v.y,
+      (v) => v.z + v.w,
+      (v) => v.w - v.z,
+    ];
+
+    for (const dist of evals) {
+      if (poly.length < 3) return null;
+      const next = [];
+      let prev = poly[poly.length - 1];
+      let dp = dist(prev);
+      for (const cur of poly) {
+        const dc = dist(cur);
+        if (dc >= 0) {
+          if (dp < 0) {
+            const t = dp / (dp - dc);
+            next.push({
+              x: prev.x + (cur.x - prev.x) * t,
+              y: prev.y + (cur.y - prev.y) * t,
+              z: prev.z + (cur.z - prev.z) * t,
+              w: prev.w + (cur.w - prev.w) * t,
+            });
+          }
+          next.push(cur);
+        } else if (dp >= 0) {
+          const t = dp / (dp - dc);
+          next.push({
+            x: prev.x + (cur.x - prev.x) * t,
+            y: prev.y + (cur.y - prev.y) * t,
+            z: prev.z + (cur.z - prev.z) * t,
+            w: prev.w + (cur.w - prev.w) * t,
+          });
+        }
+        prev = cur;
+        dp = dc;
+      }
+      poly = next;
+    }
+
+    if (poly.length < 3) return null;
+    const out = [];
+    for (const v of poly) {
+      if (v.w <= W_EPS * 0.5) return null;
+      const nx = v.x / v.w;
+      const ny = v.y / v.w;
+      if (!Number.isFinite(nx) || !Number.isFinite(ny)) return null;
+      out.push({ x: (nx * 0.5 + 0.5) * rect.width, y: (-ny * 0.5 + 0.5) * rect.height });
+    }
+    return out;
   }
 
   _pickAt(clientX, clientY, mods = null) {
@@ -4673,20 +4873,224 @@ function setOfflineIndicator(isOffline) {
 }
 
 // ---------------------------------------------------------------------------
-// Drawer, Section Box Popover, Color Modes, Isolation, Clashes
+// UI Chrome Bounds, Overlay Occlusion Masking & Drawer State Reporting
 // ---------------------------------------------------------------------------
 
-// Tells the host how much of the left edge the drawer or its collapsed button covers
+function settledFixedRect(el, rx = 8) {
+  if (!el) return null;
+  const w = el.offsetWidth;
+  const h = el.offsetHeight;
+  if (!(w > 0 && h > 0)) return null;
+  const left = el.offsetLeft;
+  const top = el.offsetTop;
+  return { left, top, right: left + w, bottom: top + h, rx };
+}
+
+function visibleDomRect(el, rx = 8) {
+  if (!el) return null;
+  const cs = window.getComputedStyle(el);
+  if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0) return null;
+  const r = el.getBoundingClientRect();
+  if (!(r.width > 0 && r.height > 0)) return null;
+  return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, rx };
+}
+
+function getVisibleUiOccluderRects() {
+  if (HIDE_UI || document.body.classList.contains("bimmux-hide-ui")) return [];
+  const rects = [];
+  const add = (r) => {
+    if (r && r.right > r.left && r.bottom > r.top) rects.push(r);
+  };
+
+  if (STATE.sidebarOpen) {
+    add(settledFixedRect(document.getElementById("left-drawer"), 8));
+  } else {
+    add(visibleDomRect(document.getElementById("btn-toggle-sidebar"), 8));
+  }
+
+  const insp = document.getElementById("inspector");
+  if (insp && insp.classList.contains("open")) {
+    add(settledFixedRect(insp, 8));
+  }
+
+  add(visibleDomRect(document.getElementById("viewcube-hud"), 8));
+  add(visibleDomRect(document.getElementById("bottom-dock"), 10));
+  if (!IS_EMBEDDED) {
+    add(visibleDomRect(document.getElementById("top-capsule"), 8));
+  }
+
+  const secPill = document.getElementById("section-pill");
+  if (secPill && secPill.classList.contains("visible")) add(visibleDomRect(secPill, 8));
+  const measPill = document.getElementById("measure-pill");
+  if (measPill && measPill.classList.contains("visible")) add(visibleDomRect(measPill, 8));
+
+  const lensPop = document.getElementById("lens-popover");
+  if (lensPop && lensPop.classList.contains("open")) add(visibleDomRect(lensPop, 8));
+  const sunPop = document.getElementById("sun-popover");
+  if (sunPop && sunPop.classList.contains("open")) add(visibleDomRect(sunPop, 8));
+  const ctxMenu = document.getElementById("ctx-menu");
+  if (ctxMenu && ctxMenu.classList.contains("open")) add(visibleDomRect(ctxMenu, 8));
+
+  if (Array.isArray(STATE.hostOccluders)) {
+    for (const r of STATE.hostOccluders) {
+      if (r && Number.isFinite(r.left) && Number.isFinite(r.top) && Number.isFinite(r.right) && Number.isFinite(r.bottom)) {
+        add({ left: r.left, top: r.top, right: r.right, bottom: r.bottom, rx: 8 });
+      }
+    }
+  }
+  return rects;
+}
+
+function buildUiCutoutMaskDef(maskId, occluders, viewW, viewH) {
+  if (!occluders || occluders.length === 0) return "";
+  const cutouts = occluders
+    .map((r) => {
+      const x = Math.max(0, r.left - 1);
+      const y = Math.max(0, r.top - 1);
+      const w = Math.max(0, Math.min(viewW, r.right + 1) - x);
+      const h = Math.max(0, Math.min(viewH, r.bottom + 1) - y);
+      if (!(w > 0 && h > 0)) return "";
+      const rx = r.rx || 6;
+      return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" rx="${rx}" fill="#000" />`;
+    })
+    .filter(Boolean)
+    .join("");
+  if (!cutouts) return "";
+  return `<defs><mask id="${maskId}" maskUnits="userSpaceOnUse" x="0" y="0" width="${viewW}" height="${viewH}"><rect x="0" y="0" width="${viewW}" height="${viewH}" fill="#fff" />${cutouts}</mask></defs>`;
+}
+
+function isPointOccludedByUi(x, y, pad, occluders) {
+  for (const r of occluders) {
+    if (x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function rectOverlapsAny(x, y, w, h, rects, pad = 4) {
+  for (const r of rects) {
+    const rl = r.left !== undefined ? r.left : r.x;
+    const rt = r.top !== undefined ? r.top : r.y;
+    const rr = r.right !== undefined ? r.right : r.x + r.w;
+    const rb = r.bottom !== undefined ? r.bottom : r.y + r.h;
+    if (x < rr + pad && x + w + pad > rl && y < rb + pad && y + h + pad > rt) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function placeFloatingLabel(ax, ay, w, h, occluders, occupied, viewW, viewH, { forceVisible = false } = {}) {
+  const margin = 6;
+  const maxX = Math.max(margin, viewW - w - margin);
+  const maxY = Math.max(margin, viewH - h - margin);
+  const clampX = (v) => Math.max(margin, Math.min(maxX, v));
+  const clampY = (v) => Math.max(margin, Math.min(maxY, v));
+  const candidates = [
+    [ax + 12, ay - h * 0.5],
+    [ax - 12 - w, ay - h * 0.5],
+    [ax - w * 0.5, ay - h - 14],
+    [ax - w * 0.5, ay + 14],
+    [ax + 12, ay - h - 10],
+    [ax - 12 - w, ay - h - 10],
+    [ax + 12, ay + 10],
+    [ax - 12 - w, ay + 10],
+  ];
+  const inBounds = (x, y) => x >= margin && y >= margin && x + w <= viewW - margin && y + h <= viewH - margin;
+  const blockers = occupied && occupied.length > 0 ? occluders.concat(occupied) : occluders;
+
+  for (const [cx, cy] of candidates) {
+    if (inBounds(cx, cy) && !rectOverlapsAny(cx, cy, w, h, blockers, 4)) {
+      return { x: cx, y: cy };
+    }
+  }
+  // Second pass: clamp each candidate into viewport and test against UI panels
+  for (const [cx, cy] of candidates) {
+    const x = clampX(cx);
+    const y = clampY(cy);
+    if (!rectOverlapsAny(x, y, w, h, blockers, 2)) {
+      return { x, y };
+    }
+  }
+  if (!forceVisible) return null;
+  // Last resort for active drag readout: clamp into safe stage corridor
+  const x = clampX(ax + 12);
+  const y = clampY(ay - h * 0.5);
+  return { x, y };
+}
+
+function updateOverlayChromeBounds() {
+  const pills = document.getElementById("tool-pills");
+  if (!pills) return;
+  const drawer = document.getElementById("left-drawer");
+  const toggleBtn = document.getElementById("btn-toggle-sidebar");
+  const vc = document.getElementById("viewcube-hud");
+
+  let leftInset = IS_EMBEDDED ? 12 : 14;
+  if (STATE.sidebarOpen) {
+    const dr = settledFixedRect(drawer, 8);
+    leftInset = (dr ? Math.ceil(dr.right) : DRAWER_FOOTPRINT_PX) + 10;
+  } else if (IS_EMBEDDED) {
+    const br = visibleDomRect(toggleBtn, 8);
+    if (br) leftInset = Math.ceil(br.right) + 10;
+  }
+
+  let rightInset = IS_EMBEDDED ? 106 : 124;
+  const vr = visibleDomRect(vc, 8);
+  if (vr) {
+    rightInset = Math.max(12, Math.ceil(window.innerWidth - vr.left) + 10);
+  }
+
+  // On very narrow screens where drawer + viewcube leave too little corridor, keep a readable minimum strip
+  if (window.innerWidth - leftInset - rightInset < 180) {
+    leftInset = Math.max(8, Math.min(leftInset, Math.floor(window.innerWidth * 0.5) - 90));
+    rightInset = Math.max(8, Math.min(rightInset, window.innerWidth - leftInset - 180));
+  }
+
+  pills.style.setProperty("--pills-left", `${leftInset}px`);
+  pills.style.setProperty("--pills-right", `${rightInset}px`);
+}
+
+function refreshAllOverlays() {
+  renderSectionGizmo();
+  renderMeasurementsOverlay();
+  renderPlanAndConnectorsOverlay();
+}
+
+// Tells the host how much of the left edge the drawer or its collapsed button covers, plus top tool pills bounds
 function emitDrawerState() {
+  updateOverlayChromeBounds();
+  const drawer = document.getElementById("left-drawer");
   const btn = document.getElementById("btn-toggle-sidebar");
+  const dr = settledFixedRect(drawer, 8);
+  const openWidth = dr ? Math.ceil(dr.right) : DRAWER_FOOTPRINT_PX;
   const collapsedWidth = btn && btn.offsetWidth > 0
     ? Math.ceil(btn.offsetWidth + (IS_EMBEDDED ? 12 : 14))
     : 118;
+
+  let pillsBottom = 0;
+  let pillsLeft = 0;
+  let pillsRight = 0;
+  for (const id of ["section-pill", "measure-pill"]) {
+    const el = document.getElementById(id);
+    if (!el || !el.classList.contains("visible")) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {
+      pillsBottom = Math.max(pillsBottom, Math.ceil(r.bottom));
+      pillsLeft = pillsLeft === 0 ? Math.floor(r.left) : Math.min(pillsLeft, Math.floor(r.left));
+      pillsRight = Math.max(pillsRight, Math.ceil(r.right));
+    }
+  }
+
   postHostEvent({
     type: "bimmux:drawerState",
     open: Boolean(STATE.sidebarOpen),
-    width: DRAWER_FOOTPRINT_PX,
+    width: openWidth,
     collapsedWidth,
+    pillsBottom,
+    pillsLeft,
+    pillsRight,
   });
 }
 
@@ -4741,6 +5145,7 @@ function setSidebarOpen(open) {
   if (STATE.sidebarOpen) renderTreeRows();
   else closeTreeModeMenu();
   emitDrawerState();
+  refreshAllOverlays();
 }
 
 function setDrawerTab(tab) {
@@ -4768,6 +5173,7 @@ function updateSectionDockState() {
     const ang = Math.round(((STATE.clip.yawDeg || 0) % 360 + 360) % 360);
     lbl.textContent = ang === 0 ? "Section box" : `Section box, ${ang}°`;
   }
+  emitDrawerState();
 }
 
 function toggleSectionBox(force = null) {
@@ -4879,10 +5285,13 @@ function setSunPopoverOpen(open) {
 function toggleDockPopover(popId, anchorId, open) {
   const pop = document.getElementById(popId);
   pop.classList.toggle("open", open);
-  if (!open) return;
-  const a = document.getElementById(anchorId).getBoundingClientRect();
-  const w = pop.offsetWidth;
-  pop.style.left = `${Math.round(Math.max(8, Math.min(window.innerWidth - w - 8, a.left + a.width / 2 - w / 2)))}px`;
+  if (open) {
+    const a = document.getElementById(anchorId).getBoundingClientRect();
+    const w = Math.min(pop.offsetWidth, Math.max(160, window.innerWidth - 16));
+    const maxLeft = Math.max(8, window.innerWidth - w - 8);
+    pop.style.left = `${Math.round(Math.max(8, Math.min(maxLeft, a.left + a.width / 2 - w / 2)))}px`;
+  }
+  refreshAllOverlays();
 }
 
 // ---------------------------------------------------------------------------
@@ -5085,13 +5494,20 @@ function renderPlanAndConnectorsOverlay() {
     return;
   }
 
+  const viewW = Math.max(1, window.innerWidth);
+  const viewH = Math.max(1, window.innerHeight);
+  const occluders = getVisibleUiOccluderRects();
+  const maskDef = buildUiCutoutMaskDef("plan-ui-mask", occluders, viewW, viewH);
+
   const isLight = isLightTheme();
   const symStroke = isLight ? "#171717" : "#f5f5f5";
   const symArcStroke = isLight ? "rgba(23,23,23,0.6)" : "rgba(245,245,245,0.66)";
   const pillBg = isLight ? "rgba(255,255,255,0.94)" : "rgba(20,20,20,0.92)";
   const pillText = isLight ? "#171717" : "#f5f5f5";
   const clay = STATE.monochrome && STATE.mode === "kind";
-  const parts = [];
+  const hasSegClip = typeof VIEWER.projectSegmentZup === "function";
+  const geomParts = [];
+  const badgeParts = [];
   const placedPills = [];
 
   for (const el of STATE.scene.elements || []) {
@@ -5102,13 +5518,20 @@ function renderPlanAndConnectorsOverlay() {
       for (const sym of el.symbols_2d_world) {
         const pts = sym.points || [];
         if (pts.length < 2) continue;
-        const proj = pts.map((p) => VIEWER.projectPointZup(p));
-        if (!proj.every((p) => p && p.visible)) continue;
-        const coordStr = proj.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
-        if (sym.kind === "arc") {
-          parts.push(`<polyline points="${coordStr}" fill="none" stroke="${symArcStroke}" stroke-width="1.6" stroke-dasharray="5 3" stroke-linecap="round" />`);
+        const attrs = sym.kind === "arc"
+          ? `fill="none" stroke="${symArcStroke}" stroke-width="1.6" stroke-dasharray="5 3" stroke-linecap="round"`
+          : `fill="none" stroke="${symStroke}" stroke-width="2.1" stroke-linecap="round"`;
+        if (hasSegClip) {
+          for (let i = 0; i < pts.length - 1; i++) {
+            const seg = VIEWER.projectSegmentZup(pts[i], pts[i + 1]);
+            if (!seg) continue;
+            geomParts.push(`<line x1="${seg.x0.toFixed(1)}" y1="${seg.y0.toFixed(1)}" x2="${seg.x1.toFixed(1)}" y2="${seg.y1.toFixed(1)}" ${attrs} />`);
+          }
         } else {
-          parts.push(`<polyline points="${coordStr}" fill="none" stroke="${symStroke}" stroke-width="2.1" stroke-linecap="round" />`);
+          const proj = pts.map((p) => VIEWER.projectPointZup(p));
+          if (!proj.every((p) => p && p.visible)) continue;
+          const coordStr = proj.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+          geomParts.push(`<polyline points="${coordStr}" ${attrs} />`);
         }
       }
     }
@@ -5118,7 +5541,7 @@ function renderPlanAndConnectorsOverlay() {
       for (const c of el.connectors) {
         if (!Array.isArray(c.point_m) || c.point_m.length < 3) continue;
         const p0 = VIEWER.projectPointZup(c.point_m);
-        if (!p0 || !p0.visible) continue;
+        if (!p0 || !p0.visible || isPointOccludedByUi(p0.x, p0.y, 4, occluders)) continue;
         const tipPt = Array.isArray(c.tip_m) && c.tip_m.length >= 3
           ? c.tip_m
           : (Array.isArray(c.direction) && c.direction.length >= 3
@@ -5128,15 +5551,27 @@ function renderPlanAndConnectorsOverlay() {
         let anchorX = p0.x;
         let anchorY = p0.y;
         if (tipPt) {
-          const p1 = VIEWER.projectPointZup(tipPt);
-          if (p1 && p1.visible) {
-            parts.push(`<line x1="${p0.x.toFixed(1)}" y1="${p0.y.toFixed(1)}" x2="${p1.x.toFixed(1)}" y2="${p1.y.toFixed(1)}" stroke="${col}" stroke-width="2.2" stroke-linecap="round" />`);
-            parts.push(`<circle cx="${p1.x.toFixed(1)}" cy="${p1.y.toFixed(1)}" r="3.2" fill="${col}" />`);
-            anchorX = p1.x;
-            anchorY = p1.y;
+          if (hasSegClip) {
+            const seg = VIEWER.projectSegmentZup(c.point_m, tipPt);
+            if (seg) {
+              geomParts.push(`<line x1="${seg.x0.toFixed(1)}" y1="${seg.y0.toFixed(1)}" x2="${seg.x1.toFixed(1)}" y2="${seg.y1.toFixed(1)}" stroke="${col}" stroke-width="2.2" stroke-linecap="round" />`);
+              if (seg.t1 === 1 && !isPointOccludedByUi(seg.x1, seg.y1, 3, occluders)) {
+                geomParts.push(`<circle cx="${seg.x1.toFixed(1)}" cy="${seg.y1.toFixed(1)}" r="3.2" fill="${col}" />`);
+                anchorX = seg.x1;
+                anchorY = seg.y1;
+              }
+            }
+          } else {
+            const p1 = VIEWER.projectPointZup(tipPt);
+            if (p1 && p1.visible && !isPointOccludedByUi(p1.x, p1.y, 3, occluders)) {
+              geomParts.push(`<line x1="${p0.x.toFixed(1)}" y1="${p0.y.toFixed(1)}" x2="${p1.x.toFixed(1)}" y2="${p1.y.toFixed(1)}" stroke="${col}" stroke-width="2.2" stroke-linecap="round" />`);
+              geomParts.push(`<circle cx="${p1.x.toFixed(1)}" cy="${p1.y.toFixed(1)}" r="3.2" fill="${col}" />`);
+              anchorX = p1.x;
+              anchorY = p1.y;
+            }
           }
         }
-        parts.push(`<circle cx="${p0.x.toFixed(1)}" cy="${p0.y.toFixed(1)}" r="4.2" fill="${pillBg}" stroke="${col}" stroke-width="1.8" />`);
+        geomParts.push(`<circle cx="${p0.x.toFixed(1)}" cy="${p0.y.toFixed(1)}" r="4.2" fill="${pillBg}" stroke="${col}" stroke-width="1.8" />`);
         const lblParts = [];
         if (c.diameter_mm) lblParts.push(`DN${Math.round(c.diameter_mm)}`);
         if (c.voltage) lblParts.push(`${Math.round(c.voltage)}V`);
@@ -5144,27 +5579,28 @@ function renderPlanAndConnectorsOverlay() {
         const lbl = lblParts.length > 0 ? lblParts.join(" ") : (c.id || c.domain || "MEP");
         const tw = Math.max(38, lbl.length * 6.4 + 12);
         const th = 16;
-        let lx = anchorX + 10;
-        let ly = anchorY - 18;
-        // Avoid screen-space badge overlap when multiple ports sit on one fixture
-        for (let attempt = 0; attempt < 8; attempt++) {
-          const hit = placedPills.some(
-            (b) => lx < b.x + b.w + 4 && lx + tw + 4 > b.x && ly < b.y + b.h + 4 && ly + th + 4 > b.y
-          );
-          if (!hit) break;
-          ly += (attempt % 2 === 0 ? 20 : -20) * (Math.floor(attempt / 2) + 1);
+        const pos = placeFloatingLabel(anchorX, anchorY, tw, th, occluders, placedPills, viewW, viewH);
+        if (!pos) continue;
+        placedPills.push({ x: pos.x, y: pos.y, w: tw, h: th });
+        const lx = pos.x;
+        const ly = pos.y;
+        const nearX = Math.max(lx, Math.min(lx + tw, anchorX));
+        const nearY = Math.max(ly, Math.min(ly + th, anchorY));
+        if (Math.hypot(nearX - anchorX, nearY - anchorY) > 10) {
+          geomParts.push(`<line x1="${anchorX.toFixed(1)}" y1="${anchorY.toFixed(1)}" x2="${nearX.toFixed(1)}" y2="${nearY.toFixed(1)}" stroke="${col}" stroke-width="1" stroke-dasharray="2 2" opacity="0.75" />`);
         }
-        placedPills.push({ x: lx, y: ly, w: tw, h: th });
-        if (Math.hypot(lx - anchorX, ly + th * 0.5 - anchorY) > 14) {
-          parts.push(`<line x1="${anchorX.toFixed(1)}" y1="${anchorY.toFixed(1)}" x2="${lx.toFixed(1)}" y2="${(ly + th * 0.5).toFixed(1)}" stroke="${col}" stroke-width="1" stroke-dasharray="2 2" opacity="0.75" />`);
-        }
-        parts.push(`<rect x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" width="${tw.toFixed(1)}" height="${th}" rx="3" fill="${pillBg}" stroke="${col}" stroke-width="1" />`);
-        parts.push(`<text x="${(lx + tw * 0.5).toFixed(1)}" y="${(ly + 11.5).toFixed(1)}" text-anchor="middle" fill="${pillText}" font-family="Geist Mono, monospace" font-size="9.5">${escapeHtml(lbl)}</text>`);
+        badgeParts.push(`<rect x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" width="${tw.toFixed(1)}" height="${th}" rx="3" fill="${pillBg}" stroke="${col}" stroke-width="1" />`);
+        badgeParts.push(`<text x="${(lx + tw * 0.5).toFixed(1)}" y="${(ly + 11.5).toFixed(1)}" text-anchor="middle" fill="${pillText}" font-family="Geist Mono, monospace" font-size="9.5">${escapeHtml(lbl)}</text>`);
       }
     }
   }
 
-  svg.innerHTML = parts.join("");
+  if (geomParts.length === 0 && badgeParts.length === 0) {
+    svg.innerHTML = "";
+    return;
+  }
+  const maskAttr = maskDef ? ' mask="url(#plan-ui-mask)"' : "";
+  svg.innerHTML = `${maskDef}<g${maskAttr}>${geomParts.join("")}${badgeParts.join("")}</g>`;
 }
 
 function togglePlan2dMode(force = null) {
@@ -5783,7 +6219,10 @@ function unhideAllElements() {
 
 function closeContextMenu() {
   const menu = document.getElementById("ctx-menu");
-  if (menu) menu.classList.remove("open");
+  if (menu && menu.classList.contains("open")) {
+    menu.classList.remove("open");
+    refreshAllOverlays();
+  }
 }
 
 function openContextMenu(syncKey, clientX, clientY, pointZup) {
@@ -5852,10 +6291,11 @@ function openContextMenu(syncKey, clientX, clientY, pointZup) {
   menu.classList.add("open");
   const mw = menu.offsetWidth || 210;
   const mh = menu.offsetHeight || 220;
-  const left = Math.min(window.innerWidth - mw - 10, Math.max(8, clientX));
-  const top = Math.min(window.innerHeight - mh - 10, Math.max(8, clientY));
+  const left = Math.max(8, Math.min(window.innerWidth - mw - 10, clientX));
+  const top = Math.max(8, Math.min(window.innerHeight - mh - 10, clientY));
   menu.style.left = `${left}px`;
   menu.style.top = `${top}px`;
+  refreshAllOverlays();
 }
 
 // ---------------------------------------------------------------------------
@@ -5881,6 +6321,7 @@ function updateMeasurePill() {
   } else {
     st.textContent = "Pick the first point";
   }
+  emitDrawerState();
 }
 
 function toggleMeasureMode(force = null) {
@@ -5951,6 +6392,12 @@ function renderMeasurementsOverlay() {
     return;
   }
 
+  const viewW = Math.max(1, window.innerWidth);
+  const viewH = Math.max(1, window.innerHeight);
+  const occluders = getVisibleUiOccluderRects();
+  const maskDef = buildUiCutoutMaskDef("meas-ui-mask", occluders, viewW, viewH);
+  const hasSegClip = typeof VIEWER.projectSegmentZup === "function";
+
   const isLight = isLightTheme();
   const ink = isLight ? "#171717" : "#f5f5f5";
   const halo = isLight ? "rgba(255,255,255,0.85)" : "rgba(0,0,0,0.6)";
@@ -5961,14 +6408,14 @@ function renderMeasurementsOverlay() {
 
   const lines = [];
   const pills = [];
-  // Screen rectangles a dimension label must not cover: the hovered marker and its badge first, then other labels
-  const occupied = [];
+  // Screen rectangles a dimension label must not cover: open UI panels, hovered marker/badge, and other labels
+  const occupied = occluders.map((r) => ({ x: r.left - 4, y: r.top - 4, w: r.right - r.left + 8, h: r.bottom - r.top + 8 }));
   const overlaps = (r) => occupied.some((o) => r.x < o.x + o.w && r.x + r.w > o.x && r.y < o.y + o.h && r.y + r.h > o.y);
 
   // Project again each frame: the camera may have moved since the pointer last did
   let hover = STATE.measureMode ? STATE.measureHover : null;
   const hoverAt = hover ? VIEWER.projectPointZup(hover.pointZup) : null;
-  if (hover && !hoverAt.visible) hover = null;
+  if (hover && (!hoverAt || !hoverAt.visible || isPointOccludedByUi(hoverAt.x, hoverAt.y, 4, occluders))) hover = null;
   if (hover) {
     const x = hoverAt.x;
     const y = hoverAt.y;
@@ -5976,27 +6423,40 @@ function renderMeasurementsOverlay() {
     const label = SNAP_LABELS[hover.snapType];
     if (label) {
       const w = label.length * 6.2 + 14;
-      const bx = x + 14 + w > window.innerWidth - 4 ? x - 14 - w : x + 14;
-      const by = Math.max(4, y - 31);
-      occupied.push({ x: bx - 4, y: by - 4, w: w + 8, h: 26 });
-      pills.push(
-        `<g transform="translate(${bx.toFixed(1)},${by.toFixed(1)})" data-snap-badge>` +
-        `<rect width="${w.toFixed(1)}" height="18" rx="4" fill="${pillBg}" stroke="${pillBorder}" />` +
-        `<text x="${(w / 2).toFixed(1)}" y="12.5" text-anchor="middle" fill="${ink}" font-family="Geist, sans-serif" font-size="11">${label}</text></g>`
-      );
+      const pos = placeFloatingLabel(x, y - 8, w, 18, occluders, occupied, viewW, viewH);
+      if (pos) {
+        occupied.push({ x: pos.x - 4, y: pos.y - 4, w: w + 8, h: 26 });
+        pills.push(
+          `<g transform="translate(${pos.x.toFixed(1)},${pos.y.toFixed(1)})" data-snap-badge>` +
+          `<rect width="${w.toFixed(1)}" height="18" rx="4" fill="${pillBg}" stroke="${pillBorder}" />` +
+          `<text x="${(w / 2).toFixed(1)}" y="12.5" text-anchor="middle" fill="${ink}" font-family="Geist, sans-serif" font-size="11">${label}</text></g>`
+        );
+      }
     }
   }
 
-  const dot = (p) => `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="3.5" fill="${ink}" stroke="${halo}" stroke-width="2" />`;
+  const dot = (x, y) => `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3.5" fill="${ink}" stroke="${halo}" stroke-width="2" />`;
   const drawSegment = (a, b, isPreview) => {
-    const pa = VIEWER.projectPointZup(a);
-    const pb = VIEWER.projectPointZup(b);
-    if (!pa.visible || !pb.visible) return;
-    const coords = `x1="${pa.x.toFixed(1)}" y1="${pa.y.toFixed(1)}" x2="${pb.x.toFixed(1)}" y2="${pb.y.toFixed(1)}"`;
+    let x0, y0, x1, y1, showA = true, showB = !isPreview;
+    if (hasSegClip) {
+      const seg = VIEWER.projectSegmentZup(a, b);
+      if (!seg) return;
+      x0 = seg.x0; y0 = seg.y0; x1 = seg.x1; y1 = seg.y1;
+      showA = seg.t0 === 0 && !isPointOccludedByUi(x0, y0, 3, occluders);
+      showB = !isPreview && seg.t1 === 1 && !isPointOccludedByUi(x1, y1, 3, occluders);
+    } else {
+      const pa = VIEWER.projectPointZup(a);
+      const pb = VIEWER.projectPointZup(b);
+      if (!pa.visible || !pb.visible) return;
+      x0 = pa.x; y0 = pa.y; x1 = pb.x; y1 = pb.y;
+      showA = !isPointOccludedByUi(x0, y0, 3, occluders);
+      showB = !isPreview && !isPointOccludedByUi(x1, y1, 3, occluders);
+    }
+    const coords = `x1="${x0.toFixed(1)}" y1="${y0.toFixed(1)}" x2="${x1.toFixed(1)}" y2="${y1.toFixed(1)}"`;
     lines.push(`<line ${coords} stroke="${halo}" stroke-width="4" stroke-linecap="round" />`);
     lines.push(`<line ${coords} stroke="${ink}" stroke-width="1.75" stroke-linecap="round"${isPreview ? ' stroke-dasharray="5 5"' : ""} />`);
-    lines.push(dot(pa));
-    if (!isPreview) lines.push(dot(pb));
+    if (showA) lines.push(dot(x0, y0));
+    if (showB) lines.push(dot(x1, y1));
 
     const d = [0, 1, 2].map((i) => b[i] - a[i]);
     const mainTxt = formatDimMm(Math.hypot(...d));
@@ -6005,22 +6465,28 @@ function renderMeasurementsOverlay() {
     const w = Math.max(mainTxt.length * 8, subTxt.length * 6.4) + 24;
     const h = 44;
 
-    // Push the label off the segment along its screen normal, far enough to clear the whole line.
-    // Prefer the upper side; take the other one, or step further out, if a badge or label is in the way.
-    const len = Math.hypot(pb.x - pa.x, pb.y - pa.y);
-    let nx = len > 1 ? -(pb.y - pa.y) / len : 0;
-    let ny = len > 1 ? (pb.x - pa.x) / len : -1;
+    // Push the label off the segment along its screen normal, clearing UI panels and other labels.
+    const len = Math.hypot(x1 - x0, y1 - y0);
+    let nx = len > 1 ? -(y1 - y0) / len : 0;
+    let ny = len > 1 ? (x1 - x0) / len : -1;
     if (ny > 0 || (ny === 0 && nx < 0)) { nx = -nx; ny = -ny; }
     const clearance = Math.abs(nx) * (w / 2) + Math.abs(ny) * (h / 2) + 14;
+    const midX = (x0 + x1) * 0.5;
+    const midY = (y0 + y1) * 0.5;
     const place = (side, extra) => ({
-      x: (pa.x + pb.x) / 2 + nx * side * (clearance + extra) - w / 2,
-      y: (pa.y + pb.y) / 2 + ny * side * (clearance + extra) - h / 2,
+      x: midX + nx * side * (clearance + extra) - w / 2,
+      y: midY + ny * side * (clearance + extra) - h / 2,
       w,
       h,
     });
-    const onScreen = (r) => r.x >= 4 && r.y >= 4 && r.x + w <= window.innerWidth - 4 && r.y + h <= window.innerHeight - 4;
+    const onScreen = (r) => r.x >= 6 && r.y >= 6 && r.x + w <= viewW - 6 && r.y + h <= viewH - 6;
     const options = [0, 26, 52, 78].flatMap((extra) => [place(1, extra), place(-1, extra)]);
-    const r = options.find((o) => onScreen(o) && !overlaps(o)) || options.find((o) => !overlaps(o)) || options[0];
+    let r = options.find((o) => onScreen(o) && !overlaps(o));
+    if (!r) {
+      const fallback = placeFloatingLabel(midX, midY, w, h, occluders, occupied, viewW, viewH);
+      if (!fallback) return;
+      r = { x: fallback.x, y: fallback.y, w, h };
+    }
     occupied.push({ x: r.x - 4, y: r.y - 4, w: w + 8, h: h + 8 });
     const text = (y, fill, size, weight, value) =>
       `<text x="${(w / 2).toFixed(1)}" y="${y}" text-anchor="middle" fill="${fill}" font-family="Geist Mono, ui-monospace, monospace" font-size="${size}" font-weight="${weight}">${value}</text>`;
@@ -6036,7 +6502,7 @@ function renderMeasurementsOverlay() {
       drawSegment(STATE.measureStart.pointZup, hover.pointZup, true);
     } else {
       const ps = VIEWER.projectPointZup(STATE.measureStart.pointZup);
-      if (ps.visible) lines.push(dot(ps));
+      if (ps.visible && !isPointOccludedByUi(ps.x, ps.y, 3, occluders)) lines.push(dot(ps.x, ps.y));
     }
   }
   for (const m of STATE.measurements) drawSegment(m.a, m.b, false);
@@ -6045,7 +6511,12 @@ function renderMeasurementsOverlay() {
     lines.push(snapGlyph(hover.snapType, hoverAt.x, hoverAt.y, snapColor, 2));
   }
 
-  svg.innerHTML = lines.join("") + pills.join("");
+  if (lines.length === 0 && pills.length === 0) {
+    svg.innerHTML = "";
+    return;
+  }
+  const maskAttr = maskDef ? ' mask="url(#meas-ui-mask)"' : "";
+  svg.innerHTML = `${maskDef}<g${maskAttr}>${lines.join("")}${pills.join("")}</g>`;
 }
 
 function updateIsolateButtons() {
@@ -6461,6 +6932,7 @@ function selectElement(syncKey, opts = {}) {
       VIEWER.refreshVisibility();
       VIEWER.refreshStyles();
     }
+    refreshAllOverlays();
     return;
   }
 
@@ -6470,6 +6942,7 @@ function selectElement(syncKey, opts = {}) {
     const singleKey = keys[0];
     if (!STATE.elMap.has(singleKey)) {
       document.getElementById("inspector").classList.remove("open");
+      refreshAllOverlays();
       return;
     }
     renderInspector(STATE.elMap.get(singleKey));
@@ -6479,6 +6952,7 @@ function selectElement(syncKey, opts = {}) {
     VIEWER.refreshVisibility();
     VIEWER.refreshStyles();
   }
+  refreshAllOverlays();
 }
 
 function renderMultiInspector(keys) {
@@ -6914,12 +7388,18 @@ function renderSectionGizmo() {
     return;
   }
 
+  const viewW = Math.max(1, window.innerWidth);
+  const viewH = Math.max(1, window.innerHeight);
+  const occluders = getVisibleUiOccluderRects();
+  const maskDef = buildUiCutoutMaskDef("sec-ui-mask", occluders, viewW, viewH);
+  const hasSegClip = typeof VIEWER.projectSegmentZup === "function";
+  const hasPolyClip = typeof VIEWER.projectPolygonZup === "function";
+
   const [hx, hy, hz] = STATE.clip.half;
-  const cornerLocal = [
+  const cornerWorld = [
     [-hx, -hy, -hz], [hx, -hy, -hz], [hx, hy, -hz], [-hx, hy, -hz],
     [-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz],
-  ];
-  const pts2d = cornerLocal.map(([x, y, z]) => VIEWER.projectPointZup(sectionLocalToWorld(x, y, z)));
+  ].map(([x, y, z]) => sectionLocalToWorld(x, y, z));
 
   const isLight = isLightTheme();
   const edgeCol = isLight ? "rgba(23,23,23,0.58)" : "rgba(229,229,229,0.55)";
@@ -6927,59 +7407,88 @@ function renderSectionGizmo() {
   const accentInk = isLight ? "#ffffff" : "#171717";
   const handleBg = isLight ? "rgba(255,255,255,0.96)" : "rgba(20,20,20,0.94)";
   const handleFg = isLight ? "#171717" : "#f5f5f5";
+  const isDragging = Boolean(STATE.clip.activeDrag);
   const activeId = (STATE.clip.activeDrag && STATE.clip.activeDrag.faceId) || STATE.clip.hoverFace;
 
-  const out = [];
+  const wireOut = [];
+  const handleOut = [];
+  const labelOut = [];
 
-  // Highlighted face polygon when hovering or dragging a face handle
+  // Highlighted face polygon when hovering or dragging a face handle (clipped to frustum in close-up/ortho)
   if (activeId && activeId !== "rot") {
     const fd = SECTION_FACE_DEFS.find((f) => f.id === activeId);
     if (fd) {
-      const polyPts = fd.corners.map((ci) => pts2d[ci]);
-      if (polyPts.every((p) => p.visible)) {
+      const worldPoly = fd.corners.map((ci) => cornerWorld[ci]);
+      const polyPts = hasPolyClip
+        ? VIEWER.projectPolygonZup(worldPoly)
+        : (() => {
+            const p = worldPoly.map((w) => VIEWER.projectPointZup(w));
+            return p.every((pt) => pt.visible) ? p : null;
+          })();
+      if (polyPts && polyPts.length >= 3) {
         const dStr = polyPts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
-        out.push(`<polygon points="${dStr}" fill="${isLight ? "rgba(0,0,0,0.07)" : "rgba(255,255,255,0.1)"}" stroke="${accentCol}" stroke-width="1.6" />`);
+        wireOut.push(`<polygon points="${dStr}" fill="${isLight ? "rgba(0,0,0,0.07)" : "rgba(255,255,255,0.1)"}" stroke="${accentCol}" stroke-width="1.6" />`);
       }
     }
   }
 
-  // 12 crisp 3D wireframe edges
+  // 12 crisp 3D wireframe edges clipped in homogeneous 3D clip space (handles w <= 0 & close-up frustum cleanly)
   for (const [i0, i1] of SECTION_BOX_EDGES) {
-    const p0 = pts2d[i0];
-    const p1 = pts2d[i1];
-    if (!p0.visible || !p1.visible) continue;
-    out.push(`<line x1="${p0.x.toFixed(1)}" y1="${p0.y.toFixed(1)}" x2="${p1.x.toFixed(1)}" y2="${p1.y.toFixed(1)}" stroke="${edgeCol}" stroke-width="1.35" stroke-dasharray="4 3" />`);
+    if (hasSegClip) {
+      const seg = VIEWER.projectSegmentZup(cornerWorld[i0], cornerWorld[i1]);
+      if (!seg) continue;
+      wireOut.push(`<line x1="${seg.x0.toFixed(1)}" y1="${seg.y0.toFixed(1)}" x2="${seg.x1.toFixed(1)}" y2="${seg.y1.toFixed(1)}" stroke="${edgeCol}" stroke-width="1.35" stroke-dasharray="4 3" />`);
+    } else {
+      const p0 = VIEWER.projectPointZup(cornerWorld[i0]);
+      const p1 = VIEWER.projectPointZup(cornerWorld[i1]);
+      if (!p0.visible || !p1.visible) continue;
+      wireOut.push(`<line x1="${p0.x.toFixed(1)}" y1="${p0.y.toFixed(1)}" x2="${p1.x.toFixed(1)}" y2="${p1.y.toFixed(1)}" stroke="${edgeCol}" stroke-width="1.35" stroke-dasharray="4 3" />`);
+    }
   }
 
-  // 6 draggable face handles directly on the model faces
+  // 6 draggable face handles directly on the model faces, sorted back-to-front so nearest face stays on top
   const { u, v, w } = getSectionBoxBasis();
   const axes = [u, v, w];
+  const visibleFaces = [];
+  let hotRendered = false;
+
   for (const fd of SECTION_FACE_DEFS) {
     const off = [0, 0, 0];
     off[fd.axis] = fd.sign * STATE.clip.half[fd.axis];
     const faceWorld = sectionLocalToWorld(off[0], off[1], off[2]);
     const pf = VIEWER.projectPointZup(faceWorld);
-    if (!pf.visible) continue;
-
-    // Tiny outward normal tick arrow
-    const nVec = axes[fd.axis].map((k) => k * fd.sign);
-    const tipWorld = [faceWorld[0] + nVec[0] * 0.45, faceWorld[1] + nVec[1] * 0.45, faceWorld[2] + nVec[2] * 0.45];
-    const ptTip = VIEWER.projectPointZup(tipWorld);
+    if (!pf || !pf.visible) continue;
     const isHot = activeId === fd.id;
+    const edgePad = isHot ? 9 : 7;
+    if (pf.x < edgePad || pf.x > viewW - edgePad || pf.y < edgePad || pf.y > viewH - edgePad) continue;
+    const occluded = isPointOccludedByUi(pf.x, pf.y, isHot ? 8 : 6, occluders);
+    if (occluded) continue;
+    const nVec = axes[fd.axis].map((k) => k * fd.sign);
+    visibleFaces.push({ fd, faceWorld, pf, nVec, isHot, depth: Number.isFinite(pf.depth) ? pf.depth : 0 });
+  }
+
+  // Farther handles first, closer handles on top; active/hovered handle always drawn last
+  visibleFaces.sort((a, b) => (a.isHot === b.isHot ? b.depth - a.depth : (a.isHot ? 1 : -1)));
+
+  for (const item of visibleFaces) {
+    const { fd, faceWorld, pf, nVec, isHot } = item;
+    if (isHot) hotRendered = true;
+    const tipWorld = [faceWorld[0] + nVec[0] * 0.45, faceWorld[1] + nVec[1] * 0.45, faceWorld[2] + nVec[2] * 0.45];
+    const ptTip = VIEWER.projectPointZup(tipWorld, { clipToViewport: false });
     const strokeC = isHot ? accentCol : (isLight ? "rgba(23,23,23,0.75)" : "rgba(229,229,229,0.8)");
 
-    if (ptTip.visible) {
+    if (ptTip && ptTip.inFront) {
       const dx = ptTip.x - pf.x;
       const dy = ptTip.y - pf.y;
       const l = Math.hypot(dx, dy);
       if (l > 2) {
         const s = Math.min(18, Math.max(10, l)) / l;
-        out.push(`<line x1="${pf.x.toFixed(1)}" y1="${pf.y.toFixed(1)}" x2="${(pf.x + dx * s).toFixed(1)}" y2="${(pf.y + dy * s).toFixed(1)}" stroke="${strokeC}" stroke-width="${isHot ? 2.2 : 1.5}" />`);
+        wireOut.push(`<line x1="${pf.x.toFixed(1)}" y1="${pf.y.toFixed(1)}" x2="${(pf.x + dx * s).toFixed(1)}" y2="${(pf.y + dy * s).toFixed(1)}" stroke="${strokeC}" stroke-width="${isHot ? 2.2 : 1.5}" />`);
       }
     }
 
     const r = isHot ? 8.5 : 6.5;
-    out.push(
+    handleOut.push(
       `<g class="sec-handle" data-sec-face="${fd.id}">` +
       `<circle cx="${pf.x.toFixed(1)}" cy="${pf.y.toFixed(1)}" r="${r}" fill="${isHot ? accentCol : handleBg}" stroke="${strokeC}" stroke-width="1.5" />` +
       `<circle cx="${pf.x.toFixed(1)}" cy="${pf.y.toFixed(1)}" r="2" fill="${isHot ? accentInk : strokeC}" />` +
@@ -6990,25 +7499,45 @@ function renderSectionGizmo() {
       const span = (STATE.clip.half[fd.axis] * 2).toFixed(2);
       const txt = `${fd.label}  ${span} m`;
       const tw = txt.length * 6.8 + 14;
-      out.push(
-        `<g transform="translate(${(pf.x + 12).toFixed(1)},${(pf.y - 11).toFixed(1)})">` +
-        `<rect width="${tw.toFixed(0)}" height="20" rx="4" fill="${handleBg}" stroke="${accentCol}" stroke-width="1" />` +
-        `<text x="${(tw * 0.5).toFixed(1)}" y="13.5" text-anchor="middle" fill="${handleFg}" font-family="ui-monospace,Consolas,monospace" font-size="10.5">${txt}</text>` +
-        `</g>`
-      );
+      const pos = placeFloatingLabel(pf.x, pf.y, tw, 20, occluders, null, viewW, viewH, { forceVisible: isDragging });
+      if (pos) {
+        labelOut.push(
+          `<g transform="translate(${pos.x.toFixed(1)},${pos.y.toFixed(1)})">` +
+          `<rect width="${tw.toFixed(0)}" height="20" rx="4" fill="${handleBg}" stroke="${accentCol}" stroke-width="1" />` +
+          `<text x="${(tw * 0.5).toFixed(1)}" y="13.5" text-anchor="middle" fill="${handleFg}" font-family="ui-monospace,Consolas,monospace" font-size="10.5">${txt}</text>` +
+          `</g>`
+        );
+      }
     }
   }
 
-  // 3D Rotation handle above front-top edge (drag to rotate Section Box to any angle!)
+  // 3D Rotation handle above front-top edge (drag to rotate Section Box to any angle)
   const topCenterWorld = sectionLocalToWorld(0, 0, hz);
   const rotWorld = sectionLocalToWorld(0, -hy - Math.max(0.8, Math.min(2.4, hy * 0.25)), hz);
-  const pTopC = VIEWER.projectPointZup(topCenterWorld);
   const pRot = VIEWER.projectPointZup(rotWorld);
-  if (pTopC.visible && pRot.visible) {
-    const isRotHot = activeId === "rot";
+  const isRotHot = activeId === "rot";
+  const rotPad = isRotHot ? 11 : 10;
+  if (
+    pRot &&
+    pRot.visible &&
+    pRot.x >= rotPad && pRot.x <= viewW - rotPad &&
+    pRot.y >= rotPad && pRot.y <= viewH - rotPad &&
+    !isPointOccludedByUi(pRot.x, pRot.y, isRotHot ? 11 : 9, occluders)
+  ) {
+    if (isRotHot) hotRendered = true;
     const rc = isRotHot ? accentCol : (isLight ? "rgba(23,23,23,0.72)" : "rgba(229,229,229,0.8)");
-    out.push(`<line x1="${pTopC.x.toFixed(1)}" y1="${pTopC.y.toFixed(1)}" x2="${pRot.x.toFixed(1)}" y2="${pRot.y.toFixed(1)}" stroke="${rc}" stroke-width="1.2" stroke-dasharray="3 3" />`);
-    out.push(
+    if (hasSegClip) {
+      const stalk = VIEWER.projectSegmentZup(topCenterWorld, rotWorld);
+      if (stalk) {
+        wireOut.push(`<line x1="${stalk.x0.toFixed(1)}" y1="${stalk.y0.toFixed(1)}" x2="${stalk.x1.toFixed(1)}" y2="${stalk.y1.toFixed(1)}" stroke="${rc}" stroke-width="1.2" stroke-dasharray="3 3" />`);
+      }
+    } else {
+      const pTopC = VIEWER.projectPointZup(topCenterWorld);
+      if (pTopC.visible) {
+        wireOut.push(`<line x1="${pTopC.x.toFixed(1)}" y1="${pTopC.y.toFixed(1)}" x2="${pRot.x.toFixed(1)}" y2="${pRot.y.toFixed(1)}" stroke="${rc}" stroke-width="1.2" stroke-dasharray="3 3" />`);
+      }
+    }
+    handleOut.push(
       `<g class="sec-rot-handle" data-sec-rot="1">` +
       `<circle cx="${pRot.x.toFixed(1)}" cy="${pRot.y.toFixed(1)}" r="${isRotHot ? 11 : 9.5}" fill="${isRotHot ? accentCol : handleBg}" stroke="${rc}" stroke-width="1.5" />` +
       `<text x="${pRot.x.toFixed(1)}" y="${(pRot.y + 3.5).toFixed(1)}" text-anchor="middle" fill="${isRotHot ? accentInk : handleFg}" font-size="11" font-weight="600">↻</text>` +
@@ -7018,16 +7547,29 @@ function renderSectionGizmo() {
       const ang = Math.round(((STATE.clip.yawDeg || 0) % 360 + 360) % 360);
       const txt = `${ang}°, Shift for 15° steps`;
       const tw = txt.length * 6.5 + 14;
-      out.push(
-        `<g transform="translate(${(pRot.x + 14).toFixed(1)},${(pRot.y - 10).toFixed(1)})">` +
-        `<rect width="${tw.toFixed(0)}" height="20" rx="4" fill="${handleBg}" stroke="${accentCol}" stroke-width="1" />` +
-        `<text x="${(tw * 0.5).toFixed(1)}" y="13.5" text-anchor="middle" fill="${handleFg}" font-family="ui-monospace,Consolas,monospace" font-size="10.5">${txt}</text>` +
-        `</g>`
-      );
+      const pos = placeFloatingLabel(pRot.x, pRot.y, tw, 20, occluders, null, viewW, viewH, { forceVisible: isDragging });
+      if (pos) {
+        labelOut.push(
+          `<g transform="translate(${pos.x.toFixed(1)},${pos.y.toFixed(1)})">` +
+          `<rect width="${tw.toFixed(0)}" height="20" rx="4" fill="${handleBg}" stroke="${accentCol}" stroke-width="1" />` +
+          `<text x="${(tw * 0.5).toFixed(1)}" y="13.5" text-anchor="middle" fill="${handleFg}" font-family="ui-monospace,Consolas,monospace" font-size="10.5">${txt}</text>` +
+          `</g>`
+        );
+      }
     }
   }
 
-  svg.innerHTML = out.join("");
+  // Clear stale hover state if the hovered handle moved behind a panel or out of view
+  if (!isDragging && STATE.clip.hoverFace && !hotRendered) {
+    STATE.clip.hoverFace = null;
+  }
+
+  if (wireOut.length === 0 && handleOut.length === 0 && labelOut.length === 0) {
+    svg.innerHTML = "";
+    return;
+  }
+  const maskAttr = maskDef ? ' mask="url(#sec-ui-mask)"' : "";
+  svg.innerHTML = `${maskDef}<g${maskAttr}>${wireOut.join("")}${handleOut.join("")}${labelOut.join("")}</g>`;
 }
 
 function initSectionGizmoEvents() {
@@ -7061,7 +7603,8 @@ function initSectionGizmoEvents() {
     e.stopPropagation();
 
     if (h.dataset.secRot) {
-      const pCenter = VIEWER.projectPointZup(STATE.clip.center);
+      const pRaw = VIEWER.projectPointZup(STATE.clip.center, { clipToViewport: false });
+      const pCenter = pRaw && pRaw.inFront ? pRaw : { x: window.innerWidth * 0.5, y: window.innerHeight * 0.5 };
       const startAngle = Math.atan2(e.clientY - pCenter.y, e.clientX - pCenter.x);
       STATE.clip.activeDrag = {
         faceId: "rot",
@@ -7081,20 +7624,32 @@ function initSectionGizmoEvents() {
     const off = [0, 0, 0];
     off[fd.axis] = fd.sign * STATE.clip.half[fd.axis];
     const p0World = sectionLocalToWorld(off[0], off[1], off[2]);
-    const p1World = [p0World[0] + nVec[0], p0World[1] + nVec[1], p0World[2] + nVec[2]];
-    const s0 = VIEWER.projectPointZup(p0World);
-    const s1 = VIEWER.projectPointZup(p1World);
-    const sdx = s1.x - s0.x;
-    const sdy = s1.y - s0.y;
-    const pxPerM = Math.max(4, Math.hypot(sdx, sdy));
+    const s0 = VIEWER.projectPointZup(p0World, { clipToViewport: false });
+    if (!s0 || !s0.inFront) return;
+
+    // Sample a small finite step along the face normal so close-up/ortho drag never breaks when +1m crosses near plane
+    let sdx = 0;
+    let sdy = 0;
+    for (const step of [0.25, 0.05, -0.05]) {
+      const p1World = [p0World[0] + nVec[0] * step, p0World[1] + nVec[1] * step, p0World[2] + nVec[2] * step];
+      const s1 = VIEWER.projectPointZup(p1World, { clipToViewport: false });
+      if (s1 && s1.inFront) {
+        sdx = (s1.x - s0.x) / step;
+        sdy = (s1.y - s0.y) / step;
+        break;
+      }
+    }
+    const rawLen = Math.hypot(sdx, sdy);
+    if (rawLen < 1e-3) return; // Viewing nearly straight along face normal
+    const pxPerM = Math.max(4, rawLen);
     STATE.clip.activeDrag = {
       faceId,
       fd,
       nVec,
       startX: e.clientX,
       startY: e.clientY,
-      sDirX: sdx / pxPerM,
-      sDirY: sdy / pxPerM,
+      sDirX: sdx / rawLen,
+      sDirY: sdy / rawLen,
       pxPerM,
       origCenter: [...STATE.clip.center],
       origHalf: [...STATE.clip.half],
@@ -7146,11 +7701,15 @@ function initSectionGizmoEvents() {
     renderSectionGizmo();
   });
 
-  window.addEventListener("pointerup", () => {
+  const endSectionDrag = () => {
     if (!STATE.clip.activeDrag) return;
     STATE.clip.activeDrag = null;
     renderSectionGizmo();
-  });
+    emitDisplayState();
+  };
+  window.addEventListener("pointerup", endSectionDrag);
+  window.addEventListener("pointercancel", endSectionDrag);
+  window.addEventListener("blur", endSectionDrag);
 }
 
 // ---------------------------------------------------------------------------
@@ -7997,6 +8556,9 @@ function wireControls() {
     } else if (msg.type === "bimmux:requestCameraState") {
       const camState = (VIEWER && typeof VIEWER.getCameraState === "function") ? VIEWER.getCameraState() : null;
       postHostEvent({ type: "bimmux:cameraState", reqId: msg.reqId || "", state: camState });
+    } else if (msg.type === "bimmux:setHostOccluders") {
+      STATE.hostOccluders = Array.isArray(msg.rects) ? msg.rects : [];
+      refreshAllOverlays();
     } else if (msg.type === "bimmux:requestSnapshot") {
       const dataUrl = (VIEWER && typeof VIEWER.exportPngDataUrl === "function") ? VIEWER.exportPngDataUrl() : "";
       postHostEvent({ type: "bimmux:snapshotResult", reqId: msg.reqId || "", pngDataUrl: dataUrl });
@@ -8018,11 +8580,23 @@ function wireControls() {
     handleViewportCommand(ev.data);
   });
 
+  for (const panelId of ["left-drawer", "inspector"]) {
+    const panelEl = document.getElementById(panelId);
+    if (panelEl) {
+      panelEl.addEventListener("transitionend", () => {
+        emitDrawerState();
+        refreshAllOverlays();
+      });
+    }
+  }
+
   window.addEventListener("resize", () => {
     if (VIEWER) VIEWER.resize();
     renderTreeRows();
+    emitDrawerState();
     if (STATE.lensPopOpen) toggleDockPopover("lens-popover", "btn-mode-lens", true);
     if (STATE.sunPopOpen) toggleDockPopover("sun-popover", "btn-sun", true);
+    refreshAllOverlays();
   });
 }
 
