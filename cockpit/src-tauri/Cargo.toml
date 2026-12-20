@@ -1,6 +1,6 @@
 [package]
 name = "bimmux-cockpit"
-version = "0.7.0"
+version = "0.7.1"
 description = "Local-first multi-project BIM Cockpit (Tauri 2 + embedded Rust axum HTTP/WS server + LAN read-only review mode) for bimmux ({arch++})."
 edition = "2021"
 license = "MIT"

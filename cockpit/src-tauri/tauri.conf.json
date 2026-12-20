@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "productName": "bimmux Cockpit",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "identifier": "com.archplusplus.bimmux.cockpit",
   "build": {
     "beforeDevCommand": "npm run dev",
