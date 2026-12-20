@@ -1999,3 +1999,316 @@ def test_arc77_section_box_overlay_layering_and_occlusion_guards() -> None:
     assert "body.bimmux-hide-ui #measure-svg" in html_doc
     assert "body.bimmux-hide-ui #section-svg" in html_doc
 
+
+def test_arc79_multi_select_hide_isolate_ui_and_bridge_contracts() -> None:
+    """ARC-79: Hide/Isolate/Unhide all controls across #inspector, context menu, WebGPU/WebGL, and Cockpit."""
+    html_doc = viewer_engine.render_viewer_html(scene_payload=None, api_url="/api/scene")
+
+    # 1. Explicit Hide / Isolate / Unhide all buttons in #inspector header & action bar
+    insp_match = re.search(r'<aside class="inspector[^"]*" id="inspector">(.*?)</aside>', html_doc, flags=re.DOTALL)
+    assert insp_match is not None, "Missing #inspector panel"
+    insp_html = insp_match.group(1)
+    for btn_id in ("insp-hide", "insp-isolate", "insp-vis-bar", "insp-btn-hide", "insp-btn-isolate", "insp-btn-unhide-all"):
+        assert f'id="{btn_id}"' in insp_html, f"Missing #{btn_id} in #inspector"
+    assert ">Hide<" in insp_html
+    assert ">Isolate<" in insp_html
+    assert ">Unhide all<" in insp_html
+
+    # 2. Visibility rules, multi-select-preserving context menu, and host postMessage protocol
+    for marker in (
+        "getValidSelectedKeys",
+        "getIsolatedElementCount",
+        "isExactIsolatedSet",
+        "hideElements",
+        "hideSelectedElements",
+        "isolateElements",
+        "syncMultiInspectorVisibilityRows",
+        "const preserveSelection = STATE.selectedKeys.has(syncKey);",
+        "bimmux:hideKeys",
+        "bimmux:isolateKeys",
+        "bimmux:unhideAll",
+        "allSelectedHidden",
+        "selectionIsolated",
+        "isolatedCount",
+    ):
+        assert marker in html_doc, f"Missing ARC-79 marker {marker} in viewer_template.html"
+
+    # Hide must take precedence over isolation in isElementVisible()
+    vis_match = re.search(r"function isElementVisible\(el\)\s*\{(.*?)\n\}", html_doc, flags=re.DOTALL)
+    assert vis_match is not None
+    vis_body = vis_match.group(1)
+    assert vis_body.index("STATE.hiddenKeys.has(el.sync_key)") < vis_body.index("getActiveIsolatedKeys()")
+
+    # 3. WebGPU bridge resolves active isolation keys and masks hidden/excluded IDs from selection
+    bridge_ts = (REPO_ROOT / "ui" / "webgpu" / "src" / "bridge.ts").read_text(encoding="utf-8")
+    for marker in ("getActiveIsolatedKeys", "isIdVisible", "this.isolatedIds = iso", "this.hiddenIds = hidden"):
+        assert marker in bridge_ts, f"Missing ARC-79 WebGPU bridge logic: {marker}"
+
+    # 4. Cockpit top context chip, i18n EN/RU strings, and non-overlap with .tool-pills
+    viewport_tsx = (REPO_ROOT / "cockpit" / "src" / "components" / "ViewportHost.tsx").read_text(encoding="utf-8")
+    for marker in (
+        "hideKeys",
+        "bimmux:hideKeys",
+        "onHideSelection",
+        "onIsolateSelection",
+        "onUnhideAll",
+        "chipsNaturalWidth",
+        "drawer.pillsLeft",
+        "drawer.pillsRight",
+        "drawer.pillsBottom",
+        'data-chip="selection"',
+        'data-chip="hidden"',
+        't("view.hide")',
+        't("view.isolate")',
+        't("view.unhideAll")',
+    ):
+        assert marker in viewport_tsx, f"Missing {marker} in ViewportHost.tsx"
+
+    i18n_ts = (REPO_ROOT / "cockpit" / "src" / "i18n.ts").read_text(encoding="utf-8")
+    for key in (
+        '"view.selected"',
+        '"view.hide"',
+        '"view.hideHint"',
+        '"view.unhide"',
+        '"view.isolate"',
+        '"view.isolateHint"',
+        '"view.hidden"',
+        '"view.unhideAll"',
+        '"view.unhideAllHint"',
+    ):
+        assert i18n_ts.count(key) >= 2, f"Expected both EN and RU translations for {key} in cockpit/src/i18n.ts"
+
+    styles_css = (REPO_ROOT / "cockpit" / "src" / "styles.css").read_text(encoding="utf-8")
+    assert ".ctx-chip.ctx-group" in styles_css
+
+
+def test_arc79_multi_select_context_menu_hide_isolate_runtime(tmp_path: Path) -> None:
+    """ARC-79 runtime test: execute viewer_template.html JS in Node to verify multi-select RMB, Hide, Isolate & Unhide all."""
+    node_exe = shutil.which("node")
+    if not node_exe:
+        pytest.skip("node not installed")
+
+    html_doc = viewer_engine.render_viewer_html(scene_payload=None, api_url="/api/scene")
+    m = re.search(r'<script type="module">(.*?)</script>', html_doc, flags=re.DOTALL)
+    assert m is not None
+    viewer_js = m.group(1)
+    assert re.search(r"\nmain\(\);\s*$", viewer_js), "Expected trailing main() call in viewer_template.html"
+    viewer_js_no_main = re.sub(r"\nmain\(\);\s*$", "\n", viewer_js)
+
+    harness = """
+import assert from "node:assert/strict";
+
+class FakeClassList {
+  constructor() { this.set = new Set(); }
+  add(...xs) { xs.forEach((x) => this.set.add(x)); }
+  remove(...xs) { xs.forEach((x) => this.set.delete(x)); }
+  toggle(x, force) {
+    if (force === undefined) {
+      if (this.set.has(x)) { this.set.delete(x); return false; }
+      this.set.add(x); return true;
+    }
+    if (force) this.set.add(x); else this.set.delete(x);
+    return Boolean(force);
+  }
+  contains(x) { return this.set.has(x); }
+}
+
+class FakeEl {
+  constructor(tag = "div", id = "") {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.className = "";
+    this.classList = new FakeClassList();
+    this.style = { setProperty() {}, removeProperty() {} };
+    this.dataset = {};
+    this.attributes = {};
+    this.children = [];
+    this.listeners = {};
+    this._innerHTML = "";
+    this.textContent = "";
+    this.value = "";
+    this.disabled = false;
+    this.title = "";
+    this.offsetWidth = 200;
+    this.offsetHeight = 120;
+    this.clientWidth = 1000;
+    this.clientHeight = 700;
+    this.scrollTop = 0;
+  }
+  set innerHTML(v) { this._innerHTML = String(v); this.children = []; }
+  get innerHTML() { return this._innerHTML; }
+  appendChild(c) { this.children.push(c); return c; }
+  addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  click() { (this.listeners.click || []).forEach((fn) => fn({ stopPropagation() {}, preventDefault() {}, currentTarget: this, target: this })); }
+  setAttribute(k, v) { this.attributes[k] = String(v); }
+  getAttribute(k) { return this.attributes[k] ?? null; }
+  querySelectorAll() { return []; }
+  querySelector() { return null; }
+  closest() { return null; }
+  contains(t) { return t === this || this.children.includes(t); }
+  getBoundingClientRect() { return { left: 0, top: 0, right: this.offsetWidth, bottom: this.offsetHeight, width: this.offsetWidth, height: this.offsetHeight }; }
+  focus() {}
+  blur() {}
+  remove() {}
+}
+
+const elRegistry = new Map();
+function getEl(id) {
+  if (!elRegistry.has(id)) elRegistry.set(id, new FakeEl("div", id));
+  return elRegistry.get(id);
+}
+const bootEl = getEl("bimmux-bootstrap");
+bootEl.textContent = JSON.stringify({ scene: null, apiUrl: null });
+
+const postedMessages = [];
+globalThis.window = {
+  location: { origin: "http://127.0.0.1:8780", search: "?embedded=1" },
+  innerWidth: 1280,
+  innerHeight: 800,
+  devicePixelRatio: 1,
+  addEventListener() {},
+  requestAnimationFrame(fn) { return setTimeout(fn, 0); },
+  cancelAnimationFrame(id) { clearTimeout(id); },
+  parent: { postMessage(msg) { postedMessages.push(msg); } },
+};
+globalThis.document = {
+  documentElement: new FakeEl("html"),
+  body: new FakeEl("body"),
+  getElementById: getEl,
+  querySelectorAll: () => [],
+  querySelector: () => null,
+  createElement: (tag) => new FakeEl(tag),
+  createElementNS: (_ns, tag) => new FakeEl(tag),
+  addEventListener() {},
+};
+Object.defineProperty(globalThis, "navigator", {
+  value: { platform: "Win32", clipboard: { writeText: async () => {} } },
+  configurable: true,
+});
+globalThis.requestAnimationFrame = globalThis.window.requestAnimationFrame;
+globalThis.cancelAnimationFrame = globalThis.window.cancelAnimationFrame;
+
+__VIEWER_JS__
+
+const elems = [
+  { sync_key: "wall/A", kind: "wall", name: "Wall A", level: "L1", color_rgb: [200, 200, 200], bbox_m: { min: [0, 0, 0], max: [1, 1, 3] }, center_m: [0.5, 0.5, 1.5] },
+  { sync_key: "wall/B", kind: "wall", name: "Wall B", level: "L1", color_rgb: [200, 200, 200], bbox_m: { min: [2, 0, 0], max: [3, 1, 3] }, center_m: [2.5, 0.5, 1.5] },
+  { sync_key: "door/C", kind: "door", name: "Door C", level: "L1", color_rgb: [180, 140, 100], bbox_m: { min: [4, 0, 0], max: [5, 1, 2] }, center_m: [4.5, 0.5, 1.0] },
+  { sync_key: "col/D", kind: "column", name: "Col D", level: "L1", color_rgb: [150, 150, 160], bbox_m: { min: [6, 0, 0], max: [7, 1, 3] }, center_m: [6.5, 0.5, 1.5] },
+];
+
+STATE.scene = { elements: elems, bbox_m: { min: [0, 0, 0], max: [7, 1, 3], size: [7, 1, 3], center: [3.5, 0.5, 1.5] } };
+STATE.elMap = new Map(elems.map((e) => [e.sync_key, e]));
+
+let refreshVisCalls = 0;
+let refreshStyleCalls = 0;
+let focusedGroups = [];
+VIEWER = {
+  refreshVisibility() { refreshVisCalls++; },
+  refreshStyles() { refreshStyleCalls++; },
+  updateClipping() {},
+  resize() {},
+  setPreset() {},
+  focusElement(sk) { focusedGroups.push([sk]); },
+  focusElements(keys) { focusedGroups.push([...keys]); },
+  focusPoint() {},
+};
+
+wireControls();
+
+// 1. Multi-select 3 elements with Ctrl+click
+selectElement("wall/A", { modifiers: { ctrlKey: false, shiftKey: false, metaKey: false } });
+selectElement("wall/B", { modifiers: { ctrlKey: true, shiftKey: false, metaKey: false } });
+selectElement("door/C", { modifiers: { ctrlKey: true, shiftKey: false, metaKey: false } });
+assert.deepEqual(Array.from(STATE.selectedKeys), ["wall/A", "wall/B", "door/C"]);
+assert.equal(getEl("insp-btn-hide").disabled, false);
+assert.equal(getEl("insp-btn-isolate").disabled, false);
+assert.equal(getEl("insp-btn-unhide-all").disabled, true);
+
+// 2. Right-click on already-selected element wall/B MUST preserve the 3-element multi-selection
+openContextMenu("wall/B", 240, 180, null);
+assert.deepEqual(Array.from(STATE.selectedKeys), ["wall/A", "wall/B", "door/C"]);
+const ctxMenu = getEl("ctx-menu");
+const labels = ctxMenu.children.map((c) => c.innerHTML || c.textContent);
+assert.ok(labels.some((s) => s.includes("3 elements selected")), "Expected multi-select context header");
+const hideBtn = ctxMenu.children.find((c) => (c.innerHTML || "").includes("Hide selected (3)"));
+const isoBtn = ctxMenu.children.find((c) => (c.innerHTML || "").includes("Isolate selected (3)"));
+assert.ok(hideBtn, "Missing Hide selected (3) in context menu");
+assert.ok(isoBtn, "Missing Isolate selected (3) in context menu");
+
+// 3. Context-menu Hide applies to the entire selected group
+hideBtn.click();
+assert.deepEqual(Array.from(STATE.hiddenKeys).sort(), ["door/C", "wall/A", "wall/B"]);
+assert.equal(isElementVisible(STATE.elMap.get("wall/A")), false);
+assert.equal(isElementVisible(STATE.elMap.get("wall/B")), false);
+assert.equal(isElementVisible(STATE.elMap.get("door/C")), false);
+assert.equal(isElementVisible(STATE.elMap.get("col/D")), true);
+assert.equal(getEl("insp-btn-unhide-all").disabled, false);
+assert.equal(getEl("insp-btn-hide").textContent, "Unhide");
+assert.ok(refreshVisCalls > 0);
+assert.ok(refreshStyleCalls > 0);
+
+// Last displayState reports hiddenCount=3 and allSelectedHidden=true
+const dispAfterHide = [...postedMessages].reverse().find((m) => m.type === "bimmux:displayState");
+assert.equal(dispAfterHide.state.hiddenCount, 3);
+assert.equal(dispAfterHide.state.allSelectedHidden, true);
+
+// 4. Inspector "Unhide all" restores all hidden elements
+getEl("insp-btn-unhide-all").click();
+assert.equal(STATE.hiddenKeys.size, 0);
+assert.equal(isElementVisible(STATE.elMap.get("wall/A")), true);
+assert.equal(getEl("insp-btn-unhide-all").disabled, true);
+assert.equal(getEl("insp-btn-hide").textContent, "Hide");
+
+// 5. Right-click wall/B again and Isolate selected (3) -> isolates entire group
+openContextMenu("wall/B", 240, 180, null);
+assert.deepEqual(Array.from(STATE.selectedKeys), ["wall/A", "wall/B", "door/C"]);
+const isoBtn2 = ctxMenu.children.find((c) => (c.innerHTML || "").includes("Isolate selected (3)"));
+isoBtn2.click();
+assert.equal(STATE.isolated, true);
+assert.equal(isElementVisible(STATE.elMap.get("wall/A")), true);
+assert.equal(isElementVisible(STATE.elMap.get("wall/B")), true);
+assert.equal(isElementVisible(STATE.elMap.get("door/C")), true);
+assert.equal(isElementVisible(STATE.elMap.get("col/D")), false);
+assert.equal(getEl("insp-btn-isolate").classList.contains("active"), true);
+assert.equal(getEl("insp-btn-unhide-all").disabled, false);
+
+// 6. Hiding an element while isolated MUST win over isolation (both WebGPU & WebGL parity)
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:hideKeys", syncKeys: ["wall/A"] });
+assert.equal(isElementVisible(STATE.elMap.get("wall/A")), false);
+assert.equal(isElementVisible(STATE.elMap.get("wall/B")), true);
+assert.equal(isElementVisible(STATE.elMap.get("door/C")), true);
+assert.equal(isElementVisible(STATE.elMap.get("col/D")), false);
+const dispIsoPlusHide = [...postedMessages].reverse().find((m) => m.type === "bimmux:displayState");
+assert.equal(dispIsoPlusHide.state.isolated, true);
+assert.equal(dispIsoPlusHide.state.isolatedCount, 2);
+assert.equal(dispIsoPlusHide.state.hiddenCount, 1);
+
+// 7. Host bimmux:unhideAll clears both hidden keys and isolation
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:unhideAll" });
+assert.equal(STATE.isolated, false);
+assert.equal(STATE.hiddenKeys.size, 0);
+assert.equal(isElementVisible(STATE.elMap.get("wall/A")), true);
+assert.equal(isElementVisible(STATE.elMap.get("col/D")), true);
+
+// 8. Right-click on an UNSELECTED element switches selection to that single element
+openContextMenu("col/D", 300, 200, null);
+assert.deepEqual(Array.from(STATE.selectedKeys), ["col/D"]);
+
+// 9. Shift multi-select preference works too
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:setPreferences", multiSelectKey: "shift" });
+selectElement("wall/A", { modifiers: { ctrlKey: false, shiftKey: true, metaKey: false } });
+assert.deepEqual(Array.from(STATE.selectedKeys), ["col/D", "wall/A"]);
+getEl("insp-btn-hide").click();
+assert.deepEqual(Array.from(STATE.hiddenKeys).sort(), ["col/D", "wall/A"]);
+
+console.log("ARC79_OK");
+""".replace("__VIEWER_JS__", viewer_js_no_main)
+
+    harness_path = tmp_path / "arc79_runtime_test.mjs"
+    harness_path.write_text(harness, encoding="utf-8")
+    proc = subprocess.run([node_exe, str(harness_path)], capture_output=True, text=True, encoding="utf-8", check=False)
+    assert proc.returncode == 0, f"Node runtime test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "ARC79_OK" in proc.stdout
+
+
