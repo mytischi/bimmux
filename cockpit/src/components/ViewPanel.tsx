@@ -1,7 +1,7 @@
-import { Camera } from "lucide-react";
+import { Sun, Sunrise, Sunset } from "lucide-react";
 import { lensGroupLabel, useI18n } from "../i18n";
 import type { LensRule, SunState, ViewportDisplayState } from "../types";
-import { Dropdown, Field, Row, Segmented, SliderRow, SwitchRow } from "./ui";
+import { Dropdown, Field, Segmented, SliderRow, SwitchRow } from "./ui";
 
 /** Matches the viewer's own key light, so the first touch of a slider does not jump. */
 export const DEFAULT_SUN: SunState = { azimuthDeg: 163, elevationDeg: 40, shadows: true };
@@ -16,6 +16,7 @@ const LENS_RULES: ReadonlyArray<LensRule> = [
   "type",
   "level",
   "material",
+  "source",
   "family_tier",
   "param",
   "param_missing",
@@ -23,42 +24,24 @@ const LENS_RULES: ReadonlyArray<LensRule> = [
 
 interface Props {
   display: ViewportDisplayState | null;
-  selectedCount: number;
   onColorMode: (mode: "kind" | "mono" | "diff" | "lens") => void;
   onLensRule: (rule: LensRule, paramKey?: string) => void;
   onLensFocus: (key: string | null) => void;
   onSun: (sun: Partial<SunState>) => void;
-  onProjection: (ortho: boolean) => void;
-  onPreset: (preset: "fit" | "iso" | "top") => void;
-  onPlan2d: (enabled: boolean) => void;
   onEdges: (enabled: boolean) => void;
   onXRay: (enabled: boolean) => void;
   onConnectors: (enabled: boolean) => void;
-  onSectionBox: (opts: { enabled?: boolean; action?: "reset" | "fitSelection" }) => void;
-  onMeasureMode: (enabled: boolean) => void;
-  onClearMeasurements: () => void;
-  onUnhideAll: () => void;
-  onExportPng: () => void;
 }
 
 export function ViewPanel({
   display,
-  selectedCount,
   onColorMode,
   onLensRule,
   onLensFocus,
   onSun,
-  onProjection,
-  onPreset,
-  onPlan2d,
   onEdges,
   onXRay,
   onConnectors,
-  onSectionBox,
-  onMeasureMode,
-  onClearMeasurements,
-  onUnhideAll,
-  onExportPng,
 }: Props) {
   const { t, tn } = useI18n();
 
@@ -214,15 +197,6 @@ export function ViewPanel({
             onChange={onConnectors}
           />
         </div>
-
-        {display.hiddenCount > 0 ? (
-          <div className="quiet-row">
-            <span>{tn("hiddenElement", display.hiddenCount)}</span>
-            <button type="button" className="link" onClick={onUnhideAll}>
-              {t("v.showAll")}
-            </button>
-          </div>
-        ) : null}
       </section>
 
       {/* Card 2: Lighting & Sun */}
@@ -244,9 +218,24 @@ export function ViewPanel({
           value={activePreset}
           onChange={(p) => onSun(SUN_PRESETS[p as keyof typeof SUN_PRESETS])}
           options={[
-            { id: "morning", label: t("v.morning") },
-            { id: "noon", label: t("v.noon") },
-            { id: "evening", label: t("v.evening") },
+            {
+              id: "morning",
+              label: <Sunrise size={15} />,
+              title: t("v.morning"),
+              ariaLabel: t("v.morning"),
+            },
+            {
+              id: "noon",
+              label: <Sun size={15} />,
+              title: t("v.noon"),
+              ariaLabel: t("v.noon"),
+            },
+            {
+              id: "evening",
+              label: <Sunset size={15} />,
+              title: t("v.evening"),
+              ariaLabel: t("v.evening"),
+            },
           ]}
         />
 
@@ -273,93 +262,6 @@ export function ViewPanel({
             onChange={(shadows) => onSun({ shadows })}
           />
         </div>
-      </section>
-
-      {/* Card 3: Camera & Tools */}
-      <section className="card view-card">
-        <div className="card-head">
-          <h2>{t("v.camera")}</h2>
-        </div>
-
-        <Row label={t("v.projection")}>
-          <Segmented
-            label={t("v.projection")}
-            value={display.isOrtho ? "ortho" : "persp"}
-            onChange={(v) => onProjection(v === "ortho")}
-            options={[
-              { id: "persp", label: t("v.perspective") },
-              { id: "ortho", label: t("v.orthographic") },
-            ]}
-          />
-        </Row>
-
-        <div className="cam-row">
-          <button type="button" className="btn" onClick={() => onPreset("fit")} title={t("v.fit")}>
-            <span className="ellipsis">{t("v.fit")}</span>
-          </button>
-          <button type="button" className="btn" onClick={() => onPreset("iso")} title={t("v.iso")}>
-            <span className="ellipsis">{t("v.iso")}</span>
-          </button>
-          <button type="button" className="btn" onClick={() => onPreset("top")} title={t("v.top")}>
-            <span className="ellipsis">{t("v.top")}</span>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            aria-pressed={display.plan2d}
-            title={t("v.plan")}
-            onClick={() => onPlan2d(!display.plan2d)}
-          >
-            <span className="ellipsis">{t("v.plan")}</span>
-          </button>
-        </div>
-
-        <div className="set-rows">
-          <SwitchRow
-            label={t("v.section")}
-            checked={display.sectionBoxEnabled}
-            onChange={(enabled) => onSectionBox({ enabled })}
-          />
-          {display.sectionBoxEnabled ? (
-            <div className="btn-row">
-              <button
-                type="button"
-                className="btn"
-                disabled={selectedCount === 0}
-                title={selectedCount === 0 ? t("v.sectionFitOff") : t("v.sectionFit")}
-                onClick={() => onSectionBox({ action: "fitSelection" })}
-              >
-                <span className="ellipsis">{t("v.sectionFit")}</span>
-              </button>
-              <button
-                type="button"
-                className="btn"
-                title={t("common.reset")}
-                onClick={() => onSectionBox({ action: "reset" })}
-              >
-                <span className="ellipsis">{t("common.reset")}</span>
-              </button>
-            </div>
-          ) : null}
-
-          <SwitchRow
-            label={t("v.measure")}
-            checked={display.measureMode}
-            onChange={onMeasureMode}
-          />
-          {display.measureCount > 0 ? (
-            <div className="btn-row">
-              <button type="button" className="btn" onClick={onClearMeasurements}>
-                {t("v.clear")}
-              </button>
-            </div>
-          ) : null}
-        </div>
-
-        <button type="button" className="btn wide" onClick={onExportPng}>
-          <Camera size={14} />
-          <span>{t("v.savePng")}</span>
-        </button>
       </section>
     </div>
   );

@@ -15,8 +15,9 @@ pub use primitives::{
     axis_box, box_prism_along_segment, default_category_for_kind, extract_connected_keys,
     extract_curve_loop_xy, extruded_polygon_prism_with_holes, load_catalog_dimensions, non_neg_f64,
     oriented_prism_along_segment_3d, parse_catalog_dimensions, parse_curve_endpoints,
-    parse_inline_mesh, parse_pt3, positive_f64, resolve_beam_dims_mm, resolve_column_dims_mm,
-    resolve_slab_thickness_mm, resolve_wall_thickness_mm, CatalogDimHints, DimensionHints, RawMesh,
+    parse_inline_mesh, parse_obj_file_to_raw_mesh, parse_pt3, positive_f64, resolve_beam_dims_mm,
+    resolve_column_dims_mm, resolve_element_mesh, resolve_slab_thickness_mm,
+    resolve_wall_thickness_mm, CatalogDimHints, DimensionHints, RawMesh,
 };
 pub use scene::{compare_ir_scenes, ir_to_viewer_scene, SceneOptions, VIEWER_SCHEMA_VERSION};
 pub use v03::{

@@ -320,4 +320,48 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn issue_section_box_roundtrips_through_issues_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "bimmux_issues_section_box_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let section = serde_json::json!({
+            "enabled": true,
+            "mode": "plane",
+            "min": [0.0, 0.0, 0.0],
+            "max": [10.0, 10.0, 3.0],
+            "yawDeg": 15.0,
+            "plane": { "axis": "z", "position": 60.0, "flipped": false }
+        });
+        let created = create_issue(
+            &dir,
+            CreateIssueReq {
+                title: "Check slab cut".into(),
+                description: "Inspect ceiling cavity".into(),
+                priority: "high".into(),
+                author: "tester".into(),
+                element_keys: vec!["floor/F1".into()],
+                camera_state: Some(serde_json::json!({
+                    "pos": [5.0, -5.0, 4.0],
+                    "target": [2.0, 2.0, 1.5],
+                    "up": [0.0, 0.0, 1.0],
+                    "ortho": false
+                })),
+                section_box: Some(section.clone()),
+                clash_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(created.section_box, Some(section.clone()));
+
+        let reloaded = load_issues(&dir).unwrap();
+        assert_eq!(reloaded.issues.len(), 1);
+        assert_eq!(reloaded.issues[0].section_box, Some(section));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

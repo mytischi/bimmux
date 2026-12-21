@@ -23,6 +23,7 @@ interface Props {
   elements: SceneElement[] | null;
   onPick: (syncKey: string) => void;
   onIsolate: (query: string, syncKeys: string[]) => void;
+  onOpenPalette?: () => void;
 }
 
 interface Entry {
@@ -31,6 +32,7 @@ interface Entry {
   /** Type and kind, as shown on the second line. */
   kind: string;
   level: string;
+  sourceLabel: string;
   nameLc: string;
   ids: string;
   typeLc: string;
@@ -46,22 +48,40 @@ function toEntry(el: SceneElement): Entry {
   const params = [el.parameters, el.type_parameters].flatMap((group) =>
     Object.entries(group || {}).map(([k, v]) => `${k} ${paramText(v)}`)
   );
-  const ids = [el.sync_key, el.revit?.unique_id, el.unique_id, el.ifc_guid]
+  const ids = [el.sync_key, el.raw_sync_key, el.revit?.unique_id, el.unique_id, el.ifc_guid]
     .filter(Boolean)
     .join("\n")
     .toLowerCase();
-  const typeLc = [el.type_name, el.family_name, el.kind].filter(Boolean).join("\n").toLowerCase();
+  const typeLc = [el.type_name, el.family_name, el.ifc_class, el.kind]
+    .filter(Boolean)
+    .join("\n")
+    .toLowerCase();
+  const displayKind =
+    el.ifc_class && el.kind === "direct_shape" ? el.ifc_class : (el.kind || "").replace(/_/g, " ");
+  const sourceLabel = el.source_label || el.source_file || "";
   return {
     key: el.sync_key,
     name,
-    kind: [el.type_name !== name ? el.type_name : "", (el.kind || "").replace(/_/g, " ")]
-      .filter(Boolean)
-      .join(", "),
+    kind: [el.type_name !== name ? el.type_name : "", displayKind].filter(Boolean).join(", "),
     level: el.level || "",
+    sourceLabel,
     nameLc: name.toLowerCase(),
     ids,
     typeLc,
-    hay: [name, ids, typeLc, el.kind?.replace(/_/g, " "), el.category, el.level, el.system_type, el.material, ...params]
+    hay: [
+      name,
+      ids,
+      typeLc,
+      sourceLabel,
+      el.source_id,
+      el.kind?.replace(/_/g, " "),
+      el.ifc_class,
+      el.category,
+      el.level,
+      el.system_type,
+      el.material,
+      ...params,
+    ]
       .filter(Boolean)
       .join("\n")
       .toLowerCase(),
@@ -112,7 +132,7 @@ function matchedField(e: Entry, query: string): string {
   }
   const { el } = e;
   return (
-    [el.revit?.unique_id, el.unique_id, el.ifc_guid, el.sync_key, el.family_name, el.category, el.system_type, el.material].find(
+    [el.revit?.unique_id, el.unique_id, el.ifc_guid, el.ifc_class, el.sync_key, el.family_name, el.category, el.system_type, el.material].find(
       (v) => v && v.toLowerCase().includes(hidden)
     ) || ""
   );
@@ -120,7 +140,7 @@ function matchedField(e: Entry, query: string): string {
 
 /** Compact header search over every element of the active model. Runs entirely in memory. */
 export const SearchBar = forwardRef<SearchBarHandle, Props>(function SearchBar(
-  { elements, onPick, onIsolate },
+  { elements, onPick, onIsolate, onOpenPalette },
   ref
 ) {
   const { t, tn } = useI18n();
@@ -141,6 +161,18 @@ export const SearchBar = forwardRef<SearchBarHandle, Props>(function SearchBar(
 
   const close = useCallback(() => setOpen(false), []);
   useDismiss(open, rootRef, close);
+
+  const hasMultipleSources = useMemo(() => {
+    if (!elements) return false;
+    const seen = new Set<string>();
+    for (const el of elements) {
+      if (el.source_id) {
+        seen.add(el.source_id);
+        if (seen.size > 1) return true;
+      }
+    }
+    return false;
+  }, [elements]);
 
   const hasQuery = query.trim() !== "";
   const deferred = useDeferredValue(query);
@@ -228,6 +260,16 @@ export const SearchBar = forwardRef<SearchBarHandle, Props>(function SearchBar(
         >
           <X size={12} />
         </button>
+      ) : onOpenPalette ? (
+        <button
+          type="button"
+          className="search-kbd"
+          title={t("search.paletteHint")}
+          aria-label={t("search.paletteHint")}
+          onClick={onOpenPalette}
+        >
+          {/Mac/i.test(navigator.platform) ? "⌘K" : "Ctrl+K"}
+        </button>
       ) : null}
 
       {showList ? (
@@ -251,6 +293,9 @@ export const SearchBar = forwardRef<SearchBarHandle, Props>(function SearchBar(
                       <span className="hit-name">
                         <Marked text={h.name} query={deferred} />
                       </span>
+                      {hasMultipleSources && h.sourceLabel ? (
+                        <span className="prop-badge source-badge">{h.sourceLabel}</span>
+                      ) : null}
                       {h.level ? <span className="hit-level">{h.level}</span> : null}
                     </div>
                     <div className="hit-meta">

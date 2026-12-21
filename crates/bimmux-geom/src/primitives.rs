@@ -1583,6 +1583,96 @@ pub fn parse_inline_mesh(m: &Value, scale: f64) -> Option<RawMesh> {
     Some((verts, idx))
 }
 
+/// Parse an out-of-band Wavefront `.obj` mesh blob (`v` and `f` lines, fan-triangulating quads/n-gons
+/// and supporting negative indices) into a `RawMesh` scaled by `scale`.
+pub fn parse_obj_file_to_raw_mesh(path: &Path, scale: f64) -> Option<RawMesh> {
+    let raw = fs::read_to_string(path).ok()?;
+    let mut verts: Vec<[f64; 3]> = Vec::new();
+    let mut idx: Vec<[u32; 3]> = Vec::new();
+    for line in raw.lines() {
+        let s = line.trim();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        let mut parts = s.split_whitespace();
+        let Some(tag) = parts.next() else { continue };
+        match tag {
+            "v" => {
+                let x = parts.next()?.parse::<f64>().ok()?;
+                let y = parts.next()?.parse::<f64>().ok()?;
+                let z = parts.next()?.parse::<f64>().ok()?;
+                if x.is_finite() && y.is_finite() && z.is_finite() {
+                    verts.push([x * scale, y * scale, z * scale]);
+                }
+            }
+            "f" => {
+                let n_v = verts.len() as i64;
+                if n_v < 3 {
+                    continue;
+                }
+                let mut f_idxs: Vec<u32> = Vec::with_capacity(4);
+                for tok in parts {
+                    let vi_str = tok.split('/').next().unwrap_or("");
+                    if let Ok(raw_vi) = vi_str.parse::<i64>() {
+                        let vi = if raw_vi > 0 { raw_vi - 1 } else { n_v + raw_vi };
+                        if vi >= 0 && vi < n_v {
+                            f_idxs.push(vi as u32);
+                        }
+                    }
+                }
+                if f_idxs.len() >= 3 {
+                    let i0 = f_idxs[0];
+                    for k in 1..(f_idxs.len() - 1) {
+                        let (i1, i2) = (f_idxs[k], f_idxs[k + 1]);
+                        if i0 != i1 && i1 != i2 && i0 != i2 {
+                            idx.push([i0, i1, i2]);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if verts.len() >= 3 && !idx.is_empty() {
+        Some((verts, idx))
+    } else {
+        None
+    }
+}
+
+/// Resolve a `RawMesh` for a mesh-bearing IR element (`direct_shape`, `component_family`, etc.)
+/// by checking inline `mesh`, out-of-band `geometry_ref` (`format == "obj"` -> `path`), and
+/// `geometry_ref.fallback_mesh` in order.
+pub fn resolve_element_mesh(el: &Value, scale: f64) -> Option<RawMesh> {
+    if let Some(m) = el.get("mesh").and_then(|m| parse_inline_mesh(m, scale)) {
+        return Some(m);
+    }
+    if let Some(gref) = el.get("geometry_ref") {
+        let fmt = gref
+            .get("format")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if fmt.eq_ignore_ascii_case("obj") {
+            if let Some(p) = gref.get("path").and_then(Value::as_str) {
+                let path = Path::new(p);
+                if path.is_file() {
+                    if let Some(m) = parse_obj_file_to_raw_mesh(path, scale) {
+                        return Some(m);
+                    }
+                }
+            }
+        }
+        if let Some(m) = gref
+            .get("fallback_mesh")
+            .and_then(|fm| parse_inline_mesh(fm, scale))
+        {
+            return Some(m);
+        }
+    }
+    None
+}
+
 pub fn extract_connected_keys(el: &Value) -> Vec<String> {
     let mut keys = Vec::new();
     if let Some(conns) = el.get("connectors").and_then(Value::as_array) {

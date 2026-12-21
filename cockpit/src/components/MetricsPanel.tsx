@@ -1,5 +1,5 @@
 import { useState, type KeyboardEvent, type ReactNode } from "react";
-import { Check, ChevronDown, ChevronRight, Copy, Plus, Trash2 } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Copy, Plus, Trash2, X } from "lucide-react";
 import type {
   BreakdownBucket,
   MetricHistorySample,
@@ -9,7 +9,7 @@ import type {
 } from "../types";
 import { Sparkline } from "./AsciiMascot";
 import { getLang, metricLabel, t, useI18n } from "../i18n";
-import { Dropdown, Field, Segmented } from "./ui";
+import { cleanPath, Dropdown, Field, Segmented } from "./ui";
 
 interface Props {
   project: ProjectTabSummary;
@@ -20,6 +20,7 @@ interface Props {
   activeHighlightId: string | null;
   onIsolateElements: (id: string, keys: string[], ghostRest?: boolean) => void;
   onSaveDashboard: (nextDashboard: Record<string, unknown>) => Promise<void>;
+  onChangeMetricsScope?: (sourceId: string | null) => Promise<void>;
 }
 
 const presets = () => [
@@ -48,6 +49,7 @@ const QUANTITIES = [
 ];
 const GROUPINGS = [
   { id: "storey", label: "storey" },
+  { id: "source", label: "source" },
   { id: "type_name", label: "type" },
   ...asOptions(["kind", "class", "category"]),
   PARAM_OPTION,
@@ -66,6 +68,7 @@ export function MetricsPanel({
   activeHighlightId,
   onIsolateElements,
   onSaveDashboard,
+  onChangeMetricsScope,
 }: Props) {
   useI18n();
   const PRESETS = presets();
@@ -371,16 +374,40 @@ export function MetricsPanel({
         {!readOnly ? (
           <button
             type="button"
-            className={`btn ${builderOpen ? "active" : ""}`}
+            className={`icon-btn ${builderOpen ? "active" : ""}`}
             aria-expanded={builderOpen}
+            aria-label={builderOpen ? t("common.cancel") : t("m.add")}
             onClick={() => setBuilderOpen((v) => !v)}
-            title={t("m.addHint")}
+            title={builderOpen ? t("common.cancel") : t("m.addHint")}
           >
-            {builderOpen ? null : <Plus size={14} />}
-            <span>{builderOpen ? t("common.cancel") : t("m.add")}</span>
+            {builderOpen ? <X size={15} /> : <Plus size={15} />}
           </button>
         ) : null}
       </div>
+
+      {(project.sources?.length ?? 0) > 1 && onChangeMetricsScope ? (
+        <div className="metrics-scope-row">
+          <span className="muted">{t("m.scope")}</span>
+          <Dropdown
+            variant="field"
+            label={t("m.scope")}
+            value={project.metrics_source_id || ""}
+            disabled={readOnly || saving}
+            options={[
+              { id: "", label: t("m.scopeAll") },
+              ...(project.sources || []).map((s) => ({ id: s.id, label: s.label })),
+            ]}
+            onChange={async (val) => {
+              setSaving(true);
+              try {
+                await onChangeMetricsScope(val || null);
+              } finally {
+                setSaving(false);
+              }
+            }}
+          />
+        </div>
+      ) : null}
 
       {/* SketchUp massing has no storeys of its own, so GFA needs a slice height */}
       {project.source_kind === "sketchup" && !readOnly ? (
@@ -609,7 +636,13 @@ export function MetricsPanel({
         </section>
       ) : null}
 
-      {list.length === 0 ? (
+      {project.metrics_error ? (
+        <div className="note note-fail" role="alert">
+          {cleanPath(project.metrics_error)}
+        </div>
+      ) : null}
+
+      {list.length === 0 && !project.metrics_error ? (
         <p className="empty">
           {metrics ? t("m.empty") : t("m.measuring")}
         </p>

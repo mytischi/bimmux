@@ -1,9 +1,42 @@
+export interface LoadingProgress {
+  stage: "reading" | "geometry" | "metrics" | string;
+  detail?: string;
+}
+
+export interface ProjectSourceSummary {
+  id: string;
+  label: string;
+  path: string;
+  kind: "ifc" | "bimcraft" | "sketchup" | "rhino" | "ir" | string;
+  discipline: "arch" | "struct" | "mep" | "site" | "other" | string;
+  sync_role: "editable" | "reference" | string;
+  order: number;
+  watching: boolean;
+  offset_mm: [number, number, number];
+  rotation_deg: number;
+  revision: number;
+  geom_etag: string;
+  meta_etag: string;
+  loading: boolean;
+  stale: boolean;
+  last_error: string | null;
+  elements_count: number;
+  bbox_min_m?: [number, number, number] | null;
+  bbox_max_m?: [number, number, number] | null;
+}
+
 export interface ProjectTabSummary {
   id: string;
   name: string;
   root_dir: string;
   source_path: string;
-  source_kind: "bimcraft" | "sketchup" | "rhino" | "ir" | string;
+  source_kind: "ifc" | "bimcraft" | "sketchup" | "rhino" | "ir" | string;
+  sources?: ProjectSourceSummary[];
+  primary_source_id?: string;
+  coord_warning?: string | null;
+  target_mode?: string;
+  metrics_source_id?: string | null;
+  has_project_yaml?: boolean;
   preset: string;
   story_height_mm: number;
   watching: boolean;
@@ -12,8 +45,10 @@ export interface ProjectTabSummary {
   meta_etag: string;
   loading: boolean;
   last_error: string | null;
+  metrics_error?: string | null;
   git_branch: string | null;
   compare_project_id: string | null;
+  baseline_path?: string | null;
   target_revit_pid: number | null;
   target_doc: string | null;
   has_untrusted_scripts: boolean;
@@ -28,28 +63,134 @@ export interface ProjectTabSummary {
   scene_revision?: number;
 }
 
-/** The searchable part of one element in a compiled viewer scene. */
+export interface SceneLevel {
+  name: string;
+  elevation_m: number;
+  sync_key?: string;
+}
+
+export interface SceneLayer {
+  function?: string;
+  material?: string;
+  thickness_mm?: number;
+  color_rgb?: [number, number, number];
+}
+
+export interface SceneConnector {
+  id?: string;
+  kind?: string;
+  domain?: string;
+  flow_direction?: string;
+  diameter_mm?: number | null;
+  width_mm?: number | null;
+  height_mm?: number | null;
+  voltage?: number | null;
+  load_va?: number | null;
+  point_m?: [number, number, number];
+  color_rgb?: [number, number, number];
+  connected_to?: string | null;
+}
+
+export interface SceneNestedChild {
+  family_name?: string;
+  type_name?: string;
+  shared?: boolean;
+  label_param?: string;
+  sync_key?: string;
+  params?: Record<string, unknown>;
+}
+
+export interface SceneAnnotation {
+  filter?: string;
+  domain?: string;
+  status?: string;
+  message?: string;
+  color_rgb?: [number, number, number] | null;
+  metrics?: Record<string, unknown>;
+}
+
+export interface SceneElementExtensions {
+  ifc?: {
+    global_id?: string;
+    class?: string;
+    storey?: string;
+    tag?: string;
+    object_type?: string;
+    psets?: Record<string, unknown>;
+    quantities?: Record<string, number>;
+  };
+  [key: string]: unknown;
+}
+
+/** Element metadata emitted by `crates/bimmux-geom/src/scene.rs` for search, properties, and inspection. */
 export interface SceneElement {
   sync_key: string;
   name?: string;
   kind?: string;
+  discipline?: string;
   type_name?: string;
   family_name?: string;
   category?: string;
   level?: string;
+  top_level?: string;
   system_type?: string;
   material?: string;
+  hosting?: string;
+  host_sync_key?: string;
+  family_tier?: string | null;
+  resolve_meta?: Record<string, unknown> | null;
   ifc_guid?: string;
+  ifc_class?: string;
   unique_id?: string;
   revit?: { unique_id?: string } | null;
+  color_rgb?: [number, number, number];
+  opacity?: number;
+  diff_status?: string;
+  annotation_status?: string;
+  center_m?: [number, number, number];
+  bbox_m?: { min: [number, number, number]; max: [number, number, number] };
+  dimensions?: Record<string, number | string> | null;
+  quantities?: {
+    area_m2?: number;
+    volume_m3?: number;
+    length_m?: number;
+    [key: string]: unknown;
+  } | null;
+  layers?: SceneLayer[];
+  connectors?: SceneConnector[];
+  nested_children?: SceneNestedChild[];
+  annotations?: SceneAnnotation[];
+  extensions?: SceneElementExtensions | null;
   parameters?: Record<string, unknown> | null;
   type_parameters?: Record<string, unknown> | null;
+  /** Multi-file federation source metadata (P3). */
+  raw_sync_key?: string;
+  source_id?: string;
+  source_label?: string;
+  source_discipline?: string;
+  source_file?: string;
+}
+
+export interface SectionPlaneState {
+  axis: "x" | "y" | "z";
+  position: number;
+  flipped: boolean;
+}
+
+export interface SectionBoxState {
+  enabled: boolean;
+  mode?: "box" | "plane";
+  min?: [number, number, number];
+  max?: [number, number, number];
+  yawDeg?: number;
+  plane?: SectionPlaneState;
 }
 
 /** What the viewer remembers for one project tab while another tab is on screen. */
 export interface ViewStateZup {
   camera?: CameraStateZup | null;
-  sectionBox?: unknown;
+  sectionBox?: SectionBoxState | unknown;
+  hiddenKeys?: string[];
 }
 
 export interface LensGroup {
@@ -65,7 +206,7 @@ export interface SunState {
   shadows: boolean;
 }
 
-export type LensRule = "type" | "level" | "material" | "family_tier" | "param" | "param_missing";
+export type LensRule = "type" | "level" | "material" | "source" | "family_tier" | "param" | "param_missing";
 
 /** Everything the View tab shows, as reported by the viewer in `bimmux:displayState`. */
 export interface ViewportDisplayState {
@@ -85,6 +226,10 @@ export interface ViewportDisplayState {
   showConnectors: boolean;
   sectionBoxEnabled: boolean;
   sectionBoxYawDeg: number;
+  sectionMode?: "box" | "plane";
+  sectionPlaneAxis?: "x" | "y" | "z";
+  sectionPlanePosition?: number;
+  sectionPlaneFlipped?: boolean;
   measureMode: boolean;
   measureCount: number;
   isolated: boolean;

@@ -28,6 +28,62 @@ pub struct ActivityEntry {
     pub message: String,
 }
 
+fn default_target_mode_writable() -> String {
+    "writable".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectSourceSummary {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+    pub kind: String,
+    pub discipline: String,
+    /// `"editable"` or `"reference"` (`.ifc` defaults to `"reference"`).
+    pub sync_role: String,
+    pub order: usize,
+    pub watching: bool,
+    #[serde(default)]
+    pub offset_mm: [f64; 3],
+    #[serde(default)]
+    pub rotation_deg: f64,
+    pub revision: u64,
+    pub geom_etag: String,
+    pub meta_etag: String,
+    pub loading: bool,
+    #[serde(default)]
+    pub stale: bool,
+    pub last_error: Option<String>,
+    pub elements_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox_min_m: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox_max_m: Option<[f64; 3]>,
+    #[serde(default)]
+    pub has_bpv1: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectSourceRuntime {
+    pub summary: ProjectSourceSummary,
+    pub ir_doc: Option<Value>,
+    pub bpv1_bytes: Option<Vec<u8>>,
+    pub bpv1_origin_m: Option<[f64; 3]>,
+    pub bpv1_offset_mm: [f64; 3],
+    pub bpv1_rotation_deg: f64,
+    pub bpv1_key_prefix: Option<String>,
+    pub bpv1_geom_etag: String,
+    pub scene_json: Option<Value>,
+    pub scene_meta_etag: String,
+    pub scene_offset_mm: [f64; 3],
+    pub scene_rotation_deg: f64,
+    pub scene_key_prefix: Option<String>,
+    pub scene_label: String,
+    pub scene_discipline: String,
+    pub skipped_without_geometry: usize,
+    pub run_argv: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectTabSummary {
     pub id: String,
@@ -35,6 +91,18 @@ pub struct ProjectTabSummary {
     pub root_dir: String,
     pub source_path: String,
     pub source_kind: String,
+    #[serde(default)]
+    pub sources: Vec<ProjectSourceSummary>,
+    #[serde(default)]
+    pub primary_source_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coord_warning: Option<String>,
+    #[serde(default = "default_target_mode_writable")]
+    pub target_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics_source_id: Option<String>,
+    #[serde(default)]
+    pub has_project_yaml: bool,
     pub preset: String,
     pub story_height_mm: f64,
     pub watching: bool,
@@ -43,8 +111,14 @@ pub struct ProjectTabSummary {
     pub meta_etag: String,
     pub loading: bool,
     pub last_error: Option<String>,
+    /// Last error returned by `bimmux metrics`, if any (cleared on success).
+    #[serde(default)]
+    pub metrics_error: Option<String>,
     pub git_branch: Option<String>,
     pub compare_project_id: Option<String>,
+    /// Optional resolved baseline model path from `.bimmux/project.yaml` (`baseline.file` / `baseline.path`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_path: Option<String>,
     pub target_revit_pid: Option<u32>,
     pub target_doc: Option<String>,
     pub has_untrusted_scripts: bool,
@@ -64,7 +138,11 @@ pub struct ProjectTabSummary {
 #[derive(Debug, Clone)]
 pub struct ProjectTabRuntime {
     pub summary: ProjectTabSummary,
+    pub sources: Vec<ProjectSourceRuntime>,
+    pub project_origin_m: [f64; 3],
     pub ir_doc: Option<Value>,
+    /// Cached baseline IR when comparing against `BASELINE_COMPARE_ID` (`"__baseline__"`).
+    pub baseline_ir_doc: Option<Value>,
     pub scene_json: Option<Value>,
     pub bpv1_bytes: Option<Vec<u8>>,
     pub metrics_report: Option<Value>,
@@ -101,6 +179,9 @@ pub struct TrustStoreFile {
 pub struct PlanTicket {
     pub ticket: String,
     pub project_id: String,
+    pub source_id: String,
+    #[serde(default)]
+    pub multi_source: bool,
     pub ir_sha256: String,
     pub target_pid: u32,
     pub expected_doc: String,
@@ -111,11 +192,35 @@ pub struct PlanTicket {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedSourceEntry {
+    pub id: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discipline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_role: Option<String>,
+    #[serde(default)]
+    pub order: usize,
+    #[serde(default)]
+    pub watching: bool,
+    #[serde(default)]
+    pub offset_mm: [f64; 3],
+    #[serde(default)]
+    pub rotation_deg: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedWorkspaceEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub path: String,
     pub name: Option<String>,
     pub preset: Option<String>,
     pub watching: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<SavedSourceEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -257,11 +362,28 @@ impl AppState {
         let mut entries = Vec::new();
         for id in order {
             if let Some(rt) = map.get(&id) {
+                let saved_sources: Vec<SavedSourceEntry> = rt
+                    .sources
+                    .iter()
+                    .map(|s| SavedSourceEntry {
+                        id: s.summary.id.clone(),
+                        path: s.summary.path.clone(),
+                        label: Some(s.summary.label.clone()),
+                        discipline: Some(s.summary.discipline.clone()),
+                        sync_role: Some(s.summary.sync_role.clone()),
+                        order: s.summary.order,
+                        watching: s.summary.watching,
+                        offset_mm: s.summary.offset_mm,
+                        rotation_deg: s.summary.rotation_deg,
+                    })
+                    .collect();
                 entries.push(SavedWorkspaceEntry {
+                    id: Some(rt.summary.id.clone()),
                     path: rt.summary.source_path.clone(),
                     name: Some(rt.summary.name.clone()),
                     preset: Some(rt.summary.preset.clone()),
                     watching: Some(rt.summary.watching),
+                    sources: saved_sources,
                 });
             }
         }

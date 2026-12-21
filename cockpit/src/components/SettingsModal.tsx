@@ -1,14 +1,18 @@
 import { useEffect, useRef, type ReactNode } from "react";
-import { X } from "lucide-react";
+import { Moon, Sun, X } from "lucide-react";
 import { useI18n, type Lang } from "../i18n";
 import type { MultiSelectKey } from "../types";
 import { Row, Segmented, SwitchRow } from "./ui";
 
 interface Props {
+  theme: "dark" | "light";
+  onThemeChange: (theme: "dark" | "light") => void;
   autoWatch: boolean;
   onAutoWatchChange: (on: boolean) => void;
   multiSelectKey: MultiSelectKey;
   onMultiSelectKeyChange: (key: MultiSelectKey) => void;
+  hoverTooltip: boolean;
+  onHoverTooltipChange: (on: boolean) => void;
   /** LAN reviewers cannot open files, so file settings do not apply to them. */
   readOnly: boolean;
   onClose: () => void;
@@ -25,10 +29,14 @@ const MULTI_KEYS: ReadonlyArray<{ id: MultiSelectKey; label: string }> = [
 ];
 
 export function SettingsModal({
+  theme,
+  onThemeChange,
   autoWatch,
   onAutoWatchChange,
   multiSelectKey,
   onMultiSelectKeyChange,
+  hoverTooltip,
+  onHoverTooltipChange,
   readOnly,
   onClose,
 }: Props) {
@@ -80,6 +88,35 @@ export function SettingsModal({
               onChange={setLang}
             />
           </Row>
+          <Row label={t("settings.theme")}>
+            <Segmented
+              label={t("settings.theme")}
+              value={theme}
+              options={[
+                {
+                  id: "dark" as const,
+                  label: (
+                    <span className="seg-icon-label">
+                      <Moon size={13} />
+                      <span>{t("settings.themeDark")}</span>
+                    </span>
+                  ),
+                  title: t("theme.toDark"),
+                },
+                {
+                  id: "light" as const,
+                  label: (
+                    <span className="seg-icon-label">
+                      <Sun size={13} />
+                      <span>{t("settings.themeLight")}</span>
+                    </span>
+                  ),
+                  title: t("theme.toLight"),
+                },
+              ]}
+              onChange={onThemeChange}
+            />
+          </Row>
           {!readOnly ? (
             <SwitchRow
               label={t("settings.watch")}
@@ -99,6 +136,12 @@ export function SettingsModal({
               onChange={onMultiSelectKeyChange}
             />
           </Row>
+          <SwitchRow
+            label={t("settings.hoverTooltip")}
+            hint={t("settings.hoverTooltipHint")}
+            checked={hoverTooltip}
+            onChange={onHoverTooltipChange}
+          />
         </Section>
       </div>
     </div>

@@ -4,6 +4,12 @@ export interface ClashView {
   id: string;
   a: string;
   b: string;
+  sourceA?: string;
+  sourceB?: string;
+  kindA?: string;
+  kindB?: string;
+  penetrationMm?: number | null;
+  rule?: string;
   severity: "fail" | "warn";
   message: string;
 }
@@ -28,13 +34,28 @@ export function readClashReport(report: Json | null): {
 } {
   const raw = (report?.summary as Json | undefined) || null;
   const clashes = ((report?.clashes as Json[] | undefined) || []).map((c, i): ClashView => {
+    const elSide = (side: "a" | "b") => c[`element_${side}`] as Json | undefined;
     const key = (side: "a" | "b") =>
-      String(c[`sync_key_${side}`] || (c[`element_${side}`] as Json | undefined)?.sync_key || "");
+      String(c[`sync_key_${side}`] || elSide(side)?.sync_key || "");
+    const extractSource = (side: "a" | "b", k: string) => {
+      const explicit = String(c[`source_${side}`] || elSide(side)?.source_set || "");
+      if (explicit && explicit !== "cockpit") return explicit;
+      const sep = k.indexOf("::");
+      return sep > 0 ? k.slice(0, sep) : "";
+    };
+    const a = key("a");
+    const b = key("b");
     const sev = String(c.severity || "fail");
     return {
       id: String(c.id || i),
-      a: key("a"),
-      b: key("b"),
+      a,
+      b,
+      sourceA: extractSource("a", a) || undefined,
+      sourceB: extractSource("b", b) || undefined,
+      kindA: String(c.kind_a || elSide("a")?.kind || "") || undefined,
+      kindB: String(c.kind_b || elSide("b")?.kind || "") || undefined,
+      penetrationMm: num(c.penetration_mm) ?? null,
+      rule: String(c.rule || "") || undefined,
       severity: sev === "warn" || sev === "minor" ? "warn" : "fail",
       message: String(c.message || c.rule || ""),
     };

@@ -6,8 +6,8 @@
 
 use crate::primitives::{
     axis_box, box_prism_along_segment, extract_curve_loop_xy, extruded_polygon_prism_with_holes,
-    non_neg_f64, oriented_prism_along_segment_3d, parse_curve_endpoints, parse_inline_mesh,
-    parse_pt3, positive_f64, resolve_beam_dims_mm, resolve_column_dims_mm, resolve_slab_thickness_mm,
+    non_neg_f64, oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, positive_f64,
+    resolve_beam_dims_mm, resolve_column_dims_mm, resolve_element_mesh, resolve_slab_thickness_mm,
     resolve_wall_thickness_mm, RawMesh,
 };
 use crate::v03::{
@@ -33,11 +33,63 @@ const FLAG_Y_UP: u32 = 1 << 2;
 pub(crate) const ROLE_SOLID: u32 = 0;
 pub(crate) const ROLE_INSULATION: u32 = 1;
 
-const AUTO_REBASE_THRESHOLD_M: f64 = 500.0;
+pub const AUTO_REBASE_THRESHOLD_M: f64 = 500.0;
 
 /// Insulation sleeves stop this far short of the pipe/duct ends. Coplanar end caps on the solid and
 /// its sleeve z-fight, which makes the run read as an inside-out, open-ended tube.
 const INSULATION_END_INSET_MM: f64 = 2.0;
+
+/// Returns true if a non-zero translation or Z-rotation is configured.
+pub fn has_rigid_transform(offset_mm: [f64; 3], rotation_deg: f64) -> bool {
+    offset_mm[0].abs() > 1e-9
+        || offset_mm[1].abs() > 1e-9
+        || offset_mm[2].abs() > 1e-9
+        || rotation_deg.abs() > 1e-9
+}
+
+/// Rotate `pt` (mm) around +Z in the XY plane by `rotation_deg`, then add `offset_mm` in f64.
+pub fn transform_point_mm(pt: [f64; 3], offset_mm: [f64; 3], rotation_deg: f64) -> [f64; 3] {
+    let (x, y) = if rotation_deg.abs() > 1e-9 {
+        let (s, c) = rotation_deg.to_radians().sin_cos();
+        (pt[0] * c - pt[1] * s, pt[0] * s + pt[1] * c)
+    } else {
+        (pt[0], pt[1])
+    };
+    [x + offset_mm[0], y + offset_mm[1], pt[2] + offset_mm[2]]
+}
+
+/// Apply rigid Z-rotation + translation in mm to a `RawMesh` in-place in f64.
+pub fn transform_raw_mesh_mm(mesh: &mut RawMesh, offset_mm: [f64; 3], rotation_deg: f64) {
+    if !has_rigid_transform(offset_mm, rotation_deg) {
+        return;
+    }
+    let has_rot = rotation_deg.abs() > 1e-9;
+    let (s, c) = if has_rot {
+        rotation_deg.to_radians().sin_cos()
+    } else {
+        (0.0, 1.0)
+    };
+    for v in &mut mesh.0 {
+        if has_rot {
+            let x = v[0] * c - v[1] * s;
+            let y = v[0] * s + v[1] * c;
+            v[0] = x + offset_mm[0];
+            v[1] = y + offset_mm[1];
+        } else {
+            v[0] += offset_mm[0];
+            v[1] += offset_mm[1];
+        }
+        v[2] += offset_mm[2];
+    }
+}
+
+/// Namespace `raw_key` as `<prefix>::<raw_key>` when a non-empty prefix is provided.
+pub fn prefix_sync_key(prefix: Option<&str>, raw_key: &str) -> String {
+    match prefix {
+        Some(p) if !p.is_empty() => format!("{}::{}", p, raw_key),
+        _ => raw_key.to_string(),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PackOptions {
@@ -45,6 +97,13 @@ pub struct PackOptions {
     pub crease_deg: f32,
     pub no_rebase: bool,
     pub force_rebase: bool,
+    pub origin_override_m: Option<[f64; 3]>,
+    pub offset_mm: [f64; 3],
+    pub rotation_deg: f64,
+    pub key_prefix: Option<String>,
+    pub source_id: Option<String>,
+    pub source_label: Option<String>,
+    pub source_discipline: Option<String>,
 }
 
 impl Default for PackOptions {
@@ -54,6 +113,13 @@ impl Default for PackOptions {
             crease_deg: 32.0,
             no_rebase: false,
             force_rebase: false,
+            origin_override_m: None,
+            offset_mm: [0.0, 0.0, 0.0],
+            rotation_deg: 0.0,
+            key_prefix: None,
+            source_id: None,
+            source_label: None,
+            source_discipline: None,
         }
     }
 }
@@ -75,6 +141,14 @@ pub struct PackStats {
 struct PackedEntityMeta {
     express_id: u32,
     sync_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw_sync_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_discipline: Option<String>,
     kind: String,
     discipline: String,
     level: String,
@@ -143,13 +217,85 @@ pub(crate) fn kind_style(kind: &str) -> ([u8; 3], f32, &'static str) {
     }
 }
 
+fn direct_shape_bim_style(el: &Value) -> Option<([u8; 3], f32, &'static str)> {
+    let ifc_class = el
+        .get("extensions")
+        .and_then(|x| x.get("ifc"))
+        .and_then(|i| i.get("class"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let cat = el.get("category").and_then(Value::as_str).unwrap_or("");
+
+    match ifc_class {
+        "IfcCurtainWall" | "IfcWindow" => return Some(kind_style("window")),
+        "IfcDoor" => return Some(kind_style("door")),
+        "IfcWall" | "IfcWallStandardCase" => return Some(kind_style("wall")),
+        "IfcSlab" => return Some(kind_style("floor")),
+        "IfcRoof" => return Some(kind_style("roof")),
+        "IfcCovering" => return Some(kind_style("ceiling")),
+        "IfcColumn" => return Some(kind_style("column")),
+        "IfcBeam" | "IfcMember" | "IfcPlate" => return Some(kind_style("beam")),
+        "IfcFooting" | "IfcPile" => return Some(([130, 142, 158], 1.0, "struct")),
+        "IfcSite" | "IfcGeographicElement" => return Some(kind_style("toposolid")),
+        "IfcPipeSegment" | "IfcPipeFitting" => return Some(kind_style("pipe")),
+        "IfcDuctSegment" | "IfcDuctFitting" => return Some(kind_style("duct")),
+        "IfcCableCarrierSegment" | "IfcCableCarrierFitting" => return Some(kind_style("cable_tray")),
+        "IfcFlowTerminal"
+        | "IfcFlowController"
+        | "IfcAirTerminal"
+        | "IfcSanitaryTerminal"
+        | "IfcLightFixture"
+        | "IfcEnergyConversionDevice"
+        | "IfcDistributionElement"
+        | "IfcDistributionFlowElement"
+        | "IfcDistributionControlElement" => return Some(kind_style("mep_equipment")),
+        "IfcFurniture" | "IfcFurnishingElement" => return Some(([196, 172, 144], 1.0, "arch")),
+        "IfcStair" | "IfcStairFlight" | "IfcRamp" | "IfcRailing" => {
+            return Some(([172, 182, 196], 1.0, "arch"))
+        }
+        _ => {}
+    }
+
+    match cat {
+        "OST_Walls" => Some(kind_style("wall")),
+        "OST_Floors" => Some(kind_style("floor")),
+        "OST_Roofs" => Some(kind_style("roof")),
+        "OST_Ceilings" => Some(kind_style("ceiling")),
+        "OST_Columns" | "OST_StructuralColumns" => Some(kind_style("column")),
+        "OST_StructuralFraming" => Some(kind_style("beam")),
+        "OST_StructuralFoundation" => Some(([130, 142, 158], 1.0, "struct")),
+        "OST_Doors" => Some(kind_style("door")),
+        "OST_Windows" | "OST_CurtainWallPanels" => Some(kind_style("window")),
+        "OST_PipeCurves" | "OST_PipeFitting" => Some(kind_style("pipe")),
+        "OST_DuctCurves" | "OST_DuctFitting" => Some(kind_style("duct")),
+        "OST_CableTray" | "OST_CableTrayFitting" => Some(kind_style("cable_tray")),
+        "OST_Conduit" => Some(kind_style("conduit")),
+        "OST_MechanicalEquipment"
+        | "OST_ElectricalEquipment"
+        | "OST_PlumbingFixtures"
+        | "OST_LightingFixtures" => Some(kind_style("mep_equipment")),
+        "OST_Site" | "OST_Toposolid" => Some(kind_style("toposolid")),
+        "OST_Furniture" | "OST_Casework" => Some(([196, 172, 144], 1.0, "arch")),
+        "OST_Stairs" | "OST_Ramps" | "OST_StairsRailing" => Some(([172, 182, 196], 1.0, "arch")),
+        _ => None,
+    }
+}
+
 pub(crate) fn infer_color_and_opacity(el: &Value, kind: &str) -> ([u8; 3], f32, &'static str) {
-    let (mut rgb, mut opacity, discipline) = kind_style(kind);
+    let (mut rgb, mut opacity, mut discipline) = kind_style(kind);
+    if matches!(kind, "direct_shape" | "component_family") {
+        if let Some((b_rgb, b_op, b_disc)) = direct_shape_bim_style(el) {
+            rgb = b_rgb;
+            opacity = b_op;
+            discipline = b_disc;
+        }
+    }
     let hay = format!(
-        "{} {} {} {}",
+        "{} {} {} {} {}",
         el.get("type_name").and_then(Value::as_str).unwrap_or(""),
         el.get("family_name").and_then(Value::as_str).unwrap_or(""),
         el.get("name").and_then(Value::as_str).unwrap_or(""),
+        el.get("material").and_then(Value::as_str).unwrap_or(""),
         el.get("sync_key").and_then(Value::as_str).unwrap_or("")
     )
     .to_lowercase();
@@ -161,6 +307,15 @@ pub(crate) fn infer_color_and_opacity(el: &Value, kind: &str) -> ([u8; 3], f32, 
     if hay.contains("glass") || hay.contains("glaz") || hay.contains("стекл") {
         rgb = [132, 206, 238];
         opacity = 0.42;
+        if el
+            .get("extensions")
+            .and_then(|x| x.get("ifc"))
+            .and_then(|i| i.get("class"))
+            .and_then(Value::as_str)
+            == Some("IfcPlate")
+        {
+            discipline = "arch";
+        }
     } else if has_token("tree")
         || has_token("trees")
         || has_token("plant")
@@ -788,10 +943,7 @@ pub(crate) fn build_element_meshes(
             }
         }
         "direct_shape" | "component_family" => {
-            let m_val = el
-                .get("mesh")
-                .or_else(|| el.get("geometry_ref").and_then(|g| g.get("fallback_mesh")));
-            if let Some(m) = m_val.and_then(|m| parse_inline_mesh(m, scale)) {
+            if let Some(m) = resolve_element_mesh(el, scale) {
                 parts.push((m, ROLE_SOLID, solid_rgba));
             }
         }
@@ -1111,12 +1263,37 @@ pub fn pack_ir_to_bpv1(doc: &Value, opts: &PackOptions) -> Result<(Vec<u8>, Pack
 
     let v03_ctx = IrV03Context::from_doc(doc, scale, &level_z);
 
-    // Stage 1: Parallel IR -> RawMesh extraction across all CPU cores
+    // Stage 1: Parallel IR -> RawMesh extraction across all CPU cores (with optional rigid transform in f64)
+    let apply_xform = has_rigid_transform(opts.offset_mm, opts.rotation_deg);
+    let offset_mm = opts.offset_mm;
+    let rotation_deg = opts.rotation_deg;
     let built: Vec<ElementBuildOutput> = elements
         .par_iter()
         .enumerate()
         .filter_map(|(i, el)| {
-            build_element_meshes(i, el, scale, &level_z, &hosted_openings, &v03_ctx)
+            let mut out =
+                build_element_meshes(i, el, scale, &level_z, &hosted_openings, &v03_ctx)?;
+            if apply_xform {
+                let mut mn = [f64::INFINITY; 3];
+                let mut mx = [f64::NEG_INFINITY; 3];
+                for (raw, _, _) in &mut out.parts {
+                    transform_raw_mesh_mm(raw, offset_mm, rotation_deg);
+                    for v in &raw.0 {
+                        if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+                            for k in 0..3 {
+                                let vm = v[k] * 0.001;
+                                mn[k] = mn[k].min(vm);
+                                mx[k] = mx[k].max(vm);
+                            }
+                        }
+                    }
+                }
+                if mn[0].is_finite() {
+                    out.aabb_min_m = mn;
+                    out.aabb_max_m = mx;
+                }
+            }
+            Some(out)
         })
         .collect();
 
@@ -1143,15 +1320,22 @@ pub fn pack_ir_to_bpv1(doc: &Value, opts: &PackOptions) -> Result<(Vec<u8>, Pack
         (bbox_min[1] + bbox_max[1]) * 0.5,
         (bbox_min[2] + bbox_max[2]) * 0.5,
     ];
-    let max_abs = centroid[0]
-        .abs()
-        .max(centroid[1].abs())
-        .max(centroid[2].abs());
-    let origin_rebased = !opts.no_rebase && (opts.force_rebase || max_abs > AUTO_REBASE_THRESHOLD_M);
-    let origin_m = if origin_rebased {
-        centroid
+    let (origin_m, origin_rebased) = if let Some(ov) = opts.origin_override_m {
+        let rebased = opts.force_rebase
+            || ov[0].abs() > 1e-9
+            || ov[1].abs() > 1e-9
+            || ov[2].abs() > 1e-9;
+        (ov, rebased)
     } else {
-        [0.0, 0.0, 0.0]
+        let max_abs = centroid[0]
+            .abs()
+            .max(centroid[1].abs())
+            .max(centroid[2].abs());
+        let rebased = !opts.no_rebase && (opts.force_rebase || max_abs > AUTO_REBASE_THRESHOLD_M);
+        (
+            if rebased { centroid } else { [0.0, 0.0, 0.0] },
+            rebased,
+        )
     };
 
     // Stage 2: Parallel crease-split normal compilation + f64->f32 RTE origin rebasing
@@ -1178,9 +1362,19 @@ pub fn pack_ir_to_bpv1(doc: &Value, opts: &PackOptions) -> Result<(Vec<u8>, Pack
             if chunks.is_empty() {
                 return None;
             }
+            let prefixed_key = prefix_sync_key(opts.key_prefix.as_deref(), &item.sync_key);
+            let raw_sync_key = opts
+                .key_prefix
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .map(|_| item.sync_key.clone());
             let meta = PackedEntityMeta {
                 express_id,
-                sync_key: item.sync_key.clone(),
+                sync_key: prefixed_key,
+                raw_sync_key,
+                source_id: opts.source_id.clone(),
+                source_label: opts.source_label.clone(),
+                source_discipline: opts.source_discipline.clone(),
                 kind: item.kind.clone(),
                 discipline: item.discipline.clone(),
                 level: item.level.clone(),
@@ -1717,5 +1911,114 @@ mod tests {
             );
             assert_convex_outward("adaptive slab", &parts[0].0);
         }
+    }
+
+    #[test]
+    fn pack_ir_to_bpv1_loads_offloaded_obj_blob_above_2000_faces() {
+        // Generate a subdivided grid mesh with 2,500 quads = 5,000 triangular faces (> 2,000 offload limit)
+        let nx = 50usize;
+        let ny = 50usize;
+        let mut obj = String::new();
+        for iy in 0..=ny {
+            for ix in 0..=nx {
+                obj.push_str(&format!(
+                    "v {} {} {}\n",
+                    (ix * 100) as f64,
+                    (iy * 100) as f64,
+                    0.0
+                ));
+            }
+        }
+        let stride = nx + 1;
+        let mut face_count = 0usize;
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let a = iy * stride + ix + 1;
+                let b = a + 1;
+                let c = a + stride + 1;
+                let d = a + stride;
+                obj.push_str(&format!("f {} {} {}\nf {} {} {}\n", a, b, c, a, c, d));
+                face_count += 2;
+            }
+        }
+        assert!(face_count > 2000);
+
+        let obj_path = std::env::temp_dir().join("bimmux_bpv1_offload_5000f.obj");
+        std::fs::write(&obj_path, obj.as_bytes()).unwrap();
+
+        let doc = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [{
+                "sync_key": "ifc:IfcSlab/big",
+                "kind": "direct_shape",
+                "category": "OST_Floors",
+                "name": "BigSlab",
+                "extensions": { "ifc": { "class": "IfcSlab", "global_id": "big1" } },
+                "geometry_ref": {
+                    "format": "obj",
+                    "path": obj_path.to_string_lossy(),
+                }
+            }]
+        });
+
+        let (bytes, stats) = pack_ir_to_bpv1(&doc, &PackOptions { y_up: true, ..Default::default() }).unwrap();
+        let _ = std::fs::remove_file(&obj_path);
+
+        assert_eq!(&bytes[0..4], b"BPV1");
+        assert_eq!(stats.elements, 1);
+        assert_eq!(stats.meshes, 1);
+        assert_eq!(stats.triangles, face_count);
+    }
+
+    #[test]
+    fn ifc_direct_shape_infers_discipline_colors_and_glass_opacity() {
+        let win = json!({
+            "kind": "direct_shape",
+            "category": "OST_Windows",
+            "name": "W-1",
+            "extensions": { "ifc": { "class": "IfcWindow" } }
+        });
+        let (w_rgb, w_op, w_disc) = infer_color_and_opacity(&win, "direct_shape");
+        assert_eq!(w_disc, "arch");
+        assert!((w_op - 0.42).abs() < 1e-3);
+        assert_eq!(w_rgb, [125, 200, 235]);
+
+        let plate_glass = json!({
+            "kind": "direct_shape",
+            "category": "OST_StructuralFraming",
+            "material": "Tempered Glass",
+            "extensions": { "ifc": { "class": "IfcPlate" } }
+        });
+        let (_, pg_op, pg_disc) = infer_color_and_opacity(&plate_glass, "direct_shape");
+        assert!((pg_op - 0.42).abs() < 1e-3);
+        assert_eq!(pg_disc, "arch");
+
+        let col = json!({
+            "kind": "direct_shape",
+            "category": "OST_Columns",
+            "extensions": { "ifc": { "class": "IfcColumn" } }
+        });
+        let (c_rgb, c_op, c_disc) = infer_color_and_opacity(&col, "direct_shape");
+        assert_eq!(c_disc, "struct");
+        assert!((c_op - 1.0).abs() < 1e-3);
+        assert_eq!(c_rgb, [148, 163, 184]);
+
+        let pipe = json!({
+            "kind": "direct_shape",
+            "category": "OST_PipeCurves",
+            "extensions": { "ifc": { "class": "IfcPipeSegment" } }
+        });
+        let (p_rgb, _, p_disc) = infer_color_and_opacity(&pipe, "direct_shape");
+        assert_eq!(p_disc, "mep");
+        assert_eq!(p_rgb, [56, 189, 248]);
+
+        let site = json!({
+            "kind": "direct_shape",
+            "category": "OST_Site",
+            "extensions": { "ifc": { "class": "IfcGeographicElement" } }
+        });
+        let (_, _, s_disc) = infer_color_and_opacity(&site, "direct_shape");
+        assert_eq!(s_disc, "site");
     }
 }

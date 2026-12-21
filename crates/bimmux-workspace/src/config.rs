@@ -22,6 +22,8 @@ pub struct ProjectConfig {
     pub extends: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sources: BTreeMap<String, SourceDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loaded: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -52,6 +54,28 @@ pub struct SourceDef {
     pub run: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discipline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_zero_offset")]
+    pub offset_mm: [f64; 3],
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub rotation_deg: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_rgb: Option<[u8; 3]>,
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    v.abs() < 1e-9
+}
+
+fn is_zero_offset(v: &[f64; 3]) -> bool {
+    v[0].abs() < 1e-9 && v[1].abs() < 1e-9 && v[2].abs() < 1e-9
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -97,6 +121,8 @@ pub struct ClassifyRule {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ElementMatcher {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<StringOrList>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<StringOrList>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -333,6 +359,16 @@ pub fn default_international_classify_rules() -> Vec<ClassifyRule> {
         ClassifyRule {
             class: "site".to_string(),
             matcher: ElementMatcher {
+                category: Some(StringOrList::Many(vec![
+                    "OST_Site".to_string(),
+                    "OST_Toposolid".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "site".to_string(),
+            matcher: ElementMatcher {
                 type_name: Some(StringOrList::Many(vec![
                     "Asphalt*".to_string(),
                     "Gravel*".to_string(),
@@ -368,7 +404,25 @@ pub fn default_international_classify_rules() -> Vec<ClassifyRule> {
         ClassifyRule {
             class: "roof".to_string(),
             matcher: ElementMatcher {
+                category: Some(StringOrList::One("OST_Roofs".to_string())),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "roof".to_string(),
+            matcher: ElementMatcher {
                 kind: Some(StringOrList::One("floor".to_string())),
+                type_name: Some(StringOrList::Many(vec![
+                    "*Roof*".to_string(),
+                    "*Parapet*".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "roof".to_string(),
+            matcher: ElementMatcher {
+                category: Some(StringOrList::One("OST_Floors".to_string())),
                 type_name: Some(StringOrList::Many(vec![
                     "*Roof*".to_string(),
                     "*Parapet*".to_string(),
@@ -390,9 +444,29 @@ pub fn default_international_classify_rules() -> Vec<ClassifyRule> {
             },
         },
         ClassifyRule {
+            class: "finish_floor".to_string(),
+            matcher: ElementMatcher {
+                category: Some(StringOrList::One("OST_Floors".to_string())),
+                type_name: Some(StringOrList::Many(vec![
+                    "*Finish*".to_string(),
+                    "*Screed*".to_string(),
+                    "*Tile*".to_string(),
+                    "*Parquet*".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
             class: "gfa_slab".to_string(),
             matcher: ElementMatcher {
                 kind: Some(StringOrList::One("floor".to_string())),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "gfa_slab".to_string(),
+            matcher: ElementMatcher {
+                category: Some(StringOrList::One("OST_Floors".to_string())),
                 ..Default::default()
             },
         },
@@ -447,9 +521,28 @@ pub fn default_international_classify_rules() -> Vec<ClassifyRule> {
             },
         },
         ClassifyRule {
+            class: "interior_wall".to_string(),
+            matcher: ElementMatcher {
+                category: Some(StringOrList::One("OST_Walls".to_string())),
+                type_name: Some(StringOrList::Many(vec![
+                    "*Interior*".to_string(),
+                    "*Partition*".to_string(),
+                    "*Internal*".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
             class: "facade".to_string(),
             matcher: ElementMatcher {
                 kind: Some(StringOrList::One("wall".to_string())),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "facade".to_string(),
+            matcher: ElementMatcher {
+                category: Some(StringOrList::One("OST_Walls".to_string())),
                 ..Default::default()
             },
         },
@@ -474,6 +567,18 @@ pub fn default_international_classify_rules() -> Vec<ClassifyRule> {
             },
         },
         ClassifyRule {
+            class: "structure".to_string(),
+            matcher: ElementMatcher {
+                category: Some(StringOrList::Many(vec![
+                    "OST_Columns".to_string(),
+                    "OST_StructuralColumns".to_string(),
+                    "OST_StructuralFraming".to_string(),
+                    "OST_StructuralFoundation".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
             class: "mep".to_string(),
             matcher: ElementMatcher {
                 kind: Some(StringOrList::Many(vec![
@@ -487,9 +592,30 @@ pub fn default_international_classify_rules() -> Vec<ClassifyRule> {
             },
         },
         ClassifyRule {
+            class: "mep".to_string(),
+            matcher: ElementMatcher {
+                category: Some(StringOrList::Many(vec![
+                    "OST_PipeCurves".to_string(),
+                    "OST_DuctCurves".to_string(),
+                    "OST_CableTray".to_string(),
+                    "OST_Conduit".to_string(),
+                    "OST_MechanicalEquipment".to_string(),
+                    "OST_ElectricalEquipment".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
             class: "ceiling".to_string(),
             matcher: ElementMatcher {
                 kind: Some(StringOrList::One("ceiling".to_string())),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "ceiling".to_string(),
+            matcher: ElementMatcher {
+                category: Some(StringOrList::One("OST_Ceilings".to_string())),
                 ..Default::default()
             },
         },

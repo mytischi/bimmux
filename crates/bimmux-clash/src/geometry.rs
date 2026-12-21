@@ -4,8 +4,8 @@ use crate::types::ClashBody;
 use bimmux_geom::primitives::{
     axis_box, box_prism_along_segment, default_category_for_kind, extract_connected_keys,
     extract_curve_loop_xy, extruded_polygon_prism_with_holes, non_neg_f64,
-    oriented_prism_along_segment_3d, parse_curve_endpoints, parse_inline_mesh, parse_pt3,
-    positive_f64, resolve_beam_dims_mm, resolve_column_dims_mm, resolve_slab_thickness_mm,
+    oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, positive_f64,
+    resolve_beam_dims_mm, resolve_column_dims_mm, resolve_element_mesh, resolve_slab_thickness_mm,
     resolve_wall_thickness_mm, DimensionHints, RawMesh,
 };
 use bimmux_ir::defaults::geometry_defaults;
@@ -70,6 +70,35 @@ pub(crate) fn build_trimesh(verts: Vec<[f64; 3]>, indices: Vec<[u32; 3]>) -> Opt
     })
 }
 
+
+/// Apply rigid Z-rotation (deg) in XY plane followed by translation `offset_mm` in f64
+/// to every `ClashBody`'s `TriMesh`, AABB, centroid, and axis endpoints.
+pub fn transform_clash_bodies(bodies: &mut [ClashBody], offset_mm: [f64; 3], rotation_deg: f64) {
+    if !bimmux_geom::bpv1::has_rigid_transform(offset_mm, rotation_deg) {
+        return;
+    }
+    for b in bodies.iter_mut() {
+        let verts: Vec<[f64; 3]> = b
+            .mesh
+            .vertices()
+            .iter()
+            .map(|v| bimmux_geom::bpv1::transform_point_mm([v.x, v.y, v.z], offset_mm, rotation_deg))
+            .collect();
+        let indices: Vec<[u32; 3]> = b.mesh.indices().to_vec();
+        if let Some(bm) = build_trimesh(verts, indices) {
+            b.mesh = bm.mesh;
+            b.aabb_min = bm.min;
+            b.aabb_max = bm.max;
+            b.centroid = bm.centroid;
+        }
+        if let Some((p0, p1)) = b.axis_endpoints {
+            b.axis_endpoints = Some((
+                bimmux_geom::bpv1::transform_point_mm(p0, offset_mm, rotation_deg),
+                bimmux_geom::bpv1::transform_point_mm(p1, offset_mm, rotation_deg),
+            ));
+        }
+    }
+}
 
 /// Convert a Scene/BIM IR v0.1/v0.2 JSON document into `ClashBody` instances in millimeters.
 #[allow(dead_code)]
@@ -462,12 +491,7 @@ pub fn bodies_from_ir_with_hints(
                     None
                 }
             }
-            "direct_shape" | "component_family" => {
-                let m_val = el
-                    .get("mesh")
-                    .or_else(|| el.get("geometry_ref").and_then(|g| g.get("fallback_mesh")));
-                m_val.and_then(|m| parse_inline_mesh(m, scale))
-            }
+            "direct_shape" | "component_family" => resolve_element_mesh(el, scale),
             "family_instance" | "door" | "window" => el
                 .get("location")
                 .and_then(|p| parse_pt3(p, scale))

@@ -1,21 +1,26 @@
-import { useState } from "react";
-import { Camera, Lock, MessageSquarePlus, RefreshCw, ShieldAlert, Unlock } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { Camera, Download, Lock, MessageSquarePlus, RefreshCw, ShieldAlert, Unlock } from "lucide-react";
+import type { ClashRunOptions } from "../api";
 import type {
   ProjectTabSummary,
   RevitTargetItem,
+  SceneElement,
   UntrustedScriptInfo,
 } from "../types";
 import { readClashReport, readMapCheck, type ClashView } from "../checks";
 import { tSplit, useI18n } from "../i18n";
-import { Stat } from "./ui";
+import { Dropdown, Field, Stat } from "./ui";
+
+const CLASH_PAGE_SIZE = 60;
 
 interface ChecksProps {
   project: ProjectTabSummary;
+  elements: SceneElement[] | null;
   clashReport: Record<string, unknown> | null;
   mapCheckReport: Record<string, unknown> | null;
   untrustedScripts: UntrustedScriptInfo[];
   readOnly: boolean;
-  onRunClash: () => Promise<void>;
+  onRunClash: (opts?: ClashRunOptions) => Promise<void>;
   onRunMapCheck: () => Promise<void>;
   onFocusClash: (a: string, b: string) => void;
   onPromoteClashToTicket: (clash: ClashView) => Promise<void>;
@@ -23,6 +28,8 @@ interface ChecksProps {
 }
 
 export function ChecksPanel({
+  project,
+  elements,
   clashReport,
   mapCheckReport,
   untrustedScripts,
@@ -38,8 +45,84 @@ export function ChecksPanel({
   const [busyClash, setBusyClash] = useState(false);
   const [busyMap, setBusyMap] = useState(false);
 
+  const sources = project.sources || [];
+  const isMulti = sources.length > 1;
+  const [scope, setScope] = useState<"cross_model" | "all" | "pair">("cross_model");
+  const [pairA, setPairA] = useState<string>(sources[0]?.id || "");
+  const [pairB, setPairB] = useState<string>(sources[1]?.id || sources[0]?.id || "");
+  const [visibleLimit, setVisibleLimit] = useState(CLASH_PAGE_SIZE);
+
+  useEffect(() => {
+    if (sources.length > 0 && !sources.some((s) => s.id === pairA)) {
+      setPairA(sources[0].id);
+    }
+    if (sources.length > 1 && !sources.some((s) => s.id === pairB)) {
+      setPairB(sources[1].id);
+    }
+  }, [sources, pairA, pairB]);
+
   const { summary: clashSum, clashes } = readClashReport(clashReport);
   const mapSum = readMapCheck(mapCheckReport);
+
+  useEffect(() => {
+    setVisibleLimit(CLASH_PAGE_SIZE);
+  }, [clashReport]);
+
+  const elMap = useMemo(() => {
+    const m = new Map<string, SceneElement>();
+    for (const el of elements || []) {
+      if (el.sync_key) m.set(el.sync_key, el);
+    }
+    return m;
+  }, [elements]);
+
+  const sourceLabelMap = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const s of sources) m.set(s.id, s.label);
+    return m;
+  }, [sources]);
+
+  const formatElementLabel = (key: string) => {
+    const el = elMap.get(key);
+    if (el?.name) return el.name;
+    if (el?.type_name) return el.type_name;
+    const sep = key.indexOf("::");
+    return sep > 0 ? key.slice(sep + 2) : key;
+  };
+
+  const runClashWithScope = async () => {
+    setBusyClash(true);
+    try {
+      if (isMulti) {
+        await onRunClash({
+          scope,
+          ...(scope === "pair" && pairA && pairB ? { pair: [pairA, pairB] } : {}),
+        });
+      } else {
+        await onRunClash();
+      }
+    } finally {
+      setBusyClash(false);
+    }
+  };
+
+  const shownClashes = clashes.slice(0, visibleLimit);
+
+  // Group clashes by model pair (e.g. "AR × MEP") in multi-source projects
+  const groupedClashes = useMemo(() => {
+    if (!isMulti) return [{ pairTitle: "", items: shownClashes }];
+    const groups = new Map<string, ClashView[]>();
+    for (const c of shownClashes) {
+      const sa = c.sourceA ? sourceLabelMap.get(c.sourceA) || c.sourceA : "";
+      const sb = c.sourceB ? sourceLabelMap.get(c.sourceB) || c.sourceB : "";
+      const pairTitle =
+        sa && sb ? ([sa, sb].sort((x, y) => x.localeCompare(y)).join(" × ")) : sa || sb || "";
+      const list = groups.get(pairTitle) || [];
+      list.push(c);
+      groups.set(pairTitle, list);
+    }
+    return Array.from(groups.entries()).map(([pairTitle, items]) => ({ pairTitle, items }));
+  }, [isMulti, shownClashes, sourceLabelMap]);
 
   const blocked = untrustedScripts.filter((u) => !u.trusted);
 
@@ -76,22 +159,68 @@ export function ChecksPanel({
       <section className="card">
         <div className="card-head">
           <h2>{t("c.clash")}</h2>
-          <button
-            type="button"
-            className="btn"
-            disabled={busyClash}
-            onClick={async () => {
-              setBusyClash(true);
-              try {
-                await onRunClash();
-              } finally {
-                setBusyClash(false);
-              }
-            }}
-          >
-            {busyClash ? t("common.checking") : clashSum ? t("common.runAgain") : t("common.run")}
-          </button>
+          {clashSum ? (
+            <button
+              type="button"
+              className="icon-btn"
+              disabled={busyClash}
+              title={t("common.runAgain")}
+              aria-label={t("common.runAgain")}
+              onClick={runClashWithScope}
+            >
+              <RefreshCw size={14} className={busyClash ? "spin" : ""} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn"
+              disabled={busyClash}
+              onClick={runClashWithScope}
+            >
+              {busyClash ? t("common.checking") : t("common.run")}
+            </button>
+          )}
         </div>
+
+        {isMulti ? (
+          <div className="clash-scope-controls">
+            <Field label={t("c.scope")}>
+              <Dropdown
+                variant="field"
+                label={t("c.scope")}
+                value={scope}
+                options={[
+                  { id: "cross_model", label: t("c.scopeCross") },
+                  { id: "all", label: t("c.scopeAll") },
+                  { id: "pair", label: t("c.scopePair") },
+                ]}
+                onChange={(v) => setScope(v as "cross_model" | "all" | "pair")}
+              />
+            </Field>
+            {scope === "pair" ? (
+              <div className="form-grid-2">
+                <Field label={t("c.pairA")}>
+                  <Dropdown
+                    variant="field"
+                    label={t("c.pairA")}
+                    value={pairA}
+                    options={sources.map((s) => ({ id: s.id, label: s.label }))}
+                    onChange={setPairA}
+                  />
+                </Field>
+                <Field label={t("c.pairB")}>
+                  <Dropdown
+                    variant="field"
+                    label={t("c.pairB")}
+                    value={pairB}
+                    options={sources.map((s) => ({ id: s.id, label: s.label }))}
+                    onChange={setPairB}
+                  />
+                </Field>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         {clashSum ? (
           <div className="stats">
@@ -113,42 +242,69 @@ export function ChecksPanel({
 
         {clashes.length > 0 ? (
           <div className="clash-list">
-            {clashes.slice(0, 60).map((c) => {
-              const { a, b } = c;
-              return (
-                <div
-                  key={c.id}
-                  className="clash-row"
-                  role="button"
-                  tabIndex={0}
-                  title={c.message || `${a}\n${b}`}
-                  onClick={() => onFocusClash(a, b)}
-                  onKeyDown={(e) => {
-                    if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
-                    e.preventDefault();
-                    onFocusClash(a, b);
-                  }}
-                >
-                  <span className={`dot ${c.severity === "warn" ? "prio-high" : "prio-critical"}`} />
-                  <div className="clash-keys mono">
-                    <div>{a}</div>
-                    <div className="muted">{b}</div>
+            {groupedClashes.map((grp) => (
+              <div key={grp.pairTitle || "__all__"} className="clash-group">
+                {grp.pairTitle ? (
+                  <div className="clash-group-hdr">
+                    <span className="ellipsis">{grp.pairTitle}</span>
+                    <span className="num muted">{grp.items.length}</span>
                   </div>
-                  <button
-                    type="button"
-                    className="icon-btn sm reveal"
-                    title={t("c.toTicket")}
-                    aria-label={t("c.toTicket")}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onPromoteClashToTicket(c);
-                    }}
-                  >
-                    <MessageSquarePlus size={14} />
-                  </button>
-                </div>
-              );
-            })}
+                ) : null}
+                {grp.items.map((c) => {
+                  const { a, b } = c;
+                  const nameA = formatElementLabel(a);
+                  const nameB = formatElementLabel(b);
+                  return (
+                    <div
+                      key={c.id}
+                      className="clash-row"
+                      role="button"
+                      tabIndex={0}
+                      title={c.message || `${a}\n${b}`}
+                      onClick={() => onFocusClash(a, b)}
+                      onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+                        e.preventDefault();
+                        onFocusClash(a, b);
+                      }}
+                    >
+                      <span className={`dot ${c.severity === "warn" ? "prio-high" : "prio-critical"}`} />
+                      <div className="clash-keys">
+                        <div className="clash-el-line">
+                          <span>{nameA}</span>
+                          {nameA !== a ? <span className="clash-raw-key mono">{a}</span> : null}
+                        </div>
+                        <div className="clash-el-line muted">
+                          <span>{nameB}</span>
+                          {nameB !== b ? <span className="clash-raw-key mono">{b}</span> : null}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="icon-btn sm reveal"
+                        title={t("c.toTicket")}
+                        aria-label={t("c.toTicket")}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onPromoteClashToTicket(c);
+                        }}
+                      >
+                        <MessageSquarePlus size={14} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            ))}
+            {clashes.length > visibleLimit ? (
+              <button
+                type="button"
+                className="btn quiet wide clash-more-btn"
+                onClick={() => setVisibleLimit((v) => v + CLASH_PAGE_SIZE)}
+              >
+                {t("c.showMore", { shown: Math.min(visibleLimit, clashes.length), total: clashes.length })}
+              </button>
+            ) : null}
           </div>
         ) : null}
       </section>
@@ -156,21 +312,41 @@ export function ChecksPanel({
       <section className="card">
         <div className="card-head">
           <h2>{t("c.map")}</h2>
-          <button
-            type="button"
-            className="btn"
-            disabled={busyMap}
-            onClick={async () => {
-              setBusyMap(true);
-              try {
-                await onRunMapCheck();
-              } finally {
-                setBusyMap(false);
-              }
-            }}
-          >
-            {busyMap ? t("common.checking") : mapSum ? t("common.runAgain") : t("common.run")}
-          </button>
+          {mapSum ? (
+            <button
+              type="button"
+              className="icon-btn"
+              disabled={busyMap}
+              title={t("common.runAgain")}
+              aria-label={t("common.runAgain")}
+              onClick={async () => {
+                setBusyMap(true);
+                try {
+                  await onRunMapCheck();
+                } finally {
+                  setBusyMap(false);
+                }
+              }}
+            >
+              <RefreshCw size={14} className={busyMap ? "spin" : ""} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn"
+              disabled={busyMap}
+              onClick={async () => {
+                setBusyMap(true);
+                try {
+                  await onRunMapCheck();
+                } finally {
+                  setBusyMap(false);
+                }
+              }}
+            >
+              {busyMap ? t("common.checking") : t("common.run")}
+            </button>
+          )}
         </div>
 
         {mapSum ? (
@@ -204,6 +380,7 @@ interface RevitProps {
   onPlan: (req: {
     target_pid: number;
     expected_doc: string;
+    source_id?: string;
     prune: boolean;
     fallback_types: boolean;
   }) => Promise<{
@@ -213,12 +390,18 @@ interface RevitProps {
     delete_count: number;
     requires_delete_confirm: boolean;
     workshared_or_guarded: boolean;
+    project_read_only?: boolean;
+    source_id?: string;
+    source_label?: string;
   }>;
   onApply: (ticket: string, confirmDeletes: boolean) => Promise<Record<string, unknown>>;
   onCapture: (targetPid: number, expectedDoc: string) => Promise<string>;
+  onPull: (targetPid: number, expectedDoc: string) => Promise<string | null>;
+  onOpenPulled?: (path: string) => Promise<void>;
 }
 
 export function RevitSyncPanel({
+  project,
   targets,
   readOnly,
   onRefreshTargets,
@@ -226,9 +409,32 @@ export function RevitSyncPanel({
   onPlan,
   onApply,
   onCapture,
+  onPull,
+  onOpenPulled,
 }: RevitProps) {
   const { t, tn } = useI18n();
   const [noneBefore, noneAfter] = tSplit("r.none", "addin");
+  const sources = project.sources || [];
+  const isMulti = sources.length > 1;
+  const defaultSourceId = useMemo(() => {
+    const firstEditable = sources.find((s) => s.sync_role === "editable" && s.kind !== "ifc");
+    return firstEditable?.id || project.primary_source_id || sources[0]?.id || "";
+  }, [sources, project.primary_source_id]);
+
+  const [selectedSourceId, setSelectedSourceId] = useState<string>(defaultSourceId);
+  useEffect(() => {
+    if (sources.length > 0 && !sources.some((s) => s.id === selectedSourceId)) {
+      setSelectedSourceId(defaultSourceId);
+    }
+  }, [sources, selectedSourceId, defaultSourceId]);
+
+  const selectedSource =
+    sources.find((s) => s.id === selectedSourceId) || sources[0] || null;
+  const sourceBlocked = Boolean(
+    selectedSource && selectedSource.sync_role !== "editable"
+  );
+  const projectReadOnly = project.target_mode === "read_only";
+
   const [selectedPid, setSelectedPid] = useState<number>(targets[0]?.pid || 0);
   const [prune, setPrune] = useState(false); // OFF by default (Council hard rule!)
   const [fallbackTypes, setFallbackTypes] = useState(true);
@@ -241,8 +447,10 @@ export function RevitSyncPanel({
     deleteCount: number;
     requiresDeleteConfirm: boolean;
     worksharedOrGuarded: boolean;
+    projectReadOnly: boolean;
   } | null>(null);
   const [applyRes, setApplyRes] = useState<Record<string, unknown> | null>(null);
+  const [pulledPath, setPulledPath] = useState<string | null>(null);
   const [captureUrl, setCaptureUrl] = useState<string | null>(null);
 
   if (readOnly) {
@@ -280,6 +488,7 @@ export function RevitSyncPanel({
       const res = await onPlan({
         target_pid: activeTarget.pid,
         expected_doc: expectedDoc,
+        ...(selectedSource ? { source_id: selectedSource.id } : {}),
         prune,
         fallback_types: fallbackTypes,
       });
@@ -289,6 +498,7 @@ export function RevitSyncPanel({
         deleteCount: res.delete_count,
         requiresDeleteConfirm: res.requires_delete_confirm,
         worksharedOrGuarded: res.workshared_or_guarded,
+        projectReadOnly: Boolean(res.project_read_only || projectReadOnly),
       });
     } catch (e) {
       setErr(String(e));
@@ -377,15 +587,15 @@ export function RevitSyncPanel({
                   {info?.active_doc ? (
                     <button
                       type="button"
-                      className="btn"
+                      className="icon-btn"
                       title={guarded ? t("r.unlockHint") : t("r.lockHint")}
+                      aria-label={guarded ? t("r.unlock") : t("r.lock")}
                       onClick={(e) => {
                         e.stopPropagation();
                         onGuard(guarded ? "unlock" : "lock", info.active_doc!);
                       }}
                     >
-                      {guarded ? <Unlock size={13} /> : <Lock size={13} />}
-                      <span>{guarded ? t("r.unlock") : t("r.lock")}</span>
+                      {guarded ? <Unlock size={14} /> : <Lock size={14} />}
                     </button>
                   ) : null}
                 </div>
@@ -405,6 +615,33 @@ export function RevitSyncPanel({
             </span>
           </div>
 
+          {isMulti ? (
+            <Field label={t("r.source")}>
+              <Dropdown
+                variant="field"
+                label={t("r.source")}
+                value={selectedSource?.id || ""}
+                options={sources.map((s) => ({
+                  id: s.id,
+                  label: `${s.label} (${s.sync_role === "editable" ? t("mod.roleEdit") : t("mod.roleRef")})`,
+                }))}
+                onChange={(sid) => {
+                  setSelectedSourceId(sid);
+                  setPlanState(null);
+                  setErr("");
+                }}
+              />
+            </Field>
+          ) : null}
+
+          {sourceBlocked ? (
+            <div className="note note-warn">{t("r.sourceRefBlocked")}</div>
+          ) : null}
+
+          {projectReadOnly ? (
+            <div className="note note-warn">{t("r.projectReadOnly")}</div>
+          ) : null}
+
           <div className="checks">
             <label className="chk-row">
               <input
@@ -418,6 +655,7 @@ export function RevitSyncPanel({
               <input
                 type="checkbox"
                 checked={prune}
+                disabled={sourceBlocked}
                 onChange={(e) => {
                   setPrune(e.target.checked);
                   setPlanState(null);
@@ -425,21 +663,49 @@ export function RevitSyncPanel({
               />
               <span>{t("r.prune")}</span>
             </label>
+            {isMulti && prune && !sourceBlocked ? (
+              <div className="muted revit-prune-hint">{t("r.multiPruneWarn")}</div>
+            ) : null}
           </div>
 
-          <div className="btn-row">
+          <div className="btn-row wrap">
             <button
               type="button"
               className={`btn ${planState ? "" : "solid"}`}
-              disabled={busy}
+              disabled={busy || sourceBlocked}
+              title={sourceBlocked ? t("r.sourceRefBlocked") : undefined}
               onClick={handlePlan}
             >
               {busy ? t("common.working") : planState ? t("r.planAgain") : t("r.plan")}
             </button>
             <button
               type="button"
-              className="btn quiet"
+              className="btn"
               disabled={busy}
+              title={t("r.pullHint")}
+              onClick={async () => {
+                setErr("");
+                setPulledPath(null);
+                setBusy(true);
+                try {
+                  const out = await onPull(activeTarget.pid, expectedDoc);
+                  if (out) setPulledPath(out);
+                } catch (e) {
+                  setErr(String(e));
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              <Download size={14} />
+              <span>{t("r.pull")}</span>
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              disabled={busy}
+              title={t("r.capture")}
+              aria-label={t("r.capture")}
               onClick={async () => {
                 setBusy(true);
                 try {
@@ -452,8 +718,7 @@ export function RevitSyncPanel({
                 }
               }}
             >
-              <Camera size={14} />
-              <span>{t("r.capture")}</span>
+              <Camera size={15} />
             </button>
           </div>
 
@@ -486,15 +751,19 @@ export function RevitSyncPanel({
                 </label>
               ) : null}
 
-              {isWorkshared || isGuarded ? (
+              {planState.projectReadOnly || projectReadOnly || isWorkshared || isGuarded ? (
                 <div className="note note-warn">
-                  {isWorkshared ? t("r.isWorkshared") : t("r.isGuarded")}
+                  {planState.projectReadOnly || projectReadOnly
+                    ? t("r.projectReadOnly")
+                    : isWorkshared
+                    ? t("r.isWorkshared")
+                    : t("r.isGuarded")}
                 </div>
               ) : (
                 <button
                   type="button"
                   className="btn solid wide"
-                  disabled={busy || (planState.requiresDeleteConfirm && !confirmDeletes)}
+                  disabled={busy || sourceBlocked || (planState.requiresDeleteConfirm && !confirmDeletes)}
                   onClick={handleApply}
                 >
                   {t("r.apply")}
@@ -504,6 +773,25 @@ export function RevitSyncPanel({
           ) : null}
 
           {applyRes ? <div className="note note-ok">{t("r.applied", { doc: expectedDoc })}</div> : null}
+
+          {pulledPath ? (
+            <div className="note note-ok revit-pulled-note">
+              <span className="ellipsis" title={pulledPath}>
+                {t("r.pulled", { file: pulledPath.split(/[\\/]/).pop() || pulledPath })}
+              </span>
+              {onOpenPulled ? (
+                <button
+                  type="button"
+                  className="link"
+                  onClick={() => {
+                    onOpenPulled(pulledPath).catch((e) => setErr(String(e)));
+                  }}
+                >
+                  {t("r.openPulled")}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
 
           {err ? (
             <div className="note note-fail" role="alert">

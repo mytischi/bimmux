@@ -1,20 +1,27 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
+  BarChart3,
   Check,
   Copy,
-  Eye,
   FileBox,
+  FilePlus2,
   FolderOpen,
   GitCompareArrows,
+  Info,
+  Layers,
+  Lock,
+  MessageSquare,
   Minus,
-  Moon,
+  Palette,
   PanelRight,
+  Plug,
   Plus,
+  Radar,
   Radio,
   RefreshCw,
   Settings,
+  ShieldCheck,
   Square,
-  Sun,
   X,
 } from "lucide-react";
 import { CockpitClient, resolveBootstrap } from "./api";
@@ -25,11 +32,13 @@ import type {
   BootstrapInfo,
   IssueTicket,
   LanShareInfo,
+  LoadingProgress,
   MultiSelectKey,
   ProjectDetail,
   ProjectTabSummary,
   RevitTargetItem,
   SceneElement,
+  SceneLevel,
   ViewportDisplayState,
 } from "./types";
 import { AsciiMascot, type MascotMood } from "./components/AsciiMascot";
@@ -39,16 +48,40 @@ import {
   type ViewportLook,
 } from "./components/ViewportHost";
 import { SearchBar, type SearchBarHandle } from "./components/SearchBar";
+import { CommandPalette, type PaletteCommand } from "./components/CommandPalette";
+import { PropertiesPanel } from "./components/PropertiesPanel";
 import { SettingsModal } from "./components/SettingsModal";
 import { TabStrip } from "./components/TabStrip";
 import { MetricsPanel } from "./components/MetricsPanel";
+import { ModelsPanel } from "./components/ModelsPanel";
 import { TicketsPanel } from "./components/TicketsPanel";
 import { ChecksPanel, RevitSyncPanel } from "./components/ChecksAndRevitPanel";
 import { ViewPanel } from "./components/ViewPanel";
 import { cleanPath, useDismiss } from "./components/ui";
 
-type RightTab = "metrics" | "tickets" | "checks" | "view" | "revit";
-type Menu = "open" | "lan" | "compare";
+type RightTab = "properties" | "metrics" | "tickets" | "checks" | "view" | "revit";
+type Menu = "open" | "lan" | "compare" | "activity";
+
+const BASELINE_COMPARE_ID = "__baseline__";
+
+const VIEWPORT_SHORTCUT_KEYS = new Set([
+  "h",
+  "i",
+  "s",
+  "m",
+  "g",
+  "f",
+  "o",
+  "t",
+  "p",
+  "e",
+  "x",
+  "b",
+  "1",
+  "3",
+  "4",
+  "Escape",
+]);
 
 const PANEL_DEFAULT = 400;
 const clampPanel = (w: number) => {
@@ -59,6 +92,7 @@ const clampPanel = (w: number) => {
 };
 
 const FORMAT_LABEL: Record<string, string> = {
+  ifc: "IFC",
   bimcraft: "BIMCraft",
   sketchup: "SketchUp",
   rhino: "Rhino",
@@ -71,7 +105,7 @@ const ENGINE_LABEL: Record<string, string> = {
   canvas: "Canvas 2D",
 };
 
-const MODEL_FORMATS = ".bimc, .skp, .3dm, .ir.json";
+const MODEL_FORMATS = ".ifc, .bimc, .skp, .3dm, .ir.json";
 
 /** Places where the browser's own context menu (copy, paste, spelling) is still useful. */
 const NATIVE_MENU_AREAS = 'input, textarea, [contenteditable="true"], code';
@@ -112,15 +146,24 @@ export function App() {
   const [multiSelectKey, setMultiSelectKey] = useState<MultiSelectKey>(() =>
     localStorage.getItem("bimmux_cockpit_multiselect") === "shift" ? "shift" : "ctrl"
   );
+  const [hoverTooltip, setHoverTooltip] = useState(
+    () => localStorage.getItem("bimmux_cockpit_hover_tooltip") !== "0"
+  );
   const [initialLook] = useState<ViewportLook>(readLook);
   const [displayState, setDisplayState] = useState<ViewportDisplayState | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [projects, setProjects] = useState<ProjectTabSummary[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
   const [rightTab, setRightTab] = useState<RightTab>("metrics");
   const [panelOpen, setPanelOpen] = useState(true);
+  const [modelsOpen, setModelsOpen] = useState(false);
   const [panelWidth, setPanelWidth] = useState(PANEL_DEFAULT);
+  const [hiddenSources, setHiddenSources] = useState<Set<string>>(() => new Set());
+  const [ghostSources, setGhostSources] = useState<Set<string>>(() => new Set());
+  const [isolatedSourceId, setIsolatedSourceId] = useState<string | null>(null);
+  const autoOpenedModelsForRef = useRef<Set<string>>(new Set());
 
   const [revitTargets, setRevitTargets] = useState<RevitTargetItem[]>([]);
   const [lanInfo, setLanInfo] = useState<LanShareInfo>({
@@ -132,6 +175,7 @@ export function App() {
   });
   const [lanBusy, setLanBusy] = useState(false);
   const [lanCopied, setLanCopied] = useState(false);
+  const [activityCopied, setActivityCopied] = useState(false);
 
   const [activities, setActivities] = useState<ActivityEntry[]>([]);
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
@@ -139,7 +183,12 @@ export function App() {
   const [isolatedCount, setIsolatedCount] = useState(0);
   const [ticketComposerOpen, setTicketComposerOpen] = useState(false);
   const [engine, setEngine] = useState("");
-  const [sceneIndex, setSceneIndex] = useState<{ id: string; elements: SceneElement[] } | null>(null);
+  const [sceneIndex, setSceneIndex] = useState<{
+    id: string;
+    elements: SceneElement[];
+    levels: SceneLevel[];
+  } | null>(null);
+  const [progressByProject, setProgressByProject] = useState<Record<string, LoadingProgress>>({});
 
   // One popover at a time across header and inspector
   const [menu, setMenu] = useState<Menu | null>(null);
@@ -148,10 +197,11 @@ export function App() {
   useDismiss(menu !== null, menuRef, closeMenu);
   const toggleMenu = (m: Menu) => setMenu((cur) => (cur === m ? null : m));
 
-  const [openModalMode, setOpenModalMode] = useState<null | "path">(null);
+  const [openModalMode, setOpenModalMode] = useState<null | "path" | "add-sources">(null);
   const [manualPath, setManualPath] = useState("");
   const [manualErr, setManualErr] = useState("");
-  const [dragHover, setDragHover] = useState(false);
+  const [dragZone, setDragZone] = useState<null | "add" | "new" | "federated">(null);
+  const [dropError, setDropError] = useState<string | null>(null);
 
   const viewportRef = useRef<ViewportHostHandle | null>(null);
   const searchRef = useRef<SearchBarHandle | null>(null);
@@ -173,6 +223,9 @@ export function App() {
   useEffect(() => {
     localStorage.setItem("bimmux_cockpit_multiselect", multiSelectKey);
   }, [multiSelectKey]);
+  useEffect(() => {
+    localStorage.setItem("bimmux_cockpit_hover_tooltip", hoverTooltip ? "1" : "0");
+  }, [hoverTooltip]);
 
   const handleDisplayStateChange = useCallback((next: ViewportDisplayState) => {
     const wasIsolated = prevViewerIsolatedRef.current;
@@ -207,19 +260,50 @@ export function App() {
     return () => document.removeEventListener("contextmenu", onContextMenu);
   }, []);
 
-  // "/" focuses the search. `code` covers layouts such as Russian, where that key types a dot.
+  // Ctrl+K / Cmd+K opens global Omnibox; "/" focuses search; viewport shortcuts keep working after clicking any React panel.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      if (e.key !== "/" && !(e.code === "Slash" && !e.shiftKey)) return;
-      if ((e.target as Element | null)?.closest?.(`${EDITABLE}, [role="dialog"]`)) return;
+      if (e.defaultPrevented) return;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const lower = e.key.toLowerCase();
+        if (lower === "k" || e.code === "KeyK") {
+          e.preventDefault();
+          setPaletteOpen((v) => !v);
+          return;
+        }
+        return;
+      }
+      if (e.altKey) return;
+      const target = e.target as Element | null;
+      if (target?.closest?.(`${EDITABLE}, [role="dialog"]`)) return;
+      if (e.key === "/" || (e.code === "Slash" && !e.shiftKey)) {
+        e.preventDefault();
+        searchRef.current?.focus();
+        return;
+      }
+      if (!activeIdRef.current || settingsOpen || paletteOpen || openModalMode !== null || menu !== null) return;
+      if (target?.closest?.('[role="combobox"], [role="listbox"], [role="menu"]')) return;
+
+      let k = e.key === "Escape" ? "Escape" : e.key.toLowerCase();
+      if (k !== "Escape" && !/^[a-z0-9]$/.test(k)) {
+        if (/^Key[A-Z]$/.test(e.code)) k = e.code.slice(3).toLowerCase();
+        else if (/^Digit[0-9]$/.test(e.code)) k = e.code.slice(5);
+      }
+      if (!VIEWPORT_SHORTCUT_KEYS.has(k)) return;
+      if (e.shiftKey && k !== "h") return;
+
       e.preventDefault();
-      searchRef.current?.focus();
+      viewportRef.current?.sendShortcut(k, e.shiftKey);
     };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, []);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [settingsOpen, paletteOpen, openModalMode, menu]);
   const focusSearch = useCallback(() => searchRef.current?.focus(), []);
+  const toggleCommandPalette = useCallback(() => setPaletteOpen((v) => !v), []);
+  const openPropertiesTab = useCallback(() => {
+    setPanelOpen(true);
+    setRightTab("properties");
+  }, []);
 
   // Bootstrap client (Tauri IPC or Browser / LAN auto-discovery)
   useEffect(() => {
@@ -291,12 +375,15 @@ export function App() {
       .catch(() => {});
   }, [client, loadProjects]);
 
-  // Fetch active project detail on tab change
+  // Fetch active project detail on tab change and clear transient per-tab viewer source overrides
   useEffect(() => {
     hostFocusModeRef.current = null;
     setSelectedKeys([]);
     setActiveHighlightId(null);
     setIsolatedCount(0);
+    setHiddenSources(new Set());
+    setGhostSources(new Set());
+    setIsolatedSourceId(null);
     loadDetail(activeId);
   }, [activeId, loadDetail]);
 
@@ -342,6 +429,12 @@ export function App() {
             setActivities((prev) => [...prev.slice(-79), payload as unknown as ActivityEntry]);
             return;
           }
+          if (evName === "project.progress" && pid && payload) {
+            const stage = String(payload.stage || "");
+            const detail = payload.detail ? String(payload.detail) : undefined;
+            setProgressByProject((prev) => ({ ...prev, [pid]: { stage, detail } }));
+            return;
+          }
           if (
             evName === "project.opened" ||
             evName === "project.closed" ||
@@ -352,6 +445,19 @@ export function App() {
             evName === "clash.updated" ||
             evName === "issues.updated"
           ) {
+            if (
+              pid &&
+              (evName === "scene.ready" ||
+                evName === "project.closed" ||
+                (evName === "project.state" && payload?.loading === false))
+            ) {
+              setProgressByProject((prev) => {
+                if (!(pid in prev)) return prev;
+                const next = { ...prev };
+                delete next[pid];
+                return next;
+              });
+            }
             loadProjects();
             if (evName === "project.opened" && pid) {
               setActiveId(pid);
@@ -389,6 +495,38 @@ export function App() {
     [client, loadProjects, autoWatch]
   );
 
+  // Open multiple model files as a single federated project tab
+  const openProjectPaths = useCallback(
+    async (paths: string[]) => {
+      if (!client || client.boot.readOnly) return;
+      const clean = paths.map((p) => p.trim()).filter(Boolean);
+      if (clean.length === 0) return;
+      const summary =
+        clean.length === 1
+          ? await client.openProject(clean[0], { watch: autoWatch })
+          : await client.openProjectMulti(clean, { watch: autoWatch });
+      await loadProjects();
+      setActiveId(summary.id);
+      if (clean.length > 1) setModelsOpen(true);
+    },
+    [client, loadProjects, autoWatch]
+  );
+
+  // Add one or more model files to the currently active project tab
+  const addSourcesToActiveProject = useCallback(
+    async (paths: string[]) => {
+      const pid = activeIdRef.current;
+      if (!client || client.boot.readOnly || !pid) return;
+      const clean = paths.map((p) => p.trim()).filter(Boolean);
+      if (clean.length === 0) return;
+      await client.addSources(pid, clean);
+      await loadProjects();
+      await loadDetail(pid);
+      setModelsOpen(true);
+    },
+    [client, loadProjects, loadDetail]
+  );
+
   const handleCloseProject = async (id: string) => {
     if (!client) return;
     if (id === activeId) {
@@ -412,23 +550,46 @@ export function App() {
     }
   };
 
-  // Tauri native OS file/folder drag-and-drop support
+  // Tauri native OS file/folder drag-and-drop support (all paths + 2-zone overlay)
   useEffect(() => {
     if (!boot?.isTauri || boot.readOnly) return;
     let unlisten: (() => void) | null = null;
+    const resolveZone = (pos?: { x: number; y: number }): "add" | "new" | "federated" => {
+      if (!activeIdRef.current) return "federated";
+      const dpr = window.devicePixelRatio || 1;
+      const yCss = pos ? pos.y / dpr : 999;
+      return yCss < 64 ? "new" : "add";
+    };
+    const isModelFilePath = (p: string) => /\.(ifc|bimc|skp|3dm|json)$/i.test(p.trim());
+
     import("@tauri-apps/api/window")
       .then(({ getCurrentWindow }) =>
         getCurrentWindow().onDragDropEvent((ev) => {
           if (ev.payload.type === "over" || ev.payload.type === "enter") {
-            setDragHover(true);
+            setDragZone(resolveZone(ev.payload.position));
           } else if (ev.payload.type === "leave") {
-            setDragHover(false);
+            setDragZone(null);
           } else if (ev.payload.type === "drop") {
-            setDragHover(false);
-            const first = ev.payload.paths?.[0];
-            if (first) {
-              openProjectPath(first).catch(() => {});
-            }
+            const zone = resolveZone(ev.payload.position);
+            setDragZone(null);
+            const dropped = (ev.payload.paths || []).filter(Boolean);
+            if (dropped.length === 0) return;
+            setDropError(null);
+            const runDrop = async () => {
+              if (zone === "add" && activeIdRef.current) {
+                // Single dropped folder opens as a project tab; model files append into active project.
+                if (dropped.length === 1 && !isModelFilePath(dropped[0])) {
+                  await openProjectPath(dropped[0]);
+                } else {
+                  await addSourcesToActiveProject(dropped);
+                }
+              } else {
+                await openProjectPaths(dropped);
+              }
+            };
+            runDrop().catch((err) => {
+              setDropError(t("drop.failed", { error: cleanPath(String(err)) }));
+            });
           }
         })
       )
@@ -440,36 +601,50 @@ export function App() {
     return () => {
       if (unlisten) unlisten();
     };
-  }, [boot, openProjectPath]);
+  }, [boot, openProjectPath, openProjectPaths, addSourcesToActiveProject, t]);
 
-  const handleOpenDialog = async (directory: boolean) => {
+  const handleOpenDialog = async (mode: "file" | "folder" | "add") => {
     if (!client || client.boot.readOnly) return;
+    const directory = mode === "folder";
     if (client.boot.isTauri) {
       try {
         const { open } = await import("@tauri-apps/plugin-dialog");
         const selected = await open({
           directory,
-          multiple: false,
-          title: directory ? t("open.dialogFolder") : t("open.dialogFile"),
+          multiple: !directory,
+          title:
+            mode === "folder"
+              ? t("open.dialogFolder")
+              : mode === "add"
+              ? t("open.dialogAddModels")
+              : t("open.dialogFile"),
           filters: directory
             ? undefined
             : [
                 {
                   name: t("open.sources"),
-                  extensions: ["bimc", "skp", "3dm", "json"],
+                  extensions: ["ifc", "bimc", "skp", "3dm", "json"],
                 },
               ],
         });
-        if (typeof selected === "string" && selected) {
-          await openProjectPath(selected);
+        const paths = Array.isArray(selected)
+          ? selected.filter((s): s is string => typeof s === "string" && Boolean(s))
+          : typeof selected === "string" && selected
+          ? [selected]
+          : [];
+        if (paths.length === 0) return;
+        if (mode === "add" && activeIdRef.current) {
+          await addSourcesToActiveProject(paths);
+        } else {
+          await openProjectPaths(paths);
         }
       } catch (err) {
         setManualErr(String(err));
-        setOpenModalMode("path");
+        setOpenModalMode(mode === "add" ? "add-sources" : "path");
       }
     } else {
       setManualErr("");
-      setOpenModalMode("path");
+      setOpenModalMode(mode === "add" ? "add-sources" : "path");
     }
   };
 
@@ -478,11 +653,24 @@ export function App() {
     [projects, activeId]
   );
 
+  // Auto-expand Models dock the first time a project with >1 sources becomes active
+  useEffect(() => {
+    if (!activeProject) return;
+    if ((activeProject.sources?.length ?? 0) > 1 && !autoOpenedModelsForRef.current.has(activeProject.id)) {
+      autoOpenedModelsForRef.current.add(activeProject.id);
+      setModelsOpen(true);
+    }
+  }, [activeProject?.id, activeProject?.sources?.length]);
+
   // Detail belongs to exactly one project; never show the previous tab's numbers
   const activeDetail = detail && detail.summary.id === activeId ? detail : null;
+  const parsedClash = useMemo(
+    () => readClashReport(activeDetail?.clash || null),
+    [activeDetail?.clash]
+  );
   const clashErrors = Math.max(
     activeProject?.clashes_errors ?? 0,
-    readClashReport(activeDetail?.clash || null).summary?.errors ?? 0
+    parsedClash.summary?.errors ?? 0
   );
 
   // Workspace health behind the small statusbar signature
@@ -547,8 +735,38 @@ export function App() {
     viewportRef.current?.unhideAll();
   }, []);
 
-  const handleSceneLoaded = useCallback((id: string, elements: SceneElement[]) => {
-    setSceneIndex({ id, elements });
+  const handleFitSectionToSelection = useCallback(() => {
+    viewportRef.current?.fitSectionToSelection();
+  }, []);
+
+  const handleClearSelection = useCallback(() => {
+    viewportRef.current?.clearSelection();
+  }, []);
+
+  const handleDeselectKey = useCallback((syncKey: string) => {
+    viewportRef.current?.deselectKey(syncKey);
+  }, []);
+
+  const handleClearHostFocus = useCallback(() => {
+    hostFocusModeRef.current = null;
+    setActiveHighlightId(null);
+    setIsolatedCount(0);
+  }, []);
+
+  const handleSceneLoaded = useCallback((id: string, elements: SceneElement[], levels: SceneLevel[]) => {
+    setSceneIndex({ id, elements, levels });
+  }, []);
+
+  const handleFocusClash = useCallback((a: string, b: string) => {
+    const keys = [a, b].filter(Boolean);
+    hostFocusModeRef.current = "ghost";
+    setActiveHighlightId(`clash:${a}:${b}`);
+    setIsolatedCount(keys.length);
+    viewportRef.current?.highlightKeys(keys, {
+      ghostRest: true,
+      fit: true,
+      colorRgba: [248, 113, 113, 255],
+    });
   }, []);
 
   const handleSearchPick = (syncKey: string) => {
@@ -575,6 +793,9 @@ export function App() {
         colorRgba: [248, 113, 113, 255],
       });
     }
+    if (ticket.section_box) {
+      viewportRef.current?.setSectionBoxState(ticket.section_box);
+    }
     if (ticket.camera_state) {
       viewportRef.current?.setCameraState(ticket.camera_state, true);
     }
@@ -588,11 +809,13 @@ export function App() {
       author: string;
     }) => {
       if (!client || !activeProject) return;
-      const cam = await viewportRef.current?.requestCameraState();
+      const vs = await viewportRef.current?.requestViewState();
+      const sec = vs?.sectionBox as { enabled?: boolean } | undefined;
       await client.createIssue(activeProject.id, {
         ...payload,
         element_keys: selectedKeys,
-        camera_state: cam || undefined,
+        camera_state: vs?.camera || undefined,
+        section_box: sec?.enabled ? vs?.sectionBox : undefined,
       });
       await loadDetail(activeProject.id);
       await loadProjects();
@@ -604,13 +827,15 @@ export function App() {
     async (clash: ClashView) => {
       if (!client || !activeProject) return;
       const { a, b } = clash;
-      const cam = await viewportRef.current?.requestCameraState();
+      const vs = await viewportRef.current?.requestViewState();
+      const sec = vs?.sectionBox as { enabled?: boolean } | undefined;
       await client.createIssue(activeProject.id, {
         title: t("t.clashTitle", { a, b }),
         description: clash.message || t("t.clashBody"),
         priority: clash.severity === "warn" ? "medium" : "high",
         element_keys: [a, b].filter(Boolean),
-        camera_state: cam || undefined,
+        camera_state: vs?.camera || undefined,
+        section_box: sec?.enabled ? vs?.sectionBox : undefined,
         clash_id: clash.id || null,
       });
       setRightTab("tickets");
@@ -619,6 +844,332 @@ export function App() {
     },
     [client, activeProject, loadDetail, loadProjects, t]
   );
+
+  const handleOpenInFolder = useCallback(async (targetPath?: string) => {
+    const p = targetPath || activeProject?.source_path;
+    if (!boot?.isTauri || !p) return;
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("open_in_folder", { path: p });
+    } catch {
+      // ignore OS open errors
+    }
+  }, [boot?.isTauri, activeProject?.source_path]);
+
+  // Per-source instant GPU visibility / 12% ghost / isolate / fit controls (zero rebuild)
+  const handleToggleSourceVisibility = useCallback((sourceId: string) => {
+    setHiddenSources((prev) => {
+      const next = new Set(prev);
+      const willHide = !next.has(sourceId);
+      if (willHide) next.add(sourceId);
+      else next.delete(sourceId);
+      viewportRef.current?.setSourceVisibility(sourceId, !willHide);
+      return next;
+    });
+  }, []);
+
+  const handleToggleSourceGhost = useCallback((sourceId: string) => {
+    setGhostSources((prev) => {
+      const next = new Set(prev);
+      const willGhost = !next.has(sourceId);
+      if (willGhost) next.add(sourceId);
+      else next.delete(sourceId);
+      viewportRef.current?.setSourceGhost(sourceId, willGhost);
+      return next;
+    });
+  }, []);
+
+  const handleToggleSourceIsolate = useCallback((sourceId: string) => {
+    setIsolatedSourceId((prev) => {
+      const next = prev === sourceId ? null : sourceId;
+      viewportRef.current?.isolateSource(next);
+      return next;
+    });
+  }, []);
+
+  const handleFocusSource = useCallback((sourceId: string) => {
+    viewportRef.current?.focusSource(sourceId);
+  }, []);
+
+  const handleRevitPull = useCallback(
+    async (targetPid: number, expectedDoc: string): Promise<string | null> => {
+      if (!client || !activeProject) return null;
+      const safeName =
+        expectedDoc.replace(/\.rvt$/i, "").replace(/[^a-zA-Z0-9._-]+/g, "_") || "revit-model";
+      const sep = activeProject.root_dir.includes("\\") ? "\\" : "/";
+      const defaultPath = `${activeProject.root_dir.replace(/[\\/]+$/, "")}${sep}${safeName}.ir.json`;
+      let outPath: string | null = defaultPath;
+      if (boot?.isTauri) {
+        const { save } = await import("@tauri-apps/plugin-dialog");
+        const picked = await save({
+          title: t("r.pullDialog"),
+          defaultPath,
+          filters: [{ name: "bimmux IR", extensions: ["ir.json", "json"] }],
+        });
+        if (!picked) return null;
+        outPath = picked;
+      }
+      const res = await client.revitPull({
+        target_pid: targetPid,
+        expected_doc: expectedDoc,
+        out_path: outPath,
+      });
+      return res.out || outPath;
+    },
+    [client, activeProject, boot?.isTauri, t]
+  );
+
+  const paletteCommands = useMemo((): PaletteCommand[] => {
+    const hasProj = Boolean(activeProject);
+    const cmds: PaletteCommand[] = [];
+    if (hasProj) {
+      cmds.push(
+        {
+          id: "mode-kind",
+          title: t("cmd.colorKind"),
+          subtitle: t("cmd.colorKindSub"),
+          shortcut: "1",
+          keywords: "color kind category",
+          run: () => viewportRef.current?.setColorMode("kind"),
+        },
+        {
+          id: "mode-mono",
+          title: t("cmd.colorMono"),
+          subtitle: t("cmd.colorMonoSub"),
+          shortcut: "B",
+          keywords: "monochrome clay white",
+          run: () => viewportRef.current?.setColorMode("mono"),
+        },
+        {
+          id: "mode-lens",
+          title: t("cmd.colorLens"),
+          subtitle: t("cmd.colorLensSub"),
+          shortcut: "4",
+          keywords: "lens type level material parameter",
+          run: () => viewportRef.current?.setColorMode("lens"),
+        }
+      );
+      if (displayState?.hasDiff) {
+        cmds.push({
+          id: "mode-diff",
+          title: t("cmd.colorDiff"),
+          subtitle: t("cmd.colorDiffSub"),
+          shortcut: "3",
+          keywords: "diff compare changes",
+          run: () => viewportRef.current?.setColorMode("diff"),
+        });
+      }
+      cmds.push(
+        {
+          id: "section-box",
+          title: t("cmd.sectionBox"),
+          subtitle: t("cmd.sectionBoxSub"),
+          shortcut: "S",
+          keywords: "section box clip cut",
+          run: () => viewportRef.current?.sendShortcut("s"),
+        },
+        {
+          id: "section-plane-x",
+          title: t("cmd.sectionX"),
+          subtitle: t("cmd.sectionPlaneSub", { axis: "X" }),
+          keywords: "section plane slice x",
+          run: () => viewportRef.current?.setSectionPlane({ enabled: true, axis: "x" }),
+        },
+        {
+          id: "section-plane-y",
+          title: t("cmd.sectionY"),
+          subtitle: t("cmd.sectionPlaneSub", { axis: "Y" }),
+          keywords: "section plane slice y",
+          run: () => viewportRef.current?.setSectionPlane({ enabled: true, axis: "y" }),
+        },
+        {
+          id: "section-plane-z",
+          title: t("cmd.sectionZ"),
+          subtitle: t("cmd.sectionPlaneSub", { axis: "Z" }),
+          keywords: "section plane slice z elevation floor",
+          run: () => viewportRef.current?.setSectionPlane({ enabled: true, axis: "z" }),
+        }
+      );
+      if (displayState?.sectionBoxEnabled) {
+        cmds.push({
+          id: "section-off",
+          title: t("cmd.sectionOff"),
+          keywords: "section box plane off disable",
+          run: () => viewportRef.current?.setSectionBox({ enabled: false }),
+        });
+      }
+      cmds.push(
+        {
+          id: "measure",
+          title: t("cmd.measure"),
+          subtitle: t("cmd.measureSub"),
+          shortcut: "M",
+          keywords: "measure distance dimension",
+          run: () => viewportRef.current?.sendShortcut("m"),
+        }
+      );
+      if ((displayState?.measureCount ?? 0) > 0) {
+        cmds.push({
+          id: "measure-clear",
+          title: t("cmd.measureClear"),
+          keywords: "clear measurements",
+          run: () => viewportRef.current?.clearMeasurements(),
+        });
+      }
+      cmds.push(
+        {
+          id: "plan-2d",
+          title: t("cmd.plan2d"),
+          subtitle: t("cmd.plan2dSub"),
+          shortcut: "G",
+          keywords: "plan 2d floor top",
+          run: () => viewportRef.current?.sendShortcut("g"),
+        },
+        {
+          id: "edges",
+          title: t("cmd.edges"),
+          shortcut: "E",
+          keywords: "edges outlines lines",
+          run: () => viewportRef.current?.sendShortcut("e"),
+        },
+        {
+          id: "xray",
+          title: t("cmd.xray"),
+          shortcut: "X",
+          keywords: "xray transparent ghost",
+          run: () => viewportRef.current?.sendShortcut("x"),
+        },
+        {
+          id: "hide",
+          title: t("cmd.hide"),
+          shortcut: "H",
+          keywords: "hide selection",
+          run: () => viewportRef.current?.sendShortcut("h"),
+        },
+        {
+          id: "isolate",
+          title: t("cmd.isolate"),
+          shortcut: "I",
+          keywords: "isolate selection",
+          run: () => viewportRef.current?.sendShortcut("i"),
+        },
+        {
+          id: "unhide-all",
+          title: t("cmd.unhideAll"),
+          shortcut: "⇧H",
+          keywords: "unhide show all reset visibility",
+          run: () => handleUnhideAll(),
+        },
+        {
+          id: "fit",
+          title: t("cmd.fit"),
+          shortcut: "F",
+          keywords: "fit focus zoom",
+          run: () => viewportRef.current?.sendShortcut("f"),
+        },
+        {
+          id: "iso",
+          title: t("cmd.iso"),
+          keywords: "isometric camera 3d",
+          run: () => viewportRef.current?.setPreset("iso"),
+        },
+        {
+          id: "top",
+          title: t("cmd.top"),
+          keywords: "top camera",
+          run: () => viewportRef.current?.setPreset("top"),
+        },
+        {
+          id: "projection",
+          title: t("cmd.projection"),
+          subtitle: t("cmd.projectionSub"),
+          shortcut: "O",
+          keywords: "perspective orthographic projection",
+          run: () => viewportRef.current?.sendShortcut("o"),
+        },
+        {
+          id: "tree",
+          title: t("cmd.tree"),
+          shortcut: "T",
+          keywords: "model tree sidebar hierarchy",
+          run: () => viewportRef.current?.sendShortcut("t"),
+        },
+        {
+          id: "save-png",
+          title: t("cmd.savePng"),
+          shortcut: "P",
+          keywords: "png screenshot image export",
+          run: () => viewportRef.current?.exportPng(),
+        },
+        {
+          id: "properties",
+          title: t("cmd.properties"),
+          keywords: "properties inspector pset attributes",
+          run: () => openPropertiesTab(),
+        },
+        {
+          id: "toggle-models",
+          title: t("mod.toggle"),
+          keywords: "models federation sources layers",
+          run: () => setModelsOpen((v) => !v),
+        },
+        {
+          id: "toggle-inspector",
+          title: t("cmd.inspector"),
+          keywords: "inspector panel sidebar",
+          run: () => setPanelOpen((v) => !v),
+        }
+      );
+      if (!boot?.readOnly && client && activeProject) {
+        cmds.push({
+          id: "reload",
+          title: t("cmd.reload"),
+          keywords: "reload refresh sync",
+          run: () => {
+            client.refreshProject(activeProject.id).catch(() => {});
+          },
+        });
+      }
+      if (engine) {
+        cmds.push({
+          id: "switch-engine",
+          title: t("cmd.switchEngine"),
+          subtitle: t("cmd.switchEngineSub", { engine: ENGINE_LABEL[engine] || engine }),
+          keywords: "webgpu webgl engine renderer",
+          run: () => viewportRef.current?.switchEngine(),
+        });
+      }
+    }
+    cmds.push(
+      {
+        id: "switch-theme",
+        title: t("cmd.theme"),
+        subtitle: theme === "dark" ? t("cmd.themeToLight") : t("cmd.themeToDark"),
+        keywords: "theme dark light",
+        run: () => setTheme((prev) => (prev === "dark" ? "light" : "dark")),
+      },
+      {
+        id: "open-settings",
+        title: t("cmd.settings"),
+        keywords: "settings preferences language",
+        run: () => setSettingsOpen(true),
+      }
+    );
+    return cmds;
+  }, [
+    activeProject,
+    displayState?.hasDiff,
+    displayState?.sectionBoxEnabled,
+    displayState?.measureCount,
+    boot?.readOnly,
+    client,
+    engine,
+    theme,
+    handleUnhideAll,
+    openPropertiesTab,
+    t,
+    lang,
+  ]);
 
   // Inspector resize. Pointer capture keeps the drag alive while it crosses the 3D iframe.
   const startPanelResize = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -669,19 +1220,22 @@ export function App() {
     clashErrors + (activeProject?.has_untrusted_scripts ? 1 : 0);
 
   const submitManualPath = async () => {
-    if (!manualPath.trim()) return;
+    const rawLines = manualPath
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (rawLines.length === 0) return;
     try {
-      await openProjectPath(manualPath);
+      if (openModalMode === "add-sources" && activeIdRef.current) {
+        await addSourcesToActiveProject(rawLines);
+      } else {
+        await openProjectPaths(rawLines);
+      }
       setManualPath("");
       setOpenModalMode(null);
     } catch (err) {
       setManualErr(String(err));
     }
-  };
-
-  const showRevit = () => {
-    setPanelOpen(true);
-    setRightTab("revit");
   };
 
   if (bootErr) {
@@ -702,25 +1256,105 @@ export function App() {
   }
 
   const revitLive = revitTargets.length > 0;
-  const compareTarget = activeProject?.compare_project_id
-    ? projects.find((p) => p.id === activeProject.compare_project_id) || null
-    : null;
+  const hasBaseline = Boolean(activeProject?.baseline_path);
+  const isComparingBaseline = activeProject?.compare_project_id === BASELINE_COMPARE_ID;
+  const compareTarget =
+    activeProject?.compare_project_id && !isComparingBaseline
+      ? projects.find((p) => p.id === activeProject.compare_project_id) || null
+      : null;
+  const compareLabel = isComparingBaseline
+    ? t("ctx.baseline")
+    : compareTarget?.name || null;
 
-  const tabs: Array<{ id: RightTab; label: string; count?: number; fail?: boolean; live?: boolean }> = [
-    { id: "metrics", label: t("tab.metrics") },
-    { id: "tickets", label: t("tab.tickets"), count: openTicketsCount },
-    { id: "checks", label: t("tab.checks"), count: checksCount, fail: true },
-    { id: "view", label: t("tab.view") },
-    { id: "revit", label: t("tab.revit"), live: revitLive },
+  const tabs: Array<{
+    id: RightTab;
+    label: string;
+    title: string;
+    icon: ReactNode;
+    count?: number;
+    fail?: boolean;
+    live?: boolean;
+  }> = [
+    {
+      id: "properties",
+      label: t("tab.properties"),
+      title:
+        selectedKeys.length > 0
+          ? `${t("tab.properties")} (${selectedKeys.length})`
+          : t("tab.properties"),
+      icon: <Info size={15} />,
+      count: selectedKeys.length,
+    },
+    { id: "metrics", label: t("tab.metrics"), title: t("tab.metrics"), icon: <BarChart3 size={15} /> },
+    {
+      id: "tickets",
+      label: t("tab.tickets"),
+      title: openTicketsCount > 0 ? `${t("tab.tickets")} (${openTicketsCount})` : t("tab.tickets"),
+      icon: <MessageSquare size={15} />,
+      count: openTicketsCount,
+    },
+    {
+      id: "checks",
+      label: t("tab.checks"),
+      title: checksCount > 0 ? `${t("tab.checks")} (${checksCount})` : t("tab.checks"),
+      icon: <ShieldCheck size={15} />,
+      count: checksCount,
+      fail: true,
+    },
+    { id: "view", label: t("tab.view"), title: t("tab.view"), icon: <Palette size={15} /> },
+    {
+      id: "revit",
+      label: t("tab.revit"),
+      title: `${t("tab.revit")} — ${
+        revitLive
+          ? t("revit.running", { sessions: tn("session", revitTargets.length) })
+          : t("revit.notRunning")
+      }`,
+      icon: <Plug size={15} />,
+      live: revitLive,
+    },
   ];
+  const activeTabInfo = tabs.find((tab) => tab.id === rightTab) || tabs[0];
+
+  const sourcesCount = activeProject?.sources?.length ?? 1;
 
   return (
-    <div className={`cockpit-root ${dragHover ? "drag-hover" : ""}`} data-drop-hint={t("drop.hint")}>
+    <div className="cockpit-root">
+      {dragZone ? (
+        activeProject ? (
+          <div className="drop-overlay-2zone" aria-hidden="true">
+            <div className={`drop-zone-top ${dragZone === "new" ? "active" : ""}`}>
+              <span>{t("drop.newZone")}</span>
+            </div>
+            <div className={`drop-zone-main ${dragZone === "add" ? "active" : ""}`}>
+              <span>{t("drop.addZone", { name: activeProject.name })}</span>
+            </div>
+          </div>
+        ) : (
+          <div className="drop-overlay-single" aria-hidden="true">
+            <span>{t("drop.federated")}</span>
+          </div>
+        )
+      ) : null}
+
+      {dropError ? (
+        <div className="drop-error-banner" role="alert">
+          <span>{dropError}</span>
+          <button
+            type="button"
+            className="icon-btn sm"
+            aria-label={t("common.close")}
+            onClick={() => setDropError(null)}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      ) : null}
+
       {/* Top header: projects on the left, utilities on the right */}
       <header className="topbar" data-tauri-drag-region>
-        <div className="brand" data-tauri-drag-region>
+        <div className="brand" data-tauri-drag-region title={`bimmux Cockpit v${boot.version}`}>
           <span className="brand-mark mono">{"{++}"}</span>
-          <span className="brand-name">bimmux</span>
         </div>
 
         <TabStrip
@@ -747,12 +1381,31 @@ export function App() {
             </button>
             {menu === "open" ? (
               <div className="popover menu two-line left" role="menu">
+                {activeProject ? (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        closeMenu();
+                        handleOpenDialog("add");
+                      }}
+                    >
+                      <FilePlus2 size={15} />
+                      <span>
+                        <span>{t("open.addToProject", { name: activeProject.name })}</span>
+                        <span className="menu-hint">{t("open.addToProjectHint")}</span>
+                      </span>
+                    </button>
+                    <div className="menu-sep" role="separator" />
+                  </>
+                ) : null}
                 <button
                   type="button"
                   role="menuitem"
                   onClick={() => {
                     closeMenu();
-                    handleOpenDialog(false);
+                    handleOpenDialog("file");
                   }}
                 >
                   <FileBox size={15} />
@@ -766,7 +1419,7 @@ export function App() {
                   role="menuitem"
                   onClick={() => {
                     closeMenu();
-                    handleOpenDialog(true);
+                    handleOpenDialog("folder");
                   }}
                 >
                   <FolderOpen size={15} />
@@ -780,6 +1433,20 @@ export function App() {
           </div>
         ) : null}
 
+        {activeProject ? (
+          <button
+            type="button"
+            className={`icon-btn models-toggle-btn ${modelsOpen ? "active" : ""}`}
+            aria-pressed={modelsOpen}
+            aria-label={t("mod.toggle")}
+            title={t("mod.toggle")}
+            onClick={() => setModelsOpen((v) => !v)}
+          >
+            <Layers size={15} />
+            {sourcesCount > 1 ? <span className="models-toggle-num num">{sourcesCount}</span> : null}
+          </button>
+        ) : null}
+
         <div className="topbar-space" data-tauri-drag-region />
 
         {activeProject ? (
@@ -789,40 +1456,32 @@ export function App() {
             elements={sceneIndex?.id === activeProject.id ? sceneIndex.elements : null}
             onPick={handleSearchPick}
             onIsolate={handleSearchIsolate}
+            onOpenPalette={() => setPaletteOpen(true)}
           />
         ) : null}
 
         <div className="utilities">
-          <button
-            type="button"
-            className="btn quiet"
-            disabled={!activeProject}
-            onClick={showRevit}
-            title={
-              revitLive
-                ? t("revit.running", { sessions: tn("session", revitTargets.length) })
-                : t("revit.notRunning")
-            }
-          >
-            <span className={`live-dot ${revitLive ? "on" : ""}`} />
-            <span>Revit</span>
-          </button>
-
           {boot.readOnly ? (
-            <span className="ro-label" title={t("readonly.hint")}>
-              {t("readonly.label")}
+            <span
+              className="ro-badge"
+              role="img"
+              aria-label={t("readonly.label")}
+              title={`${t("readonly.label")} — ${t("readonly.hint")}`}
+            >
+              <Lock size={14} />
             </span>
           ) : (
             <div className="anchor" ref={menu === "lan" ? menuRef : undefined}>
               <button
                 type="button"
-                className={`btn quiet ${menu === "lan" ? "active" : ""}`}
+                className={`icon-btn lan-btn ${menu === "lan" ? "active" : ""}`}
                 aria-expanded={menu === "lan"}
+                aria-label={lanInfo.active ? t("lan.buttonOn") : t("lan.button")}
                 onClick={() => toggleMenu("lan")}
-                title={t("lan.hint")}
+                title={lanInfo.active ? t("lan.hintOn") : t("lan.hint")}
               >
-                <Radio size={14} className={lanInfo.active ? "txt-ok" : ""} />
-                <span>{lanInfo.active ? t("lan.buttonOn") : t("lan.button")}</span>
+                <Radio size={15} className={lanInfo.active ? "txt-ok" : ""} />
+                <span className={`live-dot ${lanInfo.active ? "on" : ""}`} />
               </button>
 
               {menu === "lan" ? (
@@ -866,19 +1525,6 @@ export function App() {
             </div>
           )}
 
-          <span className="util-sep" />
-
-          <button
-            type="button"
-            className="icon-btn"
-            data-theme-toggle
-            onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-            title={theme === "dark" ? t("theme.toLight") : t("theme.toDark")}
-            aria-label={theme === "dark" ? t("theme.toLight") : t("theme.toDark")}
-          >
-            {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
-          </button>
-
           <button
             type="button"
             className={`icon-btn ${settingsOpen ? "active" : ""}`}
@@ -892,17 +1538,18 @@ export function App() {
             <Settings size={15} />
           </button>
 
-          <button
-            type="button"
-            className="icon-btn"
-            disabled={!activeProject}
-            aria-pressed={panelOpen}
-            onClick={() => setPanelOpen((v) => !v)}
-            title={panelOpen ? t("inspector.hide") : t("inspector.show")}
-            aria-label={panelOpen ? t("inspector.hide") : t("inspector.show")}
-          >
-            <PanelRight size={15} />
-          </button>
+          {activeProject ? (
+            <button
+              type="button"
+              className="icon-btn"
+              aria-pressed={panelOpen}
+              onClick={() => setPanelOpen((v) => !v)}
+              title={panelOpen ? t("inspector.hide") : t("inspector.show")}
+              aria-label={panelOpen ? t("inspector.hide") : t("inspector.show")}
+            >
+              <PanelRight size={15} />
+            </button>
+          ) : null}
 
           {boot.isTauri ? (
             <div className="win-controls">
@@ -925,16 +1572,72 @@ export function App() {
         </div>
       </header>
 
-      {/* Recessed shell: framed 3D stage and inspector */}
+      {/* Recessed shell: collapsible Models dock, framed 3D stage, and inspector */}
       <main className="workspace">
+        {activeProject && modelsOpen ? (
+          <ModelsPanel
+            project={activeProject}
+            hiddenSources={hiddenSources}
+            ghostSources={ghostSources}
+            isolatedSourceId={isolatedSourceId}
+            readOnly={boot.readOnly}
+            isTauri={boot.isTauri}
+            onClose={() => setModelsOpen(false)}
+            onToggleVisibility={handleToggleSourceVisibility}
+            onToggleGhost={handleToggleSourceGhost}
+            onToggleIsolate={handleToggleSourceIsolate}
+            onFocusSource={handleFocusSource}
+            onAddModels={() => handleOpenDialog("add")}
+            onRefreshSource={async (sid) => {
+              await client.refreshSource(activeProject.id, sid);
+              await loadProjects();
+              await loadDetail(activeProject.id);
+            }}
+            onPatchSource={async (sid, patch) => {
+              await client.patchSource(activeProject.id, sid, patch);
+              await loadProjects();
+              await loadDetail(activeProject.id);
+            }}
+            onReorderSources={async (ids) => {
+              await client.reorderSources(activeProject.id, ids);
+              await loadProjects();
+              await loadDetail(activeProject.id);
+            }}
+            onRemoveSource={async (sid) => {
+              await client.removeSource(activeProject.id, sid);
+              setHiddenSources((prev) => {
+                const next = new Set(prev);
+                next.delete(sid);
+                return next;
+              });
+              setGhostSources((prev) => {
+                const next = new Set(prev);
+                next.delete(sid);
+                return next;
+              });
+              setIsolatedSourceId((prev) => (prev === sid ? null : prev));
+              await loadProjects();
+              await loadDetail(activeProject.id);
+            }}
+            onRevealSource={(path) => handleOpenInFolder(path)}
+            onSaveConfig={async () => {
+              const res = await client.saveProjectConfig(activeProject.id);
+              await loadProjects();
+              return res.path;
+            }}
+          />
+        ) : null}
+
         <section className="frame stage">
           <ViewportHost
             ref={viewportRef}
             client={client}
             activeProject={activeProject}
+            loadingProgress={activeProject ? progressByProject[activeProject.id] || null : null}
             theme={theme}
             initialLook={initialLook}
             multiSelectKey={multiSelectKey}
+            hoverTooltip={hoverTooltip}
             clashReport={activeDetail?.clash || null}
             selectedKeys={selectedKeys}
             isolatedCount={isolatedCount}
@@ -947,7 +1650,9 @@ export function App() {
             onDisplayStateChange={handleDisplayStateChange}
             onHideSelection={handleHideSelection}
             onIsolateSelection={handleIsolateSelection}
-            onClearIsolation={handleClearIsolation}
+            onFitSectionToSelection={handleFitSectionToSelection}
+            onClearSelection={handleClearSelection}
+            onClearHostFocus={handleClearHostFocus}
             onUnhideAll={handleUnhideAll}
             onCreateTicketFromSelection={() => {
               setPanelOpen(true);
@@ -956,6 +1661,8 @@ export function App() {
             }}
             onSceneLoaded={handleSceneLoaded}
             onSearchShortcut={focusSearch}
+            onCommandPaletteShortcut={toggleCommandPalette}
+            onOpenProperties={openPropertiesTab}
             onEngineChange={setEngine}
           />
 
@@ -971,11 +1678,11 @@ export function App() {
                       <button
                         type="button"
                         className="btn solid lg"
-                        onClick={() => handleOpenDialog(false)}
+                        onClick={() => handleOpenDialog("file")}
                       >
                         {t("welcome.file")}
                       </button>
-                      <button type="button" className="btn lg" onClick={() => handleOpenDialog(true)}>
+                      <button type="button" className="btn lg" onClick={() => handleOpenDialog("folder")}>
                         {t("welcome.folder")}
                       </button>
                     </div>
@@ -1009,18 +1716,33 @@ export function App() {
               <div className="context">
                 <div className="context-text">
                   <div className="context-name" title={cleanPath(activeProject.source_path)}>
-                    {basename(activeProject.source_path)}
+                    {sourcesCount > 1 ? activeProject.name : basename(activeProject.source_path)}
                   </div>
                   <div className="context-meta" title={t("ctx.revision", { n: activeProject.revision })}>
-                    <span>{FORMAT_LABEL[activeProject.source_kind] || activeProject.source_kind}</span>
+                    <span>
+                      {sourcesCount > 1
+                        ? `${sourcesCount} ${t("mod.title").toLowerCase()}`
+                        : FORMAT_LABEL[activeProject.source_kind] || activeProject.source_kind}
+                    </span>
                     <span className="num">{tn("element", activeProject.elements_count)}</span>
                     {activeProject.git_branch ? <span>{activeProject.git_branch}</span> : null}
-                    {compareTarget ? <span>{t("ctx.versus", { name: compareTarget.name })}</span> : null}
+                    {compareLabel ? <span>{t("ctx.versus", { name: compareLabel })}</span> : null}
                   </div>
                 </div>
 
                 {!boot.readOnly ? (
                   <div className="context-actions">
+                    {boot.isTauri ? (
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        onClick={() => handleOpenInFolder()}
+                        title={t("ctx.openFolder")}
+                        aria-label={t("ctx.openFolder")}
+                      >
+                        <FolderOpen size={14} />
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       className="icon-btn watch"
@@ -1032,7 +1754,7 @@ export function App() {
                       }}
                       title={activeProject.watching ? t("ctx.watchOn") : t("ctx.watchOff")}
                     >
-                      <Eye size={15} />
+                      <Radar size={15} />
                       <span className={`live-dot ${activeProject.watching ? "on" : ""}`} />
                     </button>
                     <button
@@ -1044,11 +1766,11 @@ export function App() {
                     >
                       <RefreshCw size={14} className={activeProject.loading ? "spin" : ""} />
                     </button>
-                    {projects.length > 1 ? (
+                    {projects.length > 1 || hasBaseline ? (
                       <div className="anchor" ref={menu === "compare" ? menuRef : undefined}>
                         <button
                           type="button"
-                          className={`icon-btn ${menu === "compare" || compareTarget ? "active" : ""}`}
+                          className={`icon-btn ${menu === "compare" || compareLabel ? "active" : ""}`}
                           aria-haspopup="menu"
                           aria-expanded={menu === "compare"}
                           aria-label={t("ctx.compare")}
@@ -1061,6 +1783,16 @@ export function App() {
                           <div className="popover menu right" role="menu">
                             {[
                               { id: "", name: t("ctx.compareNone") },
+                              ...(hasBaseline && activeProject.baseline_path
+                                ? [
+                                    {
+                                      id: BASELINE_COMPARE_ID,
+                                      name: t("ctx.compareBaseline", {
+                                        file: basename(activeProject.baseline_path),
+                                      }),
+                                    },
+                                  ]
+                                : []),
                               ...projects.filter((p) => p.id !== activeProject.id),
                             ].map((p) => {
                               const on = (activeProject.compare_project_id || "") === p.id;
@@ -1104,10 +1836,12 @@ export function App() {
                     role="tab"
                     data-tab={tab.id}
                     aria-selected={rightTab === tab.id}
+                    aria-label={tab.title}
+                    title={tab.title}
                     className={`ptab ${rightTab === tab.id ? "active" : ""}`}
                     onClick={() => setRightTab(tab.id)}
                   >
-                    <span>{tab.label}</span>
+                    {tab.icon}
                     {tab.count ? (
                       <span className={`ptab-num num ${tab.fail ? "txt-fail" : ""}`}>{tab.count}</span>
                     ) : null}
@@ -1116,8 +1850,28 @@ export function App() {
                 ))}
               </nav>
 
-              <div className="panel-scroll" key={`${activeProject.id}:${rightTab}`}>
-                {rightTab === "metrics" ? (
+              <div className="panel-tab-title" aria-hidden="true">
+                {activeTabInfo.label}
+              </div>
+
+              <div className="panel-scroll" key={activeProject.id}>
+                <div className="tab-pane" hidden={rightTab !== "properties"}>
+                  <PropertiesPanel
+                    project={activeProject}
+                    elements={sceneIndex?.id === activeProject.id ? sceneIndex.elements : null}
+                    storeysCount={
+                      sceneIndex?.id === activeProject.id ? sceneIndex.levels.length : 0
+                    }
+                    selectedKeys={selectedKeys}
+                    clashReport={activeDetail?.clash || null}
+                    onFocusElement={handleSearchPick}
+                    onFocusClash={handleFocusClash}
+                    onDeselectKey={handleDeselectKey}
+                    onClearSelection={handleClearSelection}
+                  />
+                </div>
+
+                <div className="tab-pane" hidden={rightTab !== "metrics"}>
                   <MetricsPanel
                     project={activeProject}
                     metrics={activeDetail?.metrics || null}
@@ -1131,10 +1885,15 @@ export function App() {
                       await loadProjects();
                       await loadDetail(activeProject.id);
                     }}
+                    onChangeMetricsScope={async (sourceId) => {
+                      await client.setMetricsScope(activeProject.id, sourceId);
+                      await loadProjects();
+                      await loadDetail(activeProject.id);
+                    }}
                   />
-                ) : null}
+                </div>
 
-                {rightTab === "tickets" ? (
+                <div className="tab-pane" hidden={rightTab !== "tickets"}>
                   <TicketsPanel
                     issues={activeDetail?.issues || []}
                     selectedKeys={selectedKeys}
@@ -1153,17 +1912,18 @@ export function App() {
                       await loadDetail(activeProject.id);
                     }}
                   />
-                ) : null}
+                </div>
 
-                {rightTab === "checks" ? (
+                <div className="tab-pane" hidden={rightTab !== "checks"}>
                   <ChecksPanel
                     project={activeProject}
+                    elements={sceneIndex?.id === activeProject.id ? sceneIndex.elements : null}
                     clashReport={activeDetail?.clash || null}
                     mapCheckReport={activeDetail?.map_check || null}
                     untrustedScripts={activeDetail?.untrusted_scripts || []}
                     readOnly={boot.readOnly}
-                    onRunClash={async () => {
-                      await client.runClash(activeProject.id);
+                    onRunClash={async (opts) => {
+                      await client.runClash(activeProject.id, opts);
                       await loadDetail(activeProject.id);
                       await loadProjects();
                     }}
@@ -1171,17 +1931,7 @@ export function App() {
                       await client.runMapCheck(activeProject.id);
                       await loadDetail(activeProject.id);
                     }}
-                    onFocusClash={(a, b) => {
-                      const keys = [a, b].filter(Boolean);
-                      hostFocusModeRef.current = "ghost";
-                      setActiveHighlightId(`clash:${a}:${b}`);
-                      setIsolatedCount(keys.length);
-                      viewportRef.current?.highlightKeys(keys, {
-                        ghostRest: true,
-                        fit: true,
-                        colorRgba: [248, 113, 113, 255],
-                      });
-                    }}
+                    onFocusClash={handleFocusClash}
                     onPromoteClashToTicket={handlePromoteClashToTicket}
                     onApproveScript={async (scriptId) => {
                       await client.approveScript(activeProject.id, scriptId);
@@ -1189,31 +1939,22 @@ export function App() {
                       await loadProjects();
                     }}
                   />
-                ) : null}
+                </div>
 
-                {rightTab === "view" ? (
+                <div className="tab-pane" hidden={rightTab !== "view"}>
                   <ViewPanel
                     display={displayState}
-                    selectedCount={selectedKeys.length}
                     onColorMode={(mode) => viewportRef.current?.setColorMode(mode)}
                     onLensRule={(rule, paramKey) => viewportRef.current?.setLensRule(rule, paramKey)}
                     onLensFocus={(key) => viewportRef.current?.setLensFocus(key)}
                     onSun={(sun) => viewportRef.current?.setSun(sun)}
-                    onProjection={(ortho) => viewportRef.current?.setProjection(ortho)}
-                    onPreset={(preset) => viewportRef.current?.setPreset(preset)}
-                    onPlan2d={(enabled) => viewportRef.current?.setPlan2d(enabled)}
                     onEdges={(enabled) => viewportRef.current?.setEdges(enabled)}
                     onXRay={(enabled) => viewportRef.current?.setXRay(enabled)}
                     onConnectors={(enabled) => viewportRef.current?.setConnectors(enabled)}
-                    onSectionBox={(opts) => viewportRef.current?.setSectionBox(opts)}
-                    onMeasureMode={(enabled) => viewportRef.current?.setMeasureMode(enabled)}
-                    onClearMeasurements={() => viewportRef.current?.clearMeasurements()}
-                    onUnhideAll={handleUnhideAll}
-                    onExportPng={() => viewportRef.current?.exportPng()}
                   />
-                ) : null}
+                </div>
 
-                {rightTab === "revit" ? (
+                <div className="tab-pane" hidden={rightTab !== "revit"}>
                   <RevitSyncPanel
                     project={activeProject}
                     targets={revitTargets}
@@ -1235,8 +1976,10 @@ export function App() {
                       client.revitApply(ticket, confirmDeletes)
                     }
                     onCapture={(pid, doc) => client.revitCaptureBlobUrl(pid, doc)}
+                    onPull={handleRevitPull}
+                    onOpenPulled={openProjectPath}
                   />
-                ) : null}
+                </div>
               </div>
             </aside>
           </>
@@ -1244,9 +1987,71 @@ export function App() {
       </main>
 
       <footer className="statusbar">
-        <span className={`sb-msg level-${latestActivity?.level || "info"}`}>
-          {latestActivity ? cleanPath(activityText(latestActivity.message)) : t("status.ready")}
-        </span>
+        <div className="anchor sb-anchor" ref={menu === "activity" ? menuRef : undefined}>
+          <button
+            type="button"
+            className={`sb-msg sb-btn level-${latestActivity?.level || "info"} ${menu === "activity" ? "active" : ""}`}
+            aria-expanded={menu === "activity"}
+            aria-haspopup="dialog"
+            title={t("activity.openHint")}
+            onClick={() => toggleMenu("activity")}
+          >
+            {latestActivity ? cleanPath(activityText(latestActivity.message)) : t("status.ready")}
+          </button>
+
+          {menu === "activity" ? (
+            <div className="popover activity-pop left up" role="dialog" aria-label={t("activity.title")}>
+              <div className="activity-head">
+                <h2>{t("activity.title")}</h2>
+                <button
+                  type="button"
+                  className="icon-btn sm"
+                  disabled={activities.length === 0}
+                  title={t("activity.copy")}
+                  aria-label={t("activity.copy")}
+                  onClick={async () => {
+                    const text = [...activities]
+                      .reverse()
+                      .map(
+                        (a) =>
+                          `[${formatActivityTime(a.ts_ms)}] [${a.level || "info"}] ${cleanPath(
+                            activityText(a.message)
+                          )}`
+                      )
+                      .join("\n");
+                    try {
+                      await navigator.clipboard.writeText(text);
+                      setActivityCopied(true);
+                      window.setTimeout(() => setActivityCopied(false), 1500);
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                >
+                  {activityCopied ? <Check size={13} /> : <Copy size={13} />}
+                </button>
+              </div>
+              {activities.length === 0 ? (
+                <p className="muted activity-empty">{t("activity.empty")}</p>
+              ) : (
+                <div className="activity-list">
+                  {[...activities].reverse().map((entry, idx) => (
+                    <div
+                      key={`${entry.ts_ms}-${idx}`}
+                      className={`activity-row level-${entry.level || "info"}`}
+                    >
+                      <span className="activity-dot" aria-hidden="true" />
+                      <span className="activity-time mono num">{formatActivityTime(entry.ts_ms)}</span>
+                      <span className="activity-text">
+                        {cleanPath(activityText(entry.message))}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : null}
+        </div>
         <div className="sb-right">
           {engine ? (
             <span className="hud-engine-pill">{ENGINE_LABEL[engine] || engine}</span>
@@ -1258,23 +2063,45 @@ export function App() {
 
       {settingsOpen ? (
         <SettingsModal
+          theme={theme}
+          onThemeChange={setTheme}
           autoWatch={autoWatch}
           onAutoWatchChange={setAutoWatch}
           multiSelectKey={multiSelectKey}
           onMultiSelectKeyChange={setMultiSelectKey}
+          hoverTooltip={hoverTooltip}
+          onHoverTooltipChange={setHoverTooltip}
           readOnly={boot.readOnly}
           onClose={() => setSettingsOpen(false)}
         />
       ) : null}
 
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        commands={paletteCommands}
+        elements={
+          activeProject && sceneIndex?.id === activeProject.id ? sceneIndex.elements : null
+        }
+        clashes={parsedClash.clashes}
+        tickets={activeDetail?.issues || []}
+        onPickElement={handleSearchPick}
+        onPickClash={(c) => handleFocusClash(c.a, c.b)}
+        onPickTicket={(tk) => {
+          setPanelOpen(true);
+          setRightTab("tickets");
+          handleFocusTicket(tk);
+        }}
+      />
+
       {/* Path prompt for browser mode, where no native file dialog exists */}
-      {openModalMode === "path" ? (
+      {openModalMode !== null ? (
         <div className="modal-backdrop" onPointerDown={() => setOpenModalMode(null)}>
           <div
             className="modal-card"
             role="dialog"
             aria-modal="true"
-            aria-label={t("open.title")}
+            aria-label={openModalMode === "add-sources" ? t("mod.addModels") : t("open.title")}
             onPointerDown={(e) => e.stopPropagation()}
             onKeyDown={(e) => {
               if (e.key === "Escape") setOpenModalMode(null);
@@ -1282,7 +2109,7 @@ export function App() {
             }}
           >
             <div className="card-head">
-              <h2>{t("open.title")}</h2>
+              <h2>{openModalMode === "add-sources" ? t("mod.addModels") : t("open.title")}</h2>
               <button
                 type="button"
                 className="icon-btn sm"
@@ -1327,4 +2154,14 @@ function basename(p: string): string {
   const clean = p.replace(/[\\/]+$/, "");
   const parts = clean.split(/[\\/]/);
   return parts[parts.length - 1] || clean;
+}
+
+function formatActivityTime(tsMs: number): string {
+  try {
+    const d = new Date(tsMs);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  } catch {
+    return "--:--:--";
+  }
 }

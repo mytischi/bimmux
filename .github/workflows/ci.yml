@@ -20,7 +20,7 @@ jobs:
       - name: Unit tests
         run: cargo test --workspace --exclude bimmux-cockpit
       - name: Release build
-        run: cargo build --release -p bimmux -p bimmux-bimcraft -p bimmux-import
+        run: cargo build --release -p bimmux -p bimmux-bimcraft -p bimmux-import-cli
       - uses: actions/setup-node@v4
         with:
           node-version: "22"

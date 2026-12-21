@@ -124,6 +124,7 @@ pub struct BreakdownBucket {
 #[derive(Debug, Clone)]
 struct FactRow {
     sync_key: String,
+    source: String,
     kind: String,
     category: String,
     class: String,
@@ -133,6 +134,7 @@ struct FactRow {
     name: String,
     layer: String,
     structural: Option<bool>,
+    is_ifc: bool,
     params: HashMap<String, String>,
     num_params: HashMap<String, f64>,
     length_m: Option<(f64, &'static str)>,
@@ -229,7 +231,7 @@ pub fn run_metrics(args: &MetricsArgs, json_mode: bool) -> Result<u8, CliError> 
 
     let prev_report = if let Some(ref prev_path) = args.prev {
         let prev_ir = ir::load_ir(Some(prev_path))?;
-        Some(compute_metrics_report(
+        Some(compute_metrics_report_scoped(
             &prev_ir.doc,
             &preset_name,
             &classify_rules,
@@ -240,12 +242,13 @@ pub fn run_metrics(args: &MetricsArgs, json_mode: bool) -> Result<u8, CliError> 
             args.exec,
             true,
             input_path_hint,
+            args.source_scope.as_deref(),
         )?)
     } else {
         None
     };
 
-    let report = compute_metrics_report(
+    let report = compute_metrics_report_scoped(
         &ir_doc,
         &preset_name,
         &classify_rules,
@@ -256,6 +259,7 @@ pub fn run_metrics(args: &MetricsArgs, json_mode: bool) -> Result<u8, CliError> 
         args.exec,
         args.no_keys,
         input_path_hint,
+        args.source_scope.as_deref(),
     )?;
 
     if let Some(ref rep_path) = args.report {
@@ -334,7 +338,7 @@ pub fn run_metrics(args: &MetricsArgs, json_mode: bool) -> Result<u8, CliError> 
     Ok(exit_code)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn compute_metrics_report(
     ir_doc: &Value,
     preset_name: &str,
@@ -346,6 +350,35 @@ pub fn compute_metrics_report(
     allow_exec: bool,
     no_keys: bool,
     input_path_hint: Option<&Path>,
+) -> Result<MetricsReport, CliError> {
+    compute_metrics_report_scoped(
+        ir_doc,
+        preset_name,
+        classify_rules,
+        dash,
+        story_height_mm,
+        only_set,
+        prev_report,
+        allow_exec,
+        no_keys,
+        input_path_hint,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_metrics_report_scoped(
+    ir_doc: &Value,
+    preset_name: &str,
+    classify_rules: &[ClassifyRule],
+    dash: &DashboardConfig,
+    story_height_mm: f64,
+    only_set: &HashSet<String>,
+    prev_report: Option<&MetricsReport>,
+    allow_exec: bool,
+    no_keys: bool,
+    input_path_hint: Option<&Path>,
+    source_scope: Option<&str>,
 ) -> Result<MetricsReport, CliError> {
     let ir_bytes = serde_json::to_vec(ir_doc).unwrap_or_default();
     let ir_sha256 = sha256_hex(&ir_bytes);
@@ -376,7 +409,7 @@ pub fn compute_metrics_report(
             .as_bytes(),
     );
 
-    let fact_ctx = build_fact_table(ir_doc, classify_rules, story_height_mm);
+    let fact_ctx = build_fact_table(ir_doc, classify_rules, story_height_mm, source_scope);
     let prev_map: HashMap<&str, f64> = prev_report
         .map(|pr| {
             pr.metrics
@@ -838,10 +871,21 @@ struct FactContext {
     story_height_m: f64,
 }
 
+fn element_source_id(el: &Value, doc_source_id: &str) -> String {
+    el.get("source_id")
+        .or_else(|| el.get("source"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| doc_source_id.to_string())
+}
+
 fn build_fact_table(
     ir_doc: &Value,
     classify_rules: &[ClassifyRule],
     story_height_mm: f64,
+    source_scope: Option<&str>,
 ) -> FactContext {
     let to_m = match ir_doc.get("units").and_then(Value::as_str).unwrap_or("mm") {
         "m" => 1.0,
@@ -850,16 +894,36 @@ fn build_fact_table(
         _ => 0.001,
     };
     let story_height_m = (story_height_mm * 0.001).max(1.5);
-    let elements = ir_doc
+    let doc_source_id = ir_doc
+        .get("source")
+        .and_then(|s| s.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let scope_norm = source_scope
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let all_elements = ir_doc
         .get("elements")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    let elements: Vec<&Value> = all_elements
+        .iter()
+        .filter(|el| {
+            let Some(ref want) = scope_norm else {
+                return true;
+            };
+            element_source_id(el, doc_source_id).to_lowercase() == *want
+        })
+        .collect();
 
-    // 1. Levels sorted by elevation
+    // 1. Levels sorted by elevation (with per-source elevation lookup so AR/KR level names never overwrite each other)
     let mut levels: Vec<LevelBand> = Vec::new();
     let mut levels_z: HashMap<String, f64> = HashMap::new();
-    for el in elements {
+    let mut levels_z_by_source: HashMap<(String, String), f64> = HashMap::new();
+    for &el in &elements {
         if el.get("kind").and_then(Value::as_str) == Some("level") {
             let name = el
                 .get("name")
@@ -869,12 +933,23 @@ fn build_fact_table(
                 .to_string();
             let z_m = el.get("elevation").and_then(Value::as_f64).unwrap_or(0.0) * to_m;
             if !name.is_empty() {
-                levels_z.insert(name.to_lowercase(), z_m);
-                levels.push(LevelBand { name, z_m });
+                let src_k = element_source_id(el, doc_source_id).to_lowercase();
+                levels_z_by_source.insert((src_k, name.to_lowercase()), z_m);
+                levels_z.entry(name.to_lowercase()).or_insert(z_m);
+                if !levels.iter().any(|l| l.name.eq_ignore_ascii_case(&name) && (l.z_m - z_m).abs() < 1e-3) {
+                    levels.push(LevelBand { name, z_m });
+                }
             }
         }
     }
     levels.sort_by(|a, b| a.z_m.partial_cmp(&b.z_m).unwrap_or(std::cmp::Ordering::Equal));
+    let lookup_level_z = |src: &str, lvl: &str| -> Option<f64> {
+        let ll = lvl.to_lowercase();
+        levels_z_by_source
+            .get(&(src.to_lowercase(), ll.clone()))
+            .or_else(|| levels_z.get(&ll))
+            .copied()
+    };
 
     // 2. System types (compound thicknesses)
     let mut sys_thick_m: HashMap<(String, String), f64> = HashMap::new();
@@ -933,7 +1008,7 @@ fn build_fact_table(
 
     // 4. Standalone vertical shafts (`kind == "opening"`) for subtracting from floor slabs
     let mut shafts: Vec<ShaftCutout> = Vec::new();
-    for el in elements {
+    for &el in &elements {
         if el.get("kind").and_then(Value::as_str) != Some("opening") {
             continue;
         }
@@ -943,15 +1018,16 @@ fn build_fact_table(
         if let Some(bnd) = el.get("boundary").and_then(Value::as_array) {
             let (poly, z_mean) = extract_loop_xy_m(bnd, to_m);
             if poly.len() >= 3 {
+                let src = element_source_id(el, doc_source_id);
                 let z0 = el
                     .get("base_level")
                     .and_then(Value::as_str)
-                    .and_then(|s| levels_z.get(&s.to_lowercase()).copied())
+                    .and_then(|s| lookup_level_z(&src, s))
                     .unwrap_or(z_mean - 0.5);
                 let z1 = el
                     .get("top_level")
                     .and_then(Value::as_str)
-                    .and_then(|s| levels_z.get(&s.to_lowercase()).copied())
+                    .and_then(|s| lookup_level_z(&src, s))
                     .unwrap_or(z0 + 50.0);
                 shafts.push(ShaftCutout {
                     poly_xy: poly,
@@ -964,7 +1040,7 @@ fn build_fact_table(
 
     // 5. Hosted opening areas grouped by host wall sync_key
     let mut wall_opening_areas: HashMap<String, f64> = HashMap::new();
-    for el in elements {
+    for &el in &elements {
         let kind = el.get("kind").and_then(Value::as_str).unwrap_or("");
         let host_sk = el
             .get("host_sync_key")
@@ -982,24 +1058,25 @@ fn build_fact_table(
         }
     }
 
-    // 6. Track which storeys have explicit structural floors (to prevent 2x finish-floor double-count!)
-    let mut structural_floor_storeys: HashSet<String> = HashSet::new();
-    for el in elements {
+    // 6. Track which (source, storey) have explicit structural floors (to prevent 2x finish-floor double-count!)
+    let mut structural_floor_storeys: HashSet<(String, String)> = HashSet::new();
+    for &el in &elements {
         if el.get("kind").and_then(Value::as_str) == Some("floor")
             && el.get("structural").and_then(Value::as_bool) == Some(true)
         {
             if let Some(bnd) = el.get("boundary").and_then(Value::as_array) {
+                let src = element_source_id(el, doc_source_id);
                 let (_, z_mean) = extract_loop_xy_m(bnd, to_m);
                 let z_ref = resolve_slab_z_m(el, z_mean, &levels_z, to_m);
                 let st = derive_storey(z_ref, &levels, story_height_m);
-                structural_floor_storeys.insert(st);
+                structural_floor_storeys.insert((src.to_lowercase(), st));
             }
         }
     }
 
     // 7. Build one FactRow per non-datum model element
     let mut rows: Vec<FactRow> = Vec::new();
-    for el in elements {
+    for &el in &elements {
         let kind = el
             .get("kind")
             .and_then(Value::as_str)
@@ -1016,6 +1093,7 @@ fn build_fact_table(
         if sync_key.is_empty() {
             continue;
         }
+        let source = element_source_id(el, doc_source_id);
         let name = el
             .get("name")
             .and_then(Value::as_str)
@@ -1070,10 +1148,7 @@ fn build_fact_table(
             .and_then(Value::as_f64)
             .filter(|v| *v > 1e-6);
 
-        let mut z_min_m = levels_z
-            .get(&level.to_lowercase())
-            .copied()
-            .unwrap_or(0.0);
+        let mut z_min_m = lookup_level_z(&source, &level).unwrap_or(0.0);
         let mut length_m: Option<(f64, &'static str)> = decl_len.map(|v| (v, "declared"));
         let mut height_m: Option<(f64, &'static str)> = None;
         let mut area_plan_m2: Option<(f64, &'static str)> = None;
@@ -1083,6 +1158,11 @@ fn build_fact_table(
         let mut opening_area_m2: Option<(f64, &'static str)> = None;
         let mut volume_m3: Option<(f64, &'static str)> = decl_vol.map(|v| (v, "declared"));
         let mut massing_slices: Vec<(String, f64)> = Vec::new();
+        let is_ifc = el
+            .get("extensions")
+            .and_then(|x| x.get("ifc"))
+            .is_some();
+        let mut mesh_stats_opt: Option<MeshStats> = None;
 
         match kind.as_str() {
             "wall" => {
@@ -1372,21 +1452,38 @@ fn build_fact_table(
                 }
             }
             "window" | "door" | "family_instance" | "component_family" => {
-                let loc_z = el
-                    .get("location")
-                    .and_then(Value::as_array)
-                    .and_then(|a| a.get(2))
-                    .and_then(Value::as_f64)
-                    .map(|z| z * to_m);
-                let base_z = loc_z
-                    .filter(|z| z.abs() > 1e-4)
-                    .or_else(|| levels_z.get(&level.to_lowercase()).copied())
-                    .unwrap_or(0.0);
-                let h_m = resolve_insert_height_m(el, &fam_defs, to_m);
-                z_min_m = base_z;
-                let z_max_m = base_z + h_m;
-                if z_max_m > 0.01 {
-                    height_m = Some((z_max_m, "derived"));
+                if kind == "component_family" {
+                    if let Some(m_stats) =
+                        analyze_element_mesh_m(el, to_m, &levels, story_height_m, !is_ifc)
+                    {
+                        z_min_m = m_stats.z_min_m;
+                        height_m = Some((m_stats.z_max_m, "derived"));
+                        area_surface_m2 = Some((m_stats.surface_area_m2, "derived"));
+                        if let Some(v) = m_stats.closed_volume_m3 {
+                            if volume_m3.is_none() {
+                                volume_m3 = Some((v, "derived"));
+                            }
+                        }
+                        mesh_stats_opt = Some(m_stats);
+                    }
+                }
+                if mesh_stats_opt.is_none() {
+                    let loc_z = el
+                        .get("location")
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.get(2))
+                        .and_then(Value::as_f64)
+                        .map(|z| z * to_m);
+                    let base_z = loc_z
+                        .filter(|z| z.abs() > 1e-4)
+                        .or_else(|| levels_z.get(&level.to_lowercase()).copied())
+                        .unwrap_or(0.0);
+                    let h_m = resolve_insert_height_m(el, &fam_defs, to_m);
+                    z_min_m = base_z;
+                    let z_max_m = base_z + h_m;
+                    if z_max_m > 0.01 {
+                        height_m = Some((z_max_m, "derived"));
+                    }
                 }
                 let op_a = resolve_opening_area_m2(el, &fam_defs, to_m);
                 if op_a > 1e-4 {
@@ -1451,26 +1548,30 @@ fn build_fact_table(
                 }
             }
             "direct_shape" => {
-                if let Some(mesh) = el.get("mesh") {
-                    if let Some(m_stats) = analyze_mesh_m(mesh, to_m, &levels, story_height_m) {
-                        z_min_m = m_stats.z_min_m;
-                        height_m = Some((m_stats.z_max_m, "approximate"));
-                        area_surface_m2 = Some((m_stats.surface_area_m2, "approximate"));
-                        if let Some(v) = m_stats.closed_volume_m3 {
-                            if volume_m3.is_none() {
-                                volume_m3 = Some((v, "approximate"));
-                            }
-                        }
-                        if !m_stats.slices.is_empty() {
-                            let total_slice_a: f64 = m_stats.slices.iter().map(|(_, a)| *a).sum();
-                            if total_slice_a > 1e-3 {
-                                area_plan_m2 = Some((total_slice_a, "approximate"));
-                            }
-                            massing_slices = m_stats.slices;
-                        } else if m_stats.xy_footprint_m2 > 1e-3 {
-                            area_plan_m2 = Some((m_stats.xy_footprint_m2, "approximate"));
+                let allow_massing_slice =
+                    !is_ifc && (category.is_empty() || category.eq_ignore_ascii_case("OST_GenericModel"));
+                if let Some(m_stats) =
+                    analyze_element_mesh_m(el, to_m, &levels, story_height_m, allow_massing_slice)
+                {
+                    z_min_m = m_stats.z_min_m;
+                    let basis = if is_ifc { "derived" } else { "approximate" };
+                    height_m = Some((m_stats.z_max_m, basis));
+                    area_surface_m2 = Some((m_stats.surface_area_m2, basis));
+                    if let Some(v) = m_stats.closed_volume_m3 {
+                        if volume_m3.is_none() {
+                            volume_m3 = Some((v, basis));
                         }
                     }
+                    if !m_stats.slices.is_empty() {
+                        let total_slice_a: f64 = m_stats.slices.iter().map(|(_, a)| *a).sum();
+                        if total_slice_a > 1e-3 {
+                            area_plan_m2 = Some((total_slice_a, "approximate"));
+                        }
+                        massing_slices = m_stats.slices.clone();
+                    } else if !is_ifc && m_stats.xy_footprint_m2 > 1e-3 {
+                        area_plan_m2 = Some((m_stats.xy_footprint_m2, "approximate"));
+                    }
+                    mesh_stats_opt = Some(m_stats);
                 }
             }
             _ => {}
@@ -1480,6 +1581,7 @@ fn build_fact_table(
 
         let mut row = FactRow {
             sync_key,
+            source,
             kind,
             category,
             class: String::new(),
@@ -1489,6 +1591,7 @@ fn build_fact_table(
             name,
             layer,
             structural,
+            is_ifc,
             params,
             num_params,
             length_m,
@@ -1514,22 +1617,138 @@ fn build_fact_table(
         if assigned_class == "gfa_slab"
             && row.kind == "floor"
             && row.structural == Some(false)
-            && structural_floor_storeys.contains(&row.storey)
+            && structural_floor_storeys.contains(&(row.source.to_lowercase(), row.storey.clone()))
         {
             assigned_class = "finish_floor".to_string();
         }
         row.class = assigned_class;
+
+        // Honest Tier C (declared Qto_*) or Tier B (mesh-derived) quantities for classified
+        // direct_shape / component_family BIM elements (e.g. IFC slabs, roofs, walls, windows).
+        if matches!(row.kind.as_str(), "direct_shape" | "component_family") {
+            let ifc_qto = el
+                .get("extensions")
+                .and_then(|x| x.get("ifc"))
+                .and_then(|i| i.get("quantities"))
+                .and_then(Value::as_object);
+            let lookup_ifc_qto = |suffix: &str| -> Option<f64> {
+                let map = ifc_qto?;
+                for (k, v) in map {
+                    let tail = k.rsplit('.').next().unwrap_or(k);
+                    if tail.eq_ignore_ascii_case(suffix) {
+                        if let Some(n) = v.as_f64().filter(|n| *n > 1e-6) {
+                            return Some(n);
+                        }
+                    }
+                }
+                None
+            };
+
+            match row.class.as_str() {
+                "gfa_slab" | "finish_floor" => {
+                    if let Some(da) = decl_area {
+                        row.area_plan_m2 = Some((da, "declared"));
+                        row.area_surface_m2 = Some((da, "declared"));
+                    } else if let Some(ref ms) = mesh_stats_opt {
+                        if ms.xy_footprint_m2 > 1e-4 {
+                            row.area_plan_m2 = Some((ms.xy_footprint_m2, "derived"));
+                            row.area_surface_m2 = Some((ms.upward_surface_area_m2, "derived"));
+                        }
+                    }
+                    // Semantic slabs must never fall back to SketchUp Z-slicing proxy
+                    row.massing_slices.clear();
+                }
+                "roof" => {
+                    if let Some(da) = decl_area {
+                        row.area_plan_m2 = Some((da, "declared"));
+                        row.area_surface_m2 = Some((da, "declared"));
+                    } else if let Some(ref ms) = mesh_stats_opt {
+                        if ms.xy_footprint_m2 > 1e-4 {
+                            row.area_plan_m2 = Some((ms.xy_footprint_m2, "derived"));
+                            row.area_surface_m2 = Some((ms.upward_surface_area_m2, "derived"));
+                        }
+                    }
+                    row.massing_slices.clear();
+                }
+                "facade" | "interior_wall" => {
+                    let gsa = lookup_ifc_qto("GrossSideArea");
+                    let nsa = lookup_ifc_qto("NetSideArea");
+                    if let Some(g) = gsa {
+                        row.area_elevation_gross_m2 = Some((g, "declared"));
+                    } else if let Some(da) = decl_area {
+                        row.area_elevation_gross_m2 = Some((da, "declared"));
+                    } else if let Some(ref ms) = mesh_stats_opt {
+                        let one_side = 0.5 * ms.vertical_area_m2;
+                        if one_side > 1e-4 {
+                            row.area_elevation_gross_m2 = Some((one_side, "derived"));
+                        }
+                    }
+                    if let Some(n) = nsa {
+                        row.area_elevation_net_m2 = Some((n, "declared"));
+                        row.area_surface_m2 = Some((n, "declared"));
+                    } else if let Some(da) = decl_area {
+                        row.area_elevation_net_m2 = Some((da, "declared"));
+                        row.area_surface_m2 = Some((da, "declared"));
+                    } else if let Some((gross, basis)) = row.area_elevation_gross_m2 {
+                        row.area_elevation_net_m2 = Some((gross, basis));
+                        row.area_surface_m2 = Some((gross, basis));
+                    }
+                    // Walls are never floor slabs
+                    row.area_plan_m2 = None;
+                    row.massing_slices.clear();
+                }
+                "glazing" | "door" => {
+                    if let Some(da) = decl_area {
+                        row.opening_area_m2 = Some((da, "declared"));
+                    } else if row.opening_area_m2.is_none() {
+                        if let Some(ref ms) = mesh_stats_opt {
+                            let h = (ms.z_max_m - ms.z_min_m).max(0.0);
+                            let dx = ms.x_span_m.max(0.0);
+                            let dy = ms.y_span_m.max(0.0);
+                            let span = dx.max(dy);
+                            let thin = dx.min(dy);
+                            let area = if h > 0.05 && span > 0.05 && thin < 0.5 * span {
+                                span * h
+                            } else {
+                                0.5 * ms.vertical_area_m2
+                            };
+                            if area > 1e-4 {
+                                row.opening_area_m2 = Some((area, "derived"));
+                            }
+                        }
+                    }
+                    row.area_plan_m2 = None;
+                    row.massing_slices.clear();
+                }
+                "structure" | "mep" | "ceiling" | "interior_fixture" => {
+                    row.massing_slices.clear();
+                    if row.is_ifc {
+                        row.area_plan_m2 = decl_area.map(|da| (da, "declared"));
+                    }
+                }
+                _ => {}
+            }
+        }
         rows.push(row);
     }
 
-    let has_semantic_gfa = rows
-        .iter()
-        .any(|r| r.class == "gfa_slab" && r.kind != "direct_shape");
+    let has_semantic_gfa = rows.iter().any(|r| {
+        r.class == "gfa_slab"
+            && (r.kind != "direct_shape"
+                || r.is_ifc
+                || (!r.category.is_empty() && !r.category.eq_ignore_ascii_case("OST_GenericModel")))
+    });
 
-    // If a model has NO semantic floors (e.g., pure SketchUp `.skp` massing), promote Z-sliced non-site direct_shape volumes to `gfa_slab` proxy!
+    // If a model has NO semantic floors (e.g., pure SketchUp `.skp` massing), promote Z-sliced
+    // untyped generic direct_shape volumes to `gfa_slab` proxy.
+    // NEVER promote IFC elements or elements with explicit BIM `OST_*` categories (walls, columns, etc.)!
     if !has_semantic_gfa {
         for r in &mut rows {
+            let is_generic_cat =
+                r.category.is_empty() || r.category.eq_ignore_ascii_case("OST_GenericModel");
             if r.kind == "direct_shape"
+                && !r.is_ifc
+                && is_generic_cat
                 && r.class != "site"
                 && r.class != "glazing"
                 && !r.massing_slices.is_empty()
@@ -1704,7 +1923,10 @@ fn eval_declarative_metric(
             .unwrap_or(1.0);
 
         // Special handling for Z-sliced direct_shape or Mass massing when grouping by storey
-        if field == "area_plan" && !r.massing_slices.is_empty() && (r.kind == "mass" || !ctx.has_semantic_gfa) {
+        if field == "area_plan"
+            && !r.massing_slices.is_empty()
+            && (r.kind == "mass" || (!ctx.has_semantic_gfa && !r.is_ifc))
+        {
             bases.insert(if r.kind == "mass" { "derived" } else { "approximate" });
             keys.push(r.sync_key.clone());
             for (st_lbl, slice_a) in &r.massing_slices {
@@ -2127,56 +2349,48 @@ pub fn validate_external_argv(argv: &[String]) -> Result<(), CliError> {
 struct MeshStats {
     z_min_m: f64,
     z_max_m: f64,
+    x_span_m: f64,
+    y_span_m: f64,
     surface_area_m2: f64,
     xy_footprint_m2: f64,
+    upward_surface_area_m2: f64,
+    vertical_area_m2: f64,
     closed_volume_m3: Option<f64>,
     slices: Vec<(String, f64)>,
 }
 
-fn analyze_mesh_m(
-    mesh: &Value,
+fn analyze_element_mesh_m(
+    el: &Value,
     to_m: f64,
     levels: &[LevelBand],
     story_height_m: f64,
+    compute_slices: bool,
 ) -> Option<MeshStats> {
-    let raw_verts = mesh.get("vertices").and_then(Value::as_array)?;
-    let raw_faces = mesh.get("faces").and_then(Value::as_array)?;
-    if raw_verts.len() < 3 || raw_faces.is_empty() {
+    let (verts, raw_tris) = bimmux_geom::primitives::resolve_element_mesh(el, to_m)?;
+    if verts.len() < 3 || raw_tris.is_empty() {
         return None;
     }
 
-    let mut verts: Vec<[f64; 3]> = Vec::with_capacity(raw_verts.len());
+    let mut x_min = f64::INFINITY;
+    let mut x_max = f64::NEG_INFINITY;
+    let mut y_min = f64::INFINITY;
+    let mut y_max = f64::NEG_INFINITY;
     let mut z_min = f64::INFINITY;
     let mut z_max = f64::NEG_INFINITY;
-    for v in raw_verts {
-        let a = v.as_array()?;
-        if a.len() < 3 {
-            return None;
-        }
-        let p = [
-            a[0].as_f64()? * to_m,
-            a[1].as_f64()? * to_m,
-            a[2].as_f64()? * to_m,
-        ];
+    for p in &verts {
+        x_min = x_min.min(p[0]);
+        x_max = x_max.max(p[0]);
+        y_min = y_min.min(p[1]);
+        y_max = y_max.max(p[1]);
         z_min = z_min.min(p[2]);
         z_max = z_max.max(p[2]);
-        verts.push(p);
     }
 
-    let mut tris: Vec<[usize; 3]> = Vec::new();
-    for f in raw_faces {
-        if let Some(arr) = f.as_array() {
-            if arr.len() < 3 {
-                continue;
-            }
-            let i0 = arr[0].as_u64()? as usize;
-            for k in 1..(arr.len() - 1) {
-                let i1 = arr[k].as_u64()? as usize;
-                let i2 = arr[k + 1].as_u64()? as usize;
-                if i0 < verts.len() && i1 < verts.len() && i2 < verts.len() {
-                    tris.push([i0, i1, i2]);
-                }
-            }
+    let mut tris: Vec<[usize; 3]> = Vec::with_capacity(raw_tris.len());
+    for [a, b, c] in raw_tris {
+        let (i0, i1, i2) = (a as usize, b as usize, c as usize);
+        if i0 < verts.len() && i1 < verts.len() && i2 < verts.len() && i0 != i1 && i1 != i2 && i0 != i2 {
+            tris.push([i0, i1, i2]);
         }
     }
     if tris.is_empty() {
@@ -2185,6 +2399,10 @@ fn analyze_mesh_m(
 
     let mut surface_area = 0.0;
     let mut upward_proj_area = 0.0;
+    let mut upward_surf_area = 0.0;
+    let mut downward_proj_area = 0.0;
+    let mut downward_surf_area = 0.0;
+    let mut vertical_area = 0.0;
     let mut signed_vol = 0.0;
     let mut edge_counts: HashMap<(usize, usize), usize> = HashMap::new();
 
@@ -2200,9 +2418,19 @@ fn analyze_mesh_m(
             ab[0] * ac[1] - ab[1] * ac[0],
         ];
         let n_len = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
-        surface_area += 0.5 * n_len;
-        if n_len > 1e-9 && (cross[2] / n_len) > 0.7 {
-            upward_proj_area += 0.5 * cross[2].abs();
+        let tri_area = 0.5 * n_len;
+        surface_area += tri_area;
+        if n_len > 1e-9 {
+            let nz = cross[2] / n_len;
+            if nz > 0.7 {
+                upward_proj_area += 0.5 * cross[2].abs();
+                upward_surf_area += tri_area;
+            } else if nz < -0.7 {
+                downward_proj_area += 0.5 * cross[2].abs();
+                downward_surf_area += tri_area;
+            } else if nz.abs() < 0.3 {
+                vertical_area += tri_area;
+            }
         }
         // Signed tetrahedron volume
         let v_dot = a[0] * (b[1] * c[2] - b[2] * c[1])
@@ -2224,10 +2452,19 @@ fn analyze_mesh_m(
         None
     };
 
+    // If a closed shell has inverted inward normals, its top face points along -Z
+    let (eff_xy_footprint, eff_upward_surf) = if is_closed && signed_vol < 0.0 && downward_proj_area > 1e-6 {
+        (downward_proj_area, downward_surf_area)
+    } else if upward_proj_area > 1e-6 {
+        (upward_proj_area, upward_surf_area)
+    } else {
+        (downward_proj_area, downward_surf_area)
+    };
+
     // Horizontal Z-plane cross-section slicing for multi-storey massing
     let mut slices: Vec<(String, f64)> = Vec::new();
     let total_h = z_max - z_min;
-    if total_h >= 1.2 {
+    if compute_slices && total_h >= 1.2 {
         // Build candidate storey base elevations inside [z_min, z_max - 0.5]
         let mut base_zs: Vec<(String, f64)> = Vec::new();
         for lv in levels {
@@ -2258,8 +2495,12 @@ fn analyze_mesh_m(
     Some(MeshStats {
         z_min_m: z_min,
         z_max_m: z_max,
+        x_span_m: (x_max - x_min).max(0.0),
+        y_span_m: (y_max - y_min).max(0.0),
         surface_area_m2: surface_area,
-        xy_footprint_m2: upward_proj_area,
+        xy_footprint_m2: eff_xy_footprint,
+        upward_surface_area_m2: eff_upward_surf,
+        vertical_area_m2: vertical_area,
         closed_volume_m3,
         slices,
     })
@@ -2315,6 +2556,11 @@ fn slice_mesh_area_at_z(verts: &[[f64; 3]], tris: &[[usize; 3]], z_cut: f64) -> 
 // ---------------------------------------------------------------------------
 
 fn matches_element(row: &FactRow, m: &ElementMatcher) -> bool {
+    if let Some(ref want) = m.source {
+        if !matches_any_glob(&row.source, &want.as_slice()) {
+            return false;
+        }
+    }
     if let Some(ref want) = m.kind {
         if !matches_any_glob(&row.kind, &want.as_slice()) {
             return false;
@@ -2713,6 +2959,13 @@ fn row_quantity(r: &FactRow, field: &str) -> Option<(f64, &'static str)> {
 
 fn row_dimension(r: &FactRow, dim: &str) -> String {
     match dim {
+        "source" => {
+            if r.source.is_empty() {
+                "(none)".to_string()
+            } else {
+                r.source.clone()
+            }
+        }
         "storey" => r.storey.clone(),
         "level" => {
             if r.level.is_empty() {
@@ -3249,5 +3502,247 @@ mod tests {
             .collect();
         assert!((area_bd["1К"] - 61.2).abs() < 0.01);
         assert!((area_bd["2К"] - 57.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn ifc4_80m2_slab_plus_walls_reports_exact_80m2_gfa_and_excludes_walls() {
+        let ifc_step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+FILE_NAME('slab_and_walls.ifc','2026-01-01T00:00:00',(''),(''),'bimmux','bimmux','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0000000000000000000001',$,'TestProj',$,$,$,$,(#10),#2);
+#2=IFCUNITASSIGNMENT((#3));
+#3=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#11,$);
+#11=IFCAXIS2PLACEMENT3D(#12,$,$);
+#12=IFCCARTESIANPOINT((0.,0.,0.));
+#20=IFCBUILDINGSTOREY('0000000000000000000020',$,'Level 1',$,$,#21,$,$,.ELEMENT.,0.);
+#21=IFCLOCALPLACEMENT($,#11);
+#25=IFCDIRECTION((0.,0.,1.));
+#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,#31,10000.,8000.);
+#31=IFCAXIS2PLACEMENT2D(#32,$);
+#32=IFCCARTESIANPOINT((5000.,4000.));
+#34=IFCEXTRUDEDAREASOLID(#30,#11,#25,200.);
+#35=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#34));
+#36=IFCPRODUCTDEFINITIONSHAPE($,$,(#35));
+#40=IFCSLAB('0000000000000000000040',$,'Slab-80m2',$,'Floor 200',#21,#36,'S-1',.FLOOR.);
+#50=IFCRECTANGLEPROFILEDEF(.AREA.,$,#51,10000.,200.);
+#51=IFCAXIS2PLACEMENT2D(#52,$);
+#52=IFCCARTESIANPOINT((5000.,0.));
+#54=IFCEXTRUDEDAREASOLID(#50,#11,#25,3000.);
+#55=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#54));
+#56=IFCPRODUCTDEFINITIONSHAPE($,$,(#55));
+#60=IFCWALL('0000000000000000000060',$,'SouthWall',$,'Ext Wall 200',#21,#56,'W-1',.STANDARD.);
+#70=IFCRECTANGLEPROFILEDEF(.AREA.,$,#71,10000.,200.);
+#71=IFCAXIS2PLACEMENT2D(#72,$);
+#72=IFCCARTESIANPOINT((5000.,8000.));
+#74=IFCEXTRUDEDAREASOLID(#70,#11,#25,3000.);
+#75=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#74));
+#76=IFCPRODUCTDEFINITIONSHAPE($,$,(#75));
+#80=IFCWALL('0000000000000000000080',$,'NorthWall',$,'Ext Wall 200',#21,#76,'W-2',.STANDARD.);
+#90=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000090',$,$,$,(#40,#60,#80),#20);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+        let tmp = std::env::temp_dir().join("bimmux_metrics_ifc4_80m2.ifc");
+        fs::write(&tmp, ifc_step).unwrap();
+        let res = bimmux_import::build_ir_from_file(&bimmux_import::ImportFileOptions::for_cockpit(
+            tmp.clone(),
+            std::env::temp_dir().join("bimmux_metrics_ifc4_blobs"),
+        ))
+        .unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        let report = compute_metrics_report(
+            &res.ir_doc,
+            "iso-9836",
+            &default_international_classify_rules(),
+            &DashboardConfig::default(),
+            3000.0,
+            &HashSet::new(),
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        let by_id: HashMap<&str, &MetricResult> =
+            report.metrics.iter().map(|m| (m.id.as_str(), m)).collect();
+
+        let gfa = by_id["gfa"];
+        assert!(
+            (gfa.value.unwrap_or(-1.0) - 80.0).abs() < 0.2,
+            "Expected GFA == 80.0 m2 (walls excluded), got {:?}",
+            gfa.value
+        );
+        assert_eq!(gfa.coverage.measured, 1, "Only the 1 slab should be measured in GFA");
+        assert!(
+            by_id["facade_area"].value.unwrap_or(0.0) > 55.0,
+            "Walls should report facade elevation area (~60 m2), got {:?}",
+            by_id["facade_area"].value
+        );
+    }
+
+    #[test]
+    fn ifc4_walls_only_without_slabs_reports_unavailable_gfa_never_wall_footprint() {
+        let ifc_step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+FILE_NAME('walls_only.ifc','2026-01-01T00:00:00',(''),(''),'bimmux','bimmux','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0000000000000000000001',$,'WallsOnly',$,$,$,$,(#10),#2);
+#2=IFCUNITASSIGNMENT((#3));
+#3=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#11,$);
+#11=IFCAXIS2PLACEMENT3D(#12,$,$);
+#12=IFCCARTESIANPOINT((0.,0.,0.));
+#20=IFCBUILDINGSTOREY('0000000000000000000020',$,'Level 1',$,$,#21,$,$,.ELEMENT.,0.);
+#21=IFCLOCALPLACEMENT($,#11);
+#25=IFCDIRECTION((0.,0.,1.));
+#50=IFCRECTANGLEPROFILEDEF(.AREA.,$,#51,10000.,200.);
+#51=IFCAXIS2PLACEMENT2D(#52,$);
+#52=IFCCARTESIANPOINT((5000.,0.));
+#54=IFCEXTRUDEDAREASOLID(#50,#11,#25,3000.);
+#55=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#54));
+#56=IFCPRODUCTDEFINITIONSHAPE($,$,(#55));
+#60=IFCWALL('0000000000000000000060',$,'WallA',$,'Ext Wall 200',#21,#56,'W-1',.STANDARD.);
+#70=IFCRECTANGLEPROFILEDEF(.AREA.,$,#71,10000.,200.);
+#71=IFCAXIS2PLACEMENT2D(#72,$);
+#72=IFCCARTESIANPOINT((5000.,8000.));
+#74=IFCEXTRUDEDAREASOLID(#70,#11,#25,3000.);
+#75=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#74));
+#76=IFCPRODUCTDEFINITIONSHAPE($,$,(#75));
+#80=IFCWALL('0000000000000000000080',$,'WallB',$,'Ext Wall 200',#21,#76,'W-2',.STANDARD.);
+#90=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000090',$,$,$,(#60,#80),#20);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+        let tmp = std::env::temp_dir().join("bimmux_metrics_ifc4_walls_only.ifc");
+        fs::write(&tmp, ifc_step).unwrap();
+        let res = bimmux_import::build_ir_from_file(&bimmux_import::ImportFileOptions::for_cockpit(
+            tmp.clone(),
+            std::env::temp_dir().join("bimmux_metrics_ifc4_blobs"),
+        ))
+        .unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        let report = compute_metrics_report(
+            &res.ir_doc,
+            "iso-9836",
+            &default_international_classify_rules(),
+            &DashboardConfig::default(),
+            3000.0,
+            &HashSet::new(),
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        let by_id: HashMap<&str, &MetricResult> =
+            report.metrics.iter().map(|m| (m.id.as_str(), m)).collect();
+
+        let gfa = by_id["gfa"];
+        assert_eq!(gfa.value, None, "Walls-only IFC must NOT report GFA (got {:?})", gfa.value);
+        assert_eq!(gfa.status, "unavailable");
+    }
+
+    #[test]
+    fn scoped_metrics_prevent_ar_kr_slab_gfa_doubling_and_support_by_source() {
+        let ir = json!({
+            "schema_version": "0.2",
+            "units": "mm",
+            "source": { "id": "federated" },
+            "elements": [
+                {"sync_key":"ar::lvl/1","source_id":"ar","kind":"level","name":"Level 1","elevation":0.0},
+                {"sync_key":"kr::lvl/1","source_id":"kr","kind":"level","name":"Level 1","elevation":0.0},
+                {"sync_key":"ar::flr/1","source_id":"ar","kind":"floor","level":"Level 1","structural":true,"boundary":rect_boundary(0.0,0.0,10000.0,10000.0,0.0)},
+                {"sync_key":"kr::flr/1","source_id":"kr","kind":"floor","level":"Level 1","structural":true,"boundary":rect_boundary(0.0,0.0,10000.0,10000.0,0.0)}
+            ]
+        });
+
+        let rules = default_international_classify_rules();
+        let mut dash = DashboardConfig::default();
+        dash.metrics.insert(
+            "gfa_by_source".into(),
+            MetricSpec {
+                label: Some("GFA by Source".into()),
+                agg: Some("sum".into()),
+                of: Some("area_plan".into()),
+                filter: Some(ElementMatcher {
+                    class: Some(crate::project::StringOrList::One("gfa_slab".into())),
+                    ..Default::default()
+                }),
+                by: Some("source".into()),
+                unit: Some("m2".into()),
+                ..Default::default()
+            },
+        );
+        dash.metrics.insert(
+            "ar_only_gfa".into(),
+            MetricSpec {
+                label: Some("AR GFA".into()),
+                agg: Some("sum".into()),
+                of: Some("area_plan".into()),
+                filter: Some(ElementMatcher {
+                    source: Some(crate::project::StringOrList::One("ar".into())),
+                    class: Some(crate::project::StringOrList::One("gfa_slab".into())),
+                    ..Default::default()
+                }),
+                unit: Some("m2".into()),
+                ..Default::default()
+            },
+        );
+
+        // Unscoped ("All models"): sees both slabs (200 m2) and splits 100/100 by source, while ElementMatcher.source="ar" gets 100 m2
+        let all_rep = compute_metrics_report_scoped(
+            &ir,
+            "iso-9836",
+            &rules,
+            &dash,
+            3000.0,
+            &HashSet::new(),
+            None,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        let all_by_id: HashMap<&str, &MetricResult> =
+            all_rep.metrics.iter().map(|m| (m.id.as_str(), m)).collect();
+        assert!((all_by_id["gfa"].value.unwrap() - 200.0).abs() < 0.05);
+        assert!((all_by_id["ar_only_gfa"].value.unwrap() - 100.0).abs() < 0.05);
+        let bd: HashMap<&str, f64> = all_by_id["gfa_by_source"]
+            .breakdown
+            .iter()
+            .map(|b| (b.key.as_str(), b.value))
+            .collect();
+        assert!((bd["ar"] - 100.0).abs() < 0.05);
+        assert!((bd["kr"] - 100.0).abs() < 0.05);
+
+        // Single-source scope ("ar"): built-in GFA gives exact 100 m2 without KR slab doubling!
+        let ar_rep = compute_metrics_report_scoped(
+            &ir,
+            "iso-9836",
+            &rules,
+            &DashboardConfig::default(),
+            3000.0,
+            &HashSet::new(),
+            None,
+            false,
+            false,
+            None,
+            Some("ar"),
+        )
+        .unwrap();
+        let ar_by_id: HashMap<&str, &MetricResult> =
+            ar_rep.metrics.iter().map(|m| (m.id.as_str(), m)).collect();
+        assert!((ar_by_id["gfa"].value.unwrap() - 100.0).abs() < 0.05);
     }
 }

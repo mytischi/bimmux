@@ -1,7 +1,10 @@
 //! Live Revit target discovery, Guard controls, Pull, and 4-Gate safe Sync (Plan -> plan_ticket -> Apply).
 
 use crate::pipeline::make_cmd;
-use crate::state::{generate_token, now_secs, sha256_hex, AppState, PlanTicket, PLAN_TICKET_TTL_SECS};
+use crate::state::{
+    generate_token, now_secs, sha256_hex, AppState, PlanTicket, ProjectSourceRuntime,
+    ProjectTabRuntime, PLAN_TICKET_TTL_SECS,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::Write;
@@ -12,6 +15,8 @@ use std::sync::Arc;
 #[derive(Debug, Deserialize)]
 pub struct RevitPlanReq {
     pub project_id: String,
+    #[serde(default)]
+    pub source_id: Option<String>,
     pub target_pid: u32,
     pub expected_doc: String,
     #[serde(default)]
@@ -162,8 +167,71 @@ pub async fn run_revit_guard(state: Arc<AppState>, req: RevitGuardReq) -> Result
     Ok(res)
 }
 
-/// Gate 1-3: Require explicit target PID + expected_doc, check workshared/guard state,
-/// execute `bimmux plan`, and issue a short-lived signed `plan_ticket`.
+/// Resolve exactly ONE editable source for Revit Plan/Apply, enforcing all federation guardrails:
+/// - Multi-source projects must resolve to a single explicit/editable source (never merged IR).
+/// - Reference / `.ifc` sources are refused unless explicitly marked `sync_role == "editable"`.
+/// - `prune: true` in multi-source projects requires an explicit `source_id`.
+pub(crate) fn resolve_revit_sync_source<'a>(
+    rt: &'a ProjectTabRuntime,
+    requested_sid: Option<&str>,
+    prune: bool,
+) -> Result<&'a ProjectSourceRuntime, String> {
+    let clean_req = requested_sid.map(str::trim).filter(|s| !s.is_empty());
+    let is_multi = rt.sources.len() > 1;
+
+    if is_multi && prune && clean_req.is_none() {
+        return Err(
+            "Prune is blocked in multi-model projects unless scoped to one explicit editable source."
+                .to_string(),
+        );
+    }
+
+    let src = if let Some(sid) = clean_req {
+        rt.sources
+            .iter()
+            .find(|s| s.summary.id == sid)
+            .ok_or_else(|| format!("Source '{}' not found in project.", sid))?
+    } else if !is_multi {
+        rt.sources
+            .first()
+            .ok_or_else(|| "Project has no loaded source.".to_string())?
+    } else {
+        // Multi-source default: primary source if editable, else unique editable source, else refuse.
+        if let Some(primary) = rt
+            .sources
+            .iter()
+            .find(|s| s.summary.id == rt.summary.primary_source_id && s.summary.sync_role == "editable")
+        {
+            primary
+        } else {
+            let editables: Vec<&ProjectSourceRuntime> = rt
+                .sources
+                .iter()
+                .filter(|s| s.summary.sync_role == "editable")
+                .collect();
+            if editables.len() == 1 {
+                editables[0]
+            } else {
+                return Err(
+                    "Multi-model project requires selecting one explicit editable source before Revit sync."
+                        .to_string(),
+                );
+            }
+        }
+    };
+
+    if src.summary.sync_role != "editable" {
+        return Err(format!(
+            "Source '{}' ({}) is marked as '{}' (read-only reference) and cannot sync to Revit. Change its sync role to 'editable' in Models panel if intentional.",
+            src.summary.label, src.summary.kind, src.summary.sync_role
+        ));
+    }
+
+    Ok(src)
+}
+
+/// Gate 1-3: Require explicit target PID + expected_doc, resolve single editable source,
+/// check workshared/guard/project read_only state, execute `bimmux plan`, and issue a short-lived `plan_ticket`.
 pub async fn run_revit_plan(state: Arc<AppState>, req: RevitPlanReq) -> Result<Value, String> {
     if req.target_pid == 0 {
         return Err("Select an explicit Revit PID target before planning.".to_string());
@@ -172,16 +240,23 @@ pub async fn run_revit_plan(state: Arc<AppState>, req: RevitPlanReq) -> Result<V
         return Err("Explicit expected_doc pinning is mandatory before Plan/Apply.".to_string());
     }
 
-    let (ir_doc, root_dir) = {
+    let (ir_doc, root_dir, resolved_source_id, resolved_source_label, project_read_only, is_multi) = {
         let map = state.projects.read().await;
         let rt = map
             .get(&req.project_id)
             .ok_or_else(|| format!("Project '{}' not found", req.project_id))?;
+        let src = resolve_revit_sync_source(rt, req.source_id.as_deref(), req.prune)?;
+        let ir = src
+            .ir_doc
+            .clone()
+            .ok_or_else(|| format!("Source '{}' IR not loaded yet", src.summary.label))?;
         (
-            rt.ir_doc
-                .clone()
-                .ok_or_else(|| "Project IR not loaded yet".to_string())?,
+            ir,
             PathBuf::from(&rt.summary.root_dir),
+            src.summary.id.clone(),
+            src.summary.label.clone(),
+            rt.summary.target_mode.eq_ignore_ascii_case("read_only"),
+            rt.sources.len() > 1,
         )
     };
 
@@ -262,6 +337,8 @@ pub async fn run_revit_plan(state: Arc<AppState>, req: RevitPlanReq) -> Result<V
     let ticket = PlanTicket {
         ticket: ticket_id.clone(),
         project_id: req.project_id.clone(),
+        source_id: resolved_source_id.clone(),
+        multi_source: is_multi,
         ir_sha256: ir_sha,
         target_pid: req.target_pid,
         expected_doc: req.expected_doc.clone(),
@@ -282,7 +359,10 @@ pub async fn run_revit_plan(state: Arc<AppState>, req: RevitPlanReq) -> Result<V
         .push_activity(
             "info",
             Some(&req.project_id),
-            format!("Revit plan ready for '{}' (pid:{})", req.expected_doc, req.target_pid),
+            format!(
+                "Revit plan ready for '{}' [{}] (pid:{})",
+                req.expected_doc, resolved_source_label, req.target_pid
+            ),
         )
         .await;
 
@@ -290,15 +370,18 @@ pub async fn run_revit_plan(state: Arc<AppState>, req: RevitPlanReq) -> Result<V
         "ok": true,
         "plan": plan_json,
         "plan_ticket": ticket_id,
+        "source_id": resolved_source_id,
+        "source_label": resolved_source_label,
         "expires_in_s": PLAN_TICKET_TTL_SECS,
         "delete_count": delete_count,
-        "requires_delete_confirm": req.prune && delete_count > 0,
-        "workshared_or_guarded": is_guarded_or_workshared,
+        "requires_delete_confirm": req.prune && (delete_count > 0 || is_multi),
+        "workshared_or_guarded": is_guarded_or_workshared || project_read_only,
+        "project_read_only": project_read_only,
     }))
 }
 
-/// Gate 4: Validate short-lived `plan_ticket`, verify IR hash hasn't drifted since Plan,
-/// verify explicit delete confirmation if `--prune`, and run `bimmux apply`.
+/// Gate 4: Validate short-lived `plan_ticket`, enforce `target.mode != read_only`, verify exact
+/// `source_id` & single-source IR hash haven't drifted since Plan, verify delete confirm, and apply.
 pub async fn run_revit_apply(state: Arc<AppState>, req: RevitApplyReq) -> Result<Value, String> {
     let ticket = {
         let mut store = state.plan_tickets.lock().await;
@@ -310,7 +393,7 @@ pub async fn run_revit_apply(state: Arc<AppState>, req: RevitApplyReq) -> Result
     if now_secs().saturating_sub(ticket.created_at_secs) > PLAN_TICKET_TTL_SECS {
         return Err("plan_ticket expired (>120s). Run a fresh Plan before Apply.".to_string());
     }
-    if ticket.prune && ticket.delete_count > 0 && !req.confirm_deletes {
+    if ticket.prune && (ticket.delete_count > 0 || ticket.multi_source) && !req.confirm_deletes {
         return Err(format!(
             "Explicit delete confirmation required to prune {} tracked element(s).",
             ticket.delete_count
@@ -322,10 +405,32 @@ pub async fn run_revit_apply(state: Arc<AppState>, req: RevitApplyReq) -> Result
         let rt = map
             .get(&ticket.project_id)
             .ok_or_else(|| "Project no longer open".to_string())?;
+        if rt.summary.target_mode.eq_ignore_ascii_case("read_only") {
+            return Err(
+                "Project .bimmux/project.yaml sets target.mode = read_only. Revit Apply is blocked."
+                    .to_string(),
+            );
+        }
+        let src = rt
+            .sources
+            .iter()
+            .find(|s| s.summary.id == ticket.source_id)
+            .ok_or_else(|| {
+                format!(
+                    "Planned source '{}' is no longer in this project. Run a fresh Plan.",
+                    ticket.source_id
+                )
+            })?;
+        if src.summary.sync_role != "editable" {
+            return Err(format!(
+                "Source '{}' is now marked '{}' (read-only). Revit Apply is blocked.",
+                src.summary.label, src.summary.sync_role
+            ));
+        }
         (
-            rt.ir_doc
+            src.ir_doc
                 .clone()
-                .ok_or_else(|| "Project IR missing".to_string())?,
+                .ok_or_else(|| "Planned source IR missing".to_string())?,
             PathBuf::from(&rt.summary.root_dir),
         )
     };
@@ -469,4 +574,230 @@ pub async fn run_revit_capture(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{ProjectSourceSummary, ProjectTabSummary};
+
+    fn make_source(id: &str, kind: &str, role: &str, ir: Value) -> ProjectSourceRuntime {
+        ProjectSourceRuntime {
+            summary: ProjectSourceSummary {
+                id: id.to_string(),
+                label: id.to_uppercase(),
+                path: format!("{}.{}", id, kind),
+                kind: kind.to_string(),
+                discipline: "arch".to_string(),
+                sync_role: role.to_string(),
+                order: 0,
+                watching: false,
+                offset_mm: [0.0, 0.0, 0.0],
+                rotation_deg: 0.0,
+                revision: 1,
+                geom_etag: "g".to_string(),
+                meta_etag: "m".to_string(),
+                loading: false,
+                stale: false,
+                last_error: None,
+                elements_count: 1,
+                bbox_min_m: None,
+                bbox_max_m: None,
+                has_bpv1: false,
+            },
+            ir_doc: Some(ir),
+            bpv1_bytes: None,
+            bpv1_origin_m: None,
+            bpv1_offset_mm: [0.0, 0.0, 0.0],
+            bpv1_rotation_deg: 0.0,
+            bpv1_key_prefix: None,
+            bpv1_geom_etag: String::new(),
+            scene_json: None,
+            scene_meta_etag: String::new(),
+            scene_offset_mm: [0.0, 0.0, 0.0],
+            scene_rotation_deg: 0.0,
+            scene_key_prefix: None,
+            scene_label: String::new(),
+            scene_discipline: String::new(),
+            skipped_without_geometry: 0,
+            run_argv: Vec::new(),
+        }
+    }
+
+    fn make_runtime(target_mode: &str, sources: Vec<ProjectSourceRuntime>) -> ProjectTabRuntime {
+        let primary = sources.first().map(|s| s.summary.id.clone()).unwrap_or_default();
+        let summary = ProjectTabSummary {
+            id: "p-test".to_string(),
+            name: "Test".to_string(),
+            root_dir: ".".to_string(),
+            source_path: "ar.ir.json".to_string(),
+            source_kind: "ir".to_string(),
+            sources: sources.iter().map(|s| s.summary.clone()).collect(),
+            primary_source_id: primary,
+            coord_warning: None,
+            target_mode: target_mode.to_string(),
+            metrics_source_id: None,
+            has_project_yaml: true,
+            preset: "iso-9836".to_string(),
+            story_height_mm: 3000.0,
+            watching: false,
+            revision: 1,
+            geom_etag: "g".to_string(),
+            meta_etag: "m".to_string(),
+            loading: false,
+            last_error: None,
+            metrics_error: None,
+            git_branch: None,
+            compare_project_id: None,
+            baseline_path: None,
+            target_revit_pid: None,
+            target_doc: None,
+            has_untrusted_scripts: false,
+            elements_count: sources.len(),
+            clashes_total: 0,
+            clashes_errors: 0,
+            issues_open: 0,
+            updated_at_ms: 0,
+            scene_ready: true,
+            scene_revision: 1,
+        };
+        ProjectTabRuntime {
+            summary,
+            sources,
+            project_origin_m: [0.0, 0.0, 0.0],
+            ir_doc: None,
+            baseline_ir_doc: None,
+            scene_json: None,
+            bpv1_bytes: None,
+            metrics_report: None,
+            clash_report: None,
+            map_check_report: None,
+            dashboard_yaml: Value::Null,
+            controls_schema: None,
+            history: Default::default(),
+            untrusted_scripts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn revit_guardrails_block_reference_ifc_and_unscoped_multi_prune() {
+        let ar = make_source("ar", "ir", "editable", json!({"elements":[{"sync_key":"w1"}]}));
+        let mep_ifc = make_source("mep", "ifc", "reference", json!({"elements":[{"sync_key":"p1"}]}));
+        let rt = make_runtime("writable", vec![ar, mep_ifc]);
+
+        // Reference IFC source is blocked even if explicitly requested
+        let err_ref = resolve_revit_sync_source(&rt, Some("mep"), false).unwrap_err();
+        assert!(err_ref.contains("reference"), "got: {}", err_ref);
+
+        // Unscoped prune in multi-source project is blocked
+        let err_prune = resolve_revit_sync_source(&rt, None, true).unwrap_err();
+        assert!(err_prune.contains("Prune is blocked"), "got: {}", err_prune);
+
+        // Explicit editable source resolves cleanly (even with prune=true; apply still requires confirm_deletes)
+        let ok_src = resolve_revit_sync_source(&rt, Some("ar"), true).unwrap();
+        assert_eq!(ok_src.summary.id, "ar");
+    }
+
+    #[tokio::test]
+    async fn revit_apply_enforces_project_read_only_and_source_id_ir_hash_binding() {
+        let ir_ar = json!({"schema_version":"0.2","units":"mm","elements":[{"sync_key":"w1"}]});
+        let ir_kr = json!({"schema_version":"0.2","units":"mm","elements":[{"sync_key":"c1"}]});
+        let sha_ar = sha256_hex(&serde_json::to_vec(&ir_ar).unwrap());
+
+        // 1. target.mode == "read_only" blocks Apply!
+        let state = AppState::new("t".to_string(), None);
+        let rt_ro = make_runtime(
+            "read_only",
+            vec![make_source("ar", "ir", "editable", ir_ar.clone())],
+        );
+        state.projects.write().await.insert("p-test".to_string(), rt_ro);
+        state.plan_tickets.lock().await.insert(
+            "tk-ro".to_string(),
+            PlanTicket {
+                ticket: "tk-ro".to_string(),
+                project_id: "p-test".to_string(),
+                source_id: "ar".to_string(),
+                multi_source: false,
+                ir_sha256: sha_ar.clone(),
+                target_pid: 1234,
+                expected_doc: "Model.rvt".to_string(),
+                prune: false,
+                fallback_types: true,
+                delete_count: 0,
+                created_at_secs: now_secs(),
+            },
+        );
+        let err_ro = run_revit_apply(
+            state.clone(),
+            RevitApplyReq {
+                ticket: "tk-ro".to_string(),
+                confirm_deletes: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err_ro.contains("read_only"), "got: {}", err_ro);
+
+        // 2. IR drift on planned source_id blocks Apply!
+        {
+            let mut map = state.projects.write().await;
+            let rt = map.get_mut("p-test").unwrap();
+            rt.summary.target_mode = "writable".to_string();
+            rt.sources[0].ir_doc = Some(ir_kr);
+        }
+        state.plan_tickets.lock().await.insert(
+            "tk-drift".to_string(),
+            PlanTicket {
+                ticket: "tk-drift".to_string(),
+                project_id: "p-test".to_string(),
+                source_id: "ar".to_string(),
+                multi_source: false,
+                ir_sha256: sha_ar,
+                target_pid: 1234,
+                expected_doc: "Model.rvt".to_string(),
+                prune: false,
+                fallback_types: true,
+                delete_count: 0,
+                created_at_secs: now_secs(),
+            },
+        );
+        let err_drift = run_revit_apply(
+            state.clone(),
+            RevitApplyReq {
+                ticket: "tk-drift".to_string(),
+                confirm_deletes: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err_drift.contains("IR changed"), "got: {}", err_drift);
+
+        // 3. Multi-source prune requires explicit confirm_deletes!
+        state.plan_tickets.lock().await.insert(
+            "tk-prune".to_string(),
+            PlanTicket {
+                ticket: "tk-prune".to_string(),
+                project_id: "p-test".to_string(),
+                source_id: "ar".to_string(),
+                multi_source: true,
+                ir_sha256: "any".to_string(),
+                target_pid: 1234,
+                expected_doc: "Model.rvt".to_string(),
+                prune: true,
+                fallback_types: true,
+                delete_count: 0,
+                created_at_secs: now_secs(),
+            },
+        );
+        let err_confirm = run_revit_apply(
+            state.clone(),
+            RevitApplyReq {
+                ticket: "tk-prune".to_string(),
+                confirm_deletes: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err_confirm.contains("confirmation required"), "got: {}", err_confirm);
+    }
 }

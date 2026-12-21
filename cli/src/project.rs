@@ -122,6 +122,14 @@ pub fn run_project(args: &ProjectArgs, json_mode: bool) -> Result<u8, CliError> 
                     "read".to_string(),
                     src_file.clone(),
                 ],
+                "ifc" => vec![
+                    "bimmux".to_string(),
+                    "import".to_string(),
+                    "read".to_string(),
+                    src_file.clone(),
+                    "--include-levels".to_string(),
+                    "--psets-to-params".to_string(),
+                ],
                 _ => Vec::new(),
             };
 
@@ -133,6 +141,7 @@ pub fn run_project(args: &ProjectArgs, json_mode: bool) -> Result<u8, CliError> 
                     watch: vec![src_file],
                     run: run_argv,
                     format: None,
+                    ..Default::default()
                 },
             );
 

@@ -8,15 +8,26 @@ import {
   useState,
   type CSSProperties,
 } from "react";
+import {
+  Eye,
+  EyeOff,
+  Focus,
+  MessageSquarePlus,
+  RotateCcw,
+  Scissors,
+  X,
+} from "lucide-react";
 import type { CockpitClient } from "../api";
 import { toViewerClashes } from "../checks";
 import { useI18n } from "../i18n";
 import type {
   CameraStateZup,
   LensRule,
+  LoadingProgress,
   MultiSelectKey,
   ProjectTabSummary,
   SceneElement,
+  SceneLevel,
   SunState,
   ViewStateZup,
   ViewportDisplayState,
@@ -33,6 +44,10 @@ export interface ViewportHostHandle {
   hideKeys: (keys: string[], opts?: { toggle?: boolean }) => void;
   isolateKeys: (keys: string[] | null, opts?: KeyOptions) => void;
   highlightKeys: (keys: string[], opts?: KeyOptions) => void;
+  setSourceVisibility: (sourceId: string, visible: boolean) => void;
+  setSourceGhost: (sourceId: string, ghost: boolean) => void;
+  isolateSource: (sourceId: string | null) => void;
+  focusSource: (sourceId: string) => void;
   /** Select one element and fly the camera to it. */
   focusElement: (syncKey: string, isolate?: boolean) => void;
   setCameraState: (state: CameraStateZup, animate?: boolean) => void;
@@ -47,11 +62,27 @@ export interface ViewportHostHandle {
   setXRay: (enabled: boolean) => void;
   setConnectors: (enabled: boolean) => void;
   setSectionBox: (opts: { enabled?: boolean; action?: "reset" | "fitSelection" }) => void;
+  setSectionBoxState: (sectionBox: unknown) => void;
+  setSectionPlane: (opts: {
+    enabled?: boolean;
+    mode?: "box" | "plane";
+    axis?: "x" | "y" | "z";
+    position?: number;
+    flipped?: boolean;
+  }) => void;
+  fitSectionToSelection: () => void;
+  clearSelection: () => void;
+  deselectKey: (syncKey: string) => void;
+  setSelection: (syncKeys: string[]) => void;
+  sendShortcut: (key: string, shiftKey?: boolean) => void;
   setMeasureMode: (enabled: boolean) => void;
   clearMeasurements: () => void;
   unhideAll: () => void;
   exportPng: () => void;
+  switchEngine: () => void;
   requestCameraState: () => Promise<CameraStateZup | null>;
+  requestViewState: () => Promise<ViewStateZup | null>;
+  setViewState: (state: ViewStateZup, animate?: boolean) => void;
 }
 
 /** Presentation settings persisted across sessions by the Cockpit. */
@@ -63,9 +94,11 @@ export interface ViewportLook {
 interface Props {
   client: CockpitClient;
   activeProject: ProjectTabSummary | null;
+  loadingProgress?: LoadingProgress | null;
   theme: "dark" | "light";
   initialLook: ViewportLook;
   multiSelectKey: MultiSelectKey;
+  hoverTooltip: boolean;
   /** Clash report of the active project, or null while it is loading or has never been run. */
   clashReport: Record<string, unknown> | null;
   selectedKeys: string[];
@@ -79,11 +112,15 @@ interface Props {
   onDisplayStateChange: (state: ViewportDisplayState) => void;
   onHideSelection: () => void;
   onIsolateSelection: () => void;
-  onClearIsolation: () => void;
+  onFitSectionToSelection: () => void;
+  onClearSelection: () => void;
+  onClearHostFocus: () => void;
   onUnhideAll: () => void;
   onCreateTicketFromSelection: () => void;
-  onSceneLoaded: (projectId: string, elements: SceneElement[]) => void;
+  onSceneLoaded: (projectId: string, elements: SceneElement[], levels: SceneLevel[]) => void;
   onSearchShortcut: () => void;
+  onCommandPaletteShortcut?: () => void;
+  onOpenProperties?: () => void;
   onEngineChange?: (engine: string) => void;
 }
 
@@ -97,8 +134,15 @@ function isSceneReady(p: ProjectTabSummary): boolean {
   return !p.loading && p.revision > 0;
 }
 
-const sceneKey = (p: ProjectTabSummary) =>
-  `${p.id}:${p.scene_revision ?? p.revision}:${p.geom_etag}:${p.meta_etag}`;
+const sceneKey = (p: ProjectTabSummary) => {
+  const srcSig = (p.sources || [])
+    .map(
+      (s) =>
+        `${s.id}@${s.revision}:${s.geom_etag}:${s.offset_mm.join(",")}:${s.rotation_deg}`
+    )
+    .join("|");
+  return `${p.id}:${p.scene_revision ?? p.revision}:${p.geom_etag}:${p.meta_etag}:${srcSig}`;
+};
 
 /**
  * Single persistent shared WebGPU/WebGL2 `bimmux-view` stage across ALL project tabs.
@@ -108,9 +152,11 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
   {
     client,
     activeProject,
+    loadingProgress = null,
     theme,
     initialLook,
     multiSelectKey,
+    hoverTooltip,
     clashReport,
     selectedKeys,
     isolatedCount,
@@ -123,20 +169,25 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     onDisplayStateChange,
     onHideSelection,
     onIsolateSelection,
-    onClearIsolation,
+    onFitSectionToSelection,
+    onClearSelection,
+    onClearHostFocus,
     onUnhideAll,
     onCreateTicketFromSelection,
     onSceneLoaded,
     onSearchShortcut,
+    onCommandPaletteShortcut,
+    onOpenProperties,
     onEngineChange,
   },
   ref
 ) {
-  const { t, lang } = useI18n();
+  const { t, tn, lang } = useI18n();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const chipsRef = useRef<HTMLDivElement | null>(null);
   const initialThemeRef = useRef(theme);
+  const initialLangRef = useRef(lang);
   const initialLookRef = useRef(initialLook);
   const appliedLookRef = useRef(false);
   const [iframeReady, setIframeReady] = useState(false);
@@ -148,7 +199,7 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
   const [drawer, setDrawer] = useState({
     open: false,
     width: 268,
-    collapsedWidth: 118,
+    collapsedWidth: 44,
     pillsBottom: 0,
     pillsLeft: 0,
     pillsRight: 0,
@@ -221,6 +272,18 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     highlightKeys(keys, opts = {}) {
       postKeys("bimmux:highlightKeys", keys, opts);
     },
+    setSourceVisibility(sourceId, visible) {
+      postToViewer({ type: "bimmux:setSourceVisibility", sourceId, visible });
+    },
+    setSourceGhost(sourceId, ghost) {
+      postToViewer({ type: "bimmux:setSourceGhost", sourceId, ghost });
+    },
+    isolateSource(sourceId) {
+      postToViewer({ type: "bimmux:isolateSource", sourceId });
+    },
+    focusSource(sourceId) {
+      postToViewer({ type: "bimmux:focusSource", sourceId });
+    },
     focusElement(syncKey, isolate = false) {
       postToViewer({ type: "bimmux:focusElement", syncKey, isolate });
     },
@@ -260,6 +323,27 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     setSectionBox(opts) {
       postToViewer({ type: "bimmux:setSectionBox", ...opts });
     },
+    setSectionBoxState(sectionBox) {
+      postToViewer({ type: "bimmux:setSectionBoxState", sectionBox });
+    },
+    setSectionPlane(opts) {
+      postToViewer({ type: "bimmux:setSectionPlane", ...opts });
+    },
+    fitSectionToSelection() {
+      postToViewer({ type: "bimmux:setSectionBox", action: "fitSelection" });
+    },
+    clearSelection() {
+      postToViewer({ type: "bimmux:clearSelection" });
+    },
+    deselectKey(syncKey) {
+      postToViewer({ type: "bimmux:deselectKey", syncKey });
+    },
+    setSelection(syncKeys) {
+      postToViewer({ type: "bimmux:setSelection", syncKeys });
+    },
+    sendShortcut(key, shiftKey = false) {
+      postToViewer({ type: "bimmux:shortcut", key, shiftKey: Boolean(shiftKey) });
+    },
     setMeasureMode(enabled) {
       postToViewer({ type: "bimmux:setMeasureMode", enabled });
     },
@@ -272,8 +356,15 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     exportPng() {
       postToViewer({ type: "bimmux:exportPng" });
     },
+    switchEngine() {
+      postToViewer({ type: "bimmux:switchEngine" });
+    },
     async requestCameraState() {
       return (await requestViewState())?.camera ?? null;
+    },
+    requestViewState,
+    setViewState(state, animate = true) {
+      postToViewer({ type: "bimmux:setViewState", state, animate });
     },
   }));
 
@@ -319,6 +410,15 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
         case "bimmux:searchShortcut":
           onSearchShortcut();
           break;
+        case "bimmux:commandPaletteShortcut":
+          onCommandPaletteShortcut?.();
+          break;
+        case "bimmux:openProperties":
+          onOpenProperties?.();
+          break;
+        case "bimmux:clearHostFocus":
+          onClearHostFocus();
+          break;
       }
     };
     window.addEventListener("message", onMsg);
@@ -328,6 +428,9 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     onSelectionChanged,
     onDisplayStateChange,
     onSearchShortcut,
+    onCommandPaletteShortcut,
+    onOpenProperties,
+    onClearHostFocus,
     onEngineChange,
   ]);
 
@@ -348,8 +451,8 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
 
   useEffect(() => {
     if (!iframeReady) return;
-    postToViewer({ type: "bimmux:setPreferences", multiSelectKey });
-  }, [multiSelectKey, iframeReady]);
+    postToViewer({ type: "bimmux:setPreferences", multiSelectKey, hoverTooltip, lang });
+  }, [multiSelectKey, hoverTooltip, lang, iframeReady]);
 
   useEffect(() => {
     if (!iframeReady) return;
@@ -392,35 +495,53 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
           if (saved) tabViewStatesRef.current.set(outgoingId, saved);
           if (cancelled) return;
         }
-        const { scene, bpvBuffer } = await client.fetchSceneAndBpv(
+        const { scene, bpvBuffer, bpvBuffers } = await client.fetchSceneAndBpv(
           project.id,
-          project.loading ? "" : key
+          project.loading ? "" : key,
+          project.sources
         );
         if (cancelled) return;
 
         const incoming = isTabSwitch ? tabViewStatesRef.current.get(project.id) : undefined;
         const qs = client.boot.token ? `?token=${encodeURIComponent(client.boot.token)}` : "";
-        // Clone ArrayBuffer before transfer so our CPU LRU cache retains its own copy!
-        const transferBuf = bpvBuffer ? bpvBuffer.slice(0) : null;
+        // Clone ArrayBuffers before transfer so our CPU LRU cache retains its own copies!
+        const clonedBuffers = bpvBuffers.map((b) => ({
+          sourceId: b.sourceId,
+          bpvBuffer: b.bpvBuffer.slice(0),
+        }));
+        const transferBuf =
+          clonedBuffers.length === 0 && bpvBuffer ? bpvBuffer.slice(0) : null;
+        const transferables: Transferable[] =
+          clonedBuffers.length > 0
+            ? clonedBuffers.map((b) => b.bpvBuffer)
+            : transferBuf
+            ? [transferBuf]
+            : [];
         postToViewer(
           {
             type: "bimmux:loadScene",
             payload: scene,
             binApiUrl: `/api/projects/${encodeURIComponent(project.id)}/scene.bin${qs}`,
             bpvBuffer: transferBuf,
+            bpvBuffers: clonedBuffers.length > 0 ? clonedBuffers : null,
+            primarySourceId: project.primary_source_id || "",
             preserveCamera: !isTabSwitch || Boolean(incoming?.camera),
             resetIsolation: isTabSwitch,
             // A reload of the same file keeps the user's cut; another tab never inherits it.
             resetSectionBox: isTabSwitch && !incoming?.sectionBox,
             viewState: incoming,
           },
-          transferBuf ? [transferBuf] : undefined
+          transferables.length > 0 ? transferables : undefined
         );
         shownIdRef.current = project.id;
         shownKeyRef.current = key;
         setShownId(project.id);
         setSwapping(false);
-        onSceneLoaded(project.id, scene.elements as SceneElement[]);
+        onSceneLoaded(
+          project.id,
+          scene.elements as SceneElement[],
+          Array.isArray(scene.levels) ? (scene.levels as SceneLevel[]) : []
+        );
         // The scene JSON predates any clash run, so bring the 3D marks up to the Checks tab.
         const clashes = toViewerClashes(clashReportRef.current);
         if (clashes) postToViewer({ type: "bimmux:patchMeta", ...clashes });
@@ -453,6 +574,8 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     activeProject?.scene_revision,
     activeProject?.geom_etag,
     activeProject?.meta_etag,
+    activeProject?.sources,
+    activeProject?.primary_source_id,
     activeProject?.loading,
     activeProject?.updated_at_ms,
     client,
@@ -479,7 +602,7 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
   }, []);
 
   const qs = client.boot.token ? `&token=${encodeURIComponent(client.boot.token)}` : "";
-  const iframeSrc = `${client.boot.httpBase}/viewer?embedded=1&theme=${initialThemeRef.current}${qs}`;
+  const iframeSrc = `${client.boot.httpBase}/viewer?embedded=1&theme=${initialThemeRef.current}&lang=${initialLangRef.current}${qs}`;
 
   // Until the active project's model is on screen, cover whatever the last tab left there
   const covered = activeProject !== null && shownId !== activeProject.id;
@@ -487,6 +610,15 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
   const broken =
     failed ||
     (activeProject !== null && !ready && !activeProject.loading && Boolean(activeProject.last_error));
+
+  const stageText = (() => {
+    const st = loadingProgress?.stage;
+    if (st === "reading") return t("view.stage.reading");
+    if (st === "geometry") return t("view.stage.geometry");
+    if (st === "metrics") return t("view.stage.metrics");
+    return t("view.loading");
+  })();
+  const loadingText = loadingProgress?.detail ? `${stageText} (${loadingProgress.detail})` : stageText;
 
   const showingCount = isolatedCount > 0 ? isolatedCount : viewerIsolated ? viewerIsolatedCount : 0;
   const showIsolatedChip = showingCount > 0 || viewerIsolated;
@@ -525,10 +657,10 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
   const chipsLeft = drawer.open ? drawer.width + 12 : drawer.collapsedWidth + 10;
   const availTopWidth = stageWidth > 0 ? stageWidth - chipsLeft - 112 : 999;
   const dockChipsBottom = availTopWidth < 156;
+  const showVisibilityPill = showIsolatedChip || hiddenCount > 0;
   const fallbackWidth =
-    (showIsolatedChip ? 140 : 0) +
-    (hiddenCount > 0 ? 156 : 0) +
-    (selectedKeys.length > 0 ? 340 : 0);
+    (showVisibilityPill ? 104 : 0) +
+    (selectedKeys.length > 0 ? 186 : 0);
   const measuredSpan = Math.min(availTopWidth, chipsNaturalWidth > 0 ? chipsNaturalWidth : fallbackWidth);
   const pillsOverlapTop =
     !dockChipsBottom &&
@@ -614,16 +746,16 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
               </button>
             </>
           ) : (
-            <div className="cover-state">{t("view.loading")}</div>
+            <div className="cover-state">{loadingText}</div>
           )}
         </div>
-      ) : swapping ? (
+      ) : swapping || (activeProject?.loading && !covered) ? (
         <div className="viewport-veil" role="status">
-          {t("view.loading")}
+          {loadingText}
         </div>
       ) : null}
 
-      {/* The viewer owns its camera controls (ViewCube, dock). Only transient context lives here. */}
+      {/* The viewer owns its camera controls (ViewCube, dock). At most two compact icon pills live here. */}
       {showChips ? (
         <div
           ref={chipsRef}
@@ -638,64 +770,95 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
                 } as CSSProperties)
           }
         >
-          {showIsolatedChip ? (
-            <div className="ctx-chip" data-chip="isolated">
-              <span>
-                {t("view.showing")} <span className="num">{showingCount}</span>
-              </span>
-              <button type="button" onClick={onClearIsolation} title={t("view.resetHint")}>
-                {t("common.reset")}
-              </button>
-            </div>
-          ) : null}
-          {hiddenCount > 0 ? (
-            <div className="ctx-chip" data-chip="hidden">
-              <span>
-                {t("view.hidden")} <span className="num">{hiddenCount}</span>
-              </span>
-              <button type="button" onClick={onUnhideAll} title={t("view.unhideAllHint")}>
-                {t("view.unhideAll")}
+          {showVisibilityPill ? (
+            <div className="ctx-chip ctx-group ctx-icon-pill" data-chip="visibility">
+              {showIsolatedChip ? (
+                <span
+                  className="ctx-stat num"
+                  title={t("view.showingTip", { elements: tn("element", showingCount) })}
+                >
+                  <Focus size={13} />
+                  <span>{showingCount}</span>
+                </span>
+              ) : null}
+              {hiddenCount > 0 ? (
+                <span
+                  className="ctx-stat num"
+                  title={t("view.hiddenTip", { elements: tn("hiddenElement", hiddenCount) })}
+                >
+                  <EyeOff size={13} />
+                  <span>{hiddenCount}</span>
+                </span>
+              ) : null}
+              <span className="ctx-sep" aria-hidden="true" />
+              <button
+                type="button"
+                className="ctx-icon-btn"
+                onClick={onUnhideAll}
+                title={t("view.unhideAllHint")}
+                aria-label={t("view.unhideAll")}
+              >
+                <RotateCcw size={13} />
               </button>
             </div>
           ) : null}
           {selectedKeys.length > 0 ? (
-            <div className="ctx-chip ctx-group" data-chip="selection">
-              <span className="ctx-count">
-                {t("view.selected")} <span className="num">{selectedKeys.length}</span>
+            <div className="ctx-chip ctx-group ctx-icon-pill" data-chip="selection">
+              <span
+                className="ctx-count num"
+                title={t("view.selectedTip", { elements: tn("element", selectedKeys.length) })}
+              >
+                {selectedKeys.length}
               </span>
               <span className="ctx-sep" aria-hidden="true" />
               <button
                 type="button"
-                className={allSelectedHidden ? "active" : undefined}
+                className={`ctx-icon-btn ${allSelectedHidden ? "active" : ""}`}
                 aria-pressed={allSelectedHidden}
                 onClick={onHideSelection}
                 title={allSelectedHidden ? t("view.unhideHint") : t("view.hideHint")}
+                aria-label={allSelectedHidden ? t("view.unhide") : t("view.hide")}
               >
-                {allSelectedHidden ? t("view.unhide") : t("view.hide")}
+                {allSelectedHidden ? <Eye size={13} /> : <EyeOff size={13} />}
               </button>
               <button
                 type="button"
-                className={selectionIsolated ? "active" : undefined}
+                className={`ctx-icon-btn ${selectionIsolated ? "active" : ""}`}
                 aria-pressed={selectionIsolated}
                 onClick={onIsolateSelection}
                 title={selectionIsolated ? t("view.stopIsolateHint") : t("view.isolateHint")}
+                aria-label={t("view.isolate")}
               >
-                {t("view.isolate")}
+                <Focus size={13} />
+              </button>
+              <button
+                type="button"
+                className="ctx-icon-btn"
+                onClick={onFitSectionToSelection}
+                title={t("view.fitSectionHint")}
+                aria-label={t("view.fitSection")}
+              >
+                <Scissors size={13} />
+              </button>
+              <button
+                type="button"
+                className="ctx-icon-btn"
+                onClick={onCreateTicketFromSelection}
+                title={t("view.ticketHint")}
+                aria-label={t("view.ticket")}
+              >
+                <MessageSquarePlus size={13} />
+              </button>
+              <button
+                type="button"
+                className="ctx-icon-btn"
+                onClick={onClearSelection}
+                title={t("view.clearSelectionHint")}
+                aria-label={t("view.clearSelection")}
+              >
+                <X size={13} />
               </button>
             </div>
-          ) : null}
-          {selectedKeys.length > 0 ? (
-            <button
-              type="button"
-              className="ctx-chip ctx-action"
-              data-chip="ticket"
-              onClick={onCreateTicketFromSelection}
-              title={t("view.ticketHint")}
-            >
-              <span>
-                {t("view.ticket")} (<span className="num">{selectedKeys.length}</span>)
-              </span>
-            </button>
           ) : null}
         </div>
       ) : null}

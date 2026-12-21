@@ -61,6 +61,7 @@ pub fn run_pack_scene(args: &PackSceneArgs, json_mode: bool) -> Result<u8, CliEr
                 title: args.title.clone(),
                 default_mode: (mode_norm != "auto").then_some(mode_norm),
                 include_meshes: true,
+                ..Default::default()
             },
         );
         let serialized = serde_json::to_string(&scene).unwrap_or_else(|_| "{}".to_string());
@@ -84,6 +85,7 @@ pub fn run_pack_scene(args: &PackSceneArgs, json_mode: bool) -> Result<u8, CliEr
         crease_deg: args.crease_deg,
         no_rebase: args.no_rebase,
         force_rebase: args.force_rebase,
+        ..Default::default()
     };
     let (bytes, stats) = pack_ir_to_bpv1(&doc, &opts)?;
 

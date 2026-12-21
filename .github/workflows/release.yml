@@ -79,7 +79,7 @@ jobs:
           python tests/validate_schema.py
 
       - name: Build Rust Core CLI & native plugins (release)
-        run: cargo build --release -p bimmux -p bimmux-bimcraft -p bimmux-import
+        run: cargo build --release -p bimmux -p bimmux-bimcraft -p bimmux-import-cli
 
       - name: Build WebGPU viewer bundle (ui/webgpu)
         working-directory: ui/webgpu
@@ -181,7 +181,7 @@ jobs:
               "bimmux update",
               '```',
               "",
-              'Unix-modular zero-Python core release: unified root Cargo workspace with 7 shared pure-Rust crates (`bimmux-ir`, `bimmux-rpc`, `bimmux-workspace`, `bimmux-geom`, `bimmux-clash`, `bimmux-viewer`, `bimmux-audit`), slim synchronous `bimmux.exe` (no `tokio`/`axum` in core CLI) with `bimmux render` (headless PNG), `bimmux cockpit` (CLI handoff into running desktop Cockpit), `bimmux pack-scene --scene-json`, native Rust `bimmux mcp` and `bimmux audit`, single interactive 3D UI in **`bimmux-cockpit`** (`--open` handoff + `--headless --lan` server + zero-CDN local WebGPU/Three.js stage), plus git-style external native plugins **`bimmux-bimcraft`** (`.bimc` ↔ IR v0.3) and **`bimmux-import`** (OBJ/STL/GLB/glTF + pure-Rust IFC2x3/IFC4/IFC4X3 via `ifc-lite`). Optional heavy and regional Python plugins (`struct`, `insolation`, `report`, `inspect`, `agr`) live opt-in under `extras/`.'
+              'Unix-modular zero-Python core release: unified root Cargo workspace with 8 shared pure-Rust crates (`bimmux-ir`, `bimmux-rpc`, `bimmux-workspace`, `bimmux-geom`, `bimmux-clash`, `bimmux-viewer`, `bimmux-audit`, `bimmux-import`), slim synchronous `bimmux.exe` (no `tokio`/`axum` in core CLI) with `bimmux render` (headless PNG), `bimmux cockpit` (CLI handoff into running desktop Cockpit), `bimmux pack-scene --scene-json`, native Rust `bimmux mcp` and `bimmux audit`, unified **`bimmux-cockpit`** (`--open` handoff + `--headless --lan` server + zero-CDN WebGPU/Three.js stage + native in-process IFC & multi-file federation), plus git-style external native plugins **`bimmux-bimcraft`** (`.bimc` ↔ IR v0.3) and **`bimmux-import`** (OBJ/STL/GLB/glTF + pure-Rust IFC2x3/IFC4/IFC4X3 via `ifc-lite`). Optional heavy and regional Python plugins (`struct`, `insolation`, `report`, `inspect`, `agr`) live opt-in under `extras/`.'
             )
             $notesText = $notesLines -join "`n"
             gh release create $tag @assets --title "bimmux $tag" --notes $notesText --generate-notes
