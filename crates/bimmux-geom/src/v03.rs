@@ -1,0 +1,1696 @@
+//! Scene/BIM IR v0.3 geometry compiler for `bimmux pack-scene` (BPV1 / WebGPU).
+//!
+//! Evaluates decoupled `materials[]`, `system_types[]`, and `family_definitions[]`
+//! (`parametric.forms` with exact 3D AABB Void cuts & conditional visibility, recursive
+//! `nested_instances[]`, 4-point `adaptive` surfaces, `baked` meshes, host-wall opening cuts,
+//! and 3D MEP `connectors[]`).
+
+use crate::primitives::{
+    axis_box, parse_curve_endpoints, parse_inline_mesh, parse_pt3, resolve_wall_thickness_mm,
+    RawMesh,
+};
+pub use bimmux_ir::expr::{eval_formula_val, eval_visible_cond};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap};
+
+pub const ROLE_SOLID: u32 = 0;
+pub const ROLE_CONNECTOR: u32 = 2;
+
+#[derive(Debug, Clone)]
+pub struct HostWallInfo {
+    pub p0: [f64; 3],
+    pub dir_xy: [f64; 2],
+    pub left_normal_xy: [f64; 2],
+    pub len_mm: f64,
+    pub thickness_mm: f64,
+    pub height_mm: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct WallOpeningBox {
+    pub u_min: f64,
+    pub u_max: f64,
+    pub z_min: f64,
+    pub z_max: f64,
+}
+
+#[derive(Debug, Clone)]
+struct InstanceFrame {
+    origin: [f64; 3],
+    ax: [f64; 3],
+    ay: [f64; 3],
+    az: [f64; 3],
+}
+
+impl InstanceFrame {
+    fn from_pos_rot(origin: [f64; 3], rot_deg: f64, mirrored: bool) -> Self {
+        let (sr, cr) = rot_deg.to_radians().sin_cos();
+        let sx = if mirrored { -1.0 } else { 1.0 };
+        Self {
+            origin,
+            ax: [cr * sx, sr * sx, 0.0],
+            ay: [-sr, cr, 0.0],
+            az: [0.0, 0.0, 1.0],
+        }
+    }
+
+    fn transform_pt(&self, p: [f64; 3]) -> [f64; 3] {
+        [
+            self.origin[0] + self.ax[0] * p[0] + self.ay[0] * p[1] + self.az[0] * p[2],
+            self.origin[1] + self.ax[1] * p[0] + self.ay[1] * p[1] + self.az[1] * p[2],
+            self.origin[2] + self.ax[2] * p[0] + self.ay[2] * p[1] + self.az[2] * p[2],
+        ]
+    }
+
+    fn transform_dir(&self, d: [f64; 3]) -> [f64; 3] {
+        [
+            self.ax[0] * d[0] + self.ay[0] * d[1] + self.az[0] * d[2],
+            self.ax[1] * d[0] + self.ay[1] * d[1] + self.az[1] * d[2],
+            self.ax[2] * d[0] + self.ay[2] * d[1] + self.az[2] * d[2],
+        ]
+    }
+
+    fn compose_child(&self, child: &InstanceFrame) -> InstanceFrame {
+        InstanceFrame {
+            origin: self.transform_pt(child.origin),
+            ax: self.transform_dir(child.ax),
+            ay: self.transform_dir(child.ay),
+            az: self.transform_dir(child.az),
+        }
+    }
+
+    fn is_reflected(&self) -> bool {
+        let cx = self.ax[1] * self.ay[2] - self.ax[2] * self.ay[1];
+        let cy = self.ax[2] * self.ay[0] - self.ax[0] * self.ay[2];
+        let cz = self.ax[0] * self.ay[1] - self.ax[1] * self.ay[0];
+        cx * self.az[0] + cy * self.az[1] + cz * self.az[2] < 0.0
+    }
+
+    fn transform_mesh(&self, raw: RawMesh) -> RawMesh {
+        let flip = self.is_reflected();
+        let verts: Vec<[f64; 3]> = raw.0.into_iter().map(|v| self.transform_pt(v)).collect();
+        let tris: Vec<[u32; 3]> = if flip {
+            raw.1.into_iter().map(|[a, b, c]| [a, c, b]).collect()
+        } else {
+            raw.1
+        };
+        (verts, tris)
+    }
+}
+
+pub struct IrV03Context<'a> {
+    pub schema_version: String,
+    pub materials: HashMap<String, ([u8; 3], f32)>,
+    pub system_types: HashMap<(String, String), (f64, Option<String>)>,
+    pub system_type_layers: HashMap<(String, String), Vec<Value>>,
+    pub family_defs: HashMap<String, &'a Value>,
+    pub family_defs_list: Vec<&'a Value>,
+    pub host_walls: HashMap<String, HostWallInfo>,
+    pub wall_openings: HashMap<String, Vec<WallOpeningBox>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct V03FamilyDetails {
+    pub parts: Vec<(RawMesh, u32, [f32; 4])>,
+    pub symbols_2d_world: Vec<Value>,
+    pub nested_children: Vec<Value>,
+    pub connectors: Vec<Value>,
+    pub dimensions: Map<String, Value>,
+    pub family_tier: String,
+    pub family_category: String,
+    pub hosting: String,
+    pub resolve_meta: Map<String, Value>,
+    pub type_parameters: Map<String, Value>,
+}
+
+pub fn classify_family_tier(fdef: &Value, el: Option<&Value>) -> String {
+    if fdef
+        .get("provenance")
+        .and_then(|p| p.get("has_mesh_only"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return "provenance_guard".to_string();
+    }
+    if fdef.get("adaptive").is_some_and(|v| !v.is_null())
+        || el.is_some_and(|e| e.get("adaptive_points").and_then(Value::as_array).is_some_and(|a| !a.is_empty()))
+    {
+        return "adaptive".to_string();
+    }
+    if let Some(res) = fdef.get("resolve").and_then(Value::as_object) {
+        if res.get("target_family").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+            || res.get("library_path").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+        {
+            return "tier1_library".to_string();
+        }
+    }
+    if fdef
+        .get("parametric")
+        .and_then(|p| p.get("forms"))
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        return "tier2_parametric".to_string();
+    }
+    if fdef
+        .get("baked")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty())
+    {
+        return "tier3_baked".to_string();
+    }
+    "parametric".to_string()
+}
+
+fn r4_v03(v: f64) -> f64 {
+    let rv = (v * 10_000.0).round() / 10_000.0;
+    if rv == 0.0 {
+        0.0
+    } else {
+        rv
+    }
+}
+
+fn format_param_display(val: &Value) -> String {
+    if let Some(obj) = val.as_object() {
+        if let Some(inner) = obj.get("value") {
+            let unit = obj
+                .get("unit")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let s = if let Some(f) = inner.as_f64() {
+                if (f - f.round()).abs() < 1e-6 {
+                    format!("{}", f.round() as i64)
+                } else {
+                    format!("{:.2}", f)
+                }
+            } else if let Some(st) = inner.as_str() {
+                st.to_string()
+            } else {
+                inner.to_string()
+            };
+            return if unit.is_empty() {
+                s
+            } else {
+                format!("{} {}", s, unit)
+            };
+        }
+    }
+    if let Some(f) = val.as_f64() {
+        if (f - f.round()).abs() < 1e-6 {
+            return format!("{}", f.round() as i64);
+        }
+        return format!("{:.2}", f);
+    }
+    if let Some(s) = val.as_str() {
+        return s.to_string();
+    }
+    val.to_string()
+}
+
+impl<'a> IrV03Context<'a> {
+    pub fn from_doc(doc: &'a Value, scale: f64, level_z: &HashMap<String, f64>) -> Self {
+        let mut materials = HashMap::new();
+        if let Some(mats) = doc.get("materials").and_then(Value::as_array) {
+            for m in mats {
+                let Some(name) = m.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let rgb = m
+                    .get("color_rgb")
+                    .and_then(Value::as_array)
+                    .filter(|a| a.len() >= 3)
+                    .map(|a| {
+                        [
+                            a[0].as_u64().unwrap_or(180).min(255) as u8,
+                            a[1].as_u64().unwrap_or(180).min(255) as u8,
+                            a[2].as_u64().unwrap_or(180).min(255) as u8,
+                        ]
+                    })
+                    .unwrap_or([186, 192, 200]);
+                let transp = m
+                    .get("transparency")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let mut opacity = if transp > 1.0 {
+                    (1.0 - transp / 100.0) as f32
+                } else if transp > 0.0 {
+                    (1.0 - transp) as f32
+                } else {
+                    1.0
+                };
+                if name.to_lowercase().contains("glass")
+                    || name.to_lowercase().contains("glaz")
+                    || name.to_lowercase().contains("стекл")
+                {
+                    opacity = opacity.min(0.42);
+                }
+                opacity = opacity.clamp(0.18, 1.0);
+                materials.insert(name.trim().to_lowercase(), (rgb, opacity));
+            }
+        }
+
+        let schema_version = doc
+            .get("schema_version")
+            .and_then(Value::as_str)
+            .unwrap_or("0.1")
+            .to_string();
+
+        let mut system_types: HashMap<(String, String), (f64, Option<String>)> = HashMap::new();
+        let mut system_type_layers: HashMap<(String, String), Vec<Value>> = HashMap::new();
+        if let Some(stypes) = doc.get("system_types").and_then(Value::as_array) {
+            for st in stypes {
+                let kind = st
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_lowercase();
+                let name = st
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase();
+                if kind.is_empty() || name.is_empty() {
+                    continue;
+                }
+                let layers = st.get("layers").and_then(Value::as_array);
+                let mut layer_sum = 0.0;
+                let mut layers_norm = Vec::new();
+                if let Some(arr) = layers {
+                    for l in arr {
+                        let lt = l.get("thickness_mm").and_then(Value::as_f64).unwrap_or(0.0);
+                        layer_sum += lt;
+                        let mname = l
+                            .get("material")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let mrgb = materials
+                            .get(&mname.to_lowercase())
+                            .map(|(rgb, _)| *rgb)
+                            .unwrap_or([176, 184, 196]);
+                        layers_norm.push(json!({
+                            "function": l.get("function").and_then(Value::as_str).unwrap_or("structure"),
+                            "material": mname,
+                            "thickness_mm": (lt * 10.0).round() / 10.0,
+                            "color_rgb": mrgb,
+                        }));
+                    }
+                }
+                let thick = st
+                    .get("thickness_mm")
+                    .and_then(Value::as_f64)
+                    .filter(|&v| v > 1.0)
+                    .unwrap_or(layer_sum);
+                let ext_mat = layers
+                    .and_then(|arr| arr.first())
+                    .and_then(|l| l.get("material"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string());
+                if !layers_norm.is_empty() {
+                    system_type_layers.insert((kind.clone(), name.clone()), layers_norm);
+                }
+                if thick > 1.0 {
+                    system_types.insert((kind, name), (thick, ext_mat));
+                }
+            }
+        }
+
+        let mut family_defs: HashMap<String, &'a Value> = HashMap::new();
+        let mut family_defs_list: Vec<&'a Value> = Vec::new();
+        if let Some(fdefs) = doc.get("family_definitions").and_then(Value::as_array) {
+            for fd in fdefs {
+                family_defs_list.push(fd);
+                if let Some(k) = fd.get("key").and_then(Value::as_str) {
+                    family_defs.insert(k.trim().to_lowercase(), fd);
+                }
+                if let Some(n) = fd.get("name").and_then(Value::as_str) {
+                    family_defs.entry(n.trim().to_lowercase()).or_insert(fd);
+                }
+            }
+        }
+
+        let mut host_walls: HashMap<String, HostWallInfo> = HashMap::new();
+        let elements = doc
+            .get("elements")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        for el in elements {
+            let kind = el.get("kind").and_then(Value::as_str).unwrap_or("");
+            if !kind.eq_ignore_ascii_case("wall") {
+                continue;
+            }
+            let Some(sk) = el.get("sync_key").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some((mut p0, mut p1)) = el
+                .get("curve")
+                .and_then(|c| parse_curve_endpoints(c, scale))
+            else {
+                continue;
+            };
+            let level = el.get("level").and_then(Value::as_str).unwrap_or("");
+            let lvl_z = level_z.get(&level.to_lowercase()).copied().unwrap_or(0.0);
+            let base_off = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
+            if !level.is_empty() && level_z.contains_key(&level.to_lowercase()) {
+                let target_z = lvl_z + base_off;
+                if (p0[2].abs() < 1e-3 && p1[2].abs() < 1e-3)
+                    || ((p0[2] - target_z).abs() < 1.0 && (p1[2] - target_z).abs() < 1.0)
+                    || base_off.abs() > 1e-3
+                {
+                    p0[2] = target_z;
+                    p1[2] = target_z;
+                }
+            } else {
+                p0[2] += base_off;
+                p1[2] += base_off;
+            }
+            let dx = p1[0] - p0[0];
+            let dy = p1[1] - p0[1];
+            let len_mm = dx.hypot(dy);
+            if len_mm < 5.0 {
+                continue;
+            }
+            let tname = el
+                .get("type_name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            let thick = system_types
+                .get(&("wall".to_string(), tname))
+                .map(|(t, _)| *t)
+                .unwrap_or_else(|| resolve_wall_thickness_mm(el, scale, None));
+            let h = el
+                .get("height")
+                .and_then(Value::as_f64)
+                .map(|v| v * scale)
+                .or_else(|| {
+                    let top_lvl = el.get("top_level").and_then(Value::as_str)?;
+                    let tz = level_z.get(&top_lvl.to_lowercase()).copied()?;
+                    let top_off =
+                        el.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
+                    let dh = (tz + top_off) - p0[2];
+                    if dh > 10.0 {
+                        Some(dh)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(3000.0);
+            let dir_xy = [dx / len_mm, dy / len_mm];
+            let left_normal_xy = [-dir_xy[1], dir_xy[0]];
+            host_walls.insert(
+                sk.trim().to_lowercase(),
+                HostWallInfo {
+                    p0,
+                    dir_xy,
+                    left_normal_xy,
+                    len_mm,
+                    thickness_mm: thick,
+                    height_mm: h,
+                },
+            );
+        }
+
+        // Collect wall openings from hosted doors / windows so host walls render real cutouts
+        let mut wall_openings: HashMap<String, Vec<WallOpeningBox>> = HashMap::new();
+        for el in elements {
+            let kind = el
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_lowercase();
+            if kind != "family_instance" && kind != "door" && kind != "window" {
+                continue;
+            }
+            if el.get("host_face").is_some() {
+                continue;
+            }
+            let Some(host_sk) = el.get("host_sync_key").and_then(Value::as_str) else {
+                continue;
+            };
+            let host_key = host_sk.trim().to_lowercase();
+            let Some(wall) = host_walls.get(&host_key) else {
+                continue;
+            };
+            let fdef = lookup_fdef(&family_defs, el);
+            let is_opening = kind == "door"
+                || kind == "window"
+                || fdef.is_some_and(|fd| {
+                    let h = fd.get("hosting").and_then(Value::as_str).unwrap_or("");
+                    let c = fd.get("category").and_then(Value::as_str).unwrap_or("");
+                    h.eq_ignore_ascii_case("wall_opening")
+                        || c.eq_ignore_ascii_case("OST_Doors")
+                        || c.eq_ignore_ascii_case("OST_Windows")
+                });
+            if !is_opening {
+                continue;
+            }
+            let Some(loc) = el.get("location").and_then(|p| parse_pt3(p, scale)) else {
+                continue;
+            };
+            let (num_vars, _) = fdef
+                .map(|fd| build_param_env(fd, el, Some(wall.thickness_mm)))
+                .unwrap_or_default();
+            let width = find_var_ci(&num_vars, "Width")
+                .or_else(|| el.get("width_mm").and_then(Value::as_f64))
+                .unwrap_or(900.0);
+            let height = find_var_ci(&num_vars, "Height")
+                .or_else(|| el.get("height_mm").and_then(Value::as_f64))
+                .unwrap_or(2100.0);
+            let sill = el
+                .get("sill_height")
+                .and_then(Value::as_f64)
+                .map(|v| v * scale)
+                .unwrap_or_else(|| (loc[2] - wall.p0[2]).max(0.0));
+            let u = (loc[0] - wall.p0[0]) * wall.dir_xy[0] + (loc[1] - wall.p0[1]) * wall.dir_xy[1];
+            let u_min = (u - width * 0.5).max(0.0);
+            let u_max = (u + width * 0.5).min(wall.len_mm);
+            let z_min = sill.max(0.0);
+            let z_max = (sill + height).min(wall.height_mm);
+            if u_max - u_min > 50.0 && z_max - z_min > 50.0 {
+                wall_openings.entry(host_key).or_default().push(WallOpeningBox {
+                    u_min,
+                    u_max,
+                    z_min,
+                    z_max,
+                });
+            }
+        }
+
+        Self {
+            schema_version,
+            materials,
+            system_types,
+            system_type_layers,
+            family_defs,
+            family_defs_list,
+            host_walls,
+            wall_openings,
+        }
+    }
+
+    pub fn lookup_system_type(&self, kind: &str, type_name: &str) -> Option<(f64, Option<&str>)> {
+        let key = (kind.to_lowercase(), type_name.trim().to_lowercase());
+        self.system_types
+            .get(&key)
+            .map(|(t, m)| (*t, m.as_deref()))
+    }
+
+    pub fn lookup_system_type_layers(&self, kind: &str, type_name: &str) -> Vec<Value> {
+        let key = (kind.to_lowercase(), type_name.trim().to_lowercase());
+        self.system_type_layers
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn lookup_material(&self, name: &str) -> Option<([u8; 3], f32)> {
+        self.materials.get(&name.trim().to_lowercase()).copied()
+    }
+
+    pub fn build_v03_summary(&self, ir_doc: &Value, compiled_elements: &[Value]) -> Value {
+        let mut tiers: BTreeMap<String, usize> = BTreeMap::new();
+        let mut nested_total = 0usize;
+        let mut conns_total = 0usize;
+        let mut sym2d_total = 0usize;
+        for cel in compiled_elements {
+            if let Some(t) = cel.get("family_tier").and_then(Value::as_str) {
+                *tiers.entry(t.to_string()).or_insert(0) += 1;
+            }
+            nested_total += cel
+                .get("nested_children")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            conns_total += cel
+                .get("connectors")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            sym2d_total += cel
+                .get("symbols_2d_world")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+        }
+
+        let mut suppressed_nested = 0u64;
+        let mut skipped_non_model = 0u64;
+        if let Some(diags) = ir_doc.get("diagnostics").and_then(Value::as_array) {
+            for diag in diags {
+                if let Some(metrics) = diag.get("metrics").and_then(Value::as_object) {
+                    if let Some(n) = metrics.get("skipped_nested_elements").and_then(Value::as_u64)
+                    {
+                        suppressed_nested += n;
+                    }
+                    if let Some(n) = metrics.get("skipped").and_then(Value::as_u64) {
+                        skipped_non_model += n;
+                    }
+                }
+            }
+        }
+
+        let fam_summaries: Vec<Value> = self
+            .family_defs_list
+            .iter()
+            .map(|fd| {
+                json!({
+                    "key": fd.get("key").and_then(Value::as_str).unwrap_or(""),
+                    "name": fd.get("name").and_then(Value::as_str).unwrap_or(""),
+                    "category": fd.get("category").and_then(Value::as_str).unwrap_or(""),
+                    "hosting": fd.get("hosting").and_then(Value::as_str).unwrap_or("level"),
+                    "tier": classify_family_tier(fd, None),
+                    "shared": fd.get("shared").and_then(Value::as_bool).unwrap_or(false),
+                    "types_count": fd.get("types").and_then(Value::as_array).map_or(0, Vec::len),
+                    "nested_count": fd.get("nested_instances").and_then(Value::as_array).map_or(0, Vec::len),
+                    "connectors_count": fd.get("connectors").and_then(Value::as_array).map_or(0, Vec::len),
+                    "symbols_2d_count": fd.get("symbols_2d").and_then(Value::as_array).map_or(0, Vec::len),
+                })
+            })
+            .collect();
+
+        json!({
+            "schema_version": self.schema_version,
+            "materials_count": self.materials.len(),
+            "system_types_count": self.system_types.len(),
+            "family_definitions_count": self.family_defs_list.len(),
+            "nested_instances_count": nested_total,
+            "connectors_count": conns_total,
+            "symbols_2d_count": sym2d_total,
+            "suppressed_nested_elements": suppressed_nested,
+            "skipped_non_model": skipped_non_model,
+            "family_tiers": tiers,
+            "families": fam_summaries,
+        })
+    }
+}
+
+fn lookup_fdef<'a>(
+    family_defs: &HashMap<String, &'a Value>,
+    el: &Value,
+) -> Option<&'a Value> {
+    if let Some(fref) = el.get("family_ref").and_then(Value::as_str) {
+        if let Some(&fd) = family_defs.get(&fref.trim().to_lowercase()) {
+            return Some(fd);
+        }
+    }
+    if let Some(fname) = el.get("family_name").and_then(Value::as_str) {
+        if let Some(&fd) = family_defs.get(&fname.trim().to_lowercase()) {
+            return Some(fd);
+        }
+    }
+    None
+}
+
+fn unwrap_num(val: &Value) -> Option<f64> {
+    if let Some(obj) = val.as_object() {
+        let inner = obj.get("value")?.as_f64()?;
+        let unit = obj.get("unit").and_then(Value::as_str).unwrap_or("");
+        return Some(match unit {
+            "m" => inner * 1000.0,
+            "cm" => inner * 10.0,
+            _ => inner,
+        });
+    }
+    val.as_f64()
+}
+
+fn unwrap_str(val: &Value) -> Option<String> {
+    if let Some(obj) = val.as_object() {
+        return obj.get("value").and_then(Value::as_str).map(str::to_string);
+    }
+    val.as_str().map(str::to_string)
+}
+
+fn find_var_ci(vars: &HashMap<String, f64>, key: &str) -> Option<f64> {
+    if let Some(&v) = vars.get(key) {
+        return Some(v);
+    }
+    let kl = key.to_lowercase();
+    vars.iter()
+        .find(|(k, _)| k.to_lowercase() == kl)
+        .map(|(_, &v)| v)
+}
+
+fn find_str_ci<'a>(vars: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
+    if let Some(v) = vars.get(key) {
+        return Some(v.as_str());
+    }
+    let kl = key.to_lowercase();
+    vars.iter()
+        .find(|(k, _)| k.to_lowercase() == kl)
+        .map(|(_, v)| v.as_str())
+}
+
+fn build_param_env(
+    fdef: &Value,
+    el: &Value,
+    host_wall_thick_mm: Option<f64>,
+) -> (HashMap<String, f64>, HashMap<String, String>) {
+    let mut num_vars = HashMap::new();
+    let mut str_vars = HashMap::new();
+
+    if let Some(wt) = host_wall_thick_mm {
+        num_vars.insert("Wall Thickness".to_string(), wt);
+        num_vars.insert("Wall_Thickness".to_string(), wt);
+    } else {
+        num_vars.insert("Wall Thickness".to_string(), 200.0);
+    }
+
+    if let Some(params) = fdef.get("parameters").and_then(Value::as_array) {
+        for p in params {
+            let Some(name) = p.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(def) = p.get("default") {
+                if let Some(n) = unwrap_num(def) {
+                    num_vars.insert(name.to_string(), n);
+                } else if let Some(s) = unwrap_str(def) {
+                    str_vars.insert(name.to_string(), s);
+                }
+            }
+        }
+    }
+
+    // Match type_ref / type_name against fdef.types[]
+    let want_type = el
+        .get("type_ref")
+        .and_then(Value::as_str)
+        .or_else(|| el.get("type_name").and_then(Value::as_str))
+        .unwrap_or("")
+        .trim();
+    if let Some(types) = fdef.get("types").and_then(Value::as_array) {
+        let matched_type = types
+            .iter()
+            .find(|t| {
+                let k = t.get("key").and_then(Value::as_str).unwrap_or("");
+                let n = t.get("name").and_then(Value::as_str).unwrap_or("");
+                !want_type.is_empty()
+                    && (k.eq_ignore_ascii_case(want_type) || n.eq_ignore_ascii_case(want_type))
+            })
+            .or_else(|| types.first());
+        if let Some(tdef) = matched_type {
+            if let Some(vals) = tdef.get("values").and_then(Value::as_object) {
+                for (k, v) in vals {
+                    if let Some(n) = unwrap_num(v) {
+                        num_vars.insert(k.clone(), n);
+                    } else if let Some(s) = unwrap_str(v) {
+                        str_vars.insert(k.clone(), s);
+                    }
+                }
+            }
+        }
+    }
+
+    // Instance parameter overrides
+    if let Some(inst_params) = el.get("parameters").and_then(Value::as_object) {
+        for (k, v) in inst_params {
+            if let Some(n) = unwrap_num(v) {
+                num_vars.insert(k.clone(), n);
+            } else if let Some(s) = unwrap_str(v) {
+                str_vars.insert(k.clone(), s);
+            }
+        }
+    }
+
+    (num_vars, str_vars)
+}
+
+// ---------------------------------------------------------------------------
+// Formula & visibility evaluator delegated to `bimmux_ir::expr`
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Exact 3D AABB Subtraction (solid box minus void box -> up to 6 sub-boxes)
+// ---------------------------------------------------------------------------
+
+pub fn subtract_aabb_3d(s: [f64; 6], v: [f64; 6]) -> Vec<[f64; 6]> {
+    let eps = 0.5; // 0.5 mm sliver filter
+    let ix0 = s[0].max(v[0]);
+    let ix1 = s[1].min(v[1]);
+    let iy0 = s[2].max(v[2]);
+    let iy1 = s[3].min(v[3]);
+    let iz0 = s[4].max(v[4]);
+    let iz1 = s[5].min(v[5]);
+    if ix1 <= ix0 + eps || iy1 <= iy0 + eps || iz1 <= iz0 + eps {
+        return vec![s];
+    }
+    let mut out = Vec::with_capacity(6);
+    if ix0 > s[0] + eps {
+        out.push([s[0], ix0, s[2], s[3], s[4], s[5]]);
+    }
+    if ix1 < s[1] - eps {
+        out.push([ix1, s[1], s[2], s[3], s[4], s[5]]);
+    }
+    if iy0 > s[2] + eps {
+        out.push([ix0, ix1, s[2], iy0, s[4], s[5]]);
+    }
+    if iy1 < s[3] - eps {
+        out.push([ix0, ix1, iy1, s[3], s[4], s[5]]);
+    }
+    if iz0 > s[4] + eps {
+        out.push([ix0, ix1, iy0, iy1, s[4], iz0]);
+    }
+    if iz1 < s[5] - eps {
+        out.push([ix0, ix1, iy0, iy1, iz1, s[5]]);
+    }
+    out
+}
+
+/// Build a wall mesh with exact rectangular cutouts for every hosted door/window opening.
+pub fn build_wall_with_openings_meshes(
+    wall: &HostWallInfo,
+    openings: &[WallOpeningBox],
+) -> Vec<RawMesh> {
+    let half_t = wall.thickness_mm * 0.5;
+    let mut boxes = vec![[0.0, wall.len_mm, -half_t, half_t, 0.0, wall.height_mm]];
+    for op in openings {
+        let void_box = [op.u_min, op.u_max, -half_t - 50.0, half_t + 50.0, op.z_min, op.z_max];
+        let mut next = Vec::with_capacity(boxes.len() + 4);
+        for b in boxes {
+            next.extend(subtract_aabb_3d(b, void_box));
+        }
+        boxes = next;
+    }
+    let frame = InstanceFrame {
+        origin: wall.p0,
+        ax: [wall.dir_xy[0], wall.dir_xy[1], 0.0],
+        ay: [wall.left_normal_xy[0], wall.left_normal_xy[1], 0.0],
+        az: [0.0, 0.0, 1.0],
+    };
+    boxes
+        .into_iter()
+        .map(|b| frame.transform_mesh(axis_box([b[0], b[2], b[4]], [b[1], b[3], b[5]])))
+        .collect()
+}
+
+fn resolve_form_rgba(
+    form: &Value,
+    ctx: &IrV03Context,
+    str_vars: &HashMap<String, String>,
+    fallback_rgba: [f32; 4],
+) -> [f32; 4] {
+    let mat_name: Option<String> = form
+        .get("material_param")
+        .and_then(Value::as_str)
+        .and_then(|mp| find_str_ci(str_vars, mp).map(str::to_string))
+        .or_else(|| {
+            form.get("material")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+    let subcat = form
+        .get("subcategory")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_lowercase();
+
+    if let Some(ref mn) = mat_name {
+        if let Some((rgb, op)) = ctx.lookup_material(mn) {
+            return [
+                rgb[0] as f32 / 255.0,
+                rgb[1] as f32 / 255.0,
+                rgb[2] as f32 / 255.0,
+                op,
+            ];
+        }
+        let ml = mn.to_lowercase();
+        if ml.contains("glass") || ml.contains("glaz") || ml.contains("стекл") {
+            return [120.0 / 255.0, 194.0 / 255.0, 236.0 / 255.0, 0.38];
+        }
+        if ml.contains("wood") || ml.contains("oak") || ml.contains("timber") || ml.contains("дерев")
+        {
+            return [182.0 / 255.0, 134.0 / 255.0, 88.0 / 255.0, 1.0];
+        }
+        if ml.contains("metal") || ml.contains("steel") || ml.contains("chrome") || ml.contains("alum")
+        {
+            return [184.0 / 255.0, 192.0 / 255.0, 202.0 / 255.0, 1.0];
+        }
+        if ml.contains("fabric") || ml.contains("textile") {
+            return [222.0 / 255.0, 218.0 / 255.0, 210.0 / 255.0, 1.0];
+        }
+    }
+
+    if subcat == "glass" {
+        return [120.0 / 255.0, 194.0 / 255.0, 236.0 / 255.0, 0.38];
+    }
+    if subcat == "frame" {
+        return [162.0 / 255.0, 124.0 / 255.0, 88.0 / 255.0, 1.0];
+    }
+    if subcat == "panel" {
+        return [196.0 / 255.0, 152.0 / 255.0, 108.0 / 255.0, 1.0];
+    }
+    fallback_rgba
+}
+
+fn connector_rgba(conn: &Value) -> [f32; 4] {
+    let kind = conn
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_lowercase();
+    let domain = conn
+        .get("domain")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_lowercase();
+    if kind.contains("power") || kind.contains("electr") || domain.contains("electr") {
+        [250.0 / 255.0, 204.0 / 255.0, 21.0 / 255.0, 0.96] // Amber electrical
+    } else if kind.contains("duct") || domain.contains("hvac") {
+        [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 0.96] // Emerald HVAC duct
+    } else {
+        [56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0, 0.96] // Sky-blue Pipe
+    }
+}
+
+fn build_adaptive_quad_slab(pts: &[[f64; 3]], thickness_mm: f64) -> Option<RawMesh> {
+    if pts.len() < 3 {
+        return None;
+    }
+    let a = pts[0];
+    let b = pts[1];
+    let c = pts[2];
+    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let mut nx = ab[1] * ac[2] - ab[2] * ac[1];
+    let mut ny = ab[2] * ac[0] - ab[0] * ac[2];
+    let mut nz = ab[0] * ac[1] - ab[1] * ac[0];
+    let nlen = (nx * nx + ny * ny + nz * nz).sqrt();
+    if nlen < 1e-6 {
+        return None;
+    }
+    nx /= nlen;
+    ny /= nlen;
+    nz /= nlen;
+    if nz < 0.0 {
+        nx = -nx;
+        ny = -ny;
+        nz = -nz;
+    }
+    let ht = thickness_mm * 0.5;
+    let n = pts.len();
+    let mut verts = Vec::with_capacity(n * 2);
+    for p in pts {
+        verts.push([p[0] - nx * ht, p[1] - ny * ht, p[2] - nz * ht]);
+    }
+    for p in pts {
+        verts.push([p[0] + nx * ht, p[1] + ny * ht, p[2] + nz * ht]);
+    }
+    let mut tris = Vec::new();
+    // Bottom & top fan
+    for i in 1..(n - 1) {
+        tris.push([0, (i + 1) as u32, i as u32]);
+        tris.push([n as u32, (n + i) as u32, (n + i + 1) as u32]);
+    }
+    // Side quads
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let b0 = i as u32;
+        let b1 = j as u32;
+        let t0 = (n + i) as u32;
+        let t1 = (n + j) as u32;
+        tris.push([b0, b1, t1]);
+        tris.push([b0, t1, t0]);
+    }
+    Some((verts, tris))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_fdef_parts_recursive(
+    fdef: &Value,
+    num_vars: &HashMap<String, f64>,
+    str_vars: &HashMap<String, String>,
+    type_hint: &str,
+    world_frame: &InstanceFrame,
+    ctx: &IrV03Context,
+    fallback_rgba: [f32; 4],
+    out_parts: &mut Vec<(RawMesh, u32, [f32; 4])>,
+    mut out_nested: Option<&mut Vec<Value>>,
+    mut out_connectors: Option<&mut Vec<Value>>,
+    depth: usize,
+) {
+    if depth > 4 {
+        return;
+    }
+
+    let before_count = out_parts.len();
+
+    // 1. Parametric forms (box_extrusion with exact AABB Void subtraction + fallback_mesh)
+    if let Some(forms) = fdef
+        .get("parametric")
+        .and_then(|p| p.get("forms"))
+        .and_then(Value::as_array)
+    {
+        // Collect evaluated voids first
+        let mut voids: Vec<(Vec<String>, [f64; 6])> = Vec::new();
+        for f in forms {
+            if f.get("is_void").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            if !eval_visible_cond(f.get("visible"), num_vars) {
+                continue;
+            }
+            if let (Some(x0), Some(x1), Some(y0), Some(y1), Some(z0), Some(z1)) = (
+                eval_formula_val(f.get("x0"), num_vars),
+                eval_formula_val(f.get("x1"), num_vars),
+                eval_formula_val(f.get("y0"), num_vars),
+                eval_formula_val(f.get("y1"), num_vars),
+                eval_formula_val(f.get("z0"), num_vars),
+                eval_formula_val(f.get("z1"), num_vars),
+            ) {
+                let targets: Vec<String> = f
+                    .get("cuts_form_ids")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                voids.push((
+                    targets,
+                    [
+                        x0.min(x1),
+                        x0.max(x1),
+                        y0.min(y1),
+                        y0.max(y1),
+                        z0.min(z1),
+                        z0.max(z1),
+                    ],
+                ));
+            }
+        }
+
+        for f in forms {
+            if f.get("is_void").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            if !eval_visible_cond(f.get("visible"), num_vars) {
+                continue;
+            }
+            let fid = f.get("id").and_then(Value::as_str).unwrap_or("");
+            let rgba = resolve_form_rgba(f, ctx, str_vars, fallback_rgba);
+
+            if let (Some(x0), Some(x1), Some(y0), Some(y1), Some(z0), Some(z1)) = (
+                eval_formula_val(f.get("x0"), num_vars),
+                eval_formula_val(f.get("x1"), num_vars),
+                eval_formula_val(f.get("y0"), num_vars),
+                eval_formula_val(f.get("y1"), num_vars),
+                eval_formula_val(f.get("z0"), num_vars),
+                eval_formula_val(f.get("z1"), num_vars),
+            ) {
+                let bx = [
+                    x0.min(x1),
+                    x0.max(x1),
+                    y0.min(y1),
+                    y0.max(y1),
+                    z0.min(z1),
+                    z0.max(z1),
+                ];
+                if bx[1] - bx[0] > 0.5 && bx[3] - bx[2] > 0.5 && bx[5] - bx[4] > 0.5 {
+                    let mut boxes = vec![bx];
+                    for (targets, vbox) in &voids {
+                        if targets.is_empty() || (!fid.is_empty() && targets.iter().any(|t| t == fid))
+                        {
+                            let mut next = Vec::with_capacity(boxes.len() + 4);
+                            for b in boxes {
+                                next.extend(subtract_aabb_3d(b, *vbox));
+                            }
+                            boxes = next;
+                        }
+                    }
+                    for b in boxes {
+                        let raw = axis_box([b[0], b[2], b[4]], [b[1], b[3], b[5]]);
+                        out_parts.push((world_frame.transform_mesh(raw), ROLE_SOLID, rgba));
+                    }
+                    continue;
+                }
+            }
+
+            if let Some(fm) = f.get("fallback_mesh") {
+                if let Some(raw) = parse_inline_mesh(fm, 1.0) {
+                    out_parts.push((world_frame.transform_mesh(raw), ROLE_SOLID, rgba));
+                }
+            }
+        }
+    }
+
+    // 2. Fallback to `baked` meshes if no parametric forms emitted geometry
+    if out_parts.len() == before_count {
+        if let Some(baked_obj) = fdef.get("baked").and_then(Value::as_object) {
+            let entry = baked_obj
+                .iter()
+                .find(|(k, _)| !type_hint.is_empty() && k.eq_ignore_ascii_case(type_hint))
+                .or_else(|| baked_obj.get_key_value("default"))
+                .or_else(|| baked_obj.iter().next())
+                .map(|(_, v)| v);
+            if let Some(baked_val) = entry {
+                let meshes_list: Vec<&Value> = if let Some(arr) = baked_val.as_array() {
+                    arr.iter().collect()
+                } else if let Some(arr) = baked_val.get("solids").and_then(Value::as_array) {
+                    arr.iter().collect()
+                } else {
+                    vec![baked_val]
+                };
+                for m_item in meshes_list {
+                    let rgba = resolve_form_rgba(m_item, ctx, str_vars, fallback_rgba);
+                    let m_src = m_item.get("mesh").unwrap_or(m_item);
+                    if let Some(raw) = parse_inline_mesh(m_src, 1.0) {
+                        out_parts.push((world_frame.transform_mesh(raw), ROLE_SOLID, rgba));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Recursive `nested_instances[]` (e.g. Cabinet -> shared Pull Handle)
+    if let Some(nested) = fdef.get("nested_instances").and_then(Value::as_array) {
+        for ni in nested {
+            if !eval_visible_cond(ni.get("visible"), num_vars) {
+                continue;
+            }
+            let child_fdef = ni
+                .get("family_ref")
+                .and_then(Value::as_str)
+                .and_then(|r| ctx.family_defs.get(&r.trim().to_lowercase()).copied())
+                .or_else(|| {
+                    ni.get("family_name")
+                        .and_then(Value::as_str)
+                        .and_then(|n| ctx.family_defs.get(&n.trim().to_lowercase()).copied())
+                });
+            let cx = eval_formula_val(ni.get("x"), num_vars).unwrap_or(0.0);
+            let cy = eval_formula_val(ni.get("y"), num_vars).unwrap_or(0.0);
+            let cz = eval_formula_val(ni.get("z"), num_vars).unwrap_or(0.0);
+            let cang = eval_formula_val(ni.get("angle_deg"), num_vars).unwrap_or(0.0);
+            let child_type_name = ni
+                .get("label_param")
+                .and_then(Value::as_str)
+                .and_then(|lp| find_str_ci(str_vars, lp))
+                .or_else(|| ni.get("type_name").and_then(Value::as_str))
+                .unwrap_or("");
+            let mut evaluated_bindings = Map::new();
+            if let Some(child_fd) = child_fdef {
+                let child_local = InstanceFrame::from_pos_rot([cx, cy, cz], cang, false);
+                let child_world = world_frame.compose_child(&child_local);
+                let dummy_el = json!({ "type_name": child_type_name });
+                let (mut c_nums, mut c_strs) = build_param_env(child_fd, &dummy_el, None);
+                if let Some(bindings) = ni.get("params").and_then(Value::as_object) {
+                    for (k, expr_val) in bindings {
+                        if let Some(v) = eval_formula_val(Some(expr_val), num_vars) {
+                            c_nums.insert(k.clone(), v);
+                            let vs = if (v - v.round()).abs() < 1e-6 {
+                                format!("{} mm", v.round() as i64)
+                            } else {
+                                format!("{:.1} mm", v)
+                            };
+                            evaluated_bindings.insert(k.clone(), Value::String(vs));
+                        } else if let Some(s) = expr_val.as_str() {
+                            let resolved = find_str_ci(str_vars, s).unwrap_or(s).to_string();
+                            evaluated_bindings.insert(k.clone(), Value::String(resolved.clone()));
+                            c_strs.insert(k.clone(), resolved);
+                        }
+                    }
+                }
+                build_fdef_parts_recursive(
+                    child_fd,
+                    &c_nums,
+                    &c_strs,
+                    child_type_name,
+                    &child_world,
+                    ctx,
+                    fallback_rgba,
+                    out_parts,
+                    out_nested.as_deref_mut(),
+                    out_connectors.as_deref_mut(),
+                    depth + 1,
+                );
+            }
+            if let Some(nested_vec) = out_nested.as_deref_mut() {
+                let nid = ni
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("nested_{}", nested_vec.len() + 1));
+                let fname = ni
+                    .get("family_name")
+                    .and_then(Value::as_str)
+                    .or_else(|| child_fdef.and_then(|c| c.get("name").and_then(Value::as_str)))
+                    .unwrap_or("");
+                let shared = ni
+                    .get("shared")
+                    .and_then(Value::as_bool)
+                    .or_else(|| child_fdef.and_then(|c| c.get("shared").and_then(Value::as_bool)))
+                    .unwrap_or(false);
+                nested_vec.push(json!({
+                    "id": nid,
+                    "family_name": fname,
+                    "type_name": child_type_name,
+                    "shared": shared,
+                    "label_param": ni.get("label_param").and_then(Value::as_str).unwrap_or(""),
+                    "params": Value::Object(evaluated_bindings),
+                    "depth": depth + 1,
+                }));
+            }
+        }
+    }
+
+    // 4. Visual 3D MEP connectors defined on the family_definition
+    if let Some(conns) = fdef.get("connectors").and_then(Value::as_array) {
+        for (idx_c, conn) in conns.iter().enumerate() {
+            let Some(at) = conn.get("at").and_then(|p| parse_pt3(p, 1.0)) else {
+                continue;
+            };
+            let dir = conn
+                .get("direction")
+                .and_then(|p| parse_pt3(p, 1.0))
+                .unwrap_or([0.0, 0.0, 1.0]);
+            let dlen = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+            let d_unit = if dlen > 1e-6 {
+                [dir[0] / dlen, dir[1] / dlen, dir[2] / dlen]
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            let raw_size = conn
+                .get("size")
+                .or_else(|| conn.get("diameter_mm"))
+                .and_then(Value::as_f64);
+            let size = raw_size.unwrap_or(28.0).clamp(20.0, 90.0);
+            let r = (size * 0.65).clamp(16.0, 48.0);
+            let p0 = world_frame.transform_pt(at);
+            let p1 = world_frame.transform_pt([
+                at[0] + d_unit[0] * 65.0,
+                at[1] + d_unit[1] * 65.0,
+                at[2] + d_unit[2] * 65.0,
+            ]);
+            let rgba = connector_rgba(conn);
+            if let Some(cyl) = crate::bpv1::cylinder_along_segment_3d_pub(p0, p1, r, 10) {
+                out_parts.push((cyl, ROLE_CONNECTOR, rgba));
+            }
+            if let Some(conn_vec) = out_connectors.as_deref_mut() {
+                let wd = world_frame.transform_dir(d_unit);
+                let ckind = conn
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pipe")
+                    .to_lowercase();
+                let crgb = [
+                    (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                ];
+                conn_vec.push(json!({
+                    "id": conn.get("name").and_then(Value::as_str).map(String::from)
+                        .unwrap_or_else(|| format!("conn_{}", idx_c + 1)),
+                    "kind": ckind,
+                    "domain": conn.get("domain").or_else(|| conn.get("system")).and_then(Value::as_str).unwrap_or(&ckind),
+                    "flow_direction": conn.get("flow").and_then(Value::as_str).unwrap_or(""),
+                    "diameter_mm": raw_size.map(|s| (s * 10.0).round() / 10.0),
+                    "voltage": conn.get("voltage").cloned().unwrap_or(Value::Null),
+                    "load_va": conn.get("load_va").cloned().unwrap_or(Value::Null),
+                    "point_m": [r4_v03(p0[0] * 0.001), r4_v03(p0[1] * 0.001), r4_v03(p0[2] * 0.001)],
+                    "tip_m": [r4_v03(p1[0] * 0.001), r4_v03(p1[1] * 0.001), r4_v03(p1[2] * 0.001)],
+                    "direction": [r4_v03(wd[0]), r4_v03(wd[1]), r4_v03(wd[2])],
+                    "color_rgb": crgb,
+                    "connected_to": Value::Null,
+                }));
+            }
+        }
+    }
+}
+
+/// Build rich IR v0.3 geometry parts + viewer metadata (2D plan symbols, nested children,
+/// connectors, tier, resolved type parameters) for a `family_instance` / `door` / `window`.
+pub fn compile_family_instance_v03_details(
+    el: &Value,
+    ctx: &IrV03Context,
+    scale: f64,
+    lvl_z: f64,
+    fallback_rgba: [f32; 4],
+) -> Option<V03FamilyDetails> {
+    let fdef = lookup_fdef(&ctx.family_defs, el)?;
+    let family_tier = classify_family_tier(fdef, Some(el));
+    let family_category = fdef
+        .get("category")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let hosting = fdef
+        .get("hosting")
+        .and_then(Value::as_str)
+        .unwrap_or("level")
+        .to_string();
+    let resolve_meta = fdef
+        .get("resolve")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut parts = Vec::new();
+    let mut symbols_2d_world = Vec::new();
+    let mut nested_children = Vec::new();
+    let mut connectors = Vec::new();
+    let mut dimensions = Map::new();
+    let mut type_parameters = Map::new();
+
+    // Adaptive component family (4-point quad/tri surface or loft)
+    if let Some(apts_raw) = el.get("adaptive_points").and_then(Value::as_array) {
+        let apts: Vec<[f64; 3]> = apts_raw
+            .iter()
+            .filter_map(|p| parse_pt3(p, scale))
+            .collect();
+        if apts.len() >= 3 {
+            let mut rgba = fallback_rgba;
+            let mut thick = 36.0;
+            if let Some(form0) = fdef
+                .get("adaptive")
+                .and_then(|a| a.get("forms"))
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+            {
+                let empty_str = HashMap::new();
+                rgba = resolve_form_rgba(form0, ctx, &empty_str, fallback_rgba);
+                if let Some(d) = form0.get("distance").and_then(Value::as_f64) {
+                    if d.abs() > 5.0 {
+                        thick = d.abs();
+                    }
+                }
+            }
+            if let Some(slab) = build_adaptive_quad_slab(&apts, thick) {
+                parts.push((slab, ROLE_SOLID, rgba));
+            }
+            let pin_rgba = [100.0 / 255.0, 116.0 / 255.0, 139.0 / 255.0, 0.95];
+            for p in &apts {
+                parts.push((
+                    axis_box(
+                        [p[0] - 28.0, p[1] - 28.0, p[2] - 28.0],
+                        [p[0] + 28.0, p[1] + 28.0, p[2] + 28.0],
+                    ),
+                    ROLE_SOLID,
+                    pin_rgba,
+                ));
+            }
+            dimensions.insert("adaptive_points".into(), json!(apts.len()));
+            dimensions.insert("thickness_mm".into(), json!((thick * 10.0).round() / 10.0));
+            return Some(V03FamilyDetails {
+                parts,
+                symbols_2d_world,
+                nested_children,
+                connectors,
+                dimensions,
+                family_tier,
+                family_category,
+                hosting,
+                resolve_meta,
+                type_parameters,
+            });
+        }
+    }
+
+    let host_wall = el
+        .get("host_sync_key")
+        .and_then(Value::as_str)
+        .and_then(|k| ctx.host_walls.get(&k.trim().to_lowercase()));
+    let (num_vars, str_vars) = build_param_env(fdef, el, host_wall.map(|w| w.thickness_mm));
+    let mirrored = el.get("mirrored").and_then(Value::as_bool).unwrap_or(false);
+
+    // Human-friendly type parameters + dimensions for Inspector
+    if let Some(params) = fdef.get("parameters").and_then(Value::as_array) {
+        for p in params {
+            let Some(pn) = p.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(&v) = num_vars.get(pn) {
+                let is_len = p
+                    .get("spec")
+                    .and_then(Value::as_str)
+                    .unwrap_or("length")
+                    .eq_ignore_ascii_case("length");
+                let vs = if (v - v.round()).abs() < 1e-6 {
+                    format!("{}", v.round() as i64)
+                } else {
+                    format!("{:.2}", v)
+                };
+                let disp = if is_len { format!("{} mm", vs) } else { vs };
+                type_parameters.insert(pn.to_string(), Value::String(disp));
+            } else if let Some(s) = str_vars.get(pn) {
+                type_parameters.insert(pn.to_string(), Value::String(s.clone()));
+            } else if let Some(def) = p.get("default") {
+                type_parameters.insert(pn.to_string(), Value::String(format_param_display(def)));
+            }
+        }
+    }
+    for (dim_k, p_k) in [
+        ("width_mm", "Width"),
+        ("depth_mm", "Depth"),
+        ("height_mm", "Height"),
+    ] {
+        if let Some(v) = find_var_ci(&num_vars, p_k) {
+            dimensions.insert(dim_k.into(), json!((v * 10.0).round() / 10.0));
+        }
+    }
+    if let Some(sill) = el.get("sill_height").and_then(Value::as_f64) {
+        dimensions.insert("sill_mm".into(), json!((sill * scale * 10.0).round() / 10.0));
+    }
+
+    // Compute exact world-space frame (face-hosted vs wall-opening vs level-hosted)
+    let world_frame = if let (Some(wall), Some(hf)) = (host_wall, el.get("host_face")) {
+        let face_str = hf
+            .get("face")
+            .and_then(Value::as_str)
+            .unwrap_or("exterior")
+            .to_lowercase();
+        let is_ext = face_str != "interior";
+        let out_n = if is_ext {
+            wall.left_normal_xy
+        } else {
+            [-wall.left_normal_xy[0], -wall.left_normal_xy[1]]
+        };
+        let half_t = wall.thickness_mm * 0.5;
+        let origin = if let Some(uv) = hf.get("uv").and_then(Value::as_array) {
+            let u = uv.first().and_then(Value::as_f64).unwrap_or(0.0) * scale;
+            let v = uv.get(1).and_then(Value::as_f64).unwrap_or(0.0) * scale;
+            [
+                wall.p0[0] + wall.dir_xy[0] * u + out_n[0] * half_t,
+                wall.p0[1] + wall.dir_xy[1] * u + out_n[1] * half_t,
+                wall.p0[2] + v,
+            ]
+        } else if let Some(loc) = el.get("location").and_then(|p| parse_pt3(p, scale)) {
+            [
+                loc[0] + out_n[0] * half_t,
+                loc[1] + out_n[1] * half_t,
+                if loc[2].abs() < 1e-3 { lvl_z } else { loc[2] },
+            ]
+        } else {
+            wall.p0
+        };
+        let ax = if is_ext {
+            [-wall.dir_xy[0], -wall.dir_xy[1], 0.0]
+        } else {
+            [wall.dir_xy[0], wall.dir_xy[1], 0.0]
+        };
+        InstanceFrame {
+            origin,
+            ax,
+            ay: [0.0, 0.0, 1.0],
+            az: [out_n[0], out_n[1], 0.0],
+        }
+    } else if let Some(wall) = host_wall {
+        let loc = el.get("location").and_then(|p| parse_pt3(p, scale))?;
+        let sill = el
+            .get("sill_height")
+            .and_then(Value::as_f64)
+            .map(|v| v * scale)
+            .unwrap_or_else(|| (loc[2] - wall.p0[2]).max(0.0));
+        let origin = [loc[0], loc[1], wall.p0[2] + sill];
+        let sx = if mirrored { -1.0 } else { 1.0 };
+        InstanceFrame {
+            origin,
+            ax: [wall.dir_xy[0] * sx, wall.dir_xy[1] * sx, 0.0],
+            ay: [wall.left_normal_xy[0], wall.left_normal_xy[1], 0.0],
+            az: [0.0, 0.0, 1.0],
+        }
+    } else {
+        let loc = el.get("location").and_then(|p| parse_pt3(p, scale))?;
+        let z0 = if loc[2].abs() < 1e-3 && lvl_z.abs() > 1e-3 {
+            lvl_z
+        } else {
+            loc[2]
+        };
+        let rot = el
+            .get("rotation_deg")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        InstanceFrame::from_pos_rot([loc[0], loc[1], z0], rot, mirrored)
+    };
+
+    let type_hint = el
+        .get("type_ref")
+        .and_then(Value::as_str)
+        .or_else(|| el.get("type_name").and_then(Value::as_str))
+        .unwrap_or("");
+
+    build_fdef_parts_recursive(
+        fdef,
+        &num_vars,
+        &str_vars,
+        type_hint,
+        &world_frame,
+        ctx,
+        fallback_rgba,
+        &mut parts,
+        Some(&mut nested_children),
+        Some(&mut connectors),
+        0,
+    );
+
+    // Transform native 2D Plan symbols (`symbols_2d`: door swings, arcs, lines)
+    let plan_z_m = r4_v03((lvl_z.max(world_frame.origin[2]) + 25.0) * 0.001);
+    if let Some(syms) = fdef.get("symbols_2d").and_then(Value::as_array) {
+        for sym in syms {
+            let stype = sym
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_lowercase();
+            let subcat = sym
+                .get("subcategory")
+                .and_then(Value::as_str)
+                .unwrap_or("Opening");
+            if stype == "line" {
+                if let (Some(st), Some(en)) = (
+                    sym.get("start").and_then(Value::as_array),
+                    sym.get("end").and_then(Value::as_array),
+                ) {
+                    if st.len() >= 2 && en.len() >= 2 {
+                        if let (Some(sx), Some(sy), Some(ex), Some(ey)) = (
+                            eval_formula_val(Some(&st[0]), &num_vars),
+                            eval_formula_val(Some(&st[1]), &num_vars),
+                            eval_formula_val(Some(&en[0]), &num_vars),
+                            eval_formula_val(Some(&en[1]), &num_vars),
+                        ) {
+                            let w0 = world_frame.transform_pt([sx, sy, 0.0]);
+                            let w1 = world_frame.transform_pt([ex, ey, 0.0]);
+                            symbols_2d_world.push(json!({
+                                "kind": "line",
+                                "subcategory": subcat,
+                                "points": [
+                                    [r4_v03(w0[0] * 0.001), r4_v03(w0[1] * 0.001), plan_z_m],
+                                    [r4_v03(w1[0] * 0.001), r4_v03(w1[1] * 0.001), plan_z_m],
+                                ],
+                            }));
+                        }
+                    }
+                }
+            } else if stype == "arc" {
+                if let Some(ctr) = sym.get("center").and_then(Value::as_array) {
+                    if ctr.len() >= 2 {
+                        if let (Some(cx), Some(cy), Some(rad), Some(a0), Some(a1)) = (
+                            eval_formula_val(Some(&ctr[0]), &num_vars),
+                            eval_formula_val(Some(&ctr[1]), &num_vars),
+                            eval_formula_val(sym.get("radius"), &num_vars),
+                            eval_formula_val(sym.get("start_deg"), &num_vars),
+                            eval_formula_val(sym.get("end_deg"), &num_vars),
+                        ) {
+                            if rad > 1.0 {
+                                let segs = 18usize;
+                                let mut arc_pts = Vec::with_capacity(segs + 1);
+                                for i in 0..=segs {
+                                    let ang =
+                                        (a0 + (a1 - a0) * (i as f64 / segs as f64)).to_radians();
+                                    let lx = cx + rad * ang.cos();
+                                    let ly = cy + rad * ang.sin();
+                                    let wp = world_frame.transform_pt([lx, ly, 0.0]);
+                                    arc_pts.push(json!([
+                                        r4_v03(wp[0] * 0.001),
+                                        r4_v03(wp[1] * 0.001),
+                                        plan_z_m,
+                                    ]));
+                                }
+                                symbols_2d_world.push(json!({
+                                    "kind": "arc",
+                                    "subcategory": subcat,
+                                    "points": arc_pts,
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Some(V03FamilyDetails {
+        parts,
+        symbols_2d_world,
+        nested_children,
+        connectors,
+        dimensions,
+        family_tier,
+        family_category,
+        hosting,
+        resolve_meta,
+        type_parameters,
+    })
+}
+
+/// Build rich IR v0.3 geometry parts for a `family_instance` / `door` / `window`.
+pub fn build_family_instance_v03_parts(
+    el: &Value,
+    ctx: &IrV03Context,
+    scale: f64,
+    lvl_z: f64,
+    fallback_rgba: [f32; 4],
+) -> Vec<(RawMesh, u32, [f32; 4])> {
+    compile_family_instance_v03_details(el, ctx, scale, lvl_z, fallback_rgba)
+        .map(|d| d.parts)
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn aabb_void_cut_produces_exact_four_sash_rails() {
+        let sash = [0.0, 500.0, -20.0, 20.0, 50.0, 1450.0];
+        let void_cut = [40.0, 460.0, -30.0, 30.0, 90.0, 1410.0];
+        let pieces = subtract_aabb_3d(sash, void_cut);
+        assert_eq!(pieces.len(), 4); // left stile, right stile, bottom rail, top rail
+    }
+
+    #[test]
+    fn formula_evaluator_handles_min_and_visible_conditions() {
+        let mut vars = HashMap::new();
+        vars.insert("Width".to_string(), 1600.0);
+        vars.insert("Frame Depth".to_string(), 120.0);
+        vars.insert("Wall Thickness".to_string(), 300.0);
+
+        let v = eval_formula_val(
+            Some(&json!("-min(Frame Depth, Wall Thickness) / 2")),
+            &vars,
+        );
+        assert_eq!(v, Some(-60.0));
+        assert!(eval_visible_cond(Some(&json!("Width > 1200")), &vars));
+        assert!(!eval_visible_cond(Some(&json!("Width <= 1200")), &vars));
+    }
+
+    #[test]
+    fn v03_context_cuts_wall_openings_and_builds_nested_face_adaptive_and_connectors() {
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "materials": [
+                { "name": "Oak", "color_rgb": [180, 130, 80] },
+                { "name": "Steel", "color_rgb": [190, 198, 206] },
+                { "name": "Canopy Glass", "color_rgb": [120, 190, 235], "transparency": 60 }
+            ],
+            "system_types": [
+                { "kind": "wall", "name": "Ext 300", "thickness_mm": 300.0, "layers": [{ "material": "Oak", "thickness_mm": 300.0 }] }
+            ],
+            "family_definitions": [
+                {
+                    "key": "f/handle",
+                    "name": "Handle",
+                    "category": "OST_GenericModel",
+                    "parameters": [{ "name": "Handle Length", "default": { "value": 180.0, "unit": "mm" } }],
+                    "parametric": {
+                        "forms": [{
+                            "id": "h0", "kind": "box_extrusion", "material": "Steel",
+                            "x0": "-Handle Length / 2", "x1": "Handle Length / 2", "y0": "0", "y1": "45", "z0": "0", "z1": "24"
+                        }]
+                    }
+                },
+                {
+                    "key": "f/cabinet",
+                    "name": "Cabinet",
+                    "category": "OST_Casework",
+                    "parameters": [
+                        { "name": "Width", "default": { "value": 1000.0, "unit": "mm" } },
+                        { "name": "Depth", "default": { "value": 600.0, "unit": "mm" } },
+                        { "name": "Height", "default": { "value": 850.0, "unit": "mm" } }
+                    ],
+                    "parametric": {
+                        "forms": [{
+                            "id": "c0", "kind": "box_extrusion", "material": "Oak",
+                            "x0": "-Width / 2", "x1": "Width / 2", "y0": "-Depth / 2", "y1": "Depth / 2", "z0": "0", "z1": "Height"
+                        }]
+                    },
+                    "nested_instances": [{
+                        "id": "ni1", "family_ref": "f/handle", "x": "0", "y": "Depth / 2", "z": "Height - 140",
+                        "params": { "Handle Length": "Width / 4" }
+                    }]
+                },
+                {
+                    "key": "f/sconce",
+                    "name": "Sconce",
+                    "category": "OST_LightingFixtures",
+                    "hosting": "work_plane",
+                    "parametric": {
+                        "forms": [{ "id": "s0", "kind": "box_extrusion", "x0": "-120", "x1": "120", "y0": "-170", "y1": "170", "z0": "0", "z1": "120" }]
+                    },
+                    "connectors": [
+                        { "name": "Power", "kind": "power", "at": [0.0, 0.0, 0.0], "direction": [0.0, 0.0, -1.0] },
+                        { "name": "Drain", "kind": "pipe", "size": 25.0, "at": [0.0, 0.0, 120.0], "direction": [0.0, 0.0, 1.0] }
+                    ]
+                },
+                {
+                    "key": "f/canopy",
+                    "name": "Canopy",
+                    "category": "OST_GenericModel",
+                    "hosting": "adaptive",
+                    "adaptive": {
+                        "forms": [{ "id": "cap", "kind": "patch", "material": "Canopy Glass" }]
+                    }
+                },
+                {
+                    "key": "f/door",
+                    "name": "Door",
+                    "category": "OST_Doors",
+                    "hosting": "wall_opening",
+                    "parameters": [
+                        { "name": "Width", "default": { "value": 900.0, "unit": "mm" } },
+                        { "name": "Height", "default": { "value": 2100.0, "unit": "mm" } }
+                    ],
+                    "parametric": {
+                        "forms": [{ "id": "d0", "kind": "box_extrusion", "x0": "-Width / 2", "x1": "Width / 2", "y0": "-20", "y1": "20", "z0": "0", "z1": "Height" }]
+                    }
+                }
+            ],
+            "elements": [
+                { "sync_key": "w1", "kind": "wall", "type_name": "Ext 300", "height": 3000.0, "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [4000.0, 0.0, 0.0] } },
+                { "sync_key": "d1", "kind": "family_instance", "family_ref": "f/door", "host_sync_key": "w1", "location": [1000.0, 0.0, 0.0], "sill_height": 0.0 },
+                { "sync_key": "cab1", "kind": "family_instance", "family_ref": "f/cabinet", "location": [2500.0, 900.0, 0.0] },
+                { "sync_key": "sc1", "kind": "family_instance", "family_ref": "f/sconce", "host_sync_key": "w1", "host_face": { "face": "exterior", "uv": [2000.0, 1900.0] }, "location": [2000.0, 0.0, 1900.0] },
+                { "sync_key": "can1", "kind": "family_instance", "family_ref": "f/canopy", "adaptive_points": [[500.0, 150.0, 2600.0], [3500.0, 150.0, 2600.0], [3500.0, 1550.0, 2350.0], [500.0, 1550.0, 2350.0]] }
+            ]
+        });
+
+        let lvl_z = HashMap::new();
+        let ctx = IrV03Context::from_doc(&doc, 1.0, &lvl_z);
+        assert_eq!(ctx.host_walls["w1"].thickness_mm, 300.0);
+        assert_eq!(ctx.wall_openings["w1"].len(), 1);
+        let wall_parts = build_wall_with_openings_meshes(&ctx.host_walls["w1"], &ctx.wall_openings["w1"]);
+        assert_eq!(wall_parts.len(), 3); // left pier, right pier, lintel above door!
+
+        let cab_parts = build_family_instance_v03_parts(&doc["elements"][2], &ctx, 1.0, 0.0, [0.7, 0.7, 0.7, 1.0]);
+        assert_eq!(cab_parts.len(), 2); // oak cabinet + nested steel handle
+        let handle_max_y = cab_parts[1].0 .0.iter().map(|v| v[1]).fold(f64::NEG_INFINITY, f64::max);
+        assert!((handle_max_y - 1245.0).abs() < 1e-3); // 900 + 300 + 45 = 1245!
+
+        let sconce_parts = build_family_instance_v03_parts(&doc["elements"][3], &ctx, 1.0, 0.0, [0.8, 0.8, 0.8, 1.0]);
+        assert_eq!(sconce_parts.len(), 3); // housing + power connector + pipe connector
+        assert_eq!(sconce_parts[1].1, ROLE_CONNECTOR);
+        let max_y_housing = sconce_parts[0].0 .0.iter().map(|v| v[1]).fold(f64::NEG_INFINITY, f64::max);
+        assert!((max_y_housing - 270.0).abs() < 1e-3); // wall exterior 150 + projection 120 = 270!
+
+        let canopy_parts = build_family_instance_v03_parts(&doc["elements"][4], &ctx, 1.0, 0.0, [0.7, 0.7, 0.7, 1.0]);
+        assert_eq!(canopy_parts.len(), 5); // 1 translucent glass slab + 4 corner anchor pins
+        assert!(canopy_parts[0].2[3] < 0.5); // translucent glass!
+    }
+}

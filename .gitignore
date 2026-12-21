@@ -1,4 +1,5 @@
 # Build & release artifacts
+/target/
 cli/target/
 cockpit/src-tauri/target/
 cockpit/src-tauri/gen/

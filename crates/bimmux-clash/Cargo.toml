@@ -1,0 +1,20 @@
+[package]
+name = "bimmux-clash"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Multithreaded 3D BIM clash detection engine (parry3d-f64 + rstar + rayon) with joint exclusions and BCF 2.1 / CSV / HTML export."
+
+[dependencies]
+bimmux-geom = { workspace = true }
+bimmux-ir = { workspace = true }
+bimmux-workspace = { workspace = true }
+parry3d-f64 = { workspace = true }
+rayon = { workspace = true }
+rstar = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
+
+[dev-dependencies]
+zip = { workspace = true }

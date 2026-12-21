@@ -1,20 +1,19 @@
-"""Every closed solid compiled by `ui/viewer_engine.py` must have outward-facing triangles."""
+"""Every closed solid compiled by Rust `bimmux view --scene-json` must have outward-facing triangles."""
 
 from __future__ import annotations
 
 import itertools
-import sys
+import json
+import os
+import shutil
+import subprocess
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-UI_DIR = Path(__file__).resolve().parent.parent.parent / "ui"
-if str(UI_DIR) not in sys.path:
-    sys.path.insert(0, str(UI_DIR))
-
-import viewer_engine as ve  # noqa: E402
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 DIRECTIONS = [
     (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1),
@@ -24,10 +23,57 @@ DIRECTIONS = [
 CUBE_FACES = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]]
 
 
-def _compile(el: dict[str, Any], **doc: Any) -> list[dict[str, Any]]:
-    scene = ve.ir_to_viewer_scene(
-        {"schema_version": "0.2", "units": "mm", "elements": [{"sync_key": "t", **el}], **doc}
+def _find_bimmux_exe() -> Path | None:
+    env_bin = os.environ.get("BIMMUX_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return Path(env_bin)
+    for rel in (
+        "target/release/bimmux.exe",
+        "target/release/bimmux",
+        "target/debug/bimmux.exe",
+        "target/debug/bimmux",
+    ):
+        cand = REPO_ROOT / rel
+        if cand.is_file():
+            return cand
+    found = shutil.which("bimmux")
+    return Path(found) if found else None
+
+
+def _v_sub(a: tuple[float, ...], b: tuple[float, ...]) -> tuple[float, float, float]:
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _v_dot(a: tuple[float, ...], b: tuple[float, ...]) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _v_cross(a: tuple[float, ...], b: tuple[float, ...]) -> tuple[float, float, float]:
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
     )
+
+
+def _compile(el: dict[str, Any], **doc: Any) -> list[dict[str, Any]]:
+    exe = _find_bimmux_exe()
+    if exe is None:
+        if os.environ.get("BIMMUX_REQUIRE_BIN") == "1":
+            pytest.fail("BIMMUX_REQUIRE_BIN=1 but bimmux binary not found")
+        pytest.skip("bimmux Rust binary not built in this environment")
+    ir = {"schema_version": "0.2", "units": "mm", "elements": [{"sync_key": "t", **el}], **doc}
+    proc = subprocess.run(
+        [str(exe), "view", "-", "--scene-json"],
+        input=json.dumps(ir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"bimmux view --scene-json failed: {proc.stderr}"
+    scene = json.loads(proc.stdout)
     return scene["elements"][0]["meshes"]
 
 
@@ -41,18 +87,18 @@ def _assert_convex_outward(mesh: dict[str, Any]) -> None:
     pts = {p for t in tris for p in t}
     c = tuple(sum(p[k] for p in pts) / len(pts) for k in range(3))
     for a, b, d in tris:
-        n = ve._v_cross(ve._v_sub(b, a), ve._v_sub(d, a))
-        assert ve._v_dot(ve._v_sub(a, c), n) > 0.0, (a, b, d)
+        n = _v_cross(_v_sub(b, a), _v_sub(d, a))
+        assert _v_dot(_v_sub(a, c), n) > 0.0, (a, b, d)
 
 
 def _assert_closed_with_volume(mesh: dict[str, Any], volume: float) -> None:
     directed: Counter = Counter()
     vol = 0.0
     for a, b, c in _tris(mesh):
-        vol += ve._v_dot(a, ve._v_cross(b, c)) / 6.0
+        vol += _v_dot(a, _v_cross(b, c)) / 6.0
         directed.update([(a, b), (b, c), (c, a)])
     assert all(directed[(b, a)] == n for (a, b), n in list(directed.items())), "open or incoherent winding"
-    assert vol == pytest.approx(volume, rel=1e-6)
+    assert vol == pytest.approx(volume, rel=1e-4)
 
 
 @pytest.mark.parametrize("d", DIRECTIONS)

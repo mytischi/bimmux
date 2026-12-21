@@ -235,14 +235,27 @@ pub enum Commands {
     /// Manage .bimmux/ workspace configs (project.yaml, dashboard.yaml, issues.json)
     Project(ProjectArgs),
 
-    /// Read or write BIMCraft .bimc projects and Scene/BIM IR v0.3
-    Bimcraft(BimcraftArgs),
-
     /// Manage company-agnostic family mapping profiles (init from Revit/folder/CSV, check coverage, apply to IR)
     Map(MapArgs),
 
     /// Check for or install bimmux updates from GitHub Releases (or a local release ZIP)
     Update(update::UpdateArgs),
+
+    /// Run zero-dependency stdio MCP JSON-RPC 2.0 server (4 compact tools: status, sync, inspect, export)
+    Mcp,
+
+    /// Interactive WebGPU/WebGL 3D viewer, offline zero-CDN HTML exporter, and headless screenshot engine
+    View(Box<ViewArgs>),
+
+    /// Deterministic 3D spatial & topology audit filter (standard & bim-ready profiles)
+    Audit(AuditArgs),
+
+    /// Data-driven Moscow AGR / RUS_* / MSSK parameter readiness filter
+    Agr(AgrArgs),
+
+    /// Git-style external plugin dispatch (`bimmux <tool> ...` -> `bimmux-<tool> ...`)
+    #[command(external_subcommand)]
+    External(Vec<String>),
 }
 
 #[derive(Args)]
@@ -616,89 +629,6 @@ pub struct PackSceneArgs {
 }
 
 #[derive(Args)]
-pub struct BimcraftArgs {
-    #[command(subcommand)]
-    pub action: BimcraftAction,
-}
-
-#[derive(Subcommand)]
-pub enum BimcraftAction {
-    /// Convert a BIMCraft .bimc project (ZIP or JSON) into Scene/BIM IR v0.3
-    Read {
-        /// Path to input .bimc (or .bimcraft) project file
-        file: PathBuf,
-
-        /// Optional studio family-map YAML/JSON file(s) (repeatable; extends auto-discovered .bimmux/family-map.yaml)
-        #[arg(long = "map")]
-        maps: Vec<PathBuf>,
-
-        /// Disable auto-discovery of %BIMMUX_FAMILY_MAP% and .bimmux/family-map.yaml
-        #[arg(long)]
-        no_auto_map: bool,
-
-        /// Output coordinate origin: internal (default) or project_base
-        #[arg(long, default_value = "internal")]
-        origin: String,
-
-        /// Optional comma-separated BIMCraft element IDs to export (e.g. from selection)
-        #[arg(long)]
-        only_ids: Option<String>,
-
-        /// Emit streaming NDJSON instead of a single JSON document
-        #[arg(long)]
-        ndjson: bool,
-
-        /// Include unplaced/unused BIMCraft families in family_definitions[]
-        #[arg(long)]
-        include_unused_families: bool,
-
-        /// Optional output file path (defaults to stdout)
-        #[arg(short, long)]
-        out: Option<PathBuf>,
-    },
-
-    /// Seed a starter Tier 1 family_map.yaml from a studio Revit families.csv index
-    InitMap {
-        /// Path to studio families.csv (columns: id, path, title, category, revit_ver)
-        #[arg(long)]
-        csv: PathBuf,
-
-        /// Destination family_map.yaml path
-        #[arg(short, long)]
-        out: PathBuf,
-
-        /// Target Revit version column filter in families.csv (e.g. 2024, 2026)
-        #[arg(long, default_value = "2026")]
-        revit_ver: String,
-
-        /// Optional library root directory (defaults to parent of _index/ folder)
-        #[arg(long)]
-        library_root: Option<String>,
-    },
-
-    /// Convert Scene/BIM IR (from bimmux pull / stdin / file) into a BIMCraft .bimc project with read-only sync_key & revit_unique_id
-    Write {
-        /// Destination .bimc file path
-        out: PathBuf,
-
-        /// Input Scene/BIM IR JSON file or '-' for stdin (defaults to stdin)
-        input: Option<PathBuf>,
-
-        /// Optional existing .bimc project to merge Revit edits into (preserving native families, views, and sheets)
-        #[arg(long)]
-        base: Option<PathBuf>,
-
-        /// Write uncompressed plain JSON instead of BIMCraft ZIP container
-        #[arg(long)]
-        plain_json: bool,
-
-        /// Optional project name when creating a new .bimc file
-        #[arg(long)]
-        name: Option<String>,
-    },
-}
-
-#[derive(Args)]
 pub struct MapArgs {
     #[command(subcommand)]
     pub action: MapAction,
@@ -875,6 +805,152 @@ pub enum ProjectAction {
     },
 }
 
+#[derive(Args)]
+pub struct ViewArgs {
+    /// Path to Scene/BIM IR JSON, BIMCraft .bimc file, or '-' to read IR from stdin
+    pub input: String,
+
+    /// Optional family-map.v1.yaml profile when opening .bimc
+    #[arg(long = "map")]
+    pub family_map: Option<PathBuf>,
+
+    /// Optional baseline IR JSON or .bimc file for 3D visual diff
+    #[arg(long)]
+    pub compare: Option<PathBuf>,
+
+    /// Run bimmux clash automatically at startup against the input IR (and --base if supplied)
+    #[arg(long)]
+    pub clash: bool,
+
+    /// Optional frozen base IR JSON scene for incremental clash checking
+    #[arg(long)]
+    pub base: Option<PathBuf>,
+
+    /// Disable smart construction/MEP joint exclusions when running clash checks
+    #[arg(long)]
+    pub no_joint_exclusions: bool,
+
+    /// Write self-contained zero-CDN offline HTML file instead of serving HTTP
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+
+    /// Emit compiled ViewerScenePayload JSON directly to stdout and exit
+    #[arg(long)]
+    pub scene_json: bool,
+
+    /// Capture a headless WebGL PNG screenshot of the 3D scene and exit (requires Chrome/Edge/Chromium)
+    #[arg(long)]
+    pub screenshot: Option<PathBuf>,
+
+    /// Camera preset for --screenshot (iso, iso_ne, iso_nw, iso_sw, top, plan, bottom, front, south, back, north, right, east, left, west)
+    #[arg(long, default_value = "iso")]
+    pub view: String,
+
+    /// Screenshot viewport WxH in pixels (default: 1440x900)
+    #[arg(long, default_value = "1440x900")]
+    pub size: String,
+
+    /// Use orthographic projection for --screenshot
+    #[arg(long)]
+    pub ortho: bool,
+
+    /// Hide HUD panels in --screenshot for a clean viewport render
+    #[arg(long)]
+    pub hide_ui: bool,
+
+    /// Color theme for --screenshot (dark or light)
+    #[arg(long, default_value = "dark")]
+    pub theme: String,
+
+    /// Optional path to Chrome/Edge/Chromium executable for --screenshot
+    #[arg(long)]
+    pub browser_bin: Option<PathBuf>,
+
+    /// Custom viewer title
+    #[arg(long)]
+    pub title: Option<String>,
+
+    /// Initial 3D color mode (auto, kind, annotations, diff, level)
+    #[arg(long, default_value = "auto")]
+    pub mode: String,
+
+    /// Auto-reload browser view when input file changes on disk
+    #[arg(long)]
+    pub watch: bool,
+
+    /// HTTP bind host (default: 127.0.0.1)
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: String,
+
+    /// Explicit opt-in to bind a non-loopback host (e.g. 0.0.0.0) for read-only team LAN viewing
+    #[arg(long)]
+    pub allow_lan: bool,
+
+    /// HTTP port (0 = auto-pick free port)
+    #[arg(long, default_value_t = 0)]
+    pub port: u16,
+
+    /// Do not auto-open the system browser
+    #[arg(long)]
+    pub no_browser: bool,
+}
+
+#[derive(Args)]
+pub struct AuditArgs {
+    /// Input Scene/BIM IR JSON file or '-' for stdin
+    pub input: Option<PathBuf>,
+
+    /// Optional previous IR JSON file to compute exact 3D geometric diff
+    #[arg(long)]
+    pub prev: Option<PathBuf>,
+
+    /// Optional path to write standalone compact audit JSON report
+    #[arg(long)]
+    pub report: Option<PathBuf>,
+
+    /// Emit only the audit JSON report on stdout instead of the enriched Scene/BIM IR
+    #[arg(long)]
+    pub report_only: bool,
+
+    /// Write enriched Scene/BIM IR to file instead of stdout
+    #[arg(short, long)]
+    pub out: Option<PathBuf>,
+
+    /// Audit rule profile: 'standard' (default) or 'bim-ready' (strict CAD-to-BIM contract)
+    #[arg(long, default_value = "standard")]
+    pub profile: String,
+
+    /// Exit code 2 if threshold reached ('none', 'fail', or 'warn')
+    #[arg(long, default_value = "none")]
+    pub fail_on: String,
+}
+
+#[derive(Args)]
+pub struct AgrArgs {
+    /// Input Scene/BIM IR JSON file or '-' for stdin
+    pub input: Option<PathBuf>,
+
+    /// Write enriched IR JSON to file instead of stdout
+    #[arg(short, long)]
+    pub out: Option<PathBuf>,
+
+    /// Default RUS_Stage value when --enrich is set (defaults to schema/agr-rules.json)
+    #[arg(long)]
+    pub stage: Option<String>,
+
+    /// Pre-populate missing RUS_Stage / MSSK hint parameters
+    #[arg(long)]
+    pub enrich: bool,
+
+    /// Optional custom AGR rules JSON file (overrides embedded schema/agr-rules.json)
+    #[arg(long)]
+    pub rules: Option<PathBuf>,
+
+    /// Exit code 2 if threshold reached ('none', 'fail', or 'warn')
+    #[arg(long, default_value = "none")]
+    pub fail_on: String,
+}
+
 pub fn command_name(cmd: &Commands) -> &'static str {
     match cmd {
         Commands::Targets => "targets",
@@ -903,12 +979,16 @@ pub fn command_name(cmd: &Commands) -> &'static str {
         }
         Commands::Clash(_) => "clash",
         Commands::PackScene(_) => "pack-scene",
-        Commands::Bimcraft(_) => "bimcraft",
         Commands::Map(_) => "map",
         Commands::Metrics(_) => "metrics",
         Commands::Project(_) => "project",
         Commands::Logs { .. } => "logs",
         Commands::Watch { .. } => "watch",
         Commands::Update(_) => "update",
+        Commands::Mcp => "mcp",
+        Commands::View(_) => "view",
+        Commands::Audit(_) => "audit",
+        Commands::Agr(_) => "agr",
+        Commands::External(_) => "plugin",
     }
 }

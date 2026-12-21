@@ -6,6 +6,7 @@ import copy
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 from functools import lru_cache
@@ -21,16 +22,45 @@ SCHEMA_PATH = REPO_ROOT / "schema" / "scene-ir.v0.1.json"
 # Ensure repo-local packages/scripts are importable regardless of pytest invocation CWD.
 for _rel in (
     "adapters/py",
-    "adapters/mesh",
     "adapters/rhino",
-    "filters",
-    "mcp",
     "ui",
     "tests",
 ):
     _p = str(REPO_ROOT / _rel)
     if _p not in sys.path:
         sys.path.insert(0, _p)
+
+
+def resolve_rust_bin(name: str = "bimmux") -> Path:
+    """Locate a workspace Rust binary (e.g. 'bimmux', 'bimmux-import', 'bimmux-bimcraft').
+
+    Fails loudly when BIMMUX_REQUIRE_BIN=1; skips gracefully otherwise (e.g. Python-only CI).
+    """
+    exe_name = f"{name}.exe" if os.name == "nt" else name
+    env_bin = os.environ.get("BIMMUX_BIN")
+    if env_bin:
+        p = Path(env_bin)
+        if name == "bimmux" and p.is_file():
+            return p
+        sibling = p.parent / exe_name
+        if sibling.is_file():
+            return sibling
+
+    for candidate in (
+        REPO_ROOT / "target" / "release" / exe_name,
+        REPO_ROOT / "target" / "debug" / exe_name,
+    ):
+        if candidate.is_file():
+            return candidate
+
+    which = shutil.which(name)
+    if which:
+        return Path(which)
+
+    msg = f"Rust binary '{name}' not built (run `cargo build --release -p {name}`)"
+    if os.environ.get("BIMMUX_REQUIRE_BIN") == "1":
+        pytest.fail(msg)
+    pytest.skip(msg)
 
 
 def _candidate_pythons() -> list[str]:
@@ -220,3 +250,13 @@ def clean_box_ir() -> dict[str, Any]:
 @pytest.fixture(scope="session")
 def python_for_modules() -> Callable[..., str]:
     return _resolve_python_for_modules
+
+
+@pytest.fixture(scope="session")
+def bimmux_bin() -> Path:
+    return resolve_rust_bin("bimmux")
+
+
+@pytest.fixture(scope="session")
+def find_rust_bin() -> Callable[[str], Path]:
+    return resolve_rust_bin

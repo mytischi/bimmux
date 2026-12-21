@@ -1,53 +1,136 @@
 ﻿param(
     [switch]$SkipDaemon,
     [switch]$SkipCli,
-    [switch]$SkipSkill
+    [switch]$SkipCockpit,
+    [switch]$SkipSketchUp,
+    [switch]$SkipPython,
+    [switch]$SkipSkill,
+    [string]$PythonExe = 'python'
 )
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BinDir = Join-Path $env:USERPROFILE '.cargo\bin'
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 
-Write-Host "=== {arch++} bimmux — Full Suite Installer ===" -ForegroundColor Cyan
+Write-Host "=== {arch++} bimmux — Developer Source Installer ===" -ForegroundColor Cyan
 
 if (-not $SkipCli) {
-    Write-Host "[1/6] Building & installing Rust Core CLI (bimmux.exe)..." -ForegroundColor Yellow
-    Push-Location (Join-Path $Root 'cli')
+    Write-Host "[1/6] Building & installing Rust Core CLI & native plugins (bimmux, bimmux-bimcraft, bimmux-import)..." -ForegroundColor Yellow
+    Push-Location $Root
     try {
-        cargo build --release
-        if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed ($LASTEXITCODE)" }
-        Copy-Item -Force (Join-Path $Root 'cli\target\release\bimmux.exe') (Join-Path $BinDir 'bimmux.exe')
+        cargo build --release -p bimmux -p bimmux-bimcraft -p bimmux-import
+        if ($LASTEXITCODE -ne 0) { throw "cargo build --release (bimmux, bimmux-bimcraft, bimmux-import) failed ($LASTEXITCODE)" }
+        $dstCli = Join-Path $BinDir 'bimmux.exe'
+        foreach ($binName in @('bimmux.exe', 'bimmux-bimcraft.exe', 'bimmux-import.exe')) {
+            Copy-Item -Force (Join-Path $Root "target\release\$binName") (Join-Path $BinDir $binName)
+        }
+        foreach ($obsoleteShim in @('bimmux-import.cmd', 'bimmux-bimcraft.cmd', 'bimmux-ui.cmd')) {
+            $obsPath = Join-Path $BinDir $obsoleteShim
+            if (Test-Path $obsPath) { Remove-Item -Force $obsPath -ErrorAction SilentlyContinue }
+        }
+        [System.IO.File]::WriteAllText((Join-Path $BinDir 'bimmux-view.cmd'), "@echo off`r`n`"$dstCli`" view %*`r`n", [System.Text.ASCIIEncoding]::new())
+        [System.IO.File]::WriteAllText((Join-Path $BinDir 'bimmux-mcp.cmd'), "@echo off`r`n`"$dstCli`" mcp %*`r`n", [System.Text.ASCIIEncoding]::new())
+        [System.IO.File]::WriteAllText((Join-Path $BinDir 'bimmux-audit.cmd'), "@echo off`r`n`"$dstCli`" audit %*`r`n", [System.Text.ASCIIEncoding]::new())
+        [System.IO.File]::WriteAllText((Join-Path $BinDir 'bimmux-agr.cmd'), "@echo off`r`n`"$dstCli`" agr %*`r`n", [System.Text.ASCIIEncoding]::new())
+    } finally {
+        Pop-Location
+    }
+}
+
+if (-not $SkipCockpit) {
+    Write-Host "[2/6] Building & installing bimmux Cockpit (optional desktop/LAN shell)..." -ForegroundColor Yellow
+    Push-Location (Join-Path $Root 'cockpit')
+    try {
+        if (Test-Path 'package.json') {
+            npm run build
+            if ($LASTEXITCODE -ne 0) { throw "cockpit frontend build failed ($LASTEXITCODE)" }
+        }
+    } finally {
+        Pop-Location
+    }
+    Push-Location (Join-Path $Root 'ui\webgpu')
+    try {
+        if (Test-Path 'package.json') {
+            npm run build
+            if ($LASTEXITCODE -ne 0) { throw "ui/webgpu bundle build failed ($LASTEXITCODE)" }
+        }
+    } finally {
+        Pop-Location
+    }
+    Push-Location $Root
+    try {
+        cargo build --release -p bimmux-cockpit --features custom-protocol --bin bimmux-cockpit
+        if ($LASTEXITCODE -ne 0) { throw "cargo build bimmux-cockpit failed ($LASTEXITCODE)" }
+        $dstCockpit = Join-Path $BinDir 'bimmux-cockpit.exe'
+        Copy-Item -Force (Join-Path $Root 'target\release\bimmux-cockpit.exe') $dstCockpit
+        [System.IO.File]::WriteAllText((Join-Path $BinDir 'bimmux-cockpit-server.cmd'), "@echo off`r`n`"$dstCockpit`" --headless %*`r`n", [System.Text.ASCIIEncoding]::new())
     } finally {
         Pop-Location
     }
 }
 
 if (-not $SkipDaemon) {
-    Write-Host "[2/6] Building & installing C# Revit Daemon (net48 + net8.0-windows)..." -ForegroundColor Yellow
+    Write-Host "[3/6] Building & installing C# Revit Daemon (net48 + net8.0-windows)..." -ForegroundColor Yellow
     powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'revit-daemon\install.ps1')
     if ($LASTEXITCODE -ne 0) { throw "Revit daemon install failed ($LASTEXITCODE)" }
 }
 
-Write-Host "[3/6] Installing Multi-3D Adapters (rhino, py, blender, sketchup, import)..." -ForegroundColor Yellow
-foreach ($ad in @('rhino', 'py', 'blender', 'sketchup', 'mesh')) {
-    powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root "adapters\$ad\install.ps1")
-    if ($LASTEXITCODE -ne 0) { throw "Adapter '$ad' install failed ($LASTEXITCODE)" }
+if (-not $SkipSketchUp) {
+    Write-Host "[4/6] Installing SketchUp live Ruby bridge (if SketchUp detected)..." -ForegroundColor Yellow
+    $srcLoader = Join-Path $Root 'adapters\sketchup\ruby_bridge\bimmux_bridge.rb'
+    $srcMain   = Join-Path $Root 'adapters\sketchup\ruby_bridge\bimmux_bridge\main.rb'
+    $suRoot    = Join-Path $env:APPDATA 'SketchUp'
+    if (Test-Path $suRoot) {
+        Get-ChildItem -Path $suRoot -Directory -Filter 'SketchUp *' | ForEach-Object {
+            $plugins = Join-Path $_.FullName 'SketchUp\Plugins'
+            if (Test-Path $plugins) {
+                $dstSub = Join-Path $plugins 'bimmux_bridge'
+                New-Item -ItemType Directory -Force -Path $dstSub | Out-Null
+                Copy-Item -Force $srcLoader (Join-Path $plugins 'bimmux_bridge.rb')
+                Copy-Item -Force $srcMain   (Join-Path $dstSub 'main.rb')
+                Write-Host "      Installed bimmux_bridge.rb -> $plugins"
+            }
+        }
+    }
 }
 
-Write-Host "[4/6] Installing UNIX Analysis, Self-Check & Presentation Filters..." -ForegroundColor Yellow
-powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'filters\install.ps1')
-if ($LASTEXITCODE -ne 0) { throw "Filters install failed ($LASTEXITCODE)" }
-
-Write-Host "[5/6] Installing Ephemeral Micro-UI (bimmux-ui) & Thin MCP Facade (bimmux-mcp)..." -ForegroundColor Yellow
-powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'ui\install.ps1')
-if ($LASTEXITCODE -ne 0) { throw "bimmux-ui install failed ($LASTEXITCODE)" }
-powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'mcp\install.ps1')
-if ($LASTEXITCODE -ne 0) { throw "bimmux-mcp install failed ($LASTEXITCODE)" }
+if (-not $SkipPython) {
+    Write-Host "[5/6] Installing optional Python host adapters, extras shims & bimmux_py SDK..." -ForegroundColor Yellow
+    $shims = @(
+        @{ Name = 'bimmux-rhino';      Rel = 'adapters\rhino\bimmux_rhino.py' },
+        @{ Name = 'bimmux-blender';    Rel = 'adapters\blender\bimmux_blender.py' },
+        @{ Name = 'bimmux-sketchup';   Rel = 'adapters\sketchup\bimmux_sketchup.py' },
+        @{ Name = 'bimmux-struct';     Rel = 'extras\struct\bimmux_struct.py' },
+        @{ Name = 'bimmux-insolation'; Rel = 'extras\insolation\bimmux_insolation.py' },
+        @{ Name = 'bimmux-report';     Rel = 'extras\report\bimmux_report.py' },
+        @{ Name = 'bimmux-inspect';    Rel = 'extras\inspect\bimmux_inspect.py' }
+    )
+    $installedShims = 0
+    foreach ($s in $shims) {
+        $scriptPath = Join-Path $Root $s.Rel
+        if (Test-Path $scriptPath) {
+            $wrapper = Join-Path $BinDir ($s.Name + '.cmd')
+            $body = "@echo off`r`n`"$PythonExe`" `"$scriptPath`" %*`r`n"
+            [System.IO.File]::WriteAllText($wrapper, $body, [System.Text.ASCIIEncoding]::new())
+            $installedShims++
+        }
+    }
+    $pyDir = Join-Path $Root 'adapters\py'
+    $userSite = (& $PythonExe -c "import site; print(site.getusersitepackages())").Trim()
+    if ($userSite) {
+        New-Item -ItemType Directory -Force -Path $userSite | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $userSite 'bimmux_py.pth'), "$pyDir`r`n", [System.Text.UTF8Encoding]::new($false))
+        Write-Host "      Installed bimmux_py.pth -> $userSite"
+    }
+    Write-Host "      Installed $installedShims Python CLI shims (python=$PythonExe)"
+}
 
 if (-not $SkipSkill) {
     Write-Host "[6/6] Installing Agent Skill (SKILL.md)..." -ForegroundColor Yellow
-    powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'skill\install.ps1')
-    if ($LASTEXITCODE -ne 0) { throw "SKILL.md install failed ($LASTEXITCODE)" }
+    $skillDir = Join-Path $env:USERPROFILE '.agents\skills\bimmux'
+    New-Item -ItemType Directory -Force -Path $skillDir | Out-Null
+    Copy-Item -Force (Join-Path $Root 'skill\SKILL.md') (Join-Path $skillDir 'SKILL.md')
+    Write-Host "      SKILL.md -> $(Join-Path $skillDir 'SKILL.md')"
 }
 
 Write-Host "`nRunning bimmux doctor..." -ForegroundColor Green

@@ -5,11 +5,14 @@ use crate::cmd_sync::{
     check_rpc_ok, output_rpc, pipe_err, prepare_ir_rpc_params, print_apply_human, print_plan_human,
 };
 use crate::errors::{CliError, EXIT_INTERNAL, EXIT_OK};
-use crate::{bimcraft, export, family_map, ir, launch, logs, paths, pipe, update};
+use crate::{export, family_map, ir, launch, logs, paths, pipe, plugin, update};
+use bimmux_rpc::guards::{guards_file_path, load_guards_config, lock_guard, unlock_guard};
+use notify::{Config as NotifyConfig, Event as NotifyEvent, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -78,55 +81,27 @@ pub fn run_up(
 }
 
 pub fn run_guard(cli: &Cli, action: &GuardAction, json_mode: bool) -> Result<u8, CliError> {
-    let mut cfg = load_guards_config();
-    match action {
-        GuardAction::Status => {}
+    let cfg = match action {
+        GuardAction::Status => load_guards_config(),
         GuardAction::Lock {
             doc_pattern,
             pid,
             revit,
-        } => {
-            if let Some(dp) = doc_pattern.as_deref().or(cli.doc.as_deref()) {
-                push_unique_str(cfg["read_only_docs"].as_array_mut().unwrap(), dp);
-            }
-            if let Some(p) = pid {
-                push_unique_str(
-                    cfg["read_only_pids"].as_array_mut().unwrap(),
-                    &p.to_string(),
-                );
-            }
-            if let Some(rv) = revit {
-                push_unique_str(cfg["read_only_versions"].as_array_mut().unwrap(), rv);
-            }
-            save_guards_config(&cfg)
-                .map_err(|e| CliError::new(EXIT_INTERNAL, "IO_ERROR", e))?;
-        }
+        } => lock_guard(doc_pattern.as_deref().or(cli.doc.as_deref()), *pid, revit.as_deref())
+            .map_err(|e| CliError::new(EXIT_INTERNAL, "IO_ERROR", e))?,
         GuardAction::Unlock {
             doc_pattern,
             pid,
             revit,
             all,
-        } => {
-            if *all {
-                cfg = empty_guards_config();
-            } else {
-                if let Some(dp) = doc_pattern.as_deref().or(cli.doc.as_deref()) {
-                    remove_ci_str(cfg["read_only_docs"].as_array_mut().unwrap(), dp);
-                }
-                if let Some(p) = pid {
-                    remove_ci_str(
-                        cfg["read_only_pids"].as_array_mut().unwrap(),
-                        &p.to_string(),
-                    );
-                }
-                if let Some(rv) = revit {
-                    remove_ci_str(cfg["read_only_versions"].as_array_mut().unwrap(), rv);
-                }
-            }
-            save_guards_config(&cfg)
-                .map_err(|e| CliError::new(EXIT_INTERNAL, "IO_ERROR", e))?;
-        }
-    }
+        } => unlock_guard(
+            doc_pattern.as_deref().or(cli.doc.as_deref()),
+            *pid,
+            revit.as_deref(),
+            *all,
+        )
+        .map_err(|e| CliError::new(EXIT_INTERNAL, "IO_ERROR", e))?,
+    };
 
     let out = json!({
         "ok": true,
@@ -329,6 +304,35 @@ pub fn run_watch(
         if once { "" } else { " Press Ctrl+C to stop." }
     );
     let mut last_sigs: Option<Vec<Option<(u64, u64)>>> = None;
+
+    // Event-driven filesystem watcher (`notify v8`) with fallback interval poll when needed.
+    let (fs_tx, fs_rx) = mpsc::channel::<()>();
+    let _watcher: Option<RecommendedWatcher> = if !once {
+        let tx = fs_tx.clone();
+        RecommendedWatcher::new(
+            move |res: Result<NotifyEvent, notify::Error>| {
+                if res.is_ok() {
+                    let _ = tx.send(());
+                }
+            },
+            NotifyConfig::default(),
+        )
+        .ok()
+        .map(|mut w| {
+            let mut watched_dirs: Vec<PathBuf> = Vec::new();
+            for p in std::iter::once(path).chain(also.iter().map(PathBuf::as_path)) {
+                let d = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+                if !watched_dirs.iter().any(|x| x == d) {
+                    let _ = w.watch(d, RecursiveMode::NonRecursive);
+                    watched_dirs.push(d.to_path_buf());
+                }
+            }
+            w
+        })
+    } else {
+        None
+    };
+
     loop {
         let mut cur_sigs: Vec<Option<(u64, u64)>> = Vec::with_capacity(1 + also.len());
         cur_sigs.push(file_signature(path));
@@ -344,59 +348,60 @@ pub fn run_watch(
             last_sigs = Some(cur_sigs);
             eprintln!("[watch] Change detected -> running sync...");
             let mut ir_res: Result<ir::LoadedIr, CliError> = match cmd {
-                Some(shell_cmd) => {
-                    let out = Command::new("powershell")
-                        .args(["-NoProfile", "-Command", shell_cmd])
-                        .output()
-                        .map_err(|e| {
-                            CliError::new(
-                                EXIT_INTERNAL,
-                                "PRODUCER_ERROR",
-                                format!("Producer failed: {}", e),
-                            )
-                        });
-                    match out {
-                        Ok(o) if o.status.success() => {
-                            let stdout = String::from_utf8_lossy(&o.stdout).to_string();
-                            match ir::parse_ir_or_ndjson(&stdout) {
-                                Ok(mut doc) => ir::validate_and_enrich_ir(&mut doc).map(|_| {
-                                    ir::LoadedIr {
-                                        doc,
-                                        base_dir: path
-                                            .parent()
-                                            .map(|p| p.to_string_lossy().to_string())
-                                            .unwrap_or_default(),
+                Some(raw_cmd) => {
+                    match parse_safe_producer_argv(raw_cmd) {
+                        Err(e) => Err(e),
+                        Ok(argv) => {
+                            let out = Command::new(&argv[0])
+                                .args(&argv[1..])
+                                .output()
+                                .map_err(|e| {
+                                    CliError::new(
+                                        EXIT_INTERNAL,
+                                        "PRODUCER_ERROR",
+                                        format!("Producer '{}' failed: {}", argv[0], e),
+                                    )
+                                });
+                            match out {
+                                Ok(o) if o.status.success() => {
+                                    let stdout = String::from_utf8_lossy(&o.stdout).to_string();
+                                    match ir::parse_ir_or_ndjson(&stdout) {
+                                        Ok(mut doc) => ir::validate_and_enrich_ir(&mut doc).map(|_| {
+                                            ir::LoadedIr {
+                                                doc,
+                                                base_dir: path
+                                                    .parent()
+                                                    .map(|p| p.to_string_lossy().to_string())
+                                                    .unwrap_or_default(),
+                                            }
+                                        }),
+                                        Err(e) => Err(e),
                                     }
-                                }),
+                                }
+                                Ok(o) => Err(CliError::new(
+                                    EXIT_INTERNAL,
+                                    "PRODUCER_FAILED",
+                                    format!(
+                                        "Producer exited {}: {}",
+                                        o.status,
+                                        String::from_utf8_lossy(&o.stderr).trim()
+                                    ),
+                                )),
                                 Err(e) => Err(e),
                             }
                         }
-                        Ok(o) => Err(CliError::new(
-                            EXIT_INTERNAL,
-                            "PRODUCER_FAILED",
-                            format!(
-                                "Producer exited {}: {}",
-                                o.status,
-                                String::from_utf8_lossy(&o.stderr).trim()
-                            ),
-                        )),
-                        Err(e) => Err(e),
                     }
                 }
-                None if is_bimc => {
-                    bimcraft::convert_bimc_file(path, None, "internal", None, false).and_then(
-                        |mut doc| {
-                            ir::validate_and_enrich_ir(&mut doc)?;
-                            Ok(ir::LoadedIr {
-                                doc,
-                                base_dir: path
-                                    .parent()
-                                    .map(|p| p.to_string_lossy().to_string())
-                                    .unwrap_or_default(),
-                            })
-                        },
-                    )
-                }
+                None if is_bimc => plugin::read_bimcraft_via_plugin(path).and_then(|mut doc| {
+                    ir::validate_and_enrich_ir(&mut doc)?;
+                    Ok(ir::LoadedIr {
+                        doc,
+                        base_dir: path
+                            .parent()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default(),
+                    })
+                }),
                 None => ir::load_ir(Some(path)),
             };
 
@@ -532,8 +537,80 @@ pub fn run_watch(
         if once {
             return Ok(EXIT_OK);
         }
-        thread::sleep(Duration::from_millis(interval_ms));
+        if _watcher.is_some() {
+            let _ = fs_rx.recv_timeout(Duration::from_millis(interval_ms.max(250)));
+            while fs_rx.try_recv().is_ok() {}
+        } else {
+            thread::sleep(Duration::from_millis(interval_ms));
+        }
     }
+}
+
+/// Split a producer `--cmd` string into direct `argv[]` without invoking a shell,
+/// rejecting shell operators (`&&`, `||`, `;`, `|`, `>`, `<`, `` ` ``, `$(`).
+fn parse_safe_producer_argv(raw: &str) -> Result<Vec<String>, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::validation(
+            "UNSAFE_PRODUCER_CMD",
+            "Producer --cmd cannot be empty.",
+            "Pass a direct executable and arguments (e.g. `python gen.py`).",
+            None,
+        ));
+    }
+    for bad in ["&&", "||", ";", "|", ">", "<", "`", "$(", "\n", "\r", "\0"] {
+        if trimmed.contains(bad) {
+            return Err(CliError::validation(
+                "UNSAFE_PRODUCER_CMD",
+                format!(
+                    "Shell operator '{}' is forbidden in `bimmux watch --cmd` (no shell execution).",
+                    bad
+                ),
+                "Pass a single direct executable and arguments (e.g. `python gen.py --out -`) or wrap a pipeline in a script file.",
+                None,
+            ));
+        }
+    }
+    let mut argv = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for c in trimmed.chars() {
+        match quote {
+            Some(q) if c == q => {
+                quote = None;
+            }
+            Some(_) => cur.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+            }
+            None if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    argv.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(c),
+        }
+    }
+    if quote.is_some() {
+        return Err(CliError::validation(
+            "UNSAFE_PRODUCER_CMD",
+            "Unclosed quote in --cmd.",
+            "Close all single/double quotes in --cmd.",
+            None,
+        ));
+    }
+    if !cur.is_empty() {
+        argv.push(cur);
+    }
+    if argv.is_empty() {
+        return Err(CliError::validation(
+            "UNSAFE_PRODUCER_CMD",
+            "Producer --cmd parsed to empty argv.",
+            "Pass a direct executable and arguments.",
+            None,
+        ));
+    }
+    Ok(argv)
 }
 
 pub fn run_logs(
@@ -569,59 +646,4 @@ fn file_signature(p: &Path) -> Option<(u64, u64)> {
         .ok()?
         .as_millis() as u64;
     Some((mtime, meta.len()))
-}
-
-fn guards_file_path() -> PathBuf {
-    let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(local).join("bimmux").join("guards.json")
-}
-
-fn empty_guards_config() -> Value {
-    json!({
-        "read_only_docs": [],
-        "read_only_pids": [],
-        "read_only_versions": []
-    })
-}
-
-pub(crate) fn load_guards_config() -> Value {
-    let path = guards_file_path();
-    let mut base = empty_guards_config();
-    if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-            for key in ["read_only_docs", "read_only_pids", "read_only_versions"] {
-                if let Some(arr) = parsed.get(key).and_then(Value::as_array) {
-                    base[key] = Value::Array(arr.clone());
-                }
-            }
-        }
-    }
-    base
-}
-
-fn save_guards_config(cfg: &Value) -> Result<(), String> {
-    let path = guards_file_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed creating guards dir: {}", e))?;
-    }
-    let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    fs::write(&path, text).map_err(|e| format!("Failed writing '{}': {}", path.display(), e))
-}
-
-fn push_unique_str(arr: &mut Vec<Value>, val: &str) {
-    let v = val.trim();
-    if v.is_empty() {
-        return;
-    }
-    if !arr
-        .iter()
-        .any(|x| x.as_str().map(|s| s.eq_ignore_ascii_case(v)).unwrap_or(false))
-    {
-        arr.push(Value::String(v.to_string()));
-    }
-}
-
-fn remove_ci_str(arr: &mut Vec<Value>, val: &str) {
-    let v = val.trim();
-    arr.retain(|x| !x.as_str().map(|s| s.eq_ignore_ascii_case(v)).unwrap_or(false));
 }

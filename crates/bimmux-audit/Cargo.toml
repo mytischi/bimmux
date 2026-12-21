@@ -1,0 +1,11 @@
+[package]
+name = "bimmux-audit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic 3D spatial/topology sanity checker (standard & bim-ready) and data-driven Moscow AGR/MSSK readiness filter for Scene/BIM IR."
+
+[dependencies]
+bimmux-ir = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -1,0 +1,20 @@
+[package]
+name = "bimmux-bimcraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Rust BIMCraft (.bimc) <-> Scene/BIM IR v0.3 external producer/consumer plugin for bimmux."
+
+[[bin]]
+name = "bimmux-bimcraft"
+path = "src/main.rs"
+
+[dependencies]
+bimmux-ir = { workspace = true }
+bimmux-workspace = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
+sha2 = { workspace = true }
+zip = { workspace = true }

@@ -1,22 +1,19 @@
-"""Headless unit tests for bimmux-py, bimmux-import, bimmux-rhino, bimmux-mcp, and bimmux-ui security."""
+"""Headless unit tests for bimmux-py, bimmux-import, bimmux-rhino, and bimmux-mcp security."""
 
 from __future__ import annotations
 
 import argparse
-import http.client
 import json
+import os
+import shutil
 import struct
 import subprocess
 import sys
-import threading
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
 import pytest
 
-import bimmux_mcp
-import bimmux_ui
 from bimmux_py import Scene, box_mesh, poly_loop, rect_loop, sanitize_sync_key
 
 
@@ -92,28 +89,30 @@ def test_bimmux_py_rejects_duplicate_and_invalid_sync_keys() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. bimmux_import.py (OBJ, ASCII STL, binary STL, GLB, optional IFC4)
+# 2. Native Rust `bimmux-import` (OBJ, ASCII STL, binary STL, GLB, native IFC4)
 # ---------------------------------------------------------------------------
 
 
-def _run_import(repo_root: Path, args: list[str]) -> tuple[int, dict[str, Any]]:
-    script = repo_root / "adapters" / "mesh" / "bimmux_import.py"
+def _run_import(import_bin: Path, args: list[str]) -> tuple[int, dict[str, Any]]:
     proc = subprocess.run(
-        [sys.executable, str(script), *args],
+        [str(import_bin), *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         timeout=30,
     )
+    assert proc.stdout.strip(), f"bimmux-import produced empty stdout (rc={proc.returncode}): {proc.stderr}"
     return proc.returncode, json.loads(proc.stdout)
 
 
 def test_import_obj_groups_materials_and_schema(
-    repo_root: Path,
+    bimmux_bin: Path,
+    find_rust_bin: Callable[[str], Path],
     tmp_path: Path,
     validate_ir: Callable[[dict[str, Any]], None],
 ) -> None:
+    import_bin = find_rust_bin("bimmux-import")
     obj_path = tmp_path / "canopy.obj"
     obj_path.write_text(
         "\n".join(
@@ -138,13 +137,24 @@ def test_import_obj_groups_materials_and_schema(
         encoding="utf-8",
     )
 
-    rc_i, info = _run_import(repo_root, ["inspect", str(obj_path)])
+    rc_i, info = _run_import(import_bin, ["inspect", str(obj_path)])
     assert rc_i == 0
     assert info["ok"] is True
     assert info["elements_count"] == 2
     assert info["total_faces"] == 3  # 1 quad -> 2 tris + 1 tri
 
-    rc_r, ir_doc = _run_import(repo_root, ["read", str(obj_path)])
+    # Verify git-style external plugin dispatch via `bimmux import inspect ...`
+    dispatch_proc = subprocess.run(
+        [str(bimmux_bin), "import", "inspect", str(obj_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert dispatch_proc.returncode == 0, dispatch_proc.stderr
+    assert json.loads(dispatch_proc.stdout)["total_faces"] == 3
+
+    rc_r, ir_doc = _run_import(import_bin, ["read", str(obj_path)])
     assert rc_r == 0
     validate_ir(ir_doc)
     assert len(ir_doc["elements"]) == 2
@@ -153,7 +163,7 @@ def test_import_obj_groups_materials_and_schema(
     assert by_name["RoofFin"]["material"] == "Aluminium"
     assert len(by_name["BasePlate"]["mesh"]["faces"]) == 2
 
-    rc_m, merged = _run_import(repo_root, ["read", str(obj_path), "--merge"])
+    rc_m, merged = _run_import(import_bin, ["read", str(obj_path), "--merge"])
     assert rc_m == 0
     validate_ir(merged)
     assert len(merged["elements"]) == 1
@@ -161,10 +171,11 @@ def test_import_obj_groups_materials_and_schema(
 
 
 def test_import_ascii_stl_and_schema(
-    repo_root: Path,
+    find_rust_bin: Callable[[str], Path],
     tmp_path: Path,
     validate_ir: Callable[[dict[str, Any]], None],
 ) -> None:
+    import_bin = find_rust_bin("bimmux-import")
     stl_path = tmp_path / "tetra_ascii.stl"
     stl_path.write_text(
         "\n".join(
@@ -205,13 +216,13 @@ def test_import_ascii_stl_and_schema(
         encoding="utf-8",
     )
 
-    rc_i, info = _run_import(repo_root, ["inspect", str(stl_path)])
+    rc_i, info = _run_import(import_bin, ["inspect", str(stl_path)])
     assert rc_i == 0
     assert info["ok"] is True
     assert info["total_vertices"] == 4  # shared vertices welded
     assert info["total_faces"] == 4
 
-    rc_r, ir_doc = _run_import(repo_root, ["read", str(stl_path)])
+    rc_r, ir_doc = _run_import(import_bin, ["read", str(stl_path)])
     assert rc_r == 0
     validate_ir(ir_doc)
     assert len(ir_doc["elements"]) == 1
@@ -219,34 +230,36 @@ def test_import_ascii_stl_and_schema(
 
 
 def test_import_binary_stl_and_schema(
-    repo_root: Path,
+    find_rust_bin: Callable[[str], Path],
     tmp_path: Path,
     validate_ir: Callable[[dict[str, Any]], None],
 ) -> None:
+    import_bin = find_rust_bin("bimmux-import")
     stl_path = tmp_path / "plate_bin.stl"
     header = b"bimmux binary stl test".ljust(80, b"\x00")
     tri1 = struct.pack("<12fH", 0, 0, 1, 0, 0, 0, 500, 0, 0, 500, 500, 0, 0)
     tri2 = struct.pack("<12fH", 0, 0, 1, 0, 0, 0, 500, 500, 0, 0, 500, 0, 0)
     stl_path.write_bytes(header + struct.pack("<I", 2) + tri1 + tri2)
 
-    rc_i, info = _run_import(repo_root, ["inspect", str(stl_path)])
+    rc_i, info = _run_import(import_bin, ["inspect", str(stl_path)])
     assert rc_i == 0
     assert info["ok"] is True
     assert info["total_vertices"] == 4
     assert info["total_faces"] == 2
     assert info["bbox"] == {"min": [0.0, 0.0, 0.0], "max": [500.0, 500.0, 0.0]}
 
-    rc_r, ir_doc = _run_import(repo_root, ["read", str(stl_path)])
+    rc_r, ir_doc = _run_import(import_bin, ["read", str(stl_path)])
     assert rc_r == 0
     validate_ir(ir_doc)
     assert len(ir_doc["elements"]) == 1
 
 
 def test_import_glb_node_transform_and_yup_to_zup(
-    repo_root: Path,
+    find_rust_bin: Callable[[str], Path],
     tmp_path: Path,
     validate_ir: Callable[[dict[str, Any]], None],
 ) -> None:
+    import_bin = find_rust_bin("bimmux-import")
     # Build minimal valid GLB 2.0 with 1 triangle + node translation in Y-up meters.
     v_bytes = struct.pack("<9f", 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0, 0.0)
     i_bytes = struct.pack("<3H", 0, 1, 2)
@@ -291,13 +304,13 @@ def test_import_glb_node_transform_and_yup_to_zup(
     glb_path = tmp_path / "fin.glb"
     glb_path.write_bytes(glb_bytes)
 
-    rc_i, info = _run_import(repo_root, ["inspect", str(glb_path)])
+    rc_i, info = _run_import(import_bin, ["inspect", str(glb_path)])
     assert rc_i == 0
     assert info["ok"] is True
     assert info["meta"]["up_axis"] == "y"
     assert info["meta"]["input_units"] == "m"
 
-    rc_r, ir_doc = _run_import(repo_root, ["read", str(glb_path)])
+    rc_r, ir_doc = _run_import(import_bin, ["read", str(glb_path)])
     assert rc_r == 0
     validate_ir(ir_doc)
     assert len(ir_doc["elements"]) == 1
@@ -313,64 +326,74 @@ def test_import_glb_node_transform_and_yup_to_zup(
     assert el["mesh"]["faces"] == [[0, 1, 2]]
 
 
-def test_import_ifc4_optional(
-    repo_root: Path,
+def test_import_ifc4_native_rust(
+    find_rust_bin: Callable[[str], Path],
     tmp_path: Path,
     validate_ir: Callable[[dict[str, Any]], None],
 ) -> None:
-    ifcopenshell = pytest.importorskip("ifcopenshell")
-    import ifcopenshell.api  # type: ignore
-
-    ifc_file = ifcopenshell.api.run("project.create_file", version="IFC4")
-    proj = ifcopenshell.api.run("root.create_entity", ifc_file, ifc_class="IfcProject", name="UnitTestProj")
-    ifcopenshell.api.run("unit.assign_unit", ifc_file, length={"is_metric": True, "raw": "MILLIMETRES"})
-    ctx = ifcopenshell.api.run("context.add_context", ifc_file, context_type="Model")
-    body = ifcopenshell.api.run(
-        "context.add_context",
-        ifc_file,
-        context_type="Model",
-        context_identifier="Body",
-        target_view="MODEL_VIEW",
-        parent=ctx,
+    """Zero-Python pure-Rust IFC4 import powered by ifc-lite-core + ifc-lite-geometry."""
+    import_bin = find_rust_bin("bimmux-import")
+    ifc_step = "\n".join(
+        [
+            "ISO-10303-21;",
+            "HEADER;",
+            "FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');",
+            "FILE_NAME('tiny_model.ifc','2026-01-01T00:00:00',(''),(''),'bimmux','bimmux','');",
+            "FILE_SCHEMA(('IFC4'));",
+            "ENDSEC;",
+            "DATA;",
+            "#1=IFCPROJECT('0000000000000000000001',$,'UnitTestProj',$,$,$,$,(#10),#2);",
+            "#2=IFCUNITASSIGNMENT((#3));",
+            "#3=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);",
+            "#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#11,$);",
+            "#11=IFCAXIS2PLACEMENT3D(#12,$,$);",
+            "#12=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#20=IFCBUILDINGSTOREY('0000000000000000000020',$,'Level 1',$,$,#21,$,$,.ELEMENT.,0.);",
+            "#21=IFCLOCALPLACEMENT($,#11);",
+            "#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,#31,6000.,200.);",
+            "#31=IFCAXIS2PLACEMENT2D(#32,$);",
+            "#32=IFCCARTESIANPOINT((3000.,0.));",
+            "#33=IFCDIRECTION((0.,0.,1.));",
+            "#34=IFCEXTRUDEDAREASOLID(#30,#11,#33,3000.);",
+            "#35=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#34));",
+            "#36=IFCPRODUCTDEFINITIONSHAPE($,$,(#35));",
+            "#40=IFCWALL('0000000000000000000040',$,'W-North',$,'Basic Wall 200',#21,#36,'W-01',.STANDARD.);",
+            "#41=IFCRECTANGLEPROFILEDEF(.AREA.,$,#42,6000.,4000.);",
+            "#42=IFCAXIS2PLACEMENT2D(#43,$);",
+            "#43=IFCCARTESIANPOINT((3000.,2000.));",
+            "#44=IFCEXTRUDEDAREASOLID(#41,#11,#33,250.);",
+            "#45=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#44));",
+            "#46=IFCPRODUCTDEFINITIONSHAPE($,$,(#45));",
+            "#47=IFCSLAB('0000000000000000000047',$,'S-01',$,'Slab 250',#21,#46,'S-01',.FLOOR.);",
+            "#48=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000048',$,$,$,(#40,#47),#20);",
+            "#50=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('REI60'),$);",
+            "#51=IFCPROPERTYSET('0000000000000000000051',$,'Pset_WallCommon',$,(#50));",
+            "#52=IFCRELDEFINESBYPROPERTIES('0000000000000000000052',$,$,$,(#40),#51);",
+            "ENDSEC;",
+            "END-ISO-10303-21;",
+        ]
     )
-    site = ifcopenshell.api.run("root.create_entity", ifc_file, ifc_class="IfcSite", name="Site")
-    bldg = ifcopenshell.api.run("root.create_entity", ifc_file, ifc_class="IfcBuilding", name="Bldg")
-    storey = ifcopenshell.api.run("root.create_entity", ifc_file, ifc_class="IfcBuildingStorey", name="Level 1")
-    storey.Elevation = 0.0
-    ifcopenshell.api.run("aggregate.assign_object", ifc_file, relating_object=proj, products=[site])
-    ifcopenshell.api.run("aggregate.assign_object", ifc_file, relating_object=site, products=[bldg])
-    ifcopenshell.api.run("aggregate.assign_object", ifc_file, relating_object=bldg, products=[storey])
-
-    wall = ifcopenshell.api.run("root.create_entity", ifc_file, ifc_class="IfcWall", name="W-North")
-    ifcopenshell.api.run("spatial.assign_container", ifc_file, relating_structure=storey, products=[wall])
-    w_rep = ifcopenshell.api.run(
-        "geometry.add_wall_representation", ifc_file, context=body, length=6.0, height=3.0, thickness=0.2
-    )
-    ifcopenshell.api.run("geometry.assign_representation", ifc_file, product=wall, representation=w_rep)
-
-    slab = ifcopenshell.api.run("root.create_entity", ifc_file, ifc_class="IfcSlab", name="S-01")
-    ifcopenshell.api.run("spatial.assign_container", ifc_file, relating_structure=storey, products=[slab])
-    s_rep = ifcopenshell.api.run(
-        "geometry.add_slab_representation",
-        ifc_file,
-        context=body,
-        depth=0.25,
-        polyline=[(0.0, 0.0), (6.0, 0.0), (6.0, 4.0), (0.0, 4.0)],
-    )
-    ifcopenshell.api.run("geometry.assign_representation", ifc_file, product=slab, representation=s_rep)
-
     ifc_path = tmp_path / "tiny_model.ifc"
-    ifc_file.write(str(ifc_path))
+    ifc_path.write_text(ifc_step + "\n", encoding="utf-8")
 
-    rc_i, info = _run_import(repo_root, ["inspect", str(ifc_path), "--include-levels"])
+    rc_i, info = _run_import(import_bin, ["inspect", str(ifc_path), "--include-levels"])
     assert rc_i == 0
     assert info["ok"] is True
+    assert info["meta"]["engine"] == "ifc-lite"
+    assert info["meta"]["schema"] == "IFC4"
     assert info["meta"]["classes"].get("IfcWall") == 1
     assert info["meta"]["classes"].get("IfcSlab") == 1
 
-    rc_r, ir_doc = _run_import(repo_root, ["read", str(ifc_path), "--include-levels"])
+    rc_r, ir_doc = _run_import(import_bin, ["read", str(ifc_path), "--include-levels", "--psets-to-params"])
     assert rc_r == 0
     validate_ir(ir_doc)
+    by_name = {el["name"]: el for el in ir_doc["elements"]}
+    assert "Level 1" in by_name and by_name["Level 1"]["kind"] == "level"
+    assert by_name["W-North"]["category"] == "OST_Walls"
+    assert by_name["W-North"]["parameters"]["Pset_WallCommon.FireRating"] == "REI60"
+    assert by_name["S-01"]["category"] == "OST_Floors"
+    assert len(by_name["W-North"]["mesh"]["faces"]) >= 12
+    assert len(by_name["S-01"]["mesh"]["faces"]) >= 12
     ifc_classes = {(el.get("extensions") or {}).get("ifc", {}).get("class") for el in ir_doc["elements"]}
     assert {"IfcBuildingStorey", "IfcWall", "IfcSlab"}.issubset(ifc_classes)
 
@@ -431,27 +454,66 @@ def test_rhino_3dm_write_and_read_roundtrip(
 
 
 # ---------------------------------------------------------------------------
-# 4. bimmux_mcp.py JSON-RPC contract & shell injection defense
+# 4. Native Rust `bimmux mcp` JSON-RPC contract & shell injection defense
 # ---------------------------------------------------------------------------
 
 
-def test_mcp_initialize_and_tools_list() -> None:
-    init_resp = bimmux_mcp.dispatch({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-    assert init_resp is not None
-    assert init_resp["result"]["protocolVersion"] == bimmux_mcp.PROTOCOL_VERSION
-    assert init_resp["result"]["serverInfo"]["name"] == "bimmux-mcp"
+def _find_bimmux_exe(repo_root: Path) -> Path | None:
+    env_bin = os.environ.get("BIMMUX_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return Path(env_bin)
+    for rel in (
+        "target/release/bimmux.exe",
+        "target/release/bimmux",
+        "target/debug/bimmux.exe",
+        "target/debug/bimmux",
+    ):
+        cand = repo_root / rel
+        if cand.is_file():
+            return cand
+    found = shutil.which("bimmux")
+    return Path(found) if found else None
 
-    list_resp = bimmux_mcp.dispatch({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-    assert list_resp is not None
-    tool_names = [t["name"] for t in list_resp["result"]["tools"]]
+
+def _run_mcp_requests(repo_root: Path, requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    exe = _find_bimmux_exe(repo_root)
+    if exe is None:
+        if os.environ.get("BIMMUX_REQUIRE_BIN") == "1":
+            pytest.fail("BIMMUX_REQUIRE_BIN=1 but bimmux binary not found")
+        pytest.skip("bimmux Rust binary not built in this environment")
+    stdin_payload = "".join(json.dumps(r) + "\n" for r in requests)
+    proc = subprocess.run(
+        [str(exe), "mcp"],
+        input=stdin_payload,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, f"bimmux mcp failed ({proc.returncode}): {proc.stderr}"
+    return [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+
+
+def test_mcp_initialize_and_tools_list(repo_root: Path) -> None:
+    resps = _run_mcp_requests(
+        repo_root,
+        [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            {"jsonrpc": "2.0", "id": 3, "method": "ping", "params": {}},
+            {"jsonrpc": "2.0", "id": 4, "method": "nonexistent", "params": {}},
+        ],
+    )
+    by_id = {r["id"]: r for r in resps}
+    assert by_id[1]["result"]["protocolVersion"] == "2024-11-05"
+    assert by_id[1]["result"]["serverInfo"]["name"] == "bimmux-mcp"
+
+    tool_names = [t["name"] for t in by_id[2]["result"]["tools"]]
     assert tool_names == ["bimmux_status", "bimmux_sync", "bimmux_inspect", "bimmux_export"]
 
-    ping_resp = bimmux_mcp.dispatch({"jsonrpc": "2.0", "id": 3, "method": "ping", "params": {}})
-    assert ping_resp == {"jsonrpc": "2.0", "id": 3, "result": {}}
-
-    bad_resp = bimmux_mcp.dispatch({"jsonrpc": "2.0", "id": 4, "method": "nonexistent", "params": {}})
-    assert bad_resp is not None
-    assert bad_resp["error"]["code"] == -32601
+    assert by_id[3] == {"jsonrpc": "2.0", "id": 3, "result": {}}
+    assert by_id[4]["error"]["code"] == -32601
 
 
 @pytest.mark.parametrize(
@@ -467,19 +529,23 @@ def test_mcp_initialize_and_tools_list() -> None:
         "python gen.py & whoami",
     ],
 )
-def test_mcp_sync_rejects_shell_injection(malicious_cmd: str) -> None:
-    resp = bimmux_mcp.dispatch(
-        {
-            "jsonrpc": "2.0",
-            "id": 99,
-            "method": "tools/call",
-            "params": {
-                "name": "bimmux_sync",
-                "arguments": {"mode": "plan", "producer_cmd": malicious_cmd},
-            },
-        }
+def test_mcp_sync_rejects_shell_injection(repo_root: Path, malicious_cmd: str) -> None:
+    resps = _run_mcp_requests(
+        repo_root,
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "bimmux_sync",
+                    "arguments": {"mode": "plan", "producer_cmd": malicious_cmd},
+                },
+            }
+        ],
     )
-    assert resp is not None
+    assert len(resps) == 1
+    resp = resps[0]
     assert resp["result"]["isError"] is True
     payload = json.loads(resp["result"]["content"][0]["text"])
     assert payload["ok"] is False
@@ -487,110 +553,33 @@ def test_mcp_sync_rejects_shell_injection(malicious_cmd: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. bimmux_ui.py argv safety & CSRF Origin protection
+# 5. bimmux_py IR v0.3 forward-compatible passthrough (Unix stream contract)
 # ---------------------------------------------------------------------------
 
 
-def test_ui_cmd_template_and_render_argv_contains_shell_metacharacters(tmp_path: Path) -> None:
-    with pytest.raises(ValueError):
-        bimmux_ui._parse_cmd_template("")
-    with pytest.raises(ValueError):
-        bimmux_ui._parse_cmd_template("{exe} gen.py")
-
-    schema = {
-        "title": "Test UI",
-        "params": [
-            {"key": "label", "type": "text", "default": "A"},
-            {"key": "span", "type": "slider", "min": 1000, "max": 12000, "default": 6000},
+def test_bimmux_py_scene_roundtrips_ir_v03_and_unknown_top_level_keys(tmp_path: Path) -> None:
+    v03_doc = {
+        "schema_version": "0.3",
+        "units": "mm",
+        "coord_system": {"origin": "internal"},
+        "source": {"id": "bimcraft_test", "tool": "bimmux-bimcraft"},
+        "materials": {"Concrete": {"color": [180, 180, 180]}},
+        "system_types": [{"id": "wt-250", "kind": "wall", "name": "Ext 250"}],
+        "family_definitions": [{"id": "fam-door", "name": "Single Door"}],
+        "custom_studio_meta": {"project_code": "ARC-77"},
+        "elements": [
+            {"sync_key": "lvl/L01", "kind": "level", "name": "Level 1", "elevation": 0.0},
         ],
     }
-    ctx = bimmux_ui.MicroUiContext(
-        schema=schema,
-        cmd_template='python gen.py --params "{params_file}" --label "{label}" --span {span}',
-        revit_target=None,
-        doc=None,
-        apply_args=[],
-        out_path=tmp_path / "params.saved.json",
-        run_audit=False,
-    )
+    in_file = tmp_path / "v03.ir.json"
+    in_file.write_text(json.dumps(v03_doc, ensure_ascii=False), encoding="utf-8")
 
-    pfile = tmp_path / "params.json"
-    evil_label = "safe && calc; $(whoami) | cat"
-    argv = ctx._render_producer_argv({"label": evil_label, "span": 7200}, pfile)
-    assert isinstance(argv, list)
-    # Metacharacters remain strictly isolated inside a single argv argument (never shell-expanded).
-    assert argv[-3] == evil_label
-    assert argv[-1] == "7200"
-    assert str(pfile) in argv
+    scene = Scene.load(in_file)
+    out = scene.to_dict()
+    assert out["schema_version"] == "0.3"
+    assert out["materials"] == v03_doc["materials"]
+    assert out["system_types"] == v03_doc["system_types"]
+    assert out["family_definitions"] == v03_doc["family_definitions"]
+    assert out["custom_studio_meta"] == {"project_code": "ARC-77"}
+    assert len(out["elements"]) == 1
 
-    # Control characters in interpolated values are rejected outright.
-    with pytest.raises(ValueError, match="control characters"):
-        ctx._render_producer_argv({"label": "line1\nline2", "span": 6000}, pfile)
-
-
-def test_ui_http_csrf_origin_protection_and_save(tmp_path: Path) -> None:
-    out_path = tmp_path / "params.saved.json"
-    schema = {
-        "title": "CSRF Guard Test",
-        "params": [{"key": "span", "type": "slider", "min": 2000, "max": 12000, "default": 6000}],
-    }
-    ctx = bimmux_ui.MicroUiContext(
-        schema=schema,
-        cmd_template="python gen.py --params {params_file}",
-        revit_target="2026",
-        doc="TestDoc",
-        apply_args=[],
-        out_path=out_path,
-        run_audit=False,
-    )
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), bimmux_ui.make_handler(ctx))
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-
-    try:
-        def post_save(headers: dict[str, str], body_obj: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            try:
-                raw = json.dumps(body_obj).encode("utf-8")
-                hdrs = {"Content-Type": "application/json", **headers}
-                conn.request("POST", "/api/save", body=raw, headers=hdrs)
-                resp = conn.getresponse()
-                data = json.loads(resp.read().decode("utf-8"))
-                return resp.status, data
-            finally:
-                conn.close()
-
-        # 1. Spoofed cross-site Origin -> 403 FORBIDDEN_ORIGIN
-        st1, d1 = post_save({"Origin": "https://evil.example"}, {"params": {"span": 9999}})
-        assert st1 == 403
-        assert d1["ok"] is False
-        assert d1["error"]["code"] == "FORBIDDEN_ORIGIN"
-        assert not out_path.exists()
-
-        # 2. Null Origin (sandboxed iframe / file:// CSRF vector) -> 403 FORBIDDEN_ORIGIN
-        st2, d2 = post_save({"Origin": "null"}, {"params": {"span": 9999}})
-        assert st2 == 403
-        assert d2["ok"] is False
-        assert d2["error"]["code"] == "FORBIDDEN_ORIGIN"
-        assert not out_path.exists()
-
-        # 3. Spoofed Host header (DNS rebinding vector) -> 403 FORBIDDEN_ORIGIN
-        st3, d3 = post_save({"Host": "evil.example:9000"}, {"params": {"span": 9999}})
-        assert st3 == 403
-        assert d3["ok"] is False
-        assert d3["error"]["code"] == "FORBIDDEN_ORIGIN"
-        assert not out_path.exists()
-
-        # 4. Valid same-origin loopback POST -> 200 and persists params.json
-        st4, d4 = post_save({"Origin": f"http://127.0.0.1:{port}"}, {"params": {"span": 9500}})
-        assert st4 == 200
-        assert d4["ok"] is True
-        assert out_path.is_file()
-        saved = json.loads(out_path.read_text(encoding="utf-8"))
-        assert saved["span"] == 9500
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)

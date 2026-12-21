@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build & publish (e.g. v0.2.0; defaults to cli/Cargo.toml version)"
+        description: "Release tag to build & publish (e.g. v0.8.0; defaults to workspace Cargo.toml version)"
         required: false
         default: ""
 
@@ -29,9 +29,9 @@ jobs:
         id: ver
         shell: pwsh
         run: |
-          $cargoToml = Get-Content cli/Cargo.toml -Raw
+          $cargoToml = Get-Content Cargo.toml -Raw
           if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
-            throw "Could not parse version from cli/Cargo.toml"
+            throw "Could not parse version from root Cargo.toml"
           }
           $cargoVer = $Matches[1].Trim()
           if ("${{ github.event_name }}" -eq "push") {
@@ -44,7 +44,7 @@ jobs:
           if (-not $tag.StartsWith("v")) { $tag = "v$tag" }
           $ver = $tag.Substring(1)
           if ($ver -ne $cargoVer) {
-            throw "Tag '$tag' ($ver) does not match cli/Cargo.toml version ($cargoVer). Bump cli/Cargo.toml first."
+            throw "Tag '$tag' ($ver) does not match workspace Cargo.toml version ($cargoVer). Bump Cargo.toml first."
           }
           echo "tag=$tag" >> $env:GITHUB_OUTPUT
           echo "version=$ver" >> $env:GITHUB_OUTPUT
@@ -68,20 +68,18 @@ jobs:
           cache: "npm"
           cache-dependency-path: "ui/webgpu/package-lock.json"
 
-      - name: Lint & test Rust CLI
-        working-directory: cli
+      - name: Lint & test Rust Workspace (Core crates + CLI)
         run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo test
+          cargo clippy --workspace --exclude bimmux-cockpit --all-targets -- -D warnings
+          cargo test --workspace --exclude bimmux-cockpit
 
       - name: Validate Scene/BIM IR schema & Python adapters
         run: |
           pip install jsonschema pyyaml
           python tests/validate_schema.py
 
-      - name: Build Rust Core CLI (release)
-        working-directory: cli
-        run: cargo build --release
+      - name: Build Rust Core CLI & native plugins (release)
+        run: cargo build --release -p bimmux -p bimmux-bimcraft -p bimmux-import
 
       - name: Build WebGPU viewer bundle (ui/webgpu)
         working-directory: ui/webgpu
@@ -97,11 +95,10 @@ jobs:
           npm run build
 
       - name: Lint, test & build bimmux Cockpit (Tauri release)
-        working-directory: cockpit/src-tauri
         run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo test
-          cargo build --release --features custom-protocol --bin bimmux-cockpit --bin bimmux-cockpit-server
+          cargo clippy -p bimmux-cockpit --all-targets -- -D warnings
+          cargo test -p bimmux-cockpit
+          cargo build --release -p bimmux-cockpit --features custom-protocol --bin bimmux-cockpit
 
       - name: Build C# Revit Daemon (Revit 2024 net48, Revit 2025, Revit 2026 net8.0-windows via NuGet Revit API)
         run: |
@@ -119,7 +116,7 @@ jobs:
         shell: pwsh
         run: |
           $sandbox = Join-Path $env:RUNNER_TEMP "bimmux_release_sandbox"
-          $out = & .\cli\target\release\bimmux.exe update `
+          $out = & .\target\release\bimmux.exe update `
             --from dist\bimmux-windows-x64.zip `
             --install-dir $sandbox `
             --skip-revit --skip-sketchup --skip-skill --no-modify-path `
@@ -134,14 +131,21 @@ jobs:
             throw "Version mismatch in sandbox binary: $installedVer"
           }
           $webgpuBundle = Join-Path $sandbox "app\ui\webgpu\dist\bimmux-webgpu.js"
-          if (-not (Test-Path $webgpuBundle)) {
-            throw "WebGPU viewer bundle missing in sandbox install: $webgpuBundle"
+          $threeBundle = Join-Path $sandbox "app\ui\webgpu\dist\bimmux-three.js"
+          foreach ($vb in @($webgpuBundle, $threeBundle)) {
+            if (-not (Test-Path $vb)) {
+              throw "Viewer JS bundle missing in sandbox install: $vb"
+            }
           }
+          $bimcraftExe = Join-Path $sandbox "bin\bimmux-bimcraft.exe"
+          $importExe = Join-Path $sandbox "bin\bimmux-import.exe"
+          $auditCmd = Join-Path $sandbox "bin\bimmux-audit.cmd"
+          $agrCmd = Join-Path $sandbox "bin\bimmux-agr.cmd"
           $cockpitExe = Join-Path $sandbox "bin\bimmux-cockpit.exe"
-          $cockpitSrv = Join-Path $sandbox "bin\bimmux-cockpit-server.exe"
           $cockpitIdx = Join-Path $sandbox "app\cockpit\dist\index.html"
-          foreach ($cp in @($cockpitExe, $cockpitSrv, $cockpitIdx)) {
-            if (-not (Test-Path $cp)) { throw "Cockpit release artifact missing in sandbox install: $cp" }
+          $extrasStruct = Join-Path $sandbox "app\extras\struct\bimmux_struct.py"
+          foreach ($cp in @($bimcraftExe, $importExe, $auditCmd, $agrCmd, $cockpitExe, $cockpitIdx, $extrasStruct)) {
+            if (-not (Test-Path $cp)) { throw "Release artifact missing in sandbox install: $cp" }
           }
           $webgpuNodeModules = Join-Path $sandbox "app\ui\webgpu\node_modules"
           if (Test-Path $webgpuNodeModules) {
@@ -178,7 +182,7 @@ jobs:
               "bimmux update",
               '```',
               "",
-              'Introduces **bimmux Cockpit** (local-first multi-project Tauri 2 + React + native **WebGPU** `@ifc-lite/renderer/core` desktop shell) and the composable **`bimmux metrics`** TEP engine (`iso-9836` / `envelope` / `volumes` / `qa` presets, custom `.bimmux/dashboard.yaml` declarative & formula queries with `by: param:<Name>`, `agg: distinct`, and `coeff_param`, plus exact 2D planar BIMCraft room area & Revit Room/Area/Parking extraction). Features IFC-Lite spatial/class/type/materials/discipline model tree, top GUID/name search (`/`), dedicated right-panel **`View`** tab (`Kind`/`Mono`/`Lens`/`Diff`, sun & shadows, projection, 2D plan, section box, 3D measure), configurable **`Ctrl`/`Shift` multi-select**, review tickets with BCF 2.1 export, read-only LAN sharing, safe 4-gate Revit sync, custom accessible dropdowns, EN/RU localization, and original `bimmux` app icon.'
+              'Unix-modular zero-Python core release: unified root Cargo workspace with 7 shared pure-Rust crates (`bimmux-ir`, `bimmux-rpc`, `bimmux-workspace`, `bimmux-geom`, `bimmux-clash`, `bimmux-viewer`, `bimmux-audit`), in-process Cockpit linking shared crates directly (`bimmux-cockpit --headless` LAN server), zero-CDN local WebGPU + Three.js viewer (`bimmux view`), native Rust `bimmux mcp`, `bimmux audit` (`standard` & `bim-ready`), and data-driven `bimmux agr` (`schema/agr-rules.json`), plus git-style external native plugins **`bimmux-bimcraft`** (`.bimc` ↔ IR v0.3) and **`bimmux-import`** (OBJ/STL/GLB/glTF + pure-Rust IFC2x3/IFC4/IFC4X3 via `ifc-lite`). Optional heavy Python filters (`struct`, `insolation`, `report`, `inspect`) moved to `extras/` with per-extra `requirements.txt` and structured JSON `MISSING_DEPENDENCY` envelopes.'
             )
             $notesText = $notesLines -join "`n"
             gh release create $tag @assets --title "bimmux $tag" --notes $notesText --generate-notes

@@ -7,10 +7,136 @@ pub mod server;
 pub mod state;
 
 use serde::Serialize;
-use state::{generate_token, load_saved_workspaces, AppState};
+use state::{generate_short_pin, generate_token, load_saved_workspaces, AppState, ServerAccessMode};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{Manager, State as TauriState};
+use tokio::net::TcpListener;
+
+#[derive(Debug, Clone)]
+pub struct HeadlessOptions {
+    pub lan: bool,
+    pub port: u16,
+    pub token: Option<String>,
+    pub no_token: bool,
+    pub projects: Vec<PathBuf>,
+    pub watch: bool,
+}
+
+/// Run the headless web / LAN read-only review server (`bimmux-cockpit --headless`).
+pub fn run_headless(opts: HeadlessOptions) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed creating Tokio runtime for headless Cockpit server");
+
+    rt.block_on(async move {
+        let mode = if opts.lan {
+            ServerAccessMode::LanReadOnly
+        } else {
+            ServerAccessMode::DesktopLocal
+        };
+
+        let lan_tok = if opts.lan {
+            if opts.no_token {
+                None
+            } else {
+                Some(opts.token.clone().unwrap_or_else(generate_short_pin))
+            }
+        } else {
+            None
+        };
+
+        let session_tok = if opts.lan {
+            lan_tok.clone().unwrap_or_default()
+        } else {
+            opts.token.unwrap_or_else(generate_token)
+        };
+
+        let state = AppState::new(session_tok.clone(), lan_tok.clone());
+        let dist_dir = resolve_cockpit_dist_dir(&state.repo_root);
+
+        for p in &opts.projects {
+            match pipeline::open_project_tab(
+                state.clone(),
+                p.to_string_lossy().to_string(),
+                None,
+                None,
+                opts.watch,
+            )
+            .await
+            {
+                Ok(sum) => eprintln!("[cockpit] Loaded tab '{}' ({})", sum.name, sum.source_path),
+                Err(e) => eprintln!("[cockpit] Failed loading '{}': {}", p.display(), e),
+            }
+        }
+
+        if mode == ServerAccessMode::DesktopLocal {
+            let st_poll = state.clone();
+            tokio::spawn(async move {
+                loop {
+                    let _ = revit::poll_revit_targets(st_poll.clone()).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                }
+            });
+        }
+
+        let addr = if opts.lan {
+            SocketAddr::from(([0, 0, 0, 0], opts.port))
+        } else {
+            SocketAddr::from(([127, 0, 0, 1], opts.port))
+        };
+
+        let listener = TcpListener::bind(addr)
+            .await
+            .expect("Failed binding Cockpit server port");
+        let bound_port = listener.local_addr().unwrap().port();
+        *state.local_port.write().await = bound_port;
+
+        let display_host = if opts.lan {
+            server::detect_lan_ipv4().unwrap_or_else(|| "127.0.0.1".to_string())
+        } else {
+            "127.0.0.1".to_string()
+        };
+        let frag = if session_tok.is_empty() {
+            String::new()
+        } else {
+            format!("#token={}", session_tok)
+        };
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "mode": if opts.lan { "lan_readonly" } else { "desktop_web" },
+                "url": format!("http://{}:{}/{}", display_host, bound_port, frag),
+                "port": bound_port,
+                "read_only": opts.lan,
+            })
+        );
+        eprintln!(
+            "bimmux Cockpit ({}) listening on http://{}:{}/{}",
+            if opts.lan {
+                "LAN READ-ONLY REVIEW"
+            } else {
+                "LOCAL"
+            },
+            display_host,
+            bound_port,
+            frag
+        );
+
+        let ctx = server::RouterCtx {
+            state,
+            mode,
+            bound_port,
+            lan_token: lan_tok,
+            dist_dir,
+        };
+        let app = server::build_router(ctx);
+        axum::serve(listener, app).await.expect("Server error");
+    });
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DesktopBootstrap {

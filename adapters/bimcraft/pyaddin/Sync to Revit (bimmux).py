@@ -131,11 +131,8 @@ def main(
         )
 
         if mode == "view":
-            viewer_py = Path(os.environ.get("LOCALAPPDATA", "")) / "bimmux" / "app" / "ui" / "bimmux_view.py"
-            if not viewer_py.is_file():
-                return f"IR exported to {ir_path}, but bimmux_view.py was not found at {viewer_py}."
-            subprocess.Popen(["python", str(viewer_py), str(ir_path), "--title", bimc_path.name])
-            return f"Opened bimmux-view WebGPU viewer for {bimc_path.name}."
+            subprocess.Popen([bimmux_exe, "view", str(ir_path), "--title", bimc_path.name])
+            return f"Opened bimmux view WebGPU viewer for {bimc_path.name}."
 
         if mode == "clash":
             r_clash = subprocess.run(

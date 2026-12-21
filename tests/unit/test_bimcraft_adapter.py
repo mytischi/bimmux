@@ -16,7 +16,6 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_V03_PATH = ROOT / "schema" / "scene-ir.v0.3.json"
 PYADDIN_PATH = ROOT / "adapters" / "bimcraft" / "pyaddin" / "Sync to Revit (bimmux).py"
-WRAPPER_PATH = ROOT / "adapters" / "bimcraft" / "bimmux_bimcraft.py"
 EXAMPLE_MAP_PATH = ROOT / "adapters" / "bimcraft" / "family_map.example.yaml"
 
 
@@ -25,16 +24,20 @@ def _find_bimmux_bin() -> Path | None:
     if env_bin:
         p = Path(env_bin)
         return p if p.is_file() else None
-    rel = ROOT / "cli" / "target" / "release" / ("bimmux.exe" if os.name == "nt" else "bimmux")
-    if rel.is_file():
-        return rel
+    exe_name = "bimmux.exe" if os.name == "nt" else "bimmux"
+    for rel in (
+        ROOT / "target" / "release" / exe_name,
+        ROOT / "target" / "debug" / exe_name,
+        ROOT / "cli" / "target" / "release" / exe_name,
+    ):
+        if rel.is_file():
+            return rel
     which = shutil.which("bimmux")
     return Path(which) if which else None
 
 
-def test_pyaddin_and_wrapper_parse_and_family_map_valid_yaml():
+def test_pyaddin_parses_and_family_map_valid_yaml():
     ast.parse(PYADDIN_PATH.read_text(encoding="utf-8"), filename=str(PYADDIN_PATH))
-    ast.parse(WRAPPER_PATH.read_text(encoding="utf-8"), filename=str(WRAPPER_PATH))
     cfg = yaml.safe_load(EXAMPLE_MAP_PATH.read_text(encoding="utf-8"))
     assert isinstance(cfg, dict)
     assert cfg.get("map_version") == "0.1"

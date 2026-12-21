@@ -1,0 +1,11 @@
+[package]
+name = "bimmux-rpc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local Windows Named Pipe JSON-RPC client, Revit instance discovery, and read-only guards for bimmux."
+
+[dependencies]
+bimmux-ir = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

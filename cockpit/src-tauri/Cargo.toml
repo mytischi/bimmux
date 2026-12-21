@@ -1,9 +1,9 @@
 [package]
 name = "bimmux-cockpit"
-version = "0.7.1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "Local-first multi-project BIM Cockpit (Tauri 2 + embedded Rust axum HTTP/WS server + LAN read-only review mode) for bimmux ({arch++})."
-edition = "2021"
-license = "MIT"
 
 [lib]
 name = "bimmux_cockpit_lib"
@@ -13,16 +13,6 @@ crate-type = ["rlib"]
 name = "bimmux-cockpit"
 path = "src/main.rs"
 
-[[bin]]
-name = "bimmux-cockpit-server"
-path = "src/bin/bimmux-cockpit-server.rs"
-
-[profile.release]
-codegen-units = 1
-lto = "thin"
-opt-level = "s"
-strip = true
-
 [features]
 custom-protocol = ["tauri/custom-protocol"]
 
@@ -30,17 +20,23 @@ custom-protocol = ["tauri/custom-protocol"]
 tauri-build = { version = "2.8.0", features = [] }
 
 [dependencies]
-axum = { version = "0.8", features = ["ws", "json"] }
-clap = { version = "4.5", features = ["derive"] }
-futures-util = "0.3"
-notify = "8.0"
-rand = "0.8"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-serde_yaml_ng = "0.10"
-sha2 = "0.10"
+axum = { workspace = true }
+bimmux-clash = { workspace = true }
+bimmux-geom = { workspace = true }
+bimmux-ir = { workspace = true }
+bimmux-rpc = { workspace = true }
+bimmux-viewer = { workspace = true }
+bimmux-workspace = { workspace = true }
+clap = { workspace = true }
+futures-util = { workspace = true }
+notify = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
+sha2 = { workspace = true }
 tauri = { version = "2.13.0", features = [] }
 tauri-plugin-dialog = "2.7.0"
 tauri-plugin-opener = "2.5.3"
-tokio = { version = "1.45", features = ["full"] }
-zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+tokio = { workspace = true }
+zip = { workspace = true }

@@ -2,11 +2,11 @@
 //! `ping`, `info`, `doctor`, and out-of-band IR RPC payload preparation.
 
 use crate::cli_args::{CaptureArgs, Cli, PullArgs};
-use crate::cmd_misc::load_guards_config;
 use crate::errors::{
-    CliError, EXIT_INTERNAL, EXIT_OK, EXIT_PARTIAL, EXIT_UNREACHABLE, EXIT_VALIDATION_OR_DIFF,
+    CliError, EXIT_INTERNAL, EXIT_OK, EXIT_PARTIAL, EXIT_VALIDATION_OR_DIFF,
 };
 use crate::{family_map, ir, paths, pipe, update};
+use bimmux_rpc::guards::load_guards_config;
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -63,10 +63,11 @@ pub fn run_info(cli: &Cli, timeout_ms: u64, strict_ui: bool, json_mode: bool) ->
 }
 
 pub fn run_doctor(json_mode: bool) -> Result<u8, CliError> {
-    let pending_report = update::apply_pending_revit_dlls();
+    // Strictly read-only: never mutate installed Revit DLLs during a diagnostic check.
     let update_status = update::cached_update_check(None, false);
     let appdata = std::env::var("APPDATA").unwrap_or_default();
     let mut versions = Vec::new();
+    let mut pending_years: Vec<String> = Vec::new();
     for yr in ["2024", "2025", "2026"] {
         let exe = paths::revit_exe_path(yr);
         let addin_dir = PathBuf::from(&appdata)
@@ -79,13 +80,17 @@ pub fn run_doctor(json_mode: bool) -> Result<u8, CliError> {
         let pending_dll = addin_dir
             .join("Bimmux")
             .join("Bimmux.RevitDaemon.dll.pending");
+        let is_pending = pending_dll.exists();
+        if is_pending {
+            pending_years.push(yr.to_string());
+        }
         versions.push(json!({
             "year": yr,
             "revit_installed": exe.exists(),
             "revit_exe": exe.to_string_lossy(),
             "manifest_installed": manifest.exists(),
             "dll_installed": dll.exists(),
-            "dll_update_pending": pending_dll.exists(),
+            "dll_update_pending": is_pending,
             "dll_path": dll.to_string_lossy()
         }));
     }
@@ -119,11 +124,12 @@ pub fn run_doctor(json_mode: bool) -> Result<u8, CliError> {
     let guards_cfg = load_guards_config();
 
     let report = json!({
-        "ok": live_count > 0,
+        "ok": true,
+        "revit_connected": live_count > 0,
         "version": update::CURRENT_VERSION,
         "update": update_status,
-        "applied_pending_revit_years": pending_report.applied,
-        "pending_revit_years": pending_report.still_pending,
+        "applied_pending_revit_years": Vec::<String>::new(),
+        "pending_revit_years": pending_years,
         "revit_versions": versions,
         "live_daemons": live_count,
         "targets": targets,
@@ -186,19 +192,15 @@ pub fn run_doctor(json_mode: bool) -> Result<u8, CliError> {
         } else if let Some(ref latest) = update_status.latest_version {
             println!("  Update       : up to date (v{})", latest);
         }
-        if !pending_report.applied.is_empty() {
+        if !pending_years.is_empty() {
             println!(
-                "  Staged DLLs  : applied pending Revit {} update",
-                pending_report.applied.join(", ")
+                "  Staged DLLs  : pending Revit {} update -> run 'bimmux update --apply-pending'",
+                pending_years.join(", ")
             );
         }
     }
 
-    Ok(if live_count > 0 {
-        EXIT_OK
-    } else {
-        EXIT_UNREACHABLE
-    })
+    Ok(EXIT_OK)
 }
 
 pub fn run_pull(cli: &Cli, p: &PullArgs) -> Result<u8, CliError> {

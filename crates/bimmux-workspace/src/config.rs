@@ -1,0 +1,539 @@
+//! Shared `.bimmux/project.yaml` and `.bimmux/dashboard.yaml` data models & loaders.
+
+use crate::issues::{load_issues_json, IssuesStore};
+use bimmux_ir::errors::CliError;
+use bimmux_ir::paths::clean_windows_path;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const PROJECT_SCHEMA_V1: &str = "bimmux.project/1";
+pub const DASHBOARD_SCHEMA_V1: &str = "bimmux.dashboard/1";
+pub const ISSUES_SCHEMA_V1: &str = "bimmux.issues/1";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ProjectConfig {
+    #[serde(default = "default_project_schema")]
+    pub schema: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extends: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sources: BTreeMap<String, SourceDef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<BaselineDef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family_map: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<TargetDef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controls: Option<ControlsDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub classify: Vec<ClassifyRule>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub checks: BTreeMap<String, CheckDef>,
+}
+
+fn default_project_schema() -> String {
+    PROJECT_SCHEMA_V1.to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SourceDef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watch: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BaselineDef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TargetDef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    #[serde(default = "default_target_mode")]
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apply_args: Vec<String>,
+}
+
+fn default_target_mode() -> String {
+    "read_only".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ControlsDef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ClassifyRule {
+    pub class: String,
+    #[serde(default, rename = "match")]
+    pub matcher: ElementMatcher,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ElementMatcher {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<StringOrList>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<StringOrList>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<StringOrList>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_name: Option<StringOrList>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<StringOrList>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<StringOrList>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<StringOrList>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storey: Option<StringOrList>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structural: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, StringOrList>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StringOrList {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl StringOrList {
+    pub fn as_slice(&self) -> Vec<&str> {
+        match self {
+            StringOrList::One(s) => vec![s.as_str()],
+            StringOrList::Many(v) => v.iter().map(String::as_str).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CheckDef {
+    #[serde(default)]
+    pub run: Vec<String>,
+    #[serde(default = "default_on_manual")]
+    pub on: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_s: Option<u64>,
+}
+
+fn default_on_manual() -> String {
+    "manual".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DashboardConfig {
+    #[serde(default = "default_dashboard_schema")]
+    pub schema: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub story_height_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metrics: BTreeMap<String, MetricSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layout: Vec<TileLayout>,
+}
+
+fn default_dashboard_schema() -> String {
+    DASHBOARD_SCHEMA_V1.to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MetricSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<String>,
+    #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+    pub filter: Option<ElementMatcher>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coeff_param: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warn_below: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warn_above: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TileLayout {
+    pub tile: String,
+    #[serde(default = "default_tile_size")]
+    pub size: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub show: Vec<String>,
+}
+
+fn default_tile_size() -> String {
+    "1x1".to_string()
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredWorkspace {
+    pub root: PathBuf,
+    pub project_path: Option<PathBuf>,
+    pub dashboard_path: Option<PathBuf>,
+    pub issues_path: Option<PathBuf>,
+    pub project: ProjectConfig,
+    pub dashboard: Option<DashboardConfig>,
+    pub issues: IssuesStore,
+}
+
+/// Walk upward from `start` (file or dir) to locate `.bimmux/project.yaml` or `.bimmux/dashboard.yaml`.
+pub fn discover_workspace(start: &Path) -> Result<Option<DiscoveredWorkspace>, CliError> {
+    let start_dir = if start.is_file() {
+        start.parent().unwrap_or(start)
+    } else {
+        start
+    };
+    let mut cur = clean_windows_path(&fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf()));
+    loop {
+        let bm_dir = cur.join(".bimmux");
+        let proj_p = bm_dir.join("project.yaml");
+        let dash_p = bm_dir.join("dashboard.yaml");
+        let iss_p = bm_dir.join("issues.json");
+        if proj_p.is_file() || dash_p.is_file() {
+            let project = if proj_p.is_file() {
+                load_project_yaml(&proj_p)?
+            } else {
+                ProjectConfig {
+                    schema: PROJECT_SCHEMA_V1.to_string(),
+                    name: cur
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "project".to_string()),
+                    ..Default::default()
+                }
+            };
+            let dashboard = if dash_p.is_file() {
+                Some(load_dashboard_yaml(&dash_p)?)
+            } else {
+                None
+            };
+            let issues = if iss_p.is_file() {
+                load_issues_json(&iss_p)?
+            } else {
+                IssuesStore::new_empty()
+            };
+            return Ok(Some(DiscoveredWorkspace {
+                root: cur,
+                project_path: proj_p.is_file().then_some(proj_p),
+                dashboard_path: dash_p.is_file().then_some(dash_p),
+                issues_path: iss_p.is_file().then_some(iss_p),
+                project,
+                dashboard,
+                issues,
+            }));
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    Ok(None)
+}
+
+pub fn load_project_yaml(path: &Path) -> Result<ProjectConfig, CliError> {
+    let raw = fs::read_to_string(path).map_err(|e| {
+        CliError::validation(
+            "PROJECT_YAML_READ_FAILED",
+            format!("Failed to read '{}': {}", path.display(), e),
+            "Check file path and read permissions.",
+            None,
+        )
+    })?;
+    serde_yaml_ng::from_str::<ProjectConfig>(&raw).map_err(|e| {
+        CliError::validation(
+            "PROJECT_YAML_INVALID",
+            format!("Invalid project YAML '{}': {}", path.display(), e),
+            "Fix YAML syntax in .bimmux/project.yaml.",
+            None,
+        )
+    })
+}
+
+pub fn load_dashboard_yaml(path: &Path) -> Result<DashboardConfig, CliError> {
+    let raw = fs::read_to_string(path).map_err(|e| {
+        CliError::validation(
+            "DASHBOARD_YAML_READ_FAILED",
+            format!("Failed to read '{}': {}", path.display(), e),
+            "Check file path and read permissions.",
+            None,
+        )
+    })?;
+    serde_yaml_ng::from_str::<DashboardConfig>(&raw).map_err(|e| {
+        CliError::validation(
+            "DASHBOARD_YAML_INVALID",
+            format!("Invalid dashboard YAML '{}': {}", path.display(), e),
+            "Fix YAML syntax in .bimmux/dashboard.yaml.",
+            None,
+        )
+    })
+}
+
+/// Neutral, international (ISO 9836 / IPMS-aligned) default classification rules.
+pub fn default_international_classify_rules() -> Vec<ClassifyRule> {
+    vec![
+        ClassifyRule {
+            class: "site".to_string(),
+            matcher: ElementMatcher {
+                kind: Some(StringOrList::One("toposolid".to_string())),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "site".to_string(),
+            matcher: ElementMatcher {
+                type_name: Some(StringOrList::Many(vec![
+                    "Asphalt*".to_string(),
+                    "Gravel*".to_string(),
+                    "Pavement*".to_string(),
+                    "Site*".to_string(),
+                    "Plinth*".to_string(),
+                    "Landscape*".to_string(),
+                    "Sidewalk*".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "site".to_string(),
+            matcher: ElementMatcher {
+                name: Some(StringOrList::Many(vec![
+                    "*Asphalt*".to_string(),
+                    "*Gravel*".to_string(),
+                    "*Tree*".to_string(),
+                    "*Planting*".to_string(),
+                    "*Site*".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "roof".to_string(),
+            matcher: ElementMatcher {
+                kind: Some(StringOrList::One("roof".to_string())),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "roof".to_string(),
+            matcher: ElementMatcher {
+                kind: Some(StringOrList::One("floor".to_string())),
+                type_name: Some(StringOrList::Many(vec![
+                    "*Roof*".to_string(),
+                    "*Parapet*".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "finish_floor".to_string(),
+            matcher: ElementMatcher {
+                kind: Some(StringOrList::One("floor".to_string())),
+                type_name: Some(StringOrList::Many(vec![
+                    "*Finish*".to_string(),
+                    "*Screed*".to_string(),
+                    "*Tile*".to_string(),
+                    "*Parquet*".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "gfa_slab".to_string(),
+            matcher: ElementMatcher {
+                kind: Some(StringOrList::One("floor".to_string())),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "glazing".to_string(),
+            matcher: ElementMatcher {
+                kind: Some(StringOrList::Many(vec![
+                    "window".to_string(),
+                    "curtain_wall".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "glazing".to_string(),
+            matcher: ElementMatcher {
+                category: Some(StringOrList::Many(vec![
+                    "OST_Windows".to_string(),
+                    "Windows".to_string(),
+                    "OST_CurtainWallPanels".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "door".to_string(),
+            matcher: ElementMatcher {
+                kind: Some(StringOrList::One("door".to_string())),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "door".to_string(),
+            matcher: ElementMatcher {
+                category: Some(StringOrList::Many(vec![
+                    "OST_Doors".to_string(),
+                    "Doors".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "interior_wall".to_string(),
+            matcher: ElementMatcher {
+                kind: Some(StringOrList::One("wall".to_string())),
+                type_name: Some(StringOrList::Many(vec![
+                    "*Interior*".to_string(),
+                    "*Partition*".to_string(),
+                    "*Internal*".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "facade".to_string(),
+            matcher: ElementMatcher {
+                kind: Some(StringOrList::One("wall".to_string())),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "room".to_string(),
+            matcher: ElementMatcher {
+                kind: Some(StringOrList::Many(vec![
+                    "room".to_string(),
+                    "area".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "structure".to_string(),
+            matcher: ElementMatcher {
+                kind: Some(StringOrList::Many(vec![
+                    "column".to_string(),
+                    "beam".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "mep".to_string(),
+            matcher: ElementMatcher {
+                kind: Some(StringOrList::Many(vec![
+                    "pipe".to_string(),
+                    "duct".to_string(),
+                    "conduit".to_string(),
+                    "cable_tray".to_string(),
+                    "mep_equipment".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "ceiling".to_string(),
+            matcher: ElementMatcher {
+                kind: Some(StringOrList::One("ceiling".to_string())),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "parking".to_string(),
+            matcher: ElementMatcher {
+                category: Some(StringOrList::Many(vec![
+                    "OST_Parking".to_string(),
+                    "Parking".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "massing".to_string(),
+            matcher: ElementMatcher {
+                kind: Some(StringOrList::One("mass".to_string())),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "site".to_string(),
+            matcher: ElementMatcher {
+                kind: Some(StringOrList::Many(vec![
+                    "property_line".to_string(),
+                    "site_boundary".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "interior_fixture".to_string(),
+            matcher: ElementMatcher {
+                category: Some(StringOrList::Many(vec![
+                    "OST_Furniture".to_string(),
+                    "OST_Casework".to_string(),
+                    "OST_PlumbingFixtures".to_string(),
+                    "OST_LightingFixtures".to_string(),
+                    "OST_SpecialtyEquipment".to_string(),
+                    "Furniture".to_string(),
+                    "Casework".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+    ]
+}

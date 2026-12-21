@@ -4,17 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>__BIMMUX_TITLE__</title>
-<link rel="preconnect" href="https://fonts.googleapis.com" />
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-<link href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet" />
-<script type="importmap">
-{
-  "imports": {
-    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
-    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
-  }
-}
-</script>
+<!-- __BIMMUX_THREE_INLINE__ -->
 <style>
   :root {
     --r-sm: 6px;
@@ -3371,76 +3361,7 @@ function buildCreaseGeometry(THREE, vertices, indices, creaseDeg = 32) {
   return geo;
 }
 
-// ---------------------------------------------------------------------------
-// Zero-Copy BPV1 Binary Scene Decoder (Rust `bimmux pack-scene` -> MeshData[])
-// ---------------------------------------------------------------------------
-
-function parseBpv1Buffer(buffer) {
-  const dv = new DataView(buffer);
-  if (buffer.byteLength < 104) throw new Error("BPV1 buffer too short");
-  const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
-  if (magic !== "BPV1") throw new Error(`Invalid BPV1 magic: ${magic}`);
-  const version = dv.getUint32(4, true);
-  const flags = dv.getUint32(8, true);
-  const meshCount = dv.getUint32(12, true);
-  const totalVerts = dv.getUint32(16, true);
-  const totalIndices = dv.getUint32(20, true);
-  const metaLen = dv.getUint32(24, true);
-  const originM = [dv.getFloat64(32, true), dv.getFloat64(40, true), dv.getFloat64(48, true)];
-  const bboxMinM = [dv.getFloat64(56, true), dv.getFloat64(64, true), dv.getFloat64(72, true)];
-  const bboxMaxM = [dv.getFloat64(80, true), dv.getFloat64(88, true), dv.getFloat64(96, true)];
-
-  const descOffset = 104;
-  const posOffset = descOffset + meshCount * 44;
-  const norOffset = posOffset + totalVerts * 12;
-  const idxOffset = norOffset + totalVerts * 12;
-  const metaOffset = idxOffset + totalIndices * 4;
-
-  const positionsAll = new Float32Array(buffer, posOffset, totalVerts * 3);
-  const normalsAll = new Float32Array(buffer, norOffset, totalVerts * 3);
-  const indicesAll = new Uint32Array(buffer, idxOffset, totalIndices);
-
-  const metaBytes = new Uint8Array(buffer, metaOffset, metaLen);
-  const meta = JSON.parse(new TextDecoder("utf-8").decode(metaBytes));
-
-  const meshes = new Array(meshCount);
-  for (let i = 0; i < meshCount; i++) {
-    const o = descOffset + i * 44;
-    const expressId = dv.getUint32(o, true);
-    const vOff = dv.getUint32(o + 4, true);
-    const vCnt = dv.getUint32(o + 8, true);
-    const iOff = dv.getUint32(o + 12, true);
-    const iCnt = dv.getUint32(o + 16, true);
-    const color = [
-      dv.getFloat32(o + 20, true),
-      dv.getFloat32(o + 24, true),
-      dv.getFloat32(o + 28, true),
-      dv.getFloat32(o + 32, true),
-    ];
-    const roleFlags = dv.getUint32(o + 36, true);
-    meshes[i] = {
-      expressId,
-      roleFlags,
-      color,
-      positions: positionsAll.subarray(vOff * 3, (vOff + vCnt) * 3),
-      normals: normalsAll.subarray(vOff * 3, (vOff + vCnt) * 3),
-      indices: indicesAll.subarray(iOff, iOff + iCnt),
-    };
-  }
-  return {
-    version,
-    flags,
-    yUp: (flags & 4) !== 0,
-    originRebased: (flags & 2) !== 0,
-    originM,
-    bboxMinM,
-    bboxMaxM,
-    meta,
-    meshes,
-  };
-}
-
-window.BimmuxBpv1 = { parseBpv1Buffer };
+// BPV1 binary scene decoding lives canonically in `ui/webgpu/src/bridge.ts` (`window.BimmuxBpv1`).
 
 // ---------------------------------------------------------------------------
 // Primary Three.js WebGL Engine
@@ -4970,13 +4891,24 @@ async function createViewerEngine(forceEngine = null) {
     if (gpuInst) return gpuInst;
   }
 
-  const timeout = new Promise((_, rej) => setTimeout(() => rej(new Error("Three.js CDN timeout")), 4500));
+  const timeout = new Promise((_, rej) => setTimeout(() => rej(new Error("Local Three.js bundle load timeout")), 4500));
   try {
-    const [THREE, controlsMod] = await Promise.race([
-      Promise.all([import("three"), import("three/addons/controls/OrbitControls.js")]),
-      timeout,
-    ]);
-    const inst = new ThreeWebGLViewer(mount, THREE, controlsMod.OrbitControls);
+    let THREE;
+    let OrbitControls;
+    if (window.__BIMMUX_THREE__ && window.__BIMMUX_THREE__.THREE) {
+      THREE = window.__BIMMUX_THREE__.THREE;
+      OrbitControls = window.__BIMMUX_THREE__.OrbitControls;
+    } else if (BOOT.threeAssetUrl) {
+      const mod = await Promise.race([import(BOOT.threeAssetUrl), timeout]);
+      THREE = mod.THREE || mod.default || mod;
+      OrbitControls = mod.OrbitControls;
+    } else {
+      throw new Error("Local Three.js bundle not configured");
+    }
+    if (!THREE || !OrbitControls) {
+      throw new Error("Local Three.js bundle missing THREE or OrbitControls");
+    }
+    const inst = new ThreeWebGLViewer(mount, THREE, OrbitControls);
     ACTIVE_ENGINE = "webgl2";
     updateEngineBadge("WebGL2");
     setOfflineIndicator(false);

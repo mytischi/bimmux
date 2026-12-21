@@ -10,7 +10,6 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
-import bimmux_audit
 from bimmux_py import box_mesh
 
 
@@ -32,13 +31,52 @@ def _run_script(
     )
 
 
+def _run_bimmux(
+    bimmux_bin: Path,
+    args: list[str],
+    stdin_doc: dict[str, Any] | None = None,
+    timeout: int = 60,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(bimmux_bin), *args],
+        input=json.dumps(stdin_doc, ensure_ascii=False) if stdin_doc is not None else None,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+
+
+def _audit_scene(
+    bimmux_bin: Path,
+    doc: dict[str, Any],
+    prev_doc: dict[str, Any] | None = None,
+    profile: str = "standard",
+    tmp_path: Path | None = None,
+) -> dict[str, Any]:
+    args = ["audit", "-", "--profile", profile, "--report-only"]
+    if prev_doc is not None:
+        assert tmp_path is not None
+        prev_file = tmp_path / "_prev_audit.ir.json"
+        prev_file.write_text(json.dumps(prev_doc, ensure_ascii=False), encoding="utf-8")
+        args.extend(["--prev", str(prev_file)])
+    proc = _run_bimmux(bimmux_bin, args, stdin_doc=doc)
+    assert proc.returncode == 0, f"bimmux audit failed ({proc.returncode}): {proc.stderr}"
+    return json.loads(proc.stdout)
+
+
 # ---------------------------------------------------------------------------
-# 1. bimmux_audit.py
+# 1. Native Rust `bimmux audit`
 # ---------------------------------------------------------------------------
 
 
-def test_audit_clean_box_passes(clean_box_ir: dict[str, Any], repo_root: Path) -> None:
-    report = bimmux_audit.audit_scene(clean_box_ir)
+def test_audit_clean_box_passes(
+    clean_box_ir: dict[str, Any],
+    repo_root: Path,
+    bimmux_bin: Path,
+) -> None:
+    report = _audit_scene(bimmux_bin, clean_box_ir)
     assert report["ok"] is True
     assert report["summary"]["fail"] == 0
     assert report["summary"]["warn"] == 0
@@ -48,13 +86,13 @@ def test_audit_clean_box_passes(clean_box_ir: dict[str, Any], repo_root: Path) -
 
     # Repository example simple-box.ir.json must also pass cleanly with zero defects.
     example_doc = json.loads((repo_root / "schema" / "examples" / "simple-box.ir.json").read_text(encoding="utf-8"))
-    example_rep = bimmux_audit.audit_scene(example_doc)
+    example_rep = _audit_scene(bimmux_bin, example_doc)
     assert example_rep["ok"] is True
     assert example_rep["summary"]["fail"] == 0
     assert example_rep["summary"]["warn"] == 0
 
 
-def test_audit_detects_floating_wall_and_column(clean_box_ir: dict[str, Any]) -> None:
+def test_audit_detects_floating_wall_and_column(clean_box_ir: dict[str, Any], bimmux_bin: Path) -> None:
     for el in clean_box_ir["elements"]:
         if el["sync_key"] == "wall/south":
             el["curve"]["start"][2] = 500
@@ -62,7 +100,7 @@ def test_audit_detects_floating_wall_and_column(clean_box_ir: dict[str, Any]) ->
         elif el["sync_key"] == "col/C1":
             el["base_point"][2] = 300
 
-    report = bimmux_audit.audit_scene(clean_box_ir)
+    report = _audit_scene(bimmux_bin, clean_box_ir)
     assert report["ok"] is False
     floating = [d for d in report["defects"] if d["code"] == "FLOATING_ELEMENT"]
     by_key = {d["sync_key"]: d for d in floating}
@@ -73,19 +111,19 @@ def test_audit_detects_floating_wall_and_column(clean_box_ir: dict[str, Any]) ->
     assert by_key["col/C1"]["metrics"]["z_delta_mm"] == 300.0
 
 
-def test_audit_detects_wall_corner_gap(clean_box_ir: dict[str, Any]) -> None:
+def test_audit_detects_wall_corner_gap(clean_box_ir: dict[str, Any], bimmux_bin: Path) -> None:
     for el in clean_box_ir["elements"]:
         if el["sync_key"] == "wall/east":
             el["curve"]["start"] = [12000, 120, 0]
 
-    report = bimmux_audit.audit_scene(clean_box_ir)
+    report = _audit_scene(bimmux_bin, clean_box_ir)
     gaps = [d for d in report["defects"] if d["code"] == "WALL_CORNER_GAP"]
     assert len(gaps) >= 1
     assert gaps[0]["status"] == "warn"
     assert gaps[0]["metrics"]["gap_mm"] == 120.0
 
 
-def test_audit_detects_z_gap_to_slab_and_protrusion(clean_box_ir: dict[str, Any]) -> None:
+def test_audit_detects_z_gap_to_slab_and_protrusion(clean_box_ir: dict[str, Any], bimmux_bin: Path) -> None:
     for el in clean_box_ir["elements"]:
         if el["sync_key"] == "wall/south":
             el.pop("top_level", None)
@@ -94,7 +132,7 @@ def test_audit_detects_z_gap_to_slab_and_protrusion(clean_box_ir: dict[str, Any]
             el.pop("top_level", None)
             el["height"] = 4000  # 400mm protrusion above L02 slab
 
-    report = bimmux_audit.audit_scene(clean_box_ir)
+    report = _audit_scene(bimmux_bin, clean_box_ir)
     z_gaps = [d for d in report["defects"] if d["code"] == "Z_GAP_TO_SLAB"]
     clashes = [d for d in report["defects"] if d["code"] == "CLASH_3D"]
 
@@ -108,7 +146,7 @@ def test_audit_detects_z_gap_to_slab_and_protrusion(clean_box_ir: dict[str, Any]
     assert clashes[0]["metrics"]["protrusion_mm"] == 400.0
 
 
-def test_audit_detects_duplicate_overlapping_wall(clean_box_ir: dict[str, Any]) -> None:
+def test_audit_detects_duplicate_overlapping_wall(clean_box_ir: dict[str, Any], bimmux_bin: Path) -> None:
     clean_box_ir["elements"].append(
         {
             "sync_key": "wall/south_dup",
@@ -119,7 +157,7 @@ def test_audit_detects_duplicate_overlapping_wall(clean_box_ir: dict[str, Any]) 
         }
     )
 
-    report = bimmux_audit.audit_scene(clean_box_ir)
+    report = _audit_scene(bimmux_bin, clean_box_ir)
     assert report["ok"] is False
     dups = [d for d in report["defects"] if d["code"] == "DUPLICATE_OVERLAP"]
     assert len(dups) == 1
@@ -128,7 +166,7 @@ def test_audit_detects_duplicate_overlapping_wall(clean_box_ir: dict[str, Any]) 
     assert dups[0]["metrics"]["offset_mm"] == 50.0
 
 
-def test_audit_detects_invalid_and_outside_slab_openings(clean_box_ir: dict[str, Any]) -> None:
+def test_audit_detects_invalid_and_outside_slab_openings(clean_box_ir: dict[str, Any], bimmux_bin: Path) -> None:
     slab = next(el for el in clean_box_ir["elements"] if el["sync_key"] == "slab/L02")
     # Opening #0: lies completely outside parent slab (0..12000 x 0..8000)
     outside_opening = [
@@ -146,7 +184,7 @@ def test_audit_detects_invalid_and_outside_slab_openings(clean_box_ir: dict[str,
     ]
     slab["openings"] = [outside_opening, bowtie_opening]
 
-    report = bimmux_audit.audit_scene(clean_box_ir)
+    report = _audit_scene(bimmux_bin, clean_box_ir)
     assert report["ok"] is False
     slab_defects = [d for d in report["defects"] if d["code"] == "SLAB_GEOMETRY"]
     assert len(slab_defects) == 2
@@ -154,7 +192,7 @@ def test_audit_detects_invalid_and_outside_slab_openings(clean_box_ir: dict[str,
     assert any("invalid or unclosed" in d["message"] for d in slab_defects)
 
 
-def test_audit_detects_unsupported_beam(clean_box_ir: dict[str, Any]) -> None:
+def test_audit_detects_unsupported_beam(clean_box_ir: dict[str, Any], bimmux_bin: Path) -> None:
     clean_box_ir["elements"].append(
         {
             "sync_key": "beam/floating_B2",
@@ -164,14 +202,14 @@ def test_audit_detects_unsupported_beam(clean_box_ir: dict[str, Any]) -> None:
         }
     )
 
-    report = bimmux_audit.audit_scene(clean_box_ir)
+    report = _audit_scene(bimmux_bin, clean_box_ir)
     assert report["ok"] is False
     beam_fails = [d for d in report["defects"] if d["sync_key"] == "beam/floating_B2" and d["code"] == "FLOATING_ELEMENT"]
     assert len(beam_fails) == 1
     assert beam_fails[0]["status"] == "fail"
 
 
-def test_audit_prev_geometric_diff(clean_box_ir: dict[str, Any]) -> None:
+def test_audit_prev_geometric_diff(clean_box_ir: dict[str, Any], bimmux_bin: Path, tmp_path: Path) -> None:
     prev_doc = copy.deepcopy(clean_box_ir)
     cur_doc = copy.deepcopy(clean_box_ir)
 
@@ -190,7 +228,7 @@ def test_audit_prev_geometric_diff(clean_box_ir: dict[str, Any]) -> None:
         }
     )
 
-    report = bimmux_audit.audit_scene(cur_doc, prev_doc=prev_doc)
+    report = _audit_scene(bimmux_bin, cur_doc, prev_doc=prev_doc, tmp_path=tmp_path)
     assert report["diff"] is not None
     assert report["diff"]["added"] == ["col/C2"]
     assert report["diff"]["removed"] == ["beam/B1"]
@@ -200,16 +238,15 @@ def test_audit_prev_geometric_diff(clean_box_ir: dict[str, Any]) -> None:
 
 def test_audit_cli_fail_on_exit_codes(
     clean_box_ir: dict[str, Any],
-    repo_root: Path,
+    bimmux_bin: Path,
     tmp_path: Path,
     validate_ir: Callable[[dict[str, Any]], None],
 ) -> None:
-    script = repo_root / "filters" / "bimmux_audit.py"
     clean_file = tmp_path / "clean.ir.json"
     clean_file.write_text(json.dumps(clean_box_ir), encoding="utf-8")
     clean_rep = tmp_path / "clean_report.json"
 
-    proc_ok = _run_script(sys.executable, script, [str(clean_file), "--report", str(clean_rep), "--fail-on", "fail"])
+    proc_ok = _run_bimmux(bimmux_bin, ["audit", str(clean_file), "--report", str(clean_rep), "--fail-on", "fail"])
     assert proc_ok.returncode == 0, proc_ok.stderr
     assert json.loads(clean_rep.read_text(encoding="utf-8"))["ok"] is True
     out_clean = json.loads(proc_ok.stdout)
@@ -225,7 +262,7 @@ def test_audit_cli_fail_on_exit_codes(
     bad_file.write_text(json.dumps(bad_doc), encoding="utf-8")
     bad_rep = tmp_path / "bad_report.json"
 
-    proc_fail = _run_script(sys.executable, script, [str(bad_file), "--report", str(bad_rep), "--fail-on", "fail"])
+    proc_fail = _run_bimmux(bimmux_bin, ["audit", str(bad_file), "--report", str(bad_rep), "--fail-on", "fail"])
     assert proc_fail.returncode == 2
     rep_json = json.loads(bad_rep.read_text(encoding="utf-8"))
     assert rep_json["ok"] is False
@@ -235,13 +272,12 @@ def test_audit_cli_fail_on_exit_codes(
 
 
 # ---------------------------------------------------------------------------
-# 2. bimmux_agr.py
+# 2. Native Rust `bimmux agr` (data-driven schema/agr-rules.json)
 # ---------------------------------------------------------------------------
 
 
-def test_agr_missing_params_warns_and_exits_2(clean_box_ir: dict[str, Any], repo_root: Path) -> None:
-    script = repo_root / "filters" / "bimmux_agr.py"
-    proc = _run_script(sys.executable, script, ["-", "--fail-on", "warn"], stdin_doc=clean_box_ir)
+def test_agr_missing_params_warns_and_exits_2(clean_box_ir: dict[str, Any], bimmux_bin: Path) -> None:
+    proc = _run_bimmux(bimmux_bin, ["agr", "-", "--fail-on", "warn"], stdin_doc=clean_box_ir)
     assert proc.returncode == 2
 
     out_doc = json.loads(proc.stdout)
@@ -254,11 +290,10 @@ def test_agr_missing_params_warns_and_exits_2(clean_box_ir: dict[str, Any], repo
 
 def test_agr_enrich_populates_params_and_passes(
     clean_box_ir: dict[str, Any],
-    repo_root: Path,
+    bimmux_bin: Path,
     validate_ir: Callable[[dict[str, Any]], None],
 ) -> None:
-    script = repo_root / "filters" / "bimmux_agr.py"
-    proc = _run_script(sys.executable, script, ["-", "--enrich", "--fail-on", "warn"], stdin_doc=clean_box_ir)
+    proc = _run_bimmux(bimmux_bin, ["agr", "-", "--enrich", "--fail-on", "warn"], stdin_doc=clean_box_ir)
     assert proc.returncode == 0, proc.stderr
 
     out_doc = json.loads(proc.stdout)
@@ -276,8 +311,7 @@ def test_agr_enrich_populates_params_and_passes(
         assert ann["status"] == "ok"
 
 
-def test_agr_invalid_mssk_format_flagged(clean_box_ir: dict[str, Any], repo_root: Path) -> None:
-    script = repo_root / "filters" / "bimmux_agr.py"
+def test_agr_invalid_mssk_format_flagged(bimmux_bin: Path) -> None:
     doc = {
         "schema_version": "0.1",
         "units": "mm",
@@ -294,13 +328,41 @@ def test_agr_invalid_mssk_format_flagged(clean_box_ir: dict[str, Any], repo_root
         ],
     }
 
-    proc = _run_script(sys.executable, script, ["-", "--fail-on", "warn"], stdin_doc=doc)
+    proc = _run_bimmux(bimmux_bin, ["agr", "-", "--fail-on", "warn"], stdin_doc=doc)
     assert proc.returncode == 2
     out_doc = json.loads(proc.stdout)
     wall = next(el for el in out_doc["elements"] if el["sync_key"] == "wall/bad_mssk")
     ann = next(a for a in wall["annotations"] if a["filter"] == "bimmux-agr")
     assert ann["status"] == "warn"
     assert "RUS_MSSK_Code(invalid:BAD-CODE)" in ann["metrics"]["missing"]
+
+
+def test_agr_custom_rules_json_override(clean_box_ir: dict[str, Any], bimmux_bin: Path, tmp_path: Path) -> None:
+    custom_rules = tmp_path / "custom_agr_rules.json"
+    custom_rules.write_text(
+        json.dumps(
+            {
+                "default_stage": "П",
+                "mssk_segment_min": 3,
+                "mssk_segment_max": 5,
+                "default_mssk_hints": {"wall": "09.01.00.00"},
+                "type_name_required_kinds": ["wall"],
+                "skip_kinds": ["level", "grid", "floor", "column", "beam"],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    proc = _run_bimmux(
+        bimmux_bin,
+        ["agr", "-", "--enrich", "--rules", str(custom_rules), "--fail-on", "warn"],
+        stdin_doc=clean_box_ir,
+    )
+    assert proc.returncode == 0, proc.stderr
+    out_doc = json.loads(proc.stdout)
+    wall = next(el for el in out_doc["elements"] if el["sync_key"] == "wall/south")
+    assert wall["parameters"]["RUS_Stage"] == "П"
+    assert wall["parameters"]["RUS_MSSK_Code"] == "09.01.00.00"
 
 
 # ---------------------------------------------------------------------------
@@ -314,7 +376,7 @@ def test_insolation_south_vs_north_and_obstacle_shadow(
     python_for_modules: Callable[..., str],
 ) -> None:
     py = python_for_modules(("numpy", "shapely", "trimesh"), optional=False)
-    script = repo_root / "filters" / "bimmux_insolation.py"
+    script = repo_root / "extras" / "insolation" / "bimmux_insolation.py"
 
     base_doc: dict[str, Any] = {
         "schema_version": "0.1",
@@ -420,7 +482,7 @@ def test_inspect_renders_png_manifest_and_diff(
     python_for_modules: Callable[..., str],
 ) -> None:
     py = python_for_modules(("numpy", "matplotlib"), optional=False)
-    script = repo_root / "filters" / "bimmux_inspect.py"
+    script = repo_root / "extras" / "inspect" / "bimmux_inspect.py"
 
     in_path = tmp_path / "scene.ir.json"
     in_path.write_text(json.dumps(clean_box_ir), encoding="utf-8")
@@ -502,7 +564,7 @@ def test_report_renders_png_svg_html_and_passthrough(
     python_for_modules: Callable[..., str],
 ) -> None:
     py = python_for_modules(("numpy", "matplotlib"), optional=False)
-    script = repo_root / "filters" / "bimmux_report.py"
+    script = repo_root / "extras" / "report" / "bimmux_report.py"
 
     # Enrich clean box with realistic structural + insolation annotations & diagnostics.
     doc = copy.deepcopy(clean_box_ir)
@@ -610,7 +672,7 @@ def test_report_renders_png_svg_html_and_passthrough(
 
 
 def test_struct_source_syntax_and_exports(repo_root: Path) -> None:
-    src = (repo_root / "filters" / "bimmux_struct.py").read_text(encoding="utf-8")
+    src = (repo_root / "extras" / "struct" / "bimmux_struct.py").read_text(encoding="utf-8")
     tree = ast.parse(src, filename="bimmux_struct.py")
     func_names = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
     assert {"parse_section", "run_opensees_frame", "main"}.issubset(func_names)
@@ -622,7 +684,7 @@ def test_struct_opensees_cli_and_frame_fea(
     python_for_modules: Callable[..., str],
 ) -> None:
     py = python_for_modules(("numpy", "openseespy"), optional=True)
-    script = repo_root / "filters" / "bimmux_struct.py"
+    script = repo_root / "extras" / "struct" / "bimmux_struct.py"
 
     help_proc = _run_script(py, script, ["--help"])
     assert help_proc.returncode == 0
@@ -674,3 +736,31 @@ def test_struct_opensees_cli_and_frame_fea(
     ann = next(a for a in beam["annotations"] if a["filter"] == "bimmux-struct")
     assert ann["domain"] == "structural"
     assert ann["metrics"]["max_deflection_mm"] > 0.0
+
+
+# ---------------------------------------------------------------------------
+# 7. extras/_deps.py structured missing-dependency error envelope
+# ---------------------------------------------------------------------------
+
+
+def test_extras_missing_dependency_structured_json_envelope(repo_root: Path) -> None:
+    extras_dir = str(repo_root / "extras")
+    code = (
+        f"import sys; sys.path.insert(0, {extras_dir!r}); "
+        "import _deps; "
+        "_deps.require_modules('bimmux-struct', 'struct/requirements.txt', [('_nonexistent_bimmux_pkg_xyz', 'openseespy')])"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
+    assert proc.returncode == 2
+    payload = json.loads(proc.stderr)
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "MISSING_DEPENDENCY"
+    assert payload["error"]["tool"] == "bimmux-struct"
+    assert "openseespy" in payload["error"]["missing"]
+    assert "requirements.txt" in payload["error"]["hint"]

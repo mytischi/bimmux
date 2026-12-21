@@ -232,14 +232,14 @@ namespace Bimmux.RevitDaemon
             {
                 throw new BimmuxException(
                     "INVALID_SCHEMA_VERSION",
-                    $"Unsupported schema_version '{ver}'; supported versions are '0.1' and '0.2'.",
-                    hint: "Set top-level \"schema_version\": \"0.1\" or \"0.2\".",
+                    $"Unsupported schema_version '{ver}'; supported versions are '0.1', '0.2', and '0.3'.",
+                    hint: "Set top-level \"schema_version\": \"0.1\", \"0.2\", or \"0.3\".",
                     retryable: false,
                     field: "schema_version",
                     context: new Dictionary<string, object>(StringComparer.Ordinal)
                     {
                         ["got"] = ver,
-                        ["supported"] = new List<object> { "0.1", "0.2" }
+                        ["supported"] = new List<object> { "0.1", "0.2", "0.3" }
                     });
             }
         }

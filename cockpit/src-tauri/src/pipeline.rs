@@ -1,5 +1,6 @@
 //! Non-blocking project ingestion, dual ETag caching, metrics/BPV1/clash pipeline, Cross-Tab diff, and notify v8 watcher.
 
+pub use bimmux_ir::paths::clean_windows_path;
 use crate::issues;
 use crate::state::{
     compute_script_trust_hash, is_script_trusted, now_ms, sha256_hex, AppState,
@@ -8,7 +9,7 @@ use crate::state::{
 };
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -28,22 +29,6 @@ pub fn make_cmd(exe: &Path) -> Command {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd
-}
-
-/// Strip the Windows verbatim prefix that `fs::canonicalize()` adds, so paths shown in the UI and
-/// saved to `cockpit_workspaces.json` read `D:\dir` / `\\server\share` instead of `\\?\D:\dir`.
-/// Verbatim forms with no plain equivalent (e.g. `\\?\Volume{guid}`) are returned unchanged.
-pub fn clean_windows_path(p: &Path) -> PathBuf {
-    let s = p.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{}", rest));
-    }
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
-        if rest.as_bytes().get(1) == Some(&b':') {
-            return PathBuf::from(rest);
-        }
-    }
-    p.to_path_buf()
 }
 
 pub async fn open_project_tab(
@@ -78,10 +63,8 @@ pub async fn open_project_tab(
 
     let git_branch = detect_git_branch(&root_dir);
     let issues_open = issues::load_issues(&root_dir)
-        .issues
-        .iter()
-        .filter(|i| i.status != "resolved")
-        .count();
+        .map(|st| st.issues.iter().filter(|i| i.status != "resolved").count())
+        .unwrap_or(0);
 
     let summary = ProjectTabSummary {
         id: id.clone(),
@@ -347,7 +330,7 @@ pub async fn refresh_project(
         .and_then(Value::as_array)
         .map(|a| a.len())
         .unwrap_or(0);
-    let geom_etag = compute_geom_etag(&ir_doc);
+    let geom_etag = bimmux_ir::ir::compute_document_geom_etag(&ir_doc);
     let meta_etag = sha256_hex(&serde_json::to_vec(&ir_doc).unwrap_or_default())[..16].to_string();
     // `geom_etag` is stored before Stage 2b finishes, so a missing scene must still trigger a build.
     let geom_changed = force_geometry || !has_scene || geom_etag != prev_geom_etag;
@@ -424,17 +407,15 @@ pub async fn refresh_project(
         }
     }
 
-    // Stage 2b: Compile BPV1 binary scene + viewer scene JSON (skip if geom_etag unchanged!)
+    // Stage 2b: Compile BPV1 binary scene in-process + viewer scene JSON (skip if geom_etag unchanged!)
     if geom_changed {
-        let bin1 = bimmux_bin.clone();
         let ir1 = ir_doc.clone();
-        let bpv_task = tokio::task::spawn_blocking(move || run_bimmux_pack_scene(&bin1, &ir1));
+        let bpv_task = tokio::task::spawn_blocking(move || compile_bpv1_in_process(&ir1));
 
-        let rr2 = repo_root.clone();
         let ir2 = ir_doc.clone();
         let cmp2 = compare_ir.clone();
         let scene_task =
-            tokio::task::spawn_blocking(move || build_viewer_scene_json(&rr2, &ir2, cmp2.as_ref()));
+            tokio::task::spawn_blocking(move || build_viewer_scene_json(&ir2, cmp2.as_ref()));
 
         let (bpv_res, scene_res) = tokio::join!(bpv_task, scene_task);
         let bpv_bytes = bpv_res.ok().and_then(Result::ok);
@@ -521,22 +502,13 @@ pub async fn run_project_clash(state: Arc<AppState>, project_id: &str) -> Result
             .and_then(|rt| rt.ir_doc.clone())
             .ok_or_else(|| "Project IR not loaded yet".to_string())?
     };
-    let bin = state.bimmux_bin.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let mut child = make_cmd(&bin)
-            .args(["clash", "-", "--json"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("Failed spawning bimmux clash: {}", e))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&serde_json::to_vec(&ir_doc).unwrap_or_default());
-        }
-        let out = child.wait_with_output().map_err(|e| e.to_string())?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        serde_json::from_str::<Value>(&text)
-            .map_err(|e| format!("bimmux clash JSON error: {} ({})", e, String::from_utf8_lossy(&out.stderr)))
+        let bodies = bimmux_clash::bodies_from_ir(&ir_doc, "cockpit");
+        let report = bimmux_clash::run_clash_detection(
+            &bodies,
+            &bimmux_clash::ClashMatrixConfig::default(),
+        );
+        serde_json::to_value(&report).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -982,173 +954,66 @@ fn run_bimmux_metrics(
     serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
 }
 
-fn run_bimmux_pack_scene(bimmux_bin: &Path, ir_doc: &Value) -> Result<Vec<u8>, String> {
-    let mut child = make_cmd(bimmux_bin)
-        .args(["pack-scene", "-", "-o", "-", "--y-up"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed spawning bimmux pack-scene: {}", e))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&serde_json::to_vec(ir_doc).unwrap_or_default());
-    }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if !out.status.success() || out.stdout.len() < 32 {
-        return Err(format!(
-            "pack-scene failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(out.stdout)
+fn compile_bpv1_in_process(ir_doc: &Value) -> Result<Vec<u8>, String> {
+    let opts = bimmux_geom::bpv1::PackOptions {
+        y_up: true,
+        ..Default::default()
+    };
+    let (bytes, _stats) =
+        bimmux_geom::bpv1::pack_ir_to_bpv1(ir_doc, &opts).map_err(|e| e.to_string())?;
+    Ok(bytes)
 }
 
 fn build_viewer_scene_json(
-    repo_root: &Path,
     ir_doc: &Value,
     compare_ir: Option<&Value>,
 ) -> Result<Value, String> {
-    let ui_dir = repo_root.join("ui");
-    if ui_dir.join("viewer_engine.py").is_file() {
-        let mut tmp_cmp: Option<PathBuf> = None;
-        let cmp_arg = if let Some(cdoc) = compare_ir {
-            let p = std::env::temp_dir().join(format!("bimmux_cmp_{}.ir.json", now_ms()));
-            if fs::write(&p, serde_json::to_vec(cdoc).unwrap_or_default()).is_ok() {
-                tmp_cmp = Some(p.clone());
-                p.to_string_lossy().to_string()
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        };
-
-        let py_code = r#"
-import json, sys
-sys.path.insert(0, sys.argv[1])
-import viewer_engine
-doc = json.loads(sys.stdin.read())
-cmp_doc = json.load(open(sys.argv[2], encoding="utf-8")) if len(sys.argv) > 2 and sys.argv[2] else None
-scene = viewer_engine.ir_to_viewer_scene(doc, compare_doc=cmp_doc)
-sys.stdout.write(json.dumps(scene, ensure_ascii=False))
-"#;
-        let mut child = make_cmd(Path::new("python"))
-            .args(["-X", "utf8", "-c", py_code, &ui_dir.to_string_lossy(), &cmp_arg])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("python viewer_engine spawn failed: {}", e))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&serde_json::to_vec(ir_doc).unwrap_or_default());
-        }
-        let out = child.wait_with_output().map_err(|e| e.to_string())?;
-        if let Some(p) = tmp_cmp {
-            let _ = fs::remove_file(p);
-        }
-        if out.status.success() && !out.stdout.is_empty() {
-            if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) {
-                return Ok(v);
-            }
-        }
-    }
-
-    // Minimal zero-Python fallback scene envelope (WebGPU BPV1 renders geometry directly from pack-scene)
-    let els = ir_doc
-        .get("elements")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut by_level: HashMap<String, usize> = HashMap::new();
-    let wrapped: Vec<Value> = els
-        .into_iter()
-        .map(|el| {
-            let lv = el
-                .get("level")
-                .and_then(Value::as_str)
-                .unwrap_or("(none)")
-                .to_string();
-            *by_level.entry(lv.clone()).or_insert(0) += 1;
-            json!({
-                "sync_key": el.get("sync_key").and_then(Value::as_str).unwrap_or(""),
-                "kind": el.get("kind").and_then(Value::as_str).unwrap_or("other"),
-                "name": el.get("name").and_then(Value::as_str).unwrap_or(""),
-                "type_name": el.get("type_name").and_then(Value::as_str).unwrap_or(""),
-                "level": lv,
-                "discipline": "arch",
-                "color_rgb": [180, 186, 196],
-                "opacity": 1.0,
-                "meshes": [],
-                "lines": [],
-            })
-        })
-        .collect();
-    Ok(json!({
-        "viewer_schema_version": "0.1",
-        "units_scene": "m",
-        "default_mode": "kind",
-        "title": ir_doc.get("source").and_then(|s| s.get("id")).and_then(Value::as_str).unwrap_or("bimmux"),
-        "elements": wrapped,
-        "bbox_m": { "min": [0,0,0], "max": [10,10,3], "center": [5,5,1.5], "size": [10,10,3] },
-        "summary": { "total": by_level.values().sum::<usize>(), "by_level": by_level, "issues": { "total": 0 } },
-        "clash_status": { "checked": false, "total": 0, "errors": 0, "warnings": 0 },
-    }))
-}
-
-fn compute_geom_etag(ir_doc: &Value) -> String {
-    // Hash geometry-defining keys while ignoring volatile timestamps / annotations / clash payloads
-    let mut buf = Vec::new();
-    if let Some(u) = ir_doc.get("units") {
-        let _ = serde_json::to_writer(&mut buf, u);
-    }
-    if let Some(st) = ir_doc.get("system_types") {
-        let _ = serde_json::to_writer(&mut buf, st);
-    }
-    if let Some(fd) = ir_doc.get("family_definitions") {
-        let _ = serde_json::to_writer(&mut buf, fd);
-    }
-    if let Some(els) = ir_doc.get("elements").and_then(Value::as_array) {
-        for el in els {
-            for k in [
-                "sync_key",
-                "kind",
-                "level",
-                "top_level",
-                "elevation",
-                "height",
-                "offset",
-                "thickness_mm",
-                "base_point",
-                "width_mm",
-                "height_mm",
-                "depth_mm",
-                "diameter_mm",
-                "insulation_mm",
-                "curve",
-                "boundary",
-                "openings",
-                "location",
-                "rotation_deg",
-                "mesh",
-                "adaptive_points",
-                "host_sync_key",
-                "host_face",
-                "family_ref",
-                "type_name",
-            ] {
-                if let Some(v) = el.get(k) {
-                    buf.extend_from_slice(k.as_bytes());
-                    let _ = serde_json::to_writer(&mut buf, v);
-                }
-            }
-        }
-    }
-    sha256_hex(&buf)[..16].to_string()
+    let opts = bimmux_geom::scene::SceneOptions::default();
+    Ok(bimmux_geom::scene::ir_to_viewer_scene(
+        ir_doc,
+        compare_ir,
+        None,
+        &opts,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_offset_change_invalidates_geom_etag_and_rebuilds_bpv1() {
+        let doc1 = json!({
+            "schema_version": "0.2",
+            "units": "mm",
+            "elements": [{
+                "kind": "wall",
+                "sync_key": "wall/W1",
+                "curve": { "type": "line", "start": [0, 0, 0], "end": [4000, 0, 0] },
+                "height": 3000.0,
+                "base_offset": 0.0
+            }]
+        });
+        let doc2 = json!({
+            "schema_version": "0.2",
+            "units": "mm",
+            "elements": [{
+                "kind": "wall",
+                "sync_key": "wall/W1",
+                "curve": { "type": "line", "start": [0, 0, 0], "end": [4000, 0, 0] },
+                "height": 3000.0,
+                "base_offset": 500.0
+            }]
+        });
+        assert_ne!(
+            bimmux_ir::ir::compute_document_geom_etag(&doc1),
+            bimmux_ir::ir::compute_document_geom_etag(&doc2),
+            "base_offset edit must invalidate geom_etag"
+        );
+        let b1 = compile_bpv1_in_process(&doc1).unwrap();
+        let b2 = compile_bpv1_in_process(&doc2).unwrap();
+        assert_ne!(b1, b2);
+    }
 
     #[test]
     fn clean_windows_path_strips_verbatim_prefixes_only() {

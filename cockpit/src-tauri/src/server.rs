@@ -114,6 +114,7 @@ pub fn build_router(ctx: RouterCtx) -> Router {
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .route("/favicon.svg", get(serve_favicon_svg))
         .route("/assets/bimmux-webgpu.js", get(serve_webgpu_js))
+        .route("/assets/bimmux-three.js", get(serve_three_js))
         .route("/", get(serve_spa_index))
         .route("/assets/{*file}", get(serve_spa_asset))
         .layer(middleware::from_fn_with_state(ctx.clone(), security_envelope_mw))
@@ -428,7 +429,11 @@ async fn api_project_detail(
             Json(json!({ "ok": false, "error": { "code": "NOT_FOUND", "message": "Project not found" } })),
         );
     };
-    let issues_data = issues::load_issues(std::path::Path::new(&rt.summary.root_dir));
+    let (issues_list, issues_error) =
+        match issues::load_issues(std::path::Path::new(&rt.summary.root_dir)) {
+            Ok(store) => (store.issues, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
     (
         StatusCode::OK,
         Json(json!({
@@ -441,7 +446,8 @@ async fn api_project_detail(
             "dashboard": rt.dashboard_yaml,
             "controls_schema": rt.controls_schema,
             "untrusted_scripts": rt.untrusted_scripts,
-            "issues": issues_data.issues,
+            "issues": issues_list,
+            "issues_error": issues_error,
             "has_bpv1": rt.bpv1_bytes.is_some(),
         })),
     )
@@ -624,8 +630,13 @@ async fn api_list_issues(
     let Some(root_dir) = root else {
         return (StatusCode::NOT_FOUND, Json(json!({ "ok": false })));
     };
-    let data = issues::load_issues(&root_dir);
-    (StatusCode::OK, Json(json!({ "ok": true, "issues": data.issues })))
+    match issues::load_issues(&root_dir) {
+        Ok(data) => (StatusCode::OK, Json(json!({ "ok": true, "issues": data.issues }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": { "code": "ISSUES_CORRUPT", "message": e } })),
+        ),
+    }
 }
 
 async fn api_create_issue(
@@ -642,7 +653,7 @@ async fn api_create_issue(
     };
     match issues::create_issue(&root_dir, req) {
         Ok(ticket) => {
-            let all = issues::load_issues(&root_dir);
+            let all = issues::load_issues(&root_dir).unwrap_or_default();
             let open_cnt = all.issues.iter().filter(|i| i.status != "resolved").count();
             if let Some(rt) = ctx.state.projects.write().await.get_mut(&id) {
                 rt.summary.issues_open = open_cnt;
@@ -680,7 +691,7 @@ async fn api_update_issue(
     };
     match issues::update_issue(&root_dir, &issue_id, req) {
         Ok(ticket) => {
-            let all = issues::load_issues(&root_dir);
+            let all = issues::load_issues(&root_dir).unwrap_or_default();
             let open_cnt = all.issues.iter().filter(|i| i.status != "resolved").count();
             if let Some(rt) = ctx.state.projects.write().await.get_mut(&id) {
                 rt.summary.issues_open = open_cnt;
@@ -713,7 +724,7 @@ async fn api_add_comment(
     };
     match issues::add_comment(&root_dir, &issue_id, req) {
         Ok(ticket) => {
-            let all = issues::load_issues(&root_dir);
+            let all = issues::load_issues(&root_dir).unwrap_or_default();
             ctx.state.emit_ws(
                 "issues.updated",
                 Some(&id),
@@ -740,7 +751,10 @@ async fn api_export_bcf(
     let Some((name, root_dir)) = info else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let data = issues::load_issues(&root_dir);
+    let data = match issues::load_issues(&root_dir) {
+        Ok(d) => d,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
     match issues::export_bcf21_zip(&name, &data) {
         Ok(bytes) => {
             let mut resp = (StatusCode::OK, bytes).into_response();
@@ -969,14 +983,6 @@ async fn serve_viewer_html(
     State(ctx): State<RouterCtx>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let tpl_path = ctx.state.repo_root.join("ui").join("viewer_template.html");
-    let Ok(raw) = fs::read_to_string(&tpl_path) else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("viewer_template.html not found at {}", tpl_path.display()),
-        )
-            .into_response();
-    };
     let tok = q.get("token").cloned().unwrap_or_default();
     let pid = q.get("project").cloned().unwrap_or_default();
     let qs = if tok.is_empty() {
@@ -984,32 +990,35 @@ async fn serve_viewer_html(
     } else {
         format!("?token={}", tok)
     };
-    let api_url = if pid.is_empty() {
-        Value::Null
-    } else {
-        Value::String(format!("/api/projects/{}/scene{}", pid, qs))
-    };
-    let bin_url = if pid.is_empty() {
-        Value::Null
-    } else {
-        Value::String(format!("/api/projects/{}/scene.bin{}", pid, qs))
-    };
-    let boot = json!({
-        "title": "bimmux Cockpit Viewport",
-        "scene": Value::Null,
-        "apiUrl": api_url,
-        "binApiUrl": bin_url,
-        "webgpuAssetUrl": "/assets/bimmux-webgpu.js",
-        "clashApiUrl": Value::Null,
-        "watchPollMs": 0,
-        "readonly": true,
+    let api_url = (!pid.is_empty()).then(|| format!("/api/projects/{}/scene{}", pid, qs));
+    let bin_url = (!pid.is_empty()).then(|| format!("/api/projects/{}/scene.bin{}", pid, qs));
+    let has_webgpu =
+        bimmux_viewer::find_viewer_asset("bimmux-webgpu.js", Some(&ctx.state.repo_root)).is_some();
+    let has_three =
+        bimmux_viewer::find_viewer_asset("bimmux-three.js", Some(&ctx.state.repo_root)).is_some();
+
+    let html = bimmux_viewer::render_viewer_html(&bimmux_viewer::RenderHtmlOptions {
+        scene: None,
+        api_url: api_url.as_deref(),
+        bin_api_url: bin_url.as_deref(),
+        webgpu_asset_url: has_webgpu.then_some("/assets/bimmux-webgpu.js"),
+        three_asset_url: has_three.then_some("/assets/bimmux-three.js"),
+        clash_api_url: None,
+        watch_poll_ms: 0,
+        embedded_mode: false,
+        readonly: true,
+        title: Some("bimmux Cockpit Viewport"),
+        inline_three_js: None,
+        hint_root: Some(&ctx.state.repo_root),
     });
-    let html = raw
-        .replace("__BIMMUX_TITLE__", "bimmux Cockpit Viewport")
-        .replace("__BIMMUX_BOOTSTRAP__", &boot.to_string())
-        .replace("__BIMMUX_VIEW_TITLE__", "bimmux Cockpit Viewport")
-        .replace("__BIMMUX_VIEW_BOOTSTRAP__", &boot.to_string());
     Html(html).into_response()
+}
+
+/// Escape characters that can prematurely close an HTML `<script type="application/json">` tag
+/// or break JS parsing (`<`, `>`, `&`, U+2028, U+2029).
+#[cfg(test)]
+fn escape_json_for_script_tag(raw_json: &str) -> String {
+    bimmux_viewer::escape_json_for_script_tag(raw_json)
 }
 
 async fn serve_favicon_svg(State(ctx): State<RouterCtx>) -> Response {
@@ -1031,14 +1040,10 @@ async fn serve_favicon_svg(State(ctx): State<RouterCtx>) -> Response {
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn serve_webgpu_js(State(ctx): State<RouterCtx>) -> Response {
-    let p = ctx
-        .state
-        .repo_root
-        .join("ui")
-        .join("webgpu")
-        .join("dist")
-        .join("bimmux-webgpu.js");
+async fn serve_viewer_js_asset(ctx: &RouterCtx, asset_name: &str) -> Response {
+    let Some(p) = bimmux_viewer::find_viewer_asset(asset_name, Some(&ctx.state.repo_root)) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     match fs::read(&p) {
         Ok(bytes) => {
             let mut resp = (StatusCode::OK, bytes).into_response();
@@ -1050,6 +1055,14 @@ async fn serve_webgpu_js(State(ctx): State<RouterCtx>) -> Response {
         }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+async fn serve_webgpu_js(State(ctx): State<RouterCtx>) -> Response {
+    serve_viewer_js_asset(&ctx, "bimmux-webgpu.js").await
+}
+
+async fn serve_three_js(State(ctx): State<RouterCtx>) -> Response {
+    serve_viewer_js_asset(&ctx, "bimmux-three.js").await
 }
 
 async fn serve_spa_index(State(ctx): State<RouterCtx>) -> Response {
@@ -1319,5 +1332,18 @@ mod tests {
             );
             assert!(body_b.contains("LAN_READ_ONLY"));
         }
+    }
+
+    #[test]
+    fn bootstrap_script_escape_blocks_script_tag_breakout() {
+        let evil = r#"{"apiUrl":"/api/projects/</script><script>alert(1)</script>/scene&x=1"}"#;
+        let safe = escape_json_for_script_tag(evil);
+        assert!(!safe.contains("</script>"));
+        assert!(!safe.contains('<'));
+        assert!(!safe.contains('>'));
+        assert!(!safe.contains('&'));
+        // Still valid JSON when decoded back
+        let parsed: Value = serde_json::from_str(&safe).unwrap();
+        assert!(parsed["apiUrl"].as_str().unwrap().contains("</script>"));
     }
 }

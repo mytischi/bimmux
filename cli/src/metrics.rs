@@ -16,7 +16,7 @@ use crate::cli_args::MetricsArgs;
 use crate::errors::{CliError, EXIT_INTERNAL, EXIT_OK};
 const EXIT_THRESHOLD: u8 = 2;
 use crate::ir;
-use crate::pack_scene_v03::eval_formula_val;
+use bimmux_ir::expr::eval_formula_val;
 use crate::project::{
     default_international_classify_rules, discover_workspace, load_dashboard_yaml, ClassifyRule,
     DashboardConfig, ElementMatcher, MetricSpec,

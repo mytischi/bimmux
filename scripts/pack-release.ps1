@@ -11,11 +11,11 @@ param(
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 if (-not $Version) {
-    $cargoToml = Get-Content (Join-Path $Root 'cli\Cargo.toml') -Raw
+    $cargoToml = Get-Content (Join-Path $Root 'Cargo.toml') -Raw
     if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
         $Version = $Matches[1]
     } else {
-        throw 'Could not determine version from cli\Cargo.toml; pass -Version explicitly.'
+        throw 'Could not determine version from root Cargo.toml; pass -Version explicitly.'
     }
 }
 $Version = $Version.TrimStart('v', 'V')
@@ -23,16 +23,16 @@ if (-not $OutDir) { $OutDir = Join-Path $Root 'dist' }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 if (-not $SkipBuild) {
-    Write-Host '[1/3] Building Rust Core CLI (release)...' -ForegroundColor Yellow
-    Push-Location (Join-Path $Root 'cli')
+    Write-Host '[1/5] Building Rust Core CLI & native plugins (release)...' -ForegroundColor Yellow
+    Push-Location $Root
     try {
-        cargo build --release
-        if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed ($LASTEXITCODE)" }
+        cargo build --release -p bimmux -p bimmux-bimcraft -p bimmux-import
+        if ($LASTEXITCODE -ne 0) { throw "cargo build --release (bimmux, bimmux-bimcraft, bimmux-import) failed ($LASTEXITCODE)" }
     } finally {
         Pop-Location
     }
 
-    Write-Host '[2/4] Building C# Revit Daemon (Revit 2024 net48, Revit 2025, Revit 2026 net8.0-windows Release)...' -ForegroundColor Yellow
+    Write-Host '[2/5] Building C# Revit Daemon (Revit 2024 net48, Revit 2025, Revit 2026 net8.0-windows Release)...' -ForegroundColor Yellow
     dotnet build (Join-Path $Root 'revit-daemon\Bimmux.RevitDaemon.csproj') -c Release "-p:Version=$Version"
     if ($LASTEXITCODE -ne 0) { throw "dotnet build (2024/2026) failed ($LASTEXITCODE)" }
     dotnet build (Join-Path $Root 'revit-daemon\Bimmux.RevitDaemon.csproj') -c Release -p:RevitVersion=2025 "-p:Version=$Version"
@@ -55,24 +55,26 @@ if (-not $SkipBuild) {
     } finally {
         Pop-Location
     }
-    Push-Location (Join-Path $Root 'cockpit\src-tauri')
+    Push-Location $Root
     try {
-        cargo build --release --features custom-protocol --bin bimmux-cockpit --bin bimmux-cockpit-server
+        cargo build --release -p bimmux-cockpit --features custom-protocol --bin bimmux-cockpit
         if ($LASTEXITCODE -ne 0) { throw "cargo build cockpit failed ($LASTEXITCODE)" }
     } finally {
         Pop-Location
     }
 }
 
-$cliExe          = Join-Path $Root 'cli\target\release\bimmux.exe'
-$cockpitExe      = Join-Path $Root 'cockpit\src-tauri\target\release\bimmux-cockpit.exe'
-$cockpitSrvExe   = Join-Path $Root 'cockpit\src-tauri\target\release\bimmux-cockpit-server.exe'
+$cliExe          = Join-Path $Root 'target\release\bimmux.exe'
+$bimcraftExe     = Join-Path $Root 'target\release\bimmux-bimcraft.exe'
+$importExe       = Join-Path $Root 'target\release\bimmux-import.exe'
+$cockpitExe      = Join-Path $Root 'target\release\bimmux-cockpit.exe'
 $cockpitDistIdx  = Join-Path $Root 'cockpit\dist\index.html'
 $dllNet48        = Join-Path $Root 'revit-daemon\bin\Release\net48\Bimmux.RevitDaemon.dll'
 $dllR25          = Join-Path $Root 'revit-daemon\bin\Release\revit2025\Bimmux.RevitDaemon.dll'
 $dllNet8         = Join-Path $Root 'revit-daemon\bin\Release\net8.0-windows\Bimmux.RevitDaemon.dll'
 $webgpuBundle    = Join-Path $Root 'ui\webgpu\dist\bimmux-webgpu.js'
-foreach ($req in @($cliExe, $cockpitExe, $cockpitSrvExe, $cockpitDistIdx, $dllNet48, $dllR25, $dllNet8, $webgpuBundle)) {
+$threeBundle     = Join-Path $Root 'ui\webgpu\dist\bimmux-three.js'
+foreach ($req in @($cliExe, $bimcraftExe, $importExe, $cockpitExe, $cockpitDistIdx, $dllNet48, $dllR25, $dllNet8, $webgpuBundle, $threeBundle)) {
     if (-not (Test-Path $req)) { throw "Required release artifact missing: $req" }
 }
 
@@ -87,17 +89,18 @@ foreach ($f in @('LICENSE', 'README.md', 'install.ps1', 'uninstall.ps1')) {
     Copy-Item -Force (Join-Path $Root $f) (Join-Path $stageRoot $f)
 }
 Copy-Item -Force $cliExe        (Join-Path $stageRoot 'bin\bimmux.exe')
+Copy-Item -Force $bimcraftExe   (Join-Path $stageRoot 'bin\bimmux-bimcraft.exe')
+Copy-Item -Force $importExe     (Join-Path $stageRoot 'bin\bimmux-import.exe')
 Copy-Item -Force $cockpitExe    (Join-Path $stageRoot 'bin\bimmux-cockpit.exe')
-Copy-Item -Force $cockpitSrvExe (Join-Path $stageRoot 'bin\bimmux-cockpit-server.exe')
 Copy-Item -Recurse -Force (Join-Path $Root 'cockpit\dist\*') (Join-Path $stageRoot 'cockpit\dist')
 Copy-Item -Force $dllNet48 (Join-Path $stageRoot 'revit-daemon\net48\Bimmux.RevitDaemon.dll')
 Copy-Item -Force $dllR25   (Join-Path $stageRoot 'revit-daemon\revit2025\Bimmux.RevitDaemon.dll')
 Copy-Item -Force $dllNet8  (Join-Path $stageRoot 'revit-daemon\net8.0-windows\Bimmux.RevitDaemon.dll')
 
-foreach ($folder in @('adapters', 'filters', 'ui', 'mcp', 'schema', 'docs', 'examples', 'skill')) {
+foreach ($folder in @('adapters', 'extras', 'ui', 'schema', 'docs', 'examples', 'skill')) {
     $src = Join-Path $Root $folder
     $dst = Join-Path $stageRoot $folder
-    robocopy $src $dst /E /XD __pycache__ .bimmux target bin obj node_modules /XF *.pyc *.pyo /NFL /NDL /NJH /NJS | Out-Null
+    robocopy $src $dst /E /XD __pycache__ .bimmux target bin obj node_modules src /XF *.pyc *.pyo *.rvt *.3dm *.blend *.skp /NFL /NDL /NJH /NJS | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "robocopy failed for $folder ($LASTEXITCODE)" }
     $global:LASTEXITCODE = 0
 }

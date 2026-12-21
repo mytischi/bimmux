@@ -1,0 +1,133 @@
+//! `bimmux-bimcraft`: First external Rust host plugin for bimmux (BIMCraft `.bimc` <-> Scene/BIM IR v0.3).
+//!
+//! Invocable directly as `bimmux-bimcraft read|write|init-map ...` OR transparently via
+//! git-style plugin dispatch as `bimmux bimcraft read|write|init-map ...`.
+
+mod bimcraft;
+
+use bimmux_ir::errors;
+use clap::{Args, Parser, Subcommand};
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(
+    name = "bimmux-bimcraft",
+    version,
+    about = "Read or write BIMCraft .bimc projects and Scene/BIM IR v0.3."
+)]
+struct Cli {
+    /// Emit compact machine-readable JSON on stdout
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(flatten)]
+    args: BimcraftArgs,
+}
+
+#[derive(Args)]
+pub struct BimcraftArgs {
+    #[command(subcommand)]
+    pub action: BimcraftAction,
+}
+
+#[derive(Subcommand)]
+pub enum BimcraftAction {
+    /// Convert a BIMCraft .bimc project (ZIP or JSON) into Scene/BIM IR v0.3
+    Read {
+        /// Path to input .bimc (or .bimcraft) project file
+        file: PathBuf,
+
+        /// Optional studio family-map YAML/JSON file(s) (repeatable; extends auto-discovered .bimmux/family-map.yaml)
+        #[arg(long = "map")]
+        maps: Vec<PathBuf>,
+
+        /// Disable auto-discovery of %BIMMUX_FAMILY_MAP% and .bimmux/family-map.yaml
+        #[arg(long)]
+        no_auto_map: bool,
+
+        /// Output coordinate origin: internal (default) or project_base
+        #[arg(long, default_value = "internal")]
+        origin: String,
+
+        /// Optional comma-separated BIMCraft element IDs to export (e.g. from selection)
+        #[arg(long)]
+        only_ids: Option<String>,
+
+        /// Emit streaming NDJSON instead of a single JSON document
+        #[arg(long)]
+        ndjson: bool,
+
+        /// Include unplaced/unused BIMCraft families in family_definitions[]
+        #[arg(long)]
+        include_unused_families: bool,
+
+        /// Optional output file path (defaults to stdout)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+
+    /// Seed a starter Tier 1 family_map.yaml from a studio Revit families.csv index
+    InitMap {
+        /// Path to studio families.csv (columns: id, path, title, category, revit_ver)
+        #[arg(long)]
+        csv: PathBuf,
+
+        /// Destination family_map.yaml path
+        #[arg(short, long)]
+        out: PathBuf,
+
+        /// Target Revit version column filter in families.csv (e.g. 2024, 2026)
+        #[arg(long, default_value = "2026")]
+        revit_ver: String,
+
+        /// Optional library root directory (defaults to parent of _index/ folder)
+        #[arg(long)]
+        library_root: Option<String>,
+    },
+
+    /// Convert Scene/BIM IR (from bimmux pull / stdin / file) into a BIMCraft .bimc project with read-only sync_key & revit_unique_id
+    Write {
+        /// Destination .bimc file path
+        out: PathBuf,
+
+        /// Input Scene/BIM IR JSON file or '-' for stdin (defaults to stdin)
+        input: Option<PathBuf>,
+
+        /// Optional existing .bimc project to merge Revit edits into (preserving native families, views, and sheets)
+        #[arg(long)]
+        base: Option<PathBuf>,
+
+        /// Write uncompressed plain JSON instead of BIMCraft ZIP container
+        #[arg(long)]
+        plain_json: bool,
+
+        /// Optional project name when creating a new .bimc file
+        #[arg(long)]
+        name: Option<String>,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let env_json = std::env::var("BIMMUX_JSON").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let json_mode = cli.json || env_json || !std::io::stdout().is_terminal();
+
+    let code = match bimcraft::run_bimcraft(&cli.args, json_mode) {
+        Ok(c) => c,
+        Err(err) => {
+            errors::record_cli_error("bimcraft", &err);
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string(&err.to_json_envelope()).unwrap()
+                );
+            } else {
+                err.print_human();
+            }
+            err.exit_code
+        }
+    };
+    ExitCode::from(code)
+}
