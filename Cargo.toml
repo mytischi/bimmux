@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.7.1"
 edition = "2021"
 license = "MIT"
 
@@ -42,3 +42,9 @@ opt-level = "s"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[profile.release.package.parry3d-f64]
+opt-level = 3
+
+[profile.release.package.rstar]
+opt-level = 3

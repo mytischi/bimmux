@@ -157,6 +157,9 @@ export function App() {
   const searchRef = useRef<SearchBarHandle | null>(null);
   const activeIdRef = useRef<string | null>(null);
   activeIdRef.current = activeId;
+  const prevViewerIsolatedRef = useRef(false);
+  const prevHostHighlightRef = useRef(false);
+  const hostFocusModeRef = useRef<"ghost" | "isolate" | null>(null);
 
   // Apply theme class on document root
   useEffect(() => {
@@ -172,6 +175,18 @@ export function App() {
   }, [multiSelectKey]);
 
   const handleDisplayStateChange = useCallback((next: ViewportDisplayState) => {
+    const wasIsolated = prevViewerIsolatedRef.current;
+    const hadHostHighlight = prevHostHighlightRef.current;
+    prevViewerIsolatedRef.current = Boolean(next.isolated);
+    prevHostHighlightRef.current = Boolean(next.hasHostHighlight);
+    if (
+      (wasIsolated && !next.isolated && hostFocusModeRef.current === "isolate") ||
+      (hostFocusModeRef.current === "ghost" && (next.isolated || (hadHostHighlight && !next.hasHostHighlight)))
+    ) {
+      hostFocusModeRef.current = null;
+      setActiveHighlightId(null);
+      setIsolatedCount(0);
+    }
     setDisplayState(next);
     try {
       localStorage.setItem(
@@ -278,6 +293,7 @@ export function App() {
 
   // Fetch active project detail on tab change
   useEffect(() => {
+    hostFocusModeRef.current = null;
     setSelectedKeys([]);
     setActiveHighlightId(null);
     setIsolatedCount(0);
@@ -479,15 +495,17 @@ export function App() {
     return { mood: "ok", label: t("state.ok") };
   }, [boot, activeProject, clashErrors, lanInfo.active, lang]);
 
-  // Viewport isolation helpers
+  // Viewport isolation & visibility helpers
   const handleIsolateElements = useCallback(
     (highlightId: string, keys: string[], ghostRest = true) => {
       if (activeHighlightId === highlightId) {
+        hostFocusModeRef.current = null;
         setActiveHighlightId(null);
         setIsolatedCount(0);
         viewportRef.current?.isolateKeys(null);
         return;
       }
+      hostFocusModeRef.current = ghostRest ? "ghost" : "isolate";
       setActiveHighlightId(highlightId);
       setIsolatedCount(keys.length);
       viewportRef.current?.isolateKeys(keys, { ghostRest, fit: true });
@@ -496,9 +514,34 @@ export function App() {
   );
 
   const handleClearIsolation = useCallback(() => {
+    hostFocusModeRef.current = null;
     setActiveHighlightId(null);
     setIsolatedCount(0);
     viewportRef.current?.isolateKeys(null);
+  }, []);
+
+  const handleHideSelection = useCallback(() => {
+    if (selectedKeys.length === 0) return;
+    viewportRef.current?.hideKeys(selectedKeys, { toggle: true });
+  }, [selectedKeys]);
+
+  const handleIsolateSelection = useCallback(() => {
+    if (selectedKeys.length === 0) return;
+    if (displayState?.selectionIsolated) {
+      handleClearIsolation();
+      return;
+    }
+    hostFocusModeRef.current = null;
+    setActiveHighlightId(null);
+    setIsolatedCount(0);
+    viewportRef.current?.isolateKeys(selectedKeys, { ghostRest: false, fit: false });
+  }, [selectedKeys, displayState?.selectionIsolated, handleClearIsolation]);
+
+  const handleUnhideAll = useCallback(() => {
+    hostFocusModeRef.current = null;
+    setActiveHighlightId(null);
+    setIsolatedCount(0);
+    viewportRef.current?.unhideAll();
   }, []);
 
   const handleSceneLoaded = useCallback((id: string, elements: SceneElement[]) => {
@@ -507,11 +550,12 @@ export function App() {
 
   const handleSearchPick = (syncKey: string) => {
     // The hit may be hidden by an earlier isolation, and then there is nothing to fly to
-    if (isolatedCount > 0) handleClearIsolation();
+    if (isolatedCount > 0 || displayState?.isolated) handleClearIsolation();
     viewportRef.current?.focusElement(syncKey);
   };
 
   const handleSearchIsolate = (query: string, keys: string[]) => {
+    hostFocusModeRef.current = "isolate";
     setActiveHighlightId(`search:${query}`);
     setIsolatedCount(keys.length);
     viewportRef.current?.isolateKeys(keys, { fit: true });
@@ -519,6 +563,7 @@ export function App() {
 
   const handleFocusTicket = useCallback((ticket: IssueTicket) => {
     if (ticket.element_keys.length > 0) {
+      hostFocusModeRef.current = "ghost";
       setActiveHighlightId(`ticket:${ticket.id}`);
       setIsolatedCount(ticket.element_keys.length);
       viewportRef.current?.highlightKeys(ticket.element_keys, {
@@ -890,9 +935,17 @@ export function App() {
             clashReport={activeDetail?.clash || null}
             selectedKeys={selectedKeys}
             isolatedCount={isolatedCount}
+            viewerIsolated={Boolean(displayState?.isolated)}
+            viewerIsolatedCount={displayState?.isolatedCount ?? 0}
+            hiddenCount={displayState?.hiddenCount ?? 0}
+            allSelectedHidden={Boolean(displayState?.allSelectedHidden)}
+            selectionIsolated={Boolean(displayState?.selectionIsolated)}
             onSelectionChanged={setSelectedKeys}
             onDisplayStateChange={handleDisplayStateChange}
+            onHideSelection={handleHideSelection}
+            onIsolateSelection={handleIsolateSelection}
             onClearIsolation={handleClearIsolation}
+            onUnhideAll={handleUnhideAll}
             onCreateTicketFromSelection={() => {
               setPanelOpen(true);
               setRightTab("tickets");
@@ -1117,6 +1170,7 @@ export function App() {
                     }}
                     onFocusClash={(a, b) => {
                       const keys = [a, b].filter(Boolean);
+                      hostFocusModeRef.current = "ghost";
                       setActiveHighlightId(`clash:${a}:${b}`);
                       setIsolatedCount(keys.length);
                       viewportRef.current?.highlightKeys(keys, {
@@ -1151,7 +1205,7 @@ export function App() {
                     onSectionBox={(opts) => viewportRef.current?.setSectionBox(opts)}
                     onMeasureMode={(enabled) => viewportRef.current?.setMeasureMode(enabled)}
                     onClearMeasurements={() => viewportRef.current?.clearMeasurements()}
-                    onUnhideAll={() => viewportRef.current?.unhideAll()}
+                    onUnhideAll={handleUnhideAll}
                     onExportPng={() => viewportRef.current?.exportPng()}
                   />
                 ) : null}

@@ -1,7 +1,9 @@
 import {
   forwardRef,
+  useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -28,6 +30,7 @@ interface KeyOptions {
 }
 
 export interface ViewportHostHandle {
+  hideKeys: (keys: string[], opts?: { toggle?: boolean }) => void;
   isolateKeys: (keys: string[] | null, opts?: KeyOptions) => void;
   highlightKeys: (keys: string[], opts?: KeyOptions) => void;
   /** Select one element and fly the camera to it. */
@@ -67,9 +70,17 @@ interface Props {
   clashReport: Record<string, unknown> | null;
   selectedKeys: string[];
   isolatedCount: number;
+  viewerIsolated: boolean;
+  viewerIsolatedCount: number;
+  hiddenCount: number;
+  allSelectedHidden: boolean;
+  selectionIsolated: boolean;
   onSelectionChanged: (keys: string[]) => void;
   onDisplayStateChange: (state: ViewportDisplayState) => void;
+  onHideSelection: () => void;
+  onIsolateSelection: () => void;
   onClearIsolation: () => void;
+  onUnhideAll: () => void;
   onCreateTicketFromSelection: () => void;
   onSceneLoaded: (projectId: string, elements: SceneElement[]) => void;
   onSearchShortcut: () => void;
@@ -103,9 +114,17 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     clashReport,
     selectedKeys,
     isolatedCount,
+    viewerIsolated,
+    viewerIsolatedCount,
+    hiddenCount,
+    allSelectedHidden,
+    selectionIsolated,
     onSelectionChanged,
     onDisplayStateChange,
+    onHideSelection,
+    onIsolateSelection,
     onClearIsolation,
+    onUnhideAll,
     onCreateTicketFromSelection,
     onSceneLoaded,
     onSearchShortcut,
@@ -113,7 +132,7 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
   },
   ref
 ) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const chipsRef = useRef<HTMLDivElement | null>(null);
@@ -125,6 +144,7 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
   const [failed, setFailed] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
   const [stageWidth, setStageWidth] = useState(0);
+  const [chipsNaturalWidth, setChipsNaturalWidth] = useState(0);
   const [drawer, setDrawer] = useState({
     open: false,
     width: 268,
@@ -188,6 +208,13 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     });
 
   useImperativeHandle(ref, () => ({
+    hideKeys(keys, opts = {}) {
+      postToViewer({
+        type: "bimmux:hideKeys",
+        syncKeys: keys,
+        toggle: Boolean(opts.toggle),
+      });
+    },
     isolateKeys(keys, opts = {}) {
       postKeys("bimmux:isolateKeys", keys || [], opts);
     },
@@ -461,48 +488,96 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     failed ||
     (activeProject !== null && !ready && !activeProject.loading && Boolean(activeProject.last_error));
 
-  const showChips = Boolean(activeProject && !covered && (isolatedCount > 0 || selectedKeys.length > 0));
+  const showingCount = isolatedCount > 0 ? isolatedCount : viewerIsolated ? viewerIsolatedCount : 0;
+  const showIsolatedChip = showingCount > 0 || viewerIsolated;
+  const showChips = Boolean(
+    activeProject && !covered && (showIsolatedChip || hiddenCount > 0 || selectedKeys.length > 0)
+  );
+
+  // Measure unwrapped chip strip width so top chips always clear centered .tool-pills without jitter
+  useLayoutEffect(() => {
+    const chips = chipsRef.current;
+    if (!showChips || !chips) {
+      setChipsNaturalWidth(0);
+      return;
+    }
+    const items = Array.from(chips.querySelectorAll<HTMLElement>(".ctx-chip"));
+    if (items.length === 0) {
+      setChipsNaturalWidth(0);
+      return;
+    }
+    const total =
+      items.reduce((acc, item) => acc + Math.ceil(item.getBoundingClientRect().width), 0) +
+      Math.max(0, items.length - 1) * 6;
+    setChipsNaturalWidth((prev) => (prev === total ? prev : total));
+  }, [
+    showChips,
+    showIsolatedChip,
+    showingCount,
+    hiddenCount,
+    selectedKeys.length,
+    allSelectedHidden,
+    selectionIsolated,
+    lang,
+    stageWidth,
+  ]);
+
   const chipsLeft = drawer.open ? drawer.width + 12 : drawer.collapsedWidth + 10;
   const availTopWidth = stageWidth > 0 ? stageWidth - chipsLeft - 112 : 999;
   const dockChipsBottom = availTopWidth < 156;
+  const fallbackWidth =
+    (showIsolatedChip ? 140 : 0) +
+    (hiddenCount > 0 ? 156 : 0) +
+    (selectedKeys.length > 0 ? 340 : 0);
+  const measuredSpan = Math.min(availTopWidth, chipsNaturalWidth > 0 ? chipsNaturalWidth : fallbackWidth);
   const pillsOverlapTop =
     !dockChipsBottom &&
     drawer.pillsBottom > 0 &&
     drawer.pillsRight > drawer.pillsLeft &&
-    chipsLeft + 216 > drawer.pillsLeft - 6;
+    chipsLeft < drawer.pillsRight + 8 &&
+    chipsLeft + measuredSpan > drawer.pillsLeft - 8;
   const chipsTop = pillsOverlapTop ? drawer.pillsBottom + 6 : 10;
+
+  const reportHostOccluders = useCallback(() => {
+    if (!iframeReady) return;
+    const stage = stageRef.current;
+    const chips = chipsRef.current;
+    if (!showChips || !stage || !chips) {
+      postToViewer({ type: "bimmux:setHostOccluders", rects: [] });
+      return;
+    }
+    const sr = stage.getBoundingClientRect();
+    const rects = Array.from(chips.querySelectorAll<HTMLElement>(".ctx-chip"))
+      .map((c) => {
+        const r = c.getBoundingClientRect();
+        return {
+          left: Math.round(r.left - sr.left),
+          top: Math.round(r.top - sr.top),
+          right: Math.round(r.right - sr.left),
+          bottom: Math.round(r.bottom - sr.top),
+        };
+      })
+      .filter((r) => r.right > r.left && r.bottom > r.top);
+    postToViewer({ type: "bimmux:setHostOccluders", rects });
+  }, [iframeReady, showChips, client.boot.httpBase]);
 
   // Report live host chip rects to the 3D iframe so section-box/measure/MEP overlays never sit under them
   useEffect(() => {
     if (!iframeReady) return;
-    const send = () => {
-      const stage = stageRef.current;
-      const chips = chipsRef.current;
-      if (!showChips || !stage || !chips) {
-        postToViewer({ type: "bimmux:setHostOccluders", rects: [] });
-        return;
-      }
-      const sr = stage.getBoundingClientRect();
-      const rects = Array.from(chips.querySelectorAll<HTMLElement>(".ctx-chip"))
-        .map((c) => {
-          const r = c.getBoundingClientRect();
-          return {
-            left: Math.round(r.left - sr.left),
-            top: Math.round(r.top - sr.top),
-            right: Math.round(r.right - sr.left),
-            bottom: Math.round(r.bottom - sr.top),
-          };
-        })
-        .filter((r) => r.right > r.left && r.bottom > r.top);
-      postToViewer({ type: "bimmux:setHostOccluders", rects });
-    };
-    const id = window.requestAnimationFrame(send);
+    const id = window.requestAnimationFrame(reportHostOccluders);
     return () => window.cancelAnimationFrame(id);
   }, [
     iframeReady,
+    reportHostOccluders,
     showChips,
-    isolatedCount,
+    showIsolatedChip,
+    showingCount,
+    hiddenCount,
     selectedKeys.length,
+    allSelectedHidden,
+    selectionIsolated,
+    lang,
+    chipsNaturalWidth,
     chipsLeft,
     chipsTop,
     dockChipsBottom,
@@ -553,6 +628,7 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
         <div
           ref={chipsRef}
           className={`viewport-context stage-chips ${dockChipsBottom ? "compact-bottom" : ""}`}
+          onTransitionEnd={reportHostOccluders}
           style={
             dockChipsBottom
               ? undefined
@@ -562,13 +638,49 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
                 } as CSSProperties)
           }
         >
-          {isolatedCount > 0 ? (
-            <div className="ctx-chip">
+          {showIsolatedChip ? (
+            <div className="ctx-chip" data-chip="isolated">
               <span>
-                {t("view.showing")} <span className="num">{isolatedCount}</span>
+                {t("view.showing")} <span className="num">{showingCount}</span>
               </span>
               <button type="button" onClick={onClearIsolation} title={t("view.resetHint")}>
                 {t("common.reset")}
+              </button>
+            </div>
+          ) : null}
+          {hiddenCount > 0 ? (
+            <div className="ctx-chip" data-chip="hidden">
+              <span>
+                {t("view.hidden")} <span className="num">{hiddenCount}</span>
+              </span>
+              <button type="button" onClick={onUnhideAll} title={t("view.unhideAllHint")}>
+                {t("view.unhideAll")}
+              </button>
+            </div>
+          ) : null}
+          {selectedKeys.length > 0 ? (
+            <div className="ctx-chip ctx-group" data-chip="selection">
+              <span className="ctx-count">
+                {t("view.selected")} <span className="num">{selectedKeys.length}</span>
+              </span>
+              <span className="ctx-sep" aria-hidden="true" />
+              <button
+                type="button"
+                className={allSelectedHidden ? "active" : undefined}
+                aria-pressed={allSelectedHidden}
+                onClick={onHideSelection}
+                title={allSelectedHidden ? t("view.unhideHint") : t("view.hideHint")}
+              >
+                {allSelectedHidden ? t("view.unhide") : t("view.hide")}
+              </button>
+              <button
+                type="button"
+                className={selectionIsolated ? "active" : undefined}
+                aria-pressed={selectionIsolated}
+                onClick={onIsolateSelection}
+                title={selectionIsolated ? t("view.stopIsolateHint") : t("view.isolateHint")}
+              >
+                {t("view.isolate")}
               </button>
             </div>
           ) : null}
@@ -576,6 +688,7 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
             <button
               type="button"
               className="ctx-chip ctx-action"
+              data-chip="ticket"
               onClick={onCreateTicketFromSelection}
               title={t("view.ticketHint")}
             >

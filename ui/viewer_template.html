@@ -542,6 +542,20 @@
     flex-shrink: 0;
   }
   .multi-rm:hover { background: var(--bg-active); color: var(--fg-1); }
+  .multi-row.is-hidden .multi-row-main { opacity: 0.48; }
+  .multi-row-hidden-tag {
+    display: none;
+    flex-shrink: 0;
+    padding: 1px 5px;
+    border-radius: 3px;
+    border: 1px solid var(--border);
+    background: var(--bg-inset);
+    color: var(--fg-3);
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    line-height: 1.3;
+  }
+  .multi-row.is-hidden .multi-row-hidden-tag { display: inline-flex; align-items: center; }
 
   .drawer-tabs {
     display: flex;
@@ -1181,6 +1195,53 @@
   .icon-btn-sm:hover { color: var(--fg-1); background: var(--bg-hover); }
   .icon-btn-sm.active { color: var(--fg-1); background: var(--bg-active); }
   .icon-btn-sm svg { width: 14px; height: 14px; }
+
+  .insp-vis-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .insp-vis-btn {
+    appearance: none;
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 26px;
+    padding: 0 8px;
+    border-radius: var(--r-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-inset);
+    color: var(--fg-2);
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  }
+  .insp-vis-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--fg-1);
+  }
+  .insp-vis-btn.active {
+    background: var(--fg-1);
+    border-color: var(--fg-1);
+    color: var(--bg-canvas);
+  }
+  .insp-vis-btn.active:hover:not(:disabled) {
+    opacity: 0.9;
+    background: var(--fg-1);
+    border-color: var(--fg-1);
+    color: var(--bg-canvas);
+  }
+  .insp-vis-btn:disabled {
+    opacity: 0.42;
+    cursor: default;
+  }
 
   .insp-body {
     flex: 1 1 auto;
@@ -2238,13 +2299,21 @@ body.bimmux-hide-ui #toast {
       <span class="insp-title-text" id="insp-title">—</span>
     </button>
     <div class="insp-actions">
-      <button type="button" class="icon-btn-sm" id="insp-focus" title="Focus element">
+      <button type="button" class="icon-btn-sm" id="insp-focus" title="Focus selection (F)">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="12" cy="12" r="3" />
           <path d="M12 2v3M12 19v3M2 12h3M19 12h3" />
         </svg>
       </button>
-      <button type="button" class="icon-btn-sm" id="insp-isolate" title="Isolate (I)">
+      <button type="button" class="icon-btn-sm" id="insp-hide" title="Hide selected (H)">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
+          <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+          <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
+          <path d="M1 1l22 22" />
+        </svg>
+      </button>
+      <button type="button" class="icon-btn-sm" id="insp-isolate" title="Isolate selected (I)">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
           <path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4" />
           <rect x="9" y="9" width="6" height="6" rx="1" />
@@ -2256,6 +2325,11 @@ body.bimmux-hide-ui #toast {
         </svg>
       </button>
     </div>
+  </div>
+  <div class="insp-vis-bar" id="insp-vis-bar" role="toolbar" aria-label="Selection visibility actions">
+    <button type="button" class="insp-vis-btn" id="insp-btn-hide" title="Hide selected elements (H)">Hide</button>
+    <button type="button" class="insp-vis-btn" id="insp-btn-isolate" title="Isolate selected elements (I)">Isolate</button>
+    <button type="button" class="insp-vis-btn" id="insp-btn-unhide-all" title="Unhide all hidden or isolated elements (Shift+H)">Unhide all</button>
   </div>
   <div class="insp-body" id="insp-body"></div>
 </aside>
@@ -2697,6 +2771,16 @@ function getEffectiveClashSummary() {
   return { checked: false, total: 0, errors: 0, warnings: 0, excluded_joints: 0, elapsed_ms: null, engine: "" };
 }
 
+function getValidSelectedKeys() {
+  if (STATE.selectedKeys && STATE.selectedKeys.size > 0) {
+    return Array.from(STATE.selectedKeys).filter((k) => STATE.elMap.has(k));
+  }
+  if (STATE.selectedKey && STATE.elMap.has(STATE.selectedKey)) {
+    return [STATE.selectedKey];
+  }
+  return [];
+}
+
 function getActiveIsolatedKeys() {
   if (!STATE.isolated) return null;
   if (STATE.isolatedKeys && STATE.isolatedKeys.size > 0) {
@@ -2712,6 +2796,26 @@ function getActiveIsolatedKeys() {
     return new Set([STATE.selectedKey]);
   }
   return null;
+}
+
+function getIsolatedElementCount() {
+  const iso = getActiveIsolatedKeys();
+  if (!iso) return 0;
+  let n = 0;
+  for (const key of iso) {
+    if (STATE.elMap.has(key) && !STATE.hiddenKeys.has(key)) n++;
+  }
+  return n;
+}
+
+function isExactIsolatedSet(keys) {
+  if (!STATE.isolated || !keys || keys.length === 0) return false;
+  const iso = getActiveIsolatedKeys();
+  if (!iso || iso.size !== keys.length) return false;
+  for (const k of keys) {
+    if (!iso.has(k)) return false;
+  }
+  return true;
 }
 
 // Colour of an element's own line work (level datums, symbols)
@@ -2855,6 +2959,9 @@ function resolveElementVisual(el, role = "solid", meshPart = null) {
 }
 
 function isElementVisible(el) {
+  if (STATE.hiddenKeys.has(el.sync_key)) {
+    return false;
+  }
   const isoKeys = getActiveIsolatedKeys();
   if (isoKeys && isoKeys.size > 0) {
     return isoKeys.has(el.sync_key);
@@ -2862,7 +2969,7 @@ function isElementVisible(el) {
   if (STATE.showPlan2d && (el.kind === "roof" || el.kind === "ceiling")) {
     return false;
   }
-  return !STATE.hiddenKeys.has(el.sync_key) && matchesSearch(el);
+  return matchesSearch(el);
 }
 
 // ---------------------------------------------------------------------------
@@ -4461,6 +4568,7 @@ class OfflineCanvas3DRenderer {
         y: e.clientY,
         sx: e.clientX,
         sy: e.clientY,
+        btn: e.button,
         pan: e.button === 2 || e.shiftKey,
       };
     });
@@ -4487,10 +4595,19 @@ class OfflineCanvas3DRenderer {
     c.addEventListener("pointerup", (e) => {
       if (!this.drag) return;
       const moved = Math.hypot(e.clientX - this.drag.sx, e.clientY - this.drag.sy);
+      const btn = this.drag.btn;
       this.drag = null;
       if (moved < 5) {
         const rect = c.getBoundingClientRect();
-        this._pickAt(e.clientX - rect.left, e.clientY - rect.top, { ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, metaKey: e.metaKey });
+        const px = e.clientX - rect.left;
+        const py = e.clientY - rect.top;
+        if (btn === 2) {
+          openContextMenu(this._hitSyncKeyAt(px, py), e.clientX, e.clientY, null);
+          return;
+        }
+        if (btn === 0) {
+          this._pickAt(px, py, { ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, metaKey: e.metaKey });
+        }
       }
     });
     c.addEventListener("wheel", (e) => {
@@ -4498,6 +4615,20 @@ class OfflineCanvas3DRenderer {
       this.dist = Math.max(0.5, Math.min(2000, this.dist * (e.deltaY > 0 ? 1.12 : 0.89)));
       this.render();
     }, { passive: false });
+  }
+
+  _hitSyncKeyAt(px, py) {
+    for (let i = this.screenTris.length - 1; i >= 0; i--) {
+      const t = this.screenTris[i];
+      const [ax, ay, bx, by, cx, cy] = t.xy;
+      const d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by);
+      const d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy);
+      const d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay);
+      const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
+      const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
+      if (!(hasNeg && hasPos)) return t.sync_key;
+    }
+    return null;
   }
 
   _pickAt(px, py, mods = null) {
@@ -4508,19 +4639,11 @@ class OfflineCanvas3DRenderer {
         return;
       }
     }
-    for (let i = this.screenTris.length - 1; i >= 0; i--) {
-      const t = this.screenTris[i];
-      const [ax, ay, bx, by, cx, cy] = t.xy;
-      const d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by);
-      const d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy);
-      const d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay);
-      const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
-      const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
-      if (!(hasNeg && hasPos)) {
-        clearClashSelection(false);
-        selectElement(t.sync_key, { modifiers: mods });
-        return;
-      }
+    const hitKey = this._hitSyncKeyAt(px, py);
+    if (hitKey) {
+      clearClashSelection(false);
+      selectElement(hitKey, { modifiers: mods });
+      return;
     }
     clearClashSelection(false);
     selectElement(null, { modifiers: mods });
@@ -4565,6 +4688,24 @@ class OfflineCanvas3DRenderer {
     this.target = [...pt];
     this.dist = Math.max(2.2, radius * 2.3);
     this.render();
+  }
+
+  focusElements(syncKeys) {
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    let count = 0;
+    for (const sk of syncKeys || []) {
+      const el = STATE.elMap.get(sk);
+      const b = el && el.bbox_m;
+      if (!b || !b.min || !b.max) continue;
+      minX = Math.min(minX, b.min[0]); minY = Math.min(minY, b.min[1]); minZ = Math.min(minZ, b.min[2]);
+      maxX = Math.max(maxX, b.max[0]); maxY = Math.max(maxY, b.max[1]); maxZ = Math.max(maxZ, b.max[2]);
+      count++;
+    }
+    if (count === 0) return;
+    const center = [(minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5];
+    const radius = Math.max(1.2, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.65);
+    this.focusPoint(center, radius);
   }
 
   exportPngDataUrl() {
@@ -4771,6 +4912,7 @@ async function tryCreateWebGPUViewer(mount) {
       getState: () => STATE,
       isLightTheme,
       isElementVisible: (el) => isElementVisible(el),
+      getActiveIsolatedKeys: () => getActiveIsolatedKeys(),
       resolveElementVisual: (el, role) => resolveElementVisual(el, role),
       clayFinish,
       orientMeshOutward,
@@ -5101,6 +5243,7 @@ function getHiddenElementCount() {
 }
 
 function getDisplayStateSnapshot() {
+  const selKeys = getValidSelectedKeys();
   return {
     mode: STATE.mode === "kind" && STATE.monochrome ? "mono" : STATE.mode,
     monochrome: Boolean(STATE.monochrome),
@@ -5130,7 +5273,14 @@ function getDisplayStateSnapshot() {
     measureMode: Boolean(STATE.measureMode),
     measureCount: Array.isArray(STATE.measurements) ? STATE.measurements.length : 0,
     isolated: Boolean(STATE.isolated),
+    isolatedCount: getIsolatedElementCount(),
     hiddenCount: getHiddenElementCount(),
+    allSelectedHidden: selKeys.length > 0 && selKeys.every((k) => STATE.hiddenKeys.has(k)),
+    selectionIsolated: selKeys.length > 0 && isExactIsolatedSet(selKeys),
+    hasHostHighlight: Boolean(
+      (STATE.hostHighlightKeys && STATE.hostHighlightKeys.size > 0) ||
+      (STATE.hostColorOverrides && STATE.hostColorOverrides.size > 0)
+    ),
   };
 }
 
@@ -5463,10 +5613,13 @@ function renderLensPopover() {
 function updateHiddenHudBadge() {
   const badge = document.getElementById("hud-hidden-badge");
   if (!badge) return;
-  let hiddenCount = 0;
-  for (const key of STATE.hiddenKeys) if (STATE.elMap.has(key)) hiddenCount++;
-  badge.textContent = `${hiddenCount} hidden, show all`;
-  badge.classList.toggle("visible", hiddenCount > 0);
+  const hiddenCount = getHiddenElementCount();
+  const isoCount = getIsolatedElementCount();
+  const parts = [];
+  if (STATE.isolated) parts.push(`isolated ${isoCount}`);
+  if (hiddenCount > 0) parts.push(`${hiddenCount} hidden`);
+  badge.textContent = parts.length > 0 ? `${parts.join(" · ")}, unhide all` : "";
+  badge.classList.toggle("visible", parts.length > 0);
 }
 
 function formatTierBadge(tier, compact = false) {
@@ -6112,7 +6265,10 @@ function initTreeEvents() {
   });
   wrap.addEventListener("contextmenu", (e) => {
     const row = TREE.rows[rowIndex(e)];
-    if (row && row.el) openContextMenu(row.el.sync_key, e.clientX, e.clientY, row.el.center_m || null);
+    if (row && row.el) {
+      e.preventDefault();
+      openContextMenu(row.el.sync_key, e.clientX, e.clientY, row.el.center_m || null);
+    }
   });
   wrap.addEventListener("keydown", (e) => {
     const row = TREE.rows[TREE.cursor];
@@ -6156,18 +6312,89 @@ function focusElementByKey(syncKey) {
   if (el.center_m) VIEWER.focusPoint(el.center_m, Math.max(1.5, sz * 0.8));
 }
 
+function focusElementsByKeys(keys) {
+  const valid = Array.from(new Set((keys || []).filter((k) => STATE.elMap.has(k))));
+  if (valid.length === 0 || !VIEWER) return;
+  if (valid.length > 1 && typeof VIEWER.focusElements === "function") {
+    VIEWER.focusElements(valid);
+    return;
+  }
+  focusElementByKey(valid[0]);
+}
+
 function setElementsHidden(keys, hidden) {
   for (const k of keys) {
     if (hidden) STATE.hiddenKeys.add(k);
     else STATE.hiddenKeys.delete(k);
   }
-  afterVisibilityChange();
+  afterVisibilityChange({ refreshStyles: true });
 }
 
-function afterVisibilityChange() {
+function hideElements(keys, opts = {}) {
+  const valid = Array.from(new Set((keys || []).filter((k) => STATE.elMap.has(k))));
+  if (valid.length === 0) {
+    if (!opts.silent) showToast("Select elements to hide");
+    return false;
+  }
+  const allHidden = valid.every((k) => STATE.hiddenKeys.has(k));
+  const nextHidden = opts.toggleIfAllHidden ? !allHidden : true;
+  setElementsHidden(valid, nextHidden);
+  if (!opts.silent) {
+    if (nextHidden) {
+      showToast(valid.length === 1 ? `Hidden ${valid[0]}` : `Hidden ${valid.length} elements`);
+    } else {
+      showToast(valid.length === 1 ? `Shown ${valid[0]}` : `Shown ${valid.length} elements`);
+    }
+  }
+  return true;
+}
+
+function hideSelectedElements(opts = {}) {
+  return hideElements(getValidSelectedKeys(), { toggleIfAllHidden: true, ...opts });
+}
+
+function isolateElements(keys, opts = {}) {
+  const valid = Array.from(new Set((keys || []).filter((k) => STATE.elMap.has(k))));
+  if (valid.length === 0) {
+    if (!opts.silent) showToast("Select elements to isolate");
+    return false;
+  }
+  if (opts.toggleIfSame && isExactIsolatedSet(valid)) {
+    toggleIsolate(false);
+    return true;
+  }
+  for (const k of valid) STATE.hiddenKeys.delete(k);
+  STATE.isolated = true;
+  STATE.isolatedKeys = new Set(valid);
+  STATE.hostHighlightKeys = null;
+  STATE.hostGhostRest = false;
+  STATE.hostColorOverrides = null;
+  afterVisibilityChange({ refreshStyles: true });
+  if (opts.fit) focusElementsByKeys(valid);
+  if (!opts.silent) {
+    showToast(valid.length === 1 ? `Isolated ${valid[0]}` : `Isolated ${valid.length} elements`);
+  }
+  return true;
+}
+
+function syncMultiInspectorVisibilityRows() {
+  const body = document.getElementById("insp-body");
+  if (!body) return;
+  body.querySelectorAll(".multi-row[data-multi-key]").forEach((row) => {
+    const k = row.getAttribute("data-multi-key");
+    if (k) row.classList.toggle("is-hidden", STATE.hiddenKeys.has(k));
+  });
+}
+
+function afterVisibilityChange({ refreshStyles = true } = {}) {
   updateHiddenHudBadge();
+  updateIsolateButtons();
+  syncMultiInspectorVisibilityRows();
   renderTreeRows();
-  if (VIEWER) VIEWER.refreshVisibility();
+  if (VIEWER) {
+    VIEWER.refreshVisibility();
+    if (refreshStyles) VIEWER.refreshStyles();
+  }
   renderPlanAndConnectorsOverlay();
   emitDisplayState();
 }
@@ -6185,11 +6412,11 @@ function focusElementFromHost(syncKey, isolate) {
     document.getElementById("btn-search-clear").classList.remove("visible");
     renderHierarchyTree();
   }
-  if (STATE.hiddenKeys.delete(syncKey)) afterVisibilityChange();
+  STATE.hiddenKeys.delete(syncKey);
   STATE.isolated = isolate;
   STATE.isolatedKeys = isolate ? new Set([syncKey]) : null;
-  updateIsolateButtons();
   selectElement(syncKey);
+  afterVisibilityChange({ refreshStyles: true });
   focusElementByKey(syncKey);
 }
 
@@ -6213,8 +6440,10 @@ function unhideAllElements() {
   STATE.hiddenKeys.clear();
   STATE.isolated = false;
   STATE.isolatedKeys = null;
-  updateIsolateButtons();
-  afterVisibilityChange();
+  STATE.hostHighlightKeys = null;
+  STATE.hostGhostRest = false;
+  STATE.hostColorOverrides = null;
+  afterVisibilityChange({ refreshStyles: true });
 }
 
 function closeContextMenu() {
@@ -6230,9 +6459,23 @@ function openContextMenu(syncKey, clientX, clientY, pointZup) {
   if (!menu) return;
   const el = syncKey ? STATE.elMap.get(syncKey) : null;
   if (el) {
-    clearClashSelection(false);
-    selectElement(syncKey);
+    // Keep the current multi-selection intact when right-clicking any already-selected element.
+    const preserveSelection = STATE.selectedKeys.has(syncKey);
+    if (!preserveSelection) {
+      clearClashSelection(false);
+      selectElement(syncKey);
+    } else if (STATE.selectedClashId) {
+      clearClashSelection(false);
+    }
   }
+
+  const selectedKeys = getValidSelectedKeys();
+  const isMulti = Boolean(el) && selectedKeys.length > 1 && STATE.selectedKeys.has(el.sync_key);
+  const targetKeys = isMulti ? selectedKeys : (el ? [el.sync_key] : []);
+  const hasHiddenOrIsolated =
+    getHiddenElementCount() > 0 ||
+    STATE.isolated ||
+    Boolean(STATE.hostHighlightKeys && STATE.hostHighlightKeys.size > 0);
 
   menu.innerHTML = "";
   const addItem = (label, kbd, onClick, isDanger = false) => {
@@ -6252,15 +6495,55 @@ function openContextMenu(syncKey, clientX, clientY, pointZup) {
     menu.appendChild(s);
   };
 
-  if (el) {
+  if (el && isMulti) {
+    const n = targetKeys.length;
+    const allHidden = targetKeys.every((k) => STATE.hiddenKeys.has(k));
+    const exactIso = isExactIsolatedSet(targetKeys);
+    const hdr = document.createElement("div");
+    hdr.className = "ctx-hdr";
+    hdr.textContent = `${n} elements selected`;
+    menu.appendChild(hdr);
+    addItem(`Focus selected (${n})`, "F", () => focusElementsByKeys(targetKeys));
+    addItem(
+      exactIso ? "Stop isolating" : `Isolate selected (${n})`,
+      "I",
+      () => (exactIso ? toggleIsolate(false) : isolateElements(targetKeys))
+    );
+    addItem(
+      allHidden ? `Unhide selected (${n})` : `Hide selected (${n})`,
+      "H",
+      () => hideElements(targetKeys, { toggleIfAllHidden: true })
+    );
+    addItem("Fit section box", "", () => cutSectionBoxToSelection());
+    addSep();
+    if (pointZup) {
+      addItem("Measure from here", "M", () => {
+        toggleMeasureMode(true);
+        STATE.measureStart = { pointZup: [...pointZup], snapType: "face", syncKey: el.sync_key };
+        updateMeasurePill();
+        renderMeasurementsOverlay();
+      });
+    }
+    addItem(`Copy sync_keys (${n})`, "", () => copyText(targetKeys.join("\n"), `Copied ${n} sync_keys`));
+  } else if (el) {
+    const isHidden = STATE.hiddenKeys.has(el.sync_key);
+    const exactIso = isExactIsolatedSet([el.sync_key]);
     const hdr = document.createElement("div");
     hdr.className = "ctx-hdr";
     hdr.textContent = el.sync_key;
     menu.appendChild(hdr);
     addItem("Focus element", "F", () => focusElementByKey(el.sync_key));
-    addItem(STATE.isolated ? "Stop isolating" : "Isolate element", "I", () => toggleIsolate());
+    addItem(
+      exactIso ? "Stop isolating" : "Isolate element",
+      "I",
+      () => (exactIso ? toggleIsolate(false) : isolateElements([el.sync_key]))
+    );
+    addItem(
+      isHidden ? "Unhide element" : "Hide element",
+      "H",
+      () => hideElements([el.sync_key], { toggleIfAllHidden: true })
+    );
     addItem("Fit section box", "", () => cutSectionBoxToSelection(el.sync_key));
-    addItem("Hide element", "H", () => { toggleHideElement(el.sync_key); showToast(`Hidden ${el.sync_key}`); });
     const tKey = typeKeyOf(el);
     addItem(`Hide all "${tKey.slice(0, 22)}"`, "", () => hideElementType(el.sync_key));
     addSep();
@@ -6281,11 +6564,29 @@ function openContextMenu(syncKey, clientX, clientY, pointZup) {
     addItem("Fit view", "F", () => VIEWER && VIEWER.setPreset("fit"));
     addItem("Isometric view", "", () => VIEWER && VIEWER.setPreset("iso"));
     addItem(STATE.measureMode ? "Stop measuring" : "Measure", "M", () => toggleMeasureMode());
+    if (selectedKeys.length > 0) {
+      const n = selectedKeys.length;
+      const allHidden = selectedKeys.every((k) => STATE.hiddenKeys.has(k));
+      const exactIso = isExactIsolatedSet(selectedKeys);
+      addSep();
+      addItem(
+        exactIso ? "Stop isolating" : (n > 1 ? `Isolate selected (${n})` : "Isolate selected"),
+        "I",
+        () => (exactIso ? toggleIsolate(false) : isolateElements(selectedKeys))
+      );
+      addItem(
+        allHidden
+          ? (n > 1 ? `Unhide selected (${n})` : "Unhide selected")
+          : (n > 1 ? `Hide selected (${n})` : "Hide selected"),
+        "H",
+        () => hideElements(selectedKeys, { toggleIfAllHidden: true })
+      );
+    }
   }
 
-  if (STATE.hiddenKeys.size > 0 || STATE.isolated) {
+  if (hasHiddenOrIsolated) {
     addSep();
-    addItem("Show all", "⇧H", () => unhideAllElements());
+    addItem("Unhide all", "⇧H", () => unhideAllElements());
   }
 
   menu.classList.add("open");
@@ -6522,9 +6823,49 @@ function renderMeasurementsOverlay() {
 function updateIsolateButtons() {
   const dockBtn = document.getElementById("btn-isolate");
   const inspBtn = document.getElementById("insp-isolate");
+  const inspHideIcon = document.getElementById("insp-hide");
   const pairBtn = document.getElementById("btn-isolate-pair");
+  const barHide = document.getElementById("insp-btn-hide");
+  const barIsolate = document.getElementById("insp-btn-isolate");
+  const barUnhideAll = document.getElementById("insp-btn-unhide-all");
+
+  const selKeys = getValidSelectedKeys();
+  const hasSel = selKeys.length > 0;
+  const allSelHidden = hasSel && selKeys.every((k) => STATE.hiddenKeys.has(k));
+  const selIsolated = hasSel && isExactIsolatedSet(selKeys);
+  const hiddenCount = getHiddenElementCount();
+  const canUnhideAll =
+    hiddenCount > 0 ||
+    STATE.isolated ||
+    Boolean(STATE.hostHighlightKeys && STATE.hostHighlightKeys.size > 0);
+
   if (dockBtn) dockBtn.classList.toggle("active", STATE.isolated);
-  if (inspBtn) inspBtn.classList.toggle("active", STATE.isolated);
+  if (inspBtn) {
+    inspBtn.classList.toggle("active", selIsolated || STATE.isolated);
+    inspBtn.title = selIsolated ? "Stop isolating (I)" : "Isolate selected (I)";
+  }
+  if (inspHideIcon) {
+    inspHideIcon.classList.toggle("active", allSelHidden);
+    inspHideIcon.title = allSelHidden ? "Unhide selected (H)" : "Hide selected (H)";
+  }
+  if (barHide) {
+    barHide.disabled = !hasSel;
+    barHide.textContent = allSelHidden ? "Unhide" : "Hide";
+    barHide.classList.toggle("active", allSelHidden);
+    barHide.setAttribute("aria-pressed", allSelHidden ? "true" : "false");
+    barHide.title = allSelHidden ? "Show selected hidden elements (H)" : "Hide selected elements (H)";
+  }
+  if (barIsolate) {
+    barIsolate.disabled = !hasSel && !STATE.isolated;
+    barIsolate.textContent = "Isolate";
+    barIsolate.classList.toggle("active", selIsolated);
+    barIsolate.setAttribute("aria-pressed", selIsolated ? "true" : "false");
+    barIsolate.title = selIsolated ? "Stop isolating (I)" : "Isolate selected elements (I)";
+  }
+  if (barUnhideAll) {
+    barUnhideAll.disabled = !canUnhideAll;
+    barUnhideAll.textContent = hiddenCount > 0 ? `Unhide all (${hiddenCount})` : "Unhide all";
+  }
   if (pairBtn) {
     pairBtn.classList.toggle("active", STATE.isolated);
     pairBtn.textContent = STATE.isolated ? "Show All" : "Isolate Pair";
@@ -6532,21 +6873,39 @@ function updateIsolateButtons() {
 }
 
 function toggleIsolate(forceState = null) {
-  const target = forceState === null ? !STATE.isolated : Boolean(forceState);
-  if (target && STATE.selectedKeys.size === 0 && !STATE.selectedClashPair && !(STATE.isolatedKeys && STATE.isolatedKeys.size > 0)) {
-    showToast("Select an element or clash pair to isolate");
+  const targetKeys =
+    STATE.selectedClashPair && STATE.selectedClashPair.length > 0
+      ? STATE.selectedClashPair.filter((k) => STATE.elMap.has(k))
+      : getValidSelectedKeys();
+
+  if (forceState === false) {
+    STATE.isolated = false;
+    STATE.isolatedKeys = null;
+    afterVisibilityChange({ refreshStyles: true });
     return;
   }
-  STATE.isolated = target;
-  if (!STATE.isolated) {
+
+  if (forceState === null && STATE.isolated) {
+    if (targetKeys.length > 0 && !isExactIsolatedSet(targetKeys)) {
+      isolateElements(targetKeys);
+      return;
+    }
+    STATE.isolated = false;
     STATE.isolatedKeys = null;
+    afterVisibilityChange({ refreshStyles: true });
+    return;
   }
-  updateIsolateButtons();
-  if (VIEWER) {
-    VIEWER.refreshVisibility();
-    VIEWER.refreshStyles();
+
+  if (targetKeys.length > 0) {
+    isolateElements(targetKeys);
+    return;
   }
-  emitDisplayState();
+  if (STATE.isolatedKeys && STATE.isolatedKeys.size > 0) {
+    STATE.isolated = true;
+    afterVisibilityChange({ refreshStyles: true });
+    return;
+  }
+  showToast("Select an element or clash pair to isolate");
 }
 
 function renderLegend() {
@@ -6797,7 +7156,7 @@ function clearClashSelection(refresh = true) {
   if (!STATE.selectedClashId && !STATE.selectedClashPair) return;
   STATE.selectedClashId = null;
   STATE.selectedClashPair = null;
-  if (STATE.isolated && !STATE.selectedKey) {
+  if (STATE.isolated && !STATE.selectedKey && !(STATE.isolatedKeys && STATE.isolatedKeys.size > 0)) {
     STATE.isolated = false;
   }
   renderActiveClashBanner();
@@ -6921,18 +7280,18 @@ function selectElement(syncKey, opts = {}) {
   });
 
   if (keys.length === 0) {
-    if (STATE.isolated) {
+    if (STATE.isolated && !(STATE.isolatedKeys && STATE.isolatedKeys.size > 0)) {
       STATE.isolated = false;
       STATE.isolatedKeys = null;
-      updateIsolateButtons();
-      emitDisplayState();
     }
+    updateIsolateButtons();
     document.getElementById("inspector").classList.remove("open");
     if (VIEWER) {
       VIEWER.refreshVisibility();
       VIEWER.refreshStyles();
     }
     refreshAllOverlays();
+    emitDisplayState();
     return;
   }
 
@@ -6942,7 +7301,9 @@ function selectElement(syncKey, opts = {}) {
     const singleKey = keys[0];
     if (!STATE.elMap.has(singleKey)) {
       document.getElementById("inspector").classList.remove("open");
+      updateIsolateButtons();
       refreshAllOverlays();
+      emitDisplayState();
       return;
     }
     renderInspector(STATE.elMap.get(singleKey));
@@ -6953,15 +7314,18 @@ function selectElement(syncKey, opts = {}) {
     VIEWER.refreshStyles();
   }
   refreshAllOverlays();
+  emitDisplayState();
 }
 
 function renderMultiInspector(keys) {
   const insp = document.getElementById("inspector");
+  const titleBtn = document.getElementById("insp-title-btn");
   const titleEl = document.getElementById("insp-title");
   const swEl = document.getElementById("insp-swatch");
   const body = document.getElementById("insp-body");
 
   titleEl.textContent = `${keys.length} elements selected`;
+  if (titleBtn) titleBtn.title = "Click to copy selected sync_keys";
   swEl.style.background = "#38bdf8";
   updateIsolateButtons();
 
@@ -6987,12 +7351,14 @@ function renderMultiInspector(keys) {
   html += `<div class="insp-section"><div class="insp-section-title">Selected (${els.length})</div><div class="multi-list">`;
   for (const el of els) {
     const sub = [el.kind, el.level, el.type_name].filter(Boolean).join(", ");
-    html += `<div class="multi-row">
+    const hiddenCls = STATE.hiddenKeys.has(el.sync_key) ? " is-hidden" : "";
+    html += `<div class="multi-row${hiddenCls}" data-multi-key="${escapeHtml(el.sync_key)}">
       <span class="swatch" style="background:${rgbToCss(el.color_rgb || [180, 180, 180])}"></span>
       <div class="multi-row-main" data-multi-focus="${escapeHtml(el.sync_key)}" title="Focus ${escapeHtml(el.sync_key)}">
         <span class="multi-row-name">${escapeHtml(el.sync_key)}</span>
         ${sub ? `<span class="multi-row-sub">${escapeHtml(sub)}</span>` : ""}
       </div>
+      <span class="multi-row-hidden-tag">hidden</span>
       <button type="button" class="multi-rm" data-multi-rm="${escapeHtml(el.sync_key)}" title="Remove from selection" aria-label="Remove ${escapeHtml(el.sync_key)}">×</button>
     </div>`;
   }
@@ -7017,11 +7383,13 @@ function renderMultiInspector(keys) {
 
 function renderInspector(el) {
   const insp = document.getElementById("inspector");
+  const titleBtn = document.getElementById("insp-title-btn");
   const titleEl = document.getElementById("insp-title");
   const swEl = document.getElementById("insp-swatch");
   const body = document.getElementById("insp-body");
 
   titleEl.textContent = el.sync_key;
+  if (titleBtn) titleBtn.title = "Click to copy sync_key";
   swEl.style.background = rgbToCss(el.color_rgb || [180, 180, 180]);
   updateIsolateButtons();
 
@@ -7795,8 +8163,9 @@ function buildCommandItems(query) {
     { title: "Fit section box to selection", run: () => cutSectionBoxToSelection() },
     { title: "Measure", sub: "Distance between two points", kbd: "M", run: () => toggleMeasureMode() },
     { title: "Clear measurements", run: () => clearMeasurements() },
-    { title: "Show all elements", sub: "Undo hiding and isolation", kbd: "⇧H", run: () => unhideAllElements() },
+    { title: "Hide selection", sub: "Hide selected elements", kbd: "H", run: () => hideSelectedElements() },
     { title: "Isolate selection", kbd: "I", run: () => toggleIsolate() },
+    { title: "Unhide all elements", sub: "Undo hiding and isolation", kbd: "⇧H", run: () => unhideAllElements() },
     { title: "X-ray", sub: "See through the model", kbd: "X", run: () => toggleXRay() },
     { title: "Edges", sub: "Element outlines", kbd: "E", run: () => toggleEdges() },
     { title: "Floor plan", sub: "Top view with 2D symbols", kbd: "G", run: () => togglePlan2dMode() },
@@ -8035,6 +8404,7 @@ async function loadScene(payload, {
   updateClashStatusUI();
   renderSidebarTree();
   updateHiddenHudBadge();
+  updateIsolateButtons();
   renderClashesPanel();
   if (STATE.mode === "lens") rebuildLensMap();
 
@@ -8257,21 +8627,24 @@ function wireControls() {
 
   // Inspector controls
   document.getElementById("insp-title-btn").addEventListener("click", () => {
-    if (STATE.selectedKey) copyText(STATE.selectedKey, `Copied ${STATE.selectedKey}`);
+    const keys = getValidSelectedKeys();
+    if (keys.length > 1) {
+      copyText(keys.join("\n"), `Copied ${keys.length} sync_keys`);
+    } else if (STATE.selectedKey) {
+      copyText(STATE.selectedKey, `Copied ${STATE.selectedKey}`);
+    }
   });
   document.getElementById("insp-close").addEventListener("click", () => {
     clearClashSelection(false);
     selectElement(null);
   });
+  document.getElementById("insp-hide").addEventListener("click", () => hideSelectedElements());
   document.getElementById("insp-isolate").addEventListener("click", () => toggleIsolate());
+  document.getElementById("insp-btn-hide").addEventListener("click", () => hideSelectedElements());
+  document.getElementById("insp-btn-isolate").addEventListener("click", () => toggleIsolate());
+  document.getElementById("insp-btn-unhide-all").addEventListener("click", () => unhideAllElements());
   document.getElementById("insp-focus").addEventListener("click", () => {
-    const keys = Array.from(STATE.selectedKeys).filter((k) => STATE.elMap.has(k));
-    if (keys.length > 1 && VIEWER && typeof VIEWER.focusElements === "function") {
-      VIEWER.focusElements(keys);
-      return;
-    }
-    if (!STATE.selectedKey || !STATE.elMap.has(STATE.selectedKey)) return;
-    focusElementByKey(STATE.selectedKey);
+    focusElementsByKeys(getValidSelectedKeys());
   });
 
   // Command palette events
@@ -8366,11 +8739,7 @@ function wireControls() {
     else if (k === "u") setSunPopoverOpen(!STATE.sunPopOpen);
     else if (k === "m") toggleMeasureMode();
     else if (k === "h" && e.shiftKey) unhideAllElements();
-    else if (k === "h" && STATE.selectedKeys.size > 0) {
-      const keys = Array.from(STATE.selectedKeys);
-      setElementsHidden(keys, true);
-      showToast(keys.length === 1 ? `Hidden ${keys[0]}` : `Hidden ${keys.length} elements`);
-    }
+    else if (k === "h" && STATE.selectedKeys.size > 0) hideSelectedElements();
     else if (k === "c") runClashCheck();
     else if (k === "t") setSidebarOpen(!STATE.sidebarOpen);
     else if (k === "s") toggleSectionBox();
@@ -8437,6 +8806,12 @@ function wireControls() {
         renderSidebarTree();
       }
       if (VIEWER) VIEWER.refreshStyles();
+    } else if (msg.type === "bimmux:hideKeys") {
+      const arr = Array.isArray(msg.syncKeys) ? msg.syncKeys.filter(Boolean) : [];
+      const targets = arr.length > 0 ? arr : (msg.useSelection ? getValidSelectedKeys() : []);
+      if (targets.length > 0) {
+        hideElements(targets, { toggleIfAllHidden: Boolean(msg.toggle), silent: true });
+      }
     } else if (msg.type === "bimmux:isolateKeys") {
       const arr = Array.isArray(msg.syncKeys) ? msg.syncKeys.filter(Boolean) : [];
       STATE.hostColorOverrides = null;
@@ -8452,12 +8827,16 @@ function wireControls() {
         STATE.hostHighlightColor = Array.isArray(msg.colorRgba) ? msg.colorRgba : null;
         STATE.hostGhostRest = true;
       } else {
+        for (const k of arr) STATE.hiddenKeys.delete(k);
         STATE.isolated = true;
         STATE.isolatedKeys = new Set(arr);
         STATE.hostHighlightKeys = null;
         STATE.hostGhostRest = false;
       }
+      updateHiddenHudBadge();
       updateIsolateButtons();
+      syncMultiInspectorVisibilityRows();
+      renderTreeRows();
       if (VIEWER) {
         VIEWER.refreshVisibility();
         VIEWER.refreshStyles();
@@ -8466,18 +8845,21 @@ function wireControls() {
         }
       }
       renderPlanAndConnectorsOverlay();
+      emitDisplayState();
     } else if (msg.type === "bimmux:highlightKeys") {
       const arr = Array.isArray(msg.syncKeys) ? msg.syncKeys.filter(Boolean) : [];
       STATE.hostColorOverrides = null;
       STATE.hostHighlightKeys = arr.length > 0 ? new Set(arr) : null;
       STATE.hostHighlightColor = Array.isArray(msg.colorRgba) ? msg.colorRgba : null;
       STATE.hostGhostRest = Boolean(msg.ghostRest);
+      updateIsolateButtons();
       if (VIEWER) {
         VIEWER.refreshStyles();
         if (msg.fit && arr.length > 0 && typeof VIEWER.focusElements === "function") {
           VIEWER.focusElements(arr);
         }
       }
+      emitDisplayState();
     } else if (msg.type === "bimmux:colorByMetric") {
       STATE.hostHighlightKeys = null;
       if (msg.overridesByKey && typeof msg.overridesByKey === "object") {

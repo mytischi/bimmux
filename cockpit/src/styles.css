@@ -1211,6 +1211,38 @@ input[type="checkbox"] {
 .ctx-action:hover {
   background: var(--card);
 }
+.ctx-chip.ctx-group {
+  height: auto;
+  min-height: 32px;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 3px 4px 3px 10px;
+  white-space: normal;
+}
+.ctx-chip.ctx-group .ctx-count {
+  margin-right: 4px;
+  white-space: nowrap;
+}
+.ctx-chip.ctx-group .ctx-sep {
+  width: 1px;
+  height: 14px;
+  margin: 0 2px;
+  background: var(--line-2);
+  flex-shrink: 0;
+}
+.ctx-chip.ctx-group > button {
+  margin: 0;
+  padding: 0 8px;
+  white-space: nowrap;
+}
+.ctx-chip.ctx-group > button.active {
+  background: var(--fg-0);
+  color: var(--frame);
+}
+.ctx-chip.ctx-group > button.active:hover {
+  background: var(--fg-1);
+  color: var(--frame);
+}
 
 /* Welcome */
 .welcome {
