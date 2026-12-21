@@ -22,6 +22,8 @@ pub struct ProjectConfig {
     pub extends: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sources: BTreeMap<String, SourceDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loaded: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -52,6 +54,28 @@ pub struct SourceDef {
     pub run: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discipline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_zero_offset")]
+    pub offset_mm: [f64; 3],
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub rotation_deg: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_rgb: Option<[u8; 3]>,
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    v.abs() < 1e-9
+}
+
+fn is_zero_offset(v: &[f64; 3]) -> bool {
+    v[0].abs() < 1e-9 && v[1].abs() < 1e-9 && v[2].abs() < 1e-9
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -97,6 +121,8 @@ pub struct ClassifyRule {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ElementMatcher {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<StringOrList>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<StringOrList>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

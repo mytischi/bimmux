@@ -270,18 +270,13 @@ pub fn run_with_options(opts: DesktopOptions) {
                     .push_activity("ok", None, format!("Cockpit local server ready on 127.0.0.1:{}", port))
                     .await;
 
-                // Re-open persisted workspaces asynchronously
+                // Re-open persisted workspaces asynchronously (single-file & ad-hoc multi-source federations)
                 let saved = load_saved_workspaces();
                 for entry in saved {
-                    if PathBuf::from(&entry.path).exists() {
-                        let _ = pipeline::open_project_tab(
-                            st_srv.clone(),
-                            entry.path,
-                            entry.name,
-                            entry.preset,
-                            entry.watching.unwrap_or(false),
-                        )
-                        .await;
+                    let any_exists = PathBuf::from(&entry.path).exists()
+                        || entry.sources.iter().any(|s| PathBuf::from(&s.path).exists());
+                    if any_exists {
+                        let _ = pipeline::restore_saved_workspace(st_srv.clone(), entry).await;
                     }
                 }
 

@@ -44,6 +44,10 @@ export interface ViewportHostHandle {
   hideKeys: (keys: string[], opts?: { toggle?: boolean }) => void;
   isolateKeys: (keys: string[] | null, opts?: KeyOptions) => void;
   highlightKeys: (keys: string[], opts?: KeyOptions) => void;
+  setSourceVisibility: (sourceId: string, visible: boolean) => void;
+  setSourceGhost: (sourceId: string, ghost: boolean) => void;
+  isolateSource: (sourceId: string | null) => void;
+  focusSource: (sourceId: string) => void;
   /** Select one element and fly the camera to it. */
   focusElement: (syncKey: string, isolate?: boolean) => void;
   setCameraState: (state: CameraStateZup, animate?: boolean) => void;
@@ -130,8 +134,15 @@ function isSceneReady(p: ProjectTabSummary): boolean {
   return !p.loading && p.revision > 0;
 }
 
-const sceneKey = (p: ProjectTabSummary) =>
-  `${p.id}:${p.scene_revision ?? p.revision}:${p.geom_etag}:${p.meta_etag}`;
+const sceneKey = (p: ProjectTabSummary) => {
+  const srcSig = (p.sources || [])
+    .map(
+      (s) =>
+        `${s.id}@${s.revision}:${s.geom_etag}:${s.offset_mm.join(",")}:${s.rotation_deg}`
+    )
+    .join("|");
+  return `${p.id}:${p.scene_revision ?? p.revision}:${p.geom_etag}:${p.meta_etag}:${srcSig}`;
+};
 
 /**
  * Single persistent shared WebGPU/WebGL2 `bimmux-view` stage across ALL project tabs.
@@ -260,6 +271,18 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     },
     highlightKeys(keys, opts = {}) {
       postKeys("bimmux:highlightKeys", keys, opts);
+    },
+    setSourceVisibility(sourceId, visible) {
+      postToViewer({ type: "bimmux:setSourceVisibility", sourceId, visible });
+    },
+    setSourceGhost(sourceId, ghost) {
+      postToViewer({ type: "bimmux:setSourceGhost", sourceId, ghost });
+    },
+    isolateSource(sourceId) {
+      postToViewer({ type: "bimmux:isolateSource", sourceId });
+    },
+    focusSource(sourceId) {
+      postToViewer({ type: "bimmux:focusSource", sourceId });
     },
     focusElement(syncKey, isolate = false) {
       postToViewer({ type: "bimmux:focusElement", syncKey, isolate });
@@ -472,29 +495,43 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
           if (saved) tabViewStatesRef.current.set(outgoingId, saved);
           if (cancelled) return;
         }
-        const { scene, bpvBuffer } = await client.fetchSceneAndBpv(
+        const { scene, bpvBuffer, bpvBuffers } = await client.fetchSceneAndBpv(
           project.id,
-          project.loading ? "" : key
+          project.loading ? "" : key,
+          project.sources
         );
         if (cancelled) return;
 
         const incoming = isTabSwitch ? tabViewStatesRef.current.get(project.id) : undefined;
         const qs = client.boot.token ? `?token=${encodeURIComponent(client.boot.token)}` : "";
-        // Clone ArrayBuffer before transfer so our CPU LRU cache retains its own copy!
-        const transferBuf = bpvBuffer ? bpvBuffer.slice(0) : null;
+        // Clone ArrayBuffers before transfer so our CPU LRU cache retains its own copies!
+        const clonedBuffers = bpvBuffers.map((b) => ({
+          sourceId: b.sourceId,
+          bpvBuffer: b.bpvBuffer.slice(0),
+        }));
+        const transferBuf =
+          clonedBuffers.length === 0 && bpvBuffer ? bpvBuffer.slice(0) : null;
+        const transferables: Transferable[] =
+          clonedBuffers.length > 0
+            ? clonedBuffers.map((b) => b.bpvBuffer)
+            : transferBuf
+            ? [transferBuf]
+            : [];
         postToViewer(
           {
             type: "bimmux:loadScene",
             payload: scene,
             binApiUrl: `/api/projects/${encodeURIComponent(project.id)}/scene.bin${qs}`,
             bpvBuffer: transferBuf,
+            bpvBuffers: clonedBuffers.length > 0 ? clonedBuffers : null,
+            primarySourceId: project.primary_source_id || "",
             preserveCamera: !isTabSwitch || Boolean(incoming?.camera),
             resetIsolation: isTabSwitch,
             // A reload of the same file keeps the user's cut; another tab never inherits it.
             resetSectionBox: isTabSwitch && !incoming?.sectionBox,
             viewState: incoming,
           },
-          transferBuf ? [transferBuf] : undefined
+          transferables.length > 0 ? transferables : undefined
         );
         shownIdRef.current = project.id;
         shownKeyRef.current = key;
@@ -537,6 +574,8 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     activeProject?.scene_revision,
     activeProject?.geom_etag,
     activeProject?.meta_etag,
+    activeProject?.sources,
+    activeProject?.primary_source_id,
     activeProject?.loading,
     activeProject?.updated_at_ms,
     client,

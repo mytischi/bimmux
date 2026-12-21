@@ -20,6 +20,7 @@ interface Props {
   activeHighlightId: string | null;
   onIsolateElements: (id: string, keys: string[], ghostRest?: boolean) => void;
   onSaveDashboard: (nextDashboard: Record<string, unknown>) => Promise<void>;
+  onChangeMetricsScope?: (sourceId: string | null) => Promise<void>;
 }
 
 const presets = () => [
@@ -48,6 +49,7 @@ const QUANTITIES = [
 ];
 const GROUPINGS = [
   { id: "storey", label: "storey" },
+  { id: "source", label: "source" },
   { id: "type_name", label: "type" },
   ...asOptions(["kind", "class", "category"]),
   PARAM_OPTION,
@@ -66,6 +68,7 @@ export function MetricsPanel({
   activeHighlightId,
   onIsolateElements,
   onSaveDashboard,
+  onChangeMetricsScope,
 }: Props) {
   useI18n();
   const PRESETS = presets();
@@ -381,6 +384,30 @@ export function MetricsPanel({
           </button>
         ) : null}
       </div>
+
+      {(project.sources?.length ?? 0) > 1 && onChangeMetricsScope ? (
+        <div className="metrics-scope-row">
+          <span className="muted">{t("m.scope")}</span>
+          <Dropdown
+            variant="field"
+            label={t("m.scope")}
+            value={project.metrics_source_id || ""}
+            disabled={readOnly || saving}
+            options={[
+              { id: "", label: t("m.scopeAll") },
+              ...(project.sources || []).map((s) => ({ id: s.id, label: s.label })),
+            ]}
+            onChange={async (val) => {
+              setSaving(true);
+              try {
+                await onChangeMetricsScope(val || null);
+              } finally {
+                setSaving(false);
+              }
+            }}
+          />
+        </div>
+      ) : null}
 
       {/* SketchUp massing has no storeys of its own, so GFA needs a slice height */}
       {project.source_kind === "sketchup" && !readOnly ? (

@@ -777,6 +777,10 @@ pub struct MetricsArgs {
     #[arg(long)]
     pub filter: bool,
 
+    /// Optional source ID scope filter for multi-model federated IR (measures only elements from this source)
+    #[arg(long)]
+    pub source_scope: Option<String>,
+
     /// Optional JSON report output path (useful alongside --filter)
     #[arg(long)]
     pub report: Option<PathBuf>,

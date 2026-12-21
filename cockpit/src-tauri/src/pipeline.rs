@@ -1,15 +1,23 @@
-//! Non-blocking project ingestion, dual ETag caching, metrics/BPV1/clash pipeline, Cross-Tab diff, and notify v8 watcher.
+//! Non-blocking federated project ingestion, per-source dual ETag caching, shared `f64` `origin_m`,
+//! metrics/BPV1/cross-model clash pipeline, Cross-Tab diff, and per-source notify v8 watchers.
 
 pub use bimmux_ir::paths::clean_windows_path;
 use crate::issues;
 use crate::state::{
     bimmux_data_dir, compute_script_trust_hash, is_script_trusted, now_ms, sha256_hex, AppState,
-    MetricHistorySample, ProjectTabRuntime, ProjectTabSummary, UntrustedScriptInfo,
+    MetricHistorySample, ProjectSourceRuntime, ProjectSourceSummary, ProjectTabRuntime,
+    ProjectTabSummary, SavedSourceEntry, SavedWorkspaceEntry, UntrustedScriptInfo,
     MAX_SPARKLINE_SAMPLES,
 };
+use bimmux_geom::bpv1::{has_rigid_transform, AUTO_REBASE_THRESHOLD_M};
+use bimmux_workspace::config::{
+    default_international_classify_rules, load_project_yaml, ProjectConfig, SourceDef, TargetDef,
+    PROJECT_SCHEMA_V1,
+};
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
-use serde_json::{json, Value};
-use std::collections::{BTreeMap, VecDeque};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -24,6 +32,49 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const BASELINE_COMPARE_ID: &str = "__baseline__";
 
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct SourcePatchReq {
+    pub label: Option<String>,
+    pub discipline: Option<String>,
+    pub sync_role: Option<String>,
+    pub offset_mm: Option<[f64; 3]>,
+    pub rotation_deg: Option<f64>,
+    pub watching: Option<bool>,
+    pub order: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ClashRunOptions {
+    /// `"cross_model"` (default when `sources.len() > 1`), `"all"`, or `"pair"`.
+    pub scope: Option<String>,
+    /// Explicit `[source_a_id, source_b_id]` when `scope == "pair"`.
+    pub pair: Option<[String; 2]>,
+}
+
+#[derive(Debug, Clone)]
+enum RefreshTarget {
+    /// Re-ingest every source from disk.
+    All,
+    /// Re-ingest only this source (plus any unloaded sources).
+    Only(String),
+    /// Ingest only sources without cached IR yet; keep already-loaded IRs in RAM.
+    MissingOnly,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedSourceSpec {
+    id: String,
+    label: String,
+    path: PathBuf,
+    discipline: String,
+    sync_role: String,
+    order: usize,
+    watching: bool,
+    offset_mm: [f64; 3],
+    rotation_deg: f64,
+    run_argv: Vec<String>,
+}
+
 pub fn make_cmd(exe: &Path) -> Command {
     let mut cmd = Command::new(exe);
     #[cfg(windows)]
@@ -33,6 +84,176 @@ pub fn make_cmd(exe: &Path) -> Command {
     cmd
 }
 
+pub fn watcher_key(project_id: &str, source_id: &str) -> String {
+    format!("{}::{}", project_id, source_id)
+}
+
+pub fn default_sync_role_for_kind(kind: &str) -> &'static str {
+    if kind.eq_ignore_ascii_case("ifc") {
+        "reference"
+    } else {
+        "editable"
+    }
+}
+
+pub fn infer_discipline_from_path(path: &Path) -> &'static str {
+    let stem = clean_stem(path).to_lowercase();
+    let tokens: Vec<&str> = stem
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let has = |list: &[&str]| tokens.iter().any(|t| list.contains(t));
+    if has(&[
+        "mep", "ov", "vk", "eom", "ss", "hvac", "plumb", "plumbing", "elec", "electrical",
+        "mech", "mechanical", "ов", "вк", "эом", "сс", "иос", "тм", "овик",
+    ]) {
+        "mep"
+    } else if has(&[
+        "kr", "str", "struct", "structural", "kj", "km", "кж", "км", "кр", "крд", "констр",
+    ]) {
+        "struct"
+    } else if has(&["site", "gp", "topo", "landscape", "гп", "генплан", "пзу"]) {
+        "site"
+    } else if has(&["ar", "arch", "architecture", "ар", "арх", "аи"]) {
+        "arch"
+    } else {
+        "other"
+    }
+}
+
+fn clean_stem(path: &Path) -> String {
+    let raw = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "model".to_string());
+    raw.strip_suffix(".ir")
+        .or_else(|| raw.strip_suffix(".IR"))
+        .unwrap_or(&raw)
+        .to_string()
+}
+
+fn slugify_source_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() {
+        "model".to_string()
+    } else {
+        trimmed.chars().take(32).collect()
+    }
+}
+
+fn make_unique_source_id(existing: &HashSet<String>, path: &Path, preferred: Option<&str>) -> String {
+    let base = preferred
+        .map(slugify_source_id)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| slugify_source_id(&clean_stem(path)));
+    if !existing.contains(&base) {
+        return base;
+    }
+    for n in 2..1000 {
+        let cand = format!("{}_{}", base, n);
+        if !existing.contains(&cand) {
+            return cand;
+        }
+    }
+    format!("{}_{}", base, now_ms())
+}
+
+fn normalize_discipline(raw: &str) -> String {
+    match raw.trim().to_lowercase().as_str() {
+        "arch" | "ar" => "arch".to_string(),
+        "struct" | "kr" | "str" => "struct".to_string(),
+        "mep" | "hvac" => "mep".to_string(),
+        "site" | "gp" => "site".to_string(),
+        _ => "other".to_string(),
+    }
+}
+
+fn normalize_sync_role(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("editable") {
+        "editable".to_string()
+    } else {
+        "reference".to_string()
+    }
+}
+
+fn make_source_runtime(spec: &ResolvedSourceSpec) -> ProjectSourceRuntime {
+    let kind = detect_source_kind(&spec.path);
+    ProjectSourceRuntime {
+        summary: ProjectSourceSummary {
+            id: spec.id.clone(),
+            label: spec.label.clone(),
+            path: spec.path.to_string_lossy().to_string(),
+            kind,
+            discipline: spec.discipline.clone(),
+            sync_role: spec.sync_role.clone(),
+            order: spec.order,
+            watching: spec.watching,
+            offset_mm: spec.offset_mm,
+            rotation_deg: spec.rotation_deg,
+            revision: 0,
+            geom_etag: String::new(),
+            meta_etag: String::new(),
+            loading: true,
+            stale: false,
+            last_error: None,
+            elements_count: 0,
+            bbox_min_m: None,
+            bbox_max_m: None,
+            has_bpv1: false,
+        },
+        ir_doc: None,
+        bpv1_bytes: None,
+        bpv1_origin_m: None,
+        bpv1_offset_mm: [0.0, 0.0, 0.0],
+        bpv1_rotation_deg: 0.0,
+        bpv1_key_prefix: None,
+        bpv1_geom_etag: String::new(),
+        scene_json: None,
+        scene_meta_etag: String::new(),
+        scene_offset_mm: [0.0, 0.0, 0.0],
+        scene_rotation_deg: 0.0,
+        scene_key_prefix: None,
+        scene_label: String::new(),
+        scene_discipline: String::new(),
+        skipped_without_geometry: 0,
+        run_argv: spec.run_argv.clone(),
+    }
+}
+
+fn sync_project_summary_from_sources(rt: &mut ProjectTabRuntime) {
+    rt.sources.sort_by_key(|s| s.summary.order);
+    for (idx, src) in rt.sources.iter_mut().enumerate() {
+        src.summary.order = idx;
+    }
+    if rt.sources.is_empty() {
+        return;
+    }
+    let primary_idx = rt
+        .sources
+        .iter()
+        .position(|s| s.summary.id == rt.summary.primary_source_id)
+        .unwrap_or(0);
+    rt.summary.primary_source_id = rt.sources[primary_idx].summary.id.clone();
+    rt.summary.source_path = rt.sources[primary_idx].summary.path.clone();
+    rt.summary.source_kind = rt.sources[primary_idx].summary.kind.clone();
+    rt.summary.watching = rt.sources.iter().any(|s| s.summary.watching);
+    rt.summary.elements_count = rt.sources.iter().map(|s| s.summary.elements_count).sum();
+    rt.summary.sources = rt.sources.iter().map(|s| s.summary.clone()).collect();
+    rt.ir_doc = rt.sources[primary_idx].ir_doc.clone();
+    rt.bpv1_bytes = rt.sources[primary_idx].bpv1_bytes.clone();
+}
+
 pub async fn open_project_tab(
     state: Arc<AppState>,
     raw_path: String,
@@ -40,31 +261,158 @@ pub async fn open_project_tab(
     preset_override: Option<String>,
     auto_watch: bool,
 ) -> Result<ProjectTabSummary, String> {
-    let input_path = PathBuf::from(raw_path.trim());
-    if !input_path.exists() {
-        return Err(format!("Path does not exist: '{}'", raw_path));
+    open_project_tab_internal(
+        state,
+        vec![raw_path],
+        custom_name,
+        preset_override,
+        auto_watch,
+        None,
+        None,
+    )
+    .await
+}
+
+pub async fn open_project_tab_multi(
+    state: Arc<AppState>,
+    raw_paths: Vec<String>,
+    custom_name: Option<String>,
+    preset_override: Option<String>,
+    auto_watch: bool,
+) -> Result<ProjectTabSummary, String> {
+    if raw_paths.is_empty() {
+        return Err("At least one model path or folder is required.".to_string());
     }
-    let canon = clean_windows_path(&fs::canonicalize(&input_path).unwrap_or(input_path));
+    open_project_tab_internal(
+        state,
+        raw_paths,
+        custom_name,
+        preset_override,
+        auto_watch,
+        None,
+        None,
+    )
+    .await
+}
+
+pub async fn restore_saved_workspace(
+    state: Arc<AppState>,
+    entry: SavedWorkspaceEntry,
+) -> Result<ProjectTabSummary, String> {
+    let existing_sources: Vec<SavedSourceEntry> = entry
+        .sources
+        .into_iter()
+        .filter(|s| Path::new(&s.path).exists())
+        .collect();
+    if existing_sources.is_empty() {
+        return open_project_tab_internal(
+            state,
+            vec![entry.path],
+            entry.name,
+            entry.preset,
+            entry.watching.unwrap_or(false),
+            entry.id,
+            None,
+        )
+        .await;
+    }
+    let paths: Vec<String> = existing_sources.iter().map(|s| s.path.clone()).collect();
+    open_project_tab_internal(
+        state,
+        paths,
+        entry.name,
+        entry.preset,
+        entry.watching.unwrap_or(false),
+        entry.id,
+        Some(existing_sources),
+    )
+    .await
+}
+
+async fn open_project_tab_internal(
+    state: Arc<AppState>,
+    raw_paths: Vec<String>,
+    custom_name: Option<String>,
+    preset_override: Option<String>,
+    auto_watch: bool,
+    forced_project_id: Option<String>,
+    saved_sources_override: Option<Vec<SavedSourceEntry>>,
+) -> Result<ProjectTabSummary, String> {
+    let mut canon_paths = Vec::new();
+    let mut seen_paths = HashSet::new();
+    for raw in raw_paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = PathBuf::from(trimmed);
+        if !p.exists() {
+            return Err(format!("Path does not exist: '{}'", raw));
+        }
+        let canon = clean_windows_path(&fs::canonicalize(&p).unwrap_or(p));
+        let key = canon.to_string_lossy().to_lowercase();
+        if seen_paths.insert(key) {
+            canon_paths.push(canon);
+        }
+    }
+    if canon_paths.is_empty() {
+        return Err("No valid model path provided.".to_string());
+    }
 
     let (
         root_dir,
-        source_path,
+        mut resolved_sources,
+        primary_source_id,
         proj_name,
         detected_preset,
         story_height_mm,
         baseline_path,
+        target_mode,
+        has_project_yaml,
         dashboard_yaml,
         controls_schema,
         untrusted,
-    ) = resolve_workspace_entry(&canon, custom_name, preset_override)?;
+    ) = if canon_paths.len() == 1 && saved_sources_override.is_none() {
+        resolve_workspace_entry(&canon_paths[0], custom_name, preset_override, auto_watch)?
+    } else {
+        resolve_multi_entry(
+            &canon_paths,
+            custom_name,
+            preset_override,
+            auto_watch,
+            saved_sources_override.as_deref(),
+        )?
+    };
 
-    let source_kind = detect_source_kind(&source_path);
-    let id = format!(
-        "p-{}",
-        &sha256_hex(source_path.to_string_lossy().to_lowercase().as_bytes())[..10]
-    );
+    // Stable project id:
+    // - Saved multi-file workspaces keep their persisted ID.
+    // - Single-source tabs keep the legacy deterministic `p-<sha256(source_path)>` ID.
+    // - Ad-hoc multi-file projects hash the sorted paths with a `fed::` domain separator so they
+    //   never collide with a single-file tab of their first source!
+    let id = if let Some(fid) = forced_project_id.filter(|s| !s.trim().is_empty()) {
+        fid
+    } else if resolved_sources.len() == 1 && canon_paths.len() == 1 {
+        format!(
+            "p-{}",
+            &sha256_hex(
+                resolved_sources[0]
+                    .path
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .as_bytes()
+            )[..10]
+        )
+    } else {
+        let mut sorted: Vec<String> = resolved_sources
+            .iter()
+            .map(|s| s.path.to_string_lossy().to_lowercase())
+            .collect();
+        sorted.sort();
+        let key = format!("fed::{}", sorted.join("|"));
+        format!("p-{}", &sha256_hex(key.as_bytes())[..10])
+    };
 
-    // If already open, just return existing summary & trigger refresh
+    // If already open, return existing summary
     {
         let map = state.projects.read().await;
         if let Some(existing) = map.get(&id) {
@@ -72,20 +420,43 @@ pub async fn open_project_tab(
         }
     }
 
+    resolved_sources.sort_by_key(|s| s.order);
+    let source_runtimes: Vec<ProjectSourceRuntime> =
+        resolved_sources.iter().map(make_source_runtime).collect();
+    let primary_idx = source_runtimes
+        .iter()
+        .position(|s| s.summary.id == primary_source_id)
+        .unwrap_or(0);
+    let primary_path = source_runtimes[primary_idx].summary.path.clone();
+    let primary_kind = source_runtimes[primary_idx].summary.kind.clone();
+    let any_watching = source_runtimes.iter().any(|s| s.summary.watching);
+
     let git_branch = detect_git_branch(&root_dir);
     let issues_open = issues::load_issues(&root_dir)
         .map(|st| st.issues.iter().filter(|i| i.status != "resolved").count())
         .unwrap_or(0);
+    let metrics_source_id = dashboard_yaml
+        .get("metrics_source_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && source_runtimes.iter().any(|src| src.summary.id == *s))
+        .map(String::from);
 
     let summary = ProjectTabSummary {
         id: id.clone(),
         name: proj_name,
         root_dir: root_dir.to_string_lossy().to_string(),
-        source_path: source_path.to_string_lossy().to_string(),
-        source_kind,
+        source_path: primary_path,
+        source_kind: primary_kind,
+        sources: source_runtimes.iter().map(|s| s.summary.clone()).collect(),
+        primary_source_id: source_runtimes[primary_idx].summary.id.clone(),
+        coord_warning: None,
+        target_mode,
+        metrics_source_id,
+        has_project_yaml,
         preset: detected_preset,
         story_height_mm,
-        watching: auto_watch,
+        watching: any_watching,
         revision: 0,
         geom_etag: String::new(),
         meta_etag: String::new(),
@@ -109,6 +480,8 @@ pub async fn open_project_tab(
 
     let rt = ProjectTabRuntime {
         summary: summary.clone(),
+        sources: source_runtimes,
+        project_origin_m: [0.0, 0.0, 0.0],
         ir_doc: None,
         baseline_ir_doc: None,
         scene_json: None,
@@ -121,6 +494,13 @@ pub async fn open_project_tab(
         history: VecDeque::with_capacity(MAX_SPARKLINE_SAMPLES),
         untrusted_scripts: untrusted,
     };
+
+    let watched_ids: Vec<String> = rt
+        .sources
+        .iter()
+        .filter(|s| s.summary.watching)
+        .map(|s| s.summary.id.clone())
+        .collect();
 
     {
         let mut map = state.projects.write().await;
@@ -138,8 +518,8 @@ pub async fn open_project_tab(
         serde_json::to_value(&summary).unwrap_or(Value::Null),
     );
 
-    if auto_watch {
-        let _ = set_project_watch(state.clone(), &id, true).await;
+    for sid in watched_ids {
+        let _ = set_source_watch(state.clone(), &id, &sid, true).await;
     }
 
     let st_bg = state.clone();
@@ -170,10 +550,66 @@ pub async fn set_project_watch(
     enabled: bool,
 ) -> Result<bool, String> {
     if !enabled {
-        let mut watchers = state.watchers.lock().await;
-        watchers.remove(project_id);
+        let prefix = format!("{}::", project_id);
+        {
+            let mut watchers = state.watchers.lock().await;
+            watchers.retain(|k, _| k != project_id && !k.starts_with(&prefix));
+        }
         if let Some(rt) = state.projects.write().await.get_mut(project_id) {
+            for src in &mut rt.sources {
+                src.summary.watching = false;
+            }
+            sync_project_summary_from_sources(rt);
             rt.summary.watching = false;
+            state.emit_ws(
+                "project.state",
+                Some(project_id),
+                serde_json::to_value(&rt.summary).unwrap_or(Value::Null),
+            );
+        }
+        state.save_workspaces_to_disk().await;
+        return Ok(false);
+    }
+
+    let source_ids: Vec<String> = {
+        let map = state.projects.read().await;
+        let rt = map
+            .get(project_id)
+            .ok_or_else(|| format!("Project '{}' not found", project_id))?;
+        rt.sources.iter().map(|s| s.summary.id.clone()).collect()
+    };
+
+    for sid in source_ids {
+        let _ = set_source_watch(state.clone(), project_id, &sid, true).await;
+    }
+
+    let watching = state
+        .projects
+        .read()
+        .await
+        .get(project_id)
+        .map(|rt| rt.summary.watching)
+        .unwrap_or(false);
+    Ok(watching)
+}
+
+pub async fn set_source_watch(
+    state: Arc<AppState>,
+    project_id: &str,
+    source_id: &str,
+    enabled: bool,
+) -> Result<bool, String> {
+    let wkey = watcher_key(project_id, source_id);
+    if !enabled {
+        {
+            let mut watchers = state.watchers.lock().await;
+            watchers.remove(&wkey);
+        }
+        if let Some(rt) = state.projects.write().await.get_mut(project_id) {
+            if let Some(src) = rt.sources.iter_mut().find(|s| s.summary.id == source_id) {
+                src.summary.watching = false;
+            }
+            sync_project_summary_from_sources(rt);
             state.emit_ws(
                 "project.state",
                 Some(project_id),
@@ -189,8 +625,13 @@ pub async fn set_project_watch(
         let rt = map
             .get(project_id)
             .ok_or_else(|| format!("Project '{}' not found", project_id))?;
+        let src = rt
+            .sources
+            .iter()
+            .find(|s| s.summary.id == source_id)
+            .ok_or_else(|| format!("Source '{}' not found", source_id))?;
         (
-            PathBuf::from(&rt.summary.source_path),
+            PathBuf::from(&src.summary.path),
             PathBuf::from(&rt.summary.root_dir),
         )
     };
@@ -242,10 +683,13 @@ pub async fn set_project_watch(
 
     {
         let mut watchers = state.watchers.lock().await;
-        watchers.insert(project_id.to_string(), watcher);
+        watchers.insert(wkey, watcher);
     }
     if let Some(rt) = state.projects.write().await.get_mut(project_id) {
-        rt.summary.watching = true;
+        if let Some(src) = rt.sources.iter_mut().find(|s| s.summary.id == source_id) {
+            src.summary.watching = true;
+        }
+        sync_project_summary_from_sources(rt);
         state.emit_ws(
             "project.state",
             Some(project_id),
@@ -256,38 +700,532 @@ pub async fn set_project_watch(
 
     let st_bg = state.clone();
     let pid_bg = project_id.to_string();
+    let sid_bg = source_id.to_string();
     let watch_src = source_path.clone();
     tokio::spawn(async move {
         while rx.recv().await.is_some() {
-            // Trailing 140 ms write-quiescence debounce + file-size stability check so gradual
-            // IFC / BIM exports never trigger partial-file read errors mid-write.
             tokio::time::sleep(Duration::from_millis(140)).await;
             while rx.try_recv().is_ok() {}
             wait_for_file_size_stable(&watch_src).await;
             while rx.try_recv().is_ok() {}
-            let _ = refresh_project(st_bg.clone(), &pid_bg, false).await;
+            let _ = refresh_project_source(st_bg.clone(), &pid_bg, &sid_bg).await;
         }
     });
 
     Ok(true)
 }
 
-/// Full reactive pipeline for a project tab:
-/// Stage 1: Ingest IR -> Dual ETag (`geom_etag`, `meta_etag`)
-/// Stage 2a: Rust `bimmux metrics` -> WS `metrics.updated` (fast!)
-/// Stage 2b: If `geom_etag` changed -> Rust `pack-scene --yup` + viewer scene JSON
-///           -> `scene_ready` + `scene_revision` -> WS `project.state` + `scene.ready`
-/// Stage 2c: Optional compare delta against `compare_project_id`
+pub async fn add_project_sources(
+    state: Arc<AppState>,
+    project_id: &str,
+    raw_paths: Vec<String>,
+) -> Result<ProjectTabSummary, String> {
+    if raw_paths.is_empty() {
+        return Err("No model paths provided.".to_string());
+    }
+    let mut added_ids = Vec::new();
+    let auto_watch: bool;
+
+    {
+        let mut map = state.projects.write().await;
+        let rt = map
+            .get_mut(project_id)
+            .ok_or_else(|| format!("Project '{}' not found", project_id))?;
+        auto_watch = rt.summary.watching;
+
+        let mut existing_ids: HashSet<String> =
+            rt.sources.iter().map(|s| s.summary.id.clone()).collect();
+        let mut existing_paths: HashSet<String> = rt
+            .sources
+            .iter()
+            .map(|s| s.summary.path.to_lowercase())
+            .collect();
+
+        for raw in raw_paths {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(trimmed);
+            if !p.is_file() {
+                return Err(format!("Model file does not exist: '{}'", raw));
+            }
+            let canon = clean_windows_path(&fs::canonicalize(&p).unwrap_or(p));
+            let key = canon.to_string_lossy().to_lowercase();
+            if !existing_paths.insert(key) {
+                continue; // Already in project
+            }
+            let sid = make_unique_source_id(&existing_ids, &canon, None);
+            existing_ids.insert(sid.clone());
+            let kind = detect_source_kind(&canon);
+            let spec = ResolvedSourceSpec {
+                id: sid.clone(),
+                label: clean_stem(&canon),
+                discipline: infer_discipline_from_path(&canon).to_string(),
+                path: canon,
+                sync_role: default_sync_role_for_kind(&kind).to_string(),
+                order: rt.sources.len(),
+                watching: auto_watch,
+                offset_mm: [0.0, 0.0, 0.0],
+                rotation_deg: 0.0,
+                run_argv: Vec::new(),
+            };
+            rt.sources.push(make_source_runtime(&spec));
+            added_ids.push(sid);
+        }
+
+        if added_ids.is_empty() {
+            return Ok(rt.summary.clone());
+        }
+        sync_project_summary_from_sources(rt);
+        state.emit_ws(
+            "project.state",
+            Some(project_id),
+            serde_json::to_value(&rt.summary).unwrap_or(Value::Null),
+        );
+    }
+
+    state.save_workspaces_to_disk().await;
+    if auto_watch {
+        for sid in &added_ids {
+            let _ = set_source_watch(state.clone(), project_id, sid, true).await;
+        }
+    }
+
+    refresh_project_with_target(state, project_id, RefreshTarget::MissingOnly, false).await
+}
+
+/// Remove a source from a federated project WITHOUT deleting any file on disk.
+pub async fn remove_project_source(
+    state: Arc<AppState>,
+    project_id: &str,
+    source_id: &str,
+) -> Result<ProjectTabSummary, String> {
+    let _ = set_source_watch(state.clone(), project_id, source_id, false).await;
+    {
+        let mut map = state.projects.write().await;
+        let rt = map
+            .get_mut(project_id)
+            .ok_or_else(|| format!("Project '{}' not found", project_id))?;
+        if rt.sources.len() <= 1 {
+            return Err(
+                "Cannot remove the last model from a project. Close the project tab instead."
+                    .to_string(),
+            );
+        }
+        let before = rt.sources.len();
+        rt.sources.retain(|s| s.summary.id != source_id);
+        if rt.sources.len() == before {
+            return Err(format!("Source '{}' not found", source_id));
+        }
+        if rt.summary.metrics_source_id.as_deref() == Some(source_id) {
+            rt.summary.metrics_source_id = None;
+        }
+        sync_project_summary_from_sources(rt);
+        state.emit_ws(
+            "project.state",
+            Some(project_id),
+            serde_json::to_value(&rt.summary).unwrap_or(Value::Null),
+        );
+    }
+    state.save_workspaces_to_disk().await;
+    refresh_project_with_target(state, project_id, RefreshTarget::MissingOnly, false).await
+}
+
+pub async fn patch_project_source(
+    state: Arc<AppState>,
+    project_id: &str,
+    source_id: &str,
+    patch: SourcePatchReq,
+) -> Result<ProjectTabSummary, String> {
+    let mut needs_rebuild = false;
+    let watch_change = patch.watching;
+
+    {
+        let mut map = state.projects.write().await;
+        let rt = map
+            .get_mut(project_id)
+            .ok_or_else(|| format!("Project '{}' not found", project_id))?;
+        let src = rt
+            .sources
+            .iter_mut()
+            .find(|s| s.summary.id == source_id)
+            .ok_or_else(|| format!("Source '{}' not found", source_id))?;
+
+        if let Some(lbl) = patch.label.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            if src.summary.label != lbl {
+                src.summary.label = lbl;
+                needs_rebuild = true;
+            }
+        }
+        if let Some(disc) = patch.discipline {
+            let norm = normalize_discipline(&disc);
+            if src.summary.discipline != norm {
+                src.summary.discipline = norm;
+                needs_rebuild = true;
+            }
+        }
+        if let Some(role) = patch.sync_role {
+            src.summary.sync_role = normalize_sync_role(&role);
+        }
+        if let Some(off) = patch.offset_mm {
+            if off.iter().all(|v| v.is_finite()) && src.summary.offset_mm != off {
+                src.summary.offset_mm = off;
+                needs_rebuild = true;
+            }
+        }
+        if let Some(rot) = patch.rotation_deg {
+            if rot.is_finite() && (src.summary.rotation_deg - rot).abs() > 1e-9 {
+                src.summary.rotation_deg = rot;
+                needs_rebuild = true;
+            }
+        }
+        if let Some(ord) = patch.order {
+            src.summary.order = ord;
+        }
+        sync_project_summary_from_sources(rt);
+    }
+
+    if let Some(w) = watch_change {
+        let _ = set_source_watch(state.clone(), project_id, source_id, w).await;
+    }
+
+    state.save_workspaces_to_disk().await;
+    if needs_rebuild {
+        return refresh_project_with_target(state, project_id, RefreshTarget::MissingOnly, false)
+            .await;
+    }
+
+    let map = state.projects.read().await;
+    let sum = map
+        .get(project_id)
+        .map(|rt| rt.summary.clone())
+        .ok_or_else(|| "Project not found".to_string())?;
+    state.emit_ws(
+        "project.state",
+        Some(project_id),
+        serde_json::to_value(&sum).unwrap_or(Value::Null),
+    );
+    Ok(sum)
+}
+
+pub async fn reorder_project_sources(
+    state: Arc<AppState>,
+    project_id: &str,
+    ids: &[String],
+) -> Result<ProjectTabSummary, String> {
+    let summary = {
+        let mut map = state.projects.write().await;
+        let rt = map
+            .get_mut(project_id)
+            .ok_or_else(|| format!("Project '{}' not found", project_id))?;
+        let mut next: Vec<ProjectSourceRuntime> = Vec::with_capacity(rt.sources.len());
+        let mut remaining = std::mem::take(&mut rt.sources);
+        for want_id in ids {
+            if let Some(pos) = remaining.iter().position(|s| &s.summary.id == want_id) {
+                next.push(remaining.remove(pos));
+            }
+        }
+        next.extend(remaining);
+        for (i, s) in next.iter_mut().enumerate() {
+            s.summary.order = i;
+        }
+        rt.sources = next;
+        sync_project_summary_from_sources(rt);
+        rt.summary.clone()
+    };
+    state.save_workspaces_to_disk().await;
+    state.emit_ws(
+        "project.state",
+        Some(project_id),
+        serde_json::to_value(&summary).unwrap_or(Value::Null),
+    );
+    Ok(summary)
+}
+
+/// Explicitly persist the current project federation into `.bimmux/project.yaml`.
+pub async fn save_project_config_yaml(
+    state: Arc<AppState>,
+    project_id: &str,
+) -> Result<ProjectTabSummary, String> {
+    let (root_dir, name, primary_id, sources_snap) = {
+        let map = state.projects.read().await;
+        let rt = map
+            .get(project_id)
+            .ok_or_else(|| format!("Project '{}' not found", project_id))?;
+        (
+            PathBuf::from(&rt.summary.root_dir),
+            rt.summary.name.clone(),
+            rt.summary.primary_source_id.clone(),
+            rt.sources.clone(),
+        )
+    };
+
+    let bm_dir = root_dir.join(".bimmux");
+    fs::create_dir_all(&bm_dir).map_err(|e| format!("Failed creating .bimmux dir: {}", e))?;
+    let proj_path = bm_dir.join("project.yaml");
+
+    let mut cfg = if proj_path.is_file() {
+        load_project_yaml(&proj_path).unwrap_or_default()
+    } else {
+        ProjectConfig {
+            schema: PROJECT_SCHEMA_V1.to_string(),
+            name: name.clone(),
+            target: Some(TargetDef {
+                mode: "read_only".to_string(),
+                ..Default::default()
+            }),
+            classify: default_international_classify_rules(),
+            ..Default::default()
+        }
+    };
+    if cfg.schema.is_empty() {
+        cfg.schema = PROJECT_SCHEMA_V1.to_string();
+    }
+    if cfg.name.is_empty() {
+        cfg.name = name;
+    }
+    if cfg.target.is_none() {
+        cfg.target = Some(TargetDef {
+            mode: "read_only".to_string(),
+            ..Default::default()
+        });
+    }
+
+    let canon_root = clean_windows_path(&fs::canonicalize(&root_dir).unwrap_or(root_dir.clone()));
+    let mut new_sources: BTreeMap<String, SourceDef> = BTreeMap::new();
+    let mut loaded: Vec<String> = Vec::with_capacity(sources_snap.len());
+    for (idx, src) in sources_snap.iter().enumerate() {
+        let src_p = PathBuf::from(&src.summary.path);
+        let file_str = src_p
+            .strip_prefix(&canon_root)
+            .ok()
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| src.summary.path.clone());
+        let prev = cfg.sources.get(&src.summary.id);
+        new_sources.insert(
+            src.summary.id.clone(),
+            SourceDef {
+                file: Some(file_str),
+                watch: prev.map(|p| p.watch.clone()).unwrap_or_default(),
+                run: prev.map(|p| p.run.clone()).unwrap_or_default(),
+                format: Some(src.summary.kind.clone()),
+                label: Some(src.summary.label.clone()),
+                discipline: Some(src.summary.discipline.clone()),
+                sync_role: Some(src.summary.sync_role.clone()),
+                order: Some(idx),
+                offset_mm: src.summary.offset_mm,
+                rotation_deg: src.summary.rotation_deg,
+                color_rgb: prev.and_then(|p| p.color_rgb),
+            },
+        );
+        loaded.push(src.summary.id.clone());
+    }
+    cfg.sources = new_sources;
+    cfg.loaded = loaded;
+    cfg.active = Some(primary_id);
+
+    let yaml = serde_yaml_ng::to_string(&cfg).map_err(|e| e.to_string())?;
+    fs::write(
+        &proj_path,
+        format!("# bimmux federated project configuration\n{}", yaml),
+    )
+    .map_err(|e| format!("Failed writing '{}': {}", proj_path.display(), e))?;
+
+    let target_mode = cfg
+        .target
+        .as_ref()
+        .map(|t| t.mode.clone())
+        .unwrap_or_else(|| "read_only".to_string());
+
+    let summary = {
+        let mut map = state.projects.write().await;
+        let rt = map
+            .get_mut(project_id)
+            .ok_or_else(|| "Project not found".to_string())?;
+        rt.summary.has_project_yaml = true;
+        rt.summary.target_mode = target_mode;
+        rt.summary.updated_at_ms = now_ms();
+        rt.summary.clone()
+    };
+    state.emit_ws(
+        "project.state",
+        Some(project_id),
+        serde_json::to_value(&summary).unwrap_or(Value::Null),
+    );
+    state
+        .push_activity(
+            "ok",
+            Some(project_id),
+            format!("Saved .bimmux/project.yaml ({} models)", summary.sources.len()),
+        )
+        .await;
+    Ok(summary)
+}
+
+pub async fn set_metrics_source_scope(
+    state: Arc<AppState>,
+    project_id: &str,
+    source_id: Option<String>,
+) -> Result<ProjectTabSummary, String> {
+    let clean_sid = source_id.and_then(|s| {
+        let t = s.trim().to_string();
+        (!t.is_empty()).then_some(t)
+    });
+    let (root_dir, preset, story_height_mm, metrics_ir, compare_ir) = {
+        let mut map = state.projects.write().await;
+        let (root_dir, preset, story_height_mm, m_ir, single_src, compare_id, baseline_ir) = {
+            let rt = map
+                .get_mut(project_id)
+                .ok_or_else(|| format!("Project '{}' not found", project_id))?;
+            if let Some(ref sid) = clean_sid {
+                if !rt.sources.iter().any(|s| &s.summary.id == sid) {
+                    return Err(format!("Source '{}' not found", sid));
+                }
+            }
+            rt.summary.metrics_source_id = clean_sid.clone();
+            if let Some(obj) = rt.dashboard_yaml.as_object_mut() {
+                match &clean_sid {
+                    Some(sid) => {
+                        obj.insert("metrics_source_id".into(), Value::String(sid.clone()));
+                    }
+                    None => {
+                        obj.remove("metrics_source_id");
+                    }
+                }
+            }
+            let m_ir = build_scoped_metrics_ir(&rt.sources, clean_sid.as_deref());
+            (
+                PathBuf::from(&rt.summary.root_dir),
+                rt.summary.preset.clone(),
+                rt.summary.story_height_mm,
+                m_ir,
+                rt.sources.len() == 1,
+                rt.summary.compare_project_id.clone(),
+                rt.baseline_ir_doc.clone(),
+            )
+        };
+        let cmp_ir = if single_src {
+            match compare_id.as_deref() {
+                Some(BASELINE_COMPARE_ID) => baseline_ir,
+                Some(cid) => map.get(cid).and_then(|c| c.ir_doc.clone()),
+                None => None,
+            }
+        } else {
+            None
+        };
+        (root_dir, preset, story_height_mm, m_ir, cmp_ir)
+    };
+
+    // Only persist into `.bimmux/dashboard.yaml` if the file already exists (never create sidecar .bimmux/ on ad-hoc IFCs)
+    let dash_path = root_dir.join(".bimmux").join("dashboard.yaml");
+    if dash_path.is_file() {
+        let dash_val = state
+            .projects
+            .read()
+            .await
+            .get(project_id)
+            .map(|rt| rt.dashboard_yaml.clone());
+        if let Some(dv) = dash_val {
+            if let Ok(yaml_str) = serde_yaml_ng::to_string(&dv) {
+                let _ = fs::write(
+                    &dash_path,
+                    format!("# bimmux Cockpit dashboard (managed by UI or text)\n{}", yaml_str),
+                );
+            }
+        }
+    }
+
+    if let Some(ir_for_metrics) = metrics_ir {
+        let bin = state.bimmux_bin.clone();
+        let root_c = root_dir.clone();
+        let preset_c = preset.clone();
+        let metrics_res = tokio::task::spawn_blocking(move || {
+            run_bimmux_metrics(
+                &bin,
+                &ir_for_metrics,
+                compare_ir.as_ref(),
+                &root_c,
+                &preset_c,
+                story_height_mm,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let (metrics_val, metrics_err) = match metrics_res {
+            Ok(v) => (Some(v), None),
+            Err(e) => (None, Some(e)),
+        };
+
+        let mut map = state.projects.write().await;
+        if let Some(rt) = map.get_mut(project_id) {
+            rt.summary.metrics_error = metrics_err;
+            if let Some(ref mv) = metrics_val {
+                rt.metrics_report = Some(mv.clone());
+                state.emit_ws(
+                    "metrics.updated",
+                    Some(project_id),
+                    json!({
+                        "revision": rt.summary.revision,
+                        "metrics": mv,
+                        "history": rt.history,
+                    }),
+                );
+            }
+            rt.summary.updated_at_ms = now_ms();
+            state.emit_ws(
+                "project.state",
+                Some(project_id),
+                serde_json::to_value(&rt.summary).unwrap_or(Value::Null),
+            );
+            return Ok(rt.summary.clone());
+        }
+    }
+
+    let map = state.projects.read().await;
+    map.get(project_id)
+        .map(|rt| rt.summary.clone())
+        .ok_or_else(|| "Project not found".to_string())
+}
+
 pub async fn refresh_project(
     state: Arc<AppState>,
     project_id: &str,
     force_geometry: bool,
 ) -> Result<ProjectTabSummary, String> {
+    refresh_project_with_target(state, project_id, RefreshTarget::All, force_geometry).await
+}
+
+pub async fn refresh_project_source(
+    state: Arc<AppState>,
+    project_id: &str,
+    source_id: &str,
+) -> Result<ProjectTabSummary, String> {
+    refresh_project_with_target(
+        state,
+        project_id,
+        RefreshTarget::Only(source_id.to_string()),
+        false,
+    )
+    .await
+}
+
+/// Full reactive federated pipeline for a project tab:
+/// - Never merges raw IR JSONs (each source stores its own pristine `ir_doc`).
+/// - Isolates per-source failures (`stale: true` + `last_error`, keeping last valid geometry & sibling sources intact).
+/// - Computes one shared `f64` `origin_m` across all loaded sources and detects coordinate drift (`coord_warning`).
+/// - Compiles BPV1 + metadata scene JSON only for sources whose geometry/transform/origin/prefix changed.
+async fn refresh_project_with_target(
+    state: Arc<AppState>,
+    project_id: &str,
+    target: RefreshTarget,
+    force_geometry: bool,
+) -> Result<ProjectTabSummary, String> {
     let t0 = std::time::Instant::now();
+
     let (
-        source_path,
         root_dir,
-        source_kind,
         preset,
         story_height_mm,
         prev_geom_etag,
@@ -295,6 +1233,8 @@ pub async fn refresh_project(
         has_scene,
         compare_id,
         baseline_path,
+        metrics_source_id,
+        sources_to_ingest,
     ) = {
         let mut map = state.projects.write().await;
         let rt = map
@@ -303,15 +1243,31 @@ pub async fn refresh_project(
         rt.summary.loading = true;
         rt.summary.last_error = None;
         rt.summary.metrics_error = None;
+
+        let mut to_ingest = Vec::new();
+        for src in &mut rt.sources {
+            let should_ingest = match &target {
+                RefreshTarget::All => true,
+                RefreshTarget::Only(sid) => src.summary.id == *sid || src.ir_doc.is_none(),
+                RefreshTarget::MissingOnly => src.ir_doc.is_none(),
+            };
+            if should_ingest {
+                src.summary.loading = true;
+                to_ingest.push((
+                    src.summary.id.clone(),
+                    PathBuf::from(&src.summary.path),
+                    src.summary.kind.clone(),
+                ));
+            }
+        }
+        sync_project_summary_from_sources(rt);
         state.emit_ws(
             "project.state",
             Some(project_id),
             serde_json::to_value(&rt.summary).unwrap_or(Value::Null),
         );
         (
-            PathBuf::from(&rt.summary.source_path),
             PathBuf::from(&rt.summary.root_dir),
-            rt.summary.source_kind.clone(),
             rt.summary.preset.clone(),
             rt.summary.story_height_mm,
             rt.summary.geom_etag.clone(),
@@ -319,129 +1275,206 @@ pub async fn refresh_project(
             rt.scene_json.is_some(),
             rt.summary.compare_project_id.clone(),
             rt.summary.baseline_path.clone(),
+            rt.summary.metrics_source_id.clone(),
+            to_ingest,
         )
     };
 
     let bimmux_bin = state.bimmux_bin.clone();
     let repo_root = state.repo_root.clone();
 
-    // Stage 1: Ingest IR JSON
-    let src_file_name = source_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_string();
-    state.emit_ws(
-        "project.progress",
-        Some(project_id),
-        json!({ "stage": "reading", "detail": src_file_name }),
-    );
-    let ir_res = {
+    // Stage 1: Ingest each targeted source independently (never merging raw IR JSONs!)
+    let mut ingest_errors: Vec<(String, String)> = Vec::new();
+    for (sid, src_path, src_kind) in sources_to_ingest {
+        let fname = src_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        state.emit_ws(
+            "project.progress",
+            Some(project_id),
+            json!({ "stage": "reading", "detail": fname, "source_id": sid }),
+        );
         let bin = bimmux_bin.clone();
-        let src = source_path.clone();
-        let sk = source_kind.clone();
         let rr = repo_root.clone();
-        tokio::task::spawn_blocking(move || ingest_source_to_ir(&bin, &rr, &src, &sk))
+        let sp = src_path.clone();
+        let sk = src_kind.clone();
+        let res = tokio::task::spawn_blocking(move || ingest_source_to_ir(&bin, &rr, &sp, &sk))
             .await
-            .map_err(|e| e.to_string())?
-    };
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
 
-    let (ir_doc, skipped_without_geometry) = match ir_res {
-        Ok(pair) => pair,
-        Err(err) => {
-            let mut map = state.projects.write().await;
-            if let Some(rt) = map.get_mut(project_id) {
-                rt.summary.loading = false;
-                rt.summary.last_error = Some(err.clone());
-                rt.summary.updated_at_ms = now_ms();
-                state.emit_ws(
-                    "project.state",
-                    Some(project_id),
-                    serde_json::to_value(&rt.summary).unwrap_or(Value::Null),
-                );
+        match res {
+            Ok((ir_doc, skipped)) => {
+                let el_count = ir_doc
+                    .get("elements")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let g_etag = bimmux_ir::ir::compute_document_geom_etag(&ir_doc);
+                let m_etag =
+                    sha256_hex(&serde_json::to_vec(&ir_doc).unwrap_or_default())[..16].to_string();
+
+                let mut map = state.projects.write().await;
+                if let Some(rt) = map.get_mut(project_id) {
+                    if let Some(src) = rt.sources.iter_mut().find(|s| s.summary.id == sid) {
+                        src.ir_doc = Some(ir_doc);
+                        src.skipped_without_geometry = skipped;
+                        src.summary.revision += 1;
+                        src.summary.elements_count = el_count;
+                        src.summary.geom_etag = g_etag;
+                        src.summary.meta_etag = m_etag;
+                        src.summary.loading = false;
+                        src.summary.stale = false;
+                        src.summary.last_error = None;
+                    }
+                    sync_project_summary_from_sources(rt);
+                }
             }
-            state
-                .push_activity("error", Some(project_id), format!("Ingest failed: {}", err))
-                .await;
-            return Err(err);
+            Err(err) => {
+                // Partial-failure isolation: keep last valid ir_doc / bpv1_bytes / scene_json!
+                let mut map = state.projects.write().await;
+                if let Some(rt) = map.get_mut(project_id) {
+                    if let Some(src) = rt.sources.iter_mut().find(|s| s.summary.id == sid) {
+                        src.summary.loading = false;
+                        src.summary.stale = true;
+                        src.summary.last_error = Some(err.clone());
+                    }
+                    sync_project_summary_from_sources(rt);
+                }
+                ingest_errors.push((sid.clone(), err.clone()));
+                state
+                    .push_activity(
+                        "error",
+                        Some(project_id),
+                        format!("Ingest failed ({}): {}", sid, err),
+                    )
+                    .await;
+            }
         }
+    }
+
+    // Check if ANY source has a valid IR document; only abort completely if zero sources are usable.
+    let (any_valid_ir, is_multi, primary_source_id, total_elements, total_skipped, sources_snapshot) = {
+        let map = state.projects.read().await;
+        let Some(rt) = map.get(project_id) else {
+            return Err("Project removed during refresh".to_string());
+        };
+        let any_ok = rt.sources.iter().any(|s| s.ir_doc.is_some());
+        let multi = rt.sources.len() > 1;
+        let total_els: usize = rt.sources.iter().map(|s| s.summary.elements_count).sum();
+        let total_skip: usize = rt.sources.iter().map(|s| s.skipped_without_geometry).sum();
+        (
+            any_ok,
+            multi,
+            rt.summary.primary_source_id.clone(),
+            total_els,
+            total_skip,
+            rt.sources.clone(),
+        )
     };
 
-    let elements_count = ir_doc
-        .get("elements")
-        .and_then(Value::as_array)
-        .map(|a| a.len())
-        .unwrap_or(0);
-    let geom_etag = bimmux_ir::ir::compute_document_geom_etag(&ir_doc);
-    let meta_etag = sha256_hex(&serde_json::to_vec(&ir_doc).unwrap_or_default())[..16].to_string();
-    // `geom_etag` is stored before Stage 2b finishes, so a missing scene must still trigger a build.
-    let geom_changed = force_geometry || !has_scene || geom_etag != prev_geom_etag;
-    let meta_changed = meta_etag != prev_meta_etag;
+    if !any_valid_ir {
+        let combined_err = ingest_errors
+            .first()
+            .map(|(_, e)| e.clone())
+            .unwrap_or_else(|| "Failed ingesting project sources".to_string());
+        let mut map = state.projects.write().await;
+        if let Some(rt) = map.get_mut(project_id) {
+            rt.summary.loading = false;
+            rt.summary.last_error = Some(combined_err.clone());
+            rt.summary.updated_at_ms = now_ms();
+            state.emit_ws(
+                "project.state",
+                Some(project_id),
+                serde_json::to_value(&rt.summary).unwrap_or(Value::Null),
+            );
+        }
+        return Err(combined_err);
+    }
 
-    // Fetch optional baseline IR from compared tab or `.bimmux/project.yaml` baseline file
-    let compare_ir: Option<Value> = if compare_id.as_deref() == Some(BASELINE_COMPARE_ID) {
-        if let Some(ref bp) = baseline_path {
-            let bin = bimmux_bin.clone();
-            let rr = repo_root.clone();
-            let bpath = PathBuf::from(bp);
-            let bkind = detect_source_kind(&bpath);
-            let loaded = tokio::task::spawn_blocking(move || ingest_source_to_ir(&bin, &rr, &bpath, &bkind))
+    // Fetch optional baseline IR for single-source compare mode
+    let compare_ir: Option<Value> = if !is_multi {
+        if compare_id.as_deref() == Some(BASELINE_COMPARE_ID) {
+            if let Some(ref bp) = baseline_path {
+                let bin = bimmux_bin.clone();
+                let rr = repo_root.clone();
+                let bpath = PathBuf::from(bp);
+                let bkind = detect_source_kind(&bpath);
+                let loaded = tokio::task::spawn_blocking(move || {
+                    ingest_source_to_ir(&bin, &rr, &bpath, &bkind)
+                })
                 .await
                 .map_err(|e| e.to_string())?;
-            match loaded {
-                Ok((doc, _)) => {
-                    if let Some(rt) = state.projects.write().await.get_mut(project_id) {
-                        rt.baseline_ir_doc = Some(doc.clone());
+                match loaded {
+                    Ok((doc, _)) => {
+                        if let Some(rt) = state.projects.write().await.get_mut(project_id) {
+                            rt.baseline_ir_doc = Some(doc.clone());
+                        }
+                        Some(doc)
                     }
-                    Some(doc)
-                }
-                Err(err) => {
-                    state
-                        .push_activity("warn", Some(project_id), format!("Baseline load failed: {}", err))
-                        .await;
-                    if let Some(rt) = state.projects.write().await.get_mut(project_id) {
-                        rt.baseline_ir_doc = None;
+                    Err(err) => {
+                        state
+                            .push_activity(
+                                "warn",
+                                Some(project_id),
+                                format!("Baseline load failed: {}", err),
+                            )
+                            .await;
+                        if let Some(rt) = state.projects.write().await.get_mut(project_id) {
+                            rt.baseline_ir_doc = None;
+                        }
+                        None
                     }
-                    None
                 }
+            } else {
+                None
             }
+        } else if let Some(ref cid) = compare_id {
+            if let Some(rt) = state.projects.write().await.get_mut(project_id) {
+                rt.baseline_ir_doc = None;
+            }
+            state
+                .projects
+                .read()
+                .await
+                .get(cid)
+                .and_then(|c| c.ir_doc.clone())
         } else {
+            if let Some(rt) = state.projects.write().await.get_mut(project_id) {
+                rt.baseline_ir_doc = None;
+            }
             None
         }
-    } else if let Some(ref cid) = compare_id {
-        if let Some(rt) = state.projects.write().await.get_mut(project_id) {
-            rt.baseline_ir_doc = None;
-        }
-        state
-            .projects
-            .read()
-            .await
-            .get(cid)
-            .and_then(|c| c.ir_doc.clone())
     } else {
-        if let Some(rt) = state.projects.write().await.get_mut(project_id) {
-            rt.baseline_ir_doc = None;
-        }
         None
     };
 
-    // Stage 2a: Run `bimmux metrics` (fast, <20 ms)
+    // Compute project-level ETags (single-source with identity transform preserves exact legacy ETags!)
+    let (project_geom_etag, project_meta_etag) = compute_project_etags(&sources_snapshot);
+    let geom_changed = force_geometry || !has_scene || project_geom_etag != prev_geom_etag;
+    let meta_changed = project_meta_etag != prev_meta_etag;
+
+    // Stage 2a: Run scoped `bimmux metrics` (fast!)
     state.emit_ws(
         "project.progress",
         Some(project_id),
-        json!({ "stage": "metrics", "detail": format!("{} els", elements_count) }),
+        json!({ "stage": "metrics", "detail": format!("{} els", total_elements) }),
     );
-    let metrics_res = {
+    let metrics_ir = build_scoped_metrics_ir(&sources_snapshot, metrics_source_id.as_deref());
+    let metrics_res = if let Some(m_ir) = metrics_ir {
         let bin = bimmux_bin.clone();
-        let ir_c = ir_doc.clone();
         let cmp_c = compare_ir.clone();
         let root_c = root_dir.clone();
         let preset_c = preset.clone();
         tokio::task::spawn_blocking(move || {
-            run_bimmux_metrics(&bin, &ir_c, cmp_c.as_ref(), &root_c, &preset_c, story_height_mm)
+            run_bimmux_metrics(&bin, &m_ir, cmp_c.as_ref(), &root_c, &preset_c, story_height_mm)
         })
         .await
         .map_err(|e| e.to_string())?
+    } else {
+        Err("No loaded model IR for metrics".to_string())
     };
 
     let (metrics_val, metrics_err) = match metrics_res {
@@ -450,16 +1483,14 @@ pub async fn refresh_project(
     };
     let t_metrics_ms = t0.elapsed().as_millis();
 
-    // Update sparkline history & push metrics immediately (`t1`)
     {
         let mut map = state.projects.write().await;
         if let Some(rt) = map.get_mut(project_id) {
             rt.summary.revision += 1;
-            rt.summary.elements_count = elements_count;
-            rt.summary.geom_etag = geom_etag.clone();
-            rt.summary.meta_etag = meta_etag.clone();
+            rt.summary.elements_count = total_elements;
+            rt.summary.geom_etag = project_geom_etag.clone();
+            rt.summary.meta_etag = project_meta_etag.clone();
             rt.summary.metrics_error = metrics_err.clone();
-            rt.ir_doc = Some(ir_doc.clone());
             if let Some(ref mv) = metrics_val {
                 rt.metrics_report = Some(mv.clone());
                 let mut sample_vals = BTreeMap::new();
@@ -500,135 +1531,237 @@ pub async fn refresh_project(
             .await;
     }
 
-    // Stage 2b: Compile BPV1 binary scene in-process + metadata-only viewer scene JSON
-    // (avoiding duplicating millions of vertices as JSON floats when BPV1 is available).
-    // Skip BPV1 when geometry is unchanged, but still rebuild viewer scene JSON when metadata changed.
-    if geom_changed {
+    // Stage 2b: Per-source scene JSON -> Shared `f64` `origin_m` + `coord_warning` -> Per-source BPV1
+    let mut any_scene_rebuilt = false;
+    let mut any_bpv_rebuilt = false;
+
+    if geom_changed || meta_changed {
         state.emit_ws(
             "project.progress",
             Some(project_id),
-            json!({ "stage": "geometry", "detail": format!("{} els", elements_count) }),
+            json!({ "stage": "geometry", "detail": format!("{} els", total_elements) }),
         );
-        let ir1 = ir_doc.clone();
-        let bpv_task = tokio::task::spawn_blocking(move || compile_bpv1_in_process(&ir1));
 
-        let ir2 = ir_doc.clone();
-        let cmp2 = compare_ir.clone();
-        let scene_task =
-            tokio::task::spawn_blocking(move || build_viewer_scene_json(&ir2, cmp2.as_ref(), false));
+        // Pass 1: Build/reuse per-source metadata-only scene JSON & extract exact world bboxes
+        type SourceSceneUpdate = (String, Value, Option<([f64; 3], [f64; 3])>);
+        let mut updated_scenes: Vec<SourceSceneUpdate> = Vec::new();
+        for src in &sources_snapshot {
+            let Some(ref ir) = src.ir_doc else { continue };
+            let desired_prefix = is_multi.then(|| src.summary.id.clone());
+            let need_scene = force_geometry
+                || src.scene_json.is_none()
+                || src.scene_meta_etag != src.summary.meta_etag
+                || src.scene_offset_mm != src.summary.offset_mm
+                || (src.scene_rotation_deg - src.summary.rotation_deg).abs() > 1e-9
+                || src.scene_key_prefix != desired_prefix
+                || src.scene_label != src.summary.label
+                || src.scene_discipline != src.summary.discipline
+                || (!is_multi && compare_ir.is_some());
 
-        let (bpv_res, scene_res) = tokio::join!(bpv_task, scene_task);
-        let bpv_bytes = bpv_res.ok().and_then(Result::ok);
-        let scene_res = if bpv_bytes.is_none() {
-            // Fallback to inline meshes in scene_json only when BPV1 failed to compile.
-            let ir3 = ir_doc.clone();
-            let cmp3 = compare_ir.clone();
-            tokio::task::spawn_blocking(move || build_viewer_scene_json(&ir3, cmp3.as_ref(), true))
+            if need_scene {
+                let ir_c = ir.clone();
+                let cmp_c = if !is_multi { compare_ir.clone() } else { None };
+                let opts = bimmux_geom::scene::SceneOptions {
+                    include_meshes: false,
+                    offset_mm: src.summary.offset_mm,
+                    rotation_deg: src.summary.rotation_deg,
+                    key_prefix: desired_prefix.clone(),
+                    source_id: Some(src.summary.id.clone()),
+                    source_label: Some(src.summary.label.clone()),
+                    source_discipline: Some(src.summary.discipline.clone()),
+                    ..Default::default()
+                };
+                let sc = tokio::task::spawn_blocking(move || {
+                    Ok::<Value, String>(bimmux_geom::scene::ir_to_viewer_scene(
+                        &ir_c,
+                        cmp_c.as_ref(),
+                        None,
+                        &opts,
+                    ))
+                })
                 .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r)
-        } else {
-            scene_res.map_err(|e| e.to_string()).and_then(|r| r)
-        };
-
-        let mut map = state.projects.write().await;
-        if let Some(rt) = map.get_mut(project_id) {
-            if let Some(b) = bpv_bytes {
-                rt.bpv1_bytes = Some(b);
-            }
-            let scene_stored = match scene_res {
-                Ok(s) => {
-                    rt.scene_json = Some(s);
-                    rt.summary.scene_ready = true;
-                    rt.summary.scene_revision += 1;
-                    true
-                }
-                Err(e) => {
-                    rt.summary.last_error = Some(format!("Scene build failed: {}", e));
-                    false
-                }
-            };
-            rt.summary.loading = false;
-            rt.summary.updated_at_ms = now_ms();
-            state.emit_ws(
-                "project.state",
-                Some(project_id),
-                serde_json::to_value(&rt.summary).unwrap_or(Value::Null),
-            );
-            if scene_stored {
-                state.emit_ws(
-                    "scene.ready",
-                    Some(project_id),
-                    json!({
-                        "revision": rt.summary.revision,
-                        "scene_revision": rt.summary.scene_revision,
-                        "geom_etag": rt.summary.geom_etag,
-                        "meta_etag": rt.summary.meta_etag,
-                        "has_bpv1": rt.bpv1_bytes.is_some(),
-                    }),
-                );
+                .map_err(|e| e.to_string())??;
+                let bb = extract_scene_geom_bbox_m(&sc);
+                updated_scenes.push((src.summary.id.clone(), sc, bb));
+                any_scene_rebuilt = true;
+            } else if let Some(ref existing) = src.scene_json {
+                let bb = src
+                    .summary
+                    .bbox_min_m
+                    .zip(src.summary.bbox_max_m)
+                    .or_else(|| extract_scene_geom_bbox_m(existing));
+                updated_scenes.push((src.summary.id.clone(), existing.clone(), bb));
             }
         }
-    } else if meta_changed {
-        state.emit_ws(
-            "project.progress",
-            Some(project_id),
-            json!({ "stage": "geometry", "detail": format!("{} els", elements_count) }),
-        );
-        let has_bpv1 = state
-            .projects
-            .read()
-            .await
-            .get(project_id)
-            .is_some_and(|rt| rt.bpv1_bytes.is_some());
-        let ir2 = ir_doc.clone();
-        let cmp2 = compare_ir.clone();
-        let scene_res = tokio::task::spawn_blocking(move || {
-            build_viewer_scene_json(&ir2, cmp2.as_ref(), !has_bpv1)
-        })
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|r| r);
 
+        // Persist updated per-source scenes & bboxes, then compute shared `origin_m` + `coord_warning`
+        let (project_origin_m, coord_warning, sources_for_bpv) = {
+            let mut map = state.projects.write().await;
+            let Some(rt) = map.get_mut(project_id) else {
+                return Err("Project removed during refresh".to_string());
+            };
+            let desired_multi = rt.sources.len() > 1;
+            for (sid, sc, bb) in updated_scenes {
+                if let Some(src) = rt.sources.iter_mut().find(|s| s.summary.id == sid) {
+                    src.scene_json = Some(sc);
+                    src.scene_meta_etag = src.summary.meta_etag.clone();
+                    src.scene_offset_mm = src.summary.offset_mm;
+                    src.scene_rotation_deg = src.summary.rotation_deg;
+                    src.scene_key_prefix = desired_multi.then(|| src.summary.id.clone());
+                    src.scene_label = src.summary.label.clone();
+                    src.scene_discipline = src.summary.discipline.clone();
+                    src.summary.bbox_min_m = bb.map(|(mn, _)| mn);
+                    src.summary.bbox_max_m = bb.map(|(_, mx)| mx);
+                }
+            }
+            let warn = detect_coord_drift_warning(&rt.sources);
+            let origin_m =
+                compute_shared_project_origin_m(&rt.sources, &primary_source_id, warn.is_some());
+            rt.project_origin_m = origin_m;
+            rt.summary.coord_warning = warn.clone();
+            (origin_m, warn, rt.sources.clone())
+        };
+
+        // Pass 2: Compile/reuse per-source BPV1 with exact shared `project_origin_m`
+        let mut updated_bpvs: Vec<(String, Option<Vec<u8>>, Option<Value>)> = Vec::new();
+        for src in &sources_for_bpv {
+            let Some(ref ir) = src.ir_doc else { continue };
+            let desired_prefix = is_multi.then(|| src.summary.id.clone());
+            let origin_changed = src.bpv1_origin_m.is_none_or(|prev| {
+                (prev[0] - project_origin_m[0]).abs() > 1e-6
+                    || (prev[1] - project_origin_m[1]).abs() > 1e-6
+                    || (prev[2] - project_origin_m[2]).abs() > 1e-6
+            });
+            let need_bpv = force_geometry
+                || src.bpv1_bytes.is_none()
+                || src.bpv1_geom_etag != src.summary.geom_etag
+                || origin_changed
+                || src.bpv1_offset_mm != src.summary.offset_mm
+                || (src.bpv1_rotation_deg - src.summary.rotation_deg).abs() > 1e-9
+                || src.bpv1_key_prefix != desired_prefix;
+
+            if need_bpv {
+                let ir_c = ir.clone();
+                let pack_opts = bimmux_geom::bpv1::PackOptions {
+                    y_up: true,
+                    origin_override_m: Some(project_origin_m),
+                    offset_mm: src.summary.offset_mm,
+                    rotation_deg: src.summary.rotation_deg,
+                    key_prefix: desired_prefix.clone(),
+                    source_id: Some(src.summary.id.clone()),
+                    source_label: Some(src.summary.label.clone()),
+                    source_discipline: Some(src.summary.discipline.clone()),
+                    ..Default::default()
+                };
+                let bpv_res = tokio::task::spawn_blocking(move || {
+                    bimmux_geom::bpv1::pack_ir_to_bpv1(&ir_c, &pack_opts)
+                        .map(|(b, _)| b)
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+
+                match bpv_res {
+                    Ok(bytes) => {
+                        updated_bpvs.push((src.summary.id.clone(), Some(bytes), None));
+                        any_bpv_rebuilt = true;
+                    }
+                    Err(_) => {
+                        // Fallback to inline meshes in scene JSON if BPV1 compilation fails
+                        let ir_fb = ir.clone();
+                        let cmp_fb = if !is_multi { compare_ir.clone() } else { None };
+                        let sc_opts = bimmux_geom::scene::SceneOptions {
+                            include_meshes: true,
+                            offset_mm: src.summary.offset_mm,
+                            rotation_deg: src.summary.rotation_deg,
+                            key_prefix: desired_prefix.clone(),
+                            source_id: Some(src.summary.id.clone()),
+                            source_label: Some(src.summary.label.clone()),
+                            source_discipline: Some(src.summary.discipline.clone()),
+                            ..Default::default()
+                        };
+                        let fb_scene = tokio::task::spawn_blocking(move || {
+                            bimmux_geom::scene::ir_to_viewer_scene(
+                                &ir_fb,
+                                cmp_fb.as_ref(),
+                                None,
+                                &sc_opts,
+                            )
+                        })
+                        .await
+                        .ok();
+                        updated_bpvs.push((src.summary.id.clone(), None, fb_scene));
+                    }
+                }
+            }
+        }
+
+        // Assemble final combined scene JSON & commit state
         let mut map = state.projects.write().await;
         if let Some(rt) = map.get_mut(project_id) {
-            let scene_stored = match scene_res {
-                Ok(s) => {
-                    rt.scene_json = Some(s);
-                    rt.summary.scene_ready = true;
-                    rt.summary.scene_revision += 1;
-                    true
+            let desired_multi = rt.sources.len() > 1;
+            for (sid, bpv_opt, fb_scene) in updated_bpvs {
+                if let Some(src) = rt.sources.iter_mut().find(|s| s.summary.id == sid) {
+                    if let Some(b) = bpv_opt {
+                        src.bpv1_bytes = Some(b);
+                        src.summary.has_bpv1 = true;
+                        src.bpv1_origin_m = Some(project_origin_m);
+                        src.bpv1_offset_mm = src.summary.offset_mm;
+                        src.bpv1_rotation_deg = src.summary.rotation_deg;
+                        src.bpv1_key_prefix = desired_multi.then(|| src.summary.id.clone());
+                        src.bpv1_geom_etag = src.summary.geom_etag.clone();
+                    } else if let Some(sc) = fb_scene {
+                        src.scene_json = Some(sc);
+                        src.summary.has_bpv1 = src.bpv1_bytes.is_some();
+                    }
                 }
-                Err(e) => {
-                    rt.summary.last_error = Some(format!("Scene build failed: {}", e));
-                    false
-                }
-            };
+            }
+            for src in &mut rt.sources {
+                src.summary.loading = false;
+            }
+            sync_project_summary_from_sources(rt);
+            rt.summary.coord_warning = coord_warning;
+
+            let combined = build_combined_scene_json(
+                &rt.summary.name,
+                &rt.sources,
+                &rt.summary.primary_source_id,
+                rt.project_origin_m,
+            );
+            rt.scene_json = Some(combined);
+            rt.summary.scene_ready = true;
+            rt.summary.scene_revision += 1;
             rt.summary.loading = false;
             rt.summary.updated_at_ms = now_ms();
+            if !ingest_errors.is_empty() && rt.sources.len() == 1 {
+                rt.summary.last_error = Some(ingest_errors[0].1.clone());
+            }
+
             state.emit_ws(
                 "project.state",
                 Some(project_id),
                 serde_json::to_value(&rt.summary).unwrap_or(Value::Null),
             );
-            if scene_stored {
-                state.emit_ws(
-                    "scene.ready",
-                    Some(project_id),
-                    json!({
-                        "revision": rt.summary.revision,
-                        "scene_revision": rt.summary.scene_revision,
-                        "geom_etag": rt.summary.geom_etag,
-                        "meta_etag": rt.summary.meta_etag,
-                        "has_bpv1": rt.bpv1_bytes.is_some(),
-                    }),
-                );
-            }
+            state.emit_ws(
+                "scene.ready",
+                Some(project_id),
+                json!({
+                    "revision": rt.summary.revision,
+                    "scene_revision": rt.summary.scene_revision,
+                    "geom_etag": rt.summary.geom_etag,
+                    "meta_etag": rt.summary.meta_etag,
+                    "has_bpv1": rt.sources.iter().any(|s| s.bpv1_bytes.is_some()),
+                }),
+            );
         }
     } else {
         let mut map = state.projects.write().await;
         if let Some(rt) = map.get_mut(project_id) {
-            // Geometry and metadata unchanged: cached scene stays valid, no `scene_revision` bump.
+            for src in &mut rt.sources {
+                src.summary.loading = false;
+            }
+            sync_project_summary_from_sources(rt);
             rt.summary.scene_ready = rt.scene_json.is_some();
             rt.summary.loading = false;
             rt.summary.updated_at_ms = now_ms();
@@ -641,24 +1774,24 @@ pub async fn refresh_project(
     }
 
     let total_ms = t0.elapsed().as_millis();
-    let skip_note = if skipped_without_geometry > 0 {
-        format!(" ({} without geometry)", skipped_without_geometry)
+    let skip_note = if total_skipped > 0 {
+        format!(" ({} without geometry)", total_skipped)
     } else {
         String::new()
     };
     state
         .push_activity(
-            "ok",
+            if ingest_errors.is_empty() { "ok" } else { "warn" },
             Some(project_id),
             format!(
                 "Loaded {} els{}, metrics {}ms, total {}ms{}",
-                elements_count,
+                total_elements,
                 skip_note,
                 t_metrics_ms,
                 total_ms,
-                if geom_changed {
+                if any_bpv_rebuilt {
                     ", BPV1 ready"
-                } else if meta_changed {
+                } else if any_scene_rebuilt {
                     ", meta updated"
                 } else {
                     ", geom cached"
@@ -673,23 +1806,166 @@ pub async fn refresh_project(
         .ok_or_else(|| "Project removed during refresh".to_string())
 }
 
-pub async fn run_project_clash(state: Arc<AppState>, project_id: &str) -> Result<Value, String> {
-    let ir_doc = {
+pub async fn run_project_clash(
+    state: Arc<AppState>,
+    project_id: &str,
+    opts: ClashRunOptions,
+) -> Result<Value, String> {
+    struct ClashSrc {
+        id: String,
+        label: String,
+        ir_doc: Value,
+        offset_mm: [f64; 3],
+        rotation_deg: f64,
+    }
+
+    let sources: Vec<ClashSrc> = {
         let map = state.projects.read().await;
-        map.get(project_id)
-            .and_then(|rt| rt.ir_doc.clone())
-            .ok_or_else(|| "Project IR not loaded yet".to_string())?
+        let rt = map
+            .get(project_id)
+            .ok_or_else(|| format!("Project '{}' not found", project_id))?;
+        rt.sources
+            .iter()
+            .filter_map(|s| {
+                s.ir_doc.as_ref().map(|ir| ClashSrc {
+                    id: s.summary.id.clone(),
+                    label: s.summary.label.clone(),
+                    ir_doc: ir.clone(),
+                    offset_mm: s.summary.offset_mm,
+                    rotation_deg: s.summary.rotation_deg,
+                })
+            })
+            .collect()
     };
-    let res = tokio::task::spawn_blocking(move || {
-        let bodies = bimmux_clash::bodies_from_ir(&ir_doc, "cockpit");
-        let report = bimmux_clash::run_clash_detection(
-            &bodies,
-            &bimmux_clash::ClashMatrixConfig::default(),
-        );
+
+    if sources.is_empty() {
+        return Err("Project IR not loaded yet".to_string());
+    }
+
+    let is_multi = sources.len() > 1;
+    let effective_scope = if !is_multi {
+        "all".to_string()
+    } else {
+        opts.scope
+            .as_deref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| matches!(s.as_str(), "cross_model" | "all" | "pair"))
+            .unwrap_or_else(|| "cross_model".to_string())
+    };
+    let pair_opt = opts.pair.clone();
+
+    if effective_scope == "pair" {
+        let Some([ref sa, ref sb]) = pair_opt else {
+            return Err("Clash scope 'pair' requires pair: [source_a, source_b].".to_string());
+        };
+        if !sources.iter().any(|s| &s.id == sa) || !sources.iter().any(|s| &s.id == sb) {
+            return Err(format!(
+                "Clash pair [{}, {}] references an unknown or unloaded source.",
+                sa, sb
+            ));
+        }
+    }
+
+    let scope_for_res = effective_scope.clone();
+    let pair_for_res = pair_opt.clone();
+
+    let mut res = tokio::task::spawn_blocking(move || {
+        let mut all_bodies = Vec::new();
+        for src in &sources {
+            if effective_scope == "pair" {
+                if let Some([ref sa, ref sb]) = pair_opt {
+                    if &src.id != sa && &src.id != sb {
+                        continue;
+                    }
+                }
+            }
+            let mut bodies = bimmux_clash::bodies_from_ir(&src.ir_doc, &src.id);
+            if has_rigid_transform(src.offset_mm, src.rotation_deg) {
+                bimmux_clash::transform_clash_bodies(&mut bodies, src.offset_mm, src.rotation_deg);
+            }
+            for b in &mut bodies {
+                b.link_name = src.label.clone();
+                if is_multi {
+                    b.sync_key = format!("{}::{}", src.id, b.sync_key);
+                    b.id = b.sync_key.clone();
+                    if let Some(ref h) = b.host_sync_key {
+                        let ph = format!("{}::{}", src.id, h);
+                        b.host_sync_key = Some(ph.clone());
+                        b.host_id = Some(ph);
+                    }
+                    b.connected_keys = b
+                        .connected_keys
+                        .iter()
+                        .map(|ck| format!("{}::{}", src.id, ck))
+                        .collect();
+                }
+            }
+            all_bodies.extend(bodies);
+        }
+
+        let mut cfg = bimmux_clash::ClashMatrixConfig::default();
+        if effective_scope == "pair" {
+            if let Some([ref sa, ref sb]) = pair_opt {
+                let la = sources
+                    .iter()
+                    .find(|s| &s.id == sa)
+                    .map(|s| s.label.as_str())
+                    .unwrap_or(sa);
+                let lb = sources
+                    .iter()
+                    .find(|s| &s.id == sb)
+                    .map(|s| s.label.as_str())
+                    .unwrap_or(sb);
+                cfg.rules.push(bimmux_clash::ClashRule {
+                    name: format!("{} × {}", la, lb),
+                    mode: "all".to_string(),
+                    tolerance_mm: 5.0,
+                    clearance_mm: 0.0,
+                    severity: None,
+                    set_a: bimmux_clash::SetFilter {
+                        sources: vec![sa.clone()],
+                        ..Default::default()
+                    },
+                    set_b: bimmux_clash::SetFilter {
+                        sources: vec![sb.clone()],
+                        ..Default::default()
+                    },
+                });
+            }
+        } else if effective_scope == "cross_model" && is_multi {
+            for i in 0..sources.len() {
+                for j in (i + 1)..sources.len() {
+                    cfg.rules.push(bimmux_clash::ClashRule {
+                        name: format!("{} × {}", sources[i].label, sources[j].label),
+                        mode: "all".to_string(),
+                        tolerance_mm: 5.0,
+                        clearance_mm: 0.0,
+                        severity: None,
+                        set_a: bimmux_clash::SetFilter {
+                            sources: vec![sources[i].id.clone()],
+                            ..Default::default()
+                        },
+                        set_b: bimmux_clash::SetFilter {
+                            sources: vec![sources[j].id.clone()],
+                            ..Default::default()
+                        },
+                    });
+                }
+            }
+        }
+
+        let report = bimmux_clash::run_clash_detection(&all_bodies, &cfg);
         serde_json::to_value(&report).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())??;
+
+    if let Some(obj) = res.as_object_mut() {
+        obj.insert("scope".into(), Value::String(scope_for_res));
+        if let Some(pair) = pair_for_res {
+            obj.insert("pair".into(), json!(pair));
+        }
+    }
 
     let summary = res.get("summary");
     let total = summary
@@ -708,7 +1984,8 @@ pub async fn run_project_clash(state: Arc<AppState>, project_id: &str) -> Result
                     let e1 = sev.get("error").and_then(Value::as_u64).unwrap_or(0);
                     let e2 = sev.get("fail").and_then(Value::as_u64).unwrap_or(0);
                     let e3 = sev.get("critical").and_then(Value::as_u64).unwrap_or(0);
-                    e1 + e2 + e3
+                    let e4 = sev.get("major").and_then(Value::as_u64).unwrap_or(0);
+                    e1 + e2 + e3 + e4
                 })
             })
         })
@@ -808,6 +2085,13 @@ pub async fn update_project_dashboard(
         if let Some(sh) = new_dashboard.get("story_height_mm").and_then(Value::as_f64) {
             rt.summary.story_height_mm = sh.clamp(1500.0, 12000.0);
         }
+        if let Some(sid) = new_dashboard.get("metrics_source_id") {
+            rt.summary.metrics_source_id = sid
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && rt.sources.iter().any(|src| src.summary.id == *s))
+                .map(String::from);
+        }
         rt.dashboard_yaml = new_dashboard.clone();
         PathBuf::from(&rt.summary.root_dir)
     };
@@ -824,7 +2108,605 @@ pub async fn update_project_dashboard(
     )
     .map_err(|e| e.to_string())?;
 
-    refresh_project(state, project_id, false).await
+    refresh_project_with_target(state, project_id, RefreshTarget::MissingOnly, false).await
+}
+
+// ---------------------------------------------------------------------------
+// Federation Math, Scene Assembly & Scoped Metrics Helpers
+// ---------------------------------------------------------------------------
+
+fn compute_project_etags(sources: &[ProjectSourceRuntime]) -> (String, String) {
+    if sources.len() == 1
+        && !has_rigid_transform(sources[0].summary.offset_mm, sources[0].summary.rotation_deg)
+    {
+        return (
+            sources[0].summary.geom_etag.clone(),
+            sources[0].summary.meta_etag.clone(),
+        );
+    }
+    let mut g_buf = String::new();
+    let mut m_buf = String::new();
+    for s in sources {
+        g_buf.push_str(&format!(
+            "{}:{}:{:.3},{:.3},{:.3}:{:.4}|",
+            s.summary.id,
+            s.summary.geom_etag,
+            s.summary.offset_mm[0],
+            s.summary.offset_mm[1],
+            s.summary.offset_mm[2],
+            s.summary.rotation_deg
+        ));
+        m_buf.push_str(&format!(
+            "{}:{}:{}:{}:{:.3},{:.3},{:.3}:{:.4}|",
+            s.summary.id,
+            s.summary.meta_etag,
+            s.summary.label,
+            s.summary.discipline,
+            s.summary.offset_mm[0],
+            s.summary.offset_mm[1],
+            s.summary.offset_mm[2],
+            s.summary.rotation_deg
+        ));
+    }
+    (
+        sha256_hex(g_buf.as_bytes())[..16].to_string(),
+        sha256_hex(m_buf.as_bytes())[..16].to_string(),
+    )
+}
+
+fn extract_scene_geom_bbox_m(scene: &Value) -> Option<([f64; 3], [f64; 3])> {
+    let els = scene.get("elements").and_then(Value::as_array)?;
+    let mut mn = [f64::INFINITY; 3];
+    let mut mx = [f64::NEG_INFINITY; 3];
+    let mut any = false;
+    for el in els {
+        if el.get("kind").and_then(Value::as_str) == Some("level") {
+            continue;
+        }
+        let Some(bb) = el.get("bbox_m") else { continue };
+        let (Some(b0), Some(b1)) = (
+            bb.get("min").and_then(Value::as_array),
+            bb.get("max").and_then(Value::as_array),
+        ) else {
+            continue;
+        };
+        if b0.len() < 3 || b1.len() < 3 {
+            continue;
+        }
+        let (Some(x0), Some(y0), Some(z0), Some(x1), Some(y1), Some(z1)) = (
+            b0[0].as_f64(),
+            b0[1].as_f64(),
+            b0[2].as_f64(),
+            b1[0].as_f64(),
+            b1[1].as_f64(),
+            b1[2].as_f64(),
+        ) else {
+            continue;
+        };
+        if (x1 - x0).abs() < 1e-6 && (y1 - y0).abs() < 1e-6 && (z1 - z0).abs() < 1e-6 {
+            continue;
+        }
+        mn[0] = mn[0].min(x0);
+        mn[1] = mn[1].min(y0);
+        mn[2] = mn[2].min(z0);
+        mx[0] = mx[0].max(x1);
+        mx[1] = mx[1].max(y1);
+        mx[2] = mx[2].max(z1);
+        any = true;
+    }
+    any.then_some((mn, mx))
+}
+
+fn detect_coord_drift_warning(sources: &[ProjectSourceRuntime]) -> Option<String> {
+    let boxes: Vec<(&str, [f64; 3], [f64; 3])> = sources
+        .iter()
+        .filter_map(|s| {
+            let mn = s.summary.bbox_min_m?;
+            let mx = s.summary.bbox_max_m?;
+            Some((s.summary.label.as_str(), mn, mx))
+        })
+        .collect();
+    if boxes.len() < 2 {
+        return None;
+    }
+    let diag = |mn: [f64; 3], mx: [f64; 3]| {
+        ((mx[0] - mn[0]).powi(2) + (mx[1] - mn[1]).powi(2) + (mx[2] - mn[2]).powi(2)).sqrt()
+    };
+    let mut worst: Option<(f64, &str, &str)> = None;
+    for i in 0..boxes.len() {
+        for j in (i + 1)..boxes.len() {
+            let (la, a0, a1) = boxes[i];
+            let (lb, b0, b1) = boxes[j];
+            let dx = (a0[0] - b1[0]).max(b0[0] - a1[0]).max(0.0);
+            let dy = (a0[1] - b1[1]).max(b0[1] - a1[1]).max(0.0);
+            let dz = (a0[2] - b1[2]).max(b0[2] - a1[2]).max(0.0);
+            let sep_m = (dx * dx + dy * dy + dz * dz).sqrt();
+            let combined_size = (diag(a0, a1) + diag(b0, b1)).max(1.0);
+            let drifted = sep_m > 500.0 || (sep_m > 100.0 && sep_m > 10.0 * combined_size);
+            if drifted && worst.is_none_or(|(d, _, _)| sep_m > d) {
+                worst = Some((sep_m, la, lb));
+            }
+        }
+    }
+    worst.map(|(sep_m, la, lb)| {
+        format!(
+            "Coordinate drift detected: '{}' and '{}' are {:.0} m apart. Adjust model offset in Models panel.",
+            la, lb, sep_m
+        )
+    })
+}
+
+fn compute_shared_project_origin_m(
+    sources: &[ProjectSourceRuntime],
+    primary_source_id: &str,
+    has_coord_drift: bool,
+) -> [f64; 3] {
+    if has_coord_drift {
+        // Anchor at the primary source when sibling coordinates are drifted far apart so the
+        // primary model stays crisp at float32 origin while all sources share one exact frame.
+        if let Some(p) = sources
+            .iter()
+            .find(|s| s.summary.id == primary_source_id)
+            .or_else(|| sources.first())
+        {
+            if let (Some(mn), Some(mx)) = (p.summary.bbox_min_m, p.summary.bbox_max_m) {
+                let c = [
+                    (mn[0] + mx[0]) * 0.5,
+                    (mn[1] + mx[1]) * 0.5,
+                    (mn[2] + mx[2]) * 0.5,
+                ];
+                if c[0].abs().max(c[1].abs()).max(c[2].abs()) > AUTO_REBASE_THRESHOLD_M {
+                    return c;
+                }
+            }
+        }
+        return [0.0, 0.0, 0.0];
+    }
+
+    let mut mn = [f64::INFINITY; 3];
+    let mut mx = [f64::NEG_INFINITY; 3];
+    let mut any = false;
+    for s in sources {
+        if let (Some(b0), Some(b1)) = (s.summary.bbox_min_m, s.summary.bbox_max_m) {
+            any = true;
+            for k in 0..3 {
+                mn[k] = mn[k].min(b0[k]);
+                mx[k] = mx[k].max(b1[k]);
+            }
+        }
+    }
+    if !any {
+        return [0.0, 0.0, 0.0];
+    }
+    let centroid = [
+        (mn[0] + mx[0]) * 0.5,
+        (mn[1] + mx[1]) * 0.5,
+        (mn[2] + mx[2]) * 0.5,
+    ];
+    let max_abs = centroid[0]
+        .abs()
+        .max(centroid[1].abs())
+        .max(centroid[2].abs());
+    if max_abs > AUTO_REBASE_THRESHOLD_M {
+        centroid
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+}
+
+fn r4(v: f64) -> f64 {
+    let rv = (v * 10_000.0).round() / 10_000.0;
+    if rv == 0.0 { 0.0 } else { rv }
+}
+
+fn build_combined_scene_json(
+    project_name: &str,
+    sources: &[ProjectSourceRuntime],
+    primary_source_id: &str,
+    origin_m: [f64; 3],
+) -> Value {
+    let source_meta: Vec<Value> = sources
+        .iter()
+        .map(|s| {
+            json!({
+                "id": s.summary.id,
+                "label": s.summary.label,
+                "discipline": s.summary.discipline,
+                "kind": s.summary.kind,
+                "geom_etag": s.summary.geom_etag,
+                "meta_etag": s.summary.meta_etag,
+                "has_bpv1": s.bpv1_bytes.is_some(),
+                "bbox_m": s.summary.bbox_min_m.zip(s.summary.bbox_max_m).map(|(mn, mx)| json!({ "min": mn, "max": mx })),
+            })
+        })
+        .collect();
+
+    if sources.len() == 1 {
+        if let Some(ref sc) = sources[0].scene_json {
+            let mut single = sc.clone();
+            if let Some(obj) = single.as_object_mut() {
+                obj.insert("primary_source_id".into(), Value::String(primary_source_id.to_string()));
+                obj.insert("origin_m".into(), json!(origin_m));
+                obj.insert("sources".into(), Value::Array(source_meta));
+            }
+            return single;
+        }
+    }
+
+    let mut elements: Vec<Value> = Vec::new();
+    let mut levels: Vec<(f64, Value)> = Vec::new();
+    let mut seen_levels: HashSet<(String, i64)> = HashSet::new();
+    let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_discipline: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_level: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_source: BTreeMap<String, usize> = BTreeMap::new();
+    let mut issues: Vec<Value> = Vec::new();
+    let mut diagnostics: Vec<Value> = Vec::new();
+    let mut s_min = [f64::INFINITY; 3];
+    let mut s_max = [f64::NEG_INFINITY; 3];
+    let mut has_geom = false;
+    let mut issue_fail = 0usize;
+    let mut issue_warn = 0usize;
+    let mut ann_fail = 0usize;
+    let mut ann_warn = 0usize;
+
+    for src in sources {
+        let Some(ref sc) = src.scene_json else { continue };
+        if let (Some(b0), Some(b1)) = (src.summary.bbox_min_m, src.summary.bbox_max_m) {
+            has_geom = true;
+            for k in 0..3 {
+                s_min[k] = s_min[k].min(b0[k]);
+                s_max[k] = s_max[k].max(b1[k]);
+            }
+        }
+        if let Some(lvls) = sc.get("levels").and_then(Value::as_array) {
+            for lv in lvls {
+                let name = lv.get("name").and_then(Value::as_str).unwrap_or("Level");
+                let elev = lv.get("elevation_m").and_then(Value::as_f64).unwrap_or(0.0);
+                let key = (name.to_lowercase(), (elev * 1000.0).round() as i64);
+                if seen_levels.insert(key) {
+                    levels.push((elev, lv.clone()));
+                }
+            }
+        }
+        if let Some(els) = sc.get("elements").and_then(Value::as_array) {
+            for el in els {
+                let k = el.get("kind").and_then(Value::as_str).unwrap_or("other");
+                let d = el.get("discipline").and_then(Value::as_str).unwrap_or("other");
+                let lv = el
+                    .get("level")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("(none)");
+                *by_kind.entry(k.to_string()).or_insert(0) += 1;
+                *by_discipline.entry(d.to_string()).or_insert(0) += 1;
+                *by_level.entry(lv.to_string()).or_insert(0) += 1;
+                *by_source.entry(src.summary.label.clone()).or_insert(0) += 1;
+                match el.get("annotation_status").and_then(Value::as_str) {
+                    Some("fail") => ann_fail += 1,
+                    Some("warn") => ann_warn += 1,
+                    _ => {}
+                }
+                elements.push(el.clone());
+            }
+        }
+        if let Some(iss) = sc.get("issues").and_then(Value::as_array) {
+            for it in iss {
+                match it.get("status").and_then(Value::as_str) {
+                    Some("fail") => issue_fail += 1,
+                    Some("warn") => issue_warn += 1,
+                    _ => {}
+                }
+                issues.push(it.clone());
+            }
+        }
+        if let Some(diags) = sc.get("diagnostics").and_then(Value::as_array) {
+            diagnostics.extend(diags.iter().cloned());
+        }
+    }
+
+    if !has_geom {
+        s_min = [0.0, 0.0, 0.0];
+        s_max = [10.0, 10.0, 3.0];
+    }
+    levels.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let levels_list: Vec<Value> = levels.into_iter().map(|(_, v)| v).collect();
+
+    let bbox_m = json!({
+        "min": [r4(s_min[0]), r4(s_min[1]), r4(s_min[2])],
+        "max": [r4(s_max[0]), r4(s_max[1]), r4(s_max[2])],
+        "center": [
+            r4((s_min[0] + s_max[0]) * 0.5),
+            r4((s_min[1] + s_max[1]) * 0.5),
+            r4((s_min[2] + s_max[2]) * 0.5),
+        ],
+        "size": [
+            r4(s_max[0] - s_min[0]),
+            r4(s_max[1] - s_min[1]),
+            r4(s_max[2] - s_min[2]),
+        ],
+    });
+
+    json!({
+        "viewer_schema_version": bimmux_geom::scene::VIEWER_SCHEMA_VERSION,
+        "title": format!("bimmux · {}", project_name),
+        "units_source": "mm",
+        "units_scene": "m",
+        "default_mode": "kind",
+        "has_diff": false,
+        "has_annotations": !issues.is_empty() || ann_fail > 0 || ann_warn > 0,
+        "clash_status": {
+            "checked": false,
+            "total": 0,
+            "errors": 0,
+            "warnings": 0,
+            "excluded_joints": 0,
+            "elapsed_ms": 0.0,
+            "engine": "",
+        },
+        "clashes": [],
+        "bbox_m": bbox_m,
+        "origin_m": origin_m,
+        "primary_source_id": primary_source_id,
+        "sources": source_meta,
+        "levels": levels_list,
+        "summary": {
+            "total": elements.len(),
+            "by_kind": by_kind,
+            "by_discipline": by_discipline,
+            "by_level": by_level,
+            "by_source": by_source,
+            "diff": {
+                "added": 0,
+                "modified_geom": 0,
+                "modified_meta": 0,
+                "removed": 0,
+                "unchanged": elements.len(),
+            },
+            "issues": {
+                "fail": issue_fail,
+                "warn": issue_warn,
+                "total": issue_fail + issue_warn,
+            },
+            "annotations_fail": ann_fail,
+            "annotations_warn": ann_warn,
+        },
+        "issues": issues,
+        "elements": elements,
+        "diagnostics": diagnostics,
+        "v03": {},
+    })
+}
+
+/// Build an ephemeral metrics-only IR view from either one selected source or all loaded sources.
+/// Stored per-source `ir_doc` values are NEVER mutated or merged.
+fn build_scoped_metrics_ir(
+    sources: &[ProjectSourceRuntime],
+    metrics_source_id: Option<&str>,
+) -> Option<Value> {
+    let is_multi = sources.len() > 1;
+    if !is_multi {
+        return sources.first().and_then(|s| s.ir_doc.clone());
+    }
+
+    let selected: Vec<&ProjectSourceRuntime> = match metrics_source_id {
+        Some(sid) => sources
+            .iter()
+            .filter(|s| s.summary.id == sid && s.ir_doc.is_some())
+            .collect(),
+        None => sources.iter().filter(|s| s.ir_doc.is_some()).collect(),
+    };
+    if selected.is_empty() {
+        return None;
+    }
+
+    // If exactly one source is scoped, keep its exact units & definitions while stamping `source_id`
+    // and prefixing `sync_key` / `host_sync_key` so clicking metric tiles isolates elements in 3D!
+    if selected.len() == 1 {
+        let src = selected[0];
+        let mut doc = src.ir_doc.clone()?;
+        let prefix = format!("{}::", src.summary.id);
+        if let Some(els) = doc.get_mut("elements").and_then(Value::as_array_mut) {
+            for el in els {
+                if let Some(obj) = el.as_object_mut() {
+                    obj.insert("source_id".into(), Value::String(src.summary.id.clone()));
+                    if let Some(sk) = obj.get("sync_key").and_then(Value::as_str).map(String::from) {
+                        if !sk.is_empty() {
+                            obj.insert("sync_key".into(), Value::String(format!("{}{}", prefix, sk)));
+                        }
+                    }
+                    if let Some(hsk) = obj
+                        .get("host_sync_key")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                    {
+                        if !hsk.is_empty() {
+                            obj.insert(
+                                "host_sync_key".into(),
+                                Value::String(format!("{}{}", prefix, hsk)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        return Some(doc);
+    }
+
+    // Multiple sources ("All models"): assemble transient metrics-only IR normalized to mm with
+    // per-source `source_id` tags and prefixed keys/family_refs so levels/families never collide.
+    let mut elements = Vec::new();
+    let mut family_defs = Vec::new();
+    let mut system_types = Vec::new();
+
+    for src in selected {
+        let Some(ref ir) = src.ir_doc else { continue };
+        let units = ir.get("units").and_then(Value::as_str).unwrap_or("mm");
+        let scale = match units {
+            "m" => 1000.0,
+            "cm" => 10.0,
+            "ft" => 304.8,
+            _ => 1.0,
+        };
+        let prefix = format!("{}::", src.summary.id);
+
+        if let Some(fds) = ir.get("family_definitions").and_then(Value::as_array) {
+            for fd in fds {
+                let mut f = fd.clone();
+                if let Some(obj) = f.as_object_mut() {
+                    if let Some(k) = obj.get("key").and_then(Value::as_str).map(String::from) {
+                        obj.insert("key".into(), Value::String(format!("{}{}", prefix, k)));
+                    }
+                }
+                family_defs.push(f);
+            }
+        }
+        if let Some(sts) = ir.get("system_types").and_then(Value::as_array) {
+            system_types.extend(sts.iter().cloned());
+        }
+        if let Some(els) = ir.get("elements").and_then(Value::as_array) {
+            for el in els {
+                let mut e = el.clone();
+                if (scale - 1.0_f64).abs() > 1e-6 {
+                    scale_ir_element_to_mm(&mut e, scale);
+                }
+                if let Some(obj) = e.as_object_mut() {
+                    obj.insert("source_id".into(), Value::String(src.summary.id.clone()));
+                    if let Some(sk) = obj.get("sync_key").and_then(Value::as_str).map(String::from) {
+                        if !sk.is_empty() {
+                            obj.insert("sync_key".into(), Value::String(format!("{}{}", prefix, sk)));
+                        }
+                    }
+                    if let Some(hsk) = obj
+                        .get("host_sync_key")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                    {
+                        if !hsk.is_empty() {
+                            obj.insert(
+                                "host_sync_key".into(),
+                                Value::String(format!("{}{}", prefix, hsk)),
+                            );
+                        }
+                    }
+                    if let Some(fref) = obj
+                        .get("family_ref")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                    {
+                        if !fref.is_empty() {
+                            obj.insert(
+                                "family_ref".into(),
+                                Value::String(format!("{}{}", prefix, fref)),
+                            );
+                        }
+                    }
+                }
+                elements.push(e);
+            }
+        }
+    }
+
+    Some(json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "source": { "id": "federated" },
+        "family_definitions": family_defs,
+        "system_types": system_types,
+        "elements": elements,
+    }))
+}
+
+fn scale_pt_arr(v: &mut Value, scale: f64) {
+    if let Some(arr) = v.as_array_mut() {
+        for item in arr.iter_mut().take(3) {
+            if let Some(n) = item.as_f64() {
+                *item = json!(n * scale);
+            }
+        }
+    }
+}
+
+fn scale_curve(c: &mut Value, scale: f64) {
+    if let Some(obj) = c.as_object_mut() {
+        if let Some(s) = obj.get_mut("start") {
+            scale_pt_arr(s, scale);
+        }
+        if let Some(e) = obj.get_mut("end") {
+            scale_pt_arr(e, scale);
+        }
+    }
+}
+
+fn scale_ir_element_to_mm(el: &mut Value, scale: f64) {
+    let Some(obj) = el.as_object_mut() else { return };
+    for k in ["elevation", "height", "base_offset", "top_offset", "offset", "width"] {
+        if let Some(n) = obj.get(k).and_then(Value::as_f64) {
+            obj.insert(k.into(), json!(n * scale));
+        }
+    }
+    if let Some(c) = obj.get_mut("curve") {
+        scale_curve(c, scale);
+    }
+    for k in ["base_point", "location"] {
+        if let Some(p) = obj.get_mut(k) {
+            scale_pt_arr(p, scale);
+        }
+    }
+    if let Some(bnd) = obj.get_mut("boundary").and_then(Value::as_array_mut) {
+        for seg in bnd {
+            scale_curve(seg, scale);
+        }
+    }
+    if let Some(ops) = obj.get_mut("openings").and_then(Value::as_array_mut) {
+        for op in ops {
+            if let Some(arr) = op.as_array_mut() {
+                for seg in arr {
+                    scale_curve(seg, scale);
+                }
+            } else if let Some(arr) = op.get_mut("boundary").and_then(Value::as_array_mut) {
+                for seg in arr {
+                    scale_curve(seg, scale);
+                }
+            }
+        }
+    }
+    if let Some(mesh) = obj.get_mut("mesh").and_then(Value::as_object_mut) {
+        if let Some(verts) = mesh.get_mut("vertices").and_then(Value::as_array_mut) {
+            for v in verts {
+                scale_pt_arr(v, scale);
+            }
+        }
+    }
+}
+
+pub(crate) fn build_project_scene_with_meshes(
+    rt: &ProjectTabRuntime,
+    compare_ir: Option<&Value>,
+) -> Result<Value, String> {
+    let is_multi = rt.sources.len() > 1;
+    let mut temp_sources = rt.sources.clone();
+    for src in &mut temp_sources {
+        let Some(ref ir) = src.ir_doc else { continue };
+        let opts = bimmux_geom::scene::SceneOptions {
+            include_meshes: true,
+            offset_mm: src.summary.offset_mm,
+            rotation_deg: src.summary.rotation_deg,
+            key_prefix: is_multi.then(|| src.summary.id.clone()),
+            source_id: Some(src.summary.id.clone()),
+            source_label: Some(src.summary.label.clone()),
+            source_discipline: Some(src.summary.discipline.clone()),
+            ..Default::default()
+        };
+        let cmp = if !is_multi { compare_ir } else { None };
+        src.scene_json = Some(bimmux_geom::scene::ir_to_viewer_scene(ir, cmp, None, &opts));
+    }
+    Ok(build_combined_scene_json(
+        &rt.summary.name,
+        &temp_sources,
+        &rt.summary.primary_source_id,
+        rt.project_origin_m,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -836,32 +2718,38 @@ fn resolve_workspace_entry(
     canon: &Path,
     custom_name: Option<String>,
     preset_override: Option<String>,
+    auto_watch: bool,
 ) -> Result<
     (
         PathBuf,
-        PathBuf,
+        Vec<ResolvedSourceSpec>,
+        String,
         String,
         String,
         f64,
         Option<String>,
+        String,
+        bool,
         Value,
         Option<Value>,
         Vec<UntrustedScriptInfo>,
     ),
     String,
 > {
-    let (root_dir, mut source_path) = if canon.is_dir() {
-        let root = canon.to_path_buf();
-        let src = pick_primary_source_in_dir(&root)?;
-        (root, src)
+    let root_dir = if canon.is_dir() {
+        canon.to_path_buf()
     } else {
         let parent = canon.parent().unwrap_or(canon).to_path_buf();
-        (find_workspace_root(&parent).unwrap_or(parent), canon.to_path_buf())
+        find_workspace_root(&parent).unwrap_or(parent)
     };
 
     let proj_yaml_path = root_dir.join(".bimmux").join("project.yaml");
     let dash_yaml_path = root_dir.join(".bimmux").join("dashboard.yaml");
+    let has_project_yaml = proj_yaml_path.is_file();
 
+    let proj_cfg: Option<ProjectConfig> = has_project_yaml
+        .then(|| load_project_yaml(&proj_yaml_path).ok())
+        .flatten();
     let proj_val: Value = fs::read_to_string(&proj_yaml_path)
         .ok()
         .and_then(|s| serde_yaml_ng::from_str(&s).ok())
@@ -869,23 +2757,176 @@ fn resolve_workspace_entry(
     let dash_val: Value = fs::read_to_string(&dash_yaml_path)
         .ok()
         .and_then(|s| serde_yaml_ng::from_str(&s).ok())
-        .unwrap_or_else(|| json!({ "schema": "bimmux.dashboard/1", "preset": "iso-9836", "story_height_mm": 3000.0, "metrics": {} }));
+        .unwrap_or_else(|| {
+            json!({
+                "schema": "bimmux.dashboard/1",
+                "preset": "iso-9836",
+                "story_height_mm": 3000.0,
+                "metrics": {}
+            })
+        });
+
+    let mut resolved_sources: Vec<ResolvedSourceSpec> = Vec::new();
+    let mut primary_id = String::new();
 
     if canon.is_dir() {
-        if let Some(active) = proj_val.get("active").and_then(Value::as_str) {
-            if let Some(f) = proj_val
-                .get("sources")
-                .and_then(|s| s.get(active))
-                .and_then(|sd| sd.get("file"))
-                .and_then(Value::as_str)
-            {
-                let cand = root_dir.join(f);
-                if cand.is_file() {
-                    source_path = cand;
+        if let Some(ref cfg) = proj_cfg {
+            let mut source_keys: Vec<String> = Vec::new();
+            if !cfg.loaded.is_empty() {
+                for k in &cfg.loaded {
+                    if cfg.sources.contains_key(k) && !source_keys.contains(k) {
+                        source_keys.push(k.clone());
+                    }
+                }
+            } else if let Some(ref act) = cfg.active {
+                if cfg.sources.contains_key(act) {
+                    source_keys.push(act.clone());
+                }
+            } else {
+                let mut pairs: Vec<(usize, String)> = cfg
+                    .sources
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (k, sd))| (sd.order.unwrap_or(i), k.clone()))
+                    .collect();
+                pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                source_keys = pairs.into_iter().map(|(_, k)| k).collect();
+            }
+
+            for (idx, key) in source_keys.into_iter().enumerate() {
+                if let Some(sd) = cfg.sources.get(&key) {
+                    if let Some(ref rel) = sd.file {
+                        let p = Path::new(rel);
+                        let abs = if p.is_absolute() {
+                            p.to_path_buf()
+                        } else {
+                            root_dir.join(p)
+                        };
+                        let cleaned = clean_windows_path(&fs::canonicalize(&abs).unwrap_or(abs));
+                        if cleaned.is_file() {
+                            let kind = sd
+                                .format
+                                .clone()
+                                .unwrap_or_else(|| detect_source_kind(&cleaned));
+                            resolved_sources.push(ResolvedSourceSpec {
+                                id: key.clone(),
+                                label: sd.label.clone().unwrap_or_else(|| clean_stem(&cleaned)),
+                                path: cleaned.clone(),
+                                discipline: sd
+                                    .discipline
+                                    .as_deref()
+                                    .map(normalize_discipline)
+                                    .unwrap_or_else(|| {
+                                        infer_discipline_from_path(&cleaned).to_string()
+                                    }),
+                                sync_role: sd
+                                    .sync_role
+                                    .as_deref()
+                                    .map(normalize_sync_role)
+                                    .unwrap_or_else(|| {
+                                        default_sync_role_for_kind(&kind).to_string()
+                                    }),
+                                order: sd.order.unwrap_or(idx),
+                                watching: auto_watch,
+                                offset_mm: sd.offset_mm,
+                                rotation_deg: sd.rotation_deg,
+                                run_argv: sd.run.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(ref act) = cfg.active {
+                if resolved_sources.iter().any(|s| &s.id == act) {
+                    primary_id = act.clone();
                 }
             }
         }
+        if resolved_sources.is_empty() {
+            let src = pick_primary_source_in_dir(&root_dir)?;
+            let kind = detect_source_kind(&src);
+            let sid = make_unique_source_id(&HashSet::new(), &src, None);
+            primary_id = sid.clone();
+            resolved_sources.push(ResolvedSourceSpec {
+                id: sid,
+                label: clean_stem(&src),
+                path: src.clone(),
+                discipline: infer_discipline_from_path(&src).to_string(),
+                sync_role: default_sync_role_for_kind(&kind).to_string(),
+                order: 0,
+                watching: auto_watch,
+                offset_mm: [0.0, 0.0, 0.0],
+                rotation_deg: 0.0,
+                run_argv: Vec::new(),
+            });
+        }
+    } else {
+        let kind = detect_source_kind(canon);
+        let matched_def = proj_cfg.as_ref().and_then(|cfg| {
+            cfg.sources.iter().find(|(_, sd)| {
+                sd.file.as_deref().is_some_and(|f| {
+                    let p = Path::new(f);
+                    let abs = if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        root_dir.join(p)
+                    };
+                    let cleaned = clean_windows_path(&fs::canonicalize(&abs).unwrap_or(abs));
+                    cleaned.to_string_lossy().eq_ignore_ascii_case(&canon.to_string_lossy())
+                })
+            })
+        });
+        let (sid, label, disc, role, off, rot, run_argv) = if let Some((k, sd)) = matched_def {
+            (
+                k.clone(),
+                sd.label.clone().unwrap_or_else(|| clean_stem(canon)),
+                sd.discipline
+                    .as_deref()
+                    .map(normalize_discipline)
+                    .unwrap_or_else(|| infer_discipline_from_path(canon).to_string()),
+                sd.sync_role
+                    .as_deref()
+                    .map(normalize_sync_role)
+                    .unwrap_or_else(|| default_sync_role_for_kind(&kind).to_string()),
+                sd.offset_mm,
+                sd.rotation_deg,
+                sd.run.clone(),
+            )
+        } else {
+            (
+                make_unique_source_id(&HashSet::new(), canon, None),
+                clean_stem(canon),
+                infer_discipline_from_path(canon).to_string(),
+                default_sync_role_for_kind(&kind).to_string(),
+                [0.0, 0.0, 0.0],
+                0.0,
+                Vec::new(),
+            )
+        };
+        primary_id = sid.clone();
+        resolved_sources.push(ResolvedSourceSpec {
+            id: sid,
+            label,
+            path: canon.to_path_buf(),
+            discipline: disc,
+            sync_role: role,
+            order: 0,
+            watching: auto_watch,
+            offset_mm: off,
+            rotation_deg: rot,
+            run_argv,
+        });
     }
+
+    if primary_id.is_empty() {
+        primary_id = resolved_sources[0].id.clone();
+    }
+
+    let primary_path = &resolved_sources
+        .iter()
+        .find(|s| s.id == primary_id)
+        .unwrap_or(&resolved_sources[0])
+        .path;
 
     let name = custom_name
         .or_else(|| {
@@ -896,15 +2937,15 @@ fn resolve_workspace_entry(
                 .map(String::from)
         })
         .unwrap_or_else(|| {
-            let raw = source_path
-                .file_stem()
-                .or_else(|| root_dir.file_name())
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "Project".to_string());
-            raw.strip_suffix(".ir")
-                .or_else(|| raw.strip_suffix(".IR"))
-                .unwrap_or(&raw)
-                .to_string()
+            let stem = clean_stem(primary_path);
+            if !stem.is_empty() {
+                stem
+            } else {
+                root_dir
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Project".to_string())
+            }
         });
 
     let preset = preset_override
@@ -915,8 +2956,177 @@ fn resolve_workspace_entry(
         .and_then(Value::as_f64)
         .unwrap_or(3000.0);
 
-    // Optional baseline file configured in `.bimmux/project.yaml` (`baseline.file` or `baseline.path`)
-    let baseline_path = proj_val
+    let baseline_path = resolve_baseline_path(&proj_val, &root_dir);
+    let controls_schema = resolve_controls_schema(&proj_val, &root_dir);
+    let target_mode = resolve_target_mode(&proj_cfg);
+    let untrusted = audit_workspace_scripts(&root_dir, &proj_val, &dash_val);
+
+    Ok((
+        root_dir,
+        resolved_sources,
+        primary_id,
+        name,
+        preset,
+        story_h,
+        baseline_path,
+        target_mode,
+        has_project_yaml,
+        dash_val,
+        controls_schema,
+        untrusted,
+    ))
+}
+
+#[allow(clippy::type_complexity)]
+fn resolve_multi_entry(
+    canon_paths: &[PathBuf],
+    custom_name: Option<String>,
+    preset_override: Option<String>,
+    auto_watch: bool,
+    saved_override: Option<&[SavedSourceEntry]>,
+) -> Result<
+    (
+        PathBuf,
+        Vec<ResolvedSourceSpec>,
+        String,
+        String,
+        String,
+        f64,
+        Option<String>,
+        String,
+        bool,
+        Value,
+        Option<Value>,
+        Vec<UntrustedScriptInfo>,
+    ),
+    String,
+> {
+    let first = &canon_paths[0];
+    let parent = if first.is_dir() {
+        first.to_path_buf()
+    } else {
+        first.parent().unwrap_or(first).to_path_buf()
+    };
+    let root_dir = find_workspace_root(&parent).unwrap_or(parent);
+    let proj_yaml_path = root_dir.join(".bimmux").join("project.yaml");
+    let dash_yaml_path = root_dir.join(".bimmux").join("dashboard.yaml");
+    let has_project_yaml = proj_yaml_path.is_file();
+
+    let proj_cfg: Option<ProjectConfig> = has_project_yaml
+        .then(|| load_project_yaml(&proj_yaml_path).ok())
+        .flatten();
+    let proj_val: Value = fs::read_to_string(&proj_yaml_path)
+        .ok()
+        .and_then(|s| serde_yaml_ng::from_str(&s).ok())
+        .unwrap_or(Value::Null);
+    let dash_val: Value = fs::read_to_string(&dash_yaml_path)
+        .ok()
+        .and_then(|s| serde_yaml_ng::from_str(&s).ok())
+        .unwrap_or_else(|| {
+            json!({
+                "schema": "bimmux.dashboard/1",
+                "preset": "iso-9836",
+                "story_height_mm": 3000.0,
+                "metrics": {}
+            })
+        });
+
+    let mut used_ids = HashSet::new();
+    let mut resolved = Vec::new();
+    for (idx, p) in canon_paths.iter().enumerate() {
+        if !p.is_file() {
+            continue;
+        }
+        let saved = saved_override.and_then(|list| {
+            list.iter()
+                .find(|s| s.path.eq_ignore_ascii_case(&p.to_string_lossy()))
+        });
+        let kind = detect_source_kind(p);
+        let sid = make_unique_source_id(&used_ids, p, saved.map(|s| s.id.as_str()));
+        used_ids.insert(sid.clone());
+        resolved.push(ResolvedSourceSpec {
+            id: sid,
+            label: saved
+                .and_then(|s| s.label.clone())
+                .unwrap_or_else(|| clean_stem(p)),
+            path: p.clone(),
+            discipline: saved
+                .and_then(|s| s.discipline.as_deref())
+                .map(normalize_discipline)
+                .unwrap_or_else(|| infer_discipline_from_path(p).to_string()),
+            sync_role: saved
+                .and_then(|s| s.sync_role.as_deref())
+                .map(normalize_sync_role)
+                .unwrap_or_else(|| default_sync_role_for_kind(&kind).to_string()),
+            order: saved.map(|s| s.order).unwrap_or(idx),
+            watching: saved.map(|s| s.watching).unwrap_or(auto_watch),
+            offset_mm: saved.map(|s| s.offset_mm).unwrap_or([0.0, 0.0, 0.0]),
+            rotation_deg: saved.map(|s| s.rotation_deg).unwrap_or(0.0),
+            run_argv: Vec::new(),
+        });
+    }
+    if resolved.is_empty() {
+        return Err("No valid model files provided.".to_string());
+    }
+    resolved.sort_by_key(|s| s.order);
+    let primary_id = resolved[0].id.clone();
+
+    let name = custom_name.unwrap_or_else(|| {
+        if resolved.len() > 1 {
+            root_dir
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("{} +{}", resolved[0].label, resolved.len() - 1))
+        } else {
+            resolved[0].label.clone()
+        }
+    });
+    let preset = preset_override
+        .or_else(|| dash_val.get("preset").and_then(Value::as_str).map(String::from))
+        .unwrap_or_else(|| "iso-9836".to_string());
+    let story_h = dash_val
+        .get("story_height_mm")
+        .and_then(Value::as_f64)
+        .unwrap_or(3000.0);
+
+    let baseline_path = resolve_baseline_path(&proj_val, &root_dir);
+    let controls_schema = resolve_controls_schema(&proj_val, &root_dir);
+    let target_mode = resolve_target_mode(&proj_cfg);
+    let untrusted = audit_workspace_scripts(&root_dir, &proj_val, &dash_val);
+
+    Ok((
+        root_dir,
+        resolved,
+        primary_id,
+        name,
+        preset,
+        story_h,
+        baseline_path,
+        target_mode,
+        has_project_yaml,
+        dash_val,
+        controls_schema,
+        untrusted,
+    ))
+}
+
+fn resolve_target_mode(proj_cfg: &Option<ProjectConfig>) -> String {
+    match proj_cfg.as_ref().and_then(|c| c.target.as_ref()) {
+        Some(t) => {
+            let m = t.mode.trim();
+            if m.is_empty() {
+                "read_only".to_string()
+            } else {
+                m.to_string()
+            }
+        }
+        None => "writable".to_string(),
+    }
+}
+
+fn resolve_baseline_path(proj_val: &Value, root_dir: &Path) -> Option<String> {
+    proj_val
         .get("baseline")
         .and_then(|b| b.get("file").or_else(|| b.get("path")))
         .and_then(Value::as_str)
@@ -931,51 +3141,58 @@ fn resolve_workspace_entry(
             };
             let cleaned = clean_windows_path(&fs::canonicalize(&abs).unwrap_or(abs));
             cleaned.is_file().then(|| cleaned.to_string_lossy().to_string())
-        });
+        })
+}
 
-    // Optional migrated `params.schema.json` controls (replaces bimmux-ui sliders)
-    let controls_schema = proj_val
+fn resolve_controls_schema(proj_val: &Value, root_dir: &Path) -> Option<Value> {
+    proj_val
         .get("controls")
         .and_then(|c| c.get("schema"))
         .and_then(Value::as_str)
         .and_then(|rel| fs::read_to_string(root_dir.join(rel)).ok())
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+}
 
-    // Audit external scripts for SHA-256 Trust Gate
+/// Audit both `dashboard.metrics.*.run` AND `project.sources.*.run` for SHA-256 Trust Gate.
+fn audit_workspace_scripts(
+    root_dir: &Path,
+    proj_val: &Value,
+    dash_val: &Value,
+) -> Vec<UntrustedScriptInfo> {
     let mut untrusted = Vec::new();
+    let mut audit_argv = |id: String, run_arr: &[Value]| {
+        let argv: Vec<String> = run_arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect();
+        if !argv.is_empty() {
+            let hash = compute_script_trust_hash(root_dir, &argv);
+            let trusted = is_script_trusted(root_dir, &argv, &hash);
+            untrusted.push(UntrustedScriptInfo {
+                id,
+                argv,
+                sha256: hash,
+                trusted,
+            });
+        }
+    };
+
     if let Some(metrics_obj) = dash_val.get("metrics").and_then(Value::as_object) {
         for (mid, mspec) in metrics_obj {
             if let Some(run_arr) = mspec.get("run").and_then(Value::as_array) {
-                let argv: Vec<String> = run_arr
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(String::from)
-                    .collect();
-                if !argv.is_empty() {
-                    let hash = compute_script_trust_hash(&root_dir, &argv);
-                    let trusted = is_script_trusted(&root_dir, &argv, &hash);
-                    untrusted.push(UntrustedScriptInfo {
-                        id: format!("metric:{}", mid),
-                        argv,
-                        sha256: hash,
-                        trusted,
-                    });
-                }
+                audit_argv(format!("metric:{}", mid), run_arr);
             }
         }
     }
-
-    Ok((
-        root_dir,
-        source_path,
-        name,
-        preset,
-        story_h,
-        baseline_path,
-        dash_val,
-        controls_schema,
-        untrusted,
-    ))
+    if let Some(sources_obj) = proj_val.get("sources").and_then(Value::as_object) {
+        for (sid, sdef) in sources_obj {
+            if let Some(run_arr) = sdef.get("run").and_then(Value::as_array) {
+                audit_argv(format!("source:{}", sid), run_arr);
+            }
+        }
+    }
+    untrusted
 }
 
 fn find_workspace_root(start: &Path) -> Option<PathBuf> {
@@ -1013,7 +3230,9 @@ fn pick_primary_source_in_dir(dir: &Path) -> Result<PathBuf, String> {
     for ext in exts {
         if let Some(hit) = entries.iter().find(|p| {
             let s = p.to_string_lossy().to_lowercase();
-            s.ends_with(&format!(".{}", ext)) && !s.ends_with("package.json") && !s.ends_with("tsconfig.json")
+            s.ends_with(&format!(".{}", ext))
+                && !s.ends_with("package.json")
+                && !s.ends_with("tsconfig.json")
         }) {
             return Ok(hit.clone());
         }
@@ -1088,7 +3307,13 @@ fn ingest_source_to_ir(
                 .join("sketchup")
                 .join("bimmux_sketchup.py");
             let out = make_cmd(Path::new("python"))
-                .args(["-X", "utf8", script.to_string_lossy().as_ref(), "read", &source_path.to_string_lossy()])
+                .args([
+                    "-X",
+                    "utf8",
+                    script.to_string_lossy().as_ref(),
+                    "read",
+                    &source_path.to_string_lossy(),
+                ])
                 .output()
                 .map_err(|e| format!("Failed spawning bimmux-sketchup: {}", e))?;
             if !out.status.success() {
@@ -1106,7 +3331,13 @@ fn ingest_source_to_ir(
                 .join("rhino")
                 .join("bimmux_rhino.py");
             let out = make_cmd(Path::new("python"))
-                .args(["-X", "utf8", script.to_string_lossy().as_ref(), "read", &source_path.to_string_lossy()])
+                .args([
+                    "-X",
+                    "utf8",
+                    script.to_string_lossy().as_ref(),
+                    "read",
+                    &source_path.to_string_lossy(),
+                ])
                 .output()
                 .map_err(|e| format!("Failed spawning bimmux-rhino: {}", e))?;
             if !out.status.success() {
@@ -1179,6 +3410,7 @@ fn run_bimmux_metrics(
     serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
 }
 
+#[cfg(test)]
 fn compile_bpv1_in_process(ir_doc: &Value) -> Result<Vec<u8>, String> {
     let opts = bimmux_geom::bpv1::PackOptions {
         y_up: true,
@@ -1189,6 +3421,7 @@ fn compile_bpv1_in_process(ir_doc: &Value) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+#[allow(dead_code)]
 pub(crate) fn build_viewer_scene_json(
     ir_doc: &Value,
     compare_ir: Option<&Value>,
@@ -1206,9 +3439,20 @@ pub(crate) fn build_viewer_scene_json(
     ))
 }
 
+#[allow(dead_code)]
+fn _unused_map_marker(_m: &Map<String, Value>) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read_bpv1_origin(buf: &[u8]) -> [f64; 3] {
+        [
+            f64::from_le_bytes(buf[32..40].try_into().unwrap()),
+            f64::from_le_bytes(buf[40..48].try_into().unwrap()),
+            f64::from_le_bytes(buf[48..56].try_into().unwrap()),
+        ]
+    }
 
     #[test]
     fn base_offset_change_invalidates_geom_etag_and_rebuilds_bpv1() {
@@ -1258,7 +3502,7 @@ mod tests {
     }
 
     /// `scene_ready` / `scene_revision` must never be announced before `scene_json` is servable,
-    /// for the first model AND for one opened next to it.
+    /// for the first model AND for one opened next to it. Single-source keys stay un-prefixed.
     #[tokio::test]
     async fn scene_ready_is_announced_only_with_a_servable_scene_for_every_opened_model() {
         let dir = std::env::temp_dir().join(format!("bimmux_scene_ready_{}", std::process::id()));
@@ -1299,7 +3543,13 @@ mod tests {
             };
             assert_eq!(ready["scene_revision"], 1);
             assert_eq!(ready["loading"], false);
-            assert!(state.projects.read().await[&opened.id].scene_json.is_some());
+            {
+                let map = state.projects.read().await;
+                let rt = &map[&opened.id];
+                let scene = rt.scene_json.as_ref().unwrap();
+                // Single-source backwards compatibility: sync_key MUST remain un-prefixed!
+                assert_eq!(scene["elements"][0]["sync_key"], "c");
+            }
 
             // Unchanged geometry keeps the scene; changed geometry bumps scene_revision.
             let same = refresh_project(state.clone(), &opened.id, false).await.unwrap();
@@ -1551,6 +3801,232 @@ END-ISO-10303-21;
         assert_eq!(scene["summary"]["diff"]["modified_geom"], 1);
         assert_eq!(scene["summary"]["diff"]["removed"], 1);
 
+        drop(map);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn federated_multi_source_keeps_separate_ir_shared_origin_partial_failure_and_cross_clash() {
+        let dir = std::env::temp_dir().join(format!(
+            "bimmux_fed_p3_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Both AR and KR live in far MSK-77 coordinates (~2,500 km), share the exact same
+        // "Level 1" (at different elevations!) and colliding sync_key "el/1".
+        let bx = 2_500_000_000.0;
+        let by = 1_400_000_000.0;
+        let ar_doc = json!({
+            "schema_version": "0.2",
+            "units": "mm",
+            "elements": [
+                { "kind": "level", "sync_key": "lvl/1", "name": "Level 1", "elevation": 0.0 },
+                { "kind": "wall", "sync_key": "el/1", "name": "AR Wall", "level": "Level 1", "height": 3000.0, "thickness_mm": 200.0,
+                  "curve": { "type": "line", "start": [bx, by, 0.0], "end": [bx + 5000.0, by, 0.0] } },
+                // Intra-AR overlapping wall (must be filtered out in cross_model clash mode!)
+                { "kind": "wall", "sync_key": "el/intra", "name": "AR Intra Wall", "level": "Level 1", "height": 3000.0, "thickness_mm": 200.0,
+                  "curve": { "type": "line", "start": [bx + 500.0, by - 20.0, 0.0], "end": [bx + 2500.0, by - 20.0, 0.0] } }
+            ]
+        });
+        let mep_doc = json!({
+            "schema_version": "0.2",
+            "units": "mm",
+            "elements": [
+                { "kind": "level", "sync_key": "lvl/1", "name": "Level 1", "elevation": 150.0 },
+                // Pipe piercing straight through AR Wall at (bx + 2500, by, 1500)
+                { "kind": "pipe", "sync_key": "el/1", "name": "MEP Pipe", "level": "Level 1", "diameter_mm": 150.0,
+                  "curve": { "type": "line", "start": [bx + 2500.0, by - 1500.0, 1500.0], "end": [bx + 2500.0, by + 1500.0, 1500.0] } }
+            ]
+        });
+
+        let ar_file = dir.join("AR_model.ir.json");
+        let mep_file = dir.join("MEP_model.ir.json");
+        fs::write(&ar_file, ar_doc.to_string()).unwrap();
+        fs::write(&mep_file, mep_doc.to_string()).unwrap();
+
+        let state = AppState::new("t".to_string(), None);
+        let opened = open_project_tab_multi(
+            state.clone(),
+            vec![
+                ar_file.to_string_lossy().into(),
+                mep_file.to_string_lossy().into(),
+            ],
+            Some("FedTest".into()),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let ready = refresh_project(state.clone(), &opened.id, false).await.unwrap();
+        assert_eq!(ready.sources.len(), 2);
+        assert!(ready.coord_warning.is_none());
+
+        let (ar_id, mep_id, ar_rev_before) = {
+            let map = state.projects.read().await;
+            let rt = &map[&opened.id];
+            let ar = &rt.sources[0];
+            let mep = &rt.sources[1];
+            assert_eq!(ar.summary.discipline, "arch");
+            assert_eq!(mep.summary.discipline, "mep");
+
+            // 1. Separate un-merged IR docs (colliding "Level 1" elevations & raw sync_keys preserved!)
+            assert_eq!(ar.ir_doc.as_ref().unwrap()["elements"][0]["elevation"], 0.0);
+            assert_eq!(mep.ir_doc.as_ref().unwrap()["elements"][0]["elevation"], 150.0);
+            assert_eq!(ar.ir_doc.as_ref().unwrap()["elements"][1]["sync_key"], "el/1");
+            assert_eq!(mep.ir_doc.as_ref().unwrap()["elements"][1]["sync_key"], "el/1");
+
+            // 2. Shared f64 origin_m across both BPV1 buffers!
+            let o_ar = read_bpv1_origin(ar.bpv1_bytes.as_ref().unwrap());
+            let o_mep = read_bpv1_origin(mep.bpv1_bytes.as_ref().unwrap());
+            assert!((o_ar[0] - 2_500_000.0).abs() < 10.0);
+            assert_eq!(o_ar, o_mep, "Both sources must share identical project origin_m");
+
+            // 3. Composite keys on combined scene_json
+            let els = rt.scene_json.as_ref().unwrap()["elements"].as_array().unwrap();
+            let ar_key = format!("{}::el/1", ar.summary.id);
+            let mep_key = format!("{}::el/1", mep.summary.id);
+            assert!(els.iter().any(|e| e["sync_key"] == ar_key && e["raw_sync_key"] == "el/1"));
+            assert!(els.iter().any(|e| e["sync_key"] == mep_key && e["raw_sync_key"] == "el/1"));
+
+            (ar.summary.id.clone(), mep.summary.id.clone(), ar.summary.revision)
+        };
+
+        // 4. Cross-model clash detection: finds AR × MEP clash and excludes intra-AR wall overlap!
+        let cross_clash = run_project_clash(
+            state.clone(),
+            &opened.id,
+            ClashRunOptions {
+                scope: Some("cross_model".into()),
+                pair: None,
+            },
+        )
+        .await
+        .unwrap();
+        let clashes = cross_clash["clashes"].as_array().unwrap();
+        assert!(!clashes.is_empty(), "Expected AR × MEP intersection clash");
+        for c in clashes {
+            let sa = c["element_a"]["source_set"].as_str().unwrap();
+            let sb = c["element_b"]["source_set"].as_str().unwrap();
+            assert_ne!(sa, sb, "cross_model must exclude intra-file clashes: {:?}", c);
+            let ska = c["element_a"]["sync_key"].as_str().unwrap();
+            assert!(ska.contains("::"), "multi-source clash keys must be prefixed: {}", ska);
+        }
+
+        // All-clashes mode DOES include intra-AR wall overlap too
+        let all_clash = run_project_clash(
+            state.clone(),
+            &opened.id,
+            ClashRunOptions {
+                scope: Some("all".into()),
+                pair: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            all_clash["clashes"].as_array().unwrap().len() > clashes.len(),
+            "all mode should find intra-file clash in addition to cross-model clash"
+        );
+
+        // 5. Single-source reload caching + partial-failure stale isolation:
+        // Corrupt MEP file -> refresh ONLY MEP -> MEP becomes stale while retaining last valid BPV1/IR,
+        // and AR does NOT re-ingest (revision unchanged)!
+        fs::write(&mep_file, "{ invalid json !!!").unwrap();
+        let after_fail = refresh_project_source(state.clone(), &opened.id, &mep_id)
+            .await
+            .unwrap();
+        assert!(after_fail.scene_ready);
+        {
+            let map = state.projects.read().await;
+            let rt = &map[&opened.id];
+            let ar = rt.sources.iter().find(|s| s.summary.id == ar_id).unwrap();
+            let mep = rt.sources.iter().find(|s| s.summary.id == mep_id).unwrap();
+            assert_eq!(ar.summary.revision, ar_rev_before, "AR must stay cached when MEP reloads");
+            assert!(!ar.summary.stale);
+            assert!(mep.summary.stale, "Corrupted MEP source must be marked stale");
+            assert!(mep.summary.last_error.is_some());
+            assert!(mep.ir_doc.is_some(), "Last valid MEP IR must be preserved");
+            assert!(mep.bpv1_bytes.is_some(), "Last valid MEP BPV1 must be preserved");
+        }
+
+        // 6. Coordinate drift warning when offsetting MEP by 800 m (800_000 mm)
+        let drifted = patch_project_source(
+            state.clone(),
+            &opened.id,
+            &mep_id,
+            SourcePatchReq {
+                offset_mm: Some([800_000.0, 0.0, 0.0]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let cw = drifted.coord_warning.as_deref().unwrap_or("");
+        assert!(
+            cw.contains("AR_model") && cw.contains("MEP_model") && (cw.contains("797") || cw.contains("800")),
+            "Expected coord_warning mentioning ~800 m drift, got {:?}",
+            drifted.coord_warning
+        );
+
+        // 7. Removing MEP source from project must NEVER delete MEP file on disk,
+        // and returning to single-source restores un-prefixed sync_keys!
+        let after_rm = remove_project_source(state.clone(), &opened.id, &mep_id)
+            .await
+            .unwrap();
+        assert_eq!(after_rm.sources.len(), 1);
+        assert!(mep_file.is_file(), "DELETE /sources/{mep_id} must NEVER delete files on disk!");
+        {
+            let map = state.projects.read().await;
+            let rt = &map[&opened.id];
+            let els = rt.scene_json.as_ref().unwrap()["elements"].as_array().unwrap();
+            assert!(
+                els.iter().any(|e| e["sync_key"] == "el/1"),
+                "Single-source project must keep un-prefixed sync_keys"
+            );
+            assert!(
+                !els.iter().any(|e| e["sync_key"].as_str().unwrap_or("").contains("::")),
+                "Single-source project must not prefix sync_keys"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn trust_gate_audits_sources_run_in_project_yaml() {
+        let dir = std::env::temp_dir().join(format!(
+            "bimmux_trust_src_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let bm = dir.join(".bimmux");
+        fs::create_dir_all(&bm).unwrap();
+        let m_file = dir.join("model.ir.json");
+        fs::write(
+            &m_file,
+            json!({"schema_version":"0.2","units":"mm","elements":[]}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            bm.join("project.yaml"),
+            "schema: bimmux.project/1\nname: TrustSrc\nactive: ar\nsources:\n  ar:\n    file: model.ir.json\n    run: [\"python\", \"gen_ar.py\"]\n",
+        )
+        .unwrap();
+
+        let state = AppState::new("t".to_string(), None);
+        let opened = open_project_tab(state.clone(), dir.to_string_lossy().into(), None, None, false)
+            .await
+            .unwrap();
+        assert!(opened.has_untrusted_scripts);
+        let map = state.projects.read().await;
+        let rt = &map[&opened.id];
+        assert!(
+            rt.untrusted_scripts.iter().any(|u| u.id == "source:ar" && !u.trusted),
+            "Expected source:ar in untrusted_scripts, got {:?}",
+            rt.untrusted_scripts
+        );
         drop(map);
         let _ = fs::remove_dir_all(&dir);
     }

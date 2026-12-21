@@ -169,6 +169,9 @@ bimmux pack-scene curr.ir.json --y-up -o scene.bpv1
 
 # Headless multi-project Cockpit LAN server (browser UI on tablet/team machine)
 bimmux-cockpit --headless --lan --port 7777
+
+# Scoped metrics on federated multi-source IR (avoids AR+KR slab doubling; supports `by: source` and `where.source`)
+bimmux metrics federated.ir.json --source-scope ar --json
 ```
 
 ---

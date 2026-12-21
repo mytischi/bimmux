@@ -32,6 +32,7 @@ interface Entry {
   /** Type and kind, as shown on the second line. */
   kind: string;
   level: string;
+  sourceLabel: string;
   nameLc: string;
   ids: string;
   typeLc: string;
@@ -47,7 +48,7 @@ function toEntry(el: SceneElement): Entry {
   const params = [el.parameters, el.type_parameters].flatMap((group) =>
     Object.entries(group || {}).map(([k, v]) => `${k} ${paramText(v)}`)
   );
-  const ids = [el.sync_key, el.revit?.unique_id, el.unique_id, el.ifc_guid]
+  const ids = [el.sync_key, el.raw_sync_key, el.revit?.unique_id, el.unique_id, el.ifc_guid]
     .filter(Boolean)
     .join("\n")
     .toLowerCase();
@@ -57,11 +58,13 @@ function toEntry(el: SceneElement): Entry {
     .toLowerCase();
   const displayKind =
     el.ifc_class && el.kind === "direct_shape" ? el.ifc_class : (el.kind || "").replace(/_/g, " ");
+  const sourceLabel = el.source_label || el.source_file || "";
   return {
     key: el.sync_key,
     name,
     kind: [el.type_name !== name ? el.type_name : "", displayKind].filter(Boolean).join(", "),
     level: el.level || "",
+    sourceLabel,
     nameLc: name.toLowerCase(),
     ids,
     typeLc,
@@ -69,6 +72,8 @@ function toEntry(el: SceneElement): Entry {
       name,
       ids,
       typeLc,
+      sourceLabel,
+      el.source_id,
       el.kind?.replace(/_/g, " "),
       el.ifc_class,
       el.category,
@@ -156,6 +161,18 @@ export const SearchBar = forwardRef<SearchBarHandle, Props>(function SearchBar(
 
   const close = useCallback(() => setOpen(false), []);
   useDismiss(open, rootRef, close);
+
+  const hasMultipleSources = useMemo(() => {
+    if (!elements) return false;
+    const seen = new Set<string>();
+    for (const el of elements) {
+      if (el.source_id) {
+        seen.add(el.source_id);
+        if (seen.size > 1) return true;
+      }
+    }
+    return false;
+  }, [elements]);
 
   const hasQuery = query.trim() !== "";
   const deferred = useDeferredValue(query);
@@ -276,6 +293,9 @@ export const SearchBar = forwardRef<SearchBarHandle, Props>(function SearchBar(
                       <span className="hit-name">
                         <Marked text={h.name} query={deferred} />
                       </span>
+                      {hasMultipleSources && h.sourceLabel ? (
+                        <span className="prop-badge source-badge">{h.sourceLabel}</span>
+                      ) : null}
                       {h.level ? <span className="hit-level">{h.level}</span> : null}
                     </div>
                     <div className="hit-meta">

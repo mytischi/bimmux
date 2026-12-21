@@ -4,9 +4,11 @@ import {
   Check,
   Copy,
   FileBox,
+  FilePlus2,
   FolderOpen,
   GitCompareArrows,
   Info,
+  Layers,
   Lock,
   MessageSquare,
   Minus,
@@ -51,6 +53,7 @@ import { PropertiesPanel } from "./components/PropertiesPanel";
 import { SettingsModal } from "./components/SettingsModal";
 import { TabStrip } from "./components/TabStrip";
 import { MetricsPanel } from "./components/MetricsPanel";
+import { ModelsPanel } from "./components/ModelsPanel";
 import { TicketsPanel } from "./components/TicketsPanel";
 import { ChecksPanel, RevitSyncPanel } from "./components/ChecksAndRevitPanel";
 import { ViewPanel } from "./components/ViewPanel";
@@ -155,7 +158,12 @@ export function App() {
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
   const [rightTab, setRightTab] = useState<RightTab>("metrics");
   const [panelOpen, setPanelOpen] = useState(true);
+  const [modelsOpen, setModelsOpen] = useState(false);
   const [panelWidth, setPanelWidth] = useState(PANEL_DEFAULT);
+  const [hiddenSources, setHiddenSources] = useState<Set<string>>(() => new Set());
+  const [ghostSources, setGhostSources] = useState<Set<string>>(() => new Set());
+  const [isolatedSourceId, setIsolatedSourceId] = useState<string | null>(null);
+  const autoOpenedModelsForRef = useRef<Set<string>>(new Set());
 
   const [revitTargets, setRevitTargets] = useState<RevitTargetItem[]>([]);
   const [lanInfo, setLanInfo] = useState<LanShareInfo>({
@@ -189,10 +197,11 @@ export function App() {
   useDismiss(menu !== null, menuRef, closeMenu);
   const toggleMenu = (m: Menu) => setMenu((cur) => (cur === m ? null : m));
 
-  const [openModalMode, setOpenModalMode] = useState<null | "path">(null);
+  const [openModalMode, setOpenModalMode] = useState<null | "path" | "add-sources">(null);
   const [manualPath, setManualPath] = useState("");
   const [manualErr, setManualErr] = useState("");
-  const [dragHover, setDragHover] = useState(false);
+  const [dragZone, setDragZone] = useState<null | "add" | "new" | "federated">(null);
+  const [dropError, setDropError] = useState<string | null>(null);
 
   const viewportRef = useRef<ViewportHostHandle | null>(null);
   const searchRef = useRef<SearchBarHandle | null>(null);
@@ -366,12 +375,15 @@ export function App() {
       .catch(() => {});
   }, [client, loadProjects]);
 
-  // Fetch active project detail on tab change
+  // Fetch active project detail on tab change and clear transient per-tab viewer source overrides
   useEffect(() => {
     hostFocusModeRef.current = null;
     setSelectedKeys([]);
     setActiveHighlightId(null);
     setIsolatedCount(0);
+    setHiddenSources(new Set());
+    setGhostSources(new Set());
+    setIsolatedSourceId(null);
     loadDetail(activeId);
   }, [activeId, loadDetail]);
 
@@ -483,6 +495,38 @@ export function App() {
     [client, loadProjects, autoWatch]
   );
 
+  // Open multiple model files as a single federated project tab
+  const openProjectPaths = useCallback(
+    async (paths: string[]) => {
+      if (!client || client.boot.readOnly) return;
+      const clean = paths.map((p) => p.trim()).filter(Boolean);
+      if (clean.length === 0) return;
+      const summary =
+        clean.length === 1
+          ? await client.openProject(clean[0], { watch: autoWatch })
+          : await client.openProjectMulti(clean, { watch: autoWatch });
+      await loadProjects();
+      setActiveId(summary.id);
+      if (clean.length > 1) setModelsOpen(true);
+    },
+    [client, loadProjects, autoWatch]
+  );
+
+  // Add one or more model files to the currently active project tab
+  const addSourcesToActiveProject = useCallback(
+    async (paths: string[]) => {
+      const pid = activeIdRef.current;
+      if (!client || client.boot.readOnly || !pid) return;
+      const clean = paths.map((p) => p.trim()).filter(Boolean);
+      if (clean.length === 0) return;
+      await client.addSources(pid, clean);
+      await loadProjects();
+      await loadDetail(pid);
+      setModelsOpen(true);
+    },
+    [client, loadProjects, loadDetail]
+  );
+
   const handleCloseProject = async (id: string) => {
     if (!client) return;
     if (id === activeId) {
@@ -506,23 +550,46 @@ export function App() {
     }
   };
 
-  // Tauri native OS file/folder drag-and-drop support
+  // Tauri native OS file/folder drag-and-drop support (all paths + 2-zone overlay)
   useEffect(() => {
     if (!boot?.isTauri || boot.readOnly) return;
     let unlisten: (() => void) | null = null;
+    const resolveZone = (pos?: { x: number; y: number }): "add" | "new" | "federated" => {
+      if (!activeIdRef.current) return "federated";
+      const dpr = window.devicePixelRatio || 1;
+      const yCss = pos ? pos.y / dpr : 999;
+      return yCss < 64 ? "new" : "add";
+    };
+    const isModelFilePath = (p: string) => /\.(ifc|bimc|skp|3dm|json)$/i.test(p.trim());
+
     import("@tauri-apps/api/window")
       .then(({ getCurrentWindow }) =>
         getCurrentWindow().onDragDropEvent((ev) => {
           if (ev.payload.type === "over" || ev.payload.type === "enter") {
-            setDragHover(true);
+            setDragZone(resolveZone(ev.payload.position));
           } else if (ev.payload.type === "leave") {
-            setDragHover(false);
+            setDragZone(null);
           } else if (ev.payload.type === "drop") {
-            setDragHover(false);
-            const first = ev.payload.paths?.[0];
-            if (first) {
-              openProjectPath(first).catch(() => {});
-            }
+            const zone = resolveZone(ev.payload.position);
+            setDragZone(null);
+            const dropped = (ev.payload.paths || []).filter(Boolean);
+            if (dropped.length === 0) return;
+            setDropError(null);
+            const runDrop = async () => {
+              if (zone === "add" && activeIdRef.current) {
+                // Single dropped folder opens as a project tab; model files append into active project.
+                if (dropped.length === 1 && !isModelFilePath(dropped[0])) {
+                  await openProjectPath(dropped[0]);
+                } else {
+                  await addSourcesToActiveProject(dropped);
+                }
+              } else {
+                await openProjectPaths(dropped);
+              }
+            };
+            runDrop().catch((err) => {
+              setDropError(t("drop.failed", { error: cleanPath(String(err)) }));
+            });
           }
         })
       )
@@ -534,17 +601,23 @@ export function App() {
     return () => {
       if (unlisten) unlisten();
     };
-  }, [boot, openProjectPath]);
+  }, [boot, openProjectPath, openProjectPaths, addSourcesToActiveProject, t]);
 
-  const handleOpenDialog = async (directory: boolean) => {
+  const handleOpenDialog = async (mode: "file" | "folder" | "add") => {
     if (!client || client.boot.readOnly) return;
+    const directory = mode === "folder";
     if (client.boot.isTauri) {
       try {
         const { open } = await import("@tauri-apps/plugin-dialog");
         const selected = await open({
           directory,
-          multiple: false,
-          title: directory ? t("open.dialogFolder") : t("open.dialogFile"),
+          multiple: !directory,
+          title:
+            mode === "folder"
+              ? t("open.dialogFolder")
+              : mode === "add"
+              ? t("open.dialogAddModels")
+              : t("open.dialogFile"),
           filters: directory
             ? undefined
             : [
@@ -554,16 +627,24 @@ export function App() {
                 },
               ],
         });
-        if (typeof selected === "string" && selected) {
-          await openProjectPath(selected);
+        const paths = Array.isArray(selected)
+          ? selected.filter((s): s is string => typeof s === "string" && Boolean(s))
+          : typeof selected === "string" && selected
+          ? [selected]
+          : [];
+        if (paths.length === 0) return;
+        if (mode === "add" && activeIdRef.current) {
+          await addSourcesToActiveProject(paths);
+        } else {
+          await openProjectPaths(paths);
         }
       } catch (err) {
         setManualErr(String(err));
-        setOpenModalMode("path");
+        setOpenModalMode(mode === "add" ? "add-sources" : "path");
       }
     } else {
       setManualErr("");
-      setOpenModalMode("path");
+      setOpenModalMode(mode === "add" ? "add-sources" : "path");
     }
   };
 
@@ -571,6 +652,15 @@ export function App() {
     () => projects.find((p) => p.id === activeId) || null,
     [projects, activeId]
   );
+
+  // Auto-expand Models dock the first time a project with >1 sources becomes active
+  useEffect(() => {
+    if (!activeProject) return;
+    if ((activeProject.sources?.length ?? 0) > 1 && !autoOpenedModelsForRef.current.has(activeProject.id)) {
+      autoOpenedModelsForRef.current.add(activeProject.id);
+      setModelsOpen(true);
+    }
+  }, [activeProject?.id, activeProject?.sources?.length]);
 
   // Detail belongs to exactly one project; never show the previous tab's numbers
   const activeDetail = detail && detail.summary.id === activeId ? detail : null;
@@ -755,15 +845,51 @@ export function App() {
     [client, activeProject, loadDetail, loadProjects, t]
   );
 
-  const handleOpenInFolder = useCallback(async () => {
-    if (!boot?.isTauri || !activeProject?.source_path) return;
+  const handleOpenInFolder = useCallback(async (targetPath?: string) => {
+    const p = targetPath || activeProject?.source_path;
+    if (!boot?.isTauri || !p) return;
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("open_in_folder", { path: activeProject.source_path });
+      await invoke("open_in_folder", { path: p });
     } catch {
       // ignore OS open errors
     }
   }, [boot?.isTauri, activeProject?.source_path]);
+
+  // Per-source instant GPU visibility / 12% ghost / isolate / fit controls (zero rebuild)
+  const handleToggleSourceVisibility = useCallback((sourceId: string) => {
+    setHiddenSources((prev) => {
+      const next = new Set(prev);
+      const willHide = !next.has(sourceId);
+      if (willHide) next.add(sourceId);
+      else next.delete(sourceId);
+      viewportRef.current?.setSourceVisibility(sourceId, !willHide);
+      return next;
+    });
+  }, []);
+
+  const handleToggleSourceGhost = useCallback((sourceId: string) => {
+    setGhostSources((prev) => {
+      const next = new Set(prev);
+      const willGhost = !next.has(sourceId);
+      if (willGhost) next.add(sourceId);
+      else next.delete(sourceId);
+      viewportRef.current?.setSourceGhost(sourceId, willGhost);
+      return next;
+    });
+  }, []);
+
+  const handleToggleSourceIsolate = useCallback((sourceId: string) => {
+    setIsolatedSourceId((prev) => {
+      const next = prev === sourceId ? null : sourceId;
+      viewportRef.current?.isolateSource(next);
+      return next;
+    });
+  }, []);
+
+  const handleFocusSource = useCallback((sourceId: string) => {
+    viewportRef.current?.focusSource(sourceId);
+  }, []);
 
   const handleRevitPull = useCallback(
     async (targetPid: number, expectedDoc: string): Promise<string | null> => {
@@ -982,6 +1108,12 @@ export function App() {
           run: () => openPropertiesTab(),
         },
         {
+          id: "toggle-models",
+          title: t("mod.toggle"),
+          keywords: "models federation sources layers",
+          run: () => setModelsOpen((v) => !v),
+        },
+        {
           id: "toggle-inspector",
           title: t("cmd.inspector"),
           keywords: "inspector panel sidebar",
@@ -1088,9 +1220,17 @@ export function App() {
     clashErrors + (activeProject?.has_untrusted_scripts ? 1 : 0);
 
   const submitManualPath = async () => {
-    if (!manualPath.trim()) return;
+    const rawLines = manualPath
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (rawLines.length === 0) return;
     try {
-      await openProjectPath(manualPath);
+      if (openModalMode === "add-sources" && activeIdRef.current) {
+        await addSourcesToActiveProject(rawLines);
+      } else {
+        await openProjectPaths(rawLines);
+      }
       setManualPath("");
       setOpenModalMode(null);
     } catch (err) {
@@ -1176,8 +1316,41 @@ export function App() {
   ];
   const activeTabInfo = tabs.find((tab) => tab.id === rightTab) || tabs[0];
 
+  const sourcesCount = activeProject?.sources?.length ?? 1;
+
   return (
-    <div className={`cockpit-root ${dragHover ? "drag-hover" : ""}`} data-drop-hint={t("drop.hint")}>
+    <div className="cockpit-root">
+      {dragZone ? (
+        activeProject ? (
+          <div className="drop-overlay-2zone" aria-hidden="true">
+            <div className={`drop-zone-top ${dragZone === "new" ? "active" : ""}`}>
+              <span>{t("drop.newZone")}</span>
+            </div>
+            <div className={`drop-zone-main ${dragZone === "add" ? "active" : ""}`}>
+              <span>{t("drop.addZone", { name: activeProject.name })}</span>
+            </div>
+          </div>
+        ) : (
+          <div className="drop-overlay-single" aria-hidden="true">
+            <span>{t("drop.federated")}</span>
+          </div>
+        )
+      ) : null}
+
+      {dropError ? (
+        <div className="drop-error-banner" role="alert">
+          <span>{dropError}</span>
+          <button
+            type="button"
+            className="icon-btn sm"
+            aria-label={t("common.close")}
+            onClick={() => setDropError(null)}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      ) : null}
+
       {/* Top header: projects on the left, utilities on the right */}
       <header className="topbar" data-tauri-drag-region>
         <div className="brand" data-tauri-drag-region title={`bimmux Cockpit v${boot.version}`}>
@@ -1208,12 +1381,31 @@ export function App() {
             </button>
             {menu === "open" ? (
               <div className="popover menu two-line left" role="menu">
+                {activeProject ? (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        closeMenu();
+                        handleOpenDialog("add");
+                      }}
+                    >
+                      <FilePlus2 size={15} />
+                      <span>
+                        <span>{t("open.addToProject", { name: activeProject.name })}</span>
+                        <span className="menu-hint">{t("open.addToProjectHint")}</span>
+                      </span>
+                    </button>
+                    <div className="menu-sep" role="separator" />
+                  </>
+                ) : null}
                 <button
                   type="button"
                   role="menuitem"
                   onClick={() => {
                     closeMenu();
-                    handleOpenDialog(false);
+                    handleOpenDialog("file");
                   }}
                 >
                   <FileBox size={15} />
@@ -1227,7 +1419,7 @@ export function App() {
                   role="menuitem"
                   onClick={() => {
                     closeMenu();
-                    handleOpenDialog(true);
+                    handleOpenDialog("folder");
                   }}
                 >
                   <FolderOpen size={15} />
@@ -1239,6 +1431,20 @@ export function App() {
               </div>
             ) : null}
           </div>
+        ) : null}
+
+        {activeProject ? (
+          <button
+            type="button"
+            className={`icon-btn models-toggle-btn ${modelsOpen ? "active" : ""}`}
+            aria-pressed={modelsOpen}
+            aria-label={t("mod.toggle")}
+            title={t("mod.toggle")}
+            onClick={() => setModelsOpen((v) => !v)}
+          >
+            <Layers size={15} />
+            {sourcesCount > 1 ? <span className="models-toggle-num num">{sourcesCount}</span> : null}
+          </button>
         ) : null}
 
         <div className="topbar-space" data-tauri-drag-region />
@@ -1366,8 +1572,62 @@ export function App() {
         </div>
       </header>
 
-      {/* Recessed shell: framed 3D stage and inspector */}
+      {/* Recessed shell: collapsible Models dock, framed 3D stage, and inspector */}
       <main className="workspace">
+        {activeProject && modelsOpen ? (
+          <ModelsPanel
+            project={activeProject}
+            hiddenSources={hiddenSources}
+            ghostSources={ghostSources}
+            isolatedSourceId={isolatedSourceId}
+            readOnly={boot.readOnly}
+            isTauri={boot.isTauri}
+            onClose={() => setModelsOpen(false)}
+            onToggleVisibility={handleToggleSourceVisibility}
+            onToggleGhost={handleToggleSourceGhost}
+            onToggleIsolate={handleToggleSourceIsolate}
+            onFocusSource={handleFocusSource}
+            onAddModels={() => handleOpenDialog("add")}
+            onRefreshSource={async (sid) => {
+              await client.refreshSource(activeProject.id, sid);
+              await loadProjects();
+              await loadDetail(activeProject.id);
+            }}
+            onPatchSource={async (sid, patch) => {
+              await client.patchSource(activeProject.id, sid, patch);
+              await loadProjects();
+              await loadDetail(activeProject.id);
+            }}
+            onReorderSources={async (ids) => {
+              await client.reorderSources(activeProject.id, ids);
+              await loadProjects();
+              await loadDetail(activeProject.id);
+            }}
+            onRemoveSource={async (sid) => {
+              await client.removeSource(activeProject.id, sid);
+              setHiddenSources((prev) => {
+                const next = new Set(prev);
+                next.delete(sid);
+                return next;
+              });
+              setGhostSources((prev) => {
+                const next = new Set(prev);
+                next.delete(sid);
+                return next;
+              });
+              setIsolatedSourceId((prev) => (prev === sid ? null : prev));
+              await loadProjects();
+              await loadDetail(activeProject.id);
+            }}
+            onRevealSource={(path) => handleOpenInFolder(path)}
+            onSaveConfig={async () => {
+              const res = await client.saveProjectConfig(activeProject.id);
+              await loadProjects();
+              return res.path;
+            }}
+          />
+        ) : null}
+
         <section className="frame stage">
           <ViewportHost
             ref={viewportRef}
@@ -1418,11 +1678,11 @@ export function App() {
                       <button
                         type="button"
                         className="btn solid lg"
-                        onClick={() => handleOpenDialog(false)}
+                        onClick={() => handleOpenDialog("file")}
                       >
                         {t("welcome.file")}
                       </button>
-                      <button type="button" className="btn lg" onClick={() => handleOpenDialog(true)}>
+                      <button type="button" className="btn lg" onClick={() => handleOpenDialog("folder")}>
                         {t("welcome.folder")}
                       </button>
                     </div>
@@ -1456,10 +1716,14 @@ export function App() {
               <div className="context">
                 <div className="context-text">
                   <div className="context-name" title={cleanPath(activeProject.source_path)}>
-                    {basename(activeProject.source_path)}
+                    {sourcesCount > 1 ? activeProject.name : basename(activeProject.source_path)}
                   </div>
                   <div className="context-meta" title={t("ctx.revision", { n: activeProject.revision })}>
-                    <span>{FORMAT_LABEL[activeProject.source_kind] || activeProject.source_kind}</span>
+                    <span>
+                      {sourcesCount > 1
+                        ? `${sourcesCount} ${t("mod.title").toLowerCase()}`
+                        : FORMAT_LABEL[activeProject.source_kind] || activeProject.source_kind}
+                    </span>
                     <span className="num">{tn("element", activeProject.elements_count)}</span>
                     {activeProject.git_branch ? <span>{activeProject.git_branch}</span> : null}
                     {compareLabel ? <span>{t("ctx.versus", { name: compareLabel })}</span> : null}
@@ -1472,7 +1736,7 @@ export function App() {
                       <button
                         type="button"
                         className="icon-btn"
-                        onClick={handleOpenInFolder}
+                        onClick={() => handleOpenInFolder()}
                         title={t("ctx.openFolder")}
                         aria-label={t("ctx.openFolder")}
                       >
@@ -1621,6 +1885,11 @@ export function App() {
                       await loadProjects();
                       await loadDetail(activeProject.id);
                     }}
+                    onChangeMetricsScope={async (sourceId) => {
+                      await client.setMetricsScope(activeProject.id, sourceId);
+                      await loadProjects();
+                      await loadDetail(activeProject.id);
+                    }}
                   />
                 </div>
 
@@ -1648,12 +1917,13 @@ export function App() {
                 <div className="tab-pane" hidden={rightTab !== "checks"}>
                   <ChecksPanel
                     project={activeProject}
+                    elements={sceneIndex?.id === activeProject.id ? sceneIndex.elements : null}
                     clashReport={activeDetail?.clash || null}
                     mapCheckReport={activeDetail?.map_check || null}
                     untrustedScripts={activeDetail?.untrusted_scripts || []}
                     readOnly={boot.readOnly}
-                    onRunClash={async () => {
-                      await client.runClash(activeProject.id);
+                    onRunClash={async (opts) => {
+                      await client.runClash(activeProject.id, opts);
                       await loadDetail(activeProject.id);
                       await loadProjects();
                     }}
@@ -1825,13 +2095,13 @@ export function App() {
       />
 
       {/* Path prompt for browser mode, where no native file dialog exists */}
-      {openModalMode === "path" ? (
+      {openModalMode !== null ? (
         <div className="modal-backdrop" onPointerDown={() => setOpenModalMode(null)}>
           <div
             className="modal-card"
             role="dialog"
             aria-modal="true"
-            aria-label={t("open.title")}
+            aria-label={openModalMode === "add-sources" ? t("mod.addModels") : t("open.title")}
             onPointerDown={(e) => e.stopPropagation()}
             onKeyDown={(e) => {
               if (e.key === "Escape") setOpenModalMode(null);
@@ -1839,7 +2109,7 @@ export function App() {
             }}
           >
             <div className="card-head">
-              <h2>{t("open.title")}</h2>
+              <h2>{openModalMode === "add-sources" ? t("mod.addModels") : t("open.title")}</h2>
               <button
                 type="button"
                 className="icon-btn sm"

@@ -546,6 +546,7 @@ pub fn capture_viewer_screenshot(
             title: scene_input.title.map(String::from),
             default_mode: scene_input.default_mode.map(String::from),
             include_meshes: true,
+            ..Default::default()
         },
     );
     let scene_json = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;

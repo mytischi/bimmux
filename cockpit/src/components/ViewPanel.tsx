@@ -16,6 +16,7 @@ const LENS_RULES: ReadonlyArray<LensRule> = [
   "type",
   "level",
   "material",
+  "source",
   "family_tier",
   "param",
   "param_missing",

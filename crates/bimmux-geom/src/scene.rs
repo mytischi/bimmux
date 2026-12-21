@@ -5,8 +5,9 @@
 //! parametric evaluation with `bpv1.rs` and canonical split hashes with `bimmux-ir`.
 
 use crate::bpv1::{
-    build_element_meshes, infer_color_and_opacity, orient_closed_shells_outward, ROLE_INSULATION,
-    ROLE_SOLID,
+    build_element_meshes, has_rigid_transform, infer_color_and_opacity,
+    orient_closed_shells_outward, prefix_sync_key, transform_point_mm, transform_raw_mesh_mm,
+    ROLE_INSULATION, ROLE_SOLID,
 };
 use crate::primitives::{
     axis_box, extract_curve_loop_xy, extruded_polygon_prism_with_holes, parse_curve_endpoints,
@@ -30,6 +31,13 @@ pub struct SceneOptions {
     pub default_mode: Option<String>,
     /// Include inline meter-normalized mesh arrays (`vertices` / `indices`) for WebGL2 / Canvas2D / offline HTML.
     pub include_meshes: bool,
+    pub origin_override_m: Option<[f64; 3]>,
+    pub offset_mm: [f64; 3],
+    pub rotation_deg: f64,
+    pub key_prefix: Option<String>,
+    pub source_id: Option<String>,
+    pub source_label: Option<String>,
+    pub source_discipline: Option<String>,
 }
 
 impl Default for SceneOptions {
@@ -38,6 +46,28 @@ impl Default for SceneOptions {
             title: None,
             default_mode: None,
             include_meshes: true,
+            origin_override_m: None,
+            offset_mm: [0.0, 0.0, 0.0],
+            rotation_deg: 0.0,
+            key_prefix: None,
+            source_id: None,
+            source_label: None,
+            source_discipline: None,
+        }
+    }
+}
+
+fn transform_pt_m_val(pt_val: &mut Value, offset_mm: [f64; 3], rotation_deg: f64) {
+    if let Some(arr) = pt_val.as_array_mut() {
+        if arr.len() >= 3 {
+            if let (Some(x), Some(y), Some(z)) =
+                (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64())
+            {
+                let p = transform_point_mm([x * 1000.0, y * 1000.0, z * 1000.0], offset_mm, rotation_deg);
+                arr[0] = json!(r4(p[0] * 0.001));
+                arr[1] = json!(r4(p[1] * 0.001));
+                arr[2] = json!(r4(p[2] * 0.001));
+            }
         }
     }
 }
@@ -157,7 +187,7 @@ pub fn compare_ir_scenes(curr_doc: &Value, prev_doc: &Value) -> Value {
     })
 }
 
-fn build_levels(doc: &Value, scale: f64) -> (HashMap<String, f64>, Vec<Value>) {
+fn build_levels(doc: &Value, scale: f64, z_offset_mm: f64, key_prefix: Option<&str>) -> (HashMap<String, f64>, Vec<Value>) {
     let mut level_z_mm: HashMap<String, f64> = HashMap::new();
     let mut levels: Vec<(f64, Value)> = Vec::new();
     if let Some(els) = doc.get("elements").and_then(Value::as_array) {
@@ -177,12 +207,14 @@ fn build_levels(doc: &Value, scale: f64) -> (HashMap<String, f64>, Vec<Value>) {
                 if let Some(sk) = el.get("sync_key").and_then(Value::as_str) {
                     level_z_mm.insert(sk.to_lowercase(), elev_mm);
                 }
+                let raw_sk = el.get("sync_key").and_then(Value::as_str).unwrap_or("");
+                let world_elev_mm = elev_mm + z_offset_mm;
                 levels.push((
-                    elev_mm,
+                    world_elev_mm,
                     json!({
                         "name": name,
-                        "elevation_m": r4(elev_mm * 0.001),
-                        "sync_key": el.get("sync_key").and_then(Value::as_str).unwrap_or(""),
+                        "elevation_m": r4(world_elev_mm * 0.001),
+                        "sync_key": if raw_sk.is_empty() { String::new() } else { prefix_sync_key(key_prefix, raw_sk) },
                     }),
                 ));
             }
@@ -403,8 +435,9 @@ fn compile_scene_element(
     hosted_openings: &HashMap<String, Vec<Vec<[f64; 2]>>>,
     v03_ctx: &IrV03Context,
     diff_status: &str,
-    include_meshes: bool,
+    opts: &SceneOptions,
 ) -> (Value, bool) {
+    let include_meshes = opts.include_meshes;
     let defs = geometry_defaults();
     let kind = el
         .get("kind")
@@ -465,7 +498,10 @@ fn compile_scene_element(
     match kind.as_str() {
         "level" => {
             if let Some(elev) = el.get("elevation").and_then(Value::as_f64) {
-                dimensions.insert("elevation_m".into(), json!(r4(elev * scale * 0.001)));
+                dimensions.insert(
+                    "elevation_m".into(),
+                    json!(r4((elev * scale + opts.offset_mm[2]) * 0.001)),
+                );
             }
         }
         "grid" => {
@@ -652,6 +688,48 @@ fn compile_scene_element(
         }
     }
 
+    if has_rigid_transform(opts.offset_mm, opts.rotation_deg) {
+        for (raw, _, _) in &mut parts {
+            transform_raw_mesh_mm(raw, opts.offset_mm, opts.rotation_deg);
+        }
+        for seg in &mut lines_m {
+            if let Some(arr) = seg.as_array_mut() {
+                for pt in arr {
+                    transform_pt_m_val(pt, opts.offset_mm, opts.rotation_deg);
+                }
+            }
+        }
+        for sym in &mut symbols_2d_world {
+            if let Some(pts) = sym.get_mut("points").and_then(Value::as_array_mut) {
+                for pt in pts {
+                    transform_pt_m_val(pt, opts.offset_mm, opts.rotation_deg);
+                }
+            }
+        }
+        let (sr, cr) = opts.rotation_deg.to_radians().sin_cos();
+        let has_rot = opts.rotation_deg.abs() > 1e-9;
+        for conn in &mut norm_conns {
+            if let Some(obj) = conn.as_object_mut() {
+                if let Some(p) = obj.get_mut("point_m") {
+                    transform_pt_m_val(p, opts.offset_mm, opts.rotation_deg);
+                }
+                if let Some(t) = obj.get_mut("tip_m") {
+                    transform_pt_m_val(t, opts.offset_mm, opts.rotation_deg);
+                }
+                if has_rot {
+                    if let Some(d) = obj.get_mut("direction").and_then(Value::as_array_mut) {
+                        if d.len() >= 3 {
+                            if let (Some(dx), Some(dy)) = (d[0].as_f64(), d[1].as_f64()) {
+                                d[0] = json!(r4(dx * cr - dy * sr));
+                                d[1] = json!(r4(dx * sr + dy * cr));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let (ann_status, ann_color, norm_anns) = extract_annotations_meta(el);
 
     let (bbox_dict, center, has_geom) =
@@ -664,11 +742,11 @@ fn compile_scene_element(
             (json!({ "min": bmin, "max": bmax }), c, true)
         } else {
             let z_ref = if kind == "level" {
-                r4(el.get("elevation").and_then(Value::as_f64).unwrap_or(0.0) * scale * 0.001)
+                r4((el.get("elevation").and_then(Value::as_f64).unwrap_or(0.0) * scale + opts.offset_mm[2]) * 0.001)
             } else {
-                r4(lvl_z_mm * 0.001)
+                r4((lvl_z_mm + opts.offset_mm[2]) * 0.001)
             };
-            let c = [0.0, 0.0, z_ref];
+            let c = [r4(opts.offset_mm[0] * 0.001), r4(opts.offset_mm[1] * 0.001), z_ref];
             (json!({ "min": c, "max": c }), c, false)
         };
 
@@ -705,10 +783,16 @@ fn compile_scene_element(
         .and_then(|i| i.get("class"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let host_sync_key = el
+    let raw_host_sync_key = el
         .get("host_sync_key")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let host_sync_key = if raw_host_sync_key.is_empty() {
+        String::new()
+    } else {
+        prefix_sync_key(opts.key_prefix.as_deref(), raw_host_sync_key)
+    };
+    let final_sync_key = prefix_sync_key(opts.key_prefix.as_deref(), &sync_key);
     let mut quantities = el
         .get("quantities")
         .and_then(Value::as_object)
@@ -722,48 +806,60 @@ fn compile_scene_element(
         }
     }
 
-    (
-        json!({
-            "sync_key": sync_key,
-            "unique_id": unique_id,
-            "ifc_guid": ifc_guid,
-            "ifc_class": ifc_class,
-            "kind": kind,
-            "discipline": discipline,
-            "name": el.get("name").and_then(Value::as_str).unwrap_or(""),
-            "level": lvl_name,
-            "top_level": el.get("top_level").and_then(Value::as_str).unwrap_or(""),
-            "family_name": el.get("family_name").and_then(Value::as_str).unwrap_or(""),
-            "type_name": type_name,
-            "system_type": el.get("system_type").and_then(Value::as_str).unwrap_or(""),
-            "material": material_name,
-            "category": family_category,
-            "hosting": hosting,
-            "host_sync_key": host_sync_key,
-            "family_tier": family_tier,
-            "resolve_meta": Value::Object(resolve_meta),
-            "layers": layers_meta,
-            "nested_children": nested_children,
-            "symbols_2d_world": symbols_2d_world,
-            "color_rgb": color_rgb,
-            "opacity": r4(opacity as f64),
-            "diff_status": diff_status,
-            "annotation_status": ann_status,
-            "annotation_color_rgb": ann_color,
-            "center_m": center,
-            "bbox_m": bbox_dict,
-            "dimensions": Value::Object(dimensions),
-            "quantities": Value::Object(quantities),
-            "extensions": el.get("extensions").cloned().unwrap_or_else(|| json!({})),
-            "connectors": norm_conns,
-            "parameters": el.get("parameters").cloned().unwrap_or_else(|| json!({})),
-            "type_parameters": Value::Object(merged_type_params),
-            "annotations": norm_anns,
-            "meshes": meshes,
-            "lines": lines_m,
-        }),
-        has_geom,
-    )
+    let mut out_val = json!({
+        "sync_key": final_sync_key,
+        "unique_id": unique_id,
+        "ifc_guid": ifc_guid,
+        "ifc_class": ifc_class,
+        "kind": kind,
+        "discipline": discipline,
+        "name": el.get("name").and_then(Value::as_str).unwrap_or(""),
+        "level": lvl_name,
+        "top_level": el.get("top_level").and_then(Value::as_str).unwrap_or(""),
+        "family_name": el.get("family_name").and_then(Value::as_str).unwrap_or(""),
+        "type_name": type_name,
+        "system_type": el.get("system_type").and_then(Value::as_str).unwrap_or(""),
+        "material": material_name,
+        "category": family_category,
+        "hosting": hosting,
+        "host_sync_key": host_sync_key,
+        "family_tier": family_tier,
+        "resolve_meta": Value::Object(resolve_meta),
+        "layers": layers_meta,
+        "nested_children": nested_children,
+        "symbols_2d_world": symbols_2d_world,
+        "color_rgb": color_rgb,
+        "opacity": r4(opacity as f64),
+        "diff_status": diff_status,
+        "annotation_status": ann_status,
+        "annotation_color_rgb": ann_color,
+        "center_m": center,
+        "bbox_m": bbox_dict,
+        "dimensions": Value::Object(dimensions),
+        "quantities": Value::Object(quantities),
+        "extensions": el.get("extensions").cloned().unwrap_or_else(|| json!({})),
+        "connectors": norm_conns,
+        "parameters": el.get("parameters").cloned().unwrap_or_else(|| json!({})),
+        "type_parameters": Value::Object(merged_type_params),
+        "annotations": norm_anns,
+        "meshes": meshes,
+        "lines": lines_m,
+    });
+    if let Some(obj) = out_val.as_object_mut() {
+        if opts.key_prefix.as_deref().is_some_and(|p| !p.is_empty()) {
+            obj.insert("raw_sync_key".into(), Value::String(sync_key));
+        }
+        if let Some(ref sid) = opts.source_id {
+            obj.insert("source_id".into(), Value::String(sid.clone()));
+        }
+        if let Some(ref slbl) = opts.source_label {
+            obj.insert("source_label".into(), Value::String(slbl.clone()));
+        }
+        if let Some(ref sdisc) = opts.source_discipline {
+            obj.insert("source_discipline".into(), Value::String(sdisc.clone()));
+        }
+    }
+    (out_val, has_geom)
 }
 
 fn normalize_clashes_from_report(
@@ -1156,7 +1252,12 @@ pub fn ir_to_viewer_scene(
         .to_lowercase();
     let scale = if units == "m" { 1000.0 } else { 1.0 };
 
-    let (mut level_z, levels_list) = build_levels(ir_doc, scale);
+    let (mut level_z, levels_list) = build_levels(
+        ir_doc,
+        scale,
+        opts.offset_mm[2],
+        opts.key_prefix.as_deref(),
+    );
     let mut prev_scale = scale;
     if let Some(prev) = compare_doc {
         let prev_u = prev
@@ -1165,7 +1266,12 @@ pub fn ir_to_viewer_scene(
             .unwrap_or("mm")
             .to_lowercase();
         prev_scale = if prev_u == "m" { 1000.0 } else { 1.0 };
-        let (prev_lvl, _) = build_levels(prev, prev_scale);
+        let (prev_lvl, _) = build_levels(
+            prev,
+            prev_scale,
+            opts.offset_mm[2],
+            opts.key_prefix.as_deref(),
+        );
         for (k, v) in prev_lvl {
             level_z.entry(k).or_insert(v);
         }
@@ -1213,7 +1319,7 @@ pub fn ir_to_viewer_scene(
                 &hosted_openings,
                 &v03_ctx,
                 st,
-                opts.include_meshes,
+                opts,
             );
             compiled_elements.push(cel);
             elem_has_geom.push(hg);
@@ -1234,7 +1340,7 @@ pub fn ir_to_viewer_scene(
                     &prev_openings,
                     &prev_v03,
                     "removed",
-                    opts.include_meshes,
+                    opts,
                 );
                 compiled_elements.push(cel);
                 elem_has_geom.push(hg);

@@ -141,6 +141,7 @@ pub fn run_project(args: &ProjectArgs, json_mode: bool) -> Result<u8, CliError> 
                     watch: vec![src_file],
                     run: run_argv,
                     format: None,
+                    ..Default::default()
                 },
             );
 

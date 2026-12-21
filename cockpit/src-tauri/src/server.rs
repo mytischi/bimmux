@@ -34,11 +34,29 @@ pub struct RouterCtx {
 
 #[derive(Debug, Deserialize)]
 struct OpenProjectReq {
-    path: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    paths: Option<Vec<String>>,
     name: Option<String>,
     preset: Option<String>,
     #[serde(default)]
     watch: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct AddSourcesReq {
+    paths: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReorderSourcesReq {
+    ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MetricsScopeReq {
+    source_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -87,6 +105,22 @@ pub fn build_router(ctx: RouterCtx) -> Router {
         .route("/projects/{id}/compare", post(api_set_compare))
         .route("/projects/{id}/scene", get(api_project_scene))
         .route("/projects/{id}/scene.bin", get(api_project_scene_bin))
+        .route("/projects/{id}/sources", post(api_add_sources))
+        .route("/projects/{id}/sources/reorder", post(api_reorder_sources))
+        .route(
+            "/projects/{id}/sources/{sid}",
+            patch(api_patch_source).delete(api_delete_source),
+        )
+        .route(
+            "/projects/{id}/sources/{sid}/refresh",
+            post(api_refresh_source),
+        )
+        .route(
+            "/projects/{id}/sources/{sid}/scene.bin",
+            get(api_source_scene_bin),
+        )
+        .route("/projects/{id}/save-config", post(api_save_config))
+        .route("/projects/{id}/metrics-scope", post(api_set_metrics_scope))
         .route("/projects/{id}/metrics", get(api_project_metrics))
         .route("/projects/{id}/dashboard", put(api_update_dashboard))
         .route("/projects/{id}/clash", post(api_run_clash))
@@ -271,7 +305,8 @@ async fn security_envelope_mw(
         }
     }
 
-    // 3. LAN Read-Only hard gate: block Revit writes, FS open/close, tab reorder, dashboard mutations, trust writes, LAN toggles, compare/refresh
+    // 3. LAN Read-Only hard gate: block Revit writes, FS open/close, tab reorder, dashboard mutations,
+    //    trust writes, LAN toggles, compare/refresh, ALL mutating /sources routes, /save-config, /metrics-scope.
     if ctx.mode == ServerAccessMode::LanReadOnly {
         let blocked = path.starts_with("/api/revit/")
             || path.starts_with("/api/trust/")
@@ -282,7 +317,10 @@ async fn security_envelope_mw(
             || (method == Method::PUT && path.ends_with("/dashboard"))
             || (method == Method::POST && path.ends_with("/watch"))
             || (method == Method::POST && path.ends_with("/compare"))
-            || (method == Method::POST && path.ends_with("/refresh"));
+            || (method == Method::POST && path.ends_with("/refresh"))
+            || (method == Method::POST && path.ends_with("/save-config"))
+            || (method == Method::POST && path.ends_with("/metrics-scope"))
+            || (method != Method::GET && path.contains("/sources"));
         if blocked {
             let mut resp = (
                 StatusCode::FORBIDDEN,
@@ -382,13 +420,170 @@ async fn api_open_project(
     State(ctx): State<RouterCtx>,
     Json(req): Json<OpenProjectReq>,
 ) -> impl IntoResponse {
-    match pipeline::open_project_tab(ctx.state.clone(), req.path, req.name, req.preset, req.watch)
+    let paths: Vec<String> = match req.paths {
+        Some(list) if !list.is_empty() => list,
+        _ => match req.path {
+            Some(p) if !p.trim().is_empty() => vec![p],
+            _ => Vec::new(),
+        },
+    };
+    let res = if paths.len() == 1 {
+        pipeline::open_project_tab(
+            ctx.state.clone(),
+            paths[0].clone(),
+            req.name,
+            req.preset,
+            req.watch,
+        )
         .await
-    {
+    } else {
+        pipeline::open_project_tab_multi(ctx.state.clone(), paths, req.name, req.preset, req.watch)
+            .await
+    };
+    match res {
         Ok(sum) => (StatusCode::OK, Json(json!({ "ok": true, "project": sum }))),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": { "code": "OPEN_FAILED", "message": e } })),
+        ),
+    }
+}
+
+async fn api_add_sources(
+    State(ctx): State<RouterCtx>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<AddSourcesReq>,
+) -> impl IntoResponse {
+    match pipeline::add_project_sources(ctx.state.clone(), &id, req.paths).await {
+        Ok(sum) => (StatusCode::OK, Json(json!({ "ok": true, "project": sum }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": { "code": "SOURCE_ADD_FAILED", "message": e } })),
+        ),
+    }
+}
+
+async fn api_delete_source(
+    State(ctx): State<RouterCtx>,
+    AxumPath((id, sid)): AxumPath<(String, String)>,
+) -> impl IntoResponse {
+    match pipeline::remove_project_source(ctx.state.clone(), &id, &sid).await {
+        Ok(sum) => (StatusCode::OK, Json(json!({ "ok": true, "project": sum }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": { "code": "SOURCE_REMOVE_FAILED", "message": e } })),
+        ),
+    }
+}
+
+async fn api_patch_source(
+    State(ctx): State<RouterCtx>,
+    AxumPath((id, sid)): AxumPath<(String, String)>,
+    Json(req): Json<pipeline::SourcePatchReq>,
+) -> impl IntoResponse {
+    match pipeline::patch_project_source(ctx.state.clone(), &id, &sid, req).await {
+        Ok(sum) => (StatusCode::OK, Json(json!({ "ok": true, "project": sum }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": { "code": "SOURCE_PATCH_FAILED", "message": e } })),
+        ),
+    }
+}
+
+async fn api_reorder_sources(
+    State(ctx): State<RouterCtx>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<ReorderSourcesReq>,
+) -> impl IntoResponse {
+    match pipeline::reorder_project_sources(ctx.state.clone(), &id, &req.ids).await {
+        Ok(sum) => (StatusCode::OK, Json(json!({ "ok": true, "project": sum }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": { "code": "SOURCE_REORDER_FAILED", "message": e } })),
+        ),
+    }
+}
+
+async fn api_refresh_source(
+    State(ctx): State<RouterCtx>,
+    AxumPath((id, sid)): AxumPath<(String, String)>,
+) -> impl IntoResponse {
+    match pipeline::refresh_project_source(ctx.state.clone(), &id, &sid).await {
+        Ok(sum) => (StatusCode::OK, Json(json!({ "ok": true, "project": sum }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": { "code": "SOURCE_REFRESH_FAILED", "message": e } })),
+        ),
+    }
+}
+
+async fn api_source_scene_bin(
+    State(ctx): State<RouterCtx>,
+    AxumPath((id, sid)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let map = ctx.state.projects.read().await;
+    let Some(rt) = map.get(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(src) = rt.sources.iter().find(|s| s.summary.id == sid) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let etag_raw = format!(
+        "{}:{:.3},{:.3},{:.3}:{:.4}:{}",
+        src.summary.geom_etag,
+        src.summary.offset_mm[0],
+        src.summary.offset_mm[1],
+        src.summary.offset_mm[2],
+        src.summary.rotation_deg,
+        src.bpv1_key_prefix.as_deref().unwrap_or("")
+    );
+    let etag_hash = crate::state::sha256_hex(etag_raw.as_bytes());
+    let etag_val = format!("\"{}\"", &etag_hash[..16]);
+    if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+        if inm == etag_val {
+            return StatusCode::NOT_MODIFIED.into_response();
+        }
+    }
+    let Some(ref bytes) = src.bpv1_bytes else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut resp = (StatusCode::OK, bytes.clone()).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    h.insert("x-bimmux-format", HeaderValue::from_static("BPV1"));
+    if let Ok(ev) = HeaderValue::from_str(&etag_val) {
+        h.insert(header::ETAG, ev);
+    }
+    resp
+}
+
+async fn api_save_config(
+    State(ctx): State<RouterCtx>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    match pipeline::save_project_config_yaml(ctx.state.clone(), &id).await {
+        Ok(sum) => (StatusCode::OK, Json(json!({ "ok": true, "project": sum }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": { "code": "SAVE_CONFIG_FAILED", "message": e } })),
+        ),
+    }
+}
+
+async fn api_set_metrics_scope(
+    State(ctx): State<RouterCtx>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<MetricsScopeReq>,
+) -> impl IntoResponse {
+    match pipeline::set_metrics_source_scope(ctx.state.clone(), &id, req.source_id).await {
+        Ok(sum) => (StatusCode::OK, Json(json!({ "ok": true, "project": sum }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": { "code": "METRICS_SCOPE_FAILED", "message": e } })),
         ),
     }
 }
@@ -521,7 +716,7 @@ async fn api_project_scene(
     let want_meshes = q
         .get("meshes")
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
-    let (scene_opt, ir_opt, compare_ir_opt, meta_etag) = {
+    let (scene_opt, rt_clone, compare_ir_opt, meta_etag) = {
         let map = ctx.state.projects.read().await;
         let Some(rt) = map.get(&id) else {
             return StatusCode::NOT_FOUND.into_response();
@@ -533,7 +728,7 @@ async fn api_project_scene(
         };
         (
             rt.scene_json.clone(),
-            rt.ir_doc.clone(),
+            (want_meshes == Some(true)).then(|| rt.clone()),
             cmp_ir,
             rt.summary.meta_etag.clone(),
         )
@@ -565,9 +760,9 @@ async fn api_project_scene(
                 })
             });
         if !has_any_mesh {
-            if let Some(ir_doc) = ir_opt {
+            if let Some(rt_full) = rt_clone {
                 if let Ok(Ok(full_scene)) = tokio::task::spawn_blocking(move || {
-                    pipeline::build_viewer_scene_json(&ir_doc, compare_ir_opt.as_ref(), true)
+                    pipeline::build_project_scene_with_meshes(&rt_full, compare_ir_opt.as_ref())
                 })
                 .await
                 {
@@ -650,8 +845,10 @@ async fn api_update_dashboard(
 async fn api_run_clash(
     State(ctx): State<RouterCtx>,
     AxumPath(id): AxumPath<String>,
+    body: Option<Json<pipeline::ClashRunOptions>>,
 ) -> impl IntoResponse {
-    match pipeline::run_project_clash(ctx.state.clone(), &id).await {
+    let opts = body.map(|Json(o)| o).unwrap_or_default();
+    match pipeline::run_project_clash(ctx.state.clone(), &id, opts).await {
         Ok(rep) => (StatusCode::OK, Json(json!({ "ok": true, "clash": rep }))),
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -1226,6 +1423,8 @@ mod tests {
         .unwrap();
         let rt = ProjectTabRuntime {
             summary,
+            sources: Vec::new(),
+            project_origin_m: [0.0, 0.0, 0.0],
             ir_doc: None,
             baseline_ir_doc: None,
             scene_json: None,
@@ -1373,6 +1572,13 @@ mod tests {
             ("POST", "/api/trust/approve"),
             ("POST", "/api/projects/p1/compare"),
             ("DELETE", "/api/projects/p1"),
+            ("POST", "/api/projects/p1/sources"),
+            ("PATCH", "/api/projects/p1/sources/ar"),
+            ("DELETE", "/api/projects/p1/sources/ar"),
+            ("POST", "/api/projects/p1/sources/reorder"),
+            ("POST", "/api/projects/p1/sources/ar/refresh"),
+            ("POST", "/api/projects/p1/save-config"),
+            ("POST", "/api/projects/p1/metrics-scope"),
         ] {
             let (st_b, body_b) = raw_http(
                 port,

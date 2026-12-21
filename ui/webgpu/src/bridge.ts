@@ -5,8 +5,13 @@
  * cleanly across the package boundary without copying upstream source files.
  */
 
-import { Renderer, type RenderOptions, type ClipBox, type SectionPlane } from '@ifc-lite/renderer/core';
+import { Renderer, FederationRegistry, type RenderOptions, type ClipBox, type SectionPlane } from '@ifc-lite/renderer/core';
 import type { MeshData } from '@ifc-lite/geometry';
+
+export interface SourceBpvInput {
+  sourceId: string;
+  bpvBuffer: ArrayBuffer;
+}
 
 export interface HostVisualResult {
   rgb: [number, number, number];
@@ -44,6 +49,9 @@ export interface HostHooks {
     measureMode?: boolean;
     isolated?: boolean;
     isolatedKeys?: Set<string> | null;
+    hiddenSources?: Set<string>;
+    ghostSources?: Set<string>;
+    isolatedSourceId?: string | null;
     hostHighlightKeys?: Set<string> | null;
     hostHighlightColor?: [number, number, number, number] | null;
     hostGhostRest?: boolean;
@@ -104,6 +112,10 @@ export interface HostHooks {
 interface BpvEntityMeta {
   express_id: number;
   sync_key: string;
+  raw_sync_key?: string;
+  source_id?: string;
+  source_label?: string;
+  source_discipline?: string;
   kind: string;
   discipline: string;
   level: string;
@@ -281,11 +293,17 @@ export class BimmuxWebGPUViewer {
     size: [10, 10, 3],
   };
 
+  private federation = new FederationRegistry();
   private sceneElementsByKey = new Map<string, Record<string, unknown>>();
   private syncKeyToId = new Map<string, number>();
   private idToSyncKey = new Map<number, string>();
+  private idToSourceId = new Map<number, string>();
+  private sourceIdToIds = new Map<string, Set<number>>();
   private idToEntityBBoxZ = new Map<number, { min: [number, number, number]; max: [number, number, number] }>();
 
+  private hiddenSources = new Set<string>();
+  private ghostSources = new Set<string>();
+  private isolatedSourceId: string | null = null;
   private hiddenIds = new Set<number>();
   private isolatedIds: Set<number> | null = null;
   private selectedId: number | null = null;
@@ -775,25 +793,22 @@ export class BimmuxWebGPUViewer {
     scenePayload: Record<string, unknown>,
     opts: { preserveCamera?: boolean } = {}
   ): void {
-    const parsed = parseBpv1ToMeshData(buf);
-    this.uploadParsedScene(parsed, scenePayload, opts);
+    this.loadFederatedBuffers([{ sourceId: 'default', bpvBuffer: buf }], scenePayload, opts);
   }
 
-  private uploadParsedScene(
-    parsed: ParsedBpv1,
+  loadFederatedBuffers(
+    sources: SourceBpvInput[],
     scenePayload: Record<string, unknown>,
-    opts: { preserveCamera?: boolean }
+    opts: { preserveCamera?: boolean } = {}
   ): void {
-    this.originM = parsed.originM;
-    const minZ = parsed.bboxMinM;
-    const maxZ = parsed.bboxMaxM;
-    this.lastBBoxZ = {
-      min: minZ,
-      max: maxZ,
-      center: [(minZ[0] + maxZ[0]) * 0.5, (minZ[1] + maxZ[1]) * 0.5, (minZ[2] + maxZ[2]) * 0.5],
-      size: [maxZ[0] - minZ[0], maxZ[1] - minZ[1], maxZ[2] - minZ[2]],
-    };
+    const parsedSources: Array<{ sourceId: string; parsed: ParsedBpv1 }> = [];
+    for (const s of sources) {
+      if (!s || !s.bpvBuffer || s.bpvBuffer.byteLength < 104) continue;
+      parsedSources.push({ sourceId: s.sourceId || 'default', parsed: parseBpv1ToMeshData(s.bpvBuffer) });
+    }
+    if (parsedSources.length === 0) return;
 
+    this.federation.clear();
     this.sceneElementsByKey.clear();
     const payloadElements = (scenePayload.elements as Array<Record<string, unknown>>) || [];
     for (const el of payloadElements) {
@@ -804,22 +819,112 @@ export class BimmuxWebGPUViewer {
 
     this.syncKeyToId.clear();
     this.idToSyncKey.clear();
+    this.idToSourceId.clear();
+    this.sourceIdToIds.clear();
     this.idToEntityBBoxZ.clear();
-    for (const ent of parsed.meta.entities || []) {
-      this.syncKeyToId.set(ent.sync_key, ent.express_id);
-      this.idToSyncKey.set(ent.express_id, ent.sync_key);
-      this.idToEntityBBoxZ.set(ent.express_id, ent.bbox_m);
-      if (!this.sceneElementsByKey.has(ent.sync_key)) {
-        this.sceneElementsByKey.set(ent.sync_key, ent as unknown as Record<string, unknown>);
+
+    // Shared f64 origin across all federated sources (first loaded source defines base frame).
+    const baseOrigin = parsedSources[0].parsed.originM;
+    this.originM = [baseOrigin[0], baseOrigin[1], baseOrigin[2]];
+
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    let totalMeshes = 0;
+
+    for (const { parsed } of parsedSources) {
+      totalMeshes += parsed.meshes.length;
+      const bMin = parsed.bboxMinM;
+      const bMax = parsed.bboxMaxM;
+      const hasExtent =
+        bMax[0] > bMin[0] || bMax[1] > bMin[1] || bMax[2] > bMin[2] ||
+        (parsed.meta.entities && parsed.meta.entities.length > 0);
+      if (hasExtent && bMin.every(Number.isFinite) && bMax.every(Number.isFinite)) {
+        minX = Math.min(minX, bMin[0]);
+        minY = Math.min(minY, bMin[1]);
+        minZ = Math.min(minZ, bMin[2]);
+        maxX = Math.max(maxX, bMax[0]);
+        maxY = Math.max(maxY, bMax[1]);
+        maxZ = Math.max(maxZ, bMax[2]);
+      }
+    }
+    if (!Number.isFinite(minX)) {
+      minX = 0; minY = 0; minZ = 0;
+      maxX = 10; maxY = 10; maxZ = 3;
+    }
+    this.lastBBoxZ = {
+      min: [minX, minY, minZ],
+      max: [maxX, maxY, maxZ],
+      center: [(minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5],
+      size: [maxX - minX, maxY - minY, maxZ - minZ],
+    };
+
+    const allMeshes: MeshData[] = new Array(totalMeshes);
+    const allSleeves = new Uint8Array(totalMeshes);
+    let cursor = 0;
+
+    for (const { sourceId, parsed } of parsedSources) {
+      let maxLocalId = 0;
+      for (const ent of parsed.meta.entities || []) {
+        if (ent.express_id > maxLocalId) maxLocalId = ent.express_id;
+      }
+      for (const m of parsed.meshes) {
+        if (m.expressId > maxLocalId) maxLocalId = m.expressId;
+      }
+      this.federation.registerModel(sourceId, Math.max(1, maxLocalId));
+      const idSet = new Set<number>();
+      this.sourceIdToIds.set(sourceId, idSet);
+
+      // Guard: if a source BPV1 carries a different originM, align vertices to shared baseOrigin in Y-up.
+      const dOx = parsed.originM[0] - baseOrigin[0];
+      const dOy = parsed.originM[2] - baseOrigin[2];
+      const dOz = -(parsed.originM[1] - baseOrigin[1]);
+      const needsOriginShift = Math.hypot(dOx, dOy, dOz) > 1e-6;
+
+      for (const ent of parsed.meta.entities || []) {
+        const globalId = this.federation.toGlobalId(sourceId, ent.express_id);
+        this.syncKeyToId.set(ent.sync_key, globalId);
+        this.idToSyncKey.set(globalId, ent.sync_key);
+        this.idToSourceId.set(globalId, sourceId);
+        idSet.add(globalId);
+        this.idToEntityBBoxZ.set(globalId, ent.bbox_m);
+        if (!this.sceneElementsByKey.has(ent.sync_key)) {
+          this.sceneElementsByKey.set(ent.sync_key, {
+            ...(ent as unknown as Record<string, unknown>),
+            source_id: ent.source_id || sourceId,
+          });
+        }
+      }
+
+      for (let i = 0; i < parsed.meshes.length; i++) {
+        const m = parsed.meshes[i];
+        const globalId = this.federation.toGlobalId(sourceId, m.expressId);
+        idSet.add(globalId);
+        this.idToSourceId.set(globalId, sourceId);
+        let positions = m.positions;
+        if (needsOriginShift) {
+          positions = new Float32Array(m.positions.length);
+          for (let j = 0; j < m.positions.length; j += 3) {
+            positions[j] = m.positions[j] + dOx;
+            positions[j + 1] = m.positions[j + 1] + dOy;
+            positions[j + 2] = m.positions[j + 2] + dOz;
+          }
+        }
+        // The renderer draws both sides but lights by vertex normal, so an inside-out solid comes out dark
+        if (this.hooks.orientMeshOutward) {
+          this.hooks.orientMeshOutward(positions, m.indices, m.normals);
+        }
+        allMeshes[cursor] = {
+          ...m,
+          expressId: globalId,
+          positions,
+        };
+        allSleeves[cursor] = parsed.sleeves[i];
+        cursor++;
       }
     }
 
-    // The renderer draws both sides but lights by vertex normal, so an inside-out solid comes out dark
-    if (this.hooks.orientMeshOutward) {
-      for (const m of parsed.meshes) this.hooks.orientMeshOutward(m.positions, m.indices, m.normals);
-    }
-    this.source = { meshes: parsed.meshes, sleeves: parsed.sleeves };
-    this.loadedMeshCount = parsed.meshes.length;
+    this.source = { meshes: allMeshes, sleeves: allSleeves };
+    this.loadedMeshCount = allMeshes.length;
     this.uploadMeshes();
 
     this.refreshVisibility();
@@ -841,6 +946,74 @@ export class BimmuxWebGPUViewer {
 
     this.dirty = true;
     this.renderNow();
+  }
+
+  /** Instant GPU-level visibility toggle for an entire source model (no geometry rebuild). */
+  setSourceVisibility(sourceId: string, visible: boolean): void {
+    if (visible) {
+      this.hiddenSources.delete(sourceId);
+    } else {
+      this.hiddenSources.add(sourceId);
+    }
+    this.refreshVisibility();
+    this.refreshStyles();
+  }
+
+  /** Instant GPU-level 12% monochrome context ghosting for an entire source model (no rebuild). */
+  setSourceGhost(sourceId: string, ghost: boolean): void {
+    if (ghost) {
+      this.ghostSources.add(sourceId);
+    } else {
+      this.ghostSources.delete(sourceId);
+    }
+    this.refreshStyles();
+  }
+
+  /** Instant GPU-level isolation for one source model (null clears source isolation). */
+  isolateSource(sourceId: string | null): void {
+    this.isolatedSourceId = sourceId || null;
+    this.refreshVisibility();
+    this.refreshStyles();
+  }
+
+  /** Frame camera to all entities belonging to a specific source model. */
+  focusSource(sourceId: string): void {
+    const ids = this.sourceIdToIds.get(sourceId);
+    if (!ids || ids.size === 0) return;
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    let found = 0;
+    for (const id of ids) {
+      const bb = this.idToEntityBBoxZ.get(id);
+      if (!bb) continue;
+      const a = zUpToYUpVec(bb.min, this.originM);
+      const b = zUpToYUpVec(bb.max, this.originM);
+      minX = Math.min(minX, a.x, b.x);
+      minY = Math.min(minY, a.y, b.y);
+      minZ = Math.min(minZ, a.z, b.z);
+      maxX = Math.max(maxX, a.x, b.x);
+      maxY = Math.max(maxY, a.y, b.y);
+      maxZ = Math.max(maxZ, a.z, b.z);
+      found++;
+    }
+    if (found === 0) return;
+    void this.renderer.getCamera().frameBounds(
+      { x: minX, y: minY, z: minZ },
+      { x: maxX, y: maxY, z: maxZ },
+      340,
+      1.25
+    );
+    this.dirty = true;
+  }
+
+  resetSourceOverrides(): void {
+    this.hiddenSources.clear();
+    this.ghostSources.clear();
+    this.isolatedSourceId = null;
+  }
+
+  getSourceForGlobalId(globalId: number): string | null {
+    return this.federation.getModelForGlobalId(globalId) ?? this.idToSourceId.get(globalId) ?? null;
   }
 
   /** 'color', or the clay palette of the current theme. */
@@ -919,9 +1092,24 @@ export class BimmuxWebGPUViewer {
       this.isolatedIds = null;
     }
 
+    const activeHiddenSources = new Set<string>(this.hiddenSources);
+    if (st.hiddenSources) {
+      for (const sid of st.hiddenSources) activeHiddenSources.add(sid);
+    }
+    const activeIsoSource = this.isolatedSourceId ?? st.isolatedSourceId ?? null;
+
     const hidden = new Set<number>();
     for (const [sk, id] of this.syncKeyToId.entries()) {
       if (this.isolatedIds !== null && !this.isolatedIds.has(id)) {
+        continue;
+      }
+      const sid = this.idToSourceId.get(id);
+      if (sid && activeHiddenSources.has(sid)) {
+        hidden.add(id);
+        continue;
+      }
+      if (activeIsoSource && sid && sid !== activeIsoSource) {
+        hidden.add(id);
         continue;
       }
       const el = this.sceneElementsByKey.get(sk);
@@ -962,6 +1150,16 @@ export class BimmuxWebGPUViewer {
       this.selectedIds = undefined;
     }
 
+    const activeGhostSources = new Set<string>(this.ghostSources);
+    if (st.ghostSources) {
+      for (const sid of st.ghostSources) activeGhostSources.add(sid);
+    }
+    const isIdGhostedSource = (id: number): boolean => {
+      if (activeGhostSources.size === 0) return false;
+      const sid = this.idToSourceId.get(id);
+      return Boolean(sid && activeGhostSources.has(sid));
+    };
+
     const overrides = new Map<number, [number, number, number, number]>();
     let ghostExcept: Set<number> | null = null;
     let emphasize = false;
@@ -983,7 +1181,7 @@ export class BimmuxWebGPUViewer {
       emphasize = true;
       for (const [sk, rgba] of st.hostColorOverrides.entries()) {
         const id = this.syncKeyToId.get(sk);
-        if (id !== undefined) {
+        if (id !== undefined && !isIdGhostedSource(id)) {
           overrides.set(id, rgba);
         }
       }
@@ -1008,6 +1206,7 @@ export class BimmuxWebGPUViewer {
       const focusing = st.mode === 'lens' && st.lensFocus != null;
       if (focusing) ghostExcept = new Set<number>();
       for (const [sk, id] of this.syncKeyToId.entries()) {
+        if (isIdGhostedSource(id)) continue; // ghosted source stays in native 12% monochrome ghost pass
         const el = this.sceneElementsByKey.get(sk);
         if (!el) continue;
         const vis = this.hooks.resolveElementVisual(el, 'solid');
@@ -1022,6 +1221,24 @@ export class BimmuxWebGPUViewer {
       }
     }
 
+    // Per-source monochrome 12% context ghosting (instant GPU pass via ghostExceptIds, zero rebuild).
+    if (activeGhostSources.size > 0) {
+      if (ghostExcept) {
+        for (const id of Array.from(ghostExcept)) {
+          if (isIdGhostedSource(id) && !overrides.has(id)) {
+            ghostExcept.delete(id);
+          }
+        }
+      } else {
+        ghostExcept = new Set<number>();
+        for (const id of this.idToSyncKey.keys()) {
+          if (!isIdGhostedSource(id)) {
+            ghostExcept.add(id);
+          }
+        }
+      }
+    }
+
     if (st.xray && !ghostExcept) {
       ghostExcept = new Set<number>();
       if (this.selectedId !== null) ghostExcept.add(this.selectedId);
@@ -1029,7 +1246,7 @@ export class BimmuxWebGPUViewer {
     }
 
     this.ghostExceptIds = ghostExcept;
-    this.ghostAlpha = pair || st.lensFocus != null ? 0.10 : 0.22;
+    this.ghostAlpha = pair || st.lensFocus != null ? 0.10 : activeGhostSources.size > 0 ? 0.12 : 0.22;
     this.emphasizeOverrides = emphasize;
 
     if (device && pipeline) {
@@ -1491,8 +1708,12 @@ export class BimmuxWebGPUViewer {
 
   async setScene(
     scenePayload: Record<string, unknown>,
-    opts: { preserveCamera?: boolean; binApiUrl?: string; bpvBuffer?: ArrayBuffer } = {}
+    opts: { preserveCamera?: boolean; binApiUrl?: string; bpvBuffer?: ArrayBuffer; bpvBuffers?: SourceBpvInput[] } = {}
   ): Promise<void> {
+    if (opts.bpvBuffers && opts.bpvBuffers.length > 0) {
+      this.loadFederatedBuffers(opts.bpvBuffers, scenePayload, { preserveCamera: opts.preserveCamera });
+      return;
+    }
     if (opts.bpvBuffer && opts.bpvBuffer.byteLength > 0) {
       this.loadFromBinaryBuffer(opts.bpvBuffer, scenePayload, { preserveCamera: opts.preserveCamera });
       return;

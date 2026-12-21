@@ -570,7 +570,11 @@ export function PropertiesPanel({
             </div>
             <div className="prop-sub">
               <span>{subtitleParts.join(" / ") || el.sync_key}</span>
-              {el.source_file ? <span className="prop-badge">{el.source_file}</span> : null}
+              {(project.sources?.length ?? 0) > 1 && (el.source_label || el.source_file) ? (
+                <span className="prop-badge source-badge">{el.source_label || el.source_file}</span>
+              ) : el.source_file ? (
+                <span className="prop-badge">{el.source_file}</span>
+              ) : null}
               {el.family_tier ? <span className="prop-badge mono">{el.family_tier}</span> : null}
             </div>
           </div>

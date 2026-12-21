@@ -1814,6 +1814,12 @@ const STATE = {
   selectedClashPair: null,
   search: "",
   hiddenKeys: new Set(),
+  hiddenSources: new Set(),
+  ghostSources: new Set(),
+  isolatedSourceId: null,
+  primarySourceId: "",
+  rawKeyToComposite: new Map(),
+  lastBpvBuffers: null,
   isolatedKeys: null,
   hostHighlightKeys: null,
   hostHighlightColor: null,
@@ -1899,10 +1905,12 @@ const VIEWER_I18N = {
     "tree.mode.type": "Type",
     "tree.mode.material": "Materials",
     "tree.mode.discipline": "Discipline",
+    "tree.mode.source": "Model",
     "tree.mode.diff": "Changes",
     "tree.noType": "No type",
     "tree.noMaterial": "No material",
     "tree.noStorey": "No storey",
+    "tree.noSource": "Default model",
     "disc.arch": "Architecture",
     "disc.struct": "Structure",
     "disc.mep": "MEP",
@@ -2011,10 +2019,12 @@ const VIEWER_I18N = {
     "tree.mode.type": "Типы",
     "tree.mode.material": "Материалы",
     "tree.mode.discipline": "Разделы",
+    "tree.mode.source": "Модель",
     "tree.mode.diff": "Изменения",
     "tree.noType": "Без типа",
     "tree.noMaterial": "Без материала",
     "tree.noStorey": "Без этажа",
+    "tree.noSource": "Основная модель",
     "disc.arch": "Архитектура",
     "disc.struct": "Конструкции",
     "disc.mep": "Инженерия",
@@ -2376,6 +2386,28 @@ function getEffectiveClashSummary() {
   return { checked: false, total: 0, errors: 0, warnings: 0, excluded_joints: 0, elapsed_ms: null, engine: "" };
 }
 
+function resolveElementKey(rawKey) {
+  if (!rawKey || typeof rawKey !== "string") return "";
+  if (STATE.elMap.has(rawKey)) return rawKey;
+  if (STATE.primarySourceId) {
+    const prefixed = `${STATE.primarySourceId}::${rawKey}`;
+    if (STATE.elMap.has(prefixed)) return prefixed;
+  }
+  const fallback = STATE.rawKeyToComposite.get(rawKey);
+  if (fallback && STATE.elMap.has(fallback)) return fallback;
+  return rawKey;
+}
+
+function resolveElementKeys(keys) {
+  if (!Array.isArray(keys)) return [];
+  const out = [];
+  for (const k of keys) {
+    if (typeof k !== "string" || !k) continue;
+    out.push(resolveElementKey(k));
+  }
+  return out;
+}
+
 function getValidSelectedKeys() {
   if (STATE.selectedKeys && STATE.selectedKeys.size > 0) {
     return Array.from(STATE.selectedKeys).filter((k) => STATE.elMap.has(k));
@@ -2448,7 +2480,7 @@ function clayFinish(el, role, meshPart, opacity) {
 
 function matchesSearch(el) {
   if (!STATE.search) return true;
-  return [el.sync_key, el.ifc_guid, el.ifc_class, el.name, el.type_name, el.family_name, el.system_type, el.kind, el.level, el.material]
+  return [el.sync_key, el.raw_sync_key, el.source_label, el.source_id, el.ifc_guid, el.ifc_class, el.name, el.type_name, el.family_name, el.system_type, el.kind, el.level, el.material]
     .some((v) => v && String(v).toLowerCase().includes(STATE.search));
 }
 
@@ -2556,6 +2588,13 @@ function resolveElementVisual(el, role = "solid", meshPart = null) {
 
   const isPairMember = pair && (el.sync_key === pair[0] || el.sync_key === pair[1]);
   const isSelectedMember = STATE.selectedKeys.has(el.sync_key);
+  const isHostHighlighted = Boolean(
+    (STATE.hostHighlightKeys && STATE.hostHighlightKeys.has(el.sync_key)) ||
+    (STATE.hostColorOverrides && STATE.hostColorOverrides.has(el.sync_key))
+  );
+  if (el.source_id && STATE.ghostSources.has(el.source_id) && !isPairMember && !isSelectedMember && !isHostHighlighted) {
+    return { rgb: [128, 128, 128], opacity: 0.12, emissive: null, clay: false };
+  }
   if (STATE.xray && !isSelectedMember && !isPairMember) {
     opacity = Math.min(opacity, 0.24);
   }
@@ -2565,6 +2604,12 @@ function resolveElementVisual(el, role = "solid", meshPart = null) {
 
 function isElementVisible(el) {
   if (STATE.hiddenKeys.has(el.sync_key)) {
+    return false;
+  }
+  if (el.source_id && STATE.hiddenSources.has(el.source_id)) {
+    return false;
+  }
+  if (STATE.isolatedSourceId && el.source_id && el.source_id !== STATE.isolatedSourceId) {
     return false;
   }
   const isoKeys = getActiveIsolatedKeys();
@@ -3586,7 +3631,7 @@ class ThreeWebGLViewer {
     this._disposeBeacons();
   }
 
-  async setScene(payload, { preserveCamera = false, binApiUrl = null, bpvBuffer = null } = {}) {
+  async setScene(payload, { preserveCamera = false, binApiUrl = null, bpvBuffer = null, bpvBuffers = null } = {}) {
     const THREE = this.THREE;
     this._disposeScene();
     this.lastBBox = payload.bbox_m || this.lastBBox;
@@ -3596,25 +3641,32 @@ class ThreeWebGLViewer {
     const activeClip = STATE.clip.enabled ? this.clipPlanes : [];
 
     // When Cockpit sends metadata-only scene JSON (meshes: []) alongside BPV1 binary geometry,
-    // decode the BPV1 buffer once via canonical `window.BimmuxBpv1.parseBpv1ToMeshData`.
+    // decode each BPV1 buffer via canonical `window.BimmuxBpv1.parseBpv1ToMeshData`.
     const elements = payload.elements || [];
     const hasInlineMeshes = elements.some((e) => Array.isArray(e.meshes) && e.meshes.length > 0);
     let bpvByKey = null;
-    let bpvOrigin = [0, 0, 0];
-    let bpvYUp = false;
 
     if (!hasInlineMeshes) {
-      let buf = bpvBuffer && bpvBuffer.byteLength > 0 ? bpvBuffer : null;
-      if (!buf && binApiUrl) {
+      const inputs = [];
+      if (Array.isArray(bpvBuffers) && bpvBuffers.length > 0) {
+        for (const item of bpvBuffers) {
+          if (item && item.bpvBuffer && item.bpvBuffer.byteLength > 0) {
+            inputs.push(item.bpvBuffer);
+          }
+        }
+      } else if (bpvBuffer && bpvBuffer.byteLength > 0) {
+        inputs.push(bpvBuffer);
+      } else if (binApiUrl) {
         try {
           const sep = binApiUrl.includes("?") ? "&" : "?";
           const resp = await fetch(`${binApiUrl}${sep}yup=1`, { cache: "no-store" });
-          if (resp.ok) buf = await resp.arrayBuffer();
+          if (resp.ok) inputs.push(await resp.arrayBuffer());
         } catch (e) {
           console.warn("WebGL2 BPV1 fetch failed:", e);
         }
       }
-      if (buf && buf.byteLength > 0) {
+
+      if (inputs.length > 0) {
         if ((!window.BimmuxBpv1 || typeof window.BimmuxBpv1.parseBpv1ToMeshData !== "function") && BOOT.webgpuAssetUrl) {
           try {
             await import(BOOT.webgpuAssetUrl);
@@ -3623,26 +3675,28 @@ class ThreeWebGLViewer {
           }
         }
         if (window.BimmuxBpv1 && typeof window.BimmuxBpv1.parseBpv1ToMeshData === "function") {
-          const parsed = window.BimmuxBpv1.parseBpv1ToMeshData(buf);
-          bpvOrigin = parsed.originM || [0, 0, 0];
-          bpvYUp = Boolean(parsed.yUp);
-          const idToKey = new Map();
-          for (const ent of (parsed.meta && parsed.meta.entities) || []) {
-            idToKey.set(ent.express_id, ent.sync_key);
-          }
           bpvByKey = new Map();
-          for (let i = 0; i < parsed.meshes.length; i++) {
-            const md = parsed.meshes[i];
-            const sk = idToKey.get(md.expressId);
-            if (!sk) continue;
-            const roleCode = parsed.roles ? parsed.roles[i] : (parsed.sleeves && parsed.sleeves[i] ? 1 : 0);
-            const role = roleCode === 1 ? "insulation" : (roleCode === 2 ? "connector" : "solid");
-            let list = bpvByKey.get(sk);
-            if (!list) {
-              list = [];
-              bpvByKey.set(sk, list);
+          for (const buf of inputs) {
+            const parsed = window.BimmuxBpv1.parseBpv1ToMeshData(buf);
+            const origin = parsed.originM || [0, 0, 0];
+            const yUp = Boolean(parsed.yUp);
+            const idToKey = new Map();
+            for (const ent of (parsed.meta && parsed.meta.entities) || []) {
+              idToKey.set(ent.express_id, ent.sync_key);
             }
-            list.push({ md, role });
+            for (let i = 0; i < parsed.meshes.length; i++) {
+              const md = parsed.meshes[i];
+              const sk = idToKey.get(md.expressId);
+              if (!sk) continue;
+              const roleCode = parsed.roles ? parsed.roles[i] : (parsed.sleeves && parsed.sleeves[i] ? 1 : 0);
+              const role = roleCode === 1 ? "insulation" : (roleCode === 2 ? "connector" : "solid");
+              let list = bpvByKey.get(sk);
+              if (!list) {
+                list = [];
+                bpvByKey.set(sk, list);
+              }
+              list.push({ md, role, origin, yUp });
+            }
           }
         }
       }
@@ -3718,7 +3772,7 @@ class ThreeWebGLViewer {
           addPartMesh(el, rec, group, geo, role, md, md.indices.length, null);
         }
       } else if (bpvByKey && bpvByKey.has(el.sync_key)) {
-        for (const { md, role } of bpvByKey.get(el.sync_key)) {
+        for (const { md, role, origin: bpvOrigin, yUp: bpvYUp } of bpvByKey.get(el.sync_key)) {
           if (!md.positions || !md.indices || md.indices.length < 3) continue;
           const posSrc = md.positions;
           const norSrc = md.normals;
@@ -3810,6 +3864,32 @@ class ThreeWebGLViewer {
     }
     this._refreshBeaconVisibility();
     this._markShadowsDirty();
+  }
+
+  setSourceVisibility() {
+    this.refreshVisibility();
+    this.refreshStyles();
+  }
+
+  setSourceGhost() {
+    this.refreshStyles();
+  }
+
+  isolateSource() {
+    this.refreshVisibility();
+    this.refreshStyles();
+  }
+
+  focusSource(sourceId) {
+    const keys = [];
+    for (const rec of this.elementRecords.values()) {
+      if (rec.el && rec.el.source_id === sourceId) {
+        keys.push(rec.el.sync_key);
+      }
+    }
+    if (keys.length > 0 && typeof this.focusElements === "function") {
+      this.focusElements(keys);
+    }
   }
 
   refreshStyles() {
@@ -4684,7 +4764,13 @@ async function switchRenderEngine() {
   if (VIEWER) {
     VIEWER.applyTheme();
     VIEWER.setProjection(STATE.isOrtho);
-    await loadScene(STATE.scene, { preserveCamera: true, binApiUrl: effBinUrl, viewState });
+    await loadScene(STATE.scene, {
+      preserveCamera: true,
+      binApiUrl: effBinUrl,
+      bpvBuffers: STATE.lastBpvBuffers,
+      primarySourceId: STATE.primarySourceId,
+      viewState,
+    });
     showToast(vt("toast.engine", { engine: ACTIVE_ENGINE === "webgpu" ? "WebGPU" : "WebGL2" }));
   }
 }
@@ -5165,12 +5251,13 @@ function lensKeyOf(el) {
   if (rule === "family_tier") return el.family_tier || "(system)";
   if (rule === "level") return el.level || "(none)";
   if (rule === "material") return el.material || "(none)";
+  if (rule === "source") return el.source_label || el.source_id || "(none)";
   if (rule === "param_missing") return extractElementParamValue(el, STATE.lensParamKey) ? "Filled" : "Missing";
   return extractElementParamValue(el, STATE.lensParamKey) || "(empty)";
 }
 
 function lensLabel(key) {
-  if (key === "(none)") return { type: "No type", level: "No storey", material: "No material" }[STATE.lensRule] || "None";
+  if (key === "(none)") return { type: "No type", level: "No storey", material: "No material", source: vt("tree.noSource") }[STATE.lensRule] || "None";
   if (key === "(empty)") return "Empty";
   return {
     "(system)": "System family",
@@ -5427,6 +5514,7 @@ const TREE_MODES = [
   { id: "type", labelKey: "tree.mode.type", icon: svgIcon('<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3zM4 7.5l8 4.5 8-4.5M12 12v9" />') },
   { id: "material", labelKey: "tree.mode.material", icon: svgIcon('<path d="M12 3a9 9 0 1 0 0 18c1.5 0 2-1 1.6-2.1-.5-1.4.3-2.4 1.8-2.4H18a3 3 0 0 0 3-3C21 7.4 17 3 12 3z" /><path d="M7.5 12h.01M9.5 8h.01M14.5 8h.01" />') },
   { id: "discipline", labelKey: "tree.mode.discipline", icon: svgIcon('<path d="M12 3l9 4.5-9 4.5-9-4.5L12 3zM3 12l9 4.5 9-4.5M3 16.5L12 21l9-4.5" />') },
+  { id: "source", labelKey: "tree.mode.source", icon: svgIcon('<rect x="3" y="4" width="18" height="5" rx="1" /><rect x="3" y="10.5" width="18" height="4.5" rx="1" /><rect x="3" y="16.5" width="18" height="4" rx="1" />') },
   { id: "diff", labelKey: "tree.mode.diff", icon: svgIcon('<path d="M12 4v10M7 9h10M7 19h10" />'), onlyDiff: true },
 ];
 const treeCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
@@ -5517,6 +5605,14 @@ function buildTreeNodes(elements) {
     const nodes = groupElements(elements, "discipline", (el) => el.discipline || "other", (key) => ({
       label: disciplineLabel(key),
       last: key === "other",
+    }));
+    for (const n of nodes) n.children = groupByKind(n.els, n.id);
+    return nodes;
+  }
+  if (mode === "source") {
+    const nodes = groupElements(elements, "source", (el) => el.source_label || el.source_id || "", (key) => ({
+      label: key || vt("tree.noSource"),
+      last: !key,
     }));
     for (const n of nodes) n.children = groupByKind(n.els, n.id);
     return nodes;
@@ -5962,7 +6058,8 @@ function afterVisibilityChange({ refreshStyles = true } = {}) {
 
 // Host "go to element": reveal it if it was hidden or filtered out, select, optionally isolate, then frame it
 function focusElementFromHost(syncKey, isolate) {
-  const el = STATE.elMap.get(syncKey);
+  const resolved = resolveElementKey(syncKey);
+  const el = STATE.elMap.get(resolved);
   if (!el) return;
   clearClashSelection(false);
   STATE.hostHighlightKeys = null;
@@ -5973,12 +6070,12 @@ function focusElementFromHost(syncKey, isolate) {
     document.getElementById("btn-search-clear").classList.remove("visible");
     renderHierarchyTree();
   }
-  STATE.hiddenKeys.delete(syncKey);
+  STATE.hiddenKeys.delete(resolved);
   STATE.isolated = isolate;
-  STATE.isolatedKeys = isolate ? new Set([syncKey]) : null;
-  selectElement(syncKey);
+  STATE.isolatedKeys = isolate ? new Set([resolved]) : null;
+  selectElement(resolved);
   afterVisibilityChange({ refreshStyles: true });
-  focusElementByKey(syncKey);
+  focusElementByKey(resolved);
 }
 
 function toggleHideElement(syncKey) {
@@ -7701,6 +7798,8 @@ async function loadScene(payload, {
   preserveCamera = false,
   binApiUrl = null,
   bpvBuffer = null,
+  bpvBuffers = null,
+  primarySourceId = "",
   resetIsolation = false,
   resetSectionBox: refitSectionBox = false,
   viewState = null,
@@ -7713,6 +7812,12 @@ async function loadScene(payload, {
   if (isFresh) {
     STATE.isolated = false;
     STATE.isolatedKeys = null;
+    STATE.hiddenSources.clear();
+    STATE.ghostSources.clear();
+    STATE.isolatedSourceId = null;
+    if (VIEWER && typeof VIEWER.resetSourceOverrides === "function") {
+      VIEWER.resetSourceOverrides();
+    }
     STATE.hostHighlightKeys = null;
     STATE.hostHighlightColor = null;
     STATE.hostGhostRest = false;
@@ -7730,7 +7835,16 @@ async function loadScene(payload, {
     document.getElementById("inspector").classList.remove("open");
   }
   STATE.scene = payload;
+  STATE.primarySourceId = primarySourceId || payload.primary_source_id || "";
   STATE.elMap = new Map(payload.elements.map((e) => [e.sync_key, e]));
+  STATE.rawKeyToComposite = new Map();
+  for (const e of payload.elements) {
+    if (e && typeof e.raw_sync_key === "string" && e.raw_sync_key) {
+      if (!STATE.rawKeyToComposite.has(e.raw_sync_key) || (STATE.primarySourceId && e.source_id === STATE.primarySourceId)) {
+        STATE.rawKeyToComposite.set(e.raw_sync_key, e.sync_key);
+      }
+    }
+  }
   normalizeSceneClashes(payload);
 
   STATE.levelColorMap.clear();
@@ -7755,8 +7869,9 @@ async function loadScene(payload, {
   if (VIEWER) {
     const effBinUrl = binApiUrl || STATE.lastBinApiUrl || BOOT.binApiUrl;
     STATE.lastBinApiUrl = effBinUrl || null;
+    STATE.lastBpvBuffers = Array.isArray(bpvBuffers) && bpvBuffers.length > 0 ? bpvBuffers : null;
     try {
-      await VIEWER.setScene(payload, { preserveCamera, binApiUrl: effBinUrl, bpvBuffer });
+      await VIEWER.setScene(payload, { preserveCamera, binApiUrl: effBinUrl, bpvBuffer, bpvBuffers });
     } catch (err) {
       if (ACTIVE_ENGINE === "webgpu") {
         console.warn("WebGPU binary scene load failed, falling back to Three.js WebGL2:", err);
@@ -7765,7 +7880,7 @@ async function loadScene(payload, {
         if (VIEWER) {
           VIEWER.applyTheme();
           VIEWER.setProjection(STATE.isOrtho);
-          await VIEWER.setScene(payload, { preserveCamera, binApiUrl: effBinUrl, bpvBuffer });
+          await VIEWER.setScene(payload, { preserveCamera, binApiUrl: effBinUrl, bpvBuffer, bpvBuffers });
         }
       } else {
         throw err;
@@ -7840,6 +7955,7 @@ function showHoverTooltipAt(el, clientX, clientY) {
   const title = elementLabel(el);
   const subtitle = el.type_name || kindLabel(el.kind);
   const metaParts = [];
+  if (el.source_label) metaParts.push(`<span>${escapeHtml(el.source_label)}</span>`);
   if (subtitle) metaParts.push(`<span>${escapeHtml(subtitle)}</span>`);
   if (el.level) metaParts.push(`<span>${escapeHtml(el.level)}</span>`);
   tip.innerHTML =
@@ -8183,9 +8299,7 @@ function wireControls() {
       return;
     }
     if (msg.type === "bimmux:setSelection") {
-      const arr = Array.isArray(msg.syncKeys)
-        ? msg.syncKeys.filter((k) => typeof k === "string" && STATE.elMap.has(k))
-        : [];
+      const arr = resolveElementKeys(msg.syncKeys).filter((k) => STATE.elMap.has(k));
       clearClashSelection(false);
       STATE.selectedKeys = new Set(arr);
       STATE.selectedKey = arr.length > 0 ? arr[arr.length - 1] : null;
@@ -8216,10 +8330,71 @@ function wireControls() {
           preserveCamera: typeof msg.preserveCamera === "boolean" ? msg.preserveCamera : STATE.hasLoadedOnce,
           binApiUrl: msg.binApiUrl || null,
           bpvBuffer: msg.bpvBuffer || null,
+          bpvBuffers: Array.isArray(msg.bpvBuffers) ? msg.bpvBuffers : null,
+          primarySourceId: typeof msg.primarySourceId === "string" ? msg.primarySourceId : "",
           resetIsolation: Boolean(msg.resetIsolation),
           resetSectionBox: Boolean(msg.resetSectionBox),
           viewState: msg.viewState || null,
         });
+      }
+    } else if (msg.type === "bimmux:setSourceVisibility") {
+      const sid = String(msg.sourceId || "");
+      if (sid) {
+        if (msg.visible === false) STATE.hiddenSources.add(sid);
+        else STATE.hiddenSources.delete(sid);
+        if (VIEWER) {
+          if (typeof VIEWER.setSourceVisibility === "function") {
+            VIEWER.setSourceVisibility(sid, msg.visible !== false);
+          } else {
+            VIEWER.refreshVisibility();
+            VIEWER.refreshStyles();
+          }
+        }
+        renderTreeRows();
+        renderPlanAndConnectorsOverlay();
+        emitDisplayState();
+      }
+    } else if (msg.type === "bimmux:setSourceGhost") {
+      const sid = String(msg.sourceId || "");
+      if (sid) {
+        if (msg.ghost) STATE.ghostSources.add(sid);
+        else STATE.ghostSources.delete(sid);
+        if (VIEWER) {
+          if (typeof VIEWER.setSourceGhost === "function") {
+            VIEWER.setSourceGhost(sid, Boolean(msg.ghost));
+          } else {
+            VIEWER.refreshStyles();
+          }
+        }
+        emitDisplayState();
+      }
+    } else if (msg.type === "bimmux:isolateSource") {
+      const sid = msg.sourceId ? String(msg.sourceId) : null;
+      STATE.isolatedSourceId = sid;
+      if (VIEWER) {
+        if (typeof VIEWER.isolateSource === "function") {
+          VIEWER.isolateSource(sid);
+        } else {
+          VIEWER.refreshVisibility();
+          VIEWER.refreshStyles();
+        }
+      }
+      renderTreeRows();
+      renderPlanAndConnectorsOverlay();
+      emitDisplayState();
+    } else if (msg.type === "bimmux:focusSource") {
+      const sid = String(msg.sourceId || "");
+      if (sid && VIEWER) {
+        if (typeof VIEWER.focusSource === "function") {
+          VIEWER.focusSource(sid);
+        } else {
+          const keys = (STATE.scene && STATE.scene.elements || [])
+            .filter((e) => e && e.source_id === sid)
+            .map((e) => e.sync_key);
+          if (keys.length > 0 && typeof VIEWER.focusElements === "function") {
+            VIEWER.focusElements(keys);
+          }
+        }
       }
     } else if (msg.type === "bimmux:patchMeta") {
       if (STATE.scene && msg.clashes) {
@@ -8238,13 +8413,13 @@ function wireControls() {
       }
       if (VIEWER) VIEWER.refreshStyles();
     } else if (msg.type === "bimmux:hideKeys") {
-      const arr = Array.isArray(msg.syncKeys) ? msg.syncKeys.filter(Boolean) : [];
+      const arr = resolveElementKeys(msg.syncKeys);
       const targets = arr.length > 0 ? arr : (msg.useSelection ? getValidSelectedKeys() : []);
       if (targets.length > 0) {
         hideElements(targets, { toggleIfAllHidden: Boolean(msg.toggle), silent: true });
       }
     } else if (msg.type === "bimmux:isolateKeys") {
-      const arr = Array.isArray(msg.syncKeys) ? msg.syncKeys.filter(Boolean) : [];
+      const arr = resolveElementKeys(msg.syncKeys);
       STATE.hostColorOverrides = null;
       if (arr.length === 0) {
         STATE.isolated = false;
@@ -8277,7 +8452,7 @@ function wireControls() {
       renderPlanAndConnectorsOverlay();
       emitDisplayState();
     } else if (msg.type === "bimmux:highlightKeys") {
-      const arr = Array.isArray(msg.syncKeys) ? msg.syncKeys.filter(Boolean) : [];
+      const arr = resolveElementKeys(msg.syncKeys);
       STATE.hostColorOverrides = null;
       STATE.hostHighlightKeys = arr.length > 0 ? new Set(arr) : null;
       STATE.hostHighlightColor = Array.isArray(msg.colorRgba) ? msg.colorRgba : null;
@@ -8295,7 +8470,7 @@ function wireControls() {
       if (msg.overridesByKey && typeof msg.overridesByKey === "object") {
         const m = new Map();
         for (const [k, v] of Object.entries(msg.overridesByKey)) {
-          if (Array.isArray(v) && v.length >= 4) m.set(k, v);
+          if (Array.isArray(v) && v.length >= 4) m.set(resolveElementKey(k), v);
         }
         STATE.hostColorOverrides = m.size > 0 ? m : null;
         STATE.hostGhostRest = Boolean(msg.dimUnmapped);

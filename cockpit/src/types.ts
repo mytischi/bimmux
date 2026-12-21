@@ -3,12 +3,40 @@ export interface LoadingProgress {
   detail?: string;
 }
 
+export interface ProjectSourceSummary {
+  id: string;
+  label: string;
+  path: string;
+  kind: "ifc" | "bimcraft" | "sketchup" | "rhino" | "ir" | string;
+  discipline: "arch" | "struct" | "mep" | "site" | "other" | string;
+  sync_role: "editable" | "reference" | string;
+  order: number;
+  watching: boolean;
+  offset_mm: [number, number, number];
+  rotation_deg: number;
+  revision: number;
+  geom_etag: string;
+  meta_etag: string;
+  loading: boolean;
+  stale: boolean;
+  last_error: string | null;
+  elements_count: number;
+  bbox_min_m?: [number, number, number] | null;
+  bbox_max_m?: [number, number, number] | null;
+}
+
 export interface ProjectTabSummary {
   id: string;
   name: string;
   root_dir: string;
   source_path: string;
   source_kind: "ifc" | "bimcraft" | "sketchup" | "rhino" | "ir" | string;
+  sources?: ProjectSourceSummary[];
+  primary_source_id?: string;
+  coord_warning?: string | null;
+  target_mode?: string;
+  metrics_source_id?: string | null;
+  has_project_yaml?: boolean;
   preset: string;
   story_height_mm: number;
   watching: boolean;
@@ -135,7 +163,11 @@ export interface SceneElement {
   extensions?: SceneElementExtensions | null;
   parameters?: Record<string, unknown> | null;
   type_parameters?: Record<string, unknown> | null;
-  /** Forward-compatible slot for multi-file federation source badge (P3). */
+  /** Multi-file federation source metadata (P3). */
+  raw_sync_key?: string;
+  source_id?: string;
+  source_label?: string;
+  source_discipline?: string;
   source_file?: string;
 }
 
@@ -174,7 +206,7 @@ export interface SunState {
   shadows: boolean;
 }
 
-export type LensRule = "type" | "level" | "material" | "family_tier" | "param" | "param_missing";
+export type LensRule = "type" | "level" | "material" | "source" | "family_tier" | "param" | "param_missing";
 
 /** Everything the View tab shows, as reported by the viewer in `bimmux:displayState`. */
 export interface ViewportDisplayState {

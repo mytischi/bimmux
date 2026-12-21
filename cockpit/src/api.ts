@@ -4,9 +4,30 @@ import type {
   IssueTicket,
   LanShareInfo,
   ProjectDetail,
+  ProjectSourceSummary,
   ProjectTabSummary,
   RevitTargetItem,
 } from "./types";
+
+export interface SourceBpvBuffer {
+  sourceId: string;
+  bpvBuffer: ArrayBuffer;
+}
+
+export interface ClashRunOptions {
+  scope?: "cross_model" | "all" | "pair";
+  pair?: [string, string];
+}
+
+export interface PatchSourcePayload {
+  label?: string;
+  discipline?: string;
+  sync_role?: string;
+  offset_mm?: [number, number, number];
+  rotation_deg?: number;
+  watching?: boolean;
+  order?: number;
+}
 
 declare global {
   interface Window {
@@ -100,7 +121,13 @@ function estimateSceneBytes(scene: Record<string, unknown>): number {
 class BpvLruCache {
   private map = new Map<
     string,
-    { key: string; buf: ArrayBuffer; scene: Record<string, unknown>; sizeBytes: number }
+    {
+      key: string;
+      buf: ArrayBuffer | null;
+      buffers: SourceBpvBuffer[];
+      scene: Record<string, unknown>;
+      sizeBytes: number;
+    }
   >();
   private totalBytes = 0;
   private readonly maxBytes = 384 * 1024 * 1024;
@@ -114,14 +141,24 @@ class BpvLruCache {
     return hit;
   }
 
-  set(projectId: string, key: string, buf: ArrayBuffer, scene: Record<string, unknown>) {
+  set(
+    projectId: string,
+    key: string,
+    buf: ArrayBuffer | null,
+    buffers: SourceBpvBuffer[],
+    scene: Record<string, unknown>
+  ) {
     const prev = this.map.get(projectId);
     if (prev) {
       this.totalBytes -= prev.sizeBytes;
       this.map.delete(projectId);
     }
-    const sizeBytes = buf.byteLength + estimateSceneBytes(scene);
-    this.map.set(projectId, { key, buf, scene, sizeBytes });
+    const bufBytes =
+      buffers.length > 0
+        ? buffers.reduce((sum, b) => sum + b.bpvBuffer.byteLength, 0)
+        : buf?.byteLength ?? 0;
+    const sizeBytes = bufBytes + estimateSceneBytes(scene);
+    this.map.set(projectId, { key, buf, buffers, scene, sizeBytes });
     this.totalBytes += sizeBytes;
     while (this.totalBytes > this.maxBytes && this.map.size > 1) {
       const oldestKey = this.map.keys().next().value;
@@ -195,6 +232,77 @@ export class CockpitClient {
     return res.project;
   }
 
+  async openProjectMulti(
+    paths: string[],
+    opts: { name?: string; preset?: string; watch?: boolean } = {}
+  ) {
+    const res = await this.req<{ project: ProjectTabSummary }>("/api/projects/open", {
+      method: "POST",
+      body: JSON.stringify({ paths, ...opts }),
+    });
+    return res.project;
+  }
+
+  async addSources(id: string, paths: string[]) {
+    this.bpvCache.invalidate(id);
+    const res = await this.req<{ project: ProjectTabSummary }>(
+      `/api/projects/${encodeURIComponent(id)}/sources`,
+      { method: "POST", body: JSON.stringify({ paths }) }
+    );
+    return res.project;
+  }
+
+  async removeSource(id: string, sid: string) {
+    this.bpvCache.invalidate(id);
+    const res = await this.req<{ project: ProjectTabSummary }>(
+      `/api/projects/${encodeURIComponent(id)}/sources/${encodeURIComponent(sid)}`,
+      { method: "DELETE" }
+    );
+    return res.project;
+  }
+
+  async patchSource(id: string, sid: string, patch: PatchSourcePayload) {
+    this.bpvCache.invalidate(id);
+    const res = await this.req<{ project: ProjectTabSummary }>(
+      `/api/projects/${encodeURIComponent(id)}/sources/${encodeURIComponent(sid)}`,
+      { method: "PATCH", body: JSON.stringify(patch) }
+    );
+    return res.project;
+  }
+
+  async reorderSources(id: string, ids: string[]) {
+    this.bpvCache.invalidate(id);
+    const res = await this.req<{ project: ProjectTabSummary }>(
+      `/api/projects/${encodeURIComponent(id)}/sources/reorder`,
+      { method: "POST", body: JSON.stringify({ ids }) }
+    );
+    return res.project;
+  }
+
+  async refreshSource(id: string, sid: string) {
+    this.bpvCache.invalidate(id);
+    const res = await this.req<{ project: ProjectTabSummary }>(
+      `/api/projects/${encodeURIComponent(id)}/sources/${encodeURIComponent(sid)}/refresh`,
+      { method: "POST" }
+    );
+    return res.project;
+  }
+
+  async saveProjectConfig(id: string) {
+    return this.req<{ project: ProjectTabSummary; path: string }>(
+      `/api/projects/${encodeURIComponent(id)}/save-config`,
+      { method: "POST" }
+    );
+  }
+
+  async setMetricsScope(id: string, sourceId: string | null) {
+    const res = await this.req<{ project: ProjectTabSummary }>(
+      `/api/projects/${encodeURIComponent(id)}/metrics-scope`,
+      { method: "POST", body: JSON.stringify({ source_id: sourceId }) }
+    );
+    return res.project;
+  }
+
   async closeProject(id: string) {
     this.bpvCache.invalidate(id);
     await this.req(`/api/projects/${encodeURIComponent(id)}`, { method: "DELETE" });
@@ -239,23 +347,58 @@ export class CockpitClient {
   }
 
   /**
-   * `cacheKey` identifies one compiled scene (revision and both etags). Pass "" while the
+   * `cacheKey` identifies one compiled scene (revision and per-source etags). Pass "" while the
    * project is still refreshing, so the previous binary is never cached under a new etag.
    */
-  async fetchSceneAndBpv(id: string, cacheKey: string): Promise<{
+  async fetchSceneAndBpv(
+    id: string,
+    cacheKey: string,
+    sources?: ProjectSourceSummary[]
+  ): Promise<{
     scene: Record<string, unknown>;
     bpvBuffer: ArrayBuffer | null;
+    bpvBuffers: SourceBpvBuffer[];
   }> {
     if (cacheKey) {
       const cached = this.bpvCache.get(id, cacheKey);
       if (cached) {
-        return { scene: cached.scene, bpvBuffer: cached.buf };
+        return { scene: cached.scene, bpvBuffer: cached.buf, bpvBuffers: cached.buffers };
       }
     }
     const qs = this.boot.token ? `?token=${encodeURIComponent(this.boot.token)}` : "";
     const sceneQs = this.boot.token
       ? `?meshes=0&token=${encodeURIComponent(this.boot.token)}`
       : "?meshes=0";
+
+    const isMulti = Boolean(sources && sources.length > 1);
+    if (isMulti && sources) {
+      const [sceneResp, ...binResps] = await Promise.all([
+        fetch(`${this.boot.httpBase}/api/projects/${encodeURIComponent(id)}/scene${sceneQs}`),
+        ...sources.map((src) =>
+          fetch(
+            `${this.boot.httpBase}/api/projects/${encodeURIComponent(id)}/sources/${encodeURIComponent(src.id)}/scene.bin${qs}`
+          )
+            .then(async (resp) => ({
+              sourceId: src.id,
+              buf: resp.ok ? await resp.arrayBuffer() : null,
+            }))
+            .catch(() => ({ sourceId: src.id, buf: null }))
+        ),
+      ]);
+      if (!sceneResp.ok) throw new Error(`Scene HTTP ${sceneResp.status}`);
+      const scene = (await sceneResp.json()) as Record<string, unknown>;
+      if (sceneResp.status === 202 || !Array.isArray(scene.elements)) {
+        throw new SceneNotReadyError("Scene is still compiling");
+      }
+      const bpvBuffers: SourceBpvBuffer[] = binResps
+        .filter((r): r is { sourceId: string; buf: ArrayBuffer } => Boolean(r.buf && r.buf.byteLength > 0))
+        .map((r) => ({ sourceId: r.sourceId, bpvBuffer: r.buf }));
+      if (cacheKey && bpvBuffers.length > 0) {
+        this.bpvCache.set(id, cacheKey, null, bpvBuffers, scene);
+      }
+      return { scene, bpvBuffer: null, bpvBuffers };
+    }
+
     const [sceneResp, binResp] = await Promise.all([
       fetch(`${this.boot.httpBase}/api/projects/${encodeURIComponent(id)}/scene${sceneQs}`),
       fetch(`${this.boot.httpBase}/api/projects/${encodeURIComponent(id)}/scene.bin${qs}`),
@@ -266,18 +409,23 @@ export class CockpitClient {
       throw new SceneNotReadyError("Scene is still compiling");
     }
     let bpvBuffer: ArrayBuffer | null = null;
+    let bpvBuffers: SourceBpvBuffer[] = [];
     if (binResp.ok) {
       bpvBuffer = await binResp.arrayBuffer();
-      if (cacheKey && bpvBuffer.byteLength > 0) {
-        this.bpvCache.set(id, cacheKey, bpvBuffer, scene);
+      if (bpvBuffer.byteLength > 0) {
+        bpvBuffers = [{ sourceId: sources?.[0]?.id || "default", bpvBuffer }];
+        if (cacheKey) {
+          this.bpvCache.set(id, cacheKey, bpvBuffer, bpvBuffers, scene);
+        }
       }
     }
-    return { scene, bpvBuffer };
+    return { scene, bpvBuffer, bpvBuffers };
   }
 
-  async runClash(id: string) {
+  async runClash(id: string, opts?: ClashRunOptions) {
     return this.req<{ clash: Record<string, unknown> }>(`/api/projects/${encodeURIComponent(id)}/clash`, {
       method: "POST",
+      ...(opts ? { body: JSON.stringify(opts) } : {}),
     });
   }
 
@@ -355,6 +503,7 @@ export class CockpitClient {
     project_id: string;
     target_pid: number;
     expected_doc: string;
+    source_id?: string;
     prune: boolean;
     fallback_types: boolean;
   }) {
@@ -365,6 +514,9 @@ export class CockpitClient {
       delete_count: number;
       requires_delete_confirm: boolean;
       workshared_or_guarded: boolean;
+      project_read_only?: boolean;
+      source_id?: string;
+      source_label?: string;
     }>("/api/revit/plan", {
       method: "POST",
       body: JSON.stringify(payload),

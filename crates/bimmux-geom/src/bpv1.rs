@@ -33,11 +33,63 @@ const FLAG_Y_UP: u32 = 1 << 2;
 pub(crate) const ROLE_SOLID: u32 = 0;
 pub(crate) const ROLE_INSULATION: u32 = 1;
 
-const AUTO_REBASE_THRESHOLD_M: f64 = 500.0;
+pub const AUTO_REBASE_THRESHOLD_M: f64 = 500.0;
 
 /// Insulation sleeves stop this far short of the pipe/duct ends. Coplanar end caps on the solid and
 /// its sleeve z-fight, which makes the run read as an inside-out, open-ended tube.
 const INSULATION_END_INSET_MM: f64 = 2.0;
+
+/// Returns true if a non-zero translation or Z-rotation is configured.
+pub fn has_rigid_transform(offset_mm: [f64; 3], rotation_deg: f64) -> bool {
+    offset_mm[0].abs() > 1e-9
+        || offset_mm[1].abs() > 1e-9
+        || offset_mm[2].abs() > 1e-9
+        || rotation_deg.abs() > 1e-9
+}
+
+/// Rotate `pt` (mm) around +Z in the XY plane by `rotation_deg`, then add `offset_mm` in f64.
+pub fn transform_point_mm(pt: [f64; 3], offset_mm: [f64; 3], rotation_deg: f64) -> [f64; 3] {
+    let (x, y) = if rotation_deg.abs() > 1e-9 {
+        let (s, c) = rotation_deg.to_radians().sin_cos();
+        (pt[0] * c - pt[1] * s, pt[0] * s + pt[1] * c)
+    } else {
+        (pt[0], pt[1])
+    };
+    [x + offset_mm[0], y + offset_mm[1], pt[2] + offset_mm[2]]
+}
+
+/// Apply rigid Z-rotation + translation in mm to a `RawMesh` in-place in f64.
+pub fn transform_raw_mesh_mm(mesh: &mut RawMesh, offset_mm: [f64; 3], rotation_deg: f64) {
+    if !has_rigid_transform(offset_mm, rotation_deg) {
+        return;
+    }
+    let has_rot = rotation_deg.abs() > 1e-9;
+    let (s, c) = if has_rot {
+        rotation_deg.to_radians().sin_cos()
+    } else {
+        (0.0, 1.0)
+    };
+    for v in &mut mesh.0 {
+        if has_rot {
+            let x = v[0] * c - v[1] * s;
+            let y = v[0] * s + v[1] * c;
+            v[0] = x + offset_mm[0];
+            v[1] = y + offset_mm[1];
+        } else {
+            v[0] += offset_mm[0];
+            v[1] += offset_mm[1];
+        }
+        v[2] += offset_mm[2];
+    }
+}
+
+/// Namespace `raw_key` as `<prefix>::<raw_key>` when a non-empty prefix is provided.
+pub fn prefix_sync_key(prefix: Option<&str>, raw_key: &str) -> String {
+    match prefix {
+        Some(p) if !p.is_empty() => format!("{}::{}", p, raw_key),
+        _ => raw_key.to_string(),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PackOptions {
@@ -45,6 +97,13 @@ pub struct PackOptions {
     pub crease_deg: f32,
     pub no_rebase: bool,
     pub force_rebase: bool,
+    pub origin_override_m: Option<[f64; 3]>,
+    pub offset_mm: [f64; 3],
+    pub rotation_deg: f64,
+    pub key_prefix: Option<String>,
+    pub source_id: Option<String>,
+    pub source_label: Option<String>,
+    pub source_discipline: Option<String>,
 }
 
 impl Default for PackOptions {
@@ -54,6 +113,13 @@ impl Default for PackOptions {
             crease_deg: 32.0,
             no_rebase: false,
             force_rebase: false,
+            origin_override_m: None,
+            offset_mm: [0.0, 0.0, 0.0],
+            rotation_deg: 0.0,
+            key_prefix: None,
+            source_id: None,
+            source_label: None,
+            source_discipline: None,
         }
     }
 }
@@ -75,6 +141,14 @@ pub struct PackStats {
 struct PackedEntityMeta {
     express_id: u32,
     sync_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw_sync_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_discipline: Option<String>,
     kind: String,
     discipline: String,
     level: String,
@@ -1189,12 +1263,37 @@ pub fn pack_ir_to_bpv1(doc: &Value, opts: &PackOptions) -> Result<(Vec<u8>, Pack
 
     let v03_ctx = IrV03Context::from_doc(doc, scale, &level_z);
 
-    // Stage 1: Parallel IR -> RawMesh extraction across all CPU cores
+    // Stage 1: Parallel IR -> RawMesh extraction across all CPU cores (with optional rigid transform in f64)
+    let apply_xform = has_rigid_transform(opts.offset_mm, opts.rotation_deg);
+    let offset_mm = opts.offset_mm;
+    let rotation_deg = opts.rotation_deg;
     let built: Vec<ElementBuildOutput> = elements
         .par_iter()
         .enumerate()
         .filter_map(|(i, el)| {
-            build_element_meshes(i, el, scale, &level_z, &hosted_openings, &v03_ctx)
+            let mut out =
+                build_element_meshes(i, el, scale, &level_z, &hosted_openings, &v03_ctx)?;
+            if apply_xform {
+                let mut mn = [f64::INFINITY; 3];
+                let mut mx = [f64::NEG_INFINITY; 3];
+                for (raw, _, _) in &mut out.parts {
+                    transform_raw_mesh_mm(raw, offset_mm, rotation_deg);
+                    for v in &raw.0 {
+                        if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+                            for k in 0..3 {
+                                let vm = v[k] * 0.001;
+                                mn[k] = mn[k].min(vm);
+                                mx[k] = mx[k].max(vm);
+                            }
+                        }
+                    }
+                }
+                if mn[0].is_finite() {
+                    out.aabb_min_m = mn;
+                    out.aabb_max_m = mx;
+                }
+            }
+            Some(out)
         })
         .collect();
 
@@ -1221,15 +1320,22 @@ pub fn pack_ir_to_bpv1(doc: &Value, opts: &PackOptions) -> Result<(Vec<u8>, Pack
         (bbox_min[1] + bbox_max[1]) * 0.5,
         (bbox_min[2] + bbox_max[2]) * 0.5,
     ];
-    let max_abs = centroid[0]
-        .abs()
-        .max(centroid[1].abs())
-        .max(centroid[2].abs());
-    let origin_rebased = !opts.no_rebase && (opts.force_rebase || max_abs > AUTO_REBASE_THRESHOLD_M);
-    let origin_m = if origin_rebased {
-        centroid
+    let (origin_m, origin_rebased) = if let Some(ov) = opts.origin_override_m {
+        let rebased = opts.force_rebase
+            || ov[0].abs() > 1e-9
+            || ov[1].abs() > 1e-9
+            || ov[2].abs() > 1e-9;
+        (ov, rebased)
     } else {
-        [0.0, 0.0, 0.0]
+        let max_abs = centroid[0]
+            .abs()
+            .max(centroid[1].abs())
+            .max(centroid[2].abs());
+        let rebased = !opts.no_rebase && (opts.force_rebase || max_abs > AUTO_REBASE_THRESHOLD_M);
+        (
+            if rebased { centroid } else { [0.0, 0.0, 0.0] },
+            rebased,
+        )
     };
 
     // Stage 2: Parallel crease-split normal compilation + f64->f32 RTE origin rebasing
@@ -1256,9 +1362,19 @@ pub fn pack_ir_to_bpv1(doc: &Value, opts: &PackOptions) -> Result<(Vec<u8>, Pack
             if chunks.is_empty() {
                 return None;
             }
+            let prefixed_key = prefix_sync_key(opts.key_prefix.as_deref(), &item.sync_key);
+            let raw_sync_key = opts
+                .key_prefix
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .map(|_| item.sync_key.clone());
             let meta = PackedEntityMeta {
                 express_id,
-                sync_key: item.sync_key.clone(),
+                sync_key: prefixed_key,
+                raw_sync_key,
+                source_id: opts.source_id.clone(),
+                source_label: opts.source_label.clone(),
+                source_discipline: opts.source_discipline.clone(),
                 kind: item.kind.clone(),
                 discipline: item.discipline.clone(),
                 level: item.level.clone(),

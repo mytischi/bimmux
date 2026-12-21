@@ -124,6 +124,7 @@ pub struct BreakdownBucket {
 #[derive(Debug, Clone)]
 struct FactRow {
     sync_key: String,
+    source: String,
     kind: String,
     category: String,
     class: String,
@@ -230,7 +231,7 @@ pub fn run_metrics(args: &MetricsArgs, json_mode: bool) -> Result<u8, CliError> 
 
     let prev_report = if let Some(ref prev_path) = args.prev {
         let prev_ir = ir::load_ir(Some(prev_path))?;
-        Some(compute_metrics_report(
+        Some(compute_metrics_report_scoped(
             &prev_ir.doc,
             &preset_name,
             &classify_rules,
@@ -241,12 +242,13 @@ pub fn run_metrics(args: &MetricsArgs, json_mode: bool) -> Result<u8, CliError> 
             args.exec,
             true,
             input_path_hint,
+            args.source_scope.as_deref(),
         )?)
     } else {
         None
     };
 
-    let report = compute_metrics_report(
+    let report = compute_metrics_report_scoped(
         &ir_doc,
         &preset_name,
         &classify_rules,
@@ -257,6 +259,7 @@ pub fn run_metrics(args: &MetricsArgs, json_mode: bool) -> Result<u8, CliError> 
         args.exec,
         args.no_keys,
         input_path_hint,
+        args.source_scope.as_deref(),
     )?;
 
     if let Some(ref rep_path) = args.report {
@@ -335,7 +338,7 @@ pub fn run_metrics(args: &MetricsArgs, json_mode: bool) -> Result<u8, CliError> 
     Ok(exit_code)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn compute_metrics_report(
     ir_doc: &Value,
     preset_name: &str,
@@ -347,6 +350,35 @@ pub fn compute_metrics_report(
     allow_exec: bool,
     no_keys: bool,
     input_path_hint: Option<&Path>,
+) -> Result<MetricsReport, CliError> {
+    compute_metrics_report_scoped(
+        ir_doc,
+        preset_name,
+        classify_rules,
+        dash,
+        story_height_mm,
+        only_set,
+        prev_report,
+        allow_exec,
+        no_keys,
+        input_path_hint,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_metrics_report_scoped(
+    ir_doc: &Value,
+    preset_name: &str,
+    classify_rules: &[ClassifyRule],
+    dash: &DashboardConfig,
+    story_height_mm: f64,
+    only_set: &HashSet<String>,
+    prev_report: Option<&MetricsReport>,
+    allow_exec: bool,
+    no_keys: bool,
+    input_path_hint: Option<&Path>,
+    source_scope: Option<&str>,
 ) -> Result<MetricsReport, CliError> {
     let ir_bytes = serde_json::to_vec(ir_doc).unwrap_or_default();
     let ir_sha256 = sha256_hex(&ir_bytes);
@@ -377,7 +409,7 @@ pub fn compute_metrics_report(
             .as_bytes(),
     );
 
-    let fact_ctx = build_fact_table(ir_doc, classify_rules, story_height_mm);
+    let fact_ctx = build_fact_table(ir_doc, classify_rules, story_height_mm, source_scope);
     let prev_map: HashMap<&str, f64> = prev_report
         .map(|pr| {
             pr.metrics
@@ -839,10 +871,21 @@ struct FactContext {
     story_height_m: f64,
 }
 
+fn element_source_id(el: &Value, doc_source_id: &str) -> String {
+    el.get("source_id")
+        .or_else(|| el.get("source"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| doc_source_id.to_string())
+}
+
 fn build_fact_table(
     ir_doc: &Value,
     classify_rules: &[ClassifyRule],
     story_height_mm: f64,
+    source_scope: Option<&str>,
 ) -> FactContext {
     let to_m = match ir_doc.get("units").and_then(Value::as_str).unwrap_or("mm") {
         "m" => 1.0,
@@ -851,16 +894,36 @@ fn build_fact_table(
         _ => 0.001,
     };
     let story_height_m = (story_height_mm * 0.001).max(1.5);
-    let elements = ir_doc
+    let doc_source_id = ir_doc
+        .get("source")
+        .and_then(|s| s.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let scope_norm = source_scope
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let all_elements = ir_doc
         .get("elements")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    let elements: Vec<&Value> = all_elements
+        .iter()
+        .filter(|el| {
+            let Some(ref want) = scope_norm else {
+                return true;
+            };
+            element_source_id(el, doc_source_id).to_lowercase() == *want
+        })
+        .collect();
 
-    // 1. Levels sorted by elevation
+    // 1. Levels sorted by elevation (with per-source elevation lookup so AR/KR level names never overwrite each other)
     let mut levels: Vec<LevelBand> = Vec::new();
     let mut levels_z: HashMap<String, f64> = HashMap::new();
-    for el in elements {
+    let mut levels_z_by_source: HashMap<(String, String), f64> = HashMap::new();
+    for &el in &elements {
         if el.get("kind").and_then(Value::as_str) == Some("level") {
             let name = el
                 .get("name")
@@ -870,12 +933,23 @@ fn build_fact_table(
                 .to_string();
             let z_m = el.get("elevation").and_then(Value::as_f64).unwrap_or(0.0) * to_m;
             if !name.is_empty() {
-                levels_z.insert(name.to_lowercase(), z_m);
-                levels.push(LevelBand { name, z_m });
+                let src_k = element_source_id(el, doc_source_id).to_lowercase();
+                levels_z_by_source.insert((src_k, name.to_lowercase()), z_m);
+                levels_z.entry(name.to_lowercase()).or_insert(z_m);
+                if !levels.iter().any(|l| l.name.eq_ignore_ascii_case(&name) && (l.z_m - z_m).abs() < 1e-3) {
+                    levels.push(LevelBand { name, z_m });
+                }
             }
         }
     }
     levels.sort_by(|a, b| a.z_m.partial_cmp(&b.z_m).unwrap_or(std::cmp::Ordering::Equal));
+    let lookup_level_z = |src: &str, lvl: &str| -> Option<f64> {
+        let ll = lvl.to_lowercase();
+        levels_z_by_source
+            .get(&(src.to_lowercase(), ll.clone()))
+            .or_else(|| levels_z.get(&ll))
+            .copied()
+    };
 
     // 2. System types (compound thicknesses)
     let mut sys_thick_m: HashMap<(String, String), f64> = HashMap::new();
@@ -934,7 +1008,7 @@ fn build_fact_table(
 
     // 4. Standalone vertical shafts (`kind == "opening"`) for subtracting from floor slabs
     let mut shafts: Vec<ShaftCutout> = Vec::new();
-    for el in elements {
+    for &el in &elements {
         if el.get("kind").and_then(Value::as_str) != Some("opening") {
             continue;
         }
@@ -944,15 +1018,16 @@ fn build_fact_table(
         if let Some(bnd) = el.get("boundary").and_then(Value::as_array) {
             let (poly, z_mean) = extract_loop_xy_m(bnd, to_m);
             if poly.len() >= 3 {
+                let src = element_source_id(el, doc_source_id);
                 let z0 = el
                     .get("base_level")
                     .and_then(Value::as_str)
-                    .and_then(|s| levels_z.get(&s.to_lowercase()).copied())
+                    .and_then(|s| lookup_level_z(&src, s))
                     .unwrap_or(z_mean - 0.5);
                 let z1 = el
                     .get("top_level")
                     .and_then(Value::as_str)
-                    .and_then(|s| levels_z.get(&s.to_lowercase()).copied())
+                    .and_then(|s| lookup_level_z(&src, s))
                     .unwrap_or(z0 + 50.0);
                 shafts.push(ShaftCutout {
                     poly_xy: poly,
@@ -965,7 +1040,7 @@ fn build_fact_table(
 
     // 5. Hosted opening areas grouped by host wall sync_key
     let mut wall_opening_areas: HashMap<String, f64> = HashMap::new();
-    for el in elements {
+    for &el in &elements {
         let kind = el.get("kind").and_then(Value::as_str).unwrap_or("");
         let host_sk = el
             .get("host_sync_key")
@@ -983,24 +1058,25 @@ fn build_fact_table(
         }
     }
 
-    // 6. Track which storeys have explicit structural floors (to prevent 2x finish-floor double-count!)
-    let mut structural_floor_storeys: HashSet<String> = HashSet::new();
-    for el in elements {
+    // 6. Track which (source, storey) have explicit structural floors (to prevent 2x finish-floor double-count!)
+    let mut structural_floor_storeys: HashSet<(String, String)> = HashSet::new();
+    for &el in &elements {
         if el.get("kind").and_then(Value::as_str) == Some("floor")
             && el.get("structural").and_then(Value::as_bool) == Some(true)
         {
             if let Some(bnd) = el.get("boundary").and_then(Value::as_array) {
+                let src = element_source_id(el, doc_source_id);
                 let (_, z_mean) = extract_loop_xy_m(bnd, to_m);
                 let z_ref = resolve_slab_z_m(el, z_mean, &levels_z, to_m);
                 let st = derive_storey(z_ref, &levels, story_height_m);
-                structural_floor_storeys.insert(st);
+                structural_floor_storeys.insert((src.to_lowercase(), st));
             }
         }
     }
 
     // 7. Build one FactRow per non-datum model element
     let mut rows: Vec<FactRow> = Vec::new();
-    for el in elements {
+    for &el in &elements {
         let kind = el
             .get("kind")
             .and_then(Value::as_str)
@@ -1017,6 +1093,7 @@ fn build_fact_table(
         if sync_key.is_empty() {
             continue;
         }
+        let source = element_source_id(el, doc_source_id);
         let name = el
             .get("name")
             .and_then(Value::as_str)
@@ -1071,10 +1148,7 @@ fn build_fact_table(
             .and_then(Value::as_f64)
             .filter(|v| *v > 1e-6);
 
-        let mut z_min_m = levels_z
-            .get(&level.to_lowercase())
-            .copied()
-            .unwrap_or(0.0);
+        let mut z_min_m = lookup_level_z(&source, &level).unwrap_or(0.0);
         let mut length_m: Option<(f64, &'static str)> = decl_len.map(|v| (v, "declared"));
         let mut height_m: Option<(f64, &'static str)> = None;
         let mut area_plan_m2: Option<(f64, &'static str)> = None;
@@ -1507,6 +1581,7 @@ fn build_fact_table(
 
         let mut row = FactRow {
             sync_key,
+            source,
             kind,
             category,
             class: String::new(),
@@ -1542,7 +1617,7 @@ fn build_fact_table(
         if assigned_class == "gfa_slab"
             && row.kind == "floor"
             && row.structural == Some(false)
-            && structural_floor_storeys.contains(&row.storey)
+            && structural_floor_storeys.contains(&(row.source.to_lowercase(), row.storey.clone()))
         {
             assigned_class = "finish_floor".to_string();
         }
@@ -2481,6 +2556,11 @@ fn slice_mesh_area_at_z(verts: &[[f64; 3]], tris: &[[usize; 3]], z_cut: f64) -> 
 // ---------------------------------------------------------------------------
 
 fn matches_element(row: &FactRow, m: &ElementMatcher) -> bool {
+    if let Some(ref want) = m.source {
+        if !matches_any_glob(&row.source, &want.as_slice()) {
+            return false;
+        }
+    }
     if let Some(ref want) = m.kind {
         if !matches_any_glob(&row.kind, &want.as_slice()) {
             return false;
@@ -2879,6 +2959,13 @@ fn row_quantity(r: &FactRow, field: &str) -> Option<(f64, &'static str)> {
 
 fn row_dimension(r: &FactRow, dim: &str) -> String {
     match dim {
+        "source" => {
+            if r.source.is_empty() {
+                "(none)".to_string()
+            } else {
+                r.source.clone()
+            }
+        }
         "storey" => r.storey.clone(),
         "level" => {
             if r.level.is_empty() {
@@ -3563,5 +3650,99 @@ END-ISO-10303-21;
         let gfa = by_id["gfa"];
         assert_eq!(gfa.value, None, "Walls-only IFC must NOT report GFA (got {:?})", gfa.value);
         assert_eq!(gfa.status, "unavailable");
+    }
+
+    #[test]
+    fn scoped_metrics_prevent_ar_kr_slab_gfa_doubling_and_support_by_source() {
+        let ir = json!({
+            "schema_version": "0.2",
+            "units": "mm",
+            "source": { "id": "federated" },
+            "elements": [
+                {"sync_key":"ar::lvl/1","source_id":"ar","kind":"level","name":"Level 1","elevation":0.0},
+                {"sync_key":"kr::lvl/1","source_id":"kr","kind":"level","name":"Level 1","elevation":0.0},
+                {"sync_key":"ar::flr/1","source_id":"ar","kind":"floor","level":"Level 1","structural":true,"boundary":rect_boundary(0.0,0.0,10000.0,10000.0,0.0)},
+                {"sync_key":"kr::flr/1","source_id":"kr","kind":"floor","level":"Level 1","structural":true,"boundary":rect_boundary(0.0,0.0,10000.0,10000.0,0.0)}
+            ]
+        });
+
+        let rules = default_international_classify_rules();
+        let mut dash = DashboardConfig::default();
+        dash.metrics.insert(
+            "gfa_by_source".into(),
+            MetricSpec {
+                label: Some("GFA by Source".into()),
+                agg: Some("sum".into()),
+                of: Some("area_plan".into()),
+                filter: Some(ElementMatcher {
+                    class: Some(crate::project::StringOrList::One("gfa_slab".into())),
+                    ..Default::default()
+                }),
+                by: Some("source".into()),
+                unit: Some("m2".into()),
+                ..Default::default()
+            },
+        );
+        dash.metrics.insert(
+            "ar_only_gfa".into(),
+            MetricSpec {
+                label: Some("AR GFA".into()),
+                agg: Some("sum".into()),
+                of: Some("area_plan".into()),
+                filter: Some(ElementMatcher {
+                    source: Some(crate::project::StringOrList::One("ar".into())),
+                    class: Some(crate::project::StringOrList::One("gfa_slab".into())),
+                    ..Default::default()
+                }),
+                unit: Some("m2".into()),
+                ..Default::default()
+            },
+        );
+
+        // Unscoped ("All models"): sees both slabs (200 m2) and splits 100/100 by source, while ElementMatcher.source="ar" gets 100 m2
+        let all_rep = compute_metrics_report_scoped(
+            &ir,
+            "iso-9836",
+            &rules,
+            &dash,
+            3000.0,
+            &HashSet::new(),
+            None,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        let all_by_id: HashMap<&str, &MetricResult> =
+            all_rep.metrics.iter().map(|m| (m.id.as_str(), m)).collect();
+        assert!((all_by_id["gfa"].value.unwrap() - 200.0).abs() < 0.05);
+        assert!((all_by_id["ar_only_gfa"].value.unwrap() - 100.0).abs() < 0.05);
+        let bd: HashMap<&str, f64> = all_by_id["gfa_by_source"]
+            .breakdown
+            .iter()
+            .map(|b| (b.key.as_str(), b.value))
+            .collect();
+        assert!((bd["ar"] - 100.0).abs() < 0.05);
+        assert!((bd["kr"] - 100.0).abs() < 0.05);
+
+        // Single-source scope ("ar"): built-in GFA gives exact 100 m2 without KR slab doubling!
+        let ar_rep = compute_metrics_report_scoped(
+            &ir,
+            "iso-9836",
+            &rules,
+            &DashboardConfig::default(),
+            3000.0,
+            &HashSet::new(),
+            None,
+            false,
+            false,
+            None,
+            Some("ar"),
+        )
+        .unwrap();
+        let ar_by_id: HashMap<&str, &MetricResult> =
+            ar_rep.metrics.iter().map(|m| (m.id.as_str(), m)).collect();
+        assert!((ar_by_id["gfa"].value.unwrap() - 100.0).abs() < 0.05);
     }
 }

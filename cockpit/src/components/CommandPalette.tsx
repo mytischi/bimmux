@@ -93,6 +93,9 @@ export function CommandPalette({
         const hay = [
           name,
           el.sync_key,
+          el.raw_sync_key,
+          el.source_label,
+          el.source_id,
           el.ifc_guid,
           el.unique_id,
           el.revit?.unique_id,
@@ -184,6 +187,11 @@ export function CommandPalette({
     // 4. Elements (only show top matches when searching, or top 6 when empty)
     const elLimit = tokens.length > 0 ? 16 : 6;
     let elCount = 0;
+    const distinctSources = new Set<string>();
+    for (const entry of elementIndex) {
+      if (entry.el.source_id) distinctSources.add(entry.el.source_id);
+    }
+    const multiSource = distinctSources.size > 1;
     for (const entry of elementIndex) {
       if (elCount >= elLimit) break;
       if (tokens.length === 0 || tokens.every((tok) => entry.hay.includes(tok))) {
@@ -193,7 +201,7 @@ export function CommandPalette({
           group: "elements",
           title: entry.name,
           subtitle: [entry.cls, entry.el.level].filter(Boolean).join(" / "),
-          badge: entry.el.source_file,
+          badge: multiSource ? entry.el.source_label || entry.el.source_file : entry.el.source_file,
           dotColor: swatchCss(entry.el.color_rgb),
           run: () => onPickElement(entry.el.sync_key),
         });
