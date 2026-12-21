@@ -83,7 +83,7 @@ export async function resolveBootstrap(): Promise<BootstrapInfo> {
 
   let mode: "desktop" | "lan_readonly" = "desktop";
   let readOnly = false;
-  let version = "0.8.1";
+  let version = "0.8.2";
   try {
     const r = await fetch(`${httpBase}/api/health`);
     if (r.ok) {
