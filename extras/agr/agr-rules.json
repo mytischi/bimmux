@@ -1,6 +1,6 @@
 {
   "schema_version": "0.1",
-  "description": "Moscow AGR / MSSK parameter readiness ruleset for `bimmux agr` (data-driven baseline; full IDS validation belongs to ARC-24 agr-check).",
+  "description": "Optional regional Moscow AGR / MSSK parameter readiness ruleset for the opt-in `extras/agr` plugin (not shipped or enabled by default in core bimmux).",
   "default_stage": "АГР",
   "mssk_segment_min": 3,
   "mssk_segment_max": 5,

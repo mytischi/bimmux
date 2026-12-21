@@ -2101,93 +2101,6 @@ body.bimmux-hide-ui #toast {
   </div>
 </div>
 <div class="ctx-menu glass-panel" id="ctx-menu" role="menu"></div>
-<div class="dock-pop lens-popover glass-panel" id="lens-popover" role="dialog" aria-label="Color lens">
-  <div class="pop-head">
-    <span>Color by</span>
-    <button type="button" class="icon-btn-sm" id="btn-lens-close" aria-label="Close" title="Close (Esc)">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12" /></svg>
-    </button>
-  </div>
-  <div class="lens-fields">
-    <select class="lens-select" id="lens-rule-select" aria-label="Lens rule">
-      <option value="type">Type</option>
-      <option value="level">Level</option>
-      <option value="material">Material</option>
-      <option value="family_tier">Family tier</option>
-      <option value="param">Parameter value</option>
-      <option value="param_missing">Missing parameter</option>
-    </select>
-    <select class="lens-select" id="lens-param-select" aria-label="Parameter" style="display:none;"></select>
-  </div>
-  <div class="lens-legend-list" id="lens-legend-list"></div>
-  <div class="lens-foot">
-    <span id="lens-summary"></span>
-    <button type="button" class="link-btn" id="btn-lens-reset" disabled>Show all</button>
-  </div>
-</div>
-<div class="dock-pop sun-popover glass-panel" id="sun-popover" role="dialog" aria-label="Sun position">
-  <div class="pop-head">
-    <span>Sun position</span>
-    <button type="button" class="icon-btn-sm" id="btn-sun-close" aria-label="Close" title="Close (Esc)">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12" /></svg>
-    </button>
-  </div>
-  <div class="sun-body">
-    <div class="seg-track sun-presets">
-      <button type="button" class="seg-btn" data-sun="morning">Morning</button>
-      <button type="button" class="seg-btn" data-sun="noon">Noon</button>
-      <button type="button" class="seg-btn" data-sun="evening">Evening</button>
-    </div>
-    <label class="range-row">
-      <span>Azimuth</span><output id="sun-az-val"></output>
-      <input type="range" class="lin-range" id="sun-az" min="0" max="360" step="1" />
-    </label>
-    <label class="range-row">
-      <span>Altitude</span><output id="sun-el-val"></output>
-      <input type="range" class="lin-range" id="sun-el" min="5" max="85" step="1" />
-    </label>
-    <div class="sun-foot">
-      <span id="sun-shadows-label">Shadows</span>
-      <label class="switch"><input type="checkbox" id="sun-shadows" aria-labelledby="sun-shadows-label" checked /><span class="switch-track"></span></label>
-    </div>
-  </div>
-</div>
-
-<!-- Top-Left Brand & Status Capsule -->
-<header class="top-capsule glass-panel" id="top-capsule">
-  <button type="button" class="brand-btn" id="brand-reset-btn" title="Fit isometric view">
-    <svg class="brand-glyph" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="4.2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
-      <path d="M16 14 H12 V28 L8 32 L12 36 V50 H16" />
-      <path d="M21 32 H31 M26 27 V37" />
-      <path d="M35 32 H45 M40 27 V37" />
-      <path d="M48 14 H52 V28 L56 32 L52 36 V50 H48" />
-    </svg>
-    <span>bimmux</span>
-  </button>
-  <span class="v-sep sep-title" aria-hidden="true"></span>
-  <span class="scene-title" id="scene-title">Loading…</span>
-  <span class="v-sep sep-els" aria-hidden="true"></span>
-  <span class="stat-els" id="stat-elements">0 els</span>
-  <span class="v-sep" aria-hidden="true"></span>
-  <button type="button" class="status-pill-btn" id="clash-status-btn" title="Inspect or run clash check">
-    <span class="status-dot" aria-hidden="true"></span>
-    <span id="clash-status-label">Clash</span>
-  </button>
-  <span class="v-sep" aria-hidden="true"></span>
-  <button type="button" class="theme-toggle" id="theme-btn" title="Switch light / dark theme" aria-label="Switch theme">
-    <svg data-theme-icon="moon" class="theme-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-    </svg>
-    <svg data-theme-icon="sun" class="theme-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <circle cx="12" cy="12" r="4" />
-      <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
-    </svg>
-  </button>
-  <span class="offline-wrap" id="offline-wrap">
-    <span class="v-sep" aria-hidden="true"></span>
-    <span class="offline-badge" id="stat-renderer">Canvas</span>
-  </span>
-</header>
 
 <!-- Top-Right Interactive 26-Region 3D ViewCube + Micro-Controls -->
 <div class="viewcube-hud" id="viewcube-hud">
@@ -2209,20 +2122,8 @@ body.bimmux-hide-ui #toast {
   <span>Model tree</span>
 </button>
 
-<!-- Left drawer: model explorer; Clashes and KPI tabs only outside Cockpit -->
+<!-- Left drawer: model explorer -->
 <aside class="left-drawer glass-panel" id="left-drawer">
-  <div class="drawer-tabs" role="tablist">
-    <button type="button" class="drawer-tab active" data-tab="model" role="tab" aria-selected="true">Model</button>
-    <button type="button" class="drawer-tab" data-tab="clashes" id="tab-btn-clashes" role="tab" aria-selected="false">
-      <span>Clashes</span>
-      <span class="tab-count" id="clashes-tab-badge" style="display:none;">0</span>
-    </button>
-    <button type="button" class="drawer-tab" data-tab="kpi" id="tab-btn-kpi" role="tab" aria-selected="false">
-      <span>KPI</span>
-      <span class="tab-count" id="kpi-tab-badge" style="display:none;">v0.3</span>
-    </button>
-  </div>
-
   <!-- Model explorer -->
   <div class="drawer-panel active" id="panel-model">
     <div class="xp-head">
@@ -2246,38 +2147,6 @@ body.bimmux-hide-ui #toast {
       <button type="button" class="search-clear" id="btn-search-clear" title="Clear filter" aria-label="Clear filter">×</button>
     </div>
     <div class="tree-scroll" id="model-tree-wrap" role="tree" tabindex="0" aria-label="Model elements"></div>
-  </div>
-
-  <!-- Clashes Tab -->
-  <div class="drawer-panel" id="panel-clashes">
-    <div class="clash-action-bar" id="clash-action-bar">
-      <button type="button" class="btn-run-clash" id="btn-drawer-run-clash">
-        <span class="btn-run-dot" aria-hidden="true"></span>
-        <span id="btn-drawer-run-label">Run Clash</span>
-      </button>
-      <label class="joints-toggle" title="Exclude legitimate structural & MEP joints">
-        <input type="checkbox" class="lin-chk" id="chk-exclude-joints" checked />
-        <span>Exclude joints</span>
-      </label>
-    </div>
-
-    <div class="clash-metrics" id="clash-metrics-strip"></div>
-
-    <div class="active-clash-banner" id="active-clash-banner">
-      <div class="acb-pair" id="acb-pair"></div>
-      <div class="acb-meta" id="acb-meta"></div>
-      <div class="acb-actions">
-        <button type="button" class="mini-btn" id="btn-isolate-pair">Isolate Pair</button>
-        <button type="button" class="mini-btn" id="btn-clear-clash">Clear</button>
-      </div>
-    </div>
-
-    <div class="clashes-list" id="clashes-list"></div>
-  </div>
-
-  <!-- KPI & Diagnostics Tab (IR v0.3) -->
-  <div class="drawer-panel" id="panel-kpi">
-    <div class="tree-scroll" id="kpi-body" style="padding:10px;"></div>
   </div>
 </aside>
 
@@ -2324,37 +2193,9 @@ body.bimmux-hide-ui #toast {
   <div class="insp-body" id="insp-body"></div>
 </aside>
 
-<!-- Whisper-Quiet Bottom-Left Readout -->
-<div class="vp-readout" id="vp-readout">
-  <span id="hud-engine" title="Active 3D engine (click to switch WebGPU / WebGL2)" style="cursor:pointer;pointer-events:auto;opacity:0.85;">WebGL2</span>
-  <span id="hud-bbox">bbox —</span>
-  <span class="hud-hidden-badge" id="hud-hidden-badge" title="Click to unhide all hidden elements"></span>
-  <div class="legend-inline" id="hud-legend"></div>
-</div>
-
-<!-- Floating Bottom Tool Dock -->
+<!-- Floating Bottom Spatial Tool Dock -->
 <nav class="bottom-dock glass-panel" id="bottom-dock" aria-label="Viewport Tools">
-  <div class="seg-track" id="mode-tabs" role="tablist" aria-label="Color Mode">
-    <button type="button" class="seg-btn active" data-mode="kind" title="Color by element kind (1)">Kind</button>
-    <button type="button" class="seg-btn" data-mode="mono" title="Monochrome clay model (B)">Mono</button>
-    <button type="button" class="seg-btn" data-mode="annotations" data-standalone-only title="Clash and audit results (2)">
-      <span>Clash</span>
-      <span class="seg-dot" id="mode-clash-dot"></span>
-    </button>
-    <button type="button" class="seg-btn" data-mode="diff" id="btn-mode-diff" title="3D diff (3)">Diff</button>
-    <button type="button" class="seg-btn" data-mode="lens" id="btn-mode-lens" title="Color by type, level, material or parameter (4)">Lens</button>
-  </div>
-
-  <span class="v-sep" id="dock-sep-modes" aria-hidden="true"></span>
-
   <div class="dock-tools">
-    <button type="button" class="dock-btn" data-standalone-only id="btn-run-clash" data-tip="Run clash" data-key="C" aria-label="Run Clash Check">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-        <circle cx="12" cy="12" r="8" />
-        <circle cx="12" cy="12" r="3" />
-        <path d="M12 2v3M12 19v3M2 12h3M19 12h3" />
-      </svg>
-    </button>
     <button type="button" class="dock-btn" id="btn-section-box" data-tip="Section box" data-key="S" aria-label="Toggle Section Box">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
         <path d="M21 8l-9-5-9 5v8l9 5 9-5V8z" />
@@ -2379,31 +2220,6 @@ body.bimmux-hide-ui #toast {
   <span class="v-sep" aria-hidden="true"></span>
 
   <div class="dock-tools">
-    <button type="button" class="dock-btn" id="btn-sun" data-tip="Sun position" data-key="U" aria-label="Sun position and shadows" aria-haspopup="dialog" aria-expanded="false">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-        <circle cx="12" cy="12" r="4" />
-        <path d="M12 2.5v2M12 19.5v2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M2.5 12h2M19.5 12h2M6.7 17.3l-1.4 1.4M18.7 5.3l-1.4 1.4" />
-      </svg>
-    </button>
-    <button type="button" class="dock-btn" id="btn-connectors" data-tip="MEP ports" data-key="K" aria-label="Toggle MEP Connectors Overlay">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-        <circle cx="8" cy="12" r="3" />
-        <path d="M11 12h9M17 9l3 3-3 3" />
-      </svg>
-    </button>
-    <button type="button" class="dock-btn" id="btn-xray" data-tip="X-ray" data-key="X" aria-label="Toggle X-Ray">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M12 3l9 4.5-9 4.5-9-4.5L12 3z" />
-        <path d="M3 12l9 4.5 9-4.5" />
-        <path d="M3 16.5L12 21l9-4.5" />
-      </svg>
-    </button>
-    <button type="button" class="dock-btn active" id="btn-edges" data-tip="Edges" data-key="E" aria-label="Toggle Edges">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z" />
-        <path d="M12 12l8-4.5M12 12v9M12 12L4 7.5" />
-      </svg>
-    </button>
     <button type="button" class="dock-btn" id="btn-isolate" data-tip="Isolate selection" data-key="I" aria-label="Isolate Selection">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
         <path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4" />
@@ -2454,7 +2270,8 @@ const BOOT = (() => {
 })();
 
 const URL_PARAMS = new URLSearchParams(window.location.search);
-const IS_EMBEDDED = Boolean(BOOT.embeddedMode) || URL_PARAMS.get("embedded") === "1";
+// Pure Viewport Stage: always runs in Cockpit embedded chrome (or `ui=0` headless render mode)
+const IS_EMBEDDED = true;
 const HIDE_UI = URL_PARAMS.get("ui") === "0";
 const INITIAL_ORTHO = URL_PARAMS.get("ortho") === "1";
 const INITIAL_THEME = (URL_PARAMS.get("theme") || "").trim().toLowerCase();
@@ -2480,7 +2297,6 @@ const _VIEW_ALIASES = {
 };
 const INITIAL_VIEW = _VIEW_ALIASES[(URL_PARAMS.get("view") || "").trim().toLowerCase()] || "";
 const INITIAL_PLAN_2D = URL_PARAMS.get("plan") === "1" || (URL_PARAMS.get("view") || "").trim().toLowerCase() === "plan";
-const INITIAL_TAB = (URL_PARAMS.get("tab") || "").trim().toLowerCase();
 const INITIAL_SELECT = (URL_PARAMS.get("select") || "").trim();
 const INITIAL_CONNECTORS = URL_PARAMS.get("connectors");
 
@@ -2518,13 +2334,6 @@ const NEUTRAL_RGB = [160, 160, 160];
 // Width the host must keep clear for the embedded drawer (8px inset + 260px panel)
 const DRAWER_FOOTPRINT_PX = 268;
 
-// Mid-latitude spring sun, azimuth clockwise from north
-const SUN_PRESETS = {
-  morning: { azimuthDeg: 105, elevationDeg: 24 },
-  noon: { azimuthDeg: 180, elevationDeg: 57 },
-  evening: { azimuthDeg: 255, elevationDeg: 18 },
-};
-
 const STATE = {
   scene: null,
   elMap: new Map(),
@@ -2535,7 +2344,6 @@ const STATE = {
   mode: "kind",
   monochrome: false,
   sun: { azimuthDeg: 163, elevationDeg: 42, shadows: true },
-  sunPopOpen: false,
   planReturnView: null,
   isOrtho: false,
   xray: false,
@@ -2543,15 +2351,12 @@ const STATE = {
   showPlan2d: INITIAL_PLAN_2D,
   showConnectors: INITIAL_CONNECTORS === null ? true : INITIAL_CONNECTORS !== "0",
   isolated: false,
-  sidebarOpen: !IS_EMBEDDED,
-  activeTab: "model",
+  sidebarOpen: false,
   selectedKey: null,
   selectedKeys: new Set(),
   multiSelectKey: "ctrl",
   selectedClashId: null,
   selectedClashPair: null,
-  clashRunning: false,
-  excludeJoints: true,
   search: "",
   hiddenKeys: new Set(),
   isolatedKeys: null,
@@ -2566,7 +2371,6 @@ const STATE = {
   measureStart: null,
   measureHover: null,
   measurements: [],
-  lensPopOpen: false,
   lensRule: "type",
   lensParamKey: "",
   lensColorMap: new Map(),
@@ -2593,13 +2397,9 @@ const STATE = {
   cmdIndex: 0,
 };
 
-if (IS_EMBEDDED) {
-  document.body.classList.add("embedded");
-  document.getElementById("left-drawer").classList.add("collapsed");
-  document.getElementById("btn-toggle-sidebar").classList.remove("is-hidden");
-} else {
-  document.getElementById("btn-toggle-sidebar").classList.add("is-hidden");
-}
+document.body.classList.add("embedded");
+document.getElementById("left-drawer").classList.add("collapsed");
+document.getElementById("btn-toggle-sidebar").classList.remove("is-hidden");
 
 function isLightTheme() {
   return document.documentElement.classList.contains("light");
@@ -4818,11 +4618,6 @@ let VIEWER = null;
 let ACTIVE_ENGINE = "webgl2";
 let PENDING_VIEWPORT_CMDS = [];
 
-function updateEngineBadge(label) {
-  const el = document.getElementById("hud-engine");
-  if (el) el.textContent = label;
-}
-
 async function tryCreateWebGPUViewer(mount) {
   if (!BOOT.webgpuAssetUrl || (!BOOT.binApiUrl && !IS_EMBEDDED)) return null;
   if (typeof navigator === "undefined" || !("gpu" in navigator)) return null;
@@ -4864,16 +4659,12 @@ async function tryCreateWebGPUViewer(mount) {
         updateViewCubeFromBasis(rx, ry, rz, ux, uy, uz, bx, by, bz);
       },
       onEngineReady: (info) => {
-        const b = info && typeof info.batches === "number" ? ` (${info.batches} batches)` : "";
-        updateEngineBadge(`WebGPU${b}`);
         postHostEvent({ type: "bimmux:engineReady", engine: "webgpu", ...(info || {}) });
       },
     };
     const inst = await mod.createWebGPUViewer(mount, hooks);
     if (!inst) return null;
     ACTIVE_ENGINE = "webgpu";
-    updateEngineBadge("WebGPU");
-    setOfflineIndicator(false);
     postHostEvent({ type: "bimmux:engineReady", engine: "webgpu" });
     return inst;
   } catch (err) {
@@ -4910,16 +4701,12 @@ async function createViewerEngine(forceEngine = null) {
     }
     const inst = new ThreeWebGLViewer(mount, THREE, OrbitControls);
     ACTIVE_ENGINE = "webgl2";
-    updateEngineBadge("WebGL2");
-    setOfflineIndicator(false);
     postHostEvent({ type: "bimmux:engineReady", engine: "webgl2" });
     return inst;
   } catch (err) {
     console.warn("Falling back to offline Canvas 3D renderer:", err);
     const inst = new OfflineCanvas3DRenderer(mount);
     ACTIVE_ENGINE = "canvas";
-    updateEngineBadge("Canvas2D");
-    setOfflineIndicator(true);
     postHostEvent({ type: "bimmux:engineReady", engine: "canvas" });
     return inst;
   }
@@ -4939,11 +4726,6 @@ async function switchRenderEngine() {
     await loadScene(STATE.scene, { preserveCamera: true, viewState });
     showToast(`Now rendering with ${ACTIVE_ENGINE === "webgpu" ? "WebGPU" : "WebGL2"}`);
   }
-}
-
-function setOfflineIndicator(isOffline) {
-  const wrap = document.getElementById("offline-wrap");
-  if (wrap) wrap.classList.toggle("visible", Boolean(isOffline));
 }
 
 // ---------------------------------------------------------------------------
@@ -4989,19 +4771,12 @@ function getVisibleUiOccluderRects() {
 
   add(visibleDomRect(document.getElementById("viewcube-hud"), 8));
   add(visibleDomRect(document.getElementById("bottom-dock"), 10));
-  if (!IS_EMBEDDED) {
-    add(visibleDomRect(document.getElementById("top-capsule"), 8));
-  }
 
   const secPill = document.getElementById("section-pill");
   if (secPill && secPill.classList.contains("visible")) add(visibleDomRect(secPill, 8));
   const measPill = document.getElementById("measure-pill");
   if (measPill && measPill.classList.contains("visible")) add(visibleDomRect(measPill, 8));
 
-  const lensPop = document.getElementById("lens-popover");
-  if (lensPop && lensPop.classList.contains("open")) add(visibleDomRect(lensPop, 8));
-  const sunPop = document.getElementById("sun-popover");
-  if (sunPop && sunPop.classList.contains("open")) add(visibleDomRect(sunPop, 8));
   const ctxMenu = document.getElementById("ctx-menu");
   if (ctxMenu && ctxMenu.classList.contains("open")) add(visibleDomRect(ctxMenu, 8));
 
@@ -5230,21 +5005,6 @@ function setSidebarOpen(open) {
   refreshAllOverlays();
 }
 
-function setDrawerTab(tab) {
-  if (IS_EMBEDDED) tab = "model"; // Cockpit has its own Checks and Metrics
-  STATE.activeTab = tab === "clashes" ? "clashes" : (tab === "kpi" ? "kpi" : "model");
-  document.querySelectorAll(".drawer-tab").forEach((b) => {
-    const on = b.dataset.tab === STATE.activeTab;
-    b.classList.toggle("active", on);
-    b.setAttribute("aria-selected", on ? "true" : "false");
-  });
-  document.getElementById("panel-model").classList.toggle("active", STATE.activeTab === "model");
-  document.getElementById("panel-clashes").classList.toggle("active", STATE.activeTab === "clashes");
-  const pkpi = document.getElementById("panel-kpi");
-  if (pkpi) pkpi.classList.toggle("active", STATE.activeTab === "kpi");
-  if (STATE.activeTab === "kpi") renderKpiPanel();
-}
-
 function updateSectionDockState() {
   const btn = document.getElementById("btn-section-box");
   if (btn) btn.classList.toggle("active", STATE.clip.enabled);
@@ -5269,7 +5029,7 @@ function toggleSectionBox(force = null) {
 
 /**
  * Pick the colour mode. "mono" is the clay model: Kind mode with STATE.monochrome on.
- * Only a user action clears monochrome or opens the lens panel; scene reloads pass userAction = false.
+ * Only a user action clears monochrome; scene reloads pass userAction = false.
  */
 function setColorMode(mode, userAction = true) {
   let norm = mode === "clash" ? "annotations" : mode;
@@ -5280,24 +5040,13 @@ function setColorMode(mode, userAction = true) {
   if (userAction) STATE.monochrome = norm === "mono";
   if (norm === "mono") norm = "kind";
   STATE.mode = norm;
-  updateModeTabs();
   if (norm === "lens") {
     rebuildLensMap();
-    if (userAction && !IS_EMBEDDED) setLensPopoverOpen(true);
   } else {
     STATE.lensFocus = null;
-    setLensPopoverOpen(false);
   }
-  renderLegend();
   if (VIEWER) VIEWER.refreshStyles();
   emitDisplayState();
-}
-
-function updateModeTabs() {
-  const current = STATE.mode === "kind" && STATE.monochrome ? "mono" : STATE.mode;
-  document.querySelectorAll("#mode-tabs [data-mode]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.mode === current);
-  });
 }
 
 function setMonochrome(enabled) {
@@ -5306,8 +5055,6 @@ function setMonochrome(enabled) {
     return;
   }
   STATE.monochrome = false;
-  updateModeTabs();
-  renderLegend();
   if (VIEWER) VIEWER.refreshStyles();
   emitDisplayState();
 }
@@ -5327,53 +5074,8 @@ function setSun({ azimuthDeg, elevationDeg, shadows } = {}) {
   if (Number.isFinite(azimuthDeg)) sun.azimuthDeg = azimuthDeg === 360 ? 360 : ((azimuthDeg % 360) + 360) % 360;
   if (Number.isFinite(elevationDeg)) sun.elevationDeg = Math.max(5, Math.min(85, elevationDeg));
   if (typeof shadows === "boolean") sun.shadows = shadows;
-  updateSunPopover();
   if (VIEWER && typeof VIEWER.applySun === "function") VIEWER.applySun();
   emitDisplayState();
-}
-
-function updateSunPopover() {
-  const { azimuthDeg, elevationDeg, shadows } = STATE.sun;
-  const az = document.getElementById("sun-az");
-  const el = document.getElementById("sun-el");
-  az.value = String(Math.round(azimuthDeg));
-  el.value = String(Math.round(elevationDeg));
-  az.style.setProperty("--fill", `${(azimuthDeg / 360) * 100}%`);
-  el.style.setProperty("--fill", `${((elevationDeg - 5) / 80) * 100}%`);
-  const compass = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][Math.round(azimuthDeg / 45) % 8];
-  document.getElementById("sun-az-val").innerHTML = `${Math.round(azimuthDeg)}°<small>${compass}</small>`;
-  document.getElementById("sun-el-val").textContent = `${Math.round(elevationDeg)}°`;
-  document.getElementById("sun-shadows").checked = shadows;
-  document.querySelectorAll("[data-sun]").forEach((b) => {
-    const p = SUN_PRESETS[b.dataset.sun];
-    b.classList.toggle("active", p.azimuthDeg === Math.round(azimuthDeg) && p.elevationDeg === Math.round(elevationDeg));
-  });
-}
-
-function setSunPopoverOpen(open) {
-  if (IS_EMBEDDED && open) return;
-  STATE.sunPopOpen = Boolean(open);
-  if (STATE.sunPopOpen) {
-    setLensPopoverOpen(false);
-    updateSunPopover();
-  }
-  const btn = document.getElementById("btn-sun");
-  btn.classList.toggle("active", STATE.sunPopOpen);
-  btn.classList.toggle("pop-open", STATE.sunPopOpen);
-  btn.setAttribute("aria-expanded", String(STATE.sunPopOpen));
-  toggleDockPopover("sun-popover", "btn-sun", STATE.sunPopOpen);
-}
-
-function toggleDockPopover(popId, anchorId, open) {
-  const pop = document.getElementById(popId);
-  pop.classList.toggle("open", open);
-  if (open) {
-    const a = document.getElementById(anchorId).getBoundingClientRect();
-    const w = Math.min(pop.offsetWidth, Math.max(160, window.innerWidth - 16));
-    const maxLeft = Math.max(8, window.innerWidth - w - 8);
-    pop.style.left = `${Math.round(Math.max(8, Math.min(maxLeft, a.left + a.width / 2 - w / 2)))}px`;
-  }
-  refreshAllOverlays();
 }
 
 // ---------------------------------------------------------------------------
@@ -5480,7 +5182,6 @@ function rebuildLensMap() {
     isBlank(k) ? GHOST_RGB : (fixed[k] || LENS_PALETTE[i % LENS_PALETTE.length]),
   ]));
   if (STATE.lensFocus !== null && !counts.has(STATE.lensFocus)) STATE.lensFocus = null;
-  renderLensPopover();
   emitDisplayState();
 }
 
@@ -5492,66 +5193,11 @@ function resolveLensColor(el) {
   return { rgb: STATE.lensColorMap.get(key) || NEUTRAL_RGB, opacity: quiet ? 0.35 : undefined };
 }
 
-// Highlight one legend group in 3D and ghost the rest; the same item again (or "Show all") resets it
+// Highlight one legend group in 3D and ghost the rest; the same item again resets it
 function setLensFocus(key) {
   STATE.lensFocus = key === STATE.lensFocus ? null : key;
-  renderLensPopover();
   if (VIEWER) VIEWER.refreshStyles();
   emitDisplayState();
-}
-
-function setLensPopoverOpen(open) {
-  if (IS_EMBEDDED && open) return;
-  STATE.lensPopOpen = Boolean(open);
-  if (STATE.lensPopOpen && STATE.sunPopOpen) setSunPopoverOpen(false);
-  toggleDockPopover("lens-popover", "btn-mode-lens", STATE.lensPopOpen);
-}
-
-function renderLensPopover() {
-  const paramSel = document.getElementById("lens-param-select");
-  const listEl = document.getElementById("lens-legend-list");
-  document.getElementById("lens-rule-select").value = STATE.lensRule;
-
-  const needParam = STATE.lensRule === "param" || STATE.lensRule === "param_missing";
-  paramSel.style.display = needParam ? "" : "none";
-  if (needParam) {
-    paramSel.innerHTML = STATE.lensParamKeys
-      .map((k) => `<option value="${escapeHtml(k)}"${k === STATE.lensParamKey ? " selected" : ""}>${escapeHtml(k)}</option>`)
-      .join("");
-  }
-
-  const keys = Array.from(STATE.lensColorMap.keys());
-  const scroll = listEl.scrollTop;
-  listEl.innerHTML = "";
-  listEl.classList.toggle("has-active", STATE.lensFocus !== null);
-  for (const key of keys) {
-    const label = lensLabel(key);
-    const row = document.createElement("button");
-    row.type = "button";
-    row.className = "lens-row" + (key === STATE.lensFocus ? " active" : "");
-    row.title = label;
-    row.setAttribute("aria-pressed", String(key === STATE.lensFocus));
-    row.innerHTML = `<span class="swatch" style="background:${rgbToCss(STATE.lensColorMap.get(key))}"></span><span class="lens-name">${escapeHtml(label)}</span><span class="lens-count">${STATE.lensCounts.get(key) || 0}</span>`;
-    row.addEventListener("click", () => setLensFocus(key));
-    listEl.appendChild(row);
-  }
-  listEl.scrollTop = scroll;
-  document.getElementById("lens-summary").textContent = STATE.lensFocus !== null
-    ? `${STATE.lensCounts.get(STATE.lensFocus) || 0} highlighted`
-    : `${keys.length} group${keys.length === 1 ? "" : "s"}`;
-  document.getElementById("btn-lens-reset").disabled = STATE.lensFocus === null;
-}
-
-function updateHiddenHudBadge() {
-  const badge = document.getElementById("hud-hidden-badge");
-  if (!badge) return;
-  const hiddenCount = getHiddenElementCount();
-  const isoCount = getIsolatedElementCount();
-  const parts = [];
-  if (STATE.isolated) parts.push(`isolated ${isoCount}`);
-  if (hiddenCount > 0) parts.push(`${hiddenCount} hidden`);
-  badge.textContent = parts.length > 0 ? `${parts.join(" · ")}, unhide all` : "";
-  badge.classList.toggle("visible", parts.length > 0);
 }
 
 function formatTierBadge(tier, compact = false) {
@@ -5714,86 +5360,9 @@ function togglePlan2dMode(force = null) {
 function toggleConnectorsOverlay(force = null) {
   const next = force === null ? !STATE.showConnectors : Boolean(force);
   STATE.showConnectors = next;
-  const btn = document.getElementById("btn-connectors");
-  if (btn) btn.classList.toggle("active", STATE.showConnectors);
   if (VIEWER) VIEWER.refreshStyles();
   renderPlanAndConnectorsOverlay();
   emitDisplayState();
-}
-
-function renderKpiPanel() {
-  const wrap = document.getElementById("kpi-body");
-  const badge = document.getElementById("kpi-tab-badge");
-  if (!wrap || !STATE.scene) return;
-  const sc = STATE.scene;
-  const v03 = sc.v03 || {};
-  const sum = sc.summary || {};
-  const diags = Array.isArray(sc.diagnostics) ? sc.diagnostics : [];
-  const clash = sc.clash_status || {};
-
-  if (badge) {
-    const ver = v03.schema_version || "";
-    badge.textContent = ver ? `v${ver}` : String(sum.total || 0);
-    badge.style.display = (v03.family_definitions_count > 0 || diags.length > 0) ? "" : "none";
-  }
-
-  let html = `<div class="kpi-grid">
-    <div class="kpi-card"><div class="kpi-val">${sum.total || 0}</div><div class="kpi-lbl">Elements</div></div>
-    <div class="kpi-card"><div class="kpi-val">${v03.family_definitions_count || 0}</div><div class="kpi-lbl">Families (v0.3)</div></div>
-    <div class="kpi-card"><div class="kpi-val">${v03.materials_count || 0}</div><div class="kpi-lbl">Materials</div></div>
-    <div class="kpi-card"><div class="kpi-val">${v03.system_types_count || 0}</div><div class="kpi-lbl">System Types</div></div>
-    <div class="kpi-card"><div class="kpi-val">${v03.nested_instances_count || 0}</div><div class="kpi-lbl">Nested Parts</div></div>
-    <div class="kpi-card"><div class="kpi-val">${v03.connectors_count || 0}</div><div class="kpi-lbl">MEP Connectors</div></div>
-    <div class="kpi-card"><div class="kpi-val">${v03.symbols_2d_count || 0}</div><div class="kpi-lbl">2D Plan Symbols</div></div>
-    <div class="kpi-card"><div class="kpi-val">${v03.suppressed_nested_elements || 0}</div><div class="kpi-lbl">Suppressed Nested</div></div>
-  </div>`;
-
-  const tiers = v03.family_tiers || {};
-  const tierKeys = Object.keys(tiers);
-  if (tierKeys.length > 0) {
-    html += `<div class="kpi-sec-title">Family Resolution Tiers</div><div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px;">`;
-    for (const tk of tierKeys) {
-      html += `<span style="display:inline-flex;align-items:center;gap:4px;">${formatTierBadge(tk, false)}<span class="mono" style="font-size:10.5px;color:var(--fg-2);">${tiers[tk]}</span></span>`;
-    }
-    html += `</div>`;
-  }
-
-  const auditIssues = (sum.issues && sum.issues.total) || 0;
-  html += `<div class="kpi-sec-title">QA & Clash Status</div><div class="kv-list" style="margin-bottom:8px;">
-    <div class="kv-row"><div class="kv-k">IR Schema</div><div class="kv-v">v${escapeHtml(v03.schema_version || "0.1")}</div></div>
-    <div class="kv-row"><div class="kv-k">Clashes</div><div class="kv-v">${clash.checked ? `${clash.total || 0} (${clash.errors || 0} err)` : "not run"}</div></div>
-    <div class="kv-row"><div class="kv-k">Audit Issues</div><div class="kv-v">${auditIssues}</div></div>
-  </div>`;
-
-  if (Array.isArray(v03.families) && v03.families.length > 0) {
-    html += `<div class="kpi-sec-title">Loaded Families (${v03.families.length})</div>`;
-    for (const f of v03.families) {
-      const catShort = (f.category || "").replace(/^OST_/, "").replace(/Fixtures$/, "").replace(/GenericModel$/, "Generic");
-      const meta = [catShort, `${f.types_count}t`, f.nested_count ? `${f.nested_count} nested` : "", f.connectors_count ? `${f.connectors_count} MEP` : ""].filter(Boolean).join(", ");
-      html += `<div style="padding:5px 0;border-bottom:1px solid var(--border);">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-          <span class="layer-mat" title="${escapeHtml(f.key)}" style="font-size:11.5px;color:var(--fg-1);">${escapeHtml(f.name)}</span>
-          ${formatTierBadge(f.tier, true)}
-        </div>
-        <div class="mono" style="font-size:10px;color:var(--fg-3);margin-top:2px;">${escapeHtml(meta)}</div>
-      </div>`;
-    }
-  }
-
-  if (diags.length > 0) {
-    html += `<div class="kpi-sec-title">IR Diagnostics (${diags.length})</div>`;
-    for (const d of diags) {
-      const lvl = String(d.level || "info").toLowerCase();
-      html += `<div class="diag-card ${escapeHtml(lvl)}">
-        <div class="diag-head">${escapeHtml(d.filter || "pipeline")} — ${escapeHtml(d.code || lvl)}</div>
-        <div>${escapeHtml(d.message || "")}</div>
-      </div>`;
-    }
-  } else {
-    html += `<div class="kpi-sec-title">IR Diagnostics</div><div style="font-size:11px;color:var(--fg-3);">No diagnostic messages in IR stream.</div>`;
-  }
-
-  wrap.innerHTML = html;
 }
 
 // ---------------------------------------------------------------------------
@@ -6319,7 +5888,6 @@ function syncMultiInspectorVisibilityRows() {
 }
 
 function afterVisibilityChange({ refreshStyles = true } = {}) {
-  updateHiddenHudBadge();
   updateIsolateButtons();
   syncMultiInspectorVisibilityRows();
   renderTreeRows();
@@ -6756,7 +6324,6 @@ function updateIsolateButtons() {
   const dockBtn = document.getElementById("btn-isolate");
   const inspBtn = document.getElementById("insp-isolate");
   const inspHideIcon = document.getElementById("insp-hide");
-  const pairBtn = document.getElementById("btn-isolate-pair");
   const barHide = document.getElementById("insp-btn-hide");
   const barIsolate = document.getElementById("insp-btn-isolate");
   const barUnhideAll = document.getElementById("insp-btn-unhide-all");
@@ -6798,10 +6365,6 @@ function updateIsolateButtons() {
     barUnhideAll.disabled = !canUnhideAll;
     barUnhideAll.textContent = hiddenCount > 0 ? `Unhide all (${hiddenCount})` : "Unhide all";
   }
-  if (pairBtn) {
-    pairBtn.classList.toggle("active", STATE.isolated);
-    pairBtn.textContent = STATE.isolated ? "Show All" : "Isolate Pair";
-  }
 }
 
 function toggleIsolate(forceState = null) {
@@ -6840,248 +6403,9 @@ function toggleIsolate(forceState = null) {
   showToast("Select an element or clash pair to isolate");
 }
 
-function renderLegend() {
-  const box = document.getElementById("hud-legend");
-  if (!box) return;
-  let items = [];
-  if (STATE.selectedClashPair) {
-    items = [
-      ["Element A", [234, 67, 53]],
-      ["Element B", [245, 158, 11]],
-    ];
-  } else if (STATE.mode === "annotations") {
-    items = [
-      ["Hard", [234, 67, 53]],
-      ["Warn", [245, 158, 11]],
-      ["Clean", GHOST_RGB],
-    ];
-  } else if (STATE.mode === "diff") {
-    items = [
-      ["Added", DIFF_COLORS.added],
-      ["Geom", DIFF_COLORS.modified_geom],
-      ["Meta", DIFF_COLORS.modified_meta],
-      ["Removed", DIFF_COLORS.removed],
-    ];
-  } else if (STATE.mode === "level") {
-    for (const [lv, rgb] of STATE.levelColorMap.entries()) {
-      items.push([lv, rgb]);
-    }
-  } else if (STATE.mode === "kind" && !STATE.monochrome) {
-    items = [
-      ["Arch", [226, 228, 233]],
-      ["Struct", [245, 185, 66]],
-      ["Pipe", [59, 130, 246]],
-      ["Duct", [45, 212, 191]],
-    ];
-  }
-  box.innerHTML = items
-    .slice(0, 5)
-    .map(
-      ([label, rgb]) =>
-        `<span class="legend-chip"><span class="swatch" style="background:${rgbToCss(rgb)}"></span>${escapeHtml(label)}</span>`
-    )
-    .join("");
-}
-
-function updateClashStatusUI() {
-  const cs = getEffectiveClashSummary();
-  const pill = document.getElementById("clash-status-btn");
-  const label = document.getElementById("clash-status-label");
-  const tabBadge = document.getElementById("clashes-tab-badge");
-  const modeDot = document.getElementById("mode-clash-dot");
-  const dockRunBtn = document.getElementById("btn-run-clash");
-
-  pill.classList.remove("has-fail", "has-warn", "is-clean");
-  tabBadge.classList.remove("fail", "warn", "ok");
-  modeDot.className = "seg-dot";
-
-  if (cs.errors > 0) {
-    pill.classList.add("has-fail");
-    label.textContent = cs.errors === 1 ? "1 clash" : `${cs.errors} clashes`;
-    tabBadge.style.display = "";
-    tabBadge.textContent = String(cs.total || cs.errors);
-    tabBadge.classList.add("fail");
-    modeDot.classList.add("fail");
-  } else if (cs.warnings > 0) {
-    pill.classList.add("has-warn");
-    label.textContent = `${cs.warnings} warn`;
-    tabBadge.style.display = "";
-    tabBadge.textContent = String(cs.total || cs.warnings);
-    tabBadge.classList.add("warn");
-    modeDot.classList.add("warn");
-  } else if (cs.checked) {
-    pill.classList.add("is-clean");
-    label.textContent = "0 clashes";
-    tabBadge.style.display = "";
-    tabBadge.textContent = "0";
-    tabBadge.classList.add("ok");
-  } else {
-    label.textContent = "Clash";
-    tabBadge.style.display = "none";
-  }
-
-  if (dockRunBtn) {
-    dockRunBtn.classList.toggle("has-fail", cs.errors > 0 && !STATE.clashRunning);
-  }
-}
-
 function renderSidebarTree() {
   if (!STATE.scene) return;
-  const hasDiff = Boolean(STATE.scene.has_diff);
-  const diffModeBtn = document.getElementById("btn-mode-diff");
-  diffModeBtn.classList.toggle("dimmed", !hasDiff);
-  diffModeBtn.title = hasDiff ? "3D diff (3)" : "Open a comparison to see the diff";
   renderHierarchyTree();
-}
-
-function renderActiveClashBanner() {
-  const banner = document.getElementById("active-clash-banner");
-  const pairEl = document.getElementById("acb-pair");
-  const metaEl = document.getElementById("acb-meta");
-  const clash = STATE.selectedClashId ? STATE.clashMap.get(STATE.selectedClashId) : null;
-  if (!clash) {
-    banner.classList.remove("visible");
-    return;
-  }
-  const bLabel = clash.sync_key_b ? `<span class="pair-arrow">↔</span> <span class="acb-b">${escapeHtml(clash.sync_key_b)}</span>` : "";
-  pairEl.innerHTML = `<span class="acb-a">${escapeHtml(clash.sync_key_a)}</span> ${bLabel}`;
-  const parts = [clash.id, clash.clash_type];
-  if (typeof clash.penetration_mm === "number") parts.push(`${clash.penetration_mm.toFixed(1)} mm`);
-  metaEl.textContent = parts.filter(Boolean).join(", ");
-  banner.classList.add("visible");
-  updateIsolateButtons();
-}
-
-function renderClashesPanel() {
-  const actionBar = document.getElementById("clash-action-bar");
-  const metricsEl = document.getElementById("clash-metrics-strip");
-  const listEl = document.getElementById("clashes-list");
-  const hasLiveApi = Boolean(BOOT.clashApiUrl);
-
-  actionBar.style.display = hasLiveApi ? "flex" : "none";
-
-  const cs = getEffectiveClashSummary();
-  if (cs.checked) {
-    const segs = [];
-    segs.push(`<span class="${cs.errors > 0 ? "metric-hard" : "metric-ok"}">${cs.errors} hard</span>`);
-    segs.push(`<span class="${cs.warnings > 0 ? "metric-warn" : ""}">${cs.warnings} warn</span>`);
-    if (cs.excluded_joints > 0) segs.push(`<span>${cs.excluded_joints} joints excl</span>`);
-    if (typeof cs.elapsed_ms === "number") segs.push(`<span>${cs.elapsed_ms.toFixed(1)} ms</span>`);
-    metricsEl.innerHTML = segs.join(`<span class="metric-sep"> </span>`);
-    metricsEl.classList.add("visible");
-  } else {
-    metricsEl.classList.remove("visible");
-  }
-
-  renderActiveClashBanner();
-  listEl.innerHTML = "";
-
-  const nonClashIssues = ((STATE.scene && STATE.scene.issues) || []).filter((it) => it && it.domain !== "clash");
-
-  if (STATE.clashes.length === 0 && nonClashIssues.length === 0) {
-    if (cs.checked) {
-      const exclNote = cs.excluded_joints > 0
-        ? `(${cs.excluded_joints} legitimate joint${cs.excluded_joints === 1 ? "" : "s"} excluded)`
-        : "All modeled elements clear";
-      listEl.innerHTML = `
-        <div class="clash-empty">
-          <div class="clash-empty-icon ok">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5" /></svg>
-          </div>
-          <div class="clash-empty-title">0 clashes detected</div>
-          <div class="clash-empty-sub">${escapeHtml(exclNote)}</div>
-        </div>
-      `;
-    } else if (hasLiveApi) {
-      listEl.innerHTML = `
-        <div class="clash-empty">
-          <div class="clash-empty-icon">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="3" /></svg>
-          </div>
-          <div class="clash-empty-title">No clash results loaded</div>
-          <div class="clash-empty-sub">Run live 3D clash detection against the current model.</div>
-          <button type="button" class="btn-run-clash" id="btn-empty-run-clash" style="margin-top:4px;">
-            <span class="btn-run-dot"></span><span>Run Clash Now</span>
-          </button>
-        </div>
-      `;
-      const runNow = document.getElementById("btn-empty-run-clash");
-      if (runNow) runNow.addEventListener("click", () => runClashCheck());
-    } else {
-      const cliCmd = "bimmux clash --filter model.ir.json | bimmux-view -";
-      listEl.innerHTML = `
-        <div class="clash-empty">
-          <div class="clash-empty-icon">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="3" /></svg>
-          </div>
-          <div class="clash-empty-title">No clash results loaded</div>
-          <div class="clash-empty-sub">Pipe clash annotations into the viewer CLI:</div>
-          <div class="cli-copy-box">
-            <span class="cli-copy-code" title="${escapeHtml(cliCmd)}">${escapeHtml(cliCmd)}</span>
-            <button type="button" class="link-btn" id="btn-copy-cli">Copy</button>
-          </div>
-        </div>
-      `;
-      const copyBtn = document.getElementById("btn-copy-cli");
-      if (copyBtn) copyBtn.addEventListener("click", () => copyText(cliCmd, "Copied CLI command"));
-    }
-    return;
-  }
-
-  for (const c of STATE.clashes) {
-    const row = document.createElement("div");
-    row.className = "clash-row" + (c.id === STATE.selectedClashId ? " selected" : "");
-    const sevCls = c.severity === "warn" ? "warn" : "fail";
-    const pairHtml = c.sync_key_b
-      ? `${escapeHtml(c.sync_key_a)}<span class="pair-arrow">↔</span>${escapeHtml(c.sync_key_b)}`
-      : escapeHtml(c.sync_key_a);
-    const penHtml = typeof c.penetration_mm === "number"
-      ? `<span class="clash-pen ${sevCls}">${c.penetration_mm.toFixed(1)} mm</span>`
-      : "";
-    const subLeft = [escapeHtml(c.clash_type), penHtml].filter(Boolean).join(", ");
-
-    row.innerHTML = `
-      <span class="clash-sev-dot ${sevCls}"></span>
-      <div class="clash-row-main">
-        <div class="clash-row-pair" title="${escapeHtml(c.sync_key_a)}${c.sync_key_b ? " ↔ " + escapeHtml(c.sync_key_b) : ""}">${pairHtml}</div>
-        <div class="clash-row-sub">
-          <span>${subLeft}</span>
-          <span class="clash-id">${escapeHtml(c.id)}</span>
-        </div>
-      </div>
-    `;
-    row.addEventListener("click", () => selectClash(c.id));
-    listEl.appendChild(row);
-  }
-
-  if (nonClashIssues.length > 0) {
-    const sh = document.createElement("div");
-    sh.className = "clash-subhead";
-    sh.textContent = `Audit Issues (${nonClashIssues.length})`;
-    listEl.appendChild(sh);
-
-    for (const iss of nonClashIssues) {
-      const row = document.createElement("div");
-      row.className = "clash-row" + (iss.sync_key === STATE.selectedKey && !STATE.selectedClashId ? " selected" : "");
-      const sevCls = iss.status === "fail" ? "fail" : "warn";
-      row.innerHTML = `
-        <span class="clash-sev-dot ${sevCls}"></span>
-        <div class="clash-row-main">
-          <div class="clash-row-pair">${escapeHtml(iss.sync_key)}</div>
-          <div class="clash-row-sub">
-            <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(iss.message)}</span>
-            <span class="clash-id">${escapeHtml(iss.domain)}</span>
-          </div>
-        </div>
-      `;
-      row.addEventListener("click", () => {
-        clearClashSelection(false);
-        selectElement(iss.sync_key);
-        if (VIEWER && iss.point_m) VIEWER.focusPoint(iss.point_m, 2.2);
-      });
-      listEl.appendChild(row);
-    }
-  }
 }
 
 function clearClashSelection(refresh = true) {
@@ -7091,11 +6415,8 @@ function clearClashSelection(refresh = true) {
   if (STATE.isolated && !STATE.selectedKey && !(STATE.isolatedKeys && STATE.isolatedKeys.size > 0)) {
     STATE.isolated = false;
   }
-  renderActiveClashBanner();
   updateIsolateButtons();
-  renderLegend();
   if (refresh) {
-    renderClashesPanel();
     if (VIEWER) {
       VIEWER.refreshVisibility();
       VIEWER.refreshStyles();
@@ -7113,12 +6434,8 @@ function selectClash(clashId) {
 
   if (STATE.mode !== "annotations") {
     STATE.mode = "annotations";
-    setLensPopoverOpen(false);
-    updateModeTabs();
   }
 
-  renderClashesPanel();
-  renderLegend();
   if (STATE.selectedKey && STATE.elMap.has(STATE.selectedKey)) {
     renderInspector(STATE.elMap.get(STATE.selectedKey));
   }
@@ -8013,65 +7330,6 @@ function initSectionGizmoEvents() {
 }
 
 // ---------------------------------------------------------------------------
-// Live Clash Execution (GET /api/clash)
-// ---------------------------------------------------------------------------
-
-async function runClashCheck() {
-  if (IS_EMBEDDED) return; // Cockpit runs its own checks
-  if (!BOOT.clashApiUrl) {
-    setSidebarOpen(true);
-    setDrawerTab("clashes");
-    showToast("Live clash requires bimmux-view server");
-    return;
-  }
-  if (STATE.clashRunning) return;
-
-  STATE.clashRunning = true;
-  const dockBtn = document.getElementById("btn-run-clash");
-  const drawerBtn = document.getElementById("btn-drawer-run-clash");
-  const drawerLbl = document.getElementById("btn-drawer-run-label");
-  if (dockBtn) dockBtn.classList.add("spinning");
-  if (drawerBtn) { drawerBtn.disabled = true; drawerBtn.classList.add("running"); }
-  if (drawerLbl) drawerLbl.textContent = "Checking…";
-
-  try {
-    let url = BOOT.clashApiUrl;
-    if (!STATE.excludeJoints) {
-      url += (url.includes("?") ? "&" : "?") + "no_joint_exclusions=1";
-    }
-    const res = await fetch(url);
-    const data = await res.json();
-    if (!res.ok || data.ok === false || !Array.isArray(data.elements)) {
-      const msg = (data && data.error && data.error.message) || `HTTP ${res.status}`;
-      showToast(`Clash failed: ${msg}`, { isError: true });
-      return;
-    }
-    const etag = res.headers.get("ETag") || data._etag || "";
-    if (etag) STATE.lastEtag = etag;
-    clearClashSelection(false);
-    loadScene(data, { preserveCamera: true });
-    setColorMode("annotations");
-    setSidebarOpen(true);
-    setDrawerTab("clashes");
-    const cs = getEffectiveClashSummary();
-    if (cs.total > 0) {
-      const ms = typeof cs.elapsed_ms === "number" ? ` (${cs.elapsed_ms.toFixed(1)} ms)` : "";
-      showToast(`${cs.total} clash${cs.total === 1 ? "" : "es"} detected${ms}`);
-    } else {
-      showToast("0 clashes — model clean");
-    }
-  } catch (err) {
-    showToast(`Clash error: ${err.message || err}`, { isError: true });
-  } finally {
-    STATE.clashRunning = false;
-    if (dockBtn) dockBtn.classList.remove("spinning");
-    if (drawerBtn) { drawerBtn.disabled = false; drawerBtn.classList.remove("running"); }
-    if (drawerLbl) drawerLbl.textContent = "Run Clash";
-    updateClashStatusUI();
-  }
-}
-
-// ---------------------------------------------------------------------------
 // Command Palette (⌘K / Ctrl+K)
 // ---------------------------------------------------------------------------
 
@@ -8083,14 +7341,11 @@ function buildCommandItems(query) {
   const camera = (preset) => () => VIEWER && VIEWER.setPreset(preset);
   const engineName = { webgpu: "WebGPU", webgl2: "WebGL2", canvas: "Canvas" }[ACTIVE_ENGINE] || ACTIVE_ENGINE;
   const actions = [
-    { title: "Run clash check", sub: BOOT.clashApiUrl ? "Check the open model" : "Open the Clashes tab", kbd: "C", standalone: true, run: () => runClashCheck() },
     { title: "Color by kind", sub: "Element kind colors", kbd: "1", run: color("kind") },
     { title: "Monochrome", sub: "Clay model with soft shadows", kbd: "B", run: color("mono") },
-    { title: "Show clashes", sub: "Clash and audit results", kbd: "2", standalone: true, run: color("annotations") },
     { title: "Show diff", sub: "Added, changed and removed", kbd: "3", run: color("diff") },
     { title: "Color lens", sub: "Color by type, level, material or parameter", kbd: "4", run: color("lens") },
     { title: "Color by level", sub: "Lens preset", run: color("level") },
-    { title: "Sun position", sub: "Azimuth, altitude and shadows", kbd: "U", run: () => setSunPopoverOpen(true) },
     { title: "Section box", sub: "Cut the model with a box", kbd: "S", run: () => toggleSectionBox() },
     { title: "Fit section box to selection", run: () => cutSectionBoxToSelection() },
     { title: "Measure", sub: "Distance between two points", kbd: "M", run: () => toggleMeasureMode() },
@@ -8111,7 +7366,7 @@ function buildCommandItems(query) {
     { title: "Light or dark theme", run: () => toggleTheme() },
     { title: "Save image", sub: "PNG of the current view", kbd: "P", run: () => exportPng() },
     { title: "Switch 3D engine", sub: `Now ${engineName}`, run: () => { void switchRenderEngine(); } },
-  ].filter((a) => !(IS_EMBEDDED && a.standalone)).map((a) => ({ group: "Actions", sub: "", kbd: "", ...a }));
+  ].map((a) => ({ group: "Actions", sub: "", kbd: "", ...a }));
 
   for (const act of actions) {
     if (!q || `${act.title} ${act.sub} ${act.kbd}`.toLowerCase().includes(q)) {
@@ -8130,8 +7385,6 @@ function buildCommandItems(query) {
         sub,
         dot: c.severity === "warn" ? "#f59e0b" : "#EA4335",
         run: () => {
-          setSidebarOpen(true);
-          setDrawerTab("clashes");
           selectClash(c.id);
         },
       });
@@ -8244,14 +7497,12 @@ function toggleProjection(force = null) {
 
 function toggleXRay() {
   STATE.xray = !STATE.xray;
-  document.getElementById("btn-xray").classList.toggle("active", STATE.xray);
   if (VIEWER) VIEWER.refreshStyles();
   emitDisplayState();
 }
 
 function toggleEdges() {
   STATE.showEdges = !STATE.showEdges;
-  document.getElementById("btn-edges").classList.toggle("active", STATE.showEdges);
   if (VIEWER) VIEWER.refreshStyles();
   emitDisplayState();
 }
@@ -8328,16 +7579,8 @@ async function loadScene(payload, {
   const savedBox = (viewState && viewState.sectionBox) || null;
   if (savedBox || refitSectionBox || isFresh || !STATE.clip.enabled) applySectionBoxState(savedBox, bbox);
 
-  document.getElementById("scene-title").textContent = payload.title || BOOT.title || "bimmux 3D Viewer";
-  document.getElementById("stat-elements").textContent = `${payload.elements.length} els`;
-  document.getElementById("hud-bbox").textContent =
-    `bbox ${bbox.size[0].toFixed(1)} × ${bbox.size[1].toFixed(1)} × ${bbox.size[2].toFixed(1)} m`;
-
-  updateClashStatusUI();
   renderSidebarTree();
-  updateHiddenHudBadge();
   updateIsolateButtons();
-  renderClashesPanel();
   if (STATE.mode === "lens") rebuildLensMap();
 
   // ARC-70: Swap scene geometry BEFORE applying color mode to eliminate 1-2 frame pre-swap style flicker
@@ -8382,11 +7625,8 @@ async function loadScene(payload, {
     selectElement(null);
   }
 
-  renderKpiPanel();
   document.getElementById("btn-plan-2d").classList.toggle("active", STATE.showPlan2d);
-  document.getElementById("btn-connectors").classList.toggle("active", STATE.showConnectors);
   if (!STATE.hasLoadedOnce) {
-    if (INITIAL_TAB === "kpi" || INITIAL_TAB === "clashes") setDrawerTab(INITIAL_TAB);
     if (INITIAL_SELECT && STATE.elMap.has(INITIAL_SELECT)) {
       selectElement(INITIAL_SELECT);
     }
@@ -8402,59 +7642,8 @@ async function loadScene(payload, {
 // ---------------------------------------------------------------------------
 
 function wireControls() {
-  document.getElementById("brand-reset-btn").addEventListener("click", () => {
-    if (VIEWER) VIEWER.setPreset("iso");
-  });
-
-  const engineBadge = document.getElementById("hud-engine");
-  if (engineBadge) {
-    engineBadge.addEventListener("click", () => { void switchRenderEngine(); });
-  }
-
-  document.getElementById("clash-status-btn").addEventListener("click", () => {
-    const cs = getEffectiveClashSummary();
-    if (!cs.checked && BOOT.clashApiUrl) {
-      runClashCheck();
-      return;
-    }
-    setSidebarOpen(true);
-    setDrawerTab("clashes");
-    if (cs.total > 0) setColorMode("annotations");
-  });
-
-  document.getElementById("theme-btn").addEventListener("click", () => toggleTheme());
-
-  document.querySelectorAll("#mode-tabs [data-mode]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      // Lens is also the handle of its own panel: a second click folds or reopens it
-      if (btn.dataset.mode === "lens" && STATE.mode === "lens") setLensPopoverOpen(!STATE.lensPopOpen);
-      else setColorMode(btn.dataset.mode);
-    });
-  });
-
-  document.querySelectorAll(".drawer-tab").forEach((tab) => {
-    tab.addEventListener("click", () => setDrawerTab(tab.dataset.tab));
-  });
-
   document.getElementById("btn-toggle-sidebar").addEventListener("click", () => setSidebarOpen(!STATE.sidebarOpen));
   document.getElementById("btn-close-sidebar").addEventListener("click", () => setSidebarOpen(false));
-  document.getElementById("btn-run-clash").addEventListener("click", () => runClashCheck());
-  document.getElementById("btn-drawer-run-clash").addEventListener("click", () => runClashCheck());
-
-  const jointsChk = document.getElementById("chk-exclude-joints");
-  jointsChk.addEventListener("change", () => {
-    STATE.excludeJoints = jointsChk.checked;
-    const cs = getEffectiveClashSummary();
-    if (cs.checked && BOOT.clashApiUrl) {
-      runClashCheck();
-    }
-  });
-
-  document.getElementById("btn-isolate-pair").addEventListener("click", () => toggleIsolate());
-  document.getElementById("btn-clear-clash").addEventListener("click", () => {
-    clearClashSelection(true);
-    selectElement(null);
-  });
 
   document.getElementById("btn-section-box").addEventListener("click", () => toggleSectionBox());
   document.getElementById("btn-sec-bx").addEventListener("click", () => cutSectionBoxToSelection());
@@ -8463,34 +7652,8 @@ function wireControls() {
   document.getElementById("btn-measure").addEventListener("click", () => toggleMeasureMode());
   document.getElementById("btn-measure-clear").addEventListener("click", () => clearMeasurements());
   document.getElementById("btn-measure-done").addEventListener("click", () => toggleMeasureMode(false));
-  document.getElementById("btn-lens-close").addEventListener("click", () => setLensPopoverOpen(false));
-  document.getElementById("hud-hidden-badge").addEventListener("click", () => unhideAllElements());
-
-  document.getElementById("btn-lens-reset").addEventListener("click", () => setLensFocus(null));
-
-  document.getElementById("btn-sun").addEventListener("click", () => setSunPopoverOpen(!STATE.sunPopOpen));
-  document.getElementById("btn-sun-close").addEventListener("click", () => setSunPopoverOpen(false));
-  document.getElementById("sun-az").addEventListener("input", (e) => setSun({ azimuthDeg: Number(e.target.value) }));
-  document.getElementById("sun-el").addEventListener("input", (e) => setSun({ elevationDeg: Number(e.target.value) }));
-  document.getElementById("sun-shadows").addEventListener("change", (e) => setSun({ shadows: e.target.checked }));
-  document.querySelectorAll("[data-sun]").forEach((btn) => {
-    btn.addEventListener("click", () => setSun(SUN_PRESETS[btn.dataset.sun]));
-  });
 
   initTreeEvents();
-
-  document.getElementById("lens-rule-select").addEventListener("change", (e) => {
-    STATE.lensRule = e.target.value;
-    STATE.lensFocus = null;
-    rebuildLensMap();
-    if (VIEWER) VIEWER.refreshStyles();
-  });
-  document.getElementById("lens-param-select").addEventListener("change", (e) => {
-    STATE.lensParamKey = e.target.value;
-    STATE.lensFocus = null;
-    rebuildLensMap();
-    if (VIEWER) VIEWER.refreshStyles();
-  });
 
   // The viewer draws its own context menus; text fields keep the native one
   window.addEventListener("contextmenu", (e) => {
@@ -8510,9 +7673,6 @@ function wireControls() {
 
   document.getElementById("btn-proj").addEventListener("click", () => toggleProjection());
   document.getElementById("btn-plan-2d").addEventListener("click", () => togglePlan2dMode());
-  document.getElementById("btn-connectors").addEventListener("click", () => toggleConnectorsOverlay());
-  document.getElementById("btn-xray").addEventListener("click", () => toggleXRay());
-  document.getElementById("btn-edges").addEventListener("click", () => toggleEdges());
   document.getElementById("btn-isolate").addEventListener("click", () => toggleIsolate());
   document.getElementById("btn-png").addEventListener("click", () => exportPng());
   document.getElementById("btn-cmd-palette").addEventListener("click", () => openCommandPalette());
@@ -8636,8 +7796,6 @@ function wireControls() {
       if (closeTreeModeMenu()) return;
       if (STATE.cmdOpen) { closeCommandPalette(); return; }
       if (STATE.measureMode) { toggleMeasureMode(false); return; }
-      if (STATE.sunPopOpen) { setSunPopoverOpen(false); return; }
-      if (STATE.lensPopOpen) { setLensPopoverOpen(false); return; }
       if (STATE.clip.enabled) { toggleSectionBox(false); return; }
       if (STATE.isolated) { toggleIsolate(false); return; }
       if (STATE.selectedClashId || STATE.selectedKey) {
@@ -8656,23 +7814,14 @@ function wireControls() {
 
     if (k === "/") {
       e.preventDefault();
-      if (IS_EMBEDDED) {
-        postHostEvent({ type: "bimmux:searchShortcut" });
-        return;
-      }
-      setSidebarOpen(true);
-      setDrawerTab("model");
-      searchBox.focus();
+      postHostEvent({ type: "bimmux:searchShortcut" });
     } else if (k === "1") setColorMode("kind");
-    else if (k === "2" && !IS_EMBEDDED) setColorMode("annotations");
     else if (k === "3") setColorMode("diff");
     else if (k === "4") setColorMode("lens");
     else if (k === "b") setMonochrome(!STATE.monochrome);
-    else if (k === "u") setSunPopoverOpen(!STATE.sunPopOpen);
     else if (k === "m") toggleMeasureMode();
     else if (k === "h" && e.shiftKey) unhideAllElements();
     else if (k === "h" && STATE.selectedKeys.size > 0) hideSelectedElements();
-    else if (k === "c") runClashCheck();
     else if (k === "t") setSidebarOpen(!STATE.sidebarOpen);
     else if (k === "s") toggleSectionBox();
     else if (k === "x") toggleXRay();
@@ -8725,8 +7874,6 @@ function wireControls() {
         STATE.scene.clashes = msg.clashes;
         if (msg.clash_status) STATE.scene.clash_status = msg.clash_status;
         normalizeSceneClashes(STATE.scene);
-        updateClashStatusUI();
-        renderClashesPanel();
       }
       if (msg.diffByKey && STATE.scene) {
         STATE.scene.has_diff = true;
@@ -8765,7 +7912,6 @@ function wireControls() {
         STATE.hostHighlightKeys = null;
         STATE.hostGhostRest = false;
       }
-      updateHiddenHudBadge();
       updateIsolateButtons();
       syncMultiInspectorVisibilityRows();
       renderTreeRows();
@@ -8832,7 +7978,6 @@ function wireControls() {
       }
     } else if (msg.type === "bimmux:setLensFocus") {
       STATE.lensFocus = msg.key ?? null;
-      renderLensPopover();
       if (VIEWER) VIEWER.refreshStyles();
       emitDisplayState();
     } else if (msg.type === "bimmux:setSun") {
@@ -8908,8 +8053,6 @@ function wireControls() {
     if (VIEWER) VIEWER.resize();
     renderTreeRows();
     emitDrawerState();
-    if (STATE.lensPopOpen) toggleDockPopover("lens-popover", "btn-mode-lens", true);
-    if (STATE.sunPopOpen) toggleDockPopover("sun-popover", "btn-sun", true);
     refreshAllOverlays();
   });
 }
@@ -8957,10 +8100,6 @@ async function main() {
     await loadScene(BOOT.scene, { preserveCamera: false });
   } else if (BOOT.apiUrl) {
     await fetchSceneFromApi(false);
-  }
-
-  if (BOOT.apiUrl && Number(BOOT.watchPollMs) > 0) {
-    setInterval(() => fetchSceneFromApi(true), Math.max(350, Number(BOOT.watchPollMs)));
   }
 }
 

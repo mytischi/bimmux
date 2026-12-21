@@ -212,7 +212,7 @@ pub enum Commands {
         #[arg(long)]
         no_auto_map: bool,
 
-        /// Also write the latest Scene/BIM IR JSON to this path on every sync (for bimmux-view --watch lockstep)
+        /// Also write the latest Scene/BIM IR JSON to this path on every sync (for Cockpit live watch)
         #[arg(long)]
         emit_ir: Option<PathBuf>,
 
@@ -244,14 +244,14 @@ pub enum Commands {
     /// Run zero-dependency stdio MCP JSON-RPC 2.0 server (4 compact tools: status, sync, inspect, export)
     Mcp,
 
-    /// Interactive WebGPU/WebGL 3D viewer, offline zero-CDN HTML exporter, and headless screenshot engine
-    View(Box<ViewArgs>),
+    /// Render a headless 3D/2D PNG screenshot from Scene/BIM IR or .bimc (zero Revit / zero Python)
+    Render(Box<RenderArgs>),
+
+    /// Open a model file or stdin IR stream in bimmux Cockpit (or run --headless / --lan review server)
+    Cockpit(CockpitArgs),
 
     /// Deterministic 3D spatial & topology audit filter (standard & bim-ready profiles)
     Audit(AuditArgs),
-
-    /// Data-driven Moscow AGR / RUS_* / MSSK parameter readiness filter
-    Agr(AgrArgs),
 
     /// Git-style external plugin dispatch (`bimmux <tool> ...` -> `bimmux-<tool> ...`)
     #[command(external_subcommand)]
@@ -604,12 +604,44 @@ pub enum DocAction {
 
 #[derive(Args)]
 pub struct PackSceneArgs {
-    /// Input Scene/BIM IR JSON file path, or '-' to read from stdin
+    /// Input Scene/BIM IR JSON or .bimc file path, or '-' to read from stdin
     pub input: Option<PathBuf>,
 
-    /// Output .bpv file path, or '-' to write raw BPV1 binary stream directly to stdout
+    /// Output .bpv/.json file path, or '-' to write directly to stdout
     #[arg(short, long)]
     pub out: Option<PathBuf>,
+
+    /// Emit compiled ViewerScenePayload JSON instead of binary BPV1
+    #[arg(long)]
+    pub scene_json: bool,
+
+    /// Optional family-map.v1.yaml profile when opening .bimc
+    #[arg(long = "map")]
+    pub family_map: Option<PathBuf>,
+
+    /// Optional baseline IR JSON or .bimc file for 3D visual diff (--scene-json mode)
+    #[arg(long)]
+    pub compare: Option<PathBuf>,
+
+    /// Run in-process Rust clash detection and embed results (--scene-json mode)
+    #[arg(long)]
+    pub clash: bool,
+
+    /// Optional frozen base IR JSON scene for incremental clash checking (--scene-json mode)
+    #[arg(long)]
+    pub base: Option<PathBuf>,
+
+    /// Disable smart construction/MEP joint exclusions when running clash checks (--scene-json mode)
+    #[arg(long)]
+    pub no_joint_exclusions: bool,
+
+    /// Initial 3D color mode for --scene-json (auto, kind, annotations, diff, level)
+    #[arg(long, default_value = "auto")]
+    pub mode: String,
+
+    /// Custom scene title for --scene-json
+    #[arg(long)]
+    pub title: Option<String>,
 
     /// Convert Z-up BIM coordinates to right-handed Y-up (x, z, -y) for WebGPU renderers (@ifc-lite/renderer/core)
     #[arg(long)]
@@ -806,19 +838,23 @@ pub enum ProjectAction {
 }
 
 #[derive(Args)]
-pub struct ViewArgs {
+pub struct RenderArgs {
     /// Path to Scene/BIM IR JSON, BIMCraft .bimc file, or '-' to read IR from stdin
     pub input: String,
+
+    /// Destination PNG file path
+    #[arg(short, long)]
+    pub out: PathBuf,
 
     /// Optional family-map.v1.yaml profile when opening .bimc
     #[arg(long = "map")]
     pub family_map: Option<PathBuf>,
 
-    /// Optional baseline IR JSON or .bimc file for 3D visual diff
+    /// Optional baseline IR JSON or .bimc file for 3D visual diff coloring
     #[arg(long)]
     pub compare: Option<PathBuf>,
 
-    /// Run bimmux clash automatically at startup against the input IR (and --base if supplied)
+    /// Run bimmux clash in-process and highlight clash beacons in the render
     #[arg(long)]
     pub clash: bool,
 
@@ -830,69 +866,67 @@ pub struct ViewArgs {
     #[arg(long)]
     pub no_joint_exclusions: bool,
 
-    /// Write self-contained zero-CDN offline HTML file instead of serving HTTP
-    #[arg(long)]
-    pub out: Option<PathBuf>,
-
-    /// Emit compiled ViewerScenePayload JSON directly to stdout and exit
-    #[arg(long)]
-    pub scene_json: bool,
-
-    /// Capture a headless WebGL PNG screenshot of the 3D scene and exit (requires Chrome/Edge/Chromium)
-    #[arg(long)]
-    pub screenshot: Option<PathBuf>,
-
-    /// Camera preset for --screenshot (iso, iso_ne, iso_nw, iso_sw, top, plan, bottom, front, south, back, north, right, east, left, west)
+    /// Camera preset (iso, iso_ne, iso_nw, iso_sw, top, plan, bottom, front, south, back, north, right, east, left, west)
     #[arg(long, default_value = "iso")]
     pub view: String,
 
-    /// Screenshot viewport WxH in pixels (default: 1440x900)
+    /// Render viewport WxH in pixels (default: 1440x900)
     #[arg(long, default_value = "1440x900")]
     pub size: String,
 
-    /// Use orthographic projection for --screenshot
+    /// Use orthographic projection
     #[arg(long)]
     pub ortho: bool,
 
-    /// Hide HUD panels in --screenshot for a clean viewport render
+    /// Show viewport HUD overlays (default hides HUD for clean agent/CI renders)
     #[arg(long)]
-    pub hide_ui: bool,
+    pub show_hud: bool,
 
-    /// Color theme for --screenshot (dark or light)
+    /// Color theme (dark or light)
     #[arg(long, default_value = "dark")]
     pub theme: String,
-
-    /// Optional path to Chrome/Edge/Chromium executable for --screenshot
-    #[arg(long)]
-    pub browser_bin: Option<PathBuf>,
-
-    /// Custom viewer title
-    #[arg(long)]
-    pub title: Option<String>,
 
     /// Initial 3D color mode (auto, kind, annotations, diff, level)
     #[arg(long, default_value = "auto")]
     pub mode: String,
 
-    /// Auto-reload browser view when input file changes on disk
+    /// Optional scene title
+    #[arg(long)]
+    pub title: Option<String>,
+
+    /// Optional path to Chrome/Edge/Chromium executable
+    #[arg(long)]
+    pub browser_bin: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct CockpitArgs {
+    /// Optional model file (.ir.json, .bimc, .skp, .3dm), project folder, or '-' for stdin IR
+    pub input: Option<String>,
+
+    /// Run headless web / LAN review server without opening the desktop window
+    #[arg(long)]
+    pub headless: bool,
+
+    /// Bind to 0.0.0.0 for read-only LAN team review (implies --headless)
+    #[arg(long)]
+    pub lan: bool,
+
+    /// Port to listen on in --headless / --lan mode (default: 8780)
+    #[arg(long)]
+    pub port: Option<u16>,
+
+    /// Access PIN/token for --headless / --lan mode
+    #[arg(long)]
+    pub token: Option<String>,
+
+    /// Disable access token on --headless / --lan server
+    #[arg(long)]
+    pub no_token: bool,
+
+    /// Enable live file watching in --headless / --lan mode
     #[arg(long)]
     pub watch: bool,
-
-    /// HTTP bind host (default: 127.0.0.1)
-    #[arg(long, default_value = "127.0.0.1")]
-    pub host: String,
-
-    /// Explicit opt-in to bind a non-loopback host (e.g. 0.0.0.0) for read-only team LAN viewing
-    #[arg(long)]
-    pub allow_lan: bool,
-
-    /// HTTP port (0 = auto-pick free port)
-    #[arg(long, default_value_t = 0)]
-    pub port: u16,
-
-    /// Do not auto-open the system browser
-    #[arg(long)]
-    pub no_browser: bool,
 }
 
 #[derive(Args)]
@@ -919,32 +953,6 @@ pub struct AuditArgs {
     /// Audit rule profile: 'standard' (default) or 'bim-ready' (strict CAD-to-BIM contract)
     #[arg(long, default_value = "standard")]
     pub profile: String,
-
-    /// Exit code 2 if threshold reached ('none', 'fail', or 'warn')
-    #[arg(long, default_value = "none")]
-    pub fail_on: String,
-}
-
-#[derive(Args)]
-pub struct AgrArgs {
-    /// Input Scene/BIM IR JSON file or '-' for stdin
-    pub input: Option<PathBuf>,
-
-    /// Write enriched IR JSON to file instead of stdout
-    #[arg(short, long)]
-    pub out: Option<PathBuf>,
-
-    /// Default RUS_Stage value when --enrich is set (defaults to schema/agr-rules.json)
-    #[arg(long)]
-    pub stage: Option<String>,
-
-    /// Pre-populate missing RUS_Stage / MSSK hint parameters
-    #[arg(long)]
-    pub enrich: bool,
-
-    /// Optional custom AGR rules JSON file (overrides embedded schema/agr-rules.json)
-    #[arg(long)]
-    pub rules: Option<PathBuf>,
 
     /// Exit code 2 if threshold reached ('none', 'fail', or 'warn')
     #[arg(long, default_value = "none")]
@@ -986,9 +994,9 @@ pub fn command_name(cmd: &Commands) -> &'static str {
         Commands::Watch { .. } => "watch",
         Commands::Update(_) => "update",
         Commands::Mcp => "mcp",
-        Commands::View(_) => "view",
+        Commands::Render(_) => "render",
+        Commands::Cockpit(_) => "cockpit",
         Commands::Audit(_) => "audit",
-        Commands::Agr(_) => "agr",
         Commands::External(_) => "plugin",
     }
 }

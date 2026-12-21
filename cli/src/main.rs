@@ -5,10 +5,11 @@ pub(crate) use bimmux_rpc::pipe;
 mod cli_args;
 mod cmd_audit;
 mod cmd_clash;
+mod cmd_cockpit;
 mod cmd_mcp;
 mod cmd_misc;
+mod cmd_render;
 mod cmd_sync;
-mod cmd_view;
 mod export;
 mod family_map;
 mod launch;
@@ -160,9 +161,9 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
         ),
         Commands::Update(update_args) => cmd_misc::run_update(update_args, json_mode),
         Commands::Mcp => cmd_mcp::run_mcp(),
-        Commands::View(v) => cmd_view::run_view(v),
+        Commands::Render(r) => cmd_render::run_render(r),
+        Commands::Cockpit(c) => cmd_cockpit::run_cockpit(c, json_mode),
         Commands::Audit(a) => cmd_audit::run_audit(a),
-        Commands::Agr(a) => cmd_audit::run_agr(a),
         Commands::External(args) => plugin::run_external_plugin(args, cli.json),
     }
 }

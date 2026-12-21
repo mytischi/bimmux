@@ -350,7 +350,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bimmux"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bimmux-audit",
  "bimmux-clash",
@@ -365,13 +365,12 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "sha2 0.10.9",
- "tokio",
  "zip",
 ]
 
 [[package]]
 name = "bimmux-audit"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bimmux-ir",
  "serde",
@@ -380,7 +379,7 @@ dependencies = [
 
 [[package]]
 name = "bimmux-bimcraft"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bimmux-ir",
  "bimmux-workspace",
@@ -394,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "bimmux-clash"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bimmux-geom",
  "bimmux-ir",
@@ -410,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "bimmux-cockpit"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "axum",
  "bimmux-clash",
@@ -437,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "bimmux-geom"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bimmux-ir",
  "rayon",
@@ -447,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "bimmux-import"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bimmux-ir",
  "clap",
@@ -461,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "bimmux-ir"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -470,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "bimmux-rpc"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bimmux-ir",
  "serde",
@@ -479,21 +478,18 @@ dependencies = [
 
 [[package]]
 name = "bimmux-viewer"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
- "axum",
  "bimmux-clash",
  "bimmux-geom",
  "bimmux-ir",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "tokio",
 ]
 
 [[package]]
 name = "bimmux-workspace"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bimmux-ir",
  "serde",

@@ -272,12 +272,13 @@ def test_audit_cli_fail_on_exit_codes(
 
 
 # ---------------------------------------------------------------------------
-# 2. Native Rust `bimmux agr` (data-driven schema/agr-rules.json)
+# 2. Optional regional plugin `extras/agr/bimmux_agr.py` (opt-in, not in core CLI)
 # ---------------------------------------------------------------------------
 
 
-def test_agr_missing_params_warns_and_exits_2(clean_box_ir: dict[str, Any], bimmux_bin: Path) -> None:
-    proc = _run_bimmux(bimmux_bin, ["agr", "-", "--fail-on", "warn"], stdin_doc=clean_box_ir)
+def test_agr_missing_params_warns_and_exits_2(clean_box_ir: dict[str, Any], repo_root: Path) -> None:
+    script = repo_root / "extras" / "agr" / "bimmux_agr.py"
+    proc = _run_script(sys.executable, script, ["-", "--fail-on", "warn"], stdin_doc=clean_box_ir)
     assert proc.returncode == 2
 
     out_doc = json.loads(proc.stdout)
@@ -290,10 +291,11 @@ def test_agr_missing_params_warns_and_exits_2(clean_box_ir: dict[str, Any], bimm
 
 def test_agr_enrich_populates_params_and_passes(
     clean_box_ir: dict[str, Any],
-    bimmux_bin: Path,
+    repo_root: Path,
     validate_ir: Callable[[dict[str, Any]], None],
 ) -> None:
-    proc = _run_bimmux(bimmux_bin, ["agr", "-", "--enrich", "--fail-on", "warn"], stdin_doc=clean_box_ir)
+    script = repo_root / "extras" / "agr" / "bimmux_agr.py"
+    proc = _run_script(sys.executable, script, ["-", "--enrich", "--fail-on", "warn"], stdin_doc=clean_box_ir)
     assert proc.returncode == 0, proc.stderr
 
     out_doc = json.loads(proc.stdout)
@@ -311,7 +313,8 @@ def test_agr_enrich_populates_params_and_passes(
         assert ann["status"] == "ok"
 
 
-def test_agr_invalid_mssk_format_flagged(bimmux_bin: Path) -> None:
+def test_agr_invalid_mssk_format_flagged(repo_root: Path) -> None:
+    script = repo_root / "extras" / "agr" / "bimmux_agr.py"
     doc = {
         "schema_version": "0.1",
         "units": "mm",
@@ -328,7 +331,7 @@ def test_agr_invalid_mssk_format_flagged(bimmux_bin: Path) -> None:
         ],
     }
 
-    proc = _run_bimmux(bimmux_bin, ["agr", "-", "--fail-on", "warn"], stdin_doc=doc)
+    proc = _run_script(sys.executable, script, ["-", "--fail-on", "warn"], stdin_doc=doc)
     assert proc.returncode == 2
     out_doc = json.loads(proc.stdout)
     wall = next(el for el in out_doc["elements"] if el["sync_key"] == "wall/bad_mssk")
@@ -337,7 +340,8 @@ def test_agr_invalid_mssk_format_flagged(bimmux_bin: Path) -> None:
     assert "RUS_MSSK_Code(invalid:BAD-CODE)" in ann["metrics"]["missing"]
 
 
-def test_agr_custom_rules_json_override(clean_box_ir: dict[str, Any], bimmux_bin: Path, tmp_path: Path) -> None:
+def test_agr_custom_rules_json_override(clean_box_ir: dict[str, Any], repo_root: Path, tmp_path: Path) -> None:
+    script = repo_root / "extras" / "agr" / "bimmux_agr.py"
     custom_rules = tmp_path / "custom_agr_rules.json"
     custom_rules.write_text(
         json.dumps(
@@ -353,9 +357,10 @@ def test_agr_custom_rules_json_override(clean_box_ir: dict[str, Any], bimmux_bin
         ),
         encoding="utf-8",
     )
-    proc = _run_bimmux(
-        bimmux_bin,
-        ["agr", "-", "--enrich", "--rules", str(custom_rules), "--fail-on", "warn"],
+    proc = _run_script(
+        sys.executable,
+        script,
+        ["-", "--enrich", "--rules", str(custom_rules), "--fail-on", "warn"],
         stdin_doc=clean_box_ir,
     )
     assert proc.returncode == 0, proc.stderr

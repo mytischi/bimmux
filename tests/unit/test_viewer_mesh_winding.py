@@ -1,4 +1,4 @@
-"""Every closed solid compiled by Rust `bimmux view --scene-json` must have outward-facing triangles."""
+"""Every closed solid compiled by Rust `bimmux pack-scene --scene-json` must have outward-facing triangles."""
 
 from __future__ import annotations
 
@@ -64,7 +64,7 @@ def _compile(el: dict[str, Any], **doc: Any) -> list[dict[str, Any]]:
         pytest.skip("bimmux Rust binary not built in this environment")
     ir = {"schema_version": "0.2", "units": "mm", "elements": [{"sync_key": "t", **el}], **doc}
     proc = subprocess.run(
-        [str(exe), "view", "-", "--scene-json"],
+        [str(exe), "pack-scene", "-", "--scene-json"],
         input=json.dumps(ir),
         capture_output=True,
         text=True,
@@ -72,7 +72,7 @@ def _compile(el: dict[str, Any], **doc: Any) -> list[dict[str, Any]]:
         timeout=30,
         check=False,
     )
-    assert proc.returncode == 0, f"bimmux view --scene-json failed: {proc.stderr}"
+    assert proc.returncode == 0, f"bimmux pack-scene --scene-json failed: {proc.stderr}"
     scene = json.loads(proc.stdout)
     return scene["elements"][0]["meshes"]
 
