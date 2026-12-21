@@ -8,27 +8,23 @@ on:
 
 jobs:
   rust-cli:
-    name: Rust Core CLI (Windows)
+    name: Rust Core Workspace & CLI (Windows)
     runs-on: windows-latest
-    defaults:
-      run:
-        working-directory: cli
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - name: Clippy (-D warnings)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --exclude bimmux-cockpit --all-targets -- -D warnings
       - name: Unit tests
-        run: cargo test
+        run: cargo test --workspace --exclude bimmux-cockpit
       - name: Release build
-        run: cargo build --release
+        run: cargo build --release -p bimmux
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Run WebGL viewer + live Rust clash integration tests
-        working-directory: .
         env:
           BIMMUX_REQUIRE_BIN: "1"
         run: |
@@ -38,7 +34,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bimmux-cli-windows-x64
-          path: cli/target/release/bimmux.exe
+          path: target/release/bimmux.exe
 
   cockpit:
     name: bimmux Cockpit (React + Tauri 2)
@@ -59,10 +55,9 @@ jobs:
           npm ci
           npm run build
       - name: Lint & test Cockpit Rust backend
-        working-directory: cockpit/src-tauri
         run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo test
+          cargo clippy -p bimmux-cockpit --all-targets -- -D warnings
+          cargo test -p bimmux-cockpit
 
   revit-daemon:
     name: C# Revit Daemon (Revit 2024/2025/2026)

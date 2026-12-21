@@ -1,22 +1,18 @@
-"""Headless unit tests for bimmux-py, bimmux-import, bimmux-rhino, bimmux-mcp, and bimmux-ui security."""
+"""Headless unit tests for bimmux-py, bimmux-import, bimmux-rhino, and bimmux-mcp security."""
 
 from __future__ import annotations
 
 import argparse
-import http.client
 import json
 import struct
 import subprocess
 import sys
-import threading
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
 import pytest
 
 import bimmux_mcp
-import bimmux_ui
 from bimmux_py import Scene, box_mesh, poly_loop, rect_loop, sanitize_sync_key
 
 
@@ -487,110 +483,33 @@ def test_mcp_sync_rejects_shell_injection(malicious_cmd: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. bimmux_ui.py argv safety & CSRF Origin protection
+# 5. bimmux_py IR v0.3 forward-compatible passthrough (Unix stream contract)
 # ---------------------------------------------------------------------------
 
 
-def test_ui_cmd_template_and_render_argv_contains_shell_metacharacters(tmp_path: Path) -> None:
-    with pytest.raises(ValueError):
-        bimmux_ui._parse_cmd_template("")
-    with pytest.raises(ValueError):
-        bimmux_ui._parse_cmd_template("{exe} gen.py")
-
-    schema = {
-        "title": "Test UI",
-        "params": [
-            {"key": "label", "type": "text", "default": "A"},
-            {"key": "span", "type": "slider", "min": 1000, "max": 12000, "default": 6000},
+def test_bimmux_py_scene_roundtrips_ir_v03_and_unknown_top_level_keys(tmp_path: Path) -> None:
+    v03_doc = {
+        "schema_version": "0.3",
+        "units": "mm",
+        "coord_system": {"origin": "internal"},
+        "source": {"id": "bimcraft_test", "tool": "bimmux-bimcraft"},
+        "materials": {"Concrete": {"color": [180, 180, 180]}},
+        "system_types": [{"id": "wt-250", "kind": "wall", "name": "Ext 250"}],
+        "family_definitions": [{"id": "fam-door", "name": "Single Door"}],
+        "custom_studio_meta": {"project_code": "ARC-77"},
+        "elements": [
+            {"sync_key": "lvl/L01", "kind": "level", "name": "Level 1", "elevation": 0.0},
         ],
     }
-    ctx = bimmux_ui.MicroUiContext(
-        schema=schema,
-        cmd_template='python gen.py --params "{params_file}" --label "{label}" --span {span}',
-        revit_target=None,
-        doc=None,
-        apply_args=[],
-        out_path=tmp_path / "params.saved.json",
-        run_audit=False,
-    )
+    in_file = tmp_path / "v03.ir.json"
+    in_file.write_text(json.dumps(v03_doc, ensure_ascii=False), encoding="utf-8")
 
-    pfile = tmp_path / "params.json"
-    evil_label = "safe && calc; $(whoami) | cat"
-    argv = ctx._render_producer_argv({"label": evil_label, "span": 7200}, pfile)
-    assert isinstance(argv, list)
-    # Metacharacters remain strictly isolated inside a single argv argument (never shell-expanded).
-    assert argv[-3] == evil_label
-    assert argv[-1] == "7200"
-    assert str(pfile) in argv
+    scene = Scene.load(in_file)
+    out = scene.to_dict()
+    assert out["schema_version"] == "0.3"
+    assert out["materials"] == v03_doc["materials"]
+    assert out["system_types"] == v03_doc["system_types"]
+    assert out["family_definitions"] == v03_doc["family_definitions"]
+    assert out["custom_studio_meta"] == {"project_code": "ARC-77"}
+    assert len(out["elements"]) == 1
 
-    # Control characters in interpolated values are rejected outright.
-    with pytest.raises(ValueError, match="control characters"):
-        ctx._render_producer_argv({"label": "line1\nline2", "span": 6000}, pfile)
-
-
-def test_ui_http_csrf_origin_protection_and_save(tmp_path: Path) -> None:
-    out_path = tmp_path / "params.saved.json"
-    schema = {
-        "title": "CSRF Guard Test",
-        "params": [{"key": "span", "type": "slider", "min": 2000, "max": 12000, "default": 6000}],
-    }
-    ctx = bimmux_ui.MicroUiContext(
-        schema=schema,
-        cmd_template="python gen.py --params {params_file}",
-        revit_target="2026",
-        doc="TestDoc",
-        apply_args=[],
-        out_path=out_path,
-        run_audit=False,
-    )
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), bimmux_ui.make_handler(ctx))
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-
-    try:
-        def post_save(headers: dict[str, str], body_obj: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            try:
-                raw = json.dumps(body_obj).encode("utf-8")
-                hdrs = {"Content-Type": "application/json", **headers}
-                conn.request("POST", "/api/save", body=raw, headers=hdrs)
-                resp = conn.getresponse()
-                data = json.loads(resp.read().decode("utf-8"))
-                return resp.status, data
-            finally:
-                conn.close()
-
-        # 1. Spoofed cross-site Origin -> 403 FORBIDDEN_ORIGIN
-        st1, d1 = post_save({"Origin": "https://evil.example"}, {"params": {"span": 9999}})
-        assert st1 == 403
-        assert d1["ok"] is False
-        assert d1["error"]["code"] == "FORBIDDEN_ORIGIN"
-        assert not out_path.exists()
-
-        # 2. Null Origin (sandboxed iframe / file:// CSRF vector) -> 403 FORBIDDEN_ORIGIN
-        st2, d2 = post_save({"Origin": "null"}, {"params": {"span": 9999}})
-        assert st2 == 403
-        assert d2["ok"] is False
-        assert d2["error"]["code"] == "FORBIDDEN_ORIGIN"
-        assert not out_path.exists()
-
-        # 3. Spoofed Host header (DNS rebinding vector) -> 403 FORBIDDEN_ORIGIN
-        st3, d3 = post_save({"Host": "evil.example:9000"}, {"params": {"span": 9999}})
-        assert st3 == 403
-        assert d3["ok"] is False
-        assert d3["error"]["code"] == "FORBIDDEN_ORIGIN"
-        assert not out_path.exists()
-
-        # 4. Valid same-origin loopback POST -> 200 and persists params.json
-        st4, d4 = post_save({"Origin": f"http://127.0.0.1:{port}"}, {"params": {"span": 9500}})
-        assert st4 == 200
-        assert d4["ok"] is True
-        assert out_path.is_file()
-        saved = json.loads(out_path.read_text(encoding="utf-8"))
-        assert saved["span"] == 9500
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)

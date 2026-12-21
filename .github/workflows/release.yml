@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build & publish (e.g. v0.2.0; defaults to cli/Cargo.toml version)"
+        description: "Release tag to build & publish (e.g. v0.7.0; defaults to workspace Cargo.toml version)"
         required: false
         default: ""
 
@@ -29,9 +29,9 @@ jobs:
         id: ver
         shell: pwsh
         run: |
-          $cargoToml = Get-Content cli/Cargo.toml -Raw
+          $cargoToml = Get-Content Cargo.toml -Raw
           if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
-            throw "Could not parse version from cli/Cargo.toml"
+            throw "Could not parse version from root Cargo.toml"
           }
           $cargoVer = $Matches[1].Trim()
           if ("${{ github.event_name }}" -eq "push") {
@@ -44,7 +44,7 @@ jobs:
           if (-not $tag.StartsWith("v")) { $tag = "v$tag" }
           $ver = $tag.Substring(1)
           if ($ver -ne $cargoVer) {
-            throw "Tag '$tag' ($ver) does not match cli/Cargo.toml version ($cargoVer). Bump cli/Cargo.toml first."
+            throw "Tag '$tag' ($ver) does not match workspace Cargo.toml version ($cargoVer). Bump Cargo.toml first."
           }
           echo "tag=$tag" >> $env:GITHUB_OUTPUT
           echo "version=$ver" >> $env:GITHUB_OUTPUT
@@ -68,11 +68,10 @@ jobs:
           cache: "npm"
           cache-dependency-path: "ui/webgpu/package-lock.json"
 
-      - name: Lint & test Rust CLI
-        working-directory: cli
+      - name: Lint & test Rust Workspace (Core crates + CLI)
         run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo test
+          cargo clippy --workspace --exclude bimmux-cockpit --all-targets -- -D warnings
+          cargo test --workspace --exclude bimmux-cockpit
 
       - name: Validate Scene/BIM IR schema & Python adapters
         run: |
@@ -80,8 +79,7 @@ jobs:
           python tests/validate_schema.py
 
       - name: Build Rust Core CLI (release)
-        working-directory: cli
-        run: cargo build --release
+        run: cargo build --release -p bimmux
 
       - name: Build WebGPU viewer bundle (ui/webgpu)
         working-directory: ui/webgpu
@@ -97,11 +95,10 @@ jobs:
           npm run build
 
       - name: Lint, test & build bimmux Cockpit (Tauri release)
-        working-directory: cockpit/src-tauri
         run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo test
-          cargo build --release --features custom-protocol --bin bimmux-cockpit --bin bimmux-cockpit-server
+          cargo clippy -p bimmux-cockpit --all-targets -- -D warnings
+          cargo test -p bimmux-cockpit
+          cargo build --release -p bimmux-cockpit --features custom-protocol --bin bimmux-cockpit --bin bimmux-cockpit-server
 
       - name: Build C# Revit Daemon (Revit 2024 net48, Revit 2025, Revit 2026 net8.0-windows via NuGet Revit API)
         run: |
@@ -119,7 +116,7 @@ jobs:
         shell: pwsh
         run: |
           $sandbox = Join-Path $env:RUNNER_TEMP "bimmux_release_sandbox"
-          $out = & .\cli\target\release\bimmux.exe update `
+          $out = & .\target\release\bimmux.exe update `
             --from dist\bimmux-windows-x64.zip `
             --install-dir $sandbox `
             --skip-revit --skip-sketchup --skip-skill --no-modify-path `

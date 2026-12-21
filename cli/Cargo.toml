@@ -1,27 +1,24 @@
 [package]
 name = "bimmux"
-version = "0.7.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "Agent-first UNIX CLI bridge and composable pipeline between 3D tools and Autodesk Revit."
-license = "MIT"
 
 [[bin]]
 name = "bimmux"
 path = "src/main.rs"
 
 [dependencies]
-clap = { version = "4.5", features = ["derive"] }
-parry3d-f64 = "0.31.1"
-rayon = "1.12.0"
-rstar = "0.14.0"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-serde_yaml_ng = "0.10"
-sha2 = "0.10"
-zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-
-[profile.release]
-opt-level = "z"
-lto = true
-codegen-units = 1
-strip = true
+bimmux-clash = { workspace = true }
+bimmux-geom = { workspace = true }
+bimmux-ir = { workspace = true }
+bimmux-rpc = { workspace = true }
+bimmux-workspace = { workspace = true }
+clap = { workspace = true }
+notify = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
+sha2 = { workspace = true }
+zip = { workspace = true }

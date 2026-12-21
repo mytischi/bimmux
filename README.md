@@ -68,7 +68,10 @@ bimmux/
 ├── docs/                           # User handbook & CAD modeling guideline
 ├── skill/SKILL.md                  # Agent skill reference
 ├── schema/                         # Scene/BIM IR v0.1..v0.3, geometry-defaults, export-preset
-├── cli/                            # Rust CLI (bimmux.exe: sync, bimcraft, clash, pack-scene, bcf, export, guard, update)
+├── Cargo.toml                      # Root Cargo workspace (single Cargo.lock)
+├── crates/                         # Shared pure-Rust libraries (bimmux-ir, bimmux-rpc, bimmux-workspace, bimmux-geom, bimmux-clash)
+├── cli/                            # Rust CLI (bimmux.exe + git-style `bimmux <tool>` -> `bimmux-<tool>` plugin dispatch)
+├── cockpit/                        # Local-first Tauri 2 + React + axum multi-project Cockpit (links crates/* in-process)
 ├── revit-daemon/                   # Multi-target C# Revit add-in (Revit 2024 net48, 2025, 2026 net8.0-windows)
 ├── adapters/
 │   ├── bimcraft/                   # BIMCraft PyAddins (`Sync to Revit`, `Pull from Revit`)
@@ -78,7 +81,7 @@ bimmux/
 │   ├── sketchup/                   # Headless .skp (SketchUpAPI.dll) + Live SketchUp Ruby bridge
 │   └── mesh/                       # OBJ / STL / GLB / glTF 2.0 / IFC importer (bimmux-import)
 ├── filters/                        # Composable analysis & QA filters (audit, inspect, struct, insolation, agr, report)
-├── ui/                             # bimmux-view (WebGPU/WebGL 3D viewer) + experimental slider UI
+├── ui/                             # bimmux-view (WebGPU/WebGL 3D viewer)
 ├── mcp/                            # Optional 4-tool stdio MCP wrapper (bimmux-mcp)
 ├── scripts/pack-release.ps1        # Windows x64 release packager
 └── tests/                          # Schema validation, unit tests & live Revit/CAD smoke suites
@@ -169,7 +172,7 @@ bimmux logs --daemon --tail 30
 ```powershell
 python tests/validate_schema.py
 pytest tests/unit
-cargo clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings
-cargo test --manifest-path cli/Cargo.toml
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 dotnet test revit-daemon/tests/Bimmux.RevitDaemon.Tests/Bimmux.RevitDaemon.Tests.csproj -c Release -p:UseNuGetRevitApi=true
 ```

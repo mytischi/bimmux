@@ -428,7 +428,11 @@ async fn api_project_detail(
             Json(json!({ "ok": false, "error": { "code": "NOT_FOUND", "message": "Project not found" } })),
         );
     };
-    let issues_data = issues::load_issues(std::path::Path::new(&rt.summary.root_dir));
+    let (issues_list, issues_error) =
+        match issues::load_issues(std::path::Path::new(&rt.summary.root_dir)) {
+            Ok(store) => (store.issues, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
     (
         StatusCode::OK,
         Json(json!({
@@ -441,7 +445,8 @@ async fn api_project_detail(
             "dashboard": rt.dashboard_yaml,
             "controls_schema": rt.controls_schema,
             "untrusted_scripts": rt.untrusted_scripts,
-            "issues": issues_data.issues,
+            "issues": issues_list,
+            "issues_error": issues_error,
             "has_bpv1": rt.bpv1_bytes.is_some(),
         })),
     )
@@ -624,8 +629,13 @@ async fn api_list_issues(
     let Some(root_dir) = root else {
         return (StatusCode::NOT_FOUND, Json(json!({ "ok": false })));
     };
-    let data = issues::load_issues(&root_dir);
-    (StatusCode::OK, Json(json!({ "ok": true, "issues": data.issues })))
+    match issues::load_issues(&root_dir) {
+        Ok(data) => (StatusCode::OK, Json(json!({ "ok": true, "issues": data.issues }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": { "code": "ISSUES_CORRUPT", "message": e } })),
+        ),
+    }
 }
 
 async fn api_create_issue(
@@ -642,7 +652,7 @@ async fn api_create_issue(
     };
     match issues::create_issue(&root_dir, req) {
         Ok(ticket) => {
-            let all = issues::load_issues(&root_dir);
+            let all = issues::load_issues(&root_dir).unwrap_or_default();
             let open_cnt = all.issues.iter().filter(|i| i.status != "resolved").count();
             if let Some(rt) = ctx.state.projects.write().await.get_mut(&id) {
                 rt.summary.issues_open = open_cnt;
@@ -680,7 +690,7 @@ async fn api_update_issue(
     };
     match issues::update_issue(&root_dir, &issue_id, req) {
         Ok(ticket) => {
-            let all = issues::load_issues(&root_dir);
+            let all = issues::load_issues(&root_dir).unwrap_or_default();
             let open_cnt = all.issues.iter().filter(|i| i.status != "resolved").count();
             if let Some(rt) = ctx.state.projects.write().await.get_mut(&id) {
                 rt.summary.issues_open = open_cnt;
@@ -713,7 +723,7 @@ async fn api_add_comment(
     };
     match issues::add_comment(&root_dir, &issue_id, req) {
         Ok(ticket) => {
-            let all = issues::load_issues(&root_dir);
+            let all = issues::load_issues(&root_dir).unwrap_or_default();
             ctx.state.emit_ws(
                 "issues.updated",
                 Some(&id),
@@ -740,7 +750,10 @@ async fn api_export_bcf(
     let Some((name, root_dir)) = info else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let data = issues::load_issues(&root_dir);
+    let data = match issues::load_issues(&root_dir) {
+        Ok(d) => d,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
     match issues::export_bcf21_zip(&name, &data) {
         Ok(bytes) => {
             let mut resp = (StatusCode::OK, bytes).into_response();
@@ -1004,12 +1017,24 @@ async fn serve_viewer_html(
         "watchPollMs": 0,
         "readonly": true,
     });
+    let boot_safe = escape_json_for_script_tag(&boot.to_string());
     let html = raw
         .replace("__BIMMUX_TITLE__", "bimmux Cockpit Viewport")
-        .replace("__BIMMUX_BOOTSTRAP__", &boot.to_string())
+        .replace("__BIMMUX_BOOTSTRAP__", &boot_safe)
         .replace("__BIMMUX_VIEW_TITLE__", "bimmux Cockpit Viewport")
-        .replace("__BIMMUX_VIEW_BOOTSTRAP__", &boot.to_string());
+        .replace("__BIMMUX_VIEW_BOOTSTRAP__", &boot_safe);
     Html(html).into_response()
+}
+
+/// Escape characters that can prematurely close an HTML `<script type="application/json">` tag
+/// or break JS parsing (`<`, `>`, `&`, U+2028, U+2029).
+fn escape_json_for_script_tag(raw_json: &str) -> String {
+    raw_json
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
 }
 
 async fn serve_favicon_svg(State(ctx): State<RouterCtx>) -> Response {
@@ -1319,5 +1344,18 @@ mod tests {
             );
             assert!(body_b.contains("LAN_READ_ONLY"));
         }
+    }
+
+    #[test]
+    fn bootstrap_script_escape_blocks_script_tag_breakout() {
+        let evil = r#"{"apiUrl":"/api/projects/</script><script>alert(1)</script>/scene&x=1"}"#;
+        let safe = escape_json_for_script_tag(evil);
+        assert!(!safe.contains("</script>"));
+        assert!(!safe.contains('<'));
+        assert!(!safe.contains('>'));
+        assert!(!safe.contains('&'));
+        // Still valid JSON when decoded back
+        let parsed: Value = serde_json::from_str(&safe).unwrap();
+        assert!(parsed["apiUrl"].as_str().unwrap().contains("</script>"));
     }
 }

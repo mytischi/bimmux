@@ -5,11 +5,12 @@
 //! ranges, computes derived parameters, translates parameter values, formats type names,
 //! and powers `bimmux map init | check | apply`.
 
-use crate::bimcraft;
 use crate::cli_args::{Cli, MapAction, MapArgs};
 use crate::errors::{bimmux_data_dir, CliError, EXIT_INTERNAL, EXIT_OK, EXIT_VALIDATION_OR_DIFF};
 use crate::ir::{load_ir, validate_and_enrich_ir};
 use crate::pipe;
+use bimmux_ir::csv::parse_csv_row_flexible as parse_csv_row;
+use bimmux_ir::expr::eval_formula_str;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -842,196 +843,13 @@ pub fn resolve_family_map_cascade(
 }
 
 // ---------------------------------------------------------------------------
-// Arithmetic expression evaluator for `computed_params`
+// Arithmetic expression evaluator for `computed_params` (delegated to `bimmux_ir::expr`)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq)]
-enum ExprTok {
-    Num(f64),
-    Ident(String),
-    Plus,
-    Minus,
-    Star,
-    Slash,
-    LParen,
-    RParen,
-}
-
-fn tokenize_expr(expr: &str) -> Result<Vec<ExprTok>, String> {
-    let mut tokens = Vec::new();
-    let chars: Vec<char> = expr.chars().collect();
-    let mut i = 0;
-
-    while i < chars.len() {
-        let c = chars[i];
-        if c.is_whitespace() {
-            i += 1;
-            continue;
-        }
-        match c {
-            '+' => {
-                tokens.push(ExprTok::Plus);
-                i += 1;
-            }
-            '-' => {
-                tokens.push(ExprTok::Minus);
-                i += 1;
-            }
-            '*' => {
-                tokens.push(ExprTok::Star);
-                i += 1;
-            }
-            '/' => {
-                tokens.push(ExprTok::Slash);
-                i += 1;
-            }
-            '(' => {
-                tokens.push(ExprTok::LParen);
-                i += 1;
-            }
-            ')' => {
-                tokens.push(ExprTok::RParen);
-                i += 1;
-            }
-            _ => {
-                // Consume until next operator or paren; allows multi-word/Cyrillic param names like `Frame Width`.
-                let start = i;
-                while i < chars.len() && !matches!(chars[i], '+' | '-' | '*' | '/' | '(' | ')') {
-                    i += 1;
-                }
-                let raw_span: String = chars[start..i].iter().collect();
-                let trimmed = raw_span.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(n) = trimmed.parse::<f64>() {
-                    if n.is_finite() {
-                        tokens.push(ExprTok::Num(n));
-                    } else {
-                        return Err(format!("non-finite literal '{}'", trimmed));
-                    }
-                } else {
-                    tokens.push(ExprTok::Ident(trimmed.to_string()));
-                }
-            }
-        }
-    }
-    Ok(tokens)
-}
-
-struct ExprParser<'a> {
-    tokens: &'a [ExprTok],
-    pos: usize,
-    vars: &'a HashMap<String, f64>,
-}
-
-impl<'a> ExprParser<'a> {
-    fn peek(&self) -> Option<&ExprTok> {
-        self.tokens.get(self.pos)
-    }
-
-    fn parse_expr(&mut self) -> Result<f64, String> {
-        let mut left = self.parse_term()?;
-        while let Some(tok) = self.peek() {
-            match tok {
-                ExprTok::Plus => {
-                    self.pos += 1;
-                    left += self.parse_term()?;
-                }
-                ExprTok::Minus => {
-                    self.pos += 1;
-                    left -= self.parse_term()?;
-                }
-                _ => break,
-            }
-        }
-        Ok(left)
-    }
-
-    fn parse_term(&mut self) -> Result<f64, String> {
-        let mut left = self.parse_unary()?;
-        while let Some(tok) = self.peek() {
-            match tok {
-                ExprTok::Star => {
-                    self.pos += 1;
-                    left *= self.parse_unary()?;
-                }
-                ExprTok::Slash => {
-                    self.pos += 1;
-                    let rhs = self.parse_unary()?;
-                    if rhs.abs() < 1e-12 {
-                        return Err("division by zero".to_string());
-                    }
-                    left /= rhs;
-                }
-                _ => break,
-            }
-        }
-        Ok(left)
-    }
-
-    fn parse_unary(&mut self) -> Result<f64, String> {
-        match self.peek() {
-            Some(ExprTok::Plus) => {
-                self.pos += 1;
-                self.parse_unary()
-            }
-            Some(ExprTok::Minus) => {
-                self.pos += 1;
-                Ok(-self.parse_unary()?)
-            }
-            _ => self.parse_primary(),
-        }
-    }
-
-    fn parse_primary(&mut self) -> Result<f64, String> {
-        match self.peek().cloned() {
-            Some(ExprTok::Num(n)) => {
-                self.pos += 1;
-                Ok(n)
-            }
-            Some(ExprTok::Ident(name)) => {
-                self.pos += 1;
-                if let Some(&v) = self.vars.get(&name) {
-                    return Ok(v);
-                }
-                let lower = name.to_lowercase();
-                if let Some((_, &v)) = self.vars.iter().find(|(k, _)| k.to_lowercase() == lower) {
-                    return Ok(v);
-                }
-                Err(format!("unknown parameter '{}'", name))
-            }
-            Some(ExprTok::LParen) => {
-                self.pos += 1;
-                let v = self.parse_expr()?;
-                match self.peek() {
-                    Some(ExprTok::RParen) => {
-                        self.pos += 1;
-                        Ok(v)
-                    }
-                    _ => Err("missing closing ')'".to_string()),
-                }
-            }
-            other => Err(format!("unexpected token {:?}", other)),
-        }
-    }
-}
-
-/// Evaluate a simple arithmetic formula (`+ - * / ()`) against numeric parameter values.
+/// Evaluate an arithmetic formula (`+ - * / () min max abs sqrt round floor ceil clamp`)
+/// against numeric parameter values.
 pub fn eval_computed_expr(expr: &str, vars: &HashMap<String, f64>) -> Option<f64> {
-    let tokens = tokenize_expr(expr).ok()?;
-    if tokens.is_empty() {
-        return None;
-    }
-    let mut parser = ExprParser {
-        tokens: &tokens,
-        pos: 0,
-        vars,
-    };
-    let val = parser.parse_expr().ok()?;
-    if parser.pos != tokens.len() || !val.is_finite() {
-        return None;
-    }
+    let val = eval_formula_str(expr, vars).ok()?;
     // Round to 4 decimals to match canonical IR precision
     Some((val * 10_000.0).round() / 10_000.0)
 }
@@ -1317,7 +1135,12 @@ pub fn apply_family_map_to_ir(ir: &mut Value, map: &ResolvedFamilyMap) -> MapApp
 // `bimmux map` CLI subcommands (`init`, `check`, `apply`)
 // ---------------------------------------------------------------------------
 
-pub fn run_map(cli: &Cli, args: &MapArgs, json_mode: bool) -> Result<u8, CliError> {
+pub fn run_map(
+    cli: &Cli,
+    args: &MapArgs,
+    json_mode: bool,
+    bimc_loader: fn(&Path) -> Result<Value, CliError>,
+) -> Result<u8, CliError> {
     match &args.action {
         MapAction::Init {
             out,
@@ -1354,13 +1177,21 @@ pub fn run_map(cli: &Cli, args: &MapArgs, json_mode: bool) -> Result<u8, CliErro
             *live,
             *strict,
             json_mode,
+            bimc_loader,
         ),
         MapAction::Apply {
             input,
             maps,
             no_auto_map,
             out,
-        } => run_map_apply(input.as_deref(), maps, *no_auto_map, out.as_deref(), json_mode),
+        } => run_map_apply(
+            input.as_deref(),
+            maps,
+            *no_auto_map,
+            out.as_deref(),
+            json_mode,
+            bimc_loader,
+        ),
     }
 }
 
@@ -1891,32 +1722,6 @@ fn run_map_init(
     Ok(EXIT_OK)
 }
 
-fn parse_csv_row(line: &str) -> Vec<String> {
-    let mut cols = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => {
-                if in_quotes && chars.peek() == Some(&'"') {
-                    chars.next();
-                    cur.push('"');
-                } else {
-                    in_quotes = !in_quotes;
-                }
-            }
-            ',' | ';' if !in_quotes => {
-                cols.push(cur.trim().to_string());
-                cur.clear();
-            }
-            _ => cur.push(c),
-        }
-    }
-    cols.push(cur.trim().to_string());
-    cols
-}
-
 fn build_map_v1_from_csv(
     csv_path: &Path,
     profile_name: Option<&str>,
@@ -2060,10 +1865,13 @@ fn is_bimcraft_path(path: &Path) -> bool {
         })
 }
 
-fn load_ir_or_bimc(input: Option<&Path>) -> Result<(Value, Option<PathBuf>), CliError> {
+fn load_ir_or_bimc(
+    input: Option<&Path>,
+    bimc_loader: fn(&Path) -> Result<Value, CliError>,
+) -> Result<(Value, Option<PathBuf>), CliError> {
     if let Some(p) = input {
         if p.as_os_str() != "-" && is_bimcraft_path(p) {
-            let mut ir = bimcraft::convert_bimc_file(p, None, "internal", None, false)?;
+            let mut ir = bimc_loader(p)?;
             validate_and_enrich_ir(&mut ir)?;
             return Ok((ir, p.parent().map(Path::to_path_buf)));
         }
@@ -2154,8 +1962,9 @@ fn run_map_check(
     live: bool,
     strict: bool,
     json_mode: bool,
+    bimc_loader: fn(&Path) -> Result<Value, CliError>,
 ) -> Result<u8, CliError> {
-    let (mut ir, hint_dir) = load_ir_or_bimc(Some(input))?;
+    let (mut ir, hint_dir) = load_ir_or_bimc(Some(input), bimc_loader)?;
     let resolved = resolve_family_map_cascade(maps, hint_dir.as_deref(), no_auto_map)?;
     let apply_report = apply_family_map_to_ir(&mut ir, &resolved);
 
@@ -2460,8 +2269,9 @@ fn run_map_apply(
     no_auto_map: bool,
     out: Option<&Path>,
     json_mode: bool,
+    bimc_loader: fn(&Path) -> Result<Value, CliError>,
 ) -> Result<u8, CliError> {
-    let (mut ir, hint_dir) = load_ir_or_bimc(input)?;
+    let (mut ir, hint_dir) = load_ir_or_bimc(input, bimc_loader)?;
     let resolved = resolve_family_map_cascade(maps, hint_dir.as_deref(), no_auto_map)?;
     let report = apply_family_map_to_ir(&mut ir, &resolved);
     validate_and_enrich_ir(&mut ir)?;

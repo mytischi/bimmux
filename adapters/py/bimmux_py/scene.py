@@ -30,7 +30,7 @@ _DEFAULT_GEOMETRY_DEFAULTS: dict[str, Any] = {
     "description": (
         "Single source of truth for offline BIM geometry approximations and spatial guardrail "
         "thresholds shared across Rust (cli/src/clash), Python (bimmux_py, bimmux_audit, "
-        "bimmux_ui), and C# (Bimmux.RevitDaemon)."
+        "bimmux_audit), and C# (Bimmux.RevitDaemon)."
     ),
     "wall_thickness_mm": 200.0,
     "wall_default_height_mm": 3000.0,
@@ -1966,8 +1966,8 @@ class Scene:
     ) -> None:
         if units not in ("mm", "m"):
             raise ValueError(f"Unsupported units '{units}'; expected 'mm' or 'm'.")
-        if schema_version not in ("0.1", "0.2"):
-            raise ValueError(f"Unsupported schema_version '{schema_version}'; expected '0.1' or '0.2'.")
+        if schema_version not in ("0.1", "0.2", "0.3"):
+            raise ValueError(f"Unsupported schema_version '{schema_version}'; expected '0.1', '0.2', or '0.3'.")
         self.schema_version: str = schema_version
         self.units = units
         self._scale = 1.0 if units == "m" else 0.001
@@ -1982,6 +1982,7 @@ class Scene:
         self.elements: list[dict[str, Any]] = []
         self.diagnostics: list[dict[str, Any]] = []
         self.extensions: dict[str, Any] = {}
+        self._extra_top_level: dict[str, Any] = {}
         self._seen_keys: set[str] = set()
 
         # Incremental spawn guardrail state
@@ -4100,13 +4101,14 @@ class Scene:
             str(el.get("kind") or "").lower() in _MEP_KINDS for el in self.elements
         ):
             effective_version = "0.2"
-        doc: dict[str, Any] = {
+        doc: dict[str, Any] = dict(self._extra_top_level)
+        doc.update({
             "schema_version": effective_version,
             "units": self.units,
             "coord_system": {"origin": self.origin},
             "source": dict(self.source),
             "elements": list(self.elements),
-        }
+        })
         if self.diagnostics:
             doc["diagnostics"] = list(self.diagnostics)
         if self.extensions:
@@ -4142,6 +4144,8 @@ class Scene:
             schema_version=str(data.get("schema_version") or "0.1"),
         )
         scene.source.update(src)
+        _known = {"schema_version", "units", "coord_system", "source", "elements", "diagnostics", "extensions"}
+        scene._extra_top_level = {k: v for k, v in data.items() if k not in _known}
         for el in data.get("elements") or []:
             scene._add(dict(el))
         scene.diagnostics = list(data.get("diagnostics") or [])

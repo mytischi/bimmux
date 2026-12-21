@@ -5,6 +5,8 @@ use crate::family_map::{
     ResolvedFamilyMap,
 };
 use crate::ir::{load_ir, serialize_ndjson, validate_and_enrich_ir};
+use bimmux_ir::csv::parse_csv_row;
+use bimmux_ir::expr::eval_arith;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -900,201 +902,9 @@ fn eval_simple_expr(val: &Value, vars: &HashMap<String, f64>) -> Option<f64> {
     eval_arith(&replaced)
 }
 
-fn eval_arith(s: &str) -> Option<f64> {
-    let tokens = tokenize_arith(s)?;
-    let mut pos = 0usize;
-    let val = parse_add_sub(&tokens, &mut pos)?;
-    if pos == tokens.len() && val.is_finite() {
-        Some(val)
-    } else {
-        None
-    }
-}
-
-#[derive(Debug, Clone)]
-enum ArithTok {
-    Num(f64),
-    Ident(String),
-    Comma,
-    Plus,
-    Minus,
-    Star,
-    Slash,
-    LParen,
-    RParen,
-}
-
-fn tokenize_arith(s: &str) -> Option<Vec<ArithTok>> {
-    let mut out = Vec::new();
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i] as char;
-        if c.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        match c {
-            '+' => {
-                out.push(ArithTok::Plus);
-                i += 1;
-            }
-            '-' => {
-                out.push(ArithTok::Minus);
-                i += 1;
-            }
-            '*' => {
-                out.push(ArithTok::Star);
-                i += 1;
-            }
-            '/' => {
-                out.push(ArithTok::Slash);
-                i += 1;
-            }
-            '(' => {
-                out.push(ArithTok::LParen);
-                i += 1;
-            }
-            ')' => {
-                out.push(ArithTok::RParen);
-                i += 1;
-            }
-            ',' => {
-                out.push(ArithTok::Comma);
-                i += 1;
-            }
-            '0'..='9' | '.' => {
-                let start = i;
-                while i < bytes.len() && ((bytes[i] as char).is_ascii_digit() || bytes[i] == b'.') {
-                    i += 1;
-                }
-                let num: f64 = s[start..i].parse().ok()?;
-                out.push(ArithTok::Num(num));
-            }
-            'a'..='z' | 'A'..='Z' | '_' => {
-                let start = i;
-                while i < bytes.len()
-                    && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_')
-                {
-                    i += 1;
-                }
-                out.push(ArithTok::Ident(s[start..i].to_ascii_lowercase()));
-            }
-            _ => return None,
-        }
-    }
-    Some(out)
-}
-
-fn parse_add_sub(toks: &[ArithTok], pos: &mut usize) -> Option<f64> {
-    let mut lhs = parse_mul_div(toks, pos)?;
-    while *pos < toks.len() {
-        match toks[*pos] {
-            ArithTok::Plus => {
-                *pos += 1;
-                lhs += parse_mul_div(toks, pos)?;
-            }
-            ArithTok::Minus => {
-                *pos += 1;
-                lhs -= parse_mul_div(toks, pos)?;
-            }
-            _ => break,
-        }
-    }
-    Some(lhs)
-}
-
-fn parse_mul_div(toks: &[ArithTok], pos: &mut usize) -> Option<f64> {
-    let mut lhs = parse_unary(toks, pos)?;
-    while *pos < toks.len() {
-        match toks[*pos] {
-            ArithTok::Star => {
-                *pos += 1;
-                lhs *= parse_unary(toks, pos)?;
-            }
-            ArithTok::Slash => {
-                *pos += 1;
-                let rhs = parse_unary(toks, pos)?;
-                if rhs.abs() < 1e-12 {
-                    return None;
-                }
-                lhs /= rhs;
-            }
-            _ => break,
-        }
-    }
-    Some(lhs)
-}
-
-fn parse_unary(toks: &[ArithTok], pos: &mut usize) -> Option<f64> {
-    if *pos >= toks.len() {
-        return None;
-    }
-    match toks[*pos] {
-        ArithTok::Plus => {
-            *pos += 1;
-            parse_unary(toks, pos)
-        }
-        ArithTok::Minus => {
-            *pos += 1;
-            Some(-parse_unary(toks, pos)?)
-        }
-        ArithTok::Num(n) => {
-            *pos += 1;
-            Some(n)
-        }
-        ArithTok::Ident(ref name) => {
-            let fn_name = name.clone();
-            *pos += 1;
-            match toks.get(*pos) {
-                Some(ArithTok::LParen) => *pos += 1,
-                _ => return None,
-            }
-            let first = parse_add_sub(toks, pos)?;
-            match fn_name.as_str() {
-                "abs" => {
-                    if !matches!(toks.get(*pos), Some(ArithTok::RParen)) {
-                        return None;
-                    }
-                    *pos += 1;
-                    Some(first.abs())
-                }
-                "sqrt" => {
-                    if !matches!(toks.get(*pos), Some(ArithTok::RParen)) || first < 0.0 {
-                        return None;
-                    }
-                    *pos += 1;
-                    Some(first.sqrt())
-                }
-                "min" | "max" => {
-                    if !matches!(toks.get(*pos), Some(ArithTok::Comma)) {
-                        return None;
-                    }
-                    *pos += 1;
-                    let second = parse_add_sub(toks, pos)?;
-                    if !matches!(toks.get(*pos), Some(ArithTok::RParen)) {
-                        return None;
-                    }
-                    *pos += 1;
-                    Some(if fn_name == "min" { first.min(second) } else { first.max(second) })
-                }
-                _ => None,
-            }
-        }
-        ArithTok::LParen => {
-            *pos += 1;
-            let inner = parse_add_sub(toks, pos)?;
-            match toks.get(*pos) {
-                Some(ArithTok::RParen) => {
-                    *pos += 1;
-                    Some(inner)
-                }
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
+// ------------------------------------------------------------------
+// Helpers
+// ------------------------------------------------------------------
 
 pub fn convert_bimc_file(
     path: &Path,
@@ -3628,35 +3438,6 @@ fn run_init_map(
     }
 
     Ok(EXIT_OK)
-}
-
-fn parse_csv_row(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if in_quotes {
-            if c == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    cur.push('"');
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                cur.push(c);
-            }
-        } else if c == '"' {
-            in_quotes = true;
-        } else if c == ',' {
-            fields.push(std::mem::take(&mut cur));
-        } else {
-            cur.push(c);
-        }
-    }
-    fields.push(cur);
-    fields
 }
 
 // ------------------------------------------------------------------

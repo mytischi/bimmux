@@ -1,0 +1,19 @@
+//! Pure-Rust BIM geometry primitives, Scene/BIM IR v0.3 parametric solid/void/nested compiler,
+//! and deterministic zero-copy `BPV1` binary scene packer (no `parry3d-f64` or `clap` dependency).
+
+pub mod bpv1;
+pub mod primitives;
+pub mod v03;
+
+pub use bpv1::{pack_ir_to_bpv1, PackOptions, PackStats, BPV1_HEADER_BYTES, BPV1_MAGIC, BPV1_MESH_DESC_BYTES, BPV1_VERSION};
+pub use primitives::{
+    axis_box, box_prism_along_segment, default_category_for_kind, extract_connected_keys,
+    extract_curve_loop_xy, extruded_polygon_prism_with_holes, load_catalog_dimensions, non_neg_f64,
+    oriented_prism_along_segment_3d, parse_catalog_dimensions, parse_curve_endpoints,
+    parse_inline_mesh, parse_pt3, positive_f64, resolve_beam_dims_mm, resolve_column_dims_mm,
+    resolve_slab_thickness_mm, resolve_wall_thickness_mm, CatalogDimHints, DimensionHints, RawMesh,
+};
+pub use v03::{
+    build_family_instance_v03_parts, build_wall_with_openings_meshes, HostWallInfo, IrV03Context,
+    WallOpeningBox,
+};

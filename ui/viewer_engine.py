@@ -7,6 +7,7 @@ ready for Three.js WebGL or air-gapped Canvas 3D rendering.
 
 from __future__ import annotations
 
+from decimal import Decimal, ROUND_HALF_UP
 import hashlib
 import html
 import json
@@ -83,15 +84,10 @@ _VOLATILE_DIFF_KEYS = frozenset({
     "revit",
     "annotations",
     "extensions",
-    "link_source",
-})
-
-_META_DIFF_KEYS = frozenset({
-    "parameters",
-    "type_parameters",
-    "name",
     "layer",
 })
+
+_EXCLUDED_GEOM_HASH_KEYS = _VOLATILE_DIFF_KEYS | frozenset({"parameters"})
 
 _SEVERITY_RANK: dict[str, int] = {
     "fail": 3,
@@ -1122,20 +1118,25 @@ def _add_inline_mesh(mb: _MeshBuilder, raw_mesh: dict[str, Any], scale: float) -
 def _canonicalize_for_hash(obj: Any) -> Any:
     if isinstance(obj, bool) or obj is None:
         return obj
-    if isinstance(obj, (int, float)):
-        return _r4(float(obj))
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            return None
+        scaled = obj * 10000.0
+        q = int(Decimal.from_float(scaled).to_integral_value(rounding=ROUND_HALF_UP))
+        val = q / 10000.0
+        if val == 0.0:
+            return 0
+        if abs(val - math.trunc(val)) < 1e-9 and abs(val) < 1e15:
+            return int(math.trunc(val))
+        return val
+    if isinstance(obj, int):
+        return obj
     if isinstance(obj, str):
         return obj
     if isinstance(obj, list):
         return [_canonicalize_for_hash(v) for v in obj]
     if isinstance(obj, dict):
-        out: dict[str, Any] = {}
-        for k in sorted(obj.keys()):
-            v = obj[k]
-            if v is None:
-                continue
-            out[str(k)] = _canonicalize_for_hash(v)
-        return out
+        return {str(k): _canonicalize_for_hash(obj[k]) for k in sorted(obj.keys())}
     return str(obj)
 
 
@@ -1147,19 +1148,23 @@ def _sha256_canonical(obj: Any) -> str:
 
 
 def compute_element_hashes(el: dict[str, Any]) -> tuple[str, str]:
-    """Return deterministic (geom_hash, meta_hash) for an IR element."""
-    geom_part: dict[str, Any] = {}
-    meta_part: dict[str, Any] = {}
-    for k, v in el.items():
-        if k in _VOLATILE_DIFF_KEYS:
-            continue
-        if k in _META_DIFF_KEYS:
-            # Ignore empty dicts / empty strings so absent == empty
-            if v is not None and v != {} and v != "":
-                meta_part[k] = v
-        else:
-            geom_part[k] = v
-    return _sha256_canonical(geom_part), _sha256_canonical(meta_part)
+    """Return deterministic (geom_hash_32, meta_hash_32) matching Rust bimmux-ir and C# ElementTracker."""
+    geom_part = {k: v for k, v in el.items() if k not in _EXCLUDED_GEOM_HASH_KEYS}
+    geom_hash = _sha256_canonical(geom_part)[:32]
+
+    params = el.get("parameters")
+    if not isinstance(params, dict):
+        params = {}
+    write_params: list[dict[str, Any]] = []
+    anns = el.get("annotations")
+    if isinstance(anns, list):
+        for ann in anns:
+            if isinstance(ann, dict):
+                wp = ann.get("write_parameters")
+                if isinstance(wp, dict) and len(wp) > 0:
+                    write_params.append(wp)
+    meta_hash = _sha256_canonical({"parameters": params, "write_parameters": write_params})[:32]
+    return geom_hash, meta_hash
 
 
 def compare_ir_scenes(curr_doc: dict[str, Any], prev_doc: dict[str, Any]) -> dict[str, Any]:
@@ -1886,6 +1891,8 @@ def find_bimmux_binary(bimmux_bin: str | Path | None = None) -> Path | None:
 
     repo_root = Path(__file__).resolve().parent.parent
     local_candidates = [
+        repo_root / "target" / "release" / "bimmux.exe",
+        repo_root / "target" / "release" / "bimmux",
         repo_root / "cli" / "target" / "release" / "bimmux.exe",
         repo_root / "cli" / "target" / "release" / "bimmux",
     ]

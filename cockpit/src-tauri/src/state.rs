@@ -1,5 +1,6 @@
 //! Core state, workspace persistence, SHA-256 trust gate, plan tickets, and WS event types.
 
+pub use bimmux_ir::errors::{bimmux_data_dir, now_ms, now_secs, sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -7,7 +8,6 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, Mutex, RwLock};
 
 pub const MAX_SPARKLINE_SAMPLES: usize = 60;
@@ -160,6 +160,9 @@ pub struct AppState {
     pub projects: RwLock<BTreeMap<String, ProjectTabRuntime>>,
     pub project_order: RwLock<Vec<String>>,
     pub revit_targets: RwLock<Value>,
+    /// Cached `info` response per `(pid -> (live_active_document, info_json))` so background
+    /// polling only hits Revit's UI thread when a PID first appears or its active document changes.
+    pub revit_info_cache: Mutex<HashMap<u32, (Option<String>, Value)>>,
     pub plan_tickets: Mutex<HashMap<String, PlanTicket>>,
     pub activity: Mutex<VecDeque<ActivityEntry>>,
     pub watchers: Mutex<HashMap<String, notify::RecommendedWatcher>>,
@@ -181,6 +184,7 @@ impl AppState {
             projects: RwLock::new(BTreeMap::new()),
             project_order: RwLock::new(Vec::new()),
             revit_targets: RwLock::new(serde_json::json!({ "ok": true, "targets": [] })),
+            revit_info_cache: Mutex::new(HashMap::new()),
             plan_tickets: Mutex::new(HashMap::new()),
             activity: Mutex::new(VecDeque::with_capacity(120)),
             watchers: Mutex::new(HashMap::new()),
@@ -272,26 +276,6 @@ impl AppState {
     }
 }
 
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-pub fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    format!("{:x}", h.finalize())
-}
-
 pub fn generate_token() -> String {
     use rand::RngCore;
     let mut bytes = [0u8; 24];
@@ -303,16 +287,6 @@ pub fn generate_short_pin() -> String {
     use rand::Rng;
     let mut rng = rand::thread_rng();
     format!("{:04}-{:04}", rng.gen_range(1000..9999), rng.gen_range(1000..9999))
-}
-
-pub fn bimmux_data_dir() -> PathBuf {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        PathBuf::from(local).join("bimmux")
-    } else if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(".bimmux")
-    } else {
-        std::env::temp_dir().join("bimmux")
-    }
 }
 
 pub fn workspaces_file_path() -> PathBuf {
@@ -436,6 +410,8 @@ pub fn resolve_bimmux_app_root() -> PathBuf {
 
 pub fn resolve_bimmux_binary(app_root: &Path) -> PathBuf {
     let candidates = [
+        app_root.join("target").join("release").join("bimmux.exe"),
+        app_root.join("target").join("debug").join("bimmux.exe"),
         app_root.join("cli").join("target").join("release").join("bimmux.exe"),
         app_root.join("bin").join("bimmux.exe"),
         bimmux_data_dir().join("bin").join("bimmux.exe"),

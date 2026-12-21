@@ -25,8 +25,8 @@ for _rel in ("adapters/rhino", "adapters/blender", "adapters/sketchup", "filters
 import bimmux_audit  # noqa: E402
 import bimmux_blender  # noqa: E402
 import bimmux_rhino  # noqa: E402
-import bimmux_ui  # noqa: E402
 import skp_capi  # noqa: E402
+import viewer_engine  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -532,7 +532,7 @@ def test_geometry_defaults_single_source_of_truth() -> None:
     ]
     for k in numeric_keys:
         assert bimmux_audit.GEOMETRY_DEFAULTS[k] == canonical[k], f"audit mismatch on {k}"
-        assert bimmux_ui.GEOMETRY_DEFAULTS[k] == canonical[k], f"ui mismatch on {k}"
+        assert viewer_engine.GEOMETRY_DEFAULTS[k] == canonical[k], f"viewer mismatch on {k}"
         assert rhino_geom.GEOMETRY_DEFAULTS[k] == canonical[k], f"rhino mismatch on {k}"
 
     assert bimmux_audit.MAX_ORIGIN_DISTANCE_M == canonical["large_coord_max_m"]
@@ -543,64 +543,6 @@ def test_geometry_defaults_single_source_of_truth() -> None:
     assert bimmux_audit.COLUMN_WIDTH_M == pytest.approx(canonical["column_width_mm"] / 1000.0)
     assert bimmux_audit.BEAM_WIDTH_M == pytest.approx(canonical["beam_width_mm"] / 1000.0)
     assert bimmux_audit.BEAM_HEIGHT_M == pytest.approx(canonical["beam_height_mm"] / 1000.0)
-
-
-def test_ui_renders_mep_v02_elements_with_shared_defaults_and_distinct_colors() -> None:
-    mep_doc = _make_clean_mep_v02_ir("mm")
-    # Also add a wall + column with omitted height/dims to confirm geometry-defaults.json sizes are used
-    mep_doc["elements"].extend(
-        [
-            {
-                "sync_key": "arch/L1/wall/sample",
-                "kind": "wall",
-                "level": "L01",
-                "curve": {"type": "line", "start": [0, 0, 0], "end": [4000, 0, 0]},
-            },
-            {
-                "sync_key": "str/L1/col/sample",
-                "kind": "column",
-                "level": "L01",
-                "base_point": [2000, 2000, 0],
-            },
-        ]
-    )
-
-    lite = bimmux_ui._extract_lite_geometry(mep_doc)
-    by_key = {it["sync_key"]: it for it in lite["items"]}
-
-    mep_keys = [
-        "mep/L1/pipe/cold_water_01",
-        "mep/L1/duct/supply_01",
-        "mep/L1/tray/power_01",
-        "mep/L1/conduit/lighting_01",
-        "mep/L1/equip/ahu_01",
-    ]
-    colors_seen: set[tuple[int, int, int]] = set()
-    for mk in mep_keys:
-        assert mk in by_key, f"MEP element {mk} missing from UI preview"
-        assert len(by_key[mk]["segments"]) >= 12
-        col = by_key[mk]["color"]
-        assert isinstance(col, list) and len(col) == 3
-        colors_seen.add((col[0], col[1], col[2]))
-    assert len(colors_seen) == 5, "Each MEP kind should have a distinct preview RGB color"
-
-    # Verify wall default thickness/height and column default width/height match geometry-defaults.json
-    wall_pts = [pt for seg in by_key["arch/L1/wall/sample"]["segments"] for pt in seg]
-    assert max(p[2] for p in wall_pts) == pytest.approx(bimmux_ui.GEOMETRY_DEFAULTS["wall_default_height_mm"])
-    assert max(p[1] for p in wall_pts) - min(p[1] for p in wall_pts) == pytest.approx(
-        bimmux_ui.GEOMETRY_DEFAULTS["wall_thickness_mm"]
-    )
-
-    col_pts = [pt for seg in by_key["str/L1/col/sample"]["segments"] for pt in seg]
-    assert max(p[0] for p in col_pts) - min(p[0] for p in col_pts) == pytest.approx(
-        bimmux_ui.GEOMETRY_DEFAULTS["column_width_mm"]
-    )
-    assert max(p[2] for p in col_pts) == pytest.approx(bimmux_ui.GEOMETRY_DEFAULTS["column_default_height_mm"])
-
-    # Also verify units="m" scales mm dimensions cleanly without blowing up bbox
-    lite_m = bimmux_ui._extract_lite_geometry(_make_clean_mep_v02_ir("m"))
-    assert lite_m["bbox"]["max"][0] < 20.0
-    assert lite_m["bbox"]["max"][2] < 5.0
 
 
 # ---------------------------------------------------------------------------

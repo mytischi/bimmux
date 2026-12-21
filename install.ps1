@@ -15,7 +15,7 @@
       - bimmux_bridge.rb live Ruby daemon for detected SketchUp 2021-2026
       - Python CLI wrappers (bimmux-rhino, bimmux-blender, bimmux-sketchup, bimmux-import,
         bimmux-struct, bimmux-insolation, bimmux-agr, bimmux-report, bimmux-audit,
-        bimmux-inspect, bimmux-ui, bimmux-view, bimmux-mcp) + bimmux_py SDK (if Python 3 is found)
+        bimmux-inspect, bimmux-view, bimmux-mcp) + bimmux_py SDK (if Python 3 is found)
       - Agent SKILL.md -> %USERPROFILE%\.agents\skills\bimmux\SKILL.md
       - Adds %LOCALAPPDATA%\bimmux\bin to User PATH (no administrator privileges required).
 #>
@@ -384,7 +384,6 @@ try {
                 @{ Name = 'bimmux-rhino';      Rel = 'adapters\rhino\bimmux_rhino.py' },
                 @{ Name = 'bimmux-blender';    Rel = 'adapters\blender\bimmux_blender.py' },
                 @{ Name = 'bimmux-sketchup';   Rel = 'adapters\sketchup\bimmux_sketchup.py' },
-                @{ Name = 'bimmux-bimcraft';   Rel = 'adapters\bimcraft\bimmux_bimcraft.py' },
                 @{ Name = 'bimmux-import';     Rel = 'adapters\mesh\bimmux_import.py' },
                 @{ Name = 'bimmux-struct';     Rel = 'filters\bimmux_struct.py' },
                 @{ Name = 'bimmux-insolation'; Rel = 'filters\bimmux_insolation.py' },
@@ -392,16 +391,17 @@ try {
                 @{ Name = 'bimmux-report';     Rel = 'filters\bimmux_report.py' },
                 @{ Name = 'bimmux-audit';      Rel = 'filters\bimmux_audit.py' },
                 @{ Name = 'bimmux-inspect';    Rel = 'filters\bimmux_inspect.py' },
-                @{ Name = 'bimmux-ui';         Rel = 'ui\bimmux_ui.py' },
                 @{ Name = 'bimmux-view';       Rel = 'ui\bimmux_view.py' },
                 @{ Name = 'bimmux-mcp';        Rel = 'mcp\bimmux_mcp.py' }
             )
+            $installedShims = 0
             foreach ($s in $shims) {
                 $targetScript = Join-Path $AppDir $s.Rel
                 if (Test-Path $targetScript) {
                     $cmdPath = Join-Path $BinDir ($s.Name + '.cmd')
                     $body = "@echo off`r`n`"$runtimePy`" `"$targetScript`" %*`r`n"
                     [System.IO.File]::WriteAllText($cmdPath, $body, [System.Text.ASCIIEncoding]::new())
+                    $installedShims++
                 }
             }
             # Install bimmux_py.pth into user site-packages (when not using -NoModifyPath sandbox)
@@ -415,10 +415,10 @@ try {
                     }
                 } catch {}
             }
-            Write-Host "      Installed 13 Python CLI shims (python=$runtimePy)"
+            Write-Host "      Installed $installedShims Python CLI shims (python=$runtimePy)"
         } else {
             Write-Host '      Python 3 not found in PATH — bimmux.exe + Revit/SketchUp plugins are ready!' -ForegroundColor DarkGray
-            Write-Host '      Tip: Install Python 3.11+ (winget install Python.Python.3.12) and re-run to enable adapters & bimmux-ui.' -ForegroundColor DarkGray
+            Write-Host '      Tip: Install Python 3.11+ (winget install Python.Python.3.12) and re-run to enable Python adapters & filters.' -ForegroundColor DarkGray
         }
     }
 

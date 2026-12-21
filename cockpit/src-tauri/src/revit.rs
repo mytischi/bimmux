@@ -49,59 +49,111 @@ pub struct RevitPullReq {
 }
 
 pub async fn poll_revit_targets(state: Arc<AppState>) -> Value {
-    let bin = state.bimmux_bin.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let out = make_cmd(&bin)
-            .args(["targets", "--json"])
-            .output()
-            .ok()?;
-        let mut parsed = serde_json::from_slice::<Value>(&out.stdout).ok()?;
-        // Enrich each live target with active doc + is_workshared + guard status via `bimmux info`
-        if let Some(targets) = parsed.get_mut("targets").and_then(Value::as_array_mut) {
-            for t in targets {
-                if let Some(pid) = t.get("pid").and_then(Value::as_u64) {
-                    if let Ok(info_out) = make_cmd(&bin)
-                        .args(["--target", &format!("pid:{}", pid), "info", "--json", "--timeout-ms", "1500"])
-                        .output()
-                    {
-                        if let Ok(info_json) = serde_json::from_slice::<Value>(&info_out.stdout) {
-                            if let Some(obj) = t.as_object_mut() {
-                                obj.insert("info".to_string(), info_json);
-                            }
+    // In-process Named Pipe discovery via `bimmux-rpc` (zero `bimmux.exe` subprocess spawns).
+    // Uses fast <2ms background-thread `ping`, and caches Revit UI-thread `info` per
+    // `(pid, live_active_document)` so idle polling never floods Revit's UI thread or events.jsonl.
+    let cached_snapshot: std::collections::HashMap<u32, (Option<String>, Value)> =
+        state.revit_info_cache.lock().await.clone();
+
+    let (res, updated_cache) = tokio::task::spawn_blocking(move || {
+        let live_targets = bimmux_rpc::pipe::probe_targets().unwrap_or_default();
+        let guards_cfg = bimmux_rpc::guards::load_guards_config();
+        let mut next_cache: std::collections::HashMap<u32, (Option<String>, Value)> =
+            std::collections::HashMap::new();
+        let mut items = Vec::new();
+
+        for t in live_targets.into_iter().filter(|t| t.alive) {
+            let pid = t.meta.pid;
+            let active_doc = t
+                .live_active_document
+                .clone()
+                .or_else(|| t.meta.active_document.clone());
+
+            let mut info_val = match cached_snapshot.get(&pid) {
+                Some((prev_doc, prev_info)) if prev_doc == &active_doc => prev_info.clone(),
+                _ => bimmux_rpc::pipe::call_pipe(
+                    &t.meta.pipe_name,
+                    "info",
+                    json!({ "timeout_ms": 1500, "strict_ui": false }),
+                    2500,
+                )
+                .unwrap_or_else(|_| {
+                    json!({
+                        "ok": true,
+                        "result": {
+                            "active_doc": active_doc.clone().unwrap_or_default(),
+                            "is_workshared": false,
+                            "is_read_only": false,
+                            "read_only_guarded": false,
                         }
-                    }
-                }
+                    })
+                }),
+            };
+
+            // Normalize `active_doc` + refresh live `read_only_guarded` flag without touching Revit UI thread.
+            if let Some(res_obj) = info_val.get_mut("result").and_then(Value::as_object_mut) {
+                let doc_name = res_obj
+                    .get("active_doc")
+                    .or_else(|| res_obj.get("active_document"))
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .or_else(|| active_doc.clone())
+                    .unwrap_or_default();
+                res_obj.insert("active_doc".to_string(), Value::String(doc_name.clone()));
+                let guarded = bimmux_rpc::guards::is_doc_guarded(
+                    &guards_cfg,
+                    pid,
+                    t.meta.revit_version.as_deref(),
+                    (!doc_name.is_empty()).then_some(doc_name.as_str()),
+                );
+                res_obj.insert("read_only_guarded".to_string(), Value::Bool(guarded));
             }
+
+            next_cache.insert(pid, (active_doc, info_val.clone()));
+
+            items.push(json!({
+                "pid": pid,
+                "revit_version": t.meta.revit_version,
+                "pipe_name": t.meta.pipe_name,
+                "ping_ms": t.ping_ms,
+                "info": info_val,
+            }));
         }
-        Some(parsed)
+
+        (json!({ "ok": true, "targets": items }), next_cache)
     })
     .await
-    .ok()
-    .flatten()
-    .unwrap_or_else(|| json!({ "ok": true, "targets": [] }));
+    .unwrap_or_else(|_| (json!({ "ok": true, "targets": [] }), std::collections::HashMap::new()));
 
+    *state.revit_info_cache.lock().await = updated_cache;
     *state.revit_targets.write().await = res.clone();
     state.emit_ws("revit.targets", None, res.clone());
     res
 }
 
 pub async fn run_revit_guard(state: Arc<AppState>, req: RevitGuardReq) -> Result<Value, String> {
-    let bin = state.bimmux_bin.clone();
-    let sub = if req.action == "unlock" { "unlock" } else { "lock" };
+    let is_unlock = req.action == "unlock";
+    let sub = if is_unlock { "unlock" } else { "lock" };
     let doc = req.doc_pattern.trim().to_string();
     if doc.is_empty() {
         return Err("Document pattern is required.".to_string());
     }
-    let res = tokio::task::spawn_blocking(move || {
-        let out = make_cmd(&bin)
-            .args(["guard", sub, "--doc-pattern", &doc, "--json"])
-            .output()
-            .map_err(|e| format!("Failed spawning bimmux guard: {}", e))?;
-        serde_json::from_slice::<Value>(&out.stdout)
-            .map_err(|e| format!("bimmux guard error: {} ({})", e, String::from_utf8_lossy(&out.stderr)))
+    let doc_clone = doc.clone();
+    let cfg = tokio::task::spawn_blocking(move || {
+        if is_unlock {
+            bimmux_rpc::guards::unlock_guard(Some(&doc_clone), None, None, false)
+        } else {
+            bimmux_rpc::guards::lock_guard(Some(&doc_clone), None, None)
+        }
     })
     .await
     .map_err(|e| e.to_string())??;
+
+    let res = json!({
+        "ok": true,
+        "path": bimmux_rpc::guards::guards_file_path().to_string_lossy(),
+        "guards": cfg
+    });
 
     let _ = poll_revit_targets(state.clone()).await;
     state

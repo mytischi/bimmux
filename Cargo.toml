@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bimmux-ir",
+    "crates/bimmux-rpc",
+    "crates/bimmux-workspace",
+    "crates/bimmux-geom",
+    "crates/bimmux-clash",
+    "cli",
+    "cockpit/src-tauri",
+]
+
+[workspace.package]
+version = "0.7.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+bimmux-ir = { path = "crates/bimmux-ir" }
+bimmux-rpc = { path = "crates/bimmux-rpc" }
+bimmux-workspace = { path = "crates/bimmux-workspace" }
+bimmux-geom = { path = "crates/bimmux-geom" }
+bimmux-clash = { path = "crates/bimmux-clash" }
+
+axum = { version = "0.8", features = ["ws", "json"] }
+clap = { version = "4.5", features = ["derive"] }
+futures-util = "0.3"
+notify = "8.0"
+parry3d-f64 = "0.31.1"
+rand = "0.8"
+rayon = "1.12.0"
+rstar = "0.14.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+tokio = { version = "1.45", features = ["full"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true

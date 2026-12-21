@@ -243,6 +243,10 @@ pub enum Commands {
 
     /// Check for or install bimmux updates from GitHub Releases (or a local release ZIP)
     Update(update::UpdateArgs),
+
+    /// Git-style external plugin dispatch (`bimmux <tool> ...` -> `bimmux-<tool> ...`)
+    #[command(external_subcommand)]
+    External(Vec<String>),
 }
 
 #[derive(Args)]
@@ -910,5 +914,6 @@ pub fn command_name(cmd: &Commands) -> &'static str {
         Commands::Logs { .. } => "logs",
         Commands::Watch { .. } => "watch",
         Commands::Update(_) => "update",
+        Commands::External(_) => "plugin",
     }
 }

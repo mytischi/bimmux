@@ -1,0 +1,12 @@
+[package]
+name = "bimmux-geom"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust BIM geometry primitives, Scene/BIM IR v0.3 parametric solid/void compiler, and deterministic BPV1 binary scene packer (zero parry3d dependency)."
+
+[dependencies]
+bimmux-ir = { workspace = true }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

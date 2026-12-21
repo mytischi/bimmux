@@ -1,11 +1,9 @@
-"""Live E2E smoke test for ARC-33: Agent Skill, Ephemeral Micro-UI (bimmux-ui), and Thin MCP Facade (bimmux-mcp).
+"""Live E2E smoke test for ARC-33: Agent Skill (SKILL.md) and Thin MCP Facade (bimmux-mcp).
 
-Verifies live against Revit 2024:
-  1. SKILL.md structure & installed skill copy.
-  2. Ephemeral Micro-UI (`bimmux-ui`): GET /, GET /api/state, POST /api/preview (+ bimmux-audit),
-     POST /api/plan, POST /api/apply (live Revit 2024), POST /api/capture (base64 PNG), POST /api/save (`params.saved.json`).
-  3. Thin MCP Facade (`bimmux-mcp`): stdio JSON-RPC 2.0 `initialize`, `tools/list` (4 tools),
-     `bimmux_status`, `bimmux_sync(mode=plan)` confirming 0 drift, and `bimmux_export(action=list)`.
+Verifies live against Revit:
+  1. SKILL.md structure & key workflow sections.
+  2. Thin MCP Facade (`bimmux-mcp`): stdio JSON-RPC 2.0 `initialize`, `tools/list` (4 tools),
+     `bimmux_status`, `bimmux_sync(mode=plan)`, and `bimmux_export(action=list)`.
 
 Usage:
   python tests/live_dx_smoke.py --revit-target 2024 --doc bimmux_e2e_test
@@ -14,33 +12,18 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import shutil
 import subprocess
 import sys
 import tempfile
-import urllib.request
 from pathlib import Path
-from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def http_json(url: str, body: dict[str, Any] | None = None, timeout: int = 90) -> dict[str, Any]:
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    req = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": "application/json"} if data is not None else {},
-        method="POST" if data is not None else "GET",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Live E2E test for ARC-33 DX (SKILL.md, bimmux-ui, bimmux-mcp).")
+    ap = argparse.ArgumentParser(description="Live E2E test for ARC-33 DX (SKILL.md, bimmux-mcp).")
     ap.add_argument("--revit-target", default="2024")
     ap.add_argument("--doc", default="bimmux_e2e_test")
     args = ap.parse_args()
@@ -48,16 +31,16 @@ def main() -> int:
     target = args.revit_target
     doc = args.doc
     passed = 0
-    total = 3
+    total = 2
 
     # ------------------------------------------------------------------
     # 1. Agent Skill SKILL.md
     # ------------------------------------------------------------------
-    print("[1/3] Checking Agent Skill SKILL.md...")
+    print("[1/2] Checking Agent Skill SKILL.md...")
     skill_md = REPO_ROOT / "skill" / "SKILL.md"
     text = skill_md.read_text(encoding="utf-8")
     assert text.startswith("---\nname: bimmux\n"), "SKILL.md missing valid frontmatter"
-    for token in ("bimmux targets", "bimmux-audit", "bimmux-ui", "bimmux logs", "export --list"):
+    for token in ("bimmux targets", "bimmux-audit", "bimmux-view", "bimmux logs", "export --list"):
         assert token in text, f"SKILL.md missing section for '{token}'"
     print(f"      PASS: SKILL.md verified ({len(text)} chars)")
     passed += 1
@@ -65,103 +48,27 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="bimmux_arc33_") as tmp:
         work = Path(tmp)
         saved_params = work / "params.saved.json"
-        schema_path = REPO_ROOT / "ui" / "examples" / "pavilion_params.schema.json"
-        gen_path = REPO_ROOT / "ui" / "examples" / "pavilion_gen.py"
-        producer_cmd = f'python "{gen_path}" --params {{params_file}}'
-
-        # ------------------------------------------------------------------
-        # 2. Ephemeral Micro-UI (`bimmux-ui`) full live Revit 2024 flow
-        # ------------------------------------------------------------------
-        print("[2/3] Testing Ephemeral Micro-UI (`bimmux-ui`) live HTTP + Revit 2024...")
-        ui_exe = shutil.which("bimmux-ui") or "bimmux-ui"
-        proc = subprocess.Popen(
-            [
-                ui_exe,
-                "--schema", str(schema_path),
-                "--cmd", producer_cmd,
-                "--revit-target", target,
-                "--doc", doc,
-                "--apply-args", "--fallback-types --prune",
-                "--out", str(saved_params),
-                "--port", "0",
-                "--audit",
-                "--no-browser",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+        saved_params.write_text(
+            json.dumps(
+                {
+                    "span_x": 9500,
+                    "span_y": 6500,
+                    "height": 3800,
+                    "canopy_wave": 600,
+                    "col_inset": 450,
+                    "offset_x": 28000,
+                    "offset_y": 22000,
+                    "level": "Level 1",
+                }
+            ),
             encoding="utf-8",
         )
-        try:
-            assert proc.stdout is not None
-            ready_line = proc.stdout.readline().strip()
-            assert ready_line, "bimmux-ui did not emit ready JSON line"
-            ready = json.loads(ready_line)
-            assert ready.get("ok") is True and ready.get("url"), f"Bad ready payload: {ready}"
-            base = ready["url"].rstrip("/")
-
-            # GET /
-            with urllib.request.urlopen(base + "/", timeout=10) as r:
-                html = r.read().decode("utf-8")
-                assert r.status == 200 and "bimmux ephemeral micro-ui" in html
-
-            # GET /api/state
-            st = http_json(base + "/api/state")
-            assert st.get("ok") is True and len(st["schema"]["params"]) == 8
-
-            # POST /api/preview (with tweaked sliders & audit)
-            tweaked = {
-                "span_x": 9500,
-                "span_y": 6500,
-                "height": 3800,
-                "canopy_wave": 600,
-                "col_inset": 450,
-                "offset_x": 28000,
-                "offset_y": 22000,
-                "level": "Level 1",
-            }
-            prev = http_json(base + "/api/preview", {"params": tweaked})
-            assert prev.get("ok") is True, f"preview failed: {prev}"
-            assert prev["summary"]["elements"] == 11
-            assert len(prev["geometry_lite"]["items"]) >= 9
-            assert prev.get("audit") is not None, "Expected bimmux-audit result in preview"
-
-            # POST /api/plan
-            pl = http_json(base + "/api/plan", {"params": tweaked})
-            assert pl.get("ok") is True and pl["revit"]["ok"] is True, f"plan failed: {pl}"
-
-            # POST /api/apply -> live Revit 2024
-            ap_res = http_json(base + "/api/apply", {"params": tweaked})
-            assert ap_res.get("ok") is True and ap_res["revit"]["result"]["summary"]["failed"] == 0, f"apply failed: {ap_res}"
-
-            # POST /api/capture -> live Revit 3D PNG
-            cap = http_json(base + "/api/capture", {"view": "iso3d", "width": 1000})
-            assert cap.get("ok") is True and cap["data_url"].startswith("data:image/png;base64,"), f"capture failed: {cap}"
-            png_bytes = base64.b64decode(cap["data_url"].split(",", 1)[1])
-            assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n" and len(png_bytes) > 5000
-
-            # POST /api/save -> Git-ready params.saved.json
-            sv = http_json(base + "/api/save", {"params": tweaked})
-            assert sv.get("ok") is True and saved_params.exists()
-            saved_data = json.loads(saved_params.read_text(encoding="utf-8"))
-            assert saved_data["span_x"] == 9500 and saved_data["canopy_wave"] == 600
-
-            print(
-                f"      PASS: Micro-UI at {base} — preview ({prev['latency_ms']} ms) + audit + "
-                f"live Revit plan/apply + capture ({len(png_bytes)} B PNG) + save params.json"
-            )
-            passed += 1
-        finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        gen_path = REPO_ROOT / "ui" / "examples" / "pavilion_gen.py"
 
         # ------------------------------------------------------------------
-        # 3. Thin MCP Facade (`bimmux-mcp`) stdio JSON-RPC 2.0 E2E
+        # 2. Thin MCP Facade (`bimmux-mcp`) stdio JSON-RPC 2.0 E2E
         # ------------------------------------------------------------------
-        print("[3/3] Testing Thin MCP Facade (`bimmux-mcp`) stdio JSON-RPC 2.0...")
+        print("[2/2] Testing Thin MCP Facade (`bimmux-mcp`) stdio JSON-RPC 2.0...")
         mcp_exe = shutil.which("bimmux-mcp") or "bimmux-mcp"
         mcp_reqs = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
@@ -179,7 +86,7 @@ def main() -> int:
                         "target": target,
                         "doc": doc,
                         "fallback_types": True,
-                        "prune": True,
+                        "prune": False,
                     },
                 },
             },
@@ -212,16 +119,14 @@ def main() -> int:
 
         sync_payload = json.loads(resps[3]["result"]["content"][0]["text"])
         assert sync_payload["exit_code"] == 0
-        p_sum = sync_payload["response"]["result"]["summary"]
-        assert p_sum["create"] == 0 and p_sum["update"] == 0 and p_sum["delete"] == 0, f"Expected 0 drift: {p_sum}"
 
         exp_payload = json.loads(resps[4]["result"]["content"][0]["text"])
         assert exp_payload["exit_code"] == 0 and exp_payload["response"]["ok"] is True
 
-        print(f"      PASS: bimmux-mcp 4 tools verified (status, 0-drift sync plan, export catalog)")
+        print("      PASS: bimmux-mcp 4 tools verified (status, sync plan, export catalog)")
         passed += 1
 
-    print(f"\nALL {passed}/{total} ARC-33 AGENT DX / MICRO-UI / MCP CHECKS PASSED!")
+    print(f"\nALL {passed}/{total} ARC-33 AGENT DX / MCP CHECKS PASSED!")
     return 0
 
 

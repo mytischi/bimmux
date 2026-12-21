@@ -8,6 +8,7 @@ import math
 import pytest
 
 import validate_schema as vs
+import viewer_engine
 
 EXPECTED_FULL = "334d9c823dd1c09915414176bc1a852be3a7e4447b5562d9df83a5f674f47175"
 EXPECTED_GEOM = "81895b3d457a288557f397eee696aa43"
@@ -24,6 +25,11 @@ def test_golden_vector_matches_rust_and_csharp_verbatim() -> None:
     assert geom_h == EXPECTED_GEOM
     assert meta_h == EXPECTED_META
     assert vs.canonical_element_hash(vs.GOLDEN_VECTOR_ELEMENT) == EXPECTED_FULL
+
+    # Shipped Python viewer hash must match the exact same golden vector bit-for-bit.
+    v_geom, v_meta = viewer_engine.compute_element_hashes(vs.GOLDEN_VECTOR_ELEMENT)
+    assert v_geom == EXPECTED_GEOM
+    assert v_meta == EXPECTED_META
 
     # Built-in self-test must also pass without assertion errors.
     vs.verify_canonical_hash_golden_vector()
