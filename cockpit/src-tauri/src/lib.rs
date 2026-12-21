@@ -14,6 +14,12 @@ use std::sync::Arc;
 use tauri::{Manager, State as TauriState};
 use tokio::net::TcpListener;
 
+#[derive(Debug, Clone, Default)]
+pub struct DesktopOptions {
+    pub open_paths: Vec<PathBuf>,
+    pub watch: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct HeadlessOptions {
     pub lan: bool,
@@ -191,14 +197,56 @@ pub fn resolve_cockpit_dist_dir(app_root: &std::path::Path) -> Option<PathBuf> {
     cands.into_iter().find(|p| p.join("index.html").is_file())
 }
 
+pub fn cockpit_instance_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_DATA_HOME").map(PathBuf::from))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("bimmux").join("cockpit").join("instance.json")
+}
+
+fn write_instance_file(path: &std::path::Path, port: u16, token: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let payload = serde_json::json!({
+        "pid": std::process::id(),
+        "port": port,
+        "token": token,
+    });
+    let _ = std::fs::write(
+        path,
+        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()),
+    );
+}
+
+fn cleanup_instance_file(path: &std::path::Path, expected_port: u16) {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if val.get("port").and_then(|v| v.as_u64()) == Some(expected_port as u64) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    run_with_options(DesktopOptions::default());
+}
+
+pub fn run_with_options(opts: DesktopOptions) {
     let session_token = generate_token();
-    let app_state = AppState::new(session_token, None);
+    let app_state = AppState::new(session_token.clone(), None);
     let dist_dir = resolve_cockpit_dist_dir(&app_state.repo_root);
 
     let st_boot = app_state.clone();
     let st_poll = app_state.clone();
+    let instance_path = cockpit_instance_path();
+    let instance_path_boot = instance_path.clone();
+    let instance_token = session_token;
+    let bound_port_slot = Arc::new(std::sync::atomic::AtomicU16::new(0));
+    let bound_port_boot = bound_port_slot.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -210,10 +258,14 @@ pub fn run() {
             // Start embedded Rust axum server on 127.0.0.1:0 inside Tauri's async runtime
             let st_srv = st_boot.clone();
             let dist = dist_dir.clone();
+            let cli_open = opts.open_paths.clone();
+            let cli_watch = opts.watch;
             tauri::async_runtime::block_on(async move {
                 let (port, _handle) = server::start_loopback_server(st_srv.clone(), dist)
                     .await
                     .expect("Failed starting embedded bimmux Cockpit server");
+                bound_port_boot.store(port, std::sync::atomic::Ordering::Relaxed);
+                write_instance_file(&instance_path_boot, port, &instance_token);
                 st_srv
                     .push_activity("ok", None, format!("Cockpit local server ready on 127.0.0.1:{}", port))
                     .await;
@@ -228,6 +280,20 @@ pub fn run() {
                             entry.name,
                             entry.preset,
                             entry.watching.unwrap_or(false),
+                        )
+                        .await;
+                    }
+                }
+
+                // Open any files passed via `--open <path>` / `bimmux cockpit <file>`
+                for path in cli_open {
+                    if path.exists() {
+                        let _ = pipeline::open_project_tab(
+                            st_srv.clone(),
+                            path.to_string_lossy().to_string(),
+                            None,
+                            None,
+                            cli_watch,
                         )
                         .await;
                     }
@@ -250,4 +316,34 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![get_bootstrap, open_in_folder])
         .run(tauri::generate_context!())
         .expect("error while running bimmux Cockpit");
+
+    let p = bound_port_slot.load(std::sync::atomic::Ordering::Relaxed);
+    if p != 0 {
+        cleanup_instance_file(&instance_path, p);
+    }
+}
+
+#[cfg(test)]
+mod instance_tests {
+    use super::*;
+
+    #[test]
+    fn instance_file_write_and_port_guarded_cleanup() {
+        let dir = std::env::temp_dir().join(format!("bimmux_cockpit_inst_{}", std::process::id()));
+        let path = dir.join("instance.json");
+        write_instance_file(&path, 45123, "tok_abc");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed["port"].as_u64(), Some(45123));
+        assert_eq!(parsed["token"].as_str(), Some("tok_abc"));
+
+        // Mismatched port must NOT delete another running instance's file
+        cleanup_instance_file(&path, 49999);
+        assert!(path.is_file());
+
+        // Matching port cleans up cleanly
+        cleanup_instance_file(&path, 45123);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

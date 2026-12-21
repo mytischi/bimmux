@@ -353,7 +353,10 @@ export function App() {
             evName === "issues.updated"
           ) {
             loadProjects();
-            if (pid && pid === activeIdRef.current) {
+            if (evName === "project.opened" && pid) {
+              setActiveId(pid);
+              loadDetail(pid);
+            } else if (pid && pid === activeIdRef.current) {
               loadDetail(pid);
             }
           }

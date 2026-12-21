@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use bimmux_cockpit_lib::HeadlessOptions;
+use bimmux_cockpit_lib::{DesktopOptions, HeadlessOptions};
 use clap::Parser;
 use std::path::PathBuf;
 
@@ -11,6 +11,13 @@ use std::path::PathBuf;
     about = "Local-first multi-project BIM Cockpit (Tauri 2 desktop + --headless web/LAN review server)."
 )]
 struct CockpitCli {
+    /// Optional model file(s) or project folder(s) to open on desktop startup
+    pub inputs: Vec<PathBuf>,
+
+    /// Open model file(s) or project folder(s) in desktop mode (repeatable)
+    #[arg(long = "open")]
+    pub open_paths: Vec<PathBuf>,
+
     /// Run headless web / LAN read-only review server without opening the Tauri desktop window
     #[arg(long)]
     headless: bool,
@@ -35,7 +42,7 @@ struct CockpitCli {
     #[arg(long = "project", short = 'p')]
     projects: Vec<PathBuf>,
 
-    /// Enable live file watching on loaded projects (used in --headless mode)
+    /// Enable live file watching on loaded projects
     #[arg(long)]
     watch: bool,
 }
@@ -58,15 +65,24 @@ fn main() {
 
     let cli = CockpitCli::parse();
     if cli.headless || cli.lan {
+        let mut projects = cli.projects;
+        projects.extend(cli.open_paths);
+        projects.extend(cli.inputs);
         bimmux_cockpit_lib::run_headless(HeadlessOptions {
             lan: cli.lan,
             port: cli.port,
             token: cli.token,
             no_token: cli.no_token,
-            projects: cli.projects,
+            projects,
             watch: cli.watch,
         });
     } else {
-        bimmux_cockpit_lib::run();
+        let mut open_paths = cli.open_paths;
+        open_paths.extend(cli.projects);
+        open_paths.extend(cli.inputs);
+        bimmux_cockpit_lib::run_with_options(DesktopOptions {
+            open_paths,
+            watch: cli.watch,
+        });
     }
 }
