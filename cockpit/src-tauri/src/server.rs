@@ -508,20 +508,69 @@ async fn api_set_compare(
 async fn api_project_scene(
     State(ctx): State<RouterCtx>,
     AxumPath(id): AxumPath<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let map = ctx.state.projects.read().await;
-    let Some(rt) = map.get(&id) else {
-        return StatusCode::NOT_FOUND.into_response();
+    let want_meshes = q
+        .get("meshes")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
+    let (scene_opt, ir_opt, compare_ir_opt, meta_etag) = {
+        let map = ctx.state.projects.read().await;
+        let Some(rt) = map.get(&id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let cmp_ir = rt
+            .summary
+            .compare_project_id
+            .as_ref()
+            .and_then(|cid| map.get(cid))
+            .and_then(|c| c.ir_doc.clone());
+        (
+            rt.scene_json.clone(),
+            rt.ir_doc.clone(),
+            cmp_ir,
+            rt.summary.meta_etag.clone(),
+        )
     };
-    let Some(ref scene) = rt.scene_json else {
+    let Some(mut scene) = scene_opt else {
         return (
             StatusCode::ACCEPTED,
             Json(json!({ "ok": false, "loading": true })),
         )
             .into_response();
     };
-    let mut resp = Json(scene.clone()).into_response();
-    if let Ok(etag) = HeaderValue::from_str(&format!("\"{}\"", rt.summary.meta_etag)) {
+    if want_meshes == Some(false) {
+        if let Some(els) = scene.get_mut("elements").and_then(Value::as_array_mut) {
+            for el in els {
+                if let Some(obj) = el.as_object_mut() {
+                    obj.insert("meshes".into(), Value::Array(Vec::new()));
+                }
+            }
+        }
+    } else if want_meshes == Some(true) {
+        let has_any_mesh = scene
+            .get("elements")
+            .and_then(Value::as_array)
+            .is_some_and(|els| {
+                els.iter().any(|e| {
+                    e.get("meshes")
+                        .and_then(Value::as_array)
+                        .is_some_and(|m| !m.is_empty())
+                })
+            });
+        if !has_any_mesh {
+            if let Some(ir_doc) = ir_opt {
+                if let Ok(Ok(full_scene)) = tokio::task::spawn_blocking(move || {
+                    pipeline::build_viewer_scene_json(&ir_doc, compare_ir_opt.as_ref(), true)
+                })
+                .await
+                {
+                    scene = full_scene;
+                }
+            }
+        }
+    }
+    let mut resp = Json(scene).into_response();
+    if let Ok(etag) = HeaderValue::from_str(&format!("\"{}\"", meta_etag)) {
         resp.headers_mut().insert(header::ETAG, etag);
     }
     resp

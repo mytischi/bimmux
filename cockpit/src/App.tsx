@@ -29,6 +29,7 @@ import type {
   BootstrapInfo,
   IssueTicket,
   LanShareInfo,
+  LoadingProgress,
   MultiSelectKey,
   ProjectDetail,
   ProjectTabSummary,
@@ -82,6 +83,7 @@ const clampPanel = (w: number) => {
 };
 
 const FORMAT_LABEL: Record<string, string> = {
+  ifc: "IFC",
   bimcraft: "BIMCraft",
   sketchup: "SketchUp",
   rhino: "Rhino",
@@ -94,7 +96,7 @@ const ENGINE_LABEL: Record<string, string> = {
   canvas: "Canvas 2D",
 };
 
-const MODEL_FORMATS = ".bimc, .skp, .3dm, .ir.json";
+const MODEL_FORMATS = ".ifc, .bimc, .skp, .3dm, .ir.json";
 
 /** Places where the browser's own context menu (copy, paste, spelling) is still useful. */
 const NATIVE_MENU_AREAS = 'input, textarea, [contenteditable="true"], code';
@@ -167,6 +169,7 @@ export function App() {
   const [ticketComposerOpen, setTicketComposerOpen] = useState(false);
   const [engine, setEngine] = useState("");
   const [sceneIndex, setSceneIndex] = useState<{ id: string; elements: SceneElement[] } | null>(null);
+  const [progressByProject, setProgressByProject] = useState<Record<string, LoadingProgress>>({});
 
   // One popover at a time across header and inspector
   const [menu, setMenu] = useState<Menu | null>(null);
@@ -388,6 +391,12 @@ export function App() {
             setActivities((prev) => [...prev.slice(-79), payload as unknown as ActivityEntry]);
             return;
           }
+          if (evName === "project.progress" && pid && payload) {
+            const stage = String(payload.stage || "");
+            const detail = payload.detail ? String(payload.detail) : undefined;
+            setProgressByProject((prev) => ({ ...prev, [pid]: { stage, detail } }));
+            return;
+          }
           if (
             evName === "project.opened" ||
             evName === "project.closed" ||
@@ -398,6 +407,19 @@ export function App() {
             evName === "clash.updated" ||
             evName === "issues.updated"
           ) {
+            if (
+              pid &&
+              (evName === "scene.ready" ||
+                evName === "project.closed" ||
+                (evName === "project.state" && payload?.loading === false))
+            ) {
+              setProgressByProject((prev) => {
+                if (!(pid in prev)) return prev;
+                const next = { ...prev };
+                delete next[pid];
+                return next;
+              });
+            }
             loadProjects();
             if (evName === "project.opened" && pid) {
               setActiveId(pid);
@@ -502,7 +524,7 @@ export function App() {
             : [
                 {
                   name: t("open.sources"),
-                  extensions: ["bimc", "skp", "3dm", "json"],
+                  extensions: ["ifc", "bimc", "skp", "3dm", "json"],
                 },
               ],
         });
@@ -997,6 +1019,7 @@ export function App() {
             ref={viewportRef}
             client={client}
             activeProject={activeProject}
+            loadingProgress={activeProject ? progressByProject[activeProject.id] || null : null}
             theme={theme}
             initialLook={initialLook}
             multiSelectKey={multiSelectKey}

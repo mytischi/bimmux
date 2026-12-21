@@ -404,7 +404,7 @@ fn compile_scene_element(
     v03_ctx: &IrV03Context,
     diff_status: &str,
     include_meshes: bool,
-) -> Value {
+) -> (Value, bool) {
     let defs = geometry_defaults();
     let kind = el
         .get("kind")
@@ -654,14 +654,14 @@ fn compile_scene_element(
 
     let (ann_status, ann_color, norm_anns) = extract_annotations_meta(el);
 
-    let (bbox_dict, center) =
+    let (bbox_dict, center, has_geom) =
         if let Some((bmin, bmax)) = compute_bbox_from_parts_and_lines(&parts, &lines_m) {
             let c = [
                 r4((bmin[0] + bmax[0]) * 0.5),
                 r4((bmin[1] + bmax[1]) * 0.5),
                 r4((bmin[2] + bmax[2]) * 0.5),
             ];
-            (json!({ "min": bmin, "max": bmax }), c)
+            (json!({ "min": bmin, "max": bmax }), c, true)
         } else {
             let z_ref = if kind == "level" {
                 r4(el.get("elevation").and_then(Value::as_f64).unwrap_or(0.0) * scale * 0.001)
@@ -669,7 +669,7 @@ fn compile_scene_element(
                 r4(lvl_z_mm * 0.001)
             };
             let c = [0.0, 0.0, z_ref];
-            (json!({ "min": c, "max": c }), c)
+            (json!({ "min": c, "max": c }), c, false)
         };
 
     let meshes: Vec<Value> = if include_meshes {
@@ -689,40 +689,62 @@ fn compile_scene_element(
         .and_then(Value::as_str)
         .unwrap_or("");
 
-    json!({
-        "sync_key": sync_key,
-        "unique_id": unique_id,
-        "kind": kind,
-        "discipline": discipline,
-        "name": el.get("name").and_then(Value::as_str).unwrap_or(""),
-        "level": lvl_name,
-        "top_level": el.get("top_level").and_then(Value::as_str).unwrap_or(""),
-        "family_name": el.get("family_name").and_then(Value::as_str).unwrap_or(""),
-        "type_name": type_name,
-        "system_type": el.get("system_type").and_then(Value::as_str).unwrap_or(""),
-        "material": material_name,
-        "category": family_category,
-        "hosting": hosting,
-        "family_tier": family_tier,
-        "resolve_meta": Value::Object(resolve_meta),
-        "layers": layers_meta,
-        "nested_children": nested_children,
-        "symbols_2d_world": symbols_2d_world,
-        "color_rgb": color_rgb,
-        "opacity": r4(opacity as f64),
-        "diff_status": diff_status,
-        "annotation_status": ann_status,
-        "annotation_color_rgb": ann_color,
-        "center_m": center,
-        "bbox_m": bbox_dict,
-        "dimensions": Value::Object(dimensions),
-        "connectors": norm_conns,
-        "parameters": el.get("parameters").cloned().unwrap_or_else(|| json!({})),
-        "type_parameters": Value::Object(merged_type_params),
-        "annotations": norm_anns,
-        "meshes": meshes,
-        "lines": lines_m,
-    })
+    let ifc_guid = el
+        .get("ifc_guid")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            el.get("extensions")
+                .and_then(|x| x.get("ifc"))
+                .and_then(|i| i.get("global_id"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("");
+    let ifc_class = el
+        .get("extensions")
+        .and_then(|x| x.get("ifc"))
+        .and_then(|i| i.get("class"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    (
+        json!({
+            "sync_key": sync_key,
+            "unique_id": unique_id,
+            "ifc_guid": ifc_guid,
+            "ifc_class": ifc_class,
+            "kind": kind,
+            "discipline": discipline,
+            "name": el.get("name").and_then(Value::as_str).unwrap_or(""),
+            "level": lvl_name,
+            "top_level": el.get("top_level").and_then(Value::as_str).unwrap_or(""),
+            "family_name": el.get("family_name").and_then(Value::as_str).unwrap_or(""),
+            "type_name": type_name,
+            "system_type": el.get("system_type").and_then(Value::as_str).unwrap_or(""),
+            "material": material_name,
+            "category": family_category,
+            "hosting": hosting,
+            "family_tier": family_tier,
+            "resolve_meta": Value::Object(resolve_meta),
+            "layers": layers_meta,
+            "nested_children": nested_children,
+            "symbols_2d_world": symbols_2d_world,
+            "color_rgb": color_rgb,
+            "opacity": r4(opacity as f64),
+            "diff_status": diff_status,
+            "annotation_status": ann_status,
+            "annotation_color_rgb": ann_color,
+            "center_m": center,
+            "bbox_m": bbox_dict,
+            "dimensions": Value::Object(dimensions),
+            "connectors": norm_conns,
+            "parameters": el.get("parameters").cloned().unwrap_or_else(|| json!({})),
+            "type_parameters": Value::Object(merged_type_params),
+            "annotations": norm_anns,
+            "meshes": meshes,
+            "lines": lines_m,
+        }),
+        has_geom,
+    )
 }
 
 fn normalize_clashes_from_report(
@@ -1150,8 +1172,10 @@ pub fn ir_to_viewer_scene(
     let v03_ctx = IrV03Context::from_doc(ir_doc, scale, &level_z);
 
     let mut compiled_elements: Vec<Value> = Vec::new();
+    let mut elem_has_geom: Vec<bool> = Vec::new();
     if let Some(els) = ir_doc.get("elements").and_then(Value::as_array) {
         compiled_elements.reserve(els.len());
+        elem_has_geom.reserve(els.len());
         for (idx, el) in els.iter().enumerate() {
             if !el.is_object() {
                 continue;
@@ -1161,7 +1185,7 @@ pub fn ir_to_viewer_scene(
                 .and_then(|m| m.get(sk))
                 .and_then(Value::as_str)
                 .unwrap_or("unchanged");
-            compiled_elements.push(compile_scene_element(
+            let (cel, hg) = compile_scene_element(
                 idx,
                 el,
                 scale,
@@ -1171,7 +1195,9 @@ pub fn ir_to_viewer_scene(
                 &v03_ctx,
                 st,
                 opts.include_meshes,
-            ));
+            );
+            compiled_elements.push(cel);
+            elem_has_geom.push(hg);
         }
     }
 
@@ -1180,7 +1206,7 @@ pub fn ir_to_viewer_scene(
         let prev_v03 = IrV03Context::from_doc(prev, prev_scale, &level_z);
         if let Some(rem_arr) = diff.get("removed_elements").and_then(Value::as_array) {
             for (r_idx, rem_el) in rem_arr.iter().enumerate() {
-                compiled_elements.push(compile_scene_element(
+                let (cel, hg) = compile_scene_element(
                     compiled_elements.len() + r_idx,
                     rem_el,
                     prev_scale,
@@ -1190,7 +1216,9 @@ pub fn ir_to_viewer_scene(
                     &prev_v03,
                     "removed",
                     opts.include_meshes,
-                ));
+                );
+                compiled_elements.push(cel);
+                elem_has_geom.push(hg);
             }
         }
     }
@@ -1199,19 +1227,11 @@ pub fn ir_to_viewer_scene(
     let mut s_min = [f64::INFINITY; 3];
     let mut s_max = [f64::NEG_INFINITY; 3];
     let mut has_geom = false;
-    for cel in &compiled_elements {
+    for (idx, cel) in compiled_elements.iter().enumerate() {
         if cel.get("kind").and_then(Value::as_str) == Some("level") {
             continue;
         }
-        let has_m = cel
-            .get("meshes")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty());
-        let has_l = cel
-            .get("lines")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty());
-        if !has_m && !has_l && opts.include_meshes {
+        if !elem_has_geom.get(idx).copied().unwrap_or(false) {
             continue;
         }
         if let (Some(bmin), Some(bmax)) = (

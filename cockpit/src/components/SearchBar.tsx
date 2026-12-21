@@ -50,18 +50,32 @@ function toEntry(el: SceneElement): Entry {
     .filter(Boolean)
     .join("\n")
     .toLowerCase();
-  const typeLc = [el.type_name, el.family_name, el.kind].filter(Boolean).join("\n").toLowerCase();
+  const typeLc = [el.type_name, el.family_name, el.ifc_class, el.kind]
+    .filter(Boolean)
+    .join("\n")
+    .toLowerCase();
+  const displayKind =
+    el.ifc_class && el.kind === "direct_shape" ? el.ifc_class : (el.kind || "").replace(/_/g, " ");
   return {
     key: el.sync_key,
     name,
-    kind: [el.type_name !== name ? el.type_name : "", (el.kind || "").replace(/_/g, " ")]
-      .filter(Boolean)
-      .join(", "),
+    kind: [el.type_name !== name ? el.type_name : "", displayKind].filter(Boolean).join(", "),
     level: el.level || "",
     nameLc: name.toLowerCase(),
     ids,
     typeLc,
-    hay: [name, ids, typeLc, el.kind?.replace(/_/g, " "), el.category, el.level, el.system_type, el.material, ...params]
+    hay: [
+      name,
+      ids,
+      typeLc,
+      el.kind?.replace(/_/g, " "),
+      el.ifc_class,
+      el.category,
+      el.level,
+      el.system_type,
+      el.material,
+      ...params,
+    ]
       .filter(Boolean)
       .join("\n")
       .toLowerCase(),
@@ -112,7 +126,7 @@ function matchedField(e: Entry, query: string): string {
   }
   const { el } = e;
   return (
-    [el.revit?.unique_id, el.unique_id, el.ifc_guid, el.sync_key, el.family_name, el.category, el.system_type, el.material].find(
+    [el.revit?.unique_id, el.unique_id, el.ifc_guid, el.ifc_class, el.sync_key, el.family_name, el.category, el.system_type, el.material].find(
       (v) => v && v.toLowerCase().includes(hidden)
     ) || ""
   );

@@ -81,9 +81,27 @@ export async function resolveBootstrap(): Promise<BootstrapInfo> {
 /** The server answers /scene with 202 and no elements while a model is still compiling. */
 export class SceneNotReadyError extends Error {}
 
+/** Approximate JS heap footprint of a viewer scene JSON payload so LRU stays bounded. */
+function estimateSceneBytes(scene: Record<string, unknown>): number {
+  const els = Array.isArray(scene.elements) ? scene.elements : [];
+  let bytes = 4096 + els.length * 1536;
+  for (let i = 0; i < els.length; i++) {
+    const meshes = (els[i] as { meshes?: Array<{ vertices?: unknown[]; indices?: unknown[] }> })?.meshes;
+    if (Array.isArray(meshes)) {
+      for (const m of meshes) {
+        bytes += (m.vertices?.length ?? 0) * 12 + (m.indices?.length ?? 0) * 8;
+      }
+    }
+  }
+  return bytes;
+}
+
 /** Client-side CPU RAM LRU cache for BPV1 binary scenes (capped at 384 MB -> <50 ms tab switch on 1 GPU). */
 class BpvLruCache {
-  private map = new Map<string, { key: string; buf: ArrayBuffer; scene: Record<string, unknown> }>();
+  private map = new Map<
+    string,
+    { key: string; buf: ArrayBuffer; scene: Record<string, unknown>; sizeBytes: number }
+  >();
   private totalBytes = 0;
   private readonly maxBytes = 384 * 1024 * 1024;
 
@@ -99,16 +117,17 @@ class BpvLruCache {
   set(projectId: string, key: string, buf: ArrayBuffer, scene: Record<string, unknown>) {
     const prev = this.map.get(projectId);
     if (prev) {
-      this.totalBytes -= prev.buf.byteLength;
+      this.totalBytes -= prev.sizeBytes;
       this.map.delete(projectId);
     }
-    this.map.set(projectId, { key, buf, scene });
-    this.totalBytes += buf.byteLength;
+    const sizeBytes = buf.byteLength + estimateSceneBytes(scene);
+    this.map.set(projectId, { key, buf, scene, sizeBytes });
+    this.totalBytes += sizeBytes;
     while (this.totalBytes > this.maxBytes && this.map.size > 1) {
       const oldestKey = this.map.keys().next().value;
       if (!oldestKey) break;
       const old = this.map.get(oldestKey);
-      if (old) this.totalBytes -= old.buf.byteLength;
+      if (old) this.totalBytes -= old.sizeBytes;
       this.map.delete(oldestKey);
     }
   }
@@ -116,7 +135,7 @@ class BpvLruCache {
   invalidate(projectId: string) {
     const prev = this.map.get(projectId);
     if (prev) {
-      this.totalBytes -= prev.buf.byteLength;
+      this.totalBytes -= prev.sizeBytes;
       this.map.delete(projectId);
     }
   }
@@ -234,8 +253,11 @@ export class CockpitClient {
       }
     }
     const qs = this.boot.token ? `?token=${encodeURIComponent(this.boot.token)}` : "";
+    const sceneQs = this.boot.token
+      ? `?meshes=0&token=${encodeURIComponent(this.boot.token)}`
+      : "?meshes=0";
     const [sceneResp, binResp] = await Promise.all([
-      fetch(`${this.boot.httpBase}/api/projects/${encodeURIComponent(id)}/scene${qs}`),
+      fetch(`${this.boot.httpBase}/api/projects/${encodeURIComponent(id)}/scene${sceneQs}`),
       fetch(`${this.boot.httpBase}/api/projects/${encodeURIComponent(id)}/scene.bin${qs}`),
     ]);
     if (!sceneResp.ok) throw new Error(`Scene HTTP ${sceneResp.status}`);

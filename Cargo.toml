@@ -8,6 +8,7 @@ members = [
     "crates/bimmux-clash",
     "crates/bimmux-viewer",
     "crates/bimmux-audit",
+    "crates/bimmux-import",
     "apps/bimmux-bimcraft",
     "apps/bimmux-import",
     "cli",
@@ -27,6 +28,7 @@ bimmux-geom = { path = "crates/bimmux-geom" }
 bimmux-clash = { path = "crates/bimmux-clash" }
 bimmux-viewer = { path = "crates/bimmux-viewer" }
 bimmux-audit = { path = "crates/bimmux-audit" }
+bimmux-import = { path = "crates/bimmux-import" }
 
 axum = { version = "0.8", features = ["ws", "json"] }
 clap = { version = "4.5", features = ["derive"] }

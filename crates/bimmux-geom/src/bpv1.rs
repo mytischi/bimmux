@@ -6,8 +6,8 @@
 
 use crate::primitives::{
     axis_box, box_prism_along_segment, extract_curve_loop_xy, extruded_polygon_prism_with_holes,
-    non_neg_f64, oriented_prism_along_segment_3d, parse_curve_endpoints, parse_inline_mesh,
-    parse_pt3, positive_f64, resolve_beam_dims_mm, resolve_column_dims_mm, resolve_slab_thickness_mm,
+    non_neg_f64, oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, positive_f64,
+    resolve_beam_dims_mm, resolve_column_dims_mm, resolve_element_mesh, resolve_slab_thickness_mm,
     resolve_wall_thickness_mm, RawMesh,
 };
 use crate::v03::{
@@ -143,13 +143,85 @@ pub(crate) fn kind_style(kind: &str) -> ([u8; 3], f32, &'static str) {
     }
 }
 
+fn direct_shape_bim_style(el: &Value) -> Option<([u8; 3], f32, &'static str)> {
+    let ifc_class = el
+        .get("extensions")
+        .and_then(|x| x.get("ifc"))
+        .and_then(|i| i.get("class"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let cat = el.get("category").and_then(Value::as_str).unwrap_or("");
+
+    match ifc_class {
+        "IfcCurtainWall" | "IfcWindow" => return Some(kind_style("window")),
+        "IfcDoor" => return Some(kind_style("door")),
+        "IfcWall" | "IfcWallStandardCase" => return Some(kind_style("wall")),
+        "IfcSlab" => return Some(kind_style("floor")),
+        "IfcRoof" => return Some(kind_style("roof")),
+        "IfcCovering" => return Some(kind_style("ceiling")),
+        "IfcColumn" => return Some(kind_style("column")),
+        "IfcBeam" | "IfcMember" | "IfcPlate" => return Some(kind_style("beam")),
+        "IfcFooting" | "IfcPile" => return Some(([130, 142, 158], 1.0, "struct")),
+        "IfcSite" | "IfcGeographicElement" => return Some(kind_style("toposolid")),
+        "IfcPipeSegment" | "IfcPipeFitting" => return Some(kind_style("pipe")),
+        "IfcDuctSegment" | "IfcDuctFitting" => return Some(kind_style("duct")),
+        "IfcCableCarrierSegment" | "IfcCableCarrierFitting" => return Some(kind_style("cable_tray")),
+        "IfcFlowTerminal"
+        | "IfcFlowController"
+        | "IfcAirTerminal"
+        | "IfcSanitaryTerminal"
+        | "IfcLightFixture"
+        | "IfcEnergyConversionDevice"
+        | "IfcDistributionElement"
+        | "IfcDistributionFlowElement"
+        | "IfcDistributionControlElement" => return Some(kind_style("mep_equipment")),
+        "IfcFurniture" | "IfcFurnishingElement" => return Some(([196, 172, 144], 1.0, "arch")),
+        "IfcStair" | "IfcStairFlight" | "IfcRamp" | "IfcRailing" => {
+            return Some(([172, 182, 196], 1.0, "arch"))
+        }
+        _ => {}
+    }
+
+    match cat {
+        "OST_Walls" => Some(kind_style("wall")),
+        "OST_Floors" => Some(kind_style("floor")),
+        "OST_Roofs" => Some(kind_style("roof")),
+        "OST_Ceilings" => Some(kind_style("ceiling")),
+        "OST_Columns" | "OST_StructuralColumns" => Some(kind_style("column")),
+        "OST_StructuralFraming" => Some(kind_style("beam")),
+        "OST_StructuralFoundation" => Some(([130, 142, 158], 1.0, "struct")),
+        "OST_Doors" => Some(kind_style("door")),
+        "OST_Windows" | "OST_CurtainWallPanels" => Some(kind_style("window")),
+        "OST_PipeCurves" | "OST_PipeFitting" => Some(kind_style("pipe")),
+        "OST_DuctCurves" | "OST_DuctFitting" => Some(kind_style("duct")),
+        "OST_CableTray" | "OST_CableTrayFitting" => Some(kind_style("cable_tray")),
+        "OST_Conduit" => Some(kind_style("conduit")),
+        "OST_MechanicalEquipment"
+        | "OST_ElectricalEquipment"
+        | "OST_PlumbingFixtures"
+        | "OST_LightingFixtures" => Some(kind_style("mep_equipment")),
+        "OST_Site" | "OST_Toposolid" => Some(kind_style("toposolid")),
+        "OST_Furniture" | "OST_Casework" => Some(([196, 172, 144], 1.0, "arch")),
+        "OST_Stairs" | "OST_Ramps" | "OST_StairsRailing" => Some(([172, 182, 196], 1.0, "arch")),
+        _ => None,
+    }
+}
+
 pub(crate) fn infer_color_and_opacity(el: &Value, kind: &str) -> ([u8; 3], f32, &'static str) {
-    let (mut rgb, mut opacity, discipline) = kind_style(kind);
+    let (mut rgb, mut opacity, mut discipline) = kind_style(kind);
+    if matches!(kind, "direct_shape" | "component_family") {
+        if let Some((b_rgb, b_op, b_disc)) = direct_shape_bim_style(el) {
+            rgb = b_rgb;
+            opacity = b_op;
+            discipline = b_disc;
+        }
+    }
     let hay = format!(
-        "{} {} {} {}",
+        "{} {} {} {} {}",
         el.get("type_name").and_then(Value::as_str).unwrap_or(""),
         el.get("family_name").and_then(Value::as_str).unwrap_or(""),
         el.get("name").and_then(Value::as_str).unwrap_or(""),
+        el.get("material").and_then(Value::as_str).unwrap_or(""),
         el.get("sync_key").and_then(Value::as_str).unwrap_or("")
     )
     .to_lowercase();
@@ -161,6 +233,15 @@ pub(crate) fn infer_color_and_opacity(el: &Value, kind: &str) -> ([u8; 3], f32, 
     if hay.contains("glass") || hay.contains("glaz") || hay.contains("стекл") {
         rgb = [132, 206, 238];
         opacity = 0.42;
+        if el
+            .get("extensions")
+            .and_then(|x| x.get("ifc"))
+            .and_then(|i| i.get("class"))
+            .and_then(Value::as_str)
+            == Some("IfcPlate")
+        {
+            discipline = "arch";
+        }
     } else if has_token("tree")
         || has_token("trees")
         || has_token("plant")
@@ -788,10 +869,7 @@ pub(crate) fn build_element_meshes(
             }
         }
         "direct_shape" | "component_family" => {
-            let m_val = el
-                .get("mesh")
-                .or_else(|| el.get("geometry_ref").and_then(|g| g.get("fallback_mesh")));
-            if let Some(m) = m_val.and_then(|m| parse_inline_mesh(m, scale)) {
+            if let Some(m) = resolve_element_mesh(el, scale) {
                 parts.push((m, ROLE_SOLID, solid_rgba));
             }
         }
@@ -1717,5 +1795,114 @@ mod tests {
             );
             assert_convex_outward("adaptive slab", &parts[0].0);
         }
+    }
+
+    #[test]
+    fn pack_ir_to_bpv1_loads_offloaded_obj_blob_above_2000_faces() {
+        // Generate a subdivided grid mesh with 2,500 quads = 5,000 triangular faces (> 2,000 offload limit)
+        let nx = 50usize;
+        let ny = 50usize;
+        let mut obj = String::new();
+        for iy in 0..=ny {
+            for ix in 0..=nx {
+                obj.push_str(&format!(
+                    "v {} {} {}\n",
+                    (ix * 100) as f64,
+                    (iy * 100) as f64,
+                    0.0
+                ));
+            }
+        }
+        let stride = nx + 1;
+        let mut face_count = 0usize;
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let a = iy * stride + ix + 1;
+                let b = a + 1;
+                let c = a + stride + 1;
+                let d = a + stride;
+                obj.push_str(&format!("f {} {} {}\nf {} {} {}\n", a, b, c, a, c, d));
+                face_count += 2;
+            }
+        }
+        assert!(face_count > 2000);
+
+        let obj_path = std::env::temp_dir().join("bimmux_bpv1_offload_5000f.obj");
+        std::fs::write(&obj_path, obj.as_bytes()).unwrap();
+
+        let doc = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "elements": [{
+                "sync_key": "ifc:IfcSlab/big",
+                "kind": "direct_shape",
+                "category": "OST_Floors",
+                "name": "BigSlab",
+                "extensions": { "ifc": { "class": "IfcSlab", "global_id": "big1" } },
+                "geometry_ref": {
+                    "format": "obj",
+                    "path": obj_path.to_string_lossy(),
+                }
+            }]
+        });
+
+        let (bytes, stats) = pack_ir_to_bpv1(&doc, &PackOptions { y_up: true, ..Default::default() }).unwrap();
+        let _ = std::fs::remove_file(&obj_path);
+
+        assert_eq!(&bytes[0..4], b"BPV1");
+        assert_eq!(stats.elements, 1);
+        assert_eq!(stats.meshes, 1);
+        assert_eq!(stats.triangles, face_count);
+    }
+
+    #[test]
+    fn ifc_direct_shape_infers_discipline_colors_and_glass_opacity() {
+        let win = json!({
+            "kind": "direct_shape",
+            "category": "OST_Windows",
+            "name": "W-1",
+            "extensions": { "ifc": { "class": "IfcWindow" } }
+        });
+        let (w_rgb, w_op, w_disc) = infer_color_and_opacity(&win, "direct_shape");
+        assert_eq!(w_disc, "arch");
+        assert!((w_op - 0.42).abs() < 1e-3);
+        assert_eq!(w_rgb, [125, 200, 235]);
+
+        let plate_glass = json!({
+            "kind": "direct_shape",
+            "category": "OST_StructuralFraming",
+            "material": "Tempered Glass",
+            "extensions": { "ifc": { "class": "IfcPlate" } }
+        });
+        let (_, pg_op, pg_disc) = infer_color_and_opacity(&plate_glass, "direct_shape");
+        assert!((pg_op - 0.42).abs() < 1e-3);
+        assert_eq!(pg_disc, "arch");
+
+        let col = json!({
+            "kind": "direct_shape",
+            "category": "OST_Columns",
+            "extensions": { "ifc": { "class": "IfcColumn" } }
+        });
+        let (c_rgb, c_op, c_disc) = infer_color_and_opacity(&col, "direct_shape");
+        assert_eq!(c_disc, "struct");
+        assert!((c_op - 1.0).abs() < 1e-3);
+        assert_eq!(c_rgb, [148, 163, 184]);
+
+        let pipe = json!({
+            "kind": "direct_shape",
+            "category": "OST_PipeCurves",
+            "extensions": { "ifc": { "class": "IfcPipeSegment" } }
+        });
+        let (p_rgb, _, p_disc) = infer_color_and_opacity(&pipe, "direct_shape");
+        assert_eq!(p_disc, "mep");
+        assert_eq!(p_rgb, [56, 189, 248]);
+
+        let site = json!({
+            "kind": "direct_shape",
+            "category": "OST_Site",
+            "extensions": { "ifc": { "class": "IfcGeographicElement" } }
+        });
+        let (_, _, s_disc) = infer_color_and_opacity(&site, "direct_shape");
+        assert_eq!(s_disc, "site");
     }
 }

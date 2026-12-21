@@ -2655,7 +2655,7 @@ function clayFinish(el, role, meshPart, opacity) {
 
 function matchesSearch(el) {
   if (!STATE.search) return true;
-  return [el.sync_key, el.name, el.type_name, el.family_name, el.system_type, el.kind, el.level, el.material]
+  return [el.sync_key, el.ifc_guid, el.ifc_class, el.name, el.type_name, el.family_name, el.system_type, el.kind, el.level, el.material]
     .some((v) => v && String(v).toLowerCase().includes(STATE.search));
 }
 
@@ -3361,9 +3361,12 @@ class ThreeWebGLViewer {
     };
     for (const lines of rec.edges) {
       const arr = lines.geometry.getAttribute("position").array;
+      const ox = lines.position ? lines.position.x : 0;
+      const oy = lines.position ? lines.position.y : 0;
+      const oz = lines.position ? lines.position.z : 0;
       for (let i = 0; i + 5 < arr.length; i += 6) {
-        const a = [arr[i], arr[i + 1], arr[i + 2]];
-        const d = [arr[i + 3] - a[0], arr[i + 4] - a[1], arr[i + 5] - a[2]];
+        const a = [arr[i] + ox, arr[i + 1] + oy, arr[i + 2] + oz];
+        const d = [arr[i + 3] - arr[i], arr[i + 4] - arr[i + 1], arr[i + 5] - arr[i + 2]];
         const l2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
         if (l2 < 1e-12) continue;
         const at = (t) => [a[0] + d[0] * t, a[1] + d[1] * t, a[2] + d[2] * t];
@@ -3790,7 +3793,7 @@ class ThreeWebGLViewer {
     this._disposeBeacons();
   }
 
-  setScene(payload, { preserveCamera = false } = {}) {
+  async setScene(payload, { preserveCamera = false, binApiUrl = null, bpvBuffer = null } = {}) {
     const THREE = this.THREE;
     this._disposeScene();
     this.lastBBox = payload.bbox_m || this.lastBBox;
@@ -3799,63 +3802,169 @@ class ThreeWebGLViewer {
 
     const activeClip = STATE.clip.enabled ? this.clipPlanes : [];
 
-    for (const el of payload.elements || []) {
+    // When Cockpit sends metadata-only scene JSON (meshes: []) alongside BPV1 binary geometry,
+    // decode the BPV1 buffer once via canonical `window.BimmuxBpv1.parseBpv1ToMeshData`.
+    const elements = payload.elements || [];
+    const hasInlineMeshes = elements.some((e) => Array.isArray(e.meshes) && e.meshes.length > 0);
+    let bpvByKey = null;
+    let bpvOrigin = [0, 0, 0];
+    let bpvYUp = false;
+
+    if (!hasInlineMeshes) {
+      let buf = bpvBuffer && bpvBuffer.byteLength > 0 ? bpvBuffer : null;
+      if (!buf && binApiUrl) {
+        try {
+          const sep = binApiUrl.includes("?") ? "&" : "?";
+          const resp = await fetch(`${binApiUrl}${sep}yup=1`, { cache: "no-store" });
+          if (resp.ok) buf = await resp.arrayBuffer();
+        } catch (e) {
+          console.warn("WebGL2 BPV1 fetch failed:", e);
+        }
+      }
+      if (buf && buf.byteLength > 0) {
+        if ((!window.BimmuxBpv1 || typeof window.BimmuxBpv1.parseBpv1ToMeshData !== "function") && BOOT.webgpuAssetUrl) {
+          try {
+            await import(BOOT.webgpuAssetUrl);
+          } catch (e) {
+            console.warn("Failed loading BimmuxBpv1 decoder for WebGL2:", e);
+          }
+        }
+        if (window.BimmuxBpv1 && typeof window.BimmuxBpv1.parseBpv1ToMeshData === "function") {
+          const parsed = window.BimmuxBpv1.parseBpv1ToMeshData(buf);
+          bpvOrigin = parsed.originM || [0, 0, 0];
+          bpvYUp = Boolean(parsed.yUp);
+          const idToKey = new Map();
+          for (const ent of (parsed.meta && parsed.meta.entities) || []) {
+            idToKey.set(ent.express_id, ent.sync_key);
+          }
+          bpvByKey = new Map();
+          for (let i = 0; i < parsed.meshes.length; i++) {
+            const md = parsed.meshes[i];
+            const sk = idToKey.get(md.expressId);
+            if (!sk) continue;
+            const roleCode = parsed.roles ? parsed.roles[i] : (parsed.sleeves && parsed.sleeves[i] ? 1 : 0);
+            const role = roleCode === 1 ? "insulation" : (roleCode === 2 ? "connector" : "solid");
+            let list = bpvByKey.get(sk);
+            if (!list) {
+              list = [];
+              bpvByKey.set(sk, list);
+            }
+            list.push({ md, role });
+          }
+        }
+      }
+    }
+
+    const addPartMesh = (el, rec, group, geo, role, mdLike, idxCount, posOffset) => {
+      const vis = resolveElementVisual(el, role, mdLike);
+      // Base finish comes from the part's own opacity, not from whatever colour mode is active now
+      const baseOpacity = typeof mdLike.opacity === "number" ? mdLike.opacity : (typeof el.opacity === "number" ? el.opacity : 1);
+      const basePbr = resolvePbrProps(el, role, { opacity: baseOpacity });
+      const pbr = finishForVisual(basePbr, vis);
+      const isSleeve = role === "insulation";
+      const mat = new THREE.MeshStandardMaterial({
+        color: rgbToHex(vis.rgb),
+        roughness: pbr.roughness,
+        metalness: pbr.metalness,
+        transparent: vis.opacity < 0.99,
+        opacity: vis.opacity,
+        depthWrite: vis.opacity >= 0.9,
+        // Solids draw both sides, so an open or badly wound face never turns into a hole.
+        // Sleeves sit a step behind: their end caps share a plane with the pipe's and would flicker.
+        side: isSleeve ? THREE.FrontSide : THREE.DoubleSide,
+        shadowSide: THREE.DoubleSide,
+        clippingPlanes: activeClip,
+        clipShadows: true,
+        polygonOffset: true,
+        polygonOffsetFactor: isSleeve ? 3 : 1,
+        polygonOffsetUnits: isSleeve ? 12 : 1,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      if (posOffset && (posOffset[0] !== 0 || posOffset[1] !== 0 || posOffset[2] !== 0)) {
+        mesh.position.set(posOffset[0], posOffset[1], posOffset[2]);
+      }
+      mesh.castShadow = pbr.castShadow;
+      mesh.receiveShadow = pbr.receiveShadow;
+      mesh.userData = { sync_key: el.sync_key, role, basePbr, meshPart: mdLike };
+      group.add(mesh);
+      rec.meshes.push(mesh);
+      if (role !== "insulation") {
+        this.pickables.push(mesh);
+      }
+
+      if (role === "solid" && idxCount <= 75000) {
+        const edgeGeo = new THREE.EdgesGeometry(geo, 24);
+        const edgeMat = new THREE.LineBasicMaterial({
+          color: 0x0a0a0a,
+          transparent: true,
+          opacity: 0.24,
+          clippingPlanes: activeClip,
+        });
+        const edgeLines = new THREE.LineSegments(edgeGeo, edgeMat);
+        if (posOffset && (posOffset[0] !== 0 || posOffset[1] !== 0 || posOffset[2] !== 0)) {
+          edgeLines.position.set(posOffset[0], posOffset[1], posOffset[2]);
+        }
+        edgeLines.visible = STATE.showEdges;
+        edgeLines.userData = { sync_key: el.sync_key };
+        group.add(edgeLines);
+        rec.edges.push(edgeLines);
+      }
+    };
+
+    for (const el of elements) {
       const group = new THREE.Group();
       group.userData.sync_key = el.sync_key;
       const rec = { el, group, meshes: [], edges: [], lines: [] };
 
-      for (const md of el.meshes || []) {
-        if (!md.vertices || !md.indices || md.indices.length < 3) continue;
-        orientMeshOutward(md.vertices, md.indices);
-        const geo = buildCreaseGeometry(THREE, md.vertices, md.indices, 32);
-
-        const role = md.role || "solid";
-        const vis = resolveElementVisual(el, role, md);
-        // Base finish comes from the part's own opacity, not from whatever colour mode is active now
-        const baseOpacity = typeof md.opacity === "number" ? md.opacity : (typeof el.opacity === "number" ? el.opacity : 1);
-        const basePbr = resolvePbrProps(el, role, { opacity: baseOpacity });
-        const pbr = finishForVisual(basePbr, vis);
-        const isSleeve = role === "insulation";
-        const mat = new THREE.MeshStandardMaterial({
-          color: rgbToHex(vis.rgb),
-          roughness: pbr.roughness,
-          metalness: pbr.metalness,
-          transparent: vis.opacity < 0.99,
-          opacity: vis.opacity,
-          depthWrite: vis.opacity >= 0.9,
-          // Solids draw both sides, so an open or badly wound face never turns into a hole.
-          // Sleeves sit a step behind: their end caps share a plane with the pipe's and would flicker.
-          side: isSleeve ? THREE.FrontSide : THREE.DoubleSide,
-          shadowSide: THREE.DoubleSide,
-          clippingPlanes: activeClip,
-          clipShadows: true,
-          polygonOffset: true,
-          polygonOffsetFactor: isSleeve ? 3 : 1,
-          polygonOffsetUnits: isSleeve ? 12 : 1,
-        });
-        const mesh = new THREE.Mesh(geo, mat);
-        mesh.castShadow = pbr.castShadow;
-        mesh.receiveShadow = pbr.receiveShadow;
-        mesh.userData = { sync_key: el.sync_key, role, basePbr, meshPart: md };
-        group.add(mesh);
-        rec.meshes.push(mesh);
-        if (role !== "insulation") {
-          this.pickables.push(mesh);
+      if (Array.isArray(el.meshes) && el.meshes.length > 0) {
+        for (const md of el.meshes) {
+          if (!md.vertices || !md.indices || md.indices.length < 3) continue;
+          orientMeshOutward(md.vertices, md.indices);
+          const geo = buildCreaseGeometry(THREE, md.vertices, md.indices, 32);
+          const role = md.role || "solid";
+          addPartMesh(el, rec, group, geo, role, md, md.indices.length, null);
         }
-
-        if (role === "solid" && md.indices.length <= 75000) {
-          const edgeGeo = new THREE.EdgesGeometry(geo, 24);
-          const edgeMat = new THREE.LineBasicMaterial({
-            color: 0x0a0a0a,
-            transparent: true,
-            opacity: 0.24,
-            clippingPlanes: activeClip,
-          });
-          const edgeLines = new THREE.LineSegments(edgeGeo, edgeMat);
-          edgeLines.visible = STATE.showEdges;
-          edgeLines.userData = { sync_key: el.sync_key };
-          group.add(edgeLines);
-          rec.edges.push(edgeLines);
+      } else if (bpvByKey && bpvByKey.has(el.sync_key)) {
+        for (const { md, role } of bpvByKey.get(el.sync_key)) {
+          if (!md.positions || !md.indices || md.indices.length < 3) continue;
+          const posSrc = md.positions;
+          const norSrc = md.normals;
+          const posZ = new Float32Array(posSrc.length);
+          const norZ = norSrc && norSrc.length === posSrc.length ? new Float32Array(norSrc.length) : null;
+          if (bpvYUp) {
+            for (let j = 0; j + 2 < posSrc.length; j += 3) {
+              // Invert Rust BPV1 Y-up (rx, rz, -ry) -> Three.js Z-up (rx, ry, rz)
+              posZ[j] = posSrc[j];
+              posZ[j + 1] = -posSrc[j + 2];
+              posZ[j + 2] = posSrc[j + 1];
+            }
+            if (norZ) {
+              for (let j = 0; j + 2 < norSrc.length; j += 3) {
+                norZ[j] = norSrc[j];
+                norZ[j + 1] = -norSrc[j + 2];
+                norZ[j + 2] = norSrc[j + 1];
+              }
+            }
+          } else {
+            posZ.set(posSrc);
+            if (norZ) norZ.set(norSrc);
+          }
+          const geo = new THREE.BufferGeometry();
+          geo.setAttribute("position", new THREE.BufferAttribute(posZ, 3));
+          if (norZ) {
+            geo.setAttribute("normal", new THREE.BufferAttribute(norZ, 3));
+          } else {
+            geo.computeVertexNormals();
+          }
+          geo.setIndex(new THREE.BufferAttribute(new Uint32Array(md.indices), 1));
+          const mdLike = {
+            role,
+            opacity: md.color ? md.color[3] : (typeof el.opacity === "number" ? el.opacity : 1),
+            color_rgb: md.color
+              ? [Math.round(md.color[0] * 255), Math.round(md.color[1] * 255), Math.round(md.color[2] * 255)]
+              : el.color_rgb,
+          };
+          addPartMesh(el, rec, group, geo, role, mdLike, md.indices.length, bpvOrigin);
         }
       }
 
@@ -4762,7 +4871,8 @@ async function createViewerEngine(forceEngine = null) {
 }
 
 async function switchRenderEngine() {
-  if (!BOOT.webgpuAssetUrl || !BOOT.binApiUrl || !STATE.scene) return;
+  const effBinUrl = STATE.lastBinApiUrl || BOOT.binApiUrl;
+  if (!BOOT.webgpuAssetUrl || !effBinUrl || !STATE.scene) return;
   const next = ACTIVE_ENGINE === "webgpu" ? "webgl" : "webgpu";
   const viewState = getViewState();
   if (VIEWER && typeof VIEWER.destroy === "function") {
@@ -4772,7 +4882,7 @@ async function switchRenderEngine() {
   if (VIEWER) {
     VIEWER.applyTheme();
     VIEWER.setProjection(STATE.isOrtho);
-    await loadScene(STATE.scene, { preserveCamera: true, viewState });
+    await loadScene(STATE.scene, { preserveCamera: true, binApiUrl: effBinUrl, viewState });
     showToast(`Now rendering with ${ACTIVE_ENGINE === "webgpu" ? "WebGPU" : "WebGL2"}`);
   }
 }
@@ -5439,7 +5549,7 @@ const TREE_MODES = [
   { id: "discipline", label: "Discipline", icon: svgIcon('<path d="M12 3l9 4.5-9 4.5-9-4.5L12 3zM3 12l9 4.5 9-4.5M3 16.5L12 21l9-4.5" />') },
   { id: "diff", label: "Changes", icon: svgIcon('<path d="M12 4v10M7 9h10M7 19h10" />'), onlyDiff: true },
 ];
-const DISCIPLINE_LABELS = { arch: "Architecture", struct: "Structure", mep: "MEP", other: "Other" };
+const DISCIPLINE_LABELS = { arch: "Architecture", struct: "Structure", mep: "MEP", site: "Site", other: "Other" };
 const DIFF_LABELS = { added: "Added", modified_geom: "Geometry changed", modified_meta: "Data changed", removed: "Removed", unchanged: "Unchanged" };
 const treeCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const TREE = { nodes: [], rows: [], cursor: -1, seeded: false };
@@ -5476,9 +5586,16 @@ function groupElements(elements, idPrefix, keysOf, describe) {
     .sort((a, b) => Number(Boolean(a.last)) - Number(Boolean(b.last)) || treeCollator.compare(a.label, b.label));
 }
 
+function elementClassKey(el) {
+  if (el.ifc_class && (el.kind === "direct_shape" || el.kind === "component_family")) {
+    return el.ifc_class;
+  }
+  return el.kind || "other";
+}
+
 function groupByKind(elements, idPrefix) {
-  return groupElements(elements, idPrefix, (el) => el.kind || "other", (kind, els) => ({
-    label: kindLabel(kind),
+  return groupElements(elements, idPrefix, elementClassKey, (kind, els) => ({
+    label: /^Ifc[A-Z]/.test(kind) ? kind : kindLabel(kind),
     swatch: els[0].color_rgb || NEUTRAL_RGB,
   }));
 }
@@ -7647,7 +7764,8 @@ async function loadScene(payload, {
 
   // ARC-70: Swap scene geometry BEFORE applying color mode to eliminate 1-2 frame pre-swap style flicker
   if (VIEWER) {
-    const effBinUrl = binApiUrl || BOOT.binApiUrl;
+    const effBinUrl = binApiUrl || STATE.lastBinApiUrl || BOOT.binApiUrl;
+    STATE.lastBinApiUrl = effBinUrl || null;
     try {
       await VIEWER.setScene(payload, { preserveCamera, binApiUrl: effBinUrl, bpvBuffer });
     } catch (err) {
@@ -7658,7 +7776,7 @@ async function loadScene(payload, {
         if (VIEWER) {
           VIEWER.applyTheme();
           VIEWER.setProjection(STATE.isOrtho);
-          await VIEWER.setScene(payload, { preserveCamera });
+          await VIEWER.setScene(payload, { preserveCamera, binApiUrl: effBinUrl, bpvBuffer });
         }
       } else {
         throw err;

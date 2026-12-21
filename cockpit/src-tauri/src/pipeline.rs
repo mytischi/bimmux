@@ -3,7 +3,7 @@
 pub use bimmux_ir::paths::clean_windows_path;
 use crate::issues;
 use crate::state::{
-    compute_script_trust_hash, is_script_trusted, now_ms, sha256_hex, AppState,
+    bimmux_data_dir, compute_script_trust_hash, is_script_trusted, now_ms, sha256_hex, AppState,
     MetricHistorySample, ProjectTabRuntime, ProjectTabSummary, UntrustedScriptInfo,
     MAX_SPARKLINE_SAMPLES,
 };
@@ -243,10 +243,14 @@ pub async fn set_project_watch(
 
     let st_bg = state.clone();
     let pid_bg = project_id.to_string();
+    let watch_src = source_path.clone();
     tokio::spawn(async move {
         while rx.recv().await.is_some() {
-            // Trailing 140 ms write-quiescence debounce
+            // Trailing 140 ms write-quiescence debounce + file-size stability check so gradual
+            // IFC / BIM exports never trigger partial-file read errors mid-write.
             tokio::time::sleep(Duration::from_millis(140)).await;
+            while rx.try_recv().is_ok() {}
+            wait_for_file_size_stable(&watch_src).await;
             while rx.try_recv().is_ok() {}
             let _ = refresh_project(st_bg.clone(), &pid_bg, false).await;
         }
@@ -297,6 +301,16 @@ pub async fn refresh_project(
     let repo_root = state.repo_root.clone();
 
     // Stage 1: Ingest IR JSON
+    let src_file_name = source_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+    state.emit_ws(
+        "project.progress",
+        Some(project_id),
+        json!({ "stage": "reading", "detail": src_file_name }),
+    );
     let ir_res = {
         let bin = bimmux_bin.clone();
         let src = source_path.clone();
@@ -307,8 +321,8 @@ pub async fn refresh_project(
             .map_err(|e| e.to_string())?
     };
 
-    let ir_doc = match ir_res {
-        Ok(doc) => doc,
+    let (ir_doc, skipped_without_geometry) = match ir_res {
+        Ok(pair) => pair,
         Err(err) => {
             let mut map = state.projects.write().await;
             if let Some(rt) = map.get_mut(project_id) {
@@ -352,6 +366,11 @@ pub async fn refresh_project(
     };
 
     // Stage 2a: Run `bimmux metrics` (fast, <20 ms)
+    state.emit_ws(
+        "project.progress",
+        Some(project_id),
+        json!({ "stage": "metrics", "detail": format!("{} els", elements_count) }),
+    );
     let metrics_res = {
         let bin = bimmux_bin.clone();
         let ir_c = ir_doc.clone();
@@ -421,20 +440,36 @@ pub async fn refresh_project(
             .await;
     }
 
-    // Stage 2b: Compile BPV1 binary scene in-process + viewer scene JSON.
+    // Stage 2b: Compile BPV1 binary scene in-process + metadata-only viewer scene JSON
+    // (avoiding duplicating millions of vertices as JSON floats when BPV1 is available).
     // Skip BPV1 when geometry is unchanged, but still rebuild viewer scene JSON when metadata changed.
     if geom_changed {
+        state.emit_ws(
+            "project.progress",
+            Some(project_id),
+            json!({ "stage": "geometry", "detail": format!("{} els", elements_count) }),
+        );
         let ir1 = ir_doc.clone();
         let bpv_task = tokio::task::spawn_blocking(move || compile_bpv1_in_process(&ir1));
 
         let ir2 = ir_doc.clone();
         let cmp2 = compare_ir.clone();
         let scene_task =
-            tokio::task::spawn_blocking(move || build_viewer_scene_json(&ir2, cmp2.as_ref()));
+            tokio::task::spawn_blocking(move || build_viewer_scene_json(&ir2, cmp2.as_ref(), false));
 
         let (bpv_res, scene_res) = tokio::join!(bpv_task, scene_task);
         let bpv_bytes = bpv_res.ok().and_then(Result::ok);
-        let scene_res = scene_res.map_err(|e| e.to_string()).and_then(|r| r);
+        let scene_res = if bpv_bytes.is_none() {
+            // Fallback to inline meshes in scene_json only when BPV1 failed to compile.
+            let ir3 = ir_doc.clone();
+            let cmp3 = compare_ir.clone();
+            tokio::task::spawn_blocking(move || build_viewer_scene_json(&ir3, cmp3.as_ref(), true))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r)
+        } else {
+            scene_res.map_err(|e| e.to_string()).and_then(|r| r)
+        };
 
         let mut map = state.projects.write().await;
         if let Some(rt) = map.get_mut(project_id) {
@@ -475,12 +510,25 @@ pub async fn refresh_project(
             }
         }
     } else if meta_changed {
+        state.emit_ws(
+            "project.progress",
+            Some(project_id),
+            json!({ "stage": "geometry", "detail": format!("{} els", elements_count) }),
+        );
+        let has_bpv1 = state
+            .projects
+            .read()
+            .await
+            .get(project_id)
+            .is_some_and(|rt| rt.bpv1_bytes.is_some());
         let ir2 = ir_doc.clone();
         let cmp2 = compare_ir.clone();
-        let scene_res = tokio::task::spawn_blocking(move || build_viewer_scene_json(&ir2, cmp2.as_ref()))
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r);
+        let scene_res = tokio::task::spawn_blocking(move || {
+            build_viewer_scene_json(&ir2, cmp2.as_ref(), !has_bpv1)
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
 
         let mut map = state.projects.write().await;
         if let Some(rt) = map.get_mut(project_id) {
@@ -533,13 +581,19 @@ pub async fn refresh_project(
     }
 
     let total_ms = t0.elapsed().as_millis();
+    let skip_note = if skipped_without_geometry > 0 {
+        format!(" ({} without geometry)", skipped_without_geometry)
+    } else {
+        String::new()
+    };
     state
         .push_activity(
             "ok",
             Some(project_id),
             format!(
-                "Loaded {} els, metrics {}ms, total {}ms{}",
+                "Loaded {} els{}, metrics {}ms, total {}ms{}",
                 elements_count,
+                skip_note,
                 t_metrics_ms,
                 total_ms,
                 if geom_changed {
@@ -856,8 +910,20 @@ fn find_workspace_root(start: &Path) -> Option<PathBuf> {
     }
 }
 
+async fn wait_for_file_size_stable(path: &Path) {
+    let mut prev_len = fs::metadata(path).map(|m| m.len()).ok();
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let cur_len = fs::metadata(path).map(|m| m.len()).ok();
+        if cur_len.is_some() && cur_len == prev_len && cur_len.unwrap_or(0) > 0 {
+            return;
+        }
+        prev_len = cur_len;
+    }
+}
+
 fn pick_primary_source_in_dir(dir: &Path) -> Result<PathBuf, String> {
-    let exts = ["bimc", "bimcraft", "ir.json", "skp", "3dm", "json"];
+    let exts = ["ifc", "bimc", "bimcraft", "ir.json", "skp", "3dm", "json"];
     let entries: Vec<PathBuf> = fs::read_dir(dir)
         .map_err(|e| e.to_string())?
         .filter_map(Result::ok)
@@ -873,14 +939,16 @@ fn pick_primary_source_in_dir(dir: &Path) -> Result<PathBuf, String> {
         }
     }
     Err(format!(
-        "No .bimc, .ir.json, .skp, or .3dm model file found in '{}'",
+        "No .ifc, .bimc, .ir.json, .skp, or .3dm model file found in '{}'",
         dir.display()
     ))
 }
 
 fn detect_source_kind(path: &Path) -> String {
     let low = path.to_string_lossy().to_lowercase();
-    if low.ends_with(".bimc") || low.ends_with(".bimcraft") {
+    if low.ends_with(".ifc") {
+        "ifc".to_string()
+    } else if low.ends_with(".bimc") || low.ends_with(".bimcraft") {
         "bimcraft".to_string()
     } else if low.ends_with(".skp") {
         "sketchup".to_string()
@@ -909,8 +977,17 @@ fn ingest_source_to_ir(
     repo_root: &Path,
     source_path: &Path,
     source_kind: &str,
-) -> Result<Value, String> {
+) -> Result<(Value, usize), String> {
     match source_kind {
+        "ifc" => {
+            let cache_blobs = bimmux_data_dir().join("cache").join("blobs");
+            let opts = bimmux_import::ImportFileOptions::for_cockpit(
+                source_path.to_path_buf(),
+                cache_blobs,
+            );
+            let res = bimmux_import::build_ir_from_file(&opts)?;
+            Ok((res.ir_doc, res.ifc_stats.skipped_without_geometry()))
+        }
         "bimcraft" => {
             let out = make_cmd(bimmux_bin)
                 .args(["bimcraft", "read", &source_path.to_string_lossy()])
@@ -922,7 +999,8 @@ fn ingest_source_to_ir(
                     String::from_utf8_lossy(&out.stderr).trim()
                 ));
             }
-            serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
+            let doc = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+            Ok((doc, 0))
         }
         "sketchup" => {
             let script = repo_root
@@ -939,7 +1017,8 @@ fn ingest_source_to_ir(
                     String::from_utf8_lossy(&out.stderr).trim()
                 ));
             }
-            serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
+            let doc = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+            Ok((doc, 0))
         }
         "rhino" => {
             let script = repo_root
@@ -956,11 +1035,13 @@ fn ingest_source_to_ir(
                     String::from_utf8_lossy(&out.stderr).trim()
                 ));
             }
-            serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
+            let doc = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+            Ok((doc, 0))
         }
         _ => {
             let raw = fs::read_to_string(source_path).map_err(|e| e.to_string())?;
-            serde_json::from_str(&raw).map_err(|e| format!("Invalid IR JSON: {}", e))
+            let doc = serde_json::from_str(&raw).map_err(|e| format!("Invalid IR JSON: {}", e))?;
+            Ok((doc, 0))
         }
     }
 }
@@ -1028,11 +1109,15 @@ fn compile_bpv1_in_process(ir_doc: &Value) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn build_viewer_scene_json(
+pub(crate) fn build_viewer_scene_json(
     ir_doc: &Value,
     compare_ir: Option<&Value>,
+    include_meshes: bool,
 ) -> Result<Value, String> {
-    let opts = bimmux_geom::scene::SceneOptions::default();
+    let opts = bimmux_geom::scene::SceneOptions {
+        include_meshes,
+        ..Default::default()
+    };
     Ok(bimmux_geom::scene::ir_to_viewer_scene(
         ir_doc,
         compare_ir,
@@ -1204,6 +1289,107 @@ mod tests {
         );
         assert!(refreshed.scene_ready);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn opens_ifc_in_process_without_sidecar_bimmux_dir_and_emits_progress() {
+        let dir = std::env::temp_dir().join(format!("bimmux_cockpit_ifc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ifc_path = dir.join("model.ifc");
+        let ifc_step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+FILE_NAME('model.ifc','2026-01-01T00:00:00',(''),(''),'bimmux','bimmux','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0000000000000000000001',$,'CockpitIfc',$,$,$,$,(#10),#2);
+#2=IFCUNITASSIGNMENT((#3));
+#3=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#11,$);
+#11=IFCAXIS2PLACEMENT3D(#12,$,$);
+#12=IFCCARTESIANPOINT((0.,0.,0.));
+#20=IFCBUILDINGSTOREY('0000000000000000000020',$,'Level 1',$,$,#21,$,$,.ELEMENT.,0.);
+#21=IFCLOCALPLACEMENT($,#11);
+#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,#31,5000.,200.);
+#31=IFCAXIS2PLACEMENT2D(#32,$);
+#32=IFCCARTESIANPOINT((2500.,0.));
+#33=IFCDIRECTION((0.,0.,1.));
+#34=IFCEXTRUDEDAREASOLID(#30,#11,#33,3000.);
+#35=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#34));
+#36=IFCPRODUCTDEFINITIONSHAPE($,$,(#35));
+#40=IFCWALL('2O2Fr$t4X7Zf8NOew3FNr2',$,'Wall-1',$,'Ext 200',#21,#36,'W-1',.STANDARD.);
+#41=IFCWALL('2O2Fr$t4X7Zf8NOew3FNr3',$,'Wall-NoGeom',$,'Ext 200',#21,$,'W-2',.STANDARD.);
+#42=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000042',$,$,$,(#40,#41),#20);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+        fs::write(&ifc_path, ifc_step).unwrap();
+
+        let state = AppState::new("t".to_string(), None);
+        let mut rx = state.ws_tx.subscribe();
+        let opened = open_project_tab(
+            state.clone(),
+            ifc_path.to_string_lossy().into(),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(opened.source_kind, "ifc");
+
+        let mut stages: Vec<String> = Vec::new();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+                .await
+                .expect("timed out waiting for IFC scene_ready")
+                .unwrap();
+            if ev.project_id.as_deref() != Some(opened.id.as_str()) {
+                continue;
+            }
+            if ev.kind == "project.progress" {
+                if let Some(st) = ev.payload["stage"].as_str() {
+                    stages.push(st.to_string());
+                }
+            }
+            if ev.kind == "project.state" && ev.payload["scene_ready"] == true {
+                break;
+            }
+        }
+        assert!(stages.iter().any(|s| s == "reading"), "stages={:?}", stages);
+        assert!(stages.iter().any(|s| s == "geometry"), "stages={:?}", stages);
+        assert!(!dir.join(".bimmux").exists(), "Must NEVER create .bimmux/ next to user IFC");
+
+        let map = state.projects.read().await;
+        let rt = &map[&opened.id];
+        assert!(rt.bpv1_bytes.is_some());
+        let scene = rt.scene_json.as_ref().unwrap();
+        let wall = scene["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "Wall-1")
+            .unwrap();
+        assert_eq!(wall["ifc_guid"], "2O2Fr$t4X7Zf8NOew3FNr2");
+        assert_eq!(wall["ifc_class"], "IfcWall");
+        assert_eq!(wall["level"], "Level 1");
+        assert!(
+            wall["meshes"].as_array().unwrap().is_empty(),
+            "Cockpit scene_json should omit inline meshes when BPV1 is built"
+        );
+
+        let log = state.activity.lock().await;
+        assert!(
+            log.iter().any(|a| a.message.contains("1 without geometry")),
+            "expected skipped-geometry count in activity log: {:?}",
+            *log
+        );
+
+        drop(log);
+        drop(map);
         let _ = fs::remove_dir_all(&dir);
     }
 }

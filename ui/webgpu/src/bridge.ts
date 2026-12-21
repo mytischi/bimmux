@@ -121,6 +121,8 @@ interface ParsedBpv1 {
   meshes: MeshData[];
   /** Per mesh, 1 where the part is an insulation sleeve. */
   sleeves: Uint8Array;
+  /** Per mesh, BPV1 role_flags (0=solid, 1=insulation, 2=connector). */
+  roles: Uint8Array;
 }
 
 function zUpToYUpVec(p: readonly [number, number, number], origin: readonly [number, number, number]): { x: number; y: number; z: number } {
@@ -208,6 +210,7 @@ export function parseBpv1ToMeshData(buffer: ArrayBuffer): ParsedBpv1 {
 
   const meshes: MeshData[] = new Array(meshCount);
   const sleeves = new Uint8Array(meshCount);
+  const roles = new Uint8Array(meshCount);
   for (let i = 0; i < meshCount; i++) {
     const o = descOffset + i * 44;
     const expressId = dv.getUint32(o, true);
@@ -222,7 +225,9 @@ export function parseBpv1ToMeshData(buffer: ArrayBuffer): ParsedBpv1 {
       dv.getFloat32(o + 32, true),
     ];
     const ent = entById.get(expressId);
-    sleeves[i] = dv.getUint32(o + 36, true) === ROLE_INSULATION ? 1 : 0;
+    const roleFlags = dv.getUint32(o + 36, true);
+    roles[i] = roleFlags & 0xff;
+    sleeves[i] = roleFlags === ROLE_INSULATION ? 1 : 0;
     meshes[i] = {
       expressId,
       ifcType: ent ? `Bimmux_${ent.kind}` : undefined,
@@ -243,6 +248,7 @@ export function parseBpv1ToMeshData(buffer: ArrayBuffer): ParsedBpv1 {
     meta,
     meshes,
     sleeves,
+    roles,
   };
 }
 

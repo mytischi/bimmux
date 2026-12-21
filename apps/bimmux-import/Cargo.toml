@@ -1,5 +1,5 @@
 [package]
-name = "bimmux-import"
+name = "bimmux-import-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,11 +10,7 @@ name = "bimmux-import"
 path = "src/main.rs"
 
 [dependencies]
+bimmux-import = { workspace = true }
 bimmux-ir = { workspace = true }
 clap = { workspace = true }
-ifc-lite-core = "35.0.0"
-ifc-lite-geometry = "35.0.0"
-rustc-hash = "2.1"
-serde = { workspace = true }
 serde_json = { workspace = true }
-sha2 = { workspace = true }

@@ -26,7 +26,7 @@ if (-not $SkipBuild) {
     Write-Host '[1/5] Building Rust Core CLI & native plugins (release)...' -ForegroundColor Yellow
     Push-Location $Root
     try {
-        cargo build --release -p bimmux -p bimmux-bimcraft -p bimmux-import
+        cargo build --release -p bimmux -p bimmux-bimcraft -p bimmux-import-cli
         if ($LASTEXITCODE -ne 0) { throw "cargo build --release (bimmux, bimmux-bimcraft, bimmux-import) failed ($LASTEXITCODE)" }
     } finally {
         Pop-Location

@@ -24,3 +24,6 @@ serde_json = { workspace = true }
 serde_yaml_ng = { workspace = true }
 sha2 = { workspace = true }
 zip = { workspace = true }
+
+[dev-dependencies]
+bimmux-import = { workspace = true }

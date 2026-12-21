@@ -79,7 +79,7 @@ jobs:
           python tests/validate_schema.py
 
       - name: Build Rust Core CLI & native plugins (release)
-        run: cargo build --release -p bimmux -p bimmux-bimcraft -p bimmux-import
+        run: cargo build --release -p bimmux -p bimmux-bimcraft -p bimmux-import-cli
 
       - name: Build WebGPU viewer bundle (ui/webgpu)
         working-directory: ui/webgpu

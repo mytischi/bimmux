@@ -355,6 +355,7 @@ dependencies = [
  "bimmux-audit",
  "bimmux-clash",
  "bimmux-geom",
+ "bimmux-import",
  "bimmux-ir",
  "bimmux-rpc",
  "bimmux-viewer",
@@ -414,6 +415,7 @@ dependencies = [
  "axum",
  "bimmux-clash",
  "bimmux-geom",
+ "bimmux-import",
  "bimmux-ir",
  "bimmux-rpc",
  "bimmux-viewer",
@@ -449,13 +451,22 @@ name = "bimmux-import"
 version = "0.8.1"
 dependencies = [
  "bimmux-ir",
- "clap",
  "ifc-lite-core",
  "ifc-lite-geometry",
  "rustc-hash",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "bimmux-import-cli"
+version = "0.8.1"
+dependencies = [
+ "bimmux-import",
+ "bimmux-ir",
+ "clap",
+ "serde_json",
 ]
 
 [[package]]

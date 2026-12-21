@@ -333,6 +333,16 @@ pub fn default_international_classify_rules() -> Vec<ClassifyRule> {
         ClassifyRule {
             class: "site".to_string(),
             matcher: ElementMatcher {
+                category: Some(StringOrList::Many(vec![
+                    "OST_Site".to_string(),
+                    "OST_Toposolid".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "site".to_string(),
+            matcher: ElementMatcher {
                 type_name: Some(StringOrList::Many(vec![
                     "Asphalt*".to_string(),
                     "Gravel*".to_string(),
@@ -368,7 +378,25 @@ pub fn default_international_classify_rules() -> Vec<ClassifyRule> {
         ClassifyRule {
             class: "roof".to_string(),
             matcher: ElementMatcher {
+                category: Some(StringOrList::One("OST_Roofs".to_string())),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "roof".to_string(),
+            matcher: ElementMatcher {
                 kind: Some(StringOrList::One("floor".to_string())),
+                type_name: Some(StringOrList::Many(vec![
+                    "*Roof*".to_string(),
+                    "*Parapet*".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "roof".to_string(),
+            matcher: ElementMatcher {
+                category: Some(StringOrList::One("OST_Floors".to_string())),
                 type_name: Some(StringOrList::Many(vec![
                     "*Roof*".to_string(),
                     "*Parapet*".to_string(),
@@ -390,9 +418,29 @@ pub fn default_international_classify_rules() -> Vec<ClassifyRule> {
             },
         },
         ClassifyRule {
+            class: "finish_floor".to_string(),
+            matcher: ElementMatcher {
+                category: Some(StringOrList::One("OST_Floors".to_string())),
+                type_name: Some(StringOrList::Many(vec![
+                    "*Finish*".to_string(),
+                    "*Screed*".to_string(),
+                    "*Tile*".to_string(),
+                    "*Parquet*".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
             class: "gfa_slab".to_string(),
             matcher: ElementMatcher {
                 kind: Some(StringOrList::One("floor".to_string())),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "gfa_slab".to_string(),
+            matcher: ElementMatcher {
+                category: Some(StringOrList::One("OST_Floors".to_string())),
                 ..Default::default()
             },
         },
@@ -447,9 +495,28 @@ pub fn default_international_classify_rules() -> Vec<ClassifyRule> {
             },
         },
         ClassifyRule {
+            class: "interior_wall".to_string(),
+            matcher: ElementMatcher {
+                category: Some(StringOrList::One("OST_Walls".to_string())),
+                type_name: Some(StringOrList::Many(vec![
+                    "*Interior*".to_string(),
+                    "*Partition*".to_string(),
+                    "*Internal*".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
             class: "facade".to_string(),
             matcher: ElementMatcher {
                 kind: Some(StringOrList::One("wall".to_string())),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "facade".to_string(),
+            matcher: ElementMatcher {
+                category: Some(StringOrList::One("OST_Walls".to_string())),
                 ..Default::default()
             },
         },
@@ -474,6 +541,18 @@ pub fn default_international_classify_rules() -> Vec<ClassifyRule> {
             },
         },
         ClassifyRule {
+            class: "structure".to_string(),
+            matcher: ElementMatcher {
+                category: Some(StringOrList::Many(vec![
+                    "OST_Columns".to_string(),
+                    "OST_StructuralColumns".to_string(),
+                    "OST_StructuralFraming".to_string(),
+                    "OST_StructuralFoundation".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
             class: "mep".to_string(),
             matcher: ElementMatcher {
                 kind: Some(StringOrList::Many(vec![
@@ -487,9 +566,30 @@ pub fn default_international_classify_rules() -> Vec<ClassifyRule> {
             },
         },
         ClassifyRule {
+            class: "mep".to_string(),
+            matcher: ElementMatcher {
+                category: Some(StringOrList::Many(vec![
+                    "OST_PipeCurves".to_string(),
+                    "OST_DuctCurves".to_string(),
+                    "OST_CableTray".to_string(),
+                    "OST_Conduit".to_string(),
+                    "OST_MechanicalEquipment".to_string(),
+                    "OST_ElectricalEquipment".to_string(),
+                ])),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
             class: "ceiling".to_string(),
             matcher: ElementMatcher {
                 kind: Some(StringOrList::One("ceiling".to_string())),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "ceiling".to_string(),
+            matcher: ElementMatcher {
+                category: Some(StringOrList::One("OST_Ceilings".to_string())),
                 ..Default::default()
             },
         },

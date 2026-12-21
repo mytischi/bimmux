@@ -3,15 +3,11 @@
 //! Invocable directly as `bimmux-import read|inspect <file>` OR via git-style plugin dispatch
 //! as `bimmux import read|inspect <file>`. Zero Python and zero `ifcopenshell` required.
 
-mod ifc;
-mod mesh;
-
+use bimmux_import::{build_ir_from_file, round4, ImportFileOptions};
 use bimmux_ir::ir::serialize_ndjson;
 use clap::{Args, Parser, Subcommand};
-use ifc::{parse_ifc, IfcImportOptions};
-use mesh::{attach_mesh_geometry, parse_gltf_glb, parse_obj, parse_stl, round4, sanitize_key, MeshStats};
-use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashSet};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -117,197 +113,28 @@ struct CommonArgs {
     inline_mesh_faces: i64,
 }
 
-fn unit_to_mm(u: &str) -> Result<f64, String> {
-    match u {
-        "mm" => Ok(1.0),
-        "cm" => Ok(10.0),
-        "m" => Ok(1000.0),
-        "in" => Ok(25.4),
-        "ft" => Ok(304.8),
-        other => Err(format!(
-            "Unsupported --input-units '{}'; expected auto, mm, cm, m, in, or ft.",
-            other
-        )),
-    }
-}
-
-fn parse_offset(raw: Option<&str>) -> Result<[f64; 3], String> {
-    let Some(spec) = raw.filter(|s| !s.trim().is_empty()) else {
-        return Ok([0.0, 0.0, 0.0]);
-    };
-    let parts: Vec<f64> = spec
-        .split(',')
-        .map(|p| {
-            p.trim()
-                .parse::<f64>()
-                .map_err(|_| "--offset must be 'x,y,z' in output units.".to_string())
-        })
-        .collect::<Result<_, _>>()?;
-    if parts.len() != 3 {
-        return Err("--offset must be 'x,y,z' in output units.".to_string());
-    }
-    Ok([parts[0], parts[1], parts[2]])
-}
-
-fn build_ir_from_file(
-    args: &CommonArgs,
-    write_blobs: bool,
-) -> Result<(Value, Value, MeshStats), String> {
-    if args.units != "mm" && args.units != "m" {
-        return Err(format!("Invalid --units '{}'; expected 'mm' or 'm'.", args.units));
-    }
-    if !args.input.exists() {
-        return Err(format!("Input file not found: {}", args.input.display()));
-    }
-    let abs_path = fs::canonicalize(&args.input).unwrap_or_else(|_| args.input.clone());
-    let clean_path = bimmux_ir::paths::clean_windows_path(&abs_path);
-    let ext = clean_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let offset = parse_offset(args.offset.as_deref())?;
-    let source_id = args.source_id.clone().unwrap_or_else(|| {
-        format!(
-            "import:{}",
-            clean_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("file")
-        )
-    });
-    let blobs_dir = args.blobs_dir.clone().unwrap_or_else(|| {
-        clean_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(".bimmux")
-            .join("blobs")
-    });
-    let mut stats = MeshStats::default();
-
-    let (elements, extra_meta) = if ext == "ifc" {
-        let cls_filter: Option<HashSet<String>> = args.classes.as_deref().map(|s| {
-            s.split(',')
-                .map(|c| c.trim().to_string())
-                .filter(|c| !c.is_empty())
-                .collect()
-        });
-        parse_ifc(
-            &clean_path,
-            &IfcImportOptions {
-                out_units: &args.units,
-                offset,
-                default_level: &args.level,
-                class_filter: cls_filter.as_ref(),
-                as_family: args.as_family,
-                include_levels: args.include_levels,
-                psets_to_params: args.psets_to_params,
-                blobs_dir: &blobs_dir,
-                inline_face_limit: args.inline_mesh_faces,
-                write_blobs,
-            },
-            &mut stats,
-        )?
-    } else {
-        let in_units = if args.input_units == "auto" {
-            if ext == "glb" || ext == "gltf" {
-                "m"
-            } else {
-                "mm"
-            }
-        } else {
-            args.input_units.as_str()
-        };
-        let scale = unit_to_mm(in_units)? / if args.units == "m" { 1000.0 } else { 1.0 };
-        let up_axis = if args.up_axis == "auto" {
-            if ext == "glb" || ext == "gltf" {
-                "y"
-            } else {
-                "z"
-            }
-        } else if args.up_axis == "y" || args.up_axis == "z" {
-            args.up_axis.as_str()
-        } else {
-            return Err(format!(
-                "Invalid --up-axis '{}'; expected auto, y, or z.",
-                args.up_axis
-            ));
-        };
-
-        let meshes = match ext.as_str() {
-            "obj" => parse_obj(&clean_path, scale, up_axis, offset, args.merge)?,
-            "stl" => parse_stl(&clean_path, scale, up_axis, offset)?,
-            "glb" | "gltf" => parse_gltf_glb(&clean_path, scale, up_axis, offset)?,
-            _ => {
-                return Err(format!(
-                    "Unsupported file format '.{}'. Supported: .obj, .stl, .glb, .gltf, .ifc",
-                    ext
-                ))
-            }
-        };
-
-        let stem = clean_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("import");
-        let mut elements = Vec::with_capacity(meshes.len());
-        let mut seen: HashSet<String> = HashSet::new();
-        for (idx, m) in meshes.iter().enumerate() {
-            let base = sanitize_key(&format!("import:{}/{}", stem, m.name));
-            let sk = if seen.insert(base.clone()) {
-                base
-            } else {
-                let s = format!("{}_{}", base, idx);
-                seen.insert(s.clone());
-                s
-            };
-            let mut el = Map::new();
-            el.insert("sync_key".into(), Value::String(sk));
-            if args.as_family {
-                el.insert("kind".into(), Value::String("component_family".into()));
-                let fam: String = sanitize_key(&m.name).chars().take(60).collect();
-                el.insert("family_name".into(), Value::String(fam));
-            } else {
-                el.insert("kind".into(), Value::String("direct_shape".into()));
-            }
-            el.insert("name".into(), Value::String(m.name.clone()));
-            el.insert("category".into(), Value::String(args.category.clone()));
-            attach_mesh_geometry(
-                &mut el,
-                &m.vertices,
-                &m.faces,
-                &blobs_dir,
-                args.inline_mesh_faces,
-                &mut stats,
-                write_blobs,
-            )?;
-            if let Some(ref mat) = m.material {
-                el.insert("material".into(), Value::String(mat.clone()));
-            }
-            elements.push(Value::Object(el));
+impl CommonArgs {
+    fn to_import_options(&self, write_blobs: bool) -> ImportFileOptions {
+        ImportFileOptions {
+            input: self.input.clone(),
+            units: self.units.clone(),
+            input_units: self.input_units.clone(),
+            up_axis: self.up_axis.clone(),
+            offset: self.offset.clone(),
+            category: self.category.clone(),
+            level: self.level.clone(),
+            source_id: self.source_id.clone(),
+            classes: self.classes.clone(),
+            mesh_only: self.mesh_only,
+            include_levels: self.include_levels,
+            psets_to_params: self.psets_to_params,
+            as_family: self.as_family,
+            merge: self.merge,
+            blobs_dir: self.blobs_dir.clone(),
+            inline_mesh_faces: self.inline_mesh_faces,
+            write_blobs,
         }
-
-        let meta = json!({
-            "format": ext,
-            "input_units": in_units,
-            "up_axis": up_axis,
-            "mesh_count": meshes.len(),
-        });
-        (elements, meta)
-    };
-
-    let ir_doc = json!({
-        "schema_version": "0.1",
-        "units": args.units,
-        "coord_system": { "origin": "project_base" },
-        "source": {
-            "id": source_id,
-            "tool": format!("bimmux-import ({})", ext),
-            "file": clean_path.to_string_lossy(),
-        },
-        "elements": elements,
-    });
-    Ok((ir_doc, extra_meta, stats))
+    }
 }
 
 fn emit_text(text: &str, out: Option<&Path>) -> Result<(), String> {
@@ -336,21 +163,23 @@ fn run(cli: Cli) -> Result<(), String> {
             out,
             ndjson,
         } => {
-            let (ir_doc, _, _) = build_ir_from_file(&common, true)?;
+            let res = build_ir_from_file(&common.to_import_options(true))?;
             if ndjson {
-                let text = serialize_ndjson(&ir_doc)?;
+                let text = serialize_ndjson(&res.ir_doc)?;
                 emit_text(text.trim_end(), out.as_deref())
             } else if out.as_deref().is_some_and(|p| p.as_os_str() != "-") {
-                let pretty = serde_json::to_string_pretty(&ir_doc).map_err(|e| e.to_string())?;
+                let pretty = serde_json::to_string_pretty(&res.ir_doc).map_err(|e| e.to_string())?;
                 emit_text(&pretty, out.as_deref())
             } else {
-                let compact = serde_json::to_string(&ir_doc).map_err(|e| e.to_string())?;
+                let compact = serde_json::to_string(&res.ir_doc).map_err(|e| e.to_string())?;
                 emit_text(&compact, None)
             }
         }
         Cmd::Inspect { common } => {
-            let (ir_doc, extra_meta, stats) = build_ir_from_file(&common, false)?;
-            let els = ir_doc
+            let res = build_ir_from_file(&common.to_import_options(false))?;
+            let stats = res.mesh_stats;
+            let els = res
+                .ir_doc
                 .get("elements")
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
@@ -376,14 +205,14 @@ fn run(cli: Cli) -> Result<(), String> {
             let out_obj = json!({
                 "ok": true,
                 "file": clean.to_string_lossy(),
-                "units": ir_doc["units"],
+                "units": res.ir_doc["units"],
                 "elements_count": els.len(),
                 "kinds": kinds,
                 "total_vertices": stats.total_vertices,
                 "total_faces": stats.total_faces,
                 "offloaded_blobs_count": stats.offloaded_blobs_count,
                 "bbox": bbox,
-                "meta": extra_meta,
+                "meta": res.extra_meta,
             });
             let compact = serde_json::to_string(&out_obj).map_err(|e| e.to_string())?;
             emit_text(&compact, None)

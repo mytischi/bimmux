@@ -4,8 +4,8 @@ use crate::types::ClashBody;
 use bimmux_geom::primitives::{
     axis_box, box_prism_along_segment, default_category_for_kind, extract_connected_keys,
     extract_curve_loop_xy, extruded_polygon_prism_with_holes, non_neg_f64,
-    oriented_prism_along_segment_3d, parse_curve_endpoints, parse_inline_mesh, parse_pt3,
-    positive_f64, resolve_beam_dims_mm, resolve_column_dims_mm, resolve_slab_thickness_mm,
+    oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, positive_f64,
+    resolve_beam_dims_mm, resolve_column_dims_mm, resolve_element_mesh, resolve_slab_thickness_mm,
     resolve_wall_thickness_mm, DimensionHints, RawMesh,
 };
 use bimmux_ir::defaults::geometry_defaults;
@@ -462,12 +462,7 @@ pub fn bodies_from_ir_with_hints(
                     None
                 }
             }
-            "direct_shape" | "component_family" => {
-                let m_val = el
-                    .get("mesh")
-                    .or_else(|| el.get("geometry_ref").and_then(|g| g.get("fallback_mesh")));
-                m_val.and_then(|m| parse_inline_mesh(m, scale))
-            }
+            "direct_shape" | "component_family" => resolve_element_mesh(el, scale),
             "family_instance" | "door" | "window" => el
                 .get("location")
                 .and_then(|p| parse_pt3(p, scale))

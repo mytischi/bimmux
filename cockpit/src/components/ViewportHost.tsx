@@ -23,6 +23,7 @@ import { useI18n } from "../i18n";
 import type {
   CameraStateZup,
   LensRule,
+  LoadingProgress,
   MultiSelectKey,
   ProjectTabSummary,
   SceneElement,
@@ -75,6 +76,7 @@ export interface ViewportLook {
 interface Props {
   client: CockpitClient;
   activeProject: ProjectTabSummary | null;
+  loadingProgress?: LoadingProgress | null;
   theme: "dark" | "light";
   initialLook: ViewportLook;
   multiSelectKey: MultiSelectKey;
@@ -123,6 +125,7 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
   {
     client,
     activeProject,
+    loadingProgress = null,
     theme,
     initialLook,
     multiSelectKey,
@@ -519,6 +522,15 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     failed ||
     (activeProject !== null && !ready && !activeProject.loading && Boolean(activeProject.last_error));
 
+  const stageText = (() => {
+    const st = loadingProgress?.stage;
+    if (st === "reading") return t("view.stage.reading");
+    if (st === "geometry") return t("view.stage.geometry");
+    if (st === "metrics") return t("view.stage.metrics");
+    return t("view.loading");
+  })();
+  const loadingText = loadingProgress?.detail ? `${stageText} (${loadingProgress.detail})` : stageText;
+
   const showingCount = isolatedCount > 0 ? isolatedCount : viewerIsolated ? viewerIsolatedCount : 0;
   const showIsolatedChip = showingCount > 0 || viewerIsolated;
   const showChips = Boolean(
@@ -645,12 +657,12 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
               </button>
             </>
           ) : (
-            <div className="cover-state">{t("view.loading")}</div>
+            <div className="cover-state">{loadingText}</div>
           )}
         </div>
-      ) : swapping ? (
+      ) : swapping || (activeProject?.loading && !covered) ? (
         <div className="viewport-veil" role="status">
-          {t("view.loading")}
+          {loadingText}
         </div>
       ) : null}
 

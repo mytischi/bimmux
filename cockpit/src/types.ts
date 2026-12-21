@@ -1,9 +1,14 @@
+export interface LoadingProgress {
+  stage: "reading" | "geometry" | "metrics" | string;
+  detail?: string;
+}
+
 export interface ProjectTabSummary {
   id: string;
   name: string;
   root_dir: string;
   source_path: string;
-  source_kind: "bimcraft" | "sketchup" | "rhino" | "ir" | string;
+  source_kind: "ifc" | "bimcraft" | "sketchup" | "rhino" | "ir" | string;
   preset: string;
   story_height_mm: number;
   watching: boolean;
@@ -41,6 +46,7 @@ export interface SceneElement {
   system_type?: string;
   material?: string;
   ifc_guid?: string;
+  ifc_class?: string;
   unique_id?: string;
   revit?: { unique_id?: string } | null;
   parameters?: Record<string, unknown> | null;
