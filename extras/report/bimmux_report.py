@@ -20,12 +20,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import matplotlib
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from _deps import require_modules
+
+_mods = require_modules("bimmux-report", "report/requirements.txt", [("numpy", "numpy"), ("matplotlib", "matplotlib")])
+np = _mods["numpy"]
+matplotlib = _mods["matplotlib"]
 matplotlib.use("Agg")
 import matplotlib.gridspec as gridspec
 import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
-import numpy as np
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
 THEMES: dict[str, dict[str, str]] = {

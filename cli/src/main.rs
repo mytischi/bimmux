@@ -2,8 +2,8 @@ pub(crate) use bimmux_clash as clash;
 pub(crate) use bimmux_ir::{errors, ir, paths};
 pub(crate) use bimmux_rpc::pipe;
 
-mod bimcraft;
 mod cli_args;
+mod cmd_audit;
 mod cmd_clash;
 mod cmd_mcp;
 mod cmd_misc;
@@ -109,10 +109,9 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
         Commands::Export(e) => cmd_misc::run_export(cli, e, json_mode),
         Commands::Clash(c) => cmd_clash::run_clash(cli, c, json_mode),
         Commands::PackScene(p) => pack_scene::run_pack_scene(p, json_mode),
-        Commands::Bimcraft(b) => bimcraft::run_bimcraft(b, json_mode),
-        Commands::Map(m) => family_map::run_map(cli, m, json_mode, |p| {
-            bimcraft::convert_bimc_file(p, None, "internal", None, false)
-        }),
+        Commands::Map(m) => {
+            family_map::run_map(cli, m, json_mode, plugin::read_bimcraft_via_plugin)
+        }
         Commands::Metrics(m) => metrics::run_metrics(m, json_mode),
         Commands::Project(p) => project::run_project(p, json_mode),
         Commands::Logs {
@@ -162,6 +161,8 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
         Commands::Update(update_args) => cmd_misc::run_update(update_args, json_mode),
         Commands::Mcp => cmd_mcp::run_mcp(),
         Commands::View(v) => cmd_view::run_view(v),
-        Commands::External(args) => plugin::run_external_plugin(args),
+        Commands::Audit(a) => cmd_audit::run_audit(a),
+        Commands::Agr(a) => cmd_audit::run_agr(a),
+        Commands::External(args) => plugin::run_external_plugin(args, cli.json),
     }
 }

@@ -89,28 +89,30 @@ def test_bimmux_py_rejects_duplicate_and_invalid_sync_keys() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. bimmux_import.py (OBJ, ASCII STL, binary STL, GLB, optional IFC4)
+# 2. Native Rust `bimmux-import` (OBJ, ASCII STL, binary STL, GLB, native IFC4)
 # ---------------------------------------------------------------------------
 
 
-def _run_import(repo_root: Path, args: list[str]) -> tuple[int, dict[str, Any]]:
-    script = repo_root / "adapters" / "mesh" / "bimmux_import.py"
+def _run_import(import_bin: Path, args: list[str]) -> tuple[int, dict[str, Any]]:
     proc = subprocess.run(
-        [sys.executable, str(script), *args],
+        [str(import_bin), *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         timeout=30,
     )
+    assert proc.stdout.strip(), f"bimmux-import produced empty stdout (rc={proc.returncode}): {proc.stderr}"
     return proc.returncode, json.loads(proc.stdout)
 
 
 def test_import_obj_groups_materials_and_schema(
-    repo_root: Path,
+    bimmux_bin: Path,
+    find_rust_bin: Callable[[str], Path],
     tmp_path: Path,
     validate_ir: Callable[[dict[str, Any]], None],
 ) -> None:
+    import_bin = find_rust_bin("bimmux-import")
     obj_path = tmp_path / "canopy.obj"
     obj_path.write_text(
         "\n".join(
@@ -135,13 +137,24 @@ def test_import_obj_groups_materials_and_schema(
         encoding="utf-8",
     )
 
-    rc_i, info = _run_import(repo_root, ["inspect", str(obj_path)])
+    rc_i, info = _run_import(import_bin, ["inspect", str(obj_path)])
     assert rc_i == 0
     assert info["ok"] is True
     assert info["elements_count"] == 2
     assert info["total_faces"] == 3  # 1 quad -> 2 tris + 1 tri
 
-    rc_r, ir_doc = _run_import(repo_root, ["read", str(obj_path)])
+    # Verify git-style external plugin dispatch via `bimmux import inspect ...`
+    dispatch_proc = subprocess.run(
+        [str(bimmux_bin), "import", "inspect", str(obj_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert dispatch_proc.returncode == 0, dispatch_proc.stderr
+    assert json.loads(dispatch_proc.stdout)["total_faces"] == 3
+
+    rc_r, ir_doc = _run_import(import_bin, ["read", str(obj_path)])
     assert rc_r == 0
     validate_ir(ir_doc)
     assert len(ir_doc["elements"]) == 2
@@ -150,7 +163,7 @@ def test_import_obj_groups_materials_and_schema(
     assert by_name["RoofFin"]["material"] == "Aluminium"
     assert len(by_name["BasePlate"]["mesh"]["faces"]) == 2
 
-    rc_m, merged = _run_import(repo_root, ["read", str(obj_path), "--merge"])
+    rc_m, merged = _run_import(import_bin, ["read", str(obj_path), "--merge"])
     assert rc_m == 0
     validate_ir(merged)
     assert len(merged["elements"]) == 1
@@ -158,10 +171,11 @@ def test_import_obj_groups_materials_and_schema(
 
 
 def test_import_ascii_stl_and_schema(
-    repo_root: Path,
+    find_rust_bin: Callable[[str], Path],
     tmp_path: Path,
     validate_ir: Callable[[dict[str, Any]], None],
 ) -> None:
+    import_bin = find_rust_bin("bimmux-import")
     stl_path = tmp_path / "tetra_ascii.stl"
     stl_path.write_text(
         "\n".join(
@@ -202,13 +216,13 @@ def test_import_ascii_stl_and_schema(
         encoding="utf-8",
     )
 
-    rc_i, info = _run_import(repo_root, ["inspect", str(stl_path)])
+    rc_i, info = _run_import(import_bin, ["inspect", str(stl_path)])
     assert rc_i == 0
     assert info["ok"] is True
     assert info["total_vertices"] == 4  # shared vertices welded
     assert info["total_faces"] == 4
 
-    rc_r, ir_doc = _run_import(repo_root, ["read", str(stl_path)])
+    rc_r, ir_doc = _run_import(import_bin, ["read", str(stl_path)])
     assert rc_r == 0
     validate_ir(ir_doc)
     assert len(ir_doc["elements"]) == 1
@@ -216,34 +230,36 @@ def test_import_ascii_stl_and_schema(
 
 
 def test_import_binary_stl_and_schema(
-    repo_root: Path,
+    find_rust_bin: Callable[[str], Path],
     tmp_path: Path,
     validate_ir: Callable[[dict[str, Any]], None],
 ) -> None:
+    import_bin = find_rust_bin("bimmux-import")
     stl_path = tmp_path / "plate_bin.stl"
     header = b"bimmux binary stl test".ljust(80, b"\x00")
     tri1 = struct.pack("<12fH", 0, 0, 1, 0, 0, 0, 500, 0, 0, 500, 500, 0, 0)
     tri2 = struct.pack("<12fH", 0, 0, 1, 0, 0, 0, 500, 500, 0, 0, 500, 0, 0)
     stl_path.write_bytes(header + struct.pack("<I", 2) + tri1 + tri2)
 
-    rc_i, info = _run_import(repo_root, ["inspect", str(stl_path)])
+    rc_i, info = _run_import(import_bin, ["inspect", str(stl_path)])
     assert rc_i == 0
     assert info["ok"] is True
     assert info["total_vertices"] == 4
     assert info["total_faces"] == 2
     assert info["bbox"] == {"min": [0.0, 0.0, 0.0], "max": [500.0, 500.0, 0.0]}
 
-    rc_r, ir_doc = _run_import(repo_root, ["read", str(stl_path)])
+    rc_r, ir_doc = _run_import(import_bin, ["read", str(stl_path)])
     assert rc_r == 0
     validate_ir(ir_doc)
     assert len(ir_doc["elements"]) == 1
 
 
 def test_import_glb_node_transform_and_yup_to_zup(
-    repo_root: Path,
+    find_rust_bin: Callable[[str], Path],
     tmp_path: Path,
     validate_ir: Callable[[dict[str, Any]], None],
 ) -> None:
+    import_bin = find_rust_bin("bimmux-import")
     # Build minimal valid GLB 2.0 with 1 triangle + node translation in Y-up meters.
     v_bytes = struct.pack("<9f", 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0, 0.0)
     i_bytes = struct.pack("<3H", 0, 1, 2)
@@ -288,13 +304,13 @@ def test_import_glb_node_transform_and_yup_to_zup(
     glb_path = tmp_path / "fin.glb"
     glb_path.write_bytes(glb_bytes)
 
-    rc_i, info = _run_import(repo_root, ["inspect", str(glb_path)])
+    rc_i, info = _run_import(import_bin, ["inspect", str(glb_path)])
     assert rc_i == 0
     assert info["ok"] is True
     assert info["meta"]["up_axis"] == "y"
     assert info["meta"]["input_units"] == "m"
 
-    rc_r, ir_doc = _run_import(repo_root, ["read", str(glb_path)])
+    rc_r, ir_doc = _run_import(import_bin, ["read", str(glb_path)])
     assert rc_r == 0
     validate_ir(ir_doc)
     assert len(ir_doc["elements"]) == 1
@@ -310,64 +326,74 @@ def test_import_glb_node_transform_and_yup_to_zup(
     assert el["mesh"]["faces"] == [[0, 1, 2]]
 
 
-def test_import_ifc4_optional(
-    repo_root: Path,
+def test_import_ifc4_native_rust(
+    find_rust_bin: Callable[[str], Path],
     tmp_path: Path,
     validate_ir: Callable[[dict[str, Any]], None],
 ) -> None:
-    ifcopenshell = pytest.importorskip("ifcopenshell")
-    import ifcopenshell.api  # type: ignore
-
-    ifc_file = ifcopenshell.api.run("project.create_file", version="IFC4")
-    proj = ifcopenshell.api.run("root.create_entity", ifc_file, ifc_class="IfcProject", name="UnitTestProj")
-    ifcopenshell.api.run("unit.assign_unit", ifc_file, length={"is_metric": True, "raw": "MILLIMETRES"})
-    ctx = ifcopenshell.api.run("context.add_context", ifc_file, context_type="Model")
-    body = ifcopenshell.api.run(
-        "context.add_context",
-        ifc_file,
-        context_type="Model",
-        context_identifier="Body",
-        target_view="MODEL_VIEW",
-        parent=ctx,
+    """Zero-Python pure-Rust IFC4 import powered by ifc-lite-core + ifc-lite-geometry."""
+    import_bin = find_rust_bin("bimmux-import")
+    ifc_step = "\n".join(
+        [
+            "ISO-10303-21;",
+            "HEADER;",
+            "FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');",
+            "FILE_NAME('tiny_model.ifc','2026-01-01T00:00:00',(''),(''),'bimmux','bimmux','');",
+            "FILE_SCHEMA(('IFC4'));",
+            "ENDSEC;",
+            "DATA;",
+            "#1=IFCPROJECT('0000000000000000000001',$,'UnitTestProj',$,$,$,$,(#10),#2);",
+            "#2=IFCUNITASSIGNMENT((#3));",
+            "#3=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);",
+            "#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#11,$);",
+            "#11=IFCAXIS2PLACEMENT3D(#12,$,$);",
+            "#12=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#20=IFCBUILDINGSTOREY('0000000000000000000020',$,'Level 1',$,$,#21,$,$,.ELEMENT.,0.);",
+            "#21=IFCLOCALPLACEMENT($,#11);",
+            "#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,#31,6000.,200.);",
+            "#31=IFCAXIS2PLACEMENT2D(#32,$);",
+            "#32=IFCCARTESIANPOINT((3000.,0.));",
+            "#33=IFCDIRECTION((0.,0.,1.));",
+            "#34=IFCEXTRUDEDAREASOLID(#30,#11,#33,3000.);",
+            "#35=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#34));",
+            "#36=IFCPRODUCTDEFINITIONSHAPE($,$,(#35));",
+            "#40=IFCWALL('0000000000000000000040',$,'W-North',$,'Basic Wall 200',#21,#36,'W-01',.STANDARD.);",
+            "#41=IFCRECTANGLEPROFILEDEF(.AREA.,$,#42,6000.,4000.);",
+            "#42=IFCAXIS2PLACEMENT2D(#43,$);",
+            "#43=IFCCARTESIANPOINT((3000.,2000.));",
+            "#44=IFCEXTRUDEDAREASOLID(#41,#11,#33,250.);",
+            "#45=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#44));",
+            "#46=IFCPRODUCTDEFINITIONSHAPE($,$,(#45));",
+            "#47=IFCSLAB('0000000000000000000047',$,'S-01',$,'Slab 250',#21,#46,'S-01',.FLOOR.);",
+            "#48=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000048',$,$,$,(#40,#47),#20);",
+            "#50=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('REI60'),$);",
+            "#51=IFCPROPERTYSET('0000000000000000000051',$,'Pset_WallCommon',$,(#50));",
+            "#52=IFCRELDEFINESBYPROPERTIES('0000000000000000000052',$,$,$,(#40),#51);",
+            "ENDSEC;",
+            "END-ISO-10303-21;",
+        ]
     )
-    site = ifcopenshell.api.run("root.create_entity", ifc_file, ifc_class="IfcSite", name="Site")
-    bldg = ifcopenshell.api.run("root.create_entity", ifc_file, ifc_class="IfcBuilding", name="Bldg")
-    storey = ifcopenshell.api.run("root.create_entity", ifc_file, ifc_class="IfcBuildingStorey", name="Level 1")
-    storey.Elevation = 0.0
-    ifcopenshell.api.run("aggregate.assign_object", ifc_file, relating_object=proj, products=[site])
-    ifcopenshell.api.run("aggregate.assign_object", ifc_file, relating_object=site, products=[bldg])
-    ifcopenshell.api.run("aggregate.assign_object", ifc_file, relating_object=bldg, products=[storey])
-
-    wall = ifcopenshell.api.run("root.create_entity", ifc_file, ifc_class="IfcWall", name="W-North")
-    ifcopenshell.api.run("spatial.assign_container", ifc_file, relating_structure=storey, products=[wall])
-    w_rep = ifcopenshell.api.run(
-        "geometry.add_wall_representation", ifc_file, context=body, length=6.0, height=3.0, thickness=0.2
-    )
-    ifcopenshell.api.run("geometry.assign_representation", ifc_file, product=wall, representation=w_rep)
-
-    slab = ifcopenshell.api.run("root.create_entity", ifc_file, ifc_class="IfcSlab", name="S-01")
-    ifcopenshell.api.run("spatial.assign_container", ifc_file, relating_structure=storey, products=[slab])
-    s_rep = ifcopenshell.api.run(
-        "geometry.add_slab_representation",
-        ifc_file,
-        context=body,
-        depth=0.25,
-        polyline=[(0.0, 0.0), (6.0, 0.0), (6.0, 4.0), (0.0, 4.0)],
-    )
-    ifcopenshell.api.run("geometry.assign_representation", ifc_file, product=slab, representation=s_rep)
-
     ifc_path = tmp_path / "tiny_model.ifc"
-    ifc_file.write(str(ifc_path))
+    ifc_path.write_text(ifc_step + "\n", encoding="utf-8")
 
-    rc_i, info = _run_import(repo_root, ["inspect", str(ifc_path), "--include-levels"])
+    rc_i, info = _run_import(import_bin, ["inspect", str(ifc_path), "--include-levels"])
     assert rc_i == 0
     assert info["ok"] is True
+    assert info["meta"]["engine"] == "ifc-lite"
+    assert info["meta"]["schema"] == "IFC4"
     assert info["meta"]["classes"].get("IfcWall") == 1
     assert info["meta"]["classes"].get("IfcSlab") == 1
 
-    rc_r, ir_doc = _run_import(repo_root, ["read", str(ifc_path), "--include-levels"])
+    rc_r, ir_doc = _run_import(import_bin, ["read", str(ifc_path), "--include-levels", "--psets-to-params"])
     assert rc_r == 0
     validate_ir(ir_doc)
+    by_name = {el["name"]: el for el in ir_doc["elements"]}
+    assert "Level 1" in by_name and by_name["Level 1"]["kind"] == "level"
+    assert by_name["W-North"]["category"] == "OST_Walls"
+    assert by_name["W-North"]["parameters"]["Pset_WallCommon.FireRating"] == "REI60"
+    assert by_name["S-01"]["category"] == "OST_Floors"
+    assert len(by_name["W-North"]["mesh"]["faces"]) >= 12
+    assert len(by_name["S-01"]["mesh"]["faces"]) >= 12
     ifc_classes = {(el.get("extensions") or {}).get("ifc", {}).get("class") for el in ir_doc["elements"]}
     assert {"IfcBuildingStorey", "IfcWall", "IfcSlab"}.issubset(ifc_classes)
 

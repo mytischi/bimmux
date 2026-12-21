@@ -557,7 +557,8 @@ pub fn handle_tool(name: &str, args: &Value) -> Value {
                 let rep = std::env::temp_dir()
                     .join(format!("bimmux_mcp_aud_{}_{}.json", std::process::id(), now_ms()));
                 let mut cmd = vec![
-                    "bimmux-audit".into(),
+                    bimmux,
+                    "audit".into(),
                     ir_path.into(),
                     "--report".into(),
                     rep.to_string_lossy().to_string(),

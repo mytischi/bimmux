@@ -10,6 +10,7 @@ name = "bimmux"
 path = "src/main.rs"
 
 [dependencies]
+bimmux-audit = { workspace = true }
 bimmux-clash = { workspace = true }
 bimmux-geom = { workspace = true }
 bimmux-ir = { workspace = true }

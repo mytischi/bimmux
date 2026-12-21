@@ -1,10 +1,10 @@
-use crate::cli_args::{BimcraftAction, BimcraftArgs};
-use crate::errors::{CliError, EXIT_INTERNAL, EXIT_OK};
-use crate::family_map::{
+use crate::{BimcraftAction, BimcraftArgs};
+use bimmux_ir::errors::{CliError, EXIT_INTERNAL, EXIT_OK};
+use bimmux_workspace::family_map::{
     apply_family_map_to_ir, resolve_family_map_cascade, FamilyMapFile, LegacyFamilyMapRule,
     ResolvedFamilyMap,
 };
-use crate::ir::{load_ir, serialize_ndjson, validate_and_enrich_ir};
+use bimmux_ir::ir::{load_ir, serialize_ndjson, validate_and_enrich_ir};
 use bimmux_ir::csv::parse_csv_row;
 use bimmux_ir::expr::eval_arith;
 use serde_json::{json, Map, Value};

@@ -8,7 +8,7 @@
 //! be executed via subcommand dispatch.
 
 use bimmux_ir::errors::{CliError, EXIT_INTERNAL, EXIT_VALIDATION_OR_DIFF};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -72,7 +72,7 @@ pub fn find_external_plugin(subcmd: &str) -> Option<PathBuf> {
     find_external_plugin_in(subcmd, &dirs)
 }
 
-pub fn run_external_plugin(raw_args: &[String]) -> Result<u8, CliError> {
+pub fn run_external_plugin(raw_args: &[String], parent_json: bool) -> Result<u8, CliError> {
     let Some(subcmd) = raw_args.first() else {
         return Err(CliError::validation(
             "UNKNOWN_SUBCOMMAND",
@@ -111,19 +111,24 @@ pub fn run_external_plugin(raw_args: &[String]) -> Result<u8, CliError> {
     };
 
     let rest = &raw_args[1..];
-    let status = if cfg!(windows)
+    let mut cmd = if cfg!(windows)
         && plugin_path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
     {
-        let mut cmd = Command::new("cmd.exe");
-        cmd.arg("/C").arg(&plugin_path).args(rest);
-        cmd.status()
+        let mut c = Command::new("cmd.exe");
+        c.arg("/C").arg(&plugin_path).args(rest);
+        c
     } else {
-        Command::new(&plugin_path).args(rest).status()
+        let mut c = Command::new(&plugin_path);
+        c.args(rest);
+        c
+    };
+    if parent_json {
+        cmd.env("BIMMUX_JSON", "1");
     }
-    .map_err(|e| {
+    let status = cmd.status().map_err(|e| {
         CliError::new(
             EXIT_INTERNAL,
             "PLUGIN_EXEC_FAILED",
@@ -136,6 +141,54 @@ pub fn run_external_plugin(raw_args: &[String]) -> Result<u8, CliError> {
     })?;
 
     Ok(status.code().unwrap_or(1).clamp(0, 255) as u8)
+}
+
+/// Convert a `.bimc`/`.bimcraft` file to Scene/BIM IR v0.3 JSON via the external `bimmux-bimcraft` plugin.
+pub fn read_bimcraft_via_plugin(path: &Path) -> Result<Value, CliError> {
+    let Some(plugin_path) = find_external_plugin("bimcraft") else {
+        return Err(CliError::new(
+            EXIT_INTERNAL,
+            "PLUGIN_NOT_FOUND",
+            "External plugin 'bimmux-bimcraft' is required to read .bimc files.",
+        )
+        .with_hint("Install or build 'bimmux-bimcraft' into the same bin directory as 'bimmux' or onto PATH."));
+    };
+    let out = Command::new(&plugin_path)
+        .args([
+            "read",
+            &path.to_string_lossy(),
+            "--no-auto-map",
+            "--origin",
+            "internal",
+        ])
+        .output()
+        .map_err(|e| {
+            CliError::new(
+                EXIT_INTERNAL,
+                "PLUGIN_EXEC_FAILED",
+                format!("Failed executing '{}': {}", plugin_path.display(), e),
+            )
+        })?;
+    if !out.status.success() {
+        let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let out_txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Err(CliError::new(
+            EXIT_INTERNAL,
+            "BIMCRAFT_READ_FAILED",
+            format!(
+                "bimmux-bimcraft read failed ({}): {}",
+                out.status,
+                if !err_txt.is_empty() { err_txt } else { out_txt }
+            ),
+        ));
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| {
+        CliError::new(
+            EXIT_INTERNAL,
+            "BIMCRAFT_INVALID_JSON",
+            format!("bimmux-bimcraft emitted invalid JSON: {}", e),
+        )
+    })
 }
 
 #[cfg(test)]

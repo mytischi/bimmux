@@ -20,7 +20,7 @@ jobs:
       - name: Unit tests
         run: cargo test --workspace --exclude bimmux-cockpit
       - name: Release build
-        run: cargo build --release -p bimmux
+        run: cargo build --release -p bimmux -p bimmux-bimcraft -p bimmux-import
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -35,17 +35,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Run native Rust viewer, winding & MCP integration tests
+      - name: Run native Rust viewer, audit, AGR, plugin & MCP integration tests
         env:
           BIMMUX_REQUIRE_BIN: "1"
         run: |
-          pip install pytest jsonschema
-          pytest tests/unit/test_bimmux_view.py tests/unit/test_viewer_mesh_winding.py tests/unit/test_adapters_and_security.py -v
-      - name: Upload bimmux.exe artifact
+          pip install pytest jsonschema pyyaml
+          pytest tests/unit/test_bimmux_view.py tests/unit/test_viewer_mesh_winding.py tests/unit/test_adapters_and_security.py tests/unit/test_bimcraft_adapter.py tests/unit/test_bim_ready_guideline.py tests/unit/test_m8_decomposition_and_paths.py -v
+          pytest tests/unit/test_filters.py -k "audit or agr or struct_source or missing_dep" -v
+      - name: Upload native Rust CLI & plugin artifacts
         uses: actions/upload-artifact@v4
         with:
           name: bimmux-cli-windows-x64
-          path: target/release/bimmux.exe
+          path: |
+            target/release/bimmux.exe
+            target/release/bimmux-bimcraft.exe
+            target/release/bimmux-import.exe
 
   cockpit:
     name: bimmux Cockpit (React + Tauri 2)
@@ -101,7 +105,7 @@ jobs:
           python -c "import json, jsonschema, pathlib; [jsonschema.Draft202012Validator.check_schema(json.loads(pathlib.Path(p).read_text(encoding='utf-8'))) for p in ('schema/scene-ir.v0.1.json', 'schema/scene-ir.v0.2.json', 'schema/export-preset.v0.1.json')]"
       - name: Run Python headless pytest suite
         run: pytest tests/unit -v
-      - name: Smoke test bimmux-py, bimmux-import (OBJ/STL/GLB) & SketchUp adapter
+      - name: Smoke test bimmux-py & SketchUp adapter
         run: |
           PYTHONPATH=adapters/py python adapters/py/examples/parametric_pavilion.py > /tmp/pav.ir.json
           python -c "import json, jsonschema, pathlib; jsonschema.validate(json.loads(pathlib.Path('/tmp/pav.ir.json').read_text()), json.loads(pathlib.Path('schema/scene-ir.v0.1.json').read_text()))"

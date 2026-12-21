@@ -16,8 +16,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-import openseespy.opensees as ops
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from _deps import require_modules
+
+_mods = require_modules("bimmux-struct", "struct/requirements.txt", [("numpy", "numpy"), ("openseespy.opensees", "openseespy")])
+np = _mods["numpy"]
+ops = _mods["openseespy.opensees"]
 
 # Material library: E (Pa), G (Pa), rho (kg/m3), fy_allow (Pa)
 MATERIALS: dict[str, dict[str, float]] = {

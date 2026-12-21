@@ -3,9 +3,9 @@
 //!
 //! Replaces `ui/bimmux_view.py` (841 LOC) and `ui/viewer_engine.py` + `ui/viewer_v03.py` (~3,970 LOC).
 
-use crate::bimcraft;
 use crate::cli_args::ViewArgs;
 use crate::errors::CliError;
+use crate::plugin;
 use bimmux_geom::scene::{ir_to_viewer_scene, SceneOptions};
 use bimmux_viewer::{
     capture_viewer_screenshot, find_viewer_asset, is_loopback_host, parse_screenshot_size,
@@ -32,8 +32,7 @@ fn is_bimcraft_path(path: &Path) -> bool {
 fn load_ir_from_path(path: &Path, family_map: Option<&Path>) -> Result<Value, String> {
     if is_bimcraft_path(path) {
         let map_paths: Vec<PathBuf> = family_map.map(|p| vec![p.to_path_buf()]).unwrap_or_default();
-        let mut ir = bimcraft::convert_bimc_file(path, None, "internal", None, false)
-            .map_err(|e| e.message.clone())?;
+        let mut ir = plugin::read_bimcraft_via_plugin(path).map_err(|e| e.message.clone())?;
         if !map_paths.is_empty() {
             let prof = crate::family_map::resolve_family_map_cascade(&map_paths, path.parent(), true)
                 .map_err(|e| e.message.clone())?;

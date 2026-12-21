@@ -5,7 +5,7 @@ use crate::cmd_sync::{
     check_rpc_ok, output_rpc, pipe_err, prepare_ir_rpc_params, print_apply_human, print_plan_human,
 };
 use crate::errors::{CliError, EXIT_INTERNAL, EXIT_OK};
-use crate::{bimcraft, export, family_map, ir, launch, logs, paths, pipe, update};
+use crate::{export, family_map, ir, launch, logs, paths, pipe, plugin, update};
 use bimmux_rpc::guards::{guards_file_path, load_guards_config, lock_guard, unlock_guard};
 use notify::{Config as NotifyConfig, Event as NotifyEvent, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{json, Map, Value};
@@ -392,20 +392,16 @@ pub fn run_watch(
                         }
                     }
                 }
-                None if is_bimc => {
-                    bimcraft::convert_bimc_file(path, None, "internal", None, false).and_then(
-                        |mut doc| {
-                            ir::validate_and_enrich_ir(&mut doc)?;
-                            Ok(ir::LoadedIr {
-                                doc,
-                                base_dir: path
-                                    .parent()
-                                    .map(|p| p.to_string_lossy().to_string())
-                                    .unwrap_or_default(),
-                            })
-                        },
-                    )
-                }
+                None if is_bimc => plugin::read_bimcraft_via_plugin(path).and_then(|mut doc| {
+                    ir::validate_and_enrich_ir(&mut doc)?;
+                    Ok(ir::LoadedIr {
+                        doc,
+                        base_dir: path
+                            .parent()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default(),
+                    })
+                }),
                 None => ir::load_ir(Some(path)),
             };
 

@@ -3,6 +3,7 @@
 
 pub mod bcf;
 pub mod config;
+pub mod family_map;
 pub mod issues;
 
 pub use bcf::{

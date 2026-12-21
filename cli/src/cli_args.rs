@@ -235,9 +235,6 @@ pub enum Commands {
     /// Manage .bimmux/ workspace configs (project.yaml, dashboard.yaml, issues.json)
     Project(ProjectArgs),
 
-    /// Read or write BIMCraft .bimc projects and Scene/BIM IR v0.3
-    Bimcraft(BimcraftArgs),
-
     /// Manage company-agnostic family mapping profiles (init from Revit/folder/CSV, check coverage, apply to IR)
     Map(MapArgs),
 
@@ -249,6 +246,12 @@ pub enum Commands {
 
     /// Interactive WebGPU/WebGL 3D viewer, offline zero-CDN HTML exporter, and headless screenshot engine
     View(Box<ViewArgs>),
+
+    /// Deterministic 3D spatial & topology audit filter (standard & bim-ready profiles)
+    Audit(AuditArgs),
+
+    /// Data-driven Moscow AGR / RUS_* / MSSK parameter readiness filter
+    Agr(AgrArgs),
 
     /// Git-style external plugin dispatch (`bimmux <tool> ...` -> `bimmux-<tool> ...`)
     #[command(external_subcommand)]
@@ -626,89 +629,6 @@ pub struct PackSceneArgs {
 }
 
 #[derive(Args)]
-pub struct BimcraftArgs {
-    #[command(subcommand)]
-    pub action: BimcraftAction,
-}
-
-#[derive(Subcommand)]
-pub enum BimcraftAction {
-    /// Convert a BIMCraft .bimc project (ZIP or JSON) into Scene/BIM IR v0.3
-    Read {
-        /// Path to input .bimc (or .bimcraft) project file
-        file: PathBuf,
-
-        /// Optional studio family-map YAML/JSON file(s) (repeatable; extends auto-discovered .bimmux/family-map.yaml)
-        #[arg(long = "map")]
-        maps: Vec<PathBuf>,
-
-        /// Disable auto-discovery of %BIMMUX_FAMILY_MAP% and .bimmux/family-map.yaml
-        #[arg(long)]
-        no_auto_map: bool,
-
-        /// Output coordinate origin: internal (default) or project_base
-        #[arg(long, default_value = "internal")]
-        origin: String,
-
-        /// Optional comma-separated BIMCraft element IDs to export (e.g. from selection)
-        #[arg(long)]
-        only_ids: Option<String>,
-
-        /// Emit streaming NDJSON instead of a single JSON document
-        #[arg(long)]
-        ndjson: bool,
-
-        /// Include unplaced/unused BIMCraft families in family_definitions[]
-        #[arg(long)]
-        include_unused_families: bool,
-
-        /// Optional output file path (defaults to stdout)
-        #[arg(short, long)]
-        out: Option<PathBuf>,
-    },
-
-    /// Seed a starter Tier 1 family_map.yaml from a studio Revit families.csv index
-    InitMap {
-        /// Path to studio families.csv (columns: id, path, title, category, revit_ver)
-        #[arg(long)]
-        csv: PathBuf,
-
-        /// Destination family_map.yaml path
-        #[arg(short, long)]
-        out: PathBuf,
-
-        /// Target Revit version column filter in families.csv (e.g. 2024, 2026)
-        #[arg(long, default_value = "2026")]
-        revit_ver: String,
-
-        /// Optional library root directory (defaults to parent of _index/ folder)
-        #[arg(long)]
-        library_root: Option<String>,
-    },
-
-    /// Convert Scene/BIM IR (from bimmux pull / stdin / file) into a BIMCraft .bimc project with read-only sync_key & revit_unique_id
-    Write {
-        /// Destination .bimc file path
-        out: PathBuf,
-
-        /// Input Scene/BIM IR JSON file or '-' for stdin (defaults to stdin)
-        input: Option<PathBuf>,
-
-        /// Optional existing .bimc project to merge Revit edits into (preserving native families, views, and sheets)
-        #[arg(long)]
-        base: Option<PathBuf>,
-
-        /// Write uncompressed plain JSON instead of BIMCraft ZIP container
-        #[arg(long)]
-        plain_json: bool,
-
-        /// Optional project name when creating a new .bimc file
-        #[arg(long)]
-        name: Option<String>,
-    },
-}
-
-#[derive(Args)]
 pub struct MapArgs {
     #[command(subcommand)]
     pub action: MapAction,
@@ -975,6 +895,62 @@ pub struct ViewArgs {
     pub no_browser: bool,
 }
 
+#[derive(Args)]
+pub struct AuditArgs {
+    /// Input Scene/BIM IR JSON file or '-' for stdin
+    pub input: Option<PathBuf>,
+
+    /// Optional previous IR JSON file to compute exact 3D geometric diff
+    #[arg(long)]
+    pub prev: Option<PathBuf>,
+
+    /// Optional path to write standalone compact audit JSON report
+    #[arg(long)]
+    pub report: Option<PathBuf>,
+
+    /// Emit only the audit JSON report on stdout instead of the enriched Scene/BIM IR
+    #[arg(long)]
+    pub report_only: bool,
+
+    /// Write enriched Scene/BIM IR to file instead of stdout
+    #[arg(short, long)]
+    pub out: Option<PathBuf>,
+
+    /// Audit rule profile: 'standard' (default) or 'bim-ready' (strict CAD-to-BIM contract)
+    #[arg(long, default_value = "standard")]
+    pub profile: String,
+
+    /// Exit code 2 if threshold reached ('none', 'fail', or 'warn')
+    #[arg(long, default_value = "none")]
+    pub fail_on: String,
+}
+
+#[derive(Args)]
+pub struct AgrArgs {
+    /// Input Scene/BIM IR JSON file or '-' for stdin
+    pub input: Option<PathBuf>,
+
+    /// Write enriched IR JSON to file instead of stdout
+    #[arg(short, long)]
+    pub out: Option<PathBuf>,
+
+    /// Default RUS_Stage value when --enrich is set (defaults to schema/agr-rules.json)
+    #[arg(long)]
+    pub stage: Option<String>,
+
+    /// Pre-populate missing RUS_Stage / MSSK hint parameters
+    #[arg(long)]
+    pub enrich: bool,
+
+    /// Optional custom AGR rules JSON file (overrides embedded schema/agr-rules.json)
+    #[arg(long)]
+    pub rules: Option<PathBuf>,
+
+    /// Exit code 2 if threshold reached ('none', 'fail', or 'warn')
+    #[arg(long, default_value = "none")]
+    pub fail_on: String,
+}
+
 pub fn command_name(cmd: &Commands) -> &'static str {
     match cmd {
         Commands::Targets => "targets",
@@ -1003,7 +979,6 @@ pub fn command_name(cmd: &Commands) -> &'static str {
         }
         Commands::Clash(_) => "clash",
         Commands::PackScene(_) => "pack-scene",
-        Commands::Bimcraft(_) => "bimcraft",
         Commands::Map(_) => "map",
         Commands::Metrics(_) => "metrics",
         Commands::Project(_) => "project",
@@ -1012,6 +987,8 @@ pub fn command_name(cmd: &Commands) -> &'static str {
         Commands::Update(_) => "update",
         Commands::Mcp => "mcp",
         Commands::View(_) => "view",
+        Commands::Audit(_) => "audit",
+        Commands::Agr(_) => "agr",
         Commands::External(_) => "plugin",
     }
 }

@@ -17,9 +17,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-import shapely.geometry as sg
-import trimesh
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from _deps import require_modules
+
+_mods = require_modules("bimmux-insolation", "insolation/requirements.txt", [("numpy", "numpy"), ("shapely.geometry", "shapely"), ("trimesh", "trimesh")])
+np = _mods["numpy"]
+sg = _mods["shapely.geometry"]
+trimesh = _mods["trimesh"]
 
 STATUS_RGB = {
     "ok": [76, 183, 130],

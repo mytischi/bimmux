@@ -17,12 +17,11 @@ import jsonschema
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-for _rel in ("adapters/rhino", "adapters/blender", "adapters/sketchup", "filters", "ui"):
+for _rel in ("adapters/rhino", "adapters/blender", "adapters/sketchup", "ui"):
     _p = str(REPO_ROOT / _rel)
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import bimmux_audit  # noqa: E402
 import bimmux_blender  # noqa: E402
 import bimmux_rhino  # noqa: E402
 import skp_capi  # noqa: E402
@@ -530,48 +529,50 @@ def test_geometry_defaults_single_source_of_truth() -> None:
         "large_coord_max_m",
     ]
     for k in numeric_keys:
-        assert bimmux_audit.GEOMETRY_DEFAULTS[k] == canonical[k], f"audit mismatch on {k}"
         assert rhino_geom.GEOMETRY_DEFAULTS[k] == canonical[k], f"rhino mismatch on {k}"
 
-    assert bimmux_audit.MAX_ORIGIN_DISTANCE_M == canonical["large_coord_max_m"]
-    assert bimmux_audit.MIN_SEGMENT_LENGTH_M == pytest.approx(canonical["short_segment_min_mm"] / 1000.0)
-    assert bimmux_audit.LOOP_CLOSURE_MAX_GAP_M == pytest.approx(canonical["loop_closure_max_gap_mm"] / 1000.0)
-    assert bimmux_audit.WALL_THICKNESS_M == pytest.approx(canonical["wall_thickness_mm"] / 1000.0)
-    assert bimmux_audit.FLOOR_THICKNESS_M == pytest.approx(canonical["floor_thickness_mm"] / 1000.0)
-    assert bimmux_audit.COLUMN_WIDTH_M == pytest.approx(canonical["column_width_mm"] / 1000.0)
-    assert bimmux_audit.BEAM_WIDTH_M == pytest.approx(canonical["beam_width_mm"] / 1000.0)
-    assert bimmux_audit.BEAM_HEIGHT_M == pytest.approx(canonical["beam_height_mm"] / 1000.0)
-
 
 # ---------------------------------------------------------------------------
-# 4. bimmux_audit --profile bim-ready on IR v0.2 MEP scenes
+# 4. Native Rust `bimmux audit --profile bim-ready` on IR v0.2 MEP scenes
 # ---------------------------------------------------------------------------
 
 
-def test_audit_bim_ready_passes_on_clean_mep_v02_scene_and_cli() -> None:
+def _run_native_audit_report(bimmux_bin: Path, doc: dict[str, Any], profile: str) -> dict[str, Any]:
+    proc = subprocess.run(
+        [str(bimmux_bin), "audit", "-", "--profile", profile, "--report-only"],
+        input=json.dumps(doc),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)
+
+
+def test_audit_bim_ready_passes_on_clean_mep_v02_scene_and_cli(bimmux_bin: Path) -> None:
     schema_v02 = json.loads((REPO_ROOT / "schema" / "scene-ir.v0.2.json").read_text(encoding="utf-8"))
     validator_v02 = jsonschema.Draft202012Validator(schema_v02)
     doc = _make_clean_mep_v02_ir("mm")
     assert list(validator_v02.iter_errors(doc)) == []
 
     # Standard profile
-    std_rep = bimmux_audit.audit_scene(copy.deepcopy(doc), profile="standard")
+    std_rep = _run_native_audit_report(bimmux_bin, copy.deepcopy(doc), profile="standard")
     assert std_rep["ok"] is True
     assert std_rep["summary"]["fail"] == 0
     assert std_rep["summary"]["warn"] == 0
     assert std_rep["summary"]["scene_bbox_m"] is not None
 
     # BIM-ready profile
-    bim_rep = bimmux_audit.audit_scene(copy.deepcopy(doc), profile="bim-ready")
+    bim_rep = _run_native_audit_report(bimmux_bin, copy.deepcopy(doc), profile="bim-ready")
     assert bim_rep["ok"] is True
     assert bim_rep["summary"]["fail"] == 0
     assert bim_rep["summary"]["warn"] == 0
     assert bim_rep["defects"] == []
 
     # CLI execution with --profile bim-ready --fail-on warn -> exit 0
-    script = REPO_ROOT / "filters" / "bimmux_audit.py"
     proc = subprocess.run(
-        [sys.executable, str(script), "-", "--profile", "bim-ready", "--fail-on", "warn"],
+        [str(bimmux_bin), "audit", "-", "--profile", "bim-ready", "--fail-on", "warn"],
         input=json.dumps(doc),
         capture_output=True,
         text=True,
@@ -581,7 +582,7 @@ def test_audit_bim_ready_passes_on_clean_mep_v02_scene_and_cli() -> None:
     assert proc.returncode == 0, proc.stderr
 
 
-def test_audit_bim_ready_catches_mep_short_segment_large_coords_key_and_level() -> None:
+def test_audit_bim_ready_catches_mep_short_segment_large_coords_key_and_level(bimmux_bin: Path) -> None:
     doc = _make_clean_mep_v02_ir("mm")
     doc["elements"].extend(
         [
@@ -620,7 +621,7 @@ def test_audit_bim_ready_catches_mep_short_segment_large_coords_key_and_level() 
         ]
     )
 
-    rep = bimmux_audit.audit_scene(doc, profile="bim-ready")
+    rep = _run_native_audit_report(bimmux_bin, doc, profile="bim-ready")
     assert rep["ok"] is False
 
     short_hits = [d for d in rep["defects"] if d["code"] == "SHORT_SEGMENT"]

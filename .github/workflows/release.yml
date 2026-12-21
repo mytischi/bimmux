@@ -78,8 +78,8 @@ jobs:
           pip install jsonschema pyyaml
           python tests/validate_schema.py
 
-      - name: Build Rust Core CLI (release)
-        run: cargo build --release -p bimmux
+      - name: Build Rust Core CLI & native plugins (release)
+        run: cargo build --release -p bimmux -p bimmux-bimcraft -p bimmux-import
 
       - name: Build WebGPU viewer bundle (ui/webgpu)
         working-directory: ui/webgpu
@@ -137,10 +137,15 @@ jobs:
               throw "Viewer JS bundle missing in sandbox install: $vb"
             }
           }
+          $bimcraftExe = Join-Path $sandbox "bin\bimmux-bimcraft.exe"
+          $importExe = Join-Path $sandbox "bin\bimmux-import.exe"
+          $auditCmd = Join-Path $sandbox "bin\bimmux-audit.cmd"
+          $agrCmd = Join-Path $sandbox "bin\bimmux-agr.cmd"
           $cockpitExe = Join-Path $sandbox "bin\bimmux-cockpit.exe"
           $cockpitIdx = Join-Path $sandbox "app\cockpit\dist\index.html"
-          foreach ($cp in @($cockpitExe, $cockpitIdx)) {
-            if (-not (Test-Path $cp)) { throw "Cockpit release artifact missing in sandbox install: $cp" }
+          $extrasStruct = Join-Path $sandbox "app\extras\struct\bimmux_struct.py"
+          foreach ($cp in @($bimcraftExe, $importExe, $auditCmd, $agrCmd, $cockpitExe, $cockpitIdx, $extrasStruct)) {
+            if (-not (Test-Path $cp)) { throw "Release artifact missing in sandbox install: $cp" }
           }
           $webgpuNodeModules = Join-Path $sandbox "app\ui\webgpu\node_modules"
           if (Test-Path $webgpuNodeModules) {

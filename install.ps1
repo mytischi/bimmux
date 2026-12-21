@@ -10,14 +10,15 @@
         .\install.ps1
 
     Installs:
-      - bimmux.exe (Rust Core CLI + 3D viewer + MCP + parry3d-f64 clash engine + batch export) -> %LOCALAPPDATA%\bimmux\bin
+      - bimmux.exe (Rust Core CLI + 3D viewer + MCP + audit + AGR + parry3d-f64 clash engine + batch export) -> %LOCALAPPDATA%\bimmux\bin
+      - bimmux-bimcraft.exe (native Rust BIMCraft .bimc plugin) -> %LOCALAPPDATA%\bimmux\bin
+      - bimmux-import.exe (native Rust OBJ/STL/GLB/glTF + pure-Rust IFC2x3/4/4X3 plugin) -> %LOCALAPPDATA%\bimmux\bin
       - bimmux-cockpit.exe (Tauri 2 desktop + --headless LAN review server) -> %LOCALAPPDATA%\bimmux\bin
       - Bimmux.RevitDaemon.dll + .addin manifest for detected Revit 2024 (net48) and Revit 2025-2026 (net8.0)
       - bimmux_bridge.rb live Ruby daemon for detected SketchUp 2021-2026
-      - Zero-Python native shims (bimmux-view, bimmux-mcp, bimmux-cockpit-server)
-      - Optional Python CLI wrappers (bimmux-rhino, bimmux-blender, bimmux-sketchup, bimmux-import,
-        bimmux-struct, bimmux-insolation, bimmux-agr, bimmux-report, bimmux-audit,
-        bimmux-inspect) + bimmux_py SDK (if Python 3 is found)
+      - Zero-Python native shims (bimmux-view, bimmux-mcp, bimmux-audit, bimmux-agr, bimmux-cockpit-server)
+      - Optional Python CLI wrappers (bimmux-rhino, bimmux-blender, bimmux-sketchup, and extras:
+        bimmux-struct, bimmux-insolation, bimmux-report, bimmux-inspect) + bimmux_py SDK (if Python 3 is found)
       - Agent SKILL.md -> %USERPROFILE%\.agents\skills\bimmux\SKILL.md
       - Adds %LOCALAPPDATA%\bimmux\bin to User PATH (no administrator privileges required).
 #>
@@ -111,7 +112,7 @@ try {
     # 2. Copy payload into %LOCALAPPDATA%\bimmux\app & bin
     Write-Host '[2/6] Installing bimmux.exe and runtime scripts...' -ForegroundColor Yellow
     if ((Resolve-Path $StageDir).Path.TrimEnd('\') -ne (Resolve-Path $AppDir).Path.TrimEnd('\')) {
-        foreach ($folder in @('adapters', 'filters', 'ui', 'cockpit', 'schema', 'skill', 'docs', 'examples', 'revit-daemon')) {
+        foreach ($folder in @('adapters', 'extras', 'ui', 'cockpit', 'schema', 'skill', 'docs', 'examples', 'revit-daemon')) {
             $srcF = Join-Path $StageDir $folder
             $dstF = Join-Path $AppDir $folder
             if (Test-Path $srcF) {
@@ -119,6 +120,8 @@ try {
                 Copy-Item -Recurse -Force $srcF $dstF
             }
         }
+        $legacyFiltersDir = Join-Path $AppDir 'filters'
+        if (Test-Path $legacyFiltersDir) { Remove-Item -Recurse -Force $legacyFiltersDir -ErrorAction SilentlyContinue }
         foreach ($f in @('VERSION', 'LICENSE', 'README.md', 'install.ps1', 'uninstall.ps1')) {
             $srcFile = Join-Path $StageDir $f
             if (Test-Path $srcFile) { Copy-Item -Force $srcFile (Join-Path $AppDir $f) }
@@ -137,7 +140,7 @@ try {
             Copy-Item -Force $srcExe $destExe
         }
     }
-    foreach ($extraBin in @('bimmux-cockpit.exe')) {
+    foreach ($extraBin in @('bimmux-bimcraft.exe', 'bimmux-import.exe', 'bimmux-cockpit.exe')) {
         $srcExtra = Join-Path $StageDir "bin\$extraBin"
         if (Test-Path $srcExtra) {
             $dstExtra = Join-Path $BinDir $extraBin
@@ -151,9 +154,16 @@ try {
             }
         }
     }
-    # Native zero-Python command shims for bimmux-view, bimmux-mcp, and bimmux-cockpit-server
+    # Clean up obsolete Python .cmd shims replaced by native Rust binaries
+    foreach ($obsoleteShim in @('bimmux-import.cmd', 'bimmux-bimcraft.cmd', 'bimmux-ui.cmd')) {
+        $obsPath = Join-Path $BinDir $obsoleteShim
+        if (Test-Path $obsPath) { Remove-Item -Force $obsPath -ErrorAction SilentlyContinue }
+    }
+    # Native zero-Python command shims for bimmux-view, bimmux-mcp, bimmux-audit, bimmux-agr, and bimmux-cockpit-server
     [System.IO.File]::WriteAllText((Join-Path $BinDir 'bimmux-view.cmd'), "@echo off`r`n`"$destExe`" view %*`r`n", [System.Text.ASCIIEncoding]::new())
     [System.IO.File]::WriteAllText((Join-Path $BinDir 'bimmux-mcp.cmd'), "@echo off`r`n`"$destExe`" mcp %*`r`n", [System.Text.ASCIIEncoding]::new())
+    [System.IO.File]::WriteAllText((Join-Path $BinDir 'bimmux-audit.cmd'), "@echo off`r`n`"$destExe`" audit %*`r`n", [System.Text.ASCIIEncoding]::new())
+    [System.IO.File]::WriteAllText((Join-Path $BinDir 'bimmux-agr.cmd'), "@echo off`r`n`"$destExe`" agr %*`r`n", [System.Text.ASCIIEncoding]::new())
     $cockpitInstalledExe = Join-Path $BinDir 'bimmux-cockpit.exe'
     if (Test-Path $cockpitInstalledExe) {
         [System.IO.File]::WriteAllText((Join-Path $BinDir 'bimmux-cockpit-server.cmd'), "@echo off`r`n`"$cockpitInstalledExe`" --headless %*`r`n", [System.Text.ASCIIEncoding]::new())
@@ -364,9 +374,9 @@ try {
         if (Test-Path $legacyBcAddin) { Remove-Item -Force $legacyBcAddin -ErrorAction SilentlyContinue }
     }
 
-    # 6. Install Python CLI shims & optional venv for adapters/filters/UI/MCP
+    # 6. Install optional Python CLI shims & optional venv for host adapters and extras
     if (-not $SkipPython) {
-        Write-Host '[5/6] Configuring Python adapters, filters, UI & MCP shims...' -ForegroundColor Yellow
+        Write-Host '[5/6] Configuring optional Python host adapters & extras shims...' -ForegroundColor Yellow
         $pyExe = ''
         $cmdPy = Get-Command python -ErrorAction SilentlyContinue
         if ($cmdPy) {
@@ -393,13 +403,10 @@ try {
                 @{ Name = 'bimmux-rhino';      Rel = 'adapters\rhino\bimmux_rhino.py' },
                 @{ Name = 'bimmux-blender';    Rel = 'adapters\blender\bimmux_blender.py' },
                 @{ Name = 'bimmux-sketchup';   Rel = 'adapters\sketchup\bimmux_sketchup.py' },
-                @{ Name = 'bimmux-import';     Rel = 'adapters\mesh\bimmux_import.py' },
-                @{ Name = 'bimmux-struct';     Rel = 'filters\bimmux_struct.py' },
-                @{ Name = 'bimmux-insolation'; Rel = 'filters\bimmux_insolation.py' },
-                @{ Name = 'bimmux-agr';        Rel = 'filters\bimmux_agr.py' },
-                @{ Name = 'bimmux-report';     Rel = 'filters\bimmux_report.py' },
-                @{ Name = 'bimmux-audit';      Rel = 'filters\bimmux_audit.py' },
-                @{ Name = 'bimmux-inspect';    Rel = 'filters\bimmux_inspect.py' }
+                @{ Name = 'bimmux-struct';     Rel = 'extras\struct\bimmux_struct.py' },
+                @{ Name = 'bimmux-insolation'; Rel = 'extras\insolation\bimmux_insolation.py' },
+                @{ Name = 'bimmux-report';     Rel = 'extras\report\bimmux_report.py' },
+                @{ Name = 'bimmux-inspect';    Rel = 'extras\inspect\bimmux_inspect.py' }
             )
             $installedShims = 0
             foreach ($s in $shims) {

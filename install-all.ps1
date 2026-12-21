@@ -15,16 +15,23 @@ New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 Write-Host "=== {arch++} bimmux — Developer Source Installer ===" -ForegroundColor Cyan
 
 if (-not $SkipCli) {
-    Write-Host "[1/6] Building & installing Rust Core CLI (bimmux.exe)..." -ForegroundColor Yellow
+    Write-Host "[1/6] Building & installing Rust Core CLI & native plugins (bimmux, bimmux-bimcraft, bimmux-import)..." -ForegroundColor Yellow
     Push-Location $Root
     try {
-        cargo build --release -p bimmux
-        if ($LASTEXITCODE -ne 0) { throw "cargo build --release -p bimmux failed ($LASTEXITCODE)" }
-        $cliExe = Join-Path $Root 'target\release\bimmux.exe'
+        cargo build --release -p bimmux -p bimmux-bimcraft -p bimmux-import
+        if ($LASTEXITCODE -ne 0) { throw "cargo build --release (bimmux, bimmux-bimcraft, bimmux-import) failed ($LASTEXITCODE)" }
         $dstCli = Join-Path $BinDir 'bimmux.exe'
-        Copy-Item -Force $cliExe $dstCli
+        foreach ($binName in @('bimmux.exe', 'bimmux-bimcraft.exe', 'bimmux-import.exe')) {
+            Copy-Item -Force (Join-Path $Root "target\release\$binName") (Join-Path $BinDir $binName)
+        }
+        foreach ($obsoleteShim in @('bimmux-import.cmd', 'bimmux-bimcraft.cmd', 'bimmux-ui.cmd')) {
+            $obsPath = Join-Path $BinDir $obsoleteShim
+            if (Test-Path $obsPath) { Remove-Item -Force $obsPath -ErrorAction SilentlyContinue }
+        }
         [System.IO.File]::WriteAllText((Join-Path $BinDir 'bimmux-view.cmd'), "@echo off`r`n`"$dstCli`" view %*`r`n", [System.Text.ASCIIEncoding]::new())
         [System.IO.File]::WriteAllText((Join-Path $BinDir 'bimmux-mcp.cmd'), "@echo off`r`n`"$dstCli`" mcp %*`r`n", [System.Text.ASCIIEncoding]::new())
+        [System.IO.File]::WriteAllText((Join-Path $BinDir 'bimmux-audit.cmd'), "@echo off`r`n`"$dstCli`" audit %*`r`n", [System.Text.ASCIIEncoding]::new())
+        [System.IO.File]::WriteAllText((Join-Path $BinDir 'bimmux-agr.cmd'), "@echo off`r`n`"$dstCli`" agr %*`r`n", [System.Text.ASCIIEncoding]::new())
     } finally {
         Pop-Location
     }
@@ -88,25 +95,24 @@ if (-not $SkipSketchUp) {
 }
 
 if (-not $SkipPython) {
-    Write-Host "[5/6] Installing Python CLI shims & bimmux_py SDK..." -ForegroundColor Yellow
+    Write-Host "[5/6] Installing optional Python host adapters, extras shims & bimmux_py SDK..." -ForegroundColor Yellow
     $shims = @(
         @{ Name = 'bimmux-rhino';      Rel = 'adapters\rhino\bimmux_rhino.py' },
         @{ Name = 'bimmux-blender';    Rel = 'adapters\blender\bimmux_blender.py' },
         @{ Name = 'bimmux-sketchup';   Rel = 'adapters\sketchup\bimmux_sketchup.py' },
-        @{ Name = 'bimmux-import';     Rel = 'adapters\mesh\bimmux_import.py' },
-        @{ Name = 'bimmux-struct';     Rel = 'filters\bimmux_struct.py' },
-        @{ Name = 'bimmux-insolation'; Rel = 'filters\bimmux_insolation.py' },
-        @{ Name = 'bimmux-agr';        Rel = 'filters\bimmux_agr.py' },
-        @{ Name = 'bimmux-report';     Rel = 'filters\bimmux_report.py' },
-        @{ Name = 'bimmux-audit';      Rel = 'filters\bimmux_audit.py' },
-        @{ Name = 'bimmux-inspect';    Rel = 'filters\bimmux_inspect.py' }
+        @{ Name = 'bimmux-struct';     Rel = 'extras\struct\bimmux_struct.py' },
+        @{ Name = 'bimmux-insolation'; Rel = 'extras\insolation\bimmux_insolation.py' },
+        @{ Name = 'bimmux-report';     Rel = 'extras\report\bimmux_report.py' },
+        @{ Name = 'bimmux-inspect';    Rel = 'extras\inspect\bimmux_inspect.py' }
     )
+    $installedShims = 0
     foreach ($s in $shims) {
         $scriptPath = Join-Path $Root $s.Rel
         if (Test-Path $scriptPath) {
             $wrapper = Join-Path $BinDir ($s.Name + '.cmd')
             $body = "@echo off`r`n`"$PythonExe`" `"$scriptPath`" %*`r`n"
             [System.IO.File]::WriteAllText($wrapper, $body, [System.Text.ASCIIEncoding]::new())
+            $installedShims++
         }
     }
     $pyDir = Join-Path $Root 'adapters\py'
@@ -116,7 +122,7 @@ if (-not $SkipPython) {
         [System.IO.File]::WriteAllText((Join-Path $userSite 'bimmux_py.pth'), "$pyDir`r`n", [System.Text.UTF8Encoding]::new($false))
         Write-Host "      Installed bimmux_py.pth -> $userSite"
     }
-    Write-Host "      Installed $($shims.Count) Python CLI shims (python=$PythonExe)"
+    Write-Host "      Installed $installedShims Python CLI shims (python=$PythonExe)"
 }
 
 if (-not $SkipSkill) {
