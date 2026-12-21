@@ -21,7 +21,10 @@ if (-not $SkipCli) {
         cargo build --release -p bimmux
         if ($LASTEXITCODE -ne 0) { throw "cargo build --release -p bimmux failed ($LASTEXITCODE)" }
         $cliExe = Join-Path $Root 'target\release\bimmux.exe'
-        Copy-Item -Force $cliExe (Join-Path $BinDir 'bimmux.exe')
+        $dstCli = Join-Path $BinDir 'bimmux.exe'
+        Copy-Item -Force $cliExe $dstCli
+        [System.IO.File]::WriteAllText((Join-Path $BinDir 'bimmux-view.cmd'), "@echo off`r`n`"$dstCli`" view %*`r`n", [System.Text.ASCIIEncoding]::new())
+        [System.IO.File]::WriteAllText((Join-Path $BinDir 'bimmux-mcp.cmd'), "@echo off`r`n`"$dstCli`" mcp %*`r`n", [System.Text.ASCIIEncoding]::new())
     } finally {
         Pop-Location
     }
@@ -38,12 +41,22 @@ if (-not $SkipCockpit) {
     } finally {
         Pop-Location
     }
+    Push-Location (Join-Path $Root 'ui\webgpu')
+    try {
+        if (Test-Path 'package.json') {
+            npm run build
+            if ($LASTEXITCODE -ne 0) { throw "ui/webgpu bundle build failed ($LASTEXITCODE)" }
+        }
+    } finally {
+        Pop-Location
+    }
     Push-Location $Root
     try {
-        cargo build --release -p bimmux-cockpit --features custom-protocol --bin bimmux-cockpit --bin bimmux-cockpit-server
+        cargo build --release -p bimmux-cockpit --features custom-protocol --bin bimmux-cockpit
         if ($LASTEXITCODE -ne 0) { throw "cargo build bimmux-cockpit failed ($LASTEXITCODE)" }
-        Copy-Item -Force (Join-Path $Root 'target\release\bimmux-cockpit.exe') (Join-Path $BinDir 'bimmux-cockpit.exe')
-        Copy-Item -Force (Join-Path $Root 'target\release\bimmux-cockpit-server.exe') (Join-Path $BinDir 'bimmux-cockpit-server.exe')
+        $dstCockpit = Join-Path $BinDir 'bimmux-cockpit.exe'
+        Copy-Item -Force (Join-Path $Root 'target\release\bimmux-cockpit.exe') $dstCockpit
+        [System.IO.File]::WriteAllText((Join-Path $BinDir 'bimmux-cockpit-server.cmd'), "@echo off`r`n`"$dstCockpit`" --headless %*`r`n", [System.Text.ASCIIEncoding]::new())
     } finally {
         Pop-Location
     }
@@ -86,9 +99,7 @@ if (-not $SkipPython) {
         @{ Name = 'bimmux-agr';        Rel = 'filters\bimmux_agr.py' },
         @{ Name = 'bimmux-report';     Rel = 'filters\bimmux_report.py' },
         @{ Name = 'bimmux-audit';      Rel = 'filters\bimmux_audit.py' },
-        @{ Name = 'bimmux-inspect';    Rel = 'filters\bimmux_inspect.py' },
-        @{ Name = 'bimmux-view';       Rel = 'ui\bimmux_view.py' },
-        @{ Name = 'bimmux-mcp';        Rel = 'mcp\bimmux_mcp.py' }
+        @{ Name = 'bimmux-inspect';    Rel = 'filters\bimmux_inspect.py' }
     )
     foreach ($s in $shims) {
         $scriptPath = Join-Path $Root $s.Rel

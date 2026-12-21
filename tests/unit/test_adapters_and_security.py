@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -12,7 +14,6 @@ from typing import Any, Callable
 
 import pytest
 
-import bimmux_mcp
 from bimmux_py import Scene, box_mesh, poly_loop, rect_loop, sanitize_sync_key
 
 
@@ -427,27 +428,66 @@ def test_rhino_3dm_write_and_read_roundtrip(
 
 
 # ---------------------------------------------------------------------------
-# 4. bimmux_mcp.py JSON-RPC contract & shell injection defense
+# 4. Native Rust `bimmux mcp` JSON-RPC contract & shell injection defense
 # ---------------------------------------------------------------------------
 
 
-def test_mcp_initialize_and_tools_list() -> None:
-    init_resp = bimmux_mcp.dispatch({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-    assert init_resp is not None
-    assert init_resp["result"]["protocolVersion"] == bimmux_mcp.PROTOCOL_VERSION
-    assert init_resp["result"]["serverInfo"]["name"] == "bimmux-mcp"
+def _find_bimmux_exe(repo_root: Path) -> Path | None:
+    env_bin = os.environ.get("BIMMUX_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return Path(env_bin)
+    for rel in (
+        "target/release/bimmux.exe",
+        "target/release/bimmux",
+        "target/debug/bimmux.exe",
+        "target/debug/bimmux",
+    ):
+        cand = repo_root / rel
+        if cand.is_file():
+            return cand
+    found = shutil.which("bimmux")
+    return Path(found) if found else None
 
-    list_resp = bimmux_mcp.dispatch({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-    assert list_resp is not None
-    tool_names = [t["name"] for t in list_resp["result"]["tools"]]
+
+def _run_mcp_requests(repo_root: Path, requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    exe = _find_bimmux_exe(repo_root)
+    if exe is None:
+        if os.environ.get("BIMMUX_REQUIRE_BIN") == "1":
+            pytest.fail("BIMMUX_REQUIRE_BIN=1 but bimmux binary not found")
+        pytest.skip("bimmux Rust binary not built in this environment")
+    stdin_payload = "".join(json.dumps(r) + "\n" for r in requests)
+    proc = subprocess.run(
+        [str(exe), "mcp"],
+        input=stdin_payload,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, f"bimmux mcp failed ({proc.returncode}): {proc.stderr}"
+    return [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+
+
+def test_mcp_initialize_and_tools_list(repo_root: Path) -> None:
+    resps = _run_mcp_requests(
+        repo_root,
+        [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            {"jsonrpc": "2.0", "id": 3, "method": "ping", "params": {}},
+            {"jsonrpc": "2.0", "id": 4, "method": "nonexistent", "params": {}},
+        ],
+    )
+    by_id = {r["id"]: r for r in resps}
+    assert by_id[1]["result"]["protocolVersion"] == "2024-11-05"
+    assert by_id[1]["result"]["serverInfo"]["name"] == "bimmux-mcp"
+
+    tool_names = [t["name"] for t in by_id[2]["result"]["tools"]]
     assert tool_names == ["bimmux_status", "bimmux_sync", "bimmux_inspect", "bimmux_export"]
 
-    ping_resp = bimmux_mcp.dispatch({"jsonrpc": "2.0", "id": 3, "method": "ping", "params": {}})
-    assert ping_resp == {"jsonrpc": "2.0", "id": 3, "result": {}}
-
-    bad_resp = bimmux_mcp.dispatch({"jsonrpc": "2.0", "id": 4, "method": "nonexistent", "params": {}})
-    assert bad_resp is not None
-    assert bad_resp["error"]["code"] == -32601
+    assert by_id[3] == {"jsonrpc": "2.0", "id": 3, "result": {}}
+    assert by_id[4]["error"]["code"] == -32601
 
 
 @pytest.mark.parametrize(
@@ -463,19 +503,23 @@ def test_mcp_initialize_and_tools_list() -> None:
         "python gen.py & whoami",
     ],
 )
-def test_mcp_sync_rejects_shell_injection(malicious_cmd: str) -> None:
-    resp = bimmux_mcp.dispatch(
-        {
-            "jsonrpc": "2.0",
-            "id": 99,
-            "method": "tools/call",
-            "params": {
-                "name": "bimmux_sync",
-                "arguments": {"mode": "plan", "producer_cmd": malicious_cmd},
-            },
-        }
+def test_mcp_sync_rejects_shell_injection(repo_root: Path, malicious_cmd: str) -> None:
+    resps = _run_mcp_requests(
+        repo_root,
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "bimmux_sync",
+                    "arguments": {"mode": "plan", "producer_cmd": malicious_cmd},
+                },
+            }
+        ],
     )
-    assert resp is not None
+    assert len(resps) == 1
+    resp = resps[0]
     assert resp["result"]["isError"] is True
     payload = json.loads(resp["result"]["content"][0]["text"])
     assert payload["ok"] is False

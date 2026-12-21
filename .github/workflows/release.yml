@@ -98,7 +98,7 @@ jobs:
         run: |
           cargo clippy -p bimmux-cockpit --all-targets -- -D warnings
           cargo test -p bimmux-cockpit
-          cargo build --release -p bimmux-cockpit --features custom-protocol --bin bimmux-cockpit --bin bimmux-cockpit-server
+          cargo build --release -p bimmux-cockpit --features custom-protocol --bin bimmux-cockpit
 
       - name: Build C# Revit Daemon (Revit 2024 net48, Revit 2025, Revit 2026 net8.0-windows via NuGet Revit API)
         run: |
@@ -131,13 +131,15 @@ jobs:
             throw "Version mismatch in sandbox binary: $installedVer"
           }
           $webgpuBundle = Join-Path $sandbox "app\ui\webgpu\dist\bimmux-webgpu.js"
-          if (-not (Test-Path $webgpuBundle)) {
-            throw "WebGPU viewer bundle missing in sandbox install: $webgpuBundle"
+          $threeBundle = Join-Path $sandbox "app\ui\webgpu\dist\bimmux-three.js"
+          foreach ($vb in @($webgpuBundle, $threeBundle)) {
+            if (-not (Test-Path $vb)) {
+              throw "Viewer JS bundle missing in sandbox install: $vb"
+            }
           }
           $cockpitExe = Join-Path $sandbox "bin\bimmux-cockpit.exe"
-          $cockpitSrv = Join-Path $sandbox "bin\bimmux-cockpit-server.exe"
           $cockpitIdx = Join-Path $sandbox "app\cockpit\dist\index.html"
-          foreach ($cp in @($cockpitExe, $cockpitSrv, $cockpitIdx)) {
+          foreach ($cp in @($cockpitExe, $cockpitIdx)) {
             if (-not (Test-Path $cp)) { throw "Cockpit release artifact missing in sandbox install: $cp" }
           }
           $webgpuNodeModules = Join-Path $sandbox "app\ui\webgpu\node_modules"

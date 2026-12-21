@@ -9,7 +9,7 @@ use crate::state::{
 };
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -412,11 +412,10 @@ pub async fn refresh_project(
         let ir1 = ir_doc.clone();
         let bpv_task = tokio::task::spawn_blocking(move || compile_bpv1_in_process(&ir1));
 
-        let rr2 = repo_root.clone();
         let ir2 = ir_doc.clone();
         let cmp2 = compare_ir.clone();
         let scene_task =
-            tokio::task::spawn_blocking(move || build_viewer_scene_json(&rr2, &ir2, cmp2.as_ref()));
+            tokio::task::spawn_blocking(move || build_viewer_scene_json(&ir2, cmp2.as_ref()));
 
         let (bpv_res, scene_res) = tokio::join!(bpv_task, scene_task);
         let bpv_bytes = bpv_res.ok().and_then(Result::ok);
@@ -966,95 +965,16 @@ fn compile_bpv1_in_process(ir_doc: &Value) -> Result<Vec<u8>, String> {
 }
 
 fn build_viewer_scene_json(
-    repo_root: &Path,
     ir_doc: &Value,
     compare_ir: Option<&Value>,
 ) -> Result<Value, String> {
-    let ui_dir = repo_root.join("ui");
-    if ui_dir.join("viewer_engine.py").is_file() {
-        let mut tmp_cmp: Option<PathBuf> = None;
-        let cmp_arg = if let Some(cdoc) = compare_ir {
-            let p = std::env::temp_dir().join(format!("bimmux_cmp_{}.ir.json", now_ms()));
-            if fs::write(&p, serde_json::to_vec(cdoc).unwrap_or_default()).is_ok() {
-                tmp_cmp = Some(p.clone());
-                p.to_string_lossy().to_string()
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        };
-
-        let py_code = r#"
-import json, sys
-sys.path.insert(0, sys.argv[1])
-import viewer_engine
-doc = json.loads(sys.stdin.read())
-cmp_doc = json.load(open(sys.argv[2], encoding="utf-8")) if len(sys.argv) > 2 and sys.argv[2] else None
-scene = viewer_engine.ir_to_viewer_scene(doc, compare_doc=cmp_doc)
-sys.stdout.write(json.dumps(scene, ensure_ascii=False))
-"#;
-        let mut child = make_cmd(Path::new("python"))
-            .args(["-X", "utf8", "-c", py_code, &ui_dir.to_string_lossy(), &cmp_arg])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("python viewer_engine spawn failed: {}", e))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&serde_json::to_vec(ir_doc).unwrap_or_default());
-        }
-        let out = child.wait_with_output().map_err(|e| e.to_string())?;
-        if let Some(p) = tmp_cmp {
-            let _ = fs::remove_file(p);
-        }
-        if out.status.success() && !out.stdout.is_empty() {
-            if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) {
-                return Ok(v);
-            }
-        }
-    }
-
-    // Minimal zero-Python fallback scene envelope (WebGPU BPV1 renders geometry directly from pack-scene)
-    let els = ir_doc
-        .get("elements")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut by_level: HashMap<String, usize> = HashMap::new();
-    let wrapped: Vec<Value> = els
-        .into_iter()
-        .map(|el| {
-            let lv = el
-                .get("level")
-                .and_then(Value::as_str)
-                .unwrap_or("(none)")
-                .to_string();
-            *by_level.entry(lv.clone()).or_insert(0) += 1;
-            json!({
-                "sync_key": el.get("sync_key").and_then(Value::as_str).unwrap_or(""),
-                "kind": el.get("kind").and_then(Value::as_str).unwrap_or("other"),
-                "name": el.get("name").and_then(Value::as_str).unwrap_or(""),
-                "type_name": el.get("type_name").and_then(Value::as_str).unwrap_or(""),
-                "level": lv,
-                "discipline": "arch",
-                "color_rgb": [180, 186, 196],
-                "opacity": 1.0,
-                "meshes": [],
-                "lines": [],
-            })
-        })
-        .collect();
-    Ok(json!({
-        "viewer_schema_version": "0.1",
-        "units_scene": "m",
-        "default_mode": "kind",
-        "title": ir_doc.get("source").and_then(|s| s.get("id")).and_then(Value::as_str).unwrap_or("bimmux"),
-        "elements": wrapped,
-        "bbox_m": { "min": [0,0,0], "max": [10,10,3], "center": [5,5,1.5], "size": [10,10,3] },
-        "summary": { "total": by_level.values().sum::<usize>(), "by_level": by_level, "issues": { "total": 0 } },
-        "clash_status": { "checked": false, "total": 0, "errors": 0, "warnings": 0 },
-    }))
+    let opts = bimmux_geom::scene::SceneOptions::default();
+    Ok(bimmux_geom::scene::ir_to_viewer_scene(
+        ir_doc,
+        compare_ir,
+        None,
+        &opts,
+    ))
 }
 
 #[cfg(test)]

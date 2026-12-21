@@ -24,7 +24,6 @@ for _rel in (
     "adapters/mesh",
     "adapters/rhino",
     "filters",
-    "mcp",
     "ui",
     "tests",
 ):

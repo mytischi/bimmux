@@ -13,10 +13,6 @@ crate-type = ["rlib"]
 name = "bimmux-cockpit"
 path = "src/main.rs"
 
-[[bin]]
-name = "bimmux-cockpit-server"
-path = "src/bin/bimmux-cockpit-server.rs"
-
 [features]
 custom-protocol = ["tauri/custom-protocol"]
 
@@ -29,6 +25,7 @@ bimmux-clash = { workspace = true }
 bimmux-geom = { workspace = true }
 bimmux-ir = { workspace = true }
 bimmux-rpc = { workspace = true }
+bimmux-viewer = { workspace = true }
 bimmux-workspace = { workspace = true }
 clap = { workspace = true }
 futures-util = { workspace = true }

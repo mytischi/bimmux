@@ -6,13 +6,15 @@
   "license": "MIT",
   "description": "Zero-copy BPV1 -> @ifc-lite/renderer/core WebGPU bridge for bimmux-view",
   "scripts": {
-    "build": "esbuild src/bridge.ts --bundle --format=esm --target=es2022 --minify --outfile=dist/bimmux-webgpu.js",
+    "build": "esbuild src/bridge.ts --bundle --format=esm --target=es2022 --minify --outfile=dist/bimmux-webgpu.js && esbuild src/three-bundle.ts --bundle --format=esm --target=es2022 --minify --outfile=dist/bimmux-three.js",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@ifc-lite/renderer": "^9.0.0"
+    "@ifc-lite/renderer": "^9.0.0",
+    "three": "^0.170.0"
   },
   "devDependencies": {
+    "@types/three": "^0.170.0",
     "@webgpu/types": "^0.1.68",
     "esbuild": "^0.25.5",
     "typescript": "^5.8.3"

@@ -57,7 +57,7 @@ if (-not $SkipBuild) {
     }
     Push-Location $Root
     try {
-        cargo build --release -p bimmux-cockpit --features custom-protocol --bin bimmux-cockpit --bin bimmux-cockpit-server
+        cargo build --release -p bimmux-cockpit --features custom-protocol --bin bimmux-cockpit
         if ($LASTEXITCODE -ne 0) { throw "cargo build cockpit failed ($LASTEXITCODE)" }
     } finally {
         Pop-Location
@@ -66,13 +66,13 @@ if (-not $SkipBuild) {
 
 $cliExe          = Join-Path $Root 'target\release\bimmux.exe'
 $cockpitExe      = Join-Path $Root 'target\release\bimmux-cockpit.exe'
-$cockpitSrvExe   = Join-Path $Root 'target\release\bimmux-cockpit-server.exe'
 $cockpitDistIdx  = Join-Path $Root 'cockpit\dist\index.html'
 $dllNet48        = Join-Path $Root 'revit-daemon\bin\Release\net48\Bimmux.RevitDaemon.dll'
 $dllR25          = Join-Path $Root 'revit-daemon\bin\Release\revit2025\Bimmux.RevitDaemon.dll'
 $dllNet8         = Join-Path $Root 'revit-daemon\bin\Release\net8.0-windows\Bimmux.RevitDaemon.dll'
 $webgpuBundle    = Join-Path $Root 'ui\webgpu\dist\bimmux-webgpu.js'
-foreach ($req in @($cliExe, $cockpitExe, $cockpitSrvExe, $cockpitDistIdx, $dllNet48, $dllR25, $dllNet8, $webgpuBundle)) {
+$threeBundle     = Join-Path $Root 'ui\webgpu\dist\bimmux-three.js'
+foreach ($req in @($cliExe, $cockpitExe, $cockpitDistIdx, $dllNet48, $dllR25, $dllNet8, $webgpuBundle, $threeBundle)) {
     if (-not (Test-Path $req)) { throw "Required release artifact missing: $req" }
 }
 
@@ -88,13 +88,12 @@ foreach ($f in @('LICENSE', 'README.md', 'install.ps1', 'uninstall.ps1')) {
 }
 Copy-Item -Force $cliExe        (Join-Path $stageRoot 'bin\bimmux.exe')
 Copy-Item -Force $cockpitExe    (Join-Path $stageRoot 'bin\bimmux-cockpit.exe')
-Copy-Item -Force $cockpitSrvExe (Join-Path $stageRoot 'bin\bimmux-cockpit-server.exe')
 Copy-Item -Recurse -Force (Join-Path $Root 'cockpit\dist\*') (Join-Path $stageRoot 'cockpit\dist')
 Copy-Item -Force $dllNet48 (Join-Path $stageRoot 'revit-daemon\net48\Bimmux.RevitDaemon.dll')
 Copy-Item -Force $dllR25   (Join-Path $stageRoot 'revit-daemon\revit2025\Bimmux.RevitDaemon.dll')
 Copy-Item -Force $dllNet8  (Join-Path $stageRoot 'revit-daemon\net8.0-windows\Bimmux.RevitDaemon.dll')
 
-foreach ($folder in @('adapters', 'filters', 'ui', 'mcp', 'schema', 'docs', 'examples', 'skill')) {
+foreach ($folder in @('adapters', 'filters', 'ui', 'schema', 'docs', 'examples', 'skill')) {
     $src = Join-Path $Root $folder
     $dst = Join-Path $stageRoot $folder
     robocopy $src $dst /E /XD __pycache__ .bimmux target bin obj node_modules src /XF *.pyc *.pyo *.rvt *.3dm *.blend *.skp /NFL /NDL /NJH /NJS | Out-Null

@@ -5,8 +5,10 @@ pub(crate) use bimmux_rpc::pipe;
 mod bimcraft;
 mod cli_args;
 mod cmd_clash;
+mod cmd_mcp;
 mod cmd_misc;
 mod cmd_sync;
+mod cmd_view;
 mod export;
 mod family_map;
 mod launch;
@@ -158,6 +160,8 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             *once,
         ),
         Commands::Update(update_args) => cmd_misc::run_update(update_args, json_mode),
+        Commands::Mcp => cmd_mcp::run_mcp(),
+        Commands::View(v) => cmd_view::run_view(v),
         Commands::External(args) => plugin::run_external_plugin(args),
     }
 }

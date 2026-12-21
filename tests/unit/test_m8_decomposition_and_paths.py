@@ -26,7 +26,6 @@ import bimmux_audit  # noqa: E402
 import bimmux_blender  # noqa: E402
 import bimmux_rhino  # noqa: E402
 import skp_capi  # noqa: E402
-import viewer_engine  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -532,7 +531,6 @@ def test_geometry_defaults_single_source_of_truth() -> None:
     ]
     for k in numeric_keys:
         assert bimmux_audit.GEOMETRY_DEFAULTS[k] == canonical[k], f"audit mismatch on {k}"
-        assert viewer_engine.GEOMETRY_DEFAULTS[k] == canonical[k], f"viewer mismatch on {k}"
         assert rhino_geom.GEOMETRY_DEFAULTS[k] == canonical[k], f"rhino mismatch on {k}"
 
     assert bimmux_audit.MAX_ORIGIN_DISTANCE_M == canonical["large_coord_max_m"]

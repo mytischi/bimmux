@@ -10,8 +10,8 @@ use crate::primitives::{
     RawMesh,
 };
 pub use bimmux_ir::expr::{eval_formula_val, eval_visible_cond};
-use serde_json::Value;
-use std::collections::HashMap;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap};
 
 pub const ROLE_SOLID: u32 = 0;
 pub const ROLE_CONNECTOR: u32 = 2;
@@ -99,11 +99,114 @@ impl InstanceFrame {
 }
 
 pub struct IrV03Context<'a> {
+    pub schema_version: String,
     pub materials: HashMap<String, ([u8; 3], f32)>,
     pub system_types: HashMap<(String, String), (f64, Option<String>)>,
+    pub system_type_layers: HashMap<(String, String), Vec<Value>>,
     pub family_defs: HashMap<String, &'a Value>,
+    pub family_defs_list: Vec<&'a Value>,
     pub host_walls: HashMap<String, HostWallInfo>,
     pub wall_openings: HashMap<String, Vec<WallOpeningBox>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct V03FamilyDetails {
+    pub parts: Vec<(RawMesh, u32, [f32; 4])>,
+    pub symbols_2d_world: Vec<Value>,
+    pub nested_children: Vec<Value>,
+    pub connectors: Vec<Value>,
+    pub dimensions: Map<String, Value>,
+    pub family_tier: String,
+    pub family_category: String,
+    pub hosting: String,
+    pub resolve_meta: Map<String, Value>,
+    pub type_parameters: Map<String, Value>,
+}
+
+pub fn classify_family_tier(fdef: &Value, el: Option<&Value>) -> String {
+    if fdef
+        .get("provenance")
+        .and_then(|p| p.get("has_mesh_only"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return "provenance_guard".to_string();
+    }
+    if fdef.get("adaptive").is_some_and(|v| !v.is_null())
+        || el.is_some_and(|e| e.get("adaptive_points").and_then(Value::as_array).is_some_and(|a| !a.is_empty()))
+    {
+        return "adaptive".to_string();
+    }
+    if let Some(res) = fdef.get("resolve").and_then(Value::as_object) {
+        if res.get("target_family").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+            || res.get("library_path").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+        {
+            return "tier1_library".to_string();
+        }
+    }
+    if fdef
+        .get("parametric")
+        .and_then(|p| p.get("forms"))
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        return "tier2_parametric".to_string();
+    }
+    if fdef
+        .get("baked")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty())
+    {
+        return "tier3_baked".to_string();
+    }
+    "parametric".to_string()
+}
+
+fn r4_v03(v: f64) -> f64 {
+    let rv = (v * 10_000.0).round() / 10_000.0;
+    if rv == 0.0 {
+        0.0
+    } else {
+        rv
+    }
+}
+
+fn format_param_display(val: &Value) -> String {
+    if let Some(obj) = val.as_object() {
+        if let Some(inner) = obj.get("value") {
+            let unit = obj
+                .get("unit")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let s = if let Some(f) = inner.as_f64() {
+                if (f - f.round()).abs() < 1e-6 {
+                    format!("{}", f.round() as i64)
+                } else {
+                    format!("{:.2}", f)
+                }
+            } else if let Some(st) = inner.as_str() {
+                st.to_string()
+            } else {
+                inner.to_string()
+            };
+            return if unit.is_empty() {
+                s
+            } else {
+                format!("{} {}", s, unit)
+            };
+        }
+    }
+    if let Some(f) = val.as_f64() {
+        if (f - f.round()).abs() < 1e-6 {
+            return format!("{}", f.round() as i64);
+        }
+        return format!("{:.2}", f);
+    }
+    if let Some(s) = val.as_str() {
+        return s.to_string();
+    }
+    val.to_string()
 }
 
 impl<'a> IrV03Context<'a> {
@@ -148,7 +251,14 @@ impl<'a> IrV03Context<'a> {
             }
         }
 
+        let schema_version = doc
+            .get("schema_version")
+            .and_then(Value::as_str)
+            .unwrap_or("0.1")
+            .to_string();
+
         let mut system_types: HashMap<(String, String), (f64, Option<String>)> = HashMap::new();
+        let mut system_type_layers: HashMap<(String, String), Vec<Value>> = HashMap::new();
         if let Some(stypes) = doc.get("system_types").and_then(Value::as_array) {
             for st in stypes {
                 let kind = st
@@ -166,13 +276,30 @@ impl<'a> IrV03Context<'a> {
                     continue;
                 }
                 let layers = st.get("layers").and_then(Value::as_array);
-                let layer_sum: f64 = layers
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|l| l.get("thickness_mm").and_then(Value::as_f64))
-                            .sum()
-                    })
-                    .unwrap_or(0.0);
+                let mut layer_sum = 0.0;
+                let mut layers_norm = Vec::new();
+                if let Some(arr) = layers {
+                    for l in arr {
+                        let lt = l.get("thickness_mm").and_then(Value::as_f64).unwrap_or(0.0);
+                        layer_sum += lt;
+                        let mname = l
+                            .get("material")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let mrgb = materials
+                            .get(&mname.to_lowercase())
+                            .map(|(rgb, _)| *rgb)
+                            .unwrap_or([176, 184, 196]);
+                        layers_norm.push(json!({
+                            "function": l.get("function").and_then(Value::as_str).unwrap_or("structure"),
+                            "material": mname,
+                            "thickness_mm": (lt * 10.0).round() / 10.0,
+                            "color_rgb": mrgb,
+                        }));
+                    }
+                }
                 let thick = st
                     .get("thickness_mm")
                     .and_then(Value::as_f64)
@@ -183,6 +310,9 @@ impl<'a> IrV03Context<'a> {
                     .and_then(|l| l.get("material"))
                     .and_then(Value::as_str)
                     .map(|s| s.trim().to_string());
+                if !layers_norm.is_empty() {
+                    system_type_layers.insert((kind.clone(), name.clone()), layers_norm);
+                }
                 if thick > 1.0 {
                     system_types.insert((kind, name), (thick, ext_mat));
                 }
@@ -190,8 +320,10 @@ impl<'a> IrV03Context<'a> {
         }
 
         let mut family_defs: HashMap<String, &'a Value> = HashMap::new();
+        let mut family_defs_list: Vec<&'a Value> = Vec::new();
         if let Some(fdefs) = doc.get("family_definitions").and_then(Value::as_array) {
             for fd in fdefs {
+                family_defs_list.push(fd);
                 if let Some(k) = fd.get("key").and_then(Value::as_str) {
                     family_defs.insert(k.trim().to_lowercase(), fd);
                 }
@@ -353,9 +485,12 @@ impl<'a> IrV03Context<'a> {
         }
 
         Self {
+            schema_version,
             materials,
             system_types,
+            system_type_layers,
             family_defs,
+            family_defs_list,
             host_walls,
             wall_openings,
         }
@@ -368,8 +503,89 @@ impl<'a> IrV03Context<'a> {
             .map(|(t, m)| (*t, m.as_deref()))
     }
 
+    pub fn lookup_system_type_layers(&self, kind: &str, type_name: &str) -> Vec<Value> {
+        let key = (kind.to_lowercase(), type_name.trim().to_lowercase());
+        self.system_type_layers
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub fn lookup_material(&self, name: &str) -> Option<([u8; 3], f32)> {
         self.materials.get(&name.trim().to_lowercase()).copied()
+    }
+
+    pub fn build_v03_summary(&self, ir_doc: &Value, compiled_elements: &[Value]) -> Value {
+        let mut tiers: BTreeMap<String, usize> = BTreeMap::new();
+        let mut nested_total = 0usize;
+        let mut conns_total = 0usize;
+        let mut sym2d_total = 0usize;
+        for cel in compiled_elements {
+            if let Some(t) = cel.get("family_tier").and_then(Value::as_str) {
+                *tiers.entry(t.to_string()).or_insert(0) += 1;
+            }
+            nested_total += cel
+                .get("nested_children")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            conns_total += cel
+                .get("connectors")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            sym2d_total += cel
+                .get("symbols_2d_world")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+        }
+
+        let mut suppressed_nested = 0u64;
+        let mut skipped_non_model = 0u64;
+        if let Some(diags) = ir_doc.get("diagnostics").and_then(Value::as_array) {
+            for diag in diags {
+                if let Some(metrics) = diag.get("metrics").and_then(Value::as_object) {
+                    if let Some(n) = metrics.get("skipped_nested_elements").and_then(Value::as_u64)
+                    {
+                        suppressed_nested += n;
+                    }
+                    if let Some(n) = metrics.get("skipped").and_then(Value::as_u64) {
+                        skipped_non_model += n;
+                    }
+                }
+            }
+        }
+
+        let fam_summaries: Vec<Value> = self
+            .family_defs_list
+            .iter()
+            .map(|fd| {
+                json!({
+                    "key": fd.get("key").and_then(Value::as_str).unwrap_or(""),
+                    "name": fd.get("name").and_then(Value::as_str).unwrap_or(""),
+                    "category": fd.get("category").and_then(Value::as_str).unwrap_or(""),
+                    "hosting": fd.get("hosting").and_then(Value::as_str).unwrap_or("level"),
+                    "tier": classify_family_tier(fd, None),
+                    "shared": fd.get("shared").and_then(Value::as_bool).unwrap_or(false),
+                    "types_count": fd.get("types").and_then(Value::as_array).map_or(0, Vec::len),
+                    "nested_count": fd.get("nested_instances").and_then(Value::as_array).map_or(0, Vec::len),
+                    "connectors_count": fd.get("connectors").and_then(Value::as_array).map_or(0, Vec::len),
+                    "symbols_2d_count": fd.get("symbols_2d").and_then(Value::as_array).map_or(0, Vec::len),
+                })
+            })
+            .collect();
+
+        json!({
+            "schema_version": self.schema_version,
+            "materials_count": self.materials.len(),
+            "system_types_count": self.system_types.len(),
+            "family_definitions_count": self.family_defs_list.len(),
+            "nested_instances_count": nested_total,
+            "connectors_count": conns_total,
+            "symbols_2d_count": sym2d_total,
+            "suppressed_nested_elements": suppressed_nested,
+            "skipped_non_model": skipped_non_model,
+            "family_tiers": tiers,
+            "families": fam_summaries,
+        })
     }
 }
 
@@ -713,6 +929,8 @@ fn build_fdef_parts_recursive(
     ctx: &IrV03Context,
     fallback_rgba: [f32; 4],
     out_parts: &mut Vec<(RawMesh, u32, [f32; 4])>,
+    mut out_nested: Option<&mut Vec<Value>>,
+    mut out_connectors: Option<&mut Vec<Value>>,
     depth: usize,
 ) {
     if depth > 4 {
@@ -865,55 +1083,85 @@ fn build_fdef_parts_recursive(
                         .and_then(Value::as_str)
                         .and_then(|n| ctx.family_defs.get(&n.trim().to_lowercase()).copied())
                 });
-            let Some(child_fd) = child_fdef else {
-                continue;
-            };
             let cx = eval_formula_val(ni.get("x"), num_vars).unwrap_or(0.0);
             let cy = eval_formula_val(ni.get("y"), num_vars).unwrap_or(0.0);
             let cz = eval_formula_val(ni.get("z"), num_vars).unwrap_or(0.0);
             let cang = eval_formula_val(ni.get("angle_deg"), num_vars).unwrap_or(0.0);
-            let child_local = InstanceFrame::from_pos_rot([cx, cy, cz], cang, false);
-            let child_world = world_frame.compose_child(&child_local);
-
-            // Resolve child parameter environment + parent formula bindings
             let child_type_name = ni
                 .get("label_param")
                 .and_then(Value::as_str)
                 .and_then(|lp| find_str_ci(str_vars, lp))
                 .or_else(|| ni.get("type_name").and_then(Value::as_str))
                 .unwrap_or("");
-            let dummy_el = serde_json::json!({ "type_name": child_type_name });
-            let (mut c_nums, mut c_strs) = build_param_env(child_fd, &dummy_el, None);
-            if let Some(bindings) = ni.get("params").and_then(Value::as_object) {
-                for (k, expr_val) in bindings {
-                    if let Some(v) = eval_formula_val(Some(expr_val), num_vars) {
-                        c_nums.insert(k.clone(), v);
-                    } else if let Some(s) = expr_val.as_str() {
-                        if let Some(ps) = find_str_ci(str_vars, s) {
-                            c_strs.insert(k.clone(), ps.to_string());
-                        } else {
-                            c_strs.insert(k.clone(), s.to_string());
+            let mut evaluated_bindings = Map::new();
+            if let Some(child_fd) = child_fdef {
+                let child_local = InstanceFrame::from_pos_rot([cx, cy, cz], cang, false);
+                let child_world = world_frame.compose_child(&child_local);
+                let dummy_el = json!({ "type_name": child_type_name });
+                let (mut c_nums, mut c_strs) = build_param_env(child_fd, &dummy_el, None);
+                if let Some(bindings) = ni.get("params").and_then(Value::as_object) {
+                    for (k, expr_val) in bindings {
+                        if let Some(v) = eval_formula_val(Some(expr_val), num_vars) {
+                            c_nums.insert(k.clone(), v);
+                            let vs = if (v - v.round()).abs() < 1e-6 {
+                                format!("{} mm", v.round() as i64)
+                            } else {
+                                format!("{:.1} mm", v)
+                            };
+                            evaluated_bindings.insert(k.clone(), Value::String(vs));
+                        } else if let Some(s) = expr_val.as_str() {
+                            let resolved = find_str_ci(str_vars, s).unwrap_or(s).to_string();
+                            evaluated_bindings.insert(k.clone(), Value::String(resolved.clone()));
+                            c_strs.insert(k.clone(), resolved);
                         }
                     }
                 }
+                build_fdef_parts_recursive(
+                    child_fd,
+                    &c_nums,
+                    &c_strs,
+                    child_type_name,
+                    &child_world,
+                    ctx,
+                    fallback_rgba,
+                    out_parts,
+                    out_nested.as_deref_mut(),
+                    out_connectors.as_deref_mut(),
+                    depth + 1,
+                );
             }
-            build_fdef_parts_recursive(
-                child_fd,
-                &c_nums,
-                &c_strs,
-                child_type_name,
-                &child_world,
-                ctx,
-                fallback_rgba,
-                out_parts,
-                depth + 1,
-            );
+            if let Some(nested_vec) = out_nested.as_deref_mut() {
+                let nid = ni
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("nested_{}", nested_vec.len() + 1));
+                let fname = ni
+                    .get("family_name")
+                    .and_then(Value::as_str)
+                    .or_else(|| child_fdef.and_then(|c| c.get("name").and_then(Value::as_str)))
+                    .unwrap_or("");
+                let shared = ni
+                    .get("shared")
+                    .and_then(Value::as_bool)
+                    .or_else(|| child_fdef.and_then(|c| c.get("shared").and_then(Value::as_bool)))
+                    .unwrap_or(false);
+                nested_vec.push(json!({
+                    "id": nid,
+                    "family_name": fname,
+                    "type_name": child_type_name,
+                    "shared": shared,
+                    "label_param": ni.get("label_param").and_then(Value::as_str).unwrap_or(""),
+                    "params": Value::Object(evaluated_bindings),
+                    "depth": depth + 1,
+                }));
+            }
         }
     }
 
     // 4. Visual 3D MEP connectors defined on the family_definition
     if let Some(conns) = fdef.get("connectors").and_then(Value::as_array) {
-        for conn in conns {
+        for (idx_c, conn) in conns.iter().enumerate() {
             let Some(at) = conn.get("at").and_then(|p| parse_pt3(p, 1.0)) else {
                 continue;
             };
@@ -927,12 +1175,11 @@ fn build_fdef_parts_recursive(
             } else {
                 [0.0, 0.0, 1.0]
             };
-            let size = conn
+            let raw_size = conn
                 .get("size")
                 .or_else(|| conn.get("diameter_mm"))
-                .and_then(Value::as_f64)
-                .unwrap_or(28.0)
-                .clamp(20.0, 90.0);
+                .and_then(Value::as_f64);
+            let size = raw_size.unwrap_or(28.0).clamp(20.0, 90.0);
             let r = (size * 0.65).clamp(16.0, 48.0);
             let p0 = world_frame.transform_pt(at);
             let p1 = world_frame.transform_pt([
@@ -944,22 +1191,71 @@ fn build_fdef_parts_recursive(
             if let Some(cyl) = crate::bpv1::cylinder_along_segment_3d_pub(p0, p1, r, 10) {
                 out_parts.push((cyl, ROLE_CONNECTOR, rgba));
             }
+            if let Some(conn_vec) = out_connectors.as_deref_mut() {
+                let wd = world_frame.transform_dir(d_unit);
+                let ckind = conn
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pipe")
+                    .to_lowercase();
+                let crgb = [
+                    (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                ];
+                conn_vec.push(json!({
+                    "id": conn.get("name").and_then(Value::as_str).map(String::from)
+                        .unwrap_or_else(|| format!("conn_{}", idx_c + 1)),
+                    "kind": ckind,
+                    "domain": conn.get("domain").or_else(|| conn.get("system")).and_then(Value::as_str).unwrap_or(&ckind),
+                    "flow_direction": conn.get("flow").and_then(Value::as_str).unwrap_or(""),
+                    "diameter_mm": raw_size.map(|s| (s * 10.0).round() / 10.0),
+                    "voltage": conn.get("voltage").cloned().unwrap_or(Value::Null),
+                    "load_va": conn.get("load_va").cloned().unwrap_or(Value::Null),
+                    "point_m": [r4_v03(p0[0] * 0.001), r4_v03(p0[1] * 0.001), r4_v03(p0[2] * 0.001)],
+                    "tip_m": [r4_v03(p1[0] * 0.001), r4_v03(p1[1] * 0.001), r4_v03(p1[2] * 0.001)],
+                    "direction": [r4_v03(wd[0]), r4_v03(wd[1]), r4_v03(wd[2])],
+                    "color_rgb": crgb,
+                    "connected_to": Value::Null,
+                }));
+            }
         }
     }
 }
 
-/// Build rich IR v0.3 geometry parts for a `family_instance` / `door` / `window`.
-pub fn build_family_instance_v03_parts(
+/// Build rich IR v0.3 geometry parts + viewer metadata (2D plan symbols, nested children,
+/// connectors, tier, resolved type parameters) for a `family_instance` / `door` / `window`.
+pub fn compile_family_instance_v03_details(
     el: &Value,
     ctx: &IrV03Context,
     scale: f64,
     lvl_z: f64,
     fallback_rgba: [f32; 4],
-) -> Vec<(RawMesh, u32, [f32; 4])> {
+) -> Option<V03FamilyDetails> {
+    let fdef = lookup_fdef(&ctx.family_defs, el)?;
+    let family_tier = classify_family_tier(fdef, Some(el));
+    let family_category = fdef
+        .get("category")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let hosting = fdef
+        .get("hosting")
+        .and_then(Value::as_str)
+        .unwrap_or("level")
+        .to_string();
+    let resolve_meta = fdef
+        .get("resolve")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
     let mut parts = Vec::new();
-    let Some(fdef) = lookup_fdef(&ctx.family_defs, el) else {
-        return parts;
-    };
+    let mut symbols_2d_world = Vec::new();
+    let mut nested_children = Vec::new();
+    let mut connectors = Vec::new();
+    let mut dimensions = Map::new();
+    let mut type_parameters = Map::new();
 
     // Adaptive component family (4-point quad/tri surface or loft)
     if let Some(apts_raw) = el.get("adaptive_points").and_then(Value::as_array) {
@@ -987,16 +1283,31 @@ pub fn build_family_instance_v03_parts(
             if let Some(slab) = build_adaptive_quad_slab(&apts, thick) {
                 parts.push((slab, ROLE_SOLID, rgba));
             }
-            // Subtle perimeter anchor pins
             let pin_rgba = [100.0 / 255.0, 116.0 / 255.0, 139.0 / 255.0, 0.95];
             for p in &apts {
                 parts.push((
-                    axis_box([p[0] - 28.0, p[1] - 28.0, p[2] - 28.0], [p[0] + 28.0, p[1] + 28.0, p[2] + 28.0]),
+                    axis_box(
+                        [p[0] - 28.0, p[1] - 28.0, p[2] - 28.0],
+                        [p[0] + 28.0, p[1] + 28.0, p[2] + 28.0],
+                    ),
                     ROLE_SOLID,
                     pin_rgba,
                 ));
             }
-            return parts;
+            dimensions.insert("adaptive_points".into(), json!(apts.len()));
+            dimensions.insert("thickness_mm".into(), json!((thick * 10.0).round() / 10.0));
+            return Some(V03FamilyDetails {
+                parts,
+                symbols_2d_world,
+                nested_children,
+                connectors,
+                dimensions,
+                family_tier,
+                family_category,
+                hosting,
+                resolve_meta,
+                type_parameters,
+            });
         }
     }
 
@@ -1004,9 +1315,47 @@ pub fn build_family_instance_v03_parts(
         .get("host_sync_key")
         .and_then(Value::as_str)
         .and_then(|k| ctx.host_walls.get(&k.trim().to_lowercase()));
-    let (num_vars, str_vars) =
-        build_param_env(fdef, el, host_wall.map(|w| w.thickness_mm));
+    let (num_vars, str_vars) = build_param_env(fdef, el, host_wall.map(|w| w.thickness_mm));
     let mirrored = el.get("mirrored").and_then(Value::as_bool).unwrap_or(false);
+
+    // Human-friendly type parameters + dimensions for Inspector
+    if let Some(params) = fdef.get("parameters").and_then(Value::as_array) {
+        for p in params {
+            let Some(pn) = p.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(&v) = num_vars.get(pn) {
+                let is_len = p
+                    .get("spec")
+                    .and_then(Value::as_str)
+                    .unwrap_or("length")
+                    .eq_ignore_ascii_case("length");
+                let vs = if (v - v.round()).abs() < 1e-6 {
+                    format!("{}", v.round() as i64)
+                } else {
+                    format!("{:.2}", v)
+                };
+                let disp = if is_len { format!("{} mm", vs) } else { vs };
+                type_parameters.insert(pn.to_string(), Value::String(disp));
+            } else if let Some(s) = str_vars.get(pn) {
+                type_parameters.insert(pn.to_string(), Value::String(s.clone()));
+            } else if let Some(def) = p.get("default") {
+                type_parameters.insert(pn.to_string(), Value::String(format_param_display(def)));
+            }
+        }
+    }
+    for (dim_k, p_k) in [
+        ("width_mm", "Width"),
+        ("depth_mm", "Depth"),
+        ("height_mm", "Height"),
+    ] {
+        if let Some(v) = find_var_ci(&num_vars, p_k) {
+            dimensions.insert(dim_k.into(), json!((v * 10.0).round() / 10.0));
+        }
+    }
+    if let Some(sill) = el.get("sill_height").and_then(Value::as_f64) {
+        dimensions.insert("sill_mm".into(), json!((sill * scale * 10.0).round() / 10.0));
+    }
 
     // Compute exact world-space frame (face-hosted vs wall-opening vs level-hosted)
     let world_frame = if let (Some(wall), Some(hf)) = (host_wall, el.get("host_face")) {
@@ -1039,7 +1388,6 @@ pub fn build_family_instance_v03_parts(
         } else {
             wall.p0
         };
-        // Right-handed frame where local +Z = outward face normal, local +Y = world +Z
         let ax = if is_ext {
             [-wall.dir_xy[0], -wall.dir_xy[1], 0.0]
         } else {
@@ -1052,9 +1400,7 @@ pub fn build_family_instance_v03_parts(
             az: [out_n[0], out_n[1], 0.0],
         }
     } else if let Some(wall) = host_wall {
-        let Some(loc) = el.get("location").and_then(|p| parse_pt3(p, scale)) else {
-            return parts;
-        };
+        let loc = el.get("location").and_then(|p| parse_pt3(p, scale))?;
         let sill = el
             .get("sill_height")
             .and_then(Value::as_f64)
@@ -1069,9 +1415,7 @@ pub fn build_family_instance_v03_parts(
             az: [0.0, 0.0, 1.0],
         }
     } else {
-        let Some(loc) = el.get("location").and_then(|p| parse_pt3(p, scale)) else {
-            return parts;
-        };
+        let loc = el.get("location").and_then(|p| parse_pt3(p, scale))?;
         let z0 = if loc[2].abs() < 1e-3 && lvl_z.abs() > 1e-3 {
             lvl_z
         } else {
@@ -1099,10 +1443,112 @@ pub fn build_family_instance_v03_parts(
         ctx,
         fallback_rgba,
         &mut parts,
+        Some(&mut nested_children),
+        Some(&mut connectors),
         0,
     );
 
-    parts
+    // Transform native 2D Plan symbols (`symbols_2d`: door swings, arcs, lines)
+    let plan_z_m = r4_v03((lvl_z.max(world_frame.origin[2]) + 25.0) * 0.001);
+    if let Some(syms) = fdef.get("symbols_2d").and_then(Value::as_array) {
+        for sym in syms {
+            let stype = sym
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_lowercase();
+            let subcat = sym
+                .get("subcategory")
+                .and_then(Value::as_str)
+                .unwrap_or("Opening");
+            if stype == "line" {
+                if let (Some(st), Some(en)) = (
+                    sym.get("start").and_then(Value::as_array),
+                    sym.get("end").and_then(Value::as_array),
+                ) {
+                    if st.len() >= 2 && en.len() >= 2 {
+                        if let (Some(sx), Some(sy), Some(ex), Some(ey)) = (
+                            eval_formula_val(Some(&st[0]), &num_vars),
+                            eval_formula_val(Some(&st[1]), &num_vars),
+                            eval_formula_val(Some(&en[0]), &num_vars),
+                            eval_formula_val(Some(&en[1]), &num_vars),
+                        ) {
+                            let w0 = world_frame.transform_pt([sx, sy, 0.0]);
+                            let w1 = world_frame.transform_pt([ex, ey, 0.0]);
+                            symbols_2d_world.push(json!({
+                                "kind": "line",
+                                "subcategory": subcat,
+                                "points": [
+                                    [r4_v03(w0[0] * 0.001), r4_v03(w0[1] * 0.001), plan_z_m],
+                                    [r4_v03(w1[0] * 0.001), r4_v03(w1[1] * 0.001), plan_z_m],
+                                ],
+                            }));
+                        }
+                    }
+                }
+            } else if stype == "arc" {
+                if let Some(ctr) = sym.get("center").and_then(Value::as_array) {
+                    if ctr.len() >= 2 {
+                        if let (Some(cx), Some(cy), Some(rad), Some(a0), Some(a1)) = (
+                            eval_formula_val(Some(&ctr[0]), &num_vars),
+                            eval_formula_val(Some(&ctr[1]), &num_vars),
+                            eval_formula_val(sym.get("radius"), &num_vars),
+                            eval_formula_val(sym.get("start_deg"), &num_vars),
+                            eval_formula_val(sym.get("end_deg"), &num_vars),
+                        ) {
+                            if rad > 1.0 {
+                                let segs = 18usize;
+                                let mut arc_pts = Vec::with_capacity(segs + 1);
+                                for i in 0..=segs {
+                                    let ang =
+                                        (a0 + (a1 - a0) * (i as f64 / segs as f64)).to_radians();
+                                    let lx = cx + rad * ang.cos();
+                                    let ly = cy + rad * ang.sin();
+                                    let wp = world_frame.transform_pt([lx, ly, 0.0]);
+                                    arc_pts.push(json!([
+                                        r4_v03(wp[0] * 0.001),
+                                        r4_v03(wp[1] * 0.001),
+                                        plan_z_m,
+                                    ]));
+                                }
+                                symbols_2d_world.push(json!({
+                                    "kind": "arc",
+                                    "subcategory": subcat,
+                                    "points": arc_pts,
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Some(V03FamilyDetails {
+        parts,
+        symbols_2d_world,
+        nested_children,
+        connectors,
+        dimensions,
+        family_tier,
+        family_category,
+        hosting,
+        resolve_meta,
+        type_parameters,
+    })
+}
+
+/// Build rich IR v0.3 geometry parts for a `family_instance` / `door` / `window`.
+pub fn build_family_instance_v03_parts(
+    el: &Value,
+    ctx: &IrV03Context,
+    scale: f64,
+    lvl_z: f64,
+    fallback_rgba: [f32; 4],
+) -> Vec<(RawMesh, u32, [f32; 4])> {
+    compile_family_instance_v03_details(el, ctx, scale, lvl_z, fallback_rgba)
+        .map(|d| d.parts)
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

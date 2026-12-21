@@ -30,8 +30,8 @@ const FLAG_HAS_NORMALS: u32 = 1 << 0;
 const FLAG_ORIGIN_REBASED: u32 = 1 << 1;
 const FLAG_Y_UP: u32 = 1 << 2;
 
-const ROLE_SOLID: u32 = 0;
-const ROLE_INSULATION: u32 = 1;
+pub(crate) const ROLE_SOLID: u32 = 0;
+pub(crate) const ROLE_INSULATION: u32 = 1;
 
 const AUTO_REBASE_THRESHOLD_M: f64 = 500.0;
 
@@ -94,21 +94,21 @@ struct PackedBBox {
 }
 
 #[derive(Debug, Clone)]
-struct ElementBuildOutput {
-    sync_key: String,
-    kind: String,
-    discipline: String,
-    level: String,
-    name: String,
-    type_name: String,
-    family_name: String,
-    material: String,
-    color_rgb: [u8; 3],
-    opacity: f32,
+pub(crate) struct ElementBuildOutput {
+    pub sync_key: String,
+    pub kind: String,
+    pub discipline: String,
+    pub level: String,
+    pub name: String,
+    pub type_name: String,
+    pub family_name: String,
+    pub material: String,
+    pub color_rgb: [u8; 3],
+    pub opacity: f32,
     /// One or more raw meshes in mm + (role_flags, color_rgba)
-    parts: Vec<(RawMesh, u32, [f32; 4])>,
-    aabb_min_m: [f64; 3],
-    aabb_max_m: [f64; 3],
+    pub parts: Vec<(RawMesh, u32, [f32; 4])>,
+    pub aabb_min_m: [f64; 3],
+    pub aabb_max_m: [f64; 3],
 }
 
 #[derive(Debug, Clone)]
@@ -121,7 +121,7 @@ struct PackedMeshChunk {
     indices: Vec<u32>,
 }
 
-fn kind_style(kind: &str) -> ([u8; 3], f32, &'static str) {
+pub(crate) fn kind_style(kind: &str) -> ([u8; 3], f32, &'static str) {
     match kind {
         "wall" => ([218, 222, 228], 1.0, "arch"),
         "floor" => ([110, 178, 212], 1.0, "arch"),
@@ -143,7 +143,7 @@ fn kind_style(kind: &str) -> ([u8; 3], f32, &'static str) {
     }
 }
 
-fn infer_color_and_opacity(el: &Value, kind: &str) -> ([u8; 3], f32, &'static str) {
+pub(crate) fn infer_color_and_opacity(el: &Value, kind: &str) -> ([u8; 3], f32, &'static str) {
     let (mut rgb, mut opacity, discipline) = kind_style(kind);
     let hay = format!(
         "{} {} {} {}",
@@ -289,7 +289,7 @@ fn inset_segment_ends(p0: [f64; 3], p1: [f64; 3], inset: f64) -> ([f64; 3], [f64
 /// meshes, baked family meshes, adaptive slabs). Open or non-orientable patches have no defined
 /// outside and keep their authored winding. A shell nested in an oppositely wound one is a cavity
 /// and stays facing into the void.
-fn orient_closed_shells_outward(mesh: &mut RawMesh) {
+pub(crate) fn orient_closed_shells_outward(mesh: &mut RawMesh) {
     struct Shell {
         tris: Vec<(usize, bool)>,
         authored_volume: f64,
@@ -410,7 +410,7 @@ fn orient_closed_shells_outward(mesh: &mut RawMesh) {
     }
 }
 
-fn build_element_meshes(
+pub(crate) fn build_element_meshes(
     idx: usize,
     el: &Value,
     scale: f64,

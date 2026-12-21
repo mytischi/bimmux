@@ -1436,6 +1436,17 @@ export class BimmuxWebGPUViewer {
   }
 }
 
+export function parseBpv1Buffer(buffer: ArrayBuffer): ParsedBpv1 {
+  return parseBpv1ToMeshData(buffer);
+}
+
+if (typeof window !== 'undefined') {
+  (window as unknown as Record<string, unknown>).BimmuxBpv1 = {
+    parseBpv1Buffer,
+    parseBpv1ToMeshData,
+  };
+}
+
 export async function createWebGPUViewer(mountEl: HTMLElement, hooks: HostHooks): Promise<BimmuxWebGPUViewer | null> {
   const viewer = new BimmuxWebGPUViewer(mountEl, hooks);
   const ok = await viewer.init();

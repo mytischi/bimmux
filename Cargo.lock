@@ -356,6 +356,7 @@ dependencies = [
  "bimmux-geom",
  "bimmux-ir",
  "bimmux-rpc",
+ "bimmux-viewer",
  "bimmux-workspace",
  "clap",
  "notify",
@@ -363,6 +364,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "sha2 0.10.9",
+ "tokio",
  "zip",
 ]
 
@@ -391,6 +393,7 @@ dependencies = [
  "bimmux-geom",
  "bimmux-ir",
  "bimmux-rpc",
+ "bimmux-viewer",
  "bimmux-workspace",
  "clap",
  "futures-util",
@@ -434,6 +437,20 @@ dependencies = [
  "bimmux-ir",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "bimmux-viewer"
+version = "0.7.1"
+dependencies = [
+ "axum",
+ "bimmux-clash",
+ "bimmux-geom",
+ "bimmux-ir",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
 ]
 
 [[package]]
