@@ -1,20 +1,24 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
+  BarChart3,
   Check,
   Copy,
-  Eye,
   FileBox,
   FolderOpen,
   GitCompareArrows,
+  Lock,
+  MessageSquare,
   Minus,
-  Moon,
+  Palette,
   PanelRight,
+  Plug,
   Plus,
+  Radar,
   Radio,
   RefreshCw,
   Settings,
+  ShieldCheck,
   Square,
-  Sun,
   X,
 } from "lucide-react";
 import { CockpitClient, resolveBootstrap } from "./api";
@@ -48,7 +52,26 @@ import { ViewPanel } from "./components/ViewPanel";
 import { cleanPath, useDismiss } from "./components/ui";
 
 type RightTab = "metrics" | "tickets" | "checks" | "view" | "revit";
-type Menu = "open" | "lan" | "compare";
+type Menu = "open" | "lan" | "compare" | "activity";
+
+const VIEWPORT_SHORTCUT_KEYS = new Set([
+  "h",
+  "i",
+  "s",
+  "m",
+  "g",
+  "f",
+  "o",
+  "t",
+  "p",
+  "e",
+  "x",
+  "b",
+  "1",
+  "3",
+  "4",
+  "Escape",
+]);
 
 const PANEL_DEFAULT = 400;
 const clampPanel = (w: number) => {
@@ -112,6 +135,9 @@ export function App() {
   const [multiSelectKey, setMultiSelectKey] = useState<MultiSelectKey>(() =>
     localStorage.getItem("bimmux_cockpit_multiselect") === "shift" ? "shift" : "ctrl"
   );
+  const [hoverTooltip, setHoverTooltip] = useState(
+    () => localStorage.getItem("bimmux_cockpit_hover_tooltip") !== "0"
+  );
   const [initialLook] = useState<ViewportLook>(readLook);
   const [displayState, setDisplayState] = useState<ViewportDisplayState | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -132,6 +158,7 @@ export function App() {
   });
   const [lanBusy, setLanBusy] = useState(false);
   const [lanCopied, setLanCopied] = useState(false);
+  const [activityCopied, setActivityCopied] = useState(false);
 
   const [activities, setActivities] = useState<ActivityEntry[]>([]);
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
@@ -173,6 +200,9 @@ export function App() {
   useEffect(() => {
     localStorage.setItem("bimmux_cockpit_multiselect", multiSelectKey);
   }, [multiSelectKey]);
+  useEffect(() => {
+    localStorage.setItem("bimmux_cockpit_hover_tooltip", hoverTooltip ? "1" : "0");
+  }, [hoverTooltip]);
 
   const handleDisplayStateChange = useCallback((next: ViewportDisplayState) => {
     const wasIsolated = prevViewerIsolatedRef.current;
@@ -207,18 +237,34 @@ export function App() {
     return () => document.removeEventListener("contextmenu", onContextMenu);
   }, []);
 
-  // "/" focuses the search. `code` covers layouts such as Russian, where that key types a dot.
+  // "/" focuses search; viewport shortcuts keep working after clicking any React panel.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      if (e.key !== "/" && !(e.code === "Slash" && !e.shiftKey)) return;
-      if ((e.target as Element | null)?.closest?.(`${EDITABLE}, [role="dialog"]`)) return;
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as Element | null;
+      if (target?.closest?.(`${EDITABLE}, [role="dialog"]`)) return;
+      if (e.key === "/" || (e.code === "Slash" && !e.shiftKey)) {
+        e.preventDefault();
+        searchRef.current?.focus();
+        return;
+      }
+      if (!activeIdRef.current || settingsOpen || openModalMode !== null || menu !== null) return;
+      if (target?.closest?.('[role="combobox"], [role="listbox"], [role="menu"]')) return;
+
+      let k = e.key === "Escape" ? "Escape" : e.key.toLowerCase();
+      if (k !== "Escape" && !/^[a-z0-9]$/.test(k)) {
+        if (/^Key[A-Z]$/.test(e.code)) k = e.code.slice(3).toLowerCase();
+        else if (/^Digit[0-9]$/.test(e.code)) k = e.code.slice(5);
+      }
+      if (!VIEWPORT_SHORTCUT_KEYS.has(k)) return;
+      if (e.shiftKey && k !== "h") return;
+
       e.preventDefault();
-      searchRef.current?.focus();
+      viewportRef.current?.sendShortcut(k, e.shiftKey);
     };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, []);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [settingsOpen, openModalMode, menu]);
   const focusSearch = useCallback(() => searchRef.current?.focus(), []);
 
   // Bootstrap client (Tauri IPC or Browser / LAN auto-discovery)
@@ -547,6 +593,20 @@ export function App() {
     viewportRef.current?.unhideAll();
   }, []);
 
+  const handleFitSectionToSelection = useCallback(() => {
+    viewportRef.current?.fitSectionToSelection();
+  }, []);
+
+  const handleClearSelection = useCallback(() => {
+    viewportRef.current?.clearSelection();
+  }, []);
+
+  const handleClearHostFocus = useCallback(() => {
+    hostFocusModeRef.current = null;
+    setActiveHighlightId(null);
+    setIsolatedCount(0);
+  }, []);
+
   const handleSceneLoaded = useCallback((id: string, elements: SceneElement[]) => {
     setSceneIndex({ id, elements });
   }, []);
@@ -679,11 +739,6 @@ export function App() {
     }
   };
 
-  const showRevit = () => {
-    setPanelOpen(true);
-    setRightTab("revit");
-  };
-
   if (bootErr) {
     return (
       <div className="boot-screen">
@@ -706,21 +761,52 @@ export function App() {
     ? projects.find((p) => p.id === activeProject.compare_project_id) || null
     : null;
 
-  const tabs: Array<{ id: RightTab; label: string; count?: number; fail?: boolean; live?: boolean }> = [
-    { id: "metrics", label: t("tab.metrics") },
-    { id: "tickets", label: t("tab.tickets"), count: openTicketsCount },
-    { id: "checks", label: t("tab.checks"), count: checksCount, fail: true },
-    { id: "view", label: t("tab.view") },
-    { id: "revit", label: t("tab.revit"), live: revitLive },
+  const tabs: Array<{
+    id: RightTab;
+    label: string;
+    title: string;
+    icon: ReactNode;
+    count?: number;
+    fail?: boolean;
+    live?: boolean;
+  }> = [
+    { id: "metrics", label: t("tab.metrics"), title: t("tab.metrics"), icon: <BarChart3 size={15} /> },
+    {
+      id: "tickets",
+      label: t("tab.tickets"),
+      title: openTicketsCount > 0 ? `${t("tab.tickets")} (${openTicketsCount})` : t("tab.tickets"),
+      icon: <MessageSquare size={15} />,
+      count: openTicketsCount,
+    },
+    {
+      id: "checks",
+      label: t("tab.checks"),
+      title: checksCount > 0 ? `${t("tab.checks")} (${checksCount})` : t("tab.checks"),
+      icon: <ShieldCheck size={15} />,
+      count: checksCount,
+      fail: true,
+    },
+    { id: "view", label: t("tab.view"), title: t("tab.view"), icon: <Palette size={15} /> },
+    {
+      id: "revit",
+      label: t("tab.revit"),
+      title: `${t("tab.revit")} — ${
+        revitLive
+          ? t("revit.running", { sessions: tn("session", revitTargets.length) })
+          : t("revit.notRunning")
+      }`,
+      icon: <Plug size={15} />,
+      live: revitLive,
+    },
   ];
+  const activeTabInfo = tabs.find((tab) => tab.id === rightTab) || tabs[0];
 
   return (
     <div className={`cockpit-root ${dragHover ? "drag-hover" : ""}`} data-drop-hint={t("drop.hint")}>
       {/* Top header: projects on the left, utilities on the right */}
       <header className="topbar" data-tauri-drag-region>
-        <div className="brand" data-tauri-drag-region>
+        <div className="brand" data-tauri-drag-region title={`bimmux Cockpit v${boot.version}`}>
           <span className="brand-mark mono">{"{++}"}</span>
-          <span className="brand-name">bimmux</span>
         </div>
 
         <TabStrip
@@ -793,36 +879,27 @@ export function App() {
         ) : null}
 
         <div className="utilities">
-          <button
-            type="button"
-            className="btn quiet"
-            disabled={!activeProject}
-            onClick={showRevit}
-            title={
-              revitLive
-                ? t("revit.running", { sessions: tn("session", revitTargets.length) })
-                : t("revit.notRunning")
-            }
-          >
-            <span className={`live-dot ${revitLive ? "on" : ""}`} />
-            <span>Revit</span>
-          </button>
-
           {boot.readOnly ? (
-            <span className="ro-label" title={t("readonly.hint")}>
-              {t("readonly.label")}
+            <span
+              className="ro-badge"
+              role="img"
+              aria-label={t("readonly.label")}
+              title={`${t("readonly.label")} — ${t("readonly.hint")}`}
+            >
+              <Lock size={14} />
             </span>
           ) : (
             <div className="anchor" ref={menu === "lan" ? menuRef : undefined}>
               <button
                 type="button"
-                className={`btn quiet ${menu === "lan" ? "active" : ""}`}
+                className={`icon-btn lan-btn ${menu === "lan" ? "active" : ""}`}
                 aria-expanded={menu === "lan"}
+                aria-label={lanInfo.active ? t("lan.buttonOn") : t("lan.button")}
                 onClick={() => toggleMenu("lan")}
-                title={t("lan.hint")}
+                title={lanInfo.active ? t("lan.hintOn") : t("lan.hint")}
               >
-                <Radio size={14} className={lanInfo.active ? "txt-ok" : ""} />
-                <span>{lanInfo.active ? t("lan.buttonOn") : t("lan.button")}</span>
+                <Radio size={15} className={lanInfo.active ? "txt-ok" : ""} />
+                <span className={`live-dot ${lanInfo.active ? "on" : ""}`} />
               </button>
 
               {menu === "lan" ? (
@@ -866,19 +943,6 @@ export function App() {
             </div>
           )}
 
-          <span className="util-sep" />
-
-          <button
-            type="button"
-            className="icon-btn"
-            data-theme-toggle
-            onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-            title={theme === "dark" ? t("theme.toLight") : t("theme.toDark")}
-            aria-label={theme === "dark" ? t("theme.toLight") : t("theme.toDark")}
-          >
-            {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
-          </button>
-
           <button
             type="button"
             className={`icon-btn ${settingsOpen ? "active" : ""}`}
@@ -892,17 +956,18 @@ export function App() {
             <Settings size={15} />
           </button>
 
-          <button
-            type="button"
-            className="icon-btn"
-            disabled={!activeProject}
-            aria-pressed={panelOpen}
-            onClick={() => setPanelOpen((v) => !v)}
-            title={panelOpen ? t("inspector.hide") : t("inspector.show")}
-            aria-label={panelOpen ? t("inspector.hide") : t("inspector.show")}
-          >
-            <PanelRight size={15} />
-          </button>
+          {activeProject ? (
+            <button
+              type="button"
+              className="icon-btn"
+              aria-pressed={panelOpen}
+              onClick={() => setPanelOpen((v) => !v)}
+              title={panelOpen ? t("inspector.hide") : t("inspector.show")}
+              aria-label={panelOpen ? t("inspector.hide") : t("inspector.show")}
+            >
+              <PanelRight size={15} />
+            </button>
+          ) : null}
 
           {boot.isTauri ? (
             <div className="win-controls">
@@ -935,6 +1000,7 @@ export function App() {
             theme={theme}
             initialLook={initialLook}
             multiSelectKey={multiSelectKey}
+            hoverTooltip={hoverTooltip}
             clashReport={activeDetail?.clash || null}
             selectedKeys={selectedKeys}
             isolatedCount={isolatedCount}
@@ -947,7 +1013,9 @@ export function App() {
             onDisplayStateChange={handleDisplayStateChange}
             onHideSelection={handleHideSelection}
             onIsolateSelection={handleIsolateSelection}
-            onClearIsolation={handleClearIsolation}
+            onFitSectionToSelection={handleFitSectionToSelection}
+            onClearSelection={handleClearSelection}
+            onClearHostFocus={handleClearHostFocus}
             onUnhideAll={handleUnhideAll}
             onCreateTicketFromSelection={() => {
               setPanelOpen(true);
@@ -1032,7 +1100,7 @@ export function App() {
                       }}
                       title={activeProject.watching ? t("ctx.watchOn") : t("ctx.watchOff")}
                     >
-                      <Eye size={15} />
+                      <Radar size={15} />
                       <span className={`live-dot ${activeProject.watching ? "on" : ""}`} />
                     </button>
                     <button
@@ -1104,10 +1172,12 @@ export function App() {
                     role="tab"
                     data-tab={tab.id}
                     aria-selected={rightTab === tab.id}
+                    aria-label={tab.title}
+                    title={tab.title}
                     className={`ptab ${rightTab === tab.id ? "active" : ""}`}
                     onClick={() => setRightTab(tab.id)}
                   >
-                    <span>{tab.label}</span>
+                    {tab.icon}
                     {tab.count ? (
                       <span className={`ptab-num num ${tab.fail ? "txt-fail" : ""}`}>{tab.count}</span>
                     ) : null}
@@ -1116,8 +1186,12 @@ export function App() {
                 ))}
               </nav>
 
-              <div className="panel-scroll" key={`${activeProject.id}:${rightTab}`}>
-                {rightTab === "metrics" ? (
+              <div className="panel-tab-title" aria-hidden="true">
+                {activeTabInfo.label}
+              </div>
+
+              <div className="panel-scroll" key={activeProject.id}>
+                <div className="tab-pane" hidden={rightTab !== "metrics"}>
                   <MetricsPanel
                     project={activeProject}
                     metrics={activeDetail?.metrics || null}
@@ -1132,9 +1206,9 @@ export function App() {
                       await loadDetail(activeProject.id);
                     }}
                   />
-                ) : null}
+                </div>
 
-                {rightTab === "tickets" ? (
+                <div className="tab-pane" hidden={rightTab !== "tickets"}>
                   <TicketsPanel
                     issues={activeDetail?.issues || []}
                     selectedKeys={selectedKeys}
@@ -1153,9 +1227,9 @@ export function App() {
                       await loadDetail(activeProject.id);
                     }}
                   />
-                ) : null}
+                </div>
 
-                {rightTab === "checks" ? (
+                <div className="tab-pane" hidden={rightTab !== "checks"}>
                   <ChecksPanel
                     project={activeProject}
                     clashReport={activeDetail?.clash || null}
@@ -1189,31 +1263,22 @@ export function App() {
                       await loadProjects();
                     }}
                   />
-                ) : null}
+                </div>
 
-                {rightTab === "view" ? (
+                <div className="tab-pane" hidden={rightTab !== "view"}>
                   <ViewPanel
                     display={displayState}
-                    selectedCount={selectedKeys.length}
                     onColorMode={(mode) => viewportRef.current?.setColorMode(mode)}
                     onLensRule={(rule, paramKey) => viewportRef.current?.setLensRule(rule, paramKey)}
                     onLensFocus={(key) => viewportRef.current?.setLensFocus(key)}
                     onSun={(sun) => viewportRef.current?.setSun(sun)}
-                    onProjection={(ortho) => viewportRef.current?.setProjection(ortho)}
-                    onPreset={(preset) => viewportRef.current?.setPreset(preset)}
-                    onPlan2d={(enabled) => viewportRef.current?.setPlan2d(enabled)}
                     onEdges={(enabled) => viewportRef.current?.setEdges(enabled)}
                     onXRay={(enabled) => viewportRef.current?.setXRay(enabled)}
                     onConnectors={(enabled) => viewportRef.current?.setConnectors(enabled)}
-                    onSectionBox={(opts) => viewportRef.current?.setSectionBox(opts)}
-                    onMeasureMode={(enabled) => viewportRef.current?.setMeasureMode(enabled)}
-                    onClearMeasurements={() => viewportRef.current?.clearMeasurements()}
-                    onUnhideAll={handleUnhideAll}
-                    onExportPng={() => viewportRef.current?.exportPng()}
                   />
-                ) : null}
+                </div>
 
-                {rightTab === "revit" ? (
+                <div className="tab-pane" hidden={rightTab !== "revit"}>
                   <RevitSyncPanel
                     project={activeProject}
                     targets={revitTargets}
@@ -1236,7 +1301,7 @@ export function App() {
                     }
                     onCapture={(pid, doc) => client.revitCaptureBlobUrl(pid, doc)}
                   />
-                ) : null}
+                </div>
               </div>
             </aside>
           </>
@@ -1244,9 +1309,71 @@ export function App() {
       </main>
 
       <footer className="statusbar">
-        <span className={`sb-msg level-${latestActivity?.level || "info"}`}>
-          {latestActivity ? cleanPath(activityText(latestActivity.message)) : t("status.ready")}
-        </span>
+        <div className="anchor sb-anchor" ref={menu === "activity" ? menuRef : undefined}>
+          <button
+            type="button"
+            className={`sb-msg sb-btn level-${latestActivity?.level || "info"} ${menu === "activity" ? "active" : ""}`}
+            aria-expanded={menu === "activity"}
+            aria-haspopup="dialog"
+            title={t("activity.openHint")}
+            onClick={() => toggleMenu("activity")}
+          >
+            {latestActivity ? cleanPath(activityText(latestActivity.message)) : t("status.ready")}
+          </button>
+
+          {menu === "activity" ? (
+            <div className="popover activity-pop left up" role="dialog" aria-label={t("activity.title")}>
+              <div className="activity-head">
+                <h2>{t("activity.title")}</h2>
+                <button
+                  type="button"
+                  className="icon-btn sm"
+                  disabled={activities.length === 0}
+                  title={t("activity.copy")}
+                  aria-label={t("activity.copy")}
+                  onClick={async () => {
+                    const text = [...activities]
+                      .reverse()
+                      .map(
+                        (a) =>
+                          `[${formatActivityTime(a.ts_ms)}] [${a.level || "info"}] ${cleanPath(
+                            activityText(a.message)
+                          )}`
+                      )
+                      .join("\n");
+                    try {
+                      await navigator.clipboard.writeText(text);
+                      setActivityCopied(true);
+                      window.setTimeout(() => setActivityCopied(false), 1500);
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                >
+                  {activityCopied ? <Check size={13} /> : <Copy size={13} />}
+                </button>
+              </div>
+              {activities.length === 0 ? (
+                <p className="muted activity-empty">{t("activity.empty")}</p>
+              ) : (
+                <div className="activity-list">
+                  {[...activities].reverse().map((entry, idx) => (
+                    <div
+                      key={`${entry.ts_ms}-${idx}`}
+                      className={`activity-row level-${entry.level || "info"}`}
+                    >
+                      <span className="activity-dot" aria-hidden="true" />
+                      <span className="activity-time mono num">{formatActivityTime(entry.ts_ms)}</span>
+                      <span className="activity-text">
+                        {cleanPath(activityText(entry.message))}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : null}
+        </div>
         <div className="sb-right">
           {engine ? (
             <span className="hud-engine-pill">{ENGINE_LABEL[engine] || engine}</span>
@@ -1258,10 +1385,14 @@ export function App() {
 
       {settingsOpen ? (
         <SettingsModal
+          theme={theme}
+          onThemeChange={setTheme}
           autoWatch={autoWatch}
           onAutoWatchChange={setAutoWatch}
           multiSelectKey={multiSelectKey}
           onMultiSelectKeyChange={setMultiSelectKey}
+          hoverTooltip={hoverTooltip}
+          onHoverTooltipChange={setHoverTooltip}
           readOnly={boot.readOnly}
           onClose={() => setSettingsOpen(false)}
         />
@@ -1327,4 +1458,14 @@ function basename(p: string): string {
   const clean = p.replace(/[\\/]+$/, "");
   const parts = clean.split(/[\\/]/);
   return parts[parts.length - 1] || clean;
+}
+
+function formatActivityTime(tsMs: number): string {
+  try {
+    const d = new Date(tsMs);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  } catch {
+    return "--:--:--";
+  }
 }

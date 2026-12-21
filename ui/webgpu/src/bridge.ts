@@ -292,6 +292,7 @@ export class BimmuxWebGPUViewer {
   private dragMode: 'none' | 'orbit' | 'pan' = 'none';
   private pointerStart: { x: number; y: number } | null = null;
   private lastPointer: { x: number; y: number } | null = null;
+  private hoverPickInFlight = false;
   private loadedMeshCount = 0;
 
   /** The parsed scene in its own colours; monochrome uploads a recoloured shallow copy of it. */
@@ -455,6 +456,35 @@ export class BimmuxWebGPUViewer {
       },
       { passive: false }
     );
+  }
+
+  /** Throttled single-shot hover pick for viewport tooltip (returns null while dragging/interacting). */
+  async pickSyncKeyAt(clientX: number, clientY: number): Promise<string | null> {
+    if (
+      !this.initialized ||
+      !this.renderer.isReady() ||
+      this.dragMode !== 'none' ||
+      this.isInteracting ||
+      this.hoverPickInFlight
+    ) {
+      return null;
+    }
+    const rect = this.canvas.getBoundingClientRect();
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    if (x < 0 || y < 0 || x > rect.width || y > rect.height) return null;
+    this.hoverPickInFlight = true;
+    try {
+      const hit = await this.renderer.pick(x, y, {
+        hiddenIds: this.hiddenIds.size > 0 ? this.hiddenIds : undefined,
+        isolatedIds: this.isolatedIds,
+      });
+      return hit && hit.expressId ? (this.idToSyncKey.get(hit.expressId) ?? null) : null;
+    } catch {
+      return null;
+    } finally {
+      this.hoverPickInFlight = false;
+    }
   }
 
   pickPointSnap(clientX: number, clientY: number): SnapHitZup | null {

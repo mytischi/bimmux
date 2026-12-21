@@ -372,7 +372,7 @@
   .cam-micro {
     display: inline-flex;
     align-items: center;
-    gap: 10px;
+    gap: 4px;
     padding: 2px 0;
   }
   .micro-btn {
@@ -380,17 +380,23 @@
     border: none;
     background: transparent;
     color: var(--fg-3);
-    font-family: var(--font-mono);
-    font-size: 10px;
-    font-weight: 500;
-    letter-spacing: 0.04em;
-    padding: 2px 3px;
-    border-radius: 3px;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border-radius: 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     cursor: pointer;
-    transition: color 0.12s ease;
+    transition: color 0.12s ease, background 0.12s ease;
   }
-  .micro-btn:hover { color: var(--fg-1); }
-  .micro-btn.active { color: var(--fg-1); }
+  .micro-btn:hover { color: var(--fg-1); background: var(--bg-hover); }
+  .micro-btn.active,
+  .micro-btn.is-ortho { color: var(--fg-1); background: var(--bg-active); }
+  .micro-btn svg { width: 14px; height: 14px; flex-shrink: 0; }
+  #btn-proj .icon-ortho { display: none; }
+  #btn-proj.is-ortho .icon-persp { display: none; }
+  #btn-proj.is-ortho .icon-ortho { display: block; }
 
   /* Floating left-side toggle for Model Tree */
   .tree-toggle-btn {
@@ -398,22 +404,19 @@
     top: 58px;
     left: 14px;
     z-index: 21;
+    width: 32px;
     height: 32px;
-    padding: 0 10px;
+    padding: 0;
     border-radius: var(--r-md);
     display: inline-flex;
     align-items: center;
-    gap: 7px;
+    justify-content: center;
     color: var(--fg-2);
-    font-family: var(--font-sans);
-    font-size: 12px;
-    font-weight: 500;
     cursor: pointer;
-    white-space: nowrap;
     transition: opacity 0.16s ease, transform 0.16s ease, color 0.12s ease, background 0.12s ease;
   }
   .tree-toggle-btn:hover { color: var(--fg-1); background: var(--bg-hover); }
-  .tree-toggle-btn svg { width: 14px; height: 14px; flex-shrink: 0; }
+  .tree-toggle-btn svg { width: 15px; height: 15px; flex-shrink: 0; }
   body.embedded .tree-toggle-btn { top: 12px; left: 12px; }
   .tree-toggle-btn.is-hidden {
     opacity: 0;
@@ -1185,53 +1188,6 @@
   .icon-btn-sm:hover { color: var(--fg-1); background: var(--bg-hover); }
   .icon-btn-sm.active { color: var(--fg-1); background: var(--bg-active); }
   .icon-btn-sm svg { width: 14px; height: 14px; }
-
-  .insp-vis-bar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 5px;
-    padding: 7px 10px;
-    border-bottom: 1px solid var(--border);
-    flex-shrink: 0;
-  }
-  .insp-vis-btn {
-    appearance: none;
-    flex: 1 1 auto;
-    min-width: 0;
-    height: 26px;
-    padding: 0 8px;
-    border-radius: var(--r-sm);
-    border: 1px solid var(--border);
-    background: var(--bg-inset);
-    color: var(--fg-2);
-    font-family: var(--font-sans);
-    font-size: 11.5px;
-    font-weight: 500;
-    white-space: nowrap;
-    cursor: pointer;
-    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
-  }
-  .insp-vis-btn:hover:not(:disabled) {
-    background: var(--bg-hover);
-    border-color: var(--border-strong);
-    color: var(--fg-1);
-  }
-  .insp-vis-btn.active {
-    background: var(--fg-1);
-    border-color: var(--fg-1);
-    color: var(--bg-canvas);
-  }
-  .insp-vis-btn.active:hover:not(:disabled) {
-    opacity: 0.9;
-    background: var(--fg-1);
-    border-color: var(--fg-1);
-    color: var(--bg-canvas);
-  }
-  .insp-vis-btn:disabled {
-    opacity: 0.42;
-    cursor: default;
-  }
 
   .insp-body {
     flex: 1 1 auto;
@@ -2023,15 +1979,60 @@
     border: none;
     background: transparent;
     color: var(--fg-3);
-    font-family: var(--font-sans);
-    font-size: 12px;
+    width: 26px;
     height: 26px;
-    padding: 0 8px;
+    padding: 0;
     border-radius: 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     cursor: pointer;
-    white-space: nowrap;
+    flex-shrink: 0;
+    transition: color 0.12s ease, background 0.12s ease;
   }
   .measure-pill button:hover, .section-pill button:hover { color: var(--fg-1); background: var(--bg-hover); }
+  .measure-pill button svg, .section-pill button svg { width: 14px; height: 14px; }
+
+  /* Lightweight 3D hover tooltip */
+  .hover-tip {
+    position: fixed;
+    z-index: 50;
+    pointer-events: none;
+    display: none;
+    flex-direction: column;
+    gap: 1px;
+    max-width: 260px;
+    padding: 6px 9px;
+    border-radius: var(--r-sm);
+    font-size: 11.5px;
+    line-height: 1.35;
+    color: var(--fg-1);
+  }
+  .hover-tip.visible { display: flex; }
+  .hover-tip-name {
+    font-weight: 500;
+    color: var(--fg-1);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .hover-tip-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--fg-3);
+    font-size: 10.5px;
+    overflow: hidden;
+  }
+  .hover-tip-meta span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .hover-tip-sep {
+    color: var(--fg-4);
+    flex-shrink: 0;
+  }
   .hud-hidden-badge {
     display: none;
     pointer-events: auto;
@@ -2074,6 +2075,7 @@ body.bimmux-hide-ui #measure-pill,
 body.bimmux-hide-ui #vp-readout,
 body.bimmux-hide-ui #bottom-dock,
 body.bimmux-hide-ui #cmd-overlay,
+body.bimmux-hide-ui #hover-tip,
 body.bimmux-hide-ui #toast {
   display: none !important;
 }
@@ -2090,14 +2092,36 @@ body.bimmux-hide-ui #toast {
 <div class="tool-pills" id="tool-pills">
   <div class="section-pill glass-panel" id="section-pill">
     <span id="sec-pill-label">Section box</span>
-    <button type="button" id="btn-sec-bx" title="Fit the box around the selected element">Fit to selection</button>
-    <button type="button" id="btn-sec-reset" title="Reset the box to the whole model">Reset</button>
-    <button type="button" id="btn-sec-off" title="Turn the section box off (S)">Off</button>
+    <button type="button" id="btn-sec-bx" title="Fit section box to selection" aria-label="Fit section box to selection">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4" />
+        <rect x="9" y="9" width="6" height="6" rx="1" />
+      </svg>
+    </button>
+    <button type="button" id="btn-sec-reset" title="Reset section box to whole model" aria-label="Reset section box">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+        <path d="M3 3v5h5" />
+      </svg>
+    </button>
+    <button type="button" id="btn-sec-off" title="Turn section box off (S / Esc)" aria-label="Turn section box off">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M18 6L6 18M6 6l12 12" />
+      </svg>
+    </button>
   </div>
   <div class="measure-pill glass-panel" id="measure-pill">
     <span id="measure-status">Pick the first point</span>
-    <button type="button" id="btn-measure-clear">Clear</button>
-    <button type="button" id="btn-measure-done" title="Esc">Done</button>
+    <button type="button" id="btn-measure-clear" title="Clear measurements" aria-label="Clear measurements">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6" />
+      </svg>
+    </button>
+    <button type="button" id="btn-measure-done" title="Done measuring (Esc)" aria-label="Done measuring">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M20 6L9 17l-5-5" />
+      </svg>
+    </button>
   </div>
 </div>
 <div class="ctx-menu glass-panel" id="ctx-menu" role="menu"></div>
@@ -2108,8 +2132,21 @@ body.bimmux-hide-ui #toast {
     <div class="vc-cube" id="vc-cube"></div>
   </div>
   <div class="cam-micro">
-    <button type="button" class="micro-btn" id="btn-proj" title="Switch perspective / orthographic (O)">Persp</button>
-    <button type="button" class="micro-btn" data-cam="fit" title="Fit visible geometry (F)">Fit</button>
+    <button type="button" class="micro-btn" id="btn-proj" aria-pressed="false" title="Perspective — switch to orthographic (O)" aria-label="Switch perspective / orthographic">
+      <svg class="icon-persp" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M5 19L8 6h8l3 13H5z" />
+        <path d="M9.5 6l-1.5 13M14.5 6l1.5 13" />
+      </svg>
+      <svg class="icon-ortho" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z" />
+        <path d="M4 7.5l8 4.5 8-4.5M12 12v9" />
+      </svg>
+    </button>
+    <button type="button" class="micro-btn" data-cam="fit" title="Fit visible geometry (F)" aria-label="Fit visible geometry">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4" />
+      </svg>
+    </button>
   </div>
 </div>
 
@@ -2119,7 +2156,6 @@ body.bimmux-hide-ui #toast {
     <rect x="3" y="4" width="18" height="16" rx="2" />
     <path d="M9 4v16" />
   </svg>
-  <span>Model tree</span>
 </button>
 
 <!-- Left drawer: model explorer -->
@@ -2130,9 +2166,6 @@ body.bimmux-hide-ui #toast {
       <button type="button" class="xp-mode" id="btn-tree-mode" aria-haspopup="menu" aria-expanded="false" title="Change grouping"></button>
       <span class="xp-total" id="tree-total"></span>
       <button type="button" class="icon-btn-sm" id="btn-tree-expand"></button>
-      <button type="button" class="icon-btn-sm" id="btn-show-all" title="Show all elements" aria-label="Show all elements">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z" /><circle cx="12" cy="12" r="2.8" /></svg>
-      </button>
       <button type="button" class="icon-btn-sm" id="btn-close-sidebar" title="Hide model tree (T)" aria-label="Hide model tree">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /><path d="M15 10l-2 2 2 2" /></svg>
       </button>
@@ -2158,13 +2191,13 @@ body.bimmux-hide-ui #toast {
       <span class="insp-title-text" id="insp-title">—</span>
     </button>
     <div class="insp-actions">
-      <button type="button" class="icon-btn-sm" id="insp-focus" title="Focus selection (F)">
+      <button type="button" class="icon-btn-sm" id="insp-focus" title="Focus selection (F)" aria-label="Focus selection">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="12" cy="12" r="3" />
           <path d="M12 2v3M12 19v3M2 12h3M19 12h3" />
         </svg>
       </button>
-      <button type="button" class="icon-btn-sm" id="insp-hide" title="Hide selected (H)">
+      <button type="button" class="icon-btn-sm" id="insp-hide" title="Hide selected (H)" aria-label="Hide selected">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
           <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
           <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
@@ -2172,23 +2205,18 @@ body.bimmux-hide-ui #toast {
           <path d="M1 1l22 22" />
         </svg>
       </button>
-      <button type="button" class="icon-btn-sm" id="insp-isolate" title="Isolate selected (I)">
+      <button type="button" class="icon-btn-sm" id="insp-isolate" title="Isolate selected (I)" aria-label="Isolate selected">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
           <path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4" />
           <rect x="9" y="9" width="6" height="6" rx="1" />
         </svg>
       </button>
-      <button type="button" class="icon-btn-sm" id="insp-close" title="Close (Esc)">
+      <button type="button" class="icon-btn-sm" id="insp-close" title="Close (Esc)" aria-label="Close inspector">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
           <path d="M18 6L6 18M6 6l12 12" />
         </svg>
       </button>
     </div>
-  </div>
-  <div class="insp-vis-bar" id="insp-vis-bar" role="toolbar" aria-label="Selection visibility actions">
-    <button type="button" class="insp-vis-btn" id="insp-btn-hide" title="Hide selected elements (H)">Hide</button>
-    <button type="button" class="insp-vis-btn" id="insp-btn-isolate" title="Isolate selected elements (I)">Isolate</button>
-    <button type="button" class="insp-vis-btn" id="insp-btn-unhide-all" title="Unhide all hidden or isolated elements (Shift+H)">Unhide all</button>
   </div>
   <div class="insp-body" id="insp-body"></div>
 </aside>
@@ -2220,12 +2248,6 @@ body.bimmux-hide-ui #toast {
   <span class="v-sep" aria-hidden="true"></span>
 
   <div class="dock-tools">
-    <button type="button" class="dock-btn" id="btn-isolate" data-tip="Isolate selection" data-key="I" aria-label="Isolate Selection">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4" />
-        <rect x="9" y="9" width="6" height="6" rx="1" />
-      </svg>
-    </button>
     <button type="button" class="dock-btn" id="btn-png" data-tip="Save image" data-key="P" aria-label="Export PNG Screenshot">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
         <path d="M4 8a2 2 0 0 1 2-2h2l1.5-2h5L16 6h2a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8z" />
@@ -2233,10 +2255,6 @@ body.bimmux-hide-ui #toast {
       </svg>
     </button>
   </div>
-
-  <span class="v-sep" aria-hidden="true"></span>
-
-  <button type="button" class="cmd-btn" id="btn-cmd-palette" title="Command palette">Ctrl K</button>
 </nav>
 
 <!-- ⌘K Command Palette -->
@@ -2253,6 +2271,9 @@ body.bimmux-hide-ui #toast {
     <div class="cmd-list" id="cmd-list"></div>
   </div>
 </div>
+
+<!-- Hover Tooltip -->
+<div class="hover-tip glass-panel" id="hover-tip" role="tooltip" aria-hidden="true"></div>
 
 <!-- Toast -->
 <div class="toast glass-panel" id="toast" role="status" aria-live="polite"></div>
@@ -2355,6 +2376,7 @@ const STATE = {
   selectedKey: null,
   selectedKeys: new Set(),
   multiSelectKey: "ctrl",
+  hoverTooltip: true,
   selectedClashId: null,
   selectedClashPair: null,
   search: "",
@@ -2759,7 +2781,7 @@ function isElementVisible(el) {
   if (STATE.showPlan2d && (el.kind === "roof" || el.kind === "ceiling")) {
     return false;
   }
-  return matchesSearch(el);
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -3518,6 +3540,24 @@ class ThreeWebGLViewer {
       out.push({ x: (nx * 0.5 + 0.5) * rect.width, y: (-ny * 0.5 + 0.5) * rect.height });
     }
     return out;
+  }
+
+  pickSyncKeyAt(clientX, clientY) {
+    if (this.pointerDown) return null;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    if (x < 0 || y < 0 || x > rect.width || y > rect.height) return null;
+    const ndc = new this.THREE.Vector2((x / rect.width) * 2 - 1, -(y / rect.height) * 2 + 1);
+    this.raycaster.setFromCamera(ndc, this.camera);
+    const activePickables = this.pickables.filter((m) => m.visible && m.parent && m.parent.visible);
+    const hits = this.raycaster.intersectObjects(activePickables, false);
+    for (const hit of hits) {
+      if (!isInsideSectionBox(hit.point.x, hit.point.y, hit.point.z)) continue;
+      const sk = hit.object.userData && hit.object.userData.sync_key;
+      if (sk) return sk;
+    }
+    return null;
   }
 
   _pickAt(clientX, clientY, mods = null) {
@@ -4352,6 +4392,15 @@ class OfflineCanvas3DRenderer {
     return null;
   }
 
+  pickSyncKeyAt(clientX, clientY) {
+    if (this.drag) return null;
+    const rect = this.canvas.getBoundingClientRect();
+    const px = clientX - rect.left;
+    const py = clientY - rect.top;
+    if (px < 0 || py < 0 || px > rect.width || py > rect.height) return null;
+    return this._hitSyncKeyAt(px, py);
+  }
+
   _pickAt(px, py, mods = null) {
     for (let i = this.screenBeacons.length - 1; i >= 0; i--) {
       const b = this.screenBeacons[i];
@@ -4916,7 +4965,7 @@ function emitDrawerState() {
   const openWidth = dr ? Math.ceil(dr.right) : DRAWER_FOOTPRINT_PX;
   const collapsedWidth = btn && btn.offsetWidth > 0
     ? Math.ceil(btn.offsetWidth + (IS_EMBEDDED ? 12 : 14))
-    : 118;
+    : (IS_EMBEDDED ? 44 : 46);
 
   let pillsBottom = 0;
   let pillsLeft = 0;
@@ -5951,10 +6000,13 @@ function closeContextMenu() {
   if (menu && menu.classList.contains("open")) {
     menu.classList.remove("open");
     refreshAllOverlays();
+    return true;
   }
+  return false;
 }
 
 function openContextMenu(syncKey, clientX, clientY, pointZup) {
+  hideHoverTooltip();
   const menu = document.getElementById("ctx-menu");
   if (!menu) return;
   const el = syncKey ? STATE.elMap.get(syncKey) : null;
@@ -6127,6 +6179,7 @@ function updateMeasurePill() {
 
 function toggleMeasureMode(force = null) {
   STATE.measureMode = force === null ? !STATE.measureMode : Boolean(force);
+  if (STATE.measureMode) hideHoverTooltip();
   if (!STATE.measureMode) {
     STATE.measureStart = null;
     STATE.measureHover = null;
@@ -7467,6 +7520,7 @@ function executeCommandItem(idx) {
 }
 
 function openCommandPalette() {
+  hideHoverTooltip();
   STATE.cmdOpen = true;
   STATE.cmdIndex = 0;
   const overlay = document.getElementById("cmd-overlay");
@@ -7490,7 +7544,14 @@ function toggleProjection(force = null) {
   const next = force === null ? !STATE.isOrtho : Boolean(force);
   if (next === STATE.isOrtho) return;
   STATE.isOrtho = next;
-  document.getElementById("btn-proj").textContent = next ? "Ortho" : "Persp";
+  const projBtn = document.getElementById("btn-proj");
+  if (projBtn) {
+    projBtn.classList.toggle("is-ortho", next);
+    projBtn.setAttribute("aria-pressed", next ? "true" : "false");
+    projBtn.title = next
+      ? "Orthographic — switch to perspective (O)"
+      : "Perspective — switch to orthographic (O)";
+  }
   if (VIEWER) VIEWER.setProjection(next);
   emitDisplayState();
 }
@@ -7539,6 +7600,7 @@ async function loadScene(payload, {
   viewState = null,
 } = {}) {
   if (!payload || !Array.isArray(payload.elements)) return;
+  hideHoverTooltip();
   const seq = ++loadSeq;
   // A different model (or tab), as opposed to a live update of the one on screen
   const isFresh = resetIsolation || !preserveCamera;
@@ -7638,20 +7700,162 @@ async function loadScene(payload, {
 }
 
 // ---------------------------------------------------------------------------
+// 3D Viewport Hover Tooltip (ifc-lite inspired, idle ~180 ms, zero drag cost)
+// ---------------------------------------------------------------------------
+
+let hoverTipTimer = null;
+let hoverTipSeq = 0;
+
+function hideHoverTooltip() {
+  hoverTipSeq++;
+  if (hoverTipTimer !== null) {
+    clearTimeout(hoverTipTimer);
+    hoverTipTimer = null;
+  }
+  const tip = document.getElementById("hover-tip");
+  if (tip && tip.classList.contains("visible")) {
+    tip.classList.remove("visible");
+    tip.setAttribute("aria-hidden", "true");
+  }
+}
+
+function isHoverTooltipSuppressed() {
+  if (!STATE.hoverTooltip || HIDE_UI || document.body.classList.contains("bimmux-hide-ui")) return true;
+  if (STATE.measureMode || STATE.cmdOpen || STATE.clip.activeDrag) return true;
+  const ctx = document.getElementById("ctx-menu");
+  if (ctx && ctx.classList.contains("open")) return true;
+  return false;
+}
+
+function showHoverTooltipAt(el, clientX, clientY) {
+  const tip = document.getElementById("hover-tip");
+  if (!tip || !el) return;
+  const title = elementLabel(el);
+  const subtitle = el.type_name || kindLabel(el.kind);
+  const metaParts = [];
+  if (subtitle) metaParts.push(`<span>${escapeHtml(subtitle)}</span>`);
+  if (el.level) metaParts.push(`<span>${escapeHtml(el.level)}</span>`);
+  tip.innerHTML =
+    `<div class="hover-tip-name">${escapeHtml(title)}</div>` +
+    (metaParts.length > 0
+      ? `<div class="hover-tip-meta">${metaParts.join('<span class="hover-tip-sep" aria-hidden="true">·</span>')}</div>`
+      : "");
+  tip.classList.add("visible");
+  tip.setAttribute("aria-hidden", "false");
+  const w = tip.offsetWidth || 180;
+  const h = tip.offsetHeight || 42;
+  const pad = 14;
+  let left = clientX + pad;
+  let top = clientY + pad;
+  if (left + w > window.innerWidth - 8) left = Math.max(8, clientX - w - pad);
+  if (top + h > window.innerHeight - 8) top = Math.max(8, clientY - h - pad);
+  tip.style.left = `${Math.round(left)}px`;
+  tip.style.top = `${Math.round(top)}px`;
+}
+
+function initHoverTooltip() {
+  const stage = document.getElementById("stage-mount");
+  if (!stage) return;
+
+  stage.addEventListener("pointermove", (e) => {
+    hideHoverTooltip();
+    if (e.buttons !== 0 || isHoverTooltipSuppressed()) return;
+    if (!VIEWER || typeof VIEWER.pickSyncKeyAt !== "function") return;
+    const x = e.clientX;
+    const y = e.clientY;
+    const seq = ++hoverTipSeq;
+    hoverTipTimer = setTimeout(async () => {
+      hoverTipTimer = null;
+      if (seq !== hoverTipSeq || isHoverTooltipSuppressed()) return;
+      if (!VIEWER || typeof VIEWER.pickSyncKeyAt !== "function") return;
+      try {
+        const sk = await VIEWER.pickSyncKeyAt(x, y);
+        if (seq !== hoverTipSeq || isHoverTooltipSuppressed() || !sk) return;
+        const el = STATE.elMap.get(sk);
+        if (el) showHoverTooltipAt(el, x, y);
+      } catch {
+        // ignore transient hover pick errors
+      }
+    }, 180);
+  });
+
+  stage.addEventListener("pointerdown", hideHoverTooltip, { capture: true });
+  stage.addEventListener("pointerleave", hideHoverTooltip);
+  stage.addEventListener("wheel", hideHoverTooltip, { passive: true, capture: true });
+  window.addEventListener("blur", hideHoverTooltip);
+}
+
+// ---------------------------------------------------------------------------
 // Wire All Controls & Keyboard Shortcuts
 // ---------------------------------------------------------------------------
 
-function wireControls() {
-  document.getElementById("btn-toggle-sidebar").addEventListener("click", () => setSidebarOpen(!STATE.sidebarOpen));
-  document.getElementById("btn-close-sidebar").addEventListener("click", () => setSidebarOpen(false));
+function dispatchViewportShortcut(k, shiftKey = false) {
+  hideHoverTooltip();
+  if (k === "Escape" || k === "escape") {
+    if (closeContextMenu()) return;
+    if (closeTreeModeMenu()) return;
+    if (STATE.cmdOpen) { closeCommandPalette(); return; }
+    if (STATE.measureMode) { toggleMeasureMode(false); return; }
+    const hadHostHighlight = Boolean(
+      (STATE.hostHighlightKeys && STATE.hostHighlightKeys.size > 0) ||
+      (STATE.hostColorOverrides && STATE.hostColorOverrides.size > 0)
+    );
+    if (STATE.isolated || hadHostHighlight) {
+      STATE.isolated = false;
+      STATE.isolatedKeys = null;
+      STATE.hostHighlightKeys = null;
+      STATE.hostHighlightColor = null;
+      STATE.hostGhostRest = false;
+      STATE.hostColorOverrides = null;
+      afterVisibilityChange({ refreshStyles: true });
+      if (hadHostHighlight) {
+        postHostEvent({ type: "bimmux:clearHostFocus" });
+      }
+      return;
+    }
+    if (STATE.clip.enabled) { toggleSectionBox(false); return; }
+    if (STATE.selectedClashId || STATE.selectedKeys.size > 0 || STATE.selectedKey) {
+      clearClashSelection(false);
+      selectElement(null);
+    }
+    return;
+  }
 
-  document.getElementById("btn-section-box").addEventListener("click", () => toggleSectionBox());
-  document.getElementById("btn-sec-bx").addEventListener("click", () => cutSectionBoxToSelection());
-  document.getElementById("btn-sec-reset").addEventListener("click", () => resetSectionBox());
-  document.getElementById("btn-sec-off").addEventListener("click", () => toggleSectionBox(false));
-  document.getElementById("btn-measure").addEventListener("click", () => toggleMeasureMode());
-  document.getElementById("btn-measure-clear").addEventListener("click", () => clearMeasurements());
-  document.getElementById("btn-measure-done").addEventListener("click", () => toggleMeasureMode(false));
+  if (k === "1") setColorMode("kind");
+  else if (k === "3") setColorMode("diff");
+  else if (k === "4") setColorMode("lens");
+  else if (k === "b") setMonochrome(!STATE.monochrome);
+  else if (k === "m") toggleMeasureMode();
+  else if (k === "h" && shiftKey) unhideAllElements();
+  else if (k === "h" && STATE.selectedKeys.size > 0) hideSelectedElements();
+  else if (k === "t") setSidebarOpen(!STATE.sidebarOpen);
+  else if (k === "s") toggleSectionBox();
+  else if (k === "x") toggleXRay();
+  else if (k === "g") togglePlan2dMode();
+  else if (k === "k") toggleConnectorsOverlay();
+  else if (k === "e") toggleEdges();
+  else if (k === "i") toggleIsolate();
+  else if (k === "o") toggleProjection();
+  else if (k === "f") {
+    const sel = getValidSelectedKeys();
+    if (sel.length > 0) focusElementsByKeys(sel);
+    else if (VIEWER) VIEWER.setPreset("fit");
+  }
+  else if (k === "p") exportPng();
+}
+
+function wireControls() {
+  initHoverTooltip();
+  document.getElementById("btn-toggle-sidebar")?.addEventListener("click", () => setSidebarOpen(!STATE.sidebarOpen));
+  document.getElementById("btn-close-sidebar")?.addEventListener("click", () => setSidebarOpen(false));
+
+  document.getElementById("btn-section-box")?.addEventListener("click", () => toggleSectionBox());
+  document.getElementById("btn-sec-bx")?.addEventListener("click", () => cutSectionBoxToSelection());
+  document.getElementById("btn-sec-reset")?.addEventListener("click", () => resetSectionBox());
+  document.getElementById("btn-sec-off")?.addEventListener("click", () => toggleSectionBox(false));
+  document.getElementById("btn-measure")?.addEventListener("click", () => toggleMeasureMode());
+  document.getElementById("btn-measure-clear")?.addEventListener("click", () => clearMeasurements());
+  document.getElementById("btn-measure-done")?.addEventListener("click", () => toggleMeasureMode(false));
 
   initTreeEvents();
 
@@ -7671,13 +7875,13 @@ function wireControls() {
     btn.addEventListener("click", () => VIEWER && VIEWER.setPreset(btn.dataset.cam));
   });
 
-  document.getElementById("btn-proj").addEventListener("click", () => toggleProjection());
-  document.getElementById("btn-plan-2d").addEventListener("click", () => togglePlan2dMode());
-  document.getElementById("btn-isolate").addEventListener("click", () => toggleIsolate());
-  document.getElementById("btn-png").addEventListener("click", () => exportPng());
-  document.getElementById("btn-cmd-palette").addEventListener("click", () => openCommandPalette());
+  document.getElementById("btn-proj")?.addEventListener("click", () => toggleProjection());
+  document.getElementById("btn-plan-2d")?.addEventListener("click", () => togglePlan2dMode());
+  document.getElementById("btn-isolate")?.addEventListener("click", () => toggleIsolate());
+  document.getElementById("btn-png")?.addEventListener("click", () => exportPng());
+  document.getElementById("btn-cmd-palette")?.addEventListener("click", () => openCommandPalette());
 
-  // Search box
+  // Search box (filters tree rows only; does not cull 3D visibility)
   const searchBox = document.getElementById("search-box");
   const clearBtn = document.getElementById("btn-search-clear");
   const applySearch = () => {
@@ -7685,8 +7889,6 @@ function wireControls() {
     clearBtn.classList.toggle("visible", searchBox.value.length > 0);
     document.getElementById("model-tree-wrap").scrollTop = 0;
     renderHierarchyTree();
-    if (VIEWER) VIEWER.refreshVisibility();
-    renderPlanAndConnectorsOverlay();
   };
   searchBox.addEventListener("input", applySearch);
   searchBox.addEventListener("keydown", (e) => {
@@ -7710,7 +7912,7 @@ function wireControls() {
     searchBox.focus();
   });
 
-  document.getElementById("btn-show-all").addEventListener("click", () => {
+  document.getElementById("btn-show-all")?.addEventListener("click", () => {
     unhideAllElements();
   });
 
@@ -7718,7 +7920,7 @@ function wireControls() {
   initSectionGizmoEvents();
 
   // Inspector controls
-  document.getElementById("insp-title-btn").addEventListener("click", () => {
+  document.getElementById("insp-title-btn")?.addEventListener("click", () => {
     const keys = getValidSelectedKeys();
     if (keys.length > 1) {
       copyText(keys.join("\n"), `Copied ${keys.length} sync_keys`);
@@ -7726,16 +7928,16 @@ function wireControls() {
       copyText(STATE.selectedKey, `Copied ${STATE.selectedKey}`);
     }
   });
-  document.getElementById("insp-close").addEventListener("click", () => {
+  document.getElementById("insp-close")?.addEventListener("click", () => {
     clearClashSelection(false);
     selectElement(null);
   });
-  document.getElementById("insp-hide").addEventListener("click", () => hideSelectedElements());
-  document.getElementById("insp-isolate").addEventListener("click", () => toggleIsolate());
-  document.getElementById("insp-btn-hide").addEventListener("click", () => hideSelectedElements());
-  document.getElementById("insp-btn-isolate").addEventListener("click", () => toggleIsolate());
-  document.getElementById("insp-btn-unhide-all").addEventListener("click", () => unhideAllElements());
-  document.getElementById("insp-focus").addEventListener("click", () => {
+  document.getElementById("insp-hide")?.addEventListener("click", () => hideSelectedElements());
+  document.getElementById("insp-isolate")?.addEventListener("click", () => toggleIsolate());
+  document.getElementById("insp-btn-hide")?.addEventListener("click", () => hideSelectedElements());
+  document.getElementById("insp-btn-isolate")?.addEventListener("click", () => toggleIsolate());
+  document.getElementById("insp-btn-unhide-all")?.addEventListener("click", () => unhideAllElements());
+  document.getElementById("insp-focus")?.addEventListener("click", () => {
     focusElementsByKeys(getValidSelectedKeys());
   });
 
@@ -7782,6 +7984,7 @@ function wireControls() {
     let k = typed;
     if (!/^[a-z0-9/]$/.test(typed)) {
       if (/^Key[A-Z]$/.test(e.code)) k = e.code.slice(3).toLowerCase();
+      else if (/^Digit[0-9]$/.test(e.code)) k = e.code.slice(5);
       else if (e.code === "Slash" && !e.shiftKey) k = "/";
     }
     if ((e.metaKey || e.ctrlKey) && k === "k") {
@@ -7792,16 +7995,7 @@ function wireControls() {
     }
 
     if (e.key === "Escape") {
-      closeContextMenu();
-      if (closeTreeModeMenu()) return;
-      if (STATE.cmdOpen) { closeCommandPalette(); return; }
-      if (STATE.measureMode) { toggleMeasureMode(false); return; }
-      if (STATE.clip.enabled) { toggleSectionBox(false); return; }
-      if (STATE.isolated) { toggleIsolate(false); return; }
-      if (STATE.selectedClashId || STATE.selectedKey) {
-        clearClashSelection(false);
-        selectElement(null);
-      }
+      dispatchViewportShortcut("Escape", false);
       return;
     }
 
@@ -7815,23 +8009,9 @@ function wireControls() {
     if (k === "/") {
       e.preventDefault();
       postHostEvent({ type: "bimmux:searchShortcut" });
-    } else if (k === "1") setColorMode("kind");
-    else if (k === "3") setColorMode("diff");
-    else if (k === "4") setColorMode("lens");
-    else if (k === "b") setMonochrome(!STATE.monochrome);
-    else if (k === "m") toggleMeasureMode();
-    else if (k === "h" && e.shiftKey) unhideAllElements();
-    else if (k === "h" && STATE.selectedKeys.size > 0) hideSelectedElements();
-    else if (k === "t") setSidebarOpen(!STATE.sidebarOpen);
-    else if (k === "s") toggleSectionBox();
-    else if (k === "x") toggleXRay();
-    else if (k === "g") togglePlan2dMode();
-    else if (k === "k") toggleConnectorsOverlay();
-    else if (k === "e") toggleEdges();
-    else if (k === "i") toggleIsolate();
-    else if (k === "o") toggleProjection();
-    else if (k === "f") { if (VIEWER) VIEWER.setPreset("fit"); }
-    else if (k === "p") exportPng();
+    } else {
+      dispatchViewportShortcut(k, e.shiftKey);
+    }
   });
 
   // Bidirectional Cockpit / Host bridge (`bimmux:viewport/v1`, origin-verified)
@@ -7851,6 +8031,19 @@ function wireControls() {
       if (msg.multiSelectKey === "ctrl" || msg.multiSelectKey === "shift") {
         STATE.multiSelectKey = msg.multiSelectKey;
       }
+      if (typeof msg.hoverTooltip === "boolean") {
+        STATE.hoverTooltip = msg.hoverTooltip;
+        if (!STATE.hoverTooltip) hideHoverTooltip();
+      }
+      return;
+    }
+    if (msg.type === "bimmux:shortcut") {
+      dispatchViewportShortcut(String(msg.key || ""), Boolean(msg.shiftKey));
+      return;
+    }
+    if (msg.type === "bimmux:clearSelection") {
+      clearClashSelection(false);
+      selectElement(null);
       return;
     }
     // Commands wait for the engine; requests are answered right away
@@ -8077,7 +8270,8 @@ async function fetchSceneFromApi(isPoll = false) {
 
 async function main() {
   if (HIDE_UI) document.body.classList.add("bimmux-hide-ui");
-  if (/Mac/.test(navigator.platform)) document.getElementById("btn-cmd-palette").textContent = "⌘K";
+  const cmdBtn = document.getElementById("btn-cmd-palette");
+  if (cmdBtn && /Mac/.test(navigator.platform)) cmdBtn.textContent = "⌘K";
   initViewCube26();
   wireControls();
   VIEWER = await createViewerEngine();

@@ -57,7 +57,13 @@ export function Segmented<T extends string>({
   disabled,
 }: {
   value: T | string;
-  options: ReadonlyArray<{ id: T; label: ReactNode; count?: number }>;
+  options: ReadonlyArray<{
+    id: T;
+    label: ReactNode;
+    count?: number;
+    title?: string;
+    ariaLabel?: string;
+  }>;
   onChange: (id: T) => void;
   label: string;
   disabled?: boolean;
@@ -70,6 +76,8 @@ export function Segmented<T extends string>({
           type="button"
           disabled={disabled}
           aria-pressed={value === o.id}
+          aria-label={o.ariaLabel}
+          title={o.title}
           className={`seg-item ${value === o.id ? "active" : ""}`}
           onClick={() => onChange(o.id)}
         >

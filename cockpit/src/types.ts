@@ -12,6 +12,7 @@ export interface ProjectTabSummary {
   meta_etag: string;
   loading: boolean;
   last_error: string | null;
+  metrics_error?: string | null;
   git_branch: string | null;
   compare_project_id: string | null;
   target_revit_pid: number | null;

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowUp, Crosshair, Download, Plus } from "lucide-react";
+import { ArrowUp, Box, Crosshair, Download, MessageSquare, Plus, X } from "lucide-react";
 import { priorityLabel, statusLabel, useI18n } from "../i18n";
 import type { IssueTicket } from "../types";
 import { Dropdown, Field, Segmented } from "./ui";
@@ -101,12 +101,13 @@ export function TicketsPanel({
           </a>
           <button
             type="button"
-            className={`btn ${composerOpen ? "active" : ""}`}
+            className={`icon-btn ${composerOpen ? "active" : ""}`}
             aria-expanded={composerOpen}
+            aria-label={composerOpen ? t("common.cancel") : t("t.new")}
+            title={composerOpen ? t("common.cancel") : t("t.newHint")}
             onClick={() => onComposerOpenChange(!composerOpen)}
           >
-            {composerOpen ? null : <Plus size={14} />}
-            <span>{composerOpen ? t("common.cancel") : t("t.new")}</span>
+            {composerOpen ? <X size={15} /> : <Plus size={15} />}
           </button>
         </div>
       </div>
@@ -215,13 +216,18 @@ export function TicketsPanel({
                     <div className="ticket-title">{ticket.title}</div>
                     <div className="ticket-meta">
                       <span className="num">{ticket.id}</span>
-                      <span>{priorityLabel(ticket.priority).toLowerCase()}</span>
                       {ticket.status !== "open" ? <span>{statusLabel(ticket.status).toLowerCase()}</span> : null}
                       {ticket.element_keys.length > 0 ? (
-                        <span>{tn("element", ticket.element_keys.length)}</span>
+                        <span className="meta-stat num" title={tn("element", ticket.element_keys.length)}>
+                          <Box size={11} />
+                          <span>{ticket.element_keys.length}</span>
+                        </span>
                       ) : null}
                       {ticket.comments.length > 0 ? (
-                        <span>{tn("comment", ticket.comments.length)}</span>
+                        <span className="meta-stat num" title={tn("comment", ticket.comments.length)}>
+                          <MessageSquare size={11} />
+                          <span>{ticket.comments.length}</span>
+                        </span>
                       ) : null}
                     </div>
                   </div>

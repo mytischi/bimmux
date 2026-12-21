@@ -76,21 +76,41 @@ export function ChecksPanel({
       <section className="card">
         <div className="card-head">
           <h2>{t("c.clash")}</h2>
-          <button
-            type="button"
-            className="btn"
-            disabled={busyClash}
-            onClick={async () => {
-              setBusyClash(true);
-              try {
-                await onRunClash();
-              } finally {
-                setBusyClash(false);
-              }
-            }}
-          >
-            {busyClash ? t("common.checking") : clashSum ? t("common.runAgain") : t("common.run")}
-          </button>
+          {clashSum ? (
+            <button
+              type="button"
+              className="icon-btn"
+              disabled={busyClash}
+              title={t("common.runAgain")}
+              aria-label={t("common.runAgain")}
+              onClick={async () => {
+                setBusyClash(true);
+                try {
+                  await onRunClash();
+                } finally {
+                  setBusyClash(false);
+                }
+              }}
+            >
+              <RefreshCw size={14} className={busyClash ? "spin" : ""} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn"
+              disabled={busyClash}
+              onClick={async () => {
+                setBusyClash(true);
+                try {
+                  await onRunClash();
+                } finally {
+                  setBusyClash(false);
+                }
+              }}
+            >
+              {busyClash ? t("common.checking") : t("common.run")}
+            </button>
+          )}
         </div>
 
         {clashSum ? (
@@ -156,21 +176,41 @@ export function ChecksPanel({
       <section className="card">
         <div className="card-head">
           <h2>{t("c.map")}</h2>
-          <button
-            type="button"
-            className="btn"
-            disabled={busyMap}
-            onClick={async () => {
-              setBusyMap(true);
-              try {
-                await onRunMapCheck();
-              } finally {
-                setBusyMap(false);
-              }
-            }}
-          >
-            {busyMap ? t("common.checking") : mapSum ? t("common.runAgain") : t("common.run")}
-          </button>
+          {mapSum ? (
+            <button
+              type="button"
+              className="icon-btn"
+              disabled={busyMap}
+              title={t("common.runAgain")}
+              aria-label={t("common.runAgain")}
+              onClick={async () => {
+                setBusyMap(true);
+                try {
+                  await onRunMapCheck();
+                } finally {
+                  setBusyMap(false);
+                }
+              }}
+            >
+              <RefreshCw size={14} className={busyMap ? "spin" : ""} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn"
+              disabled={busyMap}
+              onClick={async () => {
+                setBusyMap(true);
+                try {
+                  await onRunMapCheck();
+                } finally {
+                  setBusyMap(false);
+                }
+              }}
+            >
+              {busyMap ? t("common.checking") : t("common.run")}
+            </button>
+          )}
         </div>
 
         {mapSum ? (
@@ -377,15 +417,15 @@ export function RevitSyncPanel({
                   {info?.active_doc ? (
                     <button
                       type="button"
-                      className="btn"
+                      className="icon-btn"
                       title={guarded ? t("r.unlockHint") : t("r.lockHint")}
+                      aria-label={guarded ? t("r.unlock") : t("r.lock")}
                       onClick={(e) => {
                         e.stopPropagation();
                         onGuard(guarded ? "unlock" : "lock", info.active_doc!);
                       }}
                     >
-                      {guarded ? <Unlock size={13} /> : <Lock size={13} />}
-                      <span>{guarded ? t("r.unlock") : t("r.lock")}</span>
+                      {guarded ? <Unlock size={14} /> : <Lock size={14} />}
                     </button>
                   ) : null}
                 </div>
@@ -438,8 +478,10 @@ export function RevitSyncPanel({
             </button>
             <button
               type="button"
-              className="btn quiet"
+              className="icon-btn"
               disabled={busy}
+              title={t("r.capture")}
+              aria-label={t("r.capture")}
               onClick={async () => {
                 setBusy(true);
                 try {
@@ -452,8 +494,7 @@ export function RevitSyncPanel({
                 }
               }}
             >
-              <Camera size={14} />
-              <span>{t("r.capture")}</span>
+              <Camera size={15} />
             </button>
           </div>
 

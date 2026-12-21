@@ -43,6 +43,9 @@ pub struct ProjectTabSummary {
     pub meta_etag: String,
     pub loading: bool,
     pub last_error: Option<String>,
+    /// Last error returned by `bimmux metrics`, if any (cleared on success).
+    #[serde(default)]
+    pub metrics_error: Option<String>,
     pub git_branch: Option<String>,
     pub compare_project_id: Option<String>,
     pub target_revit_pid: Option<u32>,

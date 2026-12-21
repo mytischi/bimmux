@@ -1,5 +1,5 @@
 import { useState, type KeyboardEvent, type ReactNode } from "react";
-import { Check, ChevronDown, ChevronRight, Copy, Plus, Trash2 } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Copy, Plus, Trash2, X } from "lucide-react";
 import type {
   BreakdownBucket,
   MetricHistorySample,
@@ -9,7 +9,7 @@ import type {
 } from "../types";
 import { Sparkline } from "./AsciiMascot";
 import { getLang, metricLabel, t, useI18n } from "../i18n";
-import { Dropdown, Field, Segmented } from "./ui";
+import { cleanPath, Dropdown, Field, Segmented } from "./ui";
 
 interface Props {
   project: ProjectTabSummary;
@@ -371,13 +371,13 @@ export function MetricsPanel({
         {!readOnly ? (
           <button
             type="button"
-            className={`btn ${builderOpen ? "active" : ""}`}
+            className={`icon-btn ${builderOpen ? "active" : ""}`}
             aria-expanded={builderOpen}
+            aria-label={builderOpen ? t("common.cancel") : t("m.add")}
             onClick={() => setBuilderOpen((v) => !v)}
-            title={t("m.addHint")}
+            title={builderOpen ? t("common.cancel") : t("m.addHint")}
           >
-            {builderOpen ? null : <Plus size={14} />}
-            <span>{builderOpen ? t("common.cancel") : t("m.add")}</span>
+            {builderOpen ? <X size={15} /> : <Plus size={15} />}
           </button>
         ) : null}
       </div>
@@ -609,7 +609,13 @@ export function MetricsPanel({
         </section>
       ) : null}
 
-      {list.length === 0 ? (
+      {project.metrics_error ? (
+        <div className="note note-fail" role="alert">
+          {cleanPath(project.metrics_error)}
+        </div>
+      ) : null}
+
+      {list.length === 0 && !project.metrics_error ? (
         <p className="empty">
           {metrics ? t("m.empty") : t("m.measuring")}
         </p>

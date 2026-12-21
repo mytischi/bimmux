@@ -475,11 +475,11 @@ def test_arc79_multi_select_hide_isolate_ui_and_bridge_contracts() -> None:
     insp_match = re.search(r'<aside class="inspector[^"]*" id="inspector">(.*?)</aside>', html_doc, flags=re.DOTALL)
     assert insp_match is not None, "Missing #inspector panel"
     insp_html = insp_match.group(1)
-    for btn_id in ("insp-hide", "insp-isolate", "insp-vis-bar", "insp-btn-hide", "insp-btn-isolate", "insp-btn-unhide-all"):
+    for btn_id in ("insp-hide", "insp-isolate"):
         assert f'id="{btn_id}"' in insp_html, f"Missing #{btn_id} in #inspector"
-    assert ">Hide<" in insp_html
-    assert ">Isolate<" in insp_html
-    assert ">Unhide all<" in insp_html
+    # ARC-90: Duplicate visibility controls were consolidated out of #inspector, #bottom-dock, and #left-drawer
+    for removed_id in ("insp-vis-bar", "insp-btn-hide", "insp-btn-isolate", "insp-btn-unhide-all", "btn-isolate", "btn-cmd-palette", "btn-show-all"):
+        assert f'id="{removed_id}"' not in html_doc, f"Removed duplicate control #{removed_id} leaked back into viewer_template.html"
 
     for marker in (
         "getValidSelectedKeys",
@@ -503,15 +503,19 @@ def test_arc79_multi_select_hide_isolate_ui_and_bridge_contracts() -> None:
     assert vis_match is not None
     vis_body = vis_match.group(1)
     assert vis_body.index("STATE.hiddenKeys.has(el.sync_key)") < vis_body.index("getActiveIsolatedKeys()")
+    assert "matchesSearch" not in vis_body, "ARC-90: tree search must not cull 3D element visibility"
 
     bridge_ts = (UI_DIR / "webgpu" / "src" / "bridge.ts").read_text(encoding="utf-8")
-    for marker in ("getActiveIsolatedKeys", "isIdVisible", "this.isolatedIds = iso", "this.hiddenIds = hidden"):
-        assert marker in bridge_ts, f"Missing ARC-79 WebGPU bridge logic: {marker}"
+    for marker in ("getActiveIsolatedKeys", "isIdVisible", "this.isolatedIds = iso", "this.hiddenIds = hidden", "pickSyncKeyAt"):
+        assert marker in bridge_ts, f"Missing ARC-79/ARC-90 WebGPU bridge logic: {marker}"
 
     viewport_tsx = (REPO_ROOT / "cockpit" / "src" / "components" / "ViewportHost.tsx").read_text(encoding="utf-8")
     for marker in (
         "hideKeys",
         "bimmux:hideKeys",
+        "clearSelection",
+        "fitSectionToSelection",
+        "sendShortcut",
         "onHideSelection",
         "onIsolateSelection",
         "onUnhideAll",
@@ -520,7 +524,7 @@ def test_arc79_multi_select_hide_isolate_ui_and_bridge_contracts() -> None:
         "drawer.pillsRight",
         "drawer.pillsBottom",
         'data-chip="selection"',
-        'data-chip="hidden"',
+        'data-chip="visibility"',
         't("view.hide")',
         't("view.isolate")',
         't("view.unhideAll")',
@@ -630,6 +634,7 @@ globalThis.window = {
   innerHeight: 800,
   devicePixelRatio: 1,
   addEventListener() {},
+  getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
   requestAnimationFrame(fn) { return setTimeout(fn, 0); },
   cancelAnimationFrame(id) { clearTimeout(id); },
   parent: { postMessage(msg) { postedMessages.push(msg); } },
@@ -666,12 +671,13 @@ STATE.elMap = new Map(elems.map((e) => [e.sync_key, e]));
 let refreshVisCalls = 0;
 let refreshStyleCalls = 0;
 let focusedGroups = [];
+let presetCalls = [];
 VIEWER = {
   refreshVisibility() { refreshVisCalls++; },
   refreshStyles() { refreshStyleCalls++; },
   updateClipping() {},
   resize() {},
-  setPreset() {},
+  setPreset(p) { presetCalls.push(p); },
   focusElement(sk) { focusedGroups.push([sk]); },
   focusElements(keys) { focusedGroups.push([...keys]); },
   focusPoint() {},
@@ -684,9 +690,6 @@ selectElement("wall/A", { modifiers: { ctrlKey: false, shiftKey: false, metaKey:
 selectElement("wall/B", { modifiers: { ctrlKey: true, shiftKey: false, metaKey: false } });
 selectElement("door/C", { modifiers: { ctrlKey: true, shiftKey: false, metaKey: false } });
 assert.deepEqual(Array.from(STATE.selectedKeys), ["wall/A", "wall/B", "door/C"]);
-assert.equal(getEl("insp-btn-hide").disabled, false);
-assert.equal(getEl("insp-btn-isolate").disabled, false);
-assert.equal(getEl("insp-btn-unhide-all").disabled, true);
 
 // 2. Right-click on already-selected element wall/B MUST preserve the 3-element multi-selection
 openContextMenu("wall/B", 240, 180, null);
@@ -706,8 +709,7 @@ assert.equal(isElementVisible(STATE.elMap.get("wall/A")), false);
 assert.equal(isElementVisible(STATE.elMap.get("wall/B")), false);
 assert.equal(isElementVisible(STATE.elMap.get("door/C")), false);
 assert.equal(isElementVisible(STATE.elMap.get("col/D")), true);
-assert.equal(getEl("insp-btn-unhide-all").disabled, false);
-assert.equal(getEl("insp-btn-hide").textContent, "Unhide");
+assert.equal(getEl("insp-hide").classList.contains("active"), true);
 assert.ok(refreshVisCalls > 0);
 assert.ok(refreshStyleCalls > 0);
 
@@ -716,12 +718,11 @@ const dispAfterHide = [...postedMessages].reverse().find((m) => m.type === "bimm
 assert.equal(dispAfterHide.state.hiddenCount, 3);
 assert.equal(dispAfterHide.state.allSelectedHidden, true);
 
-// 4. Inspector "Unhide all" restores all hidden elements
-getEl("insp-btn-unhide-all").click();
+// 4. Host unhideAll restores all hidden elements
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:unhideAll" });
 assert.equal(STATE.hiddenKeys.size, 0);
 assert.equal(isElementVisible(STATE.elMap.get("wall/A")), true);
-assert.equal(getEl("insp-btn-unhide-all").disabled, true);
-assert.equal(getEl("insp-btn-hide").textContent, "Hide");
+assert.equal(getEl("insp-hide").classList.contains("active"), false);
 
 // 5. Right-click wall/B again and Isolate selected (3) -> isolates entire group
 openContextMenu("wall/B", 240, 180, null);
@@ -733,8 +734,7 @@ assert.equal(isElementVisible(STATE.elMap.get("wall/A")), true);
 assert.equal(isElementVisible(STATE.elMap.get("wall/B")), true);
 assert.equal(isElementVisible(STATE.elMap.get("door/C")), true);
 assert.equal(isElementVisible(STATE.elMap.get("col/D")), false);
-assert.equal(getEl("insp-btn-isolate").classList.contains("active"), true);
-assert.equal(getEl("insp-btn-unhide-all").disabled, false);
+assert.equal(getEl("insp-isolate").classList.contains("active"), true);
 
 // 6. Hiding an element while isolated MUST win over isolation (both WebGPU & WebGL parity)
 window.BIMMUX_VIEWPORT.send({ type: "bimmux:hideKeys", syncKeys: ["wall/A"] });
@@ -759,11 +759,58 @@ openContextMenu("col/D", 300, 200, null);
 assert.deepEqual(Array.from(STATE.selectedKeys), ["col/D"]);
 
 // 9. Shift multi-select preference works too
-window.BIMMUX_VIEWPORT.send({ type: "bimmux:setPreferences", multiSelectKey: "shift" });
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:setPreferences", multiSelectKey: "shift", hoverTooltip: false });
+assert.equal(STATE.hoverTooltip, false);
 selectElement("wall/A", { modifiers: { ctrlKey: false, shiftKey: true, metaKey: false } });
 assert.deepEqual(Array.from(STATE.selectedKeys), ["col/D", "wall/A"]);
-getEl("insp-btn-hide").click();
+getEl("insp-hide").click();
 assert.deepEqual(Array.from(STATE.hiddenKeys).sort(), ["col/D", "wall/A"]);
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:unhideAll" });
+
+// 10. ARC-90: Tree search MUST NOT cull 3D visibility
+STATE.search = "door";
+assert.equal(isElementVisible(STATE.elMap.get("wall/A")), true);
+assert.equal(isElementVisible(STATE.elMap.get("door/C")), true);
+STATE.search = "";
+
+// 11. ARC-90: F shortcut focuses selection when selected, falls back to fit when empty
+focusedGroups = [];
+presetCalls = [];
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:shortcut", key: "f" });
+assert.deepEqual(focusedGroups, [["col/D", "wall/A"]]);
+assert.deepEqual(presetCalls, []);
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:clearSelection" });
+assert.equal(STATE.selectedKeys.size, 0);
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:shortcut", key: "f" });
+assert.deepEqual(presetCalls, ["fit"]);
+
+// 12. ARC-90: Escape unwind order: menu -> measure -> isolation/hostHighlight (emits clearHostFocus) -> sectionBox -> selection
+selectElement("wall/A");
+toggleSectionBox(true);
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:highlightKeys", syncKeys: ["wall/A"], ghostRest: true });
+toggleMeasureMode(true);
+openContextMenu("wall/A", 120, 120, null);
+
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:shortcut", key: "Escape" });
+assert.equal(getEl("ctx-menu").classList.contains("open"), false);
+assert.equal(STATE.measureMode, true);
+
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:shortcut", key: "Escape" });
+assert.equal(STATE.measureMode, false);
+assert.ok(STATE.hostHighlightKeys && STATE.hostHighlightKeys.size === 1);
+
+const clearFocusBefore = postedMessages.filter((m) => m.type === "bimmux:clearHostFocus").length;
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:shortcut", key: "Escape" });
+assert.equal(STATE.hostHighlightKeys, null);
+assert.equal(postedMessages.filter((m) => m.type === "bimmux:clearHostFocus").length, clearFocusBefore + 1);
+assert.equal(STATE.clip.enabled, true);
+
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:shortcut", key: "Escape" });
+assert.equal(STATE.clip.enabled, false);
+assert.equal(STATE.selectedKeys.size, 1);
+
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:shortcut", key: "Escape" });
+assert.equal(STATE.selectedKeys.size, 0);
 
 console.log("ARC79_OK");
 """.replace("__VIEWER_JS__", viewer_js_no_main)

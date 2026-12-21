@@ -80,6 +80,7 @@ pub async fn open_project_tab(
         meta_etag: String::new(),
         loading: true,
         last_error: None,
+        metrics_error: None,
         git_branch,
         compare_project_id: None,
         target_revit_pid: None,
@@ -266,13 +267,14 @@ pub async fn refresh_project(
     force_geometry: bool,
 ) -> Result<ProjectTabSummary, String> {
     let t0 = std::time::Instant::now();
-    let (source_path, root_dir, source_kind, preset, story_height_mm, prev_geom_etag, has_scene, compare_id) = {
+    let (source_path, root_dir, source_kind, preset, story_height_mm, prev_geom_etag, prev_meta_etag, has_scene, compare_id) = {
         let mut map = state.projects.write().await;
         let rt = map
             .get_mut(project_id)
             .ok_or_else(|| format!("Project '{}' not found", project_id))?;
         rt.summary.loading = true;
         rt.summary.last_error = None;
+        rt.summary.metrics_error = None;
         state.emit_ws(
             "project.state",
             Some(project_id),
@@ -285,6 +287,7 @@ pub async fn refresh_project(
             rt.summary.preset.clone(),
             rt.summary.story_height_mm,
             rt.summary.geom_etag.clone(),
+            rt.summary.meta_etag.clone(),
             rt.scene_json.is_some(),
             rt.summary.compare_project_id.clone(),
         )
@@ -334,6 +337,7 @@ pub async fn refresh_project(
     let meta_etag = sha256_hex(&serde_json::to_vec(&ir_doc).unwrap_or_default())[..16].to_string();
     // `geom_etag` is stored before Stage 2b finishes, so a missing scene must still trigger a build.
     let geom_changed = force_geometry || !has_scene || geom_etag != prev_geom_etag;
+    let meta_changed = meta_etag != prev_meta_etag;
 
     // Fetch optional baseline IR from compared tab for delta calculation
     let compare_ir: Option<Value> = if let Some(ref cid) = compare_id {
@@ -361,7 +365,10 @@ pub async fn refresh_project(
         .map_err(|e| e.to_string())?
     };
 
-    let metrics_val = metrics_res.ok();
+    let (metrics_val, metrics_err) = match metrics_res {
+        Ok(v) => (Some(v), None),
+        Err(e) => (None, Some(e)),
+    };
     let t_metrics_ms = t0.elapsed().as_millis();
 
     // Update sparkline history & push metrics immediately (`t1`)
@@ -372,6 +379,7 @@ pub async fn refresh_project(
             rt.summary.elements_count = elements_count;
             rt.summary.geom_etag = geom_etag.clone();
             rt.summary.meta_etag = meta_etag.clone();
+            rt.summary.metrics_error = metrics_err.clone();
             rt.ir_doc = Some(ir_doc.clone());
             if let Some(ref mv) = metrics_val {
                 rt.metrics_report = Some(mv.clone());
@@ -407,7 +415,14 @@ pub async fn refresh_project(
         }
     }
 
-    // Stage 2b: Compile BPV1 binary scene in-process + viewer scene JSON (skip if geom_etag unchanged!)
+    if let Some(ref err) = metrics_err {
+        state
+            .push_activity("warn", Some(project_id), format!("Metrics failed: {}", err))
+            .await;
+    }
+
+    // Stage 2b: Compile BPV1 binary scene in-process + viewer scene JSON.
+    // Skip BPV1 when geometry is unchanged, but still rebuild viewer scene JSON when metadata changed.
     if geom_changed {
         let ir1 = ir_doc.clone();
         let bpv_task = tokio::task::spawn_blocking(move || compile_bpv1_in_process(&ir1));
@@ -459,10 +474,53 @@ pub async fn refresh_project(
                 );
             }
         }
+    } else if meta_changed {
+        let ir2 = ir_doc.clone();
+        let cmp2 = compare_ir.clone();
+        let scene_res = tokio::task::spawn_blocking(move || build_viewer_scene_json(&ir2, cmp2.as_ref()))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+
+        let mut map = state.projects.write().await;
+        if let Some(rt) = map.get_mut(project_id) {
+            let scene_stored = match scene_res {
+                Ok(s) => {
+                    rt.scene_json = Some(s);
+                    rt.summary.scene_ready = true;
+                    rt.summary.scene_revision += 1;
+                    true
+                }
+                Err(e) => {
+                    rt.summary.last_error = Some(format!("Scene build failed: {}", e));
+                    false
+                }
+            };
+            rt.summary.loading = false;
+            rt.summary.updated_at_ms = now_ms();
+            state.emit_ws(
+                "project.state",
+                Some(project_id),
+                serde_json::to_value(&rt.summary).unwrap_or(Value::Null),
+            );
+            if scene_stored {
+                state.emit_ws(
+                    "scene.ready",
+                    Some(project_id),
+                    json!({
+                        "revision": rt.summary.revision,
+                        "scene_revision": rt.summary.scene_revision,
+                        "geom_etag": rt.summary.geom_etag,
+                        "meta_etag": rt.summary.meta_etag,
+                        "has_bpv1": rt.bpv1_bytes.is_some(),
+                    }),
+                );
+            }
+        }
     } else {
         let mut map = state.projects.write().await;
         if let Some(rt) = map.get_mut(project_id) {
-            // Geometry unchanged: the cached scene stays valid, so no `scene_revision` bump.
+            // Geometry and metadata unchanged: cached scene stays valid, no `scene_revision` bump.
             rt.summary.scene_ready = rt.scene_json.is_some();
             rt.summary.loading = false;
             rt.summary.updated_at_ms = now_ms();
@@ -484,7 +542,13 @@ pub async fn refresh_project(
                 elements_count,
                 t_metrics_ms,
                 total_ms,
-                if geom_changed { ", BPV1 ready" } else { ", geom cached" }
+                if geom_changed {
+                    ", BPV1 ready"
+                } else if meta_changed {
+                    ", meta updated"
+                } else {
+                    ", geom cached"
+                }
             ),
         )
         .await;
@@ -1076,11 +1140,69 @@ mod tests {
             let same = refresh_project(state.clone(), &opened.id, false).await.unwrap();
             assert!(same.scene_ready);
             assert_eq!(same.scene_revision, 1);
+
+            // Parameter-only edit keeps geom_etag & cached BPV1, but rebuilds scene_json and bumps scene_revision.
+            let prev_geom = same.geom_etag.clone();
+            let prev_meta = same.meta_etag.clone();
+            let doc_meta = json!({ "schema_version": "0.2", "units": "mm", "elements": [
+                {
+                    "kind": "column",
+                    "sync_key": "c",
+                    "base_point": [0, 0, 0],
+                    "height": 3000.0,
+                    "parameters": { "Mark": "C-99" }
+                }
+            ]});
+            fs::write(&file, doc_meta.to_string()).unwrap();
+            let meta_only = refresh_project(state.clone(), &opened.id, false).await.unwrap();
+            assert!(meta_only.scene_ready);
+            assert_eq!(meta_only.geom_etag, prev_geom);
+            assert_ne!(meta_only.meta_etag, prev_meta);
+            assert_eq!(meta_only.scene_revision, 2);
+            {
+                let map = state.projects.read().await;
+                let rt = &map[&opened.id];
+                let mark = rt
+                    .scene_json
+                    .as_ref()
+                    .and_then(|s| s["elements"][0]["parameters"]["Mark"].as_str());
+                assert_eq!(mark, Some("C-99"));
+                assert!(rt.bpv1_bytes.is_some());
+            }
+
             write_ir(4000.0);
             let changed = refresh_project(state.clone(), &opened.id, false).await.unwrap();
             assert!(changed.scene_ready);
-            assert_eq!(changed.scene_revision, 2);
+            assert_eq!(changed.scene_revision, 3);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn metrics_error_is_recorded_on_summary_when_metrics_binary_fails() {
+        let dir = std::env::temp_dir().join(format!("bimmux_metrics_err_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("err_test.ir.json");
+        let doc = json!({ "schema_version": "0.2", "units": "mm", "elements": [
+            { "kind": "column", "sync_key": "c", "base_point": [0, 0, 0], "height": 3000.0 }
+        ]});
+        fs::write(&file, doc.to_string()).unwrap();
+
+        let mut state = Arc::try_unwrap(AppState::new("t".to_string(), None)).ok().unwrap();
+        state.bimmux_bin = dir.join("nonexistent_bimmux_binary_xyz.exe");
+        let state = Arc::new(state);
+
+        let opened = open_project_tab(state.clone(), file.to_string_lossy().into(), None, None, false)
+            .await
+            .unwrap();
+        let refreshed = refresh_project(state.clone(), &opened.id, false).await.unwrap();
+        assert!(
+            refreshed.metrics_error.as_deref().unwrap_or("").contains("Failed spawning bimmux metrics"),
+            "expected metrics_error to be populated, got {:?}",
+            refreshed.metrics_error
+        );
+        assert!(refreshed.scene_ready);
 
         let _ = fs::remove_dir_all(&dir);
     }

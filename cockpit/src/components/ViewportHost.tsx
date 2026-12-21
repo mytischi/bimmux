@@ -8,6 +8,15 @@ import {
   useState,
   type CSSProperties,
 } from "react";
+import {
+  Eye,
+  EyeOff,
+  Focus,
+  MessageSquarePlus,
+  RotateCcw,
+  Scissors,
+  X,
+} from "lucide-react";
 import type { CockpitClient } from "../api";
 import { toViewerClashes } from "../checks";
 import { useI18n } from "../i18n";
@@ -47,6 +56,9 @@ export interface ViewportHostHandle {
   setXRay: (enabled: boolean) => void;
   setConnectors: (enabled: boolean) => void;
   setSectionBox: (opts: { enabled?: boolean; action?: "reset" | "fitSelection" }) => void;
+  fitSectionToSelection: () => void;
+  clearSelection: () => void;
+  sendShortcut: (key: string, shiftKey?: boolean) => void;
   setMeasureMode: (enabled: boolean) => void;
   clearMeasurements: () => void;
   unhideAll: () => void;
@@ -66,6 +78,7 @@ interface Props {
   theme: "dark" | "light";
   initialLook: ViewportLook;
   multiSelectKey: MultiSelectKey;
+  hoverTooltip: boolean;
   /** Clash report of the active project, or null while it is loading or has never been run. */
   clashReport: Record<string, unknown> | null;
   selectedKeys: string[];
@@ -79,7 +92,9 @@ interface Props {
   onDisplayStateChange: (state: ViewportDisplayState) => void;
   onHideSelection: () => void;
   onIsolateSelection: () => void;
-  onClearIsolation: () => void;
+  onFitSectionToSelection: () => void;
+  onClearSelection: () => void;
+  onClearHostFocus: () => void;
   onUnhideAll: () => void;
   onCreateTicketFromSelection: () => void;
   onSceneLoaded: (projectId: string, elements: SceneElement[]) => void;
@@ -111,6 +126,7 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     theme,
     initialLook,
     multiSelectKey,
+    hoverTooltip,
     clashReport,
     selectedKeys,
     isolatedCount,
@@ -123,7 +139,9 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     onDisplayStateChange,
     onHideSelection,
     onIsolateSelection,
-    onClearIsolation,
+    onFitSectionToSelection,
+    onClearSelection,
+    onClearHostFocus,
     onUnhideAll,
     onCreateTicketFromSelection,
     onSceneLoaded,
@@ -132,7 +150,7 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
   },
   ref
 ) {
-  const { t, lang } = useI18n();
+  const { t, tn, lang } = useI18n();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const chipsRef = useRef<HTMLDivElement | null>(null);
@@ -148,7 +166,7 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
   const [drawer, setDrawer] = useState({
     open: false,
     width: 268,
-    collapsedWidth: 118,
+    collapsedWidth: 44,
     pillsBottom: 0,
     pillsLeft: 0,
     pillsRight: 0,
@@ -260,6 +278,15 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     setSectionBox(opts) {
       postToViewer({ type: "bimmux:setSectionBox", ...opts });
     },
+    fitSectionToSelection() {
+      postToViewer({ type: "bimmux:setSectionBox", action: "fitSelection" });
+    },
+    clearSelection() {
+      postToViewer({ type: "bimmux:clearSelection" });
+    },
+    sendShortcut(key, shiftKey = false) {
+      postToViewer({ type: "bimmux:shortcut", key, shiftKey: Boolean(shiftKey) });
+    },
     setMeasureMode(enabled) {
       postToViewer({ type: "bimmux:setMeasureMode", enabled });
     },
@@ -319,6 +346,9 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
         case "bimmux:searchShortcut":
           onSearchShortcut();
           break;
+        case "bimmux:clearHostFocus":
+          onClearHostFocus();
+          break;
       }
     };
     window.addEventListener("message", onMsg);
@@ -328,6 +358,7 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     onSelectionChanged,
     onDisplayStateChange,
     onSearchShortcut,
+    onClearHostFocus,
     onEngineChange,
   ]);
 
@@ -348,8 +379,8 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
 
   useEffect(() => {
     if (!iframeReady) return;
-    postToViewer({ type: "bimmux:setPreferences", multiSelectKey });
-  }, [multiSelectKey, iframeReady]);
+    postToViewer({ type: "bimmux:setPreferences", multiSelectKey, hoverTooltip });
+  }, [multiSelectKey, hoverTooltip, iframeReady]);
 
   useEffect(() => {
     if (!iframeReady) return;
@@ -525,10 +556,10 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
   const chipsLeft = drawer.open ? drawer.width + 12 : drawer.collapsedWidth + 10;
   const availTopWidth = stageWidth > 0 ? stageWidth - chipsLeft - 112 : 999;
   const dockChipsBottom = availTopWidth < 156;
+  const showVisibilityPill = showIsolatedChip || hiddenCount > 0;
   const fallbackWidth =
-    (showIsolatedChip ? 140 : 0) +
-    (hiddenCount > 0 ? 156 : 0) +
-    (selectedKeys.length > 0 ? 340 : 0);
+    (showVisibilityPill ? 104 : 0) +
+    (selectedKeys.length > 0 ? 186 : 0);
   const measuredSpan = Math.min(availTopWidth, chipsNaturalWidth > 0 ? chipsNaturalWidth : fallbackWidth);
   const pillsOverlapTop =
     !dockChipsBottom &&
@@ -623,7 +654,7 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
         </div>
       ) : null}
 
-      {/* The viewer owns its camera controls (ViewCube, dock). Only transient context lives here. */}
+      {/* The viewer owns its camera controls (ViewCube, dock). At most two compact icon pills live here. */}
       {showChips ? (
         <div
           ref={chipsRef}
@@ -638,64 +669,95 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
                 } as CSSProperties)
           }
         >
-          {showIsolatedChip ? (
-            <div className="ctx-chip" data-chip="isolated">
-              <span>
-                {t("view.showing")} <span className="num">{showingCount}</span>
-              </span>
-              <button type="button" onClick={onClearIsolation} title={t("view.resetHint")}>
-                {t("common.reset")}
-              </button>
-            </div>
-          ) : null}
-          {hiddenCount > 0 ? (
-            <div className="ctx-chip" data-chip="hidden">
-              <span>
-                {t("view.hidden")} <span className="num">{hiddenCount}</span>
-              </span>
-              <button type="button" onClick={onUnhideAll} title={t("view.unhideAllHint")}>
-                {t("view.unhideAll")}
+          {showVisibilityPill ? (
+            <div className="ctx-chip ctx-group ctx-icon-pill" data-chip="visibility">
+              {showIsolatedChip ? (
+                <span
+                  className="ctx-stat num"
+                  title={t("view.showingTip", { elements: tn("element", showingCount) })}
+                >
+                  <Focus size={13} />
+                  <span>{showingCount}</span>
+                </span>
+              ) : null}
+              {hiddenCount > 0 ? (
+                <span
+                  className="ctx-stat num"
+                  title={t("view.hiddenTip", { elements: tn("hiddenElement", hiddenCount) })}
+                >
+                  <EyeOff size={13} />
+                  <span>{hiddenCount}</span>
+                </span>
+              ) : null}
+              <span className="ctx-sep" aria-hidden="true" />
+              <button
+                type="button"
+                className="ctx-icon-btn"
+                onClick={onUnhideAll}
+                title={t("view.unhideAllHint")}
+                aria-label={t("view.unhideAll")}
+              >
+                <RotateCcw size={13} />
               </button>
             </div>
           ) : null}
           {selectedKeys.length > 0 ? (
-            <div className="ctx-chip ctx-group" data-chip="selection">
-              <span className="ctx-count">
-                {t("view.selected")} <span className="num">{selectedKeys.length}</span>
+            <div className="ctx-chip ctx-group ctx-icon-pill" data-chip="selection">
+              <span
+                className="ctx-count num"
+                title={t("view.selectedTip", { elements: tn("element", selectedKeys.length) })}
+              >
+                {selectedKeys.length}
               </span>
               <span className="ctx-sep" aria-hidden="true" />
               <button
                 type="button"
-                className={allSelectedHidden ? "active" : undefined}
+                className={`ctx-icon-btn ${allSelectedHidden ? "active" : ""}`}
                 aria-pressed={allSelectedHidden}
                 onClick={onHideSelection}
                 title={allSelectedHidden ? t("view.unhideHint") : t("view.hideHint")}
+                aria-label={allSelectedHidden ? t("view.unhide") : t("view.hide")}
               >
-                {allSelectedHidden ? t("view.unhide") : t("view.hide")}
+                {allSelectedHidden ? <Eye size={13} /> : <EyeOff size={13} />}
               </button>
               <button
                 type="button"
-                className={selectionIsolated ? "active" : undefined}
+                className={`ctx-icon-btn ${selectionIsolated ? "active" : ""}`}
                 aria-pressed={selectionIsolated}
                 onClick={onIsolateSelection}
                 title={selectionIsolated ? t("view.stopIsolateHint") : t("view.isolateHint")}
+                aria-label={t("view.isolate")}
               >
-                {t("view.isolate")}
+                <Focus size={13} />
+              </button>
+              <button
+                type="button"
+                className="ctx-icon-btn"
+                onClick={onFitSectionToSelection}
+                title={t("view.fitSectionHint")}
+                aria-label={t("view.fitSection")}
+              >
+                <Scissors size={13} />
+              </button>
+              <button
+                type="button"
+                className="ctx-icon-btn"
+                onClick={onCreateTicketFromSelection}
+                title={t("view.ticketHint")}
+                aria-label={t("view.ticket")}
+              >
+                <MessageSquarePlus size={13} />
+              </button>
+              <button
+                type="button"
+                className="ctx-icon-btn"
+                onClick={onClearSelection}
+                title={t("view.clearSelectionHint")}
+                aria-label={t("view.clearSelection")}
+              >
+                <X size={13} />
               </button>
             </div>
-          ) : null}
-          {selectedKeys.length > 0 ? (
-            <button
-              type="button"
-              className="ctx-chip ctx-action"
-              data-chip="ticket"
-              onClick={onCreateTicketFromSelection}
-              title={t("view.ticketHint")}
-            >
-              <span>
-                {t("view.ticket")} (<span className="num">{selectedKeys.length}</span>)
-              </span>
-            </button>
           ) : null}
         </div>
       ) : null}
