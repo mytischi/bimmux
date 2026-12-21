@@ -2,9 +2,10 @@
 name: bimmux
 description: >-
   Work with Autodesk Revit 2024-2026, BIMCraft (.bimc), Rhino 8/9, Blender, SketchUp 2021-2026,
-  Python/build123d/CadQuery, OBJ/STL/GLB/IFC, structural FEA, solar insolation, AGR readiness,
-  3D self-verification, multithreaded Rust 3D clash detection (BCF 2.1), WebGPU/WebGL 3D preview
-  (`bimmux-view`), and read-only batch export (PDF/DWG/IFC/NWC/PNG/CSV) via the `bimmux` CLI.
+  Python/build123d/CadQuery, OBJ/STL/GLB/IFC (pure-Rust via ifc-lite), native 3D self-verification
+  (`bimmux audit`, `bimmux render`), multithreaded Rust 3D clash detection (BCF 2.1), interactive
+  WebGPU/WebGL 3D Cockpit (`bimmux cockpit`), optional extras (FEA, solar insolation, regional AGR),
+  and read-only batch export (PDF/DWG/IFC/NWC/PNG/CSV) via the `bimmux` CLI.
   Always use when syncing 3D geometry or parametric families to/from Revit, checking 3D clashes,
   verifying architectural geometry before apply, or batch-exporting Revit sheets and views.
 ---
@@ -63,7 +64,7 @@ Follow the CAD Modeling Guideline in [`docs/agent-cad-guideline.md`](../docs/age
 | **Live Rhino 8/9 (zero-click)** | `bimmux-rhino live pull --map mapping.yaml` | Uses official `rhinocode.exe` CLI (no plugins). Reverse push: `bimmux-rhino live push in.ir.json`. |
 | **Blender 4.x/5.x (headless)** | `bimmux-blender read model.blend --level "Level 1"` | Reverse Revit context: `bimmux pull \| bimmux-blender write - --out ctx.blend`. |
 | **SketchUp (`.skp` headless & live)** | `bimmux-sketchup read model.skp` / `live pull` | Headless via `SketchUpAPI.dll` (0 GUI) or live TCP Ruby bridge (`live push --zoom`, `live capture --iso`). |
-| **OBJ / STL / GLB / IFC** | `bimmux-import read file.ifc` | Use `bimmux-import inspect <file>` first to inspect classes/bbox without bloating context. |
+| **OBJ / STL / GLB / IFC** | `bimmux import read file.ifc` | Native pure-Rust plugin (`bimmux-import.exe`, zero Python, `ifc-lite` for IFC2x3/IFC4/IFC4X3). Use `bimmux import inspect <file>` first to inspect classes/bbox without bloating context. |
 
 ### Step C — Two-Loop Agent Verification BEFORE `apply`
 
@@ -92,21 +93,21 @@ python gen_patch.py | bimmux clash --base frozen.ir.json --incremental - --catal
 #### Loop 2 — Floor/Section Stage Gate (Before `bimmux apply`)
 ```powershell
 python gen.py `
-  | bimmux-audit - --profile bim-ready --prev prev.ir.json --report audit.json --fail-on fail `
-  | bimmux-inspect - --diff prev.ir.json --out inspect_6view.png --manifest inspect.json --passthrough `
+  | bimmux audit - --profile bim-ready --prev prev.ir.json --report audit.json --fail-on fail `
   | bimmux --target 2026 --doc MyModel plan - --fallback-types --json
+bimmux render out.ir.json --compare prev.ir.json --clash --view iso --size 1600x1000 --out preview_iso.png
 bimmux clash out.ir.json --catalog catalog.json --fail-on-clash --json
 ```
-- `bimmux-audit --profile bim-ready` catches `FLOATING_ELEMENT`, `Z_GAP_TO_SLAB`, `WALL_CORNER_GAP`, `DUPLICATE_OVERLAP`, `CLASH_3D`, `CLEAR_HEIGHT` (`exit 2` on fail).
-- `bimmux-inspect` renders a 6-view Set-of-Mark (`[1]..[N]`) PNG + Before/After `--diff` so you visually verify geometry before `bimmux apply`.
+- `bimmux audit --profile bim-ready` (native Rust, zero Python) catches `FLOATING_ELEMENT`, `Z_GAP_TO_SLAB`, `WALL_CORNER_GAP`, `DUPLICATE_OVERLAP`, `CLASH_3D`, `CLEAR_HEIGHT` (`exit 2` on fail).
+- `bimmux render` (synchronous headless Chromium + WebGPU/Three.js, zero Python, zero Revit) renders any angle (`iso`, `top`/`plan`, `front`, `back`, `left`, `right`) with optional `--compare` 3D-diff and `--clash` overlay so you visually verify geometry before `bimmux apply`.
 
-### Step D — Optional Engineering & Compliance Filters
+### Step D — Optional Opt-In Extras (`extras/*`, not installed in core by default)
 ```powershell
 bimmux-rhino read concept.3dm --map mapping.yaml `
-  | bimmux-struct - --live-load 2.0 `
-  | bimmux-insolation - --lat 55.75 --date 2026-04-22 `
-  | bimmux-agr - --strict `
-  | bimmux-report - --png board.png --svg board.svg --passthrough `
+  | python extras/struct/bimmux_struct.py - --live-load 2.0 `
+  | python extras/insolation/bimmux_insolation.py - --lat 55.75 --date 2026-04-22 `
+  | python extras/agr/bimmux_agr.py - --strict `
+  | python extras/report/bimmux_report.py - --png board.png --svg board.svg --passthrough `
   | bimmux --target 2026 --doc MyModel apply - --fallback-types --colors --prune --json
 ```
 
@@ -149,33 +150,35 @@ Supports `pdf` (separate + `--combine` / `--combine-by`), `dwg` (auto `.pcp` cle
 
 ---
 
-## 5. Interactive WebGPU / WebGL 3D Viewer (`bimmux-view`)
+## 5. Interactive 3D Cockpit (`bimmux cockpit`) & Headless Render (`bimmux render`)
 
-Inspect any Scene/BIM IR v0.1–v0.3 stream interactively in the browser (WebGPU `@ifc-lite/renderer/core` over binary `BPV1` with WebGL2 fallback, Hierarchy Tree, 26-region ViewCube, draggable 3D Section Box, Parametric Lenses, magnetic-snap measurements, 3D-diff, live `Run Clash`) or export a single-file offline HTML snapshot:
+Interactive 3D inspection (WebGPU `@ifc-lite/renderer/core` over binary `BPV1` with local Three.js WebGL2 fallback, Hierarchy Tree, 26-region ViewCube, draggable 3D Section Box, Parametric Lenses, magnetic-snap measurements, 3D-diff, Clash & Audit panels) lives exclusively in **`bimmux-cockpit`**. Headless visual snapshots for agents use synchronous **`bimmux render`**:
 
 ```powershell
-# Live pipe review
-python gen.py | bimmux clash --base frame.ir.json --filter - | bimmux-view -
+# Open file or live pipe directly in bimmux-cockpit (focuses running instance or launches desktop app)
+bimmux cockpit curr.ir.json --watch
+python gen.py | bimmux clash --base frame.ir.json --filter - | bimmux cockpit -
 
-# Visual 3D diff before apply
-bimmux-view curr.ir.json --compare prev.ir.json
+# Headless zero-Python PNG render (for agents & CI, no Revit or Cockpit UI needed)
+bimmux render curr.ir.json --compare prev.ir.json --clash --view iso --size 1600x1000 --out diff.png
+bimmux render curr.ir.json --view plan --theme light --out plan.png
 
-# Standalone offline HTML snapshot (zero external server required)
-bimmux-view model.ir.json --out preview.html --no-browser
+# Compiled viewer scene JSON / binary BPV1 (for custom tools & tests)
+bimmux pack-scene curr.ir.json --scene-json --compare prev.ir.json
+bimmux pack-scene curr.ir.json --y-up -o scene.bpv1
 
-# Live hot-reload during agent iterations (+ optional LAN preview)
-bimmux-view model.ir.json --watch
-bimmux-view model.ir.json --watch --allow-lan
+# Headless multi-project Cockpit LAN server (browser UI on tablet/team machine)
+bimmux-cockpit --headless --lan --port 7777
 ```
 
 ---
 
-## 6. Optional MCP Wrapper (`bimmux-mcp`)
+## 6. Native Rust MCP Server (`bimmux mcp`)
 
-For MCP-only hosts without shell access, `bimmux-mcp` exposes 4 compact tools without pushing raw geometry arrays through LLM context:
+For MCP-only hosts without shell access, `bimmux mcp` (zero Python, built into `bimmux.exe`) exposes 4 compact tools without pushing raw geometry arrays through LLM context:
 - `bimmux_status` — `bimmux doctor` + recent error logs (`bimmux logs --errors`)
 - `bimmux_sync` — `bimmux plan` / `bimmux apply` from an on-disk IR file (`ir_path`) or `producer_cmd` (`shell=False`)
-- `bimmux_inspect` — `bimmux-audit`, 6-view Set-of-Mark `bimmux-inspect`, or native Revit `bimmux capture`
+- `bimmux_inspect` — `mode: "audit"` (native Rust `bimmux audit`), `mode: "render"` (native zero-Python `bimmux render` PNG), `mode: "inspect"` (optional `extras/inspect`), or `mode: "capture"` (native Revit `bimmux capture`)
 - `bimmux_export` — read-only-safe batch `bimmux export` (`list`, `plan`, `run`)
 
 Prefer direct CLI pipes whenever shell execution is available.

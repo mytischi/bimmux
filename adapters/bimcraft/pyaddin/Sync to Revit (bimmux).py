@@ -131,8 +131,9 @@ def main(
         )
 
         if mode == "view":
-            subprocess.Popen([bimmux_exe, "view", str(ir_path), "--title", bimc_path.name])
-            return f"Opened bimmux view WebGPU viewer for {bimc_path.name}."
+            open_target = ir_path if is_temp else bimc_path
+            subprocess.Popen([bimmux_exe, "cockpit", str(open_target)])
+            return f"Opened {bimc_path.name} in bimmux Cockpit."
 
         if mode == "clash":
             r_clash = subprocess.run(

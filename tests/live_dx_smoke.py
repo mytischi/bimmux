@@ -40,7 +40,7 @@ def main() -> int:
     skill_md = REPO_ROOT / "skill" / "SKILL.md"
     text = skill_md.read_text(encoding="utf-8")
     assert text.startswith("---\nname: bimmux\n"), "SKILL.md missing valid frontmatter"
-    for token in ("bimmux targets", "bimmux-audit", "bimmux-view", "bimmux logs", "export --list"):
+    for token in ("bimmux targets", "bimmux audit", "bimmux cockpit", "bimmux render", "bimmux logs", "export --list"):
         assert token in text, f"SKILL.md missing section for '{token}'"
     print(f"      PASS: SKILL.md verified ({len(text)} chars)")
     passed += 1

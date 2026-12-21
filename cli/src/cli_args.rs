@@ -212,7 +212,7 @@ pub enum Commands {
         #[arg(long)]
         no_auto_map: bool,
 
-        /// Also write the latest Scene/BIM IR JSON to this path on every sync (for bimmux-view --watch lockstep)
+        /// Also write the latest Scene/BIM IR JSON to this path on every sync (for Cockpit live watch)
         #[arg(long)]
         emit_ir: Option<PathBuf>,
 

@@ -1,5 +1,5 @@
-"""End-to-end & contract tests for the native Rust `bimmux view` 3D viewer,
-zero-CDN HTML template (`ui/viewer_template.html`), WebGPU/Three.js bundles, and ARC-77/ARC-79 HUD.
+"""End-to-end & contract tests for `bimmux pack-scene --scene-json`, headless `bimmux render`,
+the Cockpit Viewport Stage (`ui/viewer_template.html`), WebGPU/Three.js bundles, and ARC-77/ARC-79 HUD.
 """
 
 from __future__ import annotations
@@ -11,9 +11,6 @@ import os
 import re
 import shutil
 import subprocess
-import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -66,7 +63,7 @@ def _compile_scene(
     tmp_path: Path | None = None,
 ) -> dict[str, Any]:
     exe = _require_bimmux_exe()
-    cmd = [str(exe), "view", "-", "--scene-json"]
+    cmd = [str(exe), "pack-scene", "-", "--scene-json"]
     if compare_doc is not None:
         assert tmp_path is not None
         cmp_p = tmp_path / "compare.ir.json"
@@ -92,7 +89,7 @@ def _compile_scene(
         timeout=30,
         check=False,
     )
-    assert proc.returncode == 0, f"bimmux view --scene-json failed ({proc.returncode}): {proc.stderr}"
+    assert proc.returncode == 0, f"bimmux pack-scene --scene-json failed ({proc.returncode}): {proc.stderr}"
     return json.loads(proc.stdout)
 
 
@@ -329,165 +326,60 @@ def test_ir_v03_parametric_nested_connectors_symbols_and_bpv1() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. Offline Zero-CDN HTML Export, CLI Safety Guards & Live HTTP Server
+# 2. Headless `bimmux render` Validation & Optional Real Chromium PNG Render
 # ---------------------------------------------------------------------------
 
 
-def test_offline_html_export_is_zero_cdn_and_valid(tmp_path: Path) -> None:
+def test_render_cli_validates_view_theme_and_size(tmp_path: Path) -> None:
     exe = _require_bimmux_exe()
     mep_ir = REPO_ROOT / "examples" / "mep-routing.ir.json"
-    out_html = tmp_path / "preview.html"
+    out_png = tmp_path / "shot.png"
+
+    for bad_args in (
+        ["--size", "10x10"],
+        ["--view", "invalid_cam"],
+        ["--theme", "neon"],
+        ["--mode", "bogus"],
+    ):
+        proc = subprocess.run(
+            [str(exe), "render", str(mep_ir), "--out", str(out_png), *bad_args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 2, f"Expected exit 2 for {bad_args}, got {proc.returncode}"
+        assert "INVALID_ARGUMENT" in (proc.stdout + proc.stderr)
+
+
+def test_render_headless_png_from_ir_if_browser_present(tmp_path: Path) -> None:
+    exe = _require_bimmux_exe()
+    mep_ir = REPO_ROOT / "examples" / "mep-routing.ir.json"
+    out_png = tmp_path / "mep_iso.png"
 
     proc = subprocess.run(
-        [str(exe), "view", str(mep_ir), "--out", str(out_html), "--no-browser", "--title", "Offline <Test>"],
+        [str(exe), "render", str(mep_ir), "--out", str(out_png), "--view", "iso", "--size", "800x600", "--clash"],
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=30,
+        timeout=45,
         check=False,
     )
-    assert proc.returncode == 0, proc.stderr
+    if proc.returncode != 0 and "No Chromium/Chrome/Edge browser found" in (proc.stdout + proc.stderr):
+        pytest.skip("No headless Chrome/Edge browser installed in this environment")
+    assert proc.returncode == 0, f"bimmux render failed ({proc.returncode}): {proc.stderr}\n{proc.stdout}"
     meta = json.loads(proc.stdout)
     assert meta["ok"] is True
-    assert meta["mode"] == "html"
+    assert meta["mode"] == "render"
     assert meta["elements"] > 0
-
-    html_str = out_html.read_text(encoding="utf-8")
-    assert "cdn.jsdelivr.net" not in html_str
-    assert "fonts.googleapis.com" not in html_str
-    assert "Offline &lt;Test&gt;" in html_str
-    boot = _extract_bootstrap_json(html_str)
-    assert boot["scene"]["elements"]
-    assert boot["apiUrl"] is None
-
-
-def test_unsafe_bind_host_and_invalid_screenshot_size_rejected() -> None:
-    exe = _require_bimmux_exe()
-    mep_ir = REPO_ROOT / "examples" / "mep-routing.ir.json"
-
-    proc_host = subprocess.run(
-        [str(exe), "view", str(mep_ir), "--host", "0.0.0.0", "--no-browser"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=15,
-        check=False,
-    )
-    assert proc_host.returncode == 2
-    assert "UNSAFE_BIND_HOST" in (proc_host.stdout + proc_host.stderr)
-
-    proc_size = subprocess.run(
-        [str(exe), "view", str(mep_ir), "--screenshot", "out.png", "--size", "10x10"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=15,
-        check=False,
-    )
-    assert proc_size.returncode == 2
-    assert "INVALID_ARGUMENT" in (proc_size.stdout + proc_size.stderr)
-
-
-def test_live_http_server_endpoints_bpv1_clash_watch_and_readonly(tmp_path: Path) -> None:
-    exe = _require_bimmux_exe()
-    ir_file = tmp_path / "live.ir.json"
-    doc = {
-        "schema_version": "0.2",
-        "units": "mm",
-        "elements": [
-            {"sync_key": "w1", "kind": "wall", "height": 3000.0, "curve": _line([0, 0, 0], [4000, 0, 0])},
-            {"sync_key": "p1", "kind": "pipe", "diameter_mm": 120.0, "curve": _line([2000, -1000, 1500], [2000, 1000, 1500])},
-        ],
-    }
-    ir_file.write_text(json.dumps(doc), encoding="utf-8")
-
-    proc = subprocess.Popen(
-        [str(exe), "view", str(ir_file), "--port", "0", "--no-browser", "--watch"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-    )
-    try:
-        assert proc.stdout is not None
-        first_line = proc.stdout.readline().strip()
-        assert first_line, f"Server produced no startup JSON; stderr={proc.stderr.read() if proc.stderr else ''}"
-        info = json.loads(first_line)
-        assert info["ok"] is True
-        assert info["mode"] == "server"
-        base_url = info["url"].rstrip("/")
-
-        # 1. GET / returns zero-CDN HTML
-        with urllib.request.urlopen(f"{base_url}/", timeout=5) as resp:
-            html_doc = resp.read().decode("utf-8")
-            assert "cdn.jsdelivr.net" not in html_doc
-            assert "fonts.googleapis.com" not in html_doc
-            boot = _extract_bootstrap_json(html_doc)
-            assert boot["apiUrl"] == "/api/scene"
-            assert boot["binApiUrl"] == "/api/scene.bin"
-
-        # 2. GET /api/health
-        with urllib.request.urlopen(f"{base_url}/api/health", timeout=5) as resp:
-            health = json.loads(resp.read().decode("utf-8"))
-            assert health["ok"] is True
-            assert health["elements"] == 2
-
-        # 3. GET /api/scene + 304 ETag
-        with urllib.request.urlopen(f"{base_url}/api/scene", timeout=5) as resp:
-            etag = resp.headers.get("ETag")
-            assert etag
-            scene = json.loads(resp.read().decode("utf-8"))
-            assert len(scene["elements"]) == 2
-        req_304 = urllib.request.Request(f"{base_url}/api/scene", headers={"If-None-Match": etag})
-        with pytest.raises(urllib.error.HTTPError) as exc304:
-            urllib.request.urlopen(req_304, timeout=5)
-        assert exc304.value.code == 304
-
-        # 4. GET /api/scene.bin?yup=1 returns valid BPV1
-        with urllib.request.urlopen(f"{base_url}/api/scene.bin?yup=1", timeout=10) as resp:
-            assert resp.headers.get("X-Bimmux-Format") == "BPV1"
-            assert resp.headers.get("X-Bimmux-Up") == "y"
-            bpv = resp.read()
-            assert bpv[:4] == b"BPV1"
-
-        # 5. GET /api/clash runs in-process Rust parry3d clash and detects wall/pipe collision
-        with urllib.request.urlopen(f"{base_url}/api/clash", timeout=10) as resp:
-            clashed = json.loads(resp.read().decode("utf-8"))
-            assert clashed["clash_status"]["checked"] is True
-            assert clashed["clash_status"]["total"] >= 1
-        with urllib.request.urlopen(f"{base_url}/api/clash?reset=1", timeout=10) as resp:
-            reset = json.loads(resp.read().decode("utf-8"))
-            assert reset["clash_status"]["checked"] is False
-
-        # 6. POST /api/scene strictly rejected with 405 READ_ONLY
-        post_req = urllib.request.Request(f"{base_url}/api/scene", data=b"{}", method="POST")
-        with pytest.raises(urllib.error.HTTPError) as exc405:
-            urllib.request.urlopen(post_req, timeout=5)
-        assert exc405.value.code == 405
-
-        # 7. Local Three.js bundle served if built
-        if (UI_DIR / "webgpu" / "dist" / "bimmux-three.js").is_file():
-            with urllib.request.urlopen(f"{base_url}/assets/bimmux-three.js", timeout=5) as resp:
-                assert resp.status == 200
-                assert len(resp.read()) > 100_000
-
-        # 8. --watch reloads when file changes on disk
-        time.sleep(0.05)
-        doc["elements"].append({"sync_key": "c1", "kind": "column", "base_point": [1000, 2000, 0], "height": 3000.0})
-        ir_file.write_text(json.dumps(doc), encoding="utf-8")
-        with urllib.request.urlopen(f"{base_url}/api/scene", timeout=5) as resp:
-            reloaded = json.loads(resp.read().decode("utf-8"))
-            assert len(reloaded["elements"]) == 3
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+    png_bytes = out_png.read_bytes()
+    assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+    assert len(png_bytes) > 1000
 
 
 # ---------------------------------------------------------------------------
-# 3. Zero-CDN Template, ARC-77 Section Box & ARC-79 Hide/Isolate Contracts
+# 3. Pure Viewport Stage Contract, Zero-CDN, ARC-77 & ARC-79
 # ---------------------------------------------------------------------------
 
 
@@ -498,6 +390,19 @@ def test_viewer_template_has_zero_cdn_and_single_bpv1_decoder() -> None:
     assert "function parseBpv1Buffer(" not in html_doc, "Duplicate BPV1 parser must stay removed from viewer_template.html"
     assert "BOOT.threeAssetUrl" in html_doc
     assert "__BIMMUX_THREE__" in html_doc
+
+    # Standalone viewer chrome must stay removed (UI lives strictly in Cockpit)
+    for dead_id in (
+        'id="top-capsule"',
+        'id="lens-popover"',
+        'id="sun-popover"',
+        'id="panel-clashes"',
+        'id="panel-kpi"',
+        'id="mode-tabs"',
+        'id="vp-readout"',
+        "async function runClashCheck(",
+    ):
+        assert dead_id not in html_doc, f"Removed standalone chrome leaked back into viewer_template.html: {dead_id}"
 
     bridge_ts = (UI_DIR / "webgpu" / "src" / "bridge.ts").read_text(encoding="utf-8")
     assert "export function parseBpv1Buffer(" in bridge_ts
