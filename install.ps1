@@ -16,7 +16,7 @@
       - bimmux-cockpit.exe (Tauri 2 desktop + --headless LAN review server) -> %LOCALAPPDATA%\bimmux\bin
       - Bimmux.RevitDaemon.dll + .addin manifest for detected Revit 2024 (net48) and Revit 2025-2026 (net8.0)
       - bimmux_bridge.rb live Ruby daemon for detected SketchUp 2021-2026
-      - Zero-Python native shims (bimmux-view, bimmux-mcp, bimmux-audit, bimmux-cockpit-server)
+      - Zero-Python native shims (bimmux-mcp, bimmux-audit, bimmux-cockpit-server)
       - Optional Python CLI wrappers (bimmux-rhino, bimmux-blender, bimmux-sketchup, and extras:
         bimmux-struct, bimmux-insolation, bimmux-report, bimmux-inspect) + bimmux_py SDK (if Python 3 is found)
       - Agent SKILL.md -> %USERPROFILE%\.agents\skills\bimmux\SKILL.md
@@ -155,12 +155,11 @@ try {
         }
     }
     # Clean up obsolete shims replaced by native Rust binaries or moved to opt-in extras/
-    foreach ($obsoleteShim in @('bimmux-import.cmd', 'bimmux-bimcraft.cmd', 'bimmux-ui.cmd', 'bimmux-agr.cmd')) {
+    foreach ($obsoleteShim in @('bimmux-import.cmd', 'bimmux-bimcraft.cmd', 'bimmux-ui.cmd', 'bimmux-agr.cmd', 'bimmux-view.cmd')) {
         $obsPath = Join-Path $BinDir $obsoleteShim
         if (Test-Path $obsPath) { Remove-Item -Force $obsPath -ErrorAction SilentlyContinue }
     }
-    # Native zero-Python command shims for bimmux-view, bimmux-mcp, bimmux-audit, and bimmux-cockpit-server
-    [System.IO.File]::WriteAllText((Join-Path $BinDir 'bimmux-view.cmd'), "@echo off`r`n`"$destExe`" view %*`r`n", [System.Text.ASCIIEncoding]::new())
+    # Native zero-Python command shims for bimmux-mcp, bimmux-audit, and bimmux-cockpit-server
     [System.IO.File]::WriteAllText((Join-Path $BinDir 'bimmux-mcp.cmd'), "@echo off`r`n`"$destExe`" mcp %*`r`n", [System.Text.ASCIIEncoding]::new())
     [System.IO.File]::WriteAllText((Join-Path $BinDir 'bimmux-audit.cmd'), "@echo off`r`n`"$destExe`" audit %*`r`n", [System.Text.ASCIIEncoding]::new())
     $cockpitInstalledExe = Join-Path $BinDir 'bimmux-cockpit.exe'

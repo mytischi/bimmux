@@ -365,7 +365,6 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "sha2 0.10.9",
- "tokio",
  "zip",
 ]
 
@@ -481,14 +480,11 @@ dependencies = [
 name = "bimmux-viewer"
 version = "0.8.0"
 dependencies = [
- "axum",
  "bimmux-clash",
  "bimmux-geom",
  "bimmux-ir",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "tokio",
 ]
 
 [[package]]

@@ -3,14 +3,11 @@ name = "bimmux-viewer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Shared read-only Axum HTTP 3D viewer, zero-CDN HTML renderer, and headless Chromium screenshot engine for bimmux view & Cockpit."
+description = "Shared zero-CDN Viewport Stage HTML renderer and synchronous headless Chromium screenshot engine for bimmux render & Cockpit."
 
 [dependencies]
-axum = { workspace = true }
 bimmux-clash = { workspace = true }
 bimmux-geom = { workspace = true }
 bimmux-ir = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sha2 = { workspace = true }
-tokio = { workspace = true }

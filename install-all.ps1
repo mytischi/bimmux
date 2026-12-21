@@ -24,11 +24,10 @@ if (-not $SkipCli) {
         foreach ($binName in @('bimmux.exe', 'bimmux-bimcraft.exe', 'bimmux-import.exe')) {
             Copy-Item -Force (Join-Path $Root "target\release\$binName") (Join-Path $BinDir $binName)
         }
-        foreach ($obsoleteShim in @('bimmux-import.cmd', 'bimmux-bimcraft.cmd', 'bimmux-ui.cmd', 'bimmux-agr.cmd')) {
+        foreach ($obsoleteShim in @('bimmux-import.cmd', 'bimmux-bimcraft.cmd', 'bimmux-ui.cmd', 'bimmux-agr.cmd', 'bimmux-view.cmd')) {
             $obsPath = Join-Path $BinDir $obsoleteShim
             if (Test-Path $obsPath) { Remove-Item -Force $obsPath -ErrorAction SilentlyContinue }
         }
-        [System.IO.File]::WriteAllText((Join-Path $BinDir 'bimmux-view.cmd'), "@echo off`r`n`"$dstCli`" view %*`r`n", [System.Text.ASCIIEncoding]::new())
         [System.IO.File]::WriteAllText((Join-Path $BinDir 'bimmux-mcp.cmd'), "@echo off`r`n`"$dstCli`" mcp %*`r`n", [System.Text.ASCIIEncoding]::new())
         [System.IO.File]::WriteAllText((Join-Path $BinDir 'bimmux-audit.cmd'), "@echo off`r`n`"$dstCli`" audit %*`r`n", [System.Text.ASCIIEncoding]::new())
     } finally {

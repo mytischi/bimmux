@@ -68,19 +68,19 @@ fn tools_schema() -> Value {
         },
         {
             "name": "bimmux_inspect",
-            "description": "Self-verify 3D geometry via `bimmux-audit`, 6-view Set-of-Mark `bimmux-inspect`, or native Revit `bimmux capture` PNG.",
+            "description": "Self-verify 3D geometry via native `bimmux audit`, offline headless `bimmux render` PNG, optional 6-view `bimmux-inspect`, or native Revit `bimmux capture` PNG.",
             "inputSchema": {
                 "type": "object",
                 "required": ["mode"],
                 "properties": {
-                    "mode": { "type": "string", "enum": ["audit", "inspect_6view", "revit_capture"] },
-                    "ir_path": { "type": "string", "description": "Scene/BIM IR file path (required for audit / inspect_6view)." },
+                    "mode": { "type": "string", "enum": ["audit", "render", "inspect_6view", "revit_capture"] },
+                    "ir_path": { "type": "string", "description": "Scene/BIM IR file path (required for audit / render / inspect_6view)." },
                     "prev_ir_path": { "type": "string", "description": "Optional previous IR file path for geometric/visual diff." },
-                    "out_png": { "type": "string", "description": "Output PNG file path (for inspect_6view or revit_capture)." },
+                    "out_png": { "type": "string", "description": "Output PNG file path (for render, inspect_6view, or revit_capture)." },
                     "target": { "type": "string", "description": "Revit target (for revit_capture)." },
                     "doc": { "type": "string", "description": "Required Revit --doc (for revit_capture)." },
-                    "view": { "type": "string", "default": "iso3d", "description": "Revit capture view preset (iso3d, top, front, active, named)." },
-                    "sync_keys": { "type": "array", "items": { "type": "string" }, "description": "Optional sync_keys to frame with SectionBox." }
+                    "view": { "type": "string", "default": "iso3d", "description": "Camera view preset (iso/plan/top/front for render; iso3d/top/front/active/named for revit_capture)." },
+                    "sync_keys": { "type": "array", "items": { "type": "string" }, "description": "Optional sync_keys to frame with SectionBox (revit_capture)." }
                 }
             }
         },
@@ -580,6 +580,54 @@ pub fn handle_tool(name: &str, args: &Value) -> Value {
                     Ok((rc, _, err)) => json!({
                         "exit_code": rc,
                         "audit": report.unwrap_or_else(|| json!({ "stderr": err })),
+                    }),
+                    Err(e) => {
+                        json!({ "ok": false, "error": { "code": "EXEC_ERROR", "message": e } })
+                    }
+                };
+            }
+
+            if mode == "render" {
+                let out_png = args
+                    .get("out_png")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| {
+                        std::env::temp_dir()
+                            .join("bimmux_mcp_render.png")
+                            .to_string_lossy()
+                            .to_string()
+                    });
+                let view_raw = args
+                    .get("view")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("iso");
+                let view = if view_raw == "iso3d" { "iso" } else { view_raw };
+                let mut cmd = vec![
+                    bimmux,
+                    "render".into(),
+                    ir_path.into(),
+                    "--out".into(),
+                    out_png.clone(),
+                    "--view".into(),
+                    view.into(),
+                ];
+                if let Some(prev) = args
+                    .get("prev_ir_path")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    cmd.push("--compare".into());
+                    cmd.push(prev.into());
+                }
+                return match run_cli(&cmd, None) {
+                    Ok((rc, res, err)) => json!({
+                        "exit_code": rc,
+                        "out_png": out_png,
+                        "response": res,
+                        "stderr": err,
                     }),
                     Err(e) => {
                         json!({ "ok": false, "error": { "code": "EXEC_ERROR", "message": e } })
