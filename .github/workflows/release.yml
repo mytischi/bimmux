@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build & publish (e.g. v0.7.0; defaults to workspace Cargo.toml version)"
+        description: "Release tag to build & publish (e.g. v0.8.0; defaults to workspace Cargo.toml version)"
         required: false
         default: ""
 
@@ -182,7 +182,7 @@ jobs:
               "bimmux update",
               '```',
               "",
-              'Introduces **bimmux Cockpit** (local-first multi-project Tauri 2 + React + native **WebGPU** `@ifc-lite/renderer/core` desktop shell) and the composable **`bimmux metrics`** TEP engine (`iso-9836` / `envelope` / `volumes` / `qa` presets, custom `.bimmux/dashboard.yaml` declarative & formula queries with `by: param:<Name>`, `agg: distinct`, and `coeff_param`, plus exact 2D planar BIMCraft room area & Revit Room/Area/Parking extraction). Features IFC-Lite spatial/class/type/materials/discipline model tree, top GUID/name search (`/`), dedicated right-panel **`View`** tab (`Kind`/`Mono`/`Lens`/`Diff`, sun & shadows, projection, 2D plan, section box, 3D measure), configurable **`Ctrl`/`Shift` multi-select**, review tickets with BCF 2.1 export, read-only LAN sharing, safe 4-gate Revit sync, custom accessible dropdowns, EN/RU localization, and original `bimmux` app icon.'
+              'Unix-modular zero-Python core release: unified root Cargo workspace with 7 shared pure-Rust crates (`bimmux-ir`, `bimmux-rpc`, `bimmux-workspace`, `bimmux-geom`, `bimmux-clash`, `bimmux-viewer`, `bimmux-audit`), in-process Cockpit linking shared crates directly (`bimmux-cockpit --headless` LAN server), zero-CDN local WebGPU + Three.js viewer (`bimmux view`), native Rust `bimmux mcp`, `bimmux audit` (`standard` & `bim-ready`), and data-driven `bimmux agr` (`schema/agr-rules.json`), plus git-style external native plugins **`bimmux-bimcraft`** (`.bimc` ↔ IR v0.3) and **`bimmux-import`** (OBJ/STL/GLB/glTF + pure-Rust IFC2x3/IFC4/IFC4X3 via `ifc-lite`). Optional heavy Python filters (`struct`, `insolation`, `report`, `inspect`) moved to `extras/` with per-extra `requirements.txt` and structured JSON `MISSING_DEPENDENCY` envelopes.'
             )
             $notesText = $notesLines -join "`n"
             gh release create $tag @assets --title "bimmux $tag" --notes $notesText --generate-notes
