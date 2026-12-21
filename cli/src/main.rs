@@ -162,7 +162,6 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
         Commands::Mcp => cmd_mcp::run_mcp(),
         Commands::View(v) => cmd_view::run_view(v),
         Commands::Audit(a) => cmd_audit::run_audit(a),
-        Commands::Agr(a) => cmd_audit::run_agr(a),
         Commands::External(args) => plugin::run_external_plugin(args, cli.json),
     }
 }

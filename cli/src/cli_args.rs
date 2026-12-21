@@ -250,9 +250,6 @@ pub enum Commands {
     /// Deterministic 3D spatial & topology audit filter (standard & bim-ready profiles)
     Audit(AuditArgs),
 
-    /// Data-driven Moscow AGR / RUS_* / MSSK parameter readiness filter
-    Agr(AgrArgs),
-
     /// Git-style external plugin dispatch (`bimmux <tool> ...` -> `bimmux-<tool> ...`)
     #[command(external_subcommand)]
     External(Vec<String>),
@@ -925,32 +922,6 @@ pub struct AuditArgs {
     pub fail_on: String,
 }
 
-#[derive(Args)]
-pub struct AgrArgs {
-    /// Input Scene/BIM IR JSON file or '-' for stdin
-    pub input: Option<PathBuf>,
-
-    /// Write enriched IR JSON to file instead of stdout
-    #[arg(short, long)]
-    pub out: Option<PathBuf>,
-
-    /// Default RUS_Stage value when --enrich is set (defaults to schema/agr-rules.json)
-    #[arg(long)]
-    pub stage: Option<String>,
-
-    /// Pre-populate missing RUS_Stage / MSSK hint parameters
-    #[arg(long)]
-    pub enrich: bool,
-
-    /// Optional custom AGR rules JSON file (overrides embedded schema/agr-rules.json)
-    #[arg(long)]
-    pub rules: Option<PathBuf>,
-
-    /// Exit code 2 if threshold reached ('none', 'fail', or 'warn')
-    #[arg(long, default_value = "none")]
-    pub fail_on: String,
-}
-
 pub fn command_name(cmd: &Commands) -> &'static str {
     match cmd {
         Commands::Targets => "targets",
@@ -988,7 +959,6 @@ pub fn command_name(cmd: &Commands) -> &'static str {
         Commands::Mcp => "mcp",
         Commands::View(_) => "view",
         Commands::Audit(_) => "audit",
-        Commands::Agr(_) => "agr",
         Commands::External(_) => "plugin",
     }
 }

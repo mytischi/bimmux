@@ -140,11 +140,10 @@ jobs:
           $bimcraftExe = Join-Path $sandbox "bin\bimmux-bimcraft.exe"
           $importExe = Join-Path $sandbox "bin\bimmux-import.exe"
           $auditCmd = Join-Path $sandbox "bin\bimmux-audit.cmd"
-          $agrCmd = Join-Path $sandbox "bin\bimmux-agr.cmd"
           $cockpitExe = Join-Path $sandbox "bin\bimmux-cockpit.exe"
           $cockpitIdx = Join-Path $sandbox "app\cockpit\dist\index.html"
           $extrasStruct = Join-Path $sandbox "app\extras\struct\bimmux_struct.py"
-          foreach ($cp in @($bimcraftExe, $importExe, $auditCmd, $agrCmd, $cockpitExe, $cockpitIdx, $extrasStruct)) {
+          foreach ($cp in @($bimcraftExe, $importExe, $auditCmd, $cockpitExe, $cockpitIdx, $extrasStruct)) {
             if (-not (Test-Path $cp)) { throw "Release artifact missing in sandbox install: $cp" }
           }
           $webgpuNodeModules = Join-Path $sandbox "app\ui\webgpu\node_modules"

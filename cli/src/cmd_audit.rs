@@ -1,11 +1,8 @@
-//! Native Rust `bimmux audit` and `bimmux agr` UNIX filter commands.
-//!
-//! Replaces `filters/bimmux_audit.py` (1,265 LOC) and `filters/bimmux_agr.py` (123 LOC)
-//! with zero-Python deterministic Rust filters backed by `crates/bimmux-audit`.
+//! Native Rust `bimmux audit` UNIX filter command (`standard` & `bim-ready` profiles).
 
-use crate::cli_args::{AgrArgs, AuditArgs};
+use crate::cli_args::AuditArgs;
 use crate::errors::CliError;
-use bimmux_audit::{agr_check, audit_scene, load_agr_rules, AgrOptions, VALID_PROFILES};
+use bimmux_audit::{audit_scene, VALID_PROFILES};
 use serde_json::Value;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -137,46 +134,6 @@ pub fn run_audit(args: &AuditArgs) -> Result<u8, CliError> {
         return Ok(2);
     }
     if args.fail_on == "warn" && (fails > 0 || warns > 0) {
-        return Ok(2);
-    }
-    Ok(0)
-}
-
-pub fn run_agr(args: &AgrArgs) -> Result<u8, CliError> {
-    if !matches!(args.fail_on.as_str(), "none" | "fail" | "warn") {
-        return Err(CliError::new(
-            2,
-            "INVALID_ARGUMENT",
-            format!(
-                "Invalid --fail-on '{}'; expected 'none', 'fail', or 'warn'.",
-                args.fail_on
-            ),
-        ));
-    }
-    let rules = load_agr_rules(args.rules.as_deref())
-        .map_err(|msg| CliError::new(2, "AGR_RULES_ERROR", msg))?;
-    let mut doc = read_json_input(args.input.as_deref())?;
-
-    let report = agr_check(
-        &mut doc,
-        &rules,
-        &AgrOptions {
-            stage: args.stage.clone(),
-            enrich: args.enrich,
-        },
-    );
-
-    eprintln!(
-        "[bimmux-agr] ok={} warn={} fail={} (enrich={})",
-        report.ok_count, report.warn_count, report.fail_count, report.enriched
-    );
-
-    write_json_output(&doc, args.out.as_deref())?;
-
-    if args.fail_on == "fail" && report.fail_count > 0 {
-        return Ok(2);
-    }
-    if args.fail_on == "warn" && (report.fail_count > 0 || report.warn_count > 0) {
         return Ok(2);
     }
     Ok(0)
