@@ -1,0 +1,30 @@
+# AGENTS.md
+
+## Website copy
+
+The project page is `https://archplusplus.com/bimmux/`. Its source is not in this repository: it lives in
+the maintainer's `archplusplus` repository, checked out next to this one.
+
+Before changing the page, or suggesting text for it, read `../archplusplus/AGENTS/site-style.md`
+(in Russian). From a git worktree, resolve that path from the main checkout: the first line of `git worktree list`.
+
+If you cannot open that file, follow the short version:
+
+- Write for architects and BIM managers. Say what the tool does for them, in short plain sentences.
+- No lists of programming languages, frameworks or libraries.
+- No program version numbers. Link to `https://github.com/mytischi/bimmux/releases/latest`.
+- No middle dots as separators and no unexplained internal terms. One exception: the page must say
+  "agent-first CLI", the main principle of bimmux.
+- End the list of supported apps with "and other software": the list keeps growing.
+- A new release alone is not a reason to edit the page. Release notes belong in GitHub Releases.
+- Show the maintainer a local preview and get approval before publishing.
+
+These rules cover the website only. The README, `docs/` and the agent skill may stay technical.
+
+## Agent skill
+
+`skill/SKILL.md` is the source for `https://archplusplus.com/bimmux/skill.md`. The site copy does not update itself.
+
+- When CLI commands or options change, update `skill/SKILL.md` in the same change.
+- After a release, run `node apps/landing/scripts/sync_skills.mjs` in `../archplusplus` and tell the maintainer
+  that the site copy needs publishing.
