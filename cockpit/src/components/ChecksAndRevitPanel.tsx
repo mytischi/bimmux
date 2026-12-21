@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Camera, Lock, MessageSquarePlus, RefreshCw, ShieldAlert, Unlock } from "lucide-react";
+import { Camera, Download, Lock, MessageSquarePlus, RefreshCw, ShieldAlert, Unlock } from "lucide-react";
 import type {
   ProjectTabSummary,
   RevitTargetItem,
@@ -256,6 +256,8 @@ interface RevitProps {
   }>;
   onApply: (ticket: string, confirmDeletes: boolean) => Promise<Record<string, unknown>>;
   onCapture: (targetPid: number, expectedDoc: string) => Promise<string>;
+  onPull: (targetPid: number, expectedDoc: string) => Promise<string | null>;
+  onOpenPulled?: (path: string) => Promise<void>;
 }
 
 export function RevitSyncPanel({
@@ -266,6 +268,8 @@ export function RevitSyncPanel({
   onPlan,
   onApply,
   onCapture,
+  onPull,
+  onOpenPulled,
 }: RevitProps) {
   const { t, tn } = useI18n();
   const [noneBefore, noneAfter] = tSplit("r.none", "addin");
@@ -283,6 +287,7 @@ export function RevitSyncPanel({
     worksharedOrGuarded: boolean;
   } | null>(null);
   const [applyRes, setApplyRes] = useState<Record<string, unknown> | null>(null);
+  const [pulledPath, setPulledPath] = useState<string | null>(null);
   const [captureUrl, setCaptureUrl] = useState<string | null>(null);
 
   if (readOnly) {
@@ -467,7 +472,7 @@ export function RevitSyncPanel({
             </label>
           </div>
 
-          <div className="btn-row">
+          <div className="btn-row wrap">
             <button
               type="button"
               className={`btn ${planState ? "" : "solid"}`}
@@ -475,6 +480,28 @@ export function RevitSyncPanel({
               onClick={handlePlan}
             >
               {busy ? t("common.working") : planState ? t("r.planAgain") : t("r.plan")}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy}
+              title={t("r.pullHint")}
+              onClick={async () => {
+                setErr("");
+                setPulledPath(null);
+                setBusy(true);
+                try {
+                  const out = await onPull(activeTarget.pid, expectedDoc);
+                  if (out) setPulledPath(out);
+                } catch (e) {
+                  setErr(String(e));
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              <Download size={14} />
+              <span>{t("r.pull")}</span>
             </button>
             <button
               type="button"
@@ -545,6 +572,25 @@ export function RevitSyncPanel({
           ) : null}
 
           {applyRes ? <div className="note note-ok">{t("r.applied", { doc: expectedDoc })}</div> : null}
+
+          {pulledPath ? (
+            <div className="note note-ok revit-pulled-note">
+              <span className="ellipsis" title={pulledPath}>
+                {t("r.pulled", { file: pulledPath.split(/[\\/]/).pop() || pulledPath })}
+              </span>
+              {onOpenPulled ? (
+                <button
+                  type="button"
+                  className="link"
+                  onClick={() => {
+                    onOpenPulled(pulledPath).catch((e) => setErr(String(e)));
+                  }}
+                >
+                  {t("r.openPulled")}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
 
           {err ? (
             <div className="note note-fail" role="alert">

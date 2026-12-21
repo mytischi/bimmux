@@ -60,6 +60,14 @@ export interface HostHooks {
     }>;
     clip: {
       enabled: boolean;
+      mode?: 'box' | 'plane';
+      plane?: {
+        axis: 'x' | 'y' | 'z';
+        position: number;
+        flipped: boolean;
+      };
+      boundsMin?: [number, number, number];
+      boundsMax?: [number, number, number];
       center?: [number, number, number];
       half?: [number, number, number];
       yawDeg?: number;
@@ -1059,6 +1067,43 @@ export class BimmuxWebGPUViewer {
       this.activeClipBox = undefined;
       this.activeSectionPlane = undefined;
       this.activeExtraSectionPlanes = undefined;
+      this.dirty = true;
+      return;
+    }
+
+    // Single Axis Section Plane mode (X / Y / Z) via native @ifc-lite SectionPlane
+    if (clip.mode === 'plane' && clip.plane) {
+      this.activeClipBox = undefined;
+      this.activeExtraSectionPlanes = undefined;
+      const ax = clip.plane.axis === 'x' ? 0 : clip.plane.axis === 'y' ? 1 : 2;
+      const bmin = Array.isArray(clip.boundsMin) ? clip.boundsMin : this.lastBBoxZ.min;
+      const bmax = Array.isArray(clip.boundsMax) ? clip.boundsMax : this.lastBBoxZ.max;
+      const pct = Math.max(0, Math.min(100, Number.isFinite(clip.plane.position) ? clip.plane.position : 50));
+      const cutM = bmin[ax] + (bmax[ax] - bmin[ax]) * (pct / 100);
+      const sign = clip.plane.flipped ? -1 : 1;
+      // Outward-clipped normal in BIM Z-up -> renderer Y-up: (nx, ny, nz)_Z -> (nx, nz, -ny)_Y
+      const nY: [number, number, number] =
+        ax === 0 ? [sign, 0, 0] : ax === 1 ? [0, 0, -sign] : [0, sign, 0];
+      const ptZ: [number, number, number] = [
+        ax === 0 ? cutM : (bmin[0] + bmax[0]) * 0.5,
+        ax === 1 ? cutM : (bmin[1] + bmax[1]) * 0.5,
+        ax === 2 ? cutM : (bmin[2] + bmax[2]) * 0.5,
+      ];
+      const ptY = zUpToYUpVec(ptZ, this.originM);
+      const distance = ptY.x * nY[0] + ptY.y * nY[1] + ptY.z * nY[2];
+      const axisName: SectionPlane['axis'] = ax === 2 ? 'down' : ax === 1 ? 'front' : 'side';
+      this.activeSectionPlane = {
+        id: `axis_${clip.plane.axis}`,
+        axis: axisName,
+        position: pct,
+        enabled: true,
+        flipped: Boolean(clip.plane.flipped),
+        showGizmo: false,
+        showCap: true,
+        showOutlines: true,
+        normal: nY,
+        distance,
+      };
       this.dirty = true;
       return;
     }

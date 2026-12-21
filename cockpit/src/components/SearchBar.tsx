@@ -23,6 +23,7 @@ interface Props {
   elements: SceneElement[] | null;
   onPick: (syncKey: string) => void;
   onIsolate: (query: string, syncKeys: string[]) => void;
+  onOpenPalette?: () => void;
 }
 
 interface Entry {
@@ -134,7 +135,7 @@ function matchedField(e: Entry, query: string): string {
 
 /** Compact header search over every element of the active model. Runs entirely in memory. */
 export const SearchBar = forwardRef<SearchBarHandle, Props>(function SearchBar(
-  { elements, onPick, onIsolate },
+  { elements, onPick, onIsolate, onOpenPalette },
   ref
 ) {
   const { t, tn } = useI18n();
@@ -241,6 +242,16 @@ export const SearchBar = forwardRef<SearchBarHandle, Props>(function SearchBar(
           }}
         >
           <X size={12} />
+        </button>
+      ) : onOpenPalette ? (
+        <button
+          type="button"
+          className="search-kbd"
+          title={t("search.paletteHint")}
+          aria-label={t("search.paletteHint")}
+          onClick={onOpenPalette}
+        >
+          {/Mac/i.test(navigator.platform) ? "⌘K" : "Ctrl+K"}
         </button>
       ) : null}
 

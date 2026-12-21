@@ -27,6 +27,7 @@ import type {
   MultiSelectKey,
   ProjectTabSummary,
   SceneElement,
+  SceneLevel,
   SunState,
   ViewStateZup,
   ViewportDisplayState,
@@ -57,14 +58,27 @@ export interface ViewportHostHandle {
   setXRay: (enabled: boolean) => void;
   setConnectors: (enabled: boolean) => void;
   setSectionBox: (opts: { enabled?: boolean; action?: "reset" | "fitSelection" }) => void;
+  setSectionBoxState: (sectionBox: unknown) => void;
+  setSectionPlane: (opts: {
+    enabled?: boolean;
+    mode?: "box" | "plane";
+    axis?: "x" | "y" | "z";
+    position?: number;
+    flipped?: boolean;
+  }) => void;
   fitSectionToSelection: () => void;
   clearSelection: () => void;
+  deselectKey: (syncKey: string) => void;
+  setSelection: (syncKeys: string[]) => void;
   sendShortcut: (key: string, shiftKey?: boolean) => void;
   setMeasureMode: (enabled: boolean) => void;
   clearMeasurements: () => void;
   unhideAll: () => void;
   exportPng: () => void;
+  switchEngine: () => void;
   requestCameraState: () => Promise<CameraStateZup | null>;
+  requestViewState: () => Promise<ViewStateZup | null>;
+  setViewState: (state: ViewStateZup, animate?: boolean) => void;
 }
 
 /** Presentation settings persisted across sessions by the Cockpit. */
@@ -99,8 +113,10 @@ interface Props {
   onClearHostFocus: () => void;
   onUnhideAll: () => void;
   onCreateTicketFromSelection: () => void;
-  onSceneLoaded: (projectId: string, elements: SceneElement[]) => void;
+  onSceneLoaded: (projectId: string, elements: SceneElement[], levels: SceneLevel[]) => void;
   onSearchShortcut: () => void;
+  onCommandPaletteShortcut?: () => void;
+  onOpenProperties?: () => void;
   onEngineChange?: (engine: string) => void;
 }
 
@@ -149,6 +165,8 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     onCreateTicketFromSelection,
     onSceneLoaded,
     onSearchShortcut,
+    onCommandPaletteShortcut,
+    onOpenProperties,
     onEngineChange,
   },
   ref
@@ -158,6 +176,7 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
   const stageRef = useRef<HTMLDivElement | null>(null);
   const chipsRef = useRef<HTMLDivElement | null>(null);
   const initialThemeRef = useRef(theme);
+  const initialLangRef = useRef(lang);
   const initialLookRef = useRef(initialLook);
   const appliedLookRef = useRef(false);
   const [iframeReady, setIframeReady] = useState(false);
@@ -281,11 +300,23 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     setSectionBox(opts) {
       postToViewer({ type: "bimmux:setSectionBox", ...opts });
     },
+    setSectionBoxState(sectionBox) {
+      postToViewer({ type: "bimmux:setSectionBoxState", sectionBox });
+    },
+    setSectionPlane(opts) {
+      postToViewer({ type: "bimmux:setSectionPlane", ...opts });
+    },
     fitSectionToSelection() {
       postToViewer({ type: "bimmux:setSectionBox", action: "fitSelection" });
     },
     clearSelection() {
       postToViewer({ type: "bimmux:clearSelection" });
+    },
+    deselectKey(syncKey) {
+      postToViewer({ type: "bimmux:deselectKey", syncKey });
+    },
+    setSelection(syncKeys) {
+      postToViewer({ type: "bimmux:setSelection", syncKeys });
     },
     sendShortcut(key, shiftKey = false) {
       postToViewer({ type: "bimmux:shortcut", key, shiftKey: Boolean(shiftKey) });
@@ -302,8 +333,15 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     exportPng() {
       postToViewer({ type: "bimmux:exportPng" });
     },
+    switchEngine() {
+      postToViewer({ type: "bimmux:switchEngine" });
+    },
     async requestCameraState() {
       return (await requestViewState())?.camera ?? null;
+    },
+    requestViewState,
+    setViewState(state, animate = true) {
+      postToViewer({ type: "bimmux:setViewState", state, animate });
     },
   }));
 
@@ -349,6 +387,12 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
         case "bimmux:searchShortcut":
           onSearchShortcut();
           break;
+        case "bimmux:commandPaletteShortcut":
+          onCommandPaletteShortcut?.();
+          break;
+        case "bimmux:openProperties":
+          onOpenProperties?.();
+          break;
         case "bimmux:clearHostFocus":
           onClearHostFocus();
           break;
@@ -361,6 +405,8 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     onSelectionChanged,
     onDisplayStateChange,
     onSearchShortcut,
+    onCommandPaletteShortcut,
+    onOpenProperties,
     onClearHostFocus,
     onEngineChange,
   ]);
@@ -382,8 +428,8 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
 
   useEffect(() => {
     if (!iframeReady) return;
-    postToViewer({ type: "bimmux:setPreferences", multiSelectKey, hoverTooltip });
-  }, [multiSelectKey, hoverTooltip, iframeReady]);
+    postToViewer({ type: "bimmux:setPreferences", multiSelectKey, hoverTooltip, lang });
+  }, [multiSelectKey, hoverTooltip, lang, iframeReady]);
 
   useEffect(() => {
     if (!iframeReady) return;
@@ -454,7 +500,11 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
         shownKeyRef.current = key;
         setShownId(project.id);
         setSwapping(false);
-        onSceneLoaded(project.id, scene.elements as SceneElement[]);
+        onSceneLoaded(
+          project.id,
+          scene.elements as SceneElement[],
+          Array.isArray(scene.levels) ? (scene.levels as SceneLevel[]) : []
+        );
         // The scene JSON predates any clash run, so bring the 3D marks up to the Checks tab.
         const clashes = toViewerClashes(clashReportRef.current);
         if (clashes) postToViewer({ type: "bimmux:patchMeta", ...clashes });
@@ -513,7 +563,7 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
   }, []);
 
   const qs = client.boot.token ? `&token=${encodeURIComponent(client.boot.token)}` : "";
-  const iframeSrc = `${client.boot.httpBase}/viewer?embedded=1&theme=${initialThemeRef.current}${qs}`;
+  const iframeSrc = `${client.boot.httpBase}/viewer?embedded=1&theme=${initialThemeRef.current}&lang=${initialLangRef.current}${qs}`;
 
   // Until the active project's model is on screen, cover whatever the last tab left there
   const covered = activeProject !== null && shownId !== activeProject.id;

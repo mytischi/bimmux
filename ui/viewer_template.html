@@ -132,141 +132,6 @@
   }
 
   /* =========================================================================
-     Top-Left Brand & Status Capsule
-     ========================================================================= */
-  .top-capsule {
-    position: fixed;
-    top: 14px;
-    left: 14px;
-    z-index: 25;
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    padding: 5px 10px;
-    border-radius: var(--r-md);
-    max-width: calc(100vw - 128px);
-    height: 34px;
-    overflow: hidden;
-  }
-  body.embedded .top-capsule { display: none; }
-
-  .brand-btn {
-    appearance: none;
-    border: none;
-    background: transparent;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    color: var(--fg-1);
-    font-family: var(--font-mono);
-    font-size: 12.5px;
-    font-weight: 500;
-    letter-spacing: -0.02em;
-    cursor: pointer;
-    padding: 2px 2px;
-    border-radius: var(--r-sm);
-    transition: color 0.14s ease;
-    white-space: nowrap;
-  }
-  .brand-btn:hover { color: var(--highlight); }
-  .brand-glyph { width: 18px; height: 18px; flex: 0 0 18px; display: block; }
-
-  .scene-title {
-    color: var(--fg-3);
-    font-size: 12px;
-    letter-spacing: -0.01em;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    max-width: 220px;
-  }
-
-  .stat-els {
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--fg-2);
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-  }
-
-  .status-pill-btn {
-    appearance: none;
-    border: none;
-    background: transparent;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 3px 6px;
-    border-radius: var(--r-sm);
-    font-family: var(--font-mono);
-    font-size: 11px;
-    font-variant-numeric: tabular-nums;
-    color: var(--fg-3);
-    cursor: pointer;
-    transition: background 0.14s ease, color 0.14s ease;
-    white-space: nowrap;
-  }
-  .status-pill-btn:hover { background: var(--bg-hover); color: var(--fg-1); }
-  .status-pill-btn.has-fail { color: var(--highlight); }
-  .status-pill-btn.has-warn { color: var(--warn); }
-  .status-pill-btn.is-clean { color: var(--ok); }
-
-  .status-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--fg-3);
-    flex: 0 0 6px;
-  }
-  .status-pill-btn.has-fail .status-dot {
-    background: var(--highlight);
-    box-shadow: 0 0 0 0 rgba(234, 67, 53, 0.55);
-    animation: clash-pulse 1.9s infinite;
-  }
-  .status-pill-btn.has-warn .status-dot { background: var(--warn); }
-  .status-pill-btn.is-clean .status-dot { background: var(--ok); }
-
-  @keyframes clash-pulse {
-    0% { box-shadow: 0 0 0 0 rgba(234, 67, 53, 0.58); }
-    70% { box-shadow: 0 0 0 6px rgba(234, 67, 53, 0); }
-    100% { box-shadow: 0 0 0 0 rgba(234, 67, 53, 0); }
-  }
-
-  .theme-toggle {
-    appearance: none;
-    border: none;
-    background: transparent;
-    color: var(--fg-3);
-    width: 24px;
-    height: 24px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: var(--r-sm);
-    cursor: pointer;
-    transition: color 0.14s ease, background 0.14s ease;
-    flex-shrink: 0;
-  }
-  .theme-toggle:hover { color: var(--highlight); background: var(--bg-hover); }
-  .theme-svg { width: 14px; height: 14px; }
-  html.dark [data-theme-icon="moon"] { display: none; }
-  html.dark [data-theme-icon="sun"] { display: block; }
-  html.light [data-theme-icon="moon"] { display: block; }
-  html.light [data-theme-icon="sun"] { display: none; }
-
-  .offline-wrap { display: none; align-items: center; gap: 8px; }
-  .offline-wrap.visible { display: inline-flex; }
-  .offline-badge {
-    font-family: var(--font-mono);
-    font-size: 10px;
-    color: var(--warn);
-    background: rgba(245, 158, 11, 0.12);
-    padding: 1.5px 5px;
-    border-radius: 4px;
-    white-space: nowrap;
-  }
-
-  /* =========================================================================
      Top-Right Interactive 3D ViewCube + Micro-Controls
      ========================================================================= */
   .viewcube-hud {
@@ -469,17 +334,10 @@
     .left-drawer { width: min(220px, calc(100vw - 20px)); }
     body.embedded .left-drawer { width: min(216px, calc(100vw - 16px)); }
   }
-  /* Cockpit owns Checks, Metrics, and View display controls */
-  body.embedded .drawer-tabs,
-  body.embedded [data-standalone-only],
-  body.embedded #mode-tabs,
-  body.embedded #dock-sep-modes,
-  body.embedded #btn-sun,
-  body.embedded #btn-connectors,
-  body.embedded #btn-xray,
-  body.embedded #btn-edges,
-  body.embedded #lens-popover,
-  body.embedded #sun-popover { display: none !important; }
+  /* Cockpit owns Properties Inspector, Global Command Palette (Ctrl+K), Checks, Metrics, and View controls */
+  body.embedded #inspector,
+  body.embedded #cmd-overlay,
+  body.embedded [data-standalone-only] { display: none !important; }
 
   .multi-list {
     display: flex;
@@ -549,50 +407,6 @@
     line-height: 1.3;
   }
   .multi-row.is-hidden .multi-row-hidden-tag { display: inline-flex; align-items: center; }
-
-  .drawer-tabs {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    padding: 6px 8px;
-    border-bottom: 1px solid var(--border);
-    flex-shrink: 0;
-  }
-  .drawer-tab {
-    flex: 1;
-    appearance: none;
-    border: none;
-    background: transparent;
-    color: var(--fg-3);
-    font-family: var(--font-sans);
-    font-size: 12px;
-    font-weight: 500;
-    letter-spacing: -0.01em;
-    padding: 5px 8px;
-    border-radius: var(--r-sm);
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    transition: color 0.14s ease, background 0.14s ease;
-  }
-  .drawer-tab:hover { color: var(--fg-1); background: var(--bg-hover); }
-  .drawer-tab.active { color: var(--fg-1); background: var(--bg-active); }
-
-  .tab-count {
-    font-family: var(--font-mono);
-    font-size: 10px;
-    font-variant-numeric: tabular-nums;
-    padding: 1px 5px;
-    border-radius: 99px;
-    background: var(--bg-elevated);
-    color: var(--fg-3);
-    line-height: 1.3;
-  }
-  .tab-count.fail { background: var(--highlight-soft); color: var(--highlight); }
-  .tab-count.warn { background: rgba(245, 158, 11, 0.16); color: var(--warn); }
-  .tab-count.ok { background: rgba(34, 197, 94, 0.14); color: var(--ok); }
 
   .drawer-panel {
     flex: 1 1 auto;
@@ -869,235 +683,9 @@
     flex: 0 0 7px;
     display: inline-block;
   }
-  /* =========================================================================
-     Clashes Tab (Hairline Linear Issue Stream)
-     ========================================================================= */
-  .clash-action-bar {
-    padding: 9px 12px;
-    border-bottom: 1px solid var(--border);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    flex-shrink: 0;
-  }
-  .btn-run-clash {
-    appearance: none;
-    border: 1px solid var(--border-strong);
-    background: var(--bg-elevated);
-    color: var(--fg-1);
-    border-radius: var(--r-sm);
-    padding: 5px 10px;
-    font-family: var(--font-sans);
-    font-size: 11.5px;
-    font-weight: 500;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    cursor: pointer;
-    transition: border-color 0.14s ease, background 0.14s ease;
-    white-space: nowrap;
-  }
-  .btn-run-clash:hover { border-color: var(--highlight); background: var(--highlight-soft); }
-  .btn-run-clash:disabled { opacity: 0.5; cursor: wait; }
-  .btn-run-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--highlight);
-    flex-shrink: 0;
-  }
-  .btn-run-clash.running .btn-run-dot {
-    animation: clash-pulse 0.9s infinite;
-  }
-
-  .joints-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 11px;
-    color: var(--fg-3);
-    cursor: pointer;
-    user-select: none;
-    white-space: nowrap;
-  }
-  .joints-toggle:hover { color: var(--fg-2); }
-
-  .clash-metrics {
-    padding: 6px 12px;
-    border-bottom: 1px solid var(--border);
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-    font-variant-numeric: tabular-nums;
-    color: var(--fg-3);
-    display: none;
-    flex-wrap: wrap;
-    gap: 5px;
-    align-items: center;
-    flex-shrink: 0;
-  }
-  .clash-metrics.visible { display: flex; }
-  .metric-hard { color: var(--highlight); font-weight: 500; }
-  .metric-warn { color: var(--warn); font-weight: 500; }
-  .metric-ok { color: var(--ok); font-weight: 500; }
-  .metric-sep { color: var(--fg-4); }
-
-  .active-clash-banner {
-    display: none;
-    flex-direction: column;
-    gap: 6px;
-    padding: 9px 12px;
-    border-bottom: 1px solid var(--border);
-    border-left: 2px solid var(--highlight);
-    background: var(--highlight-soft);
-    flex-shrink: 0;
-  }
-  .active-clash-banner.visible { display: flex; }
-  .acb-pair {
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--fg-1);
-    word-break: break-all;
-    line-height: 1.35;
-  }
-  .acb-a { color: var(--highlight); font-weight: 500; }
-  .acb-b { color: var(--warn); font-weight: 500; }
-  .acb-meta {
-    font-family: var(--font-mono);
-    font-size: 10px;
-    color: var(--fg-3);
-    font-variant-numeric: tabular-nums;
-  }
-  .acb-actions { display: flex; align-items: center; gap: 6px; }
-  .mini-btn {
-    appearance: none;
-    border: 1px solid var(--border-strong);
-    background: var(--bg-panel);
-    color: var(--fg-2);
-    border-radius: var(--r-sm);
-    padding: 3px 8px;
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-    cursor: pointer;
-    transition: border-color 0.12s ease, color 0.12s ease, background 0.12s ease;
-  }
-  .mini-btn:hover { color: var(--fg-1); border-color: var(--fg-2); }
-  .mini-btn.active {
-    background: var(--highlight);
-    border-color: var(--highlight);
-    color: #ffffff;
-  }
-
-  .clashes-list {
-    flex: 1 1 auto;
-    overflow-y: auto;
-    display: flex;
-    flex-direction: column;
-  }
-
-  .clash-row {
-    display: flex;
-    align-items: flex-start;
-    gap: 9px;
-    padding: 9px 12px;
-    border-bottom: 1px solid var(--border);
-    cursor: pointer;
-    transition: background 0.12s ease;
-    position: relative;
-  }
-  .clash-row:hover { background: var(--bg-hover); }
-  .clash-row.selected {
-    background: var(--bg-active);
-    box-shadow: inset 2px 0 0 var(--highlight);
-  }
-  .clash-sev-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    margin-top: 5px;
-    flex: 0 0 7px;
-  }
-  .clash-sev-dot.fail { background: var(--highlight); }
-  .clash-sev-dot.warn { background: var(--warn); }
-
-  .clash-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-  .clash-row-pair {
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--fg-1);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .pair-arrow { color: var(--fg-4); margin: 0 3px; }
-  .clash-row-sub {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-    font-variant-numeric: tabular-nums;
-    color: var(--fg-3);
-  }
-  .clash-pen.fail { color: var(--highlight); font-weight: 500; }
-  .clash-pen.warn { color: var(--warn); font-weight: 500; }
-  .clash-id { color: var(--fg-4); font-size: 10px; flex-shrink: 0; }
-
-  .clash-subhead {
-    padding: 7px 12px 5px;
-    font-family: var(--font-mono);
-    font-size: 9.5px;
-    color: var(--fg-4);
-    border-bottom: 1px solid var(--border);
-    background: var(--bg-hover);
-  }
-
-  .clash-empty {
-    padding: 28px 16px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    text-align: center;
-    gap: 8px;
-  }
-  .clash-empty-icon {
-    width: 28px;
-    height: 28px;
-    border-radius: 50%;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: var(--bg-elevated);
-    color: var(--fg-3);
-  }
-  .clash-empty-icon.ok { background: rgba(34, 197, 94, 0.14); color: var(--ok); }
-  .clash-empty-title { font-size: 12.5px; font-weight: 500; color: var(--fg-1); }
-  .clash-empty-sub { font-family: var(--font-mono); font-size: 11px; color: var(--fg-3); line-height: 1.45; }
-  .cli-copy-box {
-    margin-top: 4px;
-    width: 100%;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border);
-    border-radius: var(--r-sm);
-    padding: 7px 9px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    text-align: left;
-  }
-  .cli-copy-code {
-    font-family: var(--font-mono);
-    font-size: 10px;
-    color: var(--fg-2);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
 
   /* =========================================================================
-     Floating Right Inspector (Closed by default, opens on click)
+     Floating Right Inspector (Standalone fallback; hidden in Cockpit embedded mode)
      ========================================================================= */
   .inspector {
     position: fixed;
@@ -1313,90 +901,6 @@
   .ann-head { font-family: var(--font-mono); font-size: 10px; color: var(--fg-2); }
   .ann-msg { color: var(--fg-3); word-break: break-word; }
 
-  /* =========================================================================
-     Dock popovers (Lens, Sun): anchored above the button that opens them
-     ========================================================================= */
-  .dock-pop {
-    position: fixed;
-    bottom: 64px;
-    left: 50%;
-    z-index: 35;
-    max-width: calc(100vw - 16px);
-    max-height: calc(100vh - 96px);
-    overflow-y: auto;
-    border-radius: var(--r-md);
-    display: none;
-    flex-direction: column;
-  }
-  .dock-pop.open { display: flex; }
-  body.embedded .dock-pop { bottom: 56px; }
-  .pop-head {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 8px 8px 8px 12px;
-    font-size: 12.5px;
-    font-weight: 600;
-    letter-spacing: -0.01em;
-    color: var(--fg-1);
-  }
-  .pop-head > :last-child { margin-left: auto; }
-
-  .sun-popover { width: 248px; }
-  .sun-body { display: flex; flex-direction: column; gap: 13px; padding: 2px 12px 14px; }
-  .sun-body .sun-presets { display: grid; grid-template-columns: repeat(3, 1fr); }
-  .sun-presets .seg-btn { justify-content: center; }
-  .range-row { display: grid; grid-template-columns: 1fr auto; gap: 8px 6px; font-size: 12px; color: var(--fg-2); }
-  .range-row output { color: var(--fg-1); font-variant-numeric: tabular-nums; }
-  .range-row output small { font-size: inherit; color: var(--fg-3); margin-left: 4px; }
-  .range-row input { grid-column: 1 / -1; }
-  .sun-foot {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: 12px;
-    color: var(--fg-2);
-  }
-
-  /* Sleek toggle switch */
-  .switch {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    cursor: pointer;
-  }
-  .switch input { position: absolute; opacity: 0; width: 0; height: 0; }
-  .switch-track {
-    width: 28px;
-    height: 16px;
-    border-radius: 99px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-strong);
-    position: relative;
-    transition: background 0.14s ease, border-color 0.14s ease;
-  }
-  .switch-track::after {
-    content: "";
-    position: absolute;
-    top: 2px;
-    left: 2px;
-    width: 10px;
-    height: 10px;
-    border-radius: 50%;
-    background: var(--fg-3);
-    transition: transform 0.14s ease, background 0.14s ease;
-  }
-  .switch input:focus-visible + .switch-track { outline: 2px solid var(--fg-4); outline-offset: 2px; }
-  .switch input:checked + .switch-track {
-    background: var(--fg-1);
-    border-color: var(--fg-1);
-  }
-  .switch input:checked + .switch-track::after {
-    transform: translateX(12px);
-    background: var(--bg-panel);
-  }
-
   input[type=range].lin-range {
     -webkit-appearance: none;
     appearance: none;
@@ -1589,32 +1093,7 @@
   .cmd-btn:hover { color: var(--fg-1); background: var(--bg-hover); }
 
   /* =========================================================================
-     Whisper-Quiet Bottom-Left Readout
-     ========================================================================= */
-  .vp-readout {
-    position: fixed;
-    bottom: 18px;
-    left: 16px;
-    z-index: 12;
-    /* Wraps instead of sliding under the centred dock */
-    max-width: calc(50vw - 360px);
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 2px 10px;
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-    font-variant-numeric: tabular-nums;
-    color: var(--fg-4);
-    pointer-events: none;
-  }
-  .legend-inline { display: flex; align-items: center; gap: 8px; }
-  .legend-chip { display: inline-flex; align-items: center; gap: 4px; color: var(--fg-3); }
-  body.embedded .vp-readout { display: none; }
-  @media (max-width: 1080px) { .vp-readout { display: none; } }
-
-  /* =========================================================================
-     Linear ⌘K Command Palette
+     Linear ⌘K Command Palette (standalone fallback; hidden in Cockpit embedded mode)
      ========================================================================= */
   .cmd-overlay {
     position: fixed;
@@ -1772,72 +1251,6 @@
   .ctx-item.danger { color: var(--highlight); }
   .ctx-sep { height: 1px; background: var(--border-1); margin: 3px 4px; }
 
-  .lens-popover { width: 284px; }
-  .lens-fields { display: flex; flex-direction: column; gap: 6px; padding: 0 12px 10px; }
-  .lens-select {
-    appearance: none;
-    -webkit-appearance: none;
-    width: 100%;
-    height: 30px;
-    padding: 0 28px 0 10px;
-    border-radius: var(--r-sm);
-    border: 1px solid var(--border);
-    background-color: var(--bg-inset);
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 16 16' fill='none' stroke='%23808080' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
-    background-repeat: no-repeat;
-    background-position: right 9px center;
-    color: var(--fg-1);
-    font-family: var(--font-sans);
-    font-size: 12.5px;
-    cursor: pointer;
-    outline: none;
-  }
-  .lens-select:hover, .lens-select:focus-visible { border-color: var(--fg-4); }
-  .lens-select option { background: var(--bg-elevated); color: var(--fg-1); }
-  .lens-legend-list {
-    max-height: 234px;
-    overflow-y: auto;
-    padding: 4px 16px 4px 4px;
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-    border-top: 1px solid var(--border);
-  }
-  .lens-row {
-    appearance: none;
-    border: none;
-    background: transparent;
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    width: 100%;
-    min-height: 26px;
-    flex-shrink: 0;
-    padding: 0 8px;
-    border-radius: 5px;
-    color: var(--fg-2);
-    font-family: var(--font-sans);
-    font-size: 12.5px;
-    text-align: left;
-    cursor: pointer;
-  }
-  .lens-row:hover, .lens-row:focus-visible { background: var(--bg-hover); color: var(--fg-1); outline: none; }
-  .lens-row.active { background: var(--bg-active); color: var(--fg-1); }
-  .lens-legend-list.has-active .lens-row:not(.active) { opacity: 0.5; }
-  .lens-legend-list.has-active .lens-row:not(.active):hover { opacity: 1; }
-  .lens-row .swatch { width: 9px; height: 9px; flex-basis: 9px; border-radius: 3px; }
-  .lens-row .lens-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .lens-row .lens-count { flex-shrink: 0; font-size: 11.5px; font-variant-numeric: tabular-nums; color: var(--fg-3); }
-  .lens-foot {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 6px 8px 7px 12px;
-    border-top: 1px solid var(--border);
-    font-size: 11.5px;
-    color: var(--fg-3);
-  }
-
   /* 3D SVG overlays live inside #viewport-layer (z-index: 1, isolated) strictly below UI chrome */
   #plan-overlay-svg, #measure-svg, #section-svg {
     position: absolute;
@@ -1885,55 +1298,6 @@
   .layer-row .layer-fn { font-family: var(--font-mono); font-size: 9.5px; color: var(--fg-3); min-width: 56px; }
   .layer-row .layer-mat { flex: 1; color: var(--fg-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .layer-row .layer-thk { font-family: var(--font-mono); font-size: 10.5px; color: var(--fg-2); }
-  .kpi-grid {
-    display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 6px;
-    margin-bottom: 10px;
-  }
-  .kpi-card {
-    padding: 7px 9px;
-    border-radius: var(--r-sm);
-    background: var(--bg-inset);
-    border: 1px solid var(--border-1);
-  }
-  .kpi-val {
-    font-family: var(--font-mono);
-    font-size: 15px;
-    font-weight: 500;
-    color: var(--fg-1);
-    line-height: 1.2;
-  }
-  .kpi-lbl {
-    font-size: 10px;
-    color: var(--fg-3);
-    margin-top: 2px;
-  }
-  .kpi-sec-title {
-    font-family: var(--font-mono);
-    font-size: 10px;
-    color: var(--fg-3);
-    margin: 10px 0 6px;
-  }
-  .diag-card {
-    padding: 6px 8px;
-    border-radius: var(--r-sm);
-    background: var(--bg-inset);
-    border: 1px solid var(--border-1);
-    border-left: 2px solid var(--fg-4);
-    margin-bottom: 6px;
-    font-size: 11px;
-    line-height: 1.4;
-    color: var(--fg-2);
-  }
-  .diag-card.warn { border-left-color: #f59e0b; }
-  .diag-card.error, .diag-card.fail { border-left-color: #ea4335; }
-  .diag-head {
-    font-family: var(--font-mono);
-    font-size: 10px;
-    color: var(--fg-3);
-    margin-bottom: 2px;
-  }
   .sec-handle {
     pointer-events: auto;
     cursor: grab;
@@ -1992,6 +1356,58 @@
   }
   .measure-pill button:hover, .section-pill button:hover { color: var(--fg-1); background: var(--bg-hover); }
   .measure-pill button svg, .section-pill button svg { width: 14px; height: 14px; }
+  .section-pill { padding-left: 4px; gap: 4px; }
+  .sec-modes {
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    padding: 2px;
+    border-radius: 5px;
+    background: var(--bg-elevated);
+  }
+  .section-pill .sec-mode-btn {
+    width: auto;
+    min-width: 24px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 4px;
+    font-family: var(--font-sans);
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--fg-3);
+  }
+  .section-pill .sec-mode-btn:hover { color: var(--fg-1); background: var(--bg-hover); }
+  .section-pill .sec-mode-btn.active {
+    background: var(--bg-active);
+    color: var(--fg-1);
+  }
+  html.light .section-pill .sec-mode-btn.active {
+    background: #ffffff;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  }
+  .sec-plane-wrap {
+    display: none;
+    align-items: center;
+    gap: 6px;
+    padding: 0 4px;
+  }
+  .sec-plane-wrap.visible { display: inline-flex; }
+  .sec-plane-range { width: 112px !important; }
+  .sec-plane-val {
+    min-width: 48px;
+    margin-right: 0 !important;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    color: var(--fg-2);
+    text-align: right;
+  }
+  .section-pill button.active {
+    color: var(--fg-1);
+    background: var(--bg-active);
+  }
+  .section-pill .sec-box-only.is-hidden,
+  .section-pill .sec-plane-only.is-hidden { display: none; }
 
   /* Lightweight 3D hover tooltip */
   .hover-tip {
@@ -2091,20 +1507,35 @@ body.bimmux-hide-ui #toast {
 </div>
 <div class="tool-pills" id="tool-pills">
   <div class="section-pill glass-panel" id="section-pill">
-    <span id="sec-pill-label">Section box</span>
-    <button type="button" id="btn-sec-bx" title="Fit section box to selection" aria-label="Fit section box to selection">
+    <div class="sec-modes" id="sec-modes" role="group" aria-label="Section mode">
+      <button type="button" class="sec-mode-btn active" data-sec-mode="box" id="btn-sec-mode-box">Box</button>
+      <button type="button" class="sec-mode-btn" data-sec-mode="x" id="btn-sec-mode-x">X</button>
+      <button type="button" class="sec-mode-btn" data-sec-mode="y" id="btn-sec-mode-y">Y</button>
+      <button type="button" class="sec-mode-btn" data-sec-mode="z" id="btn-sec-mode-z">Z</button>
+    </div>
+    <span id="sec-pill-label" class="sec-box-only">Section box</span>
+    <div class="sec-plane-wrap" id="sec-plane-wrap">
+      <input type="range" class="lin-range sec-plane-range" id="sec-plane-range" min="0" max="100" step="0.5" value="50" aria-label="Section plane position" />
+      <span class="sec-plane-val" id="sec-plane-val">0.00 m</span>
+    </div>
+    <button type="button" id="btn-sec-flip" class="sec-plane-only is-hidden" title="Flip cut direction" aria-label="Flip cut direction">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M7 16V4M7 4L3 8M7 4l4 4M17 8v12m0 0l4-4m-4 4l-4-4" />
+      </svg>
+    </button>
+    <button type="button" id="btn-sec-bx" class="sec-box-only" title="Fit section box to selection" aria-label="Fit section box to selection">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4" />
         <rect x="9" y="9" width="6" height="6" rx="1" />
       </svg>
     </button>
-    <button type="button" id="btn-sec-reset" title="Reset section box to whole model" aria-label="Reset section box">
+    <button type="button" id="btn-sec-reset" title="Reset section" aria-label="Reset section">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
         <path d="M3 3v5h5" />
       </svg>
     </button>
-    <button type="button" id="btn-sec-off" title="Turn section box off (S / Esc)" aria-label="Turn section box off">
+    <button type="button" id="btn-sec-off" title="Turn section off (S / Esc)" aria-label="Turn section off">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M18 6L6 18M6 6l12 12" />
       </svg>
@@ -2296,6 +1727,7 @@ const IS_EMBEDDED = true;
 const HIDE_UI = URL_PARAMS.get("ui") === "0";
 const INITIAL_ORTHO = URL_PARAMS.get("ortho") === "1";
 const INITIAL_THEME = (URL_PARAMS.get("theme") || "").trim().toLowerCase();
+const INITIAL_LANG = (URL_PARAMS.get("lang") || "").trim().toLowerCase() === "ru" ? "ru" : "en";
 const REQUESTED_ENGINE = (URL_PARAMS.get("engine") || "auto").trim().toLowerCase();
 const _VIEW_ALIASES = {
   iso: "iso",
@@ -2377,6 +1809,7 @@ const STATE = {
   selectedKeys: new Set(),
   multiSelectKey: "ctrl",
   hoverTooltip: true,
+  lang: INITIAL_LANG,
   selectedClashId: null,
   selectedClashPair: null,
   search: "",
@@ -2402,6 +1835,8 @@ const STATE = {
   levelColorMap: new Map(),
   clip: {
     enabled: false,
+    mode: "box",
+    plane: { axis: "z", position: 50, flipped: false },
     center: [5, 5, 1.5],
     half: [6, 6, 3],
     yawDeg: 0,
@@ -2420,8 +1855,366 @@ const STATE = {
 };
 
 document.body.classList.add("embedded");
+document.documentElement.lang = STATE.lang;
 document.getElementById("left-drawer").classList.add("collapsed");
 document.getElementById("btn-toggle-sidebar").classList.remove("is-hidden");
+
+// ---------------------------------------------------------------------------
+// Viewer Stage Localization (EN / RU, synced live from Cockpit via bimmux:setPreferences)
+// ---------------------------------------------------------------------------
+
+const VIEWER_I18N = {
+  en: {
+    "unit.mm": "mm",
+    "unit.m": "m",
+    "vc.hint": "Click face/edge/corner or drag to orbit",
+    "vc.front": "FRONT",
+    "vc.back": "BACK",
+    "vc.right": "RIGHT",
+    "vc.left": "LEFT",
+    "vc.top": "TOP",
+    "vc.bottom": "BOT",
+    "cam.persp": "Perspective — switch to orthographic (O)",
+    "cam.ortho": "Orthographic — switch to perspective (O)",
+    "cam.fit": "Fit visible geometry (F)",
+    "dock.section": "Section",
+    "dock.measure": "Measure",
+    "dock.plan": "Floor plan (top view)",
+    "dock.png": "Save image",
+    "tree.toggle": "Model tree (T)",
+    "tree.hide": "Hide model tree (T)",
+    "tree.grouping": "Change grouping",
+    "tree.filterPh": "Filter elements…",
+    "tree.clearFilter": "Clear filter",
+    "tree.aria": "Model elements",
+    "tree.expandAll": "Expand all",
+    "tree.collapseAll": "Collapse all",
+    "tree.emptyFilter": "Nothing matches this filter.",
+    "tree.emptyModel": "No elements in this model.",
+    "tree.show": "Show",
+    "tree.hideRow": "Hide",
+    "tree.of": "{shown} of {all}",
+    "tree.mode.spatial": "Spatial",
+    "tree.mode.class": "Class",
+    "tree.mode.type": "Type",
+    "tree.mode.material": "Materials",
+    "tree.mode.discipline": "Discipline",
+    "tree.mode.diff": "Changes",
+    "tree.noType": "No type",
+    "tree.noMaterial": "No material",
+    "tree.noStorey": "No storey",
+    "disc.arch": "Architecture",
+    "disc.struct": "Structure",
+    "disc.mep": "MEP",
+    "disc.site": "Site",
+    "disc.other": "Other",
+    "diff.added": "Added",
+    "diff.modified_geom": "Geometry changed",
+    "diff.modified_meta": "Data changed",
+    "diff.removed": "Removed",
+    "diff.unchanged": "Unchanged",
+    "sec.modeBox": "Box",
+    "sec.box": "Section box",
+    "sec.boxAngle": "Section box, {ang}°",
+    "sec.fit": "Fit section box to selection",
+    "sec.flip": "Flip cut direction",
+    "sec.reset": "Reset section",
+    "sec.off": "Turn section off (S / Esc)",
+    "sec.rotHint": "{ang}°, Shift for 15° steps",
+    "sec.planePos": "Section plane position",
+    "meas.first": "Pick the first point",
+    "meas.second": "Pick the second point",
+    "meas.countOne": "{n} measurement",
+    "meas.countMany": "{n} measurements",
+    "meas.clear": "Clear measurements",
+    "meas.done": "Done measuring (Esc)",
+    "snap.vertex": "Vertex",
+    "snap.midpoint": "Midpoint",
+    "snap.edge": "Edge",
+    "ctx.viewport": "Viewport",
+    "ctx.selectedN": "{n} elements selected",
+    "ctx.inspect": "Inspect properties",
+    "ctx.focusOne": "Focus element",
+    "ctx.focusN": "Focus selected ({n})",
+    "ctx.isolateOne": "Isolate element",
+    "ctx.isolateSel": "Isolate selected",
+    "ctx.isolateN": "Isolate selected ({n})",
+    "ctx.stopIsolate": "Stop isolating",
+    "ctx.hideOne": "Hide element",
+    "ctx.unhideOne": "Unhide element",
+    "ctx.hideSel": "Hide selected",
+    "ctx.unhideSel": "Unhide selected",
+    "ctx.hideN": "Hide selected ({n})",
+    "ctx.unhideN": "Unhide selected ({n})",
+    "ctx.fitSection": "Fit section box",
+    "ctx.hideType": 'Hide all "{name}"',
+    "ctx.measureFrom": "Measure from here",
+    "ctx.copyKey": "Copy sync_key",
+    "ctx.copyKeysN": "Copy sync_keys ({n})",
+    "ctx.fitView": "Fit view",
+    "ctx.isoView": "Isometric view",
+    "ctx.measure": "Measure",
+    "ctx.stopMeasure": "Stop measuring",
+    "ctx.unhideAll": "Unhide all",
+    "toast.copied": "Copied",
+    "toast.copiedKey": "Copied {key}",
+    "toast.copiedKeysN": "Copied {n} sync_keys",
+    "toast.copyFail": "Copy unavailable",
+    "toast.selectToHide": "Select elements to hide",
+    "toast.hiddenOne": "Hidden {key}",
+    "toast.hiddenN": "Hidden {n} elements",
+    "toast.shownOne": "Shown {key}",
+    "toast.shownN": "Shown {n} elements",
+    "toast.selectToIsolate": "Select elements to isolate",
+    "toast.selectPairToIsolate": "Select an element or clash pair to isolate",
+    "toast.isolatedOne": "Isolated {key}",
+    "toast.isolatedN": "Isolated {n} elements",
+    "toast.hiddenType": "Hidden type: {name}",
+    "toast.selectFirst": "Select an element first",
+    "toast.sectionFitted": "Section box fitted to the selection",
+    "toast.measured": "Measured {dist}",
+    "toast.pngSaved": "Screenshot saved",
+    "toast.engine": "Now rendering with {engine}",
+  },
+  ru: {
+    "unit.mm": "мм",
+    "unit.m": "м",
+    "vc.hint": "Клик по грани/ребру/углу или перетаскивание",
+    "vc.front": "ФАСАД",
+    "vc.back": "ТЫЛ",
+    "vc.right": "ПРАВО",
+    "vc.left": "ЛЕВО",
+    "vc.top": "ВЕРХ",
+    "vc.bottom": "НИЗ",
+    "cam.persp": "Перспектива — переключить в ортогональную (O)",
+    "cam.ortho": "Ортогональная — переключить в перспективу (O)",
+    "cam.fit": "Вписать видимую геометрию (F)",
+    "dock.section": "Сечение",
+    "dock.measure": "Измерения",
+    "dock.plan": "2D-план (вид сверху)",
+    "dock.png": "Сохранить PNG",
+    "tree.toggle": "Дерево модели (T)",
+    "tree.hide": "Скрыть дерево модели (T)",
+    "tree.grouping": "Изменить группировку",
+    "tree.filterPh": "Фильтр элементов…",
+    "tree.clearFilter": "Очистить фильтр",
+    "tree.aria": "Элементы модели",
+    "tree.expandAll": "Развернуть всё",
+    "tree.collapseAll": "Свернуть всё",
+    "tree.emptyFilter": "По фильтру ничего не найдено.",
+    "tree.emptyModel": "В модели нет элементов.",
+    "tree.show": "Показать",
+    "tree.hideRow": "Скрыть",
+    "tree.of": "{shown} из {all}",
+    "tree.mode.spatial": "Этажи",
+    "tree.mode.class": "Классы",
+    "tree.mode.type": "Типы",
+    "tree.mode.material": "Материалы",
+    "tree.mode.discipline": "Разделы",
+    "tree.mode.diff": "Изменения",
+    "tree.noType": "Без типа",
+    "tree.noMaterial": "Без материала",
+    "tree.noStorey": "Без этажа",
+    "disc.arch": "Архитектура",
+    "disc.struct": "Конструкции",
+    "disc.mep": "Инженерия",
+    "disc.site": "Генплан",
+    "disc.other": "Прочее",
+    "diff.added": "Добавлено",
+    "diff.modified_geom": "Геометрия изменена",
+    "diff.modified_meta": "Данные изменены",
+    "diff.removed": "Удалено",
+    "diff.unchanged": "Без изменений",
+    "sec.modeBox": "Объём",
+    "sec.box": "Секущий объём",
+    "sec.boxAngle": "Секущий объём, {ang}°",
+    "sec.fit": "Подогнать секущий объём по выделению",
+    "sec.flip": "Инвертировать направление среза",
+    "sec.reset": "Сбросить сечение",
+    "sec.off": "Выключить сечение (S / Esc)",
+    "sec.rotHint": "{ang}°, Shift — шаг 15°",
+    "sec.planePos": "Положение секущей плоскости",
+    "meas.first": "Выберите первую точку",
+    "meas.second": "Выберите вторую точку",
+    "meas.countOne": "{n} измерение",
+    "meas.countFew": "{n} измерения",
+    "meas.countMany": "{n} измерений",
+    "meas.clear": "Очистить измерения",
+    "meas.done": "Завершить измерения (Esc)",
+    "snap.vertex": "Вершина",
+    "snap.midpoint": "Середина",
+    "snap.edge": "Ребро",
+    "ctx.viewport": "Вид",
+    "ctx.selectedN": "Выбрано элементов: {n}",
+    "ctx.inspect": "Свойства",
+    "ctx.focusOne": "Перейти к элементу",
+    "ctx.focusN": "Перейти к выбранным ({n})",
+    "ctx.isolateOne": "Изолировать элемент",
+    "ctx.isolateSel": "Изолировать выбранное",
+    "ctx.isolateN": "Изолировать выбранные ({n})",
+    "ctx.stopIsolate": "Снять изоляцию",
+    "ctx.hideOne": "Скрыть элемент",
+    "ctx.unhideOne": "Показать элемент",
+    "ctx.hideSel": "Скрыть выбранное",
+    "ctx.unhideSel": "Показать выбранное",
+    "ctx.hideN": "Скрыть выбранные ({n})",
+    "ctx.unhideN": "Показать выбранные ({n})",
+    "ctx.fitSection": "Секущий объём по выделению",
+    "ctx.hideType": "Скрыть все «{name}»",
+    "ctx.measureFrom": "Измерить отсюда",
+    "ctx.copyKey": "Скопировать sync_key",
+    "ctx.copyKeysN": "Скопировать sync_key ({n})",
+    "ctx.fitView": "Вписать модель",
+    "ctx.isoView": "Изометрия",
+    "ctx.measure": "Измерения",
+    "ctx.stopMeasure": "Завершить измерения",
+    "ctx.unhideAll": "Показать все",
+    "toast.copied": "Скопировано",
+    "toast.copiedKey": "Скопировано: {key}",
+    "toast.copiedKeysN": "Скопировано sync_key: {n}",
+    "toast.copyFail": "Буфер обмена недоступен",
+    "toast.selectToHide": "Выберите элементы для скрытия",
+    "toast.hiddenOne": "Скрыто: {key}",
+    "toast.hiddenN": "Скрыто элементов: {n}",
+    "toast.shownOne": "Показано: {key}",
+    "toast.shownN": "Показано элементов: {n}",
+    "toast.selectToIsolate": "Выберите элементы для изоляции",
+    "toast.selectPairToIsolate": "Выберите элемент или коллизию для изоляции",
+    "toast.isolatedOne": "Изолировано: {key}",
+    "toast.isolatedN": "Изолировано элементов: {n}",
+    "toast.hiddenType": "Скрыт тип: {name}",
+    "toast.selectFirst": "Сначала выберите элемент",
+    "toast.sectionFitted": "Секущий объём подогнан по выделению",
+    "toast.measured": "Измерено: {dist}",
+    "toast.pngSaved": "Снимок сохранён",
+    "toast.engine": "Движок рендеринга: {engine}",
+  },
+};
+
+const KIND_LABELS_RU = {
+  wall: "Стены",
+  floor: "Перекрытия",
+  roof: "Кровли",
+  ceiling: "Потолки",
+  column: "Колонны",
+  beam: "Балки",
+  door: "Двери",
+  window: "Окна",
+  curtain_wall: "Витражи",
+  curtain_panel: "Панели витража",
+  room: "Помещения",
+  area: "Площади",
+  opening: "Проёмы",
+  stair: "Лестницы",
+  railing: "Ограждения",
+  pipe: "Трубы",
+  duct: "Воздуховоды",
+  cable_tray: "Кабельные лотки",
+  conduit: "Кабель-каналы",
+  mep_equipment: "Оборудование",
+  family_instance: "Семейства",
+  component_family: "Семейства",
+  direct_shape: "Элементы",
+  toposolid: "Рельеф",
+  grid: "Оси",
+  mass: "Формы",
+  other: "Прочее",
+};
+
+function vt(key, params = null) {
+  const dict = VIEWER_I18N[STATE.lang] || VIEWER_I18N.en;
+  const raw = dict[key] ?? VIEWER_I18N.en[key] ?? key;
+  if (!params) return raw;
+  return raw.replace(/\{(\w+)\}/g, (m, k) => (k in params ? String(params[k]) : m));
+}
+
+function formatMeasureCount(n) {
+  if (STATE.lang === "ru") {
+    const m10 = n % 10;
+    const m100 = n % 100;
+    if (m10 === 1 && m100 !== 11) return vt("meas.countOne", { n });
+    if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return vt("meas.countFew", { n });
+    return vt("meas.countMany", { n });
+  }
+  return vt(n === 1 ? "meas.countOne" : "meas.countMany", { n });
+}
+
+function applyViewerI18n() {
+  document.documentElement.lang = STATE.lang;
+  const setTip = (id, key, setAria = true) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const txt = vt(key);
+    if (el.getAttribute("data-tip") !== null || (id.startsWith("btn-") && el.classList.contains("dock-btn"))) {
+      el.setAttribute("data-tip", txt);
+    } else {
+      el.title = txt;
+    }
+    if (setAria) el.setAttribute("aria-label", txt);
+  };
+
+  const vcStage = document.getElementById("vc-stage");
+  if (vcStage) vcStage.title = vt("vc.hint");
+  for (const faceId of ["front", "back", "right", "left", "top", "bottom"]) {
+    const faceLbl = document.querySelector(`.vc-${faceId} .vc-face-label`);
+    if (faceLbl) faceLbl.textContent = vt(`vc.${faceId}`);
+  }
+
+  const projBtn = document.getElementById("btn-proj");
+  if (projBtn) {
+    const pTxt = vt(STATE.isOrtho ? "cam.ortho" : "cam.persp");
+    projBtn.title = pTxt;
+    projBtn.setAttribute("aria-label", pTxt);
+  }
+  const fitBtn = document.querySelector('[data-cam="fit"]');
+  if (fitBtn) {
+    fitBtn.title = vt("cam.fit");
+    fitBtn.setAttribute("aria-label", vt("cam.fit"));
+  }
+
+  setTip("btn-section-box", "dock.section");
+  setTip("btn-measure", "dock.measure");
+  setTip("btn-plan-2d", "dock.plan");
+  setTip("btn-png", "dock.png");
+
+  setTip("btn-toggle-sidebar", "tree.toggle");
+  setTip("btn-close-sidebar", "tree.hide");
+  const modeBtn = document.getElementById("btn-tree-mode");
+  if (modeBtn) modeBtn.title = vt("tree.grouping");
+  const searchBox = document.getElementById("search-box");
+  if (searchBox) {
+    searchBox.placeholder = vt("tree.filterPh");
+    searchBox.setAttribute("aria-label", vt("tree.filterPh"));
+  }
+  setTip("btn-search-clear", "tree.clearFilter");
+  const treeWrap = document.getElementById("model-tree-wrap");
+  if (treeWrap) treeWrap.setAttribute("aria-label", vt("tree.aria"));
+
+  const boxBtn = document.getElementById("btn-sec-mode-box");
+  if (boxBtn) boxBtn.textContent = vt("sec.modeBox");
+  const planeRange = document.getElementById("sec-plane-range");
+  if (planeRange) planeRange.setAttribute("aria-label", vt("sec.planePos"));
+  setTip("btn-sec-bx", "sec.fit");
+  setTip("btn-sec-flip", "sec.flip");
+  setTip("btn-sec-reset", "sec.reset");
+  setTip("btn-sec-off", "sec.off");
+
+  setTip("btn-measure-clear", "meas.clear");
+  setTip("btn-measure-done", "meas.done");
+
+  renderTreeModeButton();
+  if (STATE.scene) renderHierarchyTree();
+  updateSectionDockState();
+  updateMeasurePill();
+  refreshAllOverlays();
+}
+
+function setViewerLang(nextLang) {
+  const norm = nextLang === "ru" ? "ru" : "en";
+  if (STATE.lang === norm) return;
+  STATE.lang = norm;
+  applyViewerI18n();
+}
 
 function isLightTheme() {
   return document.documentElement.classList.contains("light");
@@ -2460,7 +2253,7 @@ function showToast(msg, { isError = false } = {}) {
   toastTimer = setTimeout(() => el.classList.remove("visible"), 2300);
 }
 
-async function copyText(text, label = "Copied") {
+async function copyText(text, label = null) {
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       await navigator.clipboard.writeText(text);
@@ -2474,9 +2267,9 @@ async function copyText(text, label = "Copied") {
       document.execCommand("copy");
       ta.remove();
     }
-    showToast(label);
+    showToast(label || vt("toast.copied"));
   } catch {
-    showToast("Copy unavailable", { isError: true });
+    showToast(vt("toast.copyFail"), { isError: true });
   }
 }
 
@@ -2808,12 +2601,12 @@ function initViewCube26() {
 
   // 6 faces x 3x3 cells -> exact 26 distinct Z-up view directions matching across all 90° seams
   const faces = [
-    { id: "front", label: "FRONT", dir: (r, c) => [c, -1, -r] },
-    { id: "back", label: "BACK", dir: (r, c) => [-c, 1, -r] },
-    { id: "right", label: "RIGHT", dir: (r, c) => [1, c, -r] },
-    { id: "left", label: "LEFT", dir: (r, c) => [-1, -c, -r] },
-    { id: "top", label: "TOP", dir: (r, c) => [c, -r, 1] },
-    { id: "bottom", label: "BOT", dir: (r, c) => [c, r, -1] },
+    { id: "front", label: vt("vc.front"), dir: (r, c) => [c, -1, -r] },
+    { id: "back", label: vt("vc.back"), dir: (r, c) => [-c, 1, -r] },
+    { id: "right", label: vt("vc.right"), dir: (r, c) => [1, c, -r] },
+    { id: "left", label: vt("vc.left"), dir: (r, c) => [-1, -c, -r] },
+    { id: "top", label: vt("vc.top"), dir: (r, c) => [c, -r, 1] },
+    { id: "bottom", label: vt("vc.bottom"), dir: (r, c) => [c, r, -1] },
   ];
 
   cube.innerHTML = "";
@@ -4090,7 +3883,16 @@ class ThreeWebGLViewer {
   updateClipping() {
     const c = STATE.clip;
     let planes = [];
-    if (c.enabled) {
+    if (c.enabled && c.mode === "plane") {
+      const THREE = this.THREE;
+      const { ax, cutM, flipped } = getSectionPlaneCutM();
+      const s = flipped ? -1 : 1;
+      const nx = ax === 0 ? s : 0;
+      const ny = ax === 1 ? s : 0;
+      const nz = ax === 2 ? s : 0;
+      this.clipPlanes[0].set(new THREE.Vector3(-nx, -ny, -nz), s * cutM);
+      planes = [this.clipPlanes[0]];
+    } else if (c.enabled) {
       const THREE = this.THREE;
       const rad = ((c.yawDeg || 0) * Math.PI) / 180;
       const cos = Math.cos(rad);
@@ -4883,7 +4685,7 @@ async function switchRenderEngine() {
     VIEWER.applyTheme();
     VIEWER.setProjection(STATE.isOrtho);
     await loadScene(STATE.scene, { preserveCamera: true, binApiUrl: effBinUrl, viewState });
-    showToast(`Now rendering with ${ACTIVE_ENGINE === "webgpu" ? "WebGPU" : "WebGL2"}`);
+    showToast(vt("toast.engine", { engine: ACTIVE_ENGINE === "webgpu" ? "WebGPU" : "WebGL2" }));
   }
 }
 
@@ -4923,9 +4725,11 @@ function getVisibleUiOccluderRects() {
     add(visibleDomRect(document.getElementById("btn-toggle-sidebar"), 8));
   }
 
-  const insp = document.getElementById("inspector");
-  if (insp && insp.classList.contains("open")) {
-    add(settledFixedRect(insp, 8));
+  if (!IS_EMBEDDED) {
+    const insp = document.getElementById("inspector");
+    if (insp && insp.classList.contains("open")) {
+      add(settledFixedRect(insp, 8));
+    }
   }
 
   add(visibleDomRect(document.getElementById("viewcube-hud"), 8));
@@ -5136,6 +4940,10 @@ function getDisplayStateSnapshot() {
     showConnectors: Boolean(STATE.showConnectors),
     sectionBoxEnabled: Boolean(STATE.clip.enabled),
     sectionBoxYawDeg: Math.round(((STATE.clip.yawDeg || 0) % 360 + 360) % 360),
+    sectionMode: STATE.clip.mode === "plane" ? "plane" : "box",
+    sectionPlaneAxis: (STATE.clip.plane && STATE.clip.plane.axis) || "z",
+    sectionPlanePosition: STATE.clip.plane ? Math.round(STATE.clip.plane.position * 10) / 10 : 50,
+    sectionPlaneFlipped: Boolean(STATE.clip.plane && STATE.clip.plane.flipped),
     measureMode: Boolean(STATE.measureMode),
     measureCount: Array.isArray(STATE.measurements) ? STATE.measurements.length : 0,
     isolated: Boolean(STATE.isolated),
@@ -5164,17 +4972,89 @@ function setSidebarOpen(open) {
   refreshAllOverlays();
 }
 
+function getSectionPlaneCutM() {
+  const p = STATE.clip.plane || { axis: "z", position: 50, flipped: false };
+  const axis = p.axis === "x" || p.axis === "y" || p.axis === "z" ? p.axis : "z";
+  const ax = axis === "x" ? 0 : axis === "y" ? 1 : 2;
+  const lo = STATE.clip.boundsMin[ax];
+  const hi = STATE.clip.boundsMax[ax];
+  const pct = Math.max(0, Math.min(100, Number.isFinite(p.position) ? p.position : 50));
+  return { ax, axis, cutM: lo + (hi - lo) * (pct / 100), pct, flipped: Boolean(p.flipped) };
+}
+
 function updateSectionDockState() {
   const btn = document.getElementById("btn-section-box");
   if (btn) btn.classList.toggle("active", STATE.clip.enabled);
   const pill = document.getElementById("section-pill");
   const lbl = document.getElementById("sec-pill-label");
+  const isPlane = STATE.clip.mode === "plane";
+  const activeModeId = isPlane ? ((STATE.clip.plane && STATE.clip.plane.axis) || "z") : "box";
+
   if (pill) pill.classList.toggle("visible", STATE.clip.enabled);
+  for (const m of ["box", "x", "y", "z"]) {
+    const mb = document.getElementById(`btn-sec-mode-${m}`);
+    if (mb) {
+      mb.classList.toggle("active", activeModeId === m);
+      mb.setAttribute("aria-pressed", activeModeId === m ? "true" : "false");
+    }
+  }
+  const planeWrap = document.getElementById("sec-plane-wrap");
+  if (planeWrap) planeWrap.classList.toggle("visible", isPlane);
+  const flipBtn = document.getElementById("btn-sec-flip");
+  if (flipBtn) {
+    flipBtn.classList.toggle("is-hidden", !isPlane);
+    const flipped = Boolean(STATE.clip.plane && STATE.clip.plane.flipped);
+    flipBtn.classList.toggle("active", flipped);
+    flipBtn.setAttribute("aria-pressed", flipped ? "true" : "false");
+  }
+  const bxBtn = document.getElementById("btn-sec-bx");
+  if (bxBtn) bxBtn.classList.toggle("is-hidden", isPlane);
+
   if (lbl) {
+    lbl.classList.toggle("is-hidden", isPlane);
     const ang = Math.round(((STATE.clip.yawDeg || 0) % 360 + 360) % 360);
-    lbl.textContent = ang === 0 ? "Section box" : `Section box, ${ang}°`;
+    lbl.textContent = ang === 0 ? vt("sec.box") : vt("sec.boxAngle", { ang });
+  }
+  if (isPlane) {
+    const { cutM, pct } = getSectionPlaneCutM();
+    const rng = document.getElementById("sec-plane-range");
+    if (rng) {
+      rng.value = String(pct);
+      rng.style.setProperty("--fill", `${pct}%`);
+    }
+    const valEl = document.getElementById("sec-plane-val");
+    if (valEl) {
+      valEl.textContent = `${cutM >= 0 ? "+" : "−"}${Math.abs(cutM).toFixed(2)} ${vt("unit.m")}`;
+    }
   }
   emitDrawerState();
+}
+
+function setSectionPlane({ enabled = undefined, mode = undefined, axis = undefined, position = undefined, flipped = undefined } = {}) {
+  if (!STATE.clip.plane) STATE.clip.plane = { axis: "z", position: 50, flipped: false };
+  if (axis === "x" || axis === "y" || axis === "z") {
+    STATE.clip.mode = "plane";
+    STATE.clip.plane.axis = axis;
+    if (enabled === undefined) STATE.clip.enabled = true;
+  } else if (mode === "box" || mode === "plane") {
+    STATE.clip.mode = mode;
+    if (enabled === undefined) STATE.clip.enabled = true;
+  }
+  if (typeof position === "number" && Number.isFinite(position)) {
+    STATE.clip.plane.position = Math.max(0, Math.min(100, position));
+  }
+  if (typeof flipped === "boolean") {
+    STATE.clip.plane.flipped = flipped;
+  }
+  if (typeof enabled === "boolean") {
+    STATE.clip.enabled = enabled;
+  }
+  STATE.clip.activeDrag = null;
+  STATE.clip.hoverFace = null;
+  updateSectionDockState();
+  if (VIEWER) VIEWER.updateClipping();
+  renderSectionGizmo();
+  emitDisplayState();
 }
 
 function toggleSectionBox(force = null) {
@@ -5542,15 +5422,13 @@ const TREE_ICONS = {
   collapse: svgIcon('<path d="M7 5l5 4.5L17 5M7 19l5-4.5 5 4.5" />'),
 };
 const TREE_MODES = [
-  { id: "spatial", label: "Spatial", icon: svgIcon('<path d="M4 20V9l8-5 8 5v11M4 20h16M4 14.5h16" />') },
-  { id: "class", label: "Class", icon: svgIcon('<rect x="4" y="4" width="7" height="7" rx="1" /><rect x="13" y="4" width="7" height="7" rx="1" /><rect x="4" y="13" width="7" height="7" rx="1" /><circle cx="16.5" cy="16.5" r="3.5" />') },
-  { id: "type", label: "Type", icon: svgIcon('<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3zM4 7.5l8 4.5 8-4.5M12 12v9" />') },
-  { id: "material", label: "Materials", icon: svgIcon('<path d="M12 3a9 9 0 1 0 0 18c1.5 0 2-1 1.6-2.1-.5-1.4.3-2.4 1.8-2.4H18a3 3 0 0 0 3-3C21 7.4 17 3 12 3z" /><path d="M7.5 12h.01M9.5 8h.01M14.5 8h.01" />') },
-  { id: "discipline", label: "Discipline", icon: svgIcon('<path d="M12 3l9 4.5-9 4.5-9-4.5L12 3zM3 12l9 4.5 9-4.5M3 16.5L12 21l9-4.5" />') },
-  { id: "diff", label: "Changes", icon: svgIcon('<path d="M12 4v10M7 9h10M7 19h10" />'), onlyDiff: true },
+  { id: "spatial", labelKey: "tree.mode.spatial", icon: svgIcon('<path d="M4 20V9l8-5 8 5v11M4 20h16M4 14.5h16" />') },
+  { id: "class", labelKey: "tree.mode.class", icon: svgIcon('<rect x="4" y="4" width="7" height="7" rx="1" /><rect x="13" y="4" width="7" height="7" rx="1" /><rect x="4" y="13" width="7" height="7" rx="1" /><circle cx="16.5" cy="16.5" r="3.5" />') },
+  { id: "type", labelKey: "tree.mode.type", icon: svgIcon('<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3zM4 7.5l8 4.5 8-4.5M12 12v9" />') },
+  { id: "material", labelKey: "tree.mode.material", icon: svgIcon('<path d="M12 3a9 9 0 1 0 0 18c1.5 0 2-1 1.6-2.1-.5-1.4.3-2.4 1.8-2.4H18a3 3 0 0 0 3-3C21 7.4 17 3 12 3z" /><path d="M7.5 12h.01M9.5 8h.01M14.5 8h.01" />') },
+  { id: "discipline", labelKey: "tree.mode.discipline", icon: svgIcon('<path d="M12 3l9 4.5-9 4.5-9-4.5L12 3zM3 12l9 4.5 9-4.5M3 16.5L12 21l9-4.5" />') },
+  { id: "diff", labelKey: "tree.mode.diff", icon: svgIcon('<path d="M12 4v10M7 9h10M7 19h10" />'), onlyDiff: true },
 ];
-const DISCIPLINE_LABELS = { arch: "Architecture", struct: "Structure", mep: "MEP", site: "Site", other: "Other" };
-const DIFF_LABELS = { added: "Added", modified_geom: "Geometry changed", modified_meta: "Data changed", removed: "Removed", unchanged: "Unchanged" };
 const treeCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const TREE = { nodes: [], rows: [], cursor: -1, seeded: false };
 
@@ -5560,8 +5438,22 @@ function isModelElement(el) {
 }
 
 function kindLabel(kind) {
-  const s = String(kind || "other").replace(/_/g, " ").replace(/\bmep\b/i, "MEP");
+  const raw = String(kind || "other").toLowerCase();
+  if (STATE.lang === "ru" && KIND_LABELS_RU[raw]) return KIND_LABELS_RU[raw];
+  const s = raw.replace(/_/g, " ").replace(/\bmep\b/i, "MEP");
   return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+function disciplineLabel(key) {
+  const k = `disc.${String(key || "other").toLowerCase()}`;
+  const v = vt(k);
+  return v !== k ? v : kindLabel(key);
+}
+
+function diffLabel(key) {
+  const k = `diff.${String(key || "unchanged").toLowerCase()}`;
+  const v = vt(k);
+  return v !== k ? v : key;
 }
 
 function elementLabel(el) {
@@ -5571,7 +5463,7 @@ function elementLabel(el) {
 }
 
 function formatElevation(m) {
-  return `${m < -0.0005 ? "−" : "+"}${Math.abs(m).toFixed(2)}m`;
+  return `${m < -0.0005 ? "−" : "+"}${Math.abs(m).toFixed(2)}${vt("unit.m")}`;
 }
 
 function groupElements(elements, idPrefix, keysOf, describe) {
@@ -5604,7 +5496,7 @@ function buildTreeNodes(elements) {
   const mode = STATE.treeMode;
   if (mode === "class") return groupByKind(elements, "class");
   if (mode === "type") {
-    return groupElements(elements, "type", (el) => el.type_name || el.family_name || "", (key) => ({ label: key || "No type", last: !key }));
+    return groupElements(elements, "type", (el) => el.type_name || el.family_name || "", (key) => ({ label: key || vt("tree.noType"), last: !key }));
   }
   if (mode === "material") {
     const materialsOf = (el) => {
@@ -5612,18 +5504,18 @@ function buildTreeNodes(elements) {
       const layers = (el.layers || []).map((l) => l.material).filter(Boolean);
       return layers.length > 0 ? Array.from(new Set(layers)) : "";
     };
-    return groupElements(elements, "material", materialsOf, (key) => ({ label: key || "No material", last: !key }));
+    return groupElements(elements, "material", materialsOf, (key) => ({ label: key || vt("tree.noMaterial"), last: !key }));
   }
   if (mode === "diff") {
     return groupElements(elements, "diff", (el) => el.diff_status || "unchanged", (key) => ({
-      label: DIFF_LABELS[key] || key,
+      label: diffLabel(key),
       swatch: DIFF_COLORS[key],
       last: key === "unchanged",
     }));
   }
   if (mode === "discipline") {
     const nodes = groupElements(elements, "discipline", (el) => el.discipline || "other", (key) => ({
-      label: DISCIPLINE_LABELS[key] || kindLabel(key),
+      label: disciplineLabel(key),
       last: key === "other",
     }));
     for (const n of nodes) n.children = groupByKind(n.els, n.id);
@@ -5645,7 +5537,7 @@ function buildTreeNodes(elements) {
   for (const name of Array.from(byLevel.keys()).filter((n) => !known.has(n)).sort(treeCollator.compare)) {
     if (name) entries.push({ name, label: name });
   }
-  if (byLevel.has("")) entries.push({ name: "", label: "No storey" });
+  if (byLevel.has("")) entries.push({ name: "", label: vt("tree.noStorey") });
   return entries.map(({ name, label, meta }) => {
     const els = byLevel.get(name) || [];
     const id = `spatial/${name}`;
@@ -5655,7 +5547,8 @@ function buildTreeNodes(elements) {
 
 function renderTreeModeButton() {
   const mode = TREE_MODES.find((m) => m.id === STATE.treeMode);
-  document.getElementById("btn-tree-mode").innerHTML = `${mode.icon}<span>${mode.label}</span>${TREE_ICONS.caret}`;
+  const btn = document.getElementById("btn-tree-mode");
+  if (btn && mode) btn.innerHTML = `${mode.icon}<span>${escapeHtml(vt(mode.labelKey))}</span>${TREE_ICONS.caret}`;
 }
 
 /** Rebuild groups from the scene, grouping mode and filter, then draw the visible rows. */
@@ -5677,8 +5570,8 @@ function renderHierarchyTree() {
 
   renderTreeModeButton();
   const total = document.getElementById("tree-total");
-  total.textContent = STATE.search ? `${shown.length} of ${all.length}` : String(all.length);
-  total.title = `${all.length} element${all.length === 1 ? "" : "s"}`;
+  total.textContent = STATE.search ? vt("tree.of", { shown: shown.length, all: all.length }) : String(all.length);
+  total.title = `${all.length}`;
   flattenTree();
 }
 
@@ -5713,7 +5606,7 @@ function flattenTree() {
   const anyOpen = !STATE.search && rows.some((r) => r.type === "group" && r.open);
   const btn = document.getElementById("btn-tree-expand");
   btn.innerHTML = anyOpen ? TREE_ICONS.collapse : TREE_ICONS.expand;
-  btn.title = anyOpen ? "Collapse all" : "Expand all";
+  btn.title = anyOpen ? vt("tree.collapseAll") : vt("tree.expandAll");
   btn.setAttribute("aria-label", btn.title);
   btn.dataset.action = anyOpen ? "collapse" : "expand";
   renderTreeRows();
@@ -5724,13 +5617,15 @@ function renderTreeRows() {
   const wrap = document.getElementById("model-tree-wrap");
   if (!wrap || !STATE.scene) return;
   if (TREE.rows.length === 0) {
-    wrap.innerHTML = `<div class="tree-empty">${STATE.search ? "Nothing matches this filter." : "No elements in this model."}</div>`;
+    wrap.innerHTML = `<div class="tree-empty">${escapeHtml(STATE.search ? vt("tree.emptyFilter") : vt("tree.emptyModel"))}</div>`;
     return;
   }
   let canvas = wrap.querySelector(".tree-canvas");
   if (!canvas) {
-    wrap.innerHTML = '<div class="tree-canvas"></div>';
-    canvas = wrap.firstChild;
+    wrap.innerHTML = "";
+    canvas = document.createElement("div");
+    canvas.className = "tree-canvas";
+    wrap.appendChild(canvas);
   }
   canvas.style.height = `${TREE.rows.length * TREE_ROW_H + 12}px`;
   const first = Math.max(0, Math.floor(wrap.scrollTop / TREE_ROW_H) - 6);
@@ -5758,12 +5653,12 @@ function renderTreeRows() {
       (isGroup && row.hasChildren ? ` aria-expanded="${row.open}"` : "") +
       (selected ? ' aria-selected="true"' : "");
     const swatch = isGroup && row.node.swatch ? `<span class="swatch" style="background:${rgbToCss(row.node.swatch)}"></span>` : "";
-    const eyeLabel = allHidden ? "Show" : "Hide";
+    const eyeLabel = allHidden ? vt("tree.show") : vt("tree.hideRow");
     const eye = row.type === "nested" || els.length === 0
       ? ""
-      : `<button type="button" class="tree-eye" tabindex="-1" data-eye title="${eyeLabel}" aria-label="${eyeLabel}">${allHidden ? TREE_ICONS.eyeOff : TREE_ICONS.eye}</button>`;
+      : `<button type="button" class="tree-eye" tabindex="-1" data-eye title="${escapeHtml(eyeLabel)}" aria-label="${escapeHtml(eyeLabel)}">${allHidden ? TREE_ICONS.eyeOff : TREE_ICONS.eye}</button>`;
     const meta = isGroup ? `<span class="tree-meta">${escapeHtml(row.node.meta || row.node.els.length)}</span>` : "";
-    const tip = isGroup ? `${label}, ${els.length} element${els.length === 1 ? "" : "s"}` : row.el.sync_key;
+    const tip = isGroup ? `${label} (${els.length})` : row.el.sync_key;
     html += `<div class="${cls}" ${aria} data-row="${i}" title="${escapeHtml(tip)}" style="top:${i * TREE_ROW_H + 6}px;padding-left:${4 + row.depth * 14}px">` +
       `${isGroup && row.hasChildren ? TREE_ICONS.chevron : TREE_ICONS.leaf}${swatch}<span class="tree-label">${escapeHtml(label)}</span>${eye}${meta}</div>`;
   }
@@ -5864,7 +5759,7 @@ function closeTreeModeMenu() {
 function openTreeModeMenu() {
   const menu = document.getElementById("tree-mode-menu");
   menu.innerHTML = TREE_MODES.filter((m) => !m.onlyDiff || (STATE.scene && STATE.scene.has_diff))
-    .map((m) => `<button type="button" class="xp-menu-item" role="menuitemradio" aria-checked="${m.id === STATE.treeMode}" data-tree-mode="${m.id}">${m.icon}<span>${m.label}</span>${TREE_ICONS.tick}</button>`)
+    .map((m) => `<button type="button" class="xp-menu-item" role="menuitemradio" aria-checked="${m.id === STATE.treeMode}" data-tree-mode="${m.id}">${m.icon}<span>${escapeHtml(vt(m.labelKey))}</span>${TREE_ICONS.tick}</button>`)
     .join("");
   menu.classList.add("open");
   document.getElementById("btn-tree-mode").setAttribute("aria-expanded", "true");
@@ -6000,7 +5895,7 @@ function setElementsHidden(keys, hidden) {
 function hideElements(keys, opts = {}) {
   const valid = Array.from(new Set((keys || []).filter((k) => STATE.elMap.has(k))));
   if (valid.length === 0) {
-    if (!opts.silent) showToast("Select elements to hide");
+    if (!opts.silent) showToast(vt("toast.selectToHide"));
     return false;
   }
   const allHidden = valid.every((k) => STATE.hiddenKeys.has(k));
@@ -6008,9 +5903,9 @@ function hideElements(keys, opts = {}) {
   setElementsHidden(valid, nextHidden);
   if (!opts.silent) {
     if (nextHidden) {
-      showToast(valid.length === 1 ? `Hidden ${valid[0]}` : `Hidden ${valid.length} elements`);
+      showToast(valid.length === 1 ? vt("toast.hiddenOne", { key: valid[0] }) : vt("toast.hiddenN", { n: valid.length }));
     } else {
-      showToast(valid.length === 1 ? `Shown ${valid[0]}` : `Shown ${valid.length} elements`);
+      showToast(valid.length === 1 ? vt("toast.shownOne", { key: valid[0] }) : vt("toast.shownN", { n: valid.length }));
     }
   }
   return true;
@@ -6023,7 +5918,7 @@ function hideSelectedElements(opts = {}) {
 function isolateElements(keys, opts = {}) {
   const valid = Array.from(new Set((keys || []).filter((k) => STATE.elMap.has(k))));
   if (valid.length === 0) {
-    if (!opts.silent) showToast("Select elements to isolate");
+    if (!opts.silent) showToast(vt("toast.selectToIsolate"));
     return false;
   }
   if (opts.toggleIfSame && isExactIsolatedSet(valid)) {
@@ -6039,7 +5934,7 @@ function isolateElements(keys, opts = {}) {
   afterVisibilityChange({ refreshStyles: true });
   if (opts.fit) focusElementsByKeys(valid);
   if (!opts.silent) {
-    showToast(valid.length === 1 ? `Isolated ${valid[0]}` : `Isolated ${valid.length} elements`);
+    showToast(valid.length === 1 ? vt("toast.isolatedOne", { key: valid[0] }) : vt("toast.isolatedN", { n: valid.length }));
   }
   return true;
 }
@@ -6099,7 +5994,7 @@ function hideElementType(syncKey) {
   if (!el) return;
   const tKey = typeKeyOf(el);
   setElementsHidden(STATE.scene.elements.filter((e) => typeKeyOf(e) === tKey).map((e) => e.sync_key), true);
-  showToast(`Hidden type: ${tKey}`);
+  showToast(vt("toast.hiddenType", { name: tKey }));
 }
 
 function unhideAllElements() {
@@ -6170,30 +6065,31 @@ function openContextMenu(syncKey, clientX, clientY, pointZup) {
     const exactIso = isExactIsolatedSet(targetKeys);
     const hdr = document.createElement("div");
     hdr.className = "ctx-hdr";
-    hdr.textContent = `${n} elements selected`;
+    hdr.textContent = vt("ctx.selectedN", { n });
     menu.appendChild(hdr);
-    addItem(`Focus selected (${n})`, "F", () => focusElementsByKeys(targetKeys));
+    addItem(vt("ctx.inspect"), "", () => postHostEvent({ type: "bimmux:openProperties", syncKeys: targetKeys }));
+    addItem(vt("ctx.focusN", { n }), "F", () => focusElementsByKeys(targetKeys));
     addItem(
-      exactIso ? "Stop isolating" : `Isolate selected (${n})`,
+      exactIso ? vt("ctx.stopIsolate") : vt("ctx.isolateN", { n }),
       "I",
       () => (exactIso ? toggleIsolate(false) : isolateElements(targetKeys))
     );
     addItem(
-      allHidden ? `Unhide selected (${n})` : `Hide selected (${n})`,
+      allHidden ? vt("ctx.unhideN", { n }) : vt("ctx.hideN", { n }),
       "H",
       () => hideElements(targetKeys, { toggleIfAllHidden: true })
     );
-    addItem("Fit section box", "", () => cutSectionBoxToSelection());
+    addItem(vt("ctx.fitSection"), "", () => cutSectionBoxToSelection());
     addSep();
     if (pointZup) {
-      addItem("Measure from here", "M", () => {
+      addItem(vt("ctx.measureFrom"), "M", () => {
         toggleMeasureMode(true);
         STATE.measureStart = { pointZup: [...pointZup], snapType: "face", syncKey: el.sync_key };
         updateMeasurePill();
         renderMeasurementsOverlay();
       });
     }
-    addItem(`Copy sync_keys (${n})`, "", () => copyText(targetKeys.join("\n"), `Copied ${n} sync_keys`));
+    addItem(vt("ctx.copyKeysN", { n }), "", () => copyText(targetKeys.join("\n"), vt("toast.copiedKeysN", { n })));
   } else if (el) {
     const isHidden = STATE.hiddenKeys.has(el.sync_key);
     const exactIso = isExactIsolatedSet([el.sync_key]);
@@ -6201,52 +6097,53 @@ function openContextMenu(syncKey, clientX, clientY, pointZup) {
     hdr.className = "ctx-hdr";
     hdr.textContent = el.sync_key;
     menu.appendChild(hdr);
-    addItem("Focus element", "F", () => focusElementByKey(el.sync_key));
+    addItem(vt("ctx.inspect"), "", () => postHostEvent({ type: "bimmux:openProperties", syncKeys: [el.sync_key] }));
+    addItem(vt("ctx.focusOne"), "F", () => focusElementByKey(el.sync_key));
     addItem(
-      exactIso ? "Stop isolating" : "Isolate element",
+      exactIso ? vt("ctx.stopIsolate") : vt("ctx.isolateOne"),
       "I",
       () => (exactIso ? toggleIsolate(false) : isolateElements([el.sync_key]))
     );
     addItem(
-      isHidden ? "Unhide element" : "Hide element",
+      isHidden ? vt("ctx.unhideOne") : vt("ctx.hideOne"),
       "H",
       () => hideElements([el.sync_key], { toggleIfAllHidden: true })
     );
-    addItem("Fit section box", "", () => cutSectionBoxToSelection(el.sync_key));
+    addItem(vt("ctx.fitSection"), "", () => cutSectionBoxToSelection(el.sync_key));
     const tKey = typeKeyOf(el);
-    addItem(`Hide all "${tKey.slice(0, 22)}"`, "", () => hideElementType(el.sync_key));
+    addItem(vt("ctx.hideType", { name: tKey.slice(0, 22) }), "", () => hideElementType(el.sync_key));
     addSep();
     if (pointZup) {
-      addItem("Measure from here", "M", () => {
+      addItem(vt("ctx.measureFrom"), "M", () => {
         toggleMeasureMode(true);
         STATE.measureStart = { pointZup: [...pointZup], snapType: "face", syncKey: el.sync_key };
         updateMeasurePill();
         renderMeasurementsOverlay();
       });
     }
-    addItem("Copy sync_key", "", () => copyText(el.sync_key, `Copied ${el.sync_key}`));
+    addItem(vt("ctx.copyKey"), "", () => copyText(el.sync_key, vt("toast.copiedKey", { key: el.sync_key })));
   } else {
     const hdr = document.createElement("div");
     hdr.className = "ctx-hdr";
-    hdr.textContent = "Viewport";
+    hdr.textContent = vt("ctx.viewport");
     menu.appendChild(hdr);
-    addItem("Fit view", "F", () => VIEWER && VIEWER.setPreset("fit"));
-    addItem("Isometric view", "", () => VIEWER && VIEWER.setPreset("iso"));
-    addItem(STATE.measureMode ? "Stop measuring" : "Measure", "M", () => toggleMeasureMode());
+    addItem(vt("ctx.fitView"), "F", () => VIEWER && VIEWER.setPreset("fit"));
+    addItem(vt("ctx.isoView"), "", () => VIEWER && VIEWER.setPreset("iso"));
+    addItem(STATE.measureMode ? vt("ctx.stopMeasure") : vt("ctx.measure"), "M", () => toggleMeasureMode());
     if (selectedKeys.length > 0) {
       const n = selectedKeys.length;
       const allHidden = selectedKeys.every((k) => STATE.hiddenKeys.has(k));
       const exactIso = isExactIsolatedSet(selectedKeys);
       addSep();
       addItem(
-        exactIso ? "Stop isolating" : (n > 1 ? `Isolate selected (${n})` : "Isolate selected"),
+        exactIso ? vt("ctx.stopIsolate") : (n > 1 ? vt("ctx.isolateN", { n }) : vt("ctx.isolateSel")),
         "I",
         () => (exactIso ? toggleIsolate(false) : isolateElements(selectedKeys))
       );
       addItem(
         allHidden
-          ? (n > 1 ? `Unhide selected (${n})` : "Unhide selected")
-          : (n > 1 ? `Hide selected (${n})` : "Hide selected"),
+          ? (n > 1 ? vt("ctx.unhideN", { n }) : vt("ctx.unhideSel"))
+          : (n > 1 ? vt("ctx.hideN", { n }) : vt("ctx.hideSel")),
         "H",
         () => hideElements(selectedKeys, { toggleIfAllHidden: true })
       );
@@ -6255,7 +6152,7 @@ function openContextMenu(syncKey, clientX, clientY, pointZup) {
 
   if (hasHiddenOrIsolated) {
     addSep();
-    addItem("Unhide all", "⇧H", () => unhideAllElements());
+    addItem(vt("ctx.unhideAll"), "⇧H", () => unhideAllElements());
   }
 
   menu.classList.add("open");
@@ -6274,7 +6171,7 @@ function openContextMenu(syncKey, clientX, clientY, pointZup) {
 
 // Whole millimetres with a thin space between thousands: 12 450 mm
 function formatDimMm(meters) {
-  return `${String(Math.round(Math.abs(meters * 1000))).replace(/\B(?=(\d{3})+$)/g, "\u2009")} mm`;
+  return `${String(Math.round(Math.abs(meters * 1000))).replace(/\B(?=(\d{3})+$)/g, "\u2009")} ${vt("unit.mm")}`;
 }
 
 function updateMeasurePill() {
@@ -6285,11 +6182,11 @@ function updateMeasurePill() {
   if (!pill || !st) return;
   pill.classList.toggle("visible", STATE.measureMode || STATE.measurements.length > 0);
   if (!STATE.measureMode) {
-    st.textContent = `${STATE.measurements.length} measurement${STATE.measurements.length === 1 ? "" : "s"}`;
+    st.textContent = formatMeasureCount(STATE.measurements.length);
   } else if (STATE.measureStart) {
-    st.textContent = "Pick the second point";
+    st.textContent = vt("meas.second");
   } else {
-    st.textContent = "Pick the first point";
+    st.textContent = vt("meas.first");
   }
   emitDrawerState();
 }
@@ -6340,10 +6237,13 @@ function handleMeasureClick(hit) {
   updateMeasurePill();
   renderMeasurementsOverlay();
   emitDisplayState();
-  showToast(`Measured ${formatDimMm(dist)}`);
+  showToast(vt("toast.measured", { dist: formatDimMm(dist) }));
 }
 
-const SNAP_LABELS = { vertex: "Vertex", midpoint: "Midpoint", edge: "Edge" };
+function snapLabel(type) {
+  if (type === "vertex" || type === "midpoint" || type === "edge") return vt(`snap.${type}`);
+  return "";
+}
 
 // Snap markers follow the CAD convention: square = vertex, triangle = midpoint, diamond = edge
 function snapGlyph(type, x, y, color, width) {
@@ -6391,7 +6291,7 @@ function renderMeasurementsOverlay() {
     const x = hoverAt.x;
     const y = hoverAt.y;
     occupied.push({ x: x - 10, y: y - 10, w: 20, h: 20 });
-    const label = SNAP_LABELS[hover.snapType];
+    const label = snapLabel(hover.snapType);
     if (label) {
       const w = label.length * 6.2 + 14;
       const pos = placeFloatingLabel(x, y - 8, w, 18, occluders, occupied, viewW, viewH);
@@ -6570,7 +6470,7 @@ function toggleIsolate(forceState = null) {
     afterVisibilityChange({ refreshStyles: true });
     return;
   }
-  showToast("Select an element or clash pair to isolate");
+  showToast(vt("toast.selectPairToIsolate"));
 }
 
 function renderSidebarTree() {
@@ -7014,10 +6914,15 @@ function initSectionSliders(bbox) {
 function isInsideSectionBox(x, y, z) {
   const c = STATE.clip;
   if (!c.enabled) return true;
+  const tol = 1e-3;
+  if (c.mode === "plane") {
+    const { ax, cutM, flipped } = getSectionPlaneCutM();
+    const coord = ax === 0 ? x : (ax === 1 ? y : z);
+    return flipped ? (coord >= cutM - tol) : (coord <= cutM + tol);
+  }
   const { u, v } = getSectionBoxBasis();
   const dx = x - c.center[0];
   const dy = y - c.center[1];
-  const tol = 1e-3;
   return Math.abs(dx * u[0] + dy * u[1]) <= c.half[0] + tol &&
     Math.abs(dx * v[0] + dy * v[1]) <= c.half[1] + tol &&
     Math.abs(z - c.center[2]) <= c.half[2] + tol;
@@ -7025,27 +6930,49 @@ function isInsideSectionBox(x, y, z) {
 
 function getSectionBoxState() {
   const c = STATE.clip;
-  return { enabled: c.enabled, min: [...c.min], max: [...c.max], yawDeg: c.yawDeg || 0 };
+  return {
+    enabled: c.enabled,
+    mode: c.mode === "plane" ? "plane" : "box",
+    min: [...c.min],
+    max: [...c.max],
+    yawDeg: c.yawDeg || 0,
+    plane: c.plane
+      ? { axis: c.plane.axis || "z", position: Number(c.plane.position ?? 50), flipped: Boolean(c.plane.flipped) }
+      : { axis: "z", position: 50, flipped: false },
+  };
 }
 
 function isVec3(v) {
   return Array.isArray(v) && v.length === 3 && v.every(Number.isFinite);
 }
 
-// Restore a saved box. With box = null, switch the tool off and refit it to the given model bounds.
+// Restore a saved box/plane. With box = null, switch the tool off and refit it to the given model bounds.
 function applySectionBoxState(box, bbox = null) {
   STATE.clip.activeDrag = null;
   STATE.clip.hoverFace = null;
   if (bbox) initSectionSliders(bbox);
-  const valid = Boolean(box) && isVec3(box.min) && isVec3(box.max);
-  if (valid) {
+  const hasBox = Boolean(box) && isVec3(box.min) && isVec3(box.max);
+  const hasPlane = Boolean(box && box.mode === "plane" && box.plane && typeof box.plane === "object");
+  if (hasBox) {
     STATE.clip.min = [...box.min];
     STATE.clip.max = [...box.max];
     STATE.clip.center = [0, 1, 2].map((i) => (box.min[i] + box.max[i]) * 0.5);
     STATE.clip.half = [0, 1, 2].map((i) => Math.max(0.1, (box.max[i] - box.min[i]) * 0.5));
     STATE.clip.yawDeg = Number(box.yawDeg) || 0;
   }
-  STATE.clip.enabled = valid && Boolean(box.enabled);
+  if (hasPlane) {
+    const p = box.plane;
+    STATE.clip.mode = "plane";
+    STATE.clip.plane = {
+      axis: p.axis === "x" || p.axis === "y" || p.axis === "z" ? p.axis : "z",
+      position: Number.isFinite(Number(p.position)) ? Math.max(0, Math.min(100, Number(p.position))) : 50,
+      flipped: Boolean(p.flipped),
+    };
+  } else {
+    STATE.clip.mode = "box";
+    if (!STATE.clip.plane) STATE.clip.plane = { axis: "z", position: 50, flipped: false };
+  }
+  STATE.clip.enabled = (hasBox || hasPlane) && Boolean(box.enabled);
   updateSectionDockState();
   if (VIEWER) VIEWER.updateClipping();
   renderSectionGizmo();
@@ -7071,6 +6998,18 @@ function setViewState(vs, animate = false) {
 }
 
 function resetSectionBox() {
+  if (STATE.clip.mode === "plane") {
+    STATE.clip.plane = {
+      axis: (STATE.clip.plane && STATE.clip.plane.axis) || "z",
+      position: 50,
+      flipped: false,
+    };
+    updateSectionDockState();
+    if (VIEWER) VIEWER.updateClipping();
+    renderSectionGizmo();
+    emitDisplayState();
+    return;
+  }
   if (STATE.scene && STATE.scene.bbox_m) {
     initSectionSliders(STATE.scene.bbox_m);
   }
@@ -7085,7 +7024,7 @@ function cutSectionBoxToSelection(syncKey = null) {
     : (STATE.selectedKeys.size > 0 ? Array.from(STATE.selectedKeys) : (STATE.selectedKey ? [STATE.selectedKey] : []));
   const validEls = targets.map((k) => STATE.elMap.get(k)).filter((e) => e && e.bbox_m && e.bbox_m.min && e.bbox_m.max);
   if (validEls.length === 0) {
-    showToast("Select an element first");
+    showToast(vt("toast.selectFirst"));
     return;
   }
   const min = [Infinity, Infinity, Infinity];
@@ -7107,6 +7046,7 @@ function cutSectionBoxToSelection(syncKey = null) {
     Math.max(0.4, (max[1] - min[1]) * 0.5 + pad),
     Math.max(0.4, (max[2] - min[2]) * 0.5 + pad),
   ];
+  STATE.clip.mode = "box";
   STATE.clip.center = c;
   STATE.clip.half = h;
   STATE.clip.yawDeg = 0;
@@ -7124,7 +7064,7 @@ function cutSectionBoxToSelection(syncKey = null) {
   }
   renderSectionGizmo();
   emitDisplayState();
-  showToast("Section box fitted to the selection");
+  showToast(vt("toast.sectionFitted"));
 }
 
 // ---------------------------------------------------------------------------
@@ -7181,6 +7121,55 @@ function renderSectionGizmo() {
   const maskDef = buildUiCutoutMaskDef("sec-ui-mask", occluders, viewW, viewH);
   const hasSegClip = typeof VIEWER.projectSegmentZup === "function";
   const hasPolyClip = typeof VIEWER.projectPolygonZup === "function";
+
+  // Single Axis Section Plane frame overlay (X / Y / Z)
+  if (STATE.clip.mode === "plane") {
+    const { ax, cutM } = getSectionPlaneCutM();
+    const bmin = STATE.clip.boundsMin;
+    const bmax = STATE.clip.boundsMax;
+    const corners =
+      ax === 0
+        ? [[cutM, bmin[1], bmin[2]], [cutM, bmax[1], bmin[2]], [cutM, bmax[1], bmax[2]], [cutM, bmin[1], bmax[2]]]
+        : ax === 1
+        ? [[bmin[0], cutM, bmin[2]], [bmax[0], cutM, bmin[2]], [bmax[0], cutM, bmax[2]], [bmin[0], cutM, bmax[2]]]
+        : [[bmin[0], bmin[1], cutM], [bmax[0], bmin[1], cutM], [bmax[0], bmax[1], cutM], [bmin[0], bmax[1], cutM]];
+    const isLight = isLightTheme();
+    const frameCol = isLight ? "rgba(23,23,23,0.68)" : "rgba(245,245,245,0.68)";
+    const fillCol = isLight ? "rgba(23,23,23,0.04)" : "rgba(255,255,255,0.05)";
+    const parts = [];
+    const polyPts = hasPolyClip
+      ? VIEWER.projectPolygonZup(corners)
+      : (() => {
+          const p = corners.map((pt) => VIEWER.projectPointZup(pt));
+          return p.every((pt) => pt.visible) ? p : null;
+        })();
+    if (polyPts && polyPts.length >= 3) {
+      parts.push(`<polygon points="${polyPts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ")}" fill="${fillCol}" stroke="none" />`);
+    }
+    for (let i = 0; i < 4; i++) {
+      const a = corners[i];
+      const b = corners[(i + 1) % 4];
+      if (hasSegClip) {
+        const seg = VIEWER.projectSegmentZup(a, b);
+        if (seg) {
+          parts.push(`<line x1="${seg.x0.toFixed(1)}" y1="${seg.y0.toFixed(1)}" x2="${seg.x1.toFixed(1)}" y2="${seg.y1.toFixed(1)}" stroke="${frameCol}" stroke-width="1.4" stroke-dasharray="5 3" />`);
+        }
+      } else {
+        const p0 = VIEWER.projectPointZup(a);
+        const p1 = VIEWER.projectPointZup(b);
+        if (p0.visible && p1.visible) {
+          parts.push(`<line x1="${p0.x.toFixed(1)}" y1="${p0.y.toFixed(1)}" x2="${p1.x.toFixed(1)}" y2="${p1.y.toFixed(1)}" stroke="${frameCol}" stroke-width="1.4" stroke-dasharray="5 3" />`);
+        }
+      }
+    }
+    if (parts.length === 0) {
+      svg.innerHTML = "";
+      return;
+    }
+    const maskAttr = maskDef ? ' mask="url(#sec-ui-mask)"' : "";
+    svg.innerHTML = `${maskDef}<g${maskAttr}>${parts.join("")}</g>`;
+    return;
+  }
 
   const [hx, hy, hz] = STATE.clip.half;
   const cornerWorld = [
@@ -7284,7 +7273,7 @@ function renderSectionGizmo() {
 
     if (isHot) {
       const span = (STATE.clip.half[fd.axis] * 2).toFixed(2);
-      const txt = `${fd.label}  ${span} m`;
+      const txt = `${fd.label}  ${span} ${vt("unit.m")}`;
       const tw = txt.length * 6.8 + 14;
       const pos = placeFloatingLabel(pf.x, pf.y, tw, 20, occluders, null, viewW, viewH, { forceVisible: isDragging });
       if (pos) {
@@ -7332,7 +7321,7 @@ function renderSectionGizmo() {
     );
     if (isRotHot) {
       const ang = Math.round(((STATE.clip.yawDeg || 0) % 360 + 360) % 360);
-      const txt = `${ang}°, Shift for 15° steps`;
+      const txt = vt("sec.rotHint", { ang });
       const tw = txt.length * 6.5 + 14;
       const pos = placeFloatingLabel(pRot.x, pRot.y, tw, 20, occluders, null, viewW, viewH, { forceVisible: isDragging });
       if (pos) {
@@ -7665,9 +7654,9 @@ function toggleProjection(force = null) {
   if (projBtn) {
     projBtn.classList.toggle("is-ortho", next);
     projBtn.setAttribute("aria-pressed", next ? "true" : "false");
-    projBtn.title = next
-      ? "Orthographic — switch to perspective (O)"
-      : "Perspective — switch to orthographic (O)";
+    const txt = vt(next ? "cam.ortho" : "cam.persp");
+    projBtn.title = txt;
+    projBtn.setAttribute("aria-label", txt);
   }
   if (VIEWER) VIEWER.setProjection(next);
   emitDisplayState();
@@ -7703,7 +7692,7 @@ function exportPng() {
   a.href = url;
   a.download = "bimmux-3d-view.png";
   a.click();
-  showToast("Screenshot saved");
+  showToast(vt("toast.pngSaved"));
 }
 
 let loadSeq = 0;
@@ -7968,6 +7957,21 @@ function wireControls() {
   document.getElementById("btn-close-sidebar")?.addEventListener("click", () => setSidebarOpen(false));
 
   document.getElementById("btn-section-box")?.addEventListener("click", () => toggleSectionBox());
+  document.querySelectorAll("[data-sec-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const m = btn.dataset.secMode;
+      if (m === "box") setSectionPlane({ enabled: true, mode: "box" });
+      else if (m === "x" || m === "y" || m === "z") setSectionPlane({ enabled: true, axis: m });
+    });
+  });
+  document.getElementById("sec-plane-range")?.addEventListener("input", (e) => {
+    const val = Number(e.target.value);
+    if (Number.isFinite(val)) setSectionPlane({ enabled: true, mode: "plane", position: val });
+  });
+  document.getElementById("btn-sec-flip")?.addEventListener("click", () => {
+    const cur = Boolean(STATE.clip.plane && STATE.clip.plane.flipped);
+    setSectionPlane({ enabled: true, mode: "plane", flipped: !cur });
+  });
   document.getElementById("btn-sec-bx")?.addEventListener("click", () => cutSectionBoxToSelection());
   document.getElementById("btn-sec-reset")?.addEventListener("click", () => resetSectionBox());
   document.getElementById("btn-sec-off")?.addEventListener("click", () => toggleSectionBox(false));
@@ -8107,8 +8111,13 @@ function wireControls() {
     }
     if ((e.metaKey || e.ctrlKey) && k === "k") {
       e.preventDefault();
-      if (STATE.cmdOpen) closeCommandPalette();
-      else openCommandPalette();
+      if (IS_EMBEDDED && window.parent && window.parent !== window) {
+        postHostEvent({ type: "bimmux:commandPaletteShortcut" });
+      } else if (STATE.cmdOpen) {
+        closeCommandPalette();
+      } else {
+        openCommandPalette();
+      }
       return;
     }
 
@@ -8153,6 +8162,9 @@ function wireControls() {
         STATE.hoverTooltip = msg.hoverTooltip;
         if (!STATE.hoverTooltip) hideHoverTooltip();
       }
+      if (msg.lang === "ru" || msg.lang === "en") {
+        setViewerLang(msg.lang);
+      }
       return;
     }
     if (msg.type === "bimmux:shortcut") {
@@ -8162,6 +8174,35 @@ function wireControls() {
     if (msg.type === "bimmux:clearSelection") {
       clearClashSelection(false);
       selectElement(null);
+      return;
+    }
+    if (msg.type === "bimmux:deselectKey") {
+      if (typeof msg.syncKey === "string" && msg.syncKey) {
+        selectElement(msg.syncKey, { remove: true });
+      }
+      return;
+    }
+    if (msg.type === "bimmux:setSelection") {
+      const arr = Array.isArray(msg.syncKeys)
+        ? msg.syncKeys.filter((k) => typeof k === "string" && STATE.elMap.has(k))
+        : [];
+      clearClashSelection(false);
+      STATE.selectedKeys = new Set(arr);
+      STATE.selectedKey = arr.length > 0 ? arr[arr.length - 1] : null;
+      revealInTree(STATE.selectedKey);
+      postHostEvent({
+        type: "bimmux:selectionChanged",
+        syncKeys: arr,
+        primaryKey: STATE.selectedKey,
+        clashIds: [],
+      });
+      updateIsolateButtons();
+      if (VIEWER) {
+        VIEWER.refreshVisibility();
+        VIEWER.refreshStyles();
+      }
+      refreshAllOverlays();
+      emitDisplayState();
       return;
     }
     // Commands wait for the engine; requests are answered right away
@@ -8306,9 +8347,25 @@ function wireControls() {
         resetSectionBox();
       } else if (msg.action === "fitSelection") {
         cutSectionBoxToSelection();
+      } else if (msg.state && typeof msg.state === "object") {
+        applySectionBoxState(msg.state);
+        emitDisplayState();
       } else if (typeof msg.enabled === "boolean") {
         toggleSectionBox(msg.enabled);
       }
+    } else if (msg.type === "bimmux:setSectionBoxState") {
+      applySectionBoxState(msg.sectionBox || null);
+      emitDisplayState();
+    } else if (msg.type === "bimmux:setSectionPlane") {
+      setSectionPlane({
+        enabled: typeof msg.enabled === "boolean" ? msg.enabled : undefined,
+        mode: msg.mode === "box" || msg.mode === "plane" ? msg.mode : undefined,
+        axis: msg.axis === "x" || msg.axis === "y" || msg.axis === "z" ? msg.axis : undefined,
+        position: typeof msg.position === "number" ? msg.position : undefined,
+        flipped: typeof msg.flipped === "boolean" ? msg.flipped : undefined,
+      });
+    } else if (msg.type === "bimmux:switchEngine") {
+      void switchRenderEngine();
     } else if (msg.type === "bimmux:setMeasureMode") {
       toggleMeasureMode(Boolean(msg.enabled));
     } else if (msg.type === "bimmux:clearMeasurements") {
@@ -8392,6 +8449,7 @@ async function main() {
   if (cmdBtn && /Mac/.test(navigator.platform)) cmdBtn.textContent = "⌘K";
   initViewCube26();
   wireControls();
+  applyViewerI18n();
   VIEWER = await createViewerEngine();
   if (INITIAL_THEME === "light") toggleTheme(true);
   else if (INITIAL_THEME === "dark") toggleTheme(false);

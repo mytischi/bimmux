@@ -705,6 +705,22 @@ fn compile_scene_element(
         .and_then(|i| i.get("class"))
         .and_then(Value::as_str)
         .unwrap_or("");
+    let host_sync_key = el
+        .get("host_sync_key")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut quantities = el
+        .get("quantities")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for key in ["area_m2", "volume_m3", "length_m"] {
+        if !quantities.contains_key(key) {
+            if let Some(val) = el.get(key).and_then(Value::as_f64) {
+                quantities.insert(key.into(), json!(val));
+            }
+        }
+    }
 
     (
         json!({
@@ -723,6 +739,7 @@ fn compile_scene_element(
             "material": material_name,
             "category": family_category,
             "hosting": hosting,
+            "host_sync_key": host_sync_key,
             "family_tier": family_tier,
             "resolve_meta": Value::Object(resolve_meta),
             "layers": layers_meta,
@@ -736,6 +753,8 @@ fn compile_scene_element(
             "center_m": center,
             "bbox_m": bbox_dict,
             "dimensions": Value::Object(dimensions),
+            "quantities": Value::Object(quantities),
+            "extensions": el.get("extensions").cloned().unwrap_or_else(|| json!({})),
             "connectors": norm_conns,
             "parameters": el.get("parameters").cloned().unwrap_or_else(|| json!({})),
             "type_parameters": Value::Object(merged_type_params),
@@ -1497,7 +1516,9 @@ mod tests {
                 {
                     "kind": "family_instance", "sync_key": "door/D1", "level": "L1",
                     "family_ref": "f/door", "host_sync_key": "wall/W1",
-                    "location": [2000, 0, 0], "parameters": { "Mark": "D-01" }
+                    "location": [2000, 0, 0], "parameters": { "Mark": "D-01" },
+                    "quantities": { "area_m2": 1.89 },
+                    "extensions": { "ifc": { "class": "IfcDoor", "quantities": { "Qto_DoorBaseQuantities.Area": 1.89 } } }
                 },
                 {
                     "kind": "column", "sync_key": "col/C1", "level": "L1",
@@ -1533,6 +1554,12 @@ mod tests {
             .unwrap();
         assert_eq!(door["diff_status"], "modified_meta");
         assert_eq!(door["family_tier"], "tier2_parametric");
+        assert_eq!(door["host_sync_key"], "wall/W1");
+        assert_eq!(door["quantities"]["area_m2"], 1.89);
+        assert_eq!(
+            door["extensions"]["ifc"]["quantities"]["Qto_DoorBaseQuantities.Area"],
+            1.89
+        );
         assert_eq!(door["symbols_2d_world"].as_array().unwrap().len(), 2);
         assert!(!door["meshes"].as_array().unwrap().is_empty());
     }

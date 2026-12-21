@@ -6,6 +6,7 @@ import {
   FileBox,
   FolderOpen,
   GitCompareArrows,
+  Info,
   Lock,
   MessageSquare,
   Minus,
@@ -35,6 +36,7 @@ import type {
   ProjectTabSummary,
   RevitTargetItem,
   SceneElement,
+  SceneLevel,
   ViewportDisplayState,
 } from "./types";
 import { AsciiMascot, type MascotMood } from "./components/AsciiMascot";
@@ -44,6 +46,8 @@ import {
   type ViewportLook,
 } from "./components/ViewportHost";
 import { SearchBar, type SearchBarHandle } from "./components/SearchBar";
+import { CommandPalette, type PaletteCommand } from "./components/CommandPalette";
+import { PropertiesPanel } from "./components/PropertiesPanel";
 import { SettingsModal } from "./components/SettingsModal";
 import { TabStrip } from "./components/TabStrip";
 import { MetricsPanel } from "./components/MetricsPanel";
@@ -52,8 +56,10 @@ import { ChecksPanel, RevitSyncPanel } from "./components/ChecksAndRevitPanel";
 import { ViewPanel } from "./components/ViewPanel";
 import { cleanPath, useDismiss } from "./components/ui";
 
-type RightTab = "metrics" | "tickets" | "checks" | "view" | "revit";
+type RightTab = "properties" | "metrics" | "tickets" | "checks" | "view" | "revit";
 type Menu = "open" | "lan" | "compare" | "activity";
+
+const BASELINE_COMPARE_ID = "__baseline__";
 
 const VIEWPORT_SHORTCUT_KEYS = new Set([
   "h",
@@ -143,6 +149,7 @@ export function App() {
   const [initialLook] = useState<ViewportLook>(readLook);
   const [displayState, setDisplayState] = useState<ViewportDisplayState | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [projects, setProjects] = useState<ProjectTabSummary[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
@@ -168,7 +175,11 @@ export function App() {
   const [isolatedCount, setIsolatedCount] = useState(0);
   const [ticketComposerOpen, setTicketComposerOpen] = useState(false);
   const [engine, setEngine] = useState("");
-  const [sceneIndex, setSceneIndex] = useState<{ id: string; elements: SceneElement[] } | null>(null);
+  const [sceneIndex, setSceneIndex] = useState<{
+    id: string;
+    elements: SceneElement[];
+    levels: SceneLevel[];
+  } | null>(null);
   const [progressByProject, setProgressByProject] = useState<Record<string, LoadingProgress>>({});
 
   // One popover at a time across header and inspector
@@ -240,10 +251,20 @@ export function App() {
     return () => document.removeEventListener("contextmenu", onContextMenu);
   }, []);
 
-  // "/" focuses search; viewport shortcuts keep working after clicking any React panel.
+  // Ctrl+K / Cmd+K opens global Omnibox; "/" focuses search; viewport shortcuts keep working after clicking any React panel.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.defaultPrevented) return;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const lower = e.key.toLowerCase();
+        if (lower === "k" || e.code === "KeyK") {
+          e.preventDefault();
+          setPaletteOpen((v) => !v);
+          return;
+        }
+        return;
+      }
+      if (e.altKey) return;
       const target = e.target as Element | null;
       if (target?.closest?.(`${EDITABLE}, [role="dialog"]`)) return;
       if (e.key === "/" || (e.code === "Slash" && !e.shiftKey)) {
@@ -251,7 +272,7 @@ export function App() {
         searchRef.current?.focus();
         return;
       }
-      if (!activeIdRef.current || settingsOpen || openModalMode !== null || menu !== null) return;
+      if (!activeIdRef.current || settingsOpen || paletteOpen || openModalMode !== null || menu !== null) return;
       if (target?.closest?.('[role="combobox"], [role="listbox"], [role="menu"]')) return;
 
       let k = e.key === "Escape" ? "Escape" : e.key.toLowerCase();
@@ -267,8 +288,13 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [settingsOpen, openModalMode, menu]);
+  }, [settingsOpen, paletteOpen, openModalMode, menu]);
   const focusSearch = useCallback(() => searchRef.current?.focus(), []);
+  const toggleCommandPalette = useCallback(() => setPaletteOpen((v) => !v), []);
+  const openPropertiesTab = useCallback(() => {
+    setPanelOpen(true);
+    setRightTab("properties");
+  }, []);
 
   // Bootstrap client (Tauri IPC or Browser / LAN auto-discovery)
   useEffect(() => {
@@ -548,9 +574,13 @@ export function App() {
 
   // Detail belongs to exactly one project; never show the previous tab's numbers
   const activeDetail = detail && detail.summary.id === activeId ? detail : null;
+  const parsedClash = useMemo(
+    () => readClashReport(activeDetail?.clash || null),
+    [activeDetail?.clash]
+  );
   const clashErrors = Math.max(
     activeProject?.clashes_errors ?? 0,
-    readClashReport(activeDetail?.clash || null).summary?.errors ?? 0
+    parsedClash.summary?.errors ?? 0
   );
 
   // Workspace health behind the small statusbar signature
@@ -623,14 +653,30 @@ export function App() {
     viewportRef.current?.clearSelection();
   }, []);
 
+  const handleDeselectKey = useCallback((syncKey: string) => {
+    viewportRef.current?.deselectKey(syncKey);
+  }, []);
+
   const handleClearHostFocus = useCallback(() => {
     hostFocusModeRef.current = null;
     setActiveHighlightId(null);
     setIsolatedCount(0);
   }, []);
 
-  const handleSceneLoaded = useCallback((id: string, elements: SceneElement[]) => {
-    setSceneIndex({ id, elements });
+  const handleSceneLoaded = useCallback((id: string, elements: SceneElement[], levels: SceneLevel[]) => {
+    setSceneIndex({ id, elements, levels });
+  }, []);
+
+  const handleFocusClash = useCallback((a: string, b: string) => {
+    const keys = [a, b].filter(Boolean);
+    hostFocusModeRef.current = "ghost";
+    setActiveHighlightId(`clash:${a}:${b}`);
+    setIsolatedCount(keys.length);
+    viewportRef.current?.highlightKeys(keys, {
+      ghostRest: true,
+      fit: true,
+      colorRgba: [248, 113, 113, 255],
+    });
   }, []);
 
   const handleSearchPick = (syncKey: string) => {
@@ -657,6 +703,9 @@ export function App() {
         colorRgba: [248, 113, 113, 255],
       });
     }
+    if (ticket.section_box) {
+      viewportRef.current?.setSectionBoxState(ticket.section_box);
+    }
     if (ticket.camera_state) {
       viewportRef.current?.setCameraState(ticket.camera_state, true);
     }
@@ -670,11 +719,13 @@ export function App() {
       author: string;
     }) => {
       if (!client || !activeProject) return;
-      const cam = await viewportRef.current?.requestCameraState();
+      const vs = await viewportRef.current?.requestViewState();
+      const sec = vs?.sectionBox as { enabled?: boolean } | undefined;
       await client.createIssue(activeProject.id, {
         ...payload,
         element_keys: selectedKeys,
-        camera_state: cam || undefined,
+        camera_state: vs?.camera || undefined,
+        section_box: sec?.enabled ? vs?.sectionBox : undefined,
       });
       await loadDetail(activeProject.id);
       await loadProjects();
@@ -686,13 +737,15 @@ export function App() {
     async (clash: ClashView) => {
       if (!client || !activeProject) return;
       const { a, b } = clash;
-      const cam = await viewportRef.current?.requestCameraState();
+      const vs = await viewportRef.current?.requestViewState();
+      const sec = vs?.sectionBox as { enabled?: boolean } | undefined;
       await client.createIssue(activeProject.id, {
         title: t("t.clashTitle", { a, b }),
         description: clash.message || t("t.clashBody"),
         priority: clash.severity === "warn" ? "medium" : "high",
         element_keys: [a, b].filter(Boolean),
-        camera_state: cam || undefined,
+        camera_state: vs?.camera || undefined,
+        section_box: sec?.enabled ? vs?.sectionBox : undefined,
         clash_id: clash.id || null,
       });
       setRightTab("tickets");
@@ -701,6 +754,290 @@ export function App() {
     },
     [client, activeProject, loadDetail, loadProjects, t]
   );
+
+  const handleOpenInFolder = useCallback(async () => {
+    if (!boot?.isTauri || !activeProject?.source_path) return;
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("open_in_folder", { path: activeProject.source_path });
+    } catch {
+      // ignore OS open errors
+    }
+  }, [boot?.isTauri, activeProject?.source_path]);
+
+  const handleRevitPull = useCallback(
+    async (targetPid: number, expectedDoc: string): Promise<string | null> => {
+      if (!client || !activeProject) return null;
+      const safeName =
+        expectedDoc.replace(/\.rvt$/i, "").replace(/[^a-zA-Z0-9._-]+/g, "_") || "revit-model";
+      const sep = activeProject.root_dir.includes("\\") ? "\\" : "/";
+      const defaultPath = `${activeProject.root_dir.replace(/[\\/]+$/, "")}${sep}${safeName}.ir.json`;
+      let outPath: string | null = defaultPath;
+      if (boot?.isTauri) {
+        const { save } = await import("@tauri-apps/plugin-dialog");
+        const picked = await save({
+          title: t("r.pullDialog"),
+          defaultPath,
+          filters: [{ name: "bimmux IR", extensions: ["ir.json", "json"] }],
+        });
+        if (!picked) return null;
+        outPath = picked;
+      }
+      const res = await client.revitPull({
+        target_pid: targetPid,
+        expected_doc: expectedDoc,
+        out_path: outPath,
+      });
+      return res.out || outPath;
+    },
+    [client, activeProject, boot?.isTauri, t]
+  );
+
+  const paletteCommands = useMemo((): PaletteCommand[] => {
+    const hasProj = Boolean(activeProject);
+    const cmds: PaletteCommand[] = [];
+    if (hasProj) {
+      cmds.push(
+        {
+          id: "mode-kind",
+          title: t("cmd.colorKind"),
+          subtitle: t("cmd.colorKindSub"),
+          shortcut: "1",
+          keywords: "color kind category",
+          run: () => viewportRef.current?.setColorMode("kind"),
+        },
+        {
+          id: "mode-mono",
+          title: t("cmd.colorMono"),
+          subtitle: t("cmd.colorMonoSub"),
+          shortcut: "B",
+          keywords: "monochrome clay white",
+          run: () => viewportRef.current?.setColorMode("mono"),
+        },
+        {
+          id: "mode-lens",
+          title: t("cmd.colorLens"),
+          subtitle: t("cmd.colorLensSub"),
+          shortcut: "4",
+          keywords: "lens type level material parameter",
+          run: () => viewportRef.current?.setColorMode("lens"),
+        }
+      );
+      if (displayState?.hasDiff) {
+        cmds.push({
+          id: "mode-diff",
+          title: t("cmd.colorDiff"),
+          subtitle: t("cmd.colorDiffSub"),
+          shortcut: "3",
+          keywords: "diff compare changes",
+          run: () => viewportRef.current?.setColorMode("diff"),
+        });
+      }
+      cmds.push(
+        {
+          id: "section-box",
+          title: t("cmd.sectionBox"),
+          subtitle: t("cmd.sectionBoxSub"),
+          shortcut: "S",
+          keywords: "section box clip cut",
+          run: () => viewportRef.current?.sendShortcut("s"),
+        },
+        {
+          id: "section-plane-x",
+          title: t("cmd.sectionX"),
+          subtitle: t("cmd.sectionPlaneSub", { axis: "X" }),
+          keywords: "section plane slice x",
+          run: () => viewportRef.current?.setSectionPlane({ enabled: true, axis: "x" }),
+        },
+        {
+          id: "section-plane-y",
+          title: t("cmd.sectionY"),
+          subtitle: t("cmd.sectionPlaneSub", { axis: "Y" }),
+          keywords: "section plane slice y",
+          run: () => viewportRef.current?.setSectionPlane({ enabled: true, axis: "y" }),
+        },
+        {
+          id: "section-plane-z",
+          title: t("cmd.sectionZ"),
+          subtitle: t("cmd.sectionPlaneSub", { axis: "Z" }),
+          keywords: "section plane slice z elevation floor",
+          run: () => viewportRef.current?.setSectionPlane({ enabled: true, axis: "z" }),
+        }
+      );
+      if (displayState?.sectionBoxEnabled) {
+        cmds.push({
+          id: "section-off",
+          title: t("cmd.sectionOff"),
+          keywords: "section box plane off disable",
+          run: () => viewportRef.current?.setSectionBox({ enabled: false }),
+        });
+      }
+      cmds.push(
+        {
+          id: "measure",
+          title: t("cmd.measure"),
+          subtitle: t("cmd.measureSub"),
+          shortcut: "M",
+          keywords: "measure distance dimension",
+          run: () => viewportRef.current?.sendShortcut("m"),
+        }
+      );
+      if ((displayState?.measureCount ?? 0) > 0) {
+        cmds.push({
+          id: "measure-clear",
+          title: t("cmd.measureClear"),
+          keywords: "clear measurements",
+          run: () => viewportRef.current?.clearMeasurements(),
+        });
+      }
+      cmds.push(
+        {
+          id: "plan-2d",
+          title: t("cmd.plan2d"),
+          subtitle: t("cmd.plan2dSub"),
+          shortcut: "G",
+          keywords: "plan 2d floor top",
+          run: () => viewportRef.current?.sendShortcut("g"),
+        },
+        {
+          id: "edges",
+          title: t("cmd.edges"),
+          shortcut: "E",
+          keywords: "edges outlines lines",
+          run: () => viewportRef.current?.sendShortcut("e"),
+        },
+        {
+          id: "xray",
+          title: t("cmd.xray"),
+          shortcut: "X",
+          keywords: "xray transparent ghost",
+          run: () => viewportRef.current?.sendShortcut("x"),
+        },
+        {
+          id: "hide",
+          title: t("cmd.hide"),
+          shortcut: "H",
+          keywords: "hide selection",
+          run: () => viewportRef.current?.sendShortcut("h"),
+        },
+        {
+          id: "isolate",
+          title: t("cmd.isolate"),
+          shortcut: "I",
+          keywords: "isolate selection",
+          run: () => viewportRef.current?.sendShortcut("i"),
+        },
+        {
+          id: "unhide-all",
+          title: t("cmd.unhideAll"),
+          shortcut: "⇧H",
+          keywords: "unhide show all reset visibility",
+          run: () => handleUnhideAll(),
+        },
+        {
+          id: "fit",
+          title: t("cmd.fit"),
+          shortcut: "F",
+          keywords: "fit focus zoom",
+          run: () => viewportRef.current?.sendShortcut("f"),
+        },
+        {
+          id: "iso",
+          title: t("cmd.iso"),
+          keywords: "isometric camera 3d",
+          run: () => viewportRef.current?.setPreset("iso"),
+        },
+        {
+          id: "top",
+          title: t("cmd.top"),
+          keywords: "top camera",
+          run: () => viewportRef.current?.setPreset("top"),
+        },
+        {
+          id: "projection",
+          title: t("cmd.projection"),
+          subtitle: t("cmd.projectionSub"),
+          shortcut: "O",
+          keywords: "perspective orthographic projection",
+          run: () => viewportRef.current?.sendShortcut("o"),
+        },
+        {
+          id: "tree",
+          title: t("cmd.tree"),
+          shortcut: "T",
+          keywords: "model tree sidebar hierarchy",
+          run: () => viewportRef.current?.sendShortcut("t"),
+        },
+        {
+          id: "save-png",
+          title: t("cmd.savePng"),
+          shortcut: "P",
+          keywords: "png screenshot image export",
+          run: () => viewportRef.current?.exportPng(),
+        },
+        {
+          id: "properties",
+          title: t("cmd.properties"),
+          keywords: "properties inspector pset attributes",
+          run: () => openPropertiesTab(),
+        },
+        {
+          id: "toggle-inspector",
+          title: t("cmd.inspector"),
+          keywords: "inspector panel sidebar",
+          run: () => setPanelOpen((v) => !v),
+        }
+      );
+      if (!boot?.readOnly && client && activeProject) {
+        cmds.push({
+          id: "reload",
+          title: t("cmd.reload"),
+          keywords: "reload refresh sync",
+          run: () => {
+            client.refreshProject(activeProject.id).catch(() => {});
+          },
+        });
+      }
+      if (engine) {
+        cmds.push({
+          id: "switch-engine",
+          title: t("cmd.switchEngine"),
+          subtitle: t("cmd.switchEngineSub", { engine: ENGINE_LABEL[engine] || engine }),
+          keywords: "webgpu webgl engine renderer",
+          run: () => viewportRef.current?.switchEngine(),
+        });
+      }
+    }
+    cmds.push(
+      {
+        id: "switch-theme",
+        title: t("cmd.theme"),
+        subtitle: theme === "dark" ? t("cmd.themeToLight") : t("cmd.themeToDark"),
+        keywords: "theme dark light",
+        run: () => setTheme((prev) => (prev === "dark" ? "light" : "dark")),
+      },
+      {
+        id: "open-settings",
+        title: t("cmd.settings"),
+        keywords: "settings preferences language",
+        run: () => setSettingsOpen(true),
+      }
+    );
+    return cmds;
+  }, [
+    activeProject,
+    displayState?.hasDiff,
+    displayState?.sectionBoxEnabled,
+    displayState?.measureCount,
+    boot?.readOnly,
+    client,
+    engine,
+    theme,
+    handleUnhideAll,
+    openPropertiesTab,
+    t,
+    lang,
+  ]);
 
   // Inspector resize. Pointer capture keeps the drag alive while it crosses the 3D iframe.
   const startPanelResize = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -779,9 +1116,15 @@ export function App() {
   }
 
   const revitLive = revitTargets.length > 0;
-  const compareTarget = activeProject?.compare_project_id
-    ? projects.find((p) => p.id === activeProject.compare_project_id) || null
-    : null;
+  const hasBaseline = Boolean(activeProject?.baseline_path);
+  const isComparingBaseline = activeProject?.compare_project_id === BASELINE_COMPARE_ID;
+  const compareTarget =
+    activeProject?.compare_project_id && !isComparingBaseline
+      ? projects.find((p) => p.id === activeProject.compare_project_id) || null
+      : null;
+  const compareLabel = isComparingBaseline
+    ? t("ctx.baseline")
+    : compareTarget?.name || null;
 
   const tabs: Array<{
     id: RightTab;
@@ -792,6 +1135,16 @@ export function App() {
     fail?: boolean;
     live?: boolean;
   }> = [
+    {
+      id: "properties",
+      label: t("tab.properties"),
+      title:
+        selectedKeys.length > 0
+          ? `${t("tab.properties")} (${selectedKeys.length})`
+          : t("tab.properties"),
+      icon: <Info size={15} />,
+      count: selectedKeys.length,
+    },
     { id: "metrics", label: t("tab.metrics"), title: t("tab.metrics"), icon: <BarChart3 size={15} /> },
     {
       id: "tickets",
@@ -897,6 +1250,7 @@ export function App() {
             elements={sceneIndex?.id === activeProject.id ? sceneIndex.elements : null}
             onPick={handleSearchPick}
             onIsolate={handleSearchIsolate}
+            onOpenPalette={() => setPaletteOpen(true)}
           />
         ) : null}
 
@@ -1047,6 +1401,8 @@ export function App() {
             }}
             onSceneLoaded={handleSceneLoaded}
             onSearchShortcut={focusSearch}
+            onCommandPaletteShortcut={toggleCommandPalette}
+            onOpenProperties={openPropertiesTab}
             onEngineChange={setEngine}
           />
 
@@ -1106,12 +1462,23 @@ export function App() {
                     <span>{FORMAT_LABEL[activeProject.source_kind] || activeProject.source_kind}</span>
                     <span className="num">{tn("element", activeProject.elements_count)}</span>
                     {activeProject.git_branch ? <span>{activeProject.git_branch}</span> : null}
-                    {compareTarget ? <span>{t("ctx.versus", { name: compareTarget.name })}</span> : null}
+                    {compareLabel ? <span>{t("ctx.versus", { name: compareLabel })}</span> : null}
                   </div>
                 </div>
 
                 {!boot.readOnly ? (
                   <div className="context-actions">
+                    {boot.isTauri ? (
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        onClick={handleOpenInFolder}
+                        title={t("ctx.openFolder")}
+                        aria-label={t("ctx.openFolder")}
+                      >
+                        <FolderOpen size={14} />
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       className="icon-btn watch"
@@ -1135,11 +1502,11 @@ export function App() {
                     >
                       <RefreshCw size={14} className={activeProject.loading ? "spin" : ""} />
                     </button>
-                    {projects.length > 1 ? (
+                    {projects.length > 1 || hasBaseline ? (
                       <div className="anchor" ref={menu === "compare" ? menuRef : undefined}>
                         <button
                           type="button"
-                          className={`icon-btn ${menu === "compare" || compareTarget ? "active" : ""}`}
+                          className={`icon-btn ${menu === "compare" || compareLabel ? "active" : ""}`}
                           aria-haspopup="menu"
                           aria-expanded={menu === "compare"}
                           aria-label={t("ctx.compare")}
@@ -1152,6 +1519,16 @@ export function App() {
                           <div className="popover menu right" role="menu">
                             {[
                               { id: "", name: t("ctx.compareNone") },
+                              ...(hasBaseline && activeProject.baseline_path
+                                ? [
+                                    {
+                                      id: BASELINE_COMPARE_ID,
+                                      name: t("ctx.compareBaseline", {
+                                        file: basename(activeProject.baseline_path),
+                                      }),
+                                    },
+                                  ]
+                                : []),
                               ...projects.filter((p) => p.id !== activeProject.id),
                             ].map((p) => {
                               const on = (activeProject.compare_project_id || "") === p.id;
@@ -1214,6 +1591,22 @@ export function App() {
               </div>
 
               <div className="panel-scroll" key={activeProject.id}>
+                <div className="tab-pane" hidden={rightTab !== "properties"}>
+                  <PropertiesPanel
+                    project={activeProject}
+                    elements={sceneIndex?.id === activeProject.id ? sceneIndex.elements : null}
+                    storeysCount={
+                      sceneIndex?.id === activeProject.id ? sceneIndex.levels.length : 0
+                    }
+                    selectedKeys={selectedKeys}
+                    clashReport={activeDetail?.clash || null}
+                    onFocusElement={handleSearchPick}
+                    onFocusClash={handleFocusClash}
+                    onDeselectKey={handleDeselectKey}
+                    onClearSelection={handleClearSelection}
+                  />
+                </div>
+
                 <div className="tab-pane" hidden={rightTab !== "metrics"}>
                   <MetricsPanel
                     project={activeProject}
@@ -1268,17 +1661,7 @@ export function App() {
                       await client.runMapCheck(activeProject.id);
                       await loadDetail(activeProject.id);
                     }}
-                    onFocusClash={(a, b) => {
-                      const keys = [a, b].filter(Boolean);
-                      hostFocusModeRef.current = "ghost";
-                      setActiveHighlightId(`clash:${a}:${b}`);
-                      setIsolatedCount(keys.length);
-                      viewportRef.current?.highlightKeys(keys, {
-                        ghostRest: true,
-                        fit: true,
-                        colorRgba: [248, 113, 113, 255],
-                      });
-                    }}
+                    onFocusClash={handleFocusClash}
                     onPromoteClashToTicket={handlePromoteClashToTicket}
                     onApproveScript={async (scriptId) => {
                       await client.approveScript(activeProject.id, scriptId);
@@ -1323,6 +1706,8 @@ export function App() {
                       client.revitApply(ticket, confirmDeletes)
                     }
                     onCapture={(pid, doc) => client.revitCaptureBlobUrl(pid, doc)}
+                    onPull={handleRevitPull}
+                    onOpenPulled={openProjectPath}
                   />
                 </div>
               </div>
@@ -1420,6 +1805,24 @@ export function App() {
           onClose={() => setSettingsOpen(false)}
         />
       ) : null}
+
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        commands={paletteCommands}
+        elements={
+          activeProject && sceneIndex?.id === activeProject.id ? sceneIndex.elements : null
+        }
+        clashes={parsedClash.clashes}
+        tickets={activeDetail?.issues || []}
+        onPickElement={handleSearchPick}
+        onPickClash={(c) => handleFocusClash(c.a, c.b)}
+        onPickTicket={(tk) => {
+          setPanelOpen(true);
+          setRightTab("tickets");
+          handleFocusTicket(tk);
+        }}
+      />
 
       {/* Path prompt for browser mode, where no native file dialog exists */}
       {openModalMode === "path" ? (

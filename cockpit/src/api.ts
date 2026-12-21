@@ -296,6 +296,7 @@ export class CockpitClient {
       author?: string;
       element_keys?: string[];
       camera_state?: unknown;
+      section_box?: unknown;
       clash_id?: string | null;
     }
   ) {

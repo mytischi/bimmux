@@ -22,6 +22,8 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+pub const BASELINE_COMPARE_ID: &str = "__baseline__";
+
 pub fn make_cmd(exe: &Path) -> Command {
     let mut cmd = Command::new(exe);
     #[cfg(windows)]
@@ -44,8 +46,17 @@ pub async fn open_project_tab(
     }
     let canon = clean_windows_path(&fs::canonicalize(&input_path).unwrap_or(input_path));
 
-    let (root_dir, source_path, proj_name, detected_preset, story_height_mm, dashboard_yaml, controls_schema, untrusted) =
-        resolve_workspace_entry(&canon, custom_name, preset_override)?;
+    let (
+        root_dir,
+        source_path,
+        proj_name,
+        detected_preset,
+        story_height_mm,
+        baseline_path,
+        dashboard_yaml,
+        controls_schema,
+        untrusted,
+    ) = resolve_workspace_entry(&canon, custom_name, preset_override)?;
 
     let source_kind = detect_source_kind(&source_path);
     let id = format!(
@@ -83,6 +94,7 @@ pub async fn open_project_tab(
         metrics_error: None,
         git_branch,
         compare_project_id: None,
+        baseline_path,
         target_revit_pid: None,
         target_doc: None,
         has_untrusted_scripts: untrusted.iter().any(|u| !u.trusted),
@@ -98,6 +110,7 @@ pub async fn open_project_tab(
     let rt = ProjectTabRuntime {
         summary: summary.clone(),
         ir_doc: None,
+        baseline_ir_doc: None,
         scene_json: None,
         bpv1_bytes: None,
         metrics_report: None,
@@ -271,7 +284,18 @@ pub async fn refresh_project(
     force_geometry: bool,
 ) -> Result<ProjectTabSummary, String> {
     let t0 = std::time::Instant::now();
-    let (source_path, root_dir, source_kind, preset, story_height_mm, prev_geom_etag, prev_meta_etag, has_scene, compare_id) = {
+    let (
+        source_path,
+        root_dir,
+        source_kind,
+        preset,
+        story_height_mm,
+        prev_geom_etag,
+        prev_meta_etag,
+        has_scene,
+        compare_id,
+        baseline_path,
+    ) = {
         let mut map = state.projects.write().await;
         let rt = map
             .get_mut(project_id)
@@ -294,6 +318,7 @@ pub async fn refresh_project(
             rt.summary.meta_etag.clone(),
             rt.scene_json.is_some(),
             rt.summary.compare_project_id.clone(),
+            rt.summary.baseline_path.clone(),
         )
     };
 
@@ -353,8 +378,40 @@ pub async fn refresh_project(
     let geom_changed = force_geometry || !has_scene || geom_etag != prev_geom_etag;
     let meta_changed = meta_etag != prev_meta_etag;
 
-    // Fetch optional baseline IR from compared tab for delta calculation
-    let compare_ir: Option<Value> = if let Some(ref cid) = compare_id {
+    // Fetch optional baseline IR from compared tab or `.bimmux/project.yaml` baseline file
+    let compare_ir: Option<Value> = if compare_id.as_deref() == Some(BASELINE_COMPARE_ID) {
+        if let Some(ref bp) = baseline_path {
+            let bin = bimmux_bin.clone();
+            let rr = repo_root.clone();
+            let bpath = PathBuf::from(bp);
+            let bkind = detect_source_kind(&bpath);
+            let loaded = tokio::task::spawn_blocking(move || ingest_source_to_ir(&bin, &rr, &bpath, &bkind))
+                .await
+                .map_err(|e| e.to_string())?;
+            match loaded {
+                Ok((doc, _)) => {
+                    if let Some(rt) = state.projects.write().await.get_mut(project_id) {
+                        rt.baseline_ir_doc = Some(doc.clone());
+                    }
+                    Some(doc)
+                }
+                Err(err) => {
+                    state
+                        .push_activity("warn", Some(project_id), format!("Baseline load failed: {}", err))
+                        .await;
+                    if let Some(rt) = state.projects.write().await.get_mut(project_id) {
+                        rt.baseline_ir_doc = None;
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else if let Some(ref cid) = compare_id {
+        if let Some(rt) = state.projects.write().await.get_mut(project_id) {
+            rt.baseline_ir_doc = None;
+        }
         state
             .projects
             .read()
@@ -362,6 +419,9 @@ pub async fn refresh_project(
             .get(cid)
             .and_then(|c| c.ir_doc.clone())
     } else {
+        if let Some(rt) = state.projects.write().await.get_mut(project_id) {
+            rt.baseline_ir_doc = None;
+        }
         None
     };
 
@@ -783,6 +843,7 @@ fn resolve_workspace_entry(
         String,
         String,
         f64,
+        Option<String>,
         Value,
         Option<Value>,
         Vec<UntrustedScriptInfo>,
@@ -854,6 +915,24 @@ fn resolve_workspace_entry(
         .and_then(Value::as_f64)
         .unwrap_or(3000.0);
 
+    // Optional baseline file configured in `.bimmux/project.yaml` (`baseline.file` or `baseline.path`)
+    let baseline_path = proj_val
+        .get("baseline")
+        .and_then(|b| b.get("file").or_else(|| b.get("path")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|rel| {
+            let p = Path::new(rel);
+            let abs = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                root_dir.join(p)
+            };
+            let cleaned = clean_windows_path(&fs::canonicalize(&abs).unwrap_or(abs));
+            cleaned.is_file().then(|| cleaned.to_string_lossy().to_string())
+        });
+
     // Optional migrated `params.schema.json` controls (replaces bimmux-ui sliders)
     let controls_schema = proj_val
         .get("controls")
@@ -892,6 +971,7 @@ fn resolve_workspace_entry(
         name,
         preset,
         story_h,
+        baseline_path,
         dash_val,
         controls_schema,
         untrusted,
@@ -1389,6 +1469,88 @@ END-ISO-10303-21;
         );
 
         drop(log);
+        drop(map);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compares_against_project_yaml_baseline_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "bimmux_cockpit_baseline_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let bm = dir.join(".bimmux");
+        fs::create_dir_all(&bm).unwrap();
+
+        let base_doc = json!({
+            "schema_version": "0.2",
+            "units": "mm",
+            "elements": [
+                { "kind": "wall", "sync_key": "wall/W1", "height": 3000.0, "curve": { "type": "line", "start": [0, 0, 0], "end": [4000, 0, 0] } },
+                { "kind": "wall", "sync_key": "wall/W2", "height": 3000.0, "curve": { "type": "line", "start": [0, 3000, 0], "end": [4000, 3000, 0] } }
+            ]
+        });
+        let curr_doc = json!({
+            "schema_version": "0.2",
+            "units": "mm",
+            "elements": [
+                { "kind": "wall", "sync_key": "wall/W1", "height": 4200.0, "curve": { "type": "line", "start": [0, 0, 0], "end": [4000, 0, 0] } },
+                { "kind": "wall", "sync_key": "wall/W3", "height": 3000.0, "curve": { "type": "line", "start": [0, 6000, 0], "end": [4000, 6000, 0] } }
+            ]
+        });
+        let base_file = dir.join("baseline.ir.json");
+        let curr_file = dir.join("current.ir.json");
+        fs::write(&base_file, base_doc.to_string()).unwrap();
+        fs::write(&curr_file, curr_doc.to_string()).unwrap();
+        fs::write(
+            bm.join("project.yaml"),
+            "schema: bimmux.project/1\nname: BaselineTest\nactive: main\nsources:\n  main:\n    file: current.ir.json\nbaseline:\n  file: baseline.ir.json\n",
+        )
+        .unwrap();
+
+        let state = AppState::new("t".to_string(), None);
+        let opened = open_project_tab(
+            state.clone(),
+            dir.to_string_lossy().into(),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            opened
+                .baseline_path
+                .as_deref()
+                .is_some_and(|p| p.ends_with("baseline.ir.json")),
+            "expected baseline_path, got {:?}",
+            opened.baseline_path
+        );
+
+        {
+            let mut map = state.projects.write().await;
+            map.get_mut(&opened.id).unwrap().summary.compare_project_id =
+                Some(BASELINE_COMPARE_ID.to_string());
+        }
+        let refreshed = refresh_project(state.clone(), &opened.id, true)
+            .await
+            .unwrap();
+        assert!(refreshed.scene_ready);
+        assert_eq!(
+            refreshed.compare_project_id.as_deref(),
+            Some(BASELINE_COMPARE_ID)
+        );
+
+        let map = state.projects.read().await;
+        let rt = &map[&opened.id];
+        assert!(rt.baseline_ir_doc.is_some());
+        let scene = rt.scene_json.as_ref().unwrap();
+        assert_eq!(scene["has_diff"], true);
+        assert_eq!(scene["summary"]["diff"]["added"], 1);
+        assert_eq!(scene["summary"]["diff"]["modified_geom"], 1);
+        assert_eq!(scene["summary"]["diff"]["removed"], 1);
+
         drop(map);
         let _ = fs::remove_dir_all(&dir);
     }

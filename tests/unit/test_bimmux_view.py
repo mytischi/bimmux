@@ -609,6 +609,7 @@ class FakeEl {
   click() { (this.listeners.click || []).forEach((fn) => fn({ stopPropagation() {}, preventDefault() {}, currentTarget: this, target: this })); }
   setAttribute(k, v) { this.attributes[k] = String(v); }
   getAttribute(k) { return this.attributes[k] ?? null; }
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k); }
   querySelectorAll() { return []; }
   querySelector() { return null; }
   closest() { return null; }
@@ -628,12 +629,13 @@ const bootEl = getEl("bimmux-bootstrap");
 bootEl.textContent = JSON.stringify({ scene: null, apiUrl: null });
 
 const postedMessages = [];
+const winListeners = {};
 globalThis.window = {
   location: { origin: "http://127.0.0.1:8780", search: "?embedded=1" },
   innerWidth: 1280,
   innerHeight: 800,
   devicePixelRatio: 1,
-  addEventListener() {},
+  addEventListener(ev, fn) { (winListeners[ev] ||= []).push(fn); },
   getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
   requestAnimationFrame(fn) { return setTimeout(fn, 0); },
   cancelAnimationFrame(id) { clearTimeout(id); },
@@ -812,6 +814,62 @@ assert.equal(STATE.selectedKeys.size, 1);
 window.BIMMUX_VIEWPORT.send({ type: "bimmux:shortcut", key: "Escape" });
 assert.equal(STATE.selectedKeys.size, 0);
 
+// 13. ARC-92: Context menu "Inspect properties" posts bimmux:openProperties
+const openPropBefore = postedMessages.filter((m) => m.type === "bimmux:openProperties").length;
+openContextMenu("wall/A", 140, 140, null);
+const inspectBtn = ctxMenu.children.find((c) => (c.innerHTML || "").includes("Inspect properties"));
+assert.ok(inspectBtn, "Missing Inspect properties in context menu");
+inspectBtn.click();
+assert.equal(postedMessages.filter((m) => m.type === "bimmux:openProperties").length, openPropBefore + 1);
+
+// 14. ARC-92: Ctrl+K forwards bimmux:commandPaletteShortcut instead of opening iframe #cmd-overlay
+const cmdBefore = postedMessages.filter((m) => m.type === "bimmux:commandPaletteShortcut").length;
+(winListeners.keydown || []).forEach((fn) =>
+  fn({ key: "k", code: "KeyK", ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, target: null, preventDefault() {} })
+);
+assert.equal(STATE.cmdOpen, false);
+assert.equal(postedMessages.filter((m) => m.type === "bimmux:commandPaletteShortcut").length, cmdBefore + 1);
+
+// 15. ARC-92: Live RU/EN i18n via bimmux:setPreferences
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:setPreferences", lang: "ru" });
+assert.equal(STATE.lang, "ru");
+assert.equal(getEl("search-box").placeholder, "Фильтр элементов…");
+openContextMenu("wall/A", 140, 140, null);
+const ruLabels = ctxMenu.children.map((c) => c.innerHTML || c.textContent);
+assert.ok(ruLabels.some((s) => s.includes("Свойства")), "Expected RU Inspect properties label");
+assert.ok(ruLabels.some((s) => s.includes("Скрыть элемент")), "Expected RU Hide element label");
+closeContextMenu();
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:setPreferences", lang: "en" });
+assert.equal(STATE.lang, "en");
+
+// 16. ARC-92: Axis Section Plane (X/Y/Z), flip, bounds test, and viewState roundtrip
+initSectionSliders(STATE.scene.bbox_m);
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:setSectionPlane", enabled: true, axis: "z", position: 50, flipped: false });
+assert.equal(STATE.clip.enabled, true);
+assert.equal(STATE.clip.mode, "plane");
+assert.equal(STATE.clip.plane.axis, "z");
+assert.equal(isInsideSectionBox(3.5, 0.5, 0.5), true);
+assert.equal(isInsideSectionBox(3.5, 0.5, 2.8), false);
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:setSectionPlane", enabled: true, mode: "plane", flipped: true });
+assert.equal(isInsideSectionBox(3.5, 0.5, 0.5), false);
+assert.equal(isInsideSectionBox(3.5, 0.5, 2.8), true);
+const savedView = window.BIMMUX_VIEWPORT.getViewState();
+assert.equal(savedView.sectionBox.mode, "plane");
+assert.equal(savedView.sectionBox.plane.axis, "z");
+assert.equal(savedView.sectionBox.plane.flipped, true);
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:setSectionBox", enabled: false });
+assert.equal(STATE.clip.enabled, false);
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:setSectionBoxState", sectionBox: savedView.sectionBox });
+assert.equal(STATE.clip.enabled, true);
+assert.equal(STATE.clip.mode, "plane");
+assert.equal(STATE.clip.plane.flipped, true);
+
+// 17. ARC-92: bimmux:deselectKey removes one element from multi-selection
+selectElement("wall/A", { modifiers: { ctrlKey: false, shiftKey: false, metaKey: false } });
+selectElement("wall/B", { modifiers: { ctrlKey: true, shiftKey: false, metaKey: false } });
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:deselectKey", syncKey: "wall/A" });
+assert.deepEqual(Array.from(STATE.selectedKeys), ["wall/B"]);
+
 console.log("ARC79_OK");
 """.replace("__VIEWER_JS__", viewer_js_no_main)
 
@@ -820,3 +878,50 @@ console.log("ARC79_OK");
     proc = subprocess.run([node_exe, str(harness_path)], capture_output=True, text=True, encoding="utf-8", check=False)
     assert proc.returncode == 0, f"Node runtime test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "ARC79_OK" in proc.stdout
+
+
+def test_arc92_unified_cockpit_properties_omnibox_i18n_and_section_plane_contracts() -> None:
+    """ARC-92: Embedded inspector/cmd hidden, React PropertiesPanel & CommandPalette, RU/EN viewer i18n, Axis Section Plane."""
+    html_doc = TEMPLATE_PATH.read_text(encoding="utf-8")
+    for marker in (
+        "body.embedded #inspector",
+        "body.embedded #cmd-overlay",
+        "bimmux:openProperties",
+        "bimmux:commandPaletteShortcut",
+        "bimmux:setSectionPlane",
+        "bimmux:setSectionBoxState",
+        "bimmux:deselectKey",
+        "bimmux:switchEngine",
+        "VIEWER_I18N",
+        "applyViewerI18n",
+        "btn-sec-mode-box",
+        "btn-sec-mode-x",
+        "btn-sec-mode-y",
+        "btn-sec-mode-z",
+        "sec-plane-range",
+        "btn-sec-flip",
+    ):
+        assert marker in html_doc, f"Missing ARC-92 marker {marker} in viewer_template.html"
+
+    bridge_ts = (UI_DIR / "webgpu" / "src" / "bridge.ts").read_text(encoding="utf-8")
+    assert "clip.mode === 'plane'" in bridge_ts
+    assert "axis_${clip.plane.axis}" in bridge_ts
+
+    props_tsx = (REPO_ROOT / "cockpit" / "src" / "components" / "PropertiesPanel.tsx").read_text(encoding="utf-8")
+    for marker in ("splitPropertySets", "extensions?.ifc?.quantities", "onDeselectKey", "onFocusClash"):
+        assert marker in props_tsx, f"Missing {marker} in PropertiesPanel.tsx"
+
+    cmd_tsx = (REPO_ROOT / "cockpit" / "src" / "components" / "CommandPalette.tsx").read_text(encoding="utf-8")
+    for marker in ("cmd-dialog", "onPickElement", "onPickClash", "onPickTicket"):
+        assert marker in cmd_tsx, f"Missing {marker} in CommandPalette.tsx"
+
+    app_tsx = (REPO_ROOT / "cockpit" / "src" / "App.tsx").read_text(encoding="utf-8")
+    for marker in (
+        "PropertiesPanel",
+        "CommandPalette",
+        "open_in_folder",
+        "BASELINE_COMPARE_ID",
+        "section_box",
+        "handleRevitPull",
+    ):
+        assert marker in app_tsx, f"Missing {marker} in App.tsx"

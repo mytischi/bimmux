@@ -485,16 +485,24 @@ async fn api_set_compare(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<CompareReq>,
 ) -> impl IntoResponse {
+    let next_cmp = req.compare_project_id.filter(|s| !s.is_empty());
     {
         let mut map = ctx.state.projects.write().await;
-        if let Some(rt) = map.get_mut(&id) {
-            rt.summary.compare_project_id = req.compare_project_id.filter(|s| !s.is_empty());
-        } else {
+        let Some(rt) = map.get_mut(&id) else {
             return (
                 StatusCode::NOT_FOUND,
                 Json(json!({ "ok": false, "error": { "code": "NOT_FOUND", "message": "Project not found" } })),
             );
+        };
+        if next_cmp.as_deref() == Some(pipeline::BASELINE_COMPARE_ID)
+            && rt.summary.baseline_path.is_none()
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": { "code": "NO_BASELINE", "message": "No baseline file configured in .bimmux/project.yaml" } })),
+            );
         }
+        rt.summary.compare_project_id = next_cmp;
     }
     match pipeline::refresh_project(ctx.state.clone(), &id, true).await {
         Ok(sum) => (StatusCode::OK, Json(json!({ "ok": true, "project": sum }))),
@@ -518,12 +526,11 @@ async fn api_project_scene(
         let Some(rt) = map.get(&id) else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        let cmp_ir = rt
-            .summary
-            .compare_project_id
-            .as_ref()
-            .and_then(|cid| map.get(cid))
-            .and_then(|c| c.ir_doc.clone());
+        let cmp_ir = match rt.summary.compare_project_id.as_deref() {
+            Some(pipeline::BASELINE_COMPARE_ID) => rt.baseline_ir_doc.clone(),
+            Some(cid) => map.get(cid).and_then(|c| c.ir_doc.clone()),
+            None => None,
+        };
         (
             rt.scene_json.clone(),
             rt.ir_doc.clone(),
@@ -1220,6 +1227,7 @@ mod tests {
         let rt = ProjectTabRuntime {
             summary,
             ir_doc: None,
+            baseline_ir_doc: None,
             scene_json: None,
             bpv1_bytes: None,
             metrics_report: None,

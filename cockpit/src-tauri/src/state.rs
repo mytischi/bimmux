@@ -48,6 +48,9 @@ pub struct ProjectTabSummary {
     pub metrics_error: Option<String>,
     pub git_branch: Option<String>,
     pub compare_project_id: Option<String>,
+    /// Optional resolved baseline model path from `.bimmux/project.yaml` (`baseline.file` / `baseline.path`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_path: Option<String>,
     pub target_revit_pid: Option<u32>,
     pub target_doc: Option<String>,
     pub has_untrusted_scripts: bool,
@@ -68,6 +71,8 @@ pub struct ProjectTabSummary {
 pub struct ProjectTabRuntime {
     pub summary: ProjectTabSummary,
     pub ir_doc: Option<Value>,
+    /// Cached baseline IR when comparing against `BASELINE_COMPARE_ID` (`"__baseline__"`).
+    pub baseline_ir_doc: Option<Value>,
     pub scene_json: Option<Value>,
     pub bpv1_bytes: Option<Vec<u8>>,
     pub metrics_report: Option<Value>,
