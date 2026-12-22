@@ -828,13 +828,15 @@ namespace Bimmux.RevitDaemon
                     ElementTransformUtils.MoveElement(doc, existingInst.Id, delta);
 
                 double targetRad = rotDeg * Math.PI / 180.0;
-                double currentRad = (existingInst.Location as LocationPoint)?.Rotation ?? lp.Rotation;
-                double deltaRad = NormalizeAngleRad(targetRad - currentRad);
-                if (Math.Abs(deltaRad) > 1e-6)
+                if (SyncEngine.TryExtractFamilyInstanceRotationRad(existingInst, lp, out double currentRad, out _))
                 {
-                    var pivot = (existingInst.Location as LocationPoint)?.Point ?? loc;
-                    var axis = Line.CreateBound(pivot, pivot + XYZ.BasisZ);
-                    ElementTransformUtils.RotateElement(doc, existingInst.Id, axis, deltaRad);
+                    double deltaRad = NormalizeAngleRad(targetRad - currentRad);
+                    if (Math.Abs(deltaRad) > 1e-6)
+                    {
+                        var pivot = (existingInst.Location as LocationPoint)?.Point ?? loc;
+                        var axis = Line.CreateBound(pivot, pivot + XYZ.BasisZ);
+                        ElementTransformUtils.RotateElement(doc, existingInst.Id, axis, deltaRad);
+                    }
                 }
 
                 action = "updated_in_place";

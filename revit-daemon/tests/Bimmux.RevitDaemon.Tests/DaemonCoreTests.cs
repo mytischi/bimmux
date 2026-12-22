@@ -626,5 +626,49 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.True(ElementTracker.HasAnnotationColors(golden));
             Assert.True(ElementTracker.HasWriteParameters(golden));
         }
+
+        [Fact]
+        public void Arc106_TryResolveRotationRadFromSources_FallsBackGracefullyWithoutThrowing()
+        {
+            // 1. Primary LocationPoint.Rotation succeeds
+            Assert.True(SyncEngine.TryResolveRotationRadFromSources(
+                readLocationRotation: () => Math.PI / 4.0,
+                readTransformBasisX: () => (1.0, 0.0, 0.0),
+                readHandOrientation: () => (1.0, 0.0, 0.0),
+                out double r1,
+                out string s1));
+            Assert.Equal(Math.PI / 4.0, r1, 6);
+            Assert.Equal("location_point", s1);
+
+            // 2. LocationPoint.Rotation throws Revit InvalidOperationException -> falls back to GetTransform().BasisX
+            Assert.True(SyncEngine.TryResolveRotationRadFromSources(
+                readLocationRotation: () => throw new InvalidOperationException("Unable to extract rotation from family instance."),
+                readTransformBasisX: () => (0.0, 1.0, 0.0),
+                readHandOrientation: () => (1.0, 0.0, 0.0),
+                out double r2,
+                out string s2));
+            Assert.Equal(Math.PI / 2.0, r2, 6);
+            Assert.Equal("transform_basis_x", s2);
+
+            // 3. LocationPoint.Rotation throws and BasisX is vertical (zero XY projection) -> falls back to HandOrientation
+            Assert.True(SyncEngine.TryResolveRotationRadFromSources(
+                readLocationRotation: () => throw new InvalidOperationException("Unable to extract rotation from family instance."),
+                readTransformBasisX: () => (0.0, 0.0, 1.0),
+                readHandOrientation: () => (-1.0, 0.0, 0.0),
+                out double r3,
+                out string s3));
+            Assert.Equal(Math.PI, r3, 6);
+            Assert.Equal("hand_orientation", s3);
+
+            // 4. All three fail or are vertical -> returns false without throwing
+            Assert.False(SyncEngine.TryResolveRotationRadFromSources(
+                readLocationRotation: () => throw new InvalidOperationException("Unable to extract rotation from family instance."),
+                readTransformBasisX: () => throw new InvalidOperationException("No transform"),
+                readHandOrientation: () => (0.0, 0.0, -1.0),
+                out double r4,
+                out string s4));
+            Assert.Equal(0.0, r4, 6);
+            Assert.Equal("unavailable", s4);
+        }
     }
 }

@@ -1040,23 +1040,40 @@ namespace Bimmux.RevitDaemon
                                 if (trackedOnly && fiTrack == null) continue;
                                 if (!emittedInsertElementIds.Add(fi.Id.Value)) continue;
 
-                                var fiLvl = (targetDoc.GetElement(fi.LevelId) as Level) ?? baseLvl;
-                                var insFields = new Dictionary<string, object>(StringComparer.Ordinal)
+                                try
                                 {
-                                    ["host_sync_key"] = wallSyncKey,
-                                    ["family_name"] = fi.Symbol?.FamilyName ?? string.Empty,
-                                    ["type_name"] = fi.Symbol?.Name ?? string.Empty,
-                                    ["level"] = fiLvl?.Name ?? string.Empty,
-                                    ["location"] = ctx.FromRevitXyz(XfPt(flp.Point)),
-                                    ["rotation_deg"] = NormalizePullRotationDeg(flp.Rotation, ctx, linkXf)
-                                };
+                                    var fiLvl = (targetDoc.GetElement(fi.LevelId) as Level) ?? baseLvl;
+                                    var insFields = new Dictionary<string, object>(StringComparer.Ordinal)
+                                    {
+                                        ["host_sync_key"] = wallSyncKey,
+                                        ["family_name"] = fi.Symbol?.FamilyName ?? string.Empty,
+                                        ["type_name"] = fi.Symbol?.Name ?? string.Empty,
+                                        ["level"] = fiLvl?.Name ?? string.Empty,
+                                        ["location"] = ctx.FromRevitXyz(XfPt(flp.Point))
+                                    };
 
-                                var facing = ctx.FromRevitVector(XfVec(fi.FacingOrientation));
-                                if (facing != null) insFields["facing"] = facing;
-                                var hand = ctx.FromRevitVector(XfVec(fi.HandOrientation));
-                                if (hand != null) insFields["hand"] = hand;
+                                    if (TryExtractFamilyInstanceRotationRad(fi, flp, out double insRotRad, out _))
+                                    {
+                                        insFields["rotation_deg"] = NormalizePullRotationDeg(insRotRad, ctx, linkXf);
+                                    }
+                                    else
+                                    {
+                                        RecordPullRotationWarning(outDiagnostics, fi, "wall_insert");
+                                    }
 
-                                outElements.Add(Wrap(fi, "family_instance", fiTrack, insFields));
+                                    XYZ rawFacing = TryGetOrientationSafe(() => fi.FacingOrientation);
+                                    var facing = rawFacing != null ? ctx.FromRevitVector(XfVec(rawFacing)) : null;
+                                    if (facing != null) insFields["facing"] = facing;
+                                    XYZ rawHand = TryGetOrientationSafe(() => fi.HandOrientation);
+                                    var hand = rawHand != null ? ctx.FromRevitVector(XfVec(rawHand)) : null;
+                                    if (hand != null) insFields["hand"] = hand;
+
+                                    outElements.Add(Wrap(fi, "family_instance", fiTrack, insFields));
+                                }
+                                catch (Exception ex)
+                                {
+                                    RecordPullElementSkippedWarning(outDiagnostics, fi, "wall_insert", ex);
+                                }
                             }
                         }
                     }
@@ -1184,18 +1201,28 @@ namespace Bimmux.RevitDaemon
 
                     if (fi.Location is LocationPoint lp)
                     {
-                        var fields = new Dictionary<string, object>(StringComparer.Ordinal)
+                        try
                         {
-                            ["level"] = lvl?.Name ?? string.Empty,
-                            ["base_point"] = ctx.FromRevitXyz(XfPt(lp.Point)),
-                            ["rotation_deg"] = NormalizePullRotationDeg(lp.Rotation, ctx, linkXf),
-                            ["structural"] = isStructuralCol,
-                            ["family_name"] = fi.Symbol?.FamilyName ?? string.Empty,
-                            ["type_name"] = fi.Symbol?.Name ?? string.Empty
-                        };
-                        if (topLvl != null)
-                            fields["top_level"] = topLvl.Name;
-                        outElements.Add(Wrap(fi, "column", track, fields));
+                            var fields = new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["level"] = lvl?.Name ?? string.Empty,
+                                ["base_point"] = ctx.FromRevitXyz(XfPt(lp.Point)),
+                                ["structural"] = isStructuralCol,
+                                ["family_name"] = fi.Symbol?.FamilyName ?? string.Empty,
+                                ["type_name"] = fi.Symbol?.Name ?? string.Empty
+                            };
+                            if (TryExtractFamilyInstanceRotationRad(fi, lp, out double colRotRad, out _))
+                                fields["rotation_deg"] = NormalizePullRotationDeg(colRotRad, ctx, linkXf);
+                            else
+                                RecordPullRotationWarning(outDiagnostics, fi, "column");
+                            if (topLvl != null)
+                                fields["top_level"] = topLvl.Name;
+                            outElements.Add(Wrap(fi, "column", track, fields));
+                        }
+                        catch (Exception ex)
+                        {
+                            RecordPullElementSkippedWarning(outDiagnostics, fi, "column", ex);
+                        }
                     }
                     else if (fi.Location is LocationCurve colLc && colLc.Curve != null)
                     {
@@ -1478,28 +1505,39 @@ namespace Bimmux.RevitDaemon
                     if (trackedOnly && track == null) continue;
                     if (!(fi.Location is LocationPoint lp)) continue;
 
-                    var lvl = targetDoc.GetElement(fi.LevelId) as Level;
-                    var fields = new Dictionary<string, object>(StringComparer.Ordinal)
+                    try
                     {
-                        ["level"] = lvl?.Name ?? string.Empty,
-                        ["location"] = ctx.FromRevitXyz(XfPt(lp.Point)),
-                        ["rotation_deg"] = NormalizePullRotationDeg(lp.Rotation, ctx, linkXf),
-                        ["category"] = fi.Category != null ? ((BuiltInCategory)fi.Category.Id.Value).ToString() : "OST_MechanicalEquipment",
-                        ["family_name"] = fi.Symbol?.FamilyName ?? string.Empty,
-                        ["type_name"] = fi.Symbol?.Name ?? string.Empty
-                    };
+                        var lvl = targetDoc.GetElement(fi.LevelId) as Level;
+                        var fields = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["level"] = lvl?.Name ?? string.Empty,
+                            ["location"] = ctx.FromRevitXyz(XfPt(lp.Point)),
+                            ["category"] = fi.Category != null ? ((BuiltInCategory)fi.Category.Id.Value).ToString() : "OST_MechanicalEquipment",
+                            ["family_name"] = fi.Symbol?.FamilyName ?? string.Empty,
+                            ["type_name"] = fi.Symbol?.Name ?? string.Empty
+                        };
 
-                    string sysName = fi.get_Parameter(BuiltInParameter.RBS_SYSTEM_NAME_PARAM)?.AsString();
-                    if (!string.IsNullOrEmpty(sysName))
-                        fields["system_type"] = sysName;
+                        if (TryExtractFamilyInstanceRotationRad(fi, lp, out double mepRotRad, out _))
+                            fields["rotation_deg"] = NormalizePullRotationDeg(mepRotRad, ctx, linkXf);
+                        else
+                            RecordPullRotationWarning(outDiagnostics, fi, "mep_equipment");
 
-                    var conns = ExtractMepConnectors(fi, fi.MEPModel?.ConnectorManager, ctx, linkXf, elementSyncKeys, isLink, linkSlug);
-                    if (conns.Count > 0)
-                        fields["connectors"] = conns;
+                        string sysName = fi.get_Parameter(BuiltInParameter.RBS_SYSTEM_NAME_PARAM)?.AsString();
+                        if (!string.IsNullOrEmpty(sysName))
+                            fields["system_type"] = sysName;
 
-                    emittedMepEquipmentIds.Add(fi.Id.Value);
-                    outElements.Add(Wrap(fi, "mep_equipment", track, fields));
-                    pulledAnyMep = true;
+                        var conns = ExtractMepConnectors(fi, fi.MEPModel?.ConnectorManager, ctx, linkXf, elementSyncKeys, isLink, linkSlug);
+                        if (conns.Count > 0)
+                            fields["connectors"] = conns;
+
+                        emittedMepEquipmentIds.Add(fi.Id.Value);
+                        outElements.Add(Wrap(fi, "mep_equipment", track, fields));
+                        pulledAnyMep = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        RecordPullElementSkippedWarning(outDiagnostics, fi, "mep_equipment", ex);
+                    }
                 }
             }
 
@@ -1520,30 +1558,43 @@ namespace Bimmux.RevitDaemon
                         continue;
 
                     if (!(fi.Location is LocationPoint lp)) continue;
-                    var lvl = targetDoc.GetElement(fi.LevelId) as Level;
-                    var fields = new Dictionary<string, object>(StringComparer.Ordinal)
+                    try
                     {
-                        ["level"] = lvl?.Name ?? string.Empty,
-                        ["location"] = ctx.FromRevitXyz(XfPt(lp.Point)),
-                        ["rotation_deg"] = NormalizePullRotationDeg(lp.Rotation, ctx, linkXf),
-                        ["category"] = fi.Category != null ? ((BuiltInCategory)fi.Category.Id.Value).ToString() : string.Empty,
-                        ["family_name"] = fi.Symbol?.FamilyName ?? string.Empty,
-                        ["type_name"] = fi.Symbol?.Name ?? string.Empty
-                    };
+                        var lvl = targetDoc.GetElement(fi.LevelId) as Level;
+                        var fields = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["level"] = lvl?.Name ?? string.Empty,
+                            ["location"] = ctx.FromRevitXyz(XfPt(lp.Point)),
+                            ["category"] = fi.Category != null ? ((BuiltInCategory)fi.Category.Id.Value).ToString() : string.Empty,
+                            ["family_name"] = fi.Symbol?.FamilyName ?? string.Empty,
+                            ["type_name"] = fi.Symbol?.Name ?? string.Empty
+                        };
 
-                    if (fi.Host != null)
-                    {
-                        var hostKey = ResolvePulledHostSyncKey(fi.Host, elementSyncKeys, isLink, linkSlug);
-                        if (!string.IsNullOrEmpty(hostKey))
-                            fields["host_sync_key"] = hostKey;
+                        if (TryExtractFamilyInstanceRotationRad(fi, lp, out double fiRotRad, out _))
+                            fields["rotation_deg"] = NormalizePullRotationDeg(fiRotRad, ctx, linkXf);
+                        else
+                            RecordPullRotationWarning(outDiagnostics, fi, "family_instance");
+
+                        if (fi.Host != null)
+                        {
+                            var hostKey = ResolvePulledHostSyncKey(fi.Host, elementSyncKeys, isLink, linkSlug);
+                            if (!string.IsNullOrEmpty(hostKey))
+                                fields["host_sync_key"] = hostKey;
+                        }
+
+                        XYZ rawFacing = TryGetOrientationSafe(() => fi.FacingOrientation);
+                        var facing = rawFacing != null ? ctx.FromRevitVector(XfVec(rawFacing)) : null;
+                        if (facing != null) fields["facing"] = facing;
+                        XYZ rawHand = TryGetOrientationSafe(() => fi.HandOrientation);
+                        var hand = rawHand != null ? ctx.FromRevitVector(XfVec(rawHand)) : null;
+                        if (hand != null) fields["hand"] = hand;
+
+                        outElements.Add(Wrap(fi, "family_instance", track, fields));
                     }
-
-                    var facing = ctx.FromRevitVector(XfVec(fi.FacingOrientation));
-                    if (facing != null) fields["facing"] = facing;
-                    var hand = ctx.FromRevitVector(XfVec(fi.HandOrientation));
-                    if (hand != null) fields["hand"] = hand;
-
-                    outElements.Add(Wrap(fi, "family_instance", track, fields));
+                    catch (Exception ex)
+                    {
+                        RecordPullElementSkippedWarning(outDiagnostics, fi, "family_instance", ex);
+                    }
                 }
             }
 
@@ -1999,6 +2050,151 @@ namespace Bimmux.RevitDaemon
                 default:
                     return null;
             }
+        }
+
+        /// <summary>
+        /// Pure-managed rotation resolution cascade for FamilyInstance extraction (ARC-106):
+        /// 1) LocationPoint.Rotation (may throw InvalidOperationException in Revit for tilted/hosted/non-vertical instances)
+        /// 2) GetTransform().BasisX projected onto XY plane
+        /// 3) HandOrientation projected onto XY plane
+        /// Never throws; returns false when no finite XY rotation can be extracted.
+        /// </summary>
+        internal static bool TryResolveRotationRadFromSources(
+            Func<double> readLocationRotation,
+            Func<(double X, double Y, double Z)?> readTransformBasisX,
+            Func<(double X, double Y, double Z)?> readHandOrientation,
+            out double rotationRad,
+            out string source)
+        {
+            rotationRad = 0.0;
+            source = "unavailable";
+
+            if (readLocationRotation != null)
+            {
+                try
+                {
+                    double r = readLocationRotation();
+                    if (!double.IsNaN(r) && !double.IsInfinity(r))
+                    {
+                        rotationRad = r;
+                        source = "location_point";
+                        return true;
+                    }
+                }
+                catch { }
+            }
+
+            if (readTransformBasisX != null)
+            {
+                try
+                {
+                    var bx = readTransformBasisX();
+                    if (bx.HasValue)
+                    {
+                        double xyLen = Math.Sqrt(bx.Value.X * bx.Value.X + bx.Value.Y * bx.Value.Y);
+                        if (xyLen > 1e-6 && !double.IsNaN(xyLen) && !double.IsInfinity(xyLen))
+                        {
+                            rotationRad = Math.Atan2(bx.Value.Y, bx.Value.X);
+                            source = "transform_basis_x";
+                            return true;
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            if (readHandOrientation != null)
+            {
+                try
+                {
+                    var ho = readHandOrientation();
+                    if (ho.HasValue)
+                    {
+                        double xyLen = Math.Sqrt(ho.Value.X * ho.Value.X + ho.Value.Y * ho.Value.Y);
+                        if (xyLen > 1e-6 && !double.IsNaN(xyLen) && !double.IsInfinity(xyLen))
+                        {
+                            rotationRad = Math.Atan2(ho.Value.Y, ho.Value.X);
+                            source = "hand_orientation";
+                            return true;
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            return false;
+        }
+
+        internal static bool TryExtractFamilyInstanceRotationRad(
+            FamilyInstance fi,
+            LocationPoint lp,
+            out double rotationRad,
+            out string source)
+        {
+            return TryResolveRotationRadFromSources(
+                readLocationRotation: () =>
+                {
+                    var activeLp = (fi?.Location as LocationPoint) ?? lp;
+                    if (activeLp == null) throw new InvalidOperationException("No LocationPoint.");
+                    return activeLp.Rotation;
+                },
+                readTransformBasisX: () =>
+                {
+                    var xf = fi?.GetTransform();
+                    if (xf == null || xf.BasisX == null) return null;
+                    return (xf.BasisX.X, xf.BasisX.Y, xf.BasisX.Z);
+                },
+                readHandOrientation: () =>
+                {
+                    var ho = fi?.HandOrientation;
+                    if (ho == null) return null;
+                    return (ho.X, ho.Y, ho.Z);
+                },
+                out rotationRad,
+                out source);
+        }
+
+        private static XYZ TryGetOrientationSafe(Func<XYZ> getter)
+        {
+            try { return getter?.Invoke(); }
+            catch { return null; }
+        }
+
+        private static void RecordPullRotationWarning(List<object> outDiagnostics, FamilyInstance fi, string scope)
+        {
+            long eid = fi?.Id?.Value ?? -1L;
+            string fam = fi?.Symbol?.FamilyName ?? string.Empty;
+            outDiagnostics.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["filter"] = "bimmux-revit-daemon",
+                ["level"] = "warn",
+                ["code"] = "PULL_ROTATION_UNAVAILABLE",
+                ["message"] = $"Could not extract rotation for {scope} FamilyInstance element_id={eid} ('{fam}'); omitted rotation_deg.",
+                ["metrics"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["element_id"] = eid,
+                    ["scope"] = scope,
+                    ["family_name"] = fam
+                }
+            });
+        }
+
+        private static void RecordPullElementSkippedWarning(List<object> outDiagnostics, Element el, string scope, Exception ex)
+        {
+            long eid = el?.Id?.Value ?? -1L;
+            string name = el?.Name ?? string.Empty;
+            outDiagnostics.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["filter"] = "bimmux-revit-daemon",
+                ["level"] = "warn",
+                ["code"] = "PULL_ELEMENT_SKIPPED",
+                ["message"] = $"Skipped {scope} element_id={eid} ('{name}') during pull: {ex.Message}",
+                ["metrics"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["element_id"] = eid,
+                    ["scope"] = scope
+                }
+            });
         }
 
         private static double NormalizePullRotationDeg(double revitRotRad, CoordContext ctx, Transform linkXf)

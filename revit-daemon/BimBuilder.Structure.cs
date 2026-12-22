@@ -118,13 +118,15 @@ namespace Bimmux.RevitDaemon
                     ElementTransformUtils.MoveElement(b.Doc, col.Id, deltaXy);
 
                 double targetRad = rotDeg * Math.PI / 180.0;
-                double currentRad = (col.Location as LocationPoint)?.Rotation ?? lp.Rotation;
-                double deltaRad = NormalizeAngleRad(targetRad - currentRad);
-                if (Math.Abs(deltaRad) > 1e-6)
+                if (SyncEngine.TryExtractFamilyInstanceRotationRad(col, lp, out double currentRad, out _))
                 {
-                    var pivot = (col.Location as LocationPoint)?.Point ?? new XYZ(basePt.X, basePt.Y, curPt.Z);
-                    var axis = Line.CreateBound(pivot, pivot + XYZ.BasisZ);
-                    ElementTransformUtils.RotateElement(b.Doc, col.Id, axis, deltaRad);
+                    double deltaRad = NormalizeAngleRad(targetRad - currentRad);
+                    if (Math.Abs(deltaRad) > 1e-6)
+                    {
+                        var pivot = (col.Location as LocationPoint)?.Point ?? new XYZ(basePt.X, basePt.Y, curPt.Z);
+                        var axis = Line.CreateBound(pivot, pivot + XYZ.BasisZ);
+                        ElementTransformUtils.RotateElement(b.Doc, col.Id, axis, deltaRad);
+                    }
                 }
 
                 action = "updated_in_place";
@@ -404,13 +406,15 @@ namespace Bimmux.RevitDaemon
                         if (existingInst.Host == null)
                         {
                             double targetRad = rotDeg * Math.PI / 180.0;
-                            double currentRad = (existingInst.Location as LocationPoint)?.Rotation ?? lp.Rotation;
-                            double deltaRad = NormalizeAngleRad(targetRad - currentRad);
-                            if (Math.Abs(deltaRad) > 1e-6)
+                            if (SyncEngine.TryExtractFamilyInstanceRotationRad(existingInst, lp, out double currentRad, out _))
                             {
-                                var curPt = (existingInst.Location as LocationPoint)?.Point ?? loc;
-                                var axis = Line.CreateBound(curPt, curPt + XYZ.BasisZ);
-                                ElementTransformUtils.RotateElement(b.Doc, existingInst.Id, axis, deltaRad);
+                                double deltaRad = NormalizeAngleRad(targetRad - currentRad);
+                                if (Math.Abs(deltaRad) > 1e-6)
+                                {
+                                    var curPt = (existingInst.Location as LocationPoint)?.Point ?? loc;
+                                    var axis = Line.CreateBound(curPt, curPt + XYZ.BasisZ);
+                                    ElementTransformUtils.RotateElement(b.Doc, existingInst.Id, axis, deltaRad);
+                                }
                             }
                         }
                     }
@@ -808,12 +812,15 @@ namespace Bimmux.RevitDaemon
                             ElementTransformUtils.MoveElement(b.Doc, existingInst.Id, delta);
 
                         double targetRad = rotDeg * Math.PI / 180.0;
-                        double deltaRad = NormalizeAngleRad(targetRad - lp.Rotation);
-                        if (Math.Abs(deltaRad) > 1e-6)
+                        if (SyncEngine.TryExtractFamilyInstanceRotationRad(existingInst, lp, out double currentRad, out _))
                         {
-                            var curPt = (existingInst.Location as LocationPoint)?.Point ?? loc;
-                            var axis = Line.CreateBound(curPt, curPt + XYZ.BasisZ);
-                            ElementTransformUtils.RotateElement(b.Doc, existingInst.Id, axis, deltaRad);
+                            double deltaRad = NormalizeAngleRad(targetRad - currentRad);
+                            if (Math.Abs(deltaRad) > 1e-6)
+                            {
+                                var curPt = (existingInst.Location as LocationPoint)?.Point ?? loc;
+                                var axis = Line.CreateBound(curPt, curPt + XYZ.BasisZ);
+                                ElementTransformUtils.RotateElement(b.Doc, existingInst.Id, axis, deltaRad);
+                            }
                         }
                     }
 
