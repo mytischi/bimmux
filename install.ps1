@@ -361,15 +361,24 @@ try {
     if ((Test-Path $bcAppData) -and (Test-Path $bcSrcDir)) {
         $bcScripts = Join-Path $bcAppData 'pyaddins\scripts'
         New-Item -ItemType Directory -Force -Path $bcScripts | Out-Null
-        foreach ($pyAddin in @('Sync to Revit (bimmux).py', 'Pull from Revit (bimmux).py')) {
+        foreach ($pyAddin in @('Sync to Revit - bimmux.py', 'Pull from Revit - bimmux.py')) {
             $src = Join-Path $bcSrcDir $pyAddin
             if (Test-Path $src) {
                 Copy-Item -Force $src (Join-Path $bcScripts $pyAddin)
                 Write-Host "      BIMCraft PyAddin -> $bcScripts\$pyAddin"
             }
         }
-        $legacyBcAddin = Join-Path $bcScripts 'Sync to Revit (bimpipe).py'
-        if (Test-Path $legacyBcAddin) { Remove-Item -Force $legacyBcAddin -ErrorAction SilentlyContinue }
+        foreach ($legacyBcAddinName in @(
+            'Sync to Revit (bimmux).py',
+            'Pull from Revit (bimmux).py',
+            'Sync to Revit (bimpipe).py'
+        )) {
+            $legacyBcAddin = Join-Path $bcScripts $legacyBcAddinName
+            if (Test-Path $legacyBcAddin) {
+                Remove-Item -Force $legacyBcAddin -ErrorAction SilentlyContinue
+                Write-Host "      Removed legacy BIMCraft PyAddin -> $legacyBcAddin" -ForegroundColor DarkGray
+            }
+        }
     }
 
     # 6. Install optional Python CLI shims & optional venv for host adapters and extras

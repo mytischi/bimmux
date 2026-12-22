@@ -78,6 +78,29 @@ foreach ($req in @($cliExe, $bimcraftExe, $importExe, $cockpitExe, $cockpitDistI
     if (-not (Test-Path $req)) { throw "Required release artifact missing: $req" }
 }
 
+# Validate BIMCraft PyAddin script filenames against BIMCraft's pyaddins naming rule:
+# letters, digits, spaces, _ and -, max 64 chars, not starting with space or -, not ending with space.
+$bcPyAddinDir = Join-Path $Root 'adapters\bimcraft\pyaddin'
+$bcPyFiles = Get-ChildItem -Path $bcPyAddinDir -Filter '*.py' -File -ErrorAction Stop
+if ($bcPyFiles.Count -eq 0) {
+    throw "No BIMCraft PyAddin scripts found in $bcPyAddinDir"
+}
+foreach ($pyFile in $bcPyFiles) {
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension($pyFile.Name)
+    $valid = (-not [string]::IsNullOrEmpty($stem)) -and ($stem.Length -le 64) -and (-not $stem.StartsWith(' ')) -and (-not $stem.StartsWith('-')) -and (-not $stem.EndsWith(' '))
+    if ($valid) {
+        foreach ($ch in $stem.ToCharArray()) {
+            if (-not ([char]::IsLetterOrDigit($ch) -or $ch -eq ' ' -or $ch -eq '_' -or $ch -eq '-')) {
+                $valid = $false
+                break
+            }
+        }
+    }
+    if (-not $valid) {
+        throw "Invalid BIMCraft PyAddin script name '$($pyFile.Name)': stem must use only letters, digits, spaces, _ and -, max 64 chars, not starting with space/- or ending with space."
+    }
+}
+
 Write-Host "[5/5] Staging bimmux v$Version release bundle..." -ForegroundColor Yellow
 $stageName = "bimmux-v$Version-windows-x64"
 $stageRoot = Join-Path $OutDir $stageName

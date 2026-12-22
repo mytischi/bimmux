@@ -15,7 +15,9 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_V03_PATH = ROOT / "schema" / "scene-ir.v0.3.json"
-PYADDIN_PATH = ROOT / "adapters" / "bimcraft" / "pyaddin" / "Sync to Revit (bimmux).py"
+PYADDIN_DIR = ROOT / "adapters" / "bimcraft" / "pyaddin"
+PYADDIN_PATH = PYADDIN_DIR / "Sync to Revit - bimmux.py"
+PULL_PYADDIN_PATH = PYADDIN_DIR / "Pull from Revit - bimmux.py"
 EXAMPLE_MAP_PATH = ROOT / "adapters" / "bimcraft" / "family_map.example.yaml"
 
 
@@ -38,11 +40,31 @@ def _find_bimmux_bin() -> Path | None:
 
 def test_pyaddin_parses_and_family_map_valid_yaml():
     ast.parse(PYADDIN_PATH.read_text(encoding="utf-8"), filename=str(PYADDIN_PATH))
+    ast.parse(PULL_PYADDIN_PATH.read_text(encoding="utf-8"), filename=str(PULL_PYADDIN_PATH))
     cfg = yaml.safe_load(EXAMPLE_MAP_PATH.read_text(encoding="utf-8"))
     assert isinstance(cfg, dict)
     assert cfg.get("map_version") == "0.1"
     assert "Single Door" in (cfg.get("families") or {})
     assert "door" in (cfg.get("categories") or {})
+
+
+def test_bimcraft_pyaddin_script_names_match_bimcraft_rule():
+    """Confirm every bundled BIMCraft PyAddin script satisfies BIMCraft's store::check_name rule."""
+    scripts = sorted(PYADDIN_DIR.glob("*.py"))
+    names = {p.name for p in scripts}
+    assert "Sync to Revit - bimmux.py" in names
+    assert "Pull from Revit - bimmux.py" in names
+    assert "Sync to Revit (bimmux).py" not in names
+    assert "Pull from Revit (bimmux).py" not in names
+
+    for path in scripts:
+        stem = path.stem
+        assert 1 <= len(stem) <= 64, f"Script name too long or empty: {path.name}"
+        assert not stem.startswith((" ", "-")), f"Script name starts with space or '-': {path.name}"
+        assert not stem.endswith(" "), f"Script name ends with space: {path.name}"
+        assert all(c.isalnum() or c in (" ", "_", "-") for c in stem), (
+            f"Script name '{path.name}' contains characters forbidden by BIMCraft (allowed: letters, digits, space, _, -)"
+        )
 
 
 def test_schema_v03_is_valid_draft202012():

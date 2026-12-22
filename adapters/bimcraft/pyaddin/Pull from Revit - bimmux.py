@@ -1,5 +1,5 @@
 """Pull geometry and parameters from live Autodesk Revit into a BIMCraft .bimc project via bimmux."""
-__title__ = "Pull from Revit (bimmux)"
+__title__ = "Pull from Revit - bimmux"
 
 import json
 import os

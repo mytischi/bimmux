@@ -1,5 +1,5 @@
 """Sync the active BIMCraft project directly to Autodesk Revit (or preview/clash) via bimmux."""
-__title__ = "Sync to Revit (bimmux)"
+__title__ = "Sync to Revit - bimmux"
 
 import json
 import os

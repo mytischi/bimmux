@@ -3,6 +3,7 @@
     [switch]$SkipCli,
     [switch]$SkipCockpit,
     [switch]$SkipSketchUp,
+    [switch]$SkipBimCraft,
     [switch]$SkipPython,
     [switch]$SkipSkill,
     [string]$PythonExe = 'python'
@@ -87,6 +88,33 @@ if (-not $SkipSketchUp) {
                 Copy-Item -Force $srcLoader (Join-Path $plugins 'bimmux_bridge.rb')
                 Copy-Item -Force $srcMain   (Join-Path $dstSub 'main.rb')
                 Write-Host "      Installed bimmux_bridge.rb -> $plugins"
+            }
+        }
+    }
+}
+
+if (-not $SkipBimCraft) {
+    $bcAppData = Join-Path $env:APPDATA 'BIMCraft'
+    $bcSrcDir = Join-Path $Root 'adapters\bimcraft\pyaddin'
+    if ((Test-Path $bcAppData) -and (Test-Path $bcSrcDir)) {
+        $bcScripts = Join-Path $bcAppData 'pyaddins\scripts'
+        New-Item -ItemType Directory -Force -Path $bcScripts | Out-Null
+        foreach ($pyAddin in @('Sync to Revit - bimmux.py', 'Pull from Revit - bimmux.py')) {
+            $src = Join-Path $bcSrcDir $pyAddin
+            if (Test-Path $src) {
+                Copy-Item -Force $src (Join-Path $bcScripts $pyAddin)
+                Write-Host "      BIMCraft PyAddin -> $bcScripts\$pyAddin"
+            }
+        }
+        foreach ($legacyBcAddinName in @(
+            'Sync to Revit (bimmux).py',
+            'Pull from Revit (bimmux).py',
+            'Sync to Revit (bimpipe).py'
+        )) {
+            $legacyBcAddin = Join-Path $bcScripts $legacyBcAddinName
+            if (Test-Path $legacyBcAddin) {
+                Remove-Item -Force $legacyBcAddin -ErrorAction SilentlyContinue
+                Write-Host "      Removed legacy BIMCraft PyAddin -> $legacyBcAddin" -ForegroundColor DarkGray
             }
         }
     }

@@ -52,6 +52,23 @@ if (Test-Path $suRoot) {
     }
 }
 
+# 3b. Remove BIMCraft PyAddins (only exact bimmux scripts)
+$bcScripts = Join-Path $env:APPDATA 'BIMCraft\pyaddins\scripts'
+if (Test-Path $bcScripts) {
+    foreach ($pyAddin in @(
+        'Sync to Revit - bimmux.py',
+        'Pull from Revit - bimmux.py',
+        'Sync to Revit (bimmux).py',
+        'Pull from Revit (bimmux).py'
+    )) {
+        $p = Join-Path $bcScripts $pyAddin
+        if (Test-Path $p) {
+            Remove-Item -Force $p -ErrorAction SilentlyContinue
+            Write-Host "Removed $p"
+        }
+    }
+}
+
 # 4. Remove Agent Skill
 $skillDir = Join-Path $env:USERPROFILE '.agents\skills\bimmux'
 if (Test-Path $skillDir) { Remove-Item -Recurse -Force $skillDir -ErrorAction SilentlyContinue; Write-Host "Removed $skillDir" }
