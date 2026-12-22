@@ -269,10 +269,29 @@ fn sanitize_key_token(raw: &str) -> String {
         })
         .collect();
     let trimmed = out.trim_matches('_');
-    if trimmed.is_empty() {
-        "item".to_string()
+    if raw.is_ascii() {
+        if trimmed.is_empty() {
+            "item".to_string()
+        } else {
+            trimmed.chars().take(48).collect()
+        }
     } else {
-        trimmed.chars().take(48).collect()
+        let digest = Sha256::digest(raw.as_bytes());
+        let hash8 = format!(
+            "{:02x}{:02x}{:02x}{:02x}",
+            digest[0], digest[1], digest[2], digest[3]
+        );
+        if trimmed.is_empty() {
+            format!("item_{}", hash8)
+        } else {
+            let stem: String = trimmed.chars().take(39).collect();
+            let stem = stem.trim_end_matches('_');
+            if stem.is_empty() {
+                format!("item_{}", hash8)
+            } else {
+                format!("{}_{}", stem, hash8)
+            }
+        }
     }
 }
 
@@ -2536,7 +2555,7 @@ pub fn convert_bimc_project(
     // 5. Build decoupled `family_definitions[]` in post-order DAG (leaves -> parents),
     //    unifying `shared == true` nested families (`Family::unify_shared` semantics).
     let mut family_defs_out: Vec<Value> = Vec::new();
-    let mut emitted_fam_keys: HashSet<String> = HashSet::new();
+    let mut emitted_fam_keys: HashMap<String, String> = HashMap::new();
     let mut canonical_shared: BTreeMap<String, Value> = BTreeMap::new();
     if let Some(fams_obj) = root.get("families").and_then(Value::as_object) {
         let mut fam_names: Vec<&String> = fams_obj.keys().collect();
@@ -2576,7 +2595,7 @@ pub fn convert_bimc_project(
                 &mut family_defs_out,
                 &mut diagnostics_out,
                 0,
-            );
+            )?;
         }
     }
 
@@ -3168,21 +3187,40 @@ fn emit_family_definition_recursive(
     canonical_shared: &BTreeMap<String, Value>,
     face_hosted_families: &BTreeSet<String>,
     guid_to_name: &HashMap<String, String>,
-    emitted_keys: &mut HashSet<String>,
+    emitted_keys: &mut HashMap<String, String>,
     family_defs_out: &mut Vec<Value>,
     diagnostics_out: &mut Vec<Value>,
     depth: usize,
-) {
-    if depth > 5 || !emitted_keys.insert(def_key.to_string()) {
-        return;
+) -> Result<(), CliError> {
+    if depth > 5 {
+        return Ok(());
     }
+    if let Some(existing_name) = emitted_keys.get(def_key) {
+        if existing_name != fam_name {
+            return Err(CliError::validation(
+                "FAMILY_KEY_COLLISION",
+                format!(
+                    "Family key collision: '{}' and '{}' both map to '{}'.",
+                    existing_name, fam_name, def_key
+                ),
+                "Rename one of the colliding families so their sanitized keys are distinct.",
+                Some(json!({
+                    "key": def_key,
+                    "family_a": existing_name,
+                    "family_b": fam_name
+                })),
+            ));
+        }
+        return Ok(());
+    }
+    emitted_keys.insert(def_key.to_string(), fam_name.to_string());
 
     let bc_cat = fam_val
         .get("category")
         .and_then(Value::as_str)
         .unwrap_or("generic");
     if bc_cat.eq_ignore_ascii_case("title_block") || bc_cat.eq_ignore_ascii_case("annotation") {
-        return;
+        return Ok(());
     }
 
     // 1. Recursively emit nested child family definitions FIRST (post-order DAG: leaves -> parents)
@@ -3235,7 +3273,7 @@ fn emit_family_definition_recursive(
                 family_defs_out,
                 diagnostics_out,
                 depth + 1,
-            );
+            )?;
         }
     }
 
@@ -3594,6 +3632,7 @@ fn emit_family_definition_recursive(
         fd.insert("baked".to_string(), Value::Object(baked_map));
     }
     family_defs_out.push(Value::Object(fd));
+    Ok(())
 }
 
 fn attach_bimcraft_params(
@@ -6012,5 +6051,90 @@ mod tests {
             .expect("expected info for 2D dimension");
         assert_eq!(info_skip["level"], "info");
         assert_eq!(info_skip["metrics"]["skipped"], 1);
+    }
+
+    #[test]
+    fn arc103_cyrillic_families_get_distinct_stable_keys_and_collision_errors() {
+        // 1. Pure ASCII preserves exact legacy keys
+        assert_eq!(sanitize_key_token("Single Door"), "Single_Door");
+        assert_eq!(sanitize_key_token("Ext-300.v1"), "Ext-300.v1");
+
+        // 2. Cyrillic and mixed Cyrillic+ASCII names get distinct deterministic keys
+        let k_blok = sanitize_key_token("Блок");
+        let k_balka = sanitize_key_token("Балка");
+        assert_ne!(k_blok, k_balka, "Блок and Балка must not collide");
+        assert_ne!(k_blok, "item");
+        assert_eq!(k_blok, sanitize_key_token("Блок"), "hash must be deterministic");
+
+        let k_mix1 = sanitize_key_token("Окно 100");
+        let k_mix2 = sanitize_key_token("Двер 100");
+        assert_ne!(k_mix1, k_mix2, "Same-length Cyrillic prefixes with same ASCII suffix must not collide");
+
+        let box_form = json!([{
+            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+            "sketch": [
+                { "start": [0.0, 0.0], "end": [200.0, 0.0] },
+                { "start": [200.0, 0.0], "end": [200.0, 200.0] },
+                { "start": [200.0, 200.0], "end": [0.0, 200.0] },
+                { "start": [0.0, 200.0], "end": [0.0, 0.0] }
+            ],
+            "from": 0.0,
+            "to": 200.0
+        }]);
+        let project = json!({
+            "uid": 10301,
+            "library": {
+                "1": { "kind": "family", "name": "Блок", "guid": "f-1" },
+                "2": { "kind": "family-type", "name": "Блок: А", "guid": "ft-1" },
+                "3": { "kind": "family", "name": "Балка", "guid": "f-2" },
+                "4": { "kind": "family-type", "name": "Балка: А", "guid": "ft-2" }
+            },
+            "families": {
+                "Блок": { "category": "generic", "types": { "А": {} }, "forms": box_form },
+                "Балка": { "category": "generic", "types": { "А": {} }, "forms": box_form }
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "2": { "guid": "c-1", "category": "component", "family": "f-1", "type": "ft-1", "level": "lvl-1", "at": [0.0, 0.0] },
+                "3": { "guid": "c-2", "category": "component", "family": "f-2", "type": "ft-2", "level": "lvl-1", "at": [1000.0, 0.0] }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+        let fdefs = ir["family_definitions"].as_array().unwrap();
+        assert_eq!(fdefs.len(), 2, "Both Блок and Балка family definitions must be emitted");
+        assert_ne!(fdefs[0]["key"], fdefs[1]["key"]);
+
+        let comps: Vec<&Value> = ir["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "family_instance")
+            .collect();
+        assert_eq!(comps.len(), 2);
+        assert_ne!(comps[0]["family_ref"], comps[1]["family_ref"]);
+
+        // 3. Two distinct ASCII names collapsing to the same sanitized key must return an error
+        let colliding = json!({
+            "uid": 10302,
+            "library": {
+                "1": { "kind": "family", "name": "Door/A", "guid": "f-a" },
+                "2": { "kind": "family-type", "name": "Door/A: 1", "guid": "ft-a" },
+                "3": { "kind": "family", "name": "Door:A", "guid": "f-b" },
+                "4": { "kind": "family-type", "name": "Door:A: 1", "guid": "ft-b" }
+            },
+            "families": {
+                "Door/A": { "category": "generic", "types": { "1": {} }, "forms": box_form },
+                "Door:A": { "category": "generic", "types": { "1": {} }, "forms": box_form }
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "2": { "guid": "c-a", "category": "component", "family": "f-a", "type": "ft-a", "level": "lvl-1", "at": [0.0, 0.0] },
+                "3": { "guid": "c-b", "category": "component", "family": "f-b", "type": "ft-b", "level": "lvl-1", "at": [1000.0, 0.0] }
+            }
+        });
+        let err = convert_bimc_project(&colliding, None, None, "internal", None, false).unwrap_err();
+        assert_eq!(err.code, "FAMILY_KEY_COLLISION");
     }
 }
