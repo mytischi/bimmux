@@ -62,8 +62,8 @@ every stair and shaft before you draw the slab.
   If `bimmux` cannot carry something, report the defect instead of patching the target.
 - **Explicit `sync_key` for every element, levels and grids included.** In BIMCraft, set the `bimmux_sync_key` parameter.
   Without it the key comes from an internal id, which changes when the element is recreated.
-  BIMCraft levels and grids cannot carry parameters: after `bimcraft read`, give them stable keys in the IR,
-  for example `level/L1` and `grid/A`.
+  BIMCraft levels and grids cannot carry parameters: `bimcraft read` builds their keys from the name, so do not rename them
+  after the first transfer.
 - **Bind vertical extents to levels.** Use `top_level` + `top_offset`, so that walls and columns end at the underside of the slab.
   Do not rely on default heights.
 - **Let layers touch.** Structure, insulation, cladding, reveal and frame share faces. Every free edge of insulation needs
@@ -86,7 +86,8 @@ every stair and shaft before you draw the slab.
 ### Working in BIMCraft
 
 - Curtain walls are placed by a face line, not by the centre. Calculate the line from the face you need.
-- Draw ordinary walls by the centre line. A wall drawn along a face reaches Revit shifted: warning `BIMCRAFT_WALL_LOCATION_LINE`.
+- A plain hole in a wall is a window family without forms. It reaches Revit as an opening, not as a window.
+- Read the warning `BIMCRAFT_WALL_LOCATION_LINE`: the converter could not find the middle of that wall, so it may be shifted.
 - Turn wall joining off when the ends are already exact.
 - In family forms on the `xz` plane, `from` and `to` run along **-Y**.
 - Curtain wall doors have no leaf and arc on the BIMCraft plan. This is a drawing limit: check the symbol in the IR or in Revit.
@@ -104,7 +105,7 @@ A clean picture in the authoring tool says nothing about the IR.
 | Step | Compare | Typical loss |
 | --- | --- | --- |
 | Source files to authoring model | Overlay plan and section on the source | Wrong datum, outdated source |
-| Authoring model to IR | Number of elements, bounding boxes, heights, materials; read `diagnostics` | Skipped element types, profile replaced by a box, default height |
+| Authoring model to IR | `bimmux bimcraft read --verify` for number, boxes and volumes; materials by hand; read `diagnostics` | Skipped element types, profile replaced by a box, default height |
 | IR to viewer | `bimmux render` of the same IR | Openings or voids not cut |
 | IR to Revit | Bounding box, volume and material by `sync_key` | Shifted elements, empty families, merged materials |
 
