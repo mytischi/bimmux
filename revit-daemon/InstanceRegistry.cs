@@ -27,7 +27,7 @@ namespace Bimmux.RevitDaemon
                 if (!string.IsNullOrEmpty(clean)) return clean;
             }
             var ver = typeof(InstanceRegistry).Assembly.GetName().Version;
-            return ver != null ? $"{ver.Major}.{ver.Minor}.{ver.Build}" : "0.8.2";
+            return ver != null ? $"{ver.Major}.{ver.Minor}.{ver.Build}" : "0.8.3";
         }
 
 #if NET8_0_OR_GREATER
