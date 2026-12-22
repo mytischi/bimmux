@@ -841,7 +841,7 @@ fn element_bbox_m(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_lowercase();
-            let z1 = if let Some(&tz) = levels_z.get(&tk).filter(|_| el.get("height").is_none()) {
+            let z1 = if let Some(&tz) = levels_z.get(&tk) {
                 tz + el.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale
             } else {
                 let def_h = if units == "mm" {
@@ -895,7 +895,8 @@ fn element_bbox_m(
             {
                 tp
             } else if let Some(&tz) = levels_z.get(&tk) {
-                [p0[0], p0[1], tz]
+                let top_off = el.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
+                [p0[0], p0[1], tz + top_off]
             } else {
                 let def_h = if units == "mm" {
                     defs.column_default_height_mm
@@ -1471,7 +1472,8 @@ pub fn audit_scene(
                     {
                         tp
                     } else if let Some(&tz) = levels_z.get(&tk) {
-                        [p0[0], p0[1], tz]
+                        let top_off = el.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
+                        [p0[0], p0[1], tz + top_off]
                     } else {
                         let def_h = if units == "mm" {
                             defs.column_default_height_mm
@@ -2314,5 +2316,63 @@ mod tests {
         assert!(codes.contains(&"NON_DETERMINISTIC_KEY"));
         assert!(codes.contains(&"MISSING_LEVEL_DECLARATION"));
         assert!(codes.contains(&"UNHOSTED_INSERT"));
+    }
+
+    #[test]
+    fn arc111_column_top_offset_applies_to_audit_column_top_and_bbox() {
+        // Column from Level 1 (0) to Level 2 (4000) with top_offset=-600 -> top is 3400mm.
+        // Beam spanning between two such columns at Z=3400mm must be supported (no FLOATING_ELEMENT).
+        let mut ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                { "sync_key": "lvl/2", "kind": "level", "name": "Level 2", "elevation": 4000.0 },
+                {
+                    "sync_key": "col/a",
+                    "kind": "column",
+                    "level": "Level 1",
+                    "top_level": "Level 2",
+                    "top_offset": -600.0,
+                    "base_point": [0.0, 0.0, 0.0]
+                },
+                {
+                    "sync_key": "col/b",
+                    "kind": "column",
+                    "level": "Level 1",
+                    "top_level": "Level 2",
+                    "top_offset": -600.0,
+                    "base_point": [5000.0, 0.0, 0.0]
+                },
+                {
+                    "sync_key": "beam/1",
+                    "kind": "beam",
+                    "level": "Level 2",
+                    "curve": { "type": "line", "start": [0.0, 0.0, 3400.0], "end": [5000.0, 0.0, 3400.0] }
+                }
+            ]
+        });
+
+        let rep = audit_scene(&mut ir, None, "standard").unwrap();
+        let floating: Vec<&Value> = rep["defects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "FLOATING_ELEMENT")
+            .collect();
+        assert!(
+            floating.is_empty(),
+            "expected beam at Z=3400 to be supported by columns with top_offset=-600, got {:?}",
+            floating
+        );
+
+        // Also check element_bbox_m reflects column top_offset (-600mm -> Z_max = 3.4m)
+        let levels_z = levels_map_m(ir["elements"].as_array().unwrap(), 0.001);
+        let (_, mx) = element_bbox_m(&ir["elements"][2], &levels_z, 0.001, "mm").unwrap();
+        assert!(
+            (mx[2] - 3.4).abs() < 1e-4,
+            "expected column bbox max_z=3.4m, got {}",
+            mx[2]
+        );
     }
 }

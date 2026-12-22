@@ -482,6 +482,7 @@
             "top_point": { "$ref": "#/$defs/point3" },
             "level": { "type": "string" },
             "top_level": { "type": ["string", "null"] },
+            "top_offset": { "type": "number", "default": 0 },
             "height": { "type": "number", "exclusiveMinimum": 0 },
             "rotation_deg": { "type": "number", "default": 0 },
             "family_name": { "type": "string" },

@@ -2179,5 +2179,16 @@ mod tests {
 
         let (c_min, c_max) = z_bounds(&doc["elements"][5]);
         assert!((c_min - (-150.0)).abs() < 1e-3 && (c_max - 3550.0).abs() < 1e-3, "col_1 Z=[{c_min}, {c_max}]");
+
+        // Legacy IR column without top_offset defaults to top_offset=0 -> Z=[0, 3800]
+        let legacy_col = json!({
+            "sync_key": "col_legacy",
+            "kind": "column",
+            "level": "Level 1",
+            "top_level": "Level 2",
+            "base_point": [1000.0, 2000.0, 0.0]
+        });
+        let (cl_min, cl_max) = z_bounds(&legacy_col);
+        assert!((cl_min - 0.0).abs() < 1e-3 && (cl_max - 3800.0).abs() < 1e-3, "col_legacy Z=[{cl_min}, {cl_max}]");
     }
 }

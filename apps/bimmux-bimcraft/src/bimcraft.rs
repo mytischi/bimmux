@@ -1989,6 +1989,7 @@ pub fn convert_bimc_project(
                     if let Some(tl) = top_level_info {
                         obj.insert("top_level".to_string(), json!(tl.name));
                     }
+                    obj.insert("top_offset".to_string(), json!(top_offset));
                     obj.insert("height".to_string(), json!(height.max(100.0)));
                     obj.insert("base_offset".to_string(), json!(base_offset));
                     obj.insert("top_offset".to_string(), json!(top_offset));
@@ -2323,6 +2324,7 @@ pub fn convert_bimc_project(
                     if let Some(tl) = top_level_info {
                         obj.insert("top_level".to_string(), json!(tl.name));
                     }
+                    obj.insert("top_offset".to_string(), json!(top_offset));
                     obj.insert("height".to_string(), json!(height.max(100.0)));
                     obj.insert("rotation_deg".to_string(), json!(angle));
                     obj.insert("type_name".to_string(), json!(type_name));
@@ -4982,6 +4984,17 @@ pub fn convert_ir_to_bimc_project(
                 rec.insert("level".to_string(), json!(lvl_guid));
                 rec.insert("at".to_string(), json!([bp[0], bp[1]]));
                 rec.insert("base_offset".to_string(), json!(bp[2] - lvl_elev));
+                if let Some(tl) = el.get("top_level").and_then(Value::as_str) {
+                    if let Some((tlg, _)) = level_guid_by_name.get(tl) {
+                        rec.insert("top_level".to_string(), json!(tlg));
+                    }
+                }
+                let top_offset = el
+                    .get("top_offset")
+                    .and_then(Value::as_f64)
+                    .map(|v| v * unit_scale)
+                    .unwrap_or(0.0);
+                rec.insert("top_offset".to_string(), json!(top_offset));
                 rec.insert(
                     "height".to_string(),
                     json!(el.get("height").and_then(Value::as_f64).unwrap_or(3000.0) * unit_scale),
@@ -6387,5 +6400,100 @@ mod tests {
 
         let c_exp = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "6").unwrap();
         assert!((c_exp["height"].as_f64().unwrap() - 4200.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn arc111_column_top_offset_roundtrips_bimc_ir_bimc_and_defaults_old_ir_to_zero() {
+        let project = json!({
+            "uid": 11101,
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "2": { "guid": "lvl-2", "category": "level", "name": "Level 2", "elevation": 3800.0 },
+                "3": {
+                    "guid": "col-1",
+                    "category": "structuralcolumn",
+                    "level": "lvl-1",
+                    "top_level": "lvl-2",
+                    "at": [1500.0, 2500.0],
+                    "height": 3000.0,
+                    "base_offset": -150.0,
+                    "top_offset": -250.0
+                }
+            }
+        });
+
+        // 1. BIMCraft -> IR preserves top_offset
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+        let col = ir["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "column")
+            .unwrap();
+        assert_eq!(col["top_level"].as_str(), Some("Level 2"));
+        assert!(
+            (col.get("top_offset").and_then(Value::as_f64).unwrap_or(f64::NAN) - (-250.0)).abs() < 1e-3,
+            "expected column top_offset=-250 in IR, got {:?}",
+            col.get("top_offset")
+        );
+
+        // 2. IR -> BIMCraft preserves top_level and top_offset
+        let (bimc_out, _, _) = convert_ir_to_bimc_project(&ir, None, Some("roundtrip")).unwrap();
+        let bimc_col = bimc_out["elements"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|e| e["category"] == "structuralcolumn" || e["category"] == "column")
+            .unwrap();
+        assert!(
+            bimc_col.get("top_level").and_then(Value::as_str).is_some(),
+            "expected top_level GUID in written BIMCraft column: {:?}",
+            bimc_col
+        );
+        assert!(
+            (bimc_col.get("top_offset").and_then(Value::as_f64).unwrap_or(f64::NAN) - (-250.0)).abs() < 1e-3,
+            "expected top_offset=-250 in written BIMCraft column: {:?}",
+            bimc_col
+        );
+
+        // 3. Re-reading written BIMCraft preserves top_level, top_offset, and height
+        let mut ir2 = convert_bimc_project(&bimc_out, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir2).unwrap();
+        let col2 = ir2["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "column")
+            .unwrap();
+        assert_eq!(col2["top_level"].as_str(), Some("Level 2"));
+        assert!((col2["top_offset"].as_f64().unwrap() - (-250.0)).abs() < 1e-3);
+        assert!((col2["height"].as_f64().unwrap() - 3700.0).abs() < 1e-3);
+
+        // 4. Legacy IR without top_offset defaults cleanly to 0
+        let legacy_ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                { "sync_key": "lvl/2", "kind": "level", "name": "Level 2", "elevation": 3800.0 },
+                {
+                    "sync_key": "col/legacy",
+                    "kind": "column",
+                    "level": "Level 1",
+                    "top_level": "Level 2",
+                    "base_point": [0.0, 0.0, 0.0],
+                    "structural": true
+                }
+            ]
+        });
+        let (legacy_bimc, _, _) = convert_ir_to_bimc_project(&legacy_ir, None, None).unwrap();
+        let legacy_col = legacy_bimc["elements"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|e| e["category"] == "structuralcolumn" || e["category"] == "column")
+            .unwrap();
+        assert!((legacy_col.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0)).abs() < 1e-6);
     }
 }

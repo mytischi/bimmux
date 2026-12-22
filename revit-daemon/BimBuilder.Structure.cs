@@ -19,6 +19,7 @@ namespace Bimmux.RevitDaemon
             var level = ResolveLevel(b, JsonCodec.GetString(el, "level"), syncKey);
             var topLevelName = JsonCodec.GetString(el, "top_level");
             Level topLevel = !string.IsNullOrEmpty(topLevelName) ? ResolveLevel(b, topLevelName, syncKey) : null;
+            double topOffsetFt = b.Ctx.ToFeet(GetDouble(el, "top_offset", 0.0));
             bool structural = JsonCodec.GetBool(el, "structural", true);
             var basePt = b.Ctx.ToRevitXyz(GeometryConverter.GetList(el, "base_point"));
             double rotDeg = GetDouble(el, "rotation_deg", 0.0);
@@ -110,7 +111,7 @@ namespace Bimmux.RevitDaemon
                 if (col.GetTypeId() != symbol.Id)
                     col.ChangeTypeId(symbol.Id);
 
-                ApplyVerticalColumnLevels(b.Doc, col, level, topLevel, heightFt);
+                ApplyVerticalColumnLevels(b.Doc, col, level, topLevel, topOffsetFt, heightFt);
 
                 var curPt = (col.Location as LocationPoint)?.Point ?? lp.Point;
                 var deltaXy = new XYZ(basePt.X - curPt.X, basePt.Y - curPt.Y, 0.0);
@@ -146,7 +147,7 @@ namespace Bimmux.RevitDaemon
                     level,
                     structural ? StructuralType.Column : StructuralType.NonStructural);
 
-                ApplyVerticalColumnLevels(b.Doc, col, level, topLevel, heightFt);
+                ApplyVerticalColumnLevels(b.Doc, col, level, topLevel, topOffsetFt, heightFt);
 
                 if (Math.Abs(rotDeg) > 1e-6)
                 {
@@ -160,7 +161,25 @@ namespace Bimmux.RevitDaemon
             return new BimApplyItemResult { Element = col, Action = action };
         }
 
-        private static void ApplyVerticalColumnLevels(Document doc, FamilyInstance col, Level baseLevel, Level topLevel, double? heightFt)
+        /// <summary>
+        /// Pure-managed target calculation for vertical column top constraints (unit-tested without RevitAPI).
+        /// When a top level is bound, top_offset is applied directly relative to that top level.
+        /// Otherwise top offset is derived from baseOffsetFt + heightFt relative to the base level.
+        /// </summary>
+        internal static (bool HasTopTarget, double TargetTopOffsetFt) ComputeVerticalColumnTopTarget(
+            bool hasTopLevel,
+            double baseOffsetFt,
+            double topOffsetFt,
+            double? heightFt)
+        {
+            bool hasTopTarget = hasTopLevel || (heightFt.HasValue && heightFt.Value > 0.0);
+            double targetTopOff = hasTopLevel
+                ? topOffsetFt
+                : (baseOffsetFt + (heightFt ?? 0.0));
+            return (hasTopTarget, targetTopOff);
+        }
+
+        private static void ApplyVerticalColumnLevels(Document doc, FamilyInstance col, Level baseLevel, Level topLevel, double topOffsetFt, double? heightFt)
         {
             var baseLvlParam = col.get_Parameter(BuiltInParameter.FAMILY_BASE_LEVEL_PARAM);
             var baseOffParam = col.get_Parameter(BuiltInParameter.FAMILY_BASE_LEVEL_OFFSET_PARAM);
@@ -169,9 +188,8 @@ namespace Bimmux.RevitDaemon
 
             double baseOffFt = baseOffParam?.AsDouble() ?? 0.0;
 
-            bool hasTopTarget = topLevel != null || (heightFt.HasValue && heightFt.Value > 0.0);
+            var (hasTopTarget, targetTopOff) = ComputeVerticalColumnTopTarget(topLevel != null, baseOffFt, topOffsetFt, heightFt);
             Level targetTopLvl = topLevel ?? baseLevel;
-            double targetTopOff = topLevel != null ? 0.0 : (baseOffFt + (heightFt ?? 0.0));
 
             double curTopZ = double.MaxValue;
             if (topLvlParam != null)

@@ -670,5 +670,49 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(0.0, r4, 6);
             Assert.Equal("unavailable", s4);
         }
+
+        [Fact]
+        public void Arc111_ColumnTopOffset_ApplyAndPullHelpers()
+        {
+            // 1. Apply: top_level bound with negative top_offset (-250 mm in feet) -> targetTopOff = topOffsetFt (NOT 0!)
+            double neg250Ft = -250.0 / 304.8;
+            var (hasTop1, off1) = BimBuilder.ComputeVerticalColumnTopTarget(
+                hasTopLevel: true,
+                baseOffsetFt: -150.0 / 304.8,
+                topOffsetFt: neg250Ft,
+                heightFt: 3000.0 / 304.8);
+            Assert.True(hasTop1);
+            Assert.Equal(neg250Ft, off1, 6);
+
+            // 2. Apply: legacy IR with top_level bound and omitted top_offset (0.0) -> targetTopOff = 0.0
+            var (hasTop2, off2) = BimBuilder.ComputeVerticalColumnTopTarget(
+                hasTopLevel: true,
+                baseOffsetFt: 0.0,
+                topOffsetFt: 0.0,
+                heightFt: 3000.0 / 304.8);
+            Assert.True(hasTop2);
+            Assert.Equal(0.0, off2, 6);
+
+            // 3. Apply: unconnected column (no top_level) -> uses baseOffsetFt + heightFt
+            var (hasTop3, off3) = BimBuilder.ComputeVerticalColumnTopTarget(
+                hasTopLevel: false,
+                baseOffsetFt: -0.5,
+                topOffsetFt: -1.0,
+                heightFt: 12.0);
+            Assert.True(hasTop3);
+            Assert.Equal(11.5, off3, 6);
+
+            // 4. Pull: top_level + top_offset emitted together
+            var pulled = new Dictionary<string, object>(StringComparer.Ordinal);
+            SyncEngine.ApplyPulledColumnTopFields(pulled, "Level 2", -250.0);
+            Assert.Equal("Level 2", pulled["top_level"]);
+            Assert.Equal(-250.0, Assert.IsType<double>(pulled["top_offset"]), 6);
+
+            // 5. Pull: no top_level and zero offset -> neither field emitted
+            var pulledNone = new Dictionary<string, object>(StringComparer.Ordinal);
+            SyncEngine.ApplyPulledColumnTopFields(pulledNone, null, 0.0);
+            Assert.False(pulledNone.ContainsKey("top_level"));
+            Assert.False(pulledNone.ContainsKey("top_offset"));
+        }
     }
 }

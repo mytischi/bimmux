@@ -1197,6 +1197,8 @@ namespace Bimmux.RevitDaemon
                     var lvl = targetDoc.GetElement(fi.LevelId) as Level;
                     var topLvlId = fi.get_Parameter(BuiltInParameter.FAMILY_TOP_LEVEL_PARAM)?.AsElementId();
                     var topLvl = (topLvlId != null && topLvlId != ElementId.InvalidElementId) ? targetDoc.GetElement(topLvlId) as Level : null;
+                    var topOffParam = fi.get_Parameter(BuiltInParameter.FAMILY_TOP_LEVEL_OFFSET_PARAM);
+                    double? topOffsetDoc = topOffParam != null ? (double?)ctx.FromFeet(topOffParam.AsDouble()) : null;
                     bool isStructuralCol = fi.Category?.Id.Value == (long)BuiltInCategory.OST_StructuralColumns;
 
                     if (fi.Location is LocationPoint lp)
@@ -1215,8 +1217,7 @@ namespace Bimmux.RevitDaemon
                                 fields["rotation_deg"] = NormalizePullRotationDeg(colRotRad, ctx, linkXf);
                             else
                                 RecordPullRotationWarning(outDiagnostics, fi, "column");
-                            if (topLvl != null)
-                                fields["top_level"] = topLvl.Name;
+                            ApplyPulledColumnTopFields(fields, topLvl?.Name, topOffsetDoc);
                             outElements.Add(Wrap(fi, "column", track, fields));
                         }
                         catch (Exception ex)
@@ -1237,8 +1238,7 @@ namespace Bimmux.RevitDaemon
                             ["family_name"] = fi.Symbol?.FamilyName ?? string.Empty,
                             ["type_name"] = fi.Symbol?.Name ?? string.Empty
                         };
-                        if (topLvl != null)
-                            fields["top_level"] = topLvl.Name;
+                        ApplyPulledColumnTopFields(fields, topLvl?.Name, topOffsetDoc);
                         outElements.Add(Wrap(fi, "column", track, fields));
                     }
                 }
@@ -2691,6 +2691,25 @@ namespace Bimmux.RevitDaemon
             }
 
             return result;
+        }
+
+        internal static void ApplyPulledColumnTopFields(
+            Dictionary<string, object> fields,
+            string topLevelName,
+            double? topOffsetDocUnits)
+        {
+            if (fields == null)
+                return;
+            if (!string.IsNullOrEmpty(topLevelName))
+            {
+                fields["top_level"] = topLevelName;
+                if (topOffsetDocUnits.HasValue)
+                    fields["top_offset"] = topOffsetDocUnits.Value;
+            }
+            else if (topOffsetDocUnits.HasValue && Math.Abs(topOffsetDocUnits.Value) > 1e-6)
+            {
+                fields["top_offset"] = topOffsetDocUnits.Value;
+            }
         }
     }
 }
