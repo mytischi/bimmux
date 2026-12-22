@@ -640,8 +640,9 @@ fn extract_sketch_polygon_loops(
     sketch: &[Value],
     vars: &HashMap<String, f64>,
 ) -> ExtractedSketchLoops {
+    type OpenSketchSeg = ([f64; 2], [f64; 2], [String; 2], [String; 2]);
     let mut closed_loops: Vec<PolygonLoop2d> = Vec::new();
-    let mut open_segs: Vec<([f64; 2], [f64; 2], [String; 2], [String; 2])> = Vec::new();
+    let mut open_segs: Vec<OpenSketchSeg> = Vec::new();
     let mut used_arc_or_circle = false;
     let mut open_or_invalid = false;
 
@@ -858,7 +859,7 @@ fn extract_sketch_polygon_loops(
     let mut solids: Vec<PolygonSolid2d> = Vec::new();
 
     for (i, lp) in closed_loops.iter().enumerate() {
-        if depths[i] % 2 == 0 {
+        if depths[i].is_multiple_of(2) {
             let mut pts = lp.pts.clone();
             let mut exprs = lp.exprs.clone();
             if signed_area_xy(&pts) < 0.0 {
