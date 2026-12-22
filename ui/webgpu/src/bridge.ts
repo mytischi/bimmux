@@ -131,6 +131,7 @@ interface BpvEntityMeta {
 interface ParsedBpv1 {
   yUp: boolean;
   originRebased: boolean;
+  outwardOriented: boolean;
   originM: [number, number, number];
   bboxMinM: [number, number, number];
   bboxMaxM: [number, number, number];
@@ -164,10 +165,10 @@ const CLAY_GLASS_MATERIAL = { metallic: 0, roughness: 0.55 };
 /** The renderer shades anything translucent as glass; insulation must not mirror the sky. */
 const INSULATION_MATERIAL = { metallic: 0, roughness: 1 };
 
-function inferMaterialFinish(ent: BpvEntityMeta, opacity: number): { metallic: number; roughness: number } {
+function inferMaterialFinish(ent: BpvEntityMeta, opacity: number, isMixed = false): { metallic: number; roughness: number } {
   const kind = (ent.kind || '').toLowerCase();
   const hay = `${ent.material || ''} ${ent.type_name || ''} ${ent.family_name || ''} ${ent.name || ''}`.toLowerCase();
-  if (opacity < 0.72 || /glass|glaz|стекл|витраж/.test(hay)) {
+  if (opacity < 0.72 || (!isMixed && /glass|glaz|стекл|витраж/.test(hay))) {
     return { roughness: 0.12, metallic: 0.12 };
   }
   if (kind === 'wall' || kind === 'floor' || kind === 'roof' || kind === 'ceiling' || kind === 'toposolid') {
@@ -228,6 +229,15 @@ export function parseBpv1ToMeshData(buffer: ArrayBuffer): ParsedBpv1 {
     entById.set(e.express_id, e);
   }
 
+  const mixedGlassIds = new Set<number>();
+  for (let i = 0; i < meshCount; i++) {
+    const o = descOffset + i * 44;
+    const roleFlags = dv.getUint32(o + 36, true);
+    if (roleFlags !== ROLE_INSULATION && dv.getFloat32(o + 32, true) < 0.72) {
+      mixedGlassIds.add(dv.getUint32(o, true));
+    }
+  }
+
   const meshes: MeshData[] = new Array(meshCount);
   const sleeves = new Uint8Array(meshCount);
   const roles = new Uint8Array(meshCount);
@@ -255,13 +265,18 @@ export function parseBpv1ToMeshData(buffer: ArrayBuffer): ParsedBpv1 {
       normals: normalsAll.subarray(vOff * 3, (vOff + vCnt) * 3),
       indices: indicesAll.subarray(iOff, iOff + iCnt),
       color,
-      material: sleeves[i] ? INSULATION_MATERIAL : ent ? inferMaterialFinish(ent, color[3]) : undefined,
+      material: sleeves[i]
+        ? INSULATION_MATERIAL
+        : ent
+          ? inferMaterialFinish(ent, color[3], mixedGlassIds.has(expressId))
+          : undefined,
     };
   }
 
   return {
     yUp: (flags & 4) !== 0,
     originRebased: (flags & 2) !== 0,
+    outwardOriented: (flags & 8) !== 0,
     originM,
     bboxMinM,
     bboxMaxM,
@@ -909,8 +924,9 @@ export class BimmuxWebGPUViewer {
             positions[j + 2] = m.positions[j + 2] + dOz;
           }
         }
-        // The renderer draws both sides but lights by vertex normal, so an inside-out solid comes out dark
-        if (this.hooks.orientMeshOutward) {
+        // The renderer draws both sides but lights by vertex normal, so an inside-out solid comes out dark.
+        // Skip the JS re-orientation pass when Rust BPV1 already oriented closed shells in parallel.
+        if (!parsed.outwardOriented && this.hooks.orientMeshOutward) {
           this.hooks.orientMeshOutward(positions, m.indices, m.normals);
         }
         allMeshes[cursor] = {

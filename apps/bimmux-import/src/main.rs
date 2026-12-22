@@ -133,6 +133,7 @@ impl CommonArgs {
             blobs_dir: self.blobs_dir.clone(),
             inline_mesh_faces: self.inline_mesh_faces,
             write_blobs,
+            prebuilt_meshes_only: !write_blobs,
         }
     }
 }

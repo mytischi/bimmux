@@ -9,6 +9,7 @@ use crate::bpv1::{
     orient_closed_shells_outward, prefix_sync_key, transform_point_mm, transform_raw_mesh_mm,
     ROLE_INSULATION, ROLE_SOLID,
 };
+use crate::prebuilt::PrebuiltMeshMap;
 use crate::primitives::{
     axis_box, extract_curve_loop_xy, extruded_polygon_prism_with_holes, parse_curve_endpoints,
     parse_pt3, positive_f64, resolve_beam_dims_mm, resolve_column_dims_mm,
@@ -425,6 +426,42 @@ fn compute_bbox_from_parts_and_lines(
     any.then_some(([r4(mn[0]), r4(mn[1]), r4(mn[2])], [r4(mx[0]), r4(mx[1]), r4(mx[2])]))
 }
 
+fn transform_bbox_m(
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+    offset_mm: [f64; 3],
+    rotation_deg: f64,
+) -> ([f64; 3], [f64; 3]) {
+    if !has_rigid_transform(offset_mm, rotation_deg) {
+        return (
+            [r4(bmin[0]), r4(bmin[1]), r4(bmin[2])],
+            [r4(bmax[0]), r4(bmax[1]), r4(bmax[2])],
+        );
+    }
+    let mut mn = [f64::INFINITY; 3];
+    let mut mx = [f64::NEG_INFINITY; 3];
+    for ix in [bmin[0], bmax[0]] {
+        for iy in [bmin[1], bmax[1]] {
+            for iz in [bmin[2], bmax[2]] {
+                let p = transform_point_mm(
+                    [ix * 1000.0, iy * 1000.0, iz * 1000.0],
+                    offset_mm,
+                    rotation_deg,
+                );
+                for k in 0..3 {
+                    let vm = p[k] * 0.001;
+                    mn[k] = mn[k].min(vm);
+                    mx[k] = mx[k].max(vm);
+                }
+            }
+        }
+    }
+    (
+        [r4(mn[0]), r4(mn[1]), r4(mn[2])],
+        [r4(mx[0]), r4(mx[1]), r4(mx[2])],
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_scene_element(
     idx: usize,
@@ -434,6 +471,7 @@ fn compile_scene_element(
     level_min_z_m: f64,
     hosted_openings: &HashMap<String, Vec<Vec<[f64; 2]>>>,
     v03_ctx: &IrV03Context,
+    prebuilt: Option<&PrebuiltMeshMap>,
     diff_status: &str,
     opts: &SceneOptions,
 ) -> (Value, bool) {
@@ -480,6 +518,7 @@ fn compile_scene_element(
     }
 
     let mut parts: Vec<(RawMesh, u32, [f32; 4])> = Vec::new();
+    let mut prebuilt_bbox_m: Option<([f64; 3], [f64; 3])> = None;
     let mut lines_m: Vec<Value> = Vec::new();
     let mut dimensions = Map::new();
     let mut symbols_2d_world: Vec<Value> = Vec::new();
@@ -601,7 +640,7 @@ fn compile_scene_element(
             }
             if parts.is_empty() {
                 if let Some(built) =
-                    build_element_meshes(idx, el, scale, level_z, hosted_openings, v03_ctx)
+                    build_element_meshes(idx, el, scale, level_z, hosted_openings, v03_ctx, prebuilt)
                 {
                     color_rgb = built.color_rgb;
                     opacity = built.opacity;
@@ -609,9 +648,28 @@ fn compile_scene_element(
                 }
             }
         }
+        "direct_shape" | "component_family" if !include_meshes => {
+            if let Some(pg) = prebuilt.and_then(|map| map.get(&sync_key)) {
+                prebuilt_bbox_m = Some(transform_bbox_m(
+                    pg.summary.bbox_min_m,
+                    pg.summary.bbox_max_m,
+                    opts.offset_mm,
+                    opts.rotation_deg,
+                ));
+            } else if let Some(built) =
+                build_element_meshes(idx, el, scale, level_z, hosted_openings, v03_ctx, prebuilt)
+            {
+                color_rgb = built.color_rgb;
+                opacity = built.opacity;
+                parts = built.parts;
+                if !built.material.is_empty() {
+                    material_name = built.material;
+                }
+            }
+        }
         _ => {
             if let Some(built) =
-                build_element_meshes(idx, el, scale, level_z, hosted_openings, v03_ctx)
+                build_element_meshes(idx, el, scale, level_z, hosted_openings, v03_ctx, prebuilt)
             {
                 color_rgb = built.color_rgb;
                 opacity = built.opacity;
@@ -732,8 +790,9 @@ fn compile_scene_element(
 
     let (ann_status, ann_color, norm_anns) = extract_annotations_meta(el);
 
-    let (bbox_dict, center, has_geom) =
-        if let Some((bmin, bmax)) = compute_bbox_from_parts_and_lines(&parts, &lines_m) {
+    let (bbox_dict, center, has_geom) = if let Some((bmin, bmax)) = prebuilt_bbox_m
+        .or_else(|| compute_bbox_from_parts_and_lines(&parts, &lines_m))
+    {
             let c = [
                 r4((bmin[0] + bmax[0]) * 0.5),
                 r4((bmin[1] + bmax[1]) * 0.5),
@@ -1245,6 +1304,18 @@ pub fn ir_to_viewer_scene(
     clash_report: Option<&Value>,
     opts: &SceneOptions,
 ) -> Value {
+    ir_to_viewer_scene_with_prebuilt(ir_doc, compare_doc, clash_report, None, opts)
+}
+
+/// Compile a Scene/BIM IR document into a `ViewerScenePayload` JSON, using typed `prebuilt`
+/// meshes and precomputed AABBs when available (O(1) per element when `include_meshes == false`).
+pub fn ir_to_viewer_scene_with_prebuilt(
+    ir_doc: &Value,
+    compare_doc: Option<&Value>,
+    clash_report: Option<&Value>,
+    prebuilt: Option<&PrebuiltMeshMap>,
+    opts: &SceneOptions,
+) -> Value {
     let units = ir_doc
         .get("units")
         .and_then(Value::as_str)
@@ -1318,6 +1389,7 @@ pub fn ir_to_viewer_scene(
                 level_min_z_m,
                 &hosted_openings,
                 &v03_ctx,
+                prebuilt,
                 st,
                 opts,
             );
@@ -1339,6 +1411,7 @@ pub fn ir_to_viewer_scene(
                     level_min_z_m,
                     &prev_openings,
                     &prev_v03,
+                    None,
                     "removed",
                     opts,
                 );

@@ -212,6 +212,8 @@ fn make_source_runtime(spec: &ResolvedSourceSpec) -> ProjectSourceRuntime {
             has_bpv1: false,
         },
         ir_doc: None,
+        prebuilt_meshes: None,
+        basepoint: None,
         metrics_facts: None,
         bpv1_bytes: None,
         bpv1_origin_m: None,
@@ -1442,13 +1444,16 @@ async fn refresh_project_with_target(
             .and_then(|r| r);
 
         match res {
-            Ok((ir_doc, skipped)) => {
+            Ok(ingested) => {
+                let ir_doc = ingested.ir_doc;
                 let el_count = ir_doc
                     .get("elements")
                     .and_then(Value::as_array)
                     .map(|a| a.len())
                     .unwrap_or(0);
-                let g_etag = bimmux_ir::ir::compute_document_geom_etag(&ir_doc);
+                let g_etag = ingested
+                    .fast_geom_etag
+                    .unwrap_or_else(|| bimmux_ir::ir::compute_document_geom_etag(&ir_doc));
                 let m_etag =
                     sha256_hex(&serde_json::to_vec(&ir_doc).unwrap_or_default())[..16].to_string();
 
@@ -1456,8 +1461,10 @@ async fn refresh_project_with_target(
                 if let Some(rt) = map.get_mut(project_id) {
                     if let Some(src) = rt.sources.iter_mut().find(|s| s.summary.id == sid) {
                         src.ir_doc = Some(Arc::new(ir_doc));
+                        src.prebuilt_meshes = ingested.prebuilt_meshes.map(Arc::new);
+                        src.basepoint = ingested.basepoint;
                         src.metrics_facts = None;
-                        src.skipped_without_geometry = skipped;
+                        src.skipped_without_geometry = ingested.skipped;
                         src.summary.revision += 1;
                         src.summary.elements_count = el_count;
                         src.summary.geom_etag = g_etag;
@@ -1545,8 +1552,8 @@ async fn refresh_project_with_target(
                 .await
                 .map_err(|e| e.to_string())?;
                 match loaded {
-                    Ok((doc, _)) => {
-                        let doc_arc = Arc::new(doc);
+                    Ok(ingested) => {
+                        let doc_arc = Arc::new(ingested.ir_doc);
                         if let Some(rt) = state.projects.write().await.get_mut(project_id) {
                             rt.baseline_ir_doc = Some(doc_arc.clone());
                         }
@@ -1720,6 +1727,7 @@ async fn refresh_project_with_target(
 
             if need_scene {
                 let ir_c = ir.clone();
+                let pb_c = src.prebuilt_meshes.clone();
                 let cmp_c = if !is_multi { compare_ir.clone() } else { None };
                 let opts = bimmux_geom::scene::SceneOptions {
                     include_meshes: false,
@@ -1732,10 +1740,11 @@ async fn refresh_project_with_target(
                     ..Default::default()
                 };
                 let sc = tokio::task::spawn_blocking(move || {
-                    Ok::<Value, String>(bimmux_geom::scene::ir_to_viewer_scene(
+                    Ok::<Value, String>(bimmux_geom::scene::ir_to_viewer_scene_with_prebuilt(
                         &ir_c,
                         cmp_c.as_deref(),
                         None,
+                        pb_c.as_deref(),
                         &opts,
                     ))
                 })
@@ -1802,6 +1811,7 @@ async fn refresh_project_with_target(
 
             if need_bpv {
                 let ir_c = ir.clone();
+                let pb_c = src.prebuilt_meshes.clone();
                 let pack_opts = bimmux_geom::bpv1::PackOptions {
                     y_up: true,
                     origin_override_m: Some(project_origin_m),
@@ -1814,9 +1824,13 @@ async fn refresh_project_with_target(
                     ..Default::default()
                 };
                 let bpv_res = tokio::task::spawn_blocking(move || {
-                    bimmux_geom::bpv1::pack_ir_to_bpv1(&ir_c, &pack_opts)
-                        .map(|(b, _)| b)
-                        .map_err(|e| e.to_string())
+                    bimmux_geom::bpv1::pack_ir_to_bpv1_with_prebuilt(
+                        &ir_c,
+                        pb_c.as_deref(),
+                        &pack_opts,
+                    )
+                    .map(|(b, _)| b)
+                    .map_err(|e| e.to_string())
                 })
                 .await
                 .map_err(|e| e.to_string())
@@ -1830,6 +1844,7 @@ async fn refresh_project_with_target(
                     Err(_) => {
                         // Fallback to inline meshes in scene JSON if BPV1 compilation fails
                         let ir_fb = ir.clone();
+                        let pb_fb = src.prebuilt_meshes.clone();
                         let cmp_fb = if !is_multi { compare_ir.clone() } else { None };
                         let sc_opts = bimmux_geom::scene::SceneOptions {
                             include_meshes: true,
@@ -1842,10 +1857,11 @@ async fn refresh_project_with_target(
                             ..Default::default()
                         };
                         let fb_scene = tokio::task::spawn_blocking(move || {
-                            bimmux_geom::scene::ir_to_viewer_scene(
+                            bimmux_geom::scene::ir_to_viewer_scene_with_prebuilt(
                                 &ir_fb,
                                 cmp_fb.as_deref(),
                                 None,
+                                pb_fb.as_deref(),
                                 &sc_opts,
                             )
                         })
@@ -1975,6 +1991,7 @@ pub async fn run_project_clash(
         id: String,
         label: String,
         ir_doc: Arc<Value>,
+        prebuilt_meshes: Option<Arc<bimmux_geom::PrebuiltMeshMap>>,
         offset_mm: [f64; 3],
         rotation_deg: f64,
     }
@@ -1991,6 +2008,7 @@ pub async fn run_project_clash(
                     id: s.summary.id.clone(),
                     label: s.summary.label.clone(),
                     ir_doc: ir.clone(),
+                    prebuilt_meshes: s.prebuilt_meshes.clone(),
                     offset_mm: s.summary.offset_mm,
                     rotation_deg: s.summary.rotation_deg,
                 })
@@ -2039,7 +2057,12 @@ pub async fn run_project_clash(
                     }
                 }
             }
-            let mut bodies = bimmux_clash::bodies_from_ir(&src.ir_doc, &src.id);
+            let mut bodies = bimmux_clash::bodies_from_ir_with_prebuilt(
+                &src.ir_doc,
+                &src.id,
+                None,
+                src.prebuilt_meshes.as_deref(),
+            );
             if has_rigid_transform(src.offset_mm, src.rotation_deg) {
                 bimmux_clash::transform_clash_bodies(&mut bodies, src.offset_mm, src.rotation_deg);
             }
@@ -2645,6 +2668,7 @@ struct MetricsSourceInput {
     geom_etag: String,
     meta_etag: String,
     ir_doc: Arc<Value>,
+    prebuilt_meshes: Option<Arc<bimmux_geom::PrebuiltMeshMap>>,
     cached_facts: Option<CachedSourceFacts>,
 }
 
@@ -2669,6 +2693,7 @@ fn collect_metrics_inputs(sources: &[ProjectSourceRuntime]) -> Vec<MetricsSource
                 geom_etag: s.summary.geom_etag.clone(),
                 meta_etag: s.summary.meta_etag.clone(),
                 ir_doc: ir.clone(),
+                prebuilt_meshes: s.prebuilt_meshes.clone(),
                 cached_facts: s.metrics_facts.clone(),
             })
         })
@@ -2801,13 +2826,14 @@ fn compute_scoped_metrics_in_process(
             }
         }
         let prefix = is_multi.then(|| format!("{}::", src.id));
-        let facts = Arc::new(bimmux_workspace::metrics::build_source_facts(
+        let facts = Arc::new(bimmux_workspace::metrics::build_source_facts_with_prebuilt(
             &src.ir_doc,
             &classify_rules,
             effective_story_h,
             None,
             is_multi.then_some(src.id.as_str()),
             prefix.as_deref(),
+            src.prebuilt_meshes.as_deref(),
         ));
         updated_facts.push((
             src.id.clone(),
@@ -2935,7 +2961,13 @@ pub(crate) fn build_project_scene_with_meshes(
             ..Default::default()
         };
         let cmp = if !is_multi { compare_ir } else { None };
-        src.scene_json = Some(bimmux_geom::scene::ir_to_viewer_scene(ir, cmp, None, &opts));
+        src.scene_json = Some(bimmux_geom::scene::ir_to_viewer_scene_with_prebuilt(
+            ir,
+            cmp,
+            None,
+            src.prebuilt_meshes.as_deref(),
+            &opts,
+        ));
     }
     Ok(build_combined_scene_json(
         &rt.summary.name,
@@ -3507,12 +3539,20 @@ fn detect_git_branch(root_dir: &Path) -> Option<String> {
     }
 }
 
+struct IngestSourceOutput {
+    ir_doc: Value,
+    prebuilt_meshes: Option<bimmux_geom::PrebuiltMeshMap>,
+    basepoint: Option<bimmux_import::IfcBasepointInfo>,
+    skipped: usize,
+    fast_geom_etag: Option<String>,
+}
+
 fn ingest_source_to_ir(
     bimmux_bin: &Path,
     repo_root: &Path,
     source_path: &Path,
     source_kind: &str,
-) -> Result<(Value, usize), String> {
+) -> Result<IngestSourceOutput, String> {
     match source_kind {
         "ifc" => {
             let cache_blobs = bimmux_data_dir().join("cache").join("blobs");
@@ -3521,7 +3561,14 @@ fn ingest_source_to_ir(
                 cache_blobs,
             );
             let res = bimmux_import::build_ir_from_file(&opts)?;
-            Ok((res.ir_doc, res.ifc_stats.skipped_without_geometry()))
+            let fast_geom_etag = res.file_sha256.map(|h| h[..16.min(h.len())].to_string());
+            Ok(IngestSourceOutput {
+                ir_doc: res.ir_doc,
+                prebuilt_meshes: res.prebuilt_meshes,
+                basepoint: res.basepoint,
+                skipped: res.ifc_stats.skipped_without_geometry(),
+                fast_geom_etag,
+            })
         }
         "bimcraft" => {
             let out = make_cmd(bimmux_bin)
@@ -3535,7 +3582,13 @@ fn ingest_source_to_ir(
                 ));
             }
             let doc = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-            Ok((doc, 0))
+            Ok(IngestSourceOutput {
+                ir_doc: doc,
+                prebuilt_meshes: None,
+                basepoint: None,
+                skipped: 0,
+                fast_geom_etag: None,
+            })
         }
         "sketchup" => {
             let script = repo_root
@@ -3559,7 +3612,13 @@ fn ingest_source_to_ir(
                 ));
             }
             let doc = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-            Ok((doc, 0))
+            Ok(IngestSourceOutput {
+                ir_doc: doc,
+                prebuilt_meshes: None,
+                basepoint: None,
+                skipped: 0,
+                fast_geom_etag: None,
+            })
         }
         "rhino" => {
             let script = repo_root
@@ -3583,12 +3642,24 @@ fn ingest_source_to_ir(
                 ));
             }
             let doc = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-            Ok((doc, 0))
+            Ok(IngestSourceOutput {
+                ir_doc: doc,
+                prebuilt_meshes: None,
+                basepoint: None,
+                skipped: 0,
+                fast_geom_etag: None,
+            })
         }
         _ => {
             let raw = fs::read_to_string(source_path).map_err(|e| e.to_string())?;
             let doc = serde_json::from_str(&raw).map_err(|e| format!("Invalid IR JSON: {}", e))?;
-            Ok((doc, 0))
+            Ok(IngestSourceOutput {
+                ir_doc: doc,
+                prebuilt_meshes: None,
+                basepoint: None,
+                skipped: 0,
+                fast_geom_etag: None,
+            })
         }
     }
 }

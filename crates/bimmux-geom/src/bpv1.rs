@@ -4,6 +4,7 @@
 //! directly sliceable as zero-copy `Float32Array` / `Uint32Array` in browsers
 //! (compatible with both `@ifc-lite/renderer/core` `MeshData[]` and Three.js).
 
+use crate::prebuilt::{parse_inline_mesh_parts, PrebuiltMeshMap};
 use crate::primitives::{
     axis_box, box_prism_along_segment, extract_curve_loop_xy, extruded_polygon_prism_with_holes,
     non_neg_f64, oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, positive_f64,
@@ -29,6 +30,7 @@ pub const BPV1_MESH_DESC_BYTES: usize = 44;
 const FLAG_HAS_NORMALS: u32 = 1 << 0;
 const FLAG_ORIGIN_REBASED: u32 = 1 << 1;
 const FLAG_Y_UP: u32 = 1 << 2;
+const FLAG_OUTWARD_ORIENTED: u32 = 1 << 3;
 
 pub(crate) const ROLE_SOLID: u32 = 0;
 pub(crate) const ROLE_INSULATION: u32 = 1;
@@ -572,6 +574,7 @@ pub(crate) fn build_element_meshes(
     level_z: &HashMap<String, f64>,
     hosted_openings: &HashMap<String, Vec<Vec<[f64; 2]>>>,
     v03_ctx: &IrV03Context,
+    prebuilt: Option<&PrebuiltMeshMap>,
 ) -> Option<ElementBuildOutput> {
     let defs = geometry_defaults();
     let kind = el
@@ -943,7 +946,19 @@ pub(crate) fn build_element_meshes(
             }
         }
         "direct_shape" | "component_family" => {
-            if let Some(m) = resolve_element_mesh(el, scale) {
+            if let Some(pg) = prebuilt.and_then(|map| map.get(&sync_key)) {
+                for p in &pg.parts {
+                    parts.push((
+                        p.mesh.clone(),
+                        ROLE_SOLID,
+                        p.color_rgba.unwrap_or(solid_rgba),
+                    ));
+                }
+            } else if let Some(mp) = parse_inline_mesh_parts(el, scale) {
+                for p in mp {
+                    parts.push((p.mesh, ROLE_SOLID, p.color_rgba.unwrap_or(solid_rgba)));
+                }
+            } else if let Some(m) = resolve_element_mesh(el, scale) {
                 parts.push((m, ROLE_SOLID, solid_rgba));
             }
         }
@@ -1215,6 +1230,16 @@ fn compile_crease_mesh(
 
 /// Compile a Scene/BIM IR v0.1/v0.2 document into a `BPV1` binary buffer + stats.
 pub fn pack_ir_to_bpv1(doc: &Value, opts: &PackOptions) -> Result<(Vec<u8>, PackStats), CliError> {
+    pack_ir_to_bpv1_with_prebuilt(doc, None, opts)
+}
+
+/// Compile a Scene/BIM IR document into a `BPV1` binary buffer + stats, reading typed multi-part
+/// meshes from `prebuilt` when available instead of parsing inline JSON vertex arrays.
+pub fn pack_ir_to_bpv1_with_prebuilt(
+    doc: &Value,
+    prebuilt: Option<&PrebuiltMeshMap>,
+    opts: &PackOptions,
+) -> Result<(Vec<u8>, PackStats), CliError> {
     let t0 = Instant::now();
     let units = doc.get("units").and_then(Value::as_str).unwrap_or("mm");
     let scale = if units.eq_ignore_ascii_case("m") {
@@ -1271,8 +1296,15 @@ pub fn pack_ir_to_bpv1(doc: &Value, opts: &PackOptions) -> Result<(Vec<u8>, Pack
         .par_iter()
         .enumerate()
         .filter_map(|(i, el)| {
-            let mut out =
-                build_element_meshes(i, el, scale, &level_z, &hosted_openings, &v03_ctx)?;
+            let mut out = build_element_meshes(
+                i,
+                el,
+                scale,
+                &level_z,
+                &hosted_openings,
+                &v03_ctx,
+                prebuilt,
+            )?;
             if apply_xform {
                 let mut mn = [f64::INFINITY; 3];
                 let mut mx = [f64::NEG_INFINITY; 3];
@@ -1457,7 +1489,7 @@ pub fn pack_ir_to_bpv1(doc: &Value, opts: &PackOptions) -> Result<(Vec<u8>, Pack
     let mut out = Vec::with_capacity(total_bytes);
 
     // --- Header (104 bytes) ---
-    let mut flags = FLAG_HAS_NORMALS;
+    let mut flags = FLAG_HAS_NORMALS | FLAG_OUTWARD_ORIENTED;
     if origin_rebased {
         flags |= FLAG_ORIGIN_REBASED;
     }
@@ -1685,7 +1717,7 @@ mod tests {
         let doc = json!({ "units": "mm", "family_definitions": defs, "elements": [el.clone()] });
         let level_z = HashMap::new();
         let ctx = IrV03Context::from_doc(&doc, 1.0, &level_z);
-        build_element_meshes(0, &el, 1.0, &level_z, &HashMap::new(), &ctx)
+        build_element_meshes(0, &el, 1.0, &level_z, &HashMap::new(), &ctx, None)
             .expect("element produced no mesh")
             .parts
     }

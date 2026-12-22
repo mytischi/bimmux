@@ -103,7 +103,7 @@ pub fn transform_clash_bodies(bodies: &mut [ClashBody], offset_mm: [f64; 3], rot
 /// Convert a Scene/BIM IR v0.1/v0.2 JSON document into `ClashBody` instances in millimeters.
 #[allow(dead_code)]
 pub fn bodies_from_ir(doc: &Value, source_set: &str) -> Vec<ClashBody> {
-    bodies_from_ir_with_hints(doc, source_set, None)
+    bodies_from_ir_with_prebuilt(doc, source_set, None, None)
 }
 
 /// Convert a Scene/BIM IR v0.1/v0.2 JSON document into `ClashBody` instances in millimeters,
@@ -112,6 +112,17 @@ pub fn bodies_from_ir_with_hints(
     doc: &Value,
     source_set: &str,
     hints: Option<&DimensionHints>,
+) -> Vec<ClashBody> {
+    bodies_from_ir_with_prebuilt(doc, source_set, hints, None)
+}
+
+/// Convert a Scene/BIM IR document into `ClashBody` instances in millimeters, using typed
+/// `prebuilt` meshes when available to avoid parsing JSON vertex arrays.
+pub fn bodies_from_ir_with_prebuilt(
+    doc: &Value,
+    source_set: &str,
+    hints: Option<&DimensionHints>,
+    prebuilt: Option<&bimmux_geom::PrebuiltMeshMap>,
 ) -> Vec<ClashBody> {
     let defs = geometry_defaults();
     let units = doc.get("units").and_then(Value::as_str).unwrap_or("mm");
@@ -491,7 +502,14 @@ pub fn bodies_from_ir_with_hints(
                     None
                 }
             }
-            "direct_shape" | "component_family" => resolve_element_mesh(el, scale),
+            "direct_shape" | "component_family" => prebuilt
+                .and_then(|m| m.get(&sync_key))
+                .and_then(|pg| bimmux_geom::merge_parts_to_raw_mesh(&pg.parts))
+                .or_else(|| {
+                    bimmux_geom::parse_inline_mesh_parts(el, scale)
+                        .and_then(|mp| bimmux_geom::merge_parts_to_raw_mesh(&mp))
+                })
+                .or_else(|| resolve_element_mesh(el, scale)),
             "family_instance" | "door" | "window" => el
                 .get("location")
                 .and_then(|p| parse_pt3(p, scale))

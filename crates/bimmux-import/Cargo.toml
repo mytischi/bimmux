@@ -6,9 +6,11 @@ license.workspace = true
 description = "Pure-Rust OBJ / STL / GLB / glTF / IFC (via ifc-lite) -> Scene/BIM IR importer library for bimmux."
 
 [dependencies]
+bimmux-geom = { workspace = true }
 bimmux-ir = { workspace = true }
 ifc-lite-core = "35.0.0"
 ifc-lite-geometry = "35.0.0"
+rayon = { workspace = true }
 rustc-hash = "2.1"
 serde = { workspace = true }
 serde_json = { workspace = true }

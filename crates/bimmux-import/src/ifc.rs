@@ -2,16 +2,24 @@
 //! and `ifc-lite-geometry` (zero Python, zero `ifcopenshell`, zero C++ OpenCASCADE).
 
 use crate::mesh::{attach_mesh_geometry, round4, sanitize_key, MeshStats};
+use bimmux_geom::{
+    summarize_parts_mm, PrebuiltElementGeom, PrebuiltMeshMap, PrebuiltMeshPart,
+    PrebuiltMeshSummary,
+};
+use bimmux_ir::errors::sha256_hex;
 use ifc_lite_core::{
     build_entity_index, declared_schema_bounded, has_geometry_by_name, AttributeValue,
-    DecodedEntity, EntityDecoder, EntityScanner, IfcType,
+    ColumnarEntityIndex, DecodedEntity, EntityDecoder, EntityIndex, EntityScanner,
+    GeoRefExtractor, IfcType,
 };
-use ifc_lite_geometry::{GeometryRouter, RouterConfig};
+use ifc_lite_geometry::{GeometryRouter, ResolvedTextureMap, RouterConfig};
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Windows-1251 (CP1251) mapping for bytes 0x80..=0xBF.
 /// Bytes 0xC0..=0xDF map linearly to U+0410..=U+042F (А..Я);
@@ -375,6 +383,22 @@ struct SurfaceAppearance {
     opacity: Option<f64>,
 }
 
+impl SurfaceAppearance {
+    fn to_rgba_f32(self) -> [f32; 4] {
+        [
+            self.rgb[0] as f32 / 255.0,
+            self.rgb[1] as f32 / 255.0,
+            self.rgb[2] as f32 / 255.0,
+            self.opacity.unwrap_or(1.0).clamp(0.05, 1.0) as f32,
+        ]
+    }
+
+    fn to_rgba_key(self) -> [u8; 4] {
+        let a = (self.opacity.unwrap_or(1.0).clamp(0.05, 1.0) * 255.0).round() as u8;
+        [self.rgb[0], self.rgb[1], self.rgb[2], a]
+    }
+}
+
 fn extract_style_appearance(
     style_id: u32,
     decoder: &mut EntityDecoder,
@@ -386,23 +410,44 @@ fn extract_style_appearance(
     let ent = decoder.decode_by_id(style_id).ok()?;
     match ent.ifc_type {
         IfcType::IfcPresentationStyleAssignment => {
+            let mut best: Option<SurfaceAppearance> = None;
             for sid in ent.get_refs(0)? {
                 if let Some(app) = extract_style_appearance(sid, decoder, depth + 1) {
-                    return Some(app);
+                    if app.opacity.is_some() {
+                        return Some(app);
+                    }
+                    if best.is_none() {
+                        best = Some(app);
+                    }
                 }
             }
-            None
+            best
         }
         IfcType::IfcSurfaceStyle => {
+            // Prefer IfcSurfaceStyleRendering (carries Transparency) over plain IfcSurfaceStyleShading.
+            let style_name_is_glass = ent.get_string(0).is_some_and(is_glass_name);
+            let mut best: Option<SurfaceAppearance> = None;
             for sid in ent.get_refs(2)? {
                 if let Some(app) = extract_style_appearance(sid, decoder, depth + 1) {
-                    return Some(app);
+                    if app.opacity.is_some() {
+                        return Some(app);
+                    }
+                    if best.is_none() {
+                        best = Some(app);
+                    }
                 }
             }
-            None
+            if let Some(ref mut app) = best {
+                if app.opacity.is_none() && style_name_is_glass {
+                    app.opacity = Some(0.38);
+                }
+            }
+            best
         }
         IfcType::IfcSurfaceStyleRendering | IfcType::IfcSurfaceStyleShading => {
-            let col_id = ent.get_ref(0)?;
+            let col_id = ent
+                .get_ref(0)
+                .or_else(|| (ent.ifc_type == IfcType::IfcSurfaceStyleRendering).then(|| ent.get_ref(2)).flatten())?;
             let col = decoder.decode_by_id(col_id).ok()?;
             let r = col.get(1).and_then(attr_to_f64)?;
             let g = col.get(2).and_then(attr_to_f64)?;
@@ -427,9 +472,174 @@ fn extract_styled_item_appearance(
     decoder: &mut EntityDecoder,
 ) -> Option<SurfaceAppearance> {
     let style_ids = styled_ent.get_refs(1)?;
+    let mut best: Option<SurfaceAppearance> = None;
     for sid in style_ids {
         if let Some(app) = extract_style_appearance(sid, decoder, 0) {
+            if app.opacity.is_some() {
+                return Some(app);
+            }
+            if best.is_none() {
+                best = Some(app);
+            }
+        }
+    }
+    best
+}
+
+fn extract_indexed_colour_map_appearance(
+    icm: &DecodedEntity,
+    decoder: &mut EntityDecoder,
+) -> Option<(u32, SurfaceAppearance)> {
+    let target_id = icm.get_ref(0)?;
+    let opacity = icm
+        .get(1)
+        .and_then(attr_to_f64)
+        .map(|op| op.clamp(0.05, 1.0));
+    let rgb_list_id = icm.get_ref(2)?;
+    let rgb_list_ent = decoder.decode_by_id(rgb_list_id).ok()?;
+    let rows = rgb_list_ent.get(0)?.as_list()?;
+    for row in rows {
+        let Some(comps) = row.as_list() else {
+            continue;
+        };
+        if comps.len() >= 3 {
+            if let (Some(r), Some(g), Some(b)) = (
+                attr_to_f64(&comps[0]),
+                attr_to_f64(&comps[1]),
+                attr_to_f64(&comps[2]),
+            ) {
+                let rgb = [
+                    (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+                ];
+                return Some((target_id, SurfaceAppearance { rgb, opacity }));
+            }
+        }
+    }
+    None
+}
+
+fn extract_material_constituents(
+    mat_id: u32,
+    decoder: &mut EntityDecoder,
+) -> Option<HashMap<String, (String, u32)>> {
+    let ent = decoder.decode_by_id(mat_id).ok()?;
+    if ent.ifc_type != IfcType::IfcMaterialConstituentSet {
+        return None;
+    }
+    let c_ids = ent.get_refs(2)?;
+    let mut out = HashMap::new();
+    for cid in c_ids {
+        let Ok(c) = decoder.decode_by_id(cid) else {
+            continue;
+        };
+        let Some(mid) = c.get_ref(2) else {
+            continue;
+        };
+        let mat_name = decoder
+            .decode_by_id(mid)
+            .ok()
+            .and_then(|m| m.get_string(0).map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+            .unwrap_or_default();
+        if let Some(cname) = c.get_string(0).map(str::trim).filter(|s| !s.is_empty()) {
+            out.insert(cname.to_lowercase(), (mat_name.clone(), mid));
+        }
+        if !mat_name.is_empty() {
+            out.entry(mat_name.to_lowercase()).or_insert((mat_name, mid));
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn is_glass_name(name: &str) -> bool {
+    let low = name.to_lowercase();
+    low.contains("glass")
+        || low.contains("glaz")
+        || low.contains("стекл")
+        || low.contains("витраж")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_submesh_appearance(
+    sub_geom_id: u32,
+    occurrences: &[u32],
+    ids_are_materials: bool,
+    elem_id: u32,
+    elem_type_id: Option<u32>,
+    item_styles: &HashMap<u32, SurfaceAppearance>,
+    mat_styles: &HashMap<u32, SurfaceAppearance>,
+    shape_aspect_items: &HashMap<u32, String>,
+    elem_constituents: &HashMap<u32, HashMap<String, (String, u32)>>,
+    decoder: &mut EntityDecoder,
+) -> Option<SurfaceAppearance> {
+    if ids_are_materials {
+        return mat_styles.get(&sub_geom_id).copied();
+    }
+    // 1. Style attached to an IfcMappedItem occurrence (inner to outer) overrides template item style.
+    for &occ_id in occurrences {
+        if let Some(&app) = item_styles.get(&occ_id) {
             return Some(app);
+        }
+    }
+    // 2. Direct IfcStyledItem or IfcIndexedColourMap on the representation item itself.
+    if let Some(&app) = item_styles.get(&sub_geom_id) {
+        return Some(app);
+    }
+    // 3. One level into wrapper geometry items (IfcFacetedBrep.Outer, IfcBooleanResult.FirstOperand, etc.).
+    if !item_styles.is_empty() {
+        if let Ok(item) = decoder.decode_by_id(sub_geom_id) {
+            match item.ifc_type {
+                IfcType::IfcFacetedBrep | IfcType::IfcFacetedBrepWithVoids => {
+                    if let Some(shell_id) = item.get_ref(0) {
+                        if let Some(&app) = item_styles.get(&shell_id) {
+                            return Some(app);
+                        }
+                    }
+                }
+                IfcType::IfcBooleanResult | IfcType::IfcBooleanClippingResult => {
+                    if let Some(op1) = item.get_ref(1) {
+                        if let Some(&app) = item_styles.get(&op1) {
+                            return Some(app);
+                        }
+                    }
+                }
+                IfcType::IfcShellBasedSurfaceModel | IfcType::IfcFaceBasedSurfaceModel => {
+                    if let Some(refs) = item.get_refs(0) {
+                        for rid in refs {
+                            if let Some(&app) = item_styles.get(&rid) {
+                                return Some(app);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // 4. IFC4 IfcShapeAspect -> IfcMaterialConstituentSet -> IfcMaterialDefinitionRepresentation.
+    if let Some(aspect_name) = shape_aspect_items.get(&sub_geom_id) {
+        let constituents = elem_constituents
+            .get(&elem_id)
+            .or_else(|| elem_type_id.and_then(|tid| elem_constituents.get(&tid)));
+        if let Some(cmap) = constituents {
+            if let Some((mat_name, mid)) = cmap.get(aspect_name) {
+                if let Some(&app) = mat_styles.get(mid) {
+                    return Some(app);
+                }
+                if is_glass_name(aspect_name) || is_glass_name(mat_name) {
+                    return Some(SurfaceAppearance {
+                        rgb: [132, 206, 238],
+                        opacity: Some(0.38),
+                    });
+                }
+            }
+        }
+        if is_glass_name(aspect_name) {
+            return Some(SurfaceAppearance {
+                rgb: [132, 206, 238],
+                opacity: Some(0.38),
+            });
         }
     }
     None
@@ -609,6 +819,55 @@ impl IfcParseStats {
     }
 }
 
+/// Model basepoint & optional georeferencing extracted from an IFC file.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct IfcBasepointInfo {
+    /// Model origin in world meters (Z-up) derived from `IfcSite` or `IfcBuilding` placement
+    /// (falls back to `[0.0, 0.0, 0.0]`), plus any importer `--offset`.
+    pub origin_m: [f64; 3],
+    /// Origin provenance: `"ifc_site"`, `"ifc_building"`, or `"origin"`.
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crs_name: Option<String>,
+    /// Projected map coordinates `(Eastings, Northings, OrthogonalHeight)` in meters if georeferenced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_coords_m: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub true_north_deg: Option<f64>,
+}
+
+/// Complete output returned by [`parse_ifc_full`].
+#[derive(Debug, Clone)]
+pub struct IfcParseOutput {
+    pub elements: Vec<Value>,
+    pub meta: Value,
+    pub stats: IfcParseStats,
+    pub prebuilt_meshes: Option<PrebuiltMeshMap>,
+    pub basepoint: IfcBasepointInfo,
+    pub file_sha256: String,
+}
+
+enum SharedEntityIndex {
+    Columnar(Arc<ColumnarEntityIndex>),
+    HashMap(Arc<EntityIndex>),
+}
+
+impl SharedEntityIndex {
+    fn from_content(content: &str) -> Self {
+        match ColumnarEntityIndex::from_scan(content.as_bytes()) {
+            Ok(col) => Self::Columnar(Arc::new(col)),
+            Err(_) => Self::HashMap(Arc::new(build_entity_index(content))),
+        }
+    }
+
+    fn decoder<'a>(&self, content: &'a str) -> EntityDecoder<'a> {
+        match self {
+            Self::Columnar(idx) => EntityDecoder::with_arc_columnar_index(content, Arc::clone(idx)),
+            Self::HashMap(idx) => EntityDecoder::with_arc_index(content, Arc::clone(idx)),
+        }
+    }
+}
+
 pub struct IfcImportOptions<'a> {
     pub out_units: &'a str,
     pub offset: [f64; 3],
@@ -620,6 +879,7 @@ pub struct IfcImportOptions<'a> {
     pub blobs_dir: &'a Path,
     pub inline_face_limit: i64,
     pub write_blobs: bool,
+    pub prebuilt_meshes_only: bool,
 }
 
 pub fn parse_ifc(
@@ -627,15 +887,25 @@ pub fn parse_ifc(
     opts: &IfcImportOptions<'_>,
     mesh_stats: &mut MeshStats,
 ) -> Result<(Vec<Value>, Value, IfcParseStats), String> {
+    let out = parse_ifc_full(path, opts, mesh_stats)?;
+    Ok((out.elements, out.meta, out.stats))
+}
+
+pub fn parse_ifc_full(
+    path: &Path,
+    opts: &IfcImportOptions<'_>,
+    mesh_stats: &mut MeshStats,
+) -> Result<IfcParseOutput, String> {
     let raw_bytes = fs::read(path)
         .map_err(|e| format!("Failed reading IFC '{}': {}", path.display(), e))?;
+    let file_sha256 = sha256_hex(&raw_bytes);
     let content = decode_ifc_bytes(raw_bytes);
     let schema_name = declared_schema_bounded(content.as_bytes())
         .map(|s| s.to_string())
         .unwrap_or_else(|| "IFC4".to_string());
 
-    let index = build_entity_index(&content);
-    let mut decoder = EntityDecoder::with_index(&content, index);
+    let shared_index = SharedEntityIndex::from_content(&content);
+    let mut decoder = shared_index.decoder(&content);
 
     // Probe unit scale and large-coordinate RTC offset (e.g. MSK/UTM survey coordinates).
     let probe_router = GeometryRouter::with_units(&content, &mut decoder);
@@ -645,22 +915,41 @@ pub fn parse_ifc(
         .map(|v| v.offset())
         .unwrap_or((0.0, 0.0, 0.0));
 
-    // Build router with BOTH model-wide RTC offset AND per-element f64 local frames so that
-    // survey coordinates (e.g. X=400 km, Y=6200 km) never lose f32 precision on thin walls/columns.
-    let mut router = GeometryRouter::from_config(RouterConfig {
-        unit_scale: file_to_m,
-        rtc_offset: rtc,
-        local_frame: Some(true),
-        ..RouterConfig::default()
-    });
-    router.enable_content_dedup_shared(GeometryRouter::new_dedup_cache());
+    let dedup_cache = GeometryRouter::new_dedup_cache();
+    let mapped_cache = GeometryRouter::new_mapped_item_cache();
+    let brep_cache = GeometryRouter::new_brep_signature_cache();
+
+    let make_worker_router = || {
+        let mut r = GeometryRouter::from_config(RouterConfig {
+            unit_scale: file_to_m,
+            rtc_offset: rtc,
+            local_frame: Some(true),
+            ..RouterConfig::default()
+        });
+        r.enable_content_dedup_shared(Arc::clone(&dedup_cache));
+        r.enable_shared_mapped_item_cache(Arc::clone(&mapped_cache));
+        r.enable_shared_brep_signature_cache(brep_cache.clone());
+        r
+    };
+    let router = make_worker_router();
 
     let geom_scale = if opts.out_units == "mm" { 1000.0 } else { 1.0 };
+    let offset_mm = if opts.out_units == "mm" {
+        opts.offset
+    } else {
+        [
+            opts.offset[0] * 1000.0,
+            opts.offset[1] * 1000.0,
+            opts.offset[2] * 1000.0,
+        ]
+    };
     let storey_scale = file_to_m * geom_scale;
 
     // Pass 1: Scan STEP entities to gather storeys, spaces, spatial containment/aggregation,
-    // voids, psets/quantities, types, materials, styles, and geometric products.
+    // voids, psets/quantities, types, materials, styles, aspects, basepoints, and geometric products.
     let mut project_id: Option<u32> = None;
+    let mut site_ids: Vec<u32> = Vec::new();
+    let mut building_ids: Vec<u32> = Vec::new();
     let mut storey_ids: Vec<u32> = Vec::new();
     let mut space_ids: Vec<u32> = Vec::new();
     let mut rel_contain_ids: Vec<u32> = Vec::new();
@@ -670,11 +959,17 @@ pub fn parse_ifc(
     let mut rel_type_ids: Vec<u32> = Vec::new();
     let mut rel_mat_ids: Vec<u32> = Vec::new();
     let mut styled_item_ids: Vec<u32> = Vec::new();
+    let mut indexed_colour_map_ids: Vec<u32> = Vec::new();
+    let mut shape_aspect_ids: Vec<u32> = Vec::new();
     let mut mat_rep_ids: Vec<u32> = Vec::new();
+    let mut georef_candidates: Vec<(u32, IfcType)> = Vec::new();
     let mut product_ids: Vec<(u32, String)> = Vec::new();
 
     let mut scanner = EntityScanner::new(&content);
     while let Some((id, type_name, _, _)) = scanner.next_entity() {
+        if let Some(gt) = GeoRefExtractor::candidate_type(type_name) {
+            georef_candidates.push((id, gt));
+        }
         let ifc_type = IfcType::from_str(type_name);
         match ifc_type {
             IfcType::IfcProject => {
@@ -682,6 +977,8 @@ pub fn parse_ifc(
                     project_id = Some(id);
                 }
             }
+            IfcType::IfcSite => site_ids.push(id),
+            IfcType::IfcBuilding => building_ids.push(id),
             IfcType::IfcBuildingStorey => storey_ids.push(id),
             IfcType::IfcSpace => space_ids.push(id),
             IfcType::IfcRelContainedInSpatialStructure => rel_contain_ids.push(id),
@@ -691,10 +988,73 @@ pub fn parse_ifc(
             IfcType::IfcRelDefinesByType => rel_type_ids.push(id),
             IfcType::IfcRelAssociatesMaterial => rel_mat_ids.push(id),
             IfcType::IfcStyledItem => styled_item_ids.push(id),
+            IfcType::IfcIndexedColourMap => indexed_colour_map_ids.push(id),
+            IfcType::IfcShapeAspect => shape_aspect_ids.push(id),
             IfcType::IfcMaterialDefinitionRepresentation => mat_rep_ids.push(id),
             _ => {
                 if has_geometry_by_name(type_name) {
                     product_ids.push((id, ifc_type.name().to_string()));
+                }
+            }
+        }
+    }
+
+    // Extract IFC model basepoint (IfcSite -> IfcBuilding -> origin) + optional georeferencing.
+    let mut basepoint = IfcBasepointInfo {
+        origin_m: [
+            round4(offset_mm[0] * 0.001),
+            round4(offset_mm[1] * 0.001),
+            round4(offset_mm[2] * 0.001),
+        ],
+        source: "origin".to_string(),
+        crs_name: None,
+        map_coords_m: None,
+        true_north_deg: None,
+    };
+    let mut resolved_bp: Option<([f64; 3], &'static str)> = None;
+    for &sid in &site_ids {
+        if let Ok(ent) = decoder.decode_by_id(sid) {
+            if let Ok(m) = probe_router.resolve_scaled_placement(&ent, &mut decoder) {
+                if m[12].is_finite() && m[13].is_finite() && m[14].is_finite() {
+                    resolved_bp = Some(([m[12], m[13], m[14]], "ifc_site"));
+                    break;
+                }
+            }
+        }
+    }
+    if resolved_bp.is_none() {
+        for &bid in &building_ids {
+            if let Ok(ent) = decoder.decode_by_id(bid) {
+                if let Ok(m) = probe_router.resolve_scaled_placement(&ent, &mut decoder) {
+                    if m[12].is_finite() && m[13].is_finite() && m[14].is_finite() {
+                        resolved_bp = Some(([m[12], m[13], m[14]], "ifc_building"));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if let Some((pt, src)) = resolved_bp {
+        basepoint.origin_m = [
+            round4(pt[0] + offset_mm[0] * 0.001),
+            round4(pt[1] + offset_mm[1] * 0.001),
+            round4(pt[2] + offset_mm[2] * 0.001),
+        ];
+        basepoint.source = src.to_string();
+    }
+    if !georef_candidates.is_empty() {
+        if let Ok(Some(georef)) = GeoRefExtractor::extract(&mut decoder, &georef_candidates) {
+            if georef.has_georef() {
+                let map_scale = georef.map_unit_scale.unwrap_or(file_to_m);
+                basepoint.crs_name = georef.crs_name.clone();
+                basepoint.map_coords_m = Some([
+                    round4(georef.eastings * map_scale),
+                    round4(georef.northings * map_scale),
+                    round4(georef.orthogonal_height * map_scale),
+                ]);
+                let rot_deg = georef.rotation().to_degrees();
+                if rot_deg.is_finite() && rot_deg.abs() > 1e-4 {
+                    basepoint.true_north_deg = Some(round4(rot_deg));
                 }
             }
         }
@@ -925,27 +1285,75 @@ pub fn parse_ifc(
         }
     }
 
-    // Build object/type -> (material_name, primary_material_id) from IfcRelAssociatesMaterial
+    // Build object/type -> (material_name, primary_material_id) AND IfcMaterialConstituentSet map
     let mut elem_materials: HashMap<u32, (String, Option<u32>)> = HashMap::new();
+    let mut elem_constituents: HashMap<u32, HashMap<String, (String, u32)>> = HashMap::new();
     for rid in rel_mat_ids {
         if let Ok(rel) = decoder.decode_by_id(rid) {
             if let (Some(obj_ids), Some(mat_id)) = (rel.get_refs(4), rel.get_ref(5)) {
                 if let Some(mat_info) = resolve_material_select(mat_id, &mut decoder) {
-                    for oid in obj_ids {
+                    for &oid in &obj_ids {
                         elem_materials.entry(oid).or_insert_with(|| mat_info.clone());
+                    }
+                }
+                if let Some(cmap) = extract_material_constituents(mat_id, &mut decoder) {
+                    for oid in obj_ids {
+                        elem_constituents.entry(oid).or_insert_with(|| cmap.clone());
                     }
                 }
             }
         }
     }
 
-    // Build representation item -> surface appearance from IfcStyledItem
+    // Build representation item -> surface appearance from IfcStyledItem + IfcIndexedColourMap
     let mut item_styles: HashMap<u32, SurfaceAppearance> = HashMap::new();
     for sid in styled_item_ids {
         if let Ok(ent) = decoder.decode_by_id(sid) {
             if let Some(target_item) = ent.get_ref(0) {
                 if let Some(app) = extract_styled_item_appearance(&ent, &mut decoder) {
-                    item_styles.entry(target_item).or_insert(app);
+                    item_styles
+                        .entry(target_item)
+                        .and_modify(|prev| {
+                            if prev.opacity.is_none() && app.opacity.is_some() {
+                                *prev = app;
+                            }
+                        })
+                        .or_insert(app);
+                }
+            }
+        }
+    }
+    for icm_id in indexed_colour_map_ids {
+        if let Ok(ent) = decoder.decode_by_id(icm_id) {
+            if let Some((target_item, app)) =
+                extract_indexed_colour_map_appearance(&ent, &mut decoder)
+            {
+                item_styles.entry(target_item).or_insert(app);
+            }
+        }
+    }
+
+    // Build representation item -> lowercase IfcShapeAspect.Name for IFC4 constituent styling
+    let mut shape_aspect_items: HashMap<u32, String> = HashMap::new();
+    for sa_id in shape_aspect_ids {
+        if let Ok(sa) = decoder.decode_by_id(sa_id) {
+            let Some(aname) = sa
+                .get_string(1)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_lowercase)
+            else {
+                continue;
+            };
+            if let Some(sreps) = sa.get_refs(0) {
+                for sr_id in sreps {
+                    if let Ok(sr) = decoder.decode_by_id(sr_id) {
+                        if let Some(items) = sr.get_refs(3) {
+                            for iid in items {
+                                shape_aspect_items.entry(iid).or_insert_with(|| aname.clone());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1153,73 +1561,263 @@ pub fn parse_ifc(
         }
     }
 
-    // 3. Geometric products -> tessellated meshes with CSG opening cuts & f64 survey-coordinate reconstruction
-    for (pid, cls_name) in product_ids {
-        if let Some(cf) = opts.class_filter {
-            if !cf.contains(&cls_name) {
-                continue;
+    // 3. Geometric products -> parallel multi-core tessellation with per-submesh material preservation
+    //    (e.g. IfcWindow opaque white frame + transparent blue glass) & f64 survey-coordinate reconstruction.
+    let eligible_products: Vec<(u32, String)> = product_ids
+        .into_iter()
+        .filter(|(_, cls_name)| {
+            if let Some(cf) = opts.class_filter {
+                cf.contains(cls_name)
+            } else {
+                !is_skipped_by_default(cls_name)
             }
-        } else if is_skipped_by_default(&cls_name) {
-            continue;
-        }
+        })
+        .collect();
 
-        let Ok(ent) = decoder.decode_by_id(pid) else {
-            continue;
-        };
-        ifc_stats.total_products += 1;
+    struct TessellatedProduct {
+        pid: u32,
+        cls_name: String,
+        gid: String,
+        raw_name: Option<String>,
+        tag: Option<String>,
+        object_type: Option<String>,
+        parts: Vec<PrebuiltMeshPart>,
+        summary: PrebuiltMeshSummary,
+        elem_appearance: Option<SurfaceAppearance>,
+    }
 
-        // Representation attribute is index 6 on IfcProduct
-        if ent.get_ref(6).is_none() {
-            ifc_stats.skipped_no_geometry += 1;
-            continue;
-        }
+    enum ProductTaskOutcome {
+        DecodeFailed,
+        NoGeometry,
+        MeshFailed,
+        Built(TessellatedProduct),
+    }
 
-        let parts_res = if void_index.contains_key(&pid) {
-            router.process_element_with_voids_parts(&ent, &mut decoder, &void_index)
-        } else {
-            router.process_element_parts(&ent, &mut decoder)
-        };
-        let Ok(parts) = parts_res else {
-            ifc_stats.skipped_mesh_failed += 1;
-            continue;
-        };
-
-        let mut verts: Vec<[f64; 3]> = Vec::new();
-        let mut faces: Vec<[usize; 3]> = Vec::new();
-        for part in parts {
-            if part.positions.len() < 9 || part.indices.len() < 3 {
-                continue;
-            }
-            let base_v = verts.len();
-            let (rx, ry, rz) = if part.rtc_applied { rtc } else { (0.0, 0.0, 0.0) };
-            for chunk in part.positions.as_chunks::<3>().0 {
-                // Reconstruct world coordinates in full f64 precision BEFORE unit scaling/offset!
-                let wx_m = chunk[0] as f64 + part.origin[0] + rx;
-                let wy_m = chunk[1] as f64 + part.origin[1] + ry;
-                let wz_m = chunk[2] as f64 + part.origin[2] + rz;
-                verts.push([
-                    round4(wx_m * geom_scale + opts.offset[0]),
-                    round4(wy_m * geom_scale + opts.offset[1]),
-                    round4(wz_m * geom_scale + opts.offset[2]),
-                ]);
-            }
-            let end_v = verts.len();
-            for tri in part.indices.as_chunks::<3>().0 {
-                let (a, b, c) = (
-                    base_v + tri[0] as usize,
-                    base_v + tri[1] as usize,
-                    base_v + tri[2] as usize,
-                );
-                if a < end_v && b < end_v && c < end_v && a != b && b != c && a != c {
-                    faces.push([a, b, c]);
+    let empty_textures: FxHashMap<u32, ResolvedTextureMap> = FxHashMap::default();
+    let outcomes: Vec<ProductTaskOutcome> = eligible_products
+        .par_iter()
+        .map_init(
+            || (shared_index.decoder(&content), make_worker_router()),
+            |(w_decoder, w_router), (pid_ref, cls_name)| {
+                let pid = *pid_ref;
+                let Ok(ent) = w_decoder.decode_by_id(pid) else {
+                    return ProductTaskOutcome::DecodeFailed;
+                };
+                // Representation attribute is index 6 on IfcProduct
+                if ent.get_ref(6).is_none() {
+                    return ProductTaskOutcome::NoGeometry;
                 }
-            }
-        }
-        if faces.is_empty() {
-            ifc_stats.skipped_mesh_failed += 1;
-            continue;
-        }
 
+                let styled_res = if void_index.contains_key(&pid) {
+                    w_router.process_element_with_styled_submeshes_and_voids(
+                        &ent,
+                        w_decoder,
+                        &void_index,
+                    )
+                } else {
+                    w_router.process_element_with_styled_submeshes_textured(
+                        &ent,
+                        w_decoder,
+                        &empty_textures,
+                    )
+                };
+                let Ok(styled) = styled_res else {
+                    return ProductTaskOutcome::MeshFailed;
+                };
+                let ids_are_materials = styled.ids_are_materials();
+
+                let elem_type_id = elem_type_ids.get(&pid).copied();
+                let mat_info = elem_materials
+                    .get(&pid)
+                    .or_else(|| elem_type_id.and_then(|tid| elem_materials.get(&tid)));
+                let primary_mat_id = mat_info.and_then(|(_, mid)| *mid);
+
+                // Merge submeshes sharing the exact same resolved RGBA key into compact parts
+                // (so a 14-item IfcWindow collapses cleanly into 1 Frame part + 1 Glass part).
+                let mut buckets: Vec<(
+                    Option<[u8; 4]>,
+                    Option<SurfaceAppearance>,
+                    Vec<[f64; 3]>,
+                    Vec<[u32; 3]>,
+                )> = Vec::new();
+                let mut any_styled = false;
+                let mut any_unstyled = false;
+
+                for (sub, occurrences) in styled.into_iter_with_occurrences() {
+                    let mesh = sub.mesh;
+                    if mesh.positions.len() < 9 || mesh.indices.len() < 3 {
+                        continue;
+                    }
+                    let sub_app = resolve_submesh_appearance(
+                        sub.geometry_id,
+                        &occurrences,
+                        ids_are_materials,
+                        pid,
+                        elem_type_id,
+                        &item_styles,
+                        &mat_styles,
+                        &shape_aspect_items,
+                        &elem_constituents,
+                        w_decoder,
+                    );
+                    if sub_app.is_some() {
+                        any_styled = true;
+                    } else {
+                        any_unstyled = true;
+                    }
+                    let color_key = sub_app.map(SurfaceAppearance::to_rgba_key);
+                    let bucket_idx = if let Some(idx) =
+                        buckets.iter().position(|(k, _, _, _)| *k == color_key)
+                    {
+                        idx
+                    } else {
+                        buckets.push((color_key, sub_app, Vec::new(), Vec::new()));
+                        buckets.len() - 1
+                    };
+                    let (_, _, ref mut b_verts, ref mut b_tris) = buckets[bucket_idx];
+                    let base_v = b_verts.len();
+                    let (rx, ry, rz) = if mesh.rtc_applied {
+                        rtc
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    };
+                    b_verts.reserve(mesh.positions.len() / 3);
+                    for chunk in mesh.positions.as_chunks::<3>().0 {
+                        // Full f64 world-space reconstruction in millimeters before any f32 packing.
+                        let wx_m = chunk[0] as f64 + mesh.origin[0] + rx;
+                        let wy_m = chunk[1] as f64 + mesh.origin[1] + ry;
+                        let wz_m = chunk[2] as f64 + mesh.origin[2] + rz;
+                        b_verts.push([
+                            round4(wx_m * 1000.0 + offset_mm[0]),
+                            round4(wy_m * 1000.0 + offset_mm[1]),
+                            round4(wz_m * 1000.0 + offset_mm[2]),
+                        ]);
+                    }
+                    let end_v = b_verts.len();
+                    b_tris.reserve(mesh.indices.len() / 3);
+                    for tri in mesh.indices.as_chunks::<3>().0 {
+                        let (a, b, c) = (
+                            base_v + tri[0] as usize,
+                            base_v + tri[1] as usize,
+                            base_v + tri[2] as usize,
+                        );
+                        if a < end_v && b < end_v && c < end_v && a != b && b != c && a != c {
+                            b_tris.push([a as u32, b as u32, c as u32]);
+                        }
+                    }
+                }
+
+                // Resolve fallback appearance for unstyled submeshes / element swatch
+                let fallback_app = if !any_styled {
+                    resolve_product_appearance(
+                        &ent,
+                        &item_styles,
+                        &mat_styles,
+                        primary_mat_id,
+                        w_decoder,
+                    )
+                } else if any_unstyled && !matches!(cls_name.as_str(), "IfcWindow" | "IfcCurtainWall")
+                {
+                    primary_mat_id.and_then(|mid| mat_styles.get(&mid).copied())
+                } else {
+                    None
+                };
+
+                let mut parts: Vec<PrebuiltMeshPart> = Vec::with_capacity(buckets.len());
+                let mut first_opaque_app: Option<SurfaceAppearance> = None;
+                let mut first_any_app: Option<SurfaceAppearance> = None;
+                for (_, app_opt, b_verts, b_tris) in buckets {
+                    if b_verts.len() < 3 || b_tris.is_empty() {
+                        continue;
+                    }
+                    let effective_app = app_opt.or(fallback_app);
+                    if let Some(a) = effective_app {
+                        if first_any_app.is_none() {
+                            first_any_app = Some(a);
+                        }
+                        if first_opaque_app.is_none() && a.opacity.unwrap_or(1.0) >= 0.72 {
+                            first_opaque_app = Some(a);
+                        }
+                    }
+                    parts.push(PrebuiltMeshPart {
+                        mesh: (b_verts, b_tris),
+                        color_rgba: effective_app.map(SurfaceAppearance::to_rgba_f32),
+                    });
+                }
+
+                let Some(summary) = summarize_parts_mm(&parts) else {
+                    return ProductTaskOutcome::MeshFailed;
+                };
+
+                // Keep element-level color_rgb unset on partially-styled windows so unstyled glass
+                // parts fall back to translucent window glass instead of the frame's opaque white.
+                let elem_appearance = if any_styled && any_unstyled
+                    && matches!(cls_name.as_str(), "IfcWindow" | "IfcCurtainWall")
+                {
+                    None
+                } else {
+                    first_opaque_app.or(first_any_app).or(fallback_app)
+                };
+
+                let gid = ent
+                    .get_string(0)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("id_{}", pid));
+                let raw_name = ent
+                    .get_string(2)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from);
+                let tag = ent
+                    .get_string(7)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let object_type = ent
+                    .get_string(4)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from);
+
+                ProductTaskOutcome::Built(TessellatedProduct {
+                    pid,
+                    cls_name: cls_name.clone(),
+                    gid,
+                    raw_name,
+                    tag,
+                    object_type,
+                    parts,
+                    summary,
+                    elem_appearance,
+                })
+            },
+        )
+        .collect();
+
+    let mut prebuilt_map: Option<PrebuiltMeshMap> = opts
+        .prebuilt_meshes_only
+        .then(|| HashMap::with_capacity(outcomes.len()));
+    let mm_to_out = if opts.out_units == "mm" { 1.0 } else { 0.001 };
+
+    for outcome in outcomes {
+        let built = match outcome {
+            ProductTaskOutcome::DecodeFailed => continue,
+            ProductTaskOutcome::NoGeometry => {
+                ifc_stats.total_products += 1;
+                ifc_stats.skipped_no_geometry += 1;
+                continue;
+            }
+            ProductTaskOutcome::MeshFailed => {
+                ifc_stats.total_products += 1;
+                ifc_stats.skipped_mesh_failed += 1;
+                continue;
+            }
+            ProductTaskOutcome::Built(b) => {
+                ifc_stats.total_products += 1;
+                b
+            }
+        };
+
+        let pid = built.pid;
+        let cls_name = built.cls_name;
         *class_counts.entry(cls_name.clone()).or_insert(0) += 1;
         ifc_stats.exported_products += 1;
 
@@ -1229,30 +1827,21 @@ pub fn parse_ifc(
             .map(|s| s.name.as_str())
             .unwrap_or(opts.default_level);
 
-        let gid = ent
-            .get_string(0)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .unwrap_or_else(|| format!("id_{}", pid));
-        let sk = unique_key(&format!("ifc:{}/{}", cls_name, gid));
-        let elem_name = ent
-            .get_string(2)
-            .filter(|s| !s.trim().is_empty())
-            .map(String::from)
-            .unwrap_or_else(|| sk.clone());
+        let sk = unique_key(&format!("ifc:{}/{}", cls_name, built.gid));
+        let elem_name = built.raw_name.unwrap_or_else(|| sk.clone());
 
         let mut ifc_ext = Map::new();
-        ifc_ext.insert("global_id".into(), Value::String(gid.clone()));
+        ifc_ext.insert("global_id".into(), Value::String(built.gid.clone()));
         ifc_ext.insert("class".into(), Value::String(cls_name.clone()));
         ifc_ext.insert("storey".into(), Value::String(storey_name.to_string()));
-        if let Some(tag) = ent.get_string(7).filter(|s| !s.is_empty()) {
-            ifc_ext.insert("tag".into(), Value::String(tag.to_string()));
+        if let Some(ref tag) = built.tag {
+            ifc_ext.insert("tag".into(), Value::String(tag.clone()));
         }
-        if let Some(ot) = ent.get_string(4).filter(|s| !s.is_empty()) {
-            ifc_ext.insert("object_type".into(), Value::String(ot.to_string()));
+        if let Some(ref ot) = built.object_type {
+            ifc_ext.insert("object_type".into(), Value::String(ot.clone()));
         }
 
-        let mut summary_bits = vec![cls_name.clone(), format!("GlobalId={}", gid)];
+        let mut summary_bits = vec![cls_name.clone(), format!("GlobalId={}", built.gid)];
         let mut revit_params = Map::new();
         if let Some(psets) = elem_psets.get(&pid) {
             let mut ps_obj = Map::new();
@@ -1285,16 +1874,14 @@ pub fn parse_ifc(
         }
         el.insert("name".into(), Value::String(elem_name));
         el.insert("level".into(), Value::String(storey_name.to_string()));
-        el.insert("ifc_guid".into(), Value::String(gid));
+        el.insert("ifc_guid".into(), Value::String(built.gid));
         el.insert("category".into(), Value::String(revit_cat.into()));
         el.insert(
             "layer".into(),
             Value::String(format!("{}/{}", storey_name, cls_name)),
         );
-        if let Some(tname) = ent
-            .get_string(4)
-            .filter(|s| !s.trim().is_empty())
-            .map(String::from)
+        if let Some(tname) = built
+            .object_type
             .or_else(|| elem_types.get(&pid).cloned())
         {
             el.insert("type_name".into(), Value::String(tname));
@@ -1305,19 +1892,12 @@ pub fn parse_ifc(
             .get(&pid)
             .or_else(|| elem_type_ids.get(&pid).and_then(|tid| elem_materials.get(tid)))
             .cloned();
-        let primary_mat_id = mat_info.as_ref().and_then(|(_, mid)| *mid);
         if let Some((ref mat_name, _)) = mat_info {
             el.insert("material".into(), Value::String(mat_name.clone()));
         }
 
         // Optional explicit IFC surface style color/opacity
-        if let Some(app) = resolve_product_appearance(
-            &ent,
-            &item_styles,
-            &mat_styles,
-            primary_mat_id,
-            &mut decoder,
-        ) {
+        if let Some(app) = built.elem_appearance {
             el.insert("color_rgb".into(), json!(app.rgb));
             if let Some(op) = app.opacity {
                 el.insert("opacity".into(), json!(round4(op)));
@@ -1337,15 +1917,94 @@ pub fn parse_ifc(
         el.insert("parameters".into(), Value::Object(revit_params));
         el.insert("extensions".into(), json!({ "ifc": Value::Object(ifc_ext) }));
 
-        attach_mesh_geometry(
-            &mut el,
-            &verts,
-            &faces,
-            opts.blobs_dir,
-            opts.inline_face_limit,
-            mesh_stats,
-            opts.write_blobs,
-        )?;
+        if let Some(ref mut pmap) = prebuilt_map {
+            for p in &built.parts {
+                mesh_stats.total_vertices += p.mesh.0.len();
+                mesh_stats.total_faces += p.mesh.1.len();
+            }
+            let b0 = built.summary.bbox_min_m;
+            let b1 = built.summary.bbox_max_m;
+            mesh_stats.update_pt([b0[0] * geom_scale, b0[1] * geom_scale, b0[2] * geom_scale]);
+            mesh_stats.update_pt([b1[0] * geom_scale, b1[1] * geom_scale, b1[2] * geom_scale]);
+            pmap.insert(
+                sk,
+                PrebuiltElementGeom {
+                    parts: built.parts,
+                    summary: built.summary,
+                },
+            );
+        } else {
+            let total_v: usize = built.parts.iter().map(|p| p.mesh.0.len()).sum();
+            let total_f: usize = built.parts.iter().map(|p| p.mesh.1.len()).sum();
+            let mut combined_verts: Vec<[f64; 3]> = Vec::with_capacity(total_v);
+            let mut combined_faces: Vec<[usize; 3]> = Vec::with_capacity(total_f);
+            for p in &built.parts {
+                let base = combined_verts.len();
+                for v in &p.mesh.0 {
+                    combined_verts.push([
+                        round4(v[0] * mm_to_out),
+                        round4(v[1] * mm_to_out),
+                        round4(v[2] * mm_to_out),
+                    ]);
+                }
+                for &[a, b, c] in &p.mesh.1 {
+                    combined_faces.push([base + a as usize, base + b as usize, base + c as usize]);
+                }
+            }
+            attach_mesh_geometry(
+                &mut el,
+                &combined_verts,
+                &combined_faces,
+                opts.blobs_dir,
+                opts.inline_face_limit,
+                mesh_stats,
+                opts.write_blobs,
+            )?;
+
+            // When an element has multiple distinctly styled parts (e.g. window frame + glass)
+            // and is kept inline, also emit `mesh_parts` so serialized JSON IR preserves every material.
+            let will_offload =
+                opts.inline_face_limit >= 0 && (total_f as i64) > opts.inline_face_limit;
+            if built.parts.len() > 1 && !will_offload {
+                let mut parts_json = Vec::with_capacity(built.parts.len());
+                for p in &built.parts {
+                    let pv: Vec<Value> = p
+                        .mesh
+                        .0
+                        .iter()
+                        .map(|v| {
+                            json!([
+                                round4(v[0] * mm_to_out),
+                                round4(v[1] * mm_to_out),
+                                round4(v[2] * mm_to_out),
+                            ])
+                        })
+                        .collect();
+                    let pf: Vec<Value> = p
+                        .mesh
+                        .1
+                        .iter()
+                        .map(|t| json!([t[0], t[1], t[2]]))
+                        .collect();
+                    let mut po = Map::new();
+                    po.insert("vertices".into(), Value::Array(pv));
+                    po.insert("faces".into(), Value::Array(pf));
+                    if let Some(rgba) = p.color_rgba {
+                        po.insert(
+                            "color_rgb".into(),
+                            json!([
+                                (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                            ]),
+                        );
+                        po.insert("opacity".into(), json!(round4(rgba[3] as f64)));
+                    }
+                    parts_json.push(Value::Object(po));
+                }
+                el.insert("mesh_parts".into(), Value::Array(parts_json));
+            }
+        }
         elements.push(Value::Object(el));
     }
 
@@ -1355,8 +2014,16 @@ pub fn parse_ifc(
         "storeys": storeys_list.len(),
         "classes": class_counts,
         "skipped_without_geometry": ifc_stats.skipped_without_geometry(),
+        "basepoint": &basepoint,
     });
-    Ok((elements, meta, ifc_stats))
+    Ok(IfcParseOutput {
+        elements,
+        meta,
+        stats: ifc_stats,
+        prebuilt_meshes: prebuilt_map,
+        basepoint,
+        file_sha256,
+    })
 }
 
 #[cfg(test)]
@@ -1412,6 +2079,7 @@ END-ISO-10303-21;
                 blobs_dir: &blobs,
                 inline_face_limit: 5000,
                 write_blobs: false,
+                prebuilt_meshes_only: false,
             },
             &mut stats,
         )
@@ -1495,6 +2163,7 @@ END-ISO-10303-21;
                 blobs_dir: &blobs,
                 inline_face_limit: -1,
                 write_blobs: false,
+                prebuilt_meshes_only: false,
             },
             &mut stats,
         )
@@ -1610,6 +2279,7 @@ END-ISO-10303-21;
                 blobs_dir: &blobs,
                 inline_face_limit: -1,
                 write_blobs: false,
+                prebuilt_meshes_only: false,
             },
             &mut stats,
         )
@@ -1678,6 +2348,7 @@ END-ISO-10303-21;
                 blobs_dir: &blobs,
                 inline_face_limit: -1,
                 write_blobs: false,
+                prebuilt_meshes_only: false,
             },
             &mut stats,
         )
@@ -1689,5 +2360,192 @@ END-ISO-10303-21;
         let wall = els.iter().find(|e| e["kind"] == "direct_shape").unwrap();
         assert_eq!(wall["name"], "Стена 200");
         assert_eq!(wall["level"], "Этаж 1");
+    }
+
+    #[test]
+    fn multi_material_ifc_window_preserves_opaque_frame_and_transparent_glass_submeshes() {
+        // Real-world Revit-style IfcWindow: one IfcMappedItem pointing to an IfcRepresentationMap
+        // whose Body contains an opaque white frame solid (#34) AND a translucent blue glass solid (#35),
+        // each with its own IfcStyledItem. Previously, merging into one mesh + first style turned the
+        // entire window (including glass) solid opaque white (ARC-100).
+        let ifc_step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+FILE_NAME('window_multimat.ifc','2026-01-01T00:00:00',(''),(''),'bimmux','bimmux','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0000000000000000000001',$,'WinProj',$,$,$,$,(#10),#2);
+#2=IFCUNITASSIGNMENT((#3));
+#3=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#11,$);
+#11=IFCAXIS2PLACEMENT3D(#12,$,$);
+#12=IFCCARTESIANPOINT((0.,0.,0.));
+#20=IFCBUILDINGSTOREY('0000000000000000000020',$,'Level 1',$,$,#21,$,$,.ELEMENT.,0.);
+#21=IFCLOCALPLACEMENT($,#11);
+#25=IFCDIRECTION((0.,0.,1.));
+#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,#31,1200.,100.);
+#31=IFCAXIS2PLACEMENT2D(#32,$);
+#32=IFCCARTESIANPOINT((600.,0.));
+#34=IFCEXTRUDEDAREASOLID(#30,#11,#25,100.);
+#36=IFCCARTESIANPOINT((0.,0.,100.));
+#37=IFCAXIS2PLACEMENT3D(#36,$,$);
+#38=IFCRECTANGLEPROFILEDEF(.AREA.,$,#31,1000.,24.);
+#35=IFCEXTRUDEDAREASOLID(#38,#37,#25,1300.);
+#50=IFCCOLOURRGB($,0.95,0.95,0.95);
+#51=IFCSURFACESTYLERENDERING(#50,0.0,$,$,$,$,$,$,.NOTDEFINED.);
+#52=IFCSURFACESTYLE('WhitePVC',.BOTH.,(#51));
+#53=IFCSTYLEDITEM(#34,(#52),$);
+#60=IFCCOLOURRGB($,0.55,0.78,0.88);
+#61=IFCSURFACESTYLERENDERING(#60,0.72,$,$,$,$,$,$,.NOTDEFINED.);
+#62=IFCSURFACESTYLE('ClearGlass',.BOTH.,(#61));
+#63=IFCSTYLEDITEM(#35,(#62),$);
+#70=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#34,#35));
+#71=IFCREPRESENTATIONMAP(#11,#70);
+#72=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#12,1.,$);
+#73=IFCMAPPEDITEM(#71,#72);
+#74=IFCSHAPEREPRESENTATION(#10,'Body','MappedRepresentation',(#73));
+#75=IFCPRODUCTDEFINITIONSHAPE($,$,(#74));
+#80=IFCWINDOW('1W$2i3N4d5O6w7M8u9L0t1',$,'Window-01',$,'Double Glazed 1200x1400',#21,#75,'W-01',1400.,1200.,.WINDOW.,.SINGLE_PANEL.,$);
+#81=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000081',$,$,$,(#80),#20);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+        let tmp = std::env::temp_dir().join("bimmux_ifc_multimat_window.ifc");
+        fs::write(&tmp, ifc_step).unwrap();
+        let blobs = std::env::temp_dir().join("bimmux_ifc_multimat_blobs");
+
+        // 1. Cockpit fast path (prebuilt_meshes_only: true -> zero JSON meshes + typed parts)
+        let mut stats_fast = MeshStats::default();
+        let out_fast = parse_ifc_full(
+            &tmp,
+            &IfcImportOptions {
+                out_units: "mm",
+                offset: [0.0, 0.0, 0.0],
+                default_level: "Level 1",
+                class_filter: None,
+                as_family: false,
+                include_levels: false,
+                psets_to_params: false,
+                blobs_dir: &blobs,
+                inline_face_limit: -1,
+                write_blobs: false,
+                prebuilt_meshes_only: true,
+            },
+            &mut stats_fast,
+        )
+        .unwrap();
+
+        let win = out_fast.elements.iter().find(|e| e["name"] == "Window-01").unwrap();
+        assert!(win.get("mesh").is_none(), "Cockpit fast path must omit JSON mesh arrays");
+        let sk = win["sync_key"].as_str().unwrap();
+        let prebuilt = out_fast.prebuilt_meshes.as_ref().unwrap();
+        let pg = prebuilt.get(sk).expect("window missing from prebuilt_meshes");
+        assert_eq!(pg.parts.len(), 2, "expected 2 styled parts (frame + glass), got {}", pg.parts.len());
+
+        let alphas: Vec<f32> = pg.parts.iter().map(|p| p.color_rgba.unwrap()[3]).collect();
+        assert!(alphas.iter().any(|&a| a > 0.95), "missing opaque frame part: {:?}", alphas);
+        assert!(alphas.iter().any(|&a| a > 0.15 && a < 0.45), "missing translucent glass part: {:?}", alphas);
+
+        // Pack into BPV1 using prebuilt_meshes and verify 2 mesh descriptors share express_id 1
+        let doc = json!({ "schema_version": "0.1", "units": "mm", "elements": out_fast.elements });
+        let (buf, bpv_stats) = bimmux_geom::pack_ir_to_bpv1_with_prebuilt(
+            &doc,
+            Some(prebuilt),
+            &bimmux_geom::PackOptions { y_up: true, ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(bpv_stats.elements, 1);
+        assert_eq!(bpv_stats.meshes, 2, "BPV1 must emit 2 chunks (frame + glass)");
+        let flags = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+        assert_ne!(flags & 8, 0, "BPV1 must set FLAG_OUTWARD_ORIENTED");
+        let eid0 = u32::from_le_bytes(buf[104..108].try_into().unwrap());
+        let a0 = f32::from_le_bytes(buf[136..140].try_into().unwrap());
+        let eid1 = u32::from_le_bytes(buf[148..152].try_into().unwrap());
+        let a1 = f32::from_le_bytes(buf[180..184].try_into().unwrap());
+        assert_eq!(eid0, eid1, "both window parts must share the same express_id");
+        assert!((a0 - a1).abs() > 0.5, "frame alpha ({a0}) and glass alpha ({a1}) must differ");
+
+        // 2. CLI JSON path (prebuilt_meshes_only: false -> emits mesh_parts preserving glass)
+        let mut stats_json = MeshStats::default();
+        let (els_json, _, _) = parse_ifc(
+            &tmp,
+            &IfcImportOptions {
+                out_units: "mm",
+                offset: [0.0, 0.0, 0.0],
+                default_level: "Level 1",
+                class_filter: None,
+                as_family: false,
+                include_levels: false,
+                psets_to_params: false,
+                blobs_dir: &blobs,
+                inline_face_limit: -1,
+                write_blobs: false,
+                prebuilt_meshes_only: false,
+            },
+            &mut stats_json,
+        )
+        .unwrap();
+        let _ = fs::remove_file(&tmp);
+        let win_j = els_json.iter().find(|e| e["name"] == "Window-01").unwrap();
+        assert_eq!(win_j["mesh_parts"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn extracts_ifc_site_basepoint_and_map_conversion_georef() {
+        let ifc_step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+FILE_NAME('site_bp.ifc','2026-01-01T00:00:00',(''),(''),'bimmux','bimmux','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0000000000000000000001',$,'SiteProj',$,$,$,$,(#10),#2);
+#2=IFCUNITASSIGNMENT((#3));
+#3=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#11,$);
+#11=IFCAXIS2PLACEMENT3D(#12,$,$);
+#12=IFCCARTESIANPOINT((0.,0.,0.));
+#13=IFCCARTESIANPOINT((12500.,-4000.,1500.));
+#14=IFCAXIS2PLACEMENT3D(#13,$,$);
+#15=IFCLOCALPLACEMENT($,#14);
+#16=IFCSITE('0000000000000000000016',$,'MainSite',$,$,#15,$,$,.ELEMENT.,$,$,$,$,$);
+#17=IFCPROJECTEDCRS('EPSG:3857',$,'WGS84',$,'Mercator',$,$);
+#18=IFCMAPCONVERSION(#10,#17,418500000.,7509000000.,150000.,1.,0.,1.);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+        let tmp = std::env::temp_dir().join("bimmux_ifc_site_bp.ifc");
+        fs::write(&tmp, ifc_step).unwrap();
+        let blobs = std::env::temp_dir().join("bimmux_ifc_site_bp_blobs");
+        let mut stats = MeshStats::default();
+        let out = parse_ifc_full(
+            &tmp,
+            &IfcImportOptions {
+                out_units: "mm",
+                offset: [0.0, 0.0, 0.0],
+                default_level: "Level 1",
+                class_filter: None,
+                as_family: false,
+                include_levels: false,
+                psets_to_params: false,
+                blobs_dir: &blobs,
+                inline_face_limit: -1,
+                write_blobs: false,
+                prebuilt_meshes_only: true,
+            },
+            &mut stats,
+        )
+        .unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(out.basepoint.source, "ifc_site");
+        assert!((out.basepoint.origin_m[0] - 12.5).abs() < 1e-3);
+        assert!((out.basepoint.origin_m[1] - -4.0).abs() < 1e-3);
+        assert!((out.basepoint.origin_m[2] - 1.5).abs() < 1e-3);
+        assert_eq!(out.basepoint.crs_name.as_deref(), Some("EPSG:3857"));
+        let mc = out.basepoint.map_coords_m.expect("map_coords_m missing");
+        assert!((mc[0] - 418500.0).abs() < 1.0, "eastings={:?}", mc);
+        assert!((mc[1] - 7509000.0).abs() < 1.0, "northings={:?}", mc);
     }
 }

@@ -450,9 +450,11 @@ dependencies = [
 name = "bimmux-import"
 version = "0.8.2"
 dependencies = [
+ "bimmux-geom",
  "bimmux-ir",
  "ifc-lite-core",
  "ifc-lite-geometry",
+ "rayon",
  "rustc-hash",
  "serde",
  "serde_json",

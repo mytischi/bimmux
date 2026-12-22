@@ -73,6 +73,8 @@ pub struct CachedSourceFacts {
 pub struct ProjectSourceRuntime {
     pub summary: ProjectSourceSummary,
     pub ir_doc: Option<Arc<Value>>,
+    pub prebuilt_meshes: Option<Arc<bimmux_geom::PrebuiltMeshMap>>,
+    pub basepoint: Option<bimmux_import::IfcBasepointInfo>,
     pub metrics_facts: Option<CachedSourceFacts>,
     pub bpv1_bytes: Option<Vec<u8>>,
     pub bpv1_origin_m: Option<[f64; 3]>,

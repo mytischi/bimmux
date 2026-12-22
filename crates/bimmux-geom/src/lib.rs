@@ -3,13 +3,18 @@
 //! (zero `parry3d-f64` or `clap` dependency).
 
 pub mod bpv1;
+pub mod prebuilt;
 pub mod primitives;
 pub mod scene;
 pub mod v03;
 
 pub use bpv1::{
-    pack_ir_to_bpv1, PackOptions, PackStats, BPV1_HEADER_BYTES, BPV1_MAGIC, BPV1_MESH_DESC_BYTES,
-    BPV1_VERSION,
+    pack_ir_to_bpv1, pack_ir_to_bpv1_with_prebuilt, PackOptions, PackStats, BPV1_HEADER_BYTES,
+    BPV1_MAGIC, BPV1_MESH_DESC_BYTES, BPV1_VERSION,
+};
+pub use prebuilt::{
+    merge_parts_to_raw_mesh, parse_inline_mesh_parts, summarize_parts_mm, PrebuiltElementGeom,
+    PrebuiltMeshMap, PrebuiltMeshPart, PrebuiltMeshSummary,
 };
 pub use primitives::{
     axis_box, box_prism_along_segment, default_category_for_kind, extract_connected_keys,
@@ -19,7 +24,10 @@ pub use primitives::{
     resolve_column_dims_mm, resolve_element_mesh, resolve_slab_thickness_mm,
     resolve_wall_thickness_mm, CatalogDimHints, DimensionHints, RawMesh,
 };
-pub use scene::{compare_ir_scenes, ir_to_viewer_scene, SceneOptions, VIEWER_SCHEMA_VERSION};
+pub use scene::{
+    compare_ir_scenes, ir_to_viewer_scene, ir_to_viewer_scene_with_prebuilt, SceneOptions,
+    VIEWER_SCHEMA_VERSION,
+};
 pub use v03::{
     build_family_instance_v03_parts, build_wall_with_openings_meshes, classify_family_tier,
     compile_family_instance_v03_details, HostWallInfo, IrV03Context, V03FamilyDetails,

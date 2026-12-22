@@ -606,6 +606,8 @@ mod tests {
                 has_bpv1: false,
             },
             ir_doc: Some(Arc::new(ir)),
+            prebuilt_meshes: None,
+            basepoint: None,
             metrics_facts: None,
             bpv1_bytes: None,
             bpv1_origin_m: None,

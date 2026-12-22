@@ -795,6 +795,26 @@ pub fn build_source_facts(
     source_id_override: Option<&str>,
     key_prefix: Option<&str>,
 ) -> SourceFacts {
+    build_source_facts_with_prebuilt(
+        ir_doc,
+        classify_rules,
+        story_height_mm,
+        source_scope,
+        source_id_override,
+        key_prefix,
+        None,
+    )
+}
+
+pub fn build_source_facts_with_prebuilt(
+    ir_doc: &Value,
+    classify_rules: &[ClassifyRule],
+    story_height_mm: f64,
+    source_scope: Option<&str>,
+    source_id_override: Option<&str>,
+    key_prefix: Option<&str>,
+    prebuilt: Option<&bimmux_geom::PrebuiltMeshMap>,
+) -> SourceFacts {
     let ctx = build_fact_table_inner(
         ir_doc,
         classify_rules,
@@ -802,6 +822,7 @@ pub fn build_source_facts(
         source_scope,
         source_id_override,
         key_prefix,
+        prebuilt,
     );
     let src_id = source_id_override
         .map(String::from)
@@ -839,6 +860,7 @@ fn build_fact_table_inner(
     source_scope: Option<&str>,
     source_id_override: Option<&str>,
     key_prefix: Option<&str>,
+    prebuilt: Option<&bimmux_geom::PrebuiltMeshMap>,
 ) -> FactContext {
     let to_m = match ir_doc.get("units").and_then(Value::as_str).unwrap_or("mm") {
         "m" => 1.0,
@@ -1415,9 +1437,15 @@ fn build_fact_table_inner(
             }
             "window" | "door" | "family_instance" | "component_family" => {
                 if kind == "component_family" {
-                    if let Some(m_stats) =
-                        analyze_element_mesh_m(el, to_m, &levels, story_height_m, !is_ifc)
-                    {
+                    let prebuilt_el = prebuilt.and_then(|m| m.get(&sync_key));
+                    if let Some(m_stats) = analyze_element_mesh_m(
+                        el,
+                        to_m,
+                        &levels,
+                        story_height_m,
+                        !is_ifc,
+                        prebuilt_el,
+                    ) {
                         z_min_m = m_stats.z_min_m;
                         height_m = Some((m_stats.z_max_m, "derived"));
                         area_surface_m2 = Some((m_stats.surface_area_m2, "derived"));
@@ -1512,9 +1540,15 @@ fn build_fact_table_inner(
             "direct_shape" => {
                 let allow_massing_slice =
                     !is_ifc && (category.is_empty() || category.eq_ignore_ascii_case("OST_GenericModel"));
-                if let Some(m_stats) =
-                    analyze_element_mesh_m(el, to_m, &levels, story_height_m, allow_massing_slice)
-                {
+                let prebuilt_el = prebuilt.and_then(|m| m.get(&sync_key));
+                if let Some(m_stats) = analyze_element_mesh_m(
+                    el,
+                    to_m,
+                    &levels,
+                    story_height_m,
+                    allow_massing_slice,
+                    prebuilt_el,
+                ) {
                     z_min_m = m_stats.z_min_m;
                     let basis = if is_ifc { "derived" } else { "approximate" };
                     height_m = Some((m_stats.z_max_m, basis));
@@ -2334,8 +2368,35 @@ fn analyze_element_mesh_m(
     levels: &[LevelBand],
     story_height_m: f64,
     compute_slices: bool,
+    prebuilt_el: Option<&bimmux_geom::PrebuiltElementGeom>,
 ) -> Option<MeshStats> {
-    let (verts, raw_tris) = bimmux_geom::primitives::resolve_element_mesh(el, to_m)?;
+    if let Some(pg) = prebuilt_el {
+        if !compute_slices {
+            let s = pg.summary;
+            return Some(MeshStats {
+                z_min_m: s.bbox_min_m[2],
+                z_max_m: s.bbox_max_m[2],
+                x_span_m: (s.bbox_max_m[0] - s.bbox_min_m[0]).max(0.0),
+                y_span_m: (s.bbox_max_m[1] - s.bbox_min_m[1]).max(0.0),
+                surface_area_m2: s.surface_area_m2,
+                xy_footprint_m2: s.xy_footprint_m2,
+                upward_surface_area_m2: s.upward_surface_area_m2,
+                vertical_area_m2: s.vertical_area_m2,
+                closed_volume_m3: s.closed_volume_m3,
+                slices: Vec::new(),
+            });
+        }
+    }
+    let (verts, raw_tris) = if let Some(pg) = prebuilt_el {
+        let (verts_mm, tris) = bimmux_geom::merge_parts_to_raw_mesh(&pg.parts)?;
+        let verts_m: Vec<[f64; 3]> = verts_mm
+            .into_iter()
+            .map(|p| [p[0] * 0.001, p[1] * 0.001, p[2] * 0.001])
+            .collect();
+        (verts_m, tris)
+    } else {
+        bimmux_geom::primitives::resolve_element_mesh(el, to_m)?
+    };
     if verts.len() < 3 || raw_tris.is_empty() {
         return None;
     }
@@ -3527,16 +3588,26 @@ END-ISO-10303-21;
         .unwrap();
         let _ = fs::remove_file(&tmp);
 
-        let report = compute_metrics_report(
+        let facts = build_source_facts_with_prebuilt(
             &res.ir_doc,
-            "iso-9836",
             &default_international_classify_rules(),
+            3000.0,
+            None,
+            None,
+            None,
+            res.prebuilt_meshes.as_ref(),
+        );
+        let report = compute_metrics_report_from_facts(
+            &[&facts],
+            "iso-9836",
             &DashboardConfig::default(),
             3000.0,
             &HashSet::new(),
             None,
             false,
             false,
+            None,
+            "test-ifc4-80m2".to_string(),
             None,
         )
         .unwrap();
@@ -3602,16 +3673,26 @@ END-ISO-10303-21;
         .unwrap();
         let _ = fs::remove_file(&tmp);
 
-        let report = compute_metrics_report(
+        let facts = build_source_facts_with_prebuilt(
             &res.ir_doc,
-            "iso-9836",
             &default_international_classify_rules(),
+            3000.0,
+            None,
+            None,
+            None,
+            res.prebuilt_meshes.as_ref(),
+        );
+        let report = compute_metrics_report_from_facts(
+            &[&facts],
+            "iso-9836",
             &DashboardConfig::default(),
             3000.0,
             &HashSet::new(),
             None,
             false,
             false,
+            None,
+            "test-ifc4-80m2".to_string(),
             None,
         )
         .unwrap();

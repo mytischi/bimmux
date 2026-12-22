@@ -6,7 +6,10 @@
 pub mod ifc;
 pub mod mesh;
 
-pub use ifc::{decode_ifc_bytes, parse_ifc, IfcImportOptions, IfcParseStats};
+pub use ifc::{
+    decode_ifc_bytes, parse_ifc, parse_ifc_full, IfcBasepointInfo, IfcImportOptions,
+    IfcParseOutput, IfcParseStats,
+};
 pub use mesh::{
     attach_mesh_geometry, parse_gltf_glb, parse_obj, parse_stl, round4, sanitize_key,
     ImportedMesh, MeshStats,
@@ -38,11 +41,14 @@ pub struct ImportFileOptions {
     pub blobs_dir: Option<PathBuf>,
     pub inline_mesh_faces: i64,
     pub write_blobs: bool,
+    /// When `true`, IFC geometry stays in typed `prebuilt_meshes` instead of allocating millions
+    /// of `serde_json::Value` vertex/face arrays inside `ir_doc` (massive speedup for Cockpit).
+    pub prebuilt_meshes_only: bool,
 }
 
 impl ImportFileOptions {
     /// Sensible defaults for in-process Cockpit IFC/3D ingestion (no `.bimmux/` folders next to
-    /// the source file, levels + Psets enabled, meshes always inline in memory).
+    /// the source file, levels + Psets enabled, typed multi-material `prebuilt_meshes` fast path).
     pub fn for_cockpit(input: PathBuf, cache_blobs_dir: PathBuf) -> Self {
         Self {
             input,
@@ -62,6 +68,7 @@ impl ImportFileOptions {
             blobs_dir: Some(cache_blobs_dir),
             inline_mesh_faces: -1,
             write_blobs: false,
+            prebuilt_meshes_only: true,
         }
     }
 }
@@ -73,6 +80,12 @@ pub struct ImportFileResult {
     pub extra_meta: Value,
     pub mesh_stats: MeshStats,
     pub ifc_stats: IfcParseStats,
+    /// Typed multi-material meshes + precomputed summaries (populated on IFC Cockpit fast path).
+    pub prebuilt_meshes: Option<bimmux_geom::PrebuiltMeshMap>,
+    /// Extracted IFC model basepoint & optional georeferencing metadata.
+    pub basepoint: Option<IfcBasepointInfo>,
+    /// SHA-256 hex digest of the raw source file bytes (when computed during ingestion).
+    pub file_sha256: Option<String>,
 }
 
 fn unit_to_mm(u: &str) -> Result<f64, String> {
@@ -144,6 +157,9 @@ pub fn build_ir_from_file(opts: &ImportFileOptions) -> Result<ImportFileResult, 
     });
     let mut mesh_stats = MeshStats::default();
     let mut ifc_stats = IfcParseStats::default();
+    let mut prebuilt_meshes: Option<bimmux_geom::PrebuiltMeshMap> = None;
+    let mut basepoint: Option<IfcBasepointInfo> = None;
+    let mut file_sha256: Option<String> = None;
 
     let (elements, extra_meta) = if ext == "ifc" {
         let cls_filter: Option<HashSet<String>> = opts.classes.as_deref().map(|s| {
@@ -152,7 +168,7 @@ pub fn build_ir_from_file(opts: &ImportFileOptions) -> Result<ImportFileResult, 
                 .filter(|c| !c.is_empty())
                 .collect()
         });
-        let (els, meta, stats) = parse_ifc(
+        let out = parse_ifc_full(
             &clean_path,
             &IfcImportOptions {
                 out_units: &opts.units,
@@ -165,11 +181,15 @@ pub fn build_ir_from_file(opts: &ImportFileOptions) -> Result<ImportFileResult, 
                 blobs_dir: &blobs_dir,
                 inline_face_limit: opts.inline_mesh_faces,
                 write_blobs: opts.write_blobs,
+                prebuilt_meshes_only: opts.prebuilt_meshes_only,
             },
             &mut mesh_stats,
         )?;
-        ifc_stats = stats;
-        (els, meta)
+        ifc_stats = out.stats;
+        prebuilt_meshes = out.prebuilt_meshes;
+        basepoint = Some(out.basepoint);
+        file_sha256 = Some(out.file_sha256);
+        (out.elements, out.meta)
     } else {
         let in_units = if opts.input_units == "auto" {
             if ext == "glb" || ext == "gltf" {
@@ -274,5 +294,8 @@ pub fn build_ir_from_file(opts: &ImportFileOptions) -> Result<ImportFileResult, 
         extra_meta,
         mesh_stats,
         ifc_stats,
+        prebuilt_meshes,
+        basepoint,
+        file_sha256,
     })
 }

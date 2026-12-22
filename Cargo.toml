@@ -56,3 +56,15 @@ opt-level = 3
 
 [profile.release.package.rstar]
 opt-level = 3
+
+[profile.release.package.ifc-lite-core]
+opt-level = 3
+
+[profile.release.package.ifc-lite-geometry]
+opt-level = 3
+
+[profile.release.package.bimmux-import]
+opt-level = 3
+
+[profile.release.package.bimmux-geom]
+opt-level = 3
