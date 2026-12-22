@@ -892,6 +892,16 @@ namespace Bimmux.RevitDaemon.Tests
         }
 
         [Fact]
+        public void ExtrusionInitialEnd_IsNeverZero_WhenFormTopLiesOnSketchPlane()
+        {
+            const double mm = 1.0 / 304.8;
+            double tol = 0.8 * mm;
+            Assert.Equal(20.0 * mm, BimBuilder.ComputeInitialExtrusionEndFt(-20.0 * mm, 0.0, tol), 9);
+            Assert.Equal(3040.0 * mm, BimBuilder.ComputeInitialExtrusionEndFt(0.0, 3040.0 * mm, tol), 9);
+            Assert.Equal(-10.0 * mm, BimBuilder.ComputeInitialExtrusionEndFt(-30.0 * mm, -10.0 * mm, tol), 9);
+        }
+
+        [Fact]
         public void Arc116_VerticalColumn_BaseOffset_SectionOrientation_And_Verification()
         {
             const double mm = 1.0 / 304.8;

@@ -379,7 +379,7 @@ namespace Bimmux.RevitDaemon
                 }
 
                 if (hasCurtainLines)
-                    ApplyCurtainGridDivisions(b, profileWall, el, baseLevel.Elevation + baseOffsetFt, syncKey);
+                    ApplyCurtainGridDivisions(b, profileWall, el, baseLevel.ProjectElevation + baseOffsetFt, syncKey);
 
                 return new BimApplyItemResult { Element = profileWall, Action = recreated ? "recreated" : "created" };
             }
@@ -390,7 +390,7 @@ namespace Bimmux.RevitDaemon
             if (el.TryGetValue("height", out var hObj) && hObj != null)
                 heightFt = b.Ctx.ToFeet(Convert.ToDouble(hObj));
             else if (topLevel != null)
-                heightFt = Math.Max(topLevel.Elevation - baseLevel.Elevation, b.Ctx.ToFeet(300.0));
+                heightFt = Math.Max(topLevel.ProjectElevation - baseLevel.ProjectElevation, b.Ctx.ToFeet(300.0));
             else
                 heightFt = b.Ctx.ToFeet(3000.0);
 
@@ -477,7 +477,7 @@ namespace Bimmux.RevitDaemon
             }
 
             if (hasCurtainLines)
-                ApplyCurtainGridDivisions(b, wall, el, baseLevel.Elevation + baseOffsetFt, syncKey);
+                ApplyCurtainGridDivisions(b, wall, el, baseLevel.ProjectElevation + baseOffsetFt, syncKey);
 
             VerifyWallCurveAndWarn(b, wall, curve, syncKey);
 

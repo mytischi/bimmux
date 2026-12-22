@@ -1009,7 +1009,7 @@ namespace Bimmux.RevitDaemon
                     outElements.Add(Wrap(lvl, "level", track, new Dictionary<string, object>(StringComparer.Ordinal)
                     {
                         ["name"] = lvl.Name,
-                        ["elevation"] = ctx.FromFeet(lvl.Elevation - ctx.OriginFeet.Z)
+                        ["elevation"] = ctx.FromFeet(lvl.ProjectElevation - ctx.OriginFeet.Z)
                     }));
                 }
             }
@@ -1044,7 +1044,7 @@ namespace Bimmux.RevitDaemon
                     double heightFt = w.get_Parameter(BuiltInParameter.WALL_USER_HEIGHT_PARAM)?.AsDouble() ?? 0.0;
                     if (topLvl != null && baseLvl != null)
                     {
-                        double constrainedFt = (topLvl.Elevation + topOffsetFt) - (baseLvl.Elevation + baseOffsetFt);
+                        double constrainedFt = (topLvl.ProjectElevation + topOffsetFt) - (baseLvl.ProjectElevation + baseOffsetFt);
                         if (constrainedFt > 1e-4)
                             heightFt = constrainedFt;
                     }

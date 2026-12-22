@@ -107,7 +107,7 @@ namespace Bimmux.RevitDaemon
             // Vertical column path
             double? rawExplicitBaseOff = TryGetOptionalDouble(el, "base_offset");
             double? explicitBaseOffFt = rawExplicitBaseOff.HasValue ? (double?)b.Ctx.ToFeet(rawExplicitBaseOff.Value) : null;
-            double targetBaseOffFt = ComputeVerticalColumnBaseOffsetFt(basePt.Z, level.Elevation, explicitBaseOffFt);
+            double targetBaseOffFt = ComputeVerticalColumnBaseOffsetFt(basePt.Z, level.ProjectElevation, explicitBaseOffFt);
             var expectedSectionMm = ResolveColumnExpectedSectionMm(el, b.Ctx.ToFeet(1.0) * 304.8);
 
             if (existing?.Element is FamilyInstance existingCol && existingCol.Location is LocationPoint)
@@ -154,7 +154,7 @@ namespace Bimmux.RevitDaemon
                 }
 
                 col = b.Doc.Create.NewFamilyInstance(
-                    new XYZ(basePt.X, basePt.Y, level.Elevation),
+                    new XYZ(basePt.X, basePt.Y, level.ProjectElevation),
                     symbol,
                     level,
                     structural ? StructuralType.Column : StructuralType.NonStructural);
@@ -211,7 +211,7 @@ namespace Bimmux.RevitDaemon
         /// <summary>
         /// Pure-managed base offset calculation for vertical columns.
         /// Prefers <c>basePtZFt - baseLevelElevFt</c> (which already reflects BIMCraft/pulled Z),
-        /// falling back to explicit <c>base_offset</c> when <c>base_point.Z == level.Elevation</c>.
+        /// falling back to explicit <c>base_offset</c> when <c>base_point.Z == level.ProjectElevation</c>.
         /// </summary>
         internal static double ComputeVerticalColumnBaseOffsetFt(
             double basePtZFt,
@@ -478,7 +478,7 @@ namespace Bimmux.RevitDaemon
             if (actualPt == null)
                 return;
 
-            double expectedBaseZ = baseLevel.Elevation + targetBaseOffFt;
+            double expectedBaseZ = baseLevel.ProjectElevation + targetBaseOffFt;
             double actualBaseZ = actualPt.Z;
             var baseLvlParam = col.get_Parameter(BuiltInParameter.FAMILY_BASE_LEVEL_PARAM);
             var baseOffParam = col.get_Parameter(BuiltInParameter.FAMILY_BASE_LEVEL_OFFSET_PARAM);
@@ -487,11 +487,11 @@ namespace Bimmux.RevitDaemon
                 var bId = baseLvlParam.AsElementId();
                 var bLvl = (bId != null && bId != ElementId.InvalidElementId) ? b.Doc.GetElement(bId) as Level : null;
                 if (bLvl != null)
-                    actualBaseZ = bLvl.Elevation + baseOffParam.AsDouble();
+                    actualBaseZ = bLvl.ProjectElevation + baseOffParam.AsDouble();
             }
 
             var (hasTopTarget, targetTopOffFt) = ComputeVerticalColumnTopTarget(topLevel != null, targetBaseOffFt, topOffsetFt, heightFt);
-            double? expectedTopZ = hasTopTarget ? (double?)((topLevel ?? baseLevel).Elevation + targetTopOffFt) : null;
+            double? expectedTopZ = hasTopTarget ? (double?)((topLevel ?? baseLevel).ProjectElevation + targetTopOffFt) : null;
             double? actualTopZ = null;
             var topLvlParam = col.get_Parameter(BuiltInParameter.FAMILY_TOP_LEVEL_PARAM);
             var topOffParam = col.get_Parameter(BuiltInParameter.FAMILY_TOP_LEVEL_OFFSET_PARAM);
@@ -500,7 +500,7 @@ namespace Bimmux.RevitDaemon
                 var tId = topLvlParam.AsElementId();
                 var tLvl = (tId != null && tId != ElementId.InvalidElementId) ? b.Doc.GetElement(tId) as Level : null;
                 if (tLvl != null)
-                    actualTopZ = tLvl.Elevation + topOffParam.AsDouble();
+                    actualTopZ = tLvl.ProjectElevation + topOffParam.AsDouble();
             }
 
             (double SpanXMm, double SpanYMm)? expPlanSpan = null;
@@ -563,10 +563,10 @@ namespace Bimmux.RevitDaemon
                 var curTopId = topLvlParam.AsElementId();
                 var curTopLvl = (curTopId != null && curTopId != ElementId.InvalidElementId) ? doc.GetElement(curTopId) as Level : null;
                 if (curTopLvl != null)
-                    curTopZ = curTopLvl.Elevation + (topOffParam?.AsDouble() ?? 0.0);
+                    curTopZ = curTopLvl.ProjectElevation + (topOffParam?.AsDouble() ?? 0.0);
             }
 
-            double targetBaseZ = baseLevel.Elevation + targetBaseOffFt;
+            double targetBaseZ = baseLevel.ProjectElevation + targetBaseOffFt;
 
             void SetBase()
             {
@@ -888,7 +888,7 @@ namespace Bimmux.RevitDaemon
 
         /// <summary>
         /// Pure-managed Z computation for Revit's <c>NewFamilyInstance(XYZ, FamilySymbol, Level, StructuralType)</c>
-        /// overload, which interprets <c>XYZ.Z</c> as an offset relative to <c>level.Elevation</c>.
+        /// overload, which interprets <c>XYZ.Z</c> as an offset relative to <c>level.ProjectElevation</c>.
         /// Subtracting <paramref name="levelElevationFt"/> keeps the placed instance at absolute IR Z
         /// across zero, positive, and negative level elevations.
         /// </summary>
@@ -925,7 +925,7 @@ namespace Bimmux.RevitDaemon
             FamilyInstance created;
             if (level != null)
             {
-                double relZ = ComputeUnhostedPlacementZFt(targetAbsLoc.Z, level.Elevation);
+                double relZ = ComputeUnhostedPlacementZFt(targetAbsLoc.Z, level.ProjectElevation);
                 var placePt = new XYZ(targetAbsLoc.X, targetAbsLoc.Y, relZ);
                 created = doc.Create.NewFamilyInstance(placePt, symbol, level, StructuralType.NonStructural);
             }
@@ -989,7 +989,7 @@ namespace Bimmux.RevitDaemon
 
             if (level != null)
             {
-                double targetRelZ = ComputeUnhostedPlacementZFt(targetAbsLoc.Z, level.Elevation);
+                double targetRelZ = ComputeUnhostedPlacementZFt(targetAbsLoc.Z, level.ProjectElevation);
                 var elevParam = inst.get_Parameter(BuiltInParameter.INSTANCE_ELEVATION_PARAM)
                     ?? inst.get_Parameter(BuiltInParameter.INSTANCE_FREE_HOST_OFFSET_PARAM);
                 if (elevParam != null && !elevParam.IsReadOnly)

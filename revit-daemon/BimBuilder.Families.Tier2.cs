@@ -2250,7 +2250,8 @@ namespace Bimmux.RevitDaemon
                                     }
 
                                     var profile = MakeRectCurveArrArray(x0Ft, y0Ft, x1Ft, y1Ft, 0.0);
-                                    var ext = famDoc.FamilyCreate.NewExtrusion(!isVoid, profile, refSketchPlane, z1Ft);
+                                    var ext = famDoc.FamilyCreate.NewExtrusion(!isVoid, profile, refSketchPlane,
+                                        ComputeInitialExtrusionEndFt(z0Ft, z1Ft, famDoc.Application.ShortCurveTolerance));
                                     ext.StartOffset = z0Ft;
                                     ext.EndOffset = z1Ft;
 
@@ -2470,7 +2471,7 @@ namespace Bimmux.RevitDaemon
                                     if ((endFt - startFt) < shortTol)
                                         throw new InvalidOperationException($"Degenerate extrusion depth on {formId}.");
 
-                                    double initEndFt = Math.Abs(endFt) > shortTol ? endFt : (endFt - startFt);
+                                    double initEndFt = ComputeInitialExtrusionEndFt(startFt, endFt, shortTol);
                                     var ext = famDoc.FamilyCreate.NewExtrusion(!isVoid, profileArr, targetPlane, initEndFt);
                                     ext.StartOffset = startFt;
                                     ext.EndOffset = endFt;
@@ -3504,6 +3505,15 @@ namespace Bimmux.RevitDaemon
             return (false, warnings);
         }
 
+        /// <summary>
+        /// Initial <c>NewExtrusion</c> end offset. Revit rejects a zero end, so a form whose top lies on the
+        /// sketch plane (e.g. z = -20..0) starts with its own depth; Start/EndOffset are then set to the exact values.
+        /// </summary>
+        internal static double ComputeInitialExtrusionEndFt(double startFt, double endFt, double shortTolFt)
+        {
+            return Math.Abs(endFt) > shortTolFt ? endFt : (endFt - startFt);
+        }
+
         internal static (int SolidCount, double VolumeM3, int MaterializedCount) MeasureFamilySolidsAndMaterials(
             Document famDoc,
             FamilyManager famMgr,
@@ -3540,11 +3550,12 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
-            foreach (Extrusion ex in new FilteredElementCollector(famDoc).OfClass(typeof(Extrusion)).Cast<Extrusion>())
+            // GenericForm covers Extrusion, Blend, Sweep, SweptBlend and Revolution (ARC-123: blends were not counted).
+            foreach (GenericForm gf in new FilteredElementCollector(famDoc).OfClass(typeof(GenericForm)).Cast<GenericForm>())
             {
-                if (!ex.IsSolid) continue;
-                if (templateExtrusionIds != null && templateExtrusionIds.Contains(ex.Id.Value)) continue;
-                InspectElement(ex);
+                if (!gf.IsSolid) continue;
+                if (templateExtrusionIds != null && templateExtrusionIds.Contains(gf.Id.Value)) continue;
+                InspectElement(gf);
             }
             foreach (FreeFormElement ffe in new FilteredElementCollector(famDoc).OfClass(typeof(FreeFormElement)).Cast<FreeFormElement>())
             {

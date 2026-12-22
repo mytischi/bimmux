@@ -449,7 +449,7 @@ namespace Bimmux.RevitDaemon
                     {
                         ["id"] = lvl.Id.Value,
                         ["name"] = lvl.Name,
-                        ["elevation_mm"] = Math.Round(UnitUtils.ConvertFromInternalUnits(lvl.Elevation, UnitTypeId.Millimeters), 2)
+                        ["elevation_mm"] = Math.Round(UnitUtils.ConvertFromInternalUnits(lvl.ProjectElevation, UnitTypeId.Millimeters), 2)
                     });
                 }
 
