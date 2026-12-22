@@ -13,7 +13,8 @@ use crate::prebuilt::PrebuiltMeshMap;
 use crate::primitives::{
     axis_box, extract_curve_loop_xy, extruded_polygon_prism_with_holes, parse_curve_endpoints,
     parse_pt3, positive_f64, resolve_beam_dims_mm, resolve_column_dims_mm,
-    resolve_slab_thickness_mm, resolve_wall_thickness_mm, RawMesh,
+    resolve_slab_thickness_with_source, resolve_wall_thickness_with_source, wall_curve_length_mm,
+    RawMesh,
 };
 use crate::v03::{compile_family_instance_v03_details, IrV03Context, ROLE_CONNECTOR};
 use bimmux_ir::defaults::geometry_defaults;
@@ -681,24 +682,30 @@ fn compile_scene_element(
             // Populate concise dimensions for inspector HUD
             match kind.as_str() {
                 "wall" => {
-                    let t = v03_ctx
-                        .lookup_system_type("wall", type_name)
-                        .map(|(v, _)| v)
-                        .unwrap_or_else(|| resolve_wall_thickness_mm(el, scale, None));
+                    let t = resolve_wall_thickness_with_source(
+                        el,
+                        scale,
+                        Some(&v03_ctx.system_types_mm),
+                        None,
+                    )
+                    .mm;
                     dimensions.insert("thickness_mm".into(), json!((t * 10.0).round() / 10.0));
                     if let Some(h) = el.get("height").and_then(Value::as_f64) {
                         dimensions.insert("height_mm".into(), json!((h * scale * 10.0).round() / 10.0));
                     }
-                    if let Some((p0, p1)) = el.get("curve").and_then(|c| parse_curve_endpoints(c, scale)) {
-                        let len = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
+                    if let Some(len) = el.get("curve").and_then(|c| wall_curve_length_mm(c, scale)) {
                         dimensions.insert("length_mm".into(), json!((len * 10.0).round() / 10.0));
                     }
                 }
                 "floor" | "roof" | "ceiling" | "toposolid" => {
-                    let t = v03_ctx
-                        .lookup_system_type(&kind, type_name)
-                        .map(|(v, _)| v)
-                        .unwrap_or_else(|| resolve_slab_thickness_mm(el, &kind, scale, None));
+                    let t = resolve_slab_thickness_with_source(
+                        el,
+                        &kind,
+                        scale,
+                        Some(&v03_ctx.system_types_mm),
+                        None,
+                    )
+                    .mm;
                     dimensions.insert("thickness_mm".into(), json!((t * 10.0).round() / 10.0));
                 }
                 "column" => {
@@ -839,8 +846,21 @@ fn compile_scene_element(
     let ifc_class = el
         .get("extensions")
         .and_then(|x| x.get("ifc"))
-        .and_then(|i| i.get("class"))
-        .and_then(Value::as_str)
+        .and_then(|i| {
+            i.get("class")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    i.get("type_class")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+        })
+        .or_else(|| {
+            el.get("ifc_class")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
         .unwrap_or("");
     let raw_host_sync_key = el
         .get("host_sync_key")
@@ -1766,5 +1786,41 @@ mod tests {
         );
         assert_eq!(door["symbols_2d_world"].as_array().unwrap().len(), 2);
         assert!(!door["meshes"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn arc113_scene_reads_extensions_ifc_class_and_type_class_fallback() {
+        let ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "kind": "level", "sync_key": "lvl/L1", "name": "L1", "elevation": 0.0 },
+                {
+                    "kind": "family_instance",
+                    "sync_key": "gm/inst_class",
+                    "level": "L1",
+                    "family_name": "StairFam",
+                    "type_name": "Type1",
+                    "location": [0, 0, 0],
+                    "extensions": { "ifc": { "class": "IfcStair" } }
+                },
+                {
+                    "kind": "family_instance",
+                    "sync_key": "gm/type_class_only",
+                    "level": "L1",
+                    "family_name": "RailingFam",
+                    "type_name": "Type1",
+                    "location": [2000, 0, 0],
+                    "extensions": { "ifc": { "type_class": "IfcRailing" } }
+                }
+            ]
+        });
+
+        let scene = ir_to_viewer_scene(&ir, None, None, &SceneOptions::default());
+        let els = scene["elements"].as_array().unwrap();
+        let inst = els.iter().find(|e| e["sync_key"] == "gm/inst_class").unwrap();
+        assert_eq!(inst["ifc_class"], "IfcStair");
+        let type_only = els.iter().find(|e| e["sync_key"] == "gm/type_class_only").unwrap();
+        assert_eq!(type_only["ifc_class"], "IfcRailing");
     }
 }

@@ -108,8 +108,9 @@ bimmux-rhino read concept.3dm --map mapping.yaml `
   | python extras/insolation/bimmux_insolation.py - --lat 55.75 --date 2026-04-22 `
   | python extras/agr/bimmux_agr.py - --strict `
   | python extras/report/bimmux_report.py - --png board.png --svg board.svg --passthrough `
-  | bimmux --target 2026 --doc MyModel apply - --fallback-types --colors --prune --json
+  | bimmux --target 2026 --doc MyModel apply - --fallback-types --colors --prune --timeout-ms 300000 --json
 ```
+Pass `--timeout-ms <ms>` on `bimmux apply` (default `120000`) when syncing large models with many families/elements.
 
 ### Step E — Native Revit 3D Verification Screenshot
 ```powershell

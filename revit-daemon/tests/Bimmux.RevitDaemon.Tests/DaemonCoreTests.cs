@@ -626,5 +626,694 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.True(ElementTracker.HasAnnotationColors(golden));
             Assert.True(ElementTracker.HasWriteParameters(golden));
         }
+
+        [Fact]
+        public void Arc106_TryResolveRotationRadFromSources_FallsBackGracefullyWithoutThrowing()
+        {
+            // 1. Primary LocationPoint.Rotation succeeds
+            Assert.True(SyncEngine.TryResolveRotationRadFromSources(
+                readLocationRotation: () => Math.PI / 4.0,
+                readTransformBasisX: () => (1.0, 0.0, 0.0),
+                readHandOrientation: () => (1.0, 0.0, 0.0),
+                out double r1,
+                out string s1));
+            Assert.Equal(Math.PI / 4.0, r1, 6);
+            Assert.Equal("location_point", s1);
+
+            // 2. LocationPoint.Rotation throws Revit InvalidOperationException -> falls back to GetTransform().BasisX
+            Assert.True(SyncEngine.TryResolveRotationRadFromSources(
+                readLocationRotation: () => throw new InvalidOperationException("Unable to extract rotation from family instance."),
+                readTransformBasisX: () => (0.0, 1.0, 0.0),
+                readHandOrientation: () => (1.0, 0.0, 0.0),
+                out double r2,
+                out string s2));
+            Assert.Equal(Math.PI / 2.0, r2, 6);
+            Assert.Equal("transform_basis_x", s2);
+
+            // 3. LocationPoint.Rotation throws and BasisX is vertical (zero XY projection) -> falls back to HandOrientation
+            Assert.True(SyncEngine.TryResolveRotationRadFromSources(
+                readLocationRotation: () => throw new InvalidOperationException("Unable to extract rotation from family instance."),
+                readTransformBasisX: () => (0.0, 0.0, 1.0),
+                readHandOrientation: () => (-1.0, 0.0, 0.0),
+                out double r3,
+                out string s3));
+            Assert.Equal(Math.PI, r3, 6);
+            Assert.Equal("hand_orientation", s3);
+
+            // 4. All three fail or are vertical -> returns false without throwing
+            Assert.False(SyncEngine.TryResolveRotationRadFromSources(
+                readLocationRotation: () => throw new InvalidOperationException("Unable to extract rotation from family instance."),
+                readTransformBasisX: () => throw new InvalidOperationException("No transform"),
+                readHandOrientation: () => (0.0, 0.0, -1.0),
+                out double r4,
+                out string s4));
+            Assert.Equal(0.0, r4, 6);
+            Assert.Equal("unavailable", s4);
+        }
+
+        [Fact]
+        public void Arc111_ColumnTopOffset_ApplyAndPullHelpers()
+        {
+            // 1. Apply: top_level bound with negative top_offset (-250 mm in feet) -> targetTopOff = topOffsetFt (NOT 0!)
+            double neg250Ft = -250.0 / 304.8;
+            var (hasTop1, off1) = BimBuilder.ComputeVerticalColumnTopTarget(
+                hasTopLevel: true,
+                baseOffsetFt: -150.0 / 304.8,
+                topOffsetFt: neg250Ft,
+                heightFt: 3000.0 / 304.8);
+            Assert.True(hasTop1);
+            Assert.Equal(neg250Ft, off1, 6);
+
+            // 2. Apply: legacy IR with top_level bound and omitted top_offset (0.0) -> targetTopOff = 0.0
+            var (hasTop2, off2) = BimBuilder.ComputeVerticalColumnTopTarget(
+                hasTopLevel: true,
+                baseOffsetFt: 0.0,
+                topOffsetFt: 0.0,
+                heightFt: 3000.0 / 304.8);
+            Assert.True(hasTop2);
+            Assert.Equal(0.0, off2, 6);
+
+            // 3. Apply: unconnected column (no top_level) -> uses baseOffsetFt + heightFt
+            var (hasTop3, off3) = BimBuilder.ComputeVerticalColumnTopTarget(
+                hasTopLevel: false,
+                baseOffsetFt: -0.5,
+                topOffsetFt: -1.0,
+                heightFt: 12.0);
+            Assert.True(hasTop3);
+            Assert.Equal(11.5, off3, 6);
+
+            // 4. Pull: top_level + top_offset emitted together
+            var pulled = new Dictionary<string, object>(StringComparer.Ordinal);
+            SyncEngine.ApplyPulledColumnTopFields(pulled, "Level 2", -250.0);
+            Assert.Equal("Level 2", pulled["top_level"]);
+            Assert.Equal(-250.0, Assert.IsType<double>(pulled["top_offset"]), 6);
+
+            // 5. Pull: no top_level and zero offset -> neither field emitted
+            var pulledNone = new Dictionary<string, object>(StringComparer.Ordinal);
+            SyncEngine.ApplyPulledColumnTopFields(pulledNone, null, 0.0);
+            Assert.False(pulledNone.ContainsKey("top_level"));
+            Assert.False(pulledNone.ContainsKey("top_offset"));
+        }
+
+        [Fact]
+        public void Arc113_ResolveParameterWithStrategies_SupportsBipPrefixAndEnglishIfcFallbacks()
+        {
+            var builtins = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["IFC_EXPORT_ELEMENT_AS"] = "bip:IFC_EXPORT_ELEMENT_AS",
+                ["IFC_EXPORT_ELEMENT_TYPE_AS"] = "bip:IFC_EXPORT_ELEMENT_TYPE_AS",
+                ["IFC_EXPORT_PREDEFINEDTYPE"] = "bip:IFC_EXPORT_PREDEFINEDTYPE",
+                ["IFC_EXPORT_PREDEFINEDTYPE_TYPE"] = "bip:IFC_EXPORT_PREDEFINEDTYPE_TYPE",
+                ["ALL_MODEL_MARK"] = "bip:ALL_MODEL_MARK"
+            };
+            var localizedDisplay = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["Экспорт в IFC как"] = "display:ru_ifc_as",
+                ["Марка"] = "display:ru_mark"
+            };
+            Guid sampleGuid = new Guid("11111111-2222-3333-4444-555555555555");
+
+            string Resolve(string name, object val = null) =>
+                BimBuilder.ResolveParameterWithStrategies(
+                    name,
+                    val,
+                    lookupByBuiltInName: k => builtins.TryGetValue(k, out var v) ? v : null,
+                    lookupByGuid: g => g == sampleGuid ? "guid:matched" : null,
+                    lookupByDisplayName: n => localizedDisplay.TryGetValue(n, out var v) ? v : null);
+
+            // 1. Explicit bip: prefix resolves BuiltInParameter regardless of Revit UI language
+            Assert.Equal("bip:IFC_EXPORT_ELEMENT_AS", Resolve("bip:IFC_EXPORT_ELEMENT_AS"));
+            Assert.Equal("bip:IFC_EXPORT_ELEMENT_TYPE_AS", Resolve("BIP:ifc_export_element_type_as"));
+
+            // 2. Structured dict with "bip" key resolves BuiltInParameter even when display key is localized/arbitrary
+            var bipDict = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["bip"] = "IFC_EXPORT_PREDEFINEDTYPE",
+                ["value"] = "STRAIGHT_RUN_STAIR"
+            };
+            Assert.Equal("bip:IFC_EXPORT_PREDEFINEDTYPE", Resolve("CustomLabel", bipDict));
+
+            // 3. Unknown explicit bip: returns null strictly (does not fall through to display lookup)
+            Assert.Null(Resolve("bip:NON_EXISTENT_BIP"));
+
+            // 4. Invalid / numeric bip tokens are rejected by TryExtractBuiltInParameterName
+            Assert.False(BimBuilder.TryExtractBuiltInParameterName("bip:INVALID", null, out _));
+            Assert.False(BimBuilder.TryExtractBuiltInParameterName("bip:-1019001", null, out _));
+            Assert.False(BimBuilder.TryExtractBuiltInParameterName("bip:12345", null, out _));
+
+            // 5. Shared GUID lookup still works
+            Assert.Equal("guid:matched", Resolve("guid:11111111-2222-3333-4444-555555555555"));
+
+            // 6. Localized Russian display name still works
+            Assert.Equal("display:ru_ifc_as", Resolve("Экспорт в IFC как"));
+
+            // 7. English fallback maps "Export to IFC As" / "Export Type to IFC As" / "Mark" to BuiltInParameter on Russian Revit
+            Assert.Equal("bip:IFC_EXPORT_ELEMENT_AS", Resolve("Export to IFC As"));
+            Assert.Equal("bip:IFC_EXPORT_ELEMENT_TYPE_AS", Resolve("Export Type to IFC As"));
+            Assert.Equal("bip:ALL_MODEL_MARK", Resolve("Mark"));
+        }
+
+        [Fact]
+        public void Arc113_IfcExportSpec_ExtractDiffWarnAndPullRoundtrip()
+        {
+            // 1. Legacy IR without extensions.ifc -> empty spec, no diff, pull emits no empty extensions
+            var legacyEl = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["sync_key"] = "wall/legacy",
+                ["kind"] = "wall"
+            };
+            var legacySpec = BimBuilder.ExtractIfcExportSpec(legacyEl);
+            Assert.False(legacySpec.HasAny);
+            Assert.False(BimBuilder.HasIfcExportDiff(legacySpec, null, null, null, null));
+
+            var pulledLegacy = new Dictionary<string, object>(StringComparer.Ordinal) { ["sync_key"] = "wall/legacy" };
+            SyncEngine.ApplyPulledIfcExtensions(pulledLegacy, null, "", "   ", null);
+            Assert.False(pulledLegacy.ContainsKey("extensions"));
+
+            // 2. Full extensions.ifc extraction (class, type_class, predefined_type, type_predefined_type)
+            var ifcEl = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["sync_key"] = "gm/stair_01",
+                ["kind"] = "family_instance",
+                ["extensions"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["ifc"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["class"] = "  IfcStair  ",
+                        ["type_class"] = "IfcStairType",
+                        ["predefined_type"] = "STRAIGHT_RUN_STAIR",
+                        ["type_predefined_type"] = "STRAIGHT_RUN_STAIR"
+                    }
+                }
+            };
+            var spec = BimBuilder.ExtractIfcExportSpec(ifcEl);
+            Assert.True(spec.HasAny);
+            Assert.Equal("IfcStair", spec.ElementClass);
+            Assert.Equal("IfcStairType", spec.TypeClass);
+            Assert.Equal("STRAIGHT_RUN_STAIR", spec.PredefinedType);
+            Assert.Equal("STRAIGHT_RUN_STAIR", spec.TypePredefinedType);
+
+            // 3. Diff detection: identical values -> false; changed class -> true
+            Assert.False(BimBuilder.HasIfcExportDiff(spec, "IfcStair", "IfcStairType", "STRAIGHT_RUN_STAIR", "STRAIGHT_RUN_STAIR"));
+            Assert.True(BimBuilder.HasIfcExportDiff(spec, "IfcBuildingElementProxy", "IfcStairType", "STRAIGHT_RUN_STAIR", "STRAIGHT_RUN_STAIR"));
+            Assert.True(BimBuilder.HasIfcExportDiff(spec, "IfcStair", "", "STRAIGHT_RUN_STAIR", "STRAIGHT_RUN_STAIR"));
+
+            // 4. Optional top-level ifc_class fallback
+            var topLevelEl = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["sync_key"] = "gm/curtain_01",
+                ["ifc_class"] = "IfcCurtainWall"
+            };
+            Assert.Equal("IfcCurtainWall", BimBuilder.ExtractIfcExportSpec(topLevelEl).ElementClass);
+
+            // 5. OST_GenericModel missing IFC class warning logic
+            Assert.True(BimBuilder.ShouldWarnGenericModelMissingIfcClass(isGenericModelCategory: true, instanceIfcClass: null, typeIfcClass: ""));
+            Assert.False(BimBuilder.ShouldWarnGenericModelMissingIfcClass(isGenericModelCategory: true, instanceIfcClass: "IfcStair", typeIfcClass: null));
+            Assert.False(BimBuilder.ShouldWarnGenericModelMissingIfcClass(isGenericModelCategory: true, instanceIfcClass: null, typeIfcClass: "IfcRailing"));
+            Assert.False(BimBuilder.ShouldWarnGenericModelMissingIfcClass(isGenericModelCategory: false, instanceIfcClass: null, typeIfcClass: null));
+
+            // 6. Pull roundtrip into extensions.ifc while preserving existing sibling extension keys
+            var pulled = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["sync_key"] = "gm/stair_01",
+                ["extensions"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["custom_tag"] = "keep_me"
+                }
+            };
+            SyncEngine.ApplyPulledIfcExtensions(pulled, "IfcStair", "IfcStairType", "STRAIGHT_RUN_STAIR", null);
+            var extOut = Assert.IsType<Dictionary<string, object>>(pulled["extensions"]);
+            Assert.Equal("keep_me", extOut["custom_tag"]);
+            var ifcOut = Assert.IsType<Dictionary<string, object>>(extOut["ifc"]);
+            Assert.Equal("IfcStair", ifcOut["class"]);
+            Assert.Equal("IfcStairType", ifcOut["type_class"]);
+            Assert.Equal("STRAIGHT_RUN_STAIR", ifcOut["predefined_type"]);
+            Assert.False(ifcOut.ContainsKey("type_predefined_type"));
+        }
+
+        [Fact]
+        public void Arc115_UnhostedPlacementZ_SubtractedByLevelElevation_AcrossZeroPositiveNegativeLevels()
+        {
+            const double mm = 1.0 / 304.8;
+
+            // 1. Level at 0 -> Z unchanged (target 500mm -> placeZ 500mm -> final 0 + 500 = 500mm)
+            double placeZero = BimBuilder.ComputeUnhostedPlacementZFt(500.0 * mm, 0.0);
+            Assert.Equal(500.0 * mm, placeZero, 6);
+            Assert.Equal(500.0 * mm, 0.0 + placeZero, 6);
+
+            // 2. Positive level (+3600mm), target at +4100mm -> placeZ = +500mm -> final 3600 + 500 = 4100mm (no double Z!)
+            double placePos = BimBuilder.ComputeUnhostedPlacementZFt(4100.0 * mm, 3600.0 * mm);
+            Assert.Equal(500.0 * mm, placePos, 6);
+            Assert.Equal(4100.0 * mm, 3600.0 * mm + placePos, 6);
+
+            // 3. Negative level (-3000mm), target at -2800mm -> placeZ = +200mm -> final -3000 + 200 = -2800mm
+            double placeNeg = BimBuilder.ComputeUnhostedPlacementZFt(-2800.0 * mm, -3000.0 * mm);
+            Assert.Equal(200.0 * mm, placeNeg, 6);
+            Assert.Equal(-2800.0 * mm, -3000.0 * mm + placeNeg, 6);
+
+            // 4. No level -> absolute Z preserved
+            Assert.Equal(4100.0 * mm, BimBuilder.ComputeUnhostedPlacementZFt(4100.0 * mm, null), 6);
+
+            // 5. Post-Regenerate drift verification (0.5mm tolerance)
+            var (okExceeds, okDist, _, _, _) = BimBuilder.EvaluatePointPlacementDeviationMm(
+                (10.0, 20.0, 4100.0 * mm),
+                (10.0, 20.0, 4100.2 * mm),
+                0.5);
+            Assert.False(okExceeds);
+            Assert.Equal(0.2, okDist, 2);
+
+            var (badExceeds, badDist, _, _, badDz) = BimBuilder.EvaluatePointPlacementDeviationMm(
+                (10.0, 20.0, 4100.0 * mm),
+                (10.0, 20.0, 7700.0 * mm),
+                0.5);
+            Assert.True(badExceeds);
+            Assert.Equal(3600.0, badDist, 1);
+            Assert.Equal(3600.0, badDz, 1);
+        }
+
+        [Fact]
+        public void ExtrusionInitialEnd_IsNeverZero_WhenFormTopLiesOnSketchPlane()
+        {
+            const double mm = 1.0 / 304.8;
+            double tol = 0.8 * mm;
+            Assert.Equal(20.0 * mm, BimBuilder.ComputeInitialExtrusionEndFt(-20.0 * mm, 0.0, tol), 9);
+            Assert.Equal(3040.0 * mm, BimBuilder.ComputeInitialExtrusionEndFt(0.0, 3040.0 * mm, tol), 9);
+            Assert.Equal(-10.0 * mm, BimBuilder.ComputeInitialExtrusionEndFt(-30.0 * mm, -10.0 * mm, tol), 9);
+        }
+
+        [Fact]
+        public void Arc116_VerticalColumn_BaseOffset_SectionOrientation_And_Verification()
+        {
+            const double mm = 1.0 / 304.8;
+
+            // 1. Base offset derived from base_point.Z - level.Elevation (negative, positive, zero, explicit fallback)
+            Assert.Equal(-300.0 * mm, BimBuilder.ComputeVerticalColumnBaseOffsetFt(-300.0 * mm, 0.0, null), 6);
+            Assert.Equal(-200.0 * mm, BimBuilder.ComputeVerticalColumnBaseOffsetFt(3400.0 * mm, 3600.0 * mm, null), 6);
+            Assert.Equal(-500.0 * mm, BimBuilder.ComputeVerticalColumnBaseOffsetFt(3600.0 * mm, 3600.0 * mm, -500.0 * mm), 6);
+
+            // 2. Expected section parsing from width_mm/depth_mm and from type_name
+            var colExplicit = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["width_mm"] = 600.0,
+                ["depth_mm"] = 300.0
+            };
+            var sec1 = BimBuilder.ResolveColumnExpectedSectionMm(colExplicit);
+            Assert.True(sec1.HasValue);
+            Assert.Equal(600.0, sec1.Value.WidthMm, 3);
+            Assert.Equal(300.0, sec1.Value.DepthMm, 3);
+
+            var colFromName = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["type_name"] = "Rectangular 600 x 300"
+            };
+            var sec2 = BimBuilder.ResolveColumnExpectedSectionMm(colFromName);
+            Assert.True(sec2.HasValue);
+            Assert.Equal(600.0, sec2.Value.WidthMm, 3);
+            Assert.Equal(300.0, sec2.Value.DepthMm, 3);
+
+            // 3. Orientation alignment: aligned family -> 0 deg; transposed family -> 90 deg; square -> 0 deg
+            Assert.Equal(0.0, BimBuilder.ComputeColumnSectionOrientationOffsetDeg(600, 300, 600, 300), 6);
+            Assert.Equal(90.0, BimBuilder.ComputeColumnSectionOrientationOffsetDeg(600, 300, 300, 600), 6);
+            Assert.Equal(0.0, BimBuilder.ComputeColumnSectionOrientationOffsetDeg(400, 400, 400, 400), 6);
+
+            // 4. Rotated plan bbox extents at 0, 90, 37 deg
+            var (s0x, s0y) = BimBuilder.ComputeRotatedRectPlanExtentsMm(600, 300, 0);
+            Assert.Equal(600.0, s0x, 2);
+            Assert.Equal(300.0, s0y, 2);
+            var (s90x, s90y) = BimBuilder.ComputeRotatedRectPlanExtentsMm(600, 300, 90);
+            Assert.Equal(300.0, s90x, 2);
+            Assert.Equal(600.0, s90y, 2);
+            var (s37x, s37y) = BimBuilder.ComputeRotatedRectPlanExtentsMm(600, 300, 37);
+            Assert.True(s37x > 650.0 && s37y > 590.0);
+
+            // 5. Post-Regenerate drift verification catches XY flyaway, base_offset loss, and transposed section
+            var (ok, _, _, _, _) = BimBuilder.EvaluateColumnPlacementDeviationMm(
+                (5000 * mm, 2000 * mm, -300 * mm, 3400 * mm),
+                (5000.1 * mm, 2000 * mm, -300 * mm, 3400 * mm),
+                (300.0, 600.0),
+                (300.5, 599.8));
+            Assert.False(ok);
+
+            var (badBase, _, baseZDrift, _, _) = BimBuilder.EvaluateColumnPlacementDeviationMm(
+                (5000 * mm, 2000 * mm, -300 * mm, 3400 * mm),
+                (5000 * mm, 2000 * mm, 0.0, 3400 * mm));
+            Assert.True(badBase);
+            Assert.Equal(300.0, baseZDrift, 1);
+
+            var (badSpan, _, _, _, spanDrift) = BimBuilder.EvaluateColumnPlacementDeviationMm(
+                (5000 * mm, 2000 * mm, 0.0, 3600 * mm),
+                (5000 * mm, 2000 * mm, 0.0, 3600 * mm),
+                (300.0, 600.0),
+                (600.0, 300.0));
+            Assert.True(badSpan);
+            Assert.Equal(300.0, spanDrift, 1);
+        }
+
+        [Fact]
+        public void Arc117_WallJoinEndsPolicy_And_AxisDriftVerification()
+        {
+            const double mm = 1.0 / 304.8;
+
+            // 1. New wall without join_ends -> defaults to (false, false) (disallow auto-join for exact IR axes)
+            var plainWall = new Dictionary<string, object>(StringComparer.Ordinal) { ["sync_key"] = "wall/1" };
+            Assert.Equal((false, false), BimBuilder.ResolveWallJoinEnds(plainWall, null, null));
+
+            // 2. Existing wall without join_ends -> preserves existing join flags on update (idempotent)
+            Assert.Equal((true, false), BimBuilder.ResolveWallJoinEnds(plainWall, true, false));
+            Assert.Equal((false, false), BimBuilder.ResolveWallJoinEnds(plainWall, false, false));
+
+            // 3. Explicit join_ends: true overrides both creation and update
+            var joinTrue = new Dictionary<string, object>(StringComparer.Ordinal) { ["join_ends"] = true };
+            Assert.Equal((true, true), BimBuilder.ResolveWallJoinEnds(joinTrue, null, null));
+            Assert.Equal((true, true), BimBuilder.ResolveWallJoinEnds(joinTrue, false, false));
+
+            // 4. Explicit join_ends: false overrides even an existing joined wall
+            var joinFalse = new Dictionary<string, object>(StringComparer.Ordinal) { ["join_ends"] = false };
+            Assert.Equal((false, false), BimBuilder.ResolveWallJoinEnds(joinFalse, true, true));
+
+            // 5. Post-Regenerate curve deviation verification (0.5mm tolerance)
+            var (ok, okMax, _, _, _) = BimBuilder.EvaluateWallCurveDeviationMm(
+                (0, 0, 0), (5000 * mm, 0, 0),
+                (0.2 * mm, 0, 0), (5000.1 * mm, 0, 0),
+                (2500 * mm, 0, 0), (2500.1 * mm, 0, 0));
+            Assert.False(ok);
+            Assert.True(okMax <= 0.5);
+
+            var (shifted, maxShift, d0, d1, dm) = BimBuilder.EvaluateWallCurveDeviationMm(
+                (0, 0, 0), (5000 * mm, 0, 0),
+                (0, 85 * mm, 0), (5100 * mm, 85 * mm, 0),
+                (2500 * mm, 0, 0), (2550 * mm, 85 * mm, 0));
+            Assert.True(shifted);
+            Assert.True(maxShift > 130.0);
+            Assert.Equal(85.0, d0, 1);
+            Assert.True(d1 > 130.0);
+            Assert.True(dm > 95.0);
+        }
+
+        [Fact]
+        public void Arc118_FamilyMaterialResolution_EmptyFamilyError_And_PostBuildAudit()
+        {
+            // 1. ResolveFormMaterialName resolves material_param via typeValues & paramDefs default, plus fallback_mesh.material
+            var paramDefs = new List<Dictionary<string, object>>
+            {
+                new Dictionary<string, object>(StringComparer.Ordinal) { ["name"] = "Panel Mat", ["default"] = "Oak Default" }
+            };
+            var typeVals = new Dictionary<string, object>(StringComparer.Ordinal) { ["Panel Mat"] = "Walnut Type" };
+            var formWithParam = new Dictionary<string, object>(StringComparer.Ordinal) { ["material_param"] = "Panel Mat" };
+
+            Assert.Equal("Walnut Type", BimBuilder.ResolveFormMaterialName(formWithParam, null, typeVals, paramDefs, out string mp1));
+            Assert.Equal("Panel Mat", mp1);
+
+            Assert.Equal("Oak Default", BimBuilder.ResolveFormMaterialName(formWithParam, null, null, paramDefs, out string mp2));
+            Assert.Equal("Panel Mat", mp2);
+
+            var meshWithMat = new Dictionary<string, object>(StringComparer.Ordinal) { ["material"] = "Glass Clear" };
+            Assert.Equal("Glass Clear", BimBuilder.ResolveFormMaterialName(new Dictionary<string, object>(StringComparer.Ordinal), meshWithMat, null, null, out string mp3));
+            Assert.Null(mp3);
+
+            // 2. ResolveTier3FallbackMaterialName falls back from baked geomEl -> parametric.forms material_param
+            var famDef = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["parametric"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["forms"] = new List<object> { formWithParam }
+                }
+            };
+            var bakedNoMat = new Dictionary<string, object>(StringComparer.Ordinal) { ["mesh"] = new Dictionary<string, object>(StringComparer.Ordinal) };
+            Assert.Equal("Walnut Type", BimBuilder.ResolveTier3FallbackMaterialName(famDef, bakedNoMat, typeVals, paramDefs, out string mp4));
+            Assert.Equal("Panel Mat", mp4);
+
+            // 3. ComputeMeshVolumeM3 on a 1000x1000x1000mm unit cube == 1.0 m^3
+            var unitCube = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["vertices"] = new List<object>
+                {
+                    new List<object> { 0, 0, 0 }, new List<object> { 1000, 0, 0 },
+                    new List<object> { 1000, 1000, 0 }, new List<object> { 0, 1000, 0 },
+                    new List<object> { 0, 0, 1000 }, new List<object> { 1000, 0, 1000 },
+                    new List<object> { 1000, 1000, 1000 }, new List<object> { 0, 1000, 1000 }
+                },
+                ["faces"] = new List<object>
+                {
+                    new List<object> { 0, 3, 2 }, new List<object> { 0, 2, 1 },
+                    new List<object> { 4, 5, 6 }, new List<object> { 4, 6, 7 },
+                    new List<object> { 0, 1, 5 }, new List<object> { 0, 5, 4 },
+                    new List<object> { 1, 2, 6 }, new List<object> { 1, 6, 5 },
+                    new List<object> { 2, 3, 7 }, new List<object> { 2, 7, 6 },
+                    new List<object> { 3, 0, 4 }, new List<object> { 3, 4, 7 }
+                }
+            };
+            Assert.Equal(1.0, BimBuilder.ComputeMeshVolumeM3(unitCube, 0.001), 4);
+
+            // 4. Empty family (0 solids) MUST be classified as build error (IsEmptyError == true)
+            var (emptyErr, _) = BimBuilder.EvaluateCompiledFamilyAudit("fam/empty", 2, 0, 0.5, 0.0, 2, 0, 0, 0);
+            Assert.True(emptyErr);
+
+            // 5. Partial solids / volume mismatch / missing material emit structured warnings (not empty error)
+            var (partialErr, warns) = BimBuilder.EvaluateCompiledFamilyAudit("fam/partial", 3, 2, 1.0, 0.4, 2, 1, 0, 0);
+            Assert.False(partialErr);
+            Assert.Equal(3, warns.Count);
+
+            // 6. Exact match -> no error, no warnings
+            var (cleanErr, cleanWarns) = BimBuilder.EvaluateCompiledFamilyAudit("fam/clean", 2, 2, 1.0, 1.02, 2, 2, 0, 0);
+            Assert.False(cleanErr);
+            Assert.Empty(cleanWarns);
+        }
+
+        [Fact]
+        public void Arc120_RollbackException_IncludesFailuresAndSyncKeys_And_MonitoredElementWarning()
+        {
+            var capturedErrors = new List<Dictionary<string, object>>
+            {
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "revit_failure_preprocessor",
+                    ["severity"] = "error",
+                    ["failure_id"] = "12345678-1111-2222-3333-444444444444",
+                    ["message"] = "Level elevation cannot be modified while monitored.",
+                    ["element_ids"] = new List<long> { 9001L, 9002L },
+                    ["action"] = "rollback_required"
+                }
+            };
+
+            var ex = BatchTransactionContext.BuildRollbackException(
+                "RolledBack",
+                capturedErrors,
+                id => id == 9001L ? "level/L2" : null);
+
+            Assert.Equal("REVIT_TRANSACTION_ROLLED_BACK", ex.ErrorCode);
+            Assert.Contains("Level elevation cannot be modified while monitored.", ex.Message);
+            Assert.Contains("level/L2", ex.Message);
+            Assert.Equal("RolledBack", ex.Context["transaction_status"]);
+
+            var failures = Assert.IsType<List<Dictionary<string, object>>>(ex.Context["failures"]);
+            Assert.Single(failures);
+            Assert.Equal("12345678-1111-2222-3333-444444444444", failures[0]["failure_id"]);
+            Assert.Equal("level/L2", failures[0]["sync_key"]);
+            var syncKeys = Assert.IsType<List<string>>(failures[0]["sync_keys"]);
+            Assert.Contains("level/L2", syncKeys);
+
+            // Monitored element pre-write warning
+            var warn = SyncEngine.BuildMonitoredElementWarning("level/L2", "level", 9001L, "Level 2", new List<long> { 500L });
+            Assert.Equal("MONITORED_LINK_ELEMENT", warn["code"]);
+            Assert.Equal("level/L2", warn["sync_key"]);
+            Assert.Equal(9001L, warn["element_id"]);
+            Assert.Contains("IsMonitoringLinkElement", Assert.IsType<string>(warn["message"]));
+        }
+
+        [Fact]
+        public void Arc119_ApplyProgressTracker_And_HonestTimeoutOutcome()
+        {
+            // 1. Timed out while still queued (never started in Revit UI thread)
+            var queuedOutcome = ApplyProgressTracker.BuildTimeoutOutcome(120000, started: false, completed: false, null);
+            Assert.Equal("REVIT_UI_TIMEOUT", queuedOutcome.ErrorCode);
+            Assert.True(queuedOutcome.Retryable);
+            var qStatus = Assert.IsType<Dictionary<string, object>>(queuedOutcome.ErrorContext["timeout_status"]);
+            Assert.False(Assert.IsType<bool>(qStatus["started"]));
+            Assert.False(Assert.IsType<bool>(qStatus["still_running_in_revit"]));
+            Assert.Equal(0, Assert.IsType<int>(qStatus["committed_elements"]));
+            Assert.False(Assert.IsType<bool>(qStatus["rolled_back"]));
+
+            // 2. Timed out mid-apply -> reports phase, in-flight count, still_running_in_revit=true, and cancellation_requested=true
+            var tracker = new ApplyProgressTracker();
+            tracker.SetTotals(120, 520);
+            tracker.SetPhase("elements");
+            tracker.SetFamiliesProcessed(120);
+            tracker.SetElementsProcessed(210);
+            tracker.RequestCancel();
+
+            var snap = tracker.ToSnapshot(started: true, completed: false);
+            var runningOutcome = ApplyProgressTracker.BuildTimeoutOutcome(120000, started: true, completed: false, snap);
+            Assert.Equal("REVIT_UI_TIMEOUT", runningOutcome.ErrorCode);
+            Assert.Contains("elements", runningOutcome.ErrorMessage);
+            Assert.Contains("still_running_in_revit=True", runningOutcome.ErrorMessage);
+            var rStatus = Assert.IsType<Dictionary<string, object>>(runningOutcome.ErrorContext["timeout_status"]);
+            Assert.True(Assert.IsType<bool>(rStatus["still_running_in_revit"]));
+            Assert.True(Assert.IsType<bool>(rStatus["cancellation_requested"]));
+            Assert.Equal(120, Assert.IsType<int>(rStatus["families_processed"]));
+            Assert.Equal(210, Assert.IsType<int>(rStatus["in_flight_elements"]));
+            Assert.Equal(0, Assert.IsType<int>(rStatus["committed_elements"]));
+            Assert.False(Assert.IsType<bool>(rStatus["rolled_back"]));
+
+            // 3. After cooperative rollback finishes -> rolled_back=true, still_running_in_revit=false
+            tracker.MarkRolledBack();
+            var rbSnap = tracker.ToSnapshot(started: true, completed: true);
+            Assert.False(Assert.IsType<bool>(rbSnap["still_running_in_revit"]));
+            Assert.True(Assert.IsType<bool>(rbSnap["rolled_back"]));
+            Assert.Equal(0, Assert.IsType<int>(rbSnap["committed_elements"]));
+        }
+
+        [Fact]
+        public void Arc121_LevelProjectElevationOffset_And_GridNameAdoptionOrConflict()
+        {
+            const double mm = 1.0 / 304.8;
+
+            // 1. Project Base Point at +500mm: existing level at internal Z=3500mm reports Elevation=3000mm.
+            //    Target internal Z=4000mm must write Level.Elevation=3500mm (so ProjectElevation becomes 4000mm).
+            double propFor4000 = BimBuilder.ComputeTargetLevelElevationPropertyFt(
+                targetInternalZFt: 4000.0 * mm,
+                currentProjectElevationFt: 3500.0 * mm,
+                currentElevationPropFt: 3000.0 * mm);
+            Assert.Equal(3500.0 * mm, propFor4000, 6);
+
+            // 2. Newly created level shifted +500mm by PBP (landed at ProjectElevation=3500, Elevation=3000) ->
+            //    correcting back to target internal Z=3000mm writes Elevation=2500mm.
+            double propCorrected = BimBuilder.ComputeTargetLevelElevationPropertyFt(
+                targetInternalZFt: 3000.0 * mm,
+                currentProjectElevationFt: 3500.0 * mm,
+                currentElevationPropFt: 3000.0 * mm);
+            Assert.Equal(2500.0 * mm, propCorrected, 6);
+
+            // 3. Zero PBP -> unchanged
+            Assert.Equal(3000.0 * mm, BimBuilder.ComputeTargetLevelElevationPropertyFt(3000.0 * mm, 0.0, 0.0), 6);
+
+            // 4. Grid matching: same axis line (even reversed or different length) -> match -> adopt
+            Assert.True(BimBuilder.GridLinesMatchInPlan((0, 0), (0, 20), (0, 25), (0, -5)));
+            Assert.Equal("adopt", BimBuilder.ClassifyNamedGridAdoption(hasNamedGrid: true, geometryMatches: true));
+
+            // 5. Grid conflict: same name, shifted axis -> no match -> conflict (never delete foreign grid)
+            Assert.False(BimBuilder.GridLinesMatchInPlan((0, 0), (0, 20), (6.0, 0), (6.0, 20)));
+            Assert.False(BimBuilder.GridLinesMatchInPlan((0, 0), (0, 20), (0, 0), (20, 0)));
+            Assert.Equal("conflict", BimBuilder.ClassifyNamedGridAdoption(hasNamedGrid: true, geometryMatches: false));
+            Assert.Equal("create", BimBuilder.ClassifyNamedGridAdoption(hasNamedGrid: false, geometryMatches: false));
+
+            // 6. Arc grid matching
+            Assert.True(BimBuilder.GridArcsMatchInPlan((0, 0), 10.0, (0, 0), 10.0));
+            Assert.False(BimBuilder.GridArcsMatchInPlan((0, 0), 10.0, (0, 0), 12.0));
+        }
+
+        [Fact]
+        public void Arc123_BlendEvaluation_DistinctTopBottomElevations_CurvesAndDiagnostics()
+        {
+            var vars = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["H"] = 1000.0
+            };
+
+            // 1. Blend with lines + 180° circular arc on XY
+            var blendArcFd = new Dictionary<string, object>
+            {
+                ["id"] = "form_blend_arc",
+                ["kind"] = "blend",
+                ["plane"] = "xy",
+                ["from"] = 100.0,
+                ["to"] = "100 + H",
+                ["bottom_curves"] = new List<object>
+                {
+                    new Dictionary<string, object> { ["type"] = "line", ["start"] = new List<object> { 0.0, 0.0 }, ["end"] = new List<object> { 400.0, 0.0 } },
+                    new Dictionary<string, object> { ["type"] = "arc", ["start"] = new List<object> { 400.0, 0.0 }, ["end"] = new List<object> { 400.0, 200.0 }, ["turn_deg"] = 180.0 },
+                    new Dictionary<string, object> { ["type"] = "line", ["start"] = new List<object> { 400.0, 200.0 }, ["end"] = new List<object> { 0.0, 200.0 } },
+                    new Dictionary<string, object> { ["type"] = "line", ["start"] = new List<object> { 0.0, 200.0 }, ["end"] = new List<object> { 0.0, 0.0 } }
+                },
+                ["top_curves"] = new List<object>
+                {
+                    new Dictionary<string, object> { ["type"] = "line", ["start"] = new List<object> { 50.0, 20.0 }, ["end"] = new List<object> { 350.0, 20.0 } },
+                    new Dictionary<string, object> { ["type"] = "arc", ["start"] = new List<object> { 350.0, 20.0 }, ["end"] = new List<object> { 350.0, 180.0 }, ["turn_deg"] = 180.0 },
+                    new Dictionary<string, object> { ["type"] = "line", ["start"] = new List<object> { 350.0, 180.0 }, ["end"] = new List<object> { 50.0, 180.0 } },
+                    new Dictionary<string, object> { ["type"] = "line", ["start"] = new List<object> { 50.0, 180.0 }, ["end"] = new List<object> { 50.0, 20.0 } }
+                }
+            };
+            Assert.True(ParametricFormulaEngine.TryEvaluateBlend(blendArcFd, vars, out var ebArc, out string err1), err1);
+            Assert.Equal("xy", ebArc.Plane);
+            Assert.Equal(100.0, ebArc.BottomMm, 4);
+            Assert.Equal(1100.0, ebArc.TopMm, 4);
+            Assert.Equal(4, ebArc.BottomCurves.Count);
+            Assert.Equal(4, ebArc.TopCurves.Count);
+            var arcSeg = ebArc.BottomCurves.Find(c => c.Kind == "arc");
+            Assert.NotNull(arcSeg);
+            Assert.Equal(500.0, arcSeg.MidU, 3);
+            Assert.Equal(100.0, arcSeg.MidV, 3);
+
+            // Top profile plane elevation must strictly differ from bottom plane (prevents Revit 2024 code 1)
+            var specXy = ParametricFormulaEngine.ComputeBlendPlaneSpecFt("xy", ebArc.BottomMm, ebArc.TopMm, 0.0);
+            Assert.True(specXy.SeparationFt > 3.0);
+            Assert.Equal(100.0 / 304.8, specXy.OriginZFt, 6);
+            Assert.Equal(1100.0, specXy.TopWMm, 4);
+
+            // 2. Full circle bottom -> full 360° elliptical_arc top: each auto-split into 2 bound segments (Revit NewBlend requirement)
+            var blendEllipseFd = new Dictionary<string, object>
+            {
+                ["id"] = "form_blend_ell",
+                ["kind"] = "blend",
+                ["plane"] = "xz",
+                ["from"] = 500.0,
+                ["to"] = 0.0, // inverted from > to: must swap loops cleanly so BottomMm < TopMm
+                ["bottom_curves"] = new List<object>
+                {
+                    new Dictionary<string, object> { ["type"] = "circle", ["center"] = new List<object> { 0.0, 0.0 }, ["radius"] = 200.0 }
+                },
+                ["top_curves"] = new List<object>
+                {
+                    new Dictionary<string, object> { ["type"] = "elliptical_arc", ["center"] = new List<object> { 0.0, 0.0 }, ["rx"] = 150.0, ["ry"] = 80.0, ["start_deg"] = 0.0, ["end_deg"] = 360.0 }
+                }
+            };
+            Assert.True(ParametricFormulaEngine.TryEvaluateBlend(blendEllipseFd, vars, out var ebEll, out string err2), err2);
+            Assert.Equal(0.0, ebEll.BottomMm, 4);
+            Assert.Equal(500.0, ebEll.TopMm, 4);
+            Assert.Equal(2, ebEll.BottomCurves.Count);
+            Assert.Equal(2, ebEll.TopCurves.Count);
+            Assert.All(ebEll.BottomCurves, c => Assert.Equal("elliptical_arc", c.Kind));
+            Assert.All(ebEll.TopCurves, c => Assert.Equal("arc", c.Kind));
+            var specXz = ParametricFormulaEngine.ComputeBlendPlaneSpecFt("xz", ebEll.BottomMm, ebEll.TopMm, 0.0);
+            Assert.Equal(500.0 / 304.8, specXz.SeparationFt, 6);
+
+            // 3. Unequal segment counts (4-edge bottom -> 3-edge top)
+            var blendUnequalFd = new Dictionary<string, object>
+            {
+                ["id"] = "form_blend_unequal",
+                ["kind"] = "blend",
+                ["plane"] = "xy",
+                ["from"] = 0.0,
+                ["to"] = 600.0,
+                ["bottom_profile"] = new List<object>
+                {
+                    new List<object> { 0.0, 0.0 },
+                    new List<object> { 300.0, 0.0 },
+                    new List<object> { 300.0, 300.0 },
+                    new List<object> { 0.0, 300.0 }
+                },
+                ["top_profile"] = new List<object>
+                {
+                    new List<object> { 50.0, 50.0 },
+                    new List<object> { 250.0, 50.0 },
+                    new List<object> { 150.0, 250.0 }
+                }
+            };
+            Assert.True(ParametricFormulaEngine.TryEvaluateBlend(blendUnequalFd, vars, out var ebUneq, out string err3), err3);
+            Assert.Equal(4, ebUneq.BottomCurves.Count);
+            Assert.Equal(3, ebUneq.TopCurves.Count);
+
+            // 4. Coincident from == to must fail with explicit error reason (never send flat blend to Revit 2024)
+            var flatBlendFd = new Dictionary<string, object>(blendUnequalFd) { ["to"] = 0.0 };
+            Assert.False(ParametricFormulaEngine.TryEvaluateBlend(flatBlendFd, vars, out _, out string flatErr));
+            Assert.Contains("coincide", flatErr);
+
+            // 5. ComputeExpectedFormSpanMm includes blend forms
+            BimBuilder.ComputeExpectedFormSpanMm(new List<Dictionary<string, object>> { blendArcFd }, vars, out double? spanX, out double? spanZ);
+            Assert.NotNull(spanX);
+            Assert.NotNull(spanZ);
+            Assert.Equal(500.0, spanX.Value, 1);
+            Assert.Equal(1000.0, spanZ.Value, 1);
+        }
     }
 }

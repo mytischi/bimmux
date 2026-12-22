@@ -144,5 +144,74 @@ namespace Bimmux.RevitDaemon.Tests
             string h2 = BimBuilder.ComputeFamilyDefinitionHash(modDef);
             Assert.NotEqual(h1, h2);
         }
+
+        [Fact]
+        public void Arc107_PolygonExtrusion_EvaluatesPlanesBoundsAndExpectedSpan()
+        {
+            var vars = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["H"] = 1000.0
+            };
+
+            // YZ triangle: u=0..100 (Y), v=0..1000 (Z), w=0..300 (X)
+            var yzForm = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["id"] = "form_yz",
+                ["kind"] = "polygon_extrusion",
+                ["plane"] = "yz",
+                ["profile"] = new List<object>
+                {
+                    new List<object> { "0", "0" },
+                    new List<object> { "100", "0" },
+                    new List<object> { "100", "H" }
+                },
+                ["from"] = "0",
+                ["to"] = "300"
+            };
+            Assert.True(ParametricFormulaEngine.TryEvaluatePolygonExtrusion(yzForm, vars, out var yz));
+            Assert.Equal("yz", yz.Plane);
+            Assert.Equal(0.0, yz.MinXMm, 6);
+            Assert.Equal(300.0, yz.MaxXMm, 6);
+            Assert.Equal(0.0, yz.MinYMm, 6);
+            Assert.Equal(100.0, yz.MaxYMm, 6);
+            Assert.Equal(0.0, yz.MinZMm, 6);
+            Assert.Equal(1000.0, yz.MaxZMm, 6);
+
+            // XZ triangle: normal -Y, from=0..to=331 -> Y in [-331, 0], X in [0, 200], Z in [0, 500]
+            var xzForm = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["id"] = "form_xz",
+                ["kind"] = "polygon_extrusion",
+                ["plane"] = "xz",
+                ["profile"] = new List<object>
+                {
+                    new List<object> { 0.0, 0.0 },
+                    new List<object> { 200.0, 0.0 },
+                    new List<object> { 200.0, 500.0 }
+                },
+                ["from"] = 0.0,
+                ["to"] = 331.0
+            };
+            Assert.True(ParametricFormulaEngine.TryEvaluatePolygonExtrusion(xzForm, vars, out var xz));
+            Assert.Equal(0.0, xz.MinXMm, 6);
+            Assert.Equal(200.0, xz.MaxXMm, 6);
+            Assert.Equal(-331.0, xz.MinYMm, 6);
+            Assert.Equal(0.0, xz.MaxYMm, 6);
+            Assert.Equal(0.0, xz.MinZMm, 6);
+            Assert.Equal(500.0, xz.MaxZMm, 6);
+
+            // Legacy polygon_extrusion without profile gracefully returns false (triggers fallback_mesh path)
+            var legacyForm = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["id"] = "form_legacy",
+                ["kind"] = "polygon_extrusion"
+            };
+            Assert.False(ParametricFormulaEngine.TryEvaluatePolygonExtrusion(legacyForm, vars, out _));
+
+            // ComputeExpectedFormSpanMm includes polygon_extrusion for Flex Gate
+            BimBuilder.ComputeExpectedFormSpanMm(new List<Dictionary<string, object>> { yzForm }, vars, out double? spanX, out double? spanZ);
+            Assert.Equal(300.0, spanX);
+            Assert.Equal(1000.0, spanZ);
+        }
     }
 }

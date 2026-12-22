@@ -346,6 +346,10 @@ pub fn run_plan(
     Ok(EXIT_OK)
 }
 
+pub(crate) fn apply_pipe_timeout_ms(daemon_timeout_ms: u64) -> u64 {
+    daemon_timeout_ms.max(1000).saturating_add(5000)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_apply(
     cli: &Cli,
@@ -357,8 +361,10 @@ pub fn run_apply(
     strict: bool,
     maps: &[PathBuf],
     no_auto_map: bool,
+    timeout_ms: u64,
     json_mode: bool,
 ) -> Result<u8, CliError> {
+    let effective_timeout_ms = timeout_ms.max(1000);
     let mut loaded = ir::load_ir(input)?;
     let hint_dir = if loaded.base_dir.is_empty() {
         None
@@ -378,12 +384,18 @@ pub fn run_apply(
     base_params.insert("apply_annotations".into(), Value::Bool(!no_annotations));
     base_params.insert("apply_colors".into(), Value::Bool(colors));
     base_params.insert("base_dir".into(), Value::String(loaded.base_dir));
+    base_params.insert("timeout_ms".into(), json!(effective_timeout_ms));
     base_params.insert(
         "expected_doc".into(),
         Value::String(cli.doc.as_deref().unwrap_or("").to_string()),
     );
     let (rpc_params, oob_tmp) = prepare_ir_rpc_params(&loaded.doc, base_params)?;
-    let pipe_res = pipe::call_pipe(&target.meta.pipe_name, "apply", rpc_params, 125000);
+    let pipe_res = pipe::call_pipe(
+        &target.meta.pipe_name,
+        "apply",
+        rpc_params,
+        apply_pipe_timeout_ms(effective_timeout_ms),
+    );
     if let Some(tmp) = oob_tmp {
         let _ = fs::remove_file(tmp);
     }
@@ -661,5 +673,29 @@ mod tests {
         let disk_val: Value = serde_json::from_str(&disk_raw).expect("valid JSON on disk");
         assert_eq!(disk_val, ir_doc);
         let _ = fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn arc119_apply_timeout_ms_cli_arg_and_pipe_margin() {
+        use crate::cli_args::Commands;
+        use clap::Parser;
+
+        let parsed_default = Cli::try_parse_from(["bimmux", "apply", "model.ir.json"]).unwrap();
+        match parsed_default.command {
+            Commands::Apply { timeout_ms, .. } => assert_eq!(timeout_ms, 120_000),
+            _ => panic!("expected Apply"),
+        }
+
+        let parsed_custom =
+            Cli::try_parse_from(["bimmux", "apply", "model.ir.json", "--timeout-ms", "600000"])
+                .unwrap();
+        match parsed_custom.command {
+            Commands::Apply { timeout_ms, .. } => {
+                assert_eq!(timeout_ms, 600_000);
+                assert_eq!(apply_pipe_timeout_ms(timeout_ms), 605_000);
+            }
+            _ => panic!("expected Apply"),
+        }
+        assert_eq!(apply_pipe_timeout_ms(50), 6_000);
     }
 }

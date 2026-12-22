@@ -96,27 +96,45 @@ pub fn run_bimcraft(args: &BimcraftArgs, json_mode: bool) -> Result<u8, CliError
                     .and_then(Value::as_array)
                     .map(|a| a.len())
                     .unwrap_or(0);
+                let warn_diags: Vec<&Value> = ir
+                    .get("diagnostics")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|d| d.get("level").and_then(Value::as_str) == Some("warn"))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 if json_mode {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&json!({
-                            "ok": true,
-                            "out": out_path.display().to_string(),
-                            "schema_version": "0.3",
-                            "elements": el_count,
-                            "family_definitions": fam_count,
-                            "system_types": sys_count,
-                        }))
-                        .unwrap()
-                    );
+                    let mut summary = Map::new();
+                    summary.insert("ok".to_string(), json!(true));
+                    summary.insert("out".to_string(), json!(out_path.display().to_string()));
+                    summary.insert("schema_version".to_string(), json!("0.3"));
+                    summary.insert("elements".to_string(), json!(el_count));
+                    summary.insert("family_definitions".to_string(), json!(fam_count));
+                    summary.insert("system_types".to_string(), json!(sys_count));
+                    summary.insert("warning_count".to_string(), json!(warn_diags.len()));
+                    if !warn_diags.is_empty() {
+                        summary.insert(
+                            "warnings".to_string(),
+                            Value::Array(warn_diags.iter().map(|d| (*d).clone()).collect()),
+                        );
+                    }
+                    println!("{}", serde_json::to_string(&Value::Object(summary)).unwrap());
                 } else {
                     println!(
-                        "Wrote IR v0.3 -> {} ({} elements, {} family definitions, {} system types)",
+                        "Wrote IR v0.3 -> {} ({} elements, {} family definitions, {} system types, {} warnings)",
                         out_path.display(),
                         el_count,
                         fam_count,
-                        sys_count
+                        sys_count,
+                        warn_diags.len()
                     );
+                    for w in &warn_diags {
+                        let code = w.get("code").and_then(Value::as_str).unwrap_or("WARN");
+                        let msg = w.get("message").and_then(Value::as_str).unwrap_or("");
+                        eprintln!("warn [{}]: {}", code, msg);
+                    }
                 }
             } else {
                 println!("{}", rendered);
@@ -235,9 +253,99 @@ struct WallInfo {
     sync_key: String,
     start: [f64; 2],
     end: [f64; 2],
+    arc_deg: f64,
     level_name: String,
     level_elev: f64,
     base_offset: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Arc2d {
+    center: [f64; 2],
+    radius: f64,
+    start_ang: f64,
+    sweep: f64,
+}
+
+impl Arc2d {
+    /// Build a circular arc from `start` to `end` turning `arc_deg` degrees counter-clockwise
+    /// (BIMCraft convention: positive `arc_deg` bulges to the right of `start -> end`).
+    fn from_start_end_turn(start: [f64; 2], end: [f64; 2], arc_deg: f64) -> Option<Self> {
+        if !arc_deg.is_finite() || arc_deg.abs() <= 1e-4 || arc_deg.abs() >= 359.999 {
+            return None;
+        }
+        let dx = end[0] - start[0];
+        let dy = end[1] - start[1];
+        let chord = dx.hypot(dy);
+        if chord < 1e-4 {
+            return None;
+        }
+        let theta = arc_deg.to_radians();
+        let half = theta * 0.5;
+        let left = [-dy / chord, dx / chord];
+        let d_left = if (half.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-9 {
+            0.0
+        } else {
+            (chord * 0.5) / half.tan()
+        };
+        let center = [
+            (start[0] + end[0]) * 0.5 + left[0] * d_left,
+            (start[1] + end[1]) * 0.5 + left[1] * d_left,
+        ];
+        let radius = (start[0] - center[0]).hypot(start[1] - center[1]);
+        if !radius.is_finite() || radius < 1e-3 {
+            return None;
+        }
+        let start_ang = (start[1] - center[1]).atan2(start[0] - center[0]);
+        Some(Self {
+            center,
+            radius,
+            start_ang,
+            sweep: theta,
+        })
+    }
+
+    fn arc_length(&self) -> f64 {
+        self.radius * self.sweep.abs()
+    }
+
+    fn point_at_t(&self, t: f64) -> [f64; 2] {
+        let ang = self.start_ang + self.sweep * t;
+        [
+            self.center[0] + self.radius * ang.cos(),
+            self.center[1] + self.radius * ang.sin(),
+        ]
+    }
+
+    fn mid(&self) -> [f64; 2] {
+        self.point_at_t(0.5)
+    }
+
+    fn point_and_tangent_at_offset(&self, offset: f64) -> ([f64; 2], [f64; 2]) {
+        let len = self.arc_length().max(1e-6);
+        let t = (offset / len).clamp(0.0, 1.0);
+        let ang = self.start_ang + self.sweep * t;
+        let pt = [
+            self.center[0] + self.radius * ang.cos(),
+            self.center[1] + self.radius * ang.sin(),
+        ];
+        let sign = self.sweep.signum();
+        let tang = [-sign * ang.sin(), sign * ang.cos()];
+        (pt, tang)
+    }
+
+    fn tessellate_segments(&self, max_step_deg: f64) -> Vec<([f64; 2], [f64; 2])> {
+        let n = ((self.sweep.abs().to_degrees() / max_step_deg.max(1.0)).ceil() as usize)
+            .clamp(4, 36);
+        let mut out = Vec::with_capacity(n);
+        let mut prev = self.point_at_t(0.0);
+        for k in 1..=n {
+            let cur = self.point_at_t(k as f64 / n as f64);
+            out.push((prev, cur));
+            prev = cur;
+        }
+        out
+    }
 }
 
 fn short_guid_slug(guid: &str, fallback_id: &str) -> String {
@@ -269,10 +377,29 @@ fn sanitize_key_token(raw: &str) -> String {
         })
         .collect();
     let trimmed = out.trim_matches('_');
-    if trimmed.is_empty() {
-        "item".to_string()
+    if raw.is_ascii() {
+        if trimmed.is_empty() {
+            "item".to_string()
+        } else {
+            trimmed.chars().take(48).collect()
+        }
     } else {
-        trimmed.chars().take(48).collect()
+        let digest = Sha256::digest(raw.as_bytes());
+        let hash8 = format!(
+            "{:02x}{:02x}{:02x}{:02x}",
+            digest[0], digest[1], digest[2], digest[3]
+        );
+        if trimmed.is_empty() {
+            format!("item_{}", hash8)
+        } else {
+            let stem: String = trimmed.chars().take(39).collect();
+            let stem = stem.trim_end_matches('_');
+            if stem.is_empty() {
+                format!("item_{}", hash8)
+            } else {
+                format!("{}_{}", stem, hash8)
+            }
+        }
     }
 }
 
@@ -395,39 +522,43 @@ fn build_box_mesh_bounds(x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64) -
     })
 }
 
-fn merge_box_meshes(boxes: &[[f64; 6]]) -> Value {
-    let mut vertices: Vec<Value> = Vec::with_capacity(boxes.len() * 8);
-    let mut faces: Vec<Value> = Vec::with_capacity(boxes.len() * 12);
-    for (idx, b) in boxes.iter().enumerate() {
-        let base = idx * 8;
-        let (xa, xb) = if b[0] <= b[1] { (b[0], b[1]) } else { (b[1], b[0]) };
-        let (ya, yb) = if b[2] <= b[3] { (b[2], b[3]) } else { (b[3], b[2]) };
-        let (za, zb) = if b[4] <= b[5] { (b[4], b[5]) } else { (b[5], b[4]) };
-        let xb = if (xb - xa) < 1.0 { xa + 1.0 } else { xb };
-        let yb = if (yb - ya) < 1.0 { ya + 1.0 } else { yb };
-        let zb = if (zb - za) < 1.0 { za + 1.0 } else { zb };
-        vertices.extend([
-            json!([xa, ya, za]),
-            json!([xb, ya, za]),
-            json!([xb, yb, za]),
-            json!([xa, yb, za]),
-            json!([xa, ya, zb]),
-            json!([xb, ya, zb]),
-            json!([xb, yb, zb]),
-            json!([xa, yb, zb]),
-        ]);
-        for f in [
-            [0, 3, 2], [0, 2, 1],
-            [4, 5, 6], [4, 6, 7],
-            [0, 1, 5], [0, 5, 4],
-            [1, 2, 6], [1, 6, 5],
-            [2, 3, 7], [2, 7, 6],
-            [3, 0, 4], [3, 4, 7],
-        ] {
+fn raw_mesh_to_json(mesh: &bimmux_geom::RawMesh) -> Value {
+    let vertices: Vec<Value> = mesh.0.iter().map(|v| json!([v[0], v[1], v[2]])).collect();
+    let faces: Vec<Value> = mesh.1.iter().map(|f| json!([f[0], f[1], f[2]])).collect();
+    json!({ "vertices": vertices, "faces": faces })
+}
+
+fn merge_raw_meshes(meshes: &[bimmux_geom::RawMesh]) -> Value {
+    let total_v: usize = meshes.iter().map(|m| m.0.len()).sum();
+    let total_f: usize = meshes.iter().map(|m| m.1.len()).sum();
+    let mut vertices: Vec<Value> = Vec::with_capacity(total_v);
+    let mut faces: Vec<Value> = Vec::with_capacity(total_f);
+    let mut base: u32 = 0;
+    for (vs, fs) in meshes {
+        for v in vs {
+            vertices.push(json!([v[0], v[1], v[2]]));
+        }
+        for f in fs {
             faces.push(json!([base + f[0], base + f[1], base + f[2]]));
         }
+        base += vs.len() as u32;
     }
     json!({ "vertices": vertices, "faces": faces })
+}
+
+fn raw_mesh_bounds(mesh: &bimmux_geom::RawMesh) -> Option<[f64; 6]> {
+    if mesh.0.is_empty() {
+        return None;
+    }
+    let mut mn = [f64::INFINITY; 3];
+    let mut mx = [f64::NEG_INFINITY; 3];
+    for v in &mesh.0 {
+        for k in 0..3 {
+            mn[k] = mn[k].min(v[k]);
+            mx[k] = mx[k].max(v[k]);
+        }
+    }
+    Some([mn[0], mx[0], mn[1], mx[1], mn[2], mx[2]])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -435,6 +566,630 @@ enum PlaneAxis {
     Xy,
     Xz,
     Yz,
+}
+
+impl PlaneAxis {
+    fn as_str(self) -> &'static str {
+        match self {
+            PlaneAxis::Xy => "xy",
+            PlaneAxis::Xz => "xz",
+            PlaneAxis::Yz => "yz",
+        }
+    }
+
+    fn map_uvw(self, u: f64, v: f64, w: f64) -> [f64; 3] {
+        match self {
+            PlaneAxis::Xy => [u, v, w],
+            PlaneAxis::Xz => [u, -w, v],
+            PlaneAxis::Yz => [w, u, v],
+        }
+    }
+}
+
+fn resolve_form_plane_axis(form: &Value, plane_axes: &HashMap<String, PlaneAxis>) -> Option<PlaneAxis> {
+    if let Some(host) = form.get("host").and_then(Value::as_object) {
+        if host.get("line").is_some() {
+            return None;
+        }
+        if let Some(guid) = host.get("plane").and_then(Value::as_str) {
+            if let Some(&ax) = plane_axes.get(guid) {
+                return Some(ax);
+            }
+            let low = guid.to_ascii_lowercase();
+            if low.ends_with("0000000000a2") {
+                return Some(PlaneAxis::Xz);
+            }
+            if low.ends_with("0000000000a3") {
+                return Some(PlaneAxis::Yz);
+            }
+            return Some(PlaneAxis::Xy);
+        }
+    }
+    Some(PlaneAxis::Xy)
+}
+
+fn detect_unsupported_form_reason(form: &Value) -> Option<&'static str> {
+    if let Some(sweep) = form.get("sweep") {
+        if !sweep.is_null() {
+            if sweep.get("end").is_some_and(|v| !v.is_null()) {
+                return Some("swept_blend");
+            }
+            return Some("sweep");
+        }
+    }
+    if form.get("host").and_then(|h| h.get("line")).is_some() {
+        return Some("ref_line_host");
+    }
+    if form.get("axis").is_some_and(|v| !v.is_null()) {
+        return Some("revolve");
+    }
+    if let Some(sketch) = form.get("sketch").and_then(Value::as_array) {
+        if sketch
+            .iter()
+            .any(|seg| seg.get("axis").and_then(Value::as_bool).unwrap_or(false))
+        {
+            return Some("revolve");
+        }
+    }
+    if form
+        .get("twist")
+        .and_then(Value::as_f64)
+        .is_some_and(|t| t.is_finite() && t.abs() > 1e-6)
+    {
+        return Some("twist");
+    }
+    None
+}
+
+fn extract_bimc_sketch_curves(
+    sketch: &[Value],
+    vars: &HashMap<String, f64>,
+) -> Option<(Vec<Value>, Vec<bimmux_geom::SketchCurve2dEval>)> {
+    let mut json_curves: Vec<Value> = Vec::with_capacity(sketch.len());
+    let mut eval_curves: Vec<bimmux_geom::SketchCurve2dEval> = Vec::with_capacity(sketch.len());
+
+    for seg in sketch {
+        // Elliptical arc: { centre/center, rx, ry, start_deg/from, end_deg/to, rotation_deg/angle }
+        if seg.get("rx").is_some() && seg.get("ry").is_some() {
+            let c_arr = seg
+                .get("centre")
+                .or_else(|| seg.get("center"))
+                .and_then(Value::as_array)?;
+            if c_arr.len() < 2 {
+                return None;
+            }
+            let cx = eval_simple_expr(&c_arr[0], vars)?;
+            let cy = eval_simple_expr(&c_arr[1], vars)?;
+            let rx = eval_simple_expr(seg.get("rx")?, vars)?;
+            let ry = eval_simple_expr(seg.get("ry")?, vars)?;
+            if !cx.is_finite() || !cy.is_finite() || !rx.is_finite() || !ry.is_finite() || rx <= 0.1 || ry <= 0.1 {
+                return None;
+            }
+            let rot_val = seg.get("rotation_deg").or_else(|| seg.get("angle"));
+            let rot_deg = rot_val.and_then(|v| eval_simple_expr(v, vars)).unwrap_or(0.0);
+            let s_val = seg.get("start_deg").or_else(|| seg.get("from"));
+            let e_val = seg.get("end_deg").or_else(|| seg.get("to"));
+            let start_deg = s_val.and_then(|v| eval_simple_expr(v, vars)).unwrap_or(0.0);
+            let end_deg = e_val.and_then(|v| eval_simple_expr(v, vars)).unwrap_or(360.0);
+            if (end_deg - start_deg).abs() < 1e-4 {
+                return None;
+            }
+            let mut co = Map::new();
+            co.insert("type".to_string(), json!("elliptical_arc"));
+            co.insert(
+                "center".to_string(),
+                json!([
+                    value_to_expr_string(&c_arr[0]).unwrap_or_else(|| fmt_num_expr(cx)),
+                    value_to_expr_string(&c_arr[1]).unwrap_or_else(|| fmt_num_expr(cy)),
+                ]),
+            );
+            co.insert(
+                "rx".to_string(),
+                json!(value_to_expr_string(seg.get("rx")?).unwrap_or_else(|| fmt_num_expr(rx))),
+            );
+            co.insert(
+                "ry".to_string(),
+                json!(value_to_expr_string(seg.get("ry")?).unwrap_or_else(|| fmt_num_expr(ry))),
+            );
+            if let Some(rv) = rot_val.and_then(value_to_expr_string) {
+                co.insert("rotation_deg".to_string(), json!(rv));
+            } else if rot_deg.abs() > 1e-6 {
+                co.insert("rotation_deg".to_string(), json!(rot_deg));
+            }
+            co.insert(
+                "start_deg".to_string(),
+                json!(s_val.and_then(value_to_expr_string).unwrap_or_else(|| fmt_num_expr(start_deg))),
+            );
+            co.insert(
+                "end_deg".to_string(),
+                json!(e_val.and_then(value_to_expr_string).unwrap_or_else(|| fmt_num_expr(end_deg))),
+            );
+            json_curves.push(Value::Object(co));
+            eval_curves.push(bimmux_geom::SketchCurve2dEval::EllipticalArc {
+                center: [cx, cy],
+                rx,
+                ry,
+                rotation_deg: rot_deg,
+                start_deg,
+                end_deg,
+            });
+            continue;
+        }
+
+        // Whole circle: { centre/center: [cx, cy], radius: r }
+        if let (Some(c_arr), Some(r_val)) = (
+            seg.get("centre")
+                .or_else(|| seg.get("center"))
+                .and_then(Value::as_array),
+            seg.get("radius"),
+        ) {
+            if c_arr.len() < 2 {
+                return None;
+            }
+            let cx = eval_simple_expr(&c_arr[0], vars)?;
+            let cy = eval_simple_expr(&c_arr[1], vars)?;
+            let r = eval_simple_expr(r_val, vars)?;
+            if !cx.is_finite() || !cy.is_finite() || !r.is_finite() || r <= 0.1 {
+                return None;
+            }
+            json_curves.push(json!({
+                "type": "circle",
+                "center": [
+                    value_to_expr_string(&c_arr[0]).unwrap_or_else(|| fmt_num_expr(cx)),
+                    value_to_expr_string(&c_arr[1]).unwrap_or_else(|| fmt_num_expr(cy)),
+                ],
+                "radius": value_to_expr_string(r_val).unwrap_or_else(|| fmt_num_expr(r)),
+            }));
+            eval_curves.push(bimmux_geom::SketchCurve2dEval::Circle {
+                center: [cx, cy],
+                radius: r,
+            });
+            continue;
+        }
+
+        // Line or Arc segment: { start, end, turn? | mid? }
+        let s_arr = seg.get("start").and_then(Value::as_array)?;
+        let e_arr = seg.get("end").and_then(Value::as_array)?;
+        if s_arr.len() < 2 || e_arr.len() < 2 {
+            return None;
+        }
+        let su = eval_simple_expr(&s_arr[0], vars)?;
+        let sv = eval_simple_expr(&s_arr[1], vars)?;
+        let eu = eval_simple_expr(&e_arr[0], vars)?;
+        let ev = eval_simple_expr(&e_arr[1], vars)?;
+        if !su.is_finite() || !sv.is_finite() || !eu.is_finite() || !ev.is_finite() {
+            return None;
+        }
+        if (eu - su).hypot(ev - sv) < 1e-4 {
+            continue;
+        }
+        let s_expr = json!([
+            value_to_expr_string(&s_arr[0]).unwrap_or_else(|| fmt_num_expr(su)),
+            value_to_expr_string(&s_arr[1]).unwrap_or_else(|| fmt_num_expr(sv)),
+        ]);
+        let e_expr = json!([
+            value_to_expr_string(&e_arr[0]).unwrap_or_else(|| fmt_num_expr(eu)),
+            value_to_expr_string(&e_arr[1]).unwrap_or_else(|| fmt_num_expr(ev)),
+        ]);
+
+        if let Some(turn_val) = seg.get("turn").or_else(|| seg.get("turn_deg")) {
+            if let Some(turn_deg) = eval_simple_expr(turn_val, vars) {
+                if turn_deg.is_finite() && turn_deg.abs() > 1e-4 && turn_deg.abs() < 359.999 {
+                    json_curves.push(json!({
+                        "type": "arc",
+                        "start": s_expr,
+                        "end": e_expr,
+                        "turn_deg": value_to_expr_string(turn_val).unwrap_or_else(|| fmt_num_expr(turn_deg)),
+                    }));
+                    eval_curves.push(bimmux_geom::SketchCurve2dEval::Arc {
+                        start: [su, sv],
+                        end: [eu, ev],
+                        turn_deg,
+                    });
+                    continue;
+                }
+            }
+        }
+        if let Some(m_arr) = seg.get("mid").and_then(Value::as_array) {
+            if m_arr.len() >= 2 {
+                if let (Some(mu), Some(mv)) = (
+                    eval_simple_expr(&m_arr[0], vars),
+                    eval_simple_expr(&m_arr[1], vars),
+                ) {
+                    if let Some(arc_p) = bimmux_geom::fit_arc_2d([su, sv], [mu, mv], [eu, ev]) {
+                        json_curves.push(json!({
+                            "type": "arc",
+                            "start": s_expr,
+                            "end": e_expr,
+                            "mid": [
+                                value_to_expr_string(&m_arr[0]).unwrap_or_else(|| fmt_num_expr(mu)),
+                                value_to_expr_string(&m_arr[1]).unwrap_or_else(|| fmt_num_expr(mv)),
+                            ],
+                        }));
+                        eval_curves.push(bimmux_geom::SketchCurve2dEval::Arc {
+                            start: [su, sv],
+                            end: [eu, ev],
+                            turn_deg: arc_p.sweep.to_degrees(),
+                        });
+                        continue;
+                    }
+                }
+            }
+        }
+
+        json_curves.push(json!({
+            "type": "line",
+            "start": s_expr,
+            "end": e_expr,
+        }));
+        eval_curves.push(bimmux_geom::SketchCurve2dEval::Line {
+            start: [su, sv],
+            end: [eu, ev],
+        });
+    }
+
+    if json_curves.is_empty() {
+        None
+    } else {
+        Some((json_curves, eval_curves))
+    }
+}
+
+fn fmt_num_expr(n: f64) -> String {
+    if (n - n.round()).abs() < 1e-6 {
+        format!("{}", n.round() as i64)
+    } else {
+        let s = format!("{:.4}", n);
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+struct PolygonLoop2d {
+    pts: Vec<[f64; 2]>,
+    exprs: Vec<[String; 2]>,
+}
+
+struct PolygonSolid2d {
+    outer: PolygonLoop2d,
+    holes: Vec<PolygonLoop2d>,
+}
+
+struct ExtractedSketchLoops {
+    solids: Vec<PolygonSolid2d>,
+    used_arc_or_circle: bool,
+    open_or_invalid: bool,
+}
+
+fn extract_sketch_polygon_loops(
+    sketch: &[Value],
+    vars: &HashMap<String, f64>,
+) -> ExtractedSketchLoops {
+    type OpenSketchSeg = ([f64; 2], [f64; 2], [String; 2], [String; 2]);
+    let mut closed_loops: Vec<PolygonLoop2d> = Vec::new();
+    let mut open_segs: Vec<OpenSketchSeg> = Vec::new();
+    let mut used_arc_or_circle = false;
+    let mut open_or_invalid = false;
+
+    for seg in sketch {
+        // Whole circle: { centre: [cx, cy], radius: r }
+        if let (Some(c_arr), Some(r_val)) = (
+            seg.get("centre").and_then(Value::as_array),
+            seg.get("radius"),
+        ) {
+            if c_arr.len() >= 2 {
+                if let (Some(cx), Some(cy), Some(r)) = (
+                    eval_simple_expr(&c_arr[0], vars),
+                    eval_simple_expr(&c_arr[1], vars),
+                    eval_simple_expr(r_val, vars),
+                ) {
+                    if r > 0.1 && cx.is_finite() && cy.is_finite() && r.is_finite() {
+                        const CIRCLE_SEGS: usize = 32;
+                        let mut pts = Vec::with_capacity(CIRCLE_SEGS);
+                        let mut exprs = Vec::with_capacity(CIRCLE_SEGS);
+                        for i in 0..CIRCLE_SEGS {
+                            let ang = (i as f64) * std::f64::consts::TAU / (CIRCLE_SEGS as f64);
+                            let px = cx + r * ang.cos();
+                            let py = cy + r * ang.sin();
+                            pts.push([px, py]);
+                            exprs.push([fmt_num_expr(px), fmt_num_expr(py)]);
+                        }
+                        closed_loops.push(PolygonLoop2d { pts, exprs });
+                        used_arc_or_circle = true;
+                        continue;
+                    }
+                }
+            }
+            open_or_invalid = true;
+            continue;
+        }
+
+        let Some(s_arr) = seg.get("start").and_then(Value::as_array) else {
+            open_or_invalid = true;
+            continue;
+        };
+        let Some(e_arr) = seg.get("end").and_then(Value::as_array) else {
+            open_or_invalid = true;
+            continue;
+        };
+        if s_arr.len() < 2 || e_arr.len() < 2 {
+            open_or_invalid = true;
+            continue;
+        }
+        let (Some(su), Some(sv), Some(eu), Some(ev)) = (
+            eval_simple_expr(&s_arr[0], vars),
+            eval_simple_expr(&s_arr[1], vars),
+            eval_simple_expr(&e_arr[0], vars),
+            eval_simple_expr(&e_arr[1], vars),
+        ) else {
+            open_or_invalid = true;
+            continue;
+        };
+        if !su.is_finite() || !sv.is_finite() || !eu.is_finite() || !ev.is_finite() {
+            open_or_invalid = true;
+            continue;
+        }
+
+        let s_pt = [su, sv];
+        let e_pt = [eu, ev];
+        let s_expr = [
+            value_to_expr_string(&s_arr[0]).unwrap_or_else(|| fmt_num_expr(su)),
+            value_to_expr_string(&s_arr[1]).unwrap_or_else(|| fmt_num_expr(sv)),
+        ];
+        let e_expr = [
+            value_to_expr_string(&e_arr[0]).unwrap_or_else(|| fmt_num_expr(eu)),
+            value_to_expr_string(&e_arr[1]).unwrap_or_else(|| fmt_num_expr(ev)),
+        ];
+
+        // Arc segment: { start, end, turn: degrees CCW }
+        if let Some(turn_deg) = seg
+            .get("turn")
+            .and_then(|v| eval_simple_expr(v, vars))
+            .filter(|t| t.is_finite() && t.abs() > 1e-4 && t.abs() < 359.999)
+        {
+            let dx = eu - su;
+            let dy = ev - sv;
+            let chord = dx.hypot(dy);
+            if chord > 1e-4 {
+                let theta = turn_deg.to_radians();
+                let half = theta * 0.5;
+                let left = [-dy / chord, dx / chord];
+                let d_left = if (half.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-9 {
+                    0.0
+                } else {
+                    (chord * 0.5) / half.tan()
+                };
+                let cx = (su + eu) * 0.5 + left[0] * d_left;
+                let cy = (sv + ev) * 0.5 + left[1] * d_left;
+                let r = (su - cx).hypot(sv - cy);
+                let a0 = (sv - cy).atan2(su - cx);
+                let n_steps = ((turn_deg.abs() / 15.0).ceil() as usize).clamp(4, 48);
+                let mut prev_pt = s_pt;
+                let mut prev_ex = s_expr.clone();
+                for k in 1..=n_steps {
+                    let (cur_pt, cur_ex) = if k == n_steps {
+                        (e_pt, e_expr.clone())
+                    } else {
+                        let a = a0 + theta * (k as f64) / (n_steps as f64);
+                        let p = [cx + r * a.cos(), cy + r * a.sin()];
+                        (p, [fmt_num_expr(p[0]), fmt_num_expr(p[1])])
+                    };
+                    open_segs.push((prev_pt, cur_pt, prev_ex, cur_ex.clone()));
+                    prev_pt = cur_pt;
+                    prev_ex = cur_ex;
+                }
+                used_arc_or_circle = true;
+                continue;
+            }
+        }
+
+        if (eu - su).hypot(ev - sv) > 1e-4 {
+            open_segs.push((s_pt, e_pt, s_expr, e_expr));
+        }
+    }
+
+    // Chain open segments into closed loops (segments may appear in any order)
+    let mut used = vec![false; open_segs.len()];
+    const SNAP_TOL: f64 = 0.5;
+    for start_idx in 0..open_segs.len() {
+        if used[start_idx] {
+            continue;
+        }
+        used[start_idx] = true;
+        let (p0, p1, e0, e1) = open_segs[start_idx].clone();
+        let mut pts = vec![p0, p1];
+        let mut exprs = vec![e0, e1];
+        let mut closed = false;
+
+        loop {
+            let tail = *pts.last().unwrap();
+            let head = pts[0];
+            if pts.len() >= 3 && (tail[0] - head[0]).hypot(tail[1] - head[1]) <= SNAP_TOL {
+                pts.pop();
+                exprs.pop();
+                closed = true;
+                break;
+            }
+
+            let mut next_match: Option<(usize, bool, f64)> = None;
+            for (j, seg) in open_segs.iter().enumerate() {
+                if used[j] {
+                    continue;
+                }
+                let d_fwd = (seg.0[0] - tail[0]).hypot(seg.0[1] - tail[1]);
+                if d_fwd <= SNAP_TOL && next_match.is_none_or(|(_, _, bd)| d_fwd < bd) {
+                    next_match = Some((j, false, d_fwd));
+                }
+                let d_rev = (seg.1[0] - tail[0]).hypot(seg.1[1] - tail[1]);
+                if d_rev <= SNAP_TOL && next_match.is_none_or(|(_, _, bd)| d_rev < bd) {
+                    next_match = Some((j, true, d_rev));
+                }
+            }
+
+            if let Some((j, rev, _)) = next_match {
+                used[j] = true;
+                if rev {
+                    pts.push(open_segs[j].0);
+                    exprs.push(open_segs[j].2.clone());
+                } else {
+                    pts.push(open_segs[j].1);
+                    exprs.push(open_segs[j].3.clone());
+                }
+            } else {
+                break;
+            }
+        }
+
+        if closed && pts.len() >= 3 && polygon_area_xy_mm2(&pts) > 1e-3 {
+            closed_loops.push(PolygonLoop2d { pts, exprs });
+        } else {
+            open_or_invalid = true;
+        }
+    }
+
+    if closed_loops.is_empty() {
+        return ExtractedSketchLoops {
+            solids: Vec::new(),
+            used_arc_or_circle,
+            open_or_invalid: true,
+        };
+    }
+
+    // Classify loops into outers (even nesting depth) and holes (odd nesting depth)
+    let areas: Vec<f64> = closed_loops
+        .iter()
+        .map(|l| polygon_area_xy_mm2(&l.pts))
+        .collect();
+    let mut depths: Vec<usize> = vec![0; closed_loops.len()];
+    let mut immediate_parent: Vec<Option<usize>> = vec![None; closed_loops.len()];
+
+    for i in 0..closed_loops.len() {
+        let probe = closed_loops[i].pts[0];
+        let mut best_parent: Option<(usize, f64)> = None;
+        for j in 0..closed_loops.len() {
+            if i == j || areas[j] <= areas[i] + 1e-3 {
+                continue;
+            }
+            if point_in_poly_2d(probe, &closed_loops[j].pts) {
+                depths[i] += 1;
+                if best_parent.is_none_or(|(_, ba)| areas[j] < ba) {
+                    best_parent = Some((j, areas[j]));
+                }
+            }
+        }
+        immediate_parent[i] = best_parent.map(|(p, _)| p);
+    }
+
+    let mut outer_to_solid_idx: HashMap<usize, usize> = HashMap::new();
+    let mut solids: Vec<PolygonSolid2d> = Vec::new();
+
+    for (i, lp) in closed_loops.iter().enumerate() {
+        if depths[i].is_multiple_of(2) {
+            let mut pts = lp.pts.clone();
+            let mut exprs = lp.exprs.clone();
+            if signed_area_xy(&pts) < 0.0 {
+                pts.reverse();
+                exprs.reverse();
+            }
+            outer_to_solid_idx.insert(i, solids.len());
+            solids.push(PolygonSolid2d {
+                outer: PolygonLoop2d { pts, exprs },
+                holes: Vec::new(),
+            });
+        }
+    }
+    for (i, lp) in closed_loops.iter().enumerate() {
+        if depths[i] % 2 == 1 {
+            if let Some(p_idx) = immediate_parent[i] {
+                if let Some(&s_idx) = outer_to_solid_idx.get(&p_idx) {
+                    let mut pts = lp.pts.clone();
+                    let mut exprs = lp.exprs.clone();
+                    if signed_area_xy(&pts) > 0.0 {
+                        pts.reverse();
+                        exprs.reverse();
+                    }
+                    solids[s_idx].holes.push(PolygonLoop2d { pts, exprs });
+                }
+            }
+        }
+    }
+
+    ExtractedSketchLoops {
+        solids,
+        used_arc_or_circle,
+        open_or_invalid,
+    }
+}
+
+fn build_polygon_extrusion_raw_mesh(
+    solid: &PolygonSolid2d,
+    axis: PlaneAxis,
+    from_v: f64,
+    to_v: f64,
+) -> Option<bimmux_geom::RawMesh> {
+    let holes: Vec<Vec<[f64; 2]>> = solid.holes.iter().map(|h| h.pts.clone()).collect();
+    let (verts_uvw, idx) =
+        bimmux_geom::extruded_polygon_prism_with_holes(&solid.outer.pts, &holes, from_v, to_v)?;
+    let verts_xyz: Vec<[f64; 3]> = verts_uvw
+        .into_iter()
+        .map(|[u, v, w]| axis.map_uvw(u, v, w))
+        .collect();
+    Some((verts_xyz, idx))
+}
+
+fn eval_form_meshes_for_vars(
+    form: &Value,
+    plane_axes: &HashMap<String, PlaneAxis>,
+    vars: &HashMap<String, f64>,
+) -> Vec<bimmux_geom::RawMesh> {
+    if detect_unsupported_form_reason(form).is_some() {
+        return Vec::new();
+    }
+    let Some(sketch) = form.get("sketch").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let Some(axis) = resolve_form_plane_axis(form, plane_axes) else {
+        return Vec::new();
+    };
+    let (Some(from_v), Some(to_v)) = (
+        form.get("from").and_then(|v| eval_simple_expr(v, vars)),
+        form.get("to").and_then(|v| eval_simple_expr(v, vars)),
+    ) else {
+        return Vec::new();
+    };
+    if !from_v.is_finite() || !to_v.is_finite() || (to_v - from_v).abs() < 0.1 {
+        return Vec::new();
+    }
+
+    if let Some(top_arr) = form
+        .get("top")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        if let (Some((_, bot_eval)), Some((_, top_eval))) = (
+            extract_bimc_sketch_curves(sketch, vars),
+            extract_bimc_sketch_curves(top_arr, vars),
+        ) {
+            if let Some(m) = bimmux_geom::build_blend_prism_mesh(
+                &bot_eval,
+                &top_eval,
+                axis.as_str(),
+                from_v,
+                to_v,
+            ) {
+                return vec![m];
+            }
+        }
+        return Vec::new();
+    }
+
+    let extracted = extract_sketch_polygon_loops(sketch, vars);
+    let mut out = Vec::with_capacity(extracted.solids.len());
+    for solid in &extracted.solids {
+        if let Some(m) = build_polygon_extrusion_raw_mesh(solid, axis, from_v, to_v) {
+            out.push(m);
+        }
+    }
+    out
 }
 
 fn value_to_expr_string(val: &Value) -> Option<String> {
@@ -530,7 +1285,15 @@ fn extract_rect_uv_exprs(
     let mut v_vals: Vec<(f64, String)> = Vec::new();
 
     for seg in sketch {
-        if seg.get("arc").is_some() || seg.get("radius").is_some() || seg.get("centre").is_some() {
+        if seg.get("arc").is_some()
+            || seg.get("radius").is_some()
+            || seg.get("centre").is_some()
+            || seg
+                .get("turn")
+                .and_then(Value::as_f64)
+                .is_some_and(|t| t.abs() > 1e-6)
+            || seg.get("axis").and_then(Value::as_bool).unwrap_or(false)
+        {
             return None;
         }
         let s = seg.get("start")?.as_array()?;
@@ -585,12 +1348,7 @@ fn eval_form_box_for_vars(
     vars: &HashMap<String, f64>,
 ) -> Option<[f64; 6]> {
     let sketch = form.get("sketch")?.as_array()?;
-    let host_guid = form
-        .get("host")
-        .and_then(|h| h.get("plane"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let axis = plane_axes.get(host_guid).copied().unwrap_or(PlaneAxis::Xy);
+    let axis = resolve_form_plane_axis(form, plane_axes)?;
     let from_v = eval_simple_expr(form.get("from")?, vars)?;
     let to_v = eval_simple_expr(form.get("to")?, vars)?;
 
@@ -662,11 +1420,13 @@ fn infer_form_subcategory(
 }
 
 fn extract_parametric_family_spec(
+    fam_name: &str,
     fam_val: &Value,
     bc_cat: &str,
     default_vars: &HashMap<String, f64>,
     material_param_names: &HashSet<String>,
     guid_to_name: &HashMap<String, String>,
+    diagnostics_out: &mut Vec<Value>,
 ) -> Option<Value> {
     let forms_arr = fam_val.get("forms").and_then(Value::as_array)?;
     if forms_arr.is_empty() {
@@ -680,14 +1440,53 @@ fn extract_parametric_family_spec(
     for (idx, form) in forms_arr.iter().enumerate() {
         let form_id = format!("form_{}", idx);
         let is_void = form.get("void").and_then(Value::as_bool).unwrap_or(false);
-        let host_guid = form
-            .get("host")
-            .and_then(|h| h.get("plane"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let axis = plane_axes.get(host_guid).copied().unwrap_or(PlaneAxis::Xy);
 
-        let raw_mat = form.get("material").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        if let Some(reason) = detect_unsupported_form_reason(form) {
+            diagnostics_out.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "BIMCRAFT_UNSUPPORTED_FAMILY_FORM",
+                "message": format!(
+                    "Family '{}' form '{}' uses unsupported '{}' geometry; skipped exact parametric/baked extrusion instead of substituting a bounding box.",
+                    fam_name, form_id, reason
+                ),
+                "metrics": { "family": fam_name, "form_id": form_id, "unsupported_kind": reason }
+            }));
+            continue;
+        }
+
+        // Mesh-only imported forms have no sketch and are handled by `extract_form_triangle_meshes`.
+        let has_mesh_only = form
+            .get("mesh")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+            && form
+                .get("sketch")
+                .and_then(Value::as_array)
+                .is_none_or(|a| a.is_empty());
+        if has_mesh_only {
+            continue;
+        }
+
+        let Some(axis) = resolve_form_plane_axis(form, &plane_axes) else {
+            diagnostics_out.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "BIMCRAFT_UNSUPPORTED_FAMILY_FORM",
+                "message": format!(
+                    "Family '{}' form '{}' is hosted on an unsupported work plane/line.",
+                    fam_name, form_id
+                ),
+                "metrics": { "family": fam_name, "form_id": form_id, "unsupported_kind": "host_plane" }
+            }));
+            continue;
+        };
+
+        let raw_mat = form
+            .get("material")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let (mat_param, mat_name) = match raw_mat {
             Some(m) if material_param_names.contains(m) => (Some(m.to_string()), None),
             Some(m) => {
@@ -703,26 +1502,109 @@ fn extract_parametric_family_spec(
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let eval_bbox = eval_form_box_for_vars(form, &plane_axes, default_vars);
-        let mut cuts_ids: Vec<String> = Vec::new();
-        if is_void {
-            if let Some(vb) = eval_bbox {
-                for (sid, sb) in &prior_solids {
-                    if boxes_overlap(&vb, sb) {
-                        cuts_ids.push(sid.clone());
-                    }
-                }
-            }
-        } else if let Some(sb) = eval_bbox {
-            prior_solids.push((form_id.clone(), sb));
-        }
-
         let sketch = form.get("sketch").and_then(Value::as_array);
-        let rect_uv = sketch.and_then(|sk| extract_rect_uv_exprs(sk, default_vars));
+        let top_sketch = form
+            .get("top")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty());
         let from_str = form.get("from").and_then(value_to_expr_string);
         let to_str = form.get("to").and_then(value_to_expr_string);
 
-        if let (Some((u0, u1, v0, v1)), Some(f_expr), Some(t_expr)) = (rect_uv, from_str, to_str) {
+        // Blend form (`sketch` at `from` lofted to `top` at `to`)
+        if let Some(top_sk) = top_sketch {
+            if let (Some(bot_sk), Some(f_expr), Some(t_expr), Some(from_v), Some(to_v)) = (
+                sketch,
+                from_str,
+                to_str,
+                form.get("from").and_then(|v| eval_simple_expr(v, default_vars)),
+                form.get("to").and_then(|v| eval_simple_expr(v, default_vars)),
+            ) {
+                if let (Some((bot_json, bot_eval)), Some((top_json, top_eval))) = (
+                    extract_bimc_sketch_curves(bot_sk, default_vars),
+                    extract_bimc_sketch_curves(top_sk, default_vars),
+                ) {
+                    if let Some(raw_mesh) = bimmux_geom::build_blend_prism_mesh(
+                        &bot_eval,
+                        &top_eval,
+                        axis.as_str(),
+                        from_v,
+                        to_v,
+                    ) {
+                        let mut cuts_ids: Vec<String> = Vec::new();
+                        if let Some(m_bb) = raw_mesh_bounds(&raw_mesh) {
+                            if is_void {
+                                for (sid, sb) in &prior_solids {
+                                    if boxes_overlap(&m_bb, sb) {
+                                        cuts_ids.push(sid.clone());
+                                    }
+                                }
+                            } else {
+                                prior_solids.push((form_id.clone(), m_bb));
+                            }
+                        }
+
+                        let mut fo = Map::new();
+                        fo.insert("id".to_string(), json!(form_id));
+                        fo.insert("kind".to_string(), json!("blend"));
+                        fo.insert("is_void".to_string(), json!(is_void));
+                        if !cuts_ids.is_empty() {
+                            fo.insert("cuts_form_ids".to_string(), json!(cuts_ids));
+                        }
+                        fo.insert("plane".to_string(), json!(axis.as_str()));
+                        fo.insert("bottom_curves".to_string(), Value::Array(bot_json));
+                        fo.insert("top_curves".to_string(), Value::Array(top_json));
+                        fo.insert("from".to_string(), json!(f_expr));
+                        fo.insert("to".to_string(), json!(t_expr));
+                        if let Some(vis) = visible_expr {
+                            fo.insert("visible".to_string(), json!(vis));
+                        }
+                        if let Some(mp) = mat_param {
+                            fo.insert("material_param".to_string(), json!(mp));
+                        }
+                        if let Some(mn) = mat_name {
+                            fo.insert("material".to_string(), json!(mn));
+                        }
+                        if let Some(sc) = subcat {
+                            fo.insert("subcategory".to_string(), json!(sc));
+                        }
+                        fo.insert("fallback_mesh".to_string(), raw_mesh_to_json(&raw_mesh));
+                        forms_out.push(Value::Object(fo));
+                        continue;
+                    }
+                }
+            }
+            diagnostics_out.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "BIMCRAFT_UNSUPPORTED_FAMILY_FORM",
+                "message": format!(
+                    "Family '{}' form '{}' is a 'blend' whose bottom/top contours or from/to bounds could not be extracted into closed parallel loops; skipped instead of substituting a bounding box.",
+                    fam_name, form_id
+                ),
+                "metrics": { "family": fam_name, "form_id": form_id, "unsupported_kind": "blend" }
+            }));
+            continue;
+        }
+
+        let rect_uv = sketch.and_then(|sk| extract_rect_uv_exprs(sk, default_vars));
+        let eval_bbox = eval_form_box_for_vars(form, &plane_axes, default_vars);
+
+        if let (Some((u0, u1, v0, v1)), Some(f_expr), Some(t_expr)) =
+            (rect_uv, from_str.clone(), to_str.clone())
+        {
+            let mut cuts_ids: Vec<String> = Vec::new();
+            if is_void {
+                if let Some(vb) = eval_bbox {
+                    for (sid, sb) in &prior_solids {
+                        if boxes_overlap(&vb, sb) {
+                            cuts_ids.push(sid.clone());
+                        }
+                    }
+                }
+            } else if let Some(sb) = eval_bbox {
+                prior_solids.push((form_id.clone(), sb));
+            }
+
             let (mut x0, mut x1, mut y0, mut y1, mut z0, mut z1) = match axis {
                 PlaneAxis::Xy => (u0, u1, v0, v1, f_expr, t_expr),
                 PlaneAxis::Xz => (u0, u1, negate_expr(&t_expr), negate_expr(&f_expr), v0, v1),
@@ -787,22 +1669,131 @@ fn extract_parametric_family_spec(
                 );
             }
             forms_out.push(Value::Object(fo));
-        } else if let Some(bb) = eval_bbox {
-            let mut fo = Map::new();
-            fo.insert("id".to_string(), json!(form_id));
-            fo.insert("kind".to_string(), json!("polygon_extrusion"));
-            fo.insert("is_void".to_string(), json!(is_void));
-            if let Some(mp) = mat_param {
-                fo.insert("material_param".to_string(), json!(mp));
+        } else if let (Some(sk), Some(f_expr), Some(t_expr), Some(from_v), Some(to_v)) = (
+            sketch,
+            from_str,
+            to_str,
+            form.get("from").and_then(|v| eval_simple_expr(v, default_vars)),
+            form.get("to").and_then(|v| eval_simple_expr(v, default_vars)),
+        ) {
+            let extracted = extract_sketch_polygon_loops(sk, default_vars);
+            if extracted.used_arc_or_circle {
+                diagnostics_out.push(json!({
+                    "filter": "bimmux-bimcraft",
+                    "level": "warn",
+                    "code": "BIMCRAFT_FORM_CURVE_TESSELLATED",
+                    "message": format!(
+                        "Family '{}' form '{}' contains arc/circle sketch segments; tessellated to a polygon_extrusion approximation.",
+                        fam_name, form_id
+                    ),
+                    "metrics": { "family": fam_name, "form_id": form_id }
+                }));
             }
-            if let Some(mn) = mat_name {
-                fo.insert("material".to_string(), json!(mn));
+            if extracted.solids.is_empty() || (to_v - from_v).abs() < 0.1 {
+                diagnostics_out.push(json!({
+                    "filter": "bimmux-bimcraft",
+                    "level": "warn",
+                    "code": "BIMCRAFT_UNSUPPORTED_FAMILY_FORM",
+                    "message": format!(
+                        "Family '{}' form '{}' sketch could not be extracted into a closed extrusion polygon; skipped instead of substituting a bounding box.",
+                        fam_name, form_id
+                    ),
+                    "metrics": { "family": fam_name, "form_id": form_id, "unsupported_kind": "invalid_sketch" }
+                }));
+                continue;
             }
-            fo.insert(
-                "fallback_mesh".to_string(),
-                build_box_mesh_bounds(bb[0], bb[1], bb[2], bb[3], bb[4], bb[5]),
-            );
-            forms_out.push(Value::Object(fo));
+            if extracted.open_or_invalid {
+                diagnostics_out.push(json!({
+                    "filter": "bimmux-bimcraft",
+                    "level": "warn",
+                    "code": "BIMCRAFT_UNSUPPORTED_FAMILY_FORM",
+                    "message": format!(
+                        "Family '{}' form '{}' contained unclosed or invalid sketch segments that were ignored.",
+                        fam_name, form_id
+                    ),
+                    "metrics": { "family": fam_name, "form_id": form_id, "unsupported_kind": "partial_sketch" }
+                }));
+            }
+
+            let multi = extracted.solids.len() > 1;
+            for (s_idx, solid) in extracted.solids.iter().enumerate() {
+                let Some(raw_mesh) = build_polygon_extrusion_raw_mesh(solid, axis, from_v, to_v) else {
+                    continue;
+                };
+                let sub_id = if multi {
+                    format!("{}_{}", form_id, s_idx)
+                } else {
+                    form_id.clone()
+                };
+                let mut cuts_ids: Vec<String> = Vec::new();
+                if let Some(m_bb) = raw_mesh_bounds(&raw_mesh) {
+                    if is_void {
+                        for (sid, sb) in &prior_solids {
+                            if boxes_overlap(&m_bb, sb) {
+                                cuts_ids.push(sid.clone());
+                            }
+                        }
+                    } else {
+                        prior_solids.push((sub_id.clone(), m_bb));
+                    }
+                }
+
+                let profile_json: Vec<Value> = solid
+                    .outer
+                    .exprs
+                    .iter()
+                    .map(|p| json!([p[0], p[1]]))
+                    .collect();
+
+                let mut fo = Map::new();
+                fo.insert("id".to_string(), json!(sub_id));
+                fo.insert("kind".to_string(), json!("polygon_extrusion"));
+                fo.insert("is_void".to_string(), json!(is_void));
+                if !cuts_ids.is_empty() {
+                    fo.insert("cuts_form_ids".to_string(), json!(cuts_ids));
+                }
+                fo.insert("plane".to_string(), json!(axis.as_str()));
+                fo.insert("profile".to_string(), Value::Array(profile_json));
+                if !solid.holes.is_empty() {
+                    let holes_json: Vec<Value> = solid
+                        .holes
+                        .iter()
+                        .map(|h| {
+                            Value::Array(
+                                h.exprs.iter().map(|p| json!([p[0], p[1]])).collect(),
+                            )
+                        })
+                        .collect();
+                    fo.insert("holes".to_string(), Value::Array(holes_json));
+                }
+                fo.insert("from".to_string(), json!(f_expr));
+                fo.insert("to".to_string(), json!(t_expr));
+                if let Some(vis) = visible_expr {
+                    fo.insert("visible".to_string(), json!(vis));
+                }
+                if let Some(mp) = &mat_param {
+                    fo.insert("material_param".to_string(), json!(mp));
+                }
+                if let Some(mn) = &mat_name {
+                    fo.insert("material".to_string(), json!(mn));
+                }
+                if let Some(sc) = subcat {
+                    fo.insert("subcategory".to_string(), json!(sc));
+                }
+                fo.insert("fallback_mesh".to_string(), raw_mesh_to_json(&raw_mesh));
+                forms_out.push(Value::Object(fo));
+            }
+        } else {
+            diagnostics_out.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "BIMCRAFT_UNSUPPORTED_FAMILY_FORM",
+                "message": format!(
+                    "Family '{}' form '{}' is missing a valid sketch or from/to extrusion bounds; skipped instead of substituting a bounding box.",
+                    fam_name, form_id
+                ),
+                "metrics": { "family": fam_name, "form_id": form_id, "unsupported_kind": "missing_sketch_or_bounds" }
+            }));
         }
     }
 
@@ -814,27 +1805,37 @@ fn extract_parametric_family_spec(
     let mut param_syms: Vec<Value> = Vec::new();
     if let Some(syms) = fam_val.get("symbols").and_then(Value::as_array) {
         for sym in syms {
-            let subcat = sym.get("subcategory").and_then(Value::as_str);
+            let subcat = sym
+                .get("subcategory")
+                .or_else(|| sym.get("style"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             if let Some(line_arr) = sym.get("line").and_then(Value::as_array) {
-                if line_arr.len() == 2 {
-                    if let (Some(a), Some(b)) = (line_arr[0].as_array(), line_arr[1].as_array()) {
-                        if a.len() >= 2 && b.len() >= 2 {
-                            if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
-                                value_to_expr_string(&a[0]),
-                                value_to_expr_string(&a[1]),
-                                value_to_expr_string(&b[0]),
-                                value_to_expr_string(&b[1]),
-                            ) {
-                                let mut so = Map::new();
-                                so.insert("type".to_string(), json!("line"));
-                                so.insert("x0".to_string(), json!(x0));
-                                so.insert("y0".to_string(), json!(y0));
-                                so.insert("x1".to_string(), json!(x1));
-                                so.insert("y1".to_string(), json!(y1));
-                                if let Some(sc) = subcat {
-                                    so.insert("subcategory".to_string(), json!(sc));
+                if line_arr.len() >= 2 {
+                    for win in line_arr.windows(2) {
+                        if let (Some(a), Some(b)) = (win[0].as_array(), win[1].as_array()) {
+                            if a.len() >= 2 && b.len() >= 2 {
+                                if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+                                    value_to_expr_string(&a[0]),
+                                    value_to_expr_string(&a[1]),
+                                    value_to_expr_string(&b[0]),
+                                    value_to_expr_string(&b[1]),
+                                ) {
+                                    if x0 == x1 && y0 == y1 {
+                                        continue;
+                                    }
+                                    let mut so = Map::new();
+                                    so.insert("type".to_string(), json!("line"));
+                                    so.insert("x0".to_string(), json!(x0));
+                                    so.insert("y0".to_string(), json!(y0));
+                                    so.insert("x1".to_string(), json!(x1));
+                                    so.insert("y1".to_string(), json!(y1));
+                                    if let Some(sc) = subcat {
+                                        so.insert("subcategory".to_string(), json!(sc));
+                                    }
+                                    param_syms.push(Value::Object(so));
                                 }
-                                param_syms.push(Value::Object(so));
                             }
                         }
                     }
@@ -1000,7 +2001,20 @@ pub fn convert_bimc_project(
     let mut system_types_out: Vec<Value> = Vec::new();
     let mut curtain_wall_types: HashMap<String, (Vec<f64>, Vec<f64>)> = HashMap::new();
     let mut wall_type_thick_mm: HashMap<String, f64> = HashMap::new();
+    let mut column_type_dims_mm: HashMap<String, (f64, f64)> = HashMap::new();
     if let Some(types_obj) = root.get("types").and_then(Value::as_object) {
+        if let Some(col_types) = types_obj.get("column").and_then(Value::as_object) {
+            for (t_name, t_val) in col_types {
+                let w = t_val.get("width").and_then(Value::as_f64).filter(|v| *v > 0.0);
+                let d = t_val.get("depth").and_then(Value::as_f64).filter(|v| *v > 0.0);
+                if let (Some(wv), Some(dv)) = (w, d) {
+                    column_type_dims_mm.insert(t_name.clone(), (wv, dv));
+                    if let Some(g) = t_val.get("guid").and_then(Value::as_str) {
+                        column_type_dims_mm.insert(g.to_string(), (wv, dv));
+                    }
+                }
+            }
+        }
         for sys_kind in ["wall", "floor", "roof", "ceiling"] {
             if let Some(kind_map) = types_obj.get(sys_kind).and_then(Value::as_object) {
                 for (t_name, t_val) in kind_map {
@@ -1161,6 +2175,7 @@ pub fn convert_bimc_project(
         if cat == "wall" {
             let start = get_point2(el.get("start")).unwrap_or([0.0, 0.0]);
             let end = get_point2(el.get("end")).unwrap_or([1000.0, 0.0]);
+            let arc_deg = el.get("arc").and_then(Value::as_f64).unwrap_or(0.0);
             let lvl_guid = el.get("level").and_then(Value::as_str).unwrap_or("");
             let is_room_bounding = el
                 .get("room_bounding")
@@ -1174,10 +2189,16 @@ pub fn convert_bimc_project(
                     .or_else(|| wall_type_thick_mm.get(resolved_t))
                     .copied()
                     .unwrap_or(200.0);
-                room_bounds_by_level
+                let entry = room_bounds_by_level
                     .entry(lvl_guid.to_string())
-                    .or_default()
-                    .push((start, end, thick));
+                    .or_default();
+                if let Some(arc) = Arc2d::from_start_end_turn(start, end, arc_deg) {
+                    for (a, b) in arc.tessellate_segments(10.0) {
+                        entry.push((a, b, thick));
+                    }
+                } else {
+                    entry.push((start, end, thick));
+                }
             }
             let (lvl_name, lvl_elev) = levels_by_guid
                 .get(lvl_guid)
@@ -1192,6 +2213,7 @@ pub fn convert_bimc_project(
                     sync_key: sk,
                     start,
                     end,
+                    arc_deg,
                     level_name: lvl_name,
                     level_elev: lvl_elev,
                     base_offset,
@@ -1226,6 +2248,7 @@ pub fn convert_bimc_project(
     let mut diagnostics_out: Vec<Value> = Vec::new();
     let mut skipped_non_model = 0usize;
     let mut skipped_nested_elements = 0usize;
+    let mut skipped_unsupported_3d: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for (id_str, el) in &sorted_entries {
         let cat = el
@@ -1294,39 +2317,60 @@ pub fn convert_bimc_project(
                         .get(type_guid)
                         .cloned()
                         .unwrap_or_else(|| "Generic - 200mm".to_string());
-                    let top_level = el
+                    let top_level_info = el
                         .get("top_level")
                         .and_then(Value::as_str)
-                        .and_then(|g| levels_by_guid.get(g))
-                        .map(|l| l.name.clone());
-                    let height = el.get("height").and_then(Value::as_f64).unwrap_or(3000.0);
+                        .and_then(|g| levels_by_guid.get(g));
                     let base_offset = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0);
                     let top_offset = el.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0);
-                    let z = winfo.level_elev + base_offset - origin_shift[2];
+                    let base_z = winfo.level_elev + base_offset;
+                    let height = top_level_info
+                        .map(|tl| (tl.elevation + top_offset) - base_z)
+                        .filter(|h| *h > 10.0)
+                        .or_else(|| el.get("height").and_then(Value::as_f64).filter(|h| *h > 10.0))
+                        .unwrap_or(3000.0);
+                    let z = base_z - origin_shift[2];
 
                     let mut obj = Map::new();
                     obj.insert("sync_key".to_string(), json!(winfo.sync_key));
                     obj.insert("kind".to_string(), json!("wall"));
                     obj.insert("name".to_string(), json!(format!("Wall {}", id_str)));
                     obj.insert("level".to_string(), json!(winfo.level_name));
-                    if let Some(tl) = top_level {
-                        obj.insert("top_level".to_string(), json!(tl));
+                    if let Some(tl) = top_level_info {
+                        obj.insert("top_level".to_string(), json!(tl.name));
                     }
+                    obj.insert("top_offset".to_string(), json!(top_offset));
                     obj.insert("height".to_string(), json!(height.max(100.0)));
                     obj.insert("base_offset".to_string(), json!(base_offset));
                     obj.insert("top_offset".to_string(), json!(top_offset));
                     obj.insert("type_name".to_string(), json!(type_name));
-                    obj.insert(
-                        "curve".to_string(),
-                        json!({
-                            "type": "line",
-                            "start": [s[0] - origin_shift[0], s[1] - origin_shift[1], z],
-                            "end": [e[0] - origin_shift[0], e[1] - origin_shift[1], z],
-                        }),
-                    );
+                    let arc_opt = Arc2d::from_start_end_turn(s, e, winfo.arc_deg);
+                    if let Some(arc) = arc_opt {
+                        let m = arc.mid();
+                        obj.insert(
+                            "curve".to_string(),
+                            json!({
+                                "type": "arc",
+                                "start": [s[0] - origin_shift[0], s[1] - origin_shift[1], z],
+                                "mid": [m[0] - origin_shift[0], m[1] - origin_shift[1], z],
+                                "end": [e[0] - origin_shift[0], e[1] - origin_shift[1], z],
+                            }),
+                        );
+                    } else {
+                        obj.insert(
+                            "curve".to_string(),
+                            json!({
+                                "type": "line",
+                                "start": [s[0] - origin_shift[0], s[1] - origin_shift[1], z],
+                                "end": [e[0] - origin_shift[0], e[1] - origin_shift[1], z],
+                            }),
+                        );
+                    }
 
                     if let Some((u_segs, v_segs)) = curtain_wall_types.get(&type_name) {
-                        let wall_len = (e[0] - s[0]).hypot(e[1] - s[1]);
+                        let wall_len = arc_opt
+                            .map(|a| a.arc_length())
+                            .unwrap_or_else(|| (e[0] - s[0]).hypot(e[1] - s[1]));
                         if let Some(&step_u) = u_segs.first() {
                             if step_u > 50.0 && wall_len > step_u {
                                 let mut u_offs = Vec::new();
@@ -1438,15 +2482,34 @@ pub fn convert_bimc_project(
             "door" | "window" => {
                 let host_guid = el.get("host").and_then(Value::as_str).unwrap_or("");
                 if let Some(wall) = walls_by_guid.get(host_guid) {
-                    let dx = wall.end[0] - wall.start[0];
-                    let dy = wall.end[1] - wall.start[1];
-                    let len = dx.hypot(dy).max(1e-6);
-                    let ux = dx / len;
-                    let uy = dy / len;
-                    let offset = el.get("offset").and_then(Value::as_f64).unwrap_or(len * 0.5);
+                    let (px, py, ux, uy) =
+                        if let Some(arc) = Arc2d::from_start_end_turn(wall.start, wall.end, wall.arc_deg) {
+                            let offset = el
+                                .get("offset")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(arc.arc_length() * 0.5);
+                            let (pt, tang) = arc.point_and_tangent_at_offset(offset);
+                            (
+                                pt[0] - origin_shift[0],
+                                pt[1] - origin_shift[1],
+                                tang[0],
+                                tang[1],
+                            )
+                        } else {
+                            let dx = wall.end[0] - wall.start[0];
+                            let dy = wall.end[1] - wall.start[1];
+                            let len = dx.hypot(dy).max(1e-6);
+                            let ux = dx / len;
+                            let uy = dy / len;
+                            let offset = el.get("offset").and_then(Value::as_f64).unwrap_or(len * 0.5);
+                            (
+                                wall.start[0] + ux * offset - origin_shift[0],
+                                wall.start[1] + uy * offset - origin_shift[1],
+                                ux,
+                                uy,
+                            )
+                        };
                     let sill = el.get("sill").and_then(Value::as_f64).unwrap_or(0.0);
-                    let px = wall.start[0] + ux * offset - origin_shift[0];
-                    let py = wall.start[1] + uy * offset - origin_shift[1];
                     let sill_above_level = wall.base_offset + sill;
                     let pz = wall.level_elev + sill_above_level - origin_shift[2];
 
@@ -1583,13 +2646,18 @@ pub fn convert_bimc_project(
                         .get(lvl_guid)
                         .map(|l| (l.name.clone(), l.elevation))
                         .unwrap_or_else(|| (default_level_name.clone(), default_level_elev));
-                    let top_level = el
+                    let top_level_info = el
                         .get("top_level")
                         .and_then(Value::as_str)
-                        .and_then(|g| levels_by_guid.get(g))
-                        .map(|l| l.name.clone());
+                        .and_then(|g| levels_by_guid.get(g));
                     let base_offset = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0);
-                    let height = el.get("height").and_then(Value::as_f64).unwrap_or(3000.0);
+                    let top_offset = el.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0);
+                    let base_z = lvl_elev + base_offset;
+                    let height = top_level_info
+                        .map(|tl| (tl.elevation + top_offset) - base_z)
+                        .filter(|h| *h > 10.0)
+                        .or_else(|| el.get("height").and_then(Value::as_f64).filter(|h| *h > 10.0))
+                        .unwrap_or(3000.0);
                     let angle = el.get("angle").and_then(Value::as_f64).unwrap_or(0.0);
                     let type_guid = el.get("type").and_then(Value::as_str).unwrap_or("");
                     let type_name = guid_to_name
@@ -1603,12 +2671,20 @@ pub fn convert_bimc_project(
                     obj.insert("kind".to_string(), json!("column"));
                     obj.insert("name".to_string(), json!(format!("Column {}", id_str)));
                     obj.insert("level".to_string(), json!(lvl_name));
-                    if let Some(tl) = top_level {
-                        obj.insert("top_level".to_string(), json!(tl));
+                    if let Some(tl) = top_level_info {
+                        obj.insert("top_level".to_string(), json!(tl.name));
                     }
+                    obj.insert("top_offset".to_string(), json!(top_offset));
                     obj.insert("height".to_string(), json!(height.max(100.0)));
                     obj.insert("rotation_deg".to_string(), json!(angle));
                     obj.insert("type_name".to_string(), json!(type_name));
+                    if let Some(&(cw, cd)) = column_type_dims_mm
+                        .get(type_guid)
+                        .or_else(|| column_type_dims_mm.get(&type_name))
+                    {
+                        obj.insert("width_mm".to_string(), json!(cw));
+                        obj.insert("depth_mm".to_string(), json!(cd));
+                    }
                     obj.insert("structural".to_string(), json!(cat == "structuralcolumn"));
                     obj.insert(
                         "base_point".to_string(),
@@ -1962,11 +3038,18 @@ pub fn convert_bimc_project(
                 skipped_non_model += 1;
             }
             "dimension" | "tag" | "elevation" | "section" | "sheet" | "annotation"
-            | "viewport" | "text" | "spot" | "schedule" | "view3d" => {
+            | "viewport" | "text" | "spot" | "schedule" | "view3d" | "view" | "plan"
+            | "ceilingplan" | "roomseparator" | "detailline" | "detail_line"
+            | "filledregion" | "maskingregion" | "callout" | "legend" | "drafting"
+            | "scopebox" | "referenceplane" | "refplane" | "group" | "picture" => {
                 skipped_non_model += 1;
             }
-            _ => {
-                skipped_non_model += 1;
+            other => {
+                let cat_label = if other.is_empty() { "unknown" } else { other };
+                skipped_unsupported_3d
+                    .entry(cat_label.to_string())
+                    .or_default()
+                    .push((*id_str).clone());
             }
         }
     }
@@ -1974,7 +3057,7 @@ pub fn convert_bimc_project(
     // 5. Build decoupled `family_definitions[]` in post-order DAG (leaves -> parents),
     //    unifying `shared == true` nested families (`Family::unify_shared` semantics).
     let mut family_defs_out: Vec<Value> = Vec::new();
-    let mut emitted_fam_keys: HashSet<String> = HashSet::new();
+    let mut emitted_fam_keys: HashMap<String, String> = HashMap::new();
     let mut canonical_shared: BTreeMap<String, Value> = BTreeMap::new();
     if let Some(fams_obj) = root.get("families").and_then(Value::as_object) {
         let mut fam_names: Vec<&String> = fams_obj.keys().collect();
@@ -2012,9 +3095,29 @@ pub fn convert_bimc_project(
                 &guid_to_name,
                 &mut emitted_fam_keys,
                 &mut family_defs_out,
+                &mut diagnostics_out,
                 0,
-            );
+            )?;
         }
+    }
+
+    for (cat, ids) in skipped_unsupported_3d {
+        diagnostics_out.push(json!({
+            "filter": "bimmux-bimcraft",
+            "level": "warn",
+            "code": "BIMCRAFT_UNSUPPORTED_3D_CATEGORY",
+            "message": format!(
+                "Skipped {} unsupported 3D '{}' element(s) during BIMCraft -> IR v0.3 conversion (bimcraft_id: {}).",
+                ids.len(),
+                cat,
+                ids.join(", ")
+            ),
+            "metrics": {
+                "category": cat,
+                "count": ids.len(),
+                "bimcraft_ids": ids,
+            }
+        }));
     }
 
     if skipped_non_model > 0 {
@@ -2586,20 +3689,40 @@ fn emit_family_definition_recursive(
     canonical_shared: &BTreeMap<String, Value>,
     face_hosted_families: &BTreeSet<String>,
     guid_to_name: &HashMap<String, String>,
-    emitted_keys: &mut HashSet<String>,
+    emitted_keys: &mut HashMap<String, String>,
     family_defs_out: &mut Vec<Value>,
+    diagnostics_out: &mut Vec<Value>,
     depth: usize,
-) {
-    if depth > 5 || !emitted_keys.insert(def_key.to_string()) {
-        return;
+) -> Result<(), CliError> {
+    if depth > 5 {
+        return Ok(());
     }
+    if let Some(existing_name) = emitted_keys.get(def_key) {
+        if existing_name != fam_name {
+            return Err(CliError::validation(
+                "FAMILY_KEY_COLLISION",
+                format!(
+                    "Family key collision: '{}' and '{}' both map to '{}'.",
+                    existing_name, fam_name, def_key
+                ),
+                "Rename one of the colliding families so their sanitized keys are distinct.",
+                Some(json!({
+                    "key": def_key,
+                    "family_a": existing_name,
+                    "family_b": fam_name
+                })),
+            ));
+        }
+        return Ok(());
+    }
+    emitted_keys.insert(def_key.to_string(), fam_name.to_string());
 
     let bc_cat = fam_val
         .get("category")
         .and_then(Value::as_str)
         .unwrap_or("generic");
     if bc_cat.eq_ignore_ascii_case("title_block") || bc_cat.eq_ignore_ascii_case("annotation") {
-        return;
+        return Ok(());
     }
 
     // 1. Recursively emit nested child family definitions FIRST (post-order DAG: leaves -> parents)
@@ -2650,8 +3773,9 @@ fn emit_family_definition_recursive(
                 guid_to_name,
                 emitted_keys,
                 family_defs_out,
+                diagnostics_out,
                 depth + 1,
-            );
+            )?;
         }
     }
 
@@ -2829,11 +3953,13 @@ fn emit_family_definition_recursive(
 
     // 5. Extract Tier-2 parametric geometry spec (forms + flexing 2D symbols)
     let parametric_val = extract_parametric_family_spec(
+        fam_name,
         fam_val,
         bc_cat,
         &default_vars,
         &material_param_names,
         guid_to_name,
+        diagnostics_out,
     );
     let plane_axes_for_baked = extract_plane_axes(fam_val);
     let form_triangle_mesh = extract_form_triangle_meshes(fam_val);
@@ -2858,19 +3984,46 @@ fn emit_family_definition_recursive(
                     }
                 }
             }
-            let mut evaluated_boxes: Vec<[f64; 6]> = Vec::new();
+            let mut evaluated_meshes: Vec<bimmux_geom::RawMesh> = Vec::new();
+            let mut resolved_baked_mat: Option<String> = None;
             if let Some(forms_arr) = fam_val.get("forms").and_then(Value::as_array) {
                 for form in forms_arr {
                     if form.get("void").and_then(Value::as_bool).unwrap_or(false) {
                         continue;
                     }
-                    if let Some(bb) = eval_form_box_for_vars(form, &plane_axes_for_baked, &type_vars) {
-                        evaluated_boxes.push(bb);
+                    if resolved_baked_mat.is_none() {
+                        if let Some(raw_m) = form.get("material").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                            let m_name = if material_param_names.contains(raw_m) || out_vals.contains_key(raw_m) {
+                                out_vals
+                                    .get(raw_m)
+                                    .and_then(Value::as_str)
+                                    .map(|s| s.to_string())
+                                    .or_else(|| {
+                                        params_out.iter().find_map(|p| {
+                                            if p.get("name").and_then(Value::as_str) == Some(raw_m) {
+                                                p.get("default").and_then(Value::as_str).map(|s| s.to_string())
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                    })
+                            } else {
+                                Some(guid_to_name.get(raw_m).cloned().unwrap_or_else(|| raw_m.to_string()))
+                            };
+                            if let Some(mn) = m_name.filter(|s| !s.trim().is_empty()) {
+                                resolved_baked_mat = Some(mn);
+                            }
+                        }
                     }
+                    evaluated_meshes.extend(eval_form_meshes_for_vars(
+                        form,
+                        &plane_axes_for_baked,
+                        &type_vars,
+                    ));
                 }
             }
-            let baked_mesh = if !evaluated_boxes.is_empty() {
-                merge_box_meshes(&evaluated_boxes)
+            let baked_mesh = if !evaluated_meshes.is_empty() {
+                merge_raw_meshes(&evaluated_meshes)
             } else if let Some(ref tm) = form_triangle_mesh {
                 tm.clone()
             } else {
@@ -2889,7 +4042,12 @@ fn emit_family_definition_recursive(
                 build_box_mesh(w, d, h)
             };
 
-            baked_map.insert(t_name.clone(), json!({ "mesh": baked_mesh }));
+            let mut baked_entry = Map::new();
+            baked_entry.insert("mesh".to_string(), baked_mesh);
+            if let Some(bm) = resolved_baked_mat {
+                baked_entry.insert("material".to_string(), json!(bm));
+            }
+            baked_map.insert(t_name.clone(), Value::Object(baked_entry));
             types_out.push(json!({
                 "key": t_name,
                 "name": t_name,
@@ -2906,29 +4064,50 @@ fn emit_family_definition_recursive(
     // 7. Extract 2D GOST Symbolic Curves (`symbols[]`) evaluated at default dimensions
     let mut symbols_2d_out: Vec<Value> = Vec::new();
     if let Some(syms) = fam_val.get("symbols").and_then(Value::as_array) {
-        for sym in syms {
-            let subcat = sym.get("subcategory").and_then(Value::as_str);
+        for (sym_idx, sym) in syms.iter().enumerate() {
+            let subcat = sym
+                .get("subcategory")
+                .or_else(|| sym.get("style"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             if let Some(line_arr) = sym.get("line").and_then(Value::as_array) {
-                if line_arr.len() == 2 {
-                    if let (Some(a), Some(b)) = (line_arr[0].as_array(), line_arr[1].as_array()) {
-                        if a.len() >= 2 && b.len() >= 2 {
-                            if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
-                                eval_simple_expr(&a[0], &default_vars),
-                                eval_simple_expr(&a[1], &default_vars),
-                                eval_simple_expr(&b[0], &default_vars),
-                                eval_simple_expr(&b[1], &default_vars),
-                            ) {
-                                let mut so = Map::new();
-                                so.insert("type".to_string(), json!("line"));
-                                so.insert("start".to_string(), json!([x0, y0]));
-                                so.insert("end".to_string(), json!([x1, y1]));
-                                if let Some(sc) = subcat {
-                                    so.insert("subcategory".to_string(), json!(sc));
+                if line_arr.len() >= 2 {
+                    for win in line_arr.windows(2) {
+                        if let (Some(a), Some(b)) = (win[0].as_array(), win[1].as_array()) {
+                            if a.len() >= 2 && b.len() >= 2 {
+                                if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+                                    eval_simple_expr(&a[0], &default_vars),
+                                    eval_simple_expr(&a[1], &default_vars),
+                                    eval_simple_expr(&b[0], &default_vars),
+                                    eval_simple_expr(&b[1], &default_vars),
+                                ) {
+                                    if (x1 - x0).hypot(y1 - y0) < 1e-4 {
+                                        continue;
+                                    }
+                                    let mut so = Map::new();
+                                    so.insert("type".to_string(), json!("line"));
+                                    so.insert("start".to_string(), json!([x0, y0]));
+                                    so.insert("end".to_string(), json!([x1, y1]));
+                                    if let Some(sc) = subcat {
+                                        so.insert("subcategory".to_string(), json!(sc));
+                                    }
+                                    symbols_2d_out.push(Value::Object(so));
                                 }
-                                symbols_2d_out.push(Value::Object(so));
                             }
                         }
                     }
+                } else {
+                    diagnostics_out.push(json!({
+                        "filter": "bimmux-bimcraft",
+                        "level": "warn",
+                        "code": "BIMCRAFT_UNSUPPORTED_PLAN_SYMBOL",
+                        "message": format!(
+                            "Family '{}' plan symbol #{} has a 'line' with fewer than 2 points; skipped.",
+                            fam_name, sym_idx
+                        ),
+                        "metrics": { "family": fam_name, "symbol_index": sym_idx, "symbol_kind": "line" }
+                    }));
                 }
             } else if let Some(arc_obj) = sym.get("arc").and_then(Value::as_object) {
                 if let Some(c_arr) = arc_obj.get("centre").and_then(Value::as_array) {
@@ -2957,6 +4136,26 @@ fn emit_family_definition_recursive(
                         }
                     }
                 }
+            } else {
+                let sym_kind = if sym.get("text").is_some() {
+                    "text"
+                } else if sym.get("dot").is_some() {
+                    "dot"
+                } else if sym.get("fill").is_some() {
+                    "fill"
+                } else {
+                    "unknown"
+                };
+                diagnostics_out.push(json!({
+                    "filter": "bimmux-bimcraft",
+                    "level": "warn",
+                    "code": "BIMCRAFT_UNSUPPORTED_PLAN_SYMBOL",
+                    "message": format!(
+                        "Family '{}' plan symbol #{} of kind '{}' is not supported in IR symbols_2d and was skipped.",
+                        fam_name, sym_idx, sym_kind
+                    ),
+                    "metrics": { "family": fam_name, "symbol_index": sym_idx, "symbol_kind": sym_kind }
+                }));
             }
         }
     }
@@ -3006,6 +4205,7 @@ fn emit_family_definition_recursive(
         fd.insert("baked".to_string(), Value::Object(baked_map));
     }
     family_defs_out.push(Value::Object(fd));
+    Ok(())
 }
 
 fn attach_bimcraft_params(
@@ -3194,7 +4394,8 @@ fn compute_room_boundary_polygon(
         verts.len() - 1
     };
 
-    let mut edge_set: HashSet<(usize, usize)> = HashSet::new();
+    // BTreeSet: face walk order (and the first boundary vertex) must not vary between runs (ARC-124).
+    let mut edge_set: BTreeSet<(usize, usize)> = BTreeSet::new();
     for i in 0..n {
         let (a1, a2) = lines[i];
         let mut ts = split_params[i].clone();
@@ -3880,6 +5081,15 @@ pub fn convert_ir_to_bimc_project(
                 rec.insert("level".to_string(), json!(lvl_guid));
                 rec.insert("start".to_string(), json!([s[0], s[1]]));
                 rec.insert("end".to_string(), json!([e[0], e[1]]));
+                if el.get("curve").and_then(|c| c.get("type")).and_then(Value::as_str) == Some("arc") {
+                    if let Some(m) = read_point3_mm(el.get("curve").and_then(|c| c.get("mid")), unit_scale) {
+                        if let Some(arc) = bimmux_geom::fit_arc_2d([s[0], s[1]], [m[0], m[1]], [e[0], e[1]]) {
+                            rec.insert("arc".to_string(), json!(arc.sweep.to_degrees()));
+                        }
+                    }
+                } else {
+                    rec.remove("arc");
+                }
                 rec.insert("height".to_string(), json!(height));
                 rec.insert("base_offset".to_string(), json!(base_offset));
                 if let Some(tl) = el.get("top_level").and_then(Value::as_str) {
@@ -4203,6 +5413,17 @@ pub fn convert_ir_to_bimc_project(
                 rec.insert("level".to_string(), json!(lvl_guid));
                 rec.insert("at".to_string(), json!([bp[0], bp[1]]));
                 rec.insert("base_offset".to_string(), json!(bp[2] - lvl_elev));
+                if let Some(tl) = el.get("top_level").and_then(Value::as_str) {
+                    if let Some((tlg, _)) = level_guid_by_name.get(tl) {
+                        rec.insert("top_level".to_string(), json!(tlg));
+                    }
+                }
+                let top_offset = el
+                    .get("top_offset")
+                    .and_then(Value::as_f64)
+                    .map(|v| v * unit_scale)
+                    .unwrap_or(0.0);
+                rec.insert("top_offset".to_string(), json!(top_offset));
                 rec.insert(
                     "height".to_string(),
                     json!(el.get("height").and_then(Value::as_f64).unwrap_or(3000.0) * unit_scale),
@@ -4507,6 +5728,23 @@ fn run_bimcraft_write(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn room_boundary_order_is_stable_across_calls() {
+        // ARC-124: HashSet iteration order used to shift the first vertex and change content_hash.
+        let segs = [
+            ([0.0, 0.0], [6000.0, 0.0], 200.0),
+            ([6000.0, 0.0], [6000.0, 4000.0], 200.0),
+            ([6000.0, 4000.0], [0.0, 4000.0], 200.0),
+            ([0.0, 4000.0], [0.0, 0.0], 200.0),
+            ([3000.0, 0.0], [3000.0, 4000.0], 100.0),
+        ];
+        let first = compute_room_boundary_polygon([1000.0, 1000.0], &segs, true).expect("enclosed room");
+        for _ in 0..32 {
+            let next = compute_room_boundary_polygon([1000.0, 1000.0], &segs, true).expect("enclosed room");
+            assert_eq!(first.0, next.0);
+        }
+    }
 
     #[test]
     fn converts_minimal_bimcraft_project_to_ir_v03() {
@@ -5095,5 +6333,1077 @@ mod tests {
 
         let plot = els.iter().find(|e| e["kind"] == "property_line").unwrap();
         assert!((plot["area_m2"].as_f64().unwrap() - 300.0).abs() < 0.1);
+    }
+
+    fn signed_mesh_volume(mesh: &Value) -> f64 {
+        let verts = mesh["vertices"].as_array().unwrap();
+        let faces = mesh["faces"].as_array().unwrap();
+        let mut vol6 = 0.0f64;
+        for f in faces {
+            let i0 = f[0].as_u64().unwrap() as usize;
+            let i1 = f[1].as_u64().unwrap() as usize;
+            let i2 = f[2].as_u64().unwrap() as usize;
+            let p = |i: usize| -> [f64; 3] {
+                let a = verts[i].as_array().unwrap();
+                [a[0].as_f64().unwrap(), a[1].as_f64().unwrap(), a[2].as_f64().unwrap()]
+            };
+            let v0 = p(i0);
+            let v1 = p(i1);
+            let v2 = p(i2);
+            let cx = v1[1] * v2[2] - v1[2] * v2[1];
+            let cy = v1[2] * v2[0] - v1[0] * v2[2];
+            let cz = v1[0] * v2[1] - v1[1] * v2[0];
+            vol6 += v0[0] * cx + v0[1] * cy + v0[2] * cz;
+        }
+        vol6 / 6.0
+    }
+
+    fn mesh_bounds(mesh: &Value) -> ([f64; 3], [f64; 3]) {
+        let verts = mesh["vertices"].as_array().unwrap();
+        let mut mn = [f64::INFINITY; 3];
+        let mut mx = [f64::NEG_INFINITY; 3];
+        for v in verts {
+            let a = v.as_array().unwrap();
+            for k in 0..3 {
+                let c = a[k].as_f64().unwrap();
+                mn[k] = mn[k].min(c);
+                mx[k] = mx[k].max(c);
+            }
+        }
+        (mn, mx)
+    }
+
+    #[test]
+    fn arc107_polygon_extrusion_preserves_contour_planes_and_triangulation() {
+        let std_planes = json!([
+            { "guid": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1", "name": "Ref. Level", "reference": "bottom", "level": true },
+            { "guid": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a2", "name": "Center (Front/Back)", "reference": "center_front_back" },
+            { "guid": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a3", "name": "Center (Left/Right)", "reference": "center_left_right" }
+        ]);
+        let project = json!({
+            "uid": 10701,
+            "library": {
+                "1": { "kind": "family", "name": "T_YZ", "guid": "f-yz" },
+                "2": { "kind": "family-type", "name": "T_YZ: A", "guid": "ft-yz" },
+                "3": { "kind": "family", "name": "T_XZ", "guid": "f-xz" },
+                "4": { "kind": "family-type", "name": "T_XZ: A", "guid": "ft-xz" },
+                "5": { "kind": "family", "name": "T_XY", "guid": "f-xy" },
+                "6": { "kind": "family-type", "name": "T_XY: A", "guid": "ft-xy" }
+            },
+            "families": {
+                "T_YZ": {
+                    "category": "generic",
+                    "types": { "A": {} },
+                    "planes": std_planes,
+                    "forms": [{
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a3" },
+                        "sketch": [
+                            { "start": [0.0, 0.0], "end": [100.0, 0.0] },
+                            { "start": [100.0, 0.0], "end": [100.0, 1000.0] },
+                            { "start": [100.0, 1000.0], "end": [0.0, 0.0] }
+                        ],
+                        "from": 0.0,
+                        "to": 300.0
+                    }]
+                },
+                "T_XZ": {
+                    "category": "generic",
+                    "types": { "A": {} },
+                    "planes": std_planes,
+                    "forms": [{
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a2" },
+                        "sketch": [
+                            { "start": [0.0, 0.0], "end": [200.0, 0.0] },
+                            { "start": [200.0, 0.0], "end": [200.0, 500.0] },
+                            { "start": [200.0, 500.0], "end": [0.0, 0.0] }
+                        ],
+                        "from": 0.0,
+                        "to": 331.0
+                    }]
+                },
+                "T_XY": {
+                    "category": "generic",
+                    "types": { "A": {} },
+                    "planes": std_planes,
+                    "forms": [{
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                        "sketch": [
+                            { "start": [0.0, 0.0], "end": [400.0, 0.0] },
+                            { "start": [400.0, 0.0], "end": [400.0, 100.0] },
+                            { "start": [400.0, 100.0], "end": [100.0, 100.0] },
+                            { "start": [100.0, 100.0], "end": [100.0, 400.0] },
+                            { "start": [100.0, 400.0], "end": [0.0, 400.0] },
+                            { "start": [0.0, 400.0], "end": [0.0, 0.0] }
+                        ],
+                        "from": 0.0,
+                        "to": 250.0
+                    }]
+                }
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "2": { "guid": "c-yz", "category": "component", "family": "f-yz", "type": "ft-yz", "level": "lvl-1", "at": [0.0, 0.0] },
+                "3": { "guid": "c-xz", "category": "component", "family": "f-xz", "type": "ft-xz", "level": "lvl-1", "at": [1000.0, 0.0] },
+                "4": { "guid": "c-xy", "category": "component", "family": "f-xy", "type": "ft-xy", "level": "lvl-1", "at": [2000.0, 0.0] }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+        let fdefs = ir["family_definitions"].as_array().unwrap();
+
+        // YZ triangular prism: 6 verts, 8 faces, vol = +15_000_000 mm^3
+        let yz = fdefs.iter().find(|f| f["name"] == "T_YZ").unwrap();
+        let yz_form = &yz["parametric"]["forms"][0];
+        assert_eq!(yz_form["kind"], "polygon_extrusion");
+        assert_eq!(yz_form["plane"], "yz");
+        assert_eq!(yz_form["profile"].as_array().unwrap().len(), 3);
+        assert_eq!(yz_form["from"], "0");
+        assert_eq!(yz_form["to"], "300");
+        for m in [&yz_form["fallback_mesh"], &yz["baked"]["A"]["mesh"]] {
+            assert_eq!(m["vertices"].as_array().unwrap().len(), 6);
+            assert_eq!(m["faces"].as_array().unwrap().len(), 8);
+            let (mn, mx) = mesh_bounds(m);
+            assert!((mn[0] - 0.0).abs() < 1e-3 && (mx[0] - 300.0).abs() < 1e-3);
+            assert!((mn[1] - 0.0).abs() < 1e-3 && (mx[1] - 100.0).abs() < 1e-3);
+            assert!((mn[2] - 0.0).abs() < 1e-3 && (mx[2] - 1000.0).abs() < 1e-3);
+            assert!((signed_mesh_volume(m) - 15_000_000.0).abs() < 1.0, "vol={}", signed_mesh_volume(m));
+        }
+
+        // XZ triangular prism (normal -Y: from=0..to=331 -> Y in [-331, 0]): vol = +16_550_000 mm^3
+        let xz = fdefs.iter().find(|f| f["name"] == "T_XZ").unwrap();
+        let xz_form = &xz["parametric"]["forms"][0];
+        assert_eq!(xz_form["kind"], "polygon_extrusion");
+        assert_eq!(xz_form["plane"], "xz");
+        assert_eq!(xz_form["profile"].as_array().unwrap().len(), 3);
+        for m in [&xz_form["fallback_mesh"], &xz["baked"]["A"]["mesh"]] {
+            assert_eq!(m["vertices"].as_array().unwrap().len(), 6);
+            assert_eq!(m["faces"].as_array().unwrap().len(), 8);
+            let (mn, mx) = mesh_bounds(m);
+            assert!((mn[0] - 0.0).abs() < 1e-3 && (mx[0] - 200.0).abs() < 1e-3);
+            assert!((mn[1] - (-331.0)).abs() < 1e-3 && (mx[1] - 0.0).abs() < 1e-3);
+            assert!((mn[2] - 0.0).abs() < 1e-3 && (mx[2] - 500.0).abs() < 1e-3);
+            assert!((signed_mesh_volume(m) - 16_550_000.0).abs() < 1.0, "vol={}", signed_mesh_volume(m));
+        }
+
+        // XY non-convex L-shape prism: 12 verts, 20 faces, vol = +17_500_000 mm^3 (not 40M box!)
+        let xy = fdefs.iter().find(|f| f["name"] == "T_XY").unwrap();
+        let xy_form = &xy["parametric"]["forms"][0];
+        assert_eq!(xy_form["kind"], "polygon_extrusion");
+        assert_eq!(xy_form["plane"], "xy");
+        assert_eq!(xy_form["profile"].as_array().unwrap().len(), 6);
+        for m in [&xy_form["fallback_mesh"], &xy["baked"]["A"]["mesh"]] {
+            assert_eq!(m["vertices"].as_array().unwrap().len(), 12);
+            assert_eq!(m["faces"].as_array().unwrap().len(), 20);
+            assert!((signed_mesh_volume(m) - 17_500_000.0).abs() < 1.0, "vol={}", signed_mesh_volume(m));
+        }
+    }
+
+    #[test]
+    fn arc107_warns_on_blend_sweep_revolve_and_tessellates_circle_arc_with_warn() {
+        let project = json!({
+            "uid": 10702,
+            "library": {
+                "1": { "kind": "family", "name": "F_Blend", "guid": "f-b" },
+                "2": { "kind": "family-type", "name": "F_Blend: A", "guid": "ft-b" },
+                "3": { "kind": "family", "name": "F_Sweep", "guid": "f-s" },
+                "4": { "kind": "family-type", "name": "F_Sweep: A", "guid": "ft-s" },
+                "5": { "kind": "family", "name": "F_Circ", "guid": "f-c" },
+                "6": { "kind": "family-type", "name": "F_Circ: A", "guid": "ft-c" },
+                "7": { "kind": "family", "name": "F_Arc", "guid": "f-a" },
+                "8": { "kind": "family-type", "name": "F_Arc: A", "guid": "ft-a" }
+            },
+            "families": {
+                "F_Blend": {
+                    "category": "generic",
+                    "types": { "A": {} },
+                    "forms": [{
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                        "sketch": [
+                            { "start": [0.0, 0.0], "end": [200.0, 0.0] },
+                            { "start": [200.0, 0.0], "end": [200.0, 200.0] },
+                            { "start": [200.0, 200.0], "end": [0.0, 200.0] },
+                            { "start": [0.0, 200.0], "end": [0.0, 0.0] }
+                        ],
+                        "top": [
+                            { "start": [50.0, 50.0], "end": [150.0, 50.0] },
+                            { "start": [150.0, 50.0], "end": [150.0, 150.0] },
+                            { "start": [150.0, 150.0], "end": [50.0, 150.0] },
+                            { "start": [50.0, 150.0], "end": [50.0, 50.0] }
+                        ],
+                        "from": 0.0,
+                        "to": 400.0
+                    }]
+                },
+                "F_Sweep": {
+                    "category": "generic",
+                    "types": { "A": {} },
+                    "forms": [{
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                        "sketch": [{ "start": [0.0, 0.0], "end": [500.0, 0.0] }],
+                        "sweep": {
+                            "profile": [
+                                { "start": [-50.0, -50.0], "end": [50.0, -50.0] },
+                                { "start": [50.0, -50.0], "end": [50.0, 50.0] },
+                                { "start": [50.0, 50.0], "end": [-50.0, 50.0] },
+                                { "start": [-50.0, 50.0], "end": [-50.0, -50.0] }
+                            ]
+                        },
+                        "from": 0.0,
+                        "to": 0.0
+                    }]
+                },
+                "F_Circ": {
+                    "category": "generic",
+                    "types": { "A": {} },
+                    "forms": [{
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                        "sketch": [{ "centre": [0.0, 0.0], "radius": 200.0 }],
+                        "from": 0.0,
+                        "to": 500.0
+                    }]
+                },
+                "F_Arc": {
+                    "category": "generic",
+                    "types": { "A": {} },
+                    "forms": [{
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                        "sketch": [
+                            { "start": [0.0, 0.0], "end": [200.0, 0.0] },
+                            { "start": [200.0, 0.0], "end": [0.0, 0.0], "turn": 180.0 }
+                        ],
+                        "from": 0.0,
+                        "to": 300.0
+                    }]
+                }
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "2": { "guid": "c1", "category": "component", "family": "f-b", "type": "ft-b", "level": "lvl-1", "at": [0.0, 0.0] },
+                "3": { "guid": "c2", "category": "component", "family": "f-s", "type": "ft-s", "level": "lvl-1", "at": [1000.0, 0.0] },
+                "4": { "guid": "c3", "category": "component", "family": "f-c", "type": "ft-c", "level": "lvl-1", "at": [2000.0, 0.0] },
+                "5": { "guid": "c4", "category": "component", "family": "f-a", "type": "ft-a", "level": "lvl-1", "at": [3000.0, 0.0] }
+            }
+        });
+
+        let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        let diags = ir["diagnostics"].as_array().unwrap();
+        let warns: Vec<&Value> = diags.iter().filter(|d| d["level"] == "warn").collect();
+        // ARC-123: F_Blend is now natively supported as kind="blend" (no unsupported warning, exact frustum volume!)
+        assert!(warns.iter().any(|w| w["message"].as_str().unwrap().contains("F_Sweep")), "diags={:?}", diags);
+        assert!(warns.iter().any(|w| w["message"].as_str().unwrap().contains("F_Circ")), "diags={:?}", diags);
+        assert!(warns.iter().any(|w| w["message"].as_str().unwrap().contains("F_Arc")), "diags={:?}", diags);
+
+        let fdefs = ir["family_definitions"].as_array().unwrap();
+        let f_blend = fdefs.iter().find(|f| f["name"] == "F_Blend").unwrap();
+        let fb_forms = f_blend["parametric"]["forms"].as_array().unwrap();
+        assert_eq!(fb_forms.len(), 1);
+        assert_eq!(fb_forms[0]["kind"], "blend");
+        // Frustum 200x200 -> 100x100, h=400 => 400/3 * (40000 + 10000 + 20000) = 9_333_333.33 mm^3
+        let exp_b = 400.0 / 3.0 * (40_000.0 + 10_000.0 + 20_000.0);
+        assert!(
+            (signed_mesh_volume(&fb_forms[0]["fallback_mesh"]) - exp_b).abs() < 10.0,
+            "F_Blend fallback_mesh vol={}",
+            signed_mesh_volume(&fb_forms[0]["fallback_mesh"])
+        );
+        assert!(
+            (signed_mesh_volume(&f_blend["baked"]["A"]["mesh"]) - exp_b).abs() < 10.0,
+            "F_Blend baked vol={}",
+            signed_mesh_volume(&f_blend["baked"]["A"]["mesh"])
+        );
+
+        // F_Circ cylinder r=200, h=500 -> vol ~ pi*200^2*500 = 62.83M mm^3 (within 2%)
+        let f_circ = fdefs.iter().find(|f| f["name"] == "F_Circ").unwrap();
+        let c_vol = signed_mesh_volume(&f_circ["baked"]["A"]["mesh"]);
+        let expected_c = std::f64::consts::PI * 200.0 * 200.0 * 500.0;
+        assert!((c_vol - expected_c).abs() / expected_c < 0.02, "c_vol={c_vol} expected={expected_c}");
+
+        // F_Arc semicircle r=100, h=300 -> vol ~ 0.5*pi*100^2*300 = 4.712M mm^3 (within 2%)
+        let f_arc = fdefs.iter().find(|f| f["name"] == "F_Arc").unwrap();
+        let a_vol = signed_mesh_volume(&f_arc["baked"]["A"]["mesh"]);
+        let expected_a = 0.5 * std::f64::consts::PI * 100.0 * 100.0 * 300.0;
+        assert!((a_vol - expected_a).abs() / expected_a < 0.02, "a_vol={a_vol} expected={expected_a}");
+    }
+
+    #[test]
+    fn arc105_unsupported_3d_categories_emit_warn_with_ids() {
+        let project = json!({
+            "uid": 10501,
+            "elements": {
+                "100000": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "100001": { "guid": "lvl-2", "category": "level", "name": "Level 2", "elevation": 3000.0 },
+                "100002": { "guid": "st-1", "category": "stair", "level": "lvl-1", "top_level": "lvl-2", "start": [1000.0, 2000.0], "angle": 0.0, "width": 1000.0 },
+                "100003": { "guid": "rl-1", "category": "railing", "host": "st-1", "side": "left" },
+                "100004": { "guid": "rl-2", "category": "railing", "host": "st-1", "side": "right" },
+                "100005": { "guid": "rmp-1", "category": "ramp", "level": "lvl-1", "start": [5000.0, 2000.0], "height": 600.0, "width": 1200.0 },
+                "100006": { "guid": "dim-1", "category": "dimension" }
+            }
+        });
+
+        let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        let diags = ir["diagnostics"].as_array().unwrap();
+
+        let find_warn = |cat: &str| {
+            diags.iter().find(|d| {
+                d["level"] == "warn"
+                    && d["code"] == "BIMCRAFT_UNSUPPORTED_3D_CATEGORY"
+                    && d["metrics"]["category"] == cat
+            })
+        };
+
+        let w_stair = find_warn("stair").expect("expected warn for stair");
+        assert_eq!(w_stair["metrics"]["bimcraft_ids"], json!(["100002"]));
+        assert!(w_stair["message"].as_str().unwrap().contains("100002"));
+
+        let w_railing = find_warn("railing").expect("expected warn for railing");
+        assert_eq!(w_railing["metrics"]["bimcraft_ids"], json!(["100003", "100004"]));
+
+        let w_ramp = find_warn("ramp").expect("expected warn for ramp");
+        assert_eq!(w_ramp["metrics"]["bimcraft_ids"], json!(["100005"]));
+
+        // Only the 2D dimension should be counted as non-3D skipped (not stair/railing/ramp!)
+        let info_skip = diags
+            .iter()
+            .find(|d| d["code"] == "BIMCRAFT_SKIPPED_NON_MODEL")
+            .expect("expected info for 2D dimension");
+        assert_eq!(info_skip["level"], "info");
+        assert_eq!(info_skip["metrics"]["skipped"], 1);
+    }
+
+    #[test]
+    fn arc103_cyrillic_families_get_distinct_stable_keys_and_collision_errors() {
+        // 1. Pure ASCII preserves exact legacy keys
+        assert_eq!(sanitize_key_token("Single Door"), "Single_Door");
+        assert_eq!(sanitize_key_token("Ext-300.v1"), "Ext-300.v1");
+
+        // 2. Cyrillic and mixed Cyrillic+ASCII names get distinct deterministic keys
+        let k_blok = sanitize_key_token("Блок");
+        let k_balka = sanitize_key_token("Балка");
+        assert_ne!(k_blok, k_balka, "Блок and Балка must not collide");
+        assert_ne!(k_blok, "item");
+        assert_eq!(k_blok, sanitize_key_token("Блок"), "hash must be deterministic");
+
+        let k_mix1 = sanitize_key_token("Окно 100");
+        let k_mix2 = sanitize_key_token("Двер 100");
+        assert_ne!(k_mix1, k_mix2, "Same-length Cyrillic prefixes with same ASCII suffix must not collide");
+
+        let box_form = json!([{
+            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+            "sketch": [
+                { "start": [0.0, 0.0], "end": [200.0, 0.0] },
+                { "start": [200.0, 0.0], "end": [200.0, 200.0] },
+                { "start": [200.0, 200.0], "end": [0.0, 200.0] },
+                { "start": [0.0, 200.0], "end": [0.0, 0.0] }
+            ],
+            "from": 0.0,
+            "to": 200.0
+        }]);
+        let project = json!({
+            "uid": 10301,
+            "library": {
+                "1": { "kind": "family", "name": "Блок", "guid": "f-1" },
+                "2": { "kind": "family-type", "name": "Блок: А", "guid": "ft-1" },
+                "3": { "kind": "family", "name": "Балка", "guid": "f-2" },
+                "4": { "kind": "family-type", "name": "Балка: А", "guid": "ft-2" }
+            },
+            "families": {
+                "Блок": { "category": "generic", "types": { "А": {} }, "forms": box_form },
+                "Балка": { "category": "generic", "types": { "А": {} }, "forms": box_form }
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "2": { "guid": "c-1", "category": "component", "family": "f-1", "type": "ft-1", "level": "lvl-1", "at": [0.0, 0.0] },
+                "3": { "guid": "c-2", "category": "component", "family": "f-2", "type": "ft-2", "level": "lvl-1", "at": [1000.0, 0.0] }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+        let fdefs = ir["family_definitions"].as_array().unwrap();
+        assert_eq!(fdefs.len(), 2, "Both Блок and Балка family definitions must be emitted");
+        assert_ne!(fdefs[0]["key"], fdefs[1]["key"]);
+
+        let comps: Vec<&Value> = ir["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "family_instance")
+            .collect();
+        assert_eq!(comps.len(), 2);
+        assert_ne!(comps[0]["family_ref"], comps[1]["family_ref"]);
+
+        // 3. Two distinct ASCII names collapsing to the same sanitized key must return an error
+        let colliding = json!({
+            "uid": 10302,
+            "library": {
+                "1": { "kind": "family", "name": "Door/A", "guid": "f-a" },
+                "2": { "kind": "family-type", "name": "Door/A: 1", "guid": "ft-a" },
+                "3": { "kind": "family", "name": "Door:A", "guid": "f-b" },
+                "4": { "kind": "family-type", "name": "Door:A: 1", "guid": "ft-b" }
+            },
+            "families": {
+                "Door/A": { "category": "generic", "types": { "1": {} }, "forms": box_form },
+                "Door:A": { "category": "generic", "types": { "1": {} }, "forms": box_form }
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "2": { "guid": "c-a", "category": "component", "family": "f-a", "type": "ft-a", "level": "lvl-1", "at": [0.0, 0.0] },
+                "3": { "guid": "c-b", "category": "component", "family": "f-b", "type": "ft-b", "level": "lvl-1", "at": [1000.0, 0.0] }
+            }
+        });
+        let err = convert_bimc_project(&colliding, None, None, "internal", None, false).unwrap_err();
+        assert_eq!(err.code, "FAMILY_KEY_COLLISION");
+    }
+
+    #[test]
+    fn arc104_arc_wall_emits_arc_curve_places_door_on_arc_and_computes_curved_room_area() {
+        let project = json!({
+            "uid": 10401,
+            "room_area": "centerline",
+            "types": {
+                "wall": { "T290": { "thickness": 290.0 } }
+            },
+            "library": {
+                "1": { "kind": "type:wall", "name": "T290", "guid": "wt-290" },
+                "2": { "kind": "family", "name": "Door", "guid": "fam-d" },
+                "3": { "kind": "family-type", "name": "Door: 900", "guid": "ft-d" }
+            },
+            "families": {
+                "Door": {
+                    "category": "door",
+                    "parameters": [
+                        { "name": "Width", "kind": "length", "value": 900.0 },
+                        { "name": "Height", "kind": "length", "value": 2100.0 }
+                    ],
+                    "types": { "900": {} }
+                }
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "2": { "guid": "w-pos12", "category": "wall", "type": "wt-290", "level": "lvl-1", "start": [0.0, 5000.0], "end": [10000.0, 5000.0], "height": 3000.0, "arc": 12.0 },
+                "3": { "guid": "w-neg20", "category": "wall", "type": "wt-290", "level": "lvl-1", "start": [0.0, 0.0], "end": [10000.0, 0.0], "height": 3000.0, "arc": -20.0 },
+                "4": { "guid": "w-arc60", "category": "wall", "type": "wt-290", "level": "lvl-1", "start": [0.0, 15000.0], "end": [10000.0, 15000.0], "height": 3000.0, "arc": 60.0 },
+                "5": { "guid": "d-arc", "category": "door", "family": "fam-d", "type": "ft-d", "host": "w-arc60", "offset": 5235.99, "sill": 0.0 },
+                // Curved room: 4000x4000 square with top wall bulging outward (+Y) by -90 deg (arc=-90 from [0,4000] to [4000,4000])
+                "10": { "guid": "rw1", "category": "wall", "type": "wt-290", "level": "lvl-1", "start": [20000.0, 0.0], "end": [24000.0, 0.0], "height": 3000.0 },
+                "11": { "guid": "rw2", "category": "wall", "type": "wt-290", "level": "lvl-1", "start": [24000.0, 0.0], "end": [24000.0, 4000.0], "height": 3000.0 },
+                "12": { "guid": "rw3", "category": "wall", "type": "wt-290", "level": "lvl-1", "start": [20000.0, 4000.0], "end": [24000.0, 4000.0], "height": 3000.0, "arc": -90.0 },
+                "13": { "guid": "rw4", "category": "wall", "type": "wt-290", "level": "lvl-1", "start": [20000.0, 4000.0], "end": [20000.0, 0.0], "height": 3000.0 },
+                "14": { "guid": "rm-arc", "category": "room", "level": "lvl-1", "point": [22000.0, 2000.0], "name": "BayRoom", "number": "1" }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+        let els = ir["elements"].as_array().unwrap();
+
+        // +12 deg wall: bulges right (-Y) by 5000*tan(3 deg) = 262.039 mm -> mid.y = 4737.961
+        let w12 = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "2").unwrap();
+        assert_eq!(w12["curve"]["type"], "arc");
+        let mid12 = w12["curve"]["mid"].as_array().unwrap();
+        assert!((mid12[0].as_f64().unwrap() - 5000.0).abs() < 0.1);
+        assert!((mid12[1].as_f64().unwrap() - 4737.961).abs() < 0.2, "mid12={:?}", mid12);
+
+        // -20 deg wall: bulges left (+Y) by 5000*tan(5 deg) = 437.443 mm -> mid.y = 437.443
+        let w20 = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "3").unwrap();
+        assert_eq!(w20["curve"]["type"], "arc");
+        let mid20 = w20["curve"]["mid"].as_array().unwrap();
+        assert!((mid20[1].as_f64().unwrap() - 437.443).abs() < 0.2, "mid20={:?}", mid20);
+
+        // Door at half arc length on 60 deg wall sits on the arc midpoint (Y = 15000 - 1339.746 = 13660.254), NOT chord (Y = 15000)!
+        let door = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "5").unwrap();
+        let dloc = door["location"].as_array().unwrap();
+        assert!((dloc[0].as_f64().unwrap() - 5000.0).abs() < 0.5, "dloc={:?}", dloc);
+        assert!((dloc[1].as_f64().unwrap() - 13660.254).abs() < 0.5, "dloc={:?}", dloc);
+
+        // Curved bay room area: 4x4 = 16 m2 + 90 deg circular segment of chord 4m (R = 2*sqrt(2), area = R^2/2*(pi/2 - 1) = 4*(0.5708) = 2.283 m2) -> ~18.28 m2
+        let room = els.iter().find(|e| e["kind"] == "room").unwrap();
+        let area = room["area_m2"].as_f64().unwrap();
+        assert!((area - 18.28).abs() < 0.2, "expected ~18.28 m2 curved room area, got {}", area);
+    }
+
+    #[test]
+    fn arc110_wall_and_column_height_uses_top_level_and_offsets_not_3000() {
+        let project = json!({
+            "uid": 11001,
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "2": { "guid": "lvl-2", "category": "level", "name": "Level 2", "elevation": 3800.0 },
+                // BIMCraft always stores default height=3000 even when top_level is set
+                "3": { "guid": "w-top", "category": "wall", "level": "lvl-1", "top_level": "lvl-2", "start": [0.0, 0.0], "end": [5000.0, 0.0], "height": 3000.0, "base_offset": -200.0, "top_offset": -300.0 },
+                "4": { "guid": "c-top", "category": "column", "level": "lvl-1", "top_level": "lvl-2", "at": [2000.0, 2000.0], "height": 3000.0, "base_offset": -150.0, "top_offset": -250.0 },
+                "5": { "guid": "w-def", "category": "wall", "level": "lvl-1", "start": [0.0, 4000.0], "end": [5000.0, 4000.0] },
+                "6": { "guid": "c-exp", "category": "column", "level": "lvl-1", "at": [4000.0, 2000.0], "height": 4200.0 }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+        let els = ir["elements"].as_array().unwrap();
+
+        let w_top = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "3").unwrap();
+        assert!((w_top["height"].as_f64().unwrap() - 3700.0).abs() < 1e-3, "w_top={:?}", w_top);
+
+        let c_top = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "4").unwrap();
+        assert!((c_top["height"].as_f64().unwrap() - 3700.0).abs() < 1e-3, "c_top={:?}", c_top);
+
+        let w_def = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "5").unwrap();
+        assert!((w_def["height"].as_f64().unwrap() - 3000.0).abs() < 1e-3);
+
+        let c_exp = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "6").unwrap();
+        assert!((c_exp["height"].as_f64().unwrap() - 4200.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn arc111_column_top_offset_roundtrips_bimc_ir_bimc_and_defaults_old_ir_to_zero() {
+        let project = json!({
+            "uid": 11101,
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "2": { "guid": "lvl-2", "category": "level", "name": "Level 2", "elevation": 3800.0 },
+                "3": {
+                    "guid": "col-1",
+                    "category": "structuralcolumn",
+                    "level": "lvl-1",
+                    "top_level": "lvl-2",
+                    "at": [1500.0, 2500.0],
+                    "height": 3000.0,
+                    "base_offset": -150.0,
+                    "top_offset": -250.0
+                }
+            }
+        });
+
+        // 1. BIMCraft -> IR preserves top_offset
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+        let col = ir["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "column")
+            .unwrap();
+        assert_eq!(col["top_level"].as_str(), Some("Level 2"));
+        assert!(
+            (col.get("top_offset").and_then(Value::as_f64).unwrap_or(f64::NAN) - (-250.0)).abs() < 1e-3,
+            "expected column top_offset=-250 in IR, got {:?}",
+            col.get("top_offset")
+        );
+
+        // 2. IR -> BIMCraft preserves top_level and top_offset
+        let (bimc_out, _, _) = convert_ir_to_bimc_project(&ir, None, Some("roundtrip")).unwrap();
+        let bimc_col = bimc_out["elements"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|e| e["category"] == "structuralcolumn" || e["category"] == "column")
+            .unwrap();
+        assert!(
+            bimc_col.get("top_level").and_then(Value::as_str).is_some(),
+            "expected top_level GUID in written BIMCraft column: {:?}",
+            bimc_col
+        );
+        assert!(
+            (bimc_col.get("top_offset").and_then(Value::as_f64).unwrap_or(f64::NAN) - (-250.0)).abs() < 1e-3,
+            "expected top_offset=-250 in written BIMCraft column: {:?}",
+            bimc_col
+        );
+
+        // 3. Re-reading written BIMCraft preserves top_level, top_offset, and height
+        let mut ir2 = convert_bimc_project(&bimc_out, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir2).unwrap();
+        let col2 = ir2["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "column")
+            .unwrap();
+        assert_eq!(col2["top_level"].as_str(), Some("Level 2"));
+        assert!((col2["top_offset"].as_f64().unwrap() - (-250.0)).abs() < 1e-3);
+        assert!((col2["height"].as_f64().unwrap() - 3700.0).abs() < 1e-3);
+
+        // 4. Legacy IR without top_offset defaults cleanly to 0
+        let legacy_ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                { "sync_key": "lvl/2", "kind": "level", "name": "Level 2", "elevation": 3800.0 },
+                {
+                    "sync_key": "col/legacy",
+                    "kind": "column",
+                    "level": "Level 1",
+                    "top_level": "Level 2",
+                    "base_point": [0.0, 0.0, 0.0],
+                    "structural": true
+                }
+            ]
+        });
+        let (legacy_bimc, _, _) = convert_ir_to_bimc_project(&legacy_ir, None, None).unwrap();
+        let legacy_col = legacy_bimc["elements"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|e| e["category"] == "structuralcolumn" || e["category"] == "column")
+            .unwrap();
+        assert!((legacy_col.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn arc116_column_emits_width_and_depth_mm_from_bimcraft_type() {
+        let project = json!({
+            "uid": 11601,
+            "library": {
+                "100": { "kind": "type:column", "name": "K1_Rect", "guid": "col-type-1" }
+            },
+            "types": {
+                "column": {
+                    "K1_Rect": { "width": 600.0, "depth": 300.0, "round": false }
+                }
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "2": { "guid": "lvl-2", "category": "level", "name": "Level 2", "elevation": 3600.0 },
+                "3": {
+                    "guid": "col-1",
+                    "category": "structuralcolumn",
+                    "type": "col-type-1",
+                    "level": "lvl-1",
+                    "top_level": "lvl-2",
+                    "at": [5000.0, 2000.0],
+                    "angle": 90.0,
+                    "base_offset": -300.0,
+                    "top_offset": -200.0
+                }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+        let col = ir["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "column")
+            .unwrap();
+        assert_eq!(col.get("width_mm").and_then(Value::as_f64), Some(600.0));
+        assert_eq!(col.get("depth_mm").and_then(Value::as_f64), Some(300.0));
+        assert_eq!(col.get("rotation_deg").and_then(Value::as_f64), Some(90.0));
+    }
+
+    #[test]
+    fn arc118_baked_family_payload_preserves_material_from_forms() {
+        let project = json!({
+            "uid": 11801,
+            "library": {
+                "1": { "kind": "material", "name": "Oak Wood", "guid": "mat-oak" },
+                "2": { "kind": "family", "name": "TriPanel", "guid": "fam-tri" }
+            },
+            "families": {
+                "TriPanel": {
+                    "category": "generic",
+                    "parameters": {
+                        "Panel Mat": { "type": "material", "default": "mat-oak" }
+                    },
+                    "types": {
+                        "A": { "Panel Mat": "mat-oak" }
+                    },
+                    "forms": [
+                        {
+                            "plane": "00000000-0000-0000-0000-0000000000a3",
+                            "from": 0.0,
+                            "to": 200.0,
+                            "material": "Panel Mat",
+                            "profile": [
+                                { "line": [[0.0, 0.0], [100.0, 0.0]] },
+                                { "line": [[100.0, 0.0], [100.0, 500.0]] },
+                                { "line": [[100.0, 500.0], [0.0, 0.0]] }
+                            ]
+                        }
+                    ]
+                }
+            },
+            "elements": {
+                "10": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "11": { "guid": "inst-1", "category": "component", "family": "TriPanel", "type": "A", "level": "lvl-1", "at": [0.0, 0.0] }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+        let fdef = ir["family_definitions"].as_array().unwrap().first().unwrap();
+        assert_eq!(
+            fdef["baked"]["A"].get("material").and_then(Value::as_str),
+            Some("Oak Wood"),
+            "baked payload must preserve resolved form material: {:?}",
+            fdef["baked"]["A"]
+        );
+    }
+
+    #[test]
+    fn arc123_blend_family_preserves_forms_volume_unequal_segments_and_void() {
+        // Synthetic family: body + belt + 3 Blend forms (rounded pilaster, unequal 4->3 segments, XZ frustum) + 1 void Blend
+        let project = json!({
+            "uid": 12301,
+            "library": {
+                "1": { "kind": "family", "name": "PilasterBlend", "guid": "fam-pb" },
+                "2": { "kind": "family-type", "name": "PilasterBlend: A", "guid": "ft-pb" }
+            },
+            "families": {
+                "PilasterBlend": {
+                    "category": "generic",
+                    "types": { "A": {} },
+                    "forms": [
+                        // form_0: solid body box 600x400x1000 = 240_000_000 mm^3 (0.240 m^3)
+                        {
+                            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                            "sketch": [
+                                { "start": [0.0, 0.0], "end": [600.0, 0.0] },
+                                { "start": [600.0, 0.0], "end": [600.0, 400.0] },
+                                { "start": [600.0, 400.0], "end": [0.0, 400.0] },
+                                { "start": [0.0, 400.0], "end": [0.0, 0.0] }
+                            ],
+                            "from": 0.0,
+                            "to": 1000.0
+                        },
+                        // form_1: solid belt box 640x440x200 = 56_320_000 mm^3 (0.05632 m^3)
+                        {
+                            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                            "sketch": [
+                                { "start": [-20.0, -20.0], "end": [620.0, -20.0] },
+                                { "start": [620.0, -20.0], "end": [620.0, 420.0] },
+                                { "start": [620.0, 420.0], "end": [-20.0, 420.0] },
+                                { "start": [-20.0, 420.0], "end": [-20.0, -20.0] }
+                            ],
+                            "from": 1000.0,
+                            "to": 1200.0
+                        },
+                        // form_2: Blend 1 (lines + 180° circular arc on XY, h=1000):
+                        //   bottom rect 400x200 + semicircle r=100; top rect 300x160 + semicircle r=80
+                        //   analytical volume = 76_109_288.6 mm^3 (0.076109 m^3)
+                        {
+                            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                            "sketch": [
+                                { "start": [0.0, 0.0], "end": [400.0, 0.0] },
+                                { "start": [400.0, 0.0], "end": [400.0, 200.0], "turn": 180.0 },
+                                { "start": [400.0, 200.0], "end": [0.0, 200.0] },
+                                { "start": [0.0, 200.0], "end": [0.0, 0.0] }
+                            ],
+                            "top": [
+                                { "start": [50.0, 20.0], "end": [350.0, 20.0] },
+                                { "start": [350.0, 20.0], "end": [350.0, 180.0], "turn": 180.0 },
+                                { "start": [350.0, 180.0], "end": [50.0, 180.0] },
+                                { "start": [50.0, 180.0], "end": [50.0, 20.0] }
+                            ],
+                            "from": 1200.0,
+                            "to": 2200.0
+                        },
+                        // form_3: Blend 2 (unequal segment count: 4-edge square 300x300 -> 3-edge triangle, h=600)
+                        {
+                            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                            "sketch": [
+                                { "start": [0.0, 0.0], "end": [300.0, 0.0] },
+                                { "start": [300.0, 0.0], "end": [300.0, 300.0] },
+                                { "start": [300.0, 300.0], "end": [0.0, 300.0] },
+                                { "start": [0.0, 300.0], "end": [0.0, 0.0] }
+                            ],
+                            "top": [
+                                { "start": [50.0, 50.0], "end": [250.0, 50.0] },
+                                { "start": [250.0, 50.0], "end": [150.0, 250.0] },
+                                { "start": [150.0, 250.0], "end": [50.0, 50.0] }
+                            ],
+                            "from": 2200.0,
+                            "to": 2800.0
+                        },
+                        // form_4: Blend 3 on XZ plane: 400x300 at from=0 to 200x150 at to=400
+                        //   exact frustum vol = 400/3 * (120000 + 30000 + 60000) = 28_000_000 mm^3 (0.028 m^3)
+                        {
+                            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a2" },
+                            "sketch": [
+                                { "start": [0.0, 0.0], "end": [400.0, 0.0] },
+                                { "start": [400.0, 0.0], "end": [400.0, 300.0] },
+                                { "start": [400.0, 300.0], "end": [0.0, 300.0] },
+                                { "start": [0.0, 300.0], "end": [0.0, 0.0] }
+                            ],
+                            "top": [
+                                { "start": [100.0, 75.0], "end": [300.0, 75.0] },
+                                { "start": [300.0, 75.0], "end": [300.0, 225.0] },
+                                { "start": [300.0, 225.0], "end": [100.0, 225.0] },
+                                { "start": [100.0, 225.0], "end": [100.0, 75.0] }
+                            ],
+                            "from": 0.0,
+                            "to": 400.0
+                        },
+                        // form_5: Void Blend cutting form_0 (body)
+                        {
+                            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                            "void": true,
+                            "sketch": [
+                                { "start": [100.0, 100.0], "end": [500.0, 100.0] },
+                                { "start": [500.0, 100.0], "end": [500.0, 300.0] },
+                                { "start": [500.0, 300.0], "end": [100.0, 300.0] },
+                                { "start": [100.0, 300.0], "end": [100.0, 100.0] }
+                            ],
+                            "top": [
+                                { "start": [200.0, 150.0], "end": [400.0, 150.0] },
+                                { "start": [400.0, 150.0], "end": [400.0, 250.0] },
+                                { "start": [400.0, 250.0], "end": [200.0, 250.0] },
+                                { "start": [200.0, 250.0], "end": [200.0, 150.0] }
+                            ],
+                            "from": 100.0,
+                            "to": 900.0
+                        }
+                    ]
+                }
+            },
+            "elements": {
+                "10": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "11": { "guid": "c-pb", "category": "component", "family": "fam-pb", "type": "ft-pb", "level": "lvl-1", "at": [0.0, 0.0] }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+
+        let fdef = ir["family_definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "PilasterBlend")
+            .unwrap();
+        let forms = fdef["parametric"]["forms"].as_array().unwrap();
+        assert_eq!(forms.len(), 6, "expected 2 boxes + 3 solid blends + 1 void blend: {:?}", forms);
+
+        let blend_forms: Vec<&Value> = forms.iter().filter(|f| f["kind"] == "blend").collect();
+        assert_eq!(blend_forms.len(), 4, "expected 4 blend forms (3 solid + 1 void)");
+
+        // Blend 1 (rounded pilaster) preserves curves (including arc) and exact volume
+        let b1 = blend_forms[0];
+        assert_eq!(b1["plane"], "xy");
+        assert!(b1["bottom_curves"].as_array().unwrap().iter().any(|c| c["type"] == "arc"));
+        assert!(b1["top_curves"].as_array().unwrap().iter().any(|c| c["type"] == "arc"));
+        let v_b1 = signed_mesh_volume(&b1["fallback_mesh"]);
+        let exp_b1 = 76_109_288.6;
+        assert!(
+            (v_b1 - exp_b1).abs() / exp_b1 < 0.01,
+            "Blend 1 fallback_mesh vol={v_b1} expected={exp_b1}"
+        );
+
+        // Blend 2 (unequal 4 -> 3 segment count) has valid positive volume between min and max prism bounds
+        let b2 = blend_forms[1];
+        assert_eq!(b2["bottom_curves"].as_array().unwrap().len(), 4);
+        assert_eq!(b2["top_curves"].as_array().unwrap().len(), 3);
+        let v_b2 = signed_mesh_volume(&b2["fallback_mesh"]);
+        assert!(
+            v_b2 > 20_000_000.0 && v_b2 < 45_000_000.0,
+            "unequal-segment Blend 2 vol={v_b2} should lie cleanly between 20M and 45M mm^3"
+        );
+
+        // Blend 3 (XZ plane frustum) has exact 28_000_000 mm^3 volume and Y in [-400, 0]
+        let b3 = blend_forms[2];
+        assert_eq!(b3["plane"], "xz");
+        let v_b3 = signed_mesh_volume(&b3["fallback_mesh"]);
+        assert!((v_b3 - 28_000_000.0).abs() < 100.0, "Blend 3 XZ vol={v_b3}");
+        let b3_verts = b3["fallback_mesh"]["vertices"].as_array().unwrap();
+        let min_y = b3_verts.iter().map(|v| v[1].as_f64().unwrap()).fold(f64::INFINITY, f64::min);
+        let max_y = b3_verts.iter().map(|v| v[1].as_f64().unwrap()).fold(f64::NEG_INFINITY, f64::max);
+        assert!((min_y - (-400.0)).abs() < 1e-3 && max_y.abs() < 1e-3, "XZ Y bounds=[{min_y}, {max_y}]");
+
+        // Void Blend has is_void=true and cuts form_0
+        let bv = blend_forms[3];
+        assert_eq!(bv["is_void"], true);
+        let cuts = bv["cuts_form_ids"].as_array().unwrap();
+        assert!(cuts.iter().any(|c| c == "form_0"), "void blend must cut form_0: {:?}", cuts);
+
+        // Total solid volume of fallback_mesh sum == baked["A"]["mesh"] volume
+        let sum_solid_vol: f64 = forms
+            .iter()
+            .filter(|f| f.get("is_void").and_then(Value::as_bool) != Some(true))
+            .map(|f| signed_mesh_volume(&f["fallback_mesh"]))
+            .sum();
+        let baked_vol = signed_mesh_volume(&fdef["baked"]["A"]["mesh"]);
+        assert!(
+            (sum_solid_vol - baked_vol).abs() / sum_solid_vol < 1e-4,
+            "sum_solid_vol={sum_solid_vol} vs baked_vol={baked_vol}"
+        );
+
+        // And bimmux-geom (viewer/clash/audit) sees the exact same solid volume!
+        let mut lvl_z = HashMap::new();
+        lvl_z.insert("level 1".to_string(), 0.0);
+        let ctx = bimmux_geom::IrV03Context::from_doc(&ir, 1.0, &lvl_z);
+        let inst = ir["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "family_instance")
+            .unwrap();
+        let mut geom_cache = bimmux_geom::FamilyLocalMeshCache::new();
+        let geom_mesh =
+            bimmux_geom::build_family_instance_v03_solid_mesh(inst, &ctx, 1.0, 0.0, &mut geom_cache)
+                .expect("bimmux-geom must compile blend family");
+        let geom_vol = signed_mesh_volume(&raw_mesh_to_json(&geom_mesh));
+        assert!(
+            (geom_vol - sum_solid_vol).abs() / sum_solid_vol < 1e-3,
+            "bimmux-geom vol={geom_vol} vs IR sum_solid_vol={sum_solid_vol}"
+        );
+    }
+
+    #[test]
+    fn arc123_unsupported_forms_and_plan_symbols_polyline_style_warnings() {
+        let project = json!({
+            "uid": 12302,
+            "library": {
+                "1": { "kind": "family", "name": "FamUnsupported", "guid": "fam-u" },
+                "2": { "kind": "family-type", "name": "FamUnsupported: A", "guid": "ft-u" },
+                "3": { "kind": "family", "name": "FamSymbols", "guid": "fam-s" },
+                "4": { "kind": "family-type", "name": "FamSymbols: A", "guid": "ft-s" }
+            },
+            "families": {
+                "FamUnsupported": {
+                    "category": "generic",
+                    "types": { "A": {} },
+                    "forms": [
+                        // 0: sweep
+                        {
+                            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                            "sketch": [{ "start": [0.0, 0.0], "end": [500.0, 0.0] }],
+                            "sweep": { "profile": [{ "start": [0.0, 0.0], "end": [50.0, 0.0] }, { "start": [50.0, 0.0], "end": [50.0, 50.0] }, { "start": [50.0, 50.0], "end": [0.0, 0.0] }] }
+                        },
+                        // 1: swept_blend (sweep with end)
+                        {
+                            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                            "sketch": [{ "start": [0.0, 0.0], "end": [500.0, 0.0] }],
+                            "sweep": {
+                                "profile": [{ "start": [0.0, 0.0], "end": [50.0, 0.0] }, { "start": [50.0, 0.0], "end": [50.0, 50.0] }, { "start": [50.0, 50.0], "end": [0.0, 0.0] }],
+                                "end": [{ "start": [0.0, 0.0], "end": [25.0, 0.0] }, { "start": [25.0, 0.0], "end": [25.0, 25.0] }, { "start": [25.0, 25.0], "end": [0.0, 0.0] }]
+                            }
+                        },
+                        // 2: blend with non-zero twist
+                        {
+                            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                            "sketch": [
+                                { "start": [0.0, 0.0], "end": [200.0, 0.0] },
+                                { "start": [200.0, 0.0], "end": [200.0, 200.0] },
+                                { "start": [200.0, 200.0], "end": [0.0, 200.0] },
+                                { "start": [0.0, 200.0], "end": [0.0, 0.0] }
+                            ],
+                            "top": [
+                                { "start": [20.0, 20.0], "end": [180.0, 20.0] },
+                                { "start": [180.0, 20.0], "end": [180.0, 180.0] },
+                                { "start": [180.0, 180.0], "end": [20.0, 180.0] },
+                                { "start": [20.0, 180.0], "end": [20.0, 20.0] }
+                            ],
+                            "from": 0.0,
+                            "to": 500.0,
+                            "twist": 1
+                        },
+                        // 3: revolve
+                        {
+                            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                            "sketch": [
+                                { "start": [100.0, 0.0], "end": [200.0, 0.0] },
+                                { "start": [200.0, 0.0], "end": [200.0, 100.0] },
+                                { "start": [200.0, 100.0], "end": [100.0, 100.0] },
+                                { "start": [100.0, 100.0], "end": [100.0, 0.0] },
+                                { "start": [0.0, 0.0], "end": [0.0, 200.0], "axis": true }
+                            ],
+                            "from": 0.0,
+                            "to": 360.0
+                        }
+                    ]
+                },
+                "FamSymbols": {
+                    "category": "door",
+                    "types": { "A": {} },
+                    "forms": [{
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                        "sketch": [
+                            { "start": [0.0, 0.0], "end": [900.0, 0.0] },
+                            { "start": [900.0, 0.0], "end": [900.0, 50.0] },
+                            { "start": [900.0, 50.0], "end": [0.0, 50.0] },
+                            { "start": [0.0, 50.0], "end": [0.0, 0.0] }
+                        ],
+                        "from": 0.0,
+                        "to": 2100.0
+                    }],
+                    "symbols": [
+                        // 5-point closed polyline rectangle -> 4 line segments with style -> subcategory
+                        { "line": [[0.0, 0.0], [900.0, 0.0], [900.0, 50.0], [0.0, 50.0], [0.0, 0.0]], "style": "Leaf Outline" },
+                        // Legacy subcategory field still works
+                        { "line": [[0.0, 0.0], [0.0, 900.0]], "subcategory": "Plan Swing" },
+                        // Arc using style
+                        { "arc": { "centre": [0.0, 0.0], "radius": 900.0, "from": 0.0, "to": 90.0 }, "style": "Swing Arc" },
+                        // Unsupported symbols -> warnings
+                        { "text": { "at": [100.0, 100.0], "height": 50.0, "value": "D1" } },
+                        { "dot": { "centre": [50.0, 50.0], "radius": 10.0 } },
+                        { "fill": { "rings": [[[0.0, 0.0], [50.0, 0.0], [50.0, 50.0], [0.0, 50.0]]] } }
+                    ]
+                }
+            },
+            "elements": {
+                "10": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "11": { "guid": "c1", "category": "component", "family": "fam-u", "type": "ft-u", "level": "lvl-1", "at": [0.0, 0.0] },
+                "12": { "guid": "c2", "category": "component", "family": "fam-s", "type": "ft-s", "level": "lvl-1", "at": [2000.0, 0.0] }
+            }
+        });
+
+        let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        let warns: Vec<&Value> = ir["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["level"] == "warn")
+            .collect();
+
+        for kind in ["sweep", "swept_blend", "twist", "revolve"] {
+            assert!(
+                warns.iter().any(|w| {
+                    let msg = w["message"].as_str().unwrap_or("");
+                    let uk = w["metrics"]["unsupported_kind"].as_str().unwrap_or("");
+                    msg.contains("FamUnsupported") && (uk == kind || msg.contains(kind))
+                }),
+                "missing warn for unsupported form kind '{}': {:?}",
+                kind,
+                warns
+            );
+        }
+
+        // Unsupported plan symbols emit warnings naming family and symbol type
+        for sym_kind in ["text", "dot", "fill"] {
+            assert!(
+                warns.iter().any(|w| {
+                    let msg = w["message"].as_str().unwrap_or("");
+                    let sk = w["metrics"]["symbol_kind"].as_str().unwrap_or("");
+                    msg.contains("FamSymbols") && (sk == sym_kind || msg.contains(sym_kind))
+                }),
+                "missing warn for unsupported plan symbol '{}': {:?}",
+                sym_kind,
+                warns
+            );
+        }
+
+        // Plan symbols: 4 segments from 5-pt polyline + 1 legacy 2-pt line + 1 arc = 6 total in BOTH parametric and evaluated symbols_2d
+        let f_sym = ir["family_definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "FamSymbols")
+            .unwrap();
+        let top_syms = f_sym["symbols_2d"].as_array().unwrap();
+        let param_syms = f_sym["parametric"]["symbols_2d"].as_array().unwrap();
+        assert_eq!(top_syms.len(), 6, "top symbols_2d={:?}", top_syms);
+        assert_eq!(param_syms.len(), 6, "param symbols_2d={:?}", param_syms);
+
+        assert_eq!(
+            top_syms.iter().filter(|s| s["subcategory"] == "Leaf Outline").count(),
+            4
+        );
+        assert_eq!(
+            param_syms.iter().filter(|s| s["subcategory"] == "Leaf Outline").count(),
+            4
+        );
+        assert!(top_syms.iter().any(|s| s["type"] == "line" && s["subcategory"] == "Plan Swing"));
+        assert!(top_syms.iter().any(|s| s["type"] == "arc" && s["subcategory"] == "Swing Arc"));
+        assert!(param_syms.iter().any(|s| s["type"] == "arc" && s["subcategory"] == "Swing Arc"));
     }
 }

@@ -12,6 +12,50 @@ namespace Bimmux.RevitDaemon
     /// </summary>
     internal static partial class BimBuilder
     {
+        /// <summary>
+        /// Pure-managed calculation of the <c>Level.Elevation</c> property value required so that
+        /// a Revit level lands at internal Z = <paramref name="targetInternalZFt"/> (<c>Level.ProjectElevation</c>),
+        /// accounting for non-zero Project Base Point / Survey Point elevation bases.
+        /// </summary>
+        internal static double ComputeTargetLevelElevationPropertyFt(
+            double targetInternalZFt,
+            double currentProjectElevationFt,
+            double currentElevationPropFt)
+        {
+            double baseOffsetFt = currentProjectElevationFt - currentElevationPropFt;
+            return targetInternalZFt - baseOffsetFt;
+        }
+
+        private static void SetLevelInternalElevation(
+            BimBuildContext b,
+            Level lvl,
+            double targetInternalZFt,
+            string syncKey)
+        {
+            if (lvl == null) return;
+            double curProjZ = lvl.ProjectElevation;
+            if (Math.Abs(targetInternalZFt - curProjZ) > 1e-6)
+            {
+                double targetElevProp = ComputeTargetLevelElevationPropertyFt(targetInternalZFt, curProjZ, lvl.Elevation);
+                lvl.Elevation = targetElevProp;
+                b.Doc.Regenerate();
+            }
+
+            double finalDriftMm = Math.Abs(lvl.ProjectElevation - targetInternalZFt) * 304.8;
+            if (finalDriftMm > 0.5)
+            {
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "placement_verifier",
+                    ["severity"] = "warning",
+                    ["code"] = "LEVEL_ELEVATION_DRIFT",
+                    ["sync_key"] = syncKey,
+                    ["delta_mm"] = Math.Round(finalDriftMm, 2),
+                    ["message"] = $"Level '{lvl.Name}' (id={lvl.Id.Value}) ProjectElevation drifted {finalDriftMm:F1}mm from IR target."
+                });
+            }
+        }
+
         private static BimApplyItemResult UpsertLevel(BimBuildContext b, Dictionary<string, object> el, TrackRecord existing)
         {
             var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
@@ -21,7 +65,7 @@ namespace Bimmux.RevitDaemon
 
             if (existing?.Element is Level existingLvl)
             {
-                existingLvl.Elevation = elevFt;
+                SetLevelInternalElevation(b, existingLvl, elevFt, syncKey);
                 if (!string.IsNullOrEmpty(name) && existingLvl.Name != name)
                     existingLvl.Name = name;
                 if (createView)
@@ -32,13 +76,16 @@ namespace Bimmux.RevitDaemon
             // Adopt an untracked template level if its name matches exactly
             if (!string.IsNullOrEmpty(name) && b.LevelsByName.TryGetValue(name, out var namedLvl) && ElementTracker.TryRead(namedLvl) == null)
             {
-                namedLvl.Elevation = elevFt;
+                SetLevelInternalElevation(b, namedLvl, elevFt, syncKey);
                 if (createView)
                     EnsureFloorPlanViewForLevel(b, namedLvl, syncKey);
                 return new BimApplyItemResult { Element = namedLvl, Action = "updated_in_place" };
             }
 
             var created = Level.Create(b.Doc, elevFt);
+            b.Doc.Regenerate();
+            // Adjust if the default LevelType uses a non-zero Project Base Point / Survey Point elevation base
+            SetLevelInternalElevation(b, created, elevFt, syncKey);
             if (!string.IsNullOrEmpty(name))
                 created.Name = name;
             if (createView)
@@ -88,23 +135,145 @@ namespace Bimmux.RevitDaemon
             }
         }
 
+        /// <summary>
+        /// Pure-managed 2D collinearity check for straight Revit grid axes (ignores Z, direction reversal,
+        /// and display-bubble length differences; requires both endpoints of B to lie within <paramref name="tolFt"/>
+        /// of line A and vice versa).
+        /// </summary>
+        internal static bool GridLinesMatchInPlan(
+            (double X, double Y) a0,
+            (double X, double Y) a1,
+            (double X, double Y) b0,
+            (double X, double Y) b1,
+            double tolFt = 0.00164)
+        {
+            double dxA = a1.X - a0.X;
+            double dyA = a1.Y - a0.Y;
+            double lenA = Math.Sqrt(dxA * dxA + dyA * dyA);
+            double dxB = b1.X - b0.X;
+            double dyB = b1.Y - b0.Y;
+            double lenB = Math.Sqrt(dxB * dxB + dyB * dyB);
+            if (lenA < 1e-6 || lenB < 1e-6)
+                return false;
+
+            double DistToLine((double X, double Y) p, (double X, double Y) l0, double ldx, double ldy, double llen) =>
+                Math.Abs((p.X - l0.X) * ldy - (p.Y - l0.Y) * ldx) / llen;
+
+            return DistToLine(b0, a0, dxA, dyA, lenA) <= tolFt
+                && DistToLine(b1, a0, dxA, dyA, lenA) <= tolFt
+                && DistToLine(a0, b0, dxB, dyB, lenB) <= tolFt
+                && DistToLine(a1, b0, dxB, dyB, lenB) <= tolFt;
+        }
+
+        internal static bool GridArcsMatchInPlan(
+            (double X, double Y) centerA,
+            double radiusA,
+            (double X, double Y) centerB,
+            double radiusB,
+            double tolFt = 0.00164)
+        {
+            double dc = Math.Sqrt(Math.Pow(centerA.X - centerB.X, 2) + Math.Pow(centerA.Y - centerB.Y, 2));
+            return dc <= tolFt && Math.Abs(radiusA - radiusB) <= tolFt;
+        }
+
+        internal static string ClassifyNamedGridAdoption(bool hasNamedGrid, bool geometryMatches)
+        {
+            if (!hasNamedGrid)
+                return "create";
+            return geometryMatches ? "adopt" : "conflict";
+        }
+
+        private static bool GridCurvesMatchInPlan(Curve a, Curve b)
+        {
+            if (a == null || b == null) return false;
+            if (a is Line la && b is Line lb)
+            {
+                var a0 = la.GetEndPoint(0);
+                var a1 = la.GetEndPoint(1);
+                var b0 = lb.GetEndPoint(0);
+                var b1 = lb.GetEndPoint(1);
+                return GridLinesMatchInPlan((a0.X, a0.Y), (a1.X, a1.Y), (b0.X, b0.Y), (b1.X, b1.Y));
+            }
+            if (a is Arc aa && b is Arc ab)
+            {
+                return GridArcsMatchInPlan((aa.Center.X, aa.Center.Y), aa.Radius, (ab.Center.X, ab.Center.Y), ab.Radius);
+            }
+            return CurvesMatch(a, b);
+        }
+
+        private static Grid FindExistingGridByName(Document doc, string name, ElementId excludeId = null)
+        {
+            if (doc == null || string.IsNullOrWhiteSpace(name))
+                return null;
+            string trimmed = name.Trim();
+            foreach (Grid g in new FilteredElementCollector(doc).OfClass(typeof(Grid)))
+            {
+                if (excludeId != null && g.Id == excludeId)
+                    continue;
+                if (string.Equals(g.Name?.Trim(), trimmed, StringComparison.OrdinalIgnoreCase))
+                    return g;
+            }
+            return null;
+        }
+
         private static BimApplyItemResult UpsertGrid(BimBuildContext b, Dictionary<string, object> el, TrackRecord existing)
         {
+            var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
             var curve = GeometryConverter.ToRevitCurve(JsonCodec.GetObject(el, "curve"), b.Ctx, b.ShortCurveTol);
-            string name = JsonCodec.GetString(el, "name");
+            string name = JsonCodec.GetString(el, "name")?.Trim();
 
             bool recreated = false;
             if (existing?.Element is Grid existingGrid)
             {
-                if (CurvesMatch(existingGrid.Curve, curve))
+                if (GridCurvesMatchInPlan(existingGrid.Curve, curve))
                 {
-                    if (!string.IsNullOrEmpty(name) && existingGrid.Name != name)
+                    if (!string.IsNullOrEmpty(name) && !string.Equals(existingGrid.Name, name, StringComparison.Ordinal))
+                    {
+                        var clashGrid = FindExistingGridByName(b.Doc, name, excludeId: existingGrid.Id);
+                        if (clashGrid != null)
+                        {
+                            throw new BimmuxException(
+                                "GRID_NAME_CONFLICT",
+                                $"Grid '{name}' (id={clashGrid.Id.Value}) already exists in document; cannot rename tracked grid '{syncKey}' without overwriting foreign grid.",
+                                hint: "Rename the grid in IR or omit existing document grids from IR.",
+                                retryable: false,
+                                syncKey: syncKey,
+                                field: "name");
+                        }
                         existingGrid.Name = name;
+                    }
                     return new BimApplyItemResult { Element = existingGrid, Action = "updated_in_place" };
                 }
 
                 b.Doc.Delete(existingGrid.Id);
                 recreated = true;
+            }
+            else if (!string.IsNullOrEmpty(name))
+            {
+                var namedGrid = FindExistingGridByName(b.Doc, name);
+                string decision = ClassifyNamedGridAdoption(
+                    namedGrid != null,
+                    namedGrid != null && GridCurvesMatchInPlan(namedGrid.Curve, curve));
+
+                if (decision == "adopt")
+                {
+                    return new BimApplyItemResult { Element = namedGrid, Action = "updated_in_place" };
+                }
+                if (decision == "conflict")
+                {
+                    throw new BimmuxException(
+                        "GRID_NAME_CONFLICT",
+                        $"Grid '{name}' (id={namedGrid.Id.Value}) already exists in document with different geometry; refusing to delete or overwrite foreign grid.",
+                        hint: "Align the IR grid curve with the existing Revit grid, rename the grid in IR, or omit existing grids from IR.",
+                        retryable: false,
+                        syncKey: syncKey,
+                        field: "name",
+                        context: new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["grid_name"] = name,
+                            ["existing_element_id"] = namedGrid.Id.Value
+                        });
+                }
             }
 
             Grid created;
@@ -210,7 +379,7 @@ namespace Bimmux.RevitDaemon
                 }
 
                 if (hasCurtainLines)
-                    ApplyCurtainGridDivisions(b, profileWall, el, baseLevel.Elevation + baseOffsetFt, syncKey);
+                    ApplyCurtainGridDivisions(b, profileWall, el, baseLevel.ProjectElevation + baseOffsetFt, syncKey);
 
                 return new BimApplyItemResult { Element = profileWall, Action = recreated ? "recreated" : "created" };
             }
@@ -221,7 +390,7 @@ namespace Bimmux.RevitDaemon
             if (el.TryGetValue("height", out var hObj) && hObj != null)
                 heightFt = b.Ctx.ToFeet(Convert.ToDouble(hObj));
             else if (topLevel != null)
-                heightFt = Math.Max(topLevel.Elevation - baseLevel.Elevation, b.Ctx.ToFeet(300.0));
+                heightFt = Math.Max(topLevel.ProjectElevation - baseLevel.ProjectElevation, b.Ctx.ToFeet(300.0));
             else
                 heightFt = b.Ctx.ToFeet(3000.0);
 
@@ -236,14 +405,15 @@ namespace Bimmux.RevitDaemon
 
                 if (wall.Location is LocationCurve lc)
                 {
-                    bool join0 = WallUtils.IsWallJoinAllowedAtEnd(wall, 0);
-                    bool join1 = WallUtils.IsWallJoinAllowedAtEnd(wall, 1);
+                    bool curJoin0 = WallUtils.IsWallJoinAllowedAtEnd(wall, 0);
+                    bool curJoin1 = WallUtils.IsWallJoinAllowedAtEnd(wall, 1);
+                    var (targetJoin0, targetJoin1) = ResolveWallJoinEnds(el, curJoin0, curJoin1);
                     WallUtils.DisallowWallJoinAtEnd(wall, 0);
                     WallUtils.DisallowWallJoinAtEnd(wall, 1);
                     lc.Curve = curve;
                     b.Doc.Regenerate();
-                    if (join0) WallUtils.AllowWallJoinAtEnd(wall, 0);
-                    if (join1) WallUtils.AllowWallJoinAtEnd(wall, 1);
+                    if (targetJoin0) WallUtils.AllowWallJoinAtEnd(wall, 0);
+                    if (targetJoin1) WallUtils.AllowWallJoinAtEnd(wall, 1);
                 }
 
                 var structParam = wall.get_Parameter(BuiltInParameter.WALL_STRUCTURAL_SIGNIFICANT);
@@ -265,7 +435,22 @@ namespace Bimmux.RevitDaemon
                     b.Doc.Delete(existingWallRec.Id);
                     recreated = true;
                 }
+
+                var (targetJoin0, targetJoin1) = ResolveWallJoinEnds(el, null, null);
                 wall = Wall.Create(b.Doc, curve, wallType.Id, baseLevel.Id, heightFt, baseOffsetFt, flipped, structural);
+
+                // Prevent Revit auto-join from shifting wall axes/endpoints during creation
+                // (especially multi-layer facade walls placed face-to-face).
+                if (!targetJoin0) WallUtils.DisallowWallJoinAtEnd(wall, 0);
+                if (!targetJoin1) WallUtils.DisallowWallJoinAtEnd(wall, 1);
+                if ((!targetJoin0 || !targetJoin1) && wall.Location is LocationCurve newLc)
+                {
+                    newLc.Curve = curve;
+                    b.Doc.Regenerate();
+                }
+                if (targetJoin0) WallUtils.AllowWallJoinAtEnd(wall, 0);
+                if (targetJoin1) WallUtils.AllowWallJoinAtEnd(wall, 1);
+
                 action = recreated ? "recreated" : "created";
             }
 
@@ -292,9 +477,108 @@ namespace Bimmux.RevitDaemon
             }
 
             if (hasCurtainLines)
-                ApplyCurtainGridDivisions(b, wall, el, baseLevel.Elevation + baseOffsetFt, syncKey);
+                ApplyCurtainGridDivisions(b, wall, el, baseLevel.ProjectElevation + baseOffsetFt, syncKey);
+
+            VerifyWallCurveAndWarn(b, wall, curve, syncKey);
 
             return new BimApplyItemResult { Element = wall, Action = action };
+        }
+
+        /// <summary>
+        /// Pure-managed wall end-join policy resolver:
+        /// - Explicit <c>join_ends</c> in IR sets both ends (create and update).
+        /// - When omitted on creation (<paramref name="existingJoin0"/> == null), defaults to (false, false)
+        ///   so Revit auto-join does not shift wall axes or endpoints.
+        /// - When omitted on update, preserves the existing wall's join flags so repeated apply is idempotent.
+        /// </summary>
+        internal static (bool Join0, bool Join1) ResolveWallJoinEnds(
+            Dictionary<string, object> el,
+            bool? existingJoin0,
+            bool? existingJoin1)
+        {
+            if (el != null && el.TryGetValue("join_ends", out var raw) && raw != null)
+            {
+                bool allow = JsonCodec.GetBool(el, "join_ends", false);
+                return (allow, allow);
+            }
+
+            if (existingJoin0.HasValue && existingJoin1.HasValue)
+                return (existingJoin0.Value, existingJoin1.Value);
+
+            return (false, false);
+        }
+
+        internal static (bool ExceedsTolerance, double MaxDriftMm, double StartDriftMm, double EndDriftMm, double MidDriftMm)
+            EvaluateWallCurveDeviationMm(
+                (double X, double Y, double Z) expStartFt,
+                (double X, double Y, double Z) expEndFt,
+                (double X, double Y, double Z) actStartFt,
+                (double X, double Y, double Z) actEndFt,
+                (double X, double Y, double Z)? expMidFt = null,
+                (double X, double Y, double Z)? actMidFt = null,
+                double toleranceMm = 0.5)
+        {
+            const double MmPerFoot = 304.8;
+            double DistXyMm((double X, double Y, double Z) a, (double X, double Y, double Z) b)
+            {
+                double dx = (b.X - a.X) * MmPerFoot;
+                double dy = (b.Y - a.Y) * MmPerFoot;
+                return Math.Sqrt(dx * dx + dy * dy);
+            }
+
+            double d0 = DistXyMm(expStartFt, actStartFt);
+            double d1 = DistXyMm(expEndFt, actEndFt);
+            double dm = (expMidFt.HasValue && actMidFt.HasValue) ? DistXyMm(expMidFt.Value, actMidFt.Value) : 0.0;
+            double maxD = Math.Max(Math.Max(d0, d1), dm);
+            return (maxD > toleranceMm, maxD, d0, d1, dm);
+        }
+
+        private static void VerifyWallCurveAndWarn(
+            BimBuildContext b,
+            Wall wall,
+            Curve expectedCurve,
+            string syncKey,
+            double toleranceMm = 0.5)
+        {
+            if (b == null || wall == null || expectedCurve == null)
+                return;
+
+            b.Doc.Regenerate();
+            if (!(wall.Location is LocationCurve lc) || lc.Curve == null)
+                return;
+
+            var actCurve = lc.Curve;
+            var e0 = expectedCurve.GetEndPoint(0);
+            var e1 = expectedCurve.GetEndPoint(1);
+            var em = expectedCurve.Evaluate(0.5, true);
+            var a0 = actCurve.GetEndPoint(0);
+            var a1 = actCurve.GetEndPoint(1);
+            var am = actCurve.Evaluate(0.5, true);
+
+            var (exceeds, maxDrift, d0, d1, dm) = EvaluateWallCurveDeviationMm(
+                (e0.X, e0.Y, e0.Z),
+                (e1.X, e1.Y, e1.Z),
+                (a0.X, a0.Y, a0.Z),
+                (a1.X, a1.Y, a1.Z),
+                (em.X, em.Y, em.Z),
+                (am.X, am.Y, am.Z),
+                toleranceMm);
+
+            if (exceeds)
+            {
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "placement_verifier",
+                    ["severity"] = "warning",
+                    ["code"] = "WALL_AXIS_DRIFT",
+                    ["sync_key"] = syncKey,
+                    ["max_drift_mm"] = Math.Round(maxDrift, 2),
+                    ["start_drift_mm"] = Math.Round(d0, 2),
+                    ["end_drift_mm"] = Math.Round(d1, 2),
+                    ["mid_drift_mm"] = Math.Round(dm, 2),
+                    ["message"] = $"Wall '{syncKey}' (id={wall.Id.Value}) axis/endpoints drifted {maxDrift:F1}mm from IR curve (start={d0:F1}mm, mid={dm:F1}mm, end={d1:F1}mm)."
+                });
+            }
         }
 
         private static void ApplyCurtainGridDivisions(BimBuildContext b, Wall wall, Dictionary<string, object> el, double baseZFt, string syncKey)

@@ -138,6 +138,10 @@ pub enum Commands {
         /// Disable auto-discovery of %BIMMUX_FAMILY_MAP% and .bimmux/family-map.yaml
         #[arg(long)]
         no_auto_map: bool,
+
+        /// Timeout in milliseconds to wait for Revit UI execution (default 120000; increase for large models)
+        #[arg(long, default_value_t = 120_000)]
+        timeout_ms: u64,
     },
 
     /// Capture a PNG screenshot of a Revit 3D inspection view or the active view

@@ -114,7 +114,7 @@ namespace Bimmux.RevitDaemon
                     subset[k] = val;
             }
             if (subset.ContainsKey("parametric") || subset.ContainsKey("nested_instances") || subset.ContainsKey("connectors") || subset.ContainsKey("adaptive"))
-                subset["_compiler_version"] = "tier2-v7";
+                subset["_compiler_version"] = "tier2-v8";
 
             var canonical = ElementTracker.ComputeHashes(subset, includeAnnotationWriteParams: false);
             return canonical.FullHash;
@@ -889,14 +889,29 @@ namespace Bimmux.RevitDaemon
 
                 if (string.IsNullOrEmpty(rfaToLoad) || !File.Exists(rfaToLoad))
                 {
-                    return new Dictionary<string, object>(StringComparer.Ordinal)
+                    string failReason = JsonCodec.GetString(tier2Report, "reason");
+                    string msg = string.IsNullOrWhiteSpace(failReason)
+                        ? $"Failed compiling family '{famName}' ({key}) — zero solids produced or no .rft template found for category '{category}' / hosting '{hosting}'."
+                        : $"Failed compiling family '{famName}' ({key}): {failReason}.";
+                    b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["source"] = "pass0_families",
+                        ["severity"] = "error",
+                        ["code"] = "FAMILY_BUILD_FAILED",
+                        ["sync_key"] = key,
+                        ["message"] = msg
+                    });
+                    var failRes = new Dictionary<string, object>(StringComparer.Ordinal)
                     {
                         ["key"] = key,
                         ["family_name"] = famName,
                         ["tier"] = "failed",
                         ["action"] = "failed",
-                        ["message"] = $"No metric .rft template found for category '{category}' / hosting '{hosting}'."
+                        ["message"] = msg
                     };
+                    if (tier2Report != null)
+                        failRes["tier2"] = tier2Report;
+                    return failRes;
                 }
 
                 // Load with sanitized family name by copying cache entry to temp <famName>.rfa so Revit uses famName
@@ -1386,10 +1401,50 @@ namespace Bimmux.RevitDaemon
                     bool has2DSymbols = EmitSymbolicCurves2D(b, famDoc, def, key);
 
                     // 4. Emit Tier-3 FreeFormElement Solids (shared or per-type visibility switched)
-                    EmitTier3BakedGeometry(b, famDoc, famMgr, def, createdTypes, has2DSymbols, key);
+                    var bakedStats = EmitTier3BakedGeometry(b, famDoc, famMgr, def, createdTypes, addedParams, paramDefs, has2DSymbols, key);
 
                     // 5. Emit MEP Connectors on Tier-3 families if declared
-                    CompileFamilyConnectors(b, famDoc, def, key, famName, new List<string>(), new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase));
+                    int connectorsCompiled = CompileFamilyConnectors(b, famDoc, def, key, famName, new List<string>(), new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase));
+
+                    famDoc.Regenerate();
+
+                    var (actSolids, actVolM3, actMatSolids) = MeasureFamilySolidsAndMaterials(famDoc, famMgr, null);
+                    var (isEmptyErr, auditWarns) = EvaluateCompiledFamilyAudit(
+                        key,
+                        bakedStats.ExpectedSolids,
+                        actSolids,
+                        bakedStats.ExpectedVolumeM3 > 1e-9 ? (double?)bakedStats.ExpectedVolumeM3 : null,
+                        actVolM3,
+                        bakedStats.ExpectedMaterialized,
+                        actMatSolids,
+                        compiledNested: 0,
+                        compiledConnectors: connectorsCompiled);
+
+                    if (isEmptyErr)
+                    {
+                        ftx.RollBack();
+                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["source"] = "tier3_baked",
+                            ["severity"] = "error",
+                            ["code"] = "FAMILY_BUILD_EMPTY",
+                            ["sync_key"] = key,
+                            ["message"] = $"Tier-3 baked family '{famName}' ({key}) produced zero solids; aborted .rfa build."
+                        });
+                        return null;
+                    }
+
+                    foreach (var aw in auditWarns)
+                    {
+                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["source"] = "family_build_audit",
+                            ["severity"] = "warning",
+                            ["code"] = "FAMILY_BUILD_AUDIT_MISMATCH",
+                            ["sync_key"] = key,
+                            ["message"] = aw
+                        });
+                    }
 
                     ftx.Commit();
                     if (famPrep.CapturedWarnings.Count > 0)
@@ -1681,18 +1736,66 @@ namespace Bimmux.RevitDaemon
             return emitted > 0;
         }
 
-        private static void EmitTier3BakedGeometry(
+        internal static string ResolveTier3FallbackMaterialName(
+            Dictionary<string, object> def,
+            Dictionary<string, object> geomEl,
+            Dictionary<string, object> typeValues,
+            List<Dictionary<string, object>> paramDefs,
+            out string matParamName)
+        {
+            matParamName = null;
+            if (geomEl != null)
+            {
+                string direct = JsonCodec.GetString(geomEl, "material");
+                if (!string.IsNullOrWhiteSpace(direct))
+                    return direct.Trim();
+                if (geomEl.TryGetValue("mesh", out var mObj) && mObj is Dictionary<string, object> mDict)
+                {
+                    string meshMat = JsonCodec.GetString(mDict, "material");
+                    if (!string.IsNullOrWhiteSpace(meshMat))
+                        return meshMat.Trim();
+                }
+            }
+
+            // Fallback: inspect parametric.forms[] for material / material_param declared in the family definition
+            if (def != null &&
+                def.TryGetValue("parametric", out var pObj) && pObj is Dictionary<string, object> pDict &&
+                pDict.TryGetValue("forms", out var fObj) && fObj is IList<object> fList)
+            {
+                foreach (var item in fList)
+                {
+                    if (!(item is Dictionary<string, object> fd)) continue;
+                    if (JsonCodec.GetBool(fd, "is_void", false)) continue;
+                    string resolved = ResolveFormMaterialName(fd, null, typeValues, paramDefs, out string mp);
+                    if (!string.IsNullOrWhiteSpace(resolved) || !string.IsNullOrWhiteSpace(mp))
+                    {
+                        matParamName = mp;
+                        return resolved;
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        private static (int ExpectedSolids, double ExpectedVolumeM3, int ExpectedMaterialized) EmitTier3BakedGeometry(
             BimBuildContext b,
             Document famDoc,
             FamilyManager famMgr,
             Dictionary<string, object> def,
             List<(string TypeKey, string TypeName, FamilyType FamType, Dictionary<string, object> Values)> createdTypes,
+            Dictionary<string, FamilyParameter> addedParams,
+            List<Dictionary<string, object>> paramDefs,
             bool has2DSymbols,
             string defKey)
         {
             var bakedMap = JsonCodec.GetObject(def, "baked");
             if (bakedMap == null || bakedMap.Count == 0)
-                return;
+                return (0, 0.0, 0);
+
+            int expectedSolids = 0;
+            double expectedVolumeM3 = 0.0;
+            int expectedMaterialized = 0;
 
             var localCtx = b.Ctx.CreateLocalZeroOrigin();
             bool multiVariant = bakedMap.Count > 1 && createdTypes.Count > 1;
@@ -1730,12 +1833,27 @@ namespace Bimmux.RevitDaemon
                 else if (kv.Value is IList<object> listObj)
                     payloadList.AddRange(listObj.OfType<Dictionary<string, object>>());
 
+                var matchingTypeVals = createdTypes
+                    .FirstOrDefault(ct =>
+                        string.Equals(ct.TypeKey, kv.Key, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(ct.TypeName, kv.Key, StringComparison.OrdinalIgnoreCase))
+                    .Values ?? createdTypes.FirstOrDefault().Values;
+
                 foreach (var geomEl in payloadList)
                 {
-                    string matName = JsonCodec.GetString(geomEl, "material");
+                    expectedSolids++;
+                    if (geomEl.TryGetValue("mesh", out var rawMesh) && rawMesh is Dictionary<string, object> meshDict)
+                        expectedVolumeM3 += ComputeMeshVolumeM3(meshDict, 0.001);
+
+                    string matName = ResolveTier3FallbackMaterialName(def, geomEl, matchingTypeVals, paramDefs, out string matParamName);
+                    if (!string.IsNullOrWhiteSpace(matName) || !string.IsNullOrWhiteSpace(matParamName))
+                        expectedMaterialized++;
+
                     ElementId famMatId = ResolveOrCreateFamilyMaterial(b, famDoc, matName, defKey);
                     var geomObjs = GeometryConverter.BuildDirectShapeGeometry(famDoc, geomEl, localCtx, b.BaseDir, b.Warnings, out _, famMatId);
 
+                    int emittedForPayload = 0;
+                    int nonSolids = 0;
                     foreach (var g in geomObjs)
                     {
                         if (g is Solid solid && solid.Volume > 1e-9)
@@ -1743,11 +1861,25 @@ namespace Bimmux.RevitDaemon
                             var ffe = FreeFormElement.Create(famDoc, solid);
                             if (ffe != null)
                             {
-                                if (famMatId != null && famMatId != ElementId.InvalidElementId)
+                                emittedForPayload++;
+                                var mp = ffe.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
+                                if (mp != null)
                                 {
-                                    var mp = ffe.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
-                                    if (mp != null && !mp.IsReadOnly)
+                                    if (!string.IsNullOrWhiteSpace(matParamName) &&
+                                        addedParams != null &&
+                                        addedParams.TryGetValue(matParamName, out var matFp))
+                                    {
+                                        try { famMgr.AssociateElementParameterToFamilyParameter(mp, matFp); }
+                                        catch
+                                        {
+                                            if (!mp.IsReadOnly && famMatId != null && famMatId != ElementId.InvalidElementId)
+                                                mp.Set(famMatId);
+                                        }
+                                    }
+                                    else if (!mp.IsReadOnly && famMatId != null && famMatId != ElementId.InvalidElementId)
+                                    {
                                         mp.Set(famMatId);
+                                    }
                                 }
 
                                 if (has2DSymbols)
@@ -1780,9 +1912,30 @@ namespace Bimmux.RevitDaemon
                                 }
                             }
                         }
+                        else
+                        {
+                            nonSolids++;
+                        }
+                    }
+
+                    if (emittedForPayload == 0)
+                    {
+                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["source"] = "tier3_baked",
+                            ["severity"] = "warning",
+                            ["code"] = "FAMILY_FORM_FAILED",
+                            ["sync_key"] = defKey,
+                            ["variant"] = kv.Key,
+                            ["message"] = nonSolids > 0
+                                ? $"Tier-3 baked variant '{kv.Key}' in family '{defKey}' yielded {nonSolids} non-Solid mesh object(s); FreeFormElement skipped."
+                                : $"Tier-3 baked variant '{kv.Key}' in family '{defKey}' yielded zero geometry objects."
+                        });
                     }
                 }
             }
+
+            return (expectedSolids, expectedVolumeM3, expectedMaterialized);
         }
     }
 }

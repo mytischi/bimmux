@@ -4,9 +4,11 @@ use crate::types::ClashBody;
 use bimmux_geom::primitives::{
     axis_box, box_prism_along_segment, default_category_for_kind, extract_connected_keys,
     extract_curve_loop_xy, extruded_polygon_prism_with_holes, non_neg_f64,
-    oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, positive_f64,
-    resolve_beam_dims_mm, resolve_column_dims_mm, resolve_element_mesh, resolve_slab_thickness_mm,
-    resolve_wall_thickness_mm, DimensionHints, RawMesh,
+    oriented_prism_along_segment_3d, parse_arc_mid, parse_curve_endpoints, parse_pt3, positive_f64,
+    resolve_beam_dims_mm, resolve_column_dims_mm, resolve_constrained_height_mm,
+    resolve_element_mesh, resolve_slab_thickness_with_source, resolve_wall_thickness_with_source,
+    wall_curve_mesh,
+    DimensionHints, RawMesh,
 };
 use bimmux_ir::defaults::geometry_defaults;
 use bimmux_ir::errors::{CliError, EXIT_INTERNAL};
@@ -100,20 +102,28 @@ pub fn transform_clash_bodies(bodies: &mut [ClashBody], offset_mm: [f64; 3], rot
     }
 }
 
-/// Convert a Scene/BIM IR v0.1/v0.2 JSON document into `ClashBody` instances in millimeters.
-#[allow(dead_code)]
-pub fn bodies_from_ir(doc: &Value, source_set: &str) -> Vec<ClashBody> {
-    bodies_from_ir_with_prebuilt(doc, source_set, None, None)
+/// Result of compiling Scene/BIM IR elements into 3D clash bodies plus any non-fatal warnings
+/// (such as family instances skipped because they lack real mesh/family_definition geometry).
+#[derive(Debug, Clone, Default)]
+pub struct BodiesBuildResult {
+    pub bodies: Vec<ClashBody>,
+    pub warnings: Vec<String>,
 }
 
-/// Convert a Scene/BIM IR v0.1/v0.2 JSON document into `ClashBody` instances in millimeters,
+/// Convert a Scene/BIM IR v0.1/v0.2/v0.3 JSON document into `ClashBody` instances in millimeters.
+#[allow(dead_code)]
+pub fn bodies_from_ir(doc: &Value, source_set: &str) -> Vec<ClashBody> {
+    bodies_from_ir_with_diagnostics(doc, source_set, None, None).bodies
+}
+
+/// Convert a Scene/BIM IR v0.1/v0.2/v0.3 JSON document into `ClashBody` instances in millimeters,
 /// optionally using real element thicknesses/cross-sections from a Revit catalog (`--catalog`).
 pub fn bodies_from_ir_with_hints(
     doc: &Value,
     source_set: &str,
     hints: Option<&DimensionHints>,
 ) -> Vec<ClashBody> {
-    bodies_from_ir_with_prebuilt(doc, source_set, hints, None)
+    bodies_from_ir_with_diagnostics(doc, source_set, hints, None).bodies
 }
 
 /// Convert a Scene/BIM IR document into `ClashBody` instances in millimeters, using typed
@@ -124,6 +134,17 @@ pub fn bodies_from_ir_with_prebuilt(
     hints: Option<&DimensionHints>,
     prebuilt: Option<&bimmux_geom::PrebuiltMeshMap>,
 ) -> Vec<ClashBody> {
+    bodies_from_ir_with_diagnostics(doc, source_set, hints, prebuilt).bodies
+}
+
+/// Convert a Scene/BIM IR document into `ClashBody` instances in millimeters and return any
+/// geometry warnings (e.g. `family_instance`/`door`/`window` lacking geometry).
+pub fn bodies_from_ir_with_diagnostics(
+    doc: &Value,
+    source_set: &str,
+    hints: Option<&DimensionHints>,
+    prebuilt: Option<&bimmux_geom::PrebuiltMeshMap>,
+) -> BodiesBuildResult {
     let defs = geometry_defaults();
     let units = doc.get("units").and_then(Value::as_str).unwrap_or("mm");
     let scale = if units.eq_ignore_ascii_case("m") {
@@ -133,7 +154,7 @@ pub fn bodies_from_ir_with_prebuilt(
     };
     let elements = match doc.get("elements").and_then(Value::as_array) {
         Some(a) => a,
-        None => return Vec::new(),
+        None => return BodiesBuildResult::default(),
     };
 
     let mut level_z: HashMap<String, f64> = HashMap::new();
@@ -164,7 +185,10 @@ pub fn bodies_from_ir_with_prebuilt(
         }
     }
 
+    let v03_ctx = bimmux_geom::IrV03Context::from_doc(doc, scale, &level_z);
+    let mut fam_mesh_cache = bimmux_geom::FamilyLocalMeshCache::new();
     let mut bodies = Vec::new();
+    let mut warnings = Vec::new();
     for (idx, el) in elements.iter().enumerate() {
         let kind = el
             .get("kind")
@@ -231,7 +255,19 @@ pub fn bodies_from_ir_with_prebuilt(
 
         let geom: Option<RawMesh> = match kind.as_str() {
             "wall" => {
-                let wall_thick = resolve_wall_thickness_mm(el, scale, hints);
+                let wall_thick_res = resolve_wall_thickness_with_source(
+                    el,
+                    scale,
+                    Some(&v03_ctx.system_types_mm),
+                    hints,
+                );
+                if wall_thick_res.used_default {
+                    warnings.push(format!(
+                        "wall '{}' has no explicit thickness (element, system_types, catalog, or type_name); using default {:.0}mm",
+                        sync_key, wall_thick_res.mm
+                    ));
+                }
+                let wall_thick = wall_thick_res.mm;
                 thickness_mm = wall_thick;
                 if let Some(curve) = el.get("curve") {
                     if let Some((mut p0, mut p1)) = parse_curve_endpoints(curve, scale) {
@@ -253,13 +289,17 @@ pub fn bodies_from_ir_with_prebuilt(
                             p0[2] += base_off;
                             p1[2] += base_off;
                         }
-                        axis_endpoints = Some((p0, p1));
-                        let h = el
-                            .get("height")
-                            .and_then(Value::as_f64)
-                            .map(|v| v * scale)
-                            .unwrap_or(defs.wall_default_height_mm);
-                        box_prism_along_segment(p0, p1, wall_thick, 0.0, h)
+                        if parse_arc_mid(curve, scale).is_none() {
+                            axis_endpoints = Some((p0, p1));
+                        }
+                        let h = resolve_constrained_height_mm(
+                            el,
+                            p0[2],
+                            &level_z,
+                            scale,
+                            defs.wall_default_height_mm,
+                        );
+                        wall_curve_mesh(curve, p0, p1, scale, wall_thick, 0.0, h)
                     } else {
                         None
                     }
@@ -322,7 +362,20 @@ pub fn bodies_from_ir_with_prebuilt(
                     } else {
                         first_z.unwrap_or(0.0) + off
                     };
-                    let thick = resolve_slab_thickness_mm(el, &kind, scale, hints);
+                    let thick_res = resolve_slab_thickness_with_source(
+                        el,
+                        &kind,
+                        scale,
+                        Some(&v03_ctx.system_types_mm),
+                        hints,
+                    );
+                    if thick_res.used_default {
+                        warnings.push(format!(
+                            "{} '{}' has no explicit thickness (element, system_types, catalog, or type_name); using default {:.0}mm",
+                            kind, sync_key, thick_res.mm
+                        ));
+                    }
+                    let thick = thick_res.mm;
                     let (z0, z1) = if kind == "roof" {
                         (z_top, z_top + thick)
                     } else {
@@ -335,16 +388,18 @@ pub fn bodies_from_ir_with_prebuilt(
             }
             "column" => {
                 if let Some(bp) = el.get("base_point").and_then(|p| parse_pt3(p, scale)) {
-                    let h = el
-                        .get("height")
-                        .and_then(Value::as_f64)
-                        .map(|v| v * scale)
-                        .unwrap_or(defs.column_default_height_mm);
                     let z0 = if bp[2].abs() < 1e-3 && level_z.contains_key(&level.to_lowercase()) {
                         lvl_z
                     } else {
                         bp[2]
                     };
+                    let h = resolve_constrained_height_mm(
+                        el,
+                        z0,
+                        &level_z,
+                        scale,
+                        defs.column_default_height_mm,
+                    );
                     let (col_w, col_d) = resolve_column_dims_mm(el, scale, hints);
                     thickness_mm = col_w.max(col_d);
                     let hw = col_w * 0.5;
@@ -510,15 +565,32 @@ pub fn bodies_from_ir_with_prebuilt(
                         .and_then(|mp| bimmux_geom::merge_parts_to_raw_mesh(&mp))
                 })
                 .or_else(|| resolve_element_mesh(el, scale)),
-            "family_instance" | "door" | "window" => el
-                .get("location")
-                .and_then(|p| parse_pt3(p, scale))
-                .map(|loc| {
-                    axis_box(
-                        [loc[0] - 250.0, loc[1] - 250.0, loc[2]],
-                        [loc[0] + 250.0, loc[1] + 250.0, loc[2] + 500.0],
-                    )
-                }),
+            "family_instance" | "door" | "window" => {
+                let resolved = prebuilt
+                    .and_then(|m| m.get(&sync_key))
+                    .and_then(|pg| bimmux_geom::merge_parts_to_raw_mesh(&pg.parts))
+                    .or_else(|| {
+                        bimmux_geom::build_family_instance_v03_solid_mesh(
+                            el,
+                            &v03_ctx,
+                            scale,
+                            lvl_z,
+                            &mut fam_mesh_cache,
+                        )
+                    })
+                    .or_else(|| {
+                        bimmux_geom::parse_inline_mesh_parts(el, scale)
+                            .and_then(|mp| bimmux_geom::merge_parts_to_raw_mesh(&mp))
+                    })
+                    .or_else(|| resolve_element_mesh(el, scale));
+                if resolved.is_none() {
+                    warnings.push(format!(
+                        "Skipped {} '{}' from 3D clash check: no family_definition, baked, or inline mesh geometry available.",
+                        kind, sync_key
+                    ));
+                }
+                resolved
+            }
             _ => None,
         };
 
@@ -550,7 +622,7 @@ pub fn bodies_from_ir_with_prebuilt(
             }
         }
     }
-    bodies
+    BodiesBuildResult { bodies, warnings }
 }
 
 // ---------------------------------------------------------------------------

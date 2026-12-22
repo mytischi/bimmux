@@ -28,6 +28,7 @@ namespace Bimmux.RevitDaemon
         private readonly string _groupName;
         private readonly List<Dictionary<string, object>> _warnings;
         private readonly bool _autoResolveErrors;
+        private readonly Func<long, string> _resolveSyncKeyByElementId;
         private TransactionGroup _group;
         private Transaction _tx;
         private BimmuxFailuresPreprocessor _preprocessor;
@@ -38,12 +39,14 @@ namespace Bimmux.RevitDaemon
             Document doc,
             string groupName,
             List<Dictionary<string, object>> warnings,
-            bool autoResolveErrors = false)
+            bool autoResolveErrors = false,
+            Func<long, string> resolveSyncKeyByElementId = null)
         {
             _doc = doc;
             _groupName = groupName;
             _warnings = warnings;
             _autoResolveErrors = autoResolveErrors;
+            _resolveSyncKeyByElementId = resolveSyncKeyByElementId;
         }
 
         public void Start()
@@ -90,18 +93,93 @@ namespace Bimmux.RevitDaemon
             _tx.Start();
         }
 
+        /// <summary>
+        /// Pure-managed builder turning captured Revit failure records into a structured
+        /// <see cref="BimmuxException"/> with failure text, failure_id, element_ids, and resolved sync_keys.
+        /// </summary>
+        internal static BimmuxException BuildRollbackException(
+            string statusName,
+            List<Dictionary<string, object>> capturedErrors,
+            Func<long, string> resolveSyncKeyByElementId = null)
+        {
+            var enriched = new List<Dictionary<string, object>>();
+            var summaryParts = new List<string>();
+
+            if (capturedErrors != null)
+            {
+                foreach (var err in capturedErrors)
+                {
+                    if (err == null) continue;
+                    var copy = new Dictionary<string, object>(err, StringComparer.Ordinal);
+                    var resolvedKeys = new List<string>();
+                    if (resolveSyncKeyByElementId != null &&
+                        err.TryGetValue("element_ids", out var idsObj) &&
+                        idsObj is System.Collections.IEnumerable idsEnum)
+                    {
+                        foreach (var rawId in idsEnum)
+                        {
+                            try
+                            {
+                                long eid = Convert.ToInt64(rawId);
+                                string sk = resolveSyncKeyByElementId(eid);
+                                if (!string.IsNullOrEmpty(sk) && !resolvedKeys.Contains(sk))
+                                    resolvedKeys.Add(sk);
+                            }
+                            catch { }
+                        }
+                    }
+                    if (resolvedKeys.Count > 0)
+                    {
+                        copy["sync_keys"] = resolvedKeys;
+                        copy["sync_key"] = resolvedKeys[0];
+                    }
+                    enriched.Add(copy);
+
+                    string msg = JsonCodec.GetString(copy, "message", string.Empty);
+                    if (!string.IsNullOrWhiteSpace(msg))
+                    {
+                        string suffix = resolvedKeys.Count > 0 ? $" [{string.Join(", ", resolvedKeys)}]" : string.Empty;
+                        summaryParts.Add(msg.Trim() + suffix);
+                    }
+                }
+            }
+
+            string fullMsg = summaryParts.Count > 0
+                ? $"Revit transaction {statusName}: {string.Join(" | ", summaryParts)}"
+                : $"Revit transaction finished with status: {statusName}";
+
+            var ctx = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["transaction_status"] = statusName ?? "RolledBack",
+                ["failures"] = enriched
+            };
+
+            return new BimmuxException(
+                "REVIT_TRANSACTION_ROLLED_BACK",
+                fullMsg,
+                hint: "Inspect error.context.failures (message, failure_id, element_ids, sync_keys) and warnings to resolve the Revit constraint or Copy/Monitor conflict.",
+                retryable: false,
+                context: ctx);
+        }
+
         private void CommitActiveTransaction()
         {
             if (_tx == null) return;
 
             TransactionStatus status = TransactionStatus.Uninitialized;
+            List<Dictionary<string, object>> capturedErrors = null;
             try
             {
                 if (_tx.HasStarted() && !_tx.HasEnded())
                 {
                     status = _tx.Commit();
-                    if (_preprocessor != null && _preprocessor.CapturedWarnings.Count > 0)
-                        _warnings.AddRange(_preprocessor.CapturedWarnings);
+                    if (_preprocessor != null)
+                    {
+                        if (_preprocessor.CapturedWarnings.Count > 0)
+                            _warnings.AddRange(_preprocessor.CapturedWarnings);
+                        if (_preprocessor.CapturedErrors.Count > 0)
+                            capturedErrors = new List<Dictionary<string, object>>(_preprocessor.CapturedErrors);
+                    }
                 }
                 else
                 {
@@ -116,7 +194,7 @@ namespace Bimmux.RevitDaemon
             }
 
             if (status != TransactionStatus.Committed)
-                throw new InvalidOperationException("Revit transaction finished with status: " + status);
+                throw BuildRollbackException(status.ToString(), capturedErrors, _resolveSyncKeyByElementId);
         }
 
         public void Dispose()
@@ -850,6 +928,8 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
+            ApplyIfcExportSettings(b, elem, el, syncKey);
+
             if (el.TryGetValue("type_parameters", out var tpObj) && tpObj is Dictionary<string, object> typeParamMap && typeParamMap.Count > 0)
             {
                 var typeId = elem.GetTypeId();
@@ -908,6 +988,225 @@ namespace Bimmux.RevitDaemon
                         }
                     }
                 }
+            }
+
+            WarnIfGenericModelMissingIfcClass(b, elem, syncKey);
+        }
+
+        internal sealed class IfcExportSpec
+        {
+            public string ElementClass { get; set; }
+            public string TypeClass { get; set; }
+            public string PredefinedType { get; set; }
+            public string TypePredefinedType { get; set; }
+
+            public bool HasAny =>
+                !string.IsNullOrWhiteSpace(ElementClass)
+                || !string.IsNullOrWhiteSpace(TypeClass)
+                || !string.IsNullOrWhiteSpace(PredefinedType)
+                || !string.IsNullOrWhiteSpace(TypePredefinedType);
+        }
+
+        private static string TrimOrNull(string s)
+        {
+            if (string.IsNullOrWhiteSpace(s))
+                return null;
+            return s.Trim();
+        }
+
+        /// <summary>
+        /// Pure-managed extractor for IFC export settings from IR <c>extensions.ifc</c>
+        /// (with optional top-level <c>ifc_class</c> fallback). Legacy IR without these keys
+        /// returns an empty spec (<see cref="IfcExportSpec.HasAny"/> == false).
+        /// </summary>
+        internal static IfcExportSpec ExtractIfcExportSpec(Dictionary<string, object> el)
+        {
+            var spec = new IfcExportSpec();
+            if (el == null)
+                return spec;
+
+            if (el.TryGetValue("extensions", out var extObj) && extObj is Dictionary<string, object> extMap &&
+                extMap.TryGetValue("ifc", out var ifcObj) && ifcObj is Dictionary<string, object> ifcMap)
+            {
+                spec.ElementClass = TrimOrNull(JsonCodec.GetString(ifcMap, "class"));
+                spec.TypeClass = TrimOrNull(JsonCodec.GetString(ifcMap, "type_class"));
+                spec.PredefinedType = TrimOrNull(JsonCodec.GetString(ifcMap, "predefined_type"));
+                spec.TypePredefinedType = TrimOrNull(JsonCodec.GetString(ifcMap, "type_predefined_type"));
+            }
+
+            if (string.IsNullOrWhiteSpace(spec.ElementClass))
+                spec.ElementClass = TrimOrNull(JsonCodec.GetString(el, "ifc_class"));
+
+            return spec;
+        }
+
+        internal static bool HasIfcExportDiff(
+            IfcExportSpec spec,
+            string currentElementClass,
+            string currentTypeClass,
+            string currentPredefinedType,
+            string currentTypePredefinedType)
+        {
+            if (spec == null || !spec.HasAny)
+                return false;
+
+            if (!string.IsNullOrWhiteSpace(spec.ElementClass) &&
+                !string.Equals(spec.ElementClass, TrimOrNull(currentElementClass), StringComparison.Ordinal))
+                return true;
+
+            if (!string.IsNullOrWhiteSpace(spec.TypeClass) &&
+                !string.Equals(spec.TypeClass, TrimOrNull(currentTypeClass), StringComparison.Ordinal))
+                return true;
+
+            if (!string.IsNullOrWhiteSpace(spec.PredefinedType) &&
+                !string.Equals(spec.PredefinedType, TrimOrNull(currentPredefinedType), StringComparison.Ordinal))
+                return true;
+
+            if (!string.IsNullOrWhiteSpace(spec.TypePredefinedType) &&
+                !string.Equals(spec.TypePredefinedType, TrimOrNull(currentTypePredefinedType), StringComparison.Ordinal))
+                return true;
+
+            return false;
+        }
+
+        internal static bool ShouldWarnGenericModelMissingIfcClass(
+            bool isGenericModelCategory,
+            string instanceIfcClass,
+            string typeIfcClass)
+        {
+            if (!isGenericModelCategory)
+                return false;
+            return string.IsNullOrWhiteSpace(instanceIfcClass)
+                && string.IsNullOrWhiteSpace(typeIfcClass);
+        }
+
+        internal static bool NeedsIfcExportUpdate(Document doc, Element elem, Dictionary<string, object> el)
+        {
+            var spec = ExtractIfcExportSpec(el);
+            if (!spec.HasAny || elem == null)
+                return false;
+
+            string curClass = elem.get_Parameter(BuiltInParameter.IFC_EXPORT_ELEMENT_AS)?.AsString();
+            string curPredef = elem.get_Parameter(BuiltInParameter.IFC_EXPORT_PREDEFINEDTYPE)?.AsString();
+            string curTypeClass = null;
+            string curTypePredef = null;
+
+            if ((!string.IsNullOrWhiteSpace(spec.TypeClass) || !string.IsNullOrWhiteSpace(spec.TypePredefinedType)) && doc != null)
+            {
+                var typeId = elem.GetTypeId();
+                var typeElem = (typeId != null && typeId != ElementId.InvalidElementId) ? doc.GetElement(typeId) : null;
+                if (typeElem != null)
+                {
+                    curTypeClass = typeElem.get_Parameter(BuiltInParameter.IFC_EXPORT_ELEMENT_TYPE_AS)?.AsString();
+                    curTypePredef = typeElem.get_Parameter(BuiltInParameter.IFC_EXPORT_PREDEFINEDTYPE_TYPE)?.AsString();
+                }
+            }
+
+            return HasIfcExportDiff(spec, curClass, curTypeClass, curPredef, curTypePredef);
+        }
+
+        private static void TrySetBuiltInStringParam(
+            BimBuildContext b,
+            Element target,
+            BuiltInParameter bip,
+            string fieldLabel,
+            string value,
+            string syncKey)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+                return;
+
+            var param = target?.get_Parameter(bip);
+            if (param == null || param.IsReadOnly)
+            {
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "ifc_export",
+                    ["severity"] = "warning",
+                    ["sync_key"] = syncKey,
+                    ["message"] = $"BuiltInParameter '{bip}' for {fieldLabel}='{value}' not found or read-only on element {target?.Id.Value}."
+                });
+                return;
+            }
+
+            try
+            {
+                param.Set(value);
+            }
+            catch (Exception ex)
+            {
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "ifc_export",
+                    ["severity"] = "warning",
+                    ["sync_key"] = syncKey,
+                    ["message"] = $"Failed setting {bip} ({fieldLabel}='{value}'): {ex.Message}"
+                });
+            }
+        }
+
+        private static void ApplyIfcExportSettings(
+            BimBuildContext b,
+            Element elem,
+            Dictionary<string, object> el,
+            string syncKey)
+        {
+            var spec = ExtractIfcExportSpec(el);
+            if (!spec.HasAny)
+                return;
+
+            TrySetBuiltInStringParam(b, elem, BuiltInParameter.IFC_EXPORT_ELEMENT_AS, "extensions.ifc.class", spec.ElementClass, syncKey);
+            TrySetBuiltInStringParam(b, elem, BuiltInParameter.IFC_EXPORT_PREDEFINEDTYPE, "extensions.ifc.predefined_type", spec.PredefinedType, syncKey);
+
+            if (!string.IsNullOrWhiteSpace(spec.TypeClass) || !string.IsNullOrWhiteSpace(spec.TypePredefinedType))
+            {
+                var typeId = elem.GetTypeId();
+                var typeElem = (typeId != null && typeId != ElementId.InvalidElementId) ? b.Doc.GetElement(typeId) : null;
+                if (typeElem != null)
+                {
+                    TrySetBuiltInStringParam(b, typeElem, BuiltInParameter.IFC_EXPORT_ELEMENT_TYPE_AS, "extensions.ifc.type_class", spec.TypeClass, syncKey);
+                    TrySetBuiltInStringParam(b, typeElem, BuiltInParameter.IFC_EXPORT_PREDEFINEDTYPE_TYPE, "extensions.ifc.type_predefined_type", spec.TypePredefinedType, syncKey);
+                }
+                else
+                {
+                    b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["source"] = "ifc_export",
+                        ["severity"] = "warning",
+                        ["sync_key"] = syncKey,
+                        ["message"] = $"Element {elem.Id.Value} has no ElementType; skipped extensions.ifc.type_class / type_predefined_type."
+                    });
+                }
+            }
+        }
+
+        private static void WarnIfGenericModelMissingIfcClass(BimBuildContext b, Element elem, string syncKey)
+        {
+            if (elem?.Category == null)
+                return;
+            bool isGenericModel = elem.Category.Id.Value == (long)BuiltInCategory.OST_GenericModel;
+            if (!isGenericModel)
+                return;
+
+            string instClass = elem.get_Parameter(BuiltInParameter.IFC_EXPORT_ELEMENT_AS)?.AsString();
+            string typeClass = null;
+            var typeId = elem.GetTypeId();
+            if (typeId != null && typeId != ElementId.InvalidElementId && b?.Doc != null)
+            {
+                var typeElem = b.Doc.GetElement(typeId);
+                typeClass = typeElem?.get_Parameter(BuiltInParameter.IFC_EXPORT_ELEMENT_TYPE_AS)?.AsString();
+            }
+
+            if (ShouldWarnGenericModelMissingIfcClass(true, instClass, typeClass))
+            {
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "ifc_export",
+                    ["severity"] = "warning",
+                    ["code"] = "GENERIC_MODEL_MISSING_IFC_CLASS",
+                    ["sync_key"] = syncKey,
+                    ["message"] = $"Generic Model element '{syncKey}' (id={elem.Id.Value}) has no IFC export class (IFC_EXPORT_ELEMENT_AS / IFC_EXPORT_ELEMENT_TYPE_AS) and will export as IfcBuildingElementProxy. Set extensions.ifc.class or parameters['bip:IFC_EXPORT_ELEMENT_AS']."
+                });
             }
         }
 
@@ -990,22 +1289,137 @@ namespace Bimmux.RevitDaemon
             }
         }
 
-        private static Parameter ResolveElementParameter(Element elem, string name, object value)
+        /// <summary>
+        /// Pure-managed parser for explicit BuiltInParameter selectors such as
+        /// <c>"bip:IFC_EXPORT_ELEMENT_AS"</c> or <c>{ "bip": "IFC_EXPORT_ELEMENT_AS", "value": "IfcStair" }</c>.
+        /// Rejects numeric literals and <c>INVALID</c>.
+        /// </summary>
+        internal static bool TryExtractBuiltInParameterName(string name, object value, out string bipName)
         {
-            // 1. Explicit Shared Parameter GUID (bypasses duplicate-name shadowing on ADSK_*/RUS_*)
+            bipName = null;
+            string candidate = null;
+
+            if (value is Dictionary<string, object> dict)
+            {
+                candidate = JsonCodec.GetString(dict, "bip");
+                if (string.IsNullOrWhiteSpace(candidate))
+                    candidate = JsonCodec.GetString(dict, "builtin_parameter");
+            }
+
+            if (string.IsNullOrWhiteSpace(candidate) && !string.IsNullOrWhiteSpace(name))
+            {
+                string trimmed = name.Trim();
+                if (trimmed.StartsWith("bip:", StringComparison.OrdinalIgnoreCase))
+                    candidate = trimmed.Substring(4).Trim();
+            }
+
+            if (string.IsNullOrWhiteSpace(candidate))
+                return false;
+
+            candidate = candidate.Trim();
+            if (string.Equals(candidate, "INVALID", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            // Require a valid enum identifier (starts with letter, contains only letters/digits/underscore)
+            if (!char.IsLetter(candidate[0]))
+                return false;
+            for (int i = 1; i < candidate.Length; i++)
+            {
+                char ch = candidate[i];
+                if (!(char.IsLetterOrDigit(ch) || ch == '_'))
+                    return false;
+            }
+
+            bipName = candidate;
+            return true;
+        }
+
+        internal static string ResolveEnglishFallbackBuiltInName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+                return null;
+            string trimmed = name.Trim();
+            if (string.Equals(trimmed, "Mark", StringComparison.OrdinalIgnoreCase))
+                return "ALL_MODEL_MARK";
+            if (string.Equals(trimmed, "Comments", StringComparison.OrdinalIgnoreCase))
+                return "ALL_MODEL_INSTANCE_COMMENTS";
+            if (string.Equals(trimmed, "Type Mark", StringComparison.OrdinalIgnoreCase))
+                return "ALL_MODEL_TYPE_MARK";
+            if (string.Equals(trimmed, "Type Comments", StringComparison.OrdinalIgnoreCase))
+                return "ALL_MODEL_TYPE_COMMENTS";
+            if (string.Equals(trimmed, "Export to IFC As", StringComparison.OrdinalIgnoreCase))
+                return "IFC_EXPORT_ELEMENT_AS";
+            if (string.Equals(trimmed, "Export Type to IFC As", StringComparison.OrdinalIgnoreCase))
+                return "IFC_EXPORT_ELEMENT_TYPE_AS";
+            if (string.Equals(trimmed, "IFC Predefined Type", StringComparison.OrdinalIgnoreCase))
+                return "IFC_EXPORT_PREDEFINEDTYPE";
+            if (string.Equals(trimmed, "Type IFC Predefined Type", StringComparison.OrdinalIgnoreCase))
+                return "IFC_EXPORT_PREDEFINEDTYPE_TYPE";
+            return null;
+        }
+
+        /// <summary>
+        /// Pure-managed parameter lookup pipeline shared by <see cref="ResolveElementParameter"/>
+        /// and unit tests (zero RevitAPI runtime dependency):
+        /// 1. Explicit BuiltInParameter (<c>bip:NAME</c> or <c>value["bip"]</c>) — strict, no display-name fallback.
+        /// 2. Explicit Shared Parameter GUID (<c>guid:...</c> or <c>value["guid"]</c>).
+        /// 3. Display-name lookup.
+        /// 4. Language-independent BuiltInParameter fallback for common English keys.
+        /// </summary>
+        internal static T ResolveParameterWithStrategies<T>(
+            string name,
+            object value,
+            Func<string, T> lookupByBuiltInName,
+            Func<Guid, T> lookupByGuid,
+            Func<string, T> lookupByDisplayName) where T : class
+        {
+            if (TryExtractBuiltInParameterName(name, value, out string explicitBip))
+                return lookupByBuiltInName?.Invoke(explicitBip);
+
             if (TryExtractParameterGuid(name, value, out Guid paramGuid))
             {
-                var byGuid = elem.get_Parameter(paramGuid);
+                var byGuid = lookupByGuid?.Invoke(paramGuid);
                 if (byGuid != null)
                     return byGuid;
             }
 
-            // 2. Name lookup — when duplicate-name parameters exist, prefer Shared Parameter (ФОП) over local
             if (!string.IsNullOrEmpty(name))
             {
-                var matches = elem.GetParameters(name);
-                if (matches != null && matches.Count > 0)
+                var byName = lookupByDisplayName?.Invoke(name);
+                if (byName != null)
+                    return byName;
+            }
+
+            string fallbackBip = ResolveEnglishFallbackBuiltInName(name);
+            if (!string.IsNullOrEmpty(fallbackBip))
+                return lookupByBuiltInName?.Invoke(fallbackBip);
+
+            return null;
+        }
+
+        private static Parameter TryGetBuiltInParameter(Element elem, string bipName)
+        {
+            if (elem == null || string.IsNullOrWhiteSpace(bipName))
+                return null;
+            if (!Enum.TryParse<BuiltInParameter>(bipName.Trim(), ignoreCase: true, out var bip))
+                return null;
+            if (bip == BuiltInParameter.INVALID || !Enum.IsDefined(typeof(BuiltInParameter), bip))
+                return null;
+            return elem.get_Parameter(bip);
+        }
+
+        private static Parameter ResolveElementParameter(Element elem, string name, object value)
+        {
+            return ResolveParameterWithStrategies(
+                name,
+                value,
+                lookupByBuiltInName: bipName => TryGetBuiltInParameter(elem, bipName),
+                lookupByGuid: guid => elem.get_Parameter(guid),
+                lookupByDisplayName: displayName =>
                 {
+                    var matches = elem.GetParameters(displayName);
+                    if (matches == null || matches.Count == 0)
+                        return null;
                     Parameter bestShared = null;
                     Parameter bestAny = null;
                     foreach (var p in matches)
@@ -1019,20 +1433,7 @@ namespace Bimmux.RevitDaemon
                             bestAny = p;
                     }
                     return bestShared ?? bestAny ?? matches[0];
-                }
-            }
-
-            // 3. BuiltIn fallback for common English keys on localized (e.g. Russian) Revit templates
-            if (string.Equals(name, "Mark", StringComparison.OrdinalIgnoreCase))
-                return elem.get_Parameter(BuiltInParameter.ALL_MODEL_MARK);
-            if (string.Equals(name, "Comments", StringComparison.OrdinalIgnoreCase))
-                return elem.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS);
-            if (string.Equals(name, "Type Mark", StringComparison.OrdinalIgnoreCase))
-                return elem.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
-            if (string.Equals(name, "Type Comments", StringComparison.OrdinalIgnoreCase))
-                return elem.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_COMMENTS);
-
-            return null;
+                });
         }
 
         private static void TrySetParameter(BimBuildContext b, Element elem, string name, object value, string syncKey)

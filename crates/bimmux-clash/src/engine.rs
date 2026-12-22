@@ -551,6 +551,7 @@ pub fn run_clash_detection(bodies: &[ClashBody], cfg: &ClashMatrixConfig) -> Cla
         },
         clusters,
         clashes: findings,
+        geometry_warnings: Vec::new(),
     }
 }
 
@@ -721,6 +722,7 @@ pub fn run_incremental_clash(
         warnings,
         excluded_joints,
         elapsed_ms,
+        geometry_warnings: Vec::new(),
     }
 }
 

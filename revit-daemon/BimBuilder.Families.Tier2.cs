@@ -683,6 +683,834 @@ namespace Bimmux.RevitDaemon
 
             throw new InvalidOperationException("Unsupported AST node during Revit formula emission.");
         }
+
+        internal sealed class EvaluatedPolygonExtrusion
+        {
+            public string Plane { get; set; } = "xy";
+            public List<List<(double U, double V)>> LoopsMm { get; set; } = new List<List<(double U, double V)>>();
+            public double FromMm { get; set; }
+            public double ToMm { get; set; }
+            public double MinXMm { get; set; }
+            public double MaxXMm { get; set; }
+            public double MinYMm { get; set; }
+            public double MaxYMm { get; set; }
+            public double MinZMm { get; set; }
+            public double MaxZMm { get; set; }
+        }
+
+        internal static (double X, double Y, double Z) MapPlaneUvw(string plane, double u, double v, double w)
+        {
+            switch ((plane ?? "xy").Trim().ToLowerInvariant())
+            {
+                case "xz":
+                    return (u, -w, v);
+                case "yz":
+                    return (w, u, v);
+                default:
+                    return (u, v, w);
+            }
+        }
+
+        private static bool TryEvalRawExpr(object raw, IEnumerable<string> knownNames, IReadOnlyDictionary<string, double> varsMm, out double value)
+        {
+            value = 0.0;
+            if (raw == null) return false;
+            try
+            {
+                if (raw is string s)
+                {
+                    if (string.IsNullOrWhiteSpace(s)) return false;
+                    value = Evaluate(Parse(s.Trim(), knownNames), varsMm);
+                    return !double.IsNaN(value) && !double.IsInfinity(value);
+                }
+                value = Convert.ToDouble(raw, CultureInfo.InvariantCulture);
+                return !double.IsNaN(value) && !double.IsInfinity(value);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static List<(double U, double V)> EvalLoop2D(IList<object> rawPts, IEnumerable<string> knownNames, IReadOnlyDictionary<string, double> varsMm)
+        {
+            if (rawPts == null || rawPts.Count < 3) return null;
+            var pts = new List<(double U, double V)>(rawPts.Count);
+            foreach (var item in rawPts)
+            {
+                if (!(item is IList<object> pair) || pair.Count < 2)
+                    return null;
+                if (!TryEvalRawExpr(pair[0], knownNames, varsMm, out double u) ||
+                    !TryEvalRawExpr(pair[1], knownNames, varsMm, out double v))
+                    return null;
+                pts.Add((u, v));
+            }
+            return pts.Count >= 3 ? pts : null;
+        }
+
+        internal static bool TryEvaluatePolygonExtrusion(
+            Dictionary<string, object> fd,
+            IReadOnlyDictionary<string, double> varsMm,
+            out EvaluatedPolygonExtrusion result)
+        {
+            result = null;
+            if (fd == null) return false;
+            if (!fd.TryGetValue("profile", out var profObj) || !(profObj is IList<object> profList) || profList.Count < 3)
+                return false;
+            if (!fd.TryGetValue("from", out var fromObj) || !fd.TryGetValue("to", out var toObj))
+                return false;
+
+            var known = varsMm != null ? varsMm.Keys.ToList() : new List<string>();
+            var outer = EvalLoop2D(profList, known, varsMm);
+            if (outer == null) return false;
+            if (!TryEvalRawExpr(fromObj, known, varsMm, out double fromMm) ||
+                !TryEvalRawExpr(toObj, known, varsMm, out double toMm))
+                return false;
+            if (Math.Abs(toMm - fromMm) < 0.1)
+                return false;
+
+            double w0 = Math.Min(fromMm, toMm);
+            double w1 = Math.Max(fromMm, toMm);
+            string plane = (JsonCodec.GetString(fd, "plane", "xy") ?? "xy").Trim().ToLowerInvariant();
+            if (plane != "xy" && plane != "xz" && plane != "yz")
+                return false;
+
+            var loops = new List<List<(double U, double V)>> { outer };
+            if (fd.TryGetValue("holes", out var holesObj) && holesObj is IList<object> holesList)
+            {
+                foreach (var hObj in holesList)
+                {
+                    if (hObj is IList<object> hList)
+                    {
+                        var hLoop = EvalLoop2D(hList, known, varsMm);
+                        if (hLoop != null)
+                            loops.Add(hLoop);
+                    }
+                }
+            }
+
+            double minX = double.MaxValue, maxX = double.MinValue;
+            double minY = double.MaxValue, maxY = double.MinValue;
+            double minZ = double.MaxValue, maxZ = double.MinValue;
+            foreach (var pt in outer)
+            {
+                foreach (double w in new[] { w0, w1 })
+                {
+                    var (x, y, z) = MapPlaneUvw(plane, pt.U, pt.V, w);
+                    if (x < minX) minX = x;
+                    if (x > maxX) maxX = x;
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
+                    if (z < minZ) minZ = z;
+                    if (z > maxZ) maxZ = z;
+                }
+            }
+
+            result = new EvaluatedPolygonExtrusion
+            {
+                Plane = plane,
+                LoopsMm = loops,
+                FromMm = w0,
+                ToMm = w1,
+                MinXMm = minX,
+                MaxXMm = maxX,
+                MinYMm = minY,
+                MaxYMm = maxY,
+                MinZMm = minZ,
+                MaxZMm = maxZ
+            };
+            return true;
+        }
+
+        internal sealed class EvaluatedSketchCurve2D
+        {
+            public string Kind { get; set; } = "line"; // "line" | "arc" | "elliptical_arc"
+            public double StartU { get; set; }
+            public double StartV { get; set; }
+            public double EndU { get; set; }
+            public double EndV { get; set; }
+            public double MidU { get; set; }
+            public double MidV { get; set; }
+            public double TurnDeg { get; set; }
+            public double CenterU { get; set; }
+            public double CenterV { get; set; }
+            public double RxMm { get; set; }
+            public double RyMm { get; set; }
+            public double RotationDeg { get; set; }
+            public double StartDeg { get; set; }
+            public double EndDeg { get; set; }
+
+            public EvaluatedSketchCurve2D Reversed()
+            {
+                if (Kind == "arc")
+                {
+                    return new EvaluatedSketchCurve2D
+                    {
+                        Kind = "arc",
+                        StartU = EndU,
+                        StartV = EndV,
+                        EndU = StartU,
+                        EndV = StartV,
+                        MidU = MidU,
+                        MidV = MidV,
+                        TurnDeg = -TurnDeg
+                    };
+                }
+                if (Kind == "elliptical_arc")
+                {
+                    return new EvaluatedSketchCurve2D
+                    {
+                        Kind = "elliptical_arc",
+                        StartU = EndU,
+                        StartV = EndV,
+                        EndU = StartU,
+                        EndV = StartV,
+                        MidU = MidU,
+                        MidV = MidV,
+                        CenterU = CenterU,
+                        CenterV = CenterV,
+                        RxMm = RxMm,
+                        RyMm = RyMm,
+                        RotationDeg = RotationDeg,
+                        StartDeg = EndDeg,
+                        EndDeg = StartDeg
+                    };
+                }
+                return new EvaluatedSketchCurve2D
+                {
+                    Kind = "line",
+                    StartU = EndU,
+                    StartV = EndV,
+                    EndU = StartU,
+                    EndV = StartV,
+                    MidU = MidU,
+                    MidV = MidV
+                };
+            }
+        }
+
+        internal sealed class EvaluatedBlend
+        {
+            public string Plane { get; set; } = "xy";
+            public List<EvaluatedSketchCurve2D> BottomCurves { get; set; } = new List<EvaluatedSketchCurve2D>();
+            public List<EvaluatedSketchCurve2D> TopCurves { get; set; } = new List<EvaluatedSketchCurve2D>();
+            public double BottomMm { get; set; }
+            public double TopMm { get; set; }
+            public double MinXMm { get; set; }
+            public double MaxXMm { get; set; }
+            public double MinYMm { get; set; }
+            public double MaxYMm { get; set; }
+            public double MinZMm { get; set; }
+            public double MaxZMm { get; set; }
+        }
+
+        internal sealed class BlendPlaneSpecFt
+        {
+            public double BottomWMm { get; set; }
+            public double TopWMm { get; set; }
+            public double OriginXFt { get; set; }
+            public double OriginYFt { get; set; }
+            public double OriginZFt { get; set; }
+            public double SeparationFt { get; set; }
+        }
+
+        /// <summary>
+        /// Computes strictly distinct bottom (sketchPlane) and top plane coordinates in feet for
+        /// <c>FamilyCreate.NewBlend</c>. Placing topProfile at <see cref="BlendPlaneSpecFt.TopWMm"/>
+        /// prevents Revit 2024's "Unexpected internal error: code 1" when both profiles share an elevation.
+        /// </summary>
+        internal static BlendPlaneSpecFt ComputeBlendPlaneSpecFt(string plane, double bottomMm, double topMm, double sillMm)
+        {
+            const double mmToFt = 1.0 / 304.8;
+            string p = (plane ?? "xy").Trim().ToLowerInvariant();
+            double bW = Math.Min(bottomMm, topMm);
+            double tW = Math.Max(bottomMm, topMm);
+            if (p == "xy")
+            {
+                bW += sillMm;
+                tW += sillMm;
+            }
+            var (ox, oy, oz) = MapPlaneUvw(p, 0.0, 0.0, bW);
+            return new BlendPlaneSpecFt
+            {
+                BottomWMm = bW,
+                TopWMm = tW,
+                OriginXFt = ox * mmToFt,
+                OriginYFt = oy * mmToFt,
+                OriginZFt = oz * mmToFt,
+                SeparationFt = (tW - bW) * mmToFt
+            };
+        }
+
+        internal static (double U, double V) EvalEllipsePoint2D(double cu, double cv, double rx, double ry, double rotDeg, double angDeg)
+        {
+            double rot = rotDeg * Math.PI / 180.0;
+            double ang = angDeg * Math.PI / 180.0;
+            double lx = rx * Math.Cos(ang);
+            double ly = ry * Math.Sin(ang);
+            double cr = Math.Cos(rot);
+            double sr = Math.Sin(rot);
+            return (cu + lx * cr - ly * sr, cv + lx * sr + ly * cr);
+        }
+
+        internal static bool TryComputeArcMidpoint2D(
+            double su, double sv, double eu, double ev, double turnDeg,
+            out double mu, out double mv)
+        {
+            mu = 0.5 * (su + eu);
+            mv = 0.5 * (sv + ev);
+            double dx = eu - su;
+            double dy = ev - sv;
+            double chord = Math.Sqrt(dx * dx + dy * dy);
+            if (chord < 1e-6 || Math.Abs(turnDeg) < 1e-4 || Math.Abs(turnDeg) >= 359.999)
+                return false;
+            double theta = turnDeg * Math.PI / 180.0;
+            double half = theta * 0.5;
+            double lx = -dy / chord;
+            double ly = dx / chord;
+            double dLeft = Math.Abs(Math.Abs(half) - Math.PI * 0.5) < 1e-9
+                ? 0.0
+                : (chord * 0.5) / Math.Tan(half);
+            double cx = 0.5 * (su + eu) + lx * dLeft;
+            double cy = 0.5 * (sv + ev) + ly * dLeft;
+            double r = Math.Sqrt((su - cx) * (su - cx) + (sv - cy) * (sv - cy));
+            double a0 = Math.Atan2(sv - cy, su - cx);
+            double amid = a0 + half;
+            mu = cx + r * Math.Cos(amid);
+            mv = cy + r * Math.Sin(amid);
+            return true;
+        }
+
+        private static bool TryEvalPt2(object raw, IEnumerable<string> known, IReadOnlyDictionary<string, double> varsMm, out double u, out double v)
+        {
+            u = 0.0;
+            v = 0.0;
+            if (!(raw is IList<object> arr) || arr.Count < 2)
+                return false;
+            return TryEvalRawExpr(arr[0], known, varsMm, out u) &&
+                   TryEvalRawExpr(arr[1], known, varsMm, out v);
+        }
+
+        private static List<(double U, double V)> SampleEvaluatedLoop2D(List<EvaluatedSketchCurve2D> loop)
+        {
+            var pts = new List<(double U, double V)>();
+            foreach (var c in loop)
+            {
+                pts.Add((c.StartU, c.StartV));
+                if (c.Kind == "arc")
+                {
+                    pts.Add((c.MidU, c.MidV));
+                }
+                else if (c.Kind == "elliptical_arc")
+                {
+                    const int steps = 8;
+                    for (int k = 1; k < steps; k++)
+                    {
+                        double a = c.StartDeg + (c.EndDeg - c.StartDeg) * (k / (double)steps);
+                        pts.Add(EvalEllipsePoint2D(c.CenterU, c.CenterV, c.RxMm, c.RyMm, c.RotationDeg, a));
+                    }
+                }
+            }
+            return pts;
+        }
+
+        private static double SignedArea2D(List<(double U, double V)> pts)
+        {
+            double a2 = 0.0;
+            for (int i = 0; i < pts.Count; i++)
+            {
+                var p0 = pts[i];
+                var p1 = pts[(i + 1) % pts.Count];
+                a2 += p0.U * p1.V - p1.U * p0.V;
+            }
+            return 0.5 * a2;
+        }
+
+        private static bool TryParseAndNormalizeBlendLoop(
+            object curvesObj,
+            object profileObj,
+            IEnumerable<string> known,
+            IReadOnlyDictionary<string, double> varsMm,
+            out List<EvaluatedSketchCurve2D> normalizedLoop,
+            out string errorReason)
+        {
+            normalizedLoop = null;
+            errorReason = null;
+            var rawCurves = new List<EvaluatedSketchCurve2D>();
+
+            if (curvesObj is IList<object> curveList && curveList.Count > 0)
+            {
+                foreach (var item in curveList)
+                {
+                    if (!(item is Dictionary<string, object> cd))
+                    {
+                        errorReason = "invalid curve segment entry";
+                        return false;
+                    }
+                    string ctype = (JsonCodec.GetString(cd, "type", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
+                    if (ctype == "line")
+                    {
+                        if (!cd.TryGetValue("start", out var sObj) || !cd.TryGetValue("end", out var eObj) ||
+                            !TryEvalPt2(sObj, known, varsMm, out double su, out double sv) ||
+                            !TryEvalPt2(eObj, known, varsMm, out double eu, out double ev))
+                        {
+                            errorReason = "failed evaluating line segment endpoints";
+                            return false;
+                        }
+                        if (Math.Sqrt((eu - su) * (eu - su) + (ev - sv) * (ev - sv)) > 1e-4)
+                        {
+                            rawCurves.Add(new EvaluatedSketchCurve2D
+                            {
+                                Kind = "line",
+                                StartU = su,
+                                StartV = sv,
+                                EndU = eu,
+                                EndV = ev,
+                                MidU = 0.5 * (su + eu),
+                                MidV = 0.5 * (sv + ev)
+                            });
+                        }
+                    }
+                    else if (ctype == "arc")
+                    {
+                        if (!cd.TryGetValue("start", out var sObj) || !cd.TryGetValue("end", out var eObj) ||
+                            !TryEvalPt2(sObj, known, varsMm, out double su, out double sv) ||
+                            !TryEvalPt2(eObj, known, varsMm, out double eu, out double ev))
+                        {
+                            errorReason = "failed evaluating arc endpoints";
+                            return false;
+                        }
+                        double mu, mv, turnDeg = 0.0;
+                        if (cd.TryGetValue("turn_deg", out var tObj) && TryEvalRawExpr(tObj, known, varsMm, out turnDeg) && Math.Abs(turnDeg) > 1e-4)
+                        {
+                            if (!TryComputeArcMidpoint2D(su, sv, eu, ev, turnDeg, out mu, out mv))
+                            {
+                                errorReason = "degenerate circular arc segment";
+                                return false;
+                            }
+                        }
+                        else if (cd.TryGetValue("mid", out var mObj) && TryEvalPt2(mObj, known, varsMm, out mu, out mv))
+                        {
+                            turnDeg = 0.0;
+                        }
+                        else
+                        {
+                            rawCurves.Add(new EvaluatedSketchCurve2D
+                            {
+                                Kind = "line",
+                                StartU = su,
+                                StartV = sv,
+                                EndU = eu,
+                                EndV = ev,
+                                MidU = 0.5 * (su + eu),
+                                MidV = 0.5 * (sv + ev)
+                            });
+                            continue;
+                        }
+                        rawCurves.Add(new EvaluatedSketchCurve2D
+                        {
+                            Kind = "arc",
+                            StartU = su,
+                            StartV = sv,
+                            EndU = eu,
+                            EndV = ev,
+                            MidU = mu,
+                            MidV = mv,
+                            TurnDeg = turnDeg
+                        });
+                    }
+                    else if (ctype == "circle")
+                    {
+                        object cObj = cd.TryGetValue("center", out var c1) ? c1 : (cd.TryGetValue("centre", out var c2) ? c2 : null);
+                        if (!TryEvalPt2(cObj, known, varsMm, out double cu, out double cv) ||
+                            !cd.TryGetValue("radius", out var rObj) ||
+                            !TryEvalRawExpr(rObj, known, varsMm, out double r) || r <= 0.1)
+                        {
+                            errorReason = "invalid circle center or radius";
+                            return false;
+                        }
+                        // Revit FamilyCreate.NewBlend requires >= 2 curve segments per loop: split circle into 2 180-deg arcs.
+                        rawCurves.Add(new EvaluatedSketchCurve2D
+                        {
+                            Kind = "arc",
+                            StartU = cu + r,
+                            StartV = cv,
+                            EndU = cu - r,
+                            EndV = cv,
+                            MidU = cu,
+                            MidV = cv + r,
+                            TurnDeg = 180.0
+                        });
+                        rawCurves.Add(new EvaluatedSketchCurve2D
+                        {
+                            Kind = "arc",
+                            StartU = cu - r,
+                            StartV = cv,
+                            EndU = cu + r,
+                            EndV = cv,
+                            MidU = cu,
+                            MidV = cv - r,
+                            TurnDeg = 180.0
+                        });
+                    }
+                    else if (ctype == "elliptical_arc")
+                    {
+                        object cObj = cd.TryGetValue("center", out var c1) ? c1 : (cd.TryGetValue("centre", out var c2) ? c2 : null);
+                        if (!TryEvalPt2(cObj, known, varsMm, out double cu, out double cv) ||
+                            !cd.TryGetValue("rx", out var rxObj) || !TryEvalRawExpr(rxObj, known, varsMm, out double rx) || rx <= 0.1 ||
+                            !cd.TryGetValue("ry", out var ryObj) || !TryEvalRawExpr(ryObj, known, varsMm, out double ry) || ry <= 0.1)
+                        {
+                            errorReason = "invalid elliptical_arc center or semi-axes";
+                            return false;
+                        }
+                        double rotDeg = 0.0;
+                        if (cd.TryGetValue("rotation_deg", out var rotObj))
+                            TryEvalRawExpr(rotObj, known, varsMm, out rotDeg);
+                        double sDeg = 0.0, eDeg = 360.0;
+                        if (cd.TryGetValue("start_deg", out var sdObj))
+                            TryEvalRawExpr(sdObj, known, varsMm, out sDeg);
+                        if (cd.TryGetValue("end_deg", out var edObj))
+                            TryEvalRawExpr(edObj, known, varsMm, out eDeg);
+                        double span = eDeg - sDeg;
+                        if (Math.Abs(span) < 1e-4)
+                        {
+                            errorReason = "degenerate elliptical_arc sweep";
+                            return false;
+                        }
+                        // Split full/near-full 360-deg ellipse into two 180-deg halves (NewBlend requires >= 2 segments).
+                        if (Math.Abs(span) >= 359.5)
+                        {
+                            double midDeg = sDeg + span * 0.5;
+                            var p0 = EvalEllipsePoint2D(cu, cv, rx, ry, rotDeg, sDeg);
+                            var pm = EvalEllipsePoint2D(cu, cv, rx, ry, rotDeg, midDeg);
+                            var q1 = EvalEllipsePoint2D(cu, cv, rx, ry, rotDeg, sDeg + span * 0.25);
+                            var q3 = EvalEllipsePoint2D(cu, cv, rx, ry, rotDeg, sDeg + span * 0.75);
+                            rawCurves.Add(new EvaluatedSketchCurve2D
+                            {
+                                Kind = "elliptical_arc",
+                                StartU = p0.U,
+                                StartV = p0.V,
+                                EndU = pm.U,
+                                EndV = pm.V,
+                                MidU = q1.U,
+                                MidV = q1.V,
+                                CenterU = cu,
+                                CenterV = cv,
+                                RxMm = rx,
+                                RyMm = ry,
+                                RotationDeg = rotDeg,
+                                StartDeg = sDeg,
+                                EndDeg = midDeg
+                            });
+                            rawCurves.Add(new EvaluatedSketchCurve2D
+                            {
+                                Kind = "elliptical_arc",
+                                StartU = pm.U,
+                                StartV = pm.V,
+                                EndU = p0.U,
+                                EndV = p0.V,
+                                MidU = q3.U,
+                                MidV = q3.V,
+                                CenterU = cu,
+                                CenterV = cv,
+                                RxMm = rx,
+                                RyMm = ry,
+                                RotationDeg = rotDeg,
+                                StartDeg = midDeg,
+                                EndDeg = eDeg
+                            });
+                        }
+                        else
+                        {
+                            var ps = EvalEllipsePoint2D(cu, cv, rx, ry, rotDeg, sDeg);
+                            var pe = EvalEllipsePoint2D(cu, cv, rx, ry, rotDeg, eDeg);
+                            var pm = EvalEllipsePoint2D(cu, cv, rx, ry, rotDeg, 0.5 * (sDeg + eDeg));
+                            rawCurves.Add(new EvaluatedSketchCurve2D
+                            {
+                                Kind = "elliptical_arc",
+                                StartU = ps.U,
+                                StartV = ps.V,
+                                EndU = pe.U,
+                                EndV = pe.V,
+                                MidU = pm.U,
+                                MidV = pm.V,
+                                CenterU = cu,
+                                CenterV = cv,
+                                RxMm = rx,
+                                RyMm = ry,
+                                RotationDeg = rotDeg,
+                                StartDeg = sDeg,
+                                EndDeg = eDeg
+                            });
+                        }
+                    }
+                    else
+                    {
+                        errorReason = $"unsupported blend curve type '{ctype}'";
+                        return false;
+                    }
+                }
+            }
+            else if (profileObj is IList<object> profList && profList.Count >= 3)
+            {
+                var pts = EvalLoop2D(profList, known, varsMm);
+                if (pts == null || pts.Count < 3)
+                {
+                    errorReason = "invalid blend polygon profile";
+                    return false;
+                }
+                for (int i = 0; i < pts.Count; i++)
+                {
+                    var a = pts[i];
+                    var b = pts[(i + 1) % pts.Count];
+                    if (Math.Sqrt((b.U - a.U) * (b.U - a.U) + (b.V - a.V) * (b.V - a.V)) > 1e-4)
+                    {
+                        rawCurves.Add(new EvaluatedSketchCurve2D
+                        {
+                            Kind = "line",
+                            StartU = a.U,
+                            StartV = a.V,
+                            EndU = b.U,
+                            EndV = b.V,
+                            MidU = 0.5 * (a.U + b.U),
+                            MidV = 0.5 * (a.V + b.V)
+                        });
+                    }
+                }
+            }
+            else
+            {
+                errorReason = "missing blend contour curves/profile";
+                return false;
+            }
+
+            if (rawCurves.Count < 2)
+            {
+                errorReason = "blend contour requires at least 2 curve segments";
+                return false;
+            }
+
+            // Chain segments end-to-end into one closed loop
+            const double snapTol = 0.5;
+            var used = new bool[rawCurves.Count];
+            used[0] = true;
+            var ordered = new List<EvaluatedSketchCurve2D>(rawCurves.Count) { rawCurves[0] };
+            double headU = rawCurves[0].StartU, headV = rawCurves[0].StartV;
+            double tailU = rawCurves[0].EndU, tailV = rawCurves[0].EndV;
+
+            while (ordered.Count < rawCurves.Count)
+            {
+                int bestIdx = -1;
+                bool bestRev = false;
+                double bestDist = double.MaxValue;
+                for (int j = 0; j < rawCurves.Count; j++)
+                {
+                    if (used[j]) continue;
+                    var c = rawCurves[j];
+                    double dFwd = Math.Sqrt((c.StartU - tailU) * (c.StartU - tailU) + (c.StartV - tailV) * (c.StartV - tailV));
+                    if (dFwd <= snapTol && dFwd < bestDist)
+                    {
+                        bestDist = dFwd;
+                        bestIdx = j;
+                        bestRev = false;
+                    }
+                    double dRev = Math.Sqrt((c.EndU - tailU) * (c.EndU - tailU) + (c.EndV - tailV) * (c.EndV - tailV));
+                    if (dRev <= snapTol && dRev < bestDist)
+                    {
+                        bestDist = dRev;
+                        bestIdx = j;
+                        bestRev = true;
+                    }
+                }
+                if (bestIdx < 0)
+                {
+                    errorReason = "blend contour segments do not form a single closed loop";
+                    return false;
+                }
+                used[bestIdx] = true;
+                var nextSeg = bestRev ? rawCurves[bestIdx].Reversed() : rawCurves[bestIdx];
+                tailU = nextSeg.EndU;
+                tailV = nextSeg.EndV;
+                ordered.Add(nextSeg);
+            }
+
+            double closeGap = Math.Sqrt((tailU - headU) * (tailU - headU) + (tailV - headV) * (tailV - headV));
+            if (closeGap > snapTol)
+            {
+                errorReason = $"blend contour loop is open (gap {closeGap:F2} mm)";
+                return false;
+            }
+
+            // Enforce CCW orientation in sketch plane (u, v)
+            var sampled = SampleEvaluatedLoop2D(ordered);
+            double area = SignedArea2D(sampled);
+            if (Math.Abs(area) < 1e-3)
+            {
+                errorReason = "degenerate zero-area blend contour";
+                return false;
+            }
+            if (area < 0.0)
+            {
+                ordered.Reverse();
+                for (int i = 0; i < ordered.Count; i++)
+                    ordered[i] = ordered[i].Reversed();
+            }
+
+            normalizedLoop = ordered;
+            return true;
+        }
+
+        internal static bool TryEvaluateBlend(
+            Dictionary<string, object> fd,
+            IReadOnlyDictionary<string, double> varsMm,
+            out EvaluatedBlend result,
+            out string errorReason)
+        {
+            result = null;
+            errorReason = null;
+            if (fd == null)
+            {
+                errorReason = "null blend form";
+                return false;
+            }
+            if (!fd.TryGetValue("from", out var fromObj) || !fd.TryGetValue("to", out var toObj))
+            {
+                errorReason = "blend is missing 'from' or 'to' elevation offset";
+                return false;
+            }
+            var known = varsMm != null ? varsMm.Keys.ToList() : new List<string>();
+            if (!TryEvalRawExpr(fromObj, known, varsMm, out double fromMm) ||
+                !TryEvalRawExpr(toObj, known, varsMm, out double toMm))
+            {
+                errorReason = "failed evaluating blend 'from'/'to' expressions";
+                return false;
+            }
+            if (Math.Abs(toMm - fromMm) < 0.1)
+            {
+                errorReason = $"blend top and bottom elevations coincide (from={fromMm:F2}mm, to={toMm:F2}mm)";
+                return false;
+            }
+
+            string plane = (JsonCodec.GetString(fd, "plane", "xy") ?? "xy").Trim().ToLowerInvariant();
+            if (plane != "xy" && plane != "xz" && plane != "yz")
+            {
+                errorReason = $"unsupported blend sketch plane '{plane}'";
+                return false;
+            }
+
+            fd.TryGetValue("bottom_curves", out var botCurvesObj);
+            fd.TryGetValue("bottom_profile", out var botProfObj);
+            fd.TryGetValue("top_curves", out var topCurvesObj);
+            fd.TryGetValue("top_profile", out var topProfObj);
+
+            if (!TryParseAndNormalizeBlendLoop(botCurvesObj, botProfObj, known, varsMm, out var botLoop, out string botErr))
+            {
+                errorReason = "bottom contour: " + botErr;
+                return false;
+            }
+            if (!TryParseAndNormalizeBlendLoop(topCurvesObj, topProfObj, known, varsMm, out var topLoop, out string topErr))
+            {
+                errorReason = "top contour: " + topErr;
+                return false;
+            }
+
+            double w0 = fromMm;
+            double w1 = toMm;
+            if (w0 > w1)
+            {
+                var tmp = botLoop;
+                botLoop = topLoop;
+                topLoop = tmp;
+                w0 = toMm;
+                w1 = fromMm;
+            }
+
+            // Align starting segment of topLoop to bottomLoop to prevent twisting in Revit's default vertex map
+            if (topLoop.Count > 1)
+            {
+                int bestShift = 0;
+                double bestCost = double.MaxValue;
+                if (botLoop.Count == topLoop.Count)
+                {
+                    int kLen = botLoop.Count;
+                    for (int shift = 0; shift < kLen; shift++)
+                    {
+                        double cost = 0.0;
+                        for (int k = 0; k < kLen; k++)
+                        {
+                            var bc = botLoop[k];
+                            var tc = topLoop[(k + shift) % kLen];
+                            cost += (bc.StartU - tc.StartU) * (bc.StartU - tc.StartU) +
+                                    (bc.StartV - tc.StartV) * (bc.StartV - tc.StartV) +
+                                    (bc.MidU - tc.MidU) * (bc.MidU - tc.MidU) +
+                                    (bc.MidV - tc.MidV) * (bc.MidV - tc.MidV);
+                        }
+                        if (cost < bestCost)
+                        {
+                            bestCost = cost;
+                            bestShift = shift;
+                        }
+                    }
+                }
+                else
+                {
+                    var b0 = botLoop[0];
+                    for (int shift = 0; shift < topLoop.Count; shift++)
+                    {
+                        var t0 = topLoop[shift];
+                        double d = (b0.StartU - t0.StartU) * (b0.StartU - t0.StartU) +
+                                   (b0.StartV - t0.StartV) * (b0.StartV - t0.StartV);
+                        if (d < bestCost)
+                        {
+                            bestCost = d;
+                            bestShift = shift;
+                        }
+                    }
+                }
+                if (bestShift > 0)
+                {
+                    var rotated = new List<EvaluatedSketchCurve2D>(topLoop.Count);
+                    for (int i = 0; i < topLoop.Count; i++)
+                        rotated.Add(topLoop[(i + bestShift) % topLoop.Count]);
+                    topLoop = rotated;
+                }
+            }
+
+            double minX = double.MaxValue, maxX = double.MinValue;
+            double minY = double.MaxValue, maxY = double.MinValue;
+            double minZ = double.MaxValue, maxZ = double.MinValue;
+            void IncludeLoop(List<EvaluatedSketchCurve2D> lp, double w)
+            {
+                foreach (var pt in SampleEvaluatedLoop2D(lp))
+                {
+                    var (x, y, z) = MapPlaneUvw(plane, pt.U, pt.V, w);
+                    if (x < minX) minX = x;
+                    if (x > maxX) maxX = x;
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
+                    if (z < minZ) minZ = z;
+                    if (z > maxZ) maxZ = z;
+                }
+            }
+            IncludeLoop(botLoop, w0);
+            IncludeLoop(topLoop, w1);
+
+            result = new EvaluatedBlend
+            {
+                Plane = plane,
+                BottomCurves = botLoop,
+                TopCurves = topLoop,
+                BottomMm = w0,
+                TopMm = w1,
+                MinXMm = minX,
+                MaxXMm = maxX,
+                MinYMm = minY,
+                MaxYMm = maxY,
+                MinZMm = minZ,
+                MaxZMm = maxZ
+            };
+            return true;
+        }
     }
 
     internal static partial class BimBuilder
@@ -1336,8 +2164,17 @@ namespace Bimmux.RevitDaemon
 
                     // 1f. Create SketchPlane on Ref. Level and compile every form with per-form SubTransaction fallback!
                     var refSketchPlane = SketchPlane.Create(famDoc, refLevel.GetPlaneReference());
+                    SketchPlane xzSketchPlane = null;
+                    SketchPlane yzSketchPlane = null;
                     var localCtx = b.Ctx.CreateLocalZeroOrigin();
                     var compiledFormsById = new Dictionary<string, CombinableElement>(StringComparer.OrdinalIgnoreCase);
+                    var compiledFormMaterialKey = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    var failedForms = new List<Dictionary<string, object>>();
+                    var fallbackFreeFormIds = new HashSet<long>();
+                    int expectedSolidForms = 0;
+                    int expectedMaterializedForms = 0;
+                    double expectedFallbackVolM3 = 0.0;
+                    int expectedVolMeshCount = 0;
 
                     foreach (var fd in formDefs)
                     {
@@ -1348,6 +2185,24 @@ namespace Bimmux.RevitDaemon
                         string fixedMatName = JsonCodec.GetString(fd, "material");
                         string subcatTag = (JsonCodec.GetString(fd, "subcategory", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
                         string visExpr = JsonCodec.GetString(fd, "visible");
+
+                        if (!isVoid)
+                        {
+                            expectedSolidForms++;
+                            var fbMeshForAudit = fd.TryGetValue("fallback_mesh", out var fbmA) ? fbmA as Dictionary<string, object> : null;
+                            string resolvedMatCheck = ResolveFormMaterialName(fd, fbMeshForAudit, firstTypeVals, paramDefs, out string mpCheck);
+                            if (!string.IsNullOrWhiteSpace(resolvedMatCheck) || !string.IsNullOrWhiteSpace(mpCheck))
+                                expectedMaterializedForms++;
+                            if (fbMeshForAudit != null)
+                            {
+                                double mv = ComputeMeshVolumeM3(fbMeshForAudit, 0.001);
+                                if (mv > 1e-9)
+                                {
+                                    expectedFallbackVolM3 += mv;
+                                    expectedVolMeshCount++;
+                                }
+                            }
+                        }
 
                         bool formCompiled = false;
                         if (formKind == "box_extrusion")
@@ -1395,7 +2250,8 @@ namespace Bimmux.RevitDaemon
                                     }
 
                                     var profile = MakeRectCurveArrArray(x0Ft, y0Ft, x1Ft, y1Ft, 0.0);
-                                    var ext = famDoc.FamilyCreate.NewExtrusion(!isVoid, profile, refSketchPlane, z1Ft);
+                                    var ext = famDoc.FamilyCreate.NewExtrusion(!isVoid, profile, refSketchPlane,
+                                        ComputeInitialExtrusionEndFt(z0Ft, z1Ft, famDoc.Application.ShortCurveTolerance));
                                     ext.StartOffset = z0Ft;
                                     ext.EndOffset = z1Ft;
 
@@ -1518,6 +2374,7 @@ namespace Bimmux.RevitDaemon
                                     if (!isVoid)
                                     {
                                         compiledFormsById[formId] = ext;
+                                        compiledFormMaterialKey[formId] = !string.IsNullOrWhiteSpace(matParamName) ? ("param:" + matParamName) : (fixedMatName ?? string.Empty);
                                     }
                                     else if (voidCutResult != null && voidCutResult.IsValidObject)
                                     {
@@ -1544,36 +2401,566 @@ namespace Bimmux.RevitDaemon
                                 }
                             }
                         }
-
-                        // Per-form fallback: emit single form as FreeFormElement solid so sibling forms stay 100% parametric!
-                        if (!formCompiled && !isVoid && fd.TryGetValue("fallback_mesh", out var fbMeshObj) && fbMeshObj is Dictionary<string, object> fbMesh)
+                        else if (formKind == "polygon_extrusion" &&
+                                 ParametricFormulaEngine.TryEvaluatePolygonExtrusion(fd, buildVarsMm, out var evalPoly))
                         {
-                            try
-                            {
-                                double zShiftMm = 0.0;
-                                if (isWindow && pBuiltInSill != null)
-                                    zShiftMm = (famMgr.CurrentType?.AsDouble(pBuiltInSill) ?? (800.0 * Tier2MmToFt)) * Tier2FtToMm;
+                            var snapZ = new HashSet<string>(zParams.Keys, StringComparer.OrdinalIgnoreCase);
+                            var snapV = new HashSet<string>(visParams.Keys, StringComparer.OrdinalIgnoreCase);
 
-                                var meshWrapper = new Dictionary<string, object>(StringComparer.Ordinal) { ["mesh"] = fbMesh };
-                                ElementId matId = !string.IsNullOrWhiteSpace(fixedMatName)
-                                    ? ResolveOrCreateFamilyMaterial(b, famDoc, fixedMatName, key)
-                                    : ElementId.InvalidElementId;
-                                var geomObjs = GeometryConverter.BuildDirectShapeGeometry(famDoc, meshWrapper, localCtx, b.BaseDir, b.Warnings, out _, matId);
-                                foreach (var g in geomObjs)
+                            using (var stx = new SubTransaction(famDoc))
+                            {
+                                stx.Start();
+                                try
                                 {
-                                    if (g is Solid solid && solid.Volume > 1e-9)
+                                    double sillMm = 0.0;
+                                    if (isWindow && pBuiltInSill != null)
                                     {
-                                        Solid placed = Math.Abs(zShiftMm) > 1e-3
-                                            ? SolidUtils.CreateTransformed(solid, Transform.CreateTranslation(new XYZ(0, 0, zShiftMm * Tier2MmToFt)))
-                                            : solid;
-                                        var ffe = FreeFormElement.Create(famDoc, placed);
-                                        if (ffe != null && matId != null && matId != ElementId.InvalidElementId)
-                                            ffe.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM)?.Set(matId);
-                                        fallbackBakedForms++;
+                                        double? curSill = famMgr.CurrentType?.AsDouble(pBuiltInSill);
+                                        sillMm = (curSill ?? (800.0 * Tier2MmToFt)) * Tier2FtToMm;
+                                    }
+
+                                    SketchPlane targetPlane;
+                                    if (evalPoly.Plane == "xz")
+                                    {
+                                        if (xzSketchPlane == null)
+                                            xzSketchPlane = SketchPlane.Create(famDoc, Plane.CreateByOriginAndBasis(XYZ.Zero, XYZ.BasisX, XYZ.BasisZ));
+                                        targetPlane = xzSketchPlane;
+                                    }
+                                    else if (evalPoly.Plane == "yz")
+                                    {
+                                        if (yzSketchPlane == null)
+                                            yzSketchPlane = SketchPlane.Create(famDoc, Plane.CreateByOriginAndBasis(XYZ.Zero, XYZ.BasisY, XYZ.BasisZ));
+                                        targetPlane = yzSketchPlane;
+                                    }
+                                    else
+                                    {
+                                        targetPlane = refSketchPlane;
+                                    }
+
+                                    double shortTol = famDoc.Application.ShortCurveTolerance;
+                                    var profileArr = new CurveArrArray();
+                                    foreach (var loop2d in evalPoly.LoopsMm)
+                                    {
+                                        var pts3d = new List<XYZ>(loop2d.Count);
+                                        foreach (var (uMm, vMm) in loop2d)
+                                        {
+                                            XYZ pt;
+                                            if (evalPoly.Plane == "xz")
+                                                pt = new XYZ(uMm * Tier2MmToFt, 0.0, (vMm + sillMm) * Tier2MmToFt);
+                                            else if (evalPoly.Plane == "yz")
+                                                pt = new XYZ(0.0, uMm * Tier2MmToFt, (vMm + sillMm) * Tier2MmToFt);
+                                            else
+                                                pt = new XYZ(uMm * Tier2MmToFt, vMm * Tier2MmToFt, 0.0);
+
+                                            if (pts3d.Count == 0 || pts3d[pts3d.Count - 1].DistanceTo(pt) > shortTol)
+                                                pts3d.Add(pt);
+                                        }
+                                        if (pts3d.Count >= 2 && pts3d[0].DistanceTo(pts3d[pts3d.Count - 1]) <= shortTol)
+                                            pts3d.RemoveAt(pts3d.Count - 1);
+                                        if (pts3d.Count < 3)
+                                            throw new InvalidOperationException($"Degenerate polygon loop on {formId}.");
+
+                                        var ca = new CurveArray();
+                                        for (int i = 0; i < pts3d.Count; i++)
+                                            ca.Append(Line.CreateBound(pts3d[i], pts3d[(i + 1) % pts3d.Count]));
+                                        profileArr.Append(ca);
+                                    }
+
+                                    double startFt = (evalPoly.FromMm + (evalPoly.Plane == "xy" ? sillMm : 0.0)) * Tier2MmToFt;
+                                    double endFt = (evalPoly.ToMm + (evalPoly.Plane == "xy" ? sillMm : 0.0)) * Tier2MmToFt;
+                                    if ((endFt - startFt) < shortTol)
+                                        throw new InvalidOperationException($"Degenerate extrusion depth on {formId}.");
+
+                                    double initEndFt = ComputeInitialExtrusionEndFt(startFt, endFt, shortTol);
+                                    var ext = famDoc.FamilyCreate.NewExtrusion(!isVoid, profileArr, targetPlane, initEndFt);
+                                    ext.StartOffset = startFt;
+                                    ext.EndOffset = endFt;
+
+                                    if (evalPoly.Plane == "xy")
+                                    {
+                                        string fExpr = ReadExprString(fd, "from");
+                                        string tExpr = ReadExprString(fd, "to");
+                                        var fpStart = GetOrCreateZFormulaParam(fExpr, out double fFt);
+                                        var fpEnd = GetOrCreateZFormulaParam(tExpr, out double tFt);
+                                        if (fFt > tFt) { var tmp = fpStart; fpStart = fpEnd; fpEnd = tmp; }
+                                        if (fpStart != null)
+                                            famMgr.AssociateElementParameterToFamilyParameter(ext.get_Parameter(BuiltInParameter.EXTRUSION_START_PARAM), fpStart);
+                                        if (fpEnd != null)
+                                            famMgr.AssociateElementParameterToFamilyParameter(ext.get_Parameter(BuiltInParameter.EXTRUSION_END_PARAM), fpEnd);
+                                    }
+
+                                    if (!isVoid)
+                                    {
+                                        if (subcatTag == "frame" && subFrame != null) ext.Subcategory = subFrame;
+                                        else if (subcatTag == "panel" && subPanel != null) ext.Subcategory = subPanel;
+                                        else if (subcatTag == "glass" && subGlass != null) ext.Subcategory = subGlass;
+
+                                        if (!string.IsNullOrWhiteSpace(matParamName) && paramMap.TryGetValue(matParamName, out var matFp))
+                                        {
+                                            var mp = ext.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
+                                            if (mp != null)
+                                                famMgr.AssociateElementParameterToFamilyParameter(mp, matFp);
+                                        }
+                                        else if (!string.IsNullOrWhiteSpace(fixedMatName))
+                                        {
+                                            var matId = ResolveOrCreateFamilyMaterial(b, famDoc, fixedMatName, key);
+                                            if (matId != null && matId != ElementId.InvalidElementId)
+                                                ext.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM)?.Set(matId);
+                                        }
+
+                                        if (!string.IsNullOrWhiteSpace(visExpr))
+                                        {
+                                            var visFp = GetOrCreateVisibilityParam(visExpr);
+                                            var ivp = ext.get_Parameter(BuiltInParameter.IS_VISIBLE_PARAM);
+                                            if (ivp != null)
+                                                famMgr.AssociateElementParameterToFamilyParameter(ivp, visFp);
+                                        }
+
+                                        bool explicitHide = fd.ContainsKey("hide_in_plan_cut") && JsonCodec.GetBool(fd, "hide_in_plan_cut", false);
+                                        bool hideHeadAboveCut = (isDoor || isWindow) && evalPoly.MinZMm >= 1200.0;
+                                        bool hideDoorLeafOrHandle = isDoor && has2DSymbols &&
+                                            (subcatTag == "panel" || (string.IsNullOrEmpty(subcatTag) && evalPoly.MinZMm >= 500.0 && evalPoly.MaxZMm <= 1500.0));
+
+                                        if (explicitHide || hideHeadAboveCut || hideDoorLeafOrHandle)
+                                        {
+                                            var fev = ext.GetVisibility();
+                                            fev.IsShownInPlanRCPCut = false;
+                                            ext.SetVisibility(fev);
+                                        }
+                                    }
+
+                                    famDoc.Regenerate();
+
+                                    GeomCombination voidCutResult = null;
+                                    var cutTargetKeys = new List<string>();
+                                    if (isVoid)
+                                    {
+                                        var targetElems = new List<CombinableElement>();
+                                        var seenTargetIds = new HashSet<long>();
+                                        if (fd.TryGetValue("cuts_form_ids", out var cutsObj) && cutsObj is IList<object> cutsList && cutsList.Count > 0)
+                                        {
+                                            foreach (var cidObj in cutsList)
+                                            {
+                                                string cid = Convert.ToString(cidObj)?.Trim();
+                                                if (!string.IsNullOrEmpty(cid) &&
+                                                    compiledFormsById.TryGetValue(cid, out var targetCe) &&
+                                                    targetCe != null && targetCe.IsValidObject &&
+                                                    seenTargetIds.Add(targetCe.Id.Value))
+                                                {
+                                                    targetElems.Add(targetCe);
+                                                    cutTargetKeys.Add(cid);
+                                                }
+                                            }
+                                        }
+                                        else
+                                        {
+                                            var vBb = ext.get_BoundingBox(null);
+                                            if (vBb != null)
+                                            {
+                                                foreach (var kv in compiledFormsById)
+                                                {
+                                                    var ce = kv.Value;
+                                                    if (ce == null || !ce.IsValidObject || !seenTargetIds.Add(ce.Id.Value))
+                                                        continue;
+                                                    var sBb = ce.get_BoundingBox(null);
+                                                    if (sBb != null &&
+                                                        sBb.Min.X < vBb.Max.X && sBb.Max.X > vBb.Min.X &&
+                                                        sBb.Min.Y < vBb.Max.Y && sBb.Max.Y > vBb.Min.Y &&
+                                                        sBb.Min.Z < vBb.Max.Z && sBb.Max.Z > vBb.Min.Z)
+                                                    {
+                                                        targetElems.Add(ce);
+                                                        cutTargetKeys.Add(kv.Key);
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if (targetElems.Count > 0)
+                                        {
+                                            var ca = new CombinableElementArray();
+                                            foreach (var te in targetElems)
+                                                ca.Append(te);
+                                            ca.Append(ext);
+                                            voidCutResult = famDoc.CombineElements(ca);
+                                            famDoc.Regenerate();
+                                        }
+                                    }
+
+                                    stx.Commit();
+                                    if (!isVoid)
+                                    {
+                                        compiledFormsById[formId] = ext;
+                                        compiledFormMaterialKey[formId] = !string.IsNullOrWhiteSpace(matParamName) ? ("param:" + matParamName) : (fixedMatName ?? string.Empty);
+                                    }
+                                    else if (voidCutResult != null && voidCutResult.IsValidObject)
+                                    {
+                                        foreach (var tk in cutTargetKeys)
+                                            compiledFormsById[tk] = voidCutResult;
+                                    }
+                                    compiledParametricForms++;
+                                    formCompiled = true;
+                                }
+                                catch (Exception ex)
+                                {
+                                    stx.RollBack();
+                                    foreach (var k in zParams.Keys.Where(k => !snapZ.Contains(k)).ToList()) zParams.Remove(k);
+                                    foreach (var k in visParams.Keys.Where(k => !snapV.Contains(k)).ToList()) visParams.Remove(k);
+                                    b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                    {
+                                        ["source"] = "tier2_per_form_fallback",
+                                        ["severity"] = "warning",
+                                        ["sync_key"] = key,
+                                        ["message"] = $"Polygon form '{formId}' in '{famName}' fell back to FreeFormElement: {ex.Message}"
+                                    });
+                                }
+                            }
+                        }
+                        else if (formKind == "blend")
+                        {
+                            if (!ParametricFormulaEngine.TryEvaluateBlend(fd, buildVarsMm, out var evalBlend, out string blendErr))
+                            {
+                                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                {
+                                    ["source"] = "tier2_blend_failed",
+                                    ["severity"] = "warning",
+                                    ["sync_key"] = key,
+                                    ["form_id"] = formId,
+                                    ["message"] = $"Blend form '{formId}' in family '{famName}' could not be evaluated ({blendErr}); attempting fallback."
+                                });
+                            }
+                            else
+                            {
+                                var snapV = new HashSet<string>(visParams.Keys, StringComparer.OrdinalIgnoreCase);
+                                using (var stx = new SubTransaction(famDoc))
+                                {
+                                    stx.Start();
+                                    try
+                                    {
+                                        double sillMm = 0.0;
+                                        if (isWindow && pBuiltInSill != null)
+                                        {
+                                            double? curSill = famMgr.CurrentType?.AsDouble(pBuiltInSill);
+                                            sillMm = (curSill ?? (800.0 * Tier2MmToFt)) * Tier2FtToMm;
+                                        }
+
+                                        double shortTol = famDoc.Application.ShortCurveTolerance;
+                                        var planeSpec = ParametricFormulaEngine.ComputeBlendPlaneSpecFt(
+                                            evalBlend.Plane, evalBlend.BottomMm, evalBlend.TopMm, sillMm);
+                                        if (planeSpec.SeparationFt <= shortTol)
+                                            throw new InvalidOperationException($"Blend '{formId}' top and bottom planes are too close ({planeSpec.SeparationFt * Tier2FtToMm:F2} mm).");
+
+                                        XYZ originPt = new XYZ(planeSpec.OriginXFt, planeSpec.OriginYFt, planeSpec.OriginZFt);
+                                        XYZ basisU = evalBlend.Plane == "yz" ? XYZ.BasisY : XYZ.BasisX;
+                                        XYZ basisV = evalBlend.Plane == "xy" ? XYZ.BasisY : XYZ.BasisZ;
+                                        var blendSketchPlane = SketchPlane.Create(famDoc, Plane.CreateByOriginAndBasis(originPt, basisU, basisV));
+
+                                        // Place baseProfile strictly on bottom elevation and topProfile strictly on top elevation
+                                        // (Revit 2024 throws "Unexpected internal error: code 1" when both profiles share one plane).
+                                        var baseProfile = BuildRevitBlendCurveArray(evalBlend.BottomCurves, evalBlend.Plane, evalBlend.BottomMm, sillMm, shortTol);
+                                        var topProfile = BuildRevitBlendCurveArray(evalBlend.TopCurves, evalBlend.Plane, evalBlend.TopMm, sillMm, shortTol);
+
+                                        var blend = famDoc.FamilyCreate.NewBlend(!isVoid, baseProfile, topProfile, blendSketchPlane);
+                                        if (blend == null)
+                                            throw new InvalidOperationException($"FamilyCreate.NewBlend returned null for '{formId}'.");
+
+                                        if (!isVoid)
+                                        {
+                                            if (subcatTag == "frame" && subFrame != null) blend.Subcategory = subFrame;
+                                            else if (subcatTag == "panel" && subPanel != null) blend.Subcategory = subPanel;
+                                            else if (subcatTag == "glass" && subGlass != null) blend.Subcategory = subGlass;
+
+                                            if (!string.IsNullOrWhiteSpace(matParamName) && paramMap.TryGetValue(matParamName, out var matFp))
+                                            {
+                                                var mp = blend.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
+                                                if (mp != null)
+                                                    famMgr.AssociateElementParameterToFamilyParameter(mp, matFp);
+                                            }
+                                            else if (!string.IsNullOrWhiteSpace(fixedMatName))
+                                            {
+                                                var matId = ResolveOrCreateFamilyMaterial(b, famDoc, fixedMatName, key);
+                                                if (matId != null && matId != ElementId.InvalidElementId)
+                                                    blend.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM)?.Set(matId);
+                                            }
+
+                                            if (!string.IsNullOrWhiteSpace(visExpr))
+                                            {
+                                                var visFp = GetOrCreateVisibilityParam(visExpr);
+                                                var ivp = blend.get_Parameter(BuiltInParameter.IS_VISIBLE_PARAM);
+                                                if (ivp != null)
+                                                    famMgr.AssociateElementParameterToFamilyParameter(ivp, visFp);
+                                            }
+
+                                            bool explicitHide = fd.ContainsKey("hide_in_plan_cut") && JsonCodec.GetBool(fd, "hide_in_plan_cut", false);
+                                            bool hideHeadAboveCut = (isDoor || isWindow) && evalBlend.MinZMm >= 1200.0;
+                                            bool hideDoorLeafOrHandle = isDoor && has2DSymbols &&
+                                                (subcatTag == "panel" || (string.IsNullOrEmpty(subcatTag) && evalBlend.MinZMm >= 500.0 && evalBlend.MaxZMm <= 1500.0));
+
+                                            if (explicitHide || hideHeadAboveCut || hideDoorLeafOrHandle)
+                                            {
+                                                var fev = blend.GetVisibility();
+                                                fev.IsShownInPlanRCPCut = false;
+                                                blend.SetVisibility(fev);
+                                            }
+                                        }
+
+                                        famDoc.Regenerate();
+
+                                        GeomCombination voidCutResult = null;
+                                        var cutTargetKeys = new List<string>();
+                                        if (isVoid)
+                                        {
+                                            var targetElems = new List<CombinableElement>();
+                                            var seenTargetIds = new HashSet<long>();
+                                            if (fd.TryGetValue("cuts_form_ids", out var cutsObj) && cutsObj is IList<object> cutsList && cutsList.Count > 0)
+                                            {
+                                                foreach (var cidObj in cutsList)
+                                                {
+                                                    string cid = Convert.ToString(cidObj)?.Trim();
+                                                    if (!string.IsNullOrEmpty(cid) &&
+                                                        compiledFormsById.TryGetValue(cid, out var targetCe) &&
+                                                        targetCe != null && targetCe.IsValidObject &&
+                                                        seenTargetIds.Add(targetCe.Id.Value))
+                                                    {
+                                                        targetElems.Add(targetCe);
+                                                        cutTargetKeys.Add(cid);
+                                                    }
+                                                }
+                                            }
+                                            else
+                                            {
+                                                var vBb = blend.get_BoundingBox(null);
+                                                if (vBb != null)
+                                                {
+                                                    foreach (var kv in compiledFormsById)
+                                                    {
+                                                        var ce = kv.Value;
+                                                        if (ce == null || !ce.IsValidObject || !seenTargetIds.Add(ce.Id.Value))
+                                                            continue;
+                                                        var sBb = ce.get_BoundingBox(null);
+                                                        if (sBb != null &&
+                                                            sBb.Min.X < vBb.Max.X && sBb.Max.X > vBb.Min.X &&
+                                                            sBb.Min.Y < vBb.Max.Y && sBb.Max.Y > vBb.Min.Y &&
+                                                            sBb.Min.Z < vBb.Max.Z && sBb.Max.Z > vBb.Min.Z)
+                                                        {
+                                                            targetElems.Add(ce);
+                                                            cutTargetKeys.Add(kv.Key);
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            if (targetElems.Count > 0)
+                                            {
+                                                // Avoid merging solids of different materials in one CombineElements call (ARC-123).
+                                                var distinctMats = new HashSet<string>(
+                                                    cutTargetKeys.Select(k => compiledFormMaterialKey.TryGetValue(k, out var mk) ? mk : string.Empty),
+                                                    StringComparer.OrdinalIgnoreCase);
+                                                bool cutViaSolidSolid = false;
+                                                if (distinctMats.Count > 1)
+                                                {
+                                                    int cutOk = 0;
+                                                    foreach (var te in targetElems)
+                                                    {
+                                                        try
+                                                        {
+                                                            SolidSolidCutUtils.AddCutBetweenSolids(famDoc, te, blend);
+                                                            cutOk++;
+                                                        }
+                                                        catch { }
+                                                    }
+                                                    if (cutOk > 0)
+                                                    {
+                                                        cutViaSolidSolid = true;
+                                                        famDoc.Regenerate();
+                                                    }
+                                                }
+                                                if (!cutViaSolidSolid)
+                                                {
+                                                    var ca = new CombinableElementArray();
+                                                    foreach (var te in targetElems)
+                                                        ca.Append(te);
+                                                    ca.Append(blend);
+                                                    voidCutResult = famDoc.CombineElements(ca);
+                                                    famDoc.Regenerate();
+                                                }
+                                            }
+                                        }
+
+                                        stx.Commit();
+                                        if (!isVoid)
+                                        {
+                                            compiledFormsById[formId] = blend;
+                                            compiledFormMaterialKey[formId] = !string.IsNullOrWhiteSpace(matParamName) ? ("param:" + matParamName) : (fixedMatName ?? string.Empty);
+                                        }
+                                        else if (voidCutResult != null && voidCutResult.IsValidObject)
+                                        {
+                                            foreach (var tk in cutTargetKeys)
+                                                compiledFormsById[tk] = voidCutResult;
+                                        }
+                                        compiledParametricForms++;
+                                        formCompiled = true;
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        stx.RollBack();
+                                        foreach (var k in visParams.Keys.Where(k => !snapV.Contains(k)).ToList()) visParams.Remove(k);
+                                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                        {
+                                            ["source"] = "tier2_per_form_fallback",
+                                            ["severity"] = "warning",
+                                            ["sync_key"] = key,
+                                            ["form_id"] = formId,
+                                            ["message"] = $"Blend form '{formId}' in family '{famName}' failed native NewBlend ({ex.Message}); falling back to FreeFormElement."
+                                        });
                                     }
                                 }
                             }
-                            catch { }
+                        }
+
+                        if (!formCompiled && isVoid)
+                        {
+                            string reason = $"native void '{formKind}' compilation failed in family '{famName}'";
+                            failedForms.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["form_id"] = formId,
+                                ["kind"] = formKind,
+                                ["family_key"] = key,
+                                ["reason"] = reason
+                            });
+                            b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["source"] = "tier2_form_failed",
+                                ["severity"] = "warning",
+                                ["code"] = "FAMILY_FORM_FAILED",
+                                ["sync_key"] = key,
+                                ["form_id"] = formId,
+                                ["message"] = $"Void form '{formId}' ({formKind}) in family '{famName}' ({key}) was not created: {reason}."
+                            });
+                        }
+
+                        // Per-form fallback: emit single form as FreeFormElement solid so sibling forms stay 100% parametric!
+                        if (!formCompiled && !isVoid)
+                        {
+                            if (fd.TryGetValue("fallback_mesh", out var fbMeshObj) && fbMeshObj is Dictionary<string, object> fbMesh)
+                            {
+                                try
+                                {
+                                    double zShiftMm = 0.0;
+                                    if (isWindow && pBuiltInSill != null)
+                                        zShiftMm = (famMgr.CurrentType?.AsDouble(pBuiltInSill) ?? (800.0 * Tier2MmToFt)) * Tier2FtToMm;
+
+                                    var meshWrapper = new Dictionary<string, object>(StringComparer.Ordinal) { ["mesh"] = fbMesh };
+                                    string resolvedMatName = ResolveFormMaterialName(fd, fbMesh, firstTypeVals, paramDefs, out string resolvedMatParam);
+                                    ElementId matId = !string.IsNullOrWhiteSpace(resolvedMatName)
+                                        ? ResolveOrCreateFamilyMaterial(b, famDoc, resolvedMatName, key)
+                                        : ElementId.InvalidElementId;
+                                    var geomObjs = GeometryConverter.BuildDirectShapeGeometry(famDoc, meshWrapper, localCtx, b.BaseDir, b.Warnings, out _, matId);
+                                    int formSolidsCreated = 0;
+                                    int nonSolidCount = 0;
+                                    foreach (var g in geomObjs)
+                                    {
+                                        if (g is Solid solid && solid.Volume > 1e-9)
+                                        {
+                                            Solid placed = Math.Abs(zShiftMm) > 1e-3
+                                                ? SolidUtils.CreateTransformed(solid, Transform.CreateTranslation(new XYZ(0, 0, zShiftMm * Tier2MmToFt)))
+                                                : solid;
+                                            var ffe = FreeFormElement.Create(famDoc, placed);
+                                            if (ffe != null)
+                                            {
+                                                fallbackFreeFormIds.Add(ffe.Id.Value);
+                                                var mp = ffe.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
+                                                if (mp != null)
+                                                {
+                                                    if (!string.IsNullOrWhiteSpace(resolvedMatParam) && paramMap.TryGetValue(resolvedMatParam, out var matFp))
+                                                    {
+                                                        try { famMgr.AssociateElementParameterToFamilyParameter(mp, matFp); }
+                                                        catch
+                                                        {
+                                                            if (!mp.IsReadOnly && matId != null && matId != ElementId.InvalidElementId)
+                                                                mp.Set(matId);
+                                                        }
+                                                    }
+                                                    else if (!mp.IsReadOnly && matId != null && matId != ElementId.InvalidElementId)
+                                                    {
+                                                        mp.Set(matId);
+                                                    }
+                                                }
+                                                formSolidsCreated++;
+                                            }
+                                        }
+                                        else
+                                        {
+                                            nonSolidCount++;
+                                        }
+                                    }
+
+                                    if (formSolidsCreated > 0)
+                                    {
+                                        fallbackBakedForms++;
+                                    }
+                                    else
+                                    {
+                                        string reason = nonSolidCount > 0
+                                            ? $"fallback_mesh produced {nonSolidCount} non-Solid mesh object(s) (cannot create FreeFormElement)"
+                                            : "fallback_mesh produced zero geometry objects";
+                                        failedForms.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                        {
+                                            ["form_id"] = formId,
+                                            ["kind"] = formKind,
+                                            ["family_key"] = key,
+                                            ["reason"] = reason
+                                        });
+                                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                        {
+                                            ["source"] = "tier2_form_failed",
+                                            ["severity"] = "warning",
+                                            ["code"] = "FAMILY_FORM_FAILED",
+                                            ["sync_key"] = key,
+                                            ["form_id"] = formId,
+                                            ["message"] = $"Form '{formId}' ({formKind}) in family '{famName}' ({key}) was not created: {reason}."
+                                        });
+                                    }
+                                }
+                                catch (Exception ex)
+                                {
+                                    failedForms.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                    {
+                                        ["form_id"] = formId,
+                                        ["kind"] = formKind,
+                                        ["family_key"] = key,
+                                        ["reason"] = ex.Message
+                                    });
+                                    b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                    {
+                                        ["source"] = "tier2_form_failed",
+                                        ["severity"] = "warning",
+                                        ["code"] = "FAMILY_FORM_FAILED",
+                                        ["sync_key"] = key,
+                                        ["form_id"] = formId,
+                                        ["message"] = $"Form '{formId}' ({formKind}) in family '{famName}' ({key}) failed in FreeFormElement fallback: {ex.Message}"
+                                    });
+                                }
+                            }
+                            else
+                            {
+                                string reason = "native compilation skipped/failed and no fallback_mesh present in IR";
+                                failedForms.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                {
+                                    ["form_id"] = formId,
+                                    ["kind"] = formKind,
+                                    ["family_key"] = key,
+                                    ["reason"] = reason
+                                });
+                                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                {
+                                    ["source"] = "tier2_form_failed",
+                                    ["severity"] = "warning",
+                                    ["code"] = "FAMILY_FORM_FAILED",
+                                    ["sync_key"] = key,
+                                    ["form_id"] = formId,
+                                    ["message"] = $"Form '{formId}' ({formKind}) in family '{famName}' ({key}) was not created: {reason}."
+                                });
+                            }
                         }
                     }
 
@@ -1588,7 +2975,31 @@ namespace Bimmux.RevitDaemon
                             try
                             {
                                 string sType = (JsonCodec.GetString(sym, "type", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
-                                GraphicsStyle gs = subPlanSwing?.GetGraphicsStyle(GraphicsStyleType.Projection);
+                                string symSubcatName = (JsonCodec.GetString(sym, "subcategory", string.Empty) ?? string.Empty).Trim();
+                                if (string.IsNullOrEmpty(symSubcatName))
+                                    symSubcatName = (JsonCodec.GetString(sym, "style", string.Empty) ?? string.Empty).Trim();
+                                GraphicsStyle gs = null;
+                                if (!string.IsNullOrEmpty(symSubcatName) && famDoc.OwnerFamily?.FamilyCategory != null)
+                                {
+                                    Category famCat = famDoc.OwnerFamily.FamilyCategory;
+                                    Category targetSub = null;
+                                    foreach (Category sc in famCat.SubCategories)
+                                    {
+                                        if (string.Equals(sc.Name, symSubcatName, StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            targetSub = sc;
+                                            break;
+                                        }
+                                    }
+                                    if (targetSub == null)
+                                    {
+                                        try { targetSub = famDoc.Settings.Categories.NewSubcategory(famCat, symSubcatName); }
+                                        catch { }
+                                    }
+                                    gs = targetSub?.GetGraphicsStyle(GraphicsStyleType.Projection);
+                                }
+                                if (gs == null)
+                                    gs = subPlanSwing?.GetGraphicsStyle(GraphicsStyleType.Projection);
 
                                 if (sType == "line")
                                 {
@@ -1719,14 +3130,61 @@ namespace Bimmux.RevitDaemon
                     foreach (FamilyType ft in famMgr.Types)
                         if (string.Equals(ft.Name, firstTypeName, StringComparison.OrdinalIgnoreCase)) { famMgr.CurrentType = ft; break; }
 
-                    if (compiledParametricForms == 0 && compiledNested == 0 && compiledConnectors == 0)
+                    if (compiledParametricForms == 0 && fallbackBakedForms == 0 && compiledNested == 0 && compiledConnectors == 0)
                     {
                         ftx.RollBack();
-                        report["reason"] = "zero_parametric_forms_compiled";
+                        report["reason"] = "empty_family_zero_solids";
+                        if (failedForms.Count > 0)
+                            report["failed_forms"] = failedForms;
                         return null;
                     }
 
                     famDoc.Regenerate();
+
+                    // Post-build audit: verify actual solid count, volume, and materials against IR
+                    var (actSolids, actVolM3, actMatSolids) = MeasureFamilySolidsAndMaterials(famDoc, famMgr, templateExtrusionIds);
+                    double? expVolM3 = (expectedVolMeshCount > 0 && expectedVolMeshCount == expectedSolidForms)
+                        ? (double?)expectedFallbackVolM3
+                        : null;
+                    var (isEmptyErr, auditWarns) = EvaluateCompiledFamilyAudit(
+                        key,
+                        expectedSolidForms,
+                        actSolids,
+                        expVolM3,
+                        actVolM3,
+                        expectedMaterializedForms,
+                        actMatSolids,
+                        compiledNested,
+                        compiledConnectors);
+                    if (isEmptyErr)
+                    {
+                        ftx.RollBack();
+                        report["reason"] = "empty_family_zero_solids";
+                        if (failedForms.Count > 0)
+                            report["failed_forms"] = failedForms;
+                        return null;
+                    }
+                    foreach (var aw in auditWarns)
+                    {
+                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["source"] = "family_build_audit",
+                            ["severity"] = "warning",
+                            ["code"] = "FAMILY_BUILD_AUDIT_MISMATCH",
+                            ["sync_key"] = key,
+                            ["message"] = aw
+                        });
+                    }
+                    if (failedForms.Count > 0)
+                        report["failed_forms"] = failedForms;
+                    report["audit"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["expected_solids"] = expectedSolidForms,
+                        ["actual_solids"] = actSolids,
+                        ["actual_volume_m3"] = Math.Round(actVolM3, 6),
+                        ["expected_materialized"] = expectedMaterializedForms,
+                        ["actual_materialized"] = actMatSolids
+                    };
                     var buildStatus = ftx.Commit();
                     if (buildStatus != TransactionStatus.Committed || buildPrep.CapturedErrors.Count > 0)
                     {
@@ -1901,6 +3359,212 @@ namespace Bimmux.RevitDaemon
             }
         }
 
+        /// <summary>
+        /// Pure-managed material resolver for parametric forms and their FreeFormElement fallbacks.
+        /// Checks: (1) form.material, (2) form.material_param (resolving value from typeValues or paramDefs default),
+        /// (3) fallbackMesh.material.
+        /// </summary>
+        internal static string ResolveFormMaterialName(
+            Dictionary<string, object> formDef,
+            Dictionary<string, object> fallbackMesh,
+            Dictionary<string, object> typeValues,
+            List<Dictionary<string, object>> paramDefs,
+            out string matParamName)
+        {
+            matParamName = null;
+            if (formDef != null)
+            {
+                string fixedMat = JsonCodec.GetString(formDef, "material");
+                if (!string.IsNullOrWhiteSpace(fixedMat))
+                    return fixedMat.Trim();
+
+                string mp = JsonCodec.GetString(formDef, "material_param");
+                if (!string.IsNullOrWhiteSpace(mp))
+                {
+                    matParamName = mp.Trim();
+                    if (typeValues != null && typeValues.TryGetValue(matParamName, out var tv) && tv != null)
+                    {
+                        string s = tv is Dictionary<string, object> vd ? JsonCodec.GetString(vd, "value") : Convert.ToString(tv);
+                        if (!string.IsNullOrWhiteSpace(s))
+                            return s.Trim();
+                    }
+                    if (paramDefs != null)
+                    {
+                        foreach (var pd in paramDefs)
+                        {
+                            if (string.Equals(JsonCodec.GetString(pd, "name")?.Trim(), matParamName, StringComparison.OrdinalIgnoreCase) &&
+                                pd.TryGetValue("default", out var dv) && dv != null)
+                            {
+                                string s = dv is Dictionary<string, object> vd ? JsonCodec.GetString(vd, "value") : Convert.ToString(dv);
+                                if (!string.IsNullOrWhiteSpace(s))
+                                    return s.Trim();
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (fallbackMesh != null)
+            {
+                string meshMat = JsonCodec.GetString(fallbackMesh, "material");
+                if (!string.IsNullOrWhiteSpace(meshMat))
+                    return meshMat.Trim();
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Pure-managed signed volume calculator (in m^3) for an IR triangulated mesh (<c>{vertices, faces}</c>).
+        /// </summary>
+        internal static double ComputeMeshVolumeM3(Dictionary<string, object> meshObj, double unitToM = 0.001)
+        {
+            if (meshObj == null)
+                return 0.0;
+            if (!meshObj.TryGetValue("vertices", out var vObj) || !(vObj is IList<object> verts) || verts.Count < 4)
+                return 0.0;
+            if (!meshObj.TryGetValue("faces", out var fObj) || !(fObj is IList<object> faces) || faces.Count < 4)
+                return 0.0;
+
+            var pts = new (double X, double Y, double Z)[verts.Count];
+            for (int i = 0; i < verts.Count; i++)
+            {
+                if (!(verts[i] is IList<object> p) || p.Count < 3)
+                    return 0.0;
+                pts[i] = (
+                    Convert.ToDouble(p[0], CultureInfo.InvariantCulture) * unitToM,
+                    Convert.ToDouble(p[1], CultureInfo.InvariantCulture) * unitToM,
+                    Convert.ToDouble(p[2], CultureInfo.InvariantCulture) * unitToM);
+            }
+
+            double vol6 = 0.0;
+            foreach (var rawF in faces)
+            {
+                if (!(rawF is IList<object> f) || f.Count < 3)
+                    continue;
+                int i0 = Convert.ToInt32(f[0], CultureInfo.InvariantCulture);
+                for (int k = 1; k + 1 < f.Count; k++)
+                {
+                    int i1 = Convert.ToInt32(f[k], CultureInfo.InvariantCulture);
+                    int i2 = Convert.ToInt32(f[k + 1], CultureInfo.InvariantCulture);
+                    if (i0 < 0 || i1 < 0 || i2 < 0 || i0 >= pts.Length || i1 >= pts.Length || i2 >= pts.Length)
+                        continue;
+                    var a = pts[i0];
+                    var b = pts[i1];
+                    var c = pts[i2];
+                    vol6 += a.X * (b.Y * c.Z - b.Z * c.Y)
+                          + a.Y * (b.Z * c.X - b.X * c.Z)
+                          + a.Z * (b.X * c.Y - b.Y * c.X);
+                }
+            }
+            return Math.Abs(vol6) / 6.0;
+        }
+
+        /// <summary>
+        /// Pure-managed post-build family audit verifying solid count, volume, and materials against IR.
+        /// Empty families (0 solids when geometry was expected, with no nested families/connectors) are flagged as build errors.
+        /// </summary>
+        internal static (bool IsEmptyError, List<string> Warnings) EvaluateCompiledFamilyAudit(
+            string familyKey,
+            int expectedSolidForms,
+            int actualSolidCount,
+            double? expectedVolumeM3,
+            double actualVolumeM3,
+            int expectedMaterializedForms,
+            int actualMaterializedSolids,
+            int compiledNested,
+            int compiledConnectors)
+        {
+            var warnings = new List<string>();
+            bool isEmptyError = (expectedSolidForms > 0 && actualSolidCount == 0 && compiledNested == 0)
+                || (actualSolidCount == 0 && compiledNested == 0 && compiledConnectors == 0);
+
+            if (isEmptyError)
+                return (true, warnings);
+
+            if (expectedSolidForms > 0 && actualSolidCount < expectedSolidForms)
+            {
+                warnings.Add($"Family '{familyKey}' compiled {actualSolidCount}/{expectedSolidForms} expected solid form(s).");
+            }
+
+            if (expectedVolumeM3.HasValue && expectedVolumeM3.Value > 1e-4)
+            {
+                double diff = Math.Abs(actualVolumeM3 - expectedVolumeM3.Value);
+                double rel = diff / expectedVolumeM3.Value;
+                if (rel > 0.15 && diff > 1e-4)
+                {
+                    warnings.Add($"Family '{familyKey}' volume mismatch: actual={actualVolumeM3:F4} m3 vs expected={expectedVolumeM3.Value:F4} m3 ({rel * 100.0:F1}% diff).");
+                }
+            }
+
+            if (expectedMaterializedForms > 0 && actualMaterializedSolids < expectedMaterializedForms)
+            {
+                warnings.Add($"Family '{familyKey}' material assignment mismatch: {actualMaterializedSolids}/{expectedMaterializedForms} solid(s) have a material assigned.");
+            }
+
+            return (false, warnings);
+        }
+
+        /// <summary>
+        /// Initial <c>NewExtrusion</c> end offset. Revit rejects a zero end, so a form whose top lies on the
+        /// sketch plane (e.g. z = -20..0) starts with its own depth; Start/EndOffset are then set to the exact values.
+        /// </summary>
+        internal static double ComputeInitialExtrusionEndFt(double startFt, double endFt, double shortTolFt)
+        {
+            return Math.Abs(endFt) > shortTolFt ? endFt : (endFt - startFt);
+        }
+
+        internal static (int SolidCount, double VolumeM3, int MaterializedCount) MeasureFamilySolidsAndMaterials(
+            Document famDoc,
+            FamilyManager famMgr,
+            HashSet<long> templateExtrusionIds)
+        {
+            const double CuFtToM3 = 0.028316846592;
+            int count = 0;
+            double volFt3 = 0.0;
+            int matCount = 0;
+            var opts = new Options { ComputeReferences = false, IncludeNonVisibleObjects = false };
+
+            void InspectElement(Element e)
+            {
+                count++;
+                try
+                {
+                    var ge = e.get_Geometry(opts);
+                    if (ge != null)
+                    {
+                        foreach (GeometryObject go in ge)
+                            if (go is Solid s && s.Volume > 1e-9)
+                                volFt3 += s.Volume;
+                    }
+                }
+                catch { }
+
+                var mp = e.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
+                if (mp != null)
+                {
+                    var assoc = famMgr?.GetAssociatedFamilyParameter(mp);
+                    var mId = mp.AsElementId();
+                    if (assoc != null || (mId != null && mId != ElementId.InvalidElementId))
+                        matCount++;
+                }
+            }
+
+            // GenericForm covers Extrusion, Blend, Sweep, SweptBlend and Revolution (ARC-123: blends were not counted).
+            foreach (GenericForm gf in new FilteredElementCollector(famDoc).OfClass(typeof(GenericForm)).Cast<GenericForm>())
+            {
+                if (!gf.IsSolid) continue;
+                if (templateExtrusionIds != null && templateExtrusionIds.Contains(gf.Id.Value)) continue;
+                InspectElement(gf);
+            }
+            foreach (FreeFormElement ffe in new FilteredElementCollector(famDoc).OfClass(typeof(FreeFormElement)).Cast<FreeFormElement>())
+            {
+                InspectElement(ffe);
+            }
+
+            return (count, volFt3 * CuFtToM3, matCount);
+        }
+
         private static string ReadExprString(Dictionary<string, object> dict, string key)
         {
             if (dict == null || !dict.TryGetValue(key, out var val) || val == null)
@@ -1934,7 +3598,7 @@ namespace Bimmux.RevitDaemon
             catch { return false; }
         }
 
-        private static void ComputeExpectedFormSpanMm(
+        internal static void ComputeExpectedFormSpanMm(
             List<Dictionary<string, object>> formDefs,
             Dictionary<string, double> varsMm,
             out double? spanX,
@@ -1950,27 +3614,110 @@ namespace Bimmux.RevitDaemon
             foreach (var fd in formDefs)
             {
                 if (JsonCodec.GetBool(fd, "is_void", false)) continue;
-                if (!string.Equals(JsonCodec.GetString(fd, "kind", "box_extrusion"), "box_extrusion", StringComparison.OrdinalIgnoreCase))
-                    continue;
-                try
+                string kind = (JsonCodec.GetString(fd, "kind", "box_extrusion") ?? "box_extrusion").Trim().ToLowerInvariant();
+                if (kind == "box_extrusion")
                 {
-                    double x0 = ParametricFormulaEngine.Evaluate(ParametricFormulaEngine.Parse(ReadExprString(fd, "x0"), known), varsMm);
-                    double x1 = ParametricFormulaEngine.Evaluate(ParametricFormulaEngine.Parse(ReadExprString(fd, "x1"), known), varsMm);
-                    double z0 = ParametricFormulaEngine.Evaluate(ParametricFormulaEngine.Parse(ReadExprString(fd, "z0"), known), varsMm);
-                    double z1 = ParametricFormulaEngine.Evaluate(ParametricFormulaEngine.Parse(ReadExprString(fd, "z1"), known), varsMm);
-                    minX = Math.Min(minX, Math.Min(x0, x1));
-                    maxX = Math.Max(maxX, Math.Max(x0, x1));
-                    minZ = Math.Min(minZ, Math.Min(z0, z1));
-                    maxZ = Math.Max(maxZ, Math.Max(z0, z1));
+                    try
+                    {
+                        double x0 = ParametricFormulaEngine.Evaluate(ParametricFormulaEngine.Parse(ReadExprString(fd, "x0"), known), varsMm);
+                        double x1 = ParametricFormulaEngine.Evaluate(ParametricFormulaEngine.Parse(ReadExprString(fd, "x1"), known), varsMm);
+                        double z0 = ParametricFormulaEngine.Evaluate(ParametricFormulaEngine.Parse(ReadExprString(fd, "z0"), known), varsMm);
+                        double z1 = ParametricFormulaEngine.Evaluate(ParametricFormulaEngine.Parse(ReadExprString(fd, "z1"), known), varsMm);
+                        minX = Math.Min(minX, Math.Min(x0, x1));
+                        maxX = Math.Max(maxX, Math.Max(x0, x1));
+                        minZ = Math.Min(minZ, Math.Min(z0, z1));
+                        maxZ = Math.Max(maxZ, Math.Max(z0, z1));
+                        count++;
+                    }
+                    catch { }
+                }
+                else if (kind == "polygon_extrusion" &&
+                         ParametricFormulaEngine.TryEvaluatePolygonExtrusion(fd, varsMm, out var ep))
+                {
+                    minX = Math.Min(minX, ep.MinXMm);
+                    maxX = Math.Max(maxX, ep.MaxXMm);
+                    minZ = Math.Min(minZ, ep.MinZMm);
+                    maxZ = Math.Max(maxZ, ep.MaxZMm);
                     count++;
                 }
-                catch { }
+                else if (kind == "blend" &&
+                         ParametricFormulaEngine.TryEvaluateBlend(fd, varsMm, out var eb, out _))
+                {
+                    minX = Math.Min(minX, eb.MinXMm);
+                    maxX = Math.Max(maxX, eb.MaxXMm);
+                    minZ = Math.Min(minZ, eb.MinZMm);
+                    maxZ = Math.Max(maxZ, eb.MaxZMm);
+                    count++;
+                }
             }
             if (count > 0)
             {
                 spanX = Math.Round(maxX - minX, 2);
                 spanZ = Math.Round(maxZ - minZ, 2);
             }
+        }
+
+        private static CurveArray BuildRevitBlendCurveArray(
+            List<ParametricFormulaEngine.EvaluatedSketchCurve2D> curves,
+            string plane,
+            double wMm,
+            double sillMm,
+            double shortTol)
+        {
+            XYZ MapPt(double uMm, double vMm)
+            {
+                double vAdj = plane == "xy" ? vMm : (vMm + sillMm);
+                double wAdj = plane == "xy" ? (wMm + sillMm) : wMm;
+                var (x, y, z) = ParametricFormulaEngine.MapPlaneUvw(plane, uMm, vAdj, wAdj);
+                return new XYZ(x * Tier2MmToFt, y * Tier2MmToFt, z * Tier2MmToFt);
+            }
+
+            XYZ basisU = plane == "yz" ? XYZ.BasisY : XYZ.BasisX;
+            XYZ basisV = plane == "xy" ? XYZ.BasisY : XYZ.BasisZ;
+
+            var ca = new CurveArray();
+            foreach (var c in curves)
+            {
+                if (c.Kind == "line")
+                {
+                    XYZ p0 = MapPt(c.StartU, c.StartV);
+                    XYZ p1 = MapPt(c.EndU, c.EndV);
+                    if (p0.DistanceTo(p1) <= shortTol)
+                        throw new InvalidOperationException($"Degenerate blend line segment shorter than ShortCurveTolerance ({p0.DistanceTo(p1) * Tier2FtToMm:F3} mm).");
+                    ca.Append(Line.CreateBound(p0, p1));
+                }
+                else if (c.Kind == "arc")
+                {
+                    XYZ p0 = MapPt(c.StartU, c.StartV);
+                    XYZ p1 = MapPt(c.EndU, c.EndV);
+                    XYZ pm = MapPt(c.MidU, c.MidV);
+                    if (p0.DistanceTo(p1) <= shortTol || p0.DistanceTo(pm) <= shortTol || p1.DistanceTo(pm) <= shortTol)
+                        throw new InvalidOperationException("Degenerate blend arc segment shorter than ShortCurveTolerance.");
+                    ca.Append(Arc.Create(p0, p1, pm));
+                }
+                else if (c.Kind == "elliptical_arc")
+                {
+                    XYZ center = MapPt(c.CenterU, c.CenterV);
+                    double rxFt = c.RxMm * Tier2MmToFt;
+                    double ryFt = c.RyMm * Tier2MmToFt;
+                    if (rxFt <= shortTol || ryFt <= shortTol)
+                        throw new InvalidOperationException("Degenerate blend elliptical_arc radius.");
+                    double rotRad = c.RotationDeg * Math.PI / 180.0;
+                    double cr = Math.Cos(rotRad);
+                    double sr = Math.Sin(rotRad);
+                    XYZ xAxis = (basisU * cr + basisV * sr).Normalize();
+                    XYZ yAxis = (basisU * (-sr) + basisV * cr).Normalize();
+                    double a0 = c.StartDeg * Math.PI / 180.0;
+                    double a1 = c.EndDeg * Math.PI / 180.0;
+                    Curve ell = a1 > a0
+                        ? Ellipse.CreateCurve(center, rxFt, ryFt, xAxis, yAxis, a0, a1)
+                        : Ellipse.CreateCurve(center, rxFt, ryFt, xAxis, yAxis, a1, a0).CreateReversed();
+                    ca.Append(ell);
+                }
+            }
+            if (ca.Size < 2)
+                throw new InvalidOperationException("Revit NewBlend requires at least 2 curve segments per contour.");
+            return ca;
         }
 
         private static CurveArrArray MakeRectCurveArrArray(double x0, double y0, double x1, double y1, double z)

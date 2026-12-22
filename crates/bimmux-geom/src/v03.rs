@@ -6,9 +6,11 @@
 //! and 3D MEP `connectors[]`).
 
 use crate::primitives::{
-    axis_box, parse_curve_endpoints, parse_inline_mesh, parse_pt3, resolve_wall_thickness_mm,
-    RawMesh,
+    arc_wall_subsegment_prism, axis_box, build_blend_prism_mesh, extruded_polygon_prism_with_holes,
+    fit_arc_2d, parse_arc_mid, parse_curve_endpoints, parse_inline_mesh, parse_pt3,
+    resolve_constrained_height_mm, ArcParams2d, RawMesh, SketchCurve2dEval,
 };
+use bimmux_ir::defaults::geometry_defaults;
 pub use bimmux_ir::expr::{eval_formula_val, eval_visible_cond};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -24,6 +26,8 @@ pub struct HostWallInfo {
     pub len_mm: f64,
     pub thickness_mm: f64,
     pub height_mm: f64,
+    pub level_z: f64,
+    pub arc: Option<ArcParams2d>,
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +47,15 @@ struct InstanceFrame {
 }
 
 impl InstanceFrame {
+    fn identity() -> Self {
+        Self {
+            origin: [0.0, 0.0, 0.0],
+            ax: [1.0, 0.0, 0.0],
+            ay: [0.0, 1.0, 0.0],
+            az: [0.0, 0.0, 1.0],
+        }
+    }
+
     fn from_pos_rot(origin: [f64; 3], rot_deg: f64, mirrored: bool) -> Self {
         let (sr, cr) = rot_deg.to_radians().sin_cos();
         let sx = if mirrored { -1.0 } else { 1.0 };
@@ -102,11 +115,13 @@ pub struct IrV03Context<'a> {
     pub schema_version: String,
     pub materials: HashMap<String, ([u8; 3], f32)>,
     pub system_types: HashMap<(String, String), (f64, Option<String>)>,
+    pub system_types_mm: HashMap<(String, String), f64>,
     pub system_type_layers: HashMap<(String, String), Vec<Value>>,
     pub family_defs: HashMap<String, &'a Value>,
     pub family_defs_list: Vec<&'a Value>,
     pub host_walls: HashMap<String, HostWallInfo>,
     pub wall_openings: HashMap<String, Vec<WallOpeningBox>>,
+    pub level_z: HashMap<String, f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -303,7 +318,7 @@ impl<'a> IrV03Context<'a> {
                 let thick = st
                     .get("thickness_mm")
                     .and_then(Value::as_f64)
-                    .filter(|&v| v > 1.0)
+                    .filter(|&v| v > 0.0)
                     .unwrap_or(layer_sum);
                 let ext_mat = layers
                     .and_then(|arr| arr.first())
@@ -313,11 +328,16 @@ impl<'a> IrV03Context<'a> {
                 if !layers_norm.is_empty() {
                     system_type_layers.insert((kind.clone(), name.clone()), layers_norm);
                 }
-                if thick > 1.0 {
+                if thick > 0.0 {
                     system_types.insert((kind, name), (thick, ext_mat));
                 }
             }
         }
+
+        let system_types_mm: HashMap<(String, String), f64> = system_types
+            .iter()
+            .map(|(k, (t, _))| (k.clone(), *t))
+            .collect();
 
         let mut family_defs: HashMap<String, &'a Value> = HashMap::new();
         let mut family_defs_list: Vec<&'a Value> = Vec::new();
@@ -357,7 +377,9 @@ impl<'a> IrV03Context<'a> {
             let level = el.get("level").and_then(Value::as_str).unwrap_or("");
             let lvl_z = level_z.get(&level.to_lowercase()).copied().unwrap_or(0.0);
             let base_off = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
-            if !level.is_empty() && level_z.contains_key(&level.to_lowercase()) {
+            let has_level = !level.is_empty() && level_z.contains_key(&level.to_lowercase());
+            let wall_level_z = if has_level { lvl_z } else { p0[2] };
+            if has_level {
                 let target_z = lvl_z + base_off;
                 if (p0[2].abs() < 1e-3 && p1[2].abs() < 1e-3)
                     || ((p0[2] - target_z).abs() < 1.0 && (p1[2] - target_z).abs() < 1.0)
@@ -376,33 +398,25 @@ impl<'a> IrV03Context<'a> {
             if len_mm < 5.0 {
                 continue;
             }
-            let tname = el
-                .get("type_name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_lowercase();
-            let thick = system_types
-                .get(&("wall".to_string(), tname))
-                .map(|(t, _)| *t)
-                .unwrap_or_else(|| resolve_wall_thickness_mm(el, scale, None));
-            let h = el
-                .get("height")
-                .and_then(Value::as_f64)
-                .map(|v| v * scale)
-                .or_else(|| {
-                    let top_lvl = el.get("top_level").and_then(Value::as_str)?;
-                    let tz = level_z.get(&top_lvl.to_lowercase()).copied()?;
-                    let top_off =
-                        el.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
-                    let dh = (tz + top_off) - p0[2];
-                    if dh > 10.0 {
-                        Some(dh)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(3000.0);
+            let thick = crate::primitives::resolve_wall_thickness_with_source(
+                el,
+                scale,
+                Some(&system_types_mm),
+                None,
+            )
+            .mm;
+            let h = resolve_constrained_height_mm(
+                el,
+                p0[2],
+                level_z,
+                scale,
+                geometry_defaults().wall_default_height_mm,
+            );
+            let arc_params = el
+                .get("curve")
+                .and_then(|c| parse_arc_mid(c, scale))
+                .and_then(|pm| fit_arc_2d([p0[0], p0[1]], [pm[0], pm[1]], [p1[0], p1[1]]));
+            let wall_len_mm = arc_params.map(|a| a.arc_length()).unwrap_or(len_mm);
             let dir_xy = [dx / len_mm, dy / len_mm];
             let left_normal_xy = [-dir_xy[1], dir_xy[0]];
             host_walls.insert(
@@ -411,9 +425,11 @@ impl<'a> IrV03Context<'a> {
                     p0,
                     dir_xy,
                     left_normal_xy,
-                    len_mm,
+                    len_mm: wall_len_mm,
                     thickness_mm: thick,
                     height_mm: h,
+                    level_z: wall_level_z,
+                    arc: arc_params,
                 },
             );
         }
@@ -464,16 +480,25 @@ impl<'a> IrV03Context<'a> {
             let height = find_var_ci(&num_vars, "Height")
                 .or_else(|| el.get("height_mm").and_then(Value::as_f64))
                 .unwrap_or(2100.0);
-            let sill = el
+            let el_level_z = el
+                .get("level")
+                .and_then(Value::as_str)
+                .and_then(|l| level_z.get(&l.to_lowercase()).copied())
+                .unwrap_or(wall.level_z);
+            let sill_from_base = el
                 .get("sill_height")
                 .and_then(Value::as_f64)
-                .map(|v| v * scale)
-                .unwrap_or_else(|| (loc[2] - wall.p0[2]).max(0.0));
-            let u = (loc[0] - wall.p0[0]) * wall.dir_xy[0] + (loc[1] - wall.p0[1]) * wall.dir_xy[1];
+                .map(|v| el_level_z + v * scale - wall.p0[2])
+                .unwrap_or_else(|| loc[2] - wall.p0[2]);
+            let u = if let Some(arc) = wall.arc {
+                arc.parameter_for_point([loc[0], loc[1]]) * wall.len_mm
+            } else {
+                (loc[0] - wall.p0[0]) * wall.dir_xy[0] + (loc[1] - wall.p0[1]) * wall.dir_xy[1]
+            };
             let u_min = (u - width * 0.5).max(0.0);
             let u_max = (u + width * 0.5).min(wall.len_mm);
-            let z_min = sill.max(0.0);
-            let z_max = (sill + height).min(wall.height_mm);
+            let z_min = sill_from_base.max(0.0);
+            let z_max = (sill_from_base + height).min(wall.height_mm);
             if u_max - u_min > 50.0 && z_max - z_min > 50.0 {
                 wall_openings.entry(host_key).or_default().push(WallOpeningBox {
                     u_min,
@@ -488,11 +513,13 @@ impl<'a> IrV03Context<'a> {
             schema_version,
             materials,
             system_types,
+            system_types_mm,
             system_type_layers,
             family_defs,
             family_defs_list,
             host_walls,
             wall_openings,
+            level_z: level_z.clone(),
         }
     }
 
@@ -776,6 +803,23 @@ pub fn build_wall_with_openings_meshes(
         }
         boxes = next;
     }
+    if let Some(arc) = wall.arc {
+        let total_len = wall.len_mm.max(1e-6);
+        return boxes
+            .into_iter()
+            .filter_map(|b| {
+                arc_wall_subsegment_prism(
+                    &arc,
+                    wall.p0[2],
+                    b[0] / total_len,
+                    b[1] / total_len,
+                    wall.thickness_mm,
+                    b[4],
+                    b[5],
+                )
+            })
+            .collect();
+    }
     let frame = InstanceFrame {
         origin: wall.p0,
         ax: [wall.dir_xy[0], wall.dir_xy[1], 0.0],
@@ -919,6 +963,181 @@ fn build_adaptive_quad_slab(pts: &[[f64; 3]], thickness_mm: f64) -> Option<RawMe
     Some((verts, tris))
 }
 
+fn eval_profile_loop_2d(arr: &[Value], vars: &HashMap<String, f64>) -> Option<Vec<[f64; 2]>> {
+    let mut pts = Vec::with_capacity(arr.len());
+    for pt in arr {
+        let pair = pt.as_array()?;
+        if pair.len() < 2 {
+            return None;
+        }
+        let u = eval_formula_val(pair.first(), vars)?;
+        let v = eval_formula_val(pair.get(1), vars)?;
+        if !u.is_finite() || !v.is_finite() {
+            return None;
+        }
+        pts.push([u, v]);
+    }
+    if pts.len() >= 3 {
+        Some(pts)
+    } else {
+        None
+    }
+}
+
+fn build_polygon_extrusion_form_mesh(form: &Value, vars: &HashMap<String, f64>) -> Option<RawMesh> {
+    let outer = eval_profile_loop_2d(form.get("profile")?.as_array()?, vars)?;
+    let from_v = eval_formula_val(form.get("from"), vars)?;
+    let to_v = eval_formula_val(form.get("to"), vars)?;
+    if !from_v.is_finite() || !to_v.is_finite() || (to_v - from_v).abs() < 0.1 {
+        return None;
+    }
+    let mut holes: Vec<Vec<[f64; 2]>> = Vec::new();
+    if let Some(holes_arr) = form.get("holes").and_then(Value::as_array) {
+        for h in holes_arr {
+            if let Some(h_arr) = h.as_array() {
+                if let Some(h_pts) = eval_profile_loop_2d(h_arr, vars) {
+                    holes.push(h_pts);
+                }
+            }
+        }
+    }
+    let (verts, idx) = extruded_polygon_prism_with_holes(&outer, &holes, from_v, to_v)?;
+    let plane = form
+        .get("plane")
+        .and_then(Value::as_str)
+        .unwrap_or("xy")
+        .trim()
+        .to_ascii_lowercase();
+    let mapped_verts: Vec<[f64; 3]> = match plane.as_str() {
+        "xz" => verts.into_iter().map(|[u, v, w]| [u, -w, v]).collect(),
+        "yz" => verts.into_iter().map(|[u, v, w]| [w, u, v]).collect(),
+        _ => verts,
+    };
+    Some((mapped_verts, idx))
+}
+
+fn eval_pt2_expr(val: Option<&Value>, vars: &HashMap<String, f64>) -> Option<[f64; 2]> {
+    let pair = val?.as_array()?;
+    if pair.len() < 2 {
+        return None;
+    }
+    let u = eval_formula_val(pair.first(), vars)?;
+    let v = eval_formula_val(pair.get(1), vars)?;
+    if u.is_finite() && v.is_finite() {
+        Some([u, v])
+    } else {
+        None
+    }
+}
+
+fn eval_sketch_curves_2d(arr: &[Value], vars: &HashMap<String, f64>) -> Option<Vec<SketchCurve2dEval>> {
+    let mut out = Vec::with_capacity(arr.len());
+    for seg in arr {
+        let stype = seg
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match stype.as_str() {
+            "line" => {
+                let start = eval_pt2_expr(seg.get("start"), vars)?;
+                let end = eval_pt2_expr(seg.get("end"), vars)?;
+                out.push(SketchCurve2dEval::Line { start, end });
+            }
+            "arc" => {
+                let start = eval_pt2_expr(seg.get("start"), vars)?;
+                let end = eval_pt2_expr(seg.get("end"), vars)?;
+                let turn_deg = if let Some(t) = eval_formula_val(seg.get("turn_deg"), vars) {
+                    t
+                } else {
+                    let mid = eval_pt2_expr(seg.get("mid"), vars)?;
+                    fit_arc_2d(start, mid, end)?.sweep.to_degrees()
+                };
+                if !turn_deg.is_finite() || turn_deg.abs() < 1e-4 {
+                    out.push(SketchCurve2dEval::Line { start, end });
+                } else {
+                    out.push(SketchCurve2dEval::Arc {
+                        start,
+                        end,
+                        turn_deg,
+                    });
+                }
+            }
+            "circle" => {
+                let center = eval_pt2_expr(seg.get("center").or_else(|| seg.get("centre")), vars)?;
+                let radius = eval_formula_val(seg.get("radius"), vars)?;
+                if !radius.is_finite() || radius <= 0.1 {
+                    return None;
+                }
+                out.push(SketchCurve2dEval::Circle { center, radius });
+            }
+            "elliptical_arc" => {
+                let center = eval_pt2_expr(seg.get("center").or_else(|| seg.get("centre")), vars)?;
+                let rx = eval_formula_val(seg.get("rx"), vars)?;
+                let ry = eval_formula_val(seg.get("ry"), vars)?;
+                if !rx.is_finite() || !ry.is_finite() || rx <= 0.1 || ry <= 0.1 {
+                    return None;
+                }
+                let rotation_deg = eval_formula_val(seg.get("rotation_deg"), vars).unwrap_or(0.0);
+                let start_deg = eval_formula_val(seg.get("start_deg"), vars).unwrap_or(0.0);
+                let end_deg = eval_formula_val(seg.get("end_deg"), vars).unwrap_or(360.0);
+                if (end_deg - start_deg).abs() < 1e-4 {
+                    return None;
+                }
+                out.push(SketchCurve2dEval::EllipticalArc {
+                    center,
+                    rx,
+                    ry,
+                    rotation_deg,
+                    start_deg,
+                    end_deg,
+                });
+            }
+            _ => return None,
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn poly_loop_to_lines(pts: &[[f64; 2]]) -> Vec<SketchCurve2dEval> {
+    (0..pts.len())
+        .map(|i| SketchCurve2dEval::Line {
+            start: pts[i],
+            end: pts[(i + 1) % pts.len()],
+        })
+        .collect()
+}
+
+fn build_blend_form_mesh(form: &Value, vars: &HashMap<String, f64>) -> Option<RawMesh> {
+    let from_v = eval_formula_val(form.get("from"), vars)?;
+    let to_v = eval_formula_val(form.get("to"), vars)?;
+    if !from_v.is_finite() || !to_v.is_finite() || (to_v - from_v).abs() < 0.1 {
+        return None;
+    }
+    let bottom_curves = if let Some(arr) = form.get("bottom_curves").and_then(Value::as_array) {
+        eval_sketch_curves_2d(arr, vars)?
+    } else {
+        let arr = form.get("bottom_profile").and_then(Value::as_array)?;
+        poly_loop_to_lines(&eval_profile_loop_2d(arr, vars)?)
+    };
+    let top_curves = if let Some(arr) = form.get("top_curves").and_then(Value::as_array) {
+        eval_sketch_curves_2d(arr, vars)?
+    } else {
+        let arr = form.get("top_profile").and_then(Value::as_array)?;
+        poly_loop_to_lines(&eval_profile_loop_2d(arr, vars)?)
+    };
+    let plane = form
+        .get("plane")
+        .and_then(Value::as_str)
+        .unwrap_or("xy");
+    build_blend_prism_mesh(&bottom_curves, &top_curves, plane, from_v, to_v)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_fdef_parts_recursive(
     fdef: &Value,
@@ -1028,6 +1247,28 @@ fn build_fdef_parts_recursive(
                         let raw = axis_box([b[0], b[2], b[4]], [b[1], b[3], b[5]]);
                         out_parts.push((world_frame.transform_mesh(raw), ROLE_SOLID, rgba));
                     }
+                    continue;
+                }
+            }
+
+            if f
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.eq_ignore_ascii_case("polygon_extrusion"))
+            {
+                if let Some(raw) = build_polygon_extrusion_form_mesh(f, num_vars) {
+                    out_parts.push((world_frame.transform_mesh(raw), ROLE_SOLID, rgba));
+                    continue;
+                }
+            }
+
+            if f
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.eq_ignore_ascii_case("blend"))
+            {
+                if let Some(raw) = build_blend_form_mesh(f, num_vars) {
+                    out_parts.push((world_frame.transform_mesh(raw), ROLE_SOLID, rgba));
                     continue;
                 }
             }
@@ -1358,75 +1599,7 @@ pub fn compile_family_instance_v03_details(
     }
 
     // Compute exact world-space frame (face-hosted vs wall-opening vs level-hosted)
-    let world_frame = if let (Some(wall), Some(hf)) = (host_wall, el.get("host_face")) {
-        let face_str = hf
-            .get("face")
-            .and_then(Value::as_str)
-            .unwrap_or("exterior")
-            .to_lowercase();
-        let is_ext = face_str != "interior";
-        let out_n = if is_ext {
-            wall.left_normal_xy
-        } else {
-            [-wall.left_normal_xy[0], -wall.left_normal_xy[1]]
-        };
-        let half_t = wall.thickness_mm * 0.5;
-        let origin = if let Some(uv) = hf.get("uv").and_then(Value::as_array) {
-            let u = uv.first().and_then(Value::as_f64).unwrap_or(0.0) * scale;
-            let v = uv.get(1).and_then(Value::as_f64).unwrap_or(0.0) * scale;
-            [
-                wall.p0[0] + wall.dir_xy[0] * u + out_n[0] * half_t,
-                wall.p0[1] + wall.dir_xy[1] * u + out_n[1] * half_t,
-                wall.p0[2] + v,
-            ]
-        } else if let Some(loc) = el.get("location").and_then(|p| parse_pt3(p, scale)) {
-            [
-                loc[0] + out_n[0] * half_t,
-                loc[1] + out_n[1] * half_t,
-                if loc[2].abs() < 1e-3 { lvl_z } else { loc[2] },
-            ]
-        } else {
-            wall.p0
-        };
-        let ax = if is_ext {
-            [-wall.dir_xy[0], -wall.dir_xy[1], 0.0]
-        } else {
-            [wall.dir_xy[0], wall.dir_xy[1], 0.0]
-        };
-        InstanceFrame {
-            origin,
-            ax,
-            ay: [0.0, 0.0, 1.0],
-            az: [out_n[0], out_n[1], 0.0],
-        }
-    } else if let Some(wall) = host_wall {
-        let loc = el.get("location").and_then(|p| parse_pt3(p, scale))?;
-        let sill = el
-            .get("sill_height")
-            .and_then(Value::as_f64)
-            .map(|v| v * scale)
-            .unwrap_or_else(|| (loc[2] - wall.p0[2]).max(0.0));
-        let origin = [loc[0], loc[1], wall.p0[2] + sill];
-        let sx = if mirrored { -1.0 } else { 1.0 };
-        InstanceFrame {
-            origin,
-            ax: [wall.dir_xy[0] * sx, wall.dir_xy[1] * sx, 0.0],
-            ay: [wall.left_normal_xy[0], wall.left_normal_xy[1], 0.0],
-            az: [0.0, 0.0, 1.0],
-        }
-    } else {
-        let loc = el.get("location").and_then(|p| parse_pt3(p, scale))?;
-        let z0 = if loc[2].abs() < 1e-3 && lvl_z.abs() > 1e-3 {
-            lvl_z
-        } else {
-            loc[2]
-        };
-        let rot = el
-            .get("rotation_deg")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        InstanceFrame::from_pos_rot([loc[0], loc[1], z0], rot, mirrored)
-    };
+    let world_frame = compute_family_world_frame(el, ctx, host_wall, scale, lvl_z, mirrored)?;
 
     let type_hint = el
         .get("type_ref")
@@ -1549,6 +1722,251 @@ pub fn build_family_instance_v03_parts(
     compile_family_instance_v03_details(el, ctx, scale, lvl_z, fallback_rgba)
         .map(|d| d.parts)
         .unwrap_or_default()
+}
+
+fn compute_family_world_frame(
+    el: &Value,
+    ctx: &IrV03Context,
+    host_wall: Option<&HostWallInfo>,
+    scale: f64,
+    lvl_z: f64,
+    mirrored: bool,
+) -> Option<InstanceFrame> {
+    if let (Some(wall), Some(hf)) = (host_wall, el.get("host_face")) {
+        let face_str = hf
+            .get("face")
+            .and_then(Value::as_str)
+            .unwrap_or("exterior")
+            .to_lowercase();
+        let is_ext = face_str != "interior";
+        let out_n = if is_ext {
+            wall.left_normal_xy
+        } else {
+            [-wall.left_normal_xy[0], -wall.left_normal_xy[1]]
+        };
+        let half_t = wall.thickness_mm * 0.5;
+        let origin = if let Some(uv) = hf.get("uv").and_then(Value::as_array) {
+            let u = uv.first().and_then(Value::as_f64).unwrap_or(0.0) * scale;
+            let v = uv.get(1).and_then(Value::as_f64).unwrap_or(0.0) * scale;
+            [
+                wall.p0[0] + wall.dir_xy[0] * u + out_n[0] * half_t,
+                wall.p0[1] + wall.dir_xy[1] * u + out_n[1] * half_t,
+                wall.p0[2] + v,
+            ]
+        } else if let Some(loc) = el.get("location").and_then(|p| parse_pt3(p, scale)) {
+            [
+                loc[0] + out_n[0] * half_t,
+                loc[1] + out_n[1] * half_t,
+                if loc[2].abs() < 1e-3 { lvl_z } else { loc[2] },
+            ]
+        } else {
+            wall.p0
+        };
+        let ax = if is_ext {
+            [-wall.dir_xy[0], -wall.dir_xy[1], 0.0]
+        } else {
+            [wall.dir_xy[0], wall.dir_xy[1], 0.0]
+        };
+        Some(InstanceFrame {
+            origin,
+            ax,
+            ay: [0.0, 0.0, 1.0],
+            az: [out_n[0], out_n[1], 0.0],
+        })
+    } else if let Some(wall) = host_wall {
+        let loc = el.get("location").and_then(|p| parse_pt3(p, scale))?;
+        let el_level_z = el
+            .get("level")
+            .and_then(Value::as_str)
+            .and_then(|l| ctx.level_z.get(&l.to_lowercase()).copied())
+            .unwrap_or(wall.level_z);
+        let sill_from_base = el
+            .get("sill_height")
+            .and_then(Value::as_f64)
+            .map(|v| el_level_z + v * scale - wall.p0[2])
+            .unwrap_or_else(|| (loc[2] - wall.p0[2]).max(0.0));
+        let origin = [loc[0], loc[1], wall.p0[2] + sill_from_base];
+        let sx = if mirrored { -1.0 } else { 1.0 };
+        let (dir_xy, left_n) = if let Some(arc) = wall.arc {
+            let t = arc.parameter_for_point([loc[0], loc[1]]);
+            let tang = arc.tangent_at_t(t);
+            (tang, [-tang[1], tang[0]])
+        } else {
+            (wall.dir_xy, wall.left_normal_xy)
+        };
+        Some(InstanceFrame {
+            origin,
+            ax: [dir_xy[0] * sx, dir_xy[1] * sx, 0.0],
+            ay: [left_n[0], left_n[1], 0.0],
+            az: [0.0, 0.0, 1.0],
+        })
+    } else {
+        let loc = el.get("location").and_then(|p| parse_pt3(p, scale))?;
+        let z0 = if loc[2].abs() < 1e-3 && lvl_z.abs() > 1e-3 {
+            lvl_z
+        } else {
+            loc[2]
+        };
+        let rot = el
+            .get("rotation_deg")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        Some(InstanceFrame::from_pos_rot([loc[0], loc[1], z0], rot, mirrored))
+    }
+}
+
+/// Cache of local-space merged solid meshes keyed by `(family_key, type_hint, host_wall_thick_0_1mm)`.
+pub type FamilyLocalMeshCache = HashMap<(String, String, Option<i64>), Option<RawMesh>>;
+
+fn merge_solid_parts(parts: Vec<(RawMesh, u32, [f32; 4])>) -> Option<RawMesh> {
+    let mut total_v = 0usize;
+    let mut total_t = 0usize;
+    for ((vs, ts), role, _) in &parts {
+        if *role == ROLE_SOLID {
+            total_v += vs.len();
+            total_t += ts.len();
+        }
+    }
+    if total_v < 3 || total_t == 0 {
+        return None;
+    }
+    let mut verts = Vec::with_capacity(total_v);
+    let mut tris = Vec::with_capacity(total_t);
+    for ((vs, ts), role, _) in parts {
+        if role != ROLE_SOLID || vs.len() < 3 || ts.is_empty() {
+            continue;
+        }
+        let base = verts.len() as u32;
+        verts.extend(vs);
+        for [a, b, c] in ts {
+            tris.push([base + a, base + b, base + c]);
+        }
+    }
+    if verts.len() >= 3 && !tris.is_empty() {
+        Some((verts, tris))
+    } else {
+        None
+    }
+}
+
+fn instance_overrides_family_param(el: &Value, fdef: &Value) -> bool {
+    let Some(el_params) = el.get("parameters").and_then(Value::as_object) else {
+        return false;
+    };
+    if el_params.is_empty() {
+        return false;
+    }
+    let Some(f_params) = fdef.get("parameters").and_then(Value::as_array) else {
+        return false;
+    };
+    for fp in f_params {
+        if let Some(name) = fp.get("name").and_then(Value::as_str) {
+            if el_params.keys().any(|k| k.eq_ignore_ascii_case(name)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Fast solid-only world-space `RawMesh` compiler for `family_instance` / `door` / `window`,
+/// suitable for 3D clash detection on thousands of elements (omits cosmetic connectors & 2D symbols,
+/// and reuses cached local meshes per `(family, type, wall_thickness)` when no instance overrides exist).
+pub fn build_family_instance_v03_solid_mesh(
+    el: &Value,
+    ctx: &IrV03Context,
+    scale: f64,
+    lvl_z: f64,
+    local_cache: &mut FamilyLocalMeshCache,
+) -> Option<RawMesh> {
+    let fdef = lookup_fdef(&ctx.family_defs, el)?;
+
+    // Adaptive component family
+    if let Some(apts_raw) = el.get("adaptive_points").and_then(Value::as_array) {
+        let apts: Vec<[f64; 3]> = apts_raw
+            .iter()
+            .filter_map(|p| parse_pt3(p, scale))
+            .collect();
+        if apts.len() >= 3 {
+            let thick = fdef
+                .get("adaptive")
+                .and_then(|a| a.get("forms"))
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|f| f.get("distance"))
+                .and_then(Value::as_f64)
+                .filter(|d| d.abs() > 5.0)
+                .map(f64::abs)
+                .unwrap_or(36.0);
+            return build_adaptive_quad_slab(&apts, thick);
+        }
+    }
+
+    let host_wall = el
+        .get("host_sync_key")
+        .and_then(Value::as_str)
+        .and_then(|k| ctx.host_walls.get(&k.trim().to_lowercase()));
+    let mirrored = el.get("mirrored").and_then(Value::as_bool).unwrap_or(false);
+    let world_frame = compute_family_world_frame(el, ctx, host_wall, scale, lvl_z, mirrored)?;
+
+    let type_hint = el
+        .get("type_ref")
+        .and_then(Value::as_str)
+        .or_else(|| el.get("type_name").and_then(Value::as_str))
+        .unwrap_or("");
+    let fallback_rgba = [0.8, 0.8, 0.8, 1.0];
+
+    if !instance_overrides_family_param(el, fdef) {
+        let fkey = fdef
+            .get("key")
+            .or_else(|| fdef.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let wall_bucket = host_wall.map(|w| (w.thickness_mm * 10.0).round() as i64);
+        let cache_key = (fkey, type_hint.trim().to_lowercase(), wall_bucket);
+        let local_mesh = local_cache
+            .entry(cache_key)
+            .or_insert_with(|| {
+                let (num_vars, str_vars) =
+                    build_param_env(fdef, el, host_wall.map(|w| w.thickness_mm));
+                let mut parts = Vec::new();
+                build_fdef_parts_recursive(
+                    fdef,
+                    &num_vars,
+                    &str_vars,
+                    type_hint,
+                    &InstanceFrame::identity(),
+                    ctx,
+                    fallback_rgba,
+                    &mut parts,
+                    None,
+                    None,
+                    0,
+                );
+                merge_solid_parts(parts)
+            })
+            .clone()?;
+        return Some(world_frame.transform_mesh(local_mesh));
+    }
+
+    let (num_vars, str_vars) = build_param_env(fdef, el, host_wall.map(|w| w.thickness_mm));
+    let mut parts = Vec::new();
+    build_fdef_parts_recursive(
+        fdef,
+        &num_vars,
+        &str_vars,
+        type_hint,
+        &world_frame,
+        ctx,
+        fallback_rgba,
+        &mut parts,
+        None,
+        None,
+        0,
+    );
+    merge_solid_parts(parts)
 }
 
 #[cfg(test)]
@@ -1692,5 +2110,323 @@ mod tests {
         let canopy_parts = build_family_instance_v03_parts(&doc["elements"][4], &ctx, 1.0, 0.0, [0.7, 0.7, 0.7, 1.0]);
         assert_eq!(canopy_parts.len(), 5); // 1 translucent glass slab + 4 corner anchor pins
         assert!(canopy_parts[0].2[3] < 0.5); // translucent glass!
+    }
+
+    #[test]
+    fn arc108_sill_height_measured_from_level_not_wall_base_offset() {
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "family_definitions": [{
+                "key": "f/door",
+                "name": "Door",
+                "category": "OST_Doors",
+                "hosting": "wall_opening",
+                "parameters": [
+                    { "name": "Width", "default": { "value": 900.0, "unit": "mm" } },
+                    { "name": "Height", "default": { "value": 2100.0, "unit": "mm" } }
+                ],
+                "parametric": {
+                    "forms": [{
+                        "id": "d0", "kind": "box_extrusion",
+                        "x0": "-Width / 2", "x1": "Width / 2",
+                        "y0": "-50", "y1": "50",
+                        "z0": "0", "z1": "Height"
+                    }]
+                }
+            }],
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                { "sync_key": "lvl/2", "kind": "level", "name": "Level 2", "elevation": 3000.0 },
+                {
+                    "sync_key": "w_neg",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "base_offset": -650.0,
+                    "height": 3650.0,
+                    "thickness_mm": 200.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, -650.0], "end": [5000.0, 0.0, -650.0] }
+                },
+                {
+                    "sync_key": "d_l1",
+                    "kind": "family_instance",
+                    "family_ref": "f/door",
+                    "level": "Level 1",
+                    "host_sync_key": "w_neg",
+                    "location": [2000.0, 0.0, 0.0],
+                    "sill_height": 0.0
+                },
+                {
+                    "sync_key": "w_l2",
+                    "kind": "wall",
+                    "level": "Level 2",
+                    "base_offset": -300.0,
+                    "height": 3300.0,
+                    "thickness_mm": 200.0,
+                    "curve": { "type": "line", "start": [0.0, 4000.0, 2700.0], "end": [5000.0, 4000.0, 2700.0] }
+                },
+                {
+                    "sync_key": "d_l2_win",
+                    "kind": "family_instance",
+                    "family_ref": "f/door",
+                    "level": "Level 2",
+                    "host_sync_key": "w_l2",
+                    "location": [2000.0, 4000.0, 3900.0],
+                    "sill_height": 900.0
+                }
+            ]
+        });
+
+        let mut lvl_z = HashMap::new();
+        lvl_z.insert("level 1".to_string(), 0.0);
+        lvl_z.insert("level 2".to_string(), 3000.0);
+        let ctx = IrV03Context::from_doc(&doc, 1.0, &lvl_z);
+
+        // Level 1 wall base_offset = -650, door sill_height = 0 -> opening z_min = 650 above wall base (world Z = 0)
+        let op1 = &ctx.wall_openings["w_neg"][0];
+        assert!((op1.z_min - 650.0).abs() < 1e-3, "opening z_min={}", op1.z_min);
+        assert!((op1.z_max - 2750.0).abs() < 1e-3, "opening z_max={}", op1.z_max);
+
+        // Door solid mesh bottom must sit at Level 1 (Z = 0), NOT at wall base (Z = -650)
+        let door_parts = build_family_instance_v03_parts(&doc["elements"][3], &ctx, 1.0, 0.0, [0.7, 0.7, 0.7, 1.0]);
+        let min_z = door_parts[0].0 .0.iter().map(|v| v[2]).fold(f64::INFINITY, f64::min);
+        let max_z = door_parts[0].0 .0.iter().map(|v| v[2]).fold(f64::NEG_INFINITY, f64::max);
+        assert!((min_z - 0.0).abs() < 1e-3, "door min_z={}", min_z);
+        assert!((max_z - 2100.0).abs() < 1e-3, "door max_z={}", max_z);
+
+        // Level 2 (elev=3000) wall base_offset = -300 (wall.p0.z = 2700), sill_height = 900 -> world Z = 3900, z_min = 1200
+        let op2 = &ctx.wall_openings["w_l2"][0];
+        assert!((op2.z_min - 1200.0).abs() < 1e-3, "op2 z_min={}", op2.z_min);
+        let win_parts = build_family_instance_v03_parts(&doc["elements"][5], &ctx, 1.0, 3000.0, [0.7, 0.7, 0.7, 1.0]);
+        let w_min_z = win_parts[0].0 .0.iter().map(|v| v[2]).fold(f64::INFINITY, f64::min);
+        assert!((w_min_z - 3900.0).abs() < 1e-3, "win min_z={}", w_min_z);
+
+        // Without sill_height, preserve location.z - wall.p0[2]
+        let mut door_no_sill = doc["elements"][3].clone();
+        door_no_sill.as_object_mut().unwrap().remove("sill_height");
+        door_no_sill["location"] = json!([2000.0, 0.0, 150.0]);
+        let ns_parts = build_family_instance_v03_parts(&door_no_sill, &ctx, 1.0, 0.0, [0.7, 0.7, 0.7, 1.0]);
+        let ns_min_z = ns_parts[0].0 .0.iter().map(|v| v[2]).fold(f64::INFINITY, f64::min);
+        assert!((ns_min_z - 150.0).abs() < 1e-3, "no-sill min_z={}", ns_min_z);
+    }
+
+    #[test]
+    fn arc110_top_level_takes_priority_over_stale_height_for_walls_openings_and_columns() {
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "family_definitions": [{
+                "key": "f/door",
+                "name": "Door",
+                "category": "OST_Doors",
+                "hosting": "wall_opening",
+                "parameters": [
+                    { "name": "Width", "default": { "value": 900.0, "unit": "mm" } },
+                    { "name": "Height", "default": { "value": 2100.0, "unit": "mm" } }
+                ],
+                "parametric": {
+                    "forms": [{
+                        "id": "d0", "kind": "box_extrusion",
+                        "x0": "-Width / 2", "x1": "Width / 2",
+                        "y0": "-50", "y1": "50",
+                        "z0": "0", "z1": "Height"
+                    }]
+                }
+            }],
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                { "sync_key": "lvl/2", "kind": "level", "name": "Level 2", "elevation": 3800.0 },
+                // Wall WITH opening, stale height=3000, top_level=Level 2, base_offset=-200, top_offset=-300 -> Z=[-200, 3500]
+                {
+                    "sync_key": "w_open",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "top_level": "Level 2",
+                    "base_offset": -200.0,
+                    "top_offset": -300.0,
+                    "height": 3000.0,
+                    "thickness_mm": 200.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, -200.0], "end": [5000.0, 0.0, -200.0] }
+                },
+                {
+                    "sync_key": "d_in_w",
+                    "kind": "family_instance",
+                    "family_ref": "f/door",
+                    "level": "Level 1",
+                    "host_sync_key": "w_open",
+                    "location": [2000.0, 0.0, 0.0],
+                    "sill_height": 0.0
+                },
+                // Wall WITHOUT opening, same levels/offsets
+                {
+                    "sync_key": "w_plain",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "top_level": "Level 2",
+                    "base_offset": -200.0,
+                    "top_offset": -300.0,
+                    "height": 3000.0,
+                    "thickness_mm": 200.0,
+                    "curve": { "type": "line", "start": [0.0, 4000.0, -200.0], "end": [5000.0, 4000.0, -200.0] }
+                },
+                // Column with top_level=Level 2, base_point.z=-150, top_offset=-250, stale height=3000 -> Z=[-150, 3550]
+                {
+                    "sync_key": "col_1",
+                    "kind": "column",
+                    "level": "Level 1",
+                    "top_level": "Level 2",
+                    "top_offset": -250.0,
+                    "height": 3000.0,
+                    "base_point": [2500.0, 2000.0, -150.0]
+                }
+            ]
+        });
+
+        let mut lvl_z = HashMap::new();
+        lvl_z.insert("level 1".to_string(), 0.0);
+        lvl_z.insert("level 2".to_string(), 3800.0);
+        let ctx = IrV03Context::from_doc(&doc, 1.0, &lvl_z);
+
+        // 1. HostWallInfo for wall with opening must have height 3700, not stale 3000
+        assert!(
+            (ctx.host_walls["w_open"].height_mm - 3700.0).abs() < 1e-3,
+            "w_open height_mm={}",
+            ctx.host_walls["w_open"].height_mm
+        );
+
+        let z_bounds = |el: &Value| -> (f64, f64) {
+            let built = crate::bpv1::build_element_meshes(0, el, 1.0, &lvl_z, &HashMap::new(), &ctx, None)
+                .expect("element must build");
+            let mut mn = f64::INFINITY;
+            let mut mx = f64::NEG_INFINITY;
+            for ((vs, _), _, _) in built.parts {
+                for v in vs {
+                    mn = mn.min(v[2]);
+                    mx = mx.max(v[2]);
+                }
+            }
+            (mn, mx)
+        };
+
+        let (wo_min, wo_max) = z_bounds(&doc["elements"][2]);
+        assert!((wo_min - (-200.0)).abs() < 1e-3 && (wo_max - 3500.0).abs() < 1e-3, "w_open Z=[{wo_min}, {wo_max}]");
+
+        let (wp_min, wp_max) = z_bounds(&doc["elements"][4]);
+        assert!((wp_min - (-200.0)).abs() < 1e-3 && (wp_max - 3500.0).abs() < 1e-3, "w_plain Z=[{wp_min}, {wp_max}]");
+
+        let (c_min, c_max) = z_bounds(&doc["elements"][5]);
+        assert!((c_min - (-150.0)).abs() < 1e-3 && (c_max - 3550.0).abs() < 1e-3, "col_1 Z=[{c_min}, {c_max}]");
+
+        // Legacy IR column without top_offset defaults to top_offset=0 -> Z=[0, 3800]
+        let legacy_col = json!({
+            "sync_key": "col_legacy",
+            "kind": "column",
+            "level": "Level 1",
+            "top_level": "Level 2",
+            "base_point": [1000.0, 2000.0, 0.0]
+        });
+        let (cl_min, cl_max) = z_bounds(&legacy_col);
+        assert!((cl_min - 0.0).abs() < 1e-3 && (cl_max - 3800.0).abs() < 1e-3, "col_legacy Z=[{cl_min}, {cl_max}]");
+    }
+
+    #[test]
+    fn arc123_v03_blend_lines_arcs_elliptical_arcs_and_unequal_segments() {
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "family_definitions": [
+                {
+                    "key": "f/ellipse_blend",
+                    "name": "EllipseBlend",
+                    "category": "OST_GenericModel",
+                    "parametric": {
+                        "forms": [
+                            {
+                                "id": "b_ell",
+                                "kind": "blend",
+                                "plane": "xy",
+                                "from": 0.0,
+                                "to": 600.0,
+                                "bottom_curves": [
+                                    { "type": "elliptical_arc", "center": [0.0, 0.0], "rx": 200.0, "ry": 100.0, "start_deg": 0.0, "end_deg": 180.0 },
+                                    { "type": "elliptical_arc", "center": [0.0, 0.0], "rx": 200.0, "ry": 100.0, "start_deg": 180.0, "end_deg": 360.0 }
+                                ],
+                                "top_curves": [
+                                    { "type": "elliptical_arc", "center": [0.0, 0.0], "rx": 100.0, "ry": 50.0, "start_deg": 0.0, "end_deg": 180.0 },
+                                    { "type": "elliptical_arc", "center": [0.0, 0.0], "rx": 100.0, "ry": 50.0, "start_deg": 180.0, "end_deg": 360.0 }
+                                ]
+                            }
+                        ]
+                    }
+                },
+                {
+                    "key": "f/unequal_yz",
+                    "name": "UnequalYZ",
+                    "category": "OST_GenericModel",
+                    "parametric": {
+                        "forms": [
+                            {
+                                "id": "b_yz",
+                                "kind": "blend",
+                                "plane": "yz",
+                                "from": 0.0,
+                                "to": 500.0,
+                                "bottom_curves": [
+                                    { "type": "line", "start": [0.0, 0.0], "end": [200.0, 0.0] },
+                                    { "type": "line", "start": [200.0, 0.0], "end": [200.0, 200.0] },
+                                    { "type": "line", "start": [200.0, 200.0], "end": [0.0, 200.0] },
+                                    { "type": "line", "start": [0.0, 200.0], "end": [0.0, 0.0] }
+                                ],
+                                "top_curves": [
+                                    { "type": "line", "start": [50.0, 50.0], "end": [150.0, 50.0] },
+                                    { "type": "line", "start": [150.0, 50.0], "end": [100.0, 150.0] },
+                                    { "type": "line", "start": [100.0, 150.0], "end": [50.0, 50.0] }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            ],
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                { "sync_key": "inst/ell", "kind": "family_instance", "family_ref": "f/ellipse_blend", "level": "Level 1", "location": [0.0, 0.0, 0.0] },
+                { "sync_key": "inst/yz", "kind": "family_instance", "family_ref": "f/unequal_yz", "level": "Level 1", "location": [0.0, 0.0, 0.0] }
+            ]
+        });
+
+        let signed_vol = |m: &RawMesh| -> f64 {
+            let mut vol6 = 0.0;
+            for &[a, b, c] in &m.1 {
+                let va = m.0[a as usize];
+                let vb = m.0[b as usize];
+                let vc = m.0[c as usize];
+                vol6 += va[0] * (vb[1] * vc[2] - vb[2] * vc[1])
+                    + va[1] * (vb[2] * vc[0] - vb[0] * vc[2])
+                    + va[2] * (vb[0] * vc[1] - vb[1] * vc[0]);
+            }
+            vol6 / 6.0
+        };
+
+        let mut lvl_z = HashMap::new();
+        lvl_z.insert("level 1".to_string(), 0.0);
+        let ctx = IrV03Context::from_doc(&doc, 1.0, &lvl_z);
+
+        let mut cache = FamilyLocalMeshCache::new();
+        let ell_mesh = build_family_instance_v03_solid_mesh(&doc["elements"][1], &ctx, 1.0, 0.0, &mut cache)
+            .expect("elliptical_arc blend must compile without fallback_mesh");
+        let ell_vol = signed_vol(&ell_mesh);
+        let exp_ell = 200.0 * std::f64::consts::PI * (200.0 * 100.0 + 100.0 * 50.0 + (200.0 * 100.0 * 100.0 * 50.0_f64).sqrt());
+        assert!(
+            (ell_vol - exp_ell).abs() / exp_ell < 0.015,
+            "elliptical blend vol={ell_vol} expected={exp_ell}"
+        );
+
+        let yz_mesh = build_family_instance_v03_solid_mesh(&doc["elements"][2], &ctx, 1.0, 0.0, &mut cache)
+            .expect("unequal YZ blend must compile without fallback_mesh");
+        let yz_vol = signed_vol(&yz_mesh);
+        assert!(yz_vol > 5_000_000.0 && yz_vol < 15_000_000.0, "yz_vol={yz_vol}");
+        let max_x = yz_mesh.0.iter().map(|v| v[0]).fold(f64::NEG_INFINITY, f64::max);
+        let min_x = yz_mesh.0.iter().map(|v| v[0]).fold(f64::INFINITY, f64::min);
+        assert!((min_x - 0.0).abs() < 1e-3 && (max_x - 500.0).abs() < 1e-3, "YZ X bounds=[{min_x}, {max_x}]");
     }
 }

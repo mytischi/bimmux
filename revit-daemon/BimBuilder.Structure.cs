@@ -19,6 +19,7 @@ namespace Bimmux.RevitDaemon
             var level = ResolveLevel(b, JsonCodec.GetString(el, "level"), syncKey);
             var topLevelName = JsonCodec.GetString(el, "top_level");
             Level topLevel = !string.IsNullOrEmpty(topLevelName) ? ResolveLevel(b, topLevelName, syncKey) : null;
+            double topOffsetFt = b.Ctx.ToFeet(GetDouble(el, "top_offset", 0.0));
             bool structural = JsonCodec.GetBool(el, "structural", true);
             var basePt = b.Ctx.ToRevitXyz(GeometryConverter.GetList(el, "base_point"));
             double rotDeg = GetDouble(el, "rotation_deg", 0.0);
@@ -104,27 +105,41 @@ namespace Bimmux.RevitDaemon
             }
 
             // Vertical column path
-            if (existing?.Element is FamilyInstance existingCol && existingCol.Location is LocationPoint lp)
+            double? rawExplicitBaseOff = TryGetOptionalDouble(el, "base_offset");
+            double? explicitBaseOffFt = rawExplicitBaseOff.HasValue ? (double?)b.Ctx.ToFeet(rawExplicitBaseOff.Value) : null;
+            double targetBaseOffFt = ComputeVerticalColumnBaseOffsetFt(basePt.Z, level.ProjectElevation, explicitBaseOffFt);
+            var expectedSectionMm = ResolveColumnExpectedSectionMm(el, b.Ctx.ToFeet(1.0) * 304.8);
+
+            if (existing?.Element is FamilyInstance existingCol && existingCol.Location is LocationPoint)
             {
                 col = existingCol;
                 if (col.GetTypeId() != symbol.Id)
                     col.ChangeTypeId(symbol.Id);
 
-                ApplyVerticalColumnLevels(b.Doc, col, level, topLevel, heightFt);
+                ApplyVerticalColumnLevels(b.Doc, col, level, targetBaseOffFt, topLevel, topOffsetFt, heightFt);
+                b.Doc.Regenerate();
 
-                var curPt = (col.Location as LocationPoint)?.Point ?? lp.Point;
+                var curPt = (col.Location as LocationPoint)?.Point ?? basePt;
                 var deltaXy = new XYZ(basePt.X - curPt.X, basePt.Y - curPt.Y, 0.0);
                 if (deltaXy.GetLength() > 1e-6)
-                    ElementTransformUtils.MoveElement(b.Doc, col.Id, deltaXy);
-
-                double targetRad = rotDeg * Math.PI / 180.0;
-                double currentRad = (col.Location as LocationPoint)?.Rotation ?? lp.Rotation;
-                double deltaRad = NormalizeAngleRad(targetRad - currentRad);
-                if (Math.Abs(deltaRad) > 1e-6)
                 {
-                    var pivot = (col.Location as LocationPoint)?.Point ?? new XYZ(basePt.X, basePt.Y, curPt.Z);
-                    var axis = Line.CreateBound(pivot, pivot + XYZ.BasisZ);
-                    ElementTransformUtils.RotateElement(b.Doc, col.Id, axis, deltaRad);
+                    ElementTransformUtils.MoveElement(b.Doc, col.Id, deltaXy);
+                    b.Doc.Regenerate();
+                }
+
+                double sectionOffsetDeg = ComputeColumnOrientationCorrectionForInstance(col, expectedSectionMm);
+                double targetRad = (rotDeg + sectionOffsetDeg) * Math.PI / 180.0;
+                if (col.Location is LocationPoint lpAfterMove &&
+                    SyncEngine.TryExtractFamilyInstanceRotationRad(col, lpAfterMove, out double currentRad, out _))
+                {
+                    double deltaRad = NormalizeAngleRad(targetRad - currentRad);
+                    if (Math.Abs(deltaRad) > 1e-6)
+                    {
+                        var axis = Line.CreateBound(
+                            new XYZ(basePt.X, basePt.Y, 0.0),
+                            new XYZ(basePt.X, basePt.Y, 1.0));
+                        ElementTransformUtils.RotateElement(b.Doc, col.Id, axis, deltaRad);
+                    }
                 }
 
                 action = "updated_in_place";
@@ -139,37 +154,408 @@ namespace Bimmux.RevitDaemon
                 }
 
                 col = b.Doc.Create.NewFamilyInstance(
-                    basePt,
+                    new XYZ(basePt.X, basePt.Y, level.ProjectElevation),
                     symbol,
                     level,
                     structural ? StructuralType.Column : StructuralType.NonStructural);
 
-                ApplyVerticalColumnLevels(b.Doc, col, level, topLevel, heightFt);
+                ApplyVerticalColumnLevels(b.Doc, col, level, targetBaseOffFt, topLevel, topOffsetFt, heightFt);
+                // Regenerate BEFORE reading LocationPoint / local geometry / rotating so Revit finalizes placement.
+                b.Doc.Regenerate();
 
-                if (Math.Abs(rotDeg) > 1e-6)
+                // Verify XY landed on basePt before rotating around basePt
+                if (col.Location is LocationPoint lpNew)
                 {
-                    var pivot = (col.Location as LocationPoint)?.Point ?? basePt;
-                    var axis = Line.CreateBound(pivot, pivot + XYZ.BasisZ);
-                    ElementTransformUtils.RotateElement(b.Doc, col.Id, axis, rotDeg * Math.PI / 180.0);
+                    var deltaXy = new XYZ(basePt.X - lpNew.Point.X, basePt.Y - lpNew.Point.Y, 0.0);
+                    if (deltaXy.GetLength() > 1e-6)
+                    {
+                        ElementTransformUtils.MoveElement(b.Doc, col.Id, deltaXy);
+                        b.Doc.Regenerate();
+                    }
+                }
+
+                double sectionOffsetDeg = ComputeColumnOrientationCorrectionForInstance(col, expectedSectionMm);
+                double targetRad = (rotDeg + sectionOffsetDeg) * Math.PI / 180.0;
+                double currentRad = 0.0;
+                if (col.Location is LocationPoint lpRot)
+                    SyncEngine.TryExtractFamilyInstanceRotationRad(col, lpRot, out currentRad, out _);
+
+                double deltaRad = NormalizeAngleRad(targetRad - currentRad);
+                if (Math.Abs(deltaRad) > 1e-6)
+                {
+                    // Always rotate around vertical axis through target basePt (never unregenerated (0,0,0)).
+                    var axis = Line.CreateBound(
+                        new XYZ(basePt.X, basePt.Y, 0.0),
+                        new XYZ(basePt.X, basePt.Y, 1.0));
+                    ElementTransformUtils.RotateElement(b.Doc, col.Id, axis, deltaRad);
                 }
                 action = recreated ? "recreated" : "created";
             }
 
+            VerifyVerticalColumnPlacementAndWarn(
+                b,
+                col,
+                basePt,
+                level,
+                targetBaseOffFt,
+                topLevel,
+                topOffsetFt,
+                heightFt,
+                rotDeg,
+                expectedSectionMm,
+                syncKey);
+
             return new BimApplyItemResult { Element = col, Action = action };
         }
 
-        private static void ApplyVerticalColumnLevels(Document doc, FamilyInstance col, Level baseLevel, Level topLevel, double? heightFt)
+        /// <summary>
+        /// Pure-managed base offset calculation for vertical columns.
+        /// Prefers <c>basePtZFt - baseLevelElevFt</c> (which already reflects BIMCraft/pulled Z),
+        /// falling back to explicit <c>base_offset</c> when <c>base_point.Z == level.ProjectElevation</c>.
+        /// </summary>
+        internal static double ComputeVerticalColumnBaseOffsetFt(
+            double basePtZFt,
+            double baseLevelElevFt,
+            double? explicitBaseOffsetFt)
+        {
+            double fromPoint = basePtZFt - baseLevelElevFt;
+            if (explicitBaseOffsetFt.HasValue && Math.Abs(fromPoint) < 1e-5)
+                return explicitBaseOffsetFt.Value;
+            return fromPoint;
+        }
+
+        /// <summary>
+        /// Pure-managed target calculation for vertical column top constraints (unit-tested without RevitAPI).
+        /// When a top level is bound, top_offset is applied directly relative to that top level.
+        /// Otherwise top offset is derived from baseOffsetFt + heightFt relative to the base level.
+        /// </summary>
+        internal static (bool HasTopTarget, double TargetTopOffsetFt) ComputeVerticalColumnTopTarget(
+            bool hasTopLevel,
+            double baseOffsetFt,
+            double topOffsetFt,
+            double? heightFt)
+        {
+            bool hasTopTarget = hasTopLevel || (heightFt.HasValue && heightFt.Value > 0.0);
+            double targetTopOff = hasTopLevel
+                ? topOffsetFt
+                : (baseOffsetFt + (heightFt ?? 0.0));
+            return (hasTopTarget, targetTopOff);
+        }
+
+        /// <summary>
+        /// Extracts expected column section (width along X at 0°, depth along Y at 0°) in mm
+        /// matching BIMCraft and <c>bimmux-geom</c> (<c>resolve_column_dims_mm</c>).
+        /// </summary>
+        internal static (double WidthMm, double DepthMm)? ResolveColumnExpectedSectionMm(
+            Dictionary<string, object> el,
+            double docUnitToMm = 1.0)
+        {
+            if (el == null)
+                return null;
+
+            double? w = TryGetOptionalDouble(el, "width_mm");
+            double? d = TryGetOptionalDouble(el, "depth_mm");
+
+            if (!w.HasValue && TryGetOptionalDouble(el, "width") is double rawW && rawW > 0.0)
+                w = rawW * docUnitToMm;
+            if (!d.HasValue && TryGetOptionalDouble(el, "depth") is double rawD && rawD > 0.0)
+                d = rawD * docUnitToMm;
+
+            if ((!w.HasValue || !d.HasValue) &&
+                el.TryGetValue("parameters", out var pObj) && pObj is Dictionary<string, object> pMap)
+            {
+                if (!w.HasValue)
+                    w = TryReadSectionDimFromDict(pMap, new[] { "width_mm", "width", "b", "ширина" }, docUnitToMm);
+                if (!d.HasValue)
+                    d = TryReadSectionDimFromDict(pMap, new[] { "depth_mm", "depth", "h", "глубина", "толщина" }, docUnitToMm);
+            }
+
+            if (w.HasValue && d.HasValue && w.Value > 10.0 && d.Value > 10.0)
+                return (w.Value, d.Value);
+
+            string typeName = JsonCodec.GetString(el, "type_name");
+            var parsed = TryParseRectSectionFromNameMm(typeName);
+            if (parsed.HasValue)
+                return (w ?? parsed.Value.WidthMm, d ?? parsed.Value.DepthMm);
+
+            return null;
+        }
+
+        private static double? TryReadSectionDimFromDict(Dictionary<string, object> dict, string[] keys, double docUnitToMm)
+        {
+            foreach (var kv in dict)
+            {
+                foreach (var k in keys)
+                {
+                    if (!string.Equals(kv.Key, k, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (kv.Value == null)
+                        continue;
+                    if (kv.Value is Dictionary<string, object> vd && vd.TryGetValue("value", out var iv) && iv != null)
+                    {
+                        if (double.TryParse(Convert.ToString(iv, System.Globalization.CultureInfo.InvariantCulture), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double dv) && dv > 0)
+                        {
+                            string u = (JsonCodec.GetString(vd, "unit") ?? string.Empty).Trim().ToLowerInvariant();
+                            double factor = u == "m" ? 1000.0 : (u == "cm" ? 10.0 : 1.0);
+                            return dv * factor;
+                        }
+                    }
+                    else if (double.TryParse(Convert.ToString(kv.Value, System.Globalization.CultureInfo.InvariantCulture), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double dv) && dv > 0)
+                    {
+                        return k.EndsWith("_mm", StringComparison.OrdinalIgnoreCase) ? dv : dv * docUnitToMm;
+                    }
+                }
+            }
+            return null;
+        }
+
+        internal static (double WidthMm, double DepthMm)? TryParseRectSectionFromNameMm(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+                return null;
+            var m = System.Text.RegularExpressions.Regex.Match(
+                name,
+                @"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*[xX×хХ]\s*(\d+(?:\.\d+)?)(?![A-Za-z0-9])");
+            if (!m.Success)
+                return null;
+            if (double.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double a) &&
+                double.TryParse(m.Groups[2].Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double b) &&
+                a >= 20.0 && a <= 5000.0 && b >= 20.0 && b <= 5000.0)
+            {
+                return (a, b);
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Pure-managed orientation alignment for rectangular column families whose local X/Y axes
+        /// are transposed relative to the IR convention (IR: width along X, depth along Y at 0°).
+        /// Returns 90.0° when the family's unrotated local extents are swapped relative to IR (W, D),
+        /// else 0.0°. Square/round columns always return 0.0°.
+        /// </summary>
+        internal static double ComputeColumnSectionOrientationOffsetDeg(
+            double expectedWidthMm,
+            double expectedDepthMm,
+            double familyLocalXMm,
+            double familyLocalYMm)
+        {
+            if (expectedWidthMm <= 10.0 || expectedDepthMm <= 10.0 || familyLocalXMm <= 10.0 || familyLocalYMm <= 10.0)
+                return 0.0;
+            if (Math.Abs(expectedWidthMm - expectedDepthMm) <= 5.0 || Math.Abs(familyLocalXMm - familyLocalYMm) <= 5.0)
+                return 0.0;
+
+            double errAligned = Math.Abs(familyLocalXMm - expectedWidthMm) + Math.Abs(familyLocalYMm - expectedDepthMm);
+            double errTransposed = Math.Abs(familyLocalXMm - expectedDepthMm) + Math.Abs(familyLocalYMm - expectedWidthMm);
+            if (errTransposed + 5.0 < errAligned && errTransposed <= 20.0)
+                return 90.0;
+            return 0.0;
+        }
+
+        internal static (double SpanXMm, double SpanYMm) ComputeRotatedRectPlanExtentsMm(
+            double widthMm,
+            double depthMm,
+            double rotDeg)
+        {
+            double rad = rotDeg * Math.PI / 180.0;
+            double c = Math.Abs(Math.Cos(rad));
+            double s = Math.Abs(Math.Sin(rad));
+            return (widthMm * c + depthMm * s, widthMm * s + depthMm * c);
+        }
+
+        internal static (bool ExceedsTolerance, double XyDriftMm, double BaseZDriftMm, double TopZDriftMm, double PlanSpanDriftMm)
+            EvaluateColumnPlacementDeviationMm(
+                (double X, double Y, double BaseZ, double? TopZ) expectedFt,
+                (double X, double Y, double BaseZ, double? TopZ) actualFt,
+                (double SpanXMm, double SpanYMm)? expectedPlanSpanMm = null,
+                (double SpanXMm, double SpanYMm)? actualPlanSpanMm = null,
+                double posTolMm = 0.5,
+                double spanTolMm = 2.0)
+        {
+            const double MmPerFoot = 304.8;
+            double dx = (actualFt.X - expectedFt.X) * MmPerFoot;
+            double dy = (actualFt.Y - expectedFt.Y) * MmPerFoot;
+            double xyDrift = Math.Sqrt(dx * dx + dy * dy);
+            double baseZDrift = Math.Abs(actualFt.BaseZ - expectedFt.BaseZ) * MmPerFoot;
+            double topZDrift = (expectedFt.TopZ.HasValue && actualFt.TopZ.HasValue)
+                ? Math.Abs(actualFt.TopZ.Value - expectedFt.TopZ.Value) * MmPerFoot
+                : 0.0;
+            double planSpanDrift = (expectedPlanSpanMm.HasValue && actualPlanSpanMm.HasValue)
+                ? Math.Max(
+                    Math.Abs(actualPlanSpanMm.Value.SpanXMm - expectedPlanSpanMm.Value.SpanXMm),
+                    Math.Abs(actualPlanSpanMm.Value.SpanYMm - expectedPlanSpanMm.Value.SpanYMm))
+                : 0.0;
+
+            bool exceeds = xyDrift > posTolMm || baseZDrift > posTolMm || topZDrift > posTolMm || planSpanDrift > spanTolMm;
+            return (exceeds, xyDrift, baseZDrift, topZDrift, planSpanDrift);
+        }
+
+        private static (double LocalXMm, double LocalYMm)? GetColumnLocalSectionExtentsMm(FamilyInstance col)
+        {
+            if (col == null)
+                return null;
+            const double MmPerFoot = 304.8;
+            try
+            {
+                var opts = new Options { ComputeReferences = false, IncludeNonVisibleObjects = false };
+                var geom = col.GetOriginalGeometry(opts);
+                if (geom != null)
+                {
+                    double minX = double.PositiveInfinity, maxX = double.NegativeInfinity;
+                    double minY = double.PositiveInfinity, maxY = double.NegativeInfinity;
+                    foreach (GeometryObject obj in geom)
+                    {
+                        if (obj is Solid solid && solid.Volume > 1e-9)
+                        {
+                            foreach (Edge e in solid.Edges)
+                            {
+                                foreach (var pt in e.Tessellate())
+                                {
+                                    if (pt.X < minX) minX = pt.X;
+                                    if (pt.X > maxX) maxX = pt.X;
+                                    if (pt.Y < minY) minY = pt.Y;
+                                    if (pt.Y > maxY) maxY = pt.Y;
+                                }
+                            }
+                        }
+                    }
+                    if (maxX > minX && maxY > minY)
+                        return ((maxX - minX) * MmPerFoot, (maxY - minY) * MmPerFoot);
+                }
+            }
+            catch { }
+
+            try
+            {
+                var bb = col.get_BoundingBox(null);
+                if (bb != null)
+                {
+                    double sx = (bb.Max.X - bb.Min.X) * MmPerFoot;
+                    double sy = (bb.Max.Y - bb.Min.Y) * MmPerFoot;
+                    if (sx > 10.0 && sy > 10.0)
+                        return (sx, sy);
+                }
+            }
+            catch { }
+
+            return null;
+        }
+
+        private static double ComputeColumnOrientationCorrectionForInstance(
+            FamilyInstance col,
+            (double WidthMm, double DepthMm)? expectedSectionMm)
+        {
+            if (!expectedSectionMm.HasValue)
+                return 0.0;
+            var localExt = GetColumnLocalSectionExtentsMm(col);
+            if (!localExt.HasValue)
+                return 0.0;
+            return ComputeColumnSectionOrientationOffsetDeg(
+                expectedSectionMm.Value.WidthMm,
+                expectedSectionMm.Value.DepthMm,
+                localExt.Value.LocalXMm,
+                localExt.Value.LocalYMm);
+        }
+
+        private static void VerifyVerticalColumnPlacementAndWarn(
+            BimBuildContext b,
+            FamilyInstance col,
+            XYZ expectedBasePt,
+            Level baseLevel,
+            double targetBaseOffFt,
+            Level topLevel,
+            double topOffsetFt,
+            double? heightFt,
+            double rotDeg,
+            (double WidthMm, double DepthMm)? expectedSectionMm,
+            string syncKey)
+        {
+            if (b == null || col == null)
+                return;
+
+            b.Doc.Regenerate();
+
+            var actualPt = (col.Location as LocationPoint)?.Point;
+            if (actualPt == null)
+                return;
+
+            double expectedBaseZ = baseLevel.ProjectElevation + targetBaseOffFt;
+            double actualBaseZ = actualPt.Z;
+            var baseLvlParam = col.get_Parameter(BuiltInParameter.FAMILY_BASE_LEVEL_PARAM);
+            var baseOffParam = col.get_Parameter(BuiltInParameter.FAMILY_BASE_LEVEL_OFFSET_PARAM);
+            if (baseLvlParam != null && baseOffParam != null)
+            {
+                var bId = baseLvlParam.AsElementId();
+                var bLvl = (bId != null && bId != ElementId.InvalidElementId) ? b.Doc.GetElement(bId) as Level : null;
+                if (bLvl != null)
+                    actualBaseZ = bLvl.ProjectElevation + baseOffParam.AsDouble();
+            }
+
+            var (hasTopTarget, targetTopOffFt) = ComputeVerticalColumnTopTarget(topLevel != null, targetBaseOffFt, topOffsetFt, heightFt);
+            double? expectedTopZ = hasTopTarget ? (double?)((topLevel ?? baseLevel).ProjectElevation + targetTopOffFt) : null;
+            double? actualTopZ = null;
+            var topLvlParam = col.get_Parameter(BuiltInParameter.FAMILY_TOP_LEVEL_PARAM);
+            var topOffParam = col.get_Parameter(BuiltInParameter.FAMILY_TOP_LEVEL_OFFSET_PARAM);
+            if (topLvlParam != null && topOffParam != null)
+            {
+                var tId = topLvlParam.AsElementId();
+                var tLvl = (tId != null && tId != ElementId.InvalidElementId) ? b.Doc.GetElement(tId) as Level : null;
+                if (tLvl != null)
+                    actualTopZ = tLvl.ProjectElevation + topOffParam.AsDouble();
+            }
+
+            (double SpanXMm, double SpanYMm)? expPlanSpan = null;
+            (double SpanXMm, double SpanYMm)? actPlanSpan = null;
+            if (expectedSectionMm.HasValue)
+            {
+                expPlanSpan = ComputeRotatedRectPlanExtentsMm(expectedSectionMm.Value.WidthMm, expectedSectionMm.Value.DepthMm, rotDeg);
+                try
+                {
+                    var bb = col.get_BoundingBox(null);
+                    if (bb != null)
+                        actPlanSpan = ((bb.Max.X - bb.Min.X) * 304.8, (bb.Max.Y - bb.Min.Y) * 304.8);
+                }
+                catch { }
+            }
+
+            var (exceeds, xyDrift, baseZDrift, topZDrift, spanDrift) = EvaluateColumnPlacementDeviationMm(
+                (expectedBasePt.X, expectedBasePt.Y, expectedBaseZ, expectedTopZ),
+                (actualPt.X, actualPt.Y, actualBaseZ, actualTopZ),
+                expPlanSpan,
+                actPlanSpan);
+
+            if (exceeds)
+            {
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "placement_verifier",
+                    ["severity"] = "warning",
+                    ["code"] = "COLUMN_PLACEMENT_DRIFT",
+                    ["sync_key"] = syncKey,
+                    ["xy_drift_mm"] = Math.Round(xyDrift, 2),
+                    ["base_z_drift_mm"] = Math.Round(baseZDrift, 2),
+                    ["top_z_drift_mm"] = Math.Round(topZDrift, 2),
+                    ["plan_span_drift_mm"] = Math.Round(spanDrift, 2),
+                    ["message"] = $"Column '{syncKey}' (id={col.Id.Value}) deviates from IR target (xy={xyDrift:F1}mm, base_z={baseZDrift:F1}mm, top_z={topZDrift:F1}mm, plan_span={spanDrift:F1}mm)."
+                });
+            }
+        }
+
+        private static void ApplyVerticalColumnLevels(
+            Document doc,
+            FamilyInstance col,
+            Level baseLevel,
+            double targetBaseOffFt,
+            Level topLevel,
+            double topOffsetFt,
+            double? heightFt)
         {
             var baseLvlParam = col.get_Parameter(BuiltInParameter.FAMILY_BASE_LEVEL_PARAM);
             var baseOffParam = col.get_Parameter(BuiltInParameter.FAMILY_BASE_LEVEL_OFFSET_PARAM);
             var topLvlParam = col.get_Parameter(BuiltInParameter.FAMILY_TOP_LEVEL_PARAM);
             var topOffParam = col.get_Parameter(BuiltInParameter.FAMILY_TOP_LEVEL_OFFSET_PARAM);
 
-            double baseOffFt = baseOffParam?.AsDouble() ?? 0.0;
-
-            bool hasTopTarget = topLevel != null || (heightFt.HasValue && heightFt.Value > 0.0);
+            var (hasTopTarget, targetTopOff) = ComputeVerticalColumnTopTarget(topLevel != null, targetBaseOffFt, topOffsetFt, heightFt);
             Level targetTopLvl = topLevel ?? baseLevel;
-            double targetTopOff = topLevel != null ? 0.0 : (baseOffFt + (heightFt ?? 0.0));
 
             double curTopZ = double.MaxValue;
             if (topLvlParam != null)
@@ -177,15 +563,36 @@ namespace Bimmux.RevitDaemon
                 var curTopId = topLvlParam.AsElementId();
                 var curTopLvl = (curTopId != null && curTopId != ElementId.InvalidElementId) ? doc.GetElement(curTopId) as Level : null;
                 if (curTopLvl != null)
-                    curTopZ = curTopLvl.Elevation + (topOffParam?.AsDouble() ?? 0.0);
+                    curTopZ = curTopLvl.ProjectElevation + (topOffParam?.AsDouble() ?? 0.0);
             }
 
-            double targetBaseZ = baseLevel.Elevation + baseOffFt;
+            double targetBaseZ = baseLevel.ProjectElevation + targetBaseOffFt;
 
             void SetBase()
             {
-                if (baseLvlParam != null && !baseLvlParam.IsReadOnly && baseLvlParam.AsElementId() != baseLevel.Id)
-                    baseLvlParam.Set(baseLevel.Id);
+                if (baseLvlParam != null && !baseLvlParam.IsReadOnly && baseOffParam != null && !baseOffParam.IsReadOnly)
+                {
+                    double curOff = baseOffParam.AsDouble();
+                    if (targetBaseOffFt < curOff)
+                    {
+                        baseOffParam.Set(targetBaseOffFt);
+                        if (baseLvlParam.AsElementId() != baseLevel.Id)
+                            baseLvlParam.Set(baseLevel.Id);
+                    }
+                    else
+                    {
+                        if (baseLvlParam.AsElementId() != baseLevel.Id)
+                            baseLvlParam.Set(baseLevel.Id);
+                        baseOffParam.Set(targetBaseOffFt);
+                    }
+                }
+                else
+                {
+                    if (baseLvlParam != null && !baseLvlParam.IsReadOnly && baseLvlParam.AsElementId() != baseLevel.Id)
+                        baseLvlParam.Set(baseLevel.Id);
+                    if (baseOffParam != null && !baseOffParam.IsReadOnly)
+                        baseOffParam.Set(targetBaseOffFt);
+                }
             }
 
             void SetTop()
@@ -387,24 +794,14 @@ namespace Bimmux.RevitDaemon
                     if (existingInst.GetTypeId() != symbol.Id)
                         existingInst.ChangeTypeId(symbol.Id);
 
-                    if (level != null)
+                    if (existingInst.Host == null)
                     {
-                        var lvlParam = existingInst.get_Parameter(BuiltInParameter.FAMILY_LEVEL_PARAM)
-                            ?? existingInst.get_Parameter(BuiltInParameter.SCHEDULE_LEVEL_PARAM);
-                        if (lvlParam != null && !lvlParam.IsReadOnly && existingInst.LevelId != level.Id)
-                            lvlParam.Set(level.Id);
-                    }
+                        AlignUnhostedFamilyInstanceLocation(b.Doc, existingInst, loc, level);
 
-                    if (existingInst.Location is LocationPoint lp)
-                    {
-                        var delta = loc - lp.Point;
-                        if (delta.GetLength() > 1e-6)
-                            ElementTransformUtils.MoveElement(b.Doc, existingInst.Id, delta);
-
-                        if (existingInst.Host == null)
+                        double targetRad = rotDeg * Math.PI / 180.0;
+                        if (existingInst.Location is LocationPoint lpRot &&
+                            SyncEngine.TryExtractFamilyInstanceRotationRad(existingInst, lpRot, out double currentRad, out _))
                         {
-                            double targetRad = rotDeg * Math.PI / 180.0;
-                            double currentRad = (existingInst.Location as LocationPoint)?.Rotation ?? lp.Rotation;
                             double deltaRad = NormalizeAngleRad(targetRad - currentRad);
                             if (Math.Abs(deltaRad) > 1e-6)
                             {
@@ -412,6 +809,23 @@ namespace Bimmux.RevitDaemon
                                 var axis = Line.CreateBound(curPt, curPt + XYZ.BasisZ);
                                 ElementTransformUtils.RotateElement(b.Doc, existingInst.Id, axis, deltaRad);
                             }
+                        }
+                    }
+                    else
+                    {
+                        if (level != null)
+                        {
+                            var lvlParam = existingInst.get_Parameter(BuiltInParameter.FAMILY_LEVEL_PARAM)
+                                ?? existingInst.get_Parameter(BuiltInParameter.SCHEDULE_LEVEL_PARAM);
+                            if (lvlParam != null && !lvlParam.IsReadOnly && existingInst.LevelId != level.Id)
+                                lvlParam.Set(level.Id);
+                        }
+
+                        if (existingInst.Location is LocationPoint lp)
+                        {
+                            var delta = loc - lp.Point;
+                            if (delta.GetLength() > 1e-6)
+                                ElementTransformUtils.MoveElement(b.Doc, existingInst.Id, delta);
                         }
                     }
 
@@ -425,6 +839,8 @@ namespace Bimmux.RevitDaemon
                     if (desiredFacing != null || desiredHand != null)
                         b.Doc.Regenerate();
                     ApplyFacingAndHand(existingInst, desiredFacing, desiredHand);
+                    if (existingInst.Host == null)
+                        VerifyPointPlacementAndWarn(b, existingInst, loc, syncKey, "family_instance");
                     return new BimApplyItemResult { Element = existingInst, Action = "updated_in_place" };
                 }
 
@@ -442,10 +858,8 @@ namespace Bimmux.RevitDaemon
                 created = b.Doc.Create.NewFamilyInstance(loc, symbol, host, level, StructuralType.NonStructural);
             else if (host != null)
                 created = b.Doc.Create.NewFamilyInstance(loc, symbol, host, StructuralType.NonStructural);
-            else if (level != null)
-                created = b.Doc.Create.NewFamilyInstance(loc, symbol, level, StructuralType.NonStructural);
             else
-                created = b.Doc.Create.NewFamilyInstance(loc, symbol, StructuralType.NonStructural);
+                created = PlaceUnhostedFamilyInstance(b.Doc, loc, symbol, level);
 
             if (host == null && Math.Abs(rotDeg) > 1e-6)
             {
@@ -466,7 +880,182 @@ namespace Bimmux.RevitDaemon
                 ApplyFacingAndHand(created, desiredFacing, desiredHand);
             }
 
+            if (host == null)
+                VerifyPointPlacementAndWarn(b, created, loc, syncKey, "family_instance");
+
             return new BimApplyItemResult { Element = created, Action = recreated ? "recreated" : "created" };
+        }
+
+        /// <summary>
+        /// Pure-managed Z computation for Revit's <c>NewFamilyInstance(XYZ, FamilySymbol, Level, StructuralType)</c>
+        /// overload, which interprets <c>XYZ.Z</c> as an offset relative to <c>level.ProjectElevation</c>.
+        /// Subtracting <paramref name="levelElevationFt"/> keeps the placed instance at absolute IR Z
+        /// across zero, positive, and negative level elevations.
+        /// </summary>
+        internal static double ComputeUnhostedPlacementZFt(double targetAbsZFt, double? levelElevationFt)
+        {
+            return levelElevationFt.HasValue
+                ? (targetAbsZFt - levelElevationFt.Value)
+                : targetAbsZFt;
+        }
+
+        /// <summary>
+        /// Pure-managed placement accuracy evaluator (millimetres) for post-<c>Regenerate()</c> verification.
+        /// </summary>
+        internal static (bool ExceedsTolerance, double DistanceMm, double DxMm, double DyMm, double DzMm)
+            EvaluatePointPlacementDeviationMm(
+                (double X, double Y, double Z) expectedFt,
+                (double X, double Y, double Z) actualFt,
+                double toleranceMm = 0.5)
+        {
+            const double MmPerFoot = 304.8;
+            double dx = (actualFt.X - expectedFt.X) * MmPerFoot;
+            double dy = (actualFt.Y - expectedFt.Y) * MmPerFoot;
+            double dz = (actualFt.Z - expectedFt.Z) * MmPerFoot;
+            double dist = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+            return (dist > toleranceMm, dist, dx, dy, dz);
+        }
+
+        internal static FamilyInstance PlaceUnhostedFamilyInstance(
+            Document doc,
+            XYZ targetAbsLoc,
+            FamilySymbol symbol,
+            Level level)
+        {
+            FamilyInstance created;
+            if (level != null)
+            {
+                double relZ = ComputeUnhostedPlacementZFt(targetAbsLoc.Z, level.ProjectElevation);
+                var placePt = new XYZ(targetAbsLoc.X, targetAbsLoc.Y, relZ);
+                created = doc.Create.NewFamilyInstance(placePt, symbol, level, StructuralType.NonStructural);
+            }
+            else
+            {
+                created = doc.Create.NewFamilyInstance(targetAbsLoc, symbol, StructuralType.NonStructural);
+            }
+
+            // Reconcile templates whose placement treats Z differently (e.g. work-plane-based vs level-based)
+            doc.Regenerate();
+            ReconcileUnhostedZIfNeeded(doc, created, targetAbsLoc, level);
+            return created;
+        }
+
+        internal static void AlignUnhostedFamilyInstanceLocation(
+            Document doc,
+            FamilyInstance inst,
+            XYZ targetAbsLoc,
+            Level level)
+        {
+            bool levelChanged = false;
+            if (level != null)
+            {
+                var lvlParam = inst.get_Parameter(BuiltInParameter.FAMILY_LEVEL_PARAM)
+                    ?? inst.get_Parameter(BuiltInParameter.SCHEDULE_LEVEL_PARAM);
+                if (lvlParam != null && !lvlParam.IsReadOnly && inst.LevelId != level.Id)
+                {
+                    lvlParam.Set(level.Id);
+                    levelChanged = true;
+                }
+            }
+
+            if (levelChanged)
+                doc.Regenerate();
+
+            if (inst.Location is LocationPoint lp)
+            {
+                var delta = targetAbsLoc - lp.Point;
+                if (delta.GetLength() > 1e-6)
+                {
+                    ElementTransformUtils.MoveElement(doc, inst.Id, delta);
+                    doc.Regenerate();
+                }
+            }
+
+            ReconcileUnhostedZIfNeeded(doc, inst, targetAbsLoc, level);
+        }
+
+        private static void ReconcileUnhostedZIfNeeded(
+            Document doc,
+            FamilyInstance inst,
+            XYZ targetAbsLoc,
+            Level level)
+        {
+            if (inst == null || !(inst.Location is LocationPoint lp))
+                return;
+
+            double dz = targetAbsLoc.Z - lp.Point.Z;
+            if (Math.Abs(dz) <= 1e-4)
+                return;
+
+            if (level != null)
+            {
+                double targetRelZ = ComputeUnhostedPlacementZFt(targetAbsLoc.Z, level.ProjectElevation);
+                var elevParam = inst.get_Parameter(BuiltInParameter.INSTANCE_ELEVATION_PARAM)
+                    ?? inst.get_Parameter(BuiltInParameter.INSTANCE_FREE_HOST_OFFSET_PARAM);
+                if (elevParam != null && !elevParam.IsReadOnly)
+                {
+                    try
+                    {
+                        elevParam.Set(targetRelZ);
+                        doc.Regenerate();
+                        if (inst.Location is LocationPoint lpAfter && Math.Abs(targetAbsLoc.Z - lpAfter.Point.Z) <= 1e-4)
+                            return;
+                    }
+                    catch { }
+                }
+            }
+
+            if (inst.Location is LocationPoint lp2)
+            {
+                double remZ = targetAbsLoc.Z - lp2.Point.Z;
+                if (Math.Abs(remZ) > 1e-4)
+                {
+                    try
+                    {
+                        ElementTransformUtils.MoveElement(doc, inst.Id, new XYZ(0.0, 0.0, remZ));
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        internal static void VerifyPointPlacementAndWarn(
+            BimBuildContext b,
+            Element elem,
+            XYZ expectedAbsLoc,
+            string syncKey,
+            string kindLabel,
+            double toleranceMm = 0.5)
+        {
+            if (b == null || elem == null || expectedAbsLoc == null)
+                return;
+
+            b.Doc.Regenerate();
+            if (!(elem.Location is LocationPoint lp))
+                return;
+
+            var actual = lp.Point;
+            var (exceeds, distMm, dxMm, dyMm, dzMm) = EvaluatePointPlacementDeviationMm(
+                (expectedAbsLoc.X, expectedAbsLoc.Y, expectedAbsLoc.Z),
+                (actual.X, actual.Y, actual.Z),
+                toleranceMm);
+
+            if (exceeds)
+            {
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "placement_verifier",
+                    ["severity"] = "warning",
+                    ["code"] = "PLACEMENT_DRIFT",
+                    ["sync_key"] = syncKey,
+                    ["kind"] = kindLabel,
+                    ["delta_mm"] = Math.Round(distMm, 2),
+                    ["dx_mm"] = Math.Round(dxMm, 2),
+                    ["dy_mm"] = Math.Round(dyMm, 2),
+                    ["dz_mm"] = Math.Round(dzMm, 2),
+                    ["message"] = $"{kindLabel} '{syncKey}' (id={elem.Id.Value}) placed {distMm:F1}mm from IR target (dx={dxMm:+0.0;-0.0;0.0}mm, dy={dyMm:+0.0;-0.0;0.0}mm, dz={dzMm:+0.0;-0.0;0.0}mm)."
+                });
+            }
         }
 
         private static Reference ResolveHostFaceReference(HostObject hostObj, string faceRole)
@@ -794,28 +1383,24 @@ namespace Bimmux.RevitDaemon
                     if (existingInst.GetTypeId() != symbol.Id)
                         existingInst.ChangeTypeId(symbol.Id);
 
-                    if (level != null)
-                    {
-                        var lvlParam = existingInst.get_Parameter(BuiltInParameter.FAMILY_LEVEL_PARAM);
-                        if (lvlParam != null && !lvlParam.IsReadOnly && existingInst.LevelId != level.Id)
-                            lvlParam.Set(level.Id);
-                    }
+                    AlignUnhostedFamilyInstanceLocation(b.Doc, existingInst, loc, level);
 
-                    if (existingInst.Location is LocationPoint lp)
+                    if (existingInst.Location is LocationPoint lpComp)
                     {
-                        XYZ delta = loc - lp.Point;
-                        if (delta.GetLength() > 1e-6)
-                            ElementTransformUtils.MoveElement(b.Doc, existingInst.Id, delta);
-
                         double targetRad = rotDeg * Math.PI / 180.0;
-                        double deltaRad = NormalizeAngleRad(targetRad - lp.Rotation);
-                        if (Math.Abs(deltaRad) > 1e-6)
+                        if (SyncEngine.TryExtractFamilyInstanceRotationRad(existingInst, lpComp, out double currentRad, out _))
                         {
-                            var curPt = (existingInst.Location as LocationPoint)?.Point ?? loc;
-                            var axis = Line.CreateBound(curPt, curPt + XYZ.BasisZ);
-                            ElementTransformUtils.RotateElement(b.Doc, existingInst.Id, axis, deltaRad);
+                            double deltaRad = NormalizeAngleRad(targetRad - currentRad);
+                            if (Math.Abs(deltaRad) > 1e-6)
+                            {
+                                var curPt = (existingInst.Location as LocationPoint)?.Point ?? loc;
+                                var axis = Line.CreateBound(curPt, curPt + XYZ.BasisZ);
+                                ElementTransformUtils.RotateElement(b.Doc, existingInst.Id, axis, deltaRad);
+                            }
                         }
                     }
+
+                    VerifyPointPlacementAndWarn(b, existingInst, loc, syncKey, "component_family");
 
                     return new BimApplyItemResult
                     {
@@ -832,15 +1417,15 @@ namespace Bimmux.RevitDaemon
                     recreated = true;
                 }
 
-                FamilyInstance created = level != null
-                    ? b.Doc.Create.NewFamilyInstance(loc, symbol, level, StructuralType.NonStructural)
-                    : b.Doc.Create.NewFamilyInstance(loc, symbol, StructuralType.NonStructural);
+                FamilyInstance created = PlaceUnhostedFamilyInstance(b.Doc, loc, symbol, level);
 
                 if (Math.Abs(rotDeg) > 1e-6)
                 {
                     var axis = Line.CreateBound(loc, loc + XYZ.BasisZ);
                     ElementTransformUtils.RotateElement(b.Doc, created.Id, axis, rotDeg * Math.PI / 180.0);
                 }
+
+                VerifyPointPlacementAndWarn(b, created, loc, syncKey, "component_family");
 
                 return new BimApplyItemResult
                 {

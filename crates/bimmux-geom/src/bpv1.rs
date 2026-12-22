@@ -8,8 +8,10 @@ use crate::prebuilt::{parse_inline_mesh_parts, PrebuiltMeshMap};
 use crate::primitives::{
     axis_box, box_prism_along_segment, extract_curve_loop_xy, extruded_polygon_prism_with_holes,
     non_neg_f64, oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, positive_f64,
-    resolve_beam_dims_mm, resolve_column_dims_mm, resolve_element_mesh, resolve_slab_thickness_mm,
-    resolve_wall_thickness_mm, RawMesh,
+    resolve_beam_dims_mm, resolve_column_dims_mm, resolve_constrained_height_mm,
+    resolve_element_mesh, resolve_slab_thickness_with_source, resolve_wall_thickness_with_source,
+    wall_curve_mesh,
+    RawMesh,
 };
 use crate::v03::{
     build_family_instance_v03_parts, build_wall_with_openings_meshes, IrV03Context,
@@ -223,8 +225,21 @@ fn direct_shape_bim_style(el: &Value) -> Option<([u8; 3], f32, &'static str)> {
     let ifc_class = el
         .get("extensions")
         .and_then(|x| x.get("ifc"))
-        .and_then(|i| i.get("class"))
-        .and_then(Value::as_str)
+        .and_then(|i| {
+            i.get("class")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    i.get("type_class")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+        })
+        .or_else(|| {
+            el.get("ifc_class")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
         .unwrap_or("");
     let cat = el.get("category").and_then(Value::as_str).unwrap_or("");
 
@@ -657,10 +672,13 @@ pub(crate) fn build_element_meshes(
 
     match kind.as_str() {
         "wall" => {
-            let wall_thick = v03_ctx
-                .lookup_system_type("wall", &type_name)
-                .map(|(t, _)| t)
-                .unwrap_or_else(|| resolve_wall_thickness_mm(el, scale, None));
+            let wall_thick = resolve_wall_thickness_with_source(
+                el,
+                scale,
+                Some(&v03_ctx.system_types_mm),
+                None,
+            )
+            .mm;
             let sk_lower = sync_key.trim().to_lowercase();
             if let (Some(hw), Some(ops)) = (
                 v03_ctx.host_walls.get(&sk_lower),
@@ -688,25 +706,14 @@ pub(crate) fn build_element_meshes(
                         p0[2] += base_off;
                         p1[2] += base_off;
                     }
-                    let constrained_h = el.get("top_level").and_then(Value::as_str).and_then(|top_lvl| {
-                        let tz = level_z.get(&top_lvl.to_lowercase()).copied()?;
-                        let top_off = el
-                            .get("top_offset")
-                            .and_then(Value::as_f64)
-                            .unwrap_or(0.0)
-                            * scale;
-                        let dh = (tz + top_off) - p0[2];
-                        (dh > 10.0).then_some(dh)
-                    });
-                    let h = constrained_h
-                        .or_else(|| {
-                            el.get("height")
-                                .and_then(Value::as_f64)
-                                .map(|v| v * scale)
-                                .filter(|v| *v > 10.0)
-                        })
-                        .unwrap_or(defs.wall_default_height_mm);
-                    if let Some(m) = box_prism_along_segment(p0, p1, wall_thick, 0.0, h) {
+                    let h = resolve_constrained_height_mm(
+                        el,
+                        p0[2],
+                        level_z,
+                        scale,
+                        defs.wall_default_height_mm,
+                    );
+                    if let Some(m) = wall_curve_mesh(curve, p0, p1, scale, wall_thick, 0.0, h) {
                         parts.push((m, ROLE_SOLID, solid_rgba));
                     }
                 }
@@ -764,10 +771,14 @@ pub(crate) fn build_element_meshes(
                 } else {
                     first_z.unwrap_or(0.0) + off
                 };
-                let thick = v03_ctx
-                    .lookup_system_type(&kind, &type_name)
-                    .map(|(t, _)| t)
-                    .unwrap_or_else(|| resolve_slab_thickness_mm(el, &kind, scale, None));
+                let thick = resolve_slab_thickness_with_source(
+                    el,
+                    &kind,
+                    scale,
+                    Some(&v03_ctx.system_types_mm),
+                    None,
+                )
+                .mm;
                 let (z0, z1) = if kind == "roof" {
                     (z_top, z_top + thick)
                 } else {
@@ -785,21 +796,13 @@ pub(crate) fn build_element_meshes(
                 } else {
                     bp[2]
                 };
-                let h = el
-                    .get("height")
-                    .and_then(Value::as_f64)
-                    .map(|v| v * scale)
-                    .or_else(|| {
-                        let top_lvl = el.get("top_level").and_then(Value::as_str)?;
-                        let tz = level_z.get(&top_lvl.to_lowercase()).copied()?;
-                        let dh = tz - z0;
-                        if dh > 10.0 {
-                            Some(dh)
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(defs.column_default_height_mm);
+                let h = resolve_constrained_height_mm(
+                    el,
+                    z0,
+                    level_z,
+                    scale,
+                    defs.column_default_height_mm,
+                );
                 let (col_w, col_d) = resolve_column_dims_mm(el, scale, None);
                 let hw = col_w * 0.5;
                 let hd = col_d * 0.5;

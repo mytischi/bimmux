@@ -791,12 +791,616 @@ pub fn extruded_polygon_prism_with_holes(
 }
 
 // ---------------------------------------------------------------------------
+// 2D Sketch Curves & Blend (Loft) Mesh Builder
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub enum SketchCurve2dEval {
+    Line {
+        start: [f64; 2],
+        end: [f64; 2],
+    },
+    Arc {
+        start: [f64; 2],
+        end: [f64; 2],
+        turn_deg: f64,
+    },
+    Circle {
+        center: [f64; 2],
+        radius: f64,
+    },
+    EllipticalArc {
+        center: [f64; 2],
+        rx: f64,
+        ry: f64,
+        rotation_deg: f64,
+        start_deg: f64,
+        end_deg: f64,
+    },
+}
+
+impl SketchCurve2dEval {
+    fn eval_ellipse_pt(
+        center: [f64; 2],
+        rx: f64,
+        ry: f64,
+        rot_rad: f64,
+        ang_rad: f64,
+    ) -> [f64; 2] {
+        let lx = rx * ang_rad.cos();
+        let ly = ry * ang_rad.sin();
+        let (sr, cr) = rot_rad.sin_cos();
+        [center[0] + lx * cr - ly * sr, center[1] + lx * sr + ly * cr]
+    }
+
+    fn is_closed_single(&self) -> bool {
+        match *self {
+            SketchCurve2dEval::Circle { radius, .. } => radius > 1e-3,
+            SketchCurve2dEval::EllipticalArc {
+                rx,
+                ry,
+                start_deg,
+                end_deg,
+                ..
+            } => rx > 1e-3 && ry > 1e-3 && (end_deg - start_deg).abs() >= 359.9,
+            _ => false,
+        }
+    }
+
+    fn endpoints(&self) -> Option<([f64; 2], [f64; 2])> {
+        match *self {
+            SketchCurve2dEval::Line { start, end } | SketchCurve2dEval::Arc { start, end, .. } => {
+                Some((start, end))
+            }
+            SketchCurve2dEval::EllipticalArc {
+                center,
+                rx,
+                ry,
+                rotation_deg,
+                start_deg,
+                end_deg,
+            } => {
+                let rot = rotation_deg.to_radians();
+                Some((
+                    Self::eval_ellipse_pt(center, rx, ry, rot, start_deg.to_radians()),
+                    Self::eval_ellipse_pt(center, rx, ry, rot, end_deg.to_radians()),
+                ))
+            }
+            SketchCurve2dEval::Circle { .. } => None,
+        }
+    }
+
+    fn reversed(&self) -> Self {
+        match *self {
+            SketchCurve2dEval::Line { start, end } => SketchCurve2dEval::Line {
+                start: end,
+                end: start,
+            },
+            SketchCurve2dEval::Arc {
+                start,
+                end,
+                turn_deg,
+            } => SketchCurve2dEval::Arc {
+                start: end,
+                end: start,
+                turn_deg: -turn_deg,
+            },
+            SketchCurve2dEval::Circle { center, radius } => {
+                SketchCurve2dEval::Circle { center, radius }
+            }
+            SketchCurve2dEval::EllipticalArc {
+                center,
+                rx,
+                ry,
+                rotation_deg,
+                start_deg,
+                end_deg,
+            } => SketchCurve2dEval::EllipticalArc {
+                center,
+                rx,
+                ry,
+                rotation_deg,
+                start_deg: end_deg,
+                end_deg: start_deg,
+            },
+        }
+    }
+
+    fn default_steps(&self) -> usize {
+        match *self {
+            SketchCurve2dEval::Line { .. } => 1,
+            SketchCurve2dEval::Arc { turn_deg, .. } => {
+                ((turn_deg.abs() / 7.5).ceil() as usize).clamp(8, 64)
+            }
+            SketchCurve2dEval::Circle { .. } => 48,
+            SketchCurve2dEval::EllipticalArc {
+                start_deg, end_deg, ..
+            } => (((end_deg - start_deg).abs() / 7.5).ceil() as usize).clamp(12, 64),
+        }
+    }
+
+    /// Sample `steps` intervals returning `steps + 1` points (from start to end inclusive).
+    fn sample_points(&self, steps: usize) -> Vec<[f64; 2]> {
+        let steps = steps.max(1);
+        let mut pts = Vec::with_capacity(steps + 1);
+        match *self {
+            SketchCurve2dEval::Line { start, end } => {
+                for k in 0..=steps {
+                    let t = k as f64 / steps as f64;
+                    pts.push([
+                        start[0] + (end[0] - start[0]) * t,
+                        start[1] + (end[1] - start[1]) * t,
+                    ]);
+                }
+            }
+            SketchCurve2dEval::Arc {
+                start,
+                end,
+                turn_deg,
+            } => {
+                let dx = end[0] - start[0];
+                let dy = end[1] - start[1];
+                let chord = dx.hypot(dy);
+                if chord < 1e-6 || turn_deg.abs() < 1e-4 {
+                    for k in 0..=steps {
+                        let t = k as f64 / steps as f64;
+                        pts.push([start[0] + dx * t, start[1] + dy * t]);
+                    }
+                } else {
+                    let theta = turn_deg.to_radians();
+                    let half = theta * 0.5;
+                    let left = [-dy / chord, dx / chord];
+                    let d_left = if (half.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-9 {
+                        0.0
+                    } else {
+                        (chord * 0.5) / half.tan()
+                    };
+                    let cx = (start[0] + end[0]) * 0.5 + left[0] * d_left;
+                    let cy = (start[1] + end[1]) * 0.5 + left[1] * d_left;
+                    let r = (start[0] - cx).hypot(start[1] - cy);
+                    let a0 = (start[1] - cy).atan2(start[0] - cx);
+                    for k in 0..=steps {
+                        if k == 0 {
+                            pts.push(start);
+                        } else if k == steps {
+                            pts.push(end);
+                        } else {
+                            let a = a0 + theta * (k as f64 / steps as f64);
+                            pts.push([cx + r * a.cos(), cy + r * a.sin()]);
+                        }
+                    }
+                }
+            }
+            SketchCurve2dEval::Circle { center, radius } => {
+                for k in 0..=steps {
+                    let a = std::f64::consts::TAU * (k as f64 / steps as f64);
+                    pts.push([center[0] + radius * a.cos(), center[1] + radius * a.sin()]);
+                }
+            }
+            SketchCurve2dEval::EllipticalArc {
+                center,
+                rx,
+                ry,
+                rotation_deg,
+                start_deg,
+                end_deg,
+            } => {
+                let rot = rotation_deg.to_radians();
+                let a0 = start_deg.to_radians();
+                let a1 = end_deg.to_radians();
+                for k in 0..=steps {
+                    let a = a0 + (a1 - a0) * (k as f64 / steps as f64);
+                    pts.push(Self::eval_ellipse_pt(center, rx, ry, rot, a));
+                }
+            }
+        }
+        pts
+    }
+
+    fn midpoint(&self) -> [f64; 2] {
+        let s = self.sample_points(2);
+        s[1]
+    }
+}
+
+fn poly_signed_area_2d(pts: &[[f64; 2]]) -> f64 {
+    let mut area2 = 0.0;
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    area2 * 0.5
+}
+
+fn sample_curve_loop_points(loop_curves: &[SketchCurve2dEval], steps_override: Option<&[usize]>) -> Vec<[f64; 2]> {
+    let mut pts = Vec::new();
+    for (idx, c) in loop_curves.iter().enumerate() {
+        let st = steps_override
+            .and_then(|s| s.get(idx).copied())
+            .unwrap_or_else(|| c.default_steps());
+        let seg_pts = c.sample_points(st);
+        // Drop the closing endpoint of each curve; the next curve starts there
+        for &p in &seg_pts[..seg_pts.len().saturating_sub(1)] {
+            pts.push(p);
+        }
+    }
+    pts
+}
+
+fn chain_sketch_curves_ccw(curves: &[SketchCurve2dEval]) -> Option<Vec<SketchCurve2dEval>> {
+    if curves.is_empty() {
+        return None;
+    }
+    if curves.len() == 1 && curves[0].is_closed_single() {
+        let mut c = curves[0].clone();
+        if let SketchCurve2dEval::EllipticalArc {
+            start_deg, end_deg, ..
+        } = c
+        {
+            if end_deg < start_deg {
+                c = c.reversed();
+            }
+        }
+        return Some(vec![c]);
+    }
+
+    let mut open: Vec<SketchCurve2dEval> = Vec::with_capacity(curves.len());
+    for c in curves {
+        if let Some((s, e)) = c.endpoints() {
+            if (e[0] - s[0]).hypot(e[1] - s[1]) > 1e-4 {
+                open.push(c.clone());
+            }
+        }
+    }
+    if open.len() < 2 {
+        return None;
+    }
+
+    const SNAP_TOL: f64 = 0.5;
+    let mut used = vec![false; open.len()];
+    used[0] = true;
+    let mut ordered = vec![open[0].clone()];
+    let head = open[0].endpoints()?.0;
+    let mut tail = open[0].endpoints()?.1;
+
+    while ordered.len() < open.len() {
+        let mut best: Option<(usize, bool, f64)> = None;
+        for (j, c) in open.iter().enumerate() {
+            if used[j] {
+                continue;
+            }
+            let (s, e) = c.endpoints()?;
+            let d_fwd = (s[0] - tail[0]).hypot(s[1] - tail[1]);
+            if d_fwd <= SNAP_TOL && best.is_none_or(|(_, _, bd)| d_fwd < bd) {
+                best = Some((j, false, d_fwd));
+            }
+            let d_rev = (e[0] - tail[0]).hypot(e[1] - tail[1]);
+            if d_rev <= SNAP_TOL && best.is_none_or(|(_, _, bd)| d_rev < bd) {
+                best = Some((j, true, d_rev));
+            }
+        }
+        let (j, rev, _) = best?;
+        used[j] = true;
+        let seg = if rev { open[j].reversed() } else { open[j].clone() };
+        tail = seg.endpoints()?.1;
+        ordered.push(seg);
+    }
+
+    if (tail[0] - head[0]).hypot(tail[1] - head[1]) > SNAP_TOL {
+        return None;
+    }
+
+    let sampled = sample_curve_loop_points(&ordered, None);
+    if sampled.len() < 3 || poly_signed_area_2d(&sampled).abs() < 1e-3 {
+        return None;
+    }
+    if poly_signed_area_2d(&sampled) < 0.0 {
+        ordered.reverse();
+        for c in &mut ordered {
+            *c = c.reversed();
+        }
+    }
+    Some(ordered)
+}
+
+fn cumulative_arc_params(pts: &[[f64; 2]]) -> Vec<f64> {
+    let n = pts.len();
+    let mut cum = Vec::with_capacity(n + 1);
+    cum.push(0.0);
+    let mut total = 0.0;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        total += (b[0] - a[0]).hypot(b[1] - a[1]);
+        cum.push(total);
+    }
+    if total > 1e-9 {
+        for v in &mut cum {
+            *v /= total;
+        }
+    }
+    cum[n] = 1.0;
+    cum
+}
+
+fn eval_loop_at_param(pts: &[[f64; 2]], cum: &[f64], s: f64) -> [f64; 2] {
+    let n = pts.len();
+    let s = s.clamp(0.0, 1.0);
+    for i in 0..n {
+        let s0 = cum[i];
+        let s1 = cum[i + 1];
+        if s <= s1 + 1e-12 || i == n - 1 {
+            let t = if (s1 - s0).abs() > 1e-12 {
+                ((s - s0) / (s1 - s0)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+        }
+    }
+    pts[0]
+}
+
+fn map_sketch_plane_uvw(plane: &str, u: f64, v: f64, w: f64) -> [f64; 3] {
+    match plane.trim().to_ascii_lowercase().as_str() {
+        "xz" => [u, -w, v],
+        "yz" => [w, u, v],
+        _ => [u, v, w],
+    }
+}
+
+/// Build a closed, watertight, outward-oriented 3D triangle mesh for a `blend` form
+/// lofted between `bottom_curves` (at `from_w`) and `top_curves` (at `to_w`) on `plane`
+/// (`"xy"`, `"xz"`, or `"yz"`). Supports lines, circular arcs, full circles, elliptical arcs,
+/// non-convex contours, and loops with different segment counts.
+pub fn build_blend_prism_mesh(
+    bottom_curves: &[SketchCurve2dEval],
+    top_curves: &[SketchCurve2dEval],
+    plane: &str,
+    from_w: f64,
+    to_w: f64,
+) -> Option<RawMesh> {
+    if !from_w.is_finite() || !to_w.is_finite() || (to_w - from_w).abs() < 0.1 {
+        return None;
+    }
+    let (bot_in, top_in, w0, w1) = if from_w <= to_w {
+        (bottom_curves, top_curves, from_w, to_w)
+    } else {
+        (top_curves, bottom_curves, to_w, from_w)
+    };
+
+    let bot_loop = chain_sketch_curves_ccw(bot_in)?;
+    let mut top_loop = chain_sketch_curves_ccw(top_in)?;
+
+    let (bot_pts, top_pts, same_topology): (Vec<[f64; 2]>, Vec<[f64; 2]>, bool) =
+        if bot_loop.len() == top_loop.len() {
+            let k_len = bot_loop.len();
+            if k_len > 1 {
+                let mut best_shift = 0usize;
+                let mut best_cost = f64::INFINITY;
+                for shift in 0..k_len {
+                    let mut cost = 0.0;
+                    for k in 0..k_len {
+                        let bm = bot_loop[k].midpoint();
+                        let tm = top_loop[(k + shift) % k_len].midpoint();
+                        cost += (bm[0] - tm[0]).powi(2) + (bm[1] - tm[1]).powi(2);
+                        if let (Some((bs, _)), Some((ts, _))) = (
+                            bot_loop[k].endpoints(),
+                            top_loop[(k + shift) % k_len].endpoints(),
+                        ) {
+                            cost += (bs[0] - ts[0]).powi(2) + (bs[1] - ts[1]).powi(2);
+                        }
+                    }
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_shift = shift;
+                    }
+                }
+                if best_shift > 0 {
+                    top_loop.rotate_left(best_shift);
+                }
+            }
+            let steps: Vec<usize> = (0..k_len)
+                .map(|k| bot_loop[k].default_steps().max(top_loop[k].default_steps()))
+                .collect();
+            let bp = sample_curve_loop_points(&bot_loop, Some(&steps));
+            let tp = sample_curve_loop_points(&top_loop, Some(&steps));
+            if bp.len() >= 3 && bp.len() == tp.len() {
+                (bp, tp, true)
+            } else {
+                return None;
+            }
+        } else {
+            let bp = sample_curve_loop_points(&bot_loop, None);
+            let mut tp = sample_curve_loop_points(&top_loop, None);
+            if bp.len() < 3 || tp.len() < 3 {
+                return None;
+            }
+            let u_cum = cumulative_arc_params(&bp);
+            let mut best_shift = 0usize;
+            let mut best_cost = f64::INFINITY;
+            let nt = tp.len();
+            let mut cand = Vec::with_capacity(nt);
+            for shift in 0..nt {
+                cand.clear();
+                cand.extend_from_slice(&tp[shift..]);
+                cand.extend_from_slice(&tp[..shift]);
+                let v_cum = cumulative_arc_params(&cand);
+                let mut cost = 0.0;
+                for (i, b_pt) in bp.iter().enumerate() {
+                    let t_pt = eval_loop_at_param(&cand, &v_cum, u_cum[i]);
+                    cost += (b_pt[0] - t_pt[0]).powi(2) + (b_pt[1] - t_pt[1]).powi(2);
+                }
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_shift = shift;
+                }
+            }
+            if best_shift > 0 {
+                tp.rotate_left(best_shift);
+            }
+            (bp, tp, false)
+        };
+
+    let nb = bot_pts.len();
+    let nt = top_pts.len();
+    if nb < 3 || nt < 3 {
+        return None;
+    }
+
+    let b_origin = bot_pts[0];
+    let bot_work: Vec<[f64; 2]> = bot_pts
+        .iter()
+        .map(|p| [p[0] - b_origin[0], p[1] - b_origin[1]])
+        .collect();
+    let bot_tris = triangulate_polygon_2d(&bot_work, (0..nb).collect());
+    if bot_tris.is_empty() {
+        return None;
+    }
+
+    let t_origin = top_pts[0];
+    let top_work: Vec<[f64; 2]> = top_pts
+        .iter()
+        .map(|p| [p[0] - t_origin[0], p[1] - t_origin[1]])
+        .collect();
+    let top_tris = triangulate_polygon_2d(&top_work, (0..nt).collect());
+    if top_tris.is_empty() {
+        return None;
+    }
+
+    let mut verts: Vec<[f64; 3]> = Vec::with_capacity(nb + nt);
+    for p in &bot_pts {
+        verts.push(map_sketch_plane_uvw(plane, p[0], p[1], w0));
+    }
+    for p in &top_pts {
+        verts.push(map_sketch_plane_uvw(plane, p[0], p[1], w1));
+    }
+
+    let top_base = nb as u32;
+    let mut idx: Vec<[u32; 3]> = Vec::with_capacity(bot_tris.len() + top_tris.len() + nb + nt);
+
+    // Bottom cap (-W outward normal)
+    for [a, b, c] in bot_tris {
+        idx.push([a, c, b]);
+    }
+    // Top cap (+W outward normal)
+    for [a, b, c] in top_tris {
+        idx.push([top_base + a, top_base + b, top_base + c]);
+    }
+
+    // Side walls (outward normals)
+    if same_topology {
+        for i in 0..nb {
+            let j = (i + 1) % nb;
+            let b0 = i as u32;
+            let b1 = j as u32;
+            let t0 = top_base + i as u32;
+            let t1 = top_base + j as u32;
+            idx.push([b0, b1, t1]);
+            idx.push([b0, t1, t0]);
+        }
+    } else {
+        let u_cum = cumulative_arc_params(&bot_pts);
+        let v_cum = cumulative_arc_params(&top_pts);
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < nb || j < nt {
+            let bi = (i % nb) as u32;
+            let tj = top_base + (j % nt) as u32;
+            if i < nb && j < nt {
+                let u_next = u_cum[i + 1];
+                let v_next = v_cum[j + 1];
+                let bi_next = ((i + 1) % nb) as u32;
+                let tj_next = top_base + ((j + 1) % nt) as u32;
+                if (u_next - v_next).abs() < 1e-6 {
+                    idx.push([bi, bi_next, tj_next]);
+                    idx.push([bi, tj_next, tj]);
+                    i += 1;
+                    j += 1;
+                } else if u_next < v_next {
+                    idx.push([bi, bi_next, tj]);
+                    i += 1;
+                } else {
+                    idx.push([bi, tj_next, tj]);
+                    j += 1;
+                }
+            } else if i < nb {
+                let bi_next = ((i + 1) % nb) as u32;
+                idx.push([bi, bi_next, tj]);
+                i += 1;
+            } else {
+                let tj_next = top_base + ((j + 1) % nt) as u32;
+                idx.push([bi, tj_next, tj]);
+                j += 1;
+            }
+        }
+    }
+
+    Some((verts, idx))
+}
+
+// ---------------------------------------------------------------------------
 // Real Element Dimensions & Optional Catalog Hints
 // ---------------------------------------------------------------------------
 
 const WALL_THICK_BOUNDS: (f64, f64) = (30.0, 1500.0);
 const SLAB_THICK_BOUNDS: (f64, f64) = (40.0, 2000.0);
+const EXPLICIT_THICK_BOUNDS: (f64, f64) = (f64::MIN_POSITIVE, 5000.0);
 const SECTION_DIM_BOUNDS: (f64, f64) = (20.0, 2500.0);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedThickness {
+    pub mm: f64,
+    pub used_default: bool,
+}
+
+/// Extract `(kind_lowercase, type_name_lowercase) -> thickness_mm` from `doc.system_types[]`.
+/// Accepts any positive thickness (`> 0.0`), including thin glass/membrane/gypsum assemblies.
+pub fn extract_system_type_thicknesses_mm(doc: &Value) -> HashMap<(String, String), f64> {
+    let mut out = HashMap::new();
+    let Some(stypes) = doc.get("system_types").and_then(Value::as_array) else {
+        return out;
+    };
+    for st in stypes {
+        let kind = st
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let name = st
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if kind.is_empty() || name.is_empty() {
+            continue;
+        }
+        let layer_sum: f64 = st
+            .get("layers")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|l| l.get("thickness_mm").and_then(Value::as_f64))
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .sum()
+            })
+            .unwrap_or(0.0);
+        let thick_mm = st
+            .get("thickness_mm")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(layer_sum);
+        if thick_mm.is_finite() && thick_mm > 0.0 && thick_mm <= EXPLICIT_THICK_BOUNDS.1 {
+            out.insert((kind, name), thick_mm);
+        }
+    }
+    out
+}
 
 fn is_cross_sep(c: char) -> bool {
     matches!(c, 'x' | 'X' | '×' | 'х' | 'Х')
@@ -1108,7 +1712,7 @@ pub fn parse_catalog_dimensions(doc: &Value) -> DimensionHints {
             let thick = first_bounded_f64(
                 item,
                 &["thickness_mm", "width_mm", "thickness", "width"],
-                WALL_THICK_BOUNDS,
+                EXPLICIT_THICK_BOUNDS,
             )
             .or_else(|| parse_single_dim_from_name(name, WALL_THICK_BOUNDS.0, WALL_THICK_BOUNDS.1));
 
@@ -1149,7 +1753,7 @@ pub fn parse_catalog_dimensions(doc: &Value) -> DimensionHints {
                 let thick = first_bounded_f64(
                     item,
                     &["thickness_mm", "depth_mm", "height_mm", "thickness"],
-                    SLAB_THICK_BOUNDS,
+                    EXPLICIT_THICK_BOUNDS,
                 )
                 .or_else(|| {
                     parse_single_dim_from_name(name, SLAB_THICK_BOUNDS.0, SLAB_THICK_BOUNDS.1)
@@ -1286,34 +1890,76 @@ fn lookup_element_dim_mm(
     None
 }
 
-pub fn resolve_wall_thickness_mm(el: &Value, scale: f64, hints: Option<&DimensionHints>) -> f64 {
+/// Unified wall thickness resolver shared by clash, audit, and viewer.
+/// Priority: element -> `system_types[]` -> catalog (`hints`) -> parsed `type_name` -> default.
+/// Explicit element, `system_types[]`, and catalog thicknesses accept any positive value (`> 0`).
+pub fn resolve_wall_thickness_with_source(
+    el: &Value,
+    scale: f64,
+    system_types_mm: Option<&HashMap<(String, String), f64>>,
+    hints: Option<&DimensionHints>,
+) -> ResolvedThickness {
     if let Some(v) = lookup_element_dim_mm(
         el,
         &["thickness_mm", "width_mm"],
         &["thickness", "width"],
         &["thickness_mm", "width_mm", "thickness", "width", "толщина", "ширина"],
         scale,
-        WALL_THICK_BOUNDS,
+        EXPLICIT_THICK_BOUNDS,
     ) {
-        return v;
+        return ResolvedThickness {
+            mm: v,
+            used_default: false,
+        };
     }
     let fam = el.get("family_name").and_then(Value::as_str).unwrap_or("");
-    let typ = el.get("type_name").and_then(Value::as_str).unwrap_or("");
-    if let Some(v) = hints.and_then(|h| h.lookup_wall_thickness(fam, typ)) {
-        return v;
+    let typ = el.get("type_name").and_then(Value::as_str).unwrap_or("").trim();
+    if !typ.is_empty() {
+        if let Some(&v) = system_types_mm
+            .and_then(|st| st.get(&("wall".to_string(), typ.to_lowercase())))
+            .filter(|v| v.is_finite() && **v > 0.0)
+        {
+            return ResolvedThickness {
+                mm: v,
+                used_default: false,
+            };
+        }
+    }
+    if let Some(v) = hints
+        .and_then(|h| h.lookup_wall_thickness(fam, typ))
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        return ResolvedThickness {
+            mm: v,
+            used_default: false,
+        };
     }
     if let Some(v) = parse_single_dim_from_name(typ, WALL_THICK_BOUNDS.0, WALL_THICK_BOUNDS.1) {
-        return v;
+        return ResolvedThickness {
+            mm: v,
+            used_default: false,
+        };
     }
-    geometry_defaults().wall_thickness_mm
+    ResolvedThickness {
+        mm: geometry_defaults().wall_thickness_mm,
+        used_default: true,
+    }
 }
 
-pub fn resolve_slab_thickness_mm(
+pub fn resolve_wall_thickness_mm(el: &Value, scale: f64, hints: Option<&DimensionHints>) -> f64 {
+    resolve_wall_thickness_with_source(el, scale, None, hints).mm
+}
+
+/// Unified slab (`floor`, `roof`, `ceiling`, `toposolid`) thickness resolver shared by clash, audit, and viewer.
+/// Priority: element -> `system_types[]` -> catalog (`hints`) -> parsed `type_name` -> default.
+/// Explicit element, `system_types[]`, and catalog thicknesses accept any positive value (`> 0`).
+pub fn resolve_slab_thickness_with_source(
     el: &Value,
     kind: &str,
     scale: f64,
+    system_types_mm: Option<&HashMap<(String, String), f64>>,
     hints: Option<&DimensionHints>,
-) -> f64 {
+) -> ResolvedThickness {
     if let Some(v) = lookup_element_dim_mm(
         el,
         &["thickness_mm", "depth_mm"],
@@ -1326,25 +1972,61 @@ pub fn resolve_slab_thickness_mm(
             "толщина по умолчанию",
         ],
         scale,
-        SLAB_THICK_BOUNDS,
+        EXPLICIT_THICK_BOUNDS,
     ) {
-        return v;
+        return ResolvedThickness {
+            mm: v,
+            used_default: false,
+        };
     }
     let fam = el.get("family_name").and_then(Value::as_str).unwrap_or("");
-    let typ = el.get("type_name").and_then(Value::as_str).unwrap_or("");
-    if let Some(v) = hints.and_then(|h| h.lookup_slab_thickness(fam, typ)) {
-        return v;
+    let typ = el.get("type_name").and_then(Value::as_str).unwrap_or("").trim();
+    if !typ.is_empty() {
+        if let Some(&v) = system_types_mm
+            .and_then(|st| st.get(&(kind.to_lowercase(), typ.to_lowercase())))
+            .filter(|v| v.is_finite() && **v > 0.0)
+        {
+            return ResolvedThickness {
+                mm: v,
+                used_default: false,
+            };
+        }
+    }
+    if let Some(v) = hints
+        .and_then(|h| h.lookup_slab_thickness(fam, typ))
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        return ResolvedThickness {
+            mm: v,
+            used_default: false,
+        };
     }
     if let Some(v) = parse_single_dim_from_name(typ, SLAB_THICK_BOUNDS.0, SLAB_THICK_BOUNDS.1) {
-        return v;
+        return ResolvedThickness {
+            mm: v,
+            used_default: false,
+        };
     }
     let defs = geometry_defaults();
-    match kind {
+    let mm = match kind {
         "toposolid" => 600.0,
         "roof" => defs.roof_thickness_mm,
         "ceiling" => defs.ceiling_thickness_mm,
         _ => defs.floor_thickness_mm,
+    };
+    ResolvedThickness {
+        mm,
+        used_default: true,
     }
+}
+
+pub fn resolve_slab_thickness_mm(
+    el: &Value,
+    kind: &str,
+    scale: f64,
+    hints: Option<&DimensionHints>,
+) -> f64 {
+    resolve_slab_thickness_with_source(el, kind, scale, None, hints).mm
 }
 
 pub fn resolve_column_dims_mm(
@@ -1421,21 +2103,57 @@ pub fn resolve_beam_dims_mm(el: &Value, scale: f64, hints: Option<&DimensionHint
     (explicit_w.unwrap_or(fw), explicit_d.unwrap_or(fd))
 }
 
-fn tessellate_arc_2d(
-    a: [f64; 2],
-    b: [f64; 2],
-    c: [f64; 2],
-    segments: usize,
-    out: &mut Vec<[f64; 2]>,
-) {
+#[derive(Debug, Clone, Copy)]
+pub struct ArcParams2d {
+    pub center: [f64; 2],
+    pub radius: f64,
+    pub start_ang: f64,
+    pub sweep: f64,
+}
+
+impl ArcParams2d {
+    pub fn arc_length(&self) -> f64 {
+        self.radius * self.sweep.abs()
+    }
+
+    pub fn point_at_t(&self, t: f64) -> [f64; 2] {
+        let ang = self.start_ang + self.sweep * t;
+        [
+            self.center[0] + self.radius * ang.cos(),
+            self.center[1] + self.radius * ang.sin(),
+        ]
+    }
+
+    pub fn tangent_at_t(&self, t: f64) -> [f64; 2] {
+        let ang = self.start_ang + self.sweep * t;
+        let s = self.sweep.signum();
+        [-s * ang.sin(), s * ang.cos()]
+    }
+
+    pub fn parameter_for_point(&self, pt: [f64; 2]) -> f64 {
+        let ang = (pt[1] - self.center[1]).atan2(pt[0] - self.center[0]);
+        let tau = std::f64::consts::TAU;
+        let delta = if self.sweep >= 0.0 {
+            (ang - self.start_ang).rem_euclid(tau)
+        } else {
+            -((self.start_ang - ang).rem_euclid(tau))
+        };
+        if self.sweep.abs() > 1e-9 {
+            (delta / self.sweep).clamp(0.0, 1.0)
+        } else {
+            0.5
+        }
+    }
+}
+
+pub fn fit_arc_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<ArcParams2d> {
     let bx = b[0] - a[0];
     let by = b[1] - a[1];
     let cx = c[0] - a[0];
     let cy = c[1] - a[1];
     let denom = 2.0 * (bx * cy - by * cx);
-    if denom.abs() < 1e-6 || segments < 2 {
-        out.push(a);
-        return;
+    if denom.abs() < 1e-6 {
+        return None;
     }
     let b2 = bx * bx + by * by;
     let c2 = cx * cx + cy * cy;
@@ -1444,8 +2162,7 @@ fn tessellate_arc_2d(
     let center = [a[0] + ux, a[1] + uy];
     let radius = (ux * ux + uy * uy).sqrt();
     if !radius.is_finite() || !(1e-3..=1e8).contains(&radius) {
-        out.push(a);
-        return;
+        return None;
     }
     let tau = std::f64::consts::TAU;
     let ang_a = (a[1] - center[1]).atan2(a[0] - center[0]);
@@ -1454,14 +2171,154 @@ fn tessellate_arc_2d(
     let db = (ang_b - ang_a).rem_euclid(tau);
     let dc = (ang_c - ang_a).rem_euclid(tau);
     let sweep = if db < dc { dc } else { -(tau - dc) };
+    if sweep.abs() < 1e-6 {
+        return None;
+    }
+    Some(ArcParams2d {
+        center,
+        radius,
+        start_ang: ang_a,
+        sweep,
+    })
+}
 
+pub fn arc_wall_subsegment_prism(
+    arc: &ArcParams2d,
+    z_base: f64,
+    t0: f64,
+    t1: f64,
+    thickness: f64,
+    z_min_off: f64,
+    z_max_off: f64,
+) -> Option<RawMesh> {
+    let ta = t0.clamp(0.0, 1.0);
+    let tb = t1.clamp(0.0, 1.0);
+    let sub_sweep = arc.sweep * (tb - ta);
+    if sub_sweep.abs() * arc.radius < 1.0 {
+        return None;
+    }
+    let half_t = (thickness.max(10.0)) * 0.5;
+    let r_out = arc.radius + half_t;
+    let r_in = (arc.radius - half_t).max(1.0);
+    let n = ((sub_sweep.abs().to_degrees() / 5.0).ceil() as usize).clamp(6, 64);
+    let start_ang = arc.start_ang + arc.sweep * ta;
+
+    let mut footprint: Vec<[f64; 2]> = Vec::with_capacity((n + 1) * 2);
+    for i in 0..=n {
+        let ang = start_ang + sub_sweep * (i as f64 / n as f64);
+        footprint.push([
+            arc.center[0] + r_out * ang.cos(),
+            arc.center[1] + r_out * ang.sin(),
+        ]);
+    }
+    for i in (0..=n).rev() {
+        let ang = start_ang + sub_sweep * (i as f64 / n as f64);
+        footprint.push([
+            arc.center[0] + r_in * ang.cos(),
+            arc.center[1] + r_in * ang.sin(),
+        ]);
+    }
+    extruded_polygon_prism_with_holes(&footprint, &[], z_base + z_min_off, z_base + z_max_off)
+}
+
+pub fn arc_wall_prism(
+    p0: [f64; 3],
+    pm: [f64; 3],
+    p1: [f64; 3],
+    thickness: f64,
+    z_min_off: f64,
+    z_max_off: f64,
+) -> Option<RawMesh> {
+    if let Some(arc) = fit_arc_2d([p0[0], p0[1]], [pm[0], pm[1]], [p1[0], p1[1]]) {
+        arc_wall_subsegment_prism(&arc, p0[2], 0.0, 1.0, thickness, z_min_off, z_max_off)
+    } else {
+        box_prism_along_segment(p0, p1, thickness, z_min_off, z_max_off)
+    }
+}
+
+pub fn parse_arc_mid(c: &Value, scale: f64) -> Option<[f64; 3]> {
+    if c.get("type").and_then(Value::as_str)? != "arc" {
+        return None;
+    }
+    parse_pt3(c.get("mid")?, scale)
+}
+
+pub fn wall_curve_mesh(
+    curve: &Value,
+    p0: [f64; 3],
+    p1: [f64; 3],
+    scale: f64,
+    thickness: f64,
+    z_min_off: f64,
+    z_max_off: f64,
+) -> Option<RawMesh> {
+    if let Some(mut pm) = parse_arc_mid(curve, scale) {
+        pm[2] = p0[2];
+        arc_wall_prism(p0, pm, p1, thickness, z_min_off, z_max_off)
+    } else {
+        box_prism_along_segment(p0, p1, thickness, z_min_off, z_max_off)
+    }
+}
+
+pub fn wall_curve_length_mm(curve: &Value, scale: f64) -> Option<f64> {
+    let (p0, p1) = parse_curve_endpoints(curve, scale)?;
+    if let Some(pm) = parse_arc_mid(curve, scale) {
+        if let Some(arc) = fit_arc_2d([p0[0], p0[1]], [pm[0], pm[1]], [p1[0], p1[1]]) {
+            return Some(arc.arc_length());
+        }
+    }
+    Some((p1[0] - p0[0]).hypot(p1[1] - p0[1]))
+}
+
+/// Resolve vertical element height (mm) with uniform priority:
+/// 1) `top_level` (+ optional `top_offset`) minus `base_z_mm` when > 10 mm
+/// 2) explicit `height` (preserving negative sign for downward columns when |h| > 10 mm)
+/// 3) `default_height_mm`
+pub fn resolve_constrained_height_mm(
+    el: &Value,
+    base_z_mm: f64,
+    level_z: &HashMap<String, f64>,
+    scale: f64,
+    default_height_mm: f64,
+) -> f64 {
+    if let Some(top_lvl) = el.get("top_level").and_then(Value::as_str) {
+        if let Some(&tz) = level_z.get(&top_lvl.trim().to_lowercase()) {
+            let top_off = el
+                .get("top_offset")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+                * scale;
+            let dh = (tz + top_off) - base_z_mm;
+            if dh > 10.0 {
+                return dh;
+            }
+        }
+    }
+    el.get("height")
+        .and_then(Value::as_f64)
+        .map(|v| v * scale)
+        .filter(|v| v.abs() > 10.0)
+        .unwrap_or(default_height_mm)
+}
+
+fn tessellate_arc_2d(
+    a: [f64; 2],
+    b: [f64; 2],
+    c: [f64; 2],
+    segments: usize,
+    out: &mut Vec<[f64; 2]>,
+) {
+    let Some(arc) = fit_arc_2d(a, b, c) else {
+        out.push(a);
+        return;
+    };
+    if segments < 2 {
+        out.push(a);
+        return;
+    }
     out.push(a);
     for step in 1..segments {
-        let ang = ang_a + sweep * (step as f64 / segments as f64);
-        out.push([
-            center[0] + radius * ang.cos(),
-            center[1] + radius * ang.sin(),
-        ]);
+        out.push(arc.point_at_t(step as f64 / segments as f64));
     }
 }
 

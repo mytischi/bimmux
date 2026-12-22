@@ -18,7 +18,7 @@ if (-not $SkipCli) {
     Write-Host "[1/6] Building & installing Rust Core CLI & native plugins (bimmux, bimmux-bimcraft, bimmux-import)..." -ForegroundColor Yellow
     Push-Location $Root
     try {
-        cargo build --release -p bimmux -p bimmux-bimcraft -p bimmux-import
+        cargo build --release -p bimmux -p bimmux-bimcraft -p bimmux-import-cli
         if ($LASTEXITCODE -ne 0) { throw "cargo build --release (bimmux, bimmux-bimcraft, bimmux-import) failed ($LASTEXITCODE)" }
         $dstCli = Join-Path $BinDir 'bimmux.exe'
         foreach ($binName in @('bimmux.exe', 'bimmux-bimcraft.exe', 'bimmux-import.exe')) {

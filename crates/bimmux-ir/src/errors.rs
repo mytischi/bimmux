@@ -173,15 +173,72 @@ impl CliError {
         Value::Object(root)
     }
 
-    pub fn print_human(&self) {
-        eprintln!("error [{}]: {}", self.code, self.message);
+    pub fn format_human(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(&mut out, "error [{}]: {}", self.code, self.message);
         if let Some(h) = &self.hint {
-            eprintln!("  hint: {}", h);
+            let _ = writeln!(&mut out, "  hint: {}", h);
         }
         if self.retryable {
-            eprintln!("  retryable: true");
+            let _ = writeln!(&mut out, "  retryable: true");
         }
         if let Some(ctx) = &self.context {
+            if let Some(ts) = ctx.get("timeout_status").and_then(Value::as_object) {
+                let phase = ts.get("phase").and_then(Value::as_str).unwrap_or("unknown");
+                let still_running = ts
+                    .get("still_running_in_revit")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let committed = ts
+                    .get("committed_elements")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let in_flight = ts
+                    .get("in_flight_elements")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let rolled_back = ts
+                    .get("rolled_back")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let _ = writeln!(
+                    &mut out,
+                    "  timeout status: phase={}, still_running_in_revit={}, committed={}, in_flight={}, rolled_back={}",
+                    phase, still_running, committed, in_flight, rolled_back
+                );
+            }
+            if let Some(failures) = ctx.get("failures").and_then(Value::as_array) {
+                if !failures.is_empty() {
+                    let _ = writeln!(&mut out, "  revit failures ({}):", failures.len());
+                    for f in failures.iter().take(20) {
+                        let msg = f["message"].as_str().unwrap_or("(no message)");
+                        let fid = f["failure_id"].as_str().unwrap_or("");
+                        let ids: Vec<String> = f["element_ids"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|v| v.as_i64().map(|n| n.to_string())).collect())
+                            .unwrap_or_default();
+                        let sks: Vec<&str> = f["sync_keys"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(Value::as_str).collect())
+                            .unwrap_or_default();
+                        let mut meta = Vec::new();
+                        if !fid.is_empty() {
+                            meta.push(format!("failure_id={}", fid));
+                        }
+                        if !ids.is_empty() {
+                            meta.push(format!("elements=[{}]", ids.join(",")));
+                        }
+                        if !sks.is_empty() {
+                            meta.push(format!("sync_keys=[{}]", sks.join(",")));
+                        }
+                        if meta.is_empty() {
+                            let _ = writeln!(&mut out, "    - {}", msg);
+                        } else {
+                            let _ = writeln!(&mut out, "    - {} ({})", msg, meta.join(", "));
+                        }
+                    }
+                }
+            }
             if let Some(avail) = ctx.get("available").and_then(Value::as_array) {
                 let items: Vec<String> = avail
                     .iter()
@@ -193,12 +250,13 @@ impl CliError {
                     })
                     .collect();
                 if !items.is_empty() {
-                    eprintln!("  available: {}", items.join(", "));
+                    let _ = writeln!(&mut out, "  available: {}", items.join(", "));
                 }
             } else if let Some(targets) = ctx.get("targets").and_then(Value::as_array) {
-                eprintln!("  live targets:");
+                let _ = writeln!(&mut out, "  live targets:");
                 for t in targets {
-                    eprintln!(
+                    let _ = writeln!(
+                        &mut out,
                         "    - Revit {} (pid:{}) doc={}",
                         t["revit_version"].as_str().unwrap_or("?"),
                         t["pid"].as_u64().unwrap_or(0),
@@ -207,6 +265,24 @@ impl CliError {
                 }
             }
         }
+        if !self.warnings.is_empty() {
+            let _ = writeln!(&mut out, "  warnings ({}):", self.warnings.len());
+            for w in self.warnings.iter().take(15) {
+                let code = w["code"].as_str().unwrap_or("");
+                let sk = w["sync_key"].as_str().unwrap_or("");
+                let msg = w["message"].as_str().unwrap_or("");
+                if !code.is_empty() {
+                    let _ = writeln!(&mut out, "    [{}] {} {}", code, sk, msg);
+                } else {
+                    let _ = writeln!(&mut out, "    {} {}", sk, msg);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn print_human(&self) {
+        eprint!("{}", self.format_human());
     }
 }
 
@@ -325,4 +401,55 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     (year, m as u32, d as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arc120_cli_error_formats_rollback_failures_and_preserves_json() {
+        let rpc_resp = json!({
+            "id": "req-120",
+            "ok": false,
+            "error": {
+                "code": "REVIT_TRANSACTION_ROLLED_BACK",
+                "message": "Revit transaction RolledBack: Can't edit monitored level.",
+                "retryable": false,
+                "context": {
+                    "transaction_status": "RolledBack",
+                    "failures": [
+                        {
+                            "failure_id": "a1b2c3d4-0000-0000-0000-000000000001",
+                            "message": "Can't edit monitored level.",
+                            "element_ids": [314159],
+                            "sync_keys": ["level/L2"]
+                        }
+                    ]
+                }
+            },
+            "warnings": [
+                {
+                    "code": "MONITORED_LINK_ELEMENT",
+                    "sync_key": "level/L2",
+                    "message": "Level 'L2' is Copy/Monitored from a linked model."
+                }
+            ]
+        });
+
+        let err = CliError::from_rpc(&rpc_resp);
+        let human = err.format_human();
+        assert!(human.contains("Can't edit monitored level."), "human={}", human);
+        assert!(human.contains("a1b2c3d4-0000-0000-0000-000000000001"), "human={}", human);
+        assert!(human.contains("314159"), "human={}", human);
+        assert!(human.contains("level/L2"), "human={}", human);
+        assert!(human.contains("MONITORED_LINK_ELEMENT"), "human={}", human);
+
+        let env = err.to_json_envelope();
+        assert_eq!(env["ok"], false);
+        assert_eq!(env["error"]["code"], "REVIT_TRANSACTION_ROLLED_BACK");
+        assert_eq!(env["error"]["context"]["failures"][0]["failure_id"], "a1b2c3d4-0000-0000-0000-000000000001");
+        assert_eq!(env["error"]["context"]["failures"][0]["sync_keys"][0], "level/L2");
+        assert_eq!(env["warnings"][0]["code"], "MONITORED_LINK_ELEMENT");
+    }
 }

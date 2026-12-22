@@ -75,11 +75,17 @@ pub fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliErr
         ensure_default_rule(&mut cfg, c);
         let base_loaded = ir::load_ir(Some(base_path.as_path()))?;
         let mut new_loaded = ir::load_ir(c.input.as_deref())?;
-        let base_bodies =
-            clash::bodies_from_ir_with_hints(&base_loaded.doc, "base", dim_hints.as_ref());
-        let new_bodies =
-            clash::bodies_from_ir_with_hints(&new_loaded.doc, "candidate", dim_hints.as_ref());
-        let report = clash::run_incremental_clash(&base_bodies, &new_bodies, &cfg);
+        let base_res =
+            clash::bodies_from_ir_with_diagnostics(&base_loaded.doc, "base", dim_hints.as_ref(), None);
+        let new_res = clash::bodies_from_ir_with_diagnostics(
+            &new_loaded.doc,
+            "candidate",
+            dim_hints.as_ref(),
+            None,
+        );
+        let mut report = clash::run_incremental_clash(&base_res.bodies, &new_res.bodies, &cfg);
+        report.geometry_warnings.extend(base_res.warnings);
+        report.geometry_warnings.extend(new_res.warnings);
 
         if c.bcf.is_some() || c.csv.is_some() || c.html.is_some() {
             let full_view = clash::incremental_to_clash_report(&report, cfg.cluster_radius_mm);
@@ -126,8 +132,10 @@ pub fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliErr
     if c.filter {
         ensure_default_rule(&mut cfg, c);
         let mut loaded = ir::load_ir(c.input.as_deref())?;
-        let bodies = clash::bodies_from_ir_with_hints(&loaded.doc, "ir", dim_hints.as_ref());
-        let report = clash::run_clash_detection(&bodies, &cfg);
+        let res =
+            clash::bodies_from_ir_with_diagnostics(&loaded.doc, "ir", dim_hints.as_ref(), None);
+        let mut report = clash::run_clash_detection(&res.bodies, &cfg);
+        report.geometry_warnings = res.warnings;
 
         clash::write_side_artifacts(
             &report,
@@ -147,6 +155,7 @@ pub fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliErr
 
     // 3. Standard report mode (live --revit, --set-a/--set-b, or single IR)
     let mut bodies: Vec<clash::ClashBody> = Vec::new();
+    let mut geom_warnings: Vec<String> = Vec::new();
     let mut live_pipe_name: Option<String> = None;
 
     if c.revit {
@@ -219,16 +228,14 @@ pub fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliErr
         })?;
         let loaded_a = ir::load_ir(Some(pa))?;
         let loaded_b = ir::load_ir(Some(pb))?;
-        bodies.extend(clash::bodies_from_ir_with_hints(
-            &loaded_a.doc,
-            "set_a",
-            dim_hints.as_ref(),
-        ));
-        bodies.extend(clash::bodies_from_ir_with_hints(
-            &loaded_b.doc,
-            "set_b",
-            dim_hints.as_ref(),
-        ));
+        let res_a =
+            clash::bodies_from_ir_with_diagnostics(&loaded_a.doc, "set_a", dim_hints.as_ref(), None);
+        let res_b =
+            clash::bodies_from_ir_with_diagnostics(&loaded_b.doc, "set_b", dim_hints.as_ref(), None);
+        bodies.extend(res_a.bodies);
+        bodies.extend(res_b.bodies);
+        geom_warnings.extend(res_a.warnings);
+        geom_warnings.extend(res_b.warnings);
 
         if cfg.rules.is_empty() {
             let mode = c.mode.clone().unwrap_or_else(|| {
@@ -256,15 +263,15 @@ pub fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliErr
         }
     } else {
         let loaded = ir::load_ir(c.input.as_deref())?;
-        bodies.extend(clash::bodies_from_ir_with_hints(
-            &loaded.doc,
-            "ir",
-            dim_hints.as_ref(),
-        ));
+        let res =
+            clash::bodies_from_ir_with_diagnostics(&loaded.doc, "ir", dim_hints.as_ref(), None);
+        bodies.extend(res.bodies);
+        geom_warnings.extend(res.warnings);
     }
 
     ensure_default_rule(&mut cfg, c);
     let mut report = clash::run_clash_detection(&bodies, &cfg);
+    report.geometry_warnings = geom_warnings;
 
     // Optional native Revit 3D screenshots for top clusters (embedded into BCF 2.1)
     if let (Some(cap_dir), Some(pipe_name)) = (&c.capture_dir, &live_pipe_name) {
