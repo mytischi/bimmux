@@ -64,7 +64,7 @@ pub fn run_info(cli: &Cli, timeout_ms: u64, strict_ui: bool, json_mode: bool) ->
     output_rpc(&resp, json_mode, "info")
 }
 
-pub fn run_doctor(json_mode: bool) -> Result<u8, CliError> {
+pub fn run_doctor(target_selector: Option<&str>, json_mode: bool) -> Result<u8, CliError> {
     // Strictly read-only: never mutate installed Revit DLLs during a diagnostic check.
     let update_status = update::cached_update_check(None, false);
     let appdata = std::env::var("APPDATA").unwrap_or_default();
@@ -98,7 +98,39 @@ pub fn run_doctor(json_mode: bool) -> Result<u8, CliError> {
     }
 
     let targets = pipe::probe_targets().unwrap_or_default();
-    let live_count = targets.iter().filter(|t| t.alive).count();
+    let live_targets: Vec<&pipe::LiveTarget> = targets.iter().filter(|t| t.alive).collect();
+    let live_count = live_targets.len();
+
+    // ARC-146: Read Project Base Point shift & rotation for open document(s) (read-only info RPC).
+    let inspect_targets: Vec<&pipe::LiveTarget> = match target_selector {
+        Some(sel) => pipe::select_target(
+            &live_targets.iter().map(|t| (*t).clone()).collect::<Vec<_>>(),
+            Some(sel),
+        )
+        .ok()
+        .and_then(|chosen| live_targets.iter().copied().find(|t| t.meta.pid == chosen.meta.pid))
+        .into_iter()
+        .collect(),
+        None => live_targets.clone(),
+    };
+    let mut document_base_points: Vec<Value> = Vec::new();
+    for t in inspect_targets {
+        if let Ok(resp) = pipe::call_pipe(
+            &t.meta.pipe_name,
+            "info",
+            json!({ "timeout_ms": 2000, "strict_ui": false }),
+            2500,
+        ) {
+            if let Some(entry) = extract_doctor_base_point(&resp, t.meta.pid) {
+                document_base_points.push(entry);
+            }
+        }
+    }
+    let primary_base_point = if document_base_points.len() == 1 {
+        Some(document_base_points[0].clone())
+    } else {
+        None
+    };
 
     let py_ok = Command::new("python")
         .arg("--version")
@@ -140,6 +172,8 @@ pub fn run_doctor(json_mode: bool) -> Result<u8, CliError> {
         "revit_versions": versions,
         "live_daemons": live_count,
         "targets": targets,
+        "project_base_point": primary_base_point,
+        "document_base_points": document_base_points,
         "python_available": py_ok,
         "rhino3dm_available": rhino3dm_ok,
         "rhinocode_exe": rhinocode_exe.as_ref().map(|p| p.to_string_lossy().to_string()),
@@ -167,6 +201,11 @@ pub fn run_doctor(json_mode: bool) -> Result<u8, CliError> {
             );
         }
         println!("  Live daemons : {}", live_count);
+        for bp_entry in &document_base_points {
+            if let Some(line) = format_doctor_base_point_line(bp_entry) {
+                println!("  {}", line);
+            }
+        }
         println!("  Python       : {} (rhino3dm={})", py_ok, rhino3dm_ok);
         println!(
             "  RhinoCode    : {} (live instances={})",
@@ -608,6 +647,9 @@ pub(crate) fn print_plan_human(res: &Value, latency_ms: f64) {
             println!("      hint: {}", hint);
         }
     }
+    for line in format_plan_warnings_lines(&res["warnings"]) {
+        println!("{}", line);
+    }
     if let Some(ml) = res["missing_levels"].as_array() {
         if !ml.is_empty() {
             println!("  ! Missing levels: {:?}", ml);
@@ -708,6 +750,91 @@ pub(crate) fn print_apply_human(res: &Value, warnings: &Value, latency_ms: f64) 
             }
         }
     }
+}
+
+// ------------------------------------------------------------------
+// ARC-146: Project Base Point formatting helpers for `doctor` and `plan`
+// ------------------------------------------------------------------
+
+pub(crate) fn extract_doctor_base_point(info_resp: &Value, pid: u32) -> Option<Value> {
+    if info_resp.get("ok").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let active = info_resp.get("result")?.get("active_document_info")?;
+    if active.is_null() {
+        return None;
+    }
+    let bp = active.get("project_base_point")?;
+    if bp.is_null() {
+        return None;
+    }
+    let title = active.get("title").and_then(Value::as_str).unwrap_or("");
+    let x_mm = bp.get("x_mm").and_then(Value::as_f64).unwrap_or(0.0);
+    let y_mm = bp.get("y_mm").and_then(Value::as_f64).unwrap_or(0.0);
+    let z_mm = bp.get("z_mm").and_then(Value::as_f64).unwrap_or(0.0);
+    let angle_deg = bp.get("angle_deg").and_then(Value::as_f64).unwrap_or(0.0);
+    let shifted = x_mm.abs() > 0.5 || y_mm.abs() > 0.5 || z_mm.abs() > 0.5 || angle_deg.abs() > 0.01;
+    Some(json!({
+        "pid": pid,
+        "document": title,
+        "x_mm": x_mm,
+        "y_mm": y_mm,
+        "z_mm": z_mm,
+        "angle_deg": angle_deg,
+        "shifted": shifted
+    }))
+}
+
+pub(crate) fn format_doctor_base_point_line(bp: &Value) -> Option<String> {
+    let doc = bp.get("document").and_then(Value::as_str)?;
+    let x = bp.get("x_mm").and_then(Value::as_f64).unwrap_or(0.0);
+    let y = bp.get("y_mm").and_then(Value::as_f64).unwrap_or(0.0);
+    let z = bp.get("z_mm").and_then(Value::as_f64).unwrap_or(0.0);
+    let rot = bp.get("angle_deg").and_then(Value::as_f64).unwrap_or(0.0);
+    let shifted = bp.get("shifted").and_then(Value::as_bool).unwrap_or(false);
+    let tag = if shifted { " [shifted]" } else { "" };
+    Some(format!(
+        "Base point   : '{}' X={:.1} mm, Y={:.1} mm, Z={:.1} mm, rotation={:.2} deg{}",
+        doc, x, y, z, rot, tag
+    ))
+}
+
+pub(crate) fn format_plan_warnings_lines(warnings: &Value) -> Vec<String> {
+    let Some(arr) = warnings.as_array() else {
+        return Vec::new();
+    };
+    if arr.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    lines.push(format!("  Warnings ({}):", arr.len()));
+    for w in arr.iter().take(15) {
+        let code = w["code"].as_str().unwrap_or("");
+        let code_part = if code.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", code)
+        };
+        let sk = w["sync_key"].as_str().unwrap_or("");
+        let sk_part = if sk.is_empty() {
+            String::new()
+        } else {
+            format!("{} ", sk)
+        };
+        lines.push(format!(
+            "    [{}]{} {}{}",
+            w["severity"].as_str().unwrap_or("warn"),
+            code_part,
+            sk_part,
+            w["message"].as_str().unwrap_or("")
+        ));
+        if let Some(hint) = w["hint"].as_str() {
+            if !hint.is_empty() {
+                lines.push(format!("      hint: {}", hint));
+            }
+        }
+    }
+    lines
 }
 
 // ------------------------------------------------------------------
@@ -1589,5 +1716,67 @@ mod tests {
             }
             _ => panic!("expected Apply"),
         }
+    }
+
+    #[test]
+    fn arc146_doctor_base_point_extraction_and_plan_warning_formatting() {
+        // Shifted base point extracted from info response
+        let info_shifted = json!({
+            "ok": true,
+            "result": {
+                "active_document_info": {
+                    "title": "BuildingA",
+                    "project_base_point": {
+                        "x_mm": 100.0,
+                        "y_mm": -200.0,
+                        "z_mm": 500.0,
+                        "angle_deg": 15.25
+                    }
+                }
+            }
+        });
+        let bp = extract_doctor_base_point(&info_shifted, 1234).expect("base point");
+        assert_eq!(bp["shifted"], true);
+        assert_eq!(bp["z_mm"], 500.0);
+        assert_eq!(bp["angle_deg"], 15.25);
+        let line = format_doctor_base_point_line(&bp).unwrap();
+        assert!(line.contains("X=100.0 mm"));
+        assert!(line.contains("Z=500.0 mm"));
+        assert!(line.contains("rotation=15.25 deg"));
+        assert!(line.contains("[shifted]"));
+
+        // Zero shift -> shifted=false, no [shifted] tag, and plan warnings empty produces zero lines
+        let info_zero = json!({
+            "ok": true,
+            "result": {
+                "active_document_info": {
+                    "title": "BuildingZero",
+                    "project_base_point": { "x_mm": 0.0, "y_mm": 0.0, "z_mm": 0.0, "angle_deg": 0.0 }
+                }
+            }
+        });
+        let bp0 = extract_doctor_base_point(&info_zero, 1234).expect("zero bp");
+        assert_eq!(bp0["shifted"], false);
+        let line0 = format_doctor_base_point_line(&bp0).unwrap();
+        assert!(!line0.contains("[shifted]"));
+        assert!(format_plan_warnings_lines(&json!([])).is_empty());
+
+        // Non-empty plan warnings include base point shift and constant level shift messages
+        let warns = json!([
+            {
+                "severity": "warning",
+                "code": "PROJECT_BASE_POINT_SHIFTED",
+                "message": "Project Base Point is shifted (X=0.0 mm, Y=0.0 mm, Z=500.0 mm, rotation=0.00 deg); input IR uses origin='internal'.",
+                "hint": "Verify level heights."
+            },
+            {
+                "severity": "warning",
+                "code": "LEVEL_ELEVATION_CONSTANT_SHIFT",
+                "message": "IR levels (origin='internal') differ from same-named Revit levels by a constant -500.0 mm across 2 level(s) (L1, L2)."
+            }
+        ]);
+        let wlines = format_plan_warnings_lines(&warns);
+        assert!(wlines.iter().any(|l| l.contains("PROJECT_BASE_POINT_SHIFTED") && l.contains("origin='internal'")));
+        assert!(wlines.iter().any(|l| l.contains("LEVEL_ELEVATION_CONSTANT_SHIFT") && l.contains("-500.0 mm")));
     }
 }

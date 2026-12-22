@@ -55,7 +55,7 @@ fn main() -> ExitCode {
 fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
     match &cli.command {
         Commands::Targets => cmd_misc::run_targets(json_mode),
-        Commands::Doctor => cmd_sync::run_doctor(json_mode),
+        Commands::Doctor => cmd_sync::run_doctor(cli.target.as_deref(), json_mode),
         Commands::Up {
             revit,
             file,

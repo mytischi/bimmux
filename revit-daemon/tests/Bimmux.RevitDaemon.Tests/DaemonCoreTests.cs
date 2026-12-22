@@ -1505,6 +1505,82 @@ namespace Bimmux.RevitDaemon.Tests
         }
 
         [Fact]
+        public void Arc146_BasePointShiftWarning_SilentAtZeroShift_WarnsAndNamesOriginWhenShifted()
+        {
+            // Zero shift -> null (no extra messages!)
+            var zeroBp = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["x_mm"] = 0.0,
+                ["y_mm"] = 0.0,
+                ["z_mm"] = 0.0,
+                ["angle_deg"] = 0.0
+            };
+            Assert.Null(SyncEngine.BuildBasePointShiftWarning(zeroBp, "internal"));
+            Assert.Null(SyncEngine.BuildBasePointShiftWarning(zeroBp, "project_base"));
+
+            // Non-zero Z shift -> emits PROJECT_BASE_POINT_SHIFTED naming input IR origin
+            var shiftedZ = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["x_mm"] = 0.0,
+                ["y_mm"] = 0.0,
+                ["z_mm"] = 500.0,
+                ["angle_deg"] = 0.0
+            };
+            var warnInternal = SyncEngine.BuildBasePointShiftWarning(shiftedZ, "internal");
+            Assert.NotNull(warnInternal);
+            Assert.Equal("PROJECT_BASE_POINT_SHIFTED", warnInternal["code"]);
+            Assert.Equal("internal", warnInternal["origin"]);
+            Assert.Contains("origin='internal'", Convert.ToString(warnInternal["message"]));
+            Assert.Contains("500.0", Convert.ToString(warnInternal["message"]));
+
+            // Non-zero rotation only -> also emits warning naming project_base
+            var rotatedOnly = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["x_mm"] = 0.0,
+                ["y_mm"] = 0.0,
+                ["z_mm"] = 0.0,
+                ["angle_deg"] = 12.5
+            };
+            var warnRot = SyncEngine.BuildBasePointShiftWarning(rotatedOnly, "project_base");
+            Assert.NotNull(warnRot);
+            Assert.Equal("project_base", warnRot["origin"]);
+            Assert.Contains("12.50 deg", Convert.ToString(warnRot["message"]));
+        }
+
+        [Fact]
+        public void Arc146_ConstantLevelElevationShift_WarnsOnConstantDelta_SilentOnZeroOrMixedDeltas()
+        {
+            var revitLevels = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["L1"] = 500.0,
+                ["L2"] = 3500.0,
+                ["L3"] = 6500.0
+            };
+
+            // Zero shift -> null (no extra messages!)
+            var irMatching = new List<(string, double)> { ("L1", 500.0), ("L2", 3500.0), ("L3", 6500.0) };
+            Assert.Null(SyncEngine.DetectConstantLevelElevationShiftWarning(irMatching, revitLevels, "internal", 500.0));
+
+            // Constant -500 mm shift across all 3 levels -> warns!
+            var irShifted = new List<(string, double)> { ("L1", 0.0), ("L2", 3000.0), ("L3", 6000.0) };
+            var warn = SyncEngine.DetectConstantLevelElevationShiftWarning(irShifted, revitLevels, "internal", 500.0);
+            Assert.NotNull(warn);
+            Assert.Equal("LEVEL_ELEVATION_CONSTANT_SHIFT", warn["code"]);
+            Assert.Equal(-500.0, Convert.ToDouble(warn["shift_mm"]));
+            Assert.Contains("-500.0 mm", Convert.ToString(warn["message"]));
+
+            // Non-constant deltas (intentional floor height change) -> null!
+            var irMixed = new List<(string, double)> { ("L1", 500.0), ("L2", 3800.0), ("L3", 7200.0) };
+            Assert.Null(SyncEngine.DetectConstantLevelElevationShiftWarning(irMixed, revitLevels, "project_base", 0.0));
+
+            // Single level matching PBP Z shift -> warns; single level with unrelated delta -> null
+            var irSinglePbp = new List<(string, double)> { ("L1", 0.0) };
+            Assert.NotNull(SyncEngine.DetectConstantLevelElevationShiftWarning(irSinglePbp, revitLevels, "internal", 500.0));
+            var irSingleOther = new List<(string, double)> { ("L1", 250.0) };
+            Assert.Null(SyncEngine.DetectConstantLevelElevationShiftWarning(irSingleOther, revitLevels, "internal", 500.0));
+        }
+
+        [Fact]
         public void CurtainLines_AreInnerPositions_AndMustFillTheWall()
         {
             Assert.Equal(new List<double> { 800, 1800 }, BimBuilder.CurtainLinePositionsMm(new List<double> { 800, 1000, 1200 }, 3000, "columns", "w"));

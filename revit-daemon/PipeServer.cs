@@ -335,6 +335,38 @@ namespace Bimmux.RevitDaemon
             _registry.LogEvent(evt);
         }
 
+        internal static Dictionary<string, object> ReadProjectBasePointInfo(Document doc)
+        {
+            if (doc == null || doc.IsFamilyDocument)
+                return null;
+            try
+            {
+                var pbp = BasePoint.GetProjectBasePoint(doc);
+                if (pbp == null)
+                    return null;
+                var pos = pbp.Position;
+                double angleDeg = 0.0;
+                try
+                {
+                    var ap = pbp.get_Parameter(BuiltInParameter.BASEPOINT_ANGLETON_PARAM);
+                    if (ap != null && ap.HasValue)
+                        angleDeg = Math.Round(ap.AsDouble() * 180.0 / Math.PI, 4);
+                }
+                catch { }
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["x_mm"] = Math.Round(UnitUtils.ConvertFromInternalUnits(pos.X, UnitTypeId.Millimeters), 2),
+                    ["y_mm"] = Math.Round(UnitUtils.ConvertFromInternalUnits(pos.Y, UnitTypeId.Millimeters), 2),
+                    ["z_mm"] = Math.Round(UnitUtils.ConvertFromInternalUnits(pos.Z, UnitTypeId.Millimeters), 2),
+                    ["angle_deg"] = angleDeg
+                };
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         private async Task<Dictionary<string, object>> HandleInfoAsync(
             string reqId,
             Dictionary<string, object> paramObj,
@@ -376,6 +408,7 @@ namespace Bimmux.RevitDaemon
                 {
                     var activeView = activeUiDoc.ActiveView;
                     bool guarded = GuardPolicy.IsProtected(activeDoc, Process.GetCurrentProcess().Id, app.VersionNumber, out var guardReason);
+                    var basePointInfo = ReadProjectBasePointInfo(activeDoc);
                     activeDocInfo = new Dictionary<string, object>(StringComparer.Ordinal)
                     {
                         ["title"] = activeDoc.Title ?? string.Empty,
@@ -386,6 +419,7 @@ namespace Bimmux.RevitDaemon
                         ["is_read_only"] = activeDoc.IsReadOnly,
                         ["read_only_guarded"] = guarded,
                         ["read_only_reason"] = guardReason,
+                        ["project_base_point"] = basePointInfo,
                         ["active_view"] = activeView != null
                             ? new Dictionary<string, object>(StringComparer.Ordinal)
                             {
@@ -559,21 +593,7 @@ namespace Bimmux.RevitDaemon
                     });
                 }
 
-                Dictionary<string, object> basePoint = null;
-                if (!doc.IsFamilyDocument)
-                {
-                    var pbp = BasePoint.GetProjectBasePoint(doc);
-                    if (pbp != null)
-                    {
-                        var pos = pbp.Position;
-                        basePoint = new Dictionary<string, object>(StringComparer.Ordinal)
-                        {
-                            ["x_mm"] = Math.Round(UnitUtils.ConvertFromInternalUnits(pos.X, UnitTypeId.Millimeters), 2),
-                            ["y_mm"] = Math.Round(UnitUtils.ConvertFromInternalUnits(pos.Y, UnitTypeId.Millimeters), 2),
-                            ["z_mm"] = Math.Round(UnitUtils.ConvertFromInternalUnits(pos.Z, UnitTypeId.Millimeters), 2)
-                        };
-                    }
-                }
+                Dictionary<string, object> basePoint = ReadProjectBasePointInfo(doc);
 
                 return new Dictionary<string, object>(StringComparer.Ordinal)
                 {
