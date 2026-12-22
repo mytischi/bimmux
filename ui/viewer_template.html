@@ -1435,7 +1435,7 @@
   .hover-tip-meta {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 10px;
     color: var(--fg-3);
     font-size: 10.5px;
     overflow: hidden;
@@ -1444,10 +1444,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-  .hover-tip-sep {
-    color: var(--fg-4);
-    flex-shrink: 0;
   }
   .hud-hidden-badge {
     display: none;
@@ -7961,7 +7957,7 @@ function showHoverTooltipAt(el, clientX, clientY) {
   tip.innerHTML =
     `<div class="hover-tip-name">${escapeHtml(title)}</div>` +
     (metaParts.length > 0
-      ? `<div class="hover-tip-meta">${metaParts.join('<span class="hover-tip-sep" aria-hidden="true">·</span>')}</div>`
+      ? `<div class="hover-tip-meta">${metaParts.join("")}</div>`
       : "");
   tip.classList.add("visible");
   tip.setAttribute("aria-hidden", "false");

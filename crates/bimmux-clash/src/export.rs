@@ -200,8 +200,8 @@ pub fn write_html_report(path: &Path, report: &ClashReport) -> Result<(), CliErr
              <td><span class=\"tag {ct}\">{ct}</span></td>\
              <td><span class=\"sev {sev}\">{sev}</span></td>\
              <td class=\"mono\">{metric}</td>\
-             <td><strong>{ea}</strong><div class=\"sub\">{cat_a} · {lvl_a}</div></td>\
-             <td><strong>{eb}</strong><div class=\"sub\">{cat_b} · {lvl_b}</div></td>\
+             <td><strong>{ea}</strong><div class=\"sub\">{cat_a}, {lvl_a}</div></td>\
+             <td><strong>{eb}</strong><div class=\"sub\">{cat_b}, {lvl_b}</div></td>\
              <td class=\"mono muted\">[{x:.0}, {y:.0}, {z:.0}]</td>\
              <td class=\"muted\">{rule}</td>\
              </tr>\n",
@@ -262,7 +262,7 @@ pub fn write_html_report(path: &Path, report: &ClashReport) -> Result<(), CliErr
 <body>
 <header>
   <h1>{{arch++}} <span class="muted">/ bimmux clash report</span></h1>
-  <div class="mono muted">{engine} · {ms:.2} ms</div>
+  <div class="mono muted">{engine} — {ms:.2} ms</div>
 </header>
 <div class="kpis">
   <div class="kpi"><div class="lbl">Bodies Checked</div><div class="val mono">{bodies}</div></div>
