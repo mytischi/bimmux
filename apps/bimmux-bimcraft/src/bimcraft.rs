@@ -96,27 +96,45 @@ pub fn run_bimcraft(args: &BimcraftArgs, json_mode: bool) -> Result<u8, CliError
                     .and_then(Value::as_array)
                     .map(|a| a.len())
                     .unwrap_or(0);
+                let warn_diags: Vec<&Value> = ir
+                    .get("diagnostics")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|d| d.get("level").and_then(Value::as_str) == Some("warn"))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 if json_mode {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&json!({
-                            "ok": true,
-                            "out": out_path.display().to_string(),
-                            "schema_version": "0.3",
-                            "elements": el_count,
-                            "family_definitions": fam_count,
-                            "system_types": sys_count,
-                        }))
-                        .unwrap()
-                    );
+                    let mut summary = Map::new();
+                    summary.insert("ok".to_string(), json!(true));
+                    summary.insert("out".to_string(), json!(out_path.display().to_string()));
+                    summary.insert("schema_version".to_string(), json!("0.3"));
+                    summary.insert("elements".to_string(), json!(el_count));
+                    summary.insert("family_definitions".to_string(), json!(fam_count));
+                    summary.insert("system_types".to_string(), json!(sys_count));
+                    summary.insert("warning_count".to_string(), json!(warn_diags.len()));
+                    if !warn_diags.is_empty() {
+                        summary.insert(
+                            "warnings".to_string(),
+                            Value::Array(warn_diags.iter().map(|d| (*d).clone()).collect()),
+                        );
+                    }
+                    println!("{}", serde_json::to_string(&Value::Object(summary)).unwrap());
                 } else {
                     println!(
-                        "Wrote IR v0.3 -> {} ({} elements, {} family definitions, {} system types)",
+                        "Wrote IR v0.3 -> {} ({} elements, {} family definitions, {} system types, {} warnings)",
                         out_path.display(),
                         el_count,
                         fam_count,
-                        sys_count
+                        sys_count,
+                        warn_diags.len()
                     );
+                    for w in &warn_diags {
+                        let code = w.get("code").and_then(Value::as_str).unwrap_or("WARN");
+                        let msg = w.get("message").and_then(Value::as_str).unwrap_or("");
+                        eprintln!("warn [{}]: {}", code, msg);
+                    }
                 }
             } else {
                 println!("{}", rendered);
@@ -591,14 +609,19 @@ fn resolve_form_plane_axis(form: &Value, plane_axes: &HashMap<String, PlaneAxis>
 }
 
 fn detect_unsupported_form_reason(form: &Value) -> Option<&'static str> {
-    if form.get("sweep").is_some() {
-        return Some("sweep");
-    }
-    if form.get("top").is_some() {
-        return Some("blend");
+    if let Some(sweep) = form.get("sweep") {
+        if !sweep.is_null() {
+            if sweep.get("end").is_some_and(|v| !v.is_null()) {
+                return Some("swept_blend");
+            }
+            return Some("sweep");
+        }
     }
     if form.get("host").and_then(|h| h.get("line")).is_some() {
         return Some("ref_line_host");
+    }
+    if form.get("axis").is_some_and(|v| !v.is_null()) {
+        return Some("revolve");
     }
     if let Some(sketch) = form.get("sketch").and_then(Value::as_array) {
         if sketch
@@ -608,7 +631,208 @@ fn detect_unsupported_form_reason(form: &Value) -> Option<&'static str> {
             return Some("revolve");
         }
     }
+    if form
+        .get("twist")
+        .and_then(Value::as_f64)
+        .is_some_and(|t| t.is_finite() && t.abs() > 1e-6)
+    {
+        return Some("twist");
+    }
     None
+}
+
+fn extract_bimc_sketch_curves(
+    sketch: &[Value],
+    vars: &HashMap<String, f64>,
+) -> Option<(Vec<Value>, Vec<bimmux_geom::SketchCurve2dEval>)> {
+    let mut json_curves: Vec<Value> = Vec::with_capacity(sketch.len());
+    let mut eval_curves: Vec<bimmux_geom::SketchCurve2dEval> = Vec::with_capacity(sketch.len());
+
+    for seg in sketch {
+        // Elliptical arc: { centre/center, rx, ry, start_deg/from, end_deg/to, rotation_deg/angle }
+        if seg.get("rx").is_some() && seg.get("ry").is_some() {
+            let c_arr = seg
+                .get("centre")
+                .or_else(|| seg.get("center"))
+                .and_then(Value::as_array)?;
+            if c_arr.len() < 2 {
+                return None;
+            }
+            let cx = eval_simple_expr(&c_arr[0], vars)?;
+            let cy = eval_simple_expr(&c_arr[1], vars)?;
+            let rx = eval_simple_expr(seg.get("rx")?, vars)?;
+            let ry = eval_simple_expr(seg.get("ry")?, vars)?;
+            if !cx.is_finite() || !cy.is_finite() || !rx.is_finite() || !ry.is_finite() || rx <= 0.1 || ry <= 0.1 {
+                return None;
+            }
+            let rot_val = seg.get("rotation_deg").or_else(|| seg.get("angle"));
+            let rot_deg = rot_val.and_then(|v| eval_simple_expr(v, vars)).unwrap_or(0.0);
+            let s_val = seg.get("start_deg").or_else(|| seg.get("from"));
+            let e_val = seg.get("end_deg").or_else(|| seg.get("to"));
+            let start_deg = s_val.and_then(|v| eval_simple_expr(v, vars)).unwrap_or(0.0);
+            let end_deg = e_val.and_then(|v| eval_simple_expr(v, vars)).unwrap_or(360.0);
+            if (end_deg - start_deg).abs() < 1e-4 {
+                return None;
+            }
+            let mut co = Map::new();
+            co.insert("type".to_string(), json!("elliptical_arc"));
+            co.insert(
+                "center".to_string(),
+                json!([
+                    value_to_expr_string(&c_arr[0]).unwrap_or_else(|| fmt_num_expr(cx)),
+                    value_to_expr_string(&c_arr[1]).unwrap_or_else(|| fmt_num_expr(cy)),
+                ]),
+            );
+            co.insert(
+                "rx".to_string(),
+                json!(value_to_expr_string(seg.get("rx")?).unwrap_or_else(|| fmt_num_expr(rx))),
+            );
+            co.insert(
+                "ry".to_string(),
+                json!(value_to_expr_string(seg.get("ry")?).unwrap_or_else(|| fmt_num_expr(ry))),
+            );
+            if let Some(rv) = rot_val.and_then(value_to_expr_string) {
+                co.insert("rotation_deg".to_string(), json!(rv));
+            } else if rot_deg.abs() > 1e-6 {
+                co.insert("rotation_deg".to_string(), json!(rot_deg));
+            }
+            co.insert(
+                "start_deg".to_string(),
+                json!(s_val.and_then(value_to_expr_string).unwrap_or_else(|| fmt_num_expr(start_deg))),
+            );
+            co.insert(
+                "end_deg".to_string(),
+                json!(e_val.and_then(value_to_expr_string).unwrap_or_else(|| fmt_num_expr(end_deg))),
+            );
+            json_curves.push(Value::Object(co));
+            eval_curves.push(bimmux_geom::SketchCurve2dEval::EllipticalArc {
+                center: [cx, cy],
+                rx,
+                ry,
+                rotation_deg: rot_deg,
+                start_deg,
+                end_deg,
+            });
+            continue;
+        }
+
+        // Whole circle: { centre/center: [cx, cy], radius: r }
+        if let (Some(c_arr), Some(r_val)) = (
+            seg.get("centre")
+                .or_else(|| seg.get("center"))
+                .and_then(Value::as_array),
+            seg.get("radius"),
+        ) {
+            if c_arr.len() < 2 {
+                return None;
+            }
+            let cx = eval_simple_expr(&c_arr[0], vars)?;
+            let cy = eval_simple_expr(&c_arr[1], vars)?;
+            let r = eval_simple_expr(r_val, vars)?;
+            if !cx.is_finite() || !cy.is_finite() || !r.is_finite() || r <= 0.1 {
+                return None;
+            }
+            json_curves.push(json!({
+                "type": "circle",
+                "center": [
+                    value_to_expr_string(&c_arr[0]).unwrap_or_else(|| fmt_num_expr(cx)),
+                    value_to_expr_string(&c_arr[1]).unwrap_or_else(|| fmt_num_expr(cy)),
+                ],
+                "radius": value_to_expr_string(r_val).unwrap_or_else(|| fmt_num_expr(r)),
+            }));
+            eval_curves.push(bimmux_geom::SketchCurve2dEval::Circle {
+                center: [cx, cy],
+                radius: r,
+            });
+            continue;
+        }
+
+        // Line or Arc segment: { start, end, turn? | mid? }
+        let s_arr = seg.get("start").and_then(Value::as_array)?;
+        let e_arr = seg.get("end").and_then(Value::as_array)?;
+        if s_arr.len() < 2 || e_arr.len() < 2 {
+            return None;
+        }
+        let su = eval_simple_expr(&s_arr[0], vars)?;
+        let sv = eval_simple_expr(&s_arr[1], vars)?;
+        let eu = eval_simple_expr(&e_arr[0], vars)?;
+        let ev = eval_simple_expr(&e_arr[1], vars)?;
+        if !su.is_finite() || !sv.is_finite() || !eu.is_finite() || !ev.is_finite() {
+            return None;
+        }
+        if (eu - su).hypot(ev - sv) < 1e-4 {
+            continue;
+        }
+        let s_expr = json!([
+            value_to_expr_string(&s_arr[0]).unwrap_or_else(|| fmt_num_expr(su)),
+            value_to_expr_string(&s_arr[1]).unwrap_or_else(|| fmt_num_expr(sv)),
+        ]);
+        let e_expr = json!([
+            value_to_expr_string(&e_arr[0]).unwrap_or_else(|| fmt_num_expr(eu)),
+            value_to_expr_string(&e_arr[1]).unwrap_or_else(|| fmt_num_expr(ev)),
+        ]);
+
+        if let Some(turn_val) = seg.get("turn").or_else(|| seg.get("turn_deg")) {
+            if let Some(turn_deg) = eval_simple_expr(turn_val, vars) {
+                if turn_deg.is_finite() && turn_deg.abs() > 1e-4 && turn_deg.abs() < 359.999 {
+                    json_curves.push(json!({
+                        "type": "arc",
+                        "start": s_expr,
+                        "end": e_expr,
+                        "turn_deg": value_to_expr_string(turn_val).unwrap_or_else(|| fmt_num_expr(turn_deg)),
+                    }));
+                    eval_curves.push(bimmux_geom::SketchCurve2dEval::Arc {
+                        start: [su, sv],
+                        end: [eu, ev],
+                        turn_deg,
+                    });
+                    continue;
+                }
+            }
+        }
+        if let Some(m_arr) = seg.get("mid").and_then(Value::as_array) {
+            if m_arr.len() >= 2 {
+                if let (Some(mu), Some(mv)) = (
+                    eval_simple_expr(&m_arr[0], vars),
+                    eval_simple_expr(&m_arr[1], vars),
+                ) {
+                    if let Some(arc_p) = bimmux_geom::fit_arc_2d([su, sv], [mu, mv], [eu, ev]) {
+                        json_curves.push(json!({
+                            "type": "arc",
+                            "start": s_expr,
+                            "end": e_expr,
+                            "mid": [
+                                value_to_expr_string(&m_arr[0]).unwrap_or_else(|| fmt_num_expr(mu)),
+                                value_to_expr_string(&m_arr[1]).unwrap_or_else(|| fmt_num_expr(mv)),
+                            ],
+                        }));
+                        eval_curves.push(bimmux_geom::SketchCurve2dEval::Arc {
+                            start: [su, sv],
+                            end: [eu, ev],
+                            turn_deg: arc_p.sweep.to_degrees(),
+                        });
+                        continue;
+                    }
+                }
+            }
+        }
+
+        json_curves.push(json!({
+            "type": "line",
+            "start": s_expr,
+            "end": e_expr,
+        }));
+        eval_curves.push(bimmux_geom::SketchCurve2dEval::Line {
+            start: [su, sv],
+            end: [eu, ev],
+        });
+    }
+
+    if json_curves.is_empty() {
+        None
+    } else {
+        Some((json_curves, eval_curves))
+    }
 }
 
 fn fmt_num_expr(n: f64) -> String {
@@ -936,6 +1160,28 @@ fn eval_form_meshes_for_vars(
         return Vec::new();
     }
 
+    if let Some(top_arr) = form
+        .get("top")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        if let (Some((_, bot_eval)), Some((_, top_eval))) = (
+            extract_bimc_sketch_curves(sketch, vars),
+            extract_bimc_sketch_curves(top_arr, vars),
+        ) {
+            if let Some(m) = bimmux_geom::build_blend_prism_mesh(
+                &bot_eval,
+                &top_eval,
+                axis.as_str(),
+                from_v,
+                to_v,
+            ) {
+                return vec![m];
+            }
+        }
+        return Vec::new();
+    }
+
     let extracted = extract_sketch_polygon_loops(sketch, vars);
     let mut out = Vec::with_capacity(extracted.solids.len());
     for solid in &extracted.solids {
@@ -1257,9 +1503,90 @@ fn extract_parametric_family_spec(
             .filter(|s| !s.is_empty());
 
         let sketch = form.get("sketch").and_then(Value::as_array);
-        let rect_uv = sketch.and_then(|sk| extract_rect_uv_exprs(sk, default_vars));
+        let top_sketch = form
+            .get("top")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty());
         let from_str = form.get("from").and_then(value_to_expr_string);
         let to_str = form.get("to").and_then(value_to_expr_string);
+
+        // Blend form (`sketch` at `from` lofted to `top` at `to`)
+        if let Some(top_sk) = top_sketch {
+            if let (Some(bot_sk), Some(f_expr), Some(t_expr), Some(from_v), Some(to_v)) = (
+                sketch,
+                from_str,
+                to_str,
+                form.get("from").and_then(|v| eval_simple_expr(v, default_vars)),
+                form.get("to").and_then(|v| eval_simple_expr(v, default_vars)),
+            ) {
+                if let (Some((bot_json, bot_eval)), Some((top_json, top_eval))) = (
+                    extract_bimc_sketch_curves(bot_sk, default_vars),
+                    extract_bimc_sketch_curves(top_sk, default_vars),
+                ) {
+                    if let Some(raw_mesh) = bimmux_geom::build_blend_prism_mesh(
+                        &bot_eval,
+                        &top_eval,
+                        axis.as_str(),
+                        from_v,
+                        to_v,
+                    ) {
+                        let mut cuts_ids: Vec<String> = Vec::new();
+                        if let Some(m_bb) = raw_mesh_bounds(&raw_mesh) {
+                            if is_void {
+                                for (sid, sb) in &prior_solids {
+                                    if boxes_overlap(&m_bb, sb) {
+                                        cuts_ids.push(sid.clone());
+                                    }
+                                }
+                            } else {
+                                prior_solids.push((form_id.clone(), m_bb));
+                            }
+                        }
+
+                        let mut fo = Map::new();
+                        fo.insert("id".to_string(), json!(form_id));
+                        fo.insert("kind".to_string(), json!("blend"));
+                        fo.insert("is_void".to_string(), json!(is_void));
+                        if !cuts_ids.is_empty() {
+                            fo.insert("cuts_form_ids".to_string(), json!(cuts_ids));
+                        }
+                        fo.insert("plane".to_string(), json!(axis.as_str()));
+                        fo.insert("bottom_curves".to_string(), Value::Array(bot_json));
+                        fo.insert("top_curves".to_string(), Value::Array(top_json));
+                        fo.insert("from".to_string(), json!(f_expr));
+                        fo.insert("to".to_string(), json!(t_expr));
+                        if let Some(vis) = visible_expr {
+                            fo.insert("visible".to_string(), json!(vis));
+                        }
+                        if let Some(mp) = mat_param {
+                            fo.insert("material_param".to_string(), json!(mp));
+                        }
+                        if let Some(mn) = mat_name {
+                            fo.insert("material".to_string(), json!(mn));
+                        }
+                        if let Some(sc) = subcat {
+                            fo.insert("subcategory".to_string(), json!(sc));
+                        }
+                        fo.insert("fallback_mesh".to_string(), raw_mesh_to_json(&raw_mesh));
+                        forms_out.push(Value::Object(fo));
+                        continue;
+                    }
+                }
+            }
+            diagnostics_out.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "BIMCRAFT_UNSUPPORTED_FAMILY_FORM",
+                "message": format!(
+                    "Family '{}' form '{}' is a 'blend' whose bottom/top contours or from/to bounds could not be extracted into closed parallel loops; skipped instead of substituting a bounding box.",
+                    fam_name, form_id
+                ),
+                "metrics": { "family": fam_name, "form_id": form_id, "unsupported_kind": "blend" }
+            }));
+            continue;
+        }
+
+        let rect_uv = sketch.and_then(|sk| extract_rect_uv_exprs(sk, default_vars));
         let eval_bbox = eval_form_box_for_vars(form, &plane_axes, default_vars);
 
         if let (Some((u0, u1, v0, v1)), Some(f_expr), Some(t_expr)) =
@@ -1478,27 +1805,37 @@ fn extract_parametric_family_spec(
     let mut param_syms: Vec<Value> = Vec::new();
     if let Some(syms) = fam_val.get("symbols").and_then(Value::as_array) {
         for sym in syms {
-            let subcat = sym.get("subcategory").and_then(Value::as_str);
+            let subcat = sym
+                .get("subcategory")
+                .or_else(|| sym.get("style"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             if let Some(line_arr) = sym.get("line").and_then(Value::as_array) {
-                if line_arr.len() == 2 {
-                    if let (Some(a), Some(b)) = (line_arr[0].as_array(), line_arr[1].as_array()) {
-                        if a.len() >= 2 && b.len() >= 2 {
-                            if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
-                                value_to_expr_string(&a[0]),
-                                value_to_expr_string(&a[1]),
-                                value_to_expr_string(&b[0]),
-                                value_to_expr_string(&b[1]),
-                            ) {
-                                let mut so = Map::new();
-                                so.insert("type".to_string(), json!("line"));
-                                so.insert("x0".to_string(), json!(x0));
-                                so.insert("y0".to_string(), json!(y0));
-                                so.insert("x1".to_string(), json!(x1));
-                                so.insert("y1".to_string(), json!(y1));
-                                if let Some(sc) = subcat {
-                                    so.insert("subcategory".to_string(), json!(sc));
+                if line_arr.len() >= 2 {
+                    for win in line_arr.windows(2) {
+                        if let (Some(a), Some(b)) = (win[0].as_array(), win[1].as_array()) {
+                            if a.len() >= 2 && b.len() >= 2 {
+                                if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+                                    value_to_expr_string(&a[0]),
+                                    value_to_expr_string(&a[1]),
+                                    value_to_expr_string(&b[0]),
+                                    value_to_expr_string(&b[1]),
+                                ) {
+                                    if x0 == x1 && y0 == y1 {
+                                        continue;
+                                    }
+                                    let mut so = Map::new();
+                                    so.insert("type".to_string(), json!("line"));
+                                    so.insert("x0".to_string(), json!(x0));
+                                    so.insert("y0".to_string(), json!(y0));
+                                    so.insert("x1".to_string(), json!(x1));
+                                    so.insert("y1".to_string(), json!(y1));
+                                    if let Some(sc) = subcat {
+                                        so.insert("subcategory".to_string(), json!(sc));
+                                    }
+                                    param_syms.push(Value::Object(so));
                                 }
-                                param_syms.push(Value::Object(so));
                             }
                         }
                     }
@@ -3727,29 +4064,50 @@ fn emit_family_definition_recursive(
     // 7. Extract 2D GOST Symbolic Curves (`symbols[]`) evaluated at default dimensions
     let mut symbols_2d_out: Vec<Value> = Vec::new();
     if let Some(syms) = fam_val.get("symbols").and_then(Value::as_array) {
-        for sym in syms {
-            let subcat = sym.get("subcategory").and_then(Value::as_str);
+        for (sym_idx, sym) in syms.iter().enumerate() {
+            let subcat = sym
+                .get("subcategory")
+                .or_else(|| sym.get("style"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             if let Some(line_arr) = sym.get("line").and_then(Value::as_array) {
-                if line_arr.len() == 2 {
-                    if let (Some(a), Some(b)) = (line_arr[0].as_array(), line_arr[1].as_array()) {
-                        if a.len() >= 2 && b.len() >= 2 {
-                            if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
-                                eval_simple_expr(&a[0], &default_vars),
-                                eval_simple_expr(&a[1], &default_vars),
-                                eval_simple_expr(&b[0], &default_vars),
-                                eval_simple_expr(&b[1], &default_vars),
-                            ) {
-                                let mut so = Map::new();
-                                so.insert("type".to_string(), json!("line"));
-                                so.insert("start".to_string(), json!([x0, y0]));
-                                so.insert("end".to_string(), json!([x1, y1]));
-                                if let Some(sc) = subcat {
-                                    so.insert("subcategory".to_string(), json!(sc));
+                if line_arr.len() >= 2 {
+                    for win in line_arr.windows(2) {
+                        if let (Some(a), Some(b)) = (win[0].as_array(), win[1].as_array()) {
+                            if a.len() >= 2 && b.len() >= 2 {
+                                if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+                                    eval_simple_expr(&a[0], &default_vars),
+                                    eval_simple_expr(&a[1], &default_vars),
+                                    eval_simple_expr(&b[0], &default_vars),
+                                    eval_simple_expr(&b[1], &default_vars),
+                                ) {
+                                    if (x1 - x0).hypot(y1 - y0) < 1e-4 {
+                                        continue;
+                                    }
+                                    let mut so = Map::new();
+                                    so.insert("type".to_string(), json!("line"));
+                                    so.insert("start".to_string(), json!([x0, y0]));
+                                    so.insert("end".to_string(), json!([x1, y1]));
+                                    if let Some(sc) = subcat {
+                                        so.insert("subcategory".to_string(), json!(sc));
+                                    }
+                                    symbols_2d_out.push(Value::Object(so));
                                 }
-                                symbols_2d_out.push(Value::Object(so));
                             }
                         }
                     }
+                } else {
+                    diagnostics_out.push(json!({
+                        "filter": "bimmux-bimcraft",
+                        "level": "warn",
+                        "code": "BIMCRAFT_UNSUPPORTED_PLAN_SYMBOL",
+                        "message": format!(
+                            "Family '{}' plan symbol #{} has a 'line' with fewer than 2 points; skipped.",
+                            fam_name, sym_idx
+                        ),
+                        "metrics": { "family": fam_name, "symbol_index": sym_idx, "symbol_kind": "line" }
+                    }));
                 }
             } else if let Some(arc_obj) = sym.get("arc").and_then(Value::as_object) {
                 if let Some(c_arr) = arc_obj.get("centre").and_then(Value::as_array) {
@@ -3778,6 +4136,26 @@ fn emit_family_definition_recursive(
                         }
                     }
                 }
+            } else {
+                let sym_kind = if sym.get("text").is_some() {
+                    "text"
+                } else if sym.get("dot").is_some() {
+                    "dot"
+                } else if sym.get("fill").is_some() {
+                    "fill"
+                } else {
+                    "unknown"
+                };
+                diagnostics_out.push(json!({
+                    "filter": "bimmux-bimcraft",
+                    "level": "warn",
+                    "code": "BIMCRAFT_UNSUPPORTED_PLAN_SYMBOL",
+                    "message": format!(
+                        "Family '{}' plan symbol #{} of kind '{}' is not supported in IR symbols_2d and was skipped.",
+                        fam_name, sym_idx, sym_kind
+                    ),
+                    "metrics": { "family": fam_name, "symbol_index": sym_idx, "symbol_kind": sym_kind }
+                }));
             }
         }
     }
@@ -6193,21 +6571,27 @@ mod tests {
         let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
         let diags = ir["diagnostics"].as_array().unwrap();
         let warns: Vec<&Value> = diags.iter().filter(|d| d["level"] == "warn").collect();
-        assert!(warns.iter().any(|w| w["message"].as_str().unwrap().contains("F_Blend")), "diags={:?}", diags);
+        // ARC-123: F_Blend is now natively supported as kind="blend" (no unsupported warning, exact frustum volume!)
         assert!(warns.iter().any(|w| w["message"].as_str().unwrap().contains("F_Sweep")), "diags={:?}", diags);
         assert!(warns.iter().any(|w| w["message"].as_str().unwrap().contains("F_Circ")), "diags={:?}", diags);
         assert!(warns.iter().any(|w| w["message"].as_str().unwrap().contains("F_Arc")), "diags={:?}", diags);
 
         let fdefs = ir["family_definitions"].as_array().unwrap();
-        // F_Blend must NOT be silently misclassified as box_extrusion!
         let f_blend = fdefs.iter().find(|f| f["name"] == "F_Blend").unwrap();
+        let fb_forms = f_blend["parametric"]["forms"].as_array().unwrap();
+        assert_eq!(fb_forms.len(), 1);
+        assert_eq!(fb_forms[0]["kind"], "blend");
+        // Frustum 200x200 -> 100x100, h=400 => 400/3 * (40000 + 10000 + 20000) = 9_333_333.33 mm^3
+        let exp_b = 400.0 / 3.0 * (40_000.0 + 10_000.0 + 20_000.0);
         assert!(
-            f_blend.get("parametric").is_none()
-                || !f_blend["parametric"]["forms"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|fm| fm["kind"] == "box_extrusion")
+            (signed_mesh_volume(&fb_forms[0]["fallback_mesh"]) - exp_b).abs() < 10.0,
+            "F_Blend fallback_mesh vol={}",
+            signed_mesh_volume(&fb_forms[0]["fallback_mesh"])
+        );
+        assert!(
+            (signed_mesh_volume(&f_blend["baked"]["A"]["mesh"]) - exp_b).abs() < 10.0,
+            "F_Blend baked vol={}",
+            signed_mesh_volume(&f_blend["baked"]["A"]["mesh"])
         );
 
         // F_Circ cylinder r=200, h=500 -> vol ~ pi*200^2*500 = 62.83M mm^3 (within 2%)
@@ -6636,5 +7020,372 @@ mod tests {
             "baked payload must preserve resolved form material: {:?}",
             fdef["baked"]["A"]
         );
+    }
+
+    #[test]
+    fn arc123_blend_family_preserves_forms_volume_unequal_segments_and_void() {
+        // Synthetic family: body + belt + 3 Blend forms (rounded pilaster, unequal 4->3 segments, XZ frustum) + 1 void Blend
+        let project = json!({
+            "uid": 12301,
+            "library": {
+                "1": { "kind": "family", "name": "PilasterBlend", "guid": "fam-pb" },
+                "2": { "kind": "family-type", "name": "PilasterBlend: A", "guid": "ft-pb" }
+            },
+            "families": {
+                "PilasterBlend": {
+                    "category": "generic",
+                    "types": { "A": {} },
+                    "forms": [
+                        // form_0: solid body box 600x400x1000 = 240_000_000 mm^3 (0.240 m^3)
+                        {
+                            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                            "sketch": [
+                                { "start": [0.0, 0.0], "end": [600.0, 0.0] },
+                                { "start": [600.0, 0.0], "end": [600.0, 400.0] },
+                                { "start": [600.0, 400.0], "end": [0.0, 400.0] },
+                                { "start": [0.0, 400.0], "end": [0.0, 0.0] }
+                            ],
+                            "from": 0.0,
+                            "to": 1000.0
+                        },
+                        // form_1: solid belt box 640x440x200 = 56_320_000 mm^3 (0.05632 m^3)
+                        {
+                            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                            "sketch": [
+                                { "start": [-20.0, -20.0], "end": [620.0, -20.0] },
+                                { "start": [620.0, -20.0], "end": [620.0, 420.0] },
+                                { "start": [620.0, 420.0], "end": [-20.0, 420.0] },
+                                { "start": [-20.0, 420.0], "end": [-20.0, -20.0] }
+                            ],
+                            "from": 1000.0,
+                            "to": 1200.0
+                        },
+                        // form_2: Blend 1 (lines + 180° circular arc on XY, h=1000):
+                        //   bottom rect 400x200 + semicircle r=100; top rect 300x160 + semicircle r=80
+                        //   analytical volume = 76_109_288.6 mm^3 (0.076109 m^3)
+                        {
+                            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                            "sketch": [
+                                { "start": [0.0, 0.0], "end": [400.0, 0.0] },
+                                { "start": [400.0, 0.0], "end": [400.0, 200.0], "turn": 180.0 },
+                                { "start": [400.0, 200.0], "end": [0.0, 200.0] },
+                                { "start": [0.0, 200.0], "end": [0.0, 0.0] }
+                            ],
+                            "top": [
+                                { "start": [50.0, 20.0], "end": [350.0, 20.0] },
+                                { "start": [350.0, 20.0], "end": [350.0, 180.0], "turn": 180.0 },
+                                { "start": [350.0, 180.0], "end": [50.0, 180.0] },
+                                { "start": [50.0, 180.0], "end": [50.0, 20.0] }
+                            ],
+                            "from": 1200.0,
+                            "to": 2200.0
+                        },
+                        // form_3: Blend 2 (unequal segment count: 4-edge square 300x300 -> 3-edge triangle, h=600)
+                        {
+                            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                            "sketch": [
+                                { "start": [0.0, 0.0], "end": [300.0, 0.0] },
+                                { "start": [300.0, 0.0], "end": [300.0, 300.0] },
+                                { "start": [300.0, 300.0], "end": [0.0, 300.0] },
+                                { "start": [0.0, 300.0], "end": [0.0, 0.0] }
+                            ],
+                            "top": [
+                                { "start": [50.0, 50.0], "end": [250.0, 50.0] },
+                                { "start": [250.0, 50.0], "end": [150.0, 250.0] },
+                                { "start": [150.0, 250.0], "end": [50.0, 50.0] }
+                            ],
+                            "from": 2200.0,
+                            "to": 2800.0
+                        },
+                        // form_4: Blend 3 on XZ plane: 400x300 at from=0 to 200x150 at to=400
+                        //   exact frustum vol = 400/3 * (120000 + 30000 + 60000) = 28_000_000 mm^3 (0.028 m^3)
+                        {
+                            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a2" },
+                            "sketch": [
+                                { "start": [0.0, 0.0], "end": [400.0, 0.0] },
+                                { "start": [400.0, 0.0], "end": [400.0, 300.0] },
+                                { "start": [400.0, 300.0], "end": [0.0, 300.0] },
+                                { "start": [0.0, 300.0], "end": [0.0, 0.0] }
+                            ],
+                            "top": [
+                                { "start": [100.0, 75.0], "end": [300.0, 75.0] },
+                                { "start": [300.0, 75.0], "end": [300.0, 225.0] },
+                                { "start": [300.0, 225.0], "end": [100.0, 225.0] },
+                                { "start": [100.0, 225.0], "end": [100.0, 75.0] }
+                            ],
+                            "from": 0.0,
+                            "to": 400.0
+                        },
+                        // form_5: Void Blend cutting form_0 (body)
+                        {
+                            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                            "void": true,
+                            "sketch": [
+                                { "start": [100.0, 100.0], "end": [500.0, 100.0] },
+                                { "start": [500.0, 100.0], "end": [500.0, 300.0] },
+                                { "start": [500.0, 300.0], "end": [100.0, 300.0] },
+                                { "start": [100.0, 300.0], "end": [100.0, 100.0] }
+                            ],
+                            "top": [
+                                { "start": [200.0, 150.0], "end": [400.0, 150.0] },
+                                { "start": [400.0, 150.0], "end": [400.0, 250.0] },
+                                { "start": [400.0, 250.0], "end": [200.0, 250.0] },
+                                { "start": [200.0, 250.0], "end": [200.0, 150.0] }
+                            ],
+                            "from": 100.0,
+                            "to": 900.0
+                        }
+                    ]
+                }
+            },
+            "elements": {
+                "10": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "11": { "guid": "c-pb", "category": "component", "family": "fam-pb", "type": "ft-pb", "level": "lvl-1", "at": [0.0, 0.0] }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+
+        let fdef = ir["family_definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "PilasterBlend")
+            .unwrap();
+        let forms = fdef["parametric"]["forms"].as_array().unwrap();
+        assert_eq!(forms.len(), 6, "expected 2 boxes + 3 solid blends + 1 void blend: {:?}", forms);
+
+        let blend_forms: Vec<&Value> = forms.iter().filter(|f| f["kind"] == "blend").collect();
+        assert_eq!(blend_forms.len(), 4, "expected 4 blend forms (3 solid + 1 void)");
+
+        // Blend 1 (rounded pilaster) preserves curves (including arc) and exact volume
+        let b1 = blend_forms[0];
+        assert_eq!(b1["plane"], "xy");
+        assert!(b1["bottom_curves"].as_array().unwrap().iter().any(|c| c["type"] == "arc"));
+        assert!(b1["top_curves"].as_array().unwrap().iter().any(|c| c["type"] == "arc"));
+        let v_b1 = signed_mesh_volume(&b1["fallback_mesh"]);
+        let exp_b1 = 76_109_288.6;
+        assert!(
+            (v_b1 - exp_b1).abs() / exp_b1 < 0.01,
+            "Blend 1 fallback_mesh vol={v_b1} expected={exp_b1}"
+        );
+
+        // Blend 2 (unequal 4 -> 3 segment count) has valid positive volume between min and max prism bounds
+        let b2 = blend_forms[1];
+        assert_eq!(b2["bottom_curves"].as_array().unwrap().len(), 4);
+        assert_eq!(b2["top_curves"].as_array().unwrap().len(), 3);
+        let v_b2 = signed_mesh_volume(&b2["fallback_mesh"]);
+        assert!(
+            v_b2 > 20_000_000.0 && v_b2 < 45_000_000.0,
+            "unequal-segment Blend 2 vol={v_b2} should lie cleanly between 20M and 45M mm^3"
+        );
+
+        // Blend 3 (XZ plane frustum) has exact 28_000_000 mm^3 volume and Y in [-400, 0]
+        let b3 = blend_forms[2];
+        assert_eq!(b3["plane"], "xz");
+        let v_b3 = signed_mesh_volume(&b3["fallback_mesh"]);
+        assert!((v_b3 - 28_000_000.0).abs() < 100.0, "Blend 3 XZ vol={v_b3}");
+        let b3_verts = b3["fallback_mesh"]["vertices"].as_array().unwrap();
+        let min_y = b3_verts.iter().map(|v| v[1].as_f64().unwrap()).fold(f64::INFINITY, f64::min);
+        let max_y = b3_verts.iter().map(|v| v[1].as_f64().unwrap()).fold(f64::NEG_INFINITY, f64::max);
+        assert!((min_y - (-400.0)).abs() < 1e-3 && max_y.abs() < 1e-3, "XZ Y bounds=[{min_y}, {max_y}]");
+
+        // Void Blend has is_void=true and cuts form_0
+        let bv = blend_forms[3];
+        assert_eq!(bv["is_void"], true);
+        let cuts = bv["cuts_form_ids"].as_array().unwrap();
+        assert!(cuts.iter().any(|c| c == "form_0"), "void blend must cut form_0: {:?}", cuts);
+
+        // Total solid volume of fallback_mesh sum == baked["A"]["mesh"] volume
+        let sum_solid_vol: f64 = forms
+            .iter()
+            .filter(|f| f.get("is_void").and_then(Value::as_bool) != Some(true))
+            .map(|f| signed_mesh_volume(&f["fallback_mesh"]))
+            .sum();
+        let baked_vol = signed_mesh_volume(&fdef["baked"]["A"]["mesh"]);
+        assert!(
+            (sum_solid_vol - baked_vol).abs() / sum_solid_vol < 1e-4,
+            "sum_solid_vol={sum_solid_vol} vs baked_vol={baked_vol}"
+        );
+
+        // And bimmux-geom (viewer/clash/audit) sees the exact same solid volume!
+        let mut lvl_z = HashMap::new();
+        lvl_z.insert("level 1".to_string(), 0.0);
+        let ctx = bimmux_geom::IrV03Context::from_doc(&ir, 1.0, &lvl_z);
+        let inst = ir["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "family_instance")
+            .unwrap();
+        let mut geom_cache = bimmux_geom::FamilyLocalMeshCache::new();
+        let geom_mesh =
+            bimmux_geom::build_family_instance_v03_solid_mesh(inst, &ctx, 1.0, 0.0, &mut geom_cache)
+                .expect("bimmux-geom must compile blend family");
+        let geom_vol = signed_mesh_volume(&raw_mesh_to_json(&geom_mesh));
+        assert!(
+            (geom_vol - sum_solid_vol).abs() / sum_solid_vol < 1e-3,
+            "bimmux-geom vol={geom_vol} vs IR sum_solid_vol={sum_solid_vol}"
+        );
+    }
+
+    #[test]
+    fn arc123_unsupported_forms_and_plan_symbols_polyline_style_warnings() {
+        let project = json!({
+            "uid": 12302,
+            "library": {
+                "1": { "kind": "family", "name": "FamUnsupported", "guid": "fam-u" },
+                "2": { "kind": "family-type", "name": "FamUnsupported: A", "guid": "ft-u" },
+                "3": { "kind": "family", "name": "FamSymbols", "guid": "fam-s" },
+                "4": { "kind": "family-type", "name": "FamSymbols: A", "guid": "ft-s" }
+            },
+            "families": {
+                "FamUnsupported": {
+                    "category": "generic",
+                    "types": { "A": {} },
+                    "forms": [
+                        // 0: sweep
+                        {
+                            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                            "sketch": [{ "start": [0.0, 0.0], "end": [500.0, 0.0] }],
+                            "sweep": { "profile": [{ "start": [0.0, 0.0], "end": [50.0, 0.0] }, { "start": [50.0, 0.0], "end": [50.0, 50.0] }, { "start": [50.0, 50.0], "end": [0.0, 0.0] }] }
+                        },
+                        // 1: swept_blend (sweep with end)
+                        {
+                            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                            "sketch": [{ "start": [0.0, 0.0], "end": [500.0, 0.0] }],
+                            "sweep": {
+                                "profile": [{ "start": [0.0, 0.0], "end": [50.0, 0.0] }, { "start": [50.0, 0.0], "end": [50.0, 50.0] }, { "start": [50.0, 50.0], "end": [0.0, 0.0] }],
+                                "end": [{ "start": [0.0, 0.0], "end": [25.0, 0.0] }, { "start": [25.0, 0.0], "end": [25.0, 25.0] }, { "start": [25.0, 25.0], "end": [0.0, 0.0] }]
+                            }
+                        },
+                        // 2: blend with non-zero twist
+                        {
+                            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                            "sketch": [
+                                { "start": [0.0, 0.0], "end": [200.0, 0.0] },
+                                { "start": [200.0, 0.0], "end": [200.0, 200.0] },
+                                { "start": [200.0, 200.0], "end": [0.0, 200.0] },
+                                { "start": [0.0, 200.0], "end": [0.0, 0.0] }
+                            ],
+                            "top": [
+                                { "start": [20.0, 20.0], "end": [180.0, 20.0] },
+                                { "start": [180.0, 20.0], "end": [180.0, 180.0] },
+                                { "start": [180.0, 180.0], "end": [20.0, 180.0] },
+                                { "start": [20.0, 180.0], "end": [20.0, 20.0] }
+                            ],
+                            "from": 0.0,
+                            "to": 500.0,
+                            "twist": 1
+                        },
+                        // 3: revolve
+                        {
+                            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                            "sketch": [
+                                { "start": [100.0, 0.0], "end": [200.0, 0.0] },
+                                { "start": [200.0, 0.0], "end": [200.0, 100.0] },
+                                { "start": [200.0, 100.0], "end": [100.0, 100.0] },
+                                { "start": [100.0, 100.0], "end": [100.0, 0.0] },
+                                { "start": [0.0, 0.0], "end": [0.0, 200.0], "axis": true }
+                            ],
+                            "from": 0.0,
+                            "to": 360.0
+                        }
+                    ]
+                },
+                "FamSymbols": {
+                    "category": "door",
+                    "types": { "A": {} },
+                    "forms": [{
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                        "sketch": [
+                            { "start": [0.0, 0.0], "end": [900.0, 0.0] },
+                            { "start": [900.0, 0.0], "end": [900.0, 50.0] },
+                            { "start": [900.0, 50.0], "end": [0.0, 50.0] },
+                            { "start": [0.0, 50.0], "end": [0.0, 0.0] }
+                        ],
+                        "from": 0.0,
+                        "to": 2100.0
+                    }],
+                    "symbols": [
+                        // 5-point closed polyline rectangle -> 4 line segments with style -> subcategory
+                        { "line": [[0.0, 0.0], [900.0, 0.0], [900.0, 50.0], [0.0, 50.0], [0.0, 0.0]], "style": "Leaf Outline" },
+                        // Legacy subcategory field still works
+                        { "line": [[0.0, 0.0], [0.0, 900.0]], "subcategory": "Plan Swing" },
+                        // Arc using style
+                        { "arc": { "centre": [0.0, 0.0], "radius": 900.0, "from": 0.0, "to": 90.0 }, "style": "Swing Arc" },
+                        // Unsupported symbols -> warnings
+                        { "text": { "at": [100.0, 100.0], "height": 50.0, "value": "D1" } },
+                        { "dot": { "centre": [50.0, 50.0], "radius": 10.0 } },
+                        { "fill": { "rings": [[[0.0, 0.0], [50.0, 0.0], [50.0, 50.0], [0.0, 50.0]]] } }
+                    ]
+                }
+            },
+            "elements": {
+                "10": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "11": { "guid": "c1", "category": "component", "family": "fam-u", "type": "ft-u", "level": "lvl-1", "at": [0.0, 0.0] },
+                "12": { "guid": "c2", "category": "component", "family": "fam-s", "type": "ft-s", "level": "lvl-1", "at": [2000.0, 0.0] }
+            }
+        });
+
+        let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        let warns: Vec<&Value> = ir["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["level"] == "warn")
+            .collect();
+
+        for kind in ["sweep", "swept_blend", "twist", "revolve"] {
+            assert!(
+                warns.iter().any(|w| {
+                    let msg = w["message"].as_str().unwrap_or("");
+                    let uk = w["metrics"]["unsupported_kind"].as_str().unwrap_or("");
+                    msg.contains("FamUnsupported") && (uk == kind || msg.contains(kind))
+                }),
+                "missing warn for unsupported form kind '{}': {:?}",
+                kind,
+                warns
+            );
+        }
+
+        // Unsupported plan symbols emit warnings naming family and symbol type
+        for sym_kind in ["text", "dot", "fill"] {
+            assert!(
+                warns.iter().any(|w| {
+                    let msg = w["message"].as_str().unwrap_or("");
+                    let sk = w["metrics"]["symbol_kind"].as_str().unwrap_or("");
+                    msg.contains("FamSymbols") && (sk == sym_kind || msg.contains(sym_kind))
+                }),
+                "missing warn for unsupported plan symbol '{}': {:?}",
+                sym_kind,
+                warns
+            );
+        }
+
+        // Plan symbols: 4 segments from 5-pt polyline + 1 legacy 2-pt line + 1 arc = 6 total in BOTH parametric and evaluated symbols_2d
+        let f_sym = ir["family_definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "FamSymbols")
+            .unwrap();
+        let top_syms = f_sym["symbols_2d"].as_array().unwrap();
+        let param_syms = f_sym["parametric"]["symbols_2d"].as_array().unwrap();
+        assert_eq!(top_syms.len(), 6, "top symbols_2d={:?}", top_syms);
+        assert_eq!(param_syms.len(), 6, "param symbols_2d={:?}", param_syms);
+
+        assert_eq!(
+            top_syms.iter().filter(|s| s["subcategory"] == "Leaf Outline").count(),
+            4
+        );
+        assert_eq!(
+            param_syms.iter().filter(|s| s["subcategory"] == "Leaf Outline").count(),
+            4
+        );
+        assert!(top_syms.iter().any(|s| s["type"] == "line" && s["subcategory"] == "Plan Swing"));
+        assert!(top_syms.iter().any(|s| s["type"] == "arc" && s["subcategory"] == "Swing Arc"));
+        assert!(param_syms.iter().any(|s| s["type"] == "arc" && s["subcategory"] == "Swing Arc"));
     }
 }

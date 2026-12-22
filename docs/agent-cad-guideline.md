@@ -242,3 +242,22 @@ These rules run under both `--profile standard` (default) and `--profile bim-rea
 | `CLASH_3D` | `warn` | Wall top protrudes `> 150 mm` above an overhead slab. |
 | `CLEAR_HEIGHT` | `warn` | Wall height is `< 2400 mm`. |
 | `TINY_ELEMENT` | `warn` | Wall length is `< 100 mm`. |
+
+---
+
+## Scene/BIM IR v0.3 Parametric Family Forms (`family_definitions[].parametric.forms`)
+
+Reusable loadable families (`family_definitions[]`) in `schema/scene-ir.v0.3.json` support three native Tier-2 `parametric_form` kinds, each with an optional triangulated `fallback_mesh` and `is_void` flag (`cuts_form_ids`):
+
+- **`box_extrusion`**: axis-aligned parametric prism (`x0`, `x1`, `y0`, `y1`, `z0`, `z1` as numbers or formulas).
+- **`polygon_extrusion`**: arbitrary closed outer contour `profile` (plus optional `holes`) extruded from `from` to `to` along `plane` (`xy`: `(u, v, w)`, `xz`: `(u, -w, v)`, `yz`: `(w, u, v)`).
+- **`blend`**: loft/transition between two parallel closed contours at distinct offsets `from` (base) and `to` (top) along `plane` (`xy`, `xz`, `yz`):
+  - Exact curve loops `bottom_curves` and `top_curves` (`$defs/sketch_curve_2d`):
+    - `{"type": "line", "start": [u0, v0], "end": [u1, v1]}`
+    - `{"type": "arc", "start": [u0, v0], "end": [u1, v1], "turn_deg": deg}` (or `"mid": [um, vm]`)
+    - `{"type": "circle", "center": [cu, cv], "radius": r}`
+    - `{"type": "elliptical_arc", "center": [cu, cv], "rx": rx, "ry": ry, "rotation_deg": 0, "start_deg": a0, "end_deg": a1}`
+  - Polygon shorthand `bottom_profile` / `top_profile` (`[[u, v], ...]`) is also accepted when contours consist solely of straight segments.
+  - In `revit-daemon`, `blend` compiles to native `FamilyCreate.NewBlend` with the base loop on the `from` plane and the top loop on the parallel `to` plane (full circles/ellipses are automatically split into two bound halves). In `bimmux-geom` (Cockpit, `render`, `clash`, `audit`) and `bimmux-bimcraft` (`fallback_mesh`, `baked`), `blend` is triangulated directly with outward normals — including loops with unequal segment counts.
+  - Unsupported authoring forms (e.g. `sweep`, `swept_blend`, `revolve`, `twist`) emit explicit `warn` diagnostics rather than silent omissions or bounding-box substitutions.
+- **`symbols_2d`**: 2D plan symbolic curves (`line`, `arc`) with optional `subcategory` (mapped from `subcategory` or `style` in BIMCraft; polylines are split into individual `line` segments; unsupported symbol types such as `text`, `dot`, `fill` emit explicit `warn` diagnostics).

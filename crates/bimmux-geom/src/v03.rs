@@ -6,9 +6,9 @@
 //! and 3D MEP `connectors[]`).
 
 use crate::primitives::{
-    arc_wall_subsegment_prism, axis_box, extruded_polygon_prism_with_holes, fit_arc_2d,
-    parse_arc_mid, parse_curve_endpoints, parse_inline_mesh, parse_pt3,
-    resolve_constrained_height_mm, ArcParams2d, RawMesh,
+    arc_wall_subsegment_prism, axis_box, build_blend_prism_mesh, extruded_polygon_prism_with_holes,
+    fit_arc_2d, parse_arc_mid, parse_curve_endpoints, parse_inline_mesh, parse_pt3,
+    resolve_constrained_height_mm, ArcParams2d, RawMesh, SketchCurve2dEval,
 };
 use bimmux_ir::defaults::geometry_defaults;
 pub use bimmux_ir::expr::{eval_formula_val, eval_visible_cond};
@@ -1016,6 +1016,128 @@ fn build_polygon_extrusion_form_mesh(form: &Value, vars: &HashMap<String, f64>) 
     Some((mapped_verts, idx))
 }
 
+fn eval_pt2_expr(val: Option<&Value>, vars: &HashMap<String, f64>) -> Option<[f64; 2]> {
+    let pair = val?.as_array()?;
+    if pair.len() < 2 {
+        return None;
+    }
+    let u = eval_formula_val(pair.first(), vars)?;
+    let v = eval_formula_val(pair.get(1), vars)?;
+    if u.is_finite() && v.is_finite() {
+        Some([u, v])
+    } else {
+        None
+    }
+}
+
+fn eval_sketch_curves_2d(arr: &[Value], vars: &HashMap<String, f64>) -> Option<Vec<SketchCurve2dEval>> {
+    let mut out = Vec::with_capacity(arr.len());
+    for seg in arr {
+        let stype = seg
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match stype.as_str() {
+            "line" => {
+                let start = eval_pt2_expr(seg.get("start"), vars)?;
+                let end = eval_pt2_expr(seg.get("end"), vars)?;
+                out.push(SketchCurve2dEval::Line { start, end });
+            }
+            "arc" => {
+                let start = eval_pt2_expr(seg.get("start"), vars)?;
+                let end = eval_pt2_expr(seg.get("end"), vars)?;
+                let turn_deg = if let Some(t) = eval_formula_val(seg.get("turn_deg"), vars) {
+                    t
+                } else {
+                    let mid = eval_pt2_expr(seg.get("mid"), vars)?;
+                    fit_arc_2d(start, mid, end)?.sweep.to_degrees()
+                };
+                if !turn_deg.is_finite() || turn_deg.abs() < 1e-4 {
+                    out.push(SketchCurve2dEval::Line { start, end });
+                } else {
+                    out.push(SketchCurve2dEval::Arc {
+                        start,
+                        end,
+                        turn_deg,
+                    });
+                }
+            }
+            "circle" => {
+                let center = eval_pt2_expr(seg.get("center").or_else(|| seg.get("centre")), vars)?;
+                let radius = eval_formula_val(seg.get("radius"), vars)?;
+                if !radius.is_finite() || radius <= 0.1 {
+                    return None;
+                }
+                out.push(SketchCurve2dEval::Circle { center, radius });
+            }
+            "elliptical_arc" => {
+                let center = eval_pt2_expr(seg.get("center").or_else(|| seg.get("centre")), vars)?;
+                let rx = eval_formula_val(seg.get("rx"), vars)?;
+                let ry = eval_formula_val(seg.get("ry"), vars)?;
+                if !rx.is_finite() || !ry.is_finite() || rx <= 0.1 || ry <= 0.1 {
+                    return None;
+                }
+                let rotation_deg = eval_formula_val(seg.get("rotation_deg"), vars).unwrap_or(0.0);
+                let start_deg = eval_formula_val(seg.get("start_deg"), vars).unwrap_or(0.0);
+                let end_deg = eval_formula_val(seg.get("end_deg"), vars).unwrap_or(360.0);
+                if (end_deg - start_deg).abs() < 1e-4 {
+                    return None;
+                }
+                out.push(SketchCurve2dEval::EllipticalArc {
+                    center,
+                    rx,
+                    ry,
+                    rotation_deg,
+                    start_deg,
+                    end_deg,
+                });
+            }
+            _ => return None,
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn poly_loop_to_lines(pts: &[[f64; 2]]) -> Vec<SketchCurve2dEval> {
+    (0..pts.len())
+        .map(|i| SketchCurve2dEval::Line {
+            start: pts[i],
+            end: pts[(i + 1) % pts.len()],
+        })
+        .collect()
+}
+
+fn build_blend_form_mesh(form: &Value, vars: &HashMap<String, f64>) -> Option<RawMesh> {
+    let from_v = eval_formula_val(form.get("from"), vars)?;
+    let to_v = eval_formula_val(form.get("to"), vars)?;
+    if !from_v.is_finite() || !to_v.is_finite() || (to_v - from_v).abs() < 0.1 {
+        return None;
+    }
+    let bottom_curves = if let Some(arr) = form.get("bottom_curves").and_then(Value::as_array) {
+        eval_sketch_curves_2d(arr, vars)?
+    } else {
+        let arr = form.get("bottom_profile").and_then(Value::as_array)?;
+        poly_loop_to_lines(&eval_profile_loop_2d(arr, vars)?)
+    };
+    let top_curves = if let Some(arr) = form.get("top_curves").and_then(Value::as_array) {
+        eval_sketch_curves_2d(arr, vars)?
+    } else {
+        let arr = form.get("top_profile").and_then(Value::as_array)?;
+        poly_loop_to_lines(&eval_profile_loop_2d(arr, vars)?)
+    };
+    let plane = form
+        .get("plane")
+        .and_then(Value::as_str)
+        .unwrap_or("xy");
+    build_blend_prism_mesh(&bottom_curves, &top_curves, plane, from_v, to_v)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_fdef_parts_recursive(
     fdef: &Value,
@@ -1135,6 +1257,17 @@ fn build_fdef_parts_recursive(
                 .is_some_and(|k| k.eq_ignore_ascii_case("polygon_extrusion"))
             {
                 if let Some(raw) = build_polygon_extrusion_form_mesh(f, num_vars) {
+                    out_parts.push((world_frame.transform_mesh(raw), ROLE_SOLID, rgba));
+                    continue;
+                }
+            }
+
+            if f
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.eq_ignore_ascii_case("blend"))
+            {
+                if let Some(raw) = build_blend_form_mesh(f, num_vars) {
                     out_parts.push((world_frame.transform_mesh(raw), ROLE_SOLID, rgba));
                     continue;
                 }
@@ -2194,5 +2327,106 @@ mod tests {
         });
         let (cl_min, cl_max) = z_bounds(&legacy_col);
         assert!((cl_min - 0.0).abs() < 1e-3 && (cl_max - 3800.0).abs() < 1e-3, "col_legacy Z=[{cl_min}, {cl_max}]");
+    }
+
+    #[test]
+    fn arc123_v03_blend_lines_arcs_elliptical_arcs_and_unequal_segments() {
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "family_definitions": [
+                {
+                    "key": "f/ellipse_blend",
+                    "name": "EllipseBlend",
+                    "category": "OST_GenericModel",
+                    "parametric": {
+                        "forms": [
+                            {
+                                "id": "b_ell",
+                                "kind": "blend",
+                                "plane": "xy",
+                                "from": 0.0,
+                                "to": 600.0,
+                                "bottom_curves": [
+                                    { "type": "elliptical_arc", "center": [0.0, 0.0], "rx": 200.0, "ry": 100.0, "start_deg": 0.0, "end_deg": 180.0 },
+                                    { "type": "elliptical_arc", "center": [0.0, 0.0], "rx": 200.0, "ry": 100.0, "start_deg": 180.0, "end_deg": 360.0 }
+                                ],
+                                "top_curves": [
+                                    { "type": "elliptical_arc", "center": [0.0, 0.0], "rx": 100.0, "ry": 50.0, "start_deg": 0.0, "end_deg": 180.0 },
+                                    { "type": "elliptical_arc", "center": [0.0, 0.0], "rx": 100.0, "ry": 50.0, "start_deg": 180.0, "end_deg": 360.0 }
+                                ]
+                            }
+                        ]
+                    }
+                },
+                {
+                    "key": "f/unequal_yz",
+                    "name": "UnequalYZ",
+                    "category": "OST_GenericModel",
+                    "parametric": {
+                        "forms": [
+                            {
+                                "id": "b_yz",
+                                "kind": "blend",
+                                "plane": "yz",
+                                "from": 0.0,
+                                "to": 500.0,
+                                "bottom_curves": [
+                                    { "type": "line", "start": [0.0, 0.0], "end": [200.0, 0.0] },
+                                    { "type": "line", "start": [200.0, 0.0], "end": [200.0, 200.0] },
+                                    { "type": "line", "start": [200.0, 200.0], "end": [0.0, 200.0] },
+                                    { "type": "line", "start": [0.0, 200.0], "end": [0.0, 0.0] }
+                                ],
+                                "top_curves": [
+                                    { "type": "line", "start": [50.0, 50.0], "end": [150.0, 50.0] },
+                                    { "type": "line", "start": [150.0, 50.0], "end": [100.0, 150.0] },
+                                    { "type": "line", "start": [100.0, 150.0], "end": [50.0, 50.0] }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            ],
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                { "sync_key": "inst/ell", "kind": "family_instance", "family_ref": "f/ellipse_blend", "level": "Level 1", "location": [0.0, 0.0, 0.0] },
+                { "sync_key": "inst/yz", "kind": "family_instance", "family_ref": "f/unequal_yz", "level": "Level 1", "location": [0.0, 0.0, 0.0] }
+            ]
+        });
+
+        let signed_vol = |m: &RawMesh| -> f64 {
+            let mut vol6 = 0.0;
+            for &[a, b, c] in &m.1 {
+                let va = m.0[a as usize];
+                let vb = m.0[b as usize];
+                let vc = m.0[c as usize];
+                vol6 += va[0] * (vb[1] * vc[2] - vb[2] * vc[1])
+                    + va[1] * (vb[2] * vc[0] - vb[0] * vc[2])
+                    + va[2] * (vb[0] * vc[1] - vb[1] * vc[0]);
+            }
+            vol6 / 6.0
+        };
+
+        let mut lvl_z = HashMap::new();
+        lvl_z.insert("level 1".to_string(), 0.0);
+        let ctx = IrV03Context::from_doc(&doc, 1.0, &lvl_z);
+
+        let mut cache = FamilyLocalMeshCache::new();
+        let ell_mesh = build_family_instance_v03_solid_mesh(&doc["elements"][1], &ctx, 1.0, 0.0, &mut cache)
+            .expect("elliptical_arc blend must compile without fallback_mesh");
+        let ell_vol = signed_vol(&ell_mesh);
+        let exp_ell = 200.0 * std::f64::consts::PI * (200.0 * 100.0 + 100.0 * 50.0 + (200.0 * 100.0 * 100.0 * 50.0_f64).sqrt());
+        assert!(
+            (ell_vol - exp_ell).abs() / exp_ell < 0.015,
+            "elliptical blend vol={ell_vol} expected={exp_ell}"
+        );
+
+        let yz_mesh = build_family_instance_v03_solid_mesh(&doc["elements"][2], &ctx, 1.0, 0.0, &mut cache)
+            .expect("unequal YZ blend must compile without fallback_mesh");
+        let yz_vol = signed_vol(&yz_mesh);
+        assert!(yz_vol > 5_000_000.0 && yz_vol < 15_000_000.0, "yz_vol={yz_vol}");
+        let max_x = yz_mesh.0.iter().map(|v| v[0]).fold(f64::NEG_INFINITY, f64::max);
+        let min_x = yz_mesh.0.iter().map(|v| v[0]).fold(f64::INFINITY, f64::min);
+        assert!((min_x - 0.0).abs() < 1e-3 && (max_x - 500.0).abs() < 1e-3, "YZ X bounds=[{min_x}, {max_x}]");
     }
 }

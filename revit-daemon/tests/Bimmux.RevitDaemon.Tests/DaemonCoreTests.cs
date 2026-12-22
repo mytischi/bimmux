@@ -1191,5 +1191,119 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.True(BimBuilder.GridArcsMatchInPlan((0, 0), 10.0, (0, 0), 10.0));
             Assert.False(BimBuilder.GridArcsMatchInPlan((0, 0), 10.0, (0, 0), 12.0));
         }
+
+        [Fact]
+        public void Arc123_BlendEvaluation_DistinctTopBottomElevations_CurvesAndDiagnostics()
+        {
+            var vars = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["H"] = 1000.0
+            };
+
+            // 1. Blend with lines + 180° circular arc on XY
+            var blendArcFd = new Dictionary<string, object>
+            {
+                ["id"] = "form_blend_arc",
+                ["kind"] = "blend",
+                ["plane"] = "xy",
+                ["from"] = 100.0,
+                ["to"] = "100 + H",
+                ["bottom_curves"] = new List<object>
+                {
+                    new Dictionary<string, object> { ["type"] = "line", ["start"] = new List<object> { 0.0, 0.0 }, ["end"] = new List<object> { 400.0, 0.0 } },
+                    new Dictionary<string, object> { ["type"] = "arc", ["start"] = new List<object> { 400.0, 0.0 }, ["end"] = new List<object> { 400.0, 200.0 }, ["turn_deg"] = 180.0 },
+                    new Dictionary<string, object> { ["type"] = "line", ["start"] = new List<object> { 400.0, 200.0 }, ["end"] = new List<object> { 0.0, 200.0 } },
+                    new Dictionary<string, object> { ["type"] = "line", ["start"] = new List<object> { 0.0, 200.0 }, ["end"] = new List<object> { 0.0, 0.0 } }
+                },
+                ["top_curves"] = new List<object>
+                {
+                    new Dictionary<string, object> { ["type"] = "line", ["start"] = new List<object> { 50.0, 20.0 }, ["end"] = new List<object> { 350.0, 20.0 } },
+                    new Dictionary<string, object> { ["type"] = "arc", ["start"] = new List<object> { 350.0, 20.0 }, ["end"] = new List<object> { 350.0, 180.0 }, ["turn_deg"] = 180.0 },
+                    new Dictionary<string, object> { ["type"] = "line", ["start"] = new List<object> { 350.0, 180.0 }, ["end"] = new List<object> { 50.0, 180.0 } },
+                    new Dictionary<string, object> { ["type"] = "line", ["start"] = new List<object> { 50.0, 180.0 }, ["end"] = new List<object> { 50.0, 20.0 } }
+                }
+            };
+            Assert.True(ParametricFormulaEngine.TryEvaluateBlend(blendArcFd, vars, out var ebArc, out string err1), err1);
+            Assert.Equal("xy", ebArc.Plane);
+            Assert.Equal(100.0, ebArc.BottomMm, 4);
+            Assert.Equal(1100.0, ebArc.TopMm, 4);
+            Assert.Equal(4, ebArc.BottomCurves.Count);
+            Assert.Equal(4, ebArc.TopCurves.Count);
+            var arcSeg = ebArc.BottomCurves.Find(c => c.Kind == "arc");
+            Assert.NotNull(arcSeg);
+            Assert.Equal(500.0, arcSeg.MidU, 3);
+            Assert.Equal(100.0, arcSeg.MidV, 3);
+
+            // Top profile plane elevation must strictly differ from bottom plane (prevents Revit 2024 code 1)
+            var specXy = ParametricFormulaEngine.ComputeBlendPlaneSpecFt("xy", ebArc.BottomMm, ebArc.TopMm, 0.0);
+            Assert.True(specXy.SeparationFt > 3.0);
+            Assert.Equal(100.0 / 304.8, specXy.OriginZFt, 6);
+            Assert.Equal(1100.0, specXy.TopWMm, 4);
+
+            // 2. Full circle bottom -> full 360° elliptical_arc top: each auto-split into 2 bound segments (Revit NewBlend requirement)
+            var blendEllipseFd = new Dictionary<string, object>
+            {
+                ["id"] = "form_blend_ell",
+                ["kind"] = "blend",
+                ["plane"] = "xz",
+                ["from"] = 500.0,
+                ["to"] = 0.0, // inverted from > to: must swap loops cleanly so BottomMm < TopMm
+                ["bottom_curves"] = new List<object>
+                {
+                    new Dictionary<string, object> { ["type"] = "circle", ["center"] = new List<object> { 0.0, 0.0 }, ["radius"] = 200.0 }
+                },
+                ["top_curves"] = new List<object>
+                {
+                    new Dictionary<string, object> { ["type"] = "elliptical_arc", ["center"] = new List<object> { 0.0, 0.0 }, ["rx"] = 150.0, ["ry"] = 80.0, ["start_deg"] = 0.0, ["end_deg"] = 360.0 }
+                }
+            };
+            Assert.True(ParametricFormulaEngine.TryEvaluateBlend(blendEllipseFd, vars, out var ebEll, out string err2), err2);
+            Assert.Equal(0.0, ebEll.BottomMm, 4);
+            Assert.Equal(500.0, ebEll.TopMm, 4);
+            Assert.Equal(2, ebEll.BottomCurves.Count);
+            Assert.Equal(2, ebEll.TopCurves.Count);
+            Assert.All(ebEll.BottomCurves, c => Assert.Equal("elliptical_arc", c.Kind));
+            Assert.All(ebEll.TopCurves, c => Assert.Equal("arc", c.Kind));
+            var specXz = ParametricFormulaEngine.ComputeBlendPlaneSpecFt("xz", ebEll.BottomMm, ebEll.TopMm, 0.0);
+            Assert.Equal(500.0 / 304.8, specXz.SeparationFt, 6);
+
+            // 3. Unequal segment counts (4-edge bottom -> 3-edge top)
+            var blendUnequalFd = new Dictionary<string, object>
+            {
+                ["id"] = "form_blend_unequal",
+                ["kind"] = "blend",
+                ["plane"] = "xy",
+                ["from"] = 0.0,
+                ["to"] = 600.0,
+                ["bottom_profile"] = new List<object>
+                {
+                    new List<object> { 0.0, 0.0 },
+                    new List<object> { 300.0, 0.0 },
+                    new List<object> { 300.0, 300.0 },
+                    new List<object> { 0.0, 300.0 }
+                },
+                ["top_profile"] = new List<object>
+                {
+                    new List<object> { 50.0, 50.0 },
+                    new List<object> { 250.0, 50.0 },
+                    new List<object> { 150.0, 250.0 }
+                }
+            };
+            Assert.True(ParametricFormulaEngine.TryEvaluateBlend(blendUnequalFd, vars, out var ebUneq, out string err3), err3);
+            Assert.Equal(4, ebUneq.BottomCurves.Count);
+            Assert.Equal(3, ebUneq.TopCurves.Count);
+
+            // 4. Coincident from == to must fail with explicit error reason (never send flat blend to Revit 2024)
+            var flatBlendFd = new Dictionary<string, object>(blendUnequalFd) { ["to"] = 0.0 };
+            Assert.False(ParametricFormulaEngine.TryEvaluateBlend(flatBlendFd, vars, out _, out string flatErr));
+            Assert.Contains("coincide", flatErr);
+
+            // 5. ComputeExpectedFormSpanMm includes blend forms
+            BimBuilder.ComputeExpectedFormSpanMm(new List<Dictionary<string, object>> { blendArcFd }, vars, out double? spanX, out double? spanZ);
+            Assert.NotNull(spanX);
+            Assert.NotNull(spanZ);
+            Assert.Equal(500.0, spanX.Value, 1);
+            Assert.Equal(1000.0, spanZ.Value, 1);
+        }
     }
 }

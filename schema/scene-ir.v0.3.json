@@ -1838,6 +1838,119 @@
         }
       }
     },
+    "sketch_curve_2d": {
+      "type": "object",
+      "required": [
+        "type"
+      ],
+      "additionalProperties": true,
+      "description": "2D curve segment in sketch-plane (u, v) coordinates (mm or formulas) for blend contours.",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "line",
+            "arc",
+            "circle",
+            "elliptical_arc"
+          ]
+        },
+        "start": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": [
+              "string",
+              "number"
+            ]
+          }
+        },
+        "end": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": [
+              "string",
+              "number"
+            ]
+          }
+        },
+        "mid": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": [
+              "string",
+              "number"
+            ]
+          },
+          "description": "Interior point on a circular arc (alternative to turn_deg)."
+        },
+        "turn_deg": {
+          "type": [
+            "string",
+            "number"
+          ],
+          "description": "Counter-clockwise sweep angle in degrees from start to end (negative = clockwise) for circular arc."
+        },
+        "center": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": [
+              "string",
+              "number"
+            ]
+          }
+        },
+        "radius": {
+          "type": [
+            "string",
+            "number"
+          ]
+        },
+        "rx": {
+          "type": [
+            "string",
+            "number"
+          ],
+          "description": "Ellipse semi-axis along local X (mm or formula) for elliptical_arc."
+        },
+        "ry": {
+          "type": [
+            "string",
+            "number"
+          ],
+          "description": "Ellipse semi-axis along local Y (mm or formula) for elliptical_arc."
+        },
+        "rotation_deg": {
+          "type": [
+            "string",
+            "number"
+          ],
+          "default": 0,
+          "description": "Rotation angle of ellipse local X-axis in sketch plane (degrees CCW)."
+        },
+        "start_deg": {
+          "type": [
+            "string",
+            "number"
+          ],
+          "description": "Start parameter angle in degrees for elliptical_arc."
+        },
+        "end_deg": {
+          "type": [
+            "string",
+            "number"
+          ],
+          "description": "End parameter angle in degrees for elliptical_arc."
+        }
+      }
+    },
     "parametric_form": {
       "type": "object",
       "required": [
@@ -1854,7 +1967,8 @@
           "type": "string",
           "enum": [
             "box_extrusion",
-            "polygon_extrusion"
+            "polygon_extrusion",
+            "blend"
           ]
         },
         "is_void": {
@@ -1911,7 +2025,7 @@
             "yz"
           ],
           "default": "xy",
-          "description": "Sketch plane for polygon_extrusion: xy=(u,v,w), xz=(u,-w,v), yz=(w,u,v)."
+          "description": "Sketch plane for polygon_extrusion and blend: xy=(u,v,w), xz=(u,-w,v), yz=(w,u,v)."
         },
         "profile": {
           "type": "array",
@@ -1948,19 +2062,67 @@
             }
           }
         },
+        "bottom_curves": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Closed base contour at offset 'from' for kind='blend' (lines, circular arcs, circles, elliptical arcs).",
+          "items": {
+            "$ref": "#/$defs/sketch_curve_2d"
+          }
+        },
+        "top_curves": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Closed top contour at offset 'to' for kind='blend' (lines, circular arcs, circles, elliptical arcs).",
+          "items": {
+            "$ref": "#/$defs/sketch_curve_2d"
+          }
+        },
+        "bottom_profile": {
+          "type": "array",
+          "minItems": 3,
+          "description": "Optional polygon shorthand [[u, v], ...] for base contour at offset 'from' when kind='blend'.",
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": [
+                "string",
+                "number"
+              ]
+            }
+          }
+        },
+        "top_profile": {
+          "type": "array",
+          "minItems": 3,
+          "description": "Optional polygon shorthand [[u, v], ...] for top contour at offset 'to' when kind='blend'.",
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": [
+                "string",
+                "number"
+              ]
+            }
+          }
+        },
         "from": {
           "type": [
             "string",
             "number"
           ],
-          "description": "Extrusion start offset along sketch-plane normal (mm or formula) for polygon_extrusion."
+          "description": "Start/base offset along sketch-plane normal (mm or formula) for polygon_extrusion and blend."
         },
         "to": {
           "type": [
             "string",
             "number"
           ],
-          "description": "Extrusion end offset along sketch-plane normal (mm or formula) for polygon_extrusion."
+          "description": "End/top offset along sketch-plane normal (mm or formula) for polygon_extrusion and blend."
         },
         "visible": {
           "type": [
