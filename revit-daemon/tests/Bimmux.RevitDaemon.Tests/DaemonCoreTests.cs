@@ -1152,5 +1152,44 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.True(Assert.IsType<bool>(rbSnap["rolled_back"]));
             Assert.Equal(0, Assert.IsType<int>(rbSnap["committed_elements"]));
         }
+
+        [Fact]
+        public void Arc121_LevelProjectElevationOffset_And_GridNameAdoptionOrConflict()
+        {
+            const double mm = 1.0 / 304.8;
+
+            // 1. Project Base Point at +500mm: existing level at internal Z=3500mm reports Elevation=3000mm.
+            //    Target internal Z=4000mm must write Level.Elevation=3500mm (so ProjectElevation becomes 4000mm).
+            double propFor4000 = BimBuilder.ComputeTargetLevelElevationPropertyFt(
+                targetInternalZFt: 4000.0 * mm,
+                currentProjectElevationFt: 3500.0 * mm,
+                currentElevationPropFt: 3000.0 * mm);
+            Assert.Equal(3500.0 * mm, propFor4000, 6);
+
+            // 2. Newly created level shifted +500mm by PBP (landed at ProjectElevation=3500, Elevation=3000) ->
+            //    correcting back to target internal Z=3000mm writes Elevation=2500mm.
+            double propCorrected = BimBuilder.ComputeTargetLevelElevationPropertyFt(
+                targetInternalZFt: 3000.0 * mm,
+                currentProjectElevationFt: 3500.0 * mm,
+                currentElevationPropFt: 3000.0 * mm);
+            Assert.Equal(2500.0 * mm, propCorrected, 6);
+
+            // 3. Zero PBP -> unchanged
+            Assert.Equal(3000.0 * mm, BimBuilder.ComputeTargetLevelElevationPropertyFt(3000.0 * mm, 0.0, 0.0), 6);
+
+            // 4. Grid matching: same axis line (even reversed or different length) -> match -> adopt
+            Assert.True(BimBuilder.GridLinesMatchInPlan((0, 0), (0, 20), (0, 25), (0, -5)));
+            Assert.Equal("adopt", BimBuilder.ClassifyNamedGridAdoption(hasNamedGrid: true, geometryMatches: true));
+
+            // 5. Grid conflict: same name, shifted axis -> no match -> conflict (never delete foreign grid)
+            Assert.False(BimBuilder.GridLinesMatchInPlan((0, 0), (0, 20), (6.0, 0), (6.0, 20)));
+            Assert.False(BimBuilder.GridLinesMatchInPlan((0, 0), (0, 20), (0, 0), (20, 0)));
+            Assert.Equal("conflict", BimBuilder.ClassifyNamedGridAdoption(hasNamedGrid: true, geometryMatches: false));
+            Assert.Equal("create", BimBuilder.ClassifyNamedGridAdoption(hasNamedGrid: false, geometryMatches: false));
+
+            // 6. Arc grid matching
+            Assert.True(BimBuilder.GridArcsMatchInPlan((0, 0), 10.0, (0, 0), 10.0));
+            Assert.False(BimBuilder.GridArcsMatchInPlan((0, 0), 10.0, (0, 0), 12.0));
+        }
     }
 }

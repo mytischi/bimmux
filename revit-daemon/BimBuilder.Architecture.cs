@@ -12,6 +12,50 @@ namespace Bimmux.RevitDaemon
     /// </summary>
     internal static partial class BimBuilder
     {
+        /// <summary>
+        /// Pure-managed calculation of the <c>Level.Elevation</c> property value required so that
+        /// a Revit level lands at internal Z = <paramref name="targetInternalZFt"/> (<c>Level.ProjectElevation</c>),
+        /// accounting for non-zero Project Base Point / Survey Point elevation bases.
+        /// </summary>
+        internal static double ComputeTargetLevelElevationPropertyFt(
+            double targetInternalZFt,
+            double currentProjectElevationFt,
+            double currentElevationPropFt)
+        {
+            double baseOffsetFt = currentProjectElevationFt - currentElevationPropFt;
+            return targetInternalZFt - baseOffsetFt;
+        }
+
+        private static void SetLevelInternalElevation(
+            BimBuildContext b,
+            Level lvl,
+            double targetInternalZFt,
+            string syncKey)
+        {
+            if (lvl == null) return;
+            double curProjZ = lvl.ProjectElevation;
+            if (Math.Abs(targetInternalZFt - curProjZ) > 1e-6)
+            {
+                double targetElevProp = ComputeTargetLevelElevationPropertyFt(targetInternalZFt, curProjZ, lvl.Elevation);
+                lvl.Elevation = targetElevProp;
+                b.Doc.Regenerate();
+            }
+
+            double finalDriftMm = Math.Abs(lvl.ProjectElevation - targetInternalZFt) * 304.8;
+            if (finalDriftMm > 0.5)
+            {
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "placement_verifier",
+                    ["severity"] = "warning",
+                    ["code"] = "LEVEL_ELEVATION_DRIFT",
+                    ["sync_key"] = syncKey,
+                    ["delta_mm"] = Math.Round(finalDriftMm, 2),
+                    ["message"] = $"Level '{lvl.Name}' (id={lvl.Id.Value}) ProjectElevation drifted {finalDriftMm:F1}mm from IR target."
+                });
+            }
+        }
+
         private static BimApplyItemResult UpsertLevel(BimBuildContext b, Dictionary<string, object> el, TrackRecord existing)
         {
             var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
@@ -21,7 +65,7 @@ namespace Bimmux.RevitDaemon
 
             if (existing?.Element is Level existingLvl)
             {
-                existingLvl.Elevation = elevFt;
+                SetLevelInternalElevation(b, existingLvl, elevFt, syncKey);
                 if (!string.IsNullOrEmpty(name) && existingLvl.Name != name)
                     existingLvl.Name = name;
                 if (createView)
@@ -32,13 +76,16 @@ namespace Bimmux.RevitDaemon
             // Adopt an untracked template level if its name matches exactly
             if (!string.IsNullOrEmpty(name) && b.LevelsByName.TryGetValue(name, out var namedLvl) && ElementTracker.TryRead(namedLvl) == null)
             {
-                namedLvl.Elevation = elevFt;
+                SetLevelInternalElevation(b, namedLvl, elevFt, syncKey);
                 if (createView)
                     EnsureFloorPlanViewForLevel(b, namedLvl, syncKey);
                 return new BimApplyItemResult { Element = namedLvl, Action = "updated_in_place" };
             }
 
             var created = Level.Create(b.Doc, elevFt);
+            b.Doc.Regenerate();
+            // Adjust if the default LevelType uses a non-zero Project Base Point / Survey Point elevation base
+            SetLevelInternalElevation(b, created, elevFt, syncKey);
             if (!string.IsNullOrEmpty(name))
                 created.Name = name;
             if (createView)
@@ -88,23 +135,145 @@ namespace Bimmux.RevitDaemon
             }
         }
 
+        /// <summary>
+        /// Pure-managed 2D collinearity check for straight Revit grid axes (ignores Z, direction reversal,
+        /// and display-bubble length differences; requires both endpoints of B to lie within <paramref name="tolFt"/>
+        /// of line A and vice versa).
+        /// </summary>
+        internal static bool GridLinesMatchInPlan(
+            (double X, double Y) a0,
+            (double X, double Y) a1,
+            (double X, double Y) b0,
+            (double X, double Y) b1,
+            double tolFt = 0.00164)
+        {
+            double dxA = a1.X - a0.X;
+            double dyA = a1.Y - a0.Y;
+            double lenA = Math.Sqrt(dxA * dxA + dyA * dyA);
+            double dxB = b1.X - b0.X;
+            double dyB = b1.Y - b0.Y;
+            double lenB = Math.Sqrt(dxB * dxB + dyB * dyB);
+            if (lenA < 1e-6 || lenB < 1e-6)
+                return false;
+
+            double DistToLine((double X, double Y) p, (double X, double Y) l0, double ldx, double ldy, double llen) =>
+                Math.Abs((p.X - l0.X) * ldy - (p.Y - l0.Y) * ldx) / llen;
+
+            return DistToLine(b0, a0, dxA, dyA, lenA) <= tolFt
+                && DistToLine(b1, a0, dxA, dyA, lenA) <= tolFt
+                && DistToLine(a0, b0, dxB, dyB, lenB) <= tolFt
+                && DistToLine(a1, b0, dxB, dyB, lenB) <= tolFt;
+        }
+
+        internal static bool GridArcsMatchInPlan(
+            (double X, double Y) centerA,
+            double radiusA,
+            (double X, double Y) centerB,
+            double radiusB,
+            double tolFt = 0.00164)
+        {
+            double dc = Math.Sqrt(Math.Pow(centerA.X - centerB.X, 2) + Math.Pow(centerA.Y - centerB.Y, 2));
+            return dc <= tolFt && Math.Abs(radiusA - radiusB) <= tolFt;
+        }
+
+        internal static string ClassifyNamedGridAdoption(bool hasNamedGrid, bool geometryMatches)
+        {
+            if (!hasNamedGrid)
+                return "create";
+            return geometryMatches ? "adopt" : "conflict";
+        }
+
+        private static bool GridCurvesMatchInPlan(Curve a, Curve b)
+        {
+            if (a == null || b == null) return false;
+            if (a is Line la && b is Line lb)
+            {
+                var a0 = la.GetEndPoint(0);
+                var a1 = la.GetEndPoint(1);
+                var b0 = lb.GetEndPoint(0);
+                var b1 = lb.GetEndPoint(1);
+                return GridLinesMatchInPlan((a0.X, a0.Y), (a1.X, a1.Y), (b0.X, b0.Y), (b1.X, b1.Y));
+            }
+            if (a is Arc aa && b is Arc ab)
+            {
+                return GridArcsMatchInPlan((aa.Center.X, aa.Center.Y), aa.Radius, (ab.Center.X, ab.Center.Y), ab.Radius);
+            }
+            return CurvesMatch(a, b);
+        }
+
+        private static Grid FindExistingGridByName(Document doc, string name, ElementId excludeId = null)
+        {
+            if (doc == null || string.IsNullOrWhiteSpace(name))
+                return null;
+            string trimmed = name.Trim();
+            foreach (Grid g in new FilteredElementCollector(doc).OfClass(typeof(Grid)))
+            {
+                if (excludeId != null && g.Id == excludeId)
+                    continue;
+                if (string.Equals(g.Name?.Trim(), trimmed, StringComparison.OrdinalIgnoreCase))
+                    return g;
+            }
+            return null;
+        }
+
         private static BimApplyItemResult UpsertGrid(BimBuildContext b, Dictionary<string, object> el, TrackRecord existing)
         {
+            var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
             var curve = GeometryConverter.ToRevitCurve(JsonCodec.GetObject(el, "curve"), b.Ctx, b.ShortCurveTol);
-            string name = JsonCodec.GetString(el, "name");
+            string name = JsonCodec.GetString(el, "name")?.Trim();
 
             bool recreated = false;
             if (existing?.Element is Grid existingGrid)
             {
-                if (CurvesMatch(existingGrid.Curve, curve))
+                if (GridCurvesMatchInPlan(existingGrid.Curve, curve))
                 {
-                    if (!string.IsNullOrEmpty(name) && existingGrid.Name != name)
+                    if (!string.IsNullOrEmpty(name) && !string.Equals(existingGrid.Name, name, StringComparison.Ordinal))
+                    {
+                        var clashGrid = FindExistingGridByName(b.Doc, name, excludeId: existingGrid.Id);
+                        if (clashGrid != null)
+                        {
+                            throw new BimmuxException(
+                                "GRID_NAME_CONFLICT",
+                                $"Grid '{name}' (id={clashGrid.Id.Value}) already exists in document; cannot rename tracked grid '{syncKey}' without overwriting foreign grid.",
+                                hint: "Rename the grid in IR or omit existing document grids from IR.",
+                                retryable: false,
+                                syncKey: syncKey,
+                                field: "name");
+                        }
                         existingGrid.Name = name;
+                    }
                     return new BimApplyItemResult { Element = existingGrid, Action = "updated_in_place" };
                 }
 
                 b.Doc.Delete(existingGrid.Id);
                 recreated = true;
+            }
+            else if (!string.IsNullOrEmpty(name))
+            {
+                var namedGrid = FindExistingGridByName(b.Doc, name);
+                string decision = ClassifyNamedGridAdoption(
+                    namedGrid != null,
+                    namedGrid != null && GridCurvesMatchInPlan(namedGrid.Curve, curve));
+
+                if (decision == "adopt")
+                {
+                    return new BimApplyItemResult { Element = namedGrid, Action = "updated_in_place" };
+                }
+                if (decision == "conflict")
+                {
+                    throw new BimmuxException(
+                        "GRID_NAME_CONFLICT",
+                        $"Grid '{name}' (id={namedGrid.Id.Value}) already exists in document with different geometry; refusing to delete or overwrite foreign grid.",
+                        hint: "Align the IR grid curve with the existing Revit grid, rename the grid in IR, or omit existing grids from IR.",
+                        retryable: false,
+                        syncKey: syncKey,
+                        field: "name",
+                        context: new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["grid_name"] = name,
+                            ["existing_element_id"] = namedGrid.Id.Value
+                        });
+                }
             }
 
             Grid created;
