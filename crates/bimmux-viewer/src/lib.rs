@@ -20,7 +20,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -407,7 +407,13 @@ struct OneShotAssets {
     bpv1_zup: Option<Vec<u8>>,
     webgpu_js: Option<Vec<u8>>,
     three_js: Option<Vec<u8>>,
+    /// Rendering engine reported by the page once the model is on screen (`/api/ready?engine=<name>`).
+    ready_engine: Mutex<Option<String>>,
 }
+
+/// Virtual time budget (ms) and engine override per screenshot attempt. A slow machine can use up the first budget
+/// before the model is drawn; WebGL starts faster than WebGPU without a GPU.
+const RENDER_ATTEMPTS: [(u32, &str); 3] = [(6_000, ""), (20_000, "&engine=webgl"), (60_000, "&engine=webgl")];
 
 fn write_http_response(
     stream: &mut TcpStream,
@@ -508,6 +514,11 @@ fn handle_one_shot_connection(mut stream: TcpStream, assets: Arc<OneShotAssets>)
                     br#"{"ok":false,"error":"bpv1_unavailable"}"#,
                 );
             }
+        }
+        "/api/ready" => {
+            let engine = query.split('&').find_map(|kv| kv.strip_prefix("engine=")).unwrap_or("unknown");
+            *assets.ready_engine.lock().unwrap() = Some(engine.to_string());
+            write_http_response(&mut stream, "200 OK", "application/json", &[], b"{\"ok\":true}");
         }
         "/bimmux-webgpu.js" => {
             if let Some(bytes) = assets.webgpu_js.as_deref() {
@@ -671,17 +682,21 @@ pub fn capture_viewer_screenshot(
         inline_three_js: None,
         hint_root: opts.hint_root,
     });
-    if let Some(cam_json) = camera_override {
-        let cam_raw = escape_json_for_script_tag(&cam_json.to_string());
-        let hook = format!(
-            "<script>(function(){{const st={};const apply=()=>window.postMessage({{type:\"bimmux:setCameraState\",state:st,animate:false}},\"*\");window.addEventListener(\"load\",()=>{{setTimeout(apply,350);setTimeout(apply,1000);setTimeout(apply,2000);}});}})();</script></body>",
-            cam_raw
-        );
-        if html_str.contains("</body>") {
-            html_str = html_str.replacen("</body>", &hook, 1);
-        } else {
-            html_str.push_str(&hook);
-        }
+    // Once the model is shown, set the camera (again after late layout changes) and report that the picture is complete.
+    let cam_raw = camera_override
+        .map(|cam| escape_json_for_script_tag(&cam.to_string()))
+        .unwrap_or_else(|| "null".to_string());
+    let hook = format!(
+        "<script>(function(){{const st={cam_raw};const root=document.documentElement;\
+         const apply=()=>{{if(st)window.postMessage({{type:\"bimmux:setCameraState\",state:st,animate:false}},\"*\");}};\
+         const wait=()=>{{const engine=root.dataset.bimmuxReady;if(!engine){{setTimeout(wait,50);return;}}\
+         apply();setTimeout(apply,350);setTimeout(apply,1000);setTimeout(()=>fetch(\"/api/ready?engine=\"+engine),1300);}};\
+         wait();}})();</script></body>"
+    );
+    if html_str.contains("</body>") {
+        html_str = html_str.replacen("</body>", &hook, 1);
+    } else {
+        html_str.push_str(&hook);
     }
     let html = html_str.into_bytes();
 
@@ -692,9 +707,10 @@ pub fn capture_viewer_screenshot(
         bpv1_zup,
         webgpu_js,
         three_js,
+        ready_engine: Mutex::new(None),
     });
 
-    let (port, stop, srv_handle) = spawn_one_shot_server(assets)?;
+    let (port, stop, srv_handle) = spawn_one_shot_server(assets.clone())?;
 
     let mut q_parts = vec![format!("view={}", effective_view)];
     if effective_view == "plan" && opts.section.is_none() {
@@ -712,20 +728,23 @@ pub fn capture_viewer_screenshot(
     }
     let target_url = format!("http://127.0.0.1:{}/?{}", port, q_parts.join("&"));
 
-    let prof_dir = std::env::temp_dir().join(format!(
-        "bimmux_render_{}_{}",
-        std::process::id(),
-        now_ms()
-    ));
-    let _ = fs::create_dir_all(&prof_dir);
+    let mut run_res = Err(std::io::Error::other("not started"));
+    let mut ready_engine: Option<String> = None;
+    for (budget_ms, engine_query) in RENDER_ATTEMPTS {
+        let _ = fs::remove_file(&out_abs);
+        let prof_dir = std::env::temp_dir().join(format!(
+            "bimmux_render_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::create_dir_all(&prof_dir);
 
-    let mut cmd = Command::new(&browser);
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let run_res = cmd
-        .args([
+        let mut cmd = Command::new(&browser);
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        run_res = cmd.args([
             "--headless=new",
             &format!("--user-data-dir={}", prof_dir.display()),
             "--no-first-run",
@@ -736,18 +755,23 @@ pub fn capture_viewer_screenshot(
             "--use-angle=swiftshader",
             "--enable-unsafe-swiftshader",
             &format!("--window-size={},{}", opts.width, opts.height),
-            "--virtual-time-budget=6000",
+            &format!("--virtual-time-budget={budget_ms}"),
             &format!("--screenshot={}", out_abs.display()),
-            &target_url,
+            &format!("{target_url}{engine_query}"),
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output();
+        let _ = fs::remove_dir_all(&prof_dir);
+        ready_engine = assets.ready_engine.lock().unwrap().take();
+        if ready_engine.is_some() || run_res.is_err() {
+            break;
+        }
+    }
 
     stop.store(true, Ordering::Relaxed);
     let _ = srv_handle.join();
-    let _ = fs::remove_dir_all(&prof_dir);
 
     let proc_out = run_res.map_err(|e| format!("Failed launching browser: {}", e))?;
     if !proc_out.status.success() || !out_abs.is_file() {
@@ -776,6 +800,15 @@ pub fn capture_viewer_screenshot(
         ));
     }
 
+    let Some(engine) = ready_engine else {
+        let _ = fs::remove_file(&out_abs);
+        return Err("The model was not drawn in time, so no picture was saved. Close other heavy programs and try again.".to_string());
+    };
+    if engine == "canvas" && opts.section.is_some() {
+        let _ = fs::remove_file(&out_abs);
+        return Err("Sections need the viewer bundle (`ui/webgpu/dist`), which is missing. Reinstall bimmux or build `ui/webgpu`.".to_string());
+    }
+
     let section_summary = opts.section.map(|s| {
         json!({
             "axis": match s.axis { SectionAxis::X => "x", SectionAxis::Y => "y", SectionAxis::Z => "z" },
@@ -802,6 +835,7 @@ pub fn capture_viewer_screenshot(
         "crop": crop_summary,
         "bytes": bytes.len(),
         "browser": browser.to_string_lossy(),
+        "engine": engine,
         "elements": payload.get("elements").and_then(Value::as_array).map_or(0, Vec::len),
         "issues": payload.get("summary").and_then(|s| s.get("issues")).and_then(|i| i.get("total")).and_then(Value::as_u64).unwrap_or(0),
         "clashes": payload.get("clash_status").and_then(|c| c.get("total")).and_then(Value::as_u64).unwrap_or(0),
@@ -1041,6 +1075,7 @@ mod tests {
             bpv1_zup: None,
             webgpu_js: Some(b"console.log(1);".to_vec()),
             three_js: None,
+            ready_engine: Mutex::new(None),
         });
         let (port, stop, handle) = spawn_one_shot_server(assets).unwrap();
 
@@ -1218,6 +1253,11 @@ mod tests {
         .expect("section render must succeed");
         assert_eq!(summary["ortho"], true);
         assert_eq!(summary["section"]["look_direction"], "+Y");
+        assert!(
+            summary["engine"] == "webgl2" || summary["engine"] == "webgpu",
+            "the page must report a 3D engine, got {}",
+            summary["engine"]
+        );
 
         let (w, h, px) = decode_png_rgb(&sec_png);
         assert_eq!((w, h), (640, 480));
