@@ -15,13 +15,13 @@ use bimmux_geom::{
     oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, resolve_beam_dims_mm,
     resolve_column_dims_mm, resolve_constrained_height_mm, resolve_element_mesh,
     resolve_slab_thickness_with_source, resolve_wall_thickness_with_source, subtract_mesh,
-    wall_curve_mesh, IrV03Context, RawMesh,
+    wall_curve_mesh, wall_joined_peers, HostWallInfo, IrV03Context, RawMesh,
 };
 use bimmux_ir::defaults::geometry_defaults;
 use bimmux_ir::expr::eval_visible_cond;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::time::UNIX_EPOCH;
@@ -109,6 +109,7 @@ pub struct VerifyTolerances {
 #[derive(Debug, Clone, Serialize)]
 pub struct VerifySummary {
     pub matched_ok: usize,
+    pub matched_via_wall_joins: usize,
     pub differing: usize,
     pub missing_in_revit: usize,
     pub no_body: usize,
@@ -313,9 +314,15 @@ pub fn print_verify_human(report: &VerifyReport) {
             report.project_base_point_mm[2]
         );
     }
+    let join_note = if report.summary.matched_via_wall_joins > 0 {
+        format!(" ({} via wall_joins)", report.summary.matched_via_wall_joins)
+    } else {
+        String::new()
+    };
     println!(
-        "  matched_ok={}, differing={}, missing_in_revit={}, no_body={}, skipped={}, volume_compared={}, volume_skipped={}, materials_compared={}, materials_mismatch={}",
+        "  matched_ok={}{}, differing={}, missing_in_revit={}, no_body={}, skipped={}, volume_compared={}, volume_skipped={}, materials_compared={}, materials_mismatch={}",
         report.summary.matched_ok,
+        join_note,
         report.summary.differing,
         report.summary.missing_in_revit,
         report.summary.no_body,
@@ -543,6 +550,7 @@ pub fn verify_ir_against_revit(
     }
 
     let mut matched_ok = 0usize;
+    let mut matched_via_wall_joins = 0usize;
     let mut no_body = 0usize;
     let mut volume_compared = 0usize;
     let mut volume_skipped = 0usize;
@@ -552,6 +560,10 @@ pub fn verify_ir_against_revit(
     let mut differing: Vec<DifferingElement> = Vec::new();
     let mut missing_in_revit: Vec<MissingInRevit> = Vec::new();
     let mut skipped: Vec<SkippedElement> = Vec::new();
+
+    // Per-wall records for straight plain walls with `join_ends: true` so joined corners
+    // (mitre in IR vs butt joint in Revit) and mid-span X crossings can be verified by group.
+    let mut joined_wall_records: HashMap<String, JoinedWallRecord<'_>> = HashMap::new();
 
     for (idx, el) in elements.iter().enumerate() {
         let kind = el
@@ -580,12 +592,27 @@ pub fn verify_ir_against_revit(
 
         match expected {
             ExpectedGeom::NonSolid => {
-                skipped.push(SkippedElement {
-                    sync_key,
-                    revit_id: revit_el.map(|r| r.element_id),
-                    kind,
-                    reason: "non_solid_kind".to_string(),
-                });
+                // Levels, grids, rooms, areas, and openings are tracked in Revit; verify presence
+                // even though they have no 3D solid body to compare.
+                if kind != "property_line" {
+                    let Some(rel) = revit_el else {
+                        missing_in_revit.push(MissingInRevit { sync_key, kind });
+                        continue;
+                    };
+                    skipped.push(SkippedElement {
+                        sync_key,
+                        revit_id: Some(rel.element_id),
+                        kind,
+                        reason: "non_solid_kind".to_string(),
+                    });
+                } else {
+                    skipped.push(SkippedElement {
+                        sync_key,
+                        revit_id: revit_el.map(|r| r.element_id),
+                        kind,
+                        reason: "non_solid_kind".to_string(),
+                    });
+                }
                 continue;
             }
             ExpectedGeom::OpeningOnlyFamily => {
@@ -771,9 +798,47 @@ pub fn verify_ir_against_revit(
                     }
                 }
 
+                let sk_lower = sync_key.trim().to_lowercase();
+                let is_straight_joined_wall = kind == "wall"
+                    && v03_ctx
+                        .host_walls
+                        .get(&sk_lower)
+                        .is_some_and(|hw| hw.join_ends && !hw.is_curtain && hw.arc.is_none());
+
                 if reasons.is_empty() {
                     matched_ok += 1;
+                    if is_straight_joined_wall {
+                        joined_wall_records.insert(
+                            sk_lower,
+                            JoinedWallRecord {
+                                sync_key,
+                                ir_parts: transformed_parts,
+                                ir_bbox,
+                                revit_bbox,
+                                revit_el: rel,
+                                revit_vol,
+                                had_material_mismatch: false,
+                                passed_strictly: true,
+                            },
+                        );
+                    }
                 } else {
+                    let had_mat_mismatch = !missing_materials.is_empty();
+                    if is_straight_joined_wall {
+                        joined_wall_records.insert(
+                            sk_lower,
+                            JoinedWallRecord {
+                                sync_key: sync_key.clone(),
+                                ir_parts: transformed_parts,
+                                ir_bbox,
+                                revit_bbox,
+                                revit_el: rel,
+                                revit_vol,
+                                had_material_mismatch: had_mat_mismatch,
+                                passed_strictly: false,
+                            },
+                        );
+                    }
                     differing.push(DifferingElement {
                         sync_key,
                         kind,
@@ -792,6 +857,21 @@ pub fn verify_ir_against_revit(
                     });
                 }
             }
+        }
+    }
+
+    // Reconcile connected groups of joined straight walls (mitre in IR vs butt/crossing cut in Revit)
+    if joined_wall_records.len() >= 2 {
+        let promoted = reconcile_joined_wall_groups(
+            &v03_ctx.host_walls,
+            &joined_wall_records,
+            &frame,
+            opts,
+        );
+        if !promoted.is_empty() {
+            differing.retain(|d| !promoted.contains(&d.sync_key));
+            matched_ok += promoted.len();
+            matched_via_wall_joins += promoted.len();
         }
     }
 
@@ -820,6 +900,7 @@ pub fn verify_ir_against_revit(
         },
         summary: VerifySummary {
             matched_ok,
+            matched_via_wall_joins,
             differing: differing.len(),
             missing_in_revit: missing_in_revit.len(),
             no_body,
@@ -1615,6 +1696,618 @@ fn compute_expected_volumes(
     }
 }
 
+// ------------------------------------------------------------------
+// Joined wall group reconciliation (ARC-141)
+// ------------------------------------------------------------------
+
+struct JoinedWallRecord<'a> {
+    sync_key: String,
+    ir_parts: Vec<RawMesh>,
+    ir_bbox: [f64; 6],
+    revit_bbox: [f64; 6],
+    revit_el: &'a RevitElementSnapshot,
+    revit_vol: Option<f64>,
+    had_material_mismatch: bool,
+    passed_strictly: bool,
+}
+
+#[derive(Clone, Copy)]
+struct WallLocalExtents {
+    u_min: f64,
+    u_max: f64,
+    v_min: f64,
+    v_max: f64,
+    z_min: f64,
+    z_max: f64,
+}
+
+fn walls_z_overlap(a: &HostWallInfo, b: &HostWallInfo) -> bool {
+    let (a0, a1) = (a.p0[2], a.p0[2] + a.height_mm);
+    let (b0, b1) = (b.p0[2], b.p0[2] + b.height_mm);
+    a0 < b1 - 1e-3 && b0 < a1 - 1e-3
+}
+
+/// True when two straight wall segments cross strictly in mid-span (e.g. X crossing).
+fn straight_walls_cross_midspan(a: &HostWallInfo, b: &HostWallInfo) -> bool {
+    if a.arc.is_some() || b.arc.is_some() || !walls_z_overlap(a, b) {
+        return false;
+    }
+    let dax = a.p1[0] - a.p0[0];
+    let day = a.p1[1] - a.p0[1];
+    let dbx = b.p1[0] - b.p0[0];
+    let dby = b.p1[1] - b.p0[1];
+    let denom = dax * dby - day * dbx;
+    if denom.abs() <= 1e-6 * dax.hypot(day) * dbx.hypot(dby) {
+        return false;
+    }
+    let rx = b.p0[0] - a.p0[0];
+    let ry = b.p0[1] - a.p0[1];
+    let ta = (rx * dby - ry * dbx) / denom;
+    let tb = (rx * day - ry * dax) / denom;
+    let eps_a = (1.0 / a.len_mm.max(1.0)).min(0.25);
+    let eps_b = (1.0 / b.len_mm.max(1.0)).min(0.25);
+    ta > eps_a && ta < 1.0 - eps_a && tb > eps_b && tb < 1.0 - eps_b
+}
+
+/// True when `wall`'s start (`at_end = false`) or far end (`at_end = true`) joins `other`
+/// (either endpoint-to-endpoint or T-stem onto `other`'s interior).
+fn wall_end_joins_neighbour(wall: &HostWallInfo, at_end: bool, other: &HostWallInfo) -> bool {
+    if !walls_z_overlap(wall, other) || wall.arc.is_some() || other.arc.is_some() {
+        return false;
+    }
+    const JOIN_TOL: f64 = 1.0;
+    let node = if at_end {
+        [wall.p1[0], wall.p1[1]]
+    } else {
+        [wall.p0[0], wall.p0[1]]
+    };
+
+    // 1. Direct endpoint-to-endpoint meeting
+    for op in [[other.p0[0], other.p0[1]], [other.p1[0], other.p1[1]]] {
+        if (node[0] - op[0]).hypot(node[1] - op[1]) <= JOIN_TOL {
+            return true;
+        }
+    }
+
+    // 2. Cross-section end overlap (shifted-face L/T nodes, matching wall_joins.rs)
+    let w_half = wall.thickness_mm * 0.5;
+    let o_half = other.thickness_mm * 0.5;
+    let wa0 = [
+        node[0] - wall.left_normal_xy[0] * w_half,
+        node[1] - wall.left_normal_xy[1] * w_half,
+    ];
+    let wa1 = [
+        node[0] + wall.left_normal_xy[0] * w_half,
+        node[1] + wall.left_normal_xy[1] * w_half,
+    ];
+    for o_end in [false, true] {
+        let onode = if o_end {
+            [other.p1[0], other.p1[1]]
+        } else {
+            [other.p0[0], other.p0[1]]
+        };
+        let ob0 = [
+            onode[0] - other.left_normal_xy[0] * o_half,
+            onode[1] - other.left_normal_xy[1] * o_half,
+        ];
+        let ob1 = [
+            onode[0] + other.left_normal_xy[0] * o_half,
+            onode[1] + other.left_normal_xy[1] * o_half,
+        ];
+        if segments_intersect_2d_tol(wa0, wa1, ob0, ob1, JOIN_TOL) {
+            return true;
+        }
+    }
+
+    // 3. T-stem: `node` lies on `other`'s interior strip
+    let rel_x = node[0] - other.p0[0];
+    let rel_y = node[1] - other.p0[1];
+    let s = rel_x * other.dir_xy[0] + rel_y * other.dir_xy[1];
+    let across = rel_x * other.left_normal_xy[0] + rel_y * other.left_normal_xy[1];
+    s > JOIN_TOL && s < other.len_mm - JOIN_TOL && across.abs() <= o_half + JOIN_TOL
+}
+
+fn dist_pt_seg_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let l2 = abx * abx + aby * aby;
+    if l2 <= 1e-12 {
+        return (p[0] - a[0]).hypot(p[1] - a[1]);
+    }
+    let t = (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / l2).clamp(0.0, 1.0);
+    (p[0] - (a[0] + abx * t)).hypot(p[1] - (a[1] + aby * t))
+}
+
+fn segments_intersect_2d_tol(
+    a0: [f64; 2],
+    a1: [f64; 2],
+    b0: [f64; 2],
+    b1: [f64; 2],
+    tol: f64,
+) -> bool {
+    let dax = a1[0] - a0[0];
+    let day = a1[1] - a0[1];
+    let dbx = b1[0] - b0[0];
+    let dby = b1[1] - b0[1];
+    let denom = dax * dby - day * dbx;
+    if denom.abs() > 1e-9 * dax.hypot(day) * dbx.hypot(dby) {
+        let t = ((b0[0] - a0[0]) * dby - (b0[1] - a0[1]) * dbx) / denom;
+        let p = [a0[0] + dax * t, a0[1] + day * t];
+        return dist_pt_seg_2d(p, a0, a1) <= tol && dist_pt_seg_2d(p, b0, b1) <= tol;
+    }
+    dist_pt_seg_2d(a0, b0, b1) <= tol
+        || dist_pt_seg_2d(a1, b0, b1) <= tol
+        || dist_pt_seg_2d(b0, a0, a1) <= tol
+        || dist_pt_seg_2d(b1, a0, a1) <= tol
+}
+
+/// Exact `(u_out_max, u_in_max)` reach at a joined wall end derived purely from the neighbour's
+/// thickness and meeting angle (no guessed constants):
+/// - `u_out_max`: farthest a through-wall can extend past the node onto the neighbour's outer face.
+/// - `u_in_max`: farthest a butt-stopped wall's nearest corner can retract inside the node to the
+///   neighbour's inner face without leaving a gap.
+fn joined_end_reaches_mm(wall: &HostWallInfo, neighbour: &HostWallInfo) -> (f64, f64) {
+    let sin_t = (wall.dir_xy[0] * neighbour.dir_xy[1] - wall.dir_xy[1] * neighbour.dir_xy[0]).abs();
+    if sin_t <= 1e-3 {
+        return (0.0, 0.0);
+    }
+    let cos_t = (wall.dir_xy[0] * neighbour.dir_xy[0] + wall.dir_xy[1] * neighbour.dir_xy[1]).abs();
+    let max_cap = (3.0 * wall.thickness_mm.max(neighbour.thickness_mm)).min(wall.len_mm * 0.5);
+    let u_out = ((neighbour.thickness_mm * 0.5 + wall.thickness_mm * 0.5 * cos_t) / sin_t)
+        .min(max_cap);
+    let u_in = ((neighbour.thickness_mm * 0.5 - wall.thickness_mm * 0.5 * cos_t) / sin_t)
+        .max(0.0)
+        .min(max_cap);
+    (u_out, u_in)
+}
+
+fn project_points_to_wall_local(
+    pts: impl Iterator<Item = [f64; 3]>,
+    origin: [f64; 3],
+    u_dir: [f64; 2],
+    v_dir: [f64; 2],
+) -> Option<WallLocalExtents> {
+    let mut u_min = f64::INFINITY;
+    let mut u_max = f64::NEG_INFINITY;
+    let mut v_min = f64::INFINITY;
+    let mut v_max = f64::NEG_INFINITY;
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    let mut count = 0usize;
+    for p in pts {
+        if !p.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        count += 1;
+        let dx = p[0] - origin[0];
+        let dy = p[1] - origin[1];
+        let u = dx * u_dir[0] + dy * u_dir[1];
+        let v = dx * v_dir[0] + dy * v_dir[1];
+        u_min = u_min.min(u);
+        u_max = u_max.max(u);
+        v_min = v_min.min(v);
+        v_max = v_max.max(v);
+        z_min = z_min.min(p[2]);
+        z_max = z_max.max(p[2]);
+    }
+    (count > 0).then_some(WallLocalExtents {
+        u_min,
+        u_max,
+        v_min,
+        v_max,
+        z_min,
+        z_max,
+    })
+}
+
+struct WallLocalFrame {
+    origin: [f64; 3],
+    u_dir: [f64; 2],
+    v_dir: [f64; 2],
+    len: f64,
+}
+
+impl WallLocalFrame {
+    fn from_host_wall(hw: &HostWallInfo, frame: &CoordFrame) -> Option<Self> {
+        let origin = frame.ir_to_project(hw.p0);
+        let end_p = frame.ir_to_project(hw.p1);
+        let dx = end_p[0] - origin[0];
+        let dy = end_p[1] - origin[1];
+        let len = dx.hypot(dy);
+        if len <= 1e-6 {
+            return None;
+        }
+        let u_dir = [dx / len, dy / len];
+        let v_dir = [-u_dir[1], u_dir[0]];
+        Some(Self {
+            origin,
+            u_dir,
+            v_dir,
+            len,
+        })
+    }
+
+    fn contains_point_within(&self, ext: &WallLocalExtents, p: [f64; 3], tol: f64) -> bool {
+        let dx = p[0] - self.origin[0];
+        let dy = p[1] - self.origin[1];
+        let u = dx * self.u_dir[0] + dy * self.u_dir[1];
+        let v = dx * self.v_dir[0] + dy * self.v_dir[1];
+        u >= ext.u_min - tol
+            && u <= ext.u_max + tol
+            && v >= ext.v_min - tol
+            && v <= ext.v_max + tol
+            && p[2] >= ext.z_min - tol
+            && p[2] <= ext.z_max + tol
+    }
+}
+
+struct WallLocalCheck {
+    frame: WallLocalFrame,
+    ir_ext: WallLocalExtents,
+    rev_ext: WallLocalExtents,
+}
+
+fn check_wall_invariants(
+    key: &str,
+    rec: &JoinedWallRecord<'_>,
+    host_walls: &HashMap<String, HostWallInfo>,
+    peers: &[String],
+    frame: &CoordFrame,
+    bbox_tol_mm: f64,
+) -> Option<WallLocalCheck> {
+    if rec.had_material_mismatch {
+        return None;
+    }
+    let hw = host_walls.get(key)?;
+    let local = WallLocalFrame::from_host_wall(hw, frame)?;
+
+    let ir_ext = project_points_to_wall_local(
+        rec.ir_parts.iter().flat_map(|m| m.0.iter().copied()),
+        local.origin,
+        local.u_dir,
+        local.v_dir,
+    )?;
+    let rev_ext = project_points_to_wall_local(
+        rec.revit_el
+            .vertices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|&p| frame.revit_internal_to_project(p)),
+        local.origin,
+        local.u_dir,
+        local.v_dir,
+    )?;
+
+    // 1. Base and top height cannot change at a wall join
+    if (rev_ext.z_min - ir_ext.z_min).abs() > bbox_tol_mm
+        || (rev_ext.z_max - ir_ext.z_max).abs() > bbox_tol_mm
+    {
+        return None;
+    }
+
+    // 2. Position of both side faces cannot change at a wall join
+    if (rev_ext.v_min - ir_ext.v_min).abs() > bbox_tol_mm
+        || (rev_ext.v_max - ir_ext.v_max).abs() > bbox_tol_mm
+    {
+        return None;
+    }
+
+    // 3. Start end (u = 0): strict if free, neighbour-derived interval if joined
+    let mut start_joined = false;
+    let mut start_out = 0.0f64;
+    let mut start_in = 0.0f64;
+    let mut end_joined = false;
+    let mut end_out = 0.0f64;
+    let mut end_in = 0.0f64;
+
+    for peer_k in peers {
+        let Some(other) = host_walls.get(peer_k) else {
+            continue;
+        };
+        if wall_end_joins_neighbour(hw, false, other) {
+            start_joined = true;
+            let (ro, ri) = joined_end_reaches_mm(hw, other);
+            start_out = start_out.max(ro);
+            start_in = start_in.max(ri);
+        }
+        if wall_end_joins_neighbour(hw, true, other) {
+            end_joined = true;
+            let (ro, ri) = joined_end_reaches_mm(hw, other);
+            end_out = end_out.max(ro);
+            end_in = end_in.max(ri);
+        }
+    }
+
+    if !start_joined {
+        if (rev_ext.u_min - ir_ext.u_min).abs() > bbox_tol_mm {
+            return None;
+        }
+    } else {
+        let lo = (-start_out).min(ir_ext.u_min) - bbox_tol_mm;
+        let hi = start_in.max(ir_ext.u_min) + bbox_tol_mm;
+        if rev_ext.u_min < lo || rev_ext.u_min > hi {
+            return None;
+        }
+    }
+
+    // 4. Far end (u = len): strict if free, neighbour-derived interval if joined
+    if !end_joined {
+        if (rev_ext.u_max - ir_ext.u_max).abs() > bbox_tol_mm {
+            return None;
+        }
+    } else {
+        let lo = (local.len - end_in).min(ir_ext.u_max) - bbox_tol_mm;
+        let hi = (local.len + end_out).max(ir_ext.u_max) + bbox_tol_mm;
+        if rev_ext.u_max < lo || rev_ext.u_max > hi {
+            return None;
+        }
+    }
+
+    Some(WallLocalCheck {
+        frame: local,
+        ir_ext,
+        rev_ext,
+    })
+}
+
+fn union_bboxes(bboxes: impl Iterator<Item = [f64; 6]>) -> Option<[f64; 6]> {
+    let mut mn = [f64::INFINITY; 3];
+    let mut mx = [f64::NEG_INFINITY; 3];
+    let mut any = false;
+    for b in bboxes {
+        any = true;
+        for k in 0..3 {
+            mn[k] = mn[k].min(b[k]);
+            mx[k] = mx[k].max(b[k + 3]);
+        }
+    }
+    any.then_some([mn[0], mn[1], mn[2], mx[0], mx[1], mx[2]])
+}
+
+/// Exact union volume of closed meshes via pairwise AABB-filtered `subtract_mesh`
+/// (handles arbitrary connected joined wall groups without a 64-part cap).
+fn compute_group_union_volume(parts: &[RawMesh]) -> Option<f64> {
+    if parts.is_empty() {
+        return None;
+    }
+    let mut bboxes: Vec<Option<[f64; 6]>> = Vec::with_capacity(parts.len());
+    for m in parts {
+        if !mesh_is_closed(m) {
+            return None;
+        }
+        bboxes.push(mesh_bbox(m));
+    }
+    let mut union_vol = 0.0;
+    for i in 0..parts.len() {
+        let Some(bi) = bboxes[i] else { continue };
+        let mut current = parts[i].clone();
+        let mut alive = true;
+        for j in 0..i {
+            let Some(bj) = bboxes[j] else { continue };
+            if !bboxes_overlap(bi, bj) {
+                continue;
+            }
+            match subtract_mesh(&current, &parts[j]) {
+                Some(rem) if !rem.0.is_empty() && !rem.1.is_empty() => {
+                    current = rem;
+                }
+                _ => {
+                    alive = false;
+                    break;
+                }
+            }
+        }
+        if alive && mesh_is_closed(&current) {
+            union_vol += mesh_signed_volume(&current).abs();
+        }
+    }
+    (union_vol > 1.0).then_some(union_vol)
+}
+
+/// Returns the set of original `sync_key`s of walls that differed individually due to join split
+/// (mitre vs butt / crossing cut) and pass both per-wall invariants and connected-group checks.
+fn reconcile_joined_wall_groups(
+    host_walls: &HashMap<String, HostWallInfo>,
+    records: &HashMap<String, JoinedWallRecord<'_>>,
+    frame: &CoordFrame,
+    opts: &VerifyOptions,
+) -> HashSet<String> {
+    // Build full adjacency over ALL straight `join_ends: true` walls in the IR (not only those
+    // present in Revit), so a missing wall in a corner breaks the component's completeness check!
+    let eligible_keys: Vec<String> = host_walls
+        .iter()
+        .filter(|(_, hw)| hw.join_ends && !hw.is_curtain && hw.arc.is_none())
+        .map(|(k, _)| k.clone())
+        .collect();
+    let eligible_set: HashSet<&str> = eligible_keys.iter().map(String::as_str).collect();
+
+    let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+    for k in &eligible_keys {
+        let mut peers: BTreeSet<String> = wall_joined_peers(k, host_walls)
+            .into_iter()
+            .filter(|p| eligible_set.contains(p.as_str()))
+            .collect();
+        if let Some(hw) = host_walls.get(k) {
+            for other_k in &eligible_keys {
+                if other_k == k || peers.contains(other_k) {
+                    continue;
+                }
+                if let Some(ohw) = host_walls.get(other_k) {
+                    if straight_walls_cross_midspan(hw, ohw) {
+                        peers.insert(other_k.clone());
+                    }
+                }
+            }
+        }
+        adj.insert(k.clone(), peers.into_iter().collect());
+    }
+
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut promoted: HashSet<String> = HashSet::new();
+
+    let mut sorted_keys = eligible_keys;
+    sorted_keys.sort();
+
+    for start in sorted_keys {
+        if !visited.insert(start.clone()) {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut q = VecDeque::new();
+        q.push_back(start);
+        while let Some(cur) = q.pop_front() {
+            comp.push(cur.clone());
+            if let Some(neighbors) = adj.get(&cur) {
+                for nb in neighbors {
+                    if visited.insert(nb.clone()) {
+                        q.push_back(nb.clone());
+                    }
+                }
+            }
+        }
+        if comp.len() < 2 {
+            continue;
+        }
+
+        // Every wall in the joined group must be present in Revit with a body.
+        if !comp.iter().all(|k| records.contains_key(k)) {
+            continue;
+        }
+
+        // Only run group reconciliation if at least one wall in the group failed strict per-wall check.
+        let failing_in_comp: Vec<&JoinedWallRecord<'_>> = comp
+            .iter()
+            .filter_map(|k| records.get(k))
+            .filter(|r| !r.passed_strictly)
+            .collect();
+        if failing_in_comp.is_empty() {
+            continue;
+        }
+
+        // 1. Per-wall invariants on every wall in the group (height, side faces, free ends, joined-end bounds, materials)
+        let mut wall_checks: Vec<WallLocalCheck> = Vec::with_capacity(comp.len());
+        let mut all_invariants_ok = true;
+        for k in &comp {
+            let rec = &records[k];
+            let peers = adj.get(k).map(Vec::as_slice).unwrap_or(&[]);
+            match check_wall_invariants(k, rec, host_walls, peers, frame, opts.bbox_tol_mm) {
+                Some(chk) => wall_checks.push(chk),
+                None => {
+                    all_invariants_ok = false;
+                    break;
+                }
+            }
+        }
+        if !all_invariants_ok {
+            continue;
+        }
+
+        // 2. Corner coverage check: every IR vertex must be covered by at least one Revit wall prism
+        //    in the group, and vice versa (catches outer corner notches even when AABB & sum of volumes match).
+        let ir_covered = comp.iter().all(|k| {
+            records[k].ir_parts.iter().all(|m| {
+                m.0.iter().all(|&p| {
+                    wall_checks
+                        .iter()
+                        .any(|wc| wc.frame.contains_point_within(&wc.rev_ext, p, opts.bbox_tol_mm))
+                })
+            })
+        });
+        if !ir_covered {
+            continue;
+        }
+        let rev_covered = comp.iter().all(|k| {
+            records[k]
+                .revit_el
+                .vertices
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .all(|&raw_p| {
+                    let p = frame.revit_internal_to_project(raw_p);
+                    wall_checks
+                        .iter()
+                        .any(|wc| wc.frame.contains_point_within(&wc.ir_ext, p, opts.bbox_tol_mm))
+                })
+        });
+        if !rev_covered {
+            continue;
+        }
+
+        // 3. Overall bounding box of the group within normal bbox tolerance
+        let Some(ir_group_bb) = union_bboxes(comp.iter().map(|k| records[k].ir_bbox)) else {
+            continue;
+        };
+        let Some(rev_group_bb) = union_bboxes(comp.iter().map(|k| records[k].revit_bbox)) else {
+            continue;
+        };
+        if max_bbox_diff_mm(ir_group_bb, rev_group_bb) > opts.bbox_tol_mm {
+            continue;
+        }
+
+        // 4. Group union volume within normal volume tolerance
+        let mut all_ir_parts: Vec<RawMesh> = Vec::new();
+        let mut all_rev_meshes: Vec<RawMesh> = Vec::new();
+        let mut rev_vol_sum = 0.0;
+        let mut all_rev_vols = true;
+        let mut all_rev_closed = true;
+        for k in &comp {
+            let rec = &records[k];
+            all_ir_parts.extend(rec.ir_parts.iter().cloned());
+            match rec.revit_vol {
+                Some(v) if v > 1.0 => rev_vol_sum += v,
+                _ => {
+                    all_rev_vols = false;
+                    break;
+                }
+            }
+            if all_rev_closed {
+                let verts: Vec<[f64; 3]> = rec
+                    .revit_el
+                    .vertices
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|&p| frame.revit_internal_to_project(p))
+                    .collect();
+                let tris: Vec<[u32; 3]> = rec.revit_el.indices.as_chunks::<3>().0.to_vec();
+                let rm = (verts, tris);
+                if mesh_is_closed(&rm) {
+                    all_rev_meshes.push(rm);
+                } else {
+                    all_rev_closed = false;
+                }
+            }
+        }
+        if !all_rev_vols {
+            continue;
+        }
+        let Some(ir_union_vol) = compute_group_union_volume(&all_ir_parts) else {
+            continue;
+        };
+        let group_vol_diff_pct = ((rev_vol_sum - ir_union_vol).abs() / ir_union_vol) * 100.0;
+        if group_vol_diff_pct > opts.volume_tol_pct {
+            continue;
+        }
+        if all_rev_closed && all_rev_meshes.len() == comp.len() {
+            if let Some(rev_union_vol) = compute_group_union_volume(&all_rev_meshes) {
+                let union_diff_pct =
+                    ((rev_union_vol - ir_union_vol).abs() / ir_union_vol) * 100.0;
+                if union_diff_pct > opts.volume_tol_pct {
+                    continue;
+                }
+            }
+        }
+
+        for rec in failing_in_comp {
+            promoted.insert(rec.sync_key.clone());
+        }
+    }
+
+    promoted
+}
+
 fn max_bbox_diff_mm(a: [f64; 6], b: [f64; 6]) -> f64 {
     (0..6)
         .map(|k| (a[k] - b[k]).abs())
@@ -1745,7 +2438,38 @@ mod tests {
 
         let snap = RevitVerifySnapshot {
             document: "TestModel".to_string(),
-            elements: vec![r1, r2],
+            elements: vec![
+                r1,
+                r2,
+                RevitElementSnapshot {
+                    sync_key: "level/L1".to_string(),
+                    element_id: 103,
+                    kind: "level".to_string(),
+                    has_geometry: false,
+                    ..Default::default()
+                },
+                RevitElementSnapshot {
+                    sync_key: "grid/A".to_string(),
+                    element_id: 104,
+                    kind: "grid".to_string(),
+                    has_geometry: false,
+                    ..Default::default()
+                },
+                RevitElementSnapshot {
+                    sync_key: "room/R1".to_string(),
+                    element_id: 105,
+                    kind: "room".to_string(),
+                    has_geometry: false,
+                    ..Default::default()
+                },
+                RevitElementSnapshot {
+                    sync_key: "opening/O1".to_string(),
+                    element_id: 106,
+                    kind: "opening".to_string(),
+                    has_geometry: false,
+                    ..Default::default()
+                },
+            ],
             ..Default::default()
         };
 
@@ -1754,8 +2478,340 @@ mod tests {
         assert_eq!(report.summary.matched_ok, 2);
         assert_eq!(report.summary.differing, 0);
         assert_eq!(report.summary.missing_in_revit, 0);
-        // level, grid, room, opening are skipped and NEVER counted as matched_ok
+        // level, grid, room, opening are present in Revit -> skipped and NEVER counted as matched_ok
         assert_eq!(report.summary.skipped, 4);
+    }
+
+    #[test]
+    fn arc141_missing_level_grid_room_opening_reported_in_missing_in_revit() {
+        let ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "level/L1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                { "sync_key": "grid/A", "kind": "grid", "name": "A", "curve": { "type": "line", "start": [0,0,0], "end": [0,5000,0] } },
+                { "sync_key": "room/R1", "kind": "room", "name": "Office", "level": "L1", "location": [1000,1000,0] },
+                { "sync_key": "area/A1", "kind": "area", "name": "Zone1", "level": "L1", "location": [1000,1000,0] },
+                {
+                    "sync_key": "wall/W1", "kind": "wall", "level": "L1", "thickness_mm": 200.0, "height": 3000.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [4000.0, 0.0, 0.0] }
+                },
+                {
+                    "sync_key": "opening/O1", "kind": "opening", "host_sync_key": "wall/W1",
+                    "location": [2000.0, 0.0, 0.0], "width": 1000.0, "height": 2000.0, "sill_height": 0.0
+                }
+            ]
+        });
+
+        let mut lvl_z = HashMap::new();
+        lvl_z.insert("l1".to_string(), 0.0);
+        let ctx = IrV03Context::from_doc(&ir, 1.0, &lvl_z);
+        let m1 = build_plain_wall_meshes("wall/w1", &ctx.host_walls["wall/w1"], &ctx);
+        let mut verts = Vec::new();
+        let mut idx = Vec::new();
+        let mut vol = 0.0;
+        for m in &m1 {
+            let base = (verts.len() / 3) as u32;
+            for &[x, y, z] in &m.0 {
+                verts.extend_from_slice(&[x, y, z]);
+            }
+            for &[a, b, c] in &m.1 {
+                idx.extend_from_slice(&[base + a, base + b, base + c]);
+            }
+            vol += mesh_signed_volume(m).abs();
+        }
+
+        // Only wall/W1 and level/L1 exist in Revit; grid/A, room/R1, area/A1, opening/O1 are missing!
+        let snap = RevitVerifySnapshot {
+            document: "MissingNonSolidDoc".to_string(),
+            elements: vec![
+                RevitElementSnapshot {
+                    sync_key: "wall/W1".to_string(),
+                    element_id: 901,
+                    kind: "wall".to_string(),
+                    has_geometry: true,
+                    solid_volume_mm3: Some(vol),
+                    vertices: verts,
+                    indices: idx,
+                    ..Default::default()
+                },
+                RevitElementSnapshot {
+                    sync_key: "level/L1".to_string(),
+                    element_id: 902,
+                    kind: "level".to_string(),
+                    has_geometry: false,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let report = verify_ir_against_revit(&ir, &snap, &VerifyOptions::default());
+        assert!(!report.passed);
+        assert_eq!(report.summary.matched_ok, 1);
+        assert_eq!(report.summary.skipped, 1);
+        assert_eq!(report.skipped[0].sync_key, "level/L1");
+        assert_eq!(report.skipped[0].revit_id, Some(902));
+        let missing_keys: Vec<&str> = report
+            .missing_in_revit
+            .iter()
+            .map(|m| m.sync_key.as_str())
+            .collect();
+        assert_eq!(
+            missing_keys,
+            vec!["area/A1", "grid/A", "opening/O1", "room/R1"]
+        );
+    }
+
+    fn make_revit_prism_element(
+        sync_key: &str,
+        element_id: i64,
+        ring_xy_internal: &[[f64; 2]],
+        z0_internal: f64,
+        z1_internal: f64,
+        solid_volume_mm3: f64,
+        materials: &[&str],
+    ) -> RevitElementSnapshot {
+        let mesh = extruded_polygon_prism_with_holes(ring_xy_internal, &[], z0_internal, z1_internal)
+            .expect("valid prism");
+        let mut el = raw_mesh_to_revit_element(
+            sync_key,
+            element_id,
+            "wall",
+            &mesh,
+            [0.0; 3],
+            materials,
+        );
+        el.solid_volume_mm3 = Some(solid_volume_mm3);
+        el
+    }
+
+    fn make_revit_box_wall(
+        sync_key: &str,
+        element_id: i64,
+        min_internal: [f64; 3],
+        max_internal: [f64; 3],
+        solid_volume_mm3: f64,
+        materials: &[&str],
+    ) -> RevitElementSnapshot {
+        let mesh = axis_box(min_internal, max_internal);
+        let mut el = raw_mesh_to_revit_element(
+            sync_key,
+            element_id,
+            "wall",
+            &mesh,
+            [0.0; 3],
+            materials,
+        );
+        el.solid_volume_mm3 = Some(solid_volume_mm3);
+        el
+    }
+
+    fn build_measured_joins_ir() -> Value {
+        json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "coord_system": { "origin": "internal", "offset": [0, 0, 0], "rotation_deg": 0 },
+            "source": { "id": "joins-live", "tool": "t" },
+            "materials": [{ "name": "J C" }, { "name": "J I" }],
+            "system_types": [
+                { "kind": "wall", "name": "J200", "layers": [{ "thickness_mm": 200.0, "material": "J C" }] },
+                { "kind": "wall", "name": "J100", "layers": [{ "thickness_mm": 100.0, "material": "J C" }] },
+                { "kind": "wall", "name": "J350", "layers": [{ "thickness_mm": 150.0, "material": "J I" }, { "thickness_mm": 200.0, "material": "J C" }] }
+            ],
+            "elements": [
+                { "sync_key": "j/l", "kind": "level", "name": "J1", "elevation": 50000.0 },
+                { "sync_key": "j/rect/s", "kind": "wall", "level": "J1", "type_name": "J200", "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [60000.0, 0.0, 50000.0], "end": [64000.0, 0.0, 50000.0] } },
+                { "sync_key": "j/rect/e", "kind": "wall", "level": "J1", "type_name": "J200", "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [64000.0, 0.0, 50000.0], "end": [64000.0, 3000.0, 50000.0] } },
+                { "sync_key": "j/rect/n", "kind": "wall", "level": "J1", "type_name": "J200", "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [64000.0, 3000.0, 50000.0], "end": [60000.0, 3000.0, 50000.0] } },
+                { "sync_key": "j/rect/w", "kind": "wall", "level": "J1", "type_name": "J200", "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [60000.0, 3000.0, 50000.0], "end": [60000.0, 0.0, 50000.0] } },
+                { "sync_key": "j/T/through", "kind": "wall", "level": "J1", "type_name": "J200", "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [68000.0, 0.0, 50000.0], "end": [72000.0, 0.0, 50000.0] } },
+                { "sync_key": "j/T/stem", "kind": "wall", "level": "J1", "type_name": "J200", "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [70000.0, 0.0, 50000.0], "end": [70000.0, 3000.0, 50000.0] } },
+                { "sync_key": "j/X/a", "kind": "wall", "level": "J1", "type_name": "J200", "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [76000.0, 1500.0, 50000.0], "end": [80000.0, 1500.0, 50000.0] } },
+                { "sync_key": "j/X/b", "kind": "wall", "level": "J1", "type_name": "J200", "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [78000.0, 0.0, 50000.0], "end": [78000.0, 3000.0, 50000.0] } },
+                { "sync_key": "j/Lmix/200", "kind": "wall", "level": "J1", "type_name": "J200", "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [84000.0, 0.0, 50000.0], "end": [88000.0, 0.0, 50000.0] } },
+                { "sync_key": "j/Lmix/100", "kind": "wall", "level": "J1", "type_name": "J100", "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [88000.0, 0.0, 50000.0], "end": [88000.0, 3000.0, 50000.0] } },
+                { "sync_key": "j/Lheight/3000", "kind": "wall", "level": "J1", "type_name": "J200", "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [92000.0, 0.0, 50000.0], "end": [96000.0, 0.0, 50000.0] } },
+                { "sync_key": "j/Lheight/1200", "kind": "wall", "level": "J1", "type_name": "J200", "height": 1200.0, "join_ends": true, "curve": { "type": "line", "start": [96000.0, 0.0, 50000.0], "end": [96000.0, 3000.0, 50000.0] } },
+                { "sync_key": "j/Llayer/a", "kind": "wall", "level": "J1", "type_name": "J350", "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [100000.0, 0.0, 50000.0], "end": [104000.0, 0.0, 50000.0] } },
+                { "sync_key": "j/Llayer/b", "kind": "wall", "level": "J1", "type_name": "J350", "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [104000.0, 0.0, 50000.0], "end": [104000.0, 3000.0, 50000.0] } },
+                { "sync_key": "j/L45/a", "kind": "wall", "level": "J1", "type_name": "J200", "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [108000.0, 0.0, 50000.0], "end": [112000.0, 0.0, 50000.0] } },
+                { "sync_key": "j/L45/b", "kind": "wall", "level": "J1", "type_name": "J200", "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [112000.0, 0.0, 50000.0], "end": [114000.0, 2000.0, 50000.0] } },
+                { "sync_key": "j/free/a", "kind": "wall", "level": "J1", "type_name": "J200", "height": 3000.0, "join_ends": false, "curve": { "type": "line", "start": [116000.0, 0.0, 50000.0], "end": [120000.0, 0.0, 50000.0] } },
+                { "sync_key": "j/free/b", "kind": "wall", "level": "J1", "type_name": "J200", "height": 3000.0, "join_ends": false, "curve": { "type": "line", "start": [120000.0, 0.0, 50000.0], "end": [120000.0, 3000.0, 50000.0] } }
+            ]
+        })
+    }
+
+    #[test]
+    fn arc141_joined_wall_butt_joints_and_crossings_pass_with_measured_revit_numbers() {
+        let ir = build_measured_joins_ir();
+        // Measured Revit 2026 butt-joint geometry & volumes with PBP = [1000, 2000, 500]
+        let pbp = BasePointMm { x_mm: 1000.0, y_mm: 2000.0, z_mm: 500.0, angle_deg: 0.0 };
+        let z0 = 50000.0;
+        let z1 = 53000.0;
+        let snap = RevitVerifySnapshot {
+            document: "pbp".to_string(),
+            project_base_point: Some(pbp),
+            elements: vec![
+                RevitElementSnapshot {
+                    sync_key: "j/l".to_string(),
+                    element_id: 8527,
+                    kind: "level".to_string(),
+                    has_geometry: false,
+                    ..Default::default()
+                },
+                // Closed rectangle 200/200 (s runs through both ends, w stops at both ends, e & n butt one end)
+                make_revit_box_wall("j/rect/s", 8558, [59900.0, -100.0, z0], [64100.0, 100.0, z1], 2_520_000_000.0, &["J C"]),
+                make_revit_box_wall("j/rect/e", 8559, [63900.0, 100.0, z0], [64100.0, 3100.0, z1], 1_800_000_000.0, &["J C"]),
+                make_revit_box_wall("j/rect/n", 8560, [59900.0, 2900.0, z0], [63900.0, 3100.0, z1], 2_400_000_000.0, &["J C"]),
+                make_revit_box_wall("j/rect/w", 8561, [59900.0, 100.0, z0], [60100.0, 2900.0, z1], 1_680_000_000.0, &["J C"]),
+                // T joint (no difference)
+                make_revit_box_wall("j/T/through", 8562, [68000.0, -100.0, z0], [72000.0, 100.0, z1], 2_400_000_000.0, &["J C"]),
+                make_revit_box_wall("j/T/stem", 8563, [69900.0, 100.0, z0], [70100.0, 3000.0, z1], 1_740_000_000.0, &["J C"]),
+                // X crossing in mid-span (Revit cuts crossing out of b: 2.40 + 1.68 = 4.08 m3)
+                make_revit_box_wall("j/X/a", 8564, [76000.0, 1400.0, z0], [80000.0, 1600.0, z1], 2_400_000_000.0, &["J C"]),
+                make_revit_box_wall("j/X/b", 8565, [77900.0, 0.0, z0], [78100.0, 3000.0, z1], 1_680_000_000.0, &["J C"]),
+                // L 200/100 mixed thickness
+                make_revit_box_wall("j/Lmix/200", 8566, [84000.0, -100.0, z0], [88050.0, 100.0, z1], 2_430_000_000.0, &["J C"]),
+                make_revit_box_wall("j/Lmix/100", 8567, [87950.0, 100.0, z0], [88050.0, 3000.0, z1], 870_000_000.0, &["J C"]),
+                // L heights 3000/1200
+                make_revit_box_wall("j/Lheight/3000", 8568, [92000.0, -100.0, z0], [96100.0, 100.0, z1], 2_460_000_000.0, &["J C"]),
+                make_revit_box_wall("j/Lheight/1200", 8569, [95900.0, 100.0, z0], [96100.0, 3000.0, 51200.0], 696_000_000.0, &["J C"]),
+                // L layered 350 mm
+                make_revit_box_wall("j/Llayer/a", 8570, [100000.0, -175.0, z0], [104175.0, 175.0, z1], 4_383_750_000.0, &["J C", "J I"]),
+                make_revit_box_wall("j/Llayer/b", 8571, [103825.0, 175.0, z0], [104175.0, 3000.0, z1], 2_966_250_000.0, &["J C", "J I"]),
+                // L 45 degree corner (wall a runs through to b's outer face; wall b stops at a's inner face y=100)
+                make_revit_prism_element(
+                    "j/L45/a",
+                    8572,
+                    &[
+                        [108000.0, -100.0],
+                        [112041.421, -100.0],
+                        [112241.421, 100.0],
+                        [108000.0, 100.0],
+                    ],
+                    z0,
+                    z1,
+                    2_484_852_813.74,
+                    &["J C"],
+                ),
+                make_revit_prism_element(
+                    "j/L45/b",
+                    8573,
+                    &[
+                        [112241.421, 100.0],
+                        [114070.711, 1929.289],
+                        [113929.289, 2070.711],
+                        [111958.579, 100.0],
+                    ],
+                    z0,
+                    z1,
+                    1_612_203_461.11,
+                    &["J C"],
+                ),
+                // Free unjoined walls (join_ends: false)
+                make_revit_box_wall("j/free/a", 8574, [116000.0, -100.0, z0], [120000.0, 100.0, z1], 2_400_000_000.0, &["J C"]),
+                make_revit_box_wall("j/free/b", 8575, [119900.0, 0.0, z0], [120100.0, 3000.0, z1], 1_800_000_000.0, &["J C"]),
+            ],
+            ..Default::default()
+        };
+
+        let report = verify_ir_against_revit(&ir, &snap, &VerifyOptions::default());
+        assert!(report.passed, "measured joins should pass: {:?}", report);
+        assert_eq!(report.summary.matched_ok, 18);
+        assert_eq!(report.summary.matched_via_wall_joins, 13);
+        assert_eq!(report.summary.differing, 0);
+        assert_eq!(report.summary.missing_in_revit, 0);
+        assert_eq!(report.summary.skipped, 1);
+    }
+
+    #[test]
+    fn arc141_joined_wall_error_cases_still_fail_strictly() {
+        let base_l_ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "l/a", "kind": "wall", "thickness_mm": 200.0, "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [4000.0, 0.0, 0.0] } },
+                { "sync_key": "l/b", "kind": "wall", "thickness_mm": 200.0, "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [4000.0, 0.0, 0.0], "end": [4000.0, 3000.0, 0.0] } }
+            ]
+        });
+
+        // Baseline valid butt joint: a runs to x=4100 (2.46 m3), b stops at y=100 (1.74 m3), sum=4.20 m3
+        let good_a = make_revit_box_wall("l/a", 1, [0.0, -100.0, 0.0], [4100.0, 100.0, 3000.0], 2_460_000_000.0, &[]);
+        let good_b = make_revit_box_wall("l/b", 2, [3900.0, 100.0, 0.0], [4100.0, 3000.0, 3000.0], 1_740_000_000.0, &[]);
+        let good_snap = RevitVerifySnapshot { document: "GoodL".into(), elements: vec![good_a.clone(), good_b.clone()], ..Default::default() };
+        let good_rep = verify_ir_against_revit(&base_l_ir, &good_snap, &VerifyOptions::default());
+        assert!(good_rep.passed, "baseline L butt joint must pass: {:?}", good_rep);
+        assert_eq!(good_rep.summary.matched_via_wall_joins, 2);
+
+        // Error 1: Wall B moved 5 mm sideways (+X)
+        let moved_b = make_revit_box_wall("l/b", 2, [3905.0, 100.0, 0.0], [4105.0, 3000.0, 3000.0], 1_740_000_000.0, &[]);
+        let rep1 = verify_ir_against_revit(
+            &base_l_ir,
+            &RevitVerifySnapshot { document: "ErrSideways".into(), elements: vec![good_a.clone(), moved_b], ..Default::default() },
+            &VerifyOptions::default(),
+        );
+        assert!(!rep1.passed, "5 mm sideways shift must fail");
+        assert!(rep1.differing.iter().any(|d| d.sync_key == "l/b"));
+
+        // Error 2: Wall B 50 mm too low
+        let low_b = make_revit_box_wall("l/b", 2, [3900.0, 100.0, 0.0], [4100.0, 3000.0, 2950.0], 1_711_000_000.0, &[]);
+        let rep2 = verify_ir_against_revit(
+            &base_l_ir,
+            &RevitVerifySnapshot { document: "ErrLow".into(), elements: vec![good_a.clone(), low_b], ..Default::default() },
+            &VerifyOptions::default(),
+        );
+        assert!(!rep2.passed, "50 mm too low must fail");
+        assert!(rep2.differing.iter().any(|d| d.sync_key == "l/b"));
+
+        // Error 3: Wall B missing in Revit
+        let rep3 = verify_ir_against_revit(
+            &base_l_ir,
+            &RevitVerifySnapshot { document: "ErrMissing".into(), elements: vec![good_a.clone()], ..Default::default() },
+            &VerifyOptions::default(),
+        );
+        assert!(!rep3.passed, "missing corner wall must fail");
+        assert_eq!(rep3.missing_in_revit.len(), 1);
+        assert_eq!(rep3.missing_in_revit[0].sync_key, "l/b");
+
+        // Error 4a: Real 20 mm gap in the corner (wall B stops at y=120 instead of y=100)
+        let gap_b = make_revit_box_wall("l/b", 2, [3900.0, 120.0, 0.0], [4100.0, 3000.0, 3000.0], 1_728_000_000.0, &[]);
+        let rep4a = verify_ir_against_revit(
+            &base_l_ir,
+            &RevitVerifySnapshot { document: "ErrGap".into(), elements: vec![good_a.clone(), gap_b], ..Default::default() },
+            &VerifyOptions::default(),
+        );
+        assert!(!rep4a.passed, "20 mm corner gap must fail");
+
+        // Error 4b: Real outer corner notch (both walls stop at centerline: a ends at x=4000, b starts at y=0 -> 100x100 notch)
+        let notch_a = make_revit_box_wall("l/a", 1, [0.0, -100.0, 0.0], [4000.0, 100.0, 3000.0], 2_400_000_000.0, &[]);
+        let notch_b = make_revit_box_wall("l/b", 2, [3900.0, 0.0, 0.0], [4100.0, 3000.0, 3000.0], 1_800_000_000.0, &[]);
+        let rep4b = verify_ir_against_revit(
+            &base_l_ir,
+            &RevitVerifySnapshot { document: "ErrNotch".into(), elements: vec![notch_a, notch_b], ..Default::default() },
+            &VerifyOptions::default(),
+        );
+        assert!(!rep4b.passed, "outer corner notch must fail even when sum of volumes matches");
+
+        // Bonus: Walls with join_ends=false MUST keep strict per-wall comparison (no group forgiveness)
+        let unjoined_ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "u/a", "kind": "wall", "thickness_mm": 200.0, "height": 3000.0, "join_ends": false, "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [4000.0, 0.0, 0.0] } },
+                { "sync_key": "u/b", "kind": "wall", "thickness_mm": 200.0, "height": 3000.0, "join_ends": false, "curve": { "type": "line", "start": [4000.0, 0.0, 0.0], "end": [4000.0, 3000.0, 0.0] } }
+            ]
+        });
+        let butt_u_a = make_revit_box_wall("u/a", 11, [0.0, -100.0, 0.0], [4100.0, 100.0, 3000.0], 2_460_000_000.0, &[]);
+        let butt_u_b = make_revit_box_wall("u/b", 12, [3900.0, 100.0, 0.0], [4100.0, 3000.0, 3000.0], 1_740_000_000.0, &[]);
+        let rep_unjoined = verify_ir_against_revit(
+            &unjoined_ir,
+            &RevitVerifySnapshot { document: "Unjoined".into(), elements: vec![butt_u_a, butt_u_b], ..Default::default() },
+            &VerifyOptions::default(),
+        );
+        assert!(!rep_unjoined.passed, "join_ends=false walls must stay strictly compared");
+        assert_eq!(rep_unjoined.summary.matched_via_wall_joins, 0);
     }
 
     #[test]
