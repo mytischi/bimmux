@@ -3,16 +3,20 @@
 //! (zero `parry3d-f64` or `clap` dependency).
 
 pub mod bpv1;
+pub mod csg;
 pub mod curtain;
 pub mod prebuilt;
 pub mod primitives;
 pub mod scene;
+pub mod section;
 pub mod v03;
+pub mod wall_joins;
 
 pub use bpv1::{
     pack_ir_to_bpv1, pack_ir_to_bpv1_with_prebuilt, PackOptions, PackStats, BPV1_HEADER_BYTES,
     BPV1_MAGIC, BPV1_MESH_DESC_BYTES, BPV1_VERSION,
 };
+pub use csg::{mesh_is_closed, mesh_signed_volume, subtract_mesh, subtract_meshes};
 pub use curtain::{curtain_parts, CurtainCatalog};
 pub use prebuilt::{
     merge_parts_to_raw_mesh, parse_inline_mesh_parts, summarize_parts_mm, PrebuiltElementGeom,
@@ -34,8 +38,12 @@ pub use scene::{
     compare_ir_scenes, ir_to_viewer_scene, ir_to_viewer_scene_with_prebuilt, SceneOptions,
     VIEWER_SCHEMA_VERSION,
 };
+pub use section::{
+    clip_and_cap_mesh, section_cap_rgba, ClippedMeshResult, SectionAxis, SectionCutPlane,
+};
 pub use v03::{
     build_family_instance_v03_parts, build_family_instance_v03_solid_mesh,
     build_wall_with_openings_meshes, classify_family_tier, compile_family_instance_v03_details,
     FamilyLocalMeshCache, HostWallInfo, IrV03Context, V03FamilyDetails, WallOpeningBox,
 };
+pub use wall_joins::{build_joined_wall_meshes, build_plain_wall_meshes, wall_joined_peers};

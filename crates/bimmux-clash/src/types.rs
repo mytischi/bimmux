@@ -97,7 +97,7 @@ fn matches_any_ci(allowed: &[String], val: &str) -> bool {
 pub struct ClashRule {
     pub name: String,
     #[serde(default = "default_mode")]
-    pub mode: String, // "hard", "clearance", "duplicate", "all"
+    pub mode: String, // "hard", "clearance", "duplicate", "gap", "gap_ignore", "ignore", "all"
     #[serde(default = "default_tol")]
     pub tolerance_mm: f64,
     #[serde(default)]
@@ -130,6 +130,8 @@ pub struct ClashMatrixConfig {
     pub ignore_construction_joints: bool,
     #[serde(default)]
     pub rules: Vec<ClashRule>,
+    #[serde(default)]
+    pub ignore_gap_pairs: Vec<[String; 2]>,
 }
 
 fn default_cluster_radius() -> f64 {
@@ -148,6 +150,7 @@ impl Default for ClashMatrixConfig {
             ignore_hosted: true,
             ignore_construction_joints: true,
             rules: Vec::new(),
+            ignore_gap_pairs: Vec::new(),
         }
     }
 }

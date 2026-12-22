@@ -180,6 +180,7 @@ fn detects_containment_clearance_and_respects_joined() {
             set_a: SetFilter::default(),
             set_b: SetFilter::default(),
         }],
+        ignore_gap_pairs: Vec::new(),
     };
 
     let rep = run_clash_detection(&bodies, &cfg);

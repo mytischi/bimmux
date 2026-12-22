@@ -36,6 +36,17 @@ from .geometry import (
 )
 
 MEP_LINEAR_KINDS = ("pipe", "duct", "cable_tray", "conduit")
+BIMMUX_VERSION = "0.8.6"
+
+
+def _bimmux_version() -> str:
+    root = Path(__file__).resolve().parents[3]
+    ver_file = root / "VERSION"
+    if ver_file.is_file():
+        txt = ver_file.read_text(encoding="utf-8").strip().lstrip("vV")
+        if txt:
+            return txt
+    return BIMMUX_VERSION
 
 
 def match_rule(
@@ -502,6 +513,7 @@ def cmd_read(args: argparse.Namespace) -> int:
         "source": {
             "id": source_id,
             "tool": "bimmux-rhino",
+            "version": _bimmux_version(),
             "file": str(src_path),
             "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         },

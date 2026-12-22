@@ -73,10 +73,18 @@ namespace Bimmux.RevitDaemon
                 return new BimApplyItemResult { Element = existingLvl, Action = "updated_in_place" };
             }
 
-            // Adopt an untracked level (template or copied) if its name matches
+            // Adopt an untracked level (template or copied) if its name matches,
+            // or re-key a level tracked under another key of the SAME source.id at the same elevation (ARC-138).
             if (!string.IsNullOrEmpty(name) && b.LevelsByName.TryGetValue(name, out var namedLvl))
             {
-                string decision = ClassifyNamedLevelAdoption(true, ElementTracker.TryRead(namedLvl) != null);
+                var existingTrack = ElementTracker.TryRead(namedLvl);
+                double elevDiffMm = (elevFt - namedLvl.ProjectElevation) * 304.8;
+                string decision = ClassifyNamedLevelAdoption(
+                    hasNamedLevel: true,
+                    namedLevelTracked: existingTrack != null,
+                    trackedSourceId: existingTrack?.SourceId,
+                    currentSourceId: b.SourceId,
+                    elevationDiffMm: elevDiffMm);
                 if (decision == "conflict")
                     throw LevelNameConflict(namedLvl, name, syncKey);
                 SetLevelInternalElevation(b, namedLvl, elevFt, syncKey);
@@ -96,12 +104,39 @@ namespace Bimmux.RevitDaemon
             return new BimApplyItemResult { Element = created, Action = "created" };
         }
 
+        internal const double LevelRekeyElevationTolMm = 1.0;
+
         /// <summary>An untracked level with the IR name is adopted; one tracked under another sync_key is a conflict.</summary>
         internal static string ClassifyNamedLevelAdoption(bool hasNamedLevel, bool namedLevelTracked)
         {
             if (!hasNamedLevel)
                 return "create";
             return namedLevelTracked ? "conflict" : "adopt";
+        }
+
+        /// <summary>
+        /// ARC-138: Adopts and re-keys a level tracked under another key of the SAME <paramref name="currentSourceId"/>
+        /// when its elevation matches within <see cref="LevelRekeyElevationTolMm"/>; keeps LEVEL_NAME_CONFLICT
+        /// for other sources or different elevations.
+        /// </summary>
+        internal static string ClassifyNamedLevelAdoption(
+            bool hasNamedLevel,
+            bool namedLevelTracked,
+            string trackedSourceId,
+            string currentSourceId,
+            double elevationDiffMm)
+        {
+            if (!hasNamedLevel)
+                return "create";
+            if (!namedLevelTracked)
+                return "adopt";
+            if (!string.IsNullOrEmpty(currentSourceId) &&
+                string.Equals(trackedSourceId, currentSourceId, StringComparison.Ordinal) &&
+                Math.Abs(elevationDiffMm) <= LevelRekeyElevationTolMm)
+            {
+                return "adopt";
+            }
+            return "conflict";
         }
 
         private static BimmuxException LevelNameConflict(Level named, string name, string syncKey) =>
@@ -150,7 +185,8 @@ namespace Bimmux.RevitDaemon
             string kind,
             string syncKey,
             CoordContext ctx,
-            Dictionary<string, Level> levelsByName)
+            Dictionary<string, Level> levelsByName,
+            string sourceId = "")
         {
             string name = JsonCodec.GetString(el, "name")?.Trim();
             if (string.IsNullOrEmpty(name))
@@ -158,8 +194,14 @@ namespace Bimmux.RevitDaemon
 
             if (kind == "level" && levelsByName.TryGetValue(name, out var lvl))
             {
-                string decision = ClassifyNamedLevelAdoption(true, ElementTracker.TryRead(lvl) != null);
+                var existingTrack = ElementTracker.TryRead(lvl);
                 double moveMm = (ctx.ToFeet(GetDouble(el, "elevation", 0.0)) + ctx.OriginFeet.Z - lvl.ProjectElevation) * 304.8;
+                string decision = ClassifyNamedLevelAdoption(
+                    hasNamedLevel: true,
+                    namedLevelTracked: existingTrack != null,
+                    trackedSourceId: existingTrack?.SourceId,
+                    currentSourceId: sourceId,
+                    elevationDiffMm: moveMm);
                 return new NamedDatumPlan
                 {
                     Action = decision,

@@ -2000,6 +2000,19 @@ def extract_mesh(
     )
 
 
+BIMMUX_VERSION = "0.8.6"
+
+
+def _resolve_bimmux_version() -> str:
+    root = Path(__file__).resolve().parents[3]
+    ver_file = root / "VERSION"
+    if ver_file.is_file():
+        txt = ver_file.read_text(encoding="utf-8").strip().lstrip("vV")
+        if txt:
+            return txt
+    return BIMMUX_VERSION
+
+
 class Scene:
     """Fluent Scene/BIM IR v0.1 / v0.2 container for Python parametric BIM & MEP scripts."""
 
@@ -2010,6 +2023,7 @@ class Scene:
         origin: str = "project_base",
         tool: str = "bimmux-py",
         file: str | None = None,
+        version: str | None = None,
         guardrail: bool = False,
         base_scene: dict[str, Any] | str | Path | None = None,
         catalog: dict[str, Any] | str | Path | None = None,
@@ -2030,6 +2044,10 @@ class Scene:
             "tool": tool,
             "generated_at": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
+        if version is not None:
+            self.source["version"] = str(version)
+        elif tool == "bimmux-py":
+            self.source["version"] = _resolve_bimmux_version()
         if file:
             self.source["file"] = str(file)
         self.elements: list[dict[str, Any]] = []
@@ -4307,6 +4325,8 @@ class Scene:
             schema_version=str(data.get("schema_version") or "0.1"),
         )
         scene.source.update(src)
+        if "version" not in src:
+            scene.source.pop("version", None)
         _known = {"schema_version", "units", "coord_system", "source", "elements", "diagnostics", "extensions"}
         scene._extra_top_level = {k: v for k, v in data.items() if k not in _known}
         for el in data.get("elements") or []:

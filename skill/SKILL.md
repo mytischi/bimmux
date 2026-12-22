@@ -38,7 +38,8 @@ Heavy geometry stays out-of-band on disk (`.bimc`, `.3dm`, `.blend`, `.ifc`, `.o
    bimmux guard lock --doc-pattern "PROD_*"
    bimmux guard status
    ```
-   Locked models reject `apply`/`doc save` with `READ_ONLY_GUARD`, while allowing `pull`, `plan`, read-only `capture`, `export`, and `clash --revit`.
+   Locked models reject `apply`/`doc save` with `READ_ONLY_GUARD`, while allowing `pull`, `plan`, `verify`, read-only `capture`, `export`, and `clash --revit`.
+   `bimmux doctor` also shows the open document's Project Base Point X, Y, Z shift and rotation (`--json` and human output).
 3. **PowerShell 5.1 pitfall:** Never use `>` to save IR JSON (writes UTF-16LE). Always pass `--out file.ir.json` or pipe `|`.
 
 ---
@@ -57,11 +58,11 @@ Always use real level and type names from `catalog.json` (or pass `--fallback-ty
 
 Follow the CAD Modeling Guideline in [`docs/agent-cad-guideline.md`](../docs/agent-cad-guideline.md) (closed loops/solids, shared datum levels, flush joints, real catalog thicknesses, zero micro-segments or overlaps).
 
-If the links do not open, both files are in `%LOCALAPPDATA%\bimmux\app\docs\`.
+Installed copies bundle both files under `docs/` next to `SKILL.md` (canonical copies live in `%LOCALAPPDATA%\bimmux\app\docs\`).
 
 | Source | Command | Notes |
 | --- | --- | --- |
-| **BIMCraft `.bimc` (read, write & watch)** | `bimmux bimcraft read house.bimc -o house.ir.json` | Emits IR v0.3 with parametric families, nested/shared DAG, face/adaptive/MEP connectors & provenance (auto-applies `.bimmux/family-map.yaml` / `%BIMMUX_FAMILY_MAP%`). Live sync on save: `bimmux watch house.bimc --apply --target 2026 --emit-ir live.ir.json`. Reverse round-trip: `bimmux bimcraft write out.bimc pulled.ir.json [--base house.bimc]` preserves `bimmux_sync_key` and `revit_unique_id`. |
+| **BIMCraft `.bimc` (read, write & watch)** | `bimmux bimcraft read house.bimc -o house.ir.json [--verify]` | Emits IR v0.3 with parametric families, nested/shared DAG, face/adaptive/MEP connectors & provenance (auto-applies `.bimmux/family-map.yaml` / `%BIMMUX_FAMILY_MAP%`). Verify conversion geometry against BIMCraft's own GLB export via `--verify` (`--verify-glb ref.glb`, or auto-runs `bimcraft-cli` in a temp folder; checks counts by kind, per-element bbox within `--verify-bbox-tol-mm 1.0`, and closed-body volume within `--verify-vol-tol-pct 0.5`; supports `--json` and exits `2` on mismatch or missing reference geometry). Live sync on save: `bimmux watch house.bimc --apply --target 2026 --emit-ir live.ir.json`. Reverse round-trip: `bimmux bimcraft write out.bimc pulled.ir.json [--base house.bimc]` preserves `bimmux_sync_key` and `revit_unique_id`. |
 | **Studio Family Map (`bimmux map`)** | `bimmux map init --target 2026 -o .bimmux/family-map.yaml` | Company-agnostic `family-map.v1.yaml` engine (init from live Revit, `--catalog`, `--dir` of `.rfa`/`.gsm`, or `--csv`). Supports `extends:` cascade, glob/range matchers, `param_map` (incl. `guid:<UUID>`), `computed_params`, `value_map`, `type_name_template`, `type_policy` (`match_only \| duplicate_missing \| sync_params`). Audit via `bimmux map check model.bimc --target 2026 --strict`. |
 | **Python / `build123d` / `CadQuery`** | `python gen.py \| bimmux ...` | `from bimmux_py import Scene, rect_loop`; use `Scene.add_cad()` for OCCT/trimesh solids and `Scene.add_pipe()` / `add_duct()` / `add_cable_tray()` / `add_conduit()` / `add_mep_equipment()` / `route_mep_path()` for IR v0.2 MEP. |
 | **Rhino `.3dm` (headless)** | `bimmux-rhino read model.3dm --map mapping.yaml` | No Rhino GUI required (`rhino3dm`). Auto-generate mapping via `bimmux-rhino init-map`. |
@@ -103,7 +104,7 @@ bimmux render out.ir.json --compare prev.ir.json --clash --view iso --size 1600x
 bimmux clash out.ir.json --catalog catalog.json --fail-on-clash --json
 ```
 - `bimmux audit --profile bim-ready` (native Rust, zero Python) catches `FLOATING_ELEMENT`, `Z_GAP_TO_SLAB`, `WALL_CORNER_GAP`, `DUPLICATE_OVERLAP`, `CLASH_3D`, `CLEAR_HEIGHT` (`exit 2` on fail).
-- `bimmux render` (synchronous headless Chromium + WebGPU/Three.js, zero Python, zero Revit) renders any angle (`iso`, `top`/`plan`, `front`, `back`, `left`, `right`) with optional `--compare` 3D-diff and `--clash` overlay so you visually verify geometry before `bimmux apply`.
+- `bimmux render` (synchronous headless Chromium + WebGPU/Three.js, zero Python, zero Revit) renders any angle (`iso`, `top`/`plan`, `front`, `back`, `left`, `right`), orthographic vertical sections (`--section x=<mm>|y=<mm>` with optional `:+`/`:-` look direction; defaults: `x=<mm>` looks `+X` keeping `X >= mm`, `y=<mm>` looks `+Y` keeping `Y >= mm`), horizontal plan cuts (`--plan-cut <mm>`, looks `-Z` keeping `Z <= mm`), and close-up `--crop u0,v0,u1,v1` (2D in section/plan plane) or `x0,y0,z0,x1,y1,z1` (3D box), with filled material cut caps, `--compare` 3D-diff, and `--clash` overlay so you visually verify geometry before `bimmux apply`.
 
 ### Step D — Optional Opt-In Extras (`extras/*`, not installed in core by default)
 ```powershell
@@ -118,20 +119,31 @@ Large models are applied in parts:
 - `--batch-seconds <s>` (default `30`) commits about every `<s>` seconds. If an apply is interrupted, repeat the same command: it continues from the last committed part without duplicates. `0` applies everything in one transaction.
 - `--timeout-ms <ms>` (default `120000`) is the wait for one part, not for the whole apply.
 
-Levels and grids: an untracked level or grid with the same name is adopted. One already tracked under another `sync_key` is reported as `LEVEL_NAME_CONFLICT` / `GRID_NAME_CONFLICT`.
+Partial transfer (`--only`):
+- `plan` and `apply` accept repeatable `--only <sync_key glob>` masks (e.g. `--only "wall/floor2/*" --only "door/D*"`) to sync a subset of an IR file.
+- Required dependencies (host walls, inserts of chosen walls, levels, system types, materials, families and nested families) are included automatically; unchanged host walls remain `noop`.
+- `plan --only` shows the exact actions `apply --only` will run and lists added dependencies separately.
+- With `--prune`, `--only` deletes only orphaned tracked elements whose `sync_key` matches a mask, never other elements. An `--only` mask with no matches returns `ONLY_NO_MATCHES` (exit `2`). Works with `--batch-seconds` and resume.
 
-`--prune` never deletes loaded families. It does delete every tracked element of the same `source.id` that is missing from the file: **never use it with a partial IR** (one floor, a few changed elements).
+Levels, grids, and Project Base Point:
+- An untracked level or grid with the same name is adopted. A level tracked under another `sync_key` of the same `source.id` with the same name and elevation is adopted and re-keyed cleanly (`LEVEL_NAME_CONFLICT` stays for other sources or different elevations). `--prune` never deletes an element adopted or updated under a new key in the same run (including across batched apply parts and resume).
+- When the document's Project Base Point has a non-zero shift or rotation, `plan` and `apply` warn with `PROJECT_BASE_POINT_SHIFTED` and name the input IR's `origin` (`internal` vs `project_base`). `plan` also warns with `LEVEL_ELEVATION_CONSTANT_SHIFT` when IR levels differ from same-named Revit levels by a constant value. Zero shift produces no extra messages.
+
+`--prune` never deletes loaded families. Without `--only`, it deletes every tracked element of the same `source.id` that is missing from the file: **never use `--prune` without `--only` on a partial IR** (one floor, a few changed elements).
 
 **Storefronts with doors.** Model a storefront as a curtain wall and put each door in a cell of its grid, not as one big family:
 - Python: `scene.add_storefront(sync_key, start, end, level, columns, rows, doors=[{"column": 1, "row": 0, "hinge": "start", "swing": "left"}])`. `columns` and `rows` are cell sizes between mullion axes.
 - BIMCraft: draw a curtain wall and place the door or window in it; `bimmux-bimcraft` writes the grid and cells to IR v0.3.
 - IR: wall `curtain`, door/window instance `cell`, family `hosting: "curtain_panel"`. The cell sets the door size.
 
-### Step E — Native Revit 3D Verification Screenshot
+### Step E — Post-Apply Geometry Verification (`bimmux verify`) & Revit Screenshot
 ```powershell
+bimmux --target 2026 --doc MyModel verify model.ir.json --json
+bimmux --target 2026 --doc MyModel verify model.ir.json --bbox-tol-mm 1.0 --volume-tol-pct 0.5
 bimmux --target 2026 --doc MyModel capture --out revit_3d.png --view iso3d --width 1600
 ```
-Pass `--sync-keys key1,key2` to frame a tight `SectionBox` around just-modified elements.
+- `bimmux verify` is read-only (works under `bimmux guard lock`). It matches live Revit elements against the IR by `sync_key` and checks project-coordinate bounding box (default `--bbox-tol-mm 1.0`, accounting for shifted Project Base Point), volume (default `--volume-tol-pct 0.5`, supporting wall joins, hosted openings, curtain walls/panels, and sum or union of joined bodies), materials (disable with `--no-materials`), and presence (missing in Revit or empty body). Non-solid kinds (`level`, `grid`, `room`, `area`) and library families whose geometry the IR does not know are listed in `skipped` and never counted as matching. Exits `2` on any mismatch.
+- `bimmux capture` takes a native Revit 3D PNG screenshot; pass `--sync-keys key1,key2` to frame a tight `SectionBox` around just-modified elements.
 
 ---
 
@@ -148,6 +160,10 @@ bimmux --target 2026 --doc MyModel clash --revit --capture-dir snaps --bcf clash
 
 # Offline cross-model IR / IFC4 clash gate (exits 2 if any clash found)
 bimmux clash --set-a ar.ir.json --set-b kr.ir.json --clearance-mm 50 --bcf ar_vs_kr.bcfzip --fail-on-clash --json
+
+# Exact 3D gap search on IR geometry (top of walls/columns to slab above, wall-to-wall, wall-to-column, frame-to-opening)
+bimmux clash model.ir.json --gaps --min-gap-mm 2 --max-gap-mm 400 --json
+bimmux clash model.ir.json --gaps --ignore-gaps ignore-gaps.yaml --fail-on-clash --json
 
 # Pipe filter: annotate colliding elements with RGB + write_parameters, emit BCF, and pass IR through to apply
 python gen_mep.py | bimmux clash --filter --bcf out.bcf | bimmux --target 2026 --doc MyModel apply --colors -
@@ -178,6 +194,8 @@ python gen.py | bimmux clash --base frame.ir.json --filter - | bimmux cockpit -
 # Headless zero-Python PNG render (for agents & CI, no Revit or Cockpit UI needed)
 bimmux render curr.ir.json --compare prev.ir.json --clash --view iso --size 1600x1000 --out diff.png
 bimmux render curr.ir.json --view plan --theme light --out plan.png
+bimmux render curr.ir.json --section y=3000 --crop 0,0,8000,4500 --out section_y.png
+bimmux render curr.ir.json --plan-cut 1500 --out plan_cut.png
 
 # Compiled viewer scene JSON / binary BPV1 (for custom tools & tests)
 bimmux pack-scene curr.ir.json --scene-json --compare prev.ir.json
@@ -265,7 +283,7 @@ Every CLI failure (`--json`) emits a structured envelope (`code`, `message`, `re
 | Exit Code | Meaning | Agent Recovery |
 | --- | --- | --- |
 | `0` | Success | Continue |
-| `2` | Client pre-flight error (`SHORT_CURVE`, `UNCLOSED_LOOP`, `AMBIGUOUS_TARGET`, `INVALID_GEOMETRY`), `audit --fail-on`, or `clash --fail-on-clash` | Fix exact JSONPath `error.context.path`, add `--target`, or resolve reported clash IDs |
+| `2` | Client pre-flight error (`SHORT_CURVE`, `UNCLOSED_LOOP`, `AMBIGUOUS_TARGET`, `INVALID_GEOMETRY`, `ONLY_NO_MATCHES`), `verify` mismatch, `audit --fail-on`, or `clash --fail-on-clash` | Fix exact JSONPath `error.context.path`, add `--target`, check `--only` mask, or resolve reported mismatches/clashes |
 | `3` | `DAEMON_UNREACHABLE` / `REVIT_UI_TIMEOUT` (`retryable: true`) | Run `bimmux up` or dismiss blocking Revit modal dialog, then retry |
 | `4` | `DOC_MISMATCH`, `READ_ONLY_GUARD`, `MISSING_LEVEL`, `MISSING_TYPE`, `MAX_PATH_EXCEEDED` | Follow `error.hint` verbatim (pick from `context.available[]`, shorten path, or unlock guard) |
 | `5` | Partial `apply` | Inspect `result.results[]` items where `action == "failed"` |

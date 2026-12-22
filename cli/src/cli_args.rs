@@ -104,6 +104,10 @@ pub enum Commands {
         /// Disable auto-discovery of %BIMMUX_FAMILY_MAP% and .bimmux/family-map.yaml
         #[arg(long)]
         no_auto_map: bool,
+
+        /// Filter to elements matching one or more sync_key glob masks (repeatable); automatically includes required dependencies
+        #[arg(long = "only")]
+        only: Vec<String>,
     },
 
     /// Idempotently apply Scene/BIM IR to the active Revit document
@@ -147,7 +151,14 @@ pub enum Commands {
         /// from the last committed part. 0 applies everything in one transaction
         #[arg(long, default_value_t = crate::apply_batches::DEFAULT_BATCH_SECONDS)]
         batch_seconds: u64,
+
+        /// Filter to elements matching one or more sync_key glob masks (repeatable); automatically includes required dependencies
+        #[arg(long = "only")]
+        only: Vec<String>,
     },
+
+    /// Verify live Revit geometry, volumes, materials, and presence against a Scene/BIM IR file (read-only)
+    Verify(VerifyArgs),
 
     /// Capture a PNG screenshot of a Revit 3D inspection view or the active view
     Capture(CaptureArgs),
@@ -316,6 +327,36 @@ pub struct PullArgs {
     /// Optional output file path (defaults to stdout)
     #[arg(short, long)]
     pub out: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct VerifyArgs {
+    /// Scene/BIM IR file path or '-' for stdin
+    pub input: Option<PathBuf>,
+
+    /// Maximum allowed bounding-box coordinate difference in millimeters (default: 1.0)
+    #[arg(long, default_value_t = crate::cmd_verify::DEFAULT_BBOX_TOL_MM)]
+    pub bbox_tol_mm: f64,
+
+    /// Maximum allowed volume difference in percent (default: 0.5)
+    #[arg(long, default_value_t = crate::cmd_verify::DEFAULT_VOLUME_TOL_PCT)]
+    pub volume_tol_pct: f64,
+
+    /// Skip material comparison
+    #[arg(long)]
+    pub no_materials: bool,
+
+    /// Optional family mapping profile(s) (repeatable YAML/JSON; extends auto-discovered .bimmux/family-map.yaml)
+    #[arg(long = "map")]
+    pub maps: Vec<PathBuf>,
+
+    /// Disable auto-discovery of %BIMMUX_FAMILY_MAP% and .bimmux/family-map.yaml
+    #[arg(long)]
+    pub no_auto_map: bool,
+
+    /// Timeout in milliseconds to wait for Revit geometry extraction (default: 120000)
+    #[arg(long, default_value_t = 120_000)]
+    pub timeout_ms: u64,
 }
 
 #[derive(Args)]
@@ -564,6 +605,22 @@ pub struct ClashArgs {
     /// Exit with code 2 if one or more blocking clashes are detected
     #[arg(long)]
     pub fail_on_clash: bool,
+
+    /// Exact 3D geometry gap search mode (finds unintended gaps between near elements such as walls/columns below slabs, wall-to-wall, wall-to-column, and frame-to-opening)
+    #[arg(long)]
+    pub gaps: bool,
+
+    /// Minimum gap distance in millimeters to report in --gaps mode (default: 2.0)
+    #[arg(long, default_value_t = 2.0)]
+    pub min_gap_mm: f64,
+
+    /// Maximum gap distance in millimeters to report in --gaps mode (default: 400.0)
+    #[arg(long, default_value_t = 400.0)]
+    pub max_gap_mm: f64,
+
+    /// Optional YAML or JSON list of intended gap pairs [sync_key_a, sync_key_b] to exclude in --gaps mode
+    #[arg(long)]
+    pub ignore_gaps: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -910,6 +967,18 @@ pub struct RenderArgs {
     /// Optional path to Chrome/Edge/Chromium executable
     #[arg(long)]
     pub browser_bin: Option<PathBuf>,
+
+    /// Vertical section cut in model mm: x=<mm> (looks +X, keeps x>=mm) or y=<mm> (looks +Y, keeps y>=mm); suffix :- flips look direction
+    #[arg(long)]
+    pub section: Option<String>,
+
+    /// Horizontal plan cut at model Z in mm (looks -Z straight down, keeps z<=mm)
+    #[arg(long)]
+    pub plan_cut: Option<f64>,
+
+    /// Close-up crop window in model mm: u0,v0,u1,v1 on the cut/view plane (XY for plan-cut, XZ for y-section, YZ for x-section) or x0,y0,z0,x1,y1,z1
+    #[arg(long)]
+    pub crop: Option<String>,
 }
 
 #[derive(Args)]
@@ -994,6 +1063,7 @@ pub fn command_name(cmd: &Commands) -> &'static str {
         }
         Commands::Plan { .. } => "plan",
         Commands::Apply { .. } => "apply",
+        Commands::Verify(_) => "verify",
         Commands::Capture(_) => "capture_views",
         Commands::Export(e) => {
             if e.list {

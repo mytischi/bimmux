@@ -1415,6 +1415,172 @@ namespace Bimmux.RevitDaemon.Tests
         }
 
         [Fact]
+        public void Arc143_PruneWithOnlyPatterns_DeletesOnlyMatchingKeys()
+        {
+            var seen = new HashSet<string> { "door/D1", "wall/W1" };
+            var only = new List<string> { "door/*", "win/W?" };
+
+            // Orphaned door matching mask -> prunable
+            Assert.True(SyncEngine.IsPrunable("door/D2", "src", "src", seen, only));
+            Assert.True(SyncEngine.IsPrunable("win/W9", "src", "src", seen, only));
+            // Seen door -> not prunable
+            Assert.False(SyncEngine.IsPrunable("door/D1", "src", "src", seen, only));
+            // Orphaned wall NOT matching mask -> NEVER prunable
+            Assert.False(SyncEngine.IsPrunable("wall/W2", "src", "src", seen, only));
+            Assert.False(SyncEngine.IsPrunable("win/W10", "src", "src", seen, only));
+            // Different source -> never prunable
+            Assert.False(SyncEngine.IsPrunable("door/D3", "other", "src", seen, only));
+        }
+
+        [Fact]
+        public void Arc138_LevelRekeyAdoption_AllowsSameSourceSameElevation_BlocksOtherSourceOrDifferentElevation()
+        {
+            // Same source + same elevation (within 1 mm) -> adopt & re-key
+            Assert.Equal("adopt", BimBuilder.ClassifyNamedLevelAdoption(
+                hasNamedLevel: true,
+                namedLevelTracked: true,
+                trackedSourceId: "bimcraft:building",
+                currentSourceId: "bimcraft:building",
+                elevationDiffMm: 0.4));
+
+            // Untracked level -> still adopt regardless of elevation
+            Assert.Equal("adopt", BimBuilder.ClassifyNamedLevelAdoption(
+                hasNamedLevel: true,
+                namedLevelTracked: false,
+                trackedSourceId: null,
+                currentSourceId: "bimcraft:building",
+                elevationDiffMm: 500.0));
+
+            // Different source.id -> LEVEL_NAME_CONFLICT stays
+            Assert.Equal("conflict", BimBuilder.ClassifyNamedLevelAdoption(
+                hasNamedLevel: true,
+                namedLevelTracked: true,
+                trackedSourceId: "other_source",
+                currentSourceId: "bimcraft:building",
+                elevationDiffMm: 0.0));
+
+            // Same source.id but different elevation (> 1 mm) -> LEVEL_NAME_CONFLICT stays
+            Assert.Equal("conflict", BimBuilder.ClassifyNamedLevelAdoption(
+                hasNamedLevel: true,
+                namedLevelTracked: true,
+                trackedSourceId: "bimcraft:building",
+                currentSourceId: "bimcraft:building",
+                elevationDiffMm: 150.0));
+
+            // Missing level -> create
+            Assert.Equal("create", BimBuilder.ClassifyNamedLevelAdoption(
+                hasNamedLevel: false,
+                namedLevelTracked: false,
+                trackedSourceId: null,
+                currentSourceId: "bimcraft:building",
+                elevationDiffMm: 0.0));
+        }
+
+        [Fact]
+        public void Arc138_PruneNeverDeletesAdoptedOrRekeyedElements_IncludingAcrossBatchedResume()
+        {
+            // Old key "bimcraft/grid/old-guid" (ElementId 501) was adopted under "bimcraft/grid/a" in the same run.
+            // Old key "bimcraft/level/old-guid" (ElementId 311) was re-keyed under "bimcraft/level/l1".
+            // Genuine orphan "bimcraft/wall/deleted" (ElementId 777) was NOT adopted or updated.
+            var seenKeys = new HashSet<string> { "bimcraft/grid/a", "bimcraft/level/l1" };
+            var protectedIds = new HashSet<long> { 501L, 311L };
+
+            Assert.False(SyncEngine.IsPrunable("bimcraft/grid/old-guid", "src", "src", seenKeys, null, 501L, protectedIds));
+            Assert.False(SyncEngine.IsPrunable("bimcraft/level/old-guid", "src", "src", seenKeys, null, 311L, protectedIds));
+            Assert.True(SyncEngine.IsPrunable("bimcraft/wall/deleted", "src", "src", seenKeys, null, 777L, protectedIds));
+
+            // Verify ApplyBatch persists protected_element_ids across resume tokens
+            var batch1 = new ApplyBatch(1000, null);
+            batch1.ProtectElementId(501L);
+            batch1.ProtectElementId(311L);
+            batch1.AdvanceTo(2);
+            batch1.StopAt("elements");
+            var part1Res = batch1.ToResult(5);
+            var resumeToken = (Dictionary<string, object>)part1Res["resume"];
+
+            var batch2 = new ApplyBatch(1000, resumeToken);
+            Assert.Contains(501L, batch2.ProtectedElementIds);
+            Assert.Contains(311L, batch2.ProtectedElementIds);
+            Assert.False(SyncEngine.IsPrunable("bimcraft/grid/old-guid", "src", "src", seenKeys, null, 501L, batch2.ProtectedElementIds));
+        }
+
+        [Fact]
+        public void Arc146_BasePointShiftWarning_SilentAtZeroShift_WarnsAndNamesOriginWhenShifted()
+        {
+            // Zero shift -> null (no extra messages!)
+            var zeroBp = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["x_mm"] = 0.0,
+                ["y_mm"] = 0.0,
+                ["z_mm"] = 0.0,
+                ["angle_deg"] = 0.0
+            };
+            Assert.Null(SyncEngine.BuildBasePointShiftWarning(zeroBp, "internal"));
+            Assert.Null(SyncEngine.BuildBasePointShiftWarning(zeroBp, "project_base"));
+
+            // Non-zero Z shift -> emits PROJECT_BASE_POINT_SHIFTED naming input IR origin
+            var shiftedZ = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["x_mm"] = 0.0,
+                ["y_mm"] = 0.0,
+                ["z_mm"] = 500.0,
+                ["angle_deg"] = 0.0
+            };
+            var warnInternal = SyncEngine.BuildBasePointShiftWarning(shiftedZ, "internal");
+            Assert.NotNull(warnInternal);
+            Assert.Equal("PROJECT_BASE_POINT_SHIFTED", warnInternal["code"]);
+            Assert.Equal("internal", warnInternal["origin"]);
+            Assert.Contains("origin='internal'", Convert.ToString(warnInternal["message"]));
+            Assert.Contains("500.0", Convert.ToString(warnInternal["message"]));
+
+            // Non-zero rotation only -> also emits warning naming project_base
+            var rotatedOnly = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["x_mm"] = 0.0,
+                ["y_mm"] = 0.0,
+                ["z_mm"] = 0.0,
+                ["angle_deg"] = 12.5
+            };
+            var warnRot = SyncEngine.BuildBasePointShiftWarning(rotatedOnly, "project_base");
+            Assert.NotNull(warnRot);
+            Assert.Equal("project_base", warnRot["origin"]);
+            Assert.Contains("12.50 deg", Convert.ToString(warnRot["message"]));
+        }
+
+        [Fact]
+        public void Arc146_ConstantLevelElevationShift_WarnsOnConstantDelta_SilentOnZeroOrMixedDeltas()
+        {
+            var revitLevels = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["L1"] = 500.0,
+                ["L2"] = 3500.0,
+                ["L3"] = 6500.0
+            };
+
+            // Zero shift -> null (no extra messages!)
+            var irMatching = new List<(string, double)> { ("L1", 500.0), ("L2", 3500.0), ("L3", 6500.0) };
+            Assert.Null(SyncEngine.DetectConstantLevelElevationShiftWarning(irMatching, revitLevels, "internal", 500.0));
+
+            // Constant -500 mm shift across all 3 levels -> warns!
+            var irShifted = new List<(string, double)> { ("L1", 0.0), ("L2", 3000.0), ("L3", 6000.0) };
+            var warn = SyncEngine.DetectConstantLevelElevationShiftWarning(irShifted, revitLevels, "internal", 500.0);
+            Assert.NotNull(warn);
+            Assert.Equal("LEVEL_ELEVATION_CONSTANT_SHIFT", warn["code"]);
+            Assert.Equal(-500.0, Convert.ToDouble(warn["shift_mm"]));
+            Assert.Contains("-500.0 mm", Convert.ToString(warn["message"]));
+
+            // Non-constant deltas (intentional floor height change) -> null!
+            var irMixed = new List<(string, double)> { ("L1", 500.0), ("L2", 3800.0), ("L3", 7200.0) };
+            Assert.Null(SyncEngine.DetectConstantLevelElevationShiftWarning(irMixed, revitLevels, "project_base", 0.0));
+
+            // Single level matching PBP Z shift -> warns; single level with unrelated delta -> null
+            var irSinglePbp = new List<(string, double)> { ("L1", 0.0) };
+            Assert.NotNull(SyncEngine.DetectConstantLevelElevationShiftWarning(irSinglePbp, revitLevels, "internal", 500.0));
+            var irSingleOther = new List<(string, double)> { ("L1", 250.0) };
+            Assert.Null(SyncEngine.DetectConstantLevelElevationShiftWarning(irSingleOther, revitLevels, "internal", 500.0));
+        }
+
+        [Fact]
         public void CurtainLines_AreInnerPositions_AndMustFillTheWall()
         {
             Assert.Equal(new List<double> { 800, 1800 }, BimBuilder.CurtainLinePositionsMm(new List<double> { 800, 1000, 1200 }, 3000, "columns", "w"));

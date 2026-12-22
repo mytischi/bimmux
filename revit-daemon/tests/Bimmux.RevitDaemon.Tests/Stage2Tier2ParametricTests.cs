@@ -213,5 +213,130 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(300.0, spanX);
             Assert.Equal(1000.0, spanZ);
         }
+
+        private static Dictionary<string, object> MakeBoxMeshMm(double x0, double y0, double z0, double x1, double y1, double z1)
+        {
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["vertices"] = new List<object>
+                {
+                    new List<object> { x0, y0, z0 },
+                    new List<object> { x1, y0, z0 },
+                    new List<object> { x1, y1, z0 },
+                    new List<object> { x0, y1, z0 },
+                    new List<object> { x0, y0, z1 },
+                    new List<object> { x1, y0, z1 },
+                    new List<object> { x1, y1, z1 },
+                    new List<object> { x0, y1, z1 }
+                },
+                ["faces"] = new List<object>
+                {
+                    new List<object> { 0, 2, 1 }, new List<object> { 0, 3, 2 },
+                    new List<object> { 4, 5, 6 }, new List<object> { 4, 6, 7 },
+                    new List<object> { 0, 1, 5 }, new List<object> { 0, 5, 4 },
+                    new List<object> { 1, 2, 6 }, new List<object> { 1, 6, 5 },
+                    new List<object> { 2, 3, 7 }, new List<object> { 2, 7, 6 },
+                    new List<object> { 3, 0, 4 }, new List<object> { 3, 4, 7 }
+                }
+            };
+        }
+
+        [Fact]
+        public void Arc134_GeomCombinationVolumeCountedOnce_MemberFormsNotDoubleCounted_NestedHandled()
+        {
+            const double m3ToCuFt = 1.0 / 0.028316846592;
+
+            // Real ARC-134 case: solid 1 (cut by void -> GeomCombination 0.4694 m3) + standalone solid 2 (0.2637 m3) = 0.7331 m3
+            // Member GenericForm 10 has 0 volume in Revit once combined, and must NOT be double-counted even if it reported volume.
+            var combos = new List<BimBuilder.MeasuredCombinationRecord>
+            {
+                new BimBuilder.MeasuredCombinationRecord
+                {
+                    Id = 100,
+                    VolumeFt3 = 0.4694 * m3ToCuFt,
+                    HasMaterial = true,
+                    MemberIds = new List<long> { 10, 11 }
+                }
+            };
+            var forms = new List<BimBuilder.MeasuredFormRecord>
+            {
+                new BimBuilder.MeasuredFormRecord { Id = 10, IsSolid = true, VolumeFt3 = 0.0, HasMaterial = true },
+                new BimBuilder.MeasuredFormRecord { Id = 11, IsSolid = false, VolumeFt3 = 0.0, HasMaterial = false },
+                new BimBuilder.MeasuredFormRecord { Id = 12, IsSolid = true, VolumeFt3 = 0.2637 * m3ToCuFt, HasMaterial = true }
+            };
+
+            var (solidCount, volM3, matCount) = BimBuilder.AggregateFamilySolidsAndMaterials(combos, forms, new List<BimBuilder.MeasuredFormRecord>());
+            Assert.Equal(2, solidCount);
+            Assert.Equal(0.7331, volM3, 4);
+            Assert.Equal(2, matCount);
+
+            var (isEmpty, warns) = BimBuilder.EvaluateCompiledFamilyAudit(
+                "fam/cut_panel",
+                expectedSolidForms: 2,
+                actualSolidCount: solidCount,
+                expectedVolumeM3: 0.7331,
+                actualVolumeM3: volM3,
+                expectedMaterializedForms: 2,
+                actualMaterializedSolids: matCount,
+                compiledNested: 0,
+                compiledConnectors: 0);
+            Assert.False(isEmpty);
+            Assert.Empty(warns);
+
+            // Nested GeomCombination: outer combo 200 wraps inner combo 100 (and void 13).
+            // Only outer combo 200's volume (0.40 m3) should be counted, never inner 100 or member 10!
+            var nestedCombos = new List<BimBuilder.MeasuredCombinationRecord>
+            {
+                new BimBuilder.MeasuredCombinationRecord { Id = 100, VolumeFt3 = 0.4694 * m3ToCuFt, HasMaterial = true, MemberIds = new List<long> { 10, 11 } },
+                new BimBuilder.MeasuredCombinationRecord { Id = 200, VolumeFt3 = 0.4000 * m3ToCuFt, HasMaterial = true, MemberIds = new List<long> { 100, 13 } }
+            };
+            var formsNested = new List<BimBuilder.MeasuredFormRecord>
+            {
+                new BimBuilder.MeasuredFormRecord { Id = 10, IsSolid = true, VolumeFt3 = 0.5 * m3ToCuFt, HasMaterial = true },
+                new BimBuilder.MeasuredFormRecord { Id = 11, IsSolid = false, VolumeFt3 = 0.0, HasMaterial = false },
+                new BimBuilder.MeasuredFormRecord { Id = 13, IsSolid = false, VolumeFt3 = 0.0, HasMaterial = false }
+            };
+
+            var (nCount, nVol, nMat) = BimBuilder.AggregateFamilySolidsAndMaterials(nestedCombos, formsNested, null);
+            Assert.Equal(1, nCount);
+            Assert.Equal(0.4000, nVol, 4);
+            Assert.Equal(1, nMat);
+        }
+
+        [Fact]
+        public void Arc134_ExpectedVolumeAccountsForVoidCuts_FromBakedOrFallbackMeshes()
+        {
+            // Solid box: 1000x1000x1000 mm = 1.0 m3; Void box inside: 500x500x1000 mm = 0.25 m3 -> net 0.75 m3
+            var solidMesh = MakeBoxMeshMm(0, 0, 0, 1000, 1000, 1000);
+            var voidMesh = MakeBoxMeshMm(250, 250, 0, 750, 750, 1000);
+            var forms = new List<Dictionary<string, object>>
+            {
+                new Dictionary<string, object>(StringComparer.Ordinal) { ["id"] = "s0", ["is_void"] = false, ["fallback_mesh"] = solidMesh },
+                new Dictionary<string, object>(StringComparer.Ordinal) { ["id"] = "v0", ["is_void"] = true, ["cuts_form_ids"] = new List<object> { "s0" }, ["fallback_mesh"] = voidMesh }
+            };
+
+            // Case 1: Without baked mesh -> subtracts void overlap: 1.0 - 0.25 = 0.75 m3
+            var defNoBaked = new Dictionary<string, object>(StringComparer.Ordinal);
+            double? expFallback = BimBuilder.ComputeExpectedFamilyVolumeM3(
+                defNoBaked, forms, "T1", "T1", firstTypeIsDefault: true,
+                expectedSolidForms: 1, expectedVolMeshCount: 1, expectedFallbackVolM3: 1.0);
+            Assert.NotNull(expFallback);
+            Assert.Equal(0.75, expFallback.Value, 4);
+
+            // Case 2: With baked net mesh (e.g. 0.7331 m3 exact CSG result) -> prefers baked net volume!
+            var bakedNetMesh = MakeBoxMeshMm(0, 0, 0, 1000, 1000, 733.1);
+            var defWithBaked = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["baked"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["T1"] = new Dictionary<string, object>(StringComparer.Ordinal) { ["mesh"] = bakedNetMesh }
+                }
+            };
+            double? expBaked = BimBuilder.ComputeExpectedFamilyVolumeM3(
+                defWithBaked, forms, "T1", "T1", firstTypeIsDefault: true,
+                expectedSolidForms: 1, expectedVolMeshCount: 1, expectedFallbackVolM3: 1.0);
+            Assert.NotNull(expBaked);
+            Assert.Equal(0.7331, expBaked.Value, 4);
+        }
     }
 }

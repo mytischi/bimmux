@@ -32,6 +32,17 @@ except ImportError:  # Linux / macOS CI
 
 INCH_TO_MM = 25.4
 MM_TO_INCH = 1.0 / 25.4
+BIMMUX_VERSION = "0.8.6"
+
+
+def _bimmux_version() -> str:
+    root = Path(__file__).resolve().parents[2]
+    ver_file = root / "VERSION"
+    if ver_file.is_file():
+        txt = ver_file.read_text(encoding="utf-8").strip().lstrip("vV")
+        if txt:
+            return txt
+    return BIMMUX_VERSION
 
 # ---------------------------------------------------------------------------
 # C API Value Structures
@@ -1165,6 +1176,7 @@ def read_skp(
         "source": {
             "id": source_id or f"sketchup:{skp_path.stem}",
             "tool": "sketchup",
+            "version": _bimmux_version(),
             "file": str(skp_path.resolve()),
         },
         "elements": elements,

@@ -68,6 +68,13 @@ jobs:
           cache: "npm"
           cache-dependency-path: "ui/webgpu/package-lock.json"
 
+      - name: Build WebGPU viewer bundle (ui/webgpu)
+        working-directory: ui/webgpu
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+
       - name: Lint & test Rust Workspace (Core crates + CLI)
         run: |
           cargo clippy --workspace --exclude bimmux-cockpit --all-targets -- -D warnings
@@ -80,13 +87,6 @@ jobs:
 
       - name: Build Rust Core CLI & native plugins (release)
         run: cargo build --release -p bimmux -p bimmux-bimcraft -p bimmux-import-cli
-
-      - name: Build WebGPU viewer bundle (ui/webgpu)
-        working-directory: ui/webgpu
-        run: |
-          npm ci
-          npm run typecheck
-          npm run build
 
       - name: Build bimmux Cockpit frontend (TypeScript + Vite)
         working-directory: cockpit

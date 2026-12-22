@@ -56,6 +56,7 @@ pub fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliErr
             ignore_hosted: true,
             ignore_construction_joints: !c.no_joint_exclusions,
             rules: Vec::new(),
+            ignore_gap_pairs: Vec::new(),
         }
     };
     if c.include_joined {
@@ -237,7 +238,7 @@ pub fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliErr
         geom_warnings.extend(res_a.warnings);
         geom_warnings.extend(res_b.warnings);
 
-        if cfg.rules.is_empty() {
+        if !c.gaps && cfg.rules.is_empty() {
             let mode = c.mode.clone().unwrap_or_else(|| {
                 if c.clearance_mm > 0.0 {
                     "all".into()
@@ -267,6 +268,40 @@ pub fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliErr
             clash::bodies_from_ir_with_diagnostics(&loaded.doc, "ir", dim_hints.as_ref(), None);
         bodies.extend(res.bodies);
         geom_warnings.extend(res.warnings);
+    }
+
+    if c.gaps {
+        if c.min_gap_mm < 0.0 || c.max_gap_mm <= c.min_gap_mm {
+            return Err(CliError::validation(
+                "INVALID_GAP_RANGE",
+                format!(
+                    "Invalid gap range: --min-gap-mm ({}) must be >= 0 and < --max-gap-mm ({}).",
+                    c.min_gap_mm, c.max_gap_mm
+                ),
+                "Pass e.g. --gaps --min-gap-mm 2 --max-gap-mm 400.",
+                None,
+            ));
+        }
+        let ignore_pairs = match &c.ignore_gaps {
+            Some(p) => clash::load_ignore_gap_pairs(p)?,
+            None => Vec::new(),
+        };
+        let opts = clash::GapSearchOptions {
+            min_gap_mm: c.min_gap_mm,
+            max_gap_mm: c.max_gap_mm,
+            ignore_pairs,
+        };
+        let mut report = clash::run_gap_detection(&bodies, &cfg, &opts);
+        report.geometry_warnings = geom_warnings;
+        if json_mode {
+            println!("{}", serde_json::to_string(&report).unwrap());
+        } else {
+            clash::print_gap_human(&report);
+        }
+        if c.fail_on_clash && report.summary.total_gaps > 0 {
+            return Ok(EXIT_VALIDATION_OR_DIFF);
+        }
+        return Ok(EXIT_OK);
     }
 
     ensure_default_rule(&mut cfg, c);

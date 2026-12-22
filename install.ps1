@@ -19,7 +19,7 @@
       - Zero-Python native shims (bimmux-mcp, bimmux-audit, bimmux-cockpit-server)
       - Optional Python CLI wrappers (bimmux-rhino, bimmux-blender, bimmux-sketchup, and extras:
         bimmux-struct, bimmux-insolation, bimmux-report, bimmux-inspect) + bimmux_py SDK (if Python 3 is found)
-      - Agent SKILL.md -> %USERPROFILE%\.agents\skills\bimmux\SKILL.md
+      - Agent SKILL.md + referenced docs -> %USERPROFILE%\.agents\skills\bimmux (and %USERPROFILE%\.claude\skills\bimmux if %USERPROFILE%\.claude exists)
       - Adds %LOCALAPPDATA%\bimmux\bin to User PATH (no administrator privileges required).
 #>
 param(
@@ -361,15 +361,24 @@ try {
     if ((Test-Path $bcAppData) -and (Test-Path $bcSrcDir)) {
         $bcScripts = Join-Path $bcAppData 'pyaddins\scripts'
         New-Item -ItemType Directory -Force -Path $bcScripts | Out-Null
-        foreach ($pyAddin in @('Sync to Revit (bimmux).py', 'Pull from Revit (bimmux).py')) {
+        foreach ($pyAddin in @('Sync to Revit - bimmux.py', 'Pull from Revit - bimmux.py')) {
             $src = Join-Path $bcSrcDir $pyAddin
             if (Test-Path $src) {
                 Copy-Item -Force $src (Join-Path $bcScripts $pyAddin)
                 Write-Host "      BIMCraft PyAddin -> $bcScripts\$pyAddin"
             }
         }
-        $legacyBcAddin = Join-Path $bcScripts 'Sync to Revit (bimpipe).py'
-        if (Test-Path $legacyBcAddin) { Remove-Item -Force $legacyBcAddin -ErrorAction SilentlyContinue }
+        foreach ($legacyBcAddinName in @(
+            'Sync to Revit (bimmux).py',
+            'Pull from Revit (bimmux).py',
+            'Sync to Revit (bimpipe).py'
+        )) {
+            $legacyBcAddin = Join-Path $bcScripts $legacyBcAddinName
+            if (Test-Path $legacyBcAddin) {
+                Remove-Item -Force $legacyBcAddin -ErrorAction SilentlyContinue
+                Write-Host "      Removed legacy BIMCraft PyAddin -> $legacyBcAddin" -ForegroundColor DarkGray
+            }
+        }
     }
 
     # 6. Install optional Python CLI shims & optional venv for host adapters and extras
@@ -434,15 +443,93 @@ try {
         }
     }
 
-    # 7. Install Agent SKILL.md
+    # 7. Install Agent SKILL.md (with bundled docs/ so relative links open from every installed copy)
     if (-not $SkipSkill) {
         Write-Host '[6/6] Installing AI Agent Skill (SKILL.md)...' -ForegroundColor Yellow
+
+        function Test-BimmuxReparsePoint {
+            param([string]$Path)
+            $it = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+            if (-not $it) { return $false }
+            return (($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+        }
+
+        function Install-BimmuxSkillTarget {
+            param(
+                [string]$TargetDir,
+                [string]$SrcSkillPath,
+                [string]$SrcDocsDir,
+                [string]$InstalledVer,
+                [bool]$AllowLegacyUnmarked
+            )
+
+            $existingDir = Get-Item -LiteralPath $TargetDir -Force -ErrorAction SilentlyContinue
+            if ($existingDir) {
+                if (($existingDir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    $linkTarget = if ($existingDir.Target) { ($existingDir.Target | Select-Object -First 1) } else { '' }
+                    Write-Host "      Leaving existing skill link untouched: $TargetDir -> $linkTarget" -ForegroundColor DarkGray
+                    return
+                }
+                if (-not $existingDir.PSIsContainer) {
+                    Write-Warning "      Skipping skill install: '$TargetDir' exists as a file, not a directory."
+                    return
+                }
+            }
+
+            $destSkill = Join-Path $TargetDir 'SKILL.md'
+            $markerPath = Join-Path $TargetDir '.bimmux-managed'
+            if (Test-BimmuxReparsePoint -Path $destSkill) {
+                Write-Host "      Leaving existing SKILL.md link untouched: $destSkill" -ForegroundColor DarkGray
+                return
+            }
+
+            if ((Test-Path -LiteralPath $destSkill) -and (-not (Test-Path -LiteralPath $markerPath))) {
+                $canAdopt = $false
+                if ($AllowLegacyUnmarked) {
+                    $curText = Get-Content -LiteralPath $destSkill -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+                    if ($curText -and ($curText -match '(?m)^name:\s*bimmux\s*$') -and ($curText -like '*# `bimmux`*')) {
+                        $canAdopt = $true
+                    }
+                }
+                if (-not $canAdopt) {
+                    Write-Host "      Leaving user-managed skill untouched: $destSkill" -ForegroundColor DarkGray
+                    return
+                }
+            }
+
+            New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
+            $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+            $skillText = [System.IO.File]::ReadAllText($SrcSkillPath, [System.Text.Encoding]::UTF8)
+            $installedSkillText = $skillText.Replace('](../docs/', '](docs/')
+            [System.IO.File]::WriteAllText($destSkill, $installedSkillText, $utf8NoBom)
+
+            $destDocsDir = Join-Path $TargetDir 'docs'
+            if (-not (Test-BimmuxReparsePoint -Path $destDocsDir)) {
+                New-Item -ItemType Directory -Force -Path $destDocsDir | Out-Null
+                foreach ($docName in @('building-modeling-workflow.md', 'agent-cad-guideline.md')) {
+                    $srcDoc = Join-Path $SrcDocsDir $docName
+                    $dstDoc = Join-Path $destDocsDir $docName
+                    if ((Test-Path -LiteralPath $srcDoc) -and (-not (Test-BimmuxReparsePoint -Path $dstDoc))) {
+                        Copy-Item -Force -LiteralPath $srcDoc -Destination $dstDoc
+                    }
+                }
+            }
+
+            [System.IO.File]::WriteAllText($markerPath, "managed_by=bimmux`nversion=$InstalledVer`n", $utf8NoBom)
+            Write-Host "      SKILL.md -> $destSkill"
+        }
+
         $srcSkill = Join-Path $AppDir 'skill\SKILL.md'
-        if (Test-Path $srcSkill) {
-            $skillDir = Join-Path $env:USERPROFILE '.agents\skills\bimmux'
-            New-Item -ItemType Directory -Force -Path $skillDir | Out-Null
-            Copy-Item -Force $srcSkill (Join-Path $skillDir 'SKILL.md')
-            Write-Host "      SKILL.md -> $(Join-Path $skillDir 'SKILL.md')"
+        $srcDocsDir = Join-Path $AppDir 'docs'
+        if (Test-Path -LiteralPath $srcSkill) {
+            $agentsSkillDir = Join-Path $env:USERPROFILE '.agents\skills\bimmux'
+            Install-BimmuxSkillTarget -TargetDir $agentsSkillDir -SrcSkillPath $srcSkill -SrcDocsDir $srcDocsDir -InstalledVer $installedVer -AllowLegacyUnmarked $true
+
+            $claudeRoot = Join-Path $env:USERPROFILE '.claude'
+            if (Test-Path -LiteralPath $claudeRoot -PathType Container) {
+                $claudeSkillDir = Join-Path $claudeRoot 'skills\bimmux'
+                Install-BimmuxSkillTarget -TargetDir $claudeSkillDir -SrcSkillPath $srcSkill -SrcDocsDir $srcDocsDir -InstalledVer $installedVer -AllowLegacyUnmarked $false
+            }
         }
     }
 

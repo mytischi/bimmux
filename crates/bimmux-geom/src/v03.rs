@@ -21,6 +21,7 @@ pub const ROLE_CONNECTOR: u32 = 2;
 #[derive(Debug, Clone)]
 pub struct HostWallInfo {
     pub p0: [f64; 3],
+    pub p1: [f64; 3],
     pub dir_xy: [f64; 2],
     pub left_normal_xy: [f64; 2],
     pub len_mm: f64,
@@ -28,6 +29,8 @@ pub struct HostWallInfo {
     pub height_mm: f64,
     pub level_z: f64,
     pub arc: Option<ArcParams2d>,
+    pub join_ends: bool,
+    pub is_curtain: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -429,10 +432,23 @@ impl<'a> IrV03Context<'a> {
             let wall_len_mm = arc_params.map(|a| a.arc_length()).unwrap_or(len_mm);
             let dir_xy = [dx / len_mm, dy / len_mm];
             let left_normal_xy = [-dir_xy[1], dir_xy[0]];
+            let join_ends = el
+                .get("join_ends")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let type_name_low = el
+                .get("type_name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            let is_curtain = el.get("curtain").is_some_and(|v| !v.is_null())
+                || curtain.types.contains_key(&type_name_low);
             host_walls.insert(
                 sk.trim().to_lowercase(),
                 HostWallInfo {
                     p0,
+                    p1,
                     dir_xy,
                     left_normal_xy,
                     len_mm: wall_len_mm,
@@ -440,11 +456,13 @@ impl<'a> IrV03Context<'a> {
                     height_mm: h,
                     level_z: wall_level_z,
                     arc: arc_params,
+                    join_ends,
+                    is_curtain,
                 },
             );
         }
 
-        // Collect wall openings from hosted doors / windows so host walls render real cutouts
+        // Collect wall openings from hosted doors / windows / plain wall openings so host walls render & clash with real cutouts
         let mut wall_openings: HashMap<String, Vec<WallOpeningBox>> = HashMap::new();
         for el in elements {
             let kind = el
@@ -452,12 +470,6 @@ impl<'a> IrV03Context<'a> {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_lowercase();
-            if kind != "family_instance" && kind != "door" && kind != "window" {
-                continue;
-            }
-            if el.get("host_face").is_some() {
-                continue;
-            }
             let Some(host_sk) = el.get("host_sync_key").and_then(Value::as_str) else {
                 continue;
             };
@@ -465,6 +477,31 @@ impl<'a> IrV03Context<'a> {
             let Some(wall) = host_walls.get(&host_key) else {
                 continue;
             };
+
+            if kind == "opening" {
+                if let Some(bnd) = el.get("boundary").and_then(Value::as_array) {
+                    if let Some(op) = project_opening_boundary_onto_wall(bnd, scale, wall) {
+                        let entry = wall_openings.entry(host_key).or_default();
+                        let dup = entry.iter().any(|e| {
+                            (e.u_min - op.u_min).abs() < 1.0
+                                && (e.u_max - op.u_max).abs() < 1.0
+                                && (e.z_min - op.z_min).abs() < 1.0
+                                && (e.z_max - op.z_max).abs() < 1.0
+                        });
+                        if !dup {
+                            entry.push(op);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if kind != "family_instance" && kind != "door" && kind != "window" {
+                continue;
+            }
+            if el.get("host_face").is_some() {
+                continue;
+            }
             let fdef = lookup_fdef(&family_defs, el);
             let is_opening = kind == "door"
                 || kind == "window"
@@ -510,12 +547,21 @@ impl<'a> IrV03Context<'a> {
             let z_min = sill_from_base.max(0.0);
             let z_max = (sill_from_base + height).min(wall.height_mm);
             if u_max - u_min > 50.0 && z_max - z_min > 50.0 {
-                wall_openings.entry(host_key).or_default().push(WallOpeningBox {
-                    u_min,
-                    u_max,
-                    z_min,
-                    z_max,
+                let entry = wall_openings.entry(host_key).or_default();
+                let dup = entry.iter().any(|e| {
+                    (e.u_min - u_min).abs() < 1.0
+                        && (e.u_max - u_max).abs() < 1.0
+                        && (e.z_min - z_min).abs() < 1.0
+                        && (e.z_max - z_max).abs() < 1.0
                 });
+                if !dup {
+                    entry.push(WallOpeningBox {
+                        u_min,
+                        u_max,
+                        z_min,
+                        z_max,
+                    });
+                }
             }
         }
 
@@ -797,6 +843,61 @@ pub fn subtract_aabb_3d(s: [f64; 6], v: [f64; 6]) -> Vec<[f64; 6]> {
         out.push([ix0, ix1, iy0, iy1, iz1, s[5]]);
     }
     out
+}
+
+/// Project a closed 3D boundary loop (curve segments or 3D points) of a `kind: "opening"` element
+/// onto its host wall's `(u, z)` coordinate system.
+pub fn project_opening_boundary_onto_wall(
+    bnd: &[Value],
+    scale: f64,
+    hw: &HostWallInfo,
+) -> Option<WallOpeningBox> {
+    let mut u_min = f64::INFINITY;
+    let mut u_max = f64::NEG_INFINITY;
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    let mut pts_seen = 0usize;
+
+    let mut push_pt = |p: [f64; 3]| {
+        let u = if let Some(arc) = hw.arc {
+            arc.parameter_for_point([p[0], p[1]]) * hw.len_mm
+        } else {
+            (p[0] - hw.p0[0]) * hw.dir_xy[0] + (p[1] - hw.p0[1]) * hw.dir_xy[1]
+        };
+        let z = p[2] - hw.p0[2];
+        u_min = u_min.min(u);
+        u_max = u_max.max(u);
+        z_min = z_min.min(z);
+        z_max = z_max.max(z);
+        pts_seen += 1;
+    };
+
+    for item in bnd {
+        if let Some((s, e)) = parse_curve_endpoints(item, scale) {
+            push_pt(s);
+            push_pt(e);
+        } else if let Some(p) = parse_pt3(item, scale) {
+            push_pt(p);
+        }
+    }
+
+    if pts_seen < 3 || !u_min.is_finite() {
+        return None;
+    }
+    let u0 = u_min.max(0.0);
+    let u1 = u_max.min(hw.len_mm);
+    let z0 = z_min.max(0.0);
+    let z1 = z_max.min(hw.height_mm);
+    if u1 - u0 > 1.0 && z1 - z0 > 1.0 {
+        Some(WallOpeningBox {
+            u_min: u0,
+            u_max: u1,
+            z_min: z0,
+            z_max: z1,
+        })
+    } else {
+        None
+    }
 }
 
 /// Build a wall mesh with exact rectangular cutouts for every hosted door/window opening.
@@ -1169,63 +1270,25 @@ fn build_fdef_parts_recursive(
 
     let before_count = out_parts.len();
 
-    // 1. Parametric forms (box_extrusion with exact AABB Void subtraction + fallback_mesh)
+    // 1. Parametric forms (box_extrusion, polygon_extrusion, blend, fallback_mesh) with general void cuts
     if let Some(forms) = fdef
         .get("parametric")
         .and_then(|p| p.get("forms"))
         .and_then(Value::as_array)
     {
-        // Collect evaluated voids first
-        let mut voids: Vec<(Vec<String>, [f64; 6])> = Vec::new();
-        for f in forms {
-            if f.get("is_void").and_then(Value::as_bool) != Some(true) {
-                continue;
-            }
-            if !eval_visible_cond(f.get("visible"), num_vars) {
-                continue;
-            }
-            if let (Some(x0), Some(x1), Some(y0), Some(y1), Some(z0), Some(z1)) = (
-                eval_formula_val(f.get("x0"), num_vars),
-                eval_formula_val(f.get("x1"), num_vars),
-                eval_formula_val(f.get("y0"), num_vars),
-                eval_formula_val(f.get("y1"), num_vars),
-                eval_formula_val(f.get("z0"), num_vars),
-                eval_formula_val(f.get("z1"), num_vars),
-            ) {
-                let targets: Vec<String> = f
-                    .get("cuts_form_ids")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                voids.push((
-                    targets,
-                    [
-                        x0.min(x1),
-                        x0.max(x1),
-                        y0.min(y1),
-                        y0.max(y1),
-                        z0.min(z1),
-                        z0.max(z1),
-                    ],
-                ));
+        enum EvalFormGeom {
+            Box([f64; 6]),
+            Mesh(RawMesh),
+        }
+        impl EvalFormGeom {
+            fn to_mesh(&self) -> RawMesh {
+                match self {
+                    Self::Box(b) => axis_box([b[0], b[2], b[4]], [b[1], b[3], b[5]]),
+                    Self::Mesh(m) => m.clone(),
+                }
             }
         }
-
-        for f in forms {
-            if f.get("is_void").and_then(Value::as_bool) == Some(true) {
-                continue;
-            }
-            if !eval_visible_cond(f.get("visible"), num_vars) {
-                continue;
-            }
-            let fid = f.get("id").and_then(Value::as_str).unwrap_or("");
-            let rgba = resolve_form_rgba(f, ctx, str_vars, fallback_rgba);
-
+        let eval_form_geom = |f: &Value| -> Option<EvalFormGeom> {
             if let (Some(x0), Some(x1), Some(y0), Some(y1), Some(z0), Some(z1)) = (
                 eval_formula_val(f.get("x0"), num_vars),
                 eval_formula_val(f.get("x1"), num_vars),
@@ -1243,13 +1306,96 @@ fn build_fdef_parts_recursive(
                     z0.max(z1),
                 ];
                 if bx[1] - bx[0] > 0.5 && bx[3] - bx[2] > 0.5 && bx[5] - bx[4] > 0.5 {
+                    return Some(EvalFormGeom::Box(bx));
+                }
+            }
+            if f.get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.eq_ignore_ascii_case("polygon_extrusion"))
+            {
+                if let Some(raw) = build_polygon_extrusion_form_mesh(f, num_vars) {
+                    return Some(EvalFormGeom::Mesh(raw));
+                }
+            }
+            if f.get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.eq_ignore_ascii_case("blend"))
+            {
+                if let Some(raw) = build_blend_form_mesh(f, num_vars) {
+                    return Some(EvalFormGeom::Mesh(raw));
+                }
+            }
+            if let Some(fm) = f.get("fallback_mesh") {
+                if let Some(raw) = parse_inline_mesh(fm, 1.0) {
+                    return Some(EvalFormGeom::Mesh(raw));
+                }
+            }
+            None
+        };
+
+        struct EvalVoid {
+            form_idx: usize,
+            targets: Option<Vec<String>>,
+            geom: EvalFormGeom,
+        }
+
+        // Collect all evaluated voids (any form kind: box_extrusion, polygon_extrusion, blend, fallback_mesh)
+        let mut voids: Vec<EvalVoid> = Vec::new();
+        for (f_idx, f) in forms.iter().enumerate() {
+            if f.get("is_void").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            if !eval_visible_cond(f.get("visible"), num_vars) {
+                continue;
+            }
+            if let Some(geom) = eval_form_geom(f) {
+                let targets = f.get("cuts_form_ids").and_then(Value::as_array).map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                });
+                voids.push(EvalVoid {
+                    form_idx: f_idx,
+                    targets,
+                    geom,
+                });
+            }
+        }
+
+        for (s_idx, f) in forms.iter().enumerate() {
+            if f.get("is_void").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            if !eval_visible_cond(f.get("visible"), num_vars) {
+                continue;
+            }
+            let fid = f.get("id").and_then(Value::as_str).unwrap_or("");
+            let rgba = resolve_form_rgba(f, ctx, str_vars, fallback_rgba);
+            let Some(solid_geom) = eval_form_geom(f) else {
+                continue;
+            };
+
+            let applicable_voids: Vec<&EvalVoid> = voids
+                .iter()
+                .filter(|v| match &v.targets {
+                    Some(tlist) => !fid.is_empty() && tlist.iter().any(|t| t == fid),
+                    None => s_idx < v.form_idx,
+                })
+                .collect();
+
+            match solid_geom {
+                EvalFormGeom::Box(bx)
+                    if applicable_voids
+                        .iter()
+                        .all(|v| matches!(v.geom, EvalFormGeom::Box(_))) =>
+                {
                     let mut boxes = vec![bx];
-                    for (targets, vbox) in &voids {
-                        if targets.is_empty() || (!fid.is_empty() && targets.iter().any(|t| t == fid))
-                        {
+                    for v in applicable_voids {
+                        if let EvalFormGeom::Box(vbox) = v.geom {
                             let mut next = Vec::with_capacity(boxes.len() + 4);
                             for b in boxes {
-                                next.extend(subtract_aabb_3d(b, *vbox));
+                                next.extend(subtract_aabb_3d(b, vbox));
                             }
                             boxes = next;
                         }
@@ -1258,35 +1404,19 @@ fn build_fdef_parts_recursive(
                         let raw = axis_box([b[0], b[2], b[4]], [b[1], b[3], b[5]]);
                         out_parts.push((world_frame.transform_mesh(raw), ROLE_SOLID, rgba));
                     }
-                    continue;
                 }
-            }
-
-            if f
-                .get("kind")
-                .and_then(Value::as_str)
-                .is_some_and(|k| k.eq_ignore_ascii_case("polygon_extrusion"))
-            {
-                if let Some(raw) = build_polygon_extrusion_form_mesh(f, num_vars) {
-                    out_parts.push((world_frame.transform_mesh(raw), ROLE_SOLID, rgba));
-                    continue;
-                }
-            }
-
-            if f
-                .get("kind")
-                .and_then(Value::as_str)
-                .is_some_and(|k| k.eq_ignore_ascii_case("blend"))
-            {
-                if let Some(raw) = build_blend_form_mesh(f, num_vars) {
-                    out_parts.push((world_frame.transform_mesh(raw), ROLE_SOLID, rgba));
-                    continue;
-                }
-            }
-
-            if let Some(fm) = f.get("fallback_mesh") {
-                if let Some(raw) = parse_inline_mesh(fm, 1.0) {
-                    out_parts.push((world_frame.transform_mesh(raw), ROLE_SOLID, rgba));
+                other => {
+                    let mut cur = Some(other.to_mesh());
+                    for v in applicable_voids {
+                        let Some(solid_mesh) = cur else {
+                            break;
+                        };
+                        let void_mesh = v.geom.to_mesh();
+                        cur = crate::csg::subtract_mesh(&solid_mesh, &void_mesh);
+                    }
+                    if let Some(raw) = cur {
+                        out_parts.push((world_frame.transform_mesh(raw), ROLE_SOLID, rgba));
+                    }
                 }
             }
         }
@@ -2448,5 +2578,147 @@ mod tests {
         let max_x = yz_mesh.0.iter().map(|v| v[0]).fold(f64::NEG_INFINITY, f64::max);
         let min_x = yz_mesh.0.iter().map(|v| v[0]).fold(f64::INFINITY, f64::min);
         assert!((min_x - 0.0).abs() < 1e-3 && (max_x - 500.0).abs() < 1e-3, "YZ X bounds=[{min_x}, {max_x}]");
+    }
+
+    #[test]
+    fn arc133_polygon_extrusion_cut_by_blend_void_checks_volume_closed_and_materials() {
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "materials": [
+                { "name": "Concrete", "color_rgb": [160, 160, 165] },
+                { "name": "Copper", "color_rgb": [200, 120, 60] }
+            ],
+            "family_definitions": [{
+                "key": "f/cut_poly",
+                "name": "CutPoly",
+                "category": "OST_GenericModel",
+                "parametric": {
+                    "forms": [
+                        {
+                            "id": "poly_body",
+                            "kind": "polygon_extrusion",
+                            "plane": "xy",
+                            "material": "Concrete",
+                            "profile": [[0.0, 0.0], [1000.0, 0.0], [1000.0, 600.0], [600.0, 600.0], [600.0, 1000.0], [0.0, 1000.0]],
+                            "from": 0.0,
+                            "to": 1000.0
+                        },
+                        {
+                            "id": "uncut_cap",
+                            "kind": "box_extrusion",
+                            "material": "Copper",
+                            "x0": "200", "x1": "400", "y0": "150", "y1": "250", "z0": "400", "z1": "600"
+                        },
+                        {
+                            "id": "blend_void",
+                            "kind": "blend",
+                            "is_void": true,
+                            "cuts_form_ids": ["poly_body"],
+                            "plane": "xy",
+                            "from": 100.0,
+                            "to": 900.0,
+                            "bottom_profile": [[100.0, 100.0], [500.0, 100.0], [500.0, 300.0], [100.0, 300.0]],
+                            "top_profile": [[200.0, 150.0], [400.0, 150.0], [400.0, 250.0], [200.0, 250.0]]
+                        }
+                    ]
+                }
+            }],
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                { "sync_key": "inst/1", "kind": "family_instance", "family_ref": "f/cut_poly", "level": "Level 1", "location": [0.0, 0.0, 0.0] }
+            ]
+        });
+
+        let mut lvl_z = HashMap::new();
+        lvl_z.insert("level 1".to_string(), 0.0);
+        let ctx = IrV03Context::from_doc(&doc, 1.0, &lvl_z);
+        let parts = build_family_instance_v03_parts(&doc["elements"][1], &ctx, 1.0, 0.0, [0.5, 0.5, 0.5, 1.0]);
+        assert_eq!(parts.len(), 2, "separate bodies must stay separate with distinct materials");
+        assert_ne!(parts[0].2, parts[1].2, "Concrete and Copper colors must stay distinct");
+        assert!(crate::csg::mesh_is_closed(&parts[0].0), "cut polygon_extrusion must be closed");
+        assert!(crate::csg::mesh_is_closed(&parts[1].0), "uncut cap must be closed");
+
+        let exp_poly = 840_000_000.0 - (800.0 / 3.0) * 140_000.0;
+        let exp_cap = 200.0 * 100.0 * 200.0;
+        let v_poly = crate::csg::mesh_signed_volume(&parts[0].0);
+        let v_cap = crate::csg::mesh_signed_volume(&parts[1].0);
+        assert!(
+            (v_poly - exp_poly).abs() / exp_poly < 1e-4,
+            "v_poly={v_poly} exp={exp_poly}"
+        );
+        assert!(
+            (v_cap - exp_cap).abs() / exp_cap < 1e-4,
+            "v_cap={v_cap} exp={exp_cap} (not listed in cuts_form_ids)"
+        );
+    }
+
+    #[test]
+    fn arc135_wall_opening_cuts_wall_in_viewer_and_bpv1_by_exact_volume() {
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                {
+                    "sync_key": "wall/main",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "thickness_mm": 200.0,
+                    "height": 3000.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [5000.0, 0.0, 0.0] }
+                },
+                {
+                    "sync_key": "op/wall_1",
+                    "kind": "opening",
+                    "host_sync_key": "wall/main",
+                    "boundary": [
+                        { "type": "line", "start": [1500.0, 0.0, 900.0], "end": [3000.0, 0.0, 900.0] },
+                        { "type": "line", "start": [3000.0, 0.0, 900.0], "end": [3000.0, 0.0, 2400.0] },
+                        { "type": "line", "start": [3000.0, 0.0, 2400.0], "end": [1500.0, 0.0, 2400.0] },
+                        { "type": "line", "start": [1500.0, 0.0, 2400.0], "end": [1500.0, 0.0, 900.0] }
+                    ]
+                }
+            ]
+        });
+
+        let mut lvl_z = HashMap::new();
+        lvl_z.insert("level 1".to_string(), 0.0);
+        let ctx = IrV03Context::from_doc(&doc, 1.0, &lvl_z);
+        assert_eq!(ctx.wall_openings["wall/main"].len(), 1);
+
+        // Verify volume via build_element_meshes (used by bpv1 & Cockpit)
+        let built = crate::bpv1::build_element_meshes(
+            1,
+            &doc["elements"][1],
+            1.0,
+            &lvl_z,
+            &HashMap::new(),
+            &ctx,
+            None,
+        )
+        .expect("wall must build");
+        assert_eq!(built.parts.len(), 4, "window-style opening cuts wall into 4 prisms");
+        let total_vol: f64 = built
+            .parts
+            .iter()
+            .map(|(m, _, _)| crate::csg::mesh_signed_volume(m))
+            .sum();
+        // Wall 5000x200x3000 = 3_000_000_000; opening 1500x200x1500 = 450_000_000; net = 2_550_000_000
+        let expected = (5000.0 * 3000.0 - 1500.0 * 1500.0) * 200.0;
+        assert!(
+            (total_vol - expected).abs() / expected < 1e-6,
+            "wall net volume={total_vol} expected={expected}"
+        );
+
+        // Verify viewer scene JSON does not emit a flat slab-opening ghost for the wall opening
+        let scene = crate::scene::ir_to_viewer_scene(&doc, None, None, &crate::scene::SceneOptions::default());
+        let op_el = scene["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["sync_key"] == "op/wall_1")
+            .unwrap();
+        assert_eq!(op_el["meshes"].as_array().map_or(0, Vec::len), 0);
     }
 }

@@ -7,7 +7,7 @@ Verifies that a SINGLE `bimmux apply` idempotently synchronizes into Revit 2024 
   4. `bimmux-import` multi-group `.obj` -> DirectShape
   5. `bimmux-import` binary `.stl` (vertex welding) -> DirectShape
   6. `bimmux-import` glTF 2.0 binary `.glb` (TRS node transform + Y-up -> Z-up + m -> mm) -> DirectShape
-  7. `bimmux-import` `.ifc` (ifcopenshell semantic wall + slab DirectShape + Pset metadata) -> Revit 2024 + 3D capture PNG
+  7. `bimmux-import` `.ifc` (pure-Rust ifc-lite wall + slab DirectShape with OST_Walls/OST_Floors + Pset metadata) -> Revit 2024 + 3D capture PNG
 
 Usage:
   python tests/live_multi3d_smoke.py --revit-target 2024 --doc bimmux_e2e_test
@@ -454,9 +454,9 @@ def main() -> int:
         passed += 1
 
         # ------------------------------------------------------------------
-        # 7. Universal IFC4 semantic + geometry import -> Revit 2024 + Capture PNG
+        # 7. Universal IFC4 geometry + Pset import (pure-Rust ifc-lite) -> Revit 2024 + Capture PNG
         # ------------------------------------------------------------------
-        print("[7/7] bimmux-import IFC4 (ifcopenshell semantic wall + slab + Psets) -> Revit 2024...")
+        print("[7/7] bimmux-import IFC4 (pure-Rust ifc-lite OST_Walls + OST_Floors DirectShape + Psets) -> Revit 2024...")
         ifc_file = work / "sample_arc31.ifc"
         write_sample_ifc4(ifc_file)
         rc_ir, out_ir, err_ir = run_cmd([
@@ -465,11 +465,27 @@ def main() -> int:
         assert rc_ir == 0, f"IFC import failed: {err_ir}"
         ifc_ir = json.loads(out_ir)
         validate_ir(ifc_ir, schema, "IFC4")
-        kinds_ifc = {e["kind"] for e in ifc_ir["elements"]}
-        assert "wall" in kinds_ifc and ({"floor", "direct_shape"} & kinds_ifc), (
-            f"Expected wall + floor/direct_shape from IFC: {kinds_ifc}"
+        ifc_classes = {
+            (e.get("extensions") or {}).get("ifc", {}).get("class")
+            for e in ifc_ir["elements"]
+        }
+        assert {"IfcWall", "IfcSlab"}.issubset(ifc_classes), (
+            f"Expected IfcWall + IfcSlab from IFC4 import: classes={ifc_classes}, elements={ifc_ir['elements']}"
         )
-        wall_el = next(e for e in ifc_ir["elements"] if e["kind"] == "wall")
+        wall_el = next(
+            e for e in ifc_ir["elements"]
+            if (e.get("extensions") or {}).get("ifc", {}).get("class") == "IfcWall"
+        )
+        slab_el = next(
+            e for e in ifc_ir["elements"]
+            if (e.get("extensions") or {}).get("ifc", {}).get("class") == "IfcSlab"
+        )
+        assert wall_el["kind"] == "direct_shape" and wall_el.get("category") == "OST_Walls", (
+            f"Expected IfcWall as direct_shape (OST_Walls): {wall_el}"
+        )
+        assert slab_el["kind"] == "direct_shape" and slab_el.get("category") == "OST_Floors", (
+            f"Expected IfcSlab as direct_shape (OST_Floors): {slab_el}"
+        )
         assert wall_el["extensions"]["ifc"]["psets"].get("Pset_WallCommon.FireRating") == "EI60", (
             f"Missing Pset prop in extensions.ifc: {wall_el}"
         )
@@ -487,7 +503,7 @@ def main() -> int:
         ])
         assert rc_cap == 0 and cap_png.exists() and cap_png.stat().st_size > 10000, f"Capture failed: {out_cap} | {err_cap}"
         print(
-            f"      PASS: IFC4 synced (native wall + EI60 Pset + OST_Floors slab, {resp7['latency_ms']:.1f} ms) "
+            f"      PASS: IFC4 synced (OST_Walls DirectShape + EI60 Pset + OST_Floors slab, {resp7['latency_ms']:.1f} ms) "
             f"& captured 3D PNG -> {cap_png} ({cap_png.stat().st_size} bytes)"
         )
         passed += 1

@@ -248,7 +248,9 @@ namespace Bimmux.RevitDaemon
             Document doc,
             Dictionary<string, object> ir,
             bool prune,
-            bool fallbackTypes)
+            bool fallbackTypes,
+            IList<string> onlyPatterns = null,
+            IList<string> unmatchedIrOnlyPatterns = null)
         {
             ValidateSchemaVersion(ir);
             var elements = ExtractElements(ir);
@@ -257,6 +259,7 @@ namespace Bimmux.RevitDaemon
 
             var planWarnings = new List<Dictionary<string, object>>();
             var tracked = ElementTracker.ScanTrackedElements(doc, planWarnings);
+            ValidateOnlyPatternsAgainstTracked(unmatchedIrOnlyPatterns, tracked, sourceId);
             var existingLevels = new HashSet<string>(
                 new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>().Select(l => l.Name),
                 StringComparer.OrdinalIgnoreCase);
@@ -348,13 +351,44 @@ namespace Bimmux.RevitDaemon
             var missingLevels = new List<string>();
             var conflicts = new List<object>();
             var planCtx = new CoordContext(doc, ir);
+            var basePointInfoPlan = PipeServer.ReadProjectBasePointInfo(doc);
+            var bpWarnPlan = BuildBasePointShiftWarning(basePointInfoPlan, planCtx.OriginMode);
+            if (bpWarnPlan != null)
+                planWarnings.Add(bpWarnPlan);
+
             var levelsByNamePlan = new Dictionary<string, Level>(StringComparer.OrdinalIgnoreCase);
+            var revitLevelElevMmByName = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
             foreach (var lvl in new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>())
             {
                 if (!string.IsNullOrEmpty(lvl.Name) && !levelsByNamePlan.ContainsKey(lvl.Name))
+                {
                     levelsByNamePlan[lvl.Name] = lvl;
+                    revitLevelElevMmByName[lvl.Name] = lvl.ProjectElevation * 304.8;
+                }
             }
+            var irLevelsForShift = new List<(string Name, double TargetInternalZMm)>();
+            foreach (var el in elements)
+            {
+                if (string.Equals(JsonCodec.GetString(el, "kind"), "level", StringComparison.OrdinalIgnoreCase))
+                {
+                    string ln = JsonCodec.GetString(el, "name")?.Trim();
+                    if (!string.IsNullOrEmpty(ln) && el.TryGetValue("elevation", out var evObj) && evObj != null)
+                    {
+                        try
+                        {
+                            double zMm = (planCtx.ToFeet(Convert.ToDouble(evObj)) + planCtx.OriginFeet.Z) * 304.8;
+                            irLevelsForShift.Add((ln, zMm));
+                        }
+                        catch { }
+                    }
+                }
+            }
+            double pbpZMmPlan = basePointInfoPlan != null ? Convert.ToDouble(basePointInfoPlan["z_mm"]) : 0.0;
+            var levelShiftWarn = DetectConstantLevelElevationShiftWarning(irLevelsForShift, revitLevelElevMmByName, planCtx.OriginMode, pbpZMmPlan);
+            if (levelShiftWarn != null)
+                planWarnings.Add(levelShiftWarn);
             var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+            var seenElementIds = new HashSet<long>();
 
             int createCount = 0, updateCount = 0, adoptCount = 0, noopCount = 0, deleteCount = 0;
             var trackedUniqueIdsPlan = new HashSet<string>(
@@ -427,7 +461,7 @@ namespace Bimmux.RevitDaemon
                     else
                     {
                         var datum = kind == "level" || kind == "grid"
-                            ? BimBuilder.PlanNamedDatum(doc, el, kind, syncKey, planCtx, levelsByNamePlan)
+                            ? BimBuilder.PlanNamedDatum(doc, el, kind, syncKey, planCtx, levelsByNamePlan, sourceId)
                             : null;
                         action = datum?.Action ?? "create";
                         existingId = datum?.ElementId;
@@ -502,6 +536,9 @@ namespace Bimmux.RevitDaemon
                     }
                 }
 
+                if (existingId.HasValue && existingId.Value > 0)
+                    seenElementIds.Add(existingId.Value);
+
                 var change = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["sync_key"] = syncKey,
@@ -519,7 +556,7 @@ namespace Bimmux.RevitDaemon
             {
                 foreach (var kv in tracked)
                 {
-                    if (IsPrunable(kv.Key, kv.Value.SourceId, sourceId, seenKeys))
+                    if (IsPrunable(kv.Key, kv.Value.SourceId, sourceId, seenKeys, onlyPatterns, kv.Value.ElementId, seenElementIds))
                     {
                         deleteCount++;
                         changes.Add(new Dictionary<string, object>(StringComparer.Ordinal)
@@ -537,6 +574,7 @@ namespace Bimmux.RevitDaemon
             {
                 ["document"] = doc.Title ?? string.Empty,
                 ["source_id"] = sourceId,
+                ["origin"] = planCtx.OriginMode,
                 ["prune"] = prune,
                 ["fallback_types"] = fallbackTypes,
                 ["has_changes"] = (createCount + updateCount + adoptCount + deleteCount + conflicts.Count) > 0,
@@ -556,6 +594,8 @@ namespace Bimmux.RevitDaemon
                 ["warnings"] = planWarnings,
                 ["changes"] = changes
             };
+            if (basePointInfoPlan != null)
+                planRes["project_base_point"] = basePointInfoPlan;
             if (familyPlan.Count > 0)
                 planRes["family_plan"] = familyPlan;
             return planRes;
@@ -571,7 +611,9 @@ namespace Bimmux.RevitDaemon
             string baseDir,
             List<Dictionary<string, object>> warnings,
             ApplyProgressTracker progress = null,
-            ApplyBatch batch = null)
+            ApplyBatch batch = null,
+            IList<string> onlyPatterns = null,
+            IList<string> unmatchedIrOnlyPatterns = null)
         {
             batch ??= new ApplyBatch(0, null);
             ValidateSchemaVersion(ir);
@@ -583,10 +625,20 @@ namespace Bimmux.RevitDaemon
             var sourceId = JsonCodec.GetString(sourceObj, "id", "default") ?? "default";
 
             var ctx = new CoordContext(doc, ir);
+            var basePointInfoApply = PipeServer.ReadProjectBasePointInfo(doc);
+            if (batch.NextIndex == 0)
+            {
+                var bpWarnApply = BuildBasePointShiftWarning(basePointInfoApply, ctx.OriginMode);
+                if (bpWarnApply != null)
+                    warnings.Add(bpWarnApply);
+            }
             var tracked = ElementTracker.ScanTrackedElements(doc, warnings);
+            if (batch.NextIndex == 0)
+                ValidateOnlyPatternsAgainstTracked(unmatchedIrOnlyPatterns, tracked, sourceId);
 
             var results = new List<object>();
             var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+            var seenElementIds = new HashSet<long>(batch.ProtectedElementIds);
             var mepCurveIds = new List<ElementId>();
             var mepEquipIds = new List<ElementId>();
             int mepFittingsCreated = 0;
@@ -610,7 +662,7 @@ namespace Bimmux.RevitDaemon
                 warnings,
                 resolveSyncKeyByElementId: id => elementIdToSyncKey.TryGetValue(id, out var sk) ? sk : null))
             {
-                var buildCtx = new BimBuildContext(doc, ctx, fallbackTypes, baseDir, tracked, warnings, txContext, ir);
+                var buildCtx = new BimBuildContext(doc, ctx, fallbackTypes, baseDir, tracked, warnings, txContext, ir, sourceId);
 
                 // Pre-Pass 0: Compile any missing Tier-2 / Tier-3 .rfa families OUTSIDE any Transaction / TransactionGroup on doc.
                 // Revit's Application.NewFamilyDocument triggers internal PostLoadDocument.cpp upgrade transactions that collide
@@ -659,6 +711,8 @@ namespace Bimmux.RevitDaemon
                         seenKeys.Add(doneKey);
                         if (tracked.TryGetValue(doneKey, out var done) && IsElementAlive(doc, done.Element))
                         {
+                            seenElementIds.Add(done.ElementId);
+                            batch.ProtectElementId(done.ElementId);
                             if (done.Element is MEPCurve)
                                 mepCurveIds.Add(done.Element.Id);
                             else if (done.Element is FamilyInstance doneFi && doneFi.MEPModel?.ConnectorManager != null)
@@ -734,6 +788,8 @@ namespace Bimmux.RevitDaemon
                     // Case A — True No-Op
                     if (plannedAction == "noop")
                     {
+                        seenElementIds.Add(existing.ElementId);
+                        batch.ProtectElementId(existing.ElementId);
                         if (existing.Element is MEPCurve)
                             mepCurveIds.Add(existing.Element.Id);
                         else if (existing.Element is FamilyInstance noopFi && noopFi.MEPModel?.ConnectorManager != null)
@@ -758,6 +814,8 @@ namespace Bimmux.RevitDaemon
                             BimBuilder.ApplyParametersAndAnnotations(buildCtx, existing.Element, el, applyAnnotations, applyColors);
                             ElementTracker.Write(existing.Element, syncKey, sourceId, hashes.Encoded);
                             existing.ContentHash = hashes.Encoded;
+                            seenElementIds.Add(existing.ElementId);
+                            batch.ProtectElementId(existing.ElementId);
                             if (existing.Element is MEPCurve)
                                 mepCurveIds.Add(existing.Element.Id);
                             updated++;
@@ -777,7 +835,17 @@ namespace Bimmux.RevitDaemon
                         // Case C — Create or Full Upsert (including SketchEditScope in-place updates & UniqueId adoption)
                         var itemRes = BimBuilder.Upsert(buildCtx, el, existing, applyAnnotations, applyColors);
                         if (itemRes?.Element != null)
-                            elementIdToSyncKey[itemRes.Element.Id.Value] = syncKey;
+                        {
+                            long eid = itemRes.Element.Id.Value;
+                            elementIdToSyncKey[eid] = syncKey;
+                            seenElementIds.Add(eid);
+                            batch.ProtectElementId(eid);
+                        }
+                        if (existing != null && existing.ElementId > 0)
+                        {
+                            seenElementIds.Add(existing.ElementId);
+                            batch.ProtectElementId(existing.ElementId);
+                        }
                         ElementTracker.Write(itemRes.Element, syncKey, sourceId, hashes.Encoded);
 
                         if (IsMepKind(kind))
@@ -848,7 +916,7 @@ namespace Bimmux.RevitDaemon
                     var toDelete = new List<TrackRecord>();
                     foreach (var kv in tracked)
                     {
-                        if (IsPrunable(kv.Key, kv.Value.SourceId, sourceId, seenKeys))
+                        if (IsPrunable(kv.Key, kv.Value.SourceId, sourceId, seenKeys, onlyPatterns, kv.Value.ElementId, seenElementIds))
                             toDelete.Add(kv.Value);
                     }
 
@@ -923,6 +991,7 @@ namespace Bimmux.RevitDaemon
             {
                 ["document"] = doc.Title ?? string.Empty,
                 ["source_id"] = sourceId,
+                ["origin"] = ctx.OriginMode,
                 ["summary"] = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["created"] = created,
@@ -937,6 +1006,8 @@ namespace Bimmux.RevitDaemon
                 },
                 ["results"] = results
             };
+            if (basePointInfoApply != null)
+                applyRes["project_base_point"] = basePointInfoApply;
             if (pass0Summary.Count > 0)
                 applyRes["pass0"] = pass0Summary;
             if (batch.Enabled)
@@ -2756,11 +2827,226 @@ namespace Bimmux.RevitDaemon
         /// Prune removes elements that left the IR. Loaded families carry a track record too, but deleting a family takes
         /// every instance with it, including those just applied and those the user placed by hand, so families always stay.
         /// </summary>
-        internal static bool IsPrunable(string trackedKey, string trackedSourceId, string sourceId, ICollection<string> seenKeys)
+        internal const double BasePointShiftTolMm = 0.5;
+        internal const double BasePointAngleTolDeg = 0.01;
+        internal const double ConstantLevelShiftTolMm = 1.0;
+
+        /// <summary>
+        /// ARC-146: Emits a structured warning when the document's Project Base Point is shifted or rotated
+        /// away from the Revit internal origin, naming the input IR's <c>coord_system.origin</c>.
+        /// Returns <c>null</c> at zero shift so normal workflows get no extra messages.
+        /// </summary>
+        internal static Dictionary<string, object> BuildBasePointShiftWarning(
+            Dictionary<string, object> basePointInfo,
+            string irOrigin)
         {
-            return string.Equals(trackedSourceId, sourceId, StringComparison.Ordinal)
-                && !seenKeys.Contains(trackedKey)
-                && !trackedKey.StartsWith(BimBuilder.FamilyTrackKeyPrefix, StringComparison.Ordinal);
+            if (basePointInfo == null)
+                return null;
+
+            double xMm = basePointInfo.TryGetValue("x_mm", out var xv) && xv != null ? Convert.ToDouble(xv) : 0.0;
+            double yMm = basePointInfo.TryGetValue("y_mm", out var yv) && yv != null ? Convert.ToDouble(yv) : 0.0;
+            double zMm = basePointInfo.TryGetValue("z_mm", out var zv) && zv != null ? Convert.ToDouble(zv) : 0.0;
+            double angleDeg = basePointInfo.TryGetValue("angle_deg", out var av) && av != null ? Convert.ToDouble(av) : 0.0;
+
+            bool shifted = Math.Abs(xMm) > BasePointShiftTolMm
+                || Math.Abs(yMm) > BasePointShiftTolMm
+                || Math.Abs(zMm) > BasePointShiftTolMm
+                || Math.Abs(angleDeg) > BasePointAngleTolDeg;
+            if (!shifted)
+                return null;
+
+            string origin = string.IsNullOrWhiteSpace(irOrigin) ? "project_base" : irOrigin.Trim().ToLowerInvariant();
+            string hint = origin == "internal"
+                ? "Input IR uses origin='internal' (Revit internal origin), where Z=0 differs from project elevation 0.000. Verify level heights or export with --origin project_base."
+                : (origin == "project_base"
+                    ? "Input IR uses origin='project_base'; coordinates are offset by the Project Base Point shift relative to Revit internal origin."
+                    : $"Input IR uses origin='{origin}'; verify coordinates against the document Project Base Point.");
+
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["source"] = "coord_system",
+                ["severity"] = "warning",
+                ["code"] = "PROJECT_BASE_POINT_SHIFTED",
+                ["origin"] = origin,
+                ["project_base_point"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["x_mm"] = Math.Round(xMm, 2),
+                    ["y_mm"] = Math.Round(yMm, 2),
+                    ["z_mm"] = Math.Round(zMm, 2),
+                    ["angle_deg"] = Math.Round(angleDeg, 4)
+                },
+                ["message"] = $"Project Base Point is shifted (X={xMm:F1} mm, Y={yMm:F1} mm, Z={zMm:F1} mm, rotation={angleDeg:F2} deg); input IR uses origin='{origin}'.",
+                ["hint"] = hint
+            };
+        }
+
+        /// <summary>
+        /// ARC-146: Detects when IR level elevations differ from same-named Revit levels by a constant non-zero shift
+        /// (typical sign of an internal vs project_base origin mismatch). Returns <c>null</c> when shift is zero
+        /// or deltas are not constant.
+        /// </summary>
+        internal static Dictionary<string, object> DetectConstantLevelElevationShiftWarning(
+            IReadOnlyList<(string Name, double TargetInternalZMm)> irLevels,
+            IReadOnlyDictionary<string, double> revitLevelsInternalZMm,
+            string irOrigin,
+            double pbpZMm = 0.0)
+        {
+            if (irLevels == null || irLevels.Count == 0 || revitLevelsInternalZMm == null || revitLevelsInternalZMm.Count == 0)
+                return null;
+
+            var matched = new List<(string Name, double DeltaMm)>();
+            var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (name, targetZMm) in irLevels)
+            {
+                if (string.IsNullOrWhiteSpace(name) || !seenNames.Add(name))
+                    continue;
+                if (revitLevelsInternalZMm.TryGetValue(name, out double revitZMm))
+                {
+                    matched.Add((name, targetZMm - revitZMm));
+                }
+            }
+
+            if (matched.Count == 0)
+                return null;
+
+            double minD = matched.Min(m => m.DeltaMm);
+            double maxD = matched.Max(m => m.DeltaMm);
+            double avgD = matched.Average(m => m.DeltaMm);
+
+            if (Math.Abs(avgD) <= ConstantLevelShiftTolMm)
+                return null;
+
+            if (matched.Count == 1)
+            {
+                // For a single matching level, warn only if its shift matches a non-zero Project Base Point Z shift.
+                if (Math.Abs(pbpZMm) <= BasePointShiftTolMm ||
+                    Math.Abs(Math.Abs(avgD) - Math.Abs(pbpZMm)) > ConstantLevelShiftTolMm)
+                {
+                    return null;
+                }
+            }
+            else if ((maxD - minD) > ConstantLevelShiftTolMm)
+            {
+                return null;
+            }
+
+            string origin = string.IsNullOrWhiteSpace(irOrigin) ? "project_base" : irOrigin.Trim().ToLowerInvariant();
+            double shiftRounded = Math.Round(avgD, 1);
+            var levelNames = matched.Select(m => m.Name).ToList();
+
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["source"] = "coord_system",
+                ["severity"] = "warning",
+                ["code"] = "LEVEL_ELEVATION_CONSTANT_SHIFT",
+                ["origin"] = origin,
+                ["shift_mm"] = shiftRounded,
+                ["matched_levels"] = levelNames.Cast<object>().ToList(),
+                ["message"] = $"IR levels (origin='{origin}') differ from same-named Revit levels by a constant {shiftRounded:+0.0;-0.0;0.0} mm across {levelNames.Count} level(s) ({string.Join(", ", levelNames)}).",
+                ["hint"] = "Verify coord_system.origin (internal vs project_base) and Project Base Point Z before running apply."
+            };
+        }
+
+        internal static bool MatchesSyncKeyGlob(string value, string pattern)
+        {
+            if (string.IsNullOrEmpty(pattern))
+                return false;
+            value ??= string.Empty;
+            string v = value.ToLowerInvariant();
+            string p = pattern.Trim().ToLowerInvariant();
+            int vi = 0, pi = 0, starIdx = -1, matchIdx = 0;
+            while (vi < v.Length)
+            {
+                if (pi < p.Length && (p[pi] == '?' || p[pi] == v[vi]))
+                {
+                    vi++;
+                    pi++;
+                }
+                else if (pi < p.Length && p[pi] == '*')
+                {
+                    starIdx = pi;
+                    matchIdx = vi;
+                    pi++;
+                }
+                else if (starIdx != -1)
+                {
+                    pi = starIdx + 1;
+                    matchIdx++;
+                    vi = matchIdx;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+            while (pi < p.Length && p[pi] == '*')
+                pi++;
+            return pi == p.Length;
+        }
+
+        internal static bool MatchesAnySyncKeyGlob(string value, IList<string> patterns)
+        {
+            if (patterns == null || patterns.Count == 0)
+                return true;
+            foreach (var pat in patterns)
+            {
+                if (MatchesSyncKeyGlob(value, pat))
+                    return true;
+            }
+            return false;
+        }
+
+        private static void ValidateOnlyPatternsAgainstTracked(
+            IList<string> unmatchedIrOnlyPatterns,
+            Dictionary<string, TrackRecord> tracked,
+            string sourceId)
+        {
+            if (unmatchedIrOnlyPatterns == null || unmatchedIrOnlyPatterns.Count == 0)
+                return;
+            var stillUnmatched = new List<string>();
+            foreach (var pat in unmatchedIrOnlyPatterns)
+            {
+                bool matchedTracked = !string.IsNullOrEmpty(sourceId) && tracked.Any(kv =>
+                    string.Equals(kv.Value.SourceId, sourceId, StringComparison.Ordinal) &&
+                    !kv.Key.StartsWith(BimBuilder.FamilyTrackKeyPrefix, StringComparison.Ordinal) &&
+                    MatchesSyncKeyGlob(kv.Key, pat));
+                if (!matchedTracked)
+                    stillUnmatched.Add(pat);
+            }
+            if (stillUnmatched.Count > 0)
+            {
+                throw new BimmuxException(
+                    "ONLY_NO_MATCHES",
+                    $"--only pattern(s) matched no elements in the IR or tracked in Revit: {string.Join(", ", stillUnmatched)}.",
+                    hint: "Check sync_key spelling or wildcard mask (e.g. --only \"wall/*\").",
+                    retryable: false,
+                    context: new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["unmatched_patterns"] = stillUnmatched.Cast<object>().ToList()
+                    });
+            }
+        }
+
+        internal static bool IsPrunable(
+            string trackedKey,
+            string trackedSourceId,
+            string sourceId,
+            ICollection<string> seenKeys,
+            IList<string> onlyPatterns = null,
+            long trackedElementId = -1,
+            ICollection<long> protectedElementIds = null)
+        {
+            if (!string.Equals(trackedSourceId, sourceId, StringComparison.Ordinal))
+                return false;
+            if (seenKeys.Contains(trackedKey))
+                return false;
+            if (protectedElementIds != null && trackedElementId > 0 && protectedElementIds.Contains(trackedElementId))
+                return false;
+            if (trackedKey.StartsWith(BimBuilder.FamilyTrackKeyPrefix, StringComparison.Ordinal))
+                return false;
+            if (onlyPatterns != null && onlyPatterns.Count > 0 && !MatchesAnySyncKeyGlob(trackedKey, onlyPatterns))
+                return false;
+            return true;
         }
 
         /// <summary>
