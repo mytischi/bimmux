@@ -373,6 +373,7 @@ dependencies = [
 name = "bimmux-audit"
 version = "0.8.4"
 dependencies = [
+ "bimmux-geom",
  "bimmux-ir",
  "serde",
  "serde_json",

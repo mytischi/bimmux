@@ -9,7 +9,8 @@ use crate::primitives::{
     axis_box, box_prism_along_segment, extract_curve_loop_xy, extruded_polygon_prism_with_holes,
     non_neg_f64, oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, positive_f64,
     resolve_beam_dims_mm, resolve_column_dims_mm, resolve_constrained_height_mm,
-    resolve_element_mesh, resolve_slab_thickness_mm, resolve_wall_thickness_mm, wall_curve_mesh,
+    resolve_element_mesh, resolve_slab_thickness_with_source, resolve_wall_thickness_with_source,
+    wall_curve_mesh,
     RawMesh,
 };
 use crate::v03::{
@@ -671,10 +672,13 @@ pub(crate) fn build_element_meshes(
 
     match kind.as_str() {
         "wall" => {
-            let wall_thick = v03_ctx
-                .lookup_system_type("wall", &type_name)
-                .map(|(t, _)| t)
-                .unwrap_or_else(|| resolve_wall_thickness_mm(el, scale, None));
+            let wall_thick = resolve_wall_thickness_with_source(
+                el,
+                scale,
+                Some(&v03_ctx.system_types_mm),
+                None,
+            )
+            .mm;
             let sk_lower = sync_key.trim().to_lowercase();
             if let (Some(hw), Some(ops)) = (
                 v03_ctx.host_walls.get(&sk_lower),
@@ -767,10 +771,14 @@ pub(crate) fn build_element_meshes(
                 } else {
                     first_z.unwrap_or(0.0) + off
                 };
-                let thick = v03_ctx
-                    .lookup_system_type(&kind, &type_name)
-                    .map(|(t, _)| t)
-                    .unwrap_or_else(|| resolve_slab_thickness_mm(el, &kind, scale, None));
+                let thick = resolve_slab_thickness_with_source(
+                    el,
+                    &kind,
+                    scale,
+                    Some(&v03_ctx.system_types_mm),
+                    None,
+                )
+                .mm;
                 let (z0, z1) = if kind == "roof" {
                     (z_top, z_top + thick)
                 } else {

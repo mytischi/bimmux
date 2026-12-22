@@ -6,7 +6,8 @@ use bimmux_geom::primitives::{
     extract_curve_loop_xy, extruded_polygon_prism_with_holes, non_neg_f64,
     oriented_prism_along_segment_3d, parse_arc_mid, parse_curve_endpoints, parse_pt3, positive_f64,
     resolve_beam_dims_mm, resolve_column_dims_mm, resolve_constrained_height_mm,
-    resolve_element_mesh, resolve_slab_thickness_mm, resolve_wall_thickness_mm, wall_curve_mesh,
+    resolve_element_mesh, resolve_slab_thickness_with_source, resolve_wall_thickness_with_source,
+    wall_curve_mesh,
     DimensionHints, RawMesh,
 };
 use bimmux_ir::defaults::geometry_defaults;
@@ -254,7 +255,19 @@ pub fn bodies_from_ir_with_diagnostics(
 
         let geom: Option<RawMesh> = match kind.as_str() {
             "wall" => {
-                let wall_thick = resolve_wall_thickness_mm(el, scale, hints);
+                let wall_thick_res = resolve_wall_thickness_with_source(
+                    el,
+                    scale,
+                    Some(&v03_ctx.system_types_mm),
+                    hints,
+                );
+                if wall_thick_res.used_default {
+                    warnings.push(format!(
+                        "wall '{}' has no explicit thickness (element, system_types, catalog, or type_name); using default {:.0}mm",
+                        sync_key, wall_thick_res.mm
+                    ));
+                }
+                let wall_thick = wall_thick_res.mm;
                 thickness_mm = wall_thick;
                 if let Some(curve) = el.get("curve") {
                     if let Some((mut p0, mut p1)) = parse_curve_endpoints(curve, scale) {
@@ -349,7 +362,20 @@ pub fn bodies_from_ir_with_diagnostics(
                     } else {
                         first_z.unwrap_or(0.0) + off
                     };
-                    let thick = resolve_slab_thickness_mm(el, &kind, scale, hints);
+                    let thick_res = resolve_slab_thickness_with_source(
+                        el,
+                        &kind,
+                        scale,
+                        Some(&v03_ctx.system_types_mm),
+                        hints,
+                    );
+                    if thick_res.used_default {
+                        warnings.push(format!(
+                            "{} '{}' has no explicit thickness (element, system_types, catalog, or type_name); using default {:.0}mm",
+                            kind, sync_key, thick_res.mm
+                        ));
+                    }
+                    let thick = thick_res.mm;
                     let (z0, z1) = if kind == "roof" {
                         (z_top, z_top + thick)
                     } else {

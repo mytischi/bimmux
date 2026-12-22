@@ -1725,3 +1725,93 @@ fn arc104_arc_wall_clash_follows_curve_not_chord() {
     ];
     assert!(ks.contains(&"wall/arc") && ks.contains(&"pipe/arc_hit"), "got {:?}", ks);
 }
+
+#[test]
+fn arc114_thin_wall_20mm_thin_slab_12mm_system_types_and_default_warning() {
+    // Window frame spans Y = [-50, +50] (depth 100mm), X = [1000, 2000], Z = [900, 2100]
+    let win_def = json!({
+        "key": "fam/win",
+        "name": "Win",
+        "category": "OST_Windows",
+        "types": [{ "key": "Std", "name": "Std", "values": {} }],
+        "parametric": {
+            "forms": [{
+                "id": "frame",
+                "kind": "box_extrusion",
+                "x0": "-500", "x1": "500",
+                "y0": "-50", "y1": "50",
+                "z0": "0", "z1": "1200"
+            }]
+        }
+    });
+
+    // 1. Glass railing wall 20mm (explicit thickness_mm=20 AND via system_types=20) at 11mm clearance from window:
+    //    Window outer face at Y=+50; 11mm gap -> glass inner face at Y=+61, centerline at Y=+71 (Y=[61..81]).
+    //    Before fix: 20mm was rejected (< 30mm) -> defaulted to 200mm (Y=[-29..+171]) -> 79mm false critical clash!
+    let ir_clear = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "system_types": [
+            { "kind": "wall", "name": "GlassGuard", "thickness_mm": 20.0 },
+            { "kind": "ceiling", "name": "GypsumBoard", "layers": [{ "function": "finish", "material": "Gypsum", "thickness_mm": 12.0 }] }
+        ],
+        "family_definitions": [win_def],
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+            { "sync_key": "win/1", "kind": "family_instance", "family_ref": "fam/win", "type_ref": "Std", "level": "L1", "location": [1500.0, 0.0, 900.0] },
+            // Explicit thickness_mm: 20
+            { "sync_key": "wall/glass_explicit", "kind": "wall", "level": "L1", "thickness_mm": 20.0, "height": 1200.0, "curve": { "type": "line", "start": [500.0, 71.0, 900.0], "end": [2500.0, 71.0, 900.0] } },
+            // From system_types (no thickness_mm on element, no digits in type_name)
+            { "sync_key": "wall/glass_systype", "kind": "wall", "level": "L1", "type_name": "GlassGuard", "height": 1200.0, "curve": { "type": "line", "start": [500.0, -71.0, 900.0], "end": [2500.0, -71.0, 900.0] } },
+            // 12mm ceiling from system_types at Z=2800 (occupies [2788..2800]); pipe at Z=2750, diam 50 (top at 2775 -> 13mm clear!)
+            {
+                "sync_key": "ceil/12mm",
+                "kind": "ceiling",
+                "level": "L1",
+                "offset": 2800.0,
+                "type_name": "GypsumBoard",
+                "boundary": [
+                    { "type": "line", "start": [0, 2000, 2800], "end": [4000, 2000, 2800] },
+                    { "type": "line", "start": [4000, 2000, 2800], "end": [4000, 5000, 2800] },
+                    { "type": "line", "start": [4000, 5000, 2800], "end": [0, 5000, 2800] },
+                    { "type": "line", "start": [0, 5000, 2800], "end": [0, 2000, 2800] }
+                ]
+            },
+            { "sync_key": "pipe/below_ceil", "kind": "pipe", "level": "L1", "diameter_mm": 50.0, "curve": { "type": "line", "start": [500.0, 3500.0, 2750.0], "end": [3500.0, 3500.0, 2750.0] } }
+        ]
+    });
+    let res_clear = bodies_from_ir_with_diagnostics(&ir_clear, "test", None, None);
+    let rep_clear = run_clash_detection(&res_clear.bodies, &ClashMatrixConfig::default());
+    assert!(
+        rep_clear.clashes.is_empty(),
+        "20mm glass walls at 11mm clearance and 12mm ceiling at 13mm clearance must have 0 clashes: {:?}",
+        rep_clear.clashes
+    );
+    assert!(
+        res_clear.warnings.is_empty(),
+        "explicit / system_types thicknesses must not emit default-thickness warnings: {:?}",
+        res_clear.warnings
+    );
+
+    // 2. Same 20mm wall REALLY overlapping window by 10mm (centerline Y=+50 -> inner face Y=+40 vs window Y=+50) -> 1 clash!
+    //    AND wall with NO thickness anywhere -> emits default-thickness warning containing its sync_key!
+    let ir_hit = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "family_definitions": [win_def],
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+            { "sync_key": "win/1", "kind": "family_instance", "family_ref": "fam/win", "type_ref": "Std", "level": "L1", "location": [1500.0, 0.0, 900.0] },
+            { "sync_key": "wall/glass_hit", "kind": "wall", "level": "L1", "thickness_mm": 20.0, "height": 1200.0, "curve": { "type": "line", "start": [500.0, 50.0, 900.0], "end": [2500.0, 50.0, 900.0] } },
+            { "sync_key": "wall/no_thick_default", "kind": "wall", "level": "L1", "type_name": "UnknownWall", "height": 3000.0, "curve": { "type": "line", "start": [0.0, 10000.0, 0.0], "end": [3000.0, 10000.0, 0.0] } }
+        ]
+    });
+    let res_hit = bodies_from_ir_with_diagnostics(&ir_hit, "test", None, None);
+    let rep_hit = run_clash_detection(&res_hit.bodies, &ClashMatrixConfig::default());
+    assert_eq!(rep_hit.clashes.len(), 1, "20mm wall piercing window by 10mm must yield 1 clash: {:?}", rep_hit.clashes);
+    assert!(
+        res_hit.warnings.iter().any(|w| w.contains("wall/no_thick_default")),
+        "expected default-thickness warning mentioning wall/no_thick_default, got {:?}",
+        res_hit.warnings
+    );
+}

@@ -1091,169 +1091,6 @@ fn loop_to_polygon_2d(loop_val: &Value, scale: f64) -> (Option<Poly2D>, f64) {
     (Poly2D::from_pts(pts), max_gap)
 }
 
-fn build_system_type_thickness_map_m(doc: &Value) -> HashMap<(String, String), f64> {
-    let mut out = HashMap::new();
-    let Some(stypes) = doc.get("system_types").and_then(Value::as_array) else {
-        return out;
-    };
-    for st in stypes {
-        let kind = st
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_lowercase();
-        let name = st
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_lowercase();
-        if kind.is_empty() || name.is_empty() {
-            continue;
-        }
-        let layer_sum: f64 = st
-            .get("layers")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|l| l.get("thickness_mm").and_then(Value::as_f64))
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .sum()
-            })
-            .unwrap_or(0.0);
-        let thick_mm = st
-            .get("thickness_mm")
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite() && *v > 1.0)
-            .unwrap_or(layer_sum);
-        if thick_mm > 1.0 && thick_mm < 5000.0 {
-            out.insert((kind, name), thick_mm / 1000.0);
-        }
-    }
-    out
-}
-
-fn parse_thickness_mm_from_name(name: &str, min_mm: f64, max_mm: f64) -> Option<f64> {
-    let chars: Vec<char> = name.chars().collect();
-    let mut i = 0;
-    let mut explicit_mm: Option<f64> = None;
-    let mut bare_candidate: Option<f64> = None;
-    while i < chars.len() {
-        if chars[i].is_ascii_digit() {
-            let start = i;
-            let prev_alpha = start > 0 && chars[start - 1].is_alphabetic();
-            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
-                i += 1;
-            }
-            let num_str: String = chars[start..i].iter().collect();
-            if let Ok(v) = num_str.parse::<f64>() {
-                if v.is_finite() && (min_mm..=max_mm).contains(&v) {
-                    let mut j = i;
-                    while j < chars.len() && chars[j].is_whitespace() {
-                        j += 1;
-                    }
-                    let rest: String = chars[j..chars.len().min(j + 3)]
-                        .iter()
-                        .collect::<String>()
-                        .to_lowercase();
-                    if rest.starts_with("mm") || rest.starts_with("мм") {
-                        explicit_mm = Some(v);
-                    } else if !prev_alpha
-                        && (i >= chars.len() || !chars[i].is_alphabetic())
-                    {
-                        bare_candidate = Some(v);
-                    }
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-    explicit_mm.or(bare_candidate)
-}
-
-fn resolve_wall_thickness_m(
-    el: &Value,
-    scale: f64,
-    sys_thick: &HashMap<(String, String), f64>,
-    default_mm: f64,
-) -> f64 {
-    if let Some(v) = el
-        .get("thickness_mm")
-        .or_else(|| el.get("width_mm"))
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite() && (5.0..=3000.0).contains(v))
-    {
-        return v / 1000.0;
-    }
-    if let Some(v) = el
-        .get("thickness")
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite() && *v > 0.0)
-    {
-        let m = v * scale;
-        if (0.005..=3.0).contains(&m) {
-            return m;
-        }
-    }
-    let tname = el
-        .get("type_name")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    if !tname.is_empty() {
-        if let Some(&m) = sys_thick.get(&("wall".to_string(), tname.to_lowercase())) {
-            return m;
-        }
-        if let Some(mm) = parse_thickness_mm_from_name(tname, 5.0, 2000.0) {
-            return mm / 1000.0;
-        }
-    }
-    default_mm / 1000.0
-}
-
-fn resolve_slab_thickness_m(
-    el: &Value,
-    kind: &str,
-    scale: f64,
-    sys_thick: &HashMap<(String, String), f64>,
-    default_mm: f64,
-) -> f64 {
-    if let Some(v) = el
-        .get("thickness_mm")
-        .or_else(|| el.get("depth_mm"))
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite() && (5.0..=3000.0).contains(v))
-    {
-        return v / 1000.0;
-    }
-    if let Some(v) = el
-        .get("thickness")
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite() && *v > 0.0)
-    {
-        let m = v * scale;
-        if (0.005..=3.0).contains(&m) {
-            return m;
-        }
-    }
-    let tname = el
-        .get("type_name")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    if !tname.is_empty() {
-        if let Some(&m) = sys_thick.get(&(kind.to_lowercase(), tname.to_lowercase())) {
-            return m;
-        }
-        if let Some(mm) = parse_thickness_mm_from_name(tname, 5.0, 2000.0) {
-            return mm / 1000.0;
-        }
-    }
-    default_mm / 1000.0
-}
-
 struct WallRec {
     idx: usize,
     sync_key: String,
@@ -1358,7 +1195,8 @@ pub fn audit_scene(
         .cloned()
         .unwrap_or_default();
     let levels_z = levels_map_m(&elements, scale);
-    let sys_thick_m = build_system_type_thickness_map_m(doc);
+    let sys_thick_mm = bimmux_geom::extract_system_type_thicknesses_mm(doc);
+    let scale_mm = scale * 1000.0;
     let mut unique_lvl_zs: Vec<i64> = levels_z
         .values()
         .map(|z| (z * 1_000_000.0).round() as i64)
@@ -1557,8 +1395,13 @@ pub fn audit_scene(
                         );
                     }
 
-                    let wall_thick_m =
-                        resolve_wall_thickness_m(el, scale, &sys_thick_m, defs.wall_thickness_mm);
+                    let wall_thick_m = bimmux_geom::resolve_wall_thickness_with_source(
+                        el,
+                        scale_mm,
+                        Some(&sys_thick_mm),
+                        None,
+                    )
+                    .mm / 1000.0;
                     walls.push(WallRec {
                         idx,
                         sync_key: sk,
@@ -1653,13 +1496,14 @@ pub fn audit_scene(
                                 }
                             }
                         }
-                        let slab_def_mm = match kind.as_str() {
-                            "roof" => defs.roof_thickness_mm,
-                            "ceiling" => defs.ceiling_thickness_mm,
-                            _ => defs.floor_thickness_mm,
-                        };
-                        let slab_thick_m =
-                            resolve_slab_thickness_m(el, &kind, scale, &sys_thick_m, slab_def_mm);
+                        let slab_thick_m = bimmux_geom::resolve_slab_thickness_with_source(
+                            el,
+                            &kind,
+                            scale_mm,
+                            Some(&sys_thick_mm),
+                            None,
+                        )
+                        .mm / 1000.0;
                         let (bottom_z, top_z) = if kind == "roof" {
                             (z_lvl, z_lvl + slab_thick_m)
                         } else {
@@ -3265,5 +3109,55 @@ mod tests {
             .find(|d| d["code"] == "CLASH_3D" && d["sync_key"] == "wall/interior_pierce")
             .expect("interior wall piercing roof top by 300mm must still trigger CLASH_3D");
         assert!((clash7["metrics"]["protrusion_mm"].as_f64().unwrap() - 300.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn arc114_audit_uses_shared_thin_wall_and_slab_thickness_resolver() {
+        let mut doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "system_types": [
+                {
+                    "id": "wall_glass_20",
+                    "kind": "wall",
+                    "name": "Glass 20",
+                    "layers": [
+                        { "function": "structure", "thickness_mm": 20.0 }
+                    ]
+                }
+            ],
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                { "sync_key": "lvl/2", "kind": "level", "name": "L2", "elevation": 3000.0 },
+                {
+                    "sync_key": "wall/glass_a",
+                    "kind": "wall",
+                    "level": "L1",
+                    "top_level": "L2",
+                    "type_name": "Glass 20",
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [4000.0, 0.0, 0.0] }
+                },
+                {
+                    "sync_key": "wall/glass_b",
+                    "kind": "wall",
+                    "level": "L1",
+                    "top_level": "L2",
+                    "type_name": "Glass 20",
+                    "curve": { "type": "line", "start": [0.0, 25.0, 0.0], "end": [4000.0, 25.0, 0.0] }
+                }
+            ]
+        });
+        let rep = audit_scene(&mut doc, None, "standard").unwrap();
+        let dup_defects: Vec<&Value> = rep["defects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "DUPLICATE_OVERLAP")
+            .collect();
+        assert!(
+            dup_defects.is_empty(),
+            "two 20mm system_types walls spaced 25mm apart must not overlap in audit: {:?}",
+            dup_defects
+        );
     }
 }

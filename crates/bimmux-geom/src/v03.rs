@@ -8,7 +8,7 @@
 use crate::primitives::{
     arc_wall_subsegment_prism, axis_box, extruded_polygon_prism_with_holes, fit_arc_2d,
     parse_arc_mid, parse_curve_endpoints, parse_inline_mesh, parse_pt3,
-    resolve_constrained_height_mm, resolve_wall_thickness_mm, ArcParams2d, RawMesh,
+    resolve_constrained_height_mm, ArcParams2d, RawMesh,
 };
 use bimmux_ir::defaults::geometry_defaults;
 pub use bimmux_ir::expr::{eval_formula_val, eval_visible_cond};
@@ -115,6 +115,7 @@ pub struct IrV03Context<'a> {
     pub schema_version: String,
     pub materials: HashMap<String, ([u8; 3], f32)>,
     pub system_types: HashMap<(String, String), (f64, Option<String>)>,
+    pub system_types_mm: HashMap<(String, String), f64>,
     pub system_type_layers: HashMap<(String, String), Vec<Value>>,
     pub family_defs: HashMap<String, &'a Value>,
     pub family_defs_list: Vec<&'a Value>,
@@ -317,7 +318,7 @@ impl<'a> IrV03Context<'a> {
                 let thick = st
                     .get("thickness_mm")
                     .and_then(Value::as_f64)
-                    .filter(|&v| v > 1.0)
+                    .filter(|&v| v > 0.0)
                     .unwrap_or(layer_sum);
                 let ext_mat = layers
                     .and_then(|arr| arr.first())
@@ -327,11 +328,16 @@ impl<'a> IrV03Context<'a> {
                 if !layers_norm.is_empty() {
                     system_type_layers.insert((kind.clone(), name.clone()), layers_norm);
                 }
-                if thick > 1.0 {
+                if thick > 0.0 {
                     system_types.insert((kind, name), (thick, ext_mat));
                 }
             }
         }
+
+        let system_types_mm: HashMap<(String, String), f64> = system_types
+            .iter()
+            .map(|(k, (t, _))| (k.clone(), *t))
+            .collect();
 
         let mut family_defs: HashMap<String, &'a Value> = HashMap::new();
         let mut family_defs_list: Vec<&'a Value> = Vec::new();
@@ -392,16 +398,13 @@ impl<'a> IrV03Context<'a> {
             if len_mm < 5.0 {
                 continue;
             }
-            let tname = el
-                .get("type_name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_lowercase();
-            let thick = system_types
-                .get(&("wall".to_string(), tname))
-                .map(|(t, _)| *t)
-                .unwrap_or_else(|| resolve_wall_thickness_mm(el, scale, None));
+            let thick = crate::primitives::resolve_wall_thickness_with_source(
+                el,
+                scale,
+                Some(&system_types_mm),
+                None,
+            )
+            .mm;
             let h = resolve_constrained_height_mm(
                 el,
                 p0[2],
@@ -510,6 +513,7 @@ impl<'a> IrV03Context<'a> {
             schema_version,
             materials,
             system_types,
+            system_types_mm,
             system_type_layers,
             family_defs,
             family_defs_list,

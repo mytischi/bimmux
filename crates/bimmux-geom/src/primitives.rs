@@ -796,7 +796,59 @@ pub fn extruded_polygon_prism_with_holes(
 
 const WALL_THICK_BOUNDS: (f64, f64) = (30.0, 1500.0);
 const SLAB_THICK_BOUNDS: (f64, f64) = (40.0, 2000.0);
+const EXPLICIT_THICK_BOUNDS: (f64, f64) = (f64::MIN_POSITIVE, 5000.0);
 const SECTION_DIM_BOUNDS: (f64, f64) = (20.0, 2500.0);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedThickness {
+    pub mm: f64,
+    pub used_default: bool,
+}
+
+/// Extract `(kind_lowercase, type_name_lowercase) -> thickness_mm` from `doc.system_types[]`.
+/// Accepts any positive thickness (`> 0.0`), including thin glass/membrane/gypsum assemblies.
+pub fn extract_system_type_thicknesses_mm(doc: &Value) -> HashMap<(String, String), f64> {
+    let mut out = HashMap::new();
+    let Some(stypes) = doc.get("system_types").and_then(Value::as_array) else {
+        return out;
+    };
+    for st in stypes {
+        let kind = st
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let name = st
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if kind.is_empty() || name.is_empty() {
+            continue;
+        }
+        let layer_sum: f64 = st
+            .get("layers")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|l| l.get("thickness_mm").and_then(Value::as_f64))
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .sum()
+            })
+            .unwrap_or(0.0);
+        let thick_mm = st
+            .get("thickness_mm")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(layer_sum);
+        if thick_mm.is_finite() && thick_mm > 0.0 && thick_mm <= EXPLICIT_THICK_BOUNDS.1 {
+            out.insert((kind, name), thick_mm);
+        }
+    }
+    out
+}
 
 fn is_cross_sep(c: char) -> bool {
     matches!(c, 'x' | 'X' | '×' | 'х' | 'Х')
@@ -1108,7 +1160,7 @@ pub fn parse_catalog_dimensions(doc: &Value) -> DimensionHints {
             let thick = first_bounded_f64(
                 item,
                 &["thickness_mm", "width_mm", "thickness", "width"],
-                WALL_THICK_BOUNDS,
+                EXPLICIT_THICK_BOUNDS,
             )
             .or_else(|| parse_single_dim_from_name(name, WALL_THICK_BOUNDS.0, WALL_THICK_BOUNDS.1));
 
@@ -1149,7 +1201,7 @@ pub fn parse_catalog_dimensions(doc: &Value) -> DimensionHints {
                 let thick = first_bounded_f64(
                     item,
                     &["thickness_mm", "depth_mm", "height_mm", "thickness"],
-                    SLAB_THICK_BOUNDS,
+                    EXPLICIT_THICK_BOUNDS,
                 )
                 .or_else(|| {
                     parse_single_dim_from_name(name, SLAB_THICK_BOUNDS.0, SLAB_THICK_BOUNDS.1)
@@ -1286,34 +1338,76 @@ fn lookup_element_dim_mm(
     None
 }
 
-pub fn resolve_wall_thickness_mm(el: &Value, scale: f64, hints: Option<&DimensionHints>) -> f64 {
+/// Unified wall thickness resolver shared by clash, audit, and viewer.
+/// Priority: element -> `system_types[]` -> catalog (`hints`) -> parsed `type_name` -> default.
+/// Explicit element, `system_types[]`, and catalog thicknesses accept any positive value (`> 0`).
+pub fn resolve_wall_thickness_with_source(
+    el: &Value,
+    scale: f64,
+    system_types_mm: Option<&HashMap<(String, String), f64>>,
+    hints: Option<&DimensionHints>,
+) -> ResolvedThickness {
     if let Some(v) = lookup_element_dim_mm(
         el,
         &["thickness_mm", "width_mm"],
         &["thickness", "width"],
         &["thickness_mm", "width_mm", "thickness", "width", "толщина", "ширина"],
         scale,
-        WALL_THICK_BOUNDS,
+        EXPLICIT_THICK_BOUNDS,
     ) {
-        return v;
+        return ResolvedThickness {
+            mm: v,
+            used_default: false,
+        };
     }
     let fam = el.get("family_name").and_then(Value::as_str).unwrap_or("");
-    let typ = el.get("type_name").and_then(Value::as_str).unwrap_or("");
-    if let Some(v) = hints.and_then(|h| h.lookup_wall_thickness(fam, typ)) {
-        return v;
+    let typ = el.get("type_name").and_then(Value::as_str).unwrap_or("").trim();
+    if !typ.is_empty() {
+        if let Some(&v) = system_types_mm
+            .and_then(|st| st.get(&("wall".to_string(), typ.to_lowercase())))
+            .filter(|v| v.is_finite() && **v > 0.0)
+        {
+            return ResolvedThickness {
+                mm: v,
+                used_default: false,
+            };
+        }
+    }
+    if let Some(v) = hints
+        .and_then(|h| h.lookup_wall_thickness(fam, typ))
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        return ResolvedThickness {
+            mm: v,
+            used_default: false,
+        };
     }
     if let Some(v) = parse_single_dim_from_name(typ, WALL_THICK_BOUNDS.0, WALL_THICK_BOUNDS.1) {
-        return v;
+        return ResolvedThickness {
+            mm: v,
+            used_default: false,
+        };
     }
-    geometry_defaults().wall_thickness_mm
+    ResolvedThickness {
+        mm: geometry_defaults().wall_thickness_mm,
+        used_default: true,
+    }
 }
 
-pub fn resolve_slab_thickness_mm(
+pub fn resolve_wall_thickness_mm(el: &Value, scale: f64, hints: Option<&DimensionHints>) -> f64 {
+    resolve_wall_thickness_with_source(el, scale, None, hints).mm
+}
+
+/// Unified slab (`floor`, `roof`, `ceiling`, `toposolid`) thickness resolver shared by clash, audit, and viewer.
+/// Priority: element -> `system_types[]` -> catalog (`hints`) -> parsed `type_name` -> default.
+/// Explicit element, `system_types[]`, and catalog thicknesses accept any positive value (`> 0`).
+pub fn resolve_slab_thickness_with_source(
     el: &Value,
     kind: &str,
     scale: f64,
+    system_types_mm: Option<&HashMap<(String, String), f64>>,
     hints: Option<&DimensionHints>,
-) -> f64 {
+) -> ResolvedThickness {
     if let Some(v) = lookup_element_dim_mm(
         el,
         &["thickness_mm", "depth_mm"],
@@ -1326,25 +1420,61 @@ pub fn resolve_slab_thickness_mm(
             "толщина по умолчанию",
         ],
         scale,
-        SLAB_THICK_BOUNDS,
+        EXPLICIT_THICK_BOUNDS,
     ) {
-        return v;
+        return ResolvedThickness {
+            mm: v,
+            used_default: false,
+        };
     }
     let fam = el.get("family_name").and_then(Value::as_str).unwrap_or("");
-    let typ = el.get("type_name").and_then(Value::as_str).unwrap_or("");
-    if let Some(v) = hints.and_then(|h| h.lookup_slab_thickness(fam, typ)) {
-        return v;
+    let typ = el.get("type_name").and_then(Value::as_str).unwrap_or("").trim();
+    if !typ.is_empty() {
+        if let Some(&v) = system_types_mm
+            .and_then(|st| st.get(&(kind.to_lowercase(), typ.to_lowercase())))
+            .filter(|v| v.is_finite() && **v > 0.0)
+        {
+            return ResolvedThickness {
+                mm: v,
+                used_default: false,
+            };
+        }
+    }
+    if let Some(v) = hints
+        .and_then(|h| h.lookup_slab_thickness(fam, typ))
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        return ResolvedThickness {
+            mm: v,
+            used_default: false,
+        };
     }
     if let Some(v) = parse_single_dim_from_name(typ, SLAB_THICK_BOUNDS.0, SLAB_THICK_BOUNDS.1) {
-        return v;
+        return ResolvedThickness {
+            mm: v,
+            used_default: false,
+        };
     }
     let defs = geometry_defaults();
-    match kind {
+    let mm = match kind {
         "toposolid" => 600.0,
         "roof" => defs.roof_thickness_mm,
         "ceiling" => defs.ceiling_thickness_mm,
         _ => defs.floor_thickness_mm,
+    };
+    ResolvedThickness {
+        mm,
+        used_default: true,
     }
+}
+
+pub fn resolve_slab_thickness_mm(
+    el: &Value,
+    kind: &str,
+    scale: f64,
+    hints: Option<&DimensionHints>,
+) -> f64 {
+    resolve_slab_thickness_with_source(el, kind, scale, None, hints).mm
 }
 
 pub fn resolve_column_dims_mm(
