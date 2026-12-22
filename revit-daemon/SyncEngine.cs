@@ -358,6 +358,7 @@ namespace Bimmux.RevitDaemon
                     levelsByNamePlan[lvl.Name] = lvl;
             }
             var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+            var seenElementIds = new HashSet<long>();
 
             int createCount = 0, updateCount = 0, adoptCount = 0, noopCount = 0, deleteCount = 0;
             var trackedUniqueIdsPlan = new HashSet<string>(
@@ -430,7 +431,7 @@ namespace Bimmux.RevitDaemon
                     else
                     {
                         var datum = kind == "level" || kind == "grid"
-                            ? BimBuilder.PlanNamedDatum(doc, el, kind, syncKey, planCtx, levelsByNamePlan)
+                            ? BimBuilder.PlanNamedDatum(doc, el, kind, syncKey, planCtx, levelsByNamePlan, sourceId)
                             : null;
                         action = datum?.Action ?? "create";
                         existingId = datum?.ElementId;
@@ -505,6 +506,9 @@ namespace Bimmux.RevitDaemon
                     }
                 }
 
+                if (existingId.HasValue && existingId.Value > 0)
+                    seenElementIds.Add(existingId.Value);
+
                 var change = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["sync_key"] = syncKey,
@@ -522,7 +526,7 @@ namespace Bimmux.RevitDaemon
             {
                 foreach (var kv in tracked)
                 {
-                    if (IsPrunable(kv.Key, kv.Value.SourceId, sourceId, seenKeys, onlyPatterns))
+                    if (IsPrunable(kv.Key, kv.Value.SourceId, sourceId, seenKeys, onlyPatterns, kv.Value.ElementId, seenElementIds))
                     {
                         deleteCount++;
                         changes.Add(new Dictionary<string, object>(StringComparer.Ordinal)
@@ -594,6 +598,7 @@ namespace Bimmux.RevitDaemon
 
             var results = new List<object>();
             var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+            var seenElementIds = new HashSet<long>(batch.ProtectedElementIds);
             var mepCurveIds = new List<ElementId>();
             var mepEquipIds = new List<ElementId>();
             int mepFittingsCreated = 0;
@@ -617,7 +622,7 @@ namespace Bimmux.RevitDaemon
                 warnings,
                 resolveSyncKeyByElementId: id => elementIdToSyncKey.TryGetValue(id, out var sk) ? sk : null))
             {
-                var buildCtx = new BimBuildContext(doc, ctx, fallbackTypes, baseDir, tracked, warnings, txContext, ir);
+                var buildCtx = new BimBuildContext(doc, ctx, fallbackTypes, baseDir, tracked, warnings, txContext, ir, sourceId);
 
                 // Pre-Pass 0: Compile any missing Tier-2 / Tier-3 .rfa families OUTSIDE any Transaction / TransactionGroup on doc.
                 // Revit's Application.NewFamilyDocument triggers internal PostLoadDocument.cpp upgrade transactions that collide
@@ -666,6 +671,8 @@ namespace Bimmux.RevitDaemon
                         seenKeys.Add(doneKey);
                         if (tracked.TryGetValue(doneKey, out var done) && IsElementAlive(doc, done.Element))
                         {
+                            seenElementIds.Add(done.ElementId);
+                            batch.ProtectElementId(done.ElementId);
                             if (done.Element is MEPCurve)
                                 mepCurveIds.Add(done.Element.Id);
                             else if (done.Element is FamilyInstance doneFi && doneFi.MEPModel?.ConnectorManager != null)
@@ -741,6 +748,8 @@ namespace Bimmux.RevitDaemon
                     // Case A — True No-Op
                     if (plannedAction == "noop")
                     {
+                        seenElementIds.Add(existing.ElementId);
+                        batch.ProtectElementId(existing.ElementId);
                         if (existing.Element is MEPCurve)
                             mepCurveIds.Add(existing.Element.Id);
                         else if (existing.Element is FamilyInstance noopFi && noopFi.MEPModel?.ConnectorManager != null)
@@ -765,6 +774,8 @@ namespace Bimmux.RevitDaemon
                             BimBuilder.ApplyParametersAndAnnotations(buildCtx, existing.Element, el, applyAnnotations, applyColors);
                             ElementTracker.Write(existing.Element, syncKey, sourceId, hashes.Encoded);
                             existing.ContentHash = hashes.Encoded;
+                            seenElementIds.Add(existing.ElementId);
+                            batch.ProtectElementId(existing.ElementId);
                             if (existing.Element is MEPCurve)
                                 mepCurveIds.Add(existing.Element.Id);
                             updated++;
@@ -784,7 +795,17 @@ namespace Bimmux.RevitDaemon
                         // Case C — Create or Full Upsert (including SketchEditScope in-place updates & UniqueId adoption)
                         var itemRes = BimBuilder.Upsert(buildCtx, el, existing, applyAnnotations, applyColors);
                         if (itemRes?.Element != null)
-                            elementIdToSyncKey[itemRes.Element.Id.Value] = syncKey;
+                        {
+                            long eid = itemRes.Element.Id.Value;
+                            elementIdToSyncKey[eid] = syncKey;
+                            seenElementIds.Add(eid);
+                            batch.ProtectElementId(eid);
+                        }
+                        if (existing != null && existing.ElementId > 0)
+                        {
+                            seenElementIds.Add(existing.ElementId);
+                            batch.ProtectElementId(existing.ElementId);
+                        }
                         ElementTracker.Write(itemRes.Element, syncKey, sourceId, hashes.Encoded);
 
                         if (IsMepKind(kind))
@@ -855,7 +876,7 @@ namespace Bimmux.RevitDaemon
                     var toDelete = new List<TrackRecord>();
                     foreach (var kv in tracked)
                     {
-                        if (IsPrunable(kv.Key, kv.Value.SourceId, sourceId, seenKeys, onlyPatterns))
+                        if (IsPrunable(kv.Key, kv.Value.SourceId, sourceId, seenKeys, onlyPatterns, kv.Value.ElementId, seenElementIds))
                             toDelete.Add(kv.Value);
                     }
 
@@ -2848,11 +2869,15 @@ namespace Bimmux.RevitDaemon
             string trackedSourceId,
             string sourceId,
             ICollection<string> seenKeys,
-            IList<string> onlyPatterns = null)
+            IList<string> onlyPatterns = null,
+            long trackedElementId = -1,
+            ICollection<long> protectedElementIds = null)
         {
             if (!string.Equals(trackedSourceId, sourceId, StringComparison.Ordinal))
                 return false;
             if (seenKeys.Contains(trackedKey))
+                return false;
+            if (protectedElementIds != null && trackedElementId > 0 && protectedElementIds.Contains(trackedElementId))
                 return false;
             if (trackedKey.StartsWith(BimBuilder.FamilyTrackKeyPrefix, StringComparison.Ordinal))
                 return false;

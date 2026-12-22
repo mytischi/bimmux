@@ -1433,6 +1433,78 @@ namespace Bimmux.RevitDaemon.Tests
         }
 
         [Fact]
+        public void Arc138_LevelRekeyAdoption_AllowsSameSourceSameElevation_BlocksOtherSourceOrDifferentElevation()
+        {
+            // Same source + same elevation (within 1 mm) -> adopt & re-key
+            Assert.Equal("adopt", BimBuilder.ClassifyNamedLevelAdoption(
+                hasNamedLevel: true,
+                namedLevelTracked: true,
+                trackedSourceId: "bimcraft:building",
+                currentSourceId: "bimcraft:building",
+                elevationDiffMm: 0.4));
+
+            // Untracked level -> still adopt regardless of elevation
+            Assert.Equal("adopt", BimBuilder.ClassifyNamedLevelAdoption(
+                hasNamedLevel: true,
+                namedLevelTracked: false,
+                trackedSourceId: null,
+                currentSourceId: "bimcraft:building",
+                elevationDiffMm: 500.0));
+
+            // Different source.id -> LEVEL_NAME_CONFLICT stays
+            Assert.Equal("conflict", BimBuilder.ClassifyNamedLevelAdoption(
+                hasNamedLevel: true,
+                namedLevelTracked: true,
+                trackedSourceId: "other_source",
+                currentSourceId: "bimcraft:building",
+                elevationDiffMm: 0.0));
+
+            // Same source.id but different elevation (> 1 mm) -> LEVEL_NAME_CONFLICT stays
+            Assert.Equal("conflict", BimBuilder.ClassifyNamedLevelAdoption(
+                hasNamedLevel: true,
+                namedLevelTracked: true,
+                trackedSourceId: "bimcraft:building",
+                currentSourceId: "bimcraft:building",
+                elevationDiffMm: 150.0));
+
+            // Missing level -> create
+            Assert.Equal("create", BimBuilder.ClassifyNamedLevelAdoption(
+                hasNamedLevel: false,
+                namedLevelTracked: false,
+                trackedSourceId: null,
+                currentSourceId: "bimcraft:building",
+                elevationDiffMm: 0.0));
+        }
+
+        [Fact]
+        public void Arc138_PruneNeverDeletesAdoptedOrRekeyedElements_IncludingAcrossBatchedResume()
+        {
+            // Old key "bimcraft/grid/old-guid" (ElementId 501) was adopted under "bimcraft/grid/a" in the same run.
+            // Old key "bimcraft/level/old-guid" (ElementId 311) was re-keyed under "bimcraft/level/l1".
+            // Genuine orphan "bimcraft/wall/deleted" (ElementId 777) was NOT adopted or updated.
+            var seenKeys = new HashSet<string> { "bimcraft/grid/a", "bimcraft/level/l1" };
+            var protectedIds = new HashSet<long> { 501L, 311L };
+
+            Assert.False(SyncEngine.IsPrunable("bimcraft/grid/old-guid", "src", "src", seenKeys, null, 501L, protectedIds));
+            Assert.False(SyncEngine.IsPrunable("bimcraft/level/old-guid", "src", "src", seenKeys, null, 311L, protectedIds));
+            Assert.True(SyncEngine.IsPrunable("bimcraft/wall/deleted", "src", "src", seenKeys, null, 777L, protectedIds));
+
+            // Verify ApplyBatch persists protected_element_ids across resume tokens
+            var batch1 = new ApplyBatch(1000, null);
+            batch1.ProtectElementId(501L);
+            batch1.ProtectElementId(311L);
+            batch1.AdvanceTo(2);
+            batch1.StopAt("elements");
+            var part1Res = batch1.ToResult(5);
+            var resumeToken = (Dictionary<string, object>)part1Res["resume"];
+
+            var batch2 = new ApplyBatch(1000, resumeToken);
+            Assert.Contains(501L, batch2.ProtectedElementIds);
+            Assert.Contains(311L, batch2.ProtectedElementIds);
+            Assert.False(SyncEngine.IsPrunable("bimcraft/grid/old-guid", "src", "src", seenKeys, null, 501L, batch2.ProtectedElementIds));
+        }
+
+        [Fact]
         public void CurtainLines_AreInnerPositions_AndMustFillTheWall()
         {
             Assert.Equal(new List<double> { 800, 1800 }, BimBuilder.CurtainLinePositionsMm(new List<double> { 800, 1000, 1200 }, 3000, "columns", "w"));

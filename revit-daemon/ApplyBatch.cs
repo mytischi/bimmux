@@ -18,6 +18,7 @@ namespace Bimmux.RevitDaemon
         public int NextIndex { get; private set; }
         public bool MepMutated { get; set; }
         public HashSet<string> FailedFamilies { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        public HashSet<long> ProtectedElementIds { get; } = new HashSet<long>();
 
         /// <summary>Part of the work this call stopped at: "families", "definitions", "elements" or null when finished.</summary>
         public string StoppedAt { get; private set; }
@@ -35,6 +36,24 @@ namespace Bimmux.RevitDaemon
                 foreach (var k in ff.Select(Convert.ToString).Where(k => !string.IsNullOrEmpty(k)))
                     FailedFamilies.Add(k);
             }
+            if (resume != null && resume.TryGetValue("protected_element_ids", out var peObj) && peObj is IList<object> pe)
+            {
+                foreach (var item in pe)
+                {
+                    try
+                    {
+                        long id = Convert.ToInt64(item);
+                        if (id > 0) ProtectedElementIds.Add(id);
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        public void ProtectElementId(long elementId)
+        {
+            if (elementId > 0)
+                ProtectedElementIds.Add(elementId);
         }
 
         public static ApplyBatch FromParams(Dictionary<string, object> paramObj) =>
@@ -67,7 +86,8 @@ namespace Bimmux.RevitDaemon
                 {
                     ["next_index"] = NextIndex,
                     ["mep_mutated"] = MepMutated,
-                    ["failed_families"] = FailedFamilies.OrderBy(k => k, StringComparer.Ordinal).Cast<object>().ToList()
+                    ["failed_families"] = FailedFamilies.OrderBy(k => k, StringComparer.Ordinal).Cast<object>().ToList(),
+                    ["protected_element_ids"] = ProtectedElementIds.OrderBy(id => id).Cast<object>().ToList()
                 };
             }
             return map;
