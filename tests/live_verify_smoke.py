@@ -166,10 +166,12 @@ def build_base_ir(level_key: str = "verify/level/l1", grid_key: str = "verify/gr
                 "sync_key": "verify/opening/o1",
                 "kind": "opening",
                 "host_sync_key": "verify/wall/w1",
-                "location": [3000.0, 0.0, 0.0],
-                "width": 1000.0,
-                "height": 2100.0,
-                "sill_height": 0.0,
+                "boundary": [
+                    {"type": "line", "start": [2500.0, 0.0, 0.0], "end": [3500.0, 0.0, 0.0]},
+                    {"type": "line", "start": [3500.0, 0.0, 0.0], "end": [3500.0, 0.0, 2100.0]},
+                    {"type": "line", "start": [3500.0, 0.0, 2100.0], "end": [2500.0, 0.0, 2100.0]},
+                    {"type": "line", "start": [2500.0, 0.0, 2100.0], "end": [2500.0, 0.0, 0.0]},
+                ],
             },
             {
                 "sync_key": "verify/slab/1",
@@ -206,7 +208,7 @@ def main() -> int:
     bimmux = args.bimmux
     target = args.target
 
-    with tempfile.TemporaryDirectory(prefix="bimmux_live_verify_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="bimmux_live_verify_", ignore_cleanup_errors=True) as tmp:
         work = Path(tmp)
         scratch_rvt = work / "bimmux_live_verify_scratch.rvt"
         doc_stem = scratch_rvt.stem
