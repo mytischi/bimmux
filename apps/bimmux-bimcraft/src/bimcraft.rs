@@ -4394,7 +4394,8 @@ fn compute_room_boundary_polygon(
         verts.len() - 1
     };
 
-    let mut edge_set: HashSet<(usize, usize)> = HashSet::new();
+    // BTreeSet: face walk order (and the first boundary vertex) must not vary between runs (ARC-124).
+    let mut edge_set: BTreeSet<(usize, usize)> = BTreeSet::new();
     for i in 0..n {
         let (a1, a2) = lines[i];
         let mut ts = split_params[i].clone();
@@ -5727,6 +5728,23 @@ fn run_bimcraft_write(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn room_boundary_order_is_stable_across_calls() {
+        // ARC-124: HashSet iteration order used to shift the first vertex and change content_hash.
+        let segs = [
+            ([0.0, 0.0], [6000.0, 0.0], 200.0),
+            ([6000.0, 0.0], [6000.0, 4000.0], 200.0),
+            ([6000.0, 4000.0], [0.0, 4000.0], 200.0),
+            ([0.0, 4000.0], [0.0, 0.0], 200.0),
+            ([3000.0, 0.0], [3000.0, 4000.0], 100.0),
+        ];
+        let first = compute_room_boundary_polygon([1000.0, 1000.0], &segs, true).expect("enclosed room");
+        for _ in 0..32 {
+            let next = compute_room_boundary_polygon([1000.0, 1000.0], &segs, true).expect("enclosed room");
+            assert_eq!(first.0, next.0);
+        }
+    }
 
     #[test]
     fn converts_minimal_bimcraft_project_to_ir_v03() {
