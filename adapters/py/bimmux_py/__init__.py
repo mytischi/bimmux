@@ -1,6 +1,7 @@
 """bimmux-py: Thin Python / CadQuery / build123d parametric SDK for Scene/BIM IR v0.1 / v0.2."""
 
 from .scene import (
+    BIMMUX_VERSION,
     GuardrailError,
     GuardrailFinding,
     GuardrailReport,
@@ -35,4 +36,4 @@ __all__ = [
     "rect_loop",
     "sanitize_sync_key",
 ]
-__version__ = "0.8.5"
+__version__ = BIMMUX_VERSION

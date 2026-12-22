@@ -46,6 +46,10 @@
           "description": "Logical producer/pipeline scope (e.g. 'tower-concept', 'rhino:facade.3dm'). Pruning is scoped per source.id."
         },
         "tool": { "type": "string" },
+        "version": {
+          "type": "string",
+          "description": "Version of the converter or adapter that produced this IR (e.g. '0.8.5')."
+        },
         "file": { "type": "string" },
         "generated_at": { "type": "string", "format": "date-time" },
         "params_hash": { "type": "string" }

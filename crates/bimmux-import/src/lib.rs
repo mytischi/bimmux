@@ -285,6 +285,7 @@ pub fn build_ir_from_file(opts: &ImportFileOptions) -> Result<ImportFileResult, 
         "source": {
             "id": source_id,
             "tool": format!("bimmux-import ({})", ext),
+            "version": env!("CARGO_PKG_VERSION"),
             "file": clean_path.to_string_lossy(),
         },
         "elements": elements,
@@ -298,4 +299,21 @@ pub fn build_ir_from_file(opts: &ImportFileOptions) -> Result<ImportFileResult, 
         basepoint,
         file_sha256,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_ir_from_file, ImportFileOptions};
+
+    #[test]
+    fn import_file_emits_source_version() {
+        let tmp = std::env::temp_dir().join(format!("bimmux_import_ver_{}.obj", std::process::id()));
+        let blobs = std::env::temp_dir().join(format!("bimmux_import_ver_blobs_{}", std::process::id()));
+        let obj = "o Box\nv 0 0 0\nv 1000 0 0\nv 1000 1000 0\nv 0 1000 0\nf 1 2 3\nf 1 3 4\n";
+        std::fs::write(&tmp, obj).unwrap();
+        let res = build_ir_from_file(&ImportFileOptions::for_cockpit(tmp.clone(), blobs)).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(res.ir_doc["source"]["tool"], "bimmux-import (obj)");
+        assert_eq!(res.ir_doc["source"]["version"], env!("CARGO_PKG_VERSION"));
+    }
 }

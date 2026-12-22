@@ -65,6 +65,10 @@
         "tool": {
           "type": "string"
         },
+        "version": {
+          "type": "string",
+          "description": "Version of the converter or adapter that produced this IR (e.g. '0.8.5')."
+        },
         "file": {
           "type": "string"
         },

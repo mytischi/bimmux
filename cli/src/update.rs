@@ -96,16 +96,20 @@ impl SemVer {
         let core = parts_pre.next()?;
         let pre = parts_pre.next().filter(|s| !s.is_empty()).map(|s| s.to_string());
         let nums: Vec<&str> = core.split('.').collect();
-        if nums.len() < 2 || nums.len() > 3 {
+        if nums.len() < 2 || nums.len() > 4 {
             return None;
         }
         let major = nums[0].parse::<u64>().ok()?;
         let minor = nums[1].parse::<u64>().ok()?;
-        let patch = if nums.len() == 3 {
+        let patch = if nums.len() >= 3 {
             nums[2].parse::<u64>().ok()?
         } else {
             0
         };
+        if nums.len() == 4 {
+            // Accept 4-part .NET assembly versions (e.g. 0.8.5.0) if numeric
+            nums[3].parse::<u64>().ok()?;
+        }
         Some(Self { major, minor, patch, pre })
     }
 }
@@ -160,6 +164,352 @@ pub struct UpdateCheckStatus {
 pub struct PendingRevitReport {
     pub applied: Vec<String>,
     pub still_pending: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IrVersionWarning {
+    pub code: String,
+    pub tool: String,
+    pub ir_version: String,
+    pub cli_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daemon_version: Option<String>,
+    pub message: String,
+    pub hint: String,
+}
+
+/// Returns true when `source.tool` belongs to a bimmux converter that shares bimmux release versioning.
+/// Third-party tools with their own versioning scheme return false so they never trigger false warnings.
+pub fn uses_bimmux_versioning(tool: &str) -> bool {
+    let t = tool.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return false;
+    }
+    t == "bimmux"
+        || t.starts_with("bimmux-")
+        || t.starts_with("bimmux ")
+        || t == "bimcraft"
+        || t == "sketchup"
+}
+
+/// Warn when an IR document produced by a bimmux converter is older than the running CLI or Revit add-in.
+/// Returns `None` if `source.version` is missing, unparseable, up-to-date/newer, or from a tool with its own versioning.
+pub fn check_ir_source_version(
+    ir_doc: &Value,
+    cli_version: &str,
+    daemon_version: Option<&str>,
+) -> Option<IrVersionWarning> {
+    let source = ir_doc.get("source")?.as_object()?;
+    let raw_ir_ver = source.get("version").and_then(Value::as_str)?.trim();
+    if raw_ir_ver.is_empty() {
+        return None;
+    }
+    let tool = source
+        .get("tool")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !uses_bimmux_versioning(tool) {
+        return None;
+    }
+    let ir_ver = SemVer::parse(raw_ir_ver)?;
+    let cli_ver = SemVer::parse(cli_version);
+    let daemon_ver = daemon_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(SemVer::parse);
+
+    let older_than_cli = cli_ver.as_ref().is_some_and(|cv| ir_ver < *cv);
+    let older_than_daemon = daemon_ver.as_ref().is_some_and(|dv| ir_ver < *dv);
+    if !older_than_cli && !older_than_daemon {
+        return None;
+    }
+
+    let daemon_clean = daemon_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let message = match (older_than_cli, older_than_daemon, daemon_clean.as_deref()) {
+        (true, true, Some(dv)) => format!(
+            "IR was produced by {} v{}, which is older than bimmux CLI v{} and Revit add-in v{}.",
+            tool, raw_ir_ver, cli_version, dv
+        ),
+        (true, _, _) => format!(
+            "IR was produced by {} v{}, which is older than bimmux CLI v{}.",
+            tool, raw_ir_ver, cli_version
+        ),
+        (false, true, Some(dv)) => format!(
+            "IR was produced by {} v{}, which is older than Revit add-in v{}.",
+            tool, raw_ir_ver, dv
+        ),
+        _ => return None,
+    };
+
+    Some(IrVersionWarning {
+        code: "STALE_CONVERTER_VERSION".to_string(),
+        tool: tool.to_string(),
+        ir_version: raw_ir_ver.to_string(),
+        cli_version: cli_version.to_string(),
+        daemon_version: daemon_clean,
+        message,
+        hint: "Re-generate the IR with the current converter or run 'bimmux doctor' to check for older binaries in PATH.".to_string(),
+    })
+}
+
+pub fn attach_ir_version_warning(resp: &mut Value, warn: &IrVersionWarning) {
+    let entry = json!({
+        "severity": "warn",
+        "code": warn.code,
+        "source": "version_check",
+        "sync_key": "",
+        "tool": warn.tool,
+        "ir_version": warn.ir_version,
+        "cli_version": warn.cli_version,
+        "daemon_version": warn.daemon_version,
+        "message": warn.message,
+        "hint": warn.hint
+    });
+    if let Some(obj) = resp.as_object_mut() {
+        let arr = obj
+            .entry("warnings".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if !arr.is_array() {
+            *arr = Value::Array(Vec::new());
+        }
+        if let Some(list) = arr.as_array_mut() {
+            list.push(entry);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscoveredBinary {
+    pub name: String,
+    pub path: String,
+    pub locations: Vec<String>,
+    pub active_on_path: bool,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BinaryVersionReport {
+    pub binaries: Vec<DiscoveredBinary>,
+    pub warnings: Vec<String>,
+}
+
+pub fn parse_cli_version_output(stdout: &str) -> Option<String> {
+    let first_line = stdout.lines().find(|l| !l.trim().is_empty())?;
+    for token in first_line.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')'));
+        if SemVer::parse(cleaned).is_some() {
+            return Some(cleaned.trim_start_matches(['v', 'V']).to_string());
+        }
+    }
+    None
+}
+
+fn canonical_path_key(path: &Path) -> String {
+    let p = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = p.to_string_lossy().to_string();
+    let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn probe_binary_version(exe: &Path, current_exe_key: Option<&str>) -> Option<String> {
+    if let Some(cur_key) = current_exe_key {
+        if canonical_path_key(exe) == cur_key {
+            return Some(CURRENT_VERSION.to_string());
+        }
+    }
+    let out = Command::new(exe).arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_cli_version_output(&String::from_utf8_lossy(&out.stdout))
+        .or_else(|| parse_cli_version_output(&String::from_utf8_lossy(&out.stderr)))
+}
+
+pub fn analyze_binary_versions(
+    binaries: &[DiscoveredBinary],
+    running_cli_version: &str,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut active_versions: std::collections::BTreeMap<String, (String, String)> =
+        std::collections::BTreeMap::new();
+
+    for tool_name in ["bimmux", "bimmux-bimcraft"] {
+        let matches: Vec<&DiscoveredBinary> = binaries
+            .iter()
+            .filter(|b| b.name == tool_name)
+            .collect();
+        let mut distinct: Vec<(&str, &str)> = Vec::new();
+        for b in &matches {
+            if let Some(ref v) = b.version {
+                if !distinct.iter().any(|(existing_v, _)| existing_v == v) {
+                    distinct.push((v.as_str(), b.path.as_str()));
+                }
+                if b.active_on_path && !active_versions.contains_key(tool_name) {
+                    active_versions.insert(tool_name.to_string(), (v.clone(), b.path.clone()));
+                }
+            }
+        }
+        if !active_versions.contains_key(tool_name) {
+            if let Some(first) = matches.iter().find(|b| b.version.is_some()) {
+                if let Some(ref v) = first.version {
+                    active_versions.insert(tool_name.to_string(), (v.clone(), first.path.clone()));
+                }
+            }
+        }
+        if distinct.len() > 1 {
+            let details: Vec<String> = matches
+                .iter()
+                .map(|b| {
+                    format!(
+                        "{} (v{}, {})",
+                        b.path,
+                        b.version.as_deref().unwrap_or("unknown"),
+                        b.locations.join("+")
+                    )
+                })
+                .collect();
+            warnings.push(format!(
+                "Multiple versions of '{}' found across PATH and app folder: {}",
+                tool_name,
+                details.join("; ")
+            ));
+        }
+    }
+
+    // Warn when bimmux and bimmux-bimcraft disagree on version
+    let ref_bimmux = active_versions
+        .get("bimmux")
+        .map(|(v, p)| (v.as_str(), p.as_str()))
+        .unwrap_or((running_cli_version, "current bimmux"));
+    if let Some((bc_ver, bc_path)) = active_versions.get("bimmux-bimcraft") {
+        if SemVer::parse(bc_ver) != SemVer::parse(ref_bimmux.0) {
+            warnings.push(format!(
+                "Version mismatch between bimmux (v{}, {}) and bimmux-bimcraft (v{}, {}).",
+                ref_bimmux.0, ref_bimmux.1, bc_ver, bc_path
+            ));
+        }
+    }
+
+    // Also warn if the running bimmux differs from the active bimmux on PATH
+    if let Some((path_ver, path_exe)) = active_versions.get("bimmux") {
+        if SemVer::parse(path_ver) != SemVer::parse(running_cli_version) {
+            warnings.push(format!(
+                "Running bimmux v{}, but PATH resolves 'bimmux' to v{} ({}).",
+                running_cli_version, path_ver, path_exe
+            ));
+        }
+    }
+
+    warnings
+}
+
+pub fn inspect_installed_binaries_in(
+    path_dirs: &[PathBuf],
+    app_bin_dirs: &[PathBuf],
+    current_exe: Option<&Path>,
+) -> BinaryVersionReport {
+    let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
+    let current_exe_key = current_exe.map(canonical_path_key);
+    let mut binaries: Vec<DiscoveredBinary> = Vec::new();
+
+    for tool_name in ["bimmux", "bimmux-bimcraft"] {
+        let file_name = format!("{}{}", tool_name, exe_suffix);
+        let mut seen_idx: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut first_on_path_seen = false;
+
+        let mut record = |cand: PathBuf, loc: &str, from_path: bool| {
+            if !cand.is_file() {
+                return;
+            }
+            let key = canonical_path_key(&cand);
+            if let Some(&idx) = seen_idx.get(&key) {
+                let entry = &mut binaries[idx];
+                if !entry.locations.iter().any(|l| l == loc) {
+                    entry.locations.push(loc.to_string());
+                }
+                if from_path && !first_on_path_seen {
+                    entry.active_on_path = true;
+                    first_on_path_seen = true;
+                }
+            } else {
+                let is_active = if from_path && !first_on_path_seen {
+                    first_on_path_seen = true;
+                    true
+                } else {
+                    false
+                };
+                let ver = probe_binary_version(&cand, current_exe_key.as_deref());
+                let idx = binaries.len();
+                binaries.push(DiscoveredBinary {
+                    name: tool_name.to_string(),
+                    path: cand.to_string_lossy().to_string(),
+                    locations: vec![loc.to_string()],
+                    active_on_path: is_active,
+                    version: ver,
+                });
+                seen_idx.insert(key, idx);
+            }
+        };
+
+        for dir in path_dirs {
+            record(dir.join(&file_name), "PATH", true);
+        }
+        for dir in app_bin_dirs {
+            record(dir.join(&file_name), "app", false);
+        }
+        if let Some(cur_dir) = current_exe.and_then(|p| p.parent()) {
+            record(cur_dir.join(&file_name), "current", false);
+        }
+    }
+
+    let warnings = analyze_binary_versions(&binaries, CURRENT_VERSION);
+    BinaryVersionReport { binaries, warnings }
+}
+
+pub fn inspect_installed_binaries() -> BinaryVersionReport {
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    let mut app_bin_dirs: Vec<PathBuf> = Vec::new();
+    let resolved_bin = resolve_install_dir(None).join("bin");
+    app_bin_dirs.push(resolved_bin.clone());
+    let default_bin = bimmux_data_dir().join("bin");
+    if canonical_path_key(&default_bin) != canonical_path_key(&resolved_bin) {
+        app_bin_dirs.push(default_bin);
+    }
+    let current_exe = std::env::current_exe().ok();
+    inspect_installed_binaries_in(&path_dirs, &app_bin_dirs, current_exe.as_deref())
+}
+
+pub fn print_binaries_human(report: &BinaryVersionReport) {
+    if !report.binaries.is_empty() {
+        println!("  Binaries     :");
+        for b in &report.binaries {
+            let ver = b.version.as_deref().unwrap_or("unknown");
+            let active = if b.active_on_path { ", active on PATH" } else { "" };
+            println!(
+                "    {:<15} : v{} ({}{}) {}",
+                b.name,
+                ver,
+                b.locations.join("+"),
+                active,
+                b.path
+            );
+        }
+    }
+    for w in &report.warnings {
+        println!("  WARNING      : {}", w);
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1420,5 +1770,206 @@ mod tests {
         assert!(res3[1].reasons.iter().any(|r| r.contains("agent-cad-guideline.md")));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ir_source_version_comparison_warnings() {
+        // Older than CLI -> warns
+        let ir_old = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "source": { "id": "bimcraft:proj", "tool": "bimcraft", "version": "0.8.3" },
+            "elements": []
+        });
+        let w = check_ir_source_version(&ir_old, "0.8.5", Some("0.8.5")).expect("should warn");
+        assert_eq!(w.code, "STALE_CONVERTER_VERSION");
+        assert!(w.message.contains("0.8.3"));
+        assert!(w.message.contains("0.8.5"));
+
+        // Equal to CLI, older than Revit add-in (4-part .NET version) -> warns
+        let ir_older_than_daemon = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "source": { "id": "import:x", "tool": "bimmux-import (ifc)", "version": "0.8.4" },
+            "elements": []
+        });
+        let w2 = check_ir_source_version(&ir_older_than_daemon, "0.8.4", Some("0.8.5.0"))
+            .expect("should warn when older than Revit add-in");
+        assert!(w2.message.contains("Revit add-in"));
+        assert!(w2.message.contains("0.8.5.0"));
+
+        // Equal to both -> no warning
+        let ir_same = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "source": { "id": "py:x", "tool": "bimmux-py", "version": "0.8.5" },
+            "elements": []
+        });
+        assert!(check_ir_source_version(&ir_same, "0.8.5", Some("0.8.5")).is_none());
+
+        // Newer than both -> no warning
+        let ir_newer = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "source": { "id": "rhino:x", "tool": "bimmux-rhino", "version": "0.9.0" },
+            "elements": []
+        });
+        assert!(check_ir_source_version(&ir_newer, "0.8.5", Some("0.8.5")).is_none());
+
+        // Missing source.version -> no warning
+        let ir_missing_ver = json!({
+            "schema_version": "0.1",
+            "units": "mm",
+            "source": { "id": "bimcraft:old", "tool": "bimcraft" },
+            "elements": []
+        });
+        assert!(check_ir_source_version(&ir_missing_ver, "0.8.5", Some("0.8.5")).is_none());
+
+        // Third-party tool with its own versioning -> no warning
+        for third_party in ["grasshopper", "dynamo", "custom-exporter", "revit", ""] {
+            let ir_ext = json!({
+                "schema_version": "0.1",
+                "units": "mm",
+                "source": { "id": "ext:1", "tool": third_party, "version": "0.1.0" },
+                "elements": []
+            });
+            assert!(
+                check_ir_source_version(&ir_ext, "0.8.5", Some("0.8.5")).is_none(),
+                "third-party tool '{}' should not trigger bimmux version warning",
+                third_party
+            );
+        }
+
+        // All bimmux converter tools trigger check
+        for bimmux_tool in [
+            "bimcraft",
+            "bimmux-bimcraft",
+            "bimmux-import (ifc)",
+            "bimmux-py",
+            "bimmux-rhino",
+            "bimmux-blender (5.0.0)",
+            "sketchup",
+            "bimmux-sketchup",
+            "bimmux-revit-daemon",
+        ] {
+            let ir_bm = json!({
+                "schema_version": "0.1",
+                "units": "mm",
+                "source": { "id": "t:1", "tool": bimmux_tool, "version": "0.8.0" },
+                "elements": []
+            });
+            assert!(
+                check_ir_source_version(&ir_bm, "0.8.5", None).is_some(),
+                "bimmux tool '{}' should trigger warning when older",
+                bimmux_tool
+            );
+        }
+    }
+
+    #[test]
+    fn source_version_does_not_change_content_hash_or_plan_diff() {
+        let mut ir_no_ver = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "source": { "id": "bimcraft:house", "tool": "bimcraft" },
+            "elements": [
+                {
+                    "sync_key": "wall/W1",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "height": 3000.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [5000.0, 0.0, 0.0] }
+                }
+            ]
+        });
+        let mut ir_v084 = ir_no_ver.clone();
+        ir_v084["source"]["version"] = json!("0.8.4");
+        let mut ir_v085 = ir_no_ver.clone();
+        ir_v085["source"]["version"] = json!("0.8.5");
+
+        crate::ir::validate_and_enrich_ir(&mut ir_no_ver).unwrap();
+        crate::ir::validate_and_enrich_ir(&mut ir_v084).unwrap();
+        crate::ir::validate_and_enrich_ir(&mut ir_v085).unwrap();
+
+        let h0 = ir_no_ver["elements"][0]["content_hash"].as_str().unwrap();
+        let h1 = ir_v084["elements"][0]["content_hash"].as_str().unwrap();
+        let h2 = ir_v085["elements"][0]["content_hash"].as_str().unwrap();
+        assert_eq!(h0, h1, "Adding source.version must not change element content_hash");
+        assert_eq!(h1, h2, "Changing source.version must not change element content_hash");
+
+        assert_eq!(
+            crate::ir::compute_document_geom_etag(&ir_no_ver),
+            crate::ir::compute_document_geom_etag(&ir_v085)
+        );
+        let diff = bimmux_geom::compare_ir_scenes(&ir_v085, &ir_v084);
+        assert_eq!(diff["summary"]["modified_geom"], 0, "Changing source.version must not cause geom updates");
+        assert_eq!(diff["summary"]["modified_meta"], 0, "Changing source.version must not cause meta updates");
+        assert_eq!(diff["summary"]["added"], 0);
+        assert_eq!(diff["summary"]["removed"], 0);
+        assert_eq!(diff["summary"]["unchanged"], 1);
+    }
+
+    #[test]
+    fn doctor_binary_version_mismatch_detection() {
+        assert_eq!(parse_cli_version_output("bimmux 0.8.5\n"), Some("0.8.5".to_string()));
+        assert_eq!(
+            parse_cli_version_output("bimmux-bimcraft v0.8.3\r\n"),
+            Some("0.8.3".to_string())
+        );
+
+        // Matching versions -> 0 warnings
+        let ok_bins = vec![
+            DiscoveredBinary {
+                name: "bimmux".into(),
+                path: r"C:\Users\u\AppData\Local\bimmux\bin\bimmux.exe".into(),
+                locations: vec!["PATH".into(), "app".into()],
+                active_on_path: true,
+                version: Some("0.8.5".into()),
+            },
+            DiscoveredBinary {
+                name: "bimmux-bimcraft".into(),
+                path: r"C:\Users\u\AppData\Local\bimmux\bin\bimmux-bimcraft.exe".into(),
+                locations: vec!["PATH".into(), "app".into()],
+                active_on_path: true,
+                version: Some("0.8.5".into()),
+            },
+        ];
+        assert!(analyze_binary_versions(&ok_bins, "0.8.5").is_empty());
+
+        // Two copies of bimmux-bimcraft (stale on PATH vs newer in app folder) -> warns
+        let stale_bc = vec![
+            DiscoveredBinary {
+                name: "bimmux".into(),
+                path: r"C:\Users\u\AppData\Local\bimmux\bin\bimmux.exe".into(),
+                locations: vec!["PATH".into(), "app".into()],
+                active_on_path: true,
+                version: Some("0.8.5".into()),
+            },
+            DiscoveredBinary {
+                name: "bimmux-bimcraft".into(),
+                path: r"C:\Users\u\.cargo\bin\bimmux-bimcraft.exe".into(),
+                locations: vec!["PATH".into()],
+                active_on_path: true,
+                version: Some("0.8.3".into()),
+            },
+            DiscoveredBinary {
+                name: "bimmux-bimcraft".into(),
+                path: r"C:\Users\u\AppData\Local\bimmux\bin\bimmux-bimcraft.exe".into(),
+                locations: vec!["app".into()],
+                active_on_path: false,
+                version: Some("0.8.5".into()),
+            },
+        ];
+        let warns = analyze_binary_versions(&stale_bc, "0.8.5");
+        assert!(
+            warns.iter().any(|w| w.contains("Multiple versions of 'bimmux-bimcraft'")),
+            "expected duplicate bimmux-bimcraft warning, got: {:?}",
+            warns
+        );
+        assert!(
+            warns.iter().any(|w| w.contains("Version mismatch between bimmux")),
+            "expected bimmux vs bimmux-bimcraft mismatch warning, got: {:?}",
+            warns
+        );
     }
 }

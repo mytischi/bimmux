@@ -3235,6 +3235,7 @@ pub fn convert_bimc_project(
     let mut source_obj = Map::new();
     source_obj.insert("id".to_string(), json!(source_id));
     source_obj.insert("tool".to_string(), json!("bimcraft"));
+    source_obj.insert("version".to_string(), json!(env!("CARGO_PKG_VERSION")));
     if let Some(p) = source_path {
         source_obj.insert("file".to_string(), json!(p.display().to_string()));
     }
@@ -5911,6 +5912,8 @@ mod tests {
         validate_and_enrich_ir(&mut ir).unwrap();
 
         assert_eq!(ir["schema_version"], "0.3");
+        assert_eq!(ir["source"]["tool"], "bimcraft");
+        assert_eq!(ir["source"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(ir["materials"].as_array().unwrap().len(), 1);
         assert_eq!(ir["system_types"].as_array().unwrap().len(), 1);
         assert_eq!(ir["family_definitions"].as_array().unwrap().len(), 1);

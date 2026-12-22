@@ -124,6 +124,7 @@ pub fn run_doctor(json_mode: bool) -> Result<u8, CliError> {
         .unwrap_or(0);
     let guards_cfg = load_guards_config();
     let skills = update::inspect_installed_skills();
+    let bin_report = update::inspect_installed_binaries();
 
     let report = json!({
         "ok": true,
@@ -131,6 +132,8 @@ pub fn run_doctor(json_mode: bool) -> Result<u8, CliError> {
         "version": update::CURRENT_VERSION,
         "update": update_status,
         "skills": skills,
+        "binaries": bin_report.binaries,
+        "version_warnings": bin_report.warnings,
         "applied_pending_revit_years": Vec::<String>::new(),
         "pending_revit_years": pending_years,
         "revit_versions": versions,
@@ -189,6 +192,7 @@ pub fn run_doctor(json_mode: bool) -> Result<u8, CliError> {
             g_docs, g_pids, g_vers
         );
         update::print_skills_human(&skills);
+        update::print_binaries_human(&bin_report);
         if update_status.update_available {
             if let Some(ref latest) = update_status.latest_version {
                 println!("  Update       : v{} available -> run 'bimmux update'", latest);
@@ -333,6 +337,11 @@ pub fn run_plan(
         ir::validate_and_enrich_ir(&mut loaded.doc)?;
     }
     let target = pipe::resolve_target(cli.target.as_deref())?;
+    let ir_ver_warn = update::check_ir_source_version(
+        &loaded.doc,
+        update::CURRENT_VERSION,
+        target.meta.daemon_version.as_deref(),
+    );
     let mut base_params = Map::new();
     base_params.insert("prune".into(), Value::Bool(prune));
     base_params.insert("fallback_types".into(), Value::Bool(fallback_types));
@@ -340,11 +349,17 @@ pub fn run_plan(
         "expected_doc".into(),
         Value::String(cli.doc.as_deref().unwrap_or("").to_string()),
     );
-    let resp = call_plan(&target.meta.pipe_name, &loaded.doc, base_params, 35000)?;
+    let mut resp = call_plan(&target.meta.pipe_name, &loaded.doc, base_params, 35000)?;
+    if let Some(ref w) = ir_ver_warn {
+        update::attach_ir_version_warning(&mut resp, w);
+    }
     let res = &resp["result"];
     if json_mode {
         println!("{}", serde_json::to_string(&resp).unwrap());
     } else {
+        if let Some(ref w) = ir_ver_warn {
+            eprintln!("Warning [{}]: {} {}", w.code, w.message, w.hint);
+        }
         print_plan_human(res, resp["latency_ms"].as_f64().unwrap_or(0.0));
     }
 
@@ -392,6 +407,11 @@ pub fn run_apply(
         ir::validate_and_enrich_ir(&mut loaded.doc)?;
     }
     let target = pipe::resolve_target(cli.target.as_deref())?;
+    let ir_ver_warn = update::check_ir_source_version(
+        &loaded.doc,
+        update::CURRENT_VERSION,
+        target.meta.daemon_version.as_deref(),
+    );
     let mut base_params = Map::new();
     base_params.insert("prune".into(), Value::Bool(prune));
     base_params.insert("fallback_types".into(), Value::Bool(fallback_types));
@@ -402,7 +422,7 @@ pub fn run_apply(
         "expected_doc".into(),
         Value::String(cli.doc.as_deref().unwrap_or("").to_string()),
     );
-    let resp = apply_batches::call_apply(
+    let mut resp = apply_batches::call_apply(
         &target.meta.pipe_name,
         &loaded.doc,
         base_params,
@@ -414,6 +434,9 @@ pub fn run_apply(
             }
         },
     )?;
+    if let Some(ref w) = ir_ver_warn {
+        update::attach_ir_version_warning(&mut resp, w);
+    }
     let res = &resp["result"];
     if json_mode {
         println!("{}", serde_json::to_string(&resp).unwrap());

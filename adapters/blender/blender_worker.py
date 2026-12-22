@@ -20,6 +20,19 @@ import bpy  # type: ignore
 from mathutils import Matrix, Vector  # type: ignore
 
 
+BIMMUX_VERSION = "0.8.5"
+
+
+def _bimmux_version() -> str:
+    root = Path(__file__).resolve().parents[2]
+    ver_file = root / "VERSION"
+    if ver_file.is_file():
+        txt = ver_file.read_text(encoding="utf-8").strip().lstrip("vV")
+        if txt:
+            return txt
+    return BIMMUX_VERSION
+
+
 def _num(v: float) -> float:
     r = round(float(v), 4)
     return 0.0 if r == 0.0 else r
@@ -291,6 +304,7 @@ def do_read(args: argparse.Namespace) -> None:
         "source": {
             "id": args.source_id,
             "tool": f"bimmux-blender ({bpy.app.version_string})",
+            "version": _bimmux_version(),
             "file": args.source_file,
             "generated_at": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         },
