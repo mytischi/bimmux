@@ -2429,7 +2429,7 @@ fn build_combined_scene_json(
 
     json!({
         "viewer_schema_version": bimmux_geom::scene::VIEWER_SCHEMA_VERSION,
-        "title": format!("bimmux · {}", project_name),
+        "title": format!("bimmux — {}", project_name),
         "units_source": "mm",
         "units_scene": "m",
         "default_mode": "kind",

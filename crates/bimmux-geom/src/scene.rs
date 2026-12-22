@@ -1514,7 +1514,7 @@ pub fn ir_to_viewer_scene(
         if source_id.is_empty() {
             "bimmux 3D Viewer".to_string()
         } else {
-            format!("bimmux · {}", source_id)
+            format!("bimmux — {}", source_id)
         }
     });
 
