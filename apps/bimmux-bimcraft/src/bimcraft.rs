@@ -1780,6 +1780,7 @@ pub fn convert_bimc_project(
     let mut diagnostics_out: Vec<Value> = Vec::new();
     let mut skipped_non_model = 0usize;
     let mut skipped_nested_elements = 0usize;
+    let mut skipped_unsupported_3d: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for (id_str, el) in &sorted_entries {
         let cat = el
@@ -2516,11 +2517,18 @@ pub fn convert_bimc_project(
                 skipped_non_model += 1;
             }
             "dimension" | "tag" | "elevation" | "section" | "sheet" | "annotation"
-            | "viewport" | "text" | "spot" | "schedule" | "view3d" => {
+            | "viewport" | "text" | "spot" | "schedule" | "view3d" | "view" | "plan"
+            | "ceilingplan" | "roomseparator" | "detailline" | "detail_line"
+            | "filledregion" | "maskingregion" | "callout" | "legend" | "drafting"
+            | "scopebox" | "referenceplane" | "refplane" | "group" | "picture" => {
                 skipped_non_model += 1;
             }
-            _ => {
-                skipped_non_model += 1;
+            other => {
+                let cat_label = if other.is_empty() { "unknown" } else { other };
+                skipped_unsupported_3d
+                    .entry(cat_label.to_string())
+                    .or_default()
+                    .push((*id_str).clone());
             }
         }
     }
@@ -2570,6 +2578,25 @@ pub fn convert_bimc_project(
                 0,
             );
         }
+    }
+
+    for (cat, ids) in skipped_unsupported_3d {
+        diagnostics_out.push(json!({
+            "filter": "bimmux-bimcraft",
+            "level": "warn",
+            "code": "BIMCRAFT_UNSUPPORTED_3D_CATEGORY",
+            "message": format!(
+                "Skipped {} unsupported 3D '{}' element(s) during BIMCraft -> IR v0.3 conversion (bimcraft_id: {}).",
+                ids.len(),
+                cat,
+                ids.join(", ")
+            ),
+            "metrics": {
+                "category": cat,
+                "count": ids.len(),
+                "bimcraft_ids": ids,
+            }
+        }));
     }
 
     if skipped_non_model > 0 {
@@ -5940,5 +5967,50 @@ mod tests {
         let a_vol = signed_mesh_volume(&f_arc["baked"]["A"]["mesh"]);
         let expected_a = 0.5 * std::f64::consts::PI * 100.0 * 100.0 * 300.0;
         assert!((a_vol - expected_a).abs() / expected_a < 0.02, "a_vol={a_vol} expected={expected_a}");
+    }
+
+    #[test]
+    fn arc105_unsupported_3d_categories_emit_warn_with_ids() {
+        let project = json!({
+            "uid": 10501,
+            "elements": {
+                "100000": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "100001": { "guid": "lvl-2", "category": "level", "name": "Level 2", "elevation": 3000.0 },
+                "100002": { "guid": "st-1", "category": "stair", "level": "lvl-1", "top_level": "lvl-2", "start": [1000.0, 2000.0], "angle": 0.0, "width": 1000.0 },
+                "100003": { "guid": "rl-1", "category": "railing", "host": "st-1", "side": "left" },
+                "100004": { "guid": "rl-2", "category": "railing", "host": "st-1", "side": "right" },
+                "100005": { "guid": "rmp-1", "category": "ramp", "level": "lvl-1", "start": [5000.0, 2000.0], "height": 600.0, "width": 1200.0 },
+                "100006": { "guid": "dim-1", "category": "dimension" }
+            }
+        });
+
+        let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        let diags = ir["diagnostics"].as_array().unwrap();
+
+        let find_warn = |cat: &str| {
+            diags.iter().find(|d| {
+                d["level"] == "warn"
+                    && d["code"] == "BIMCRAFT_UNSUPPORTED_3D_CATEGORY"
+                    && d["metrics"]["category"] == cat
+            })
+        };
+
+        let w_stair = find_warn("stair").expect("expected warn for stair");
+        assert_eq!(w_stair["metrics"]["bimcraft_ids"], json!(["100002"]));
+        assert!(w_stair["message"].as_str().unwrap().contains("100002"));
+
+        let w_railing = find_warn("railing").expect("expected warn for railing");
+        assert_eq!(w_railing["metrics"]["bimcraft_ids"], json!(["100003", "100004"]));
+
+        let w_ramp = find_warn("ramp").expect("expected warn for ramp");
+        assert_eq!(w_ramp["metrics"]["bimcraft_ids"], json!(["100005"]));
+
+        // Only the 2D dimension should be counted as non-3D skipped (not stair/railing/ramp!)
+        let info_skip = diags
+            .iter()
+            .find(|d| d["code"] == "BIMCRAFT_SKIPPED_NON_MODEL")
+            .expect("expected info for 2D dimension");
+        assert_eq!(info_skip["level"], "info");
+        assert_eq!(info_skip["metrics"]["skipped"], 1);
     }
 }
