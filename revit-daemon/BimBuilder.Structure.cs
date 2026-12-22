@@ -407,33 +407,38 @@ namespace Bimmux.RevitDaemon
                     if (existingInst.GetTypeId() != symbol.Id)
                         existingInst.ChangeTypeId(symbol.Id);
 
-                    if (level != null)
+                    if (existingInst.Host == null)
                     {
-                        var lvlParam = existingInst.get_Parameter(BuiltInParameter.FAMILY_LEVEL_PARAM)
-                            ?? existingInst.get_Parameter(BuiltInParameter.SCHEDULE_LEVEL_PARAM);
-                        if (lvlParam != null && !lvlParam.IsReadOnly && existingInst.LevelId != level.Id)
-                            lvlParam.Set(level.Id);
-                    }
+                        AlignUnhostedFamilyInstanceLocation(b.Doc, existingInst, loc, level);
 
-                    if (existingInst.Location is LocationPoint lp)
-                    {
-                        var delta = loc - lp.Point;
-                        if (delta.GetLength() > 1e-6)
-                            ElementTransformUtils.MoveElement(b.Doc, existingInst.Id, delta);
-
-                        if (existingInst.Host == null)
+                        double targetRad = rotDeg * Math.PI / 180.0;
+                        if (existingInst.Location is LocationPoint lpRot &&
+                            SyncEngine.TryExtractFamilyInstanceRotationRad(existingInst, lpRot, out double currentRad, out _))
                         {
-                            double targetRad = rotDeg * Math.PI / 180.0;
-                            if (SyncEngine.TryExtractFamilyInstanceRotationRad(existingInst, lp, out double currentRad, out _))
+                            double deltaRad = NormalizeAngleRad(targetRad - currentRad);
+                            if (Math.Abs(deltaRad) > 1e-6)
                             {
-                                double deltaRad = NormalizeAngleRad(targetRad - currentRad);
-                                if (Math.Abs(deltaRad) > 1e-6)
-                                {
-                                    var curPt = (existingInst.Location as LocationPoint)?.Point ?? loc;
-                                    var axis = Line.CreateBound(curPt, curPt + XYZ.BasisZ);
-                                    ElementTransformUtils.RotateElement(b.Doc, existingInst.Id, axis, deltaRad);
-                                }
+                                var curPt = (existingInst.Location as LocationPoint)?.Point ?? loc;
+                                var axis = Line.CreateBound(curPt, curPt + XYZ.BasisZ);
+                                ElementTransformUtils.RotateElement(b.Doc, existingInst.Id, axis, deltaRad);
                             }
+                        }
+                    }
+                    else
+                    {
+                        if (level != null)
+                        {
+                            var lvlParam = existingInst.get_Parameter(BuiltInParameter.FAMILY_LEVEL_PARAM)
+                                ?? existingInst.get_Parameter(BuiltInParameter.SCHEDULE_LEVEL_PARAM);
+                            if (lvlParam != null && !lvlParam.IsReadOnly && existingInst.LevelId != level.Id)
+                                lvlParam.Set(level.Id);
+                        }
+
+                        if (existingInst.Location is LocationPoint lp)
+                        {
+                            var delta = loc - lp.Point;
+                            if (delta.GetLength() > 1e-6)
+                                ElementTransformUtils.MoveElement(b.Doc, existingInst.Id, delta);
                         }
                     }
 
@@ -447,6 +452,8 @@ namespace Bimmux.RevitDaemon
                     if (desiredFacing != null || desiredHand != null)
                         b.Doc.Regenerate();
                     ApplyFacingAndHand(existingInst, desiredFacing, desiredHand);
+                    if (existingInst.Host == null)
+                        VerifyPointPlacementAndWarn(b, existingInst, loc, syncKey, "family_instance");
                     return new BimApplyItemResult { Element = existingInst, Action = "updated_in_place" };
                 }
 
@@ -464,10 +471,8 @@ namespace Bimmux.RevitDaemon
                 created = b.Doc.Create.NewFamilyInstance(loc, symbol, host, level, StructuralType.NonStructural);
             else if (host != null)
                 created = b.Doc.Create.NewFamilyInstance(loc, symbol, host, StructuralType.NonStructural);
-            else if (level != null)
-                created = b.Doc.Create.NewFamilyInstance(loc, symbol, level, StructuralType.NonStructural);
             else
-                created = b.Doc.Create.NewFamilyInstance(loc, symbol, StructuralType.NonStructural);
+                created = PlaceUnhostedFamilyInstance(b.Doc, loc, symbol, level);
 
             if (host == null && Math.Abs(rotDeg) > 1e-6)
             {
@@ -488,7 +493,182 @@ namespace Bimmux.RevitDaemon
                 ApplyFacingAndHand(created, desiredFacing, desiredHand);
             }
 
+            if (host == null)
+                VerifyPointPlacementAndWarn(b, created, loc, syncKey, "family_instance");
+
             return new BimApplyItemResult { Element = created, Action = recreated ? "recreated" : "created" };
+        }
+
+        /// <summary>
+        /// Pure-managed Z computation for Revit's <c>NewFamilyInstance(XYZ, FamilySymbol, Level, StructuralType)</c>
+        /// overload, which interprets <c>XYZ.Z</c> as an offset relative to <c>level.Elevation</c>.
+        /// Subtracting <paramref name="levelElevationFt"/> keeps the placed instance at absolute IR Z
+        /// across zero, positive, and negative level elevations.
+        /// </summary>
+        internal static double ComputeUnhostedPlacementZFt(double targetAbsZFt, double? levelElevationFt)
+        {
+            return levelElevationFt.HasValue
+                ? (targetAbsZFt - levelElevationFt.Value)
+                : targetAbsZFt;
+        }
+
+        /// <summary>
+        /// Pure-managed placement accuracy evaluator (millimetres) for post-<c>Regenerate()</c> verification.
+        /// </summary>
+        internal static (bool ExceedsTolerance, double DistanceMm, double DxMm, double DyMm, double DzMm)
+            EvaluatePointPlacementDeviationMm(
+                (double X, double Y, double Z) expectedFt,
+                (double X, double Y, double Z) actualFt,
+                double toleranceMm = 0.5)
+        {
+            const double MmPerFoot = 304.8;
+            double dx = (actualFt.X - expectedFt.X) * MmPerFoot;
+            double dy = (actualFt.Y - expectedFt.Y) * MmPerFoot;
+            double dz = (actualFt.Z - expectedFt.Z) * MmPerFoot;
+            double dist = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+            return (dist > toleranceMm, dist, dx, dy, dz);
+        }
+
+        internal static FamilyInstance PlaceUnhostedFamilyInstance(
+            Document doc,
+            XYZ targetAbsLoc,
+            FamilySymbol symbol,
+            Level level)
+        {
+            FamilyInstance created;
+            if (level != null)
+            {
+                double relZ = ComputeUnhostedPlacementZFt(targetAbsLoc.Z, level.Elevation);
+                var placePt = new XYZ(targetAbsLoc.X, targetAbsLoc.Y, relZ);
+                created = doc.Create.NewFamilyInstance(placePt, symbol, level, StructuralType.NonStructural);
+            }
+            else
+            {
+                created = doc.Create.NewFamilyInstance(targetAbsLoc, symbol, StructuralType.NonStructural);
+            }
+
+            // Reconcile templates whose placement treats Z differently (e.g. work-plane-based vs level-based)
+            doc.Regenerate();
+            ReconcileUnhostedZIfNeeded(doc, created, targetAbsLoc, level);
+            return created;
+        }
+
+        internal static void AlignUnhostedFamilyInstanceLocation(
+            Document doc,
+            FamilyInstance inst,
+            XYZ targetAbsLoc,
+            Level level)
+        {
+            bool levelChanged = false;
+            if (level != null)
+            {
+                var lvlParam = inst.get_Parameter(BuiltInParameter.FAMILY_LEVEL_PARAM)
+                    ?? inst.get_Parameter(BuiltInParameter.SCHEDULE_LEVEL_PARAM);
+                if (lvlParam != null && !lvlParam.IsReadOnly && inst.LevelId != level.Id)
+                {
+                    lvlParam.Set(level.Id);
+                    levelChanged = true;
+                }
+            }
+
+            if (levelChanged)
+                doc.Regenerate();
+
+            if (inst.Location is LocationPoint lp)
+            {
+                var delta = targetAbsLoc - lp.Point;
+                if (delta.GetLength() > 1e-6)
+                {
+                    ElementTransformUtils.MoveElement(doc, inst.Id, delta);
+                    doc.Regenerate();
+                }
+            }
+
+            ReconcileUnhostedZIfNeeded(doc, inst, targetAbsLoc, level);
+        }
+
+        private static void ReconcileUnhostedZIfNeeded(
+            Document doc,
+            FamilyInstance inst,
+            XYZ targetAbsLoc,
+            Level level)
+        {
+            if (inst == null || !(inst.Location is LocationPoint lp))
+                return;
+
+            double dz = targetAbsLoc.Z - lp.Point.Z;
+            if (Math.Abs(dz) <= 1e-4)
+                return;
+
+            if (level != null)
+            {
+                double targetRelZ = ComputeUnhostedPlacementZFt(targetAbsLoc.Z, level.Elevation);
+                var elevParam = inst.get_Parameter(BuiltInParameter.INSTANCE_ELEVATION_PARAM)
+                    ?? inst.get_Parameter(BuiltInParameter.INSTANCE_FREE_HOST_OFFSET_PARAM);
+                if (elevParam != null && !elevParam.IsReadOnly)
+                {
+                    try
+                    {
+                        elevParam.Set(targetRelZ);
+                        doc.Regenerate();
+                        if (inst.Location is LocationPoint lpAfter && Math.Abs(targetAbsLoc.Z - lpAfter.Point.Z) <= 1e-4)
+                            return;
+                    }
+                    catch { }
+                }
+            }
+
+            if (inst.Location is LocationPoint lp2)
+            {
+                double remZ = targetAbsLoc.Z - lp2.Point.Z;
+                if (Math.Abs(remZ) > 1e-4)
+                {
+                    try
+                    {
+                        ElementTransformUtils.MoveElement(doc, inst.Id, new XYZ(0.0, 0.0, remZ));
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        internal static void VerifyPointPlacementAndWarn(
+            BimBuildContext b,
+            Element elem,
+            XYZ expectedAbsLoc,
+            string syncKey,
+            string kindLabel,
+            double toleranceMm = 0.5)
+        {
+            if (b == null || elem == null || expectedAbsLoc == null)
+                return;
+
+            b.Doc.Regenerate();
+            if (!(elem.Location is LocationPoint lp))
+                return;
+
+            var actual = lp.Point;
+            var (exceeds, distMm, dxMm, dyMm, dzMm) = EvaluatePointPlacementDeviationMm(
+                (expectedAbsLoc.X, expectedAbsLoc.Y, expectedAbsLoc.Z),
+                (actual.X, actual.Y, actual.Z),
+                toleranceMm);
+
+            if (exceeds)
+            {
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "placement_verifier",
+                    ["severity"] = "warning",
+                    ["code"] = "PLACEMENT_DRIFT",
+                    ["sync_key"] = syncKey,
+                    ["kind"] = kindLabel,
+                    ["delta_mm"] = Math.Round(distMm, 2),
+                    ["dx_mm"] = Math.Round(dxMm, 2),
+                    ["dy_mm"] = Math.Round(dyMm, 2),
+                    ["dz_mm"] = Math.Round(dzMm, 2),
+                    ["message"] = $"{kindLabel} '{syncKey}' (id={elem.Id.Value}) placed {distMm:F1}mm from IR target (dx={dxMm:+0.0;-0.0;0.0}mm, dy={dyMm:+0.0;-0.0;0.0}mm, dz={dzMm:+0.0;-0.0;0.0}mm)."
+                });
+            }
         }
 
         private static Reference ResolveHostFaceReference(HostObject hostObj, string faceRole)
@@ -816,21 +996,12 @@ namespace Bimmux.RevitDaemon
                     if (existingInst.GetTypeId() != symbol.Id)
                         existingInst.ChangeTypeId(symbol.Id);
 
-                    if (level != null)
-                    {
-                        var lvlParam = existingInst.get_Parameter(BuiltInParameter.FAMILY_LEVEL_PARAM);
-                        if (lvlParam != null && !lvlParam.IsReadOnly && existingInst.LevelId != level.Id)
-                            lvlParam.Set(level.Id);
-                    }
+                    AlignUnhostedFamilyInstanceLocation(b.Doc, existingInst, loc, level);
 
-                    if (existingInst.Location is LocationPoint lp)
+                    if (existingInst.Location is LocationPoint lpComp)
                     {
-                        XYZ delta = loc - lp.Point;
-                        if (delta.GetLength() > 1e-6)
-                            ElementTransformUtils.MoveElement(b.Doc, existingInst.Id, delta);
-
                         double targetRad = rotDeg * Math.PI / 180.0;
-                        if (SyncEngine.TryExtractFamilyInstanceRotationRad(existingInst, lp, out double currentRad, out _))
+                        if (SyncEngine.TryExtractFamilyInstanceRotationRad(existingInst, lpComp, out double currentRad, out _))
                         {
                             double deltaRad = NormalizeAngleRad(targetRad - currentRad);
                             if (Math.Abs(deltaRad) > 1e-6)
@@ -841,6 +1012,8 @@ namespace Bimmux.RevitDaemon
                             }
                         }
                     }
+
+                    VerifyPointPlacementAndWarn(b, existingInst, loc, syncKey, "component_family");
 
                     return new BimApplyItemResult
                     {
@@ -857,15 +1030,15 @@ namespace Bimmux.RevitDaemon
                     recreated = true;
                 }
 
-                FamilyInstance created = level != null
-                    ? b.Doc.Create.NewFamilyInstance(loc, symbol, level, StructuralType.NonStructural)
-                    : b.Doc.Create.NewFamilyInstance(loc, symbol, StructuralType.NonStructural);
+                FamilyInstance created = PlaceUnhostedFamilyInstance(b.Doc, loc, symbol, level);
 
                 if (Math.Abs(rotDeg) > 1e-6)
                 {
                     var axis = Line.CreateBound(loc, loc + XYZ.BasisZ);
                     ElementTransformUtils.RotateElement(b.Doc, created.Id, axis, rotDeg * Math.PI / 180.0);
                 }
+
+                VerifyPointPlacementAndWarn(b, created, loc, syncKey, "component_family");
 
                 return new BimApplyItemResult
                 {

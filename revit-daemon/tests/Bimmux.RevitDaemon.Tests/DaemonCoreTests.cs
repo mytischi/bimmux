@@ -850,5 +850,45 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal("STRAIGHT_RUN_STAIR", ifcOut["predefined_type"]);
             Assert.False(ifcOut.ContainsKey("type_predefined_type"));
         }
+
+        [Fact]
+        public void Arc115_UnhostedPlacementZ_SubtractedByLevelElevation_AcrossZeroPositiveNegativeLevels()
+        {
+            const double mm = 1.0 / 304.8;
+
+            // 1. Level at 0 -> Z unchanged (target 500mm -> placeZ 500mm -> final 0 + 500 = 500mm)
+            double placeZero = BimBuilder.ComputeUnhostedPlacementZFt(500.0 * mm, 0.0);
+            Assert.Equal(500.0 * mm, placeZero, 6);
+            Assert.Equal(500.0 * mm, 0.0 + placeZero, 6);
+
+            // 2. Positive level (+3600mm), target at +4100mm -> placeZ = +500mm -> final 3600 + 500 = 4100mm (no double Z!)
+            double placePos = BimBuilder.ComputeUnhostedPlacementZFt(4100.0 * mm, 3600.0 * mm);
+            Assert.Equal(500.0 * mm, placePos, 6);
+            Assert.Equal(4100.0 * mm, 3600.0 * mm + placePos, 6);
+
+            // 3. Negative level (-3000mm), target at -2800mm -> placeZ = +200mm -> final -3000 + 200 = -2800mm
+            double placeNeg = BimBuilder.ComputeUnhostedPlacementZFt(-2800.0 * mm, -3000.0 * mm);
+            Assert.Equal(200.0 * mm, placeNeg, 6);
+            Assert.Equal(-2800.0 * mm, -3000.0 * mm + placeNeg, 6);
+
+            // 4. No level -> absolute Z preserved
+            Assert.Equal(4100.0 * mm, BimBuilder.ComputeUnhostedPlacementZFt(4100.0 * mm, null), 6);
+
+            // 5. Post-Regenerate drift verification (0.5mm tolerance)
+            var (okExceeds, okDist, _, _, _) = BimBuilder.EvaluatePointPlacementDeviationMm(
+                (10.0, 20.0, 4100.0 * mm),
+                (10.0, 20.0, 4100.2 * mm),
+                0.5);
+            Assert.False(okExceeds);
+            Assert.Equal(0.2, okDist, 2);
+
+            var (badExceeds, badDist, _, _, badDz) = BimBuilder.EvaluatePointPlacementDeviationMm(
+                (10.0, 20.0, 4100.0 * mm),
+                (10.0, 20.0, 7700.0 * mm),
+                0.5);
+            Assert.True(badExceeds);
+            Assert.Equal(3600.0, badDist, 1);
+            Assert.Equal(3600.0, badDz, 1);
+        }
     }
 }

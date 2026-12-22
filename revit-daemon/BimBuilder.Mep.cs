@@ -331,6 +331,9 @@ namespace Bimmux.RevitDaemon
                 symbol,
                 out string action);
 
+            var expectedLoc = b.Ctx.ToRevitXyz(GeometryConverter.GetList(el, "location"));
+            VerifyPointPlacementAndWarn(b, elem, expectedLoc, syncKey, "mep_equipment");
+
             return new BimApplyItemResult { Element = elem, Action = action };
         }
 
@@ -810,25 +813,16 @@ namespace Bimmux.RevitDaemon
             double rotDeg = GetDouble(el, "rotation_deg", 0.0);
 
             bool recreated = false;
-            if (existing is FamilyInstance existingInst && existingInst.Location is LocationPoint lp)
+            if (existing is FamilyInstance existingInst && existingInst.Location is LocationPoint)
             {
                 if (existingInst.GetTypeId() != symbol.Id)
                     existingInst.ChangeTypeId(symbol.Id);
 
-                if (level != null)
-                {
-                    var lvlParam = existingInst.get_Parameter(BuiltInParameter.FAMILY_LEVEL_PARAM)
-                        ?? existingInst.get_Parameter(BuiltInParameter.SCHEDULE_LEVEL_PARAM);
-                    if (lvlParam != null && !lvlParam.IsReadOnly && existingInst.LevelId != level.Id)
-                        lvlParam.Set(level.Id);
-                }
-
-                var delta = loc - lp.Point;
-                if (delta.GetLength() > 1e-6)
-                    ElementTransformUtils.MoveElement(doc, existingInst.Id, delta);
+                AlignUnhostedFamilyInstanceLocation(doc, existingInst, loc, level);
 
                 double targetRad = rotDeg * Math.PI / 180.0;
-                if (SyncEngine.TryExtractFamilyInstanceRotationRad(existingInst, lp, out double currentRad, out _))
+                if (existingInst.Location is LocationPoint lpRot &&
+                    SyncEngine.TryExtractFamilyInstanceRotationRad(existingInst, lpRot, out double currentRad, out _))
                 {
                     double deltaRad = NormalizeAngleRad(targetRad - currentRad);
                     if (Math.Abs(deltaRad) > 1e-6)
@@ -849,9 +843,7 @@ namespace Bimmux.RevitDaemon
                 recreated = true;
             }
 
-            FamilyInstance created = level != null
-                ? doc.Create.NewFamilyInstance(loc, symbol, level, StructuralType.NonStructural)
-                : doc.Create.NewFamilyInstance(loc, symbol, StructuralType.NonStructural);
+            FamilyInstance created = PlaceUnhostedFamilyInstance(doc, loc, symbol, level);
 
             if (Math.Abs(rotDeg) > 1e-6)
             {
