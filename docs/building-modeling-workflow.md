@@ -31,7 +31,8 @@ and get a decision if the choice changes geometry. Keep the decisions next to th
 
 Do this first. An error here moves everything.
 
-- Read the project base point: `bimmux pull --catalog`. Internal Z may not be zero at elevation ±0.000.
+- Read the project base point: `bimmux doctor` shows its X, Y, Z shift and rotation. Internal Z may not be zero at elevation ±0.000.
+  `plan` and `apply` warn when the point is shifted, and `plan` warns when all levels differ by the same height. Do not ignore these warnings.
 - Write down one formula, for example `internal Z = elevation + 500`, and use elevations everywhere else in the script.
 - Check X and Y against at least two grid lines, and Z against one level and one slab top in the target model.
 - Know which `--origin` each tool uses. `bimcraft read` defaults to `internal`, `pull` defaults to `project_base`.
@@ -105,17 +106,19 @@ A clean picture in the authoring tool says nothing about the IR.
 | Step | Compare | Typical loss |
 | --- | --- | --- |
 | Source files to authoring model | Overlay plan and section on the source | Wrong datum, outdated source |
-| Authoring model to IR | `bimmux bimcraft read --verify` for number, boxes and volumes; materials by hand; read `diagnostics` | Skipped element types, profile replaced by a box, default height |
+| Authoring model to IR | `bimmux bimcraft read --verify` for number, boxes and volumes; materials by hand; read `diagnostics` and the skipped list | Skipped element types, profile replaced by a box, default height |
 | IR to viewer | `bimmux render` of the same IR | Openings or voids not cut |
-| IR to Revit | Bounding box, volume and material by `sync_key` | Shifted elements, empty families, merged materials |
+| IR to Revit | `bimmux verify model.ir.json`: bounding box, volume and material by `sync_key`; read the skipped list | Shifted elements, empty families, merged materials |
 
 Pass criterion used in practice: position within 1 mm, volume within 0.5 %.
 
 ### Clashes and gaps
 
 - `bimmux clash` finds overlaps. It does not prove that parts touch: a 150 mm hole passes with zero clashes.
+- `bimmux clash --gaps` finds near misses: walls and columns below a slab, wall to wall, wall to column, frame to opening.
+  It also lists ordinary distances, for example from a door to the next wall. Read each group, then put the intended pairs in `--ignore-gaps`.
 - Measure the distance from each face of a new element to its neighbours and state it in mm.
-- Cut sections through every typical node: slab edge, window head and sill, storefront, parapet, stair, junction with the neighbour.
+- Cut sections through every typical node with `bimmux render --section`, `--plan-cut` and `--crop`: slab edge, window head and sill, storefront, parapet, stair, junction with the neighbour.
 - Do not trust a report without testing it once: put in a known clash and a known gap and see that both are found.
 
 ### Pictures
@@ -146,14 +149,16 @@ Pass criterion used in practice: position within 1 mm, volume within 0.5 %.
 5. **Apply.** Large models go in parts. After an interruption, repeat the same command.
 6. **Plan again.** Everything must be `noop`.
 7. **Compare the snapshots.** Only the intended elements differ, and there are no new warnings.
-8. **Compare with the IR** by `sync_key`, then look at plan, section and 3D.
+8. **Compare with the IR:** `bimmux verify model.ir.json` must pass. Then look at plan, section and 3D.
 9. **Show the user** and wait for approval.
 10. **Repeat on the working file** with a backup. The result must match the copy.
 
 ### Transferring only a part
 
-- Put the needed elements, their host walls, types and families into a smaller IR. Keep the same `source.id` and the same keys.
-- **Never use `--prune` with a partial IR.** It deletes every tracked element of that `source.id` that is missing from the file.
+- Keep the full IR and choose the part by key: `bimmux plan model.ir.json --only "arch/L1/*"`, then `apply` with the same mask.
+  Host walls, inserts, levels, types, materials and families are added by themselves; `plan` lists them separately.
+- With `--only`, `--prune` deletes only tracked elements whose key matches the mask.
+- **Never use `--prune` with a hand-cut IR.** It deletes every tracked element of that `source.id` that is missing from the file.
 - If new elements replace old ones under other keys, delete the old ones explicitly by id. Check the family name first,
   and stop if Revit deletes more than you listed.
 - Look for tags and dimensions on the old elements: they have to be placed again.
