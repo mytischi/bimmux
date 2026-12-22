@@ -957,11 +957,23 @@
                 "null"
               ]
             },
+            "base_offset": {
+              "type": "number",
+              "default": 0
+            },
             "top_offset": {
               "type": "number",
               "default": 0
             },
             "height": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "width_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "depth_mm": {
               "type": "number",
               "exclusiveMinimum": 0
             },

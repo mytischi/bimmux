@@ -890,5 +890,73 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(3600.0, badDist, 1);
             Assert.Equal(3600.0, badDz, 1);
         }
+
+        [Fact]
+        public void Arc116_VerticalColumn_BaseOffset_SectionOrientation_And_Verification()
+        {
+            const double mm = 1.0 / 304.8;
+
+            // 1. Base offset derived from base_point.Z - level.Elevation (negative, positive, zero, explicit fallback)
+            Assert.Equal(-300.0 * mm, BimBuilder.ComputeVerticalColumnBaseOffsetFt(-300.0 * mm, 0.0, null), 6);
+            Assert.Equal(-200.0 * mm, BimBuilder.ComputeVerticalColumnBaseOffsetFt(3400.0 * mm, 3600.0 * mm, null), 6);
+            Assert.Equal(-500.0 * mm, BimBuilder.ComputeVerticalColumnBaseOffsetFt(3600.0 * mm, 3600.0 * mm, -500.0 * mm), 6);
+
+            // 2. Expected section parsing from width_mm/depth_mm and from type_name
+            var colExplicit = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["width_mm"] = 600.0,
+                ["depth_mm"] = 300.0
+            };
+            var sec1 = BimBuilder.ResolveColumnExpectedSectionMm(colExplicit);
+            Assert.True(sec1.HasValue);
+            Assert.Equal(600.0, sec1.Value.WidthMm, 3);
+            Assert.Equal(300.0, sec1.Value.DepthMm, 3);
+
+            var colFromName = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["type_name"] = "Rectangular 600 x 300"
+            };
+            var sec2 = BimBuilder.ResolveColumnExpectedSectionMm(colFromName);
+            Assert.True(sec2.HasValue);
+            Assert.Equal(600.0, sec2.Value.WidthMm, 3);
+            Assert.Equal(300.0, sec2.Value.DepthMm, 3);
+
+            // 3. Orientation alignment: aligned family -> 0 deg; transposed family -> 90 deg; square -> 0 deg
+            Assert.Equal(0.0, BimBuilder.ComputeColumnSectionOrientationOffsetDeg(600, 300, 600, 300), 6);
+            Assert.Equal(90.0, BimBuilder.ComputeColumnSectionOrientationOffsetDeg(600, 300, 300, 600), 6);
+            Assert.Equal(0.0, BimBuilder.ComputeColumnSectionOrientationOffsetDeg(400, 400, 400, 400), 6);
+
+            // 4. Rotated plan bbox extents at 0, 90, 37 deg
+            var (s0x, s0y) = BimBuilder.ComputeRotatedRectPlanExtentsMm(600, 300, 0);
+            Assert.Equal(600.0, s0x, 2);
+            Assert.Equal(300.0, s0y, 2);
+            var (s90x, s90y) = BimBuilder.ComputeRotatedRectPlanExtentsMm(600, 300, 90);
+            Assert.Equal(300.0, s90x, 2);
+            Assert.Equal(600.0, s90y, 2);
+            var (s37x, s37y) = BimBuilder.ComputeRotatedRectPlanExtentsMm(600, 300, 37);
+            Assert.True(s37x > 650.0 && s37y > 590.0);
+
+            // 5. Post-Regenerate drift verification catches XY flyaway, base_offset loss, and transposed section
+            var (ok, _, _, _, _) = BimBuilder.EvaluateColumnPlacementDeviationMm(
+                (5000 * mm, 2000 * mm, -300 * mm, 3400 * mm),
+                (5000.1 * mm, 2000 * mm, -300 * mm, 3400 * mm),
+                (300.0, 600.0),
+                (300.5, 599.8));
+            Assert.False(ok);
+
+            var (badBase, _, baseZDrift, _, _) = BimBuilder.EvaluateColumnPlacementDeviationMm(
+                (5000 * mm, 2000 * mm, -300 * mm, 3400 * mm),
+                (5000 * mm, 2000 * mm, 0.0, 3400 * mm));
+            Assert.True(badBase);
+            Assert.Equal(300.0, baseZDrift, 1);
+
+            var (badSpan, _, _, _, spanDrift) = BimBuilder.EvaluateColumnPlacementDeviationMm(
+                (5000 * mm, 2000 * mm, 0.0, 3600 * mm),
+                (5000 * mm, 2000 * mm, 0.0, 3600 * mm),
+                (300.0, 600.0),
+                (600.0, 300.0));
+            Assert.True(badSpan);
+            Assert.Equal(300.0, spanDrift, 1);
+        }
     }
 }

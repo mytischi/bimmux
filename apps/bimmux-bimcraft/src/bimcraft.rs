@@ -1664,7 +1664,20 @@ pub fn convert_bimc_project(
     let mut system_types_out: Vec<Value> = Vec::new();
     let mut curtain_wall_types: HashMap<String, (Vec<f64>, Vec<f64>)> = HashMap::new();
     let mut wall_type_thick_mm: HashMap<String, f64> = HashMap::new();
+    let mut column_type_dims_mm: HashMap<String, (f64, f64)> = HashMap::new();
     if let Some(types_obj) = root.get("types").and_then(Value::as_object) {
+        if let Some(col_types) = types_obj.get("column").and_then(Value::as_object) {
+            for (t_name, t_val) in col_types {
+                let w = t_val.get("width").and_then(Value::as_f64).filter(|v| *v > 0.0);
+                let d = t_val.get("depth").and_then(Value::as_f64).filter(|v| *v > 0.0);
+                if let (Some(wv), Some(dv)) = (w, d) {
+                    column_type_dims_mm.insert(t_name.clone(), (wv, dv));
+                    if let Some(g) = t_val.get("guid").and_then(Value::as_str) {
+                        column_type_dims_mm.insert(g.to_string(), (wv, dv));
+                    }
+                }
+            }
+        }
         for sys_kind in ["wall", "floor", "roof", "ceiling"] {
             if let Some(kind_map) = types_obj.get(sys_kind).and_then(Value::as_object) {
                 for (t_name, t_val) in kind_map {
@@ -2328,6 +2341,13 @@ pub fn convert_bimc_project(
                     obj.insert("height".to_string(), json!(height.max(100.0)));
                     obj.insert("rotation_deg".to_string(), json!(angle));
                     obj.insert("type_name".to_string(), json!(type_name));
+                    if let Some(&(cw, cd)) = column_type_dims_mm
+                        .get(type_guid)
+                        .or_else(|| column_type_dims_mm.get(&type_name))
+                    {
+                        obj.insert("width_mm".to_string(), json!(cw));
+                        obj.insert("depth_mm".to_string(), json!(cd));
+                    }
                     obj.insert("structural".to_string(), json!(cat == "structuralcolumn"));
                     obj.insert(
                         "base_point".to_string(),
@@ -6495,5 +6515,47 @@ mod tests {
             .find(|e| e["category"] == "structuralcolumn" || e["category"] == "column")
             .unwrap();
         assert!((legacy_col.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn arc116_column_emits_width_and_depth_mm_from_bimcraft_type() {
+        let project = json!({
+            "uid": 11601,
+            "library": {
+                "100": { "kind": "type:column", "name": "K1_Rect", "guid": "col-type-1" }
+            },
+            "types": {
+                "column": {
+                    "K1_Rect": { "width": 600.0, "depth": 300.0, "round": false }
+                }
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "2": { "guid": "lvl-2", "category": "level", "name": "Level 2", "elevation": 3600.0 },
+                "3": {
+                    "guid": "col-1",
+                    "category": "structuralcolumn",
+                    "type": "col-type-1",
+                    "level": "lvl-1",
+                    "top_level": "lvl-2",
+                    "at": [5000.0, 2000.0],
+                    "angle": 90.0,
+                    "base_offset": -300.0,
+                    "top_offset": -200.0
+                }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+        let col = ir["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "column")
+            .unwrap();
+        assert_eq!(col.get("width_mm").and_then(Value::as_f64), Some(600.0));
+        assert_eq!(col.get("depth_mm").and_then(Value::as_f64), Some(300.0));
+        assert_eq!(col.get("rotation_deg").and_then(Value::as_f64), Some(90.0));
     }
 }
