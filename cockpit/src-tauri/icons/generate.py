@@ -2,9 +2,11 @@
 
     python generate.py        (needs Pillow)
 
-One mark on a 32-unit grid: an isometric block, three legs under one plate ("m").
-All slopes are 2:1 and all verticals sit on whole units, so multiples of 32 px are
-pixel-exact. 16, 20, 24 and 40 px get their own geometry, snapped to whole pixels.
+Section Stair Mux (C2-V2, {arch++} Dark Graphite):
+  - Classic tmux 3-pane T-split in crisp off-white (#f4f4f4)
+  - Architectural cross-section details (45-deg staircase + two story portals)
+    in subdued dark graphite (#52525b) for clear figure-ground hierarchy
+  - Signature {arch++} signal-red bottom status bar (#e5484d) on obsidian (#101012)
 """
 import io
 import struct
@@ -15,53 +17,83 @@ from PIL import Image, ImageDraw
 ICONS = Path(__file__).resolve().parent
 SVG = ICONS.parents[1] / "public" / "favicon.svg"
 
-TILE, EDGE = "#121212", "#262626"
-PLATE, BODY, REVEAL = "#e5484d", "#f4f4f4", "#737373"
+TILE, EDGE = "#101012", "#262626"
+STRUCT, DETAIL, BAR = "#f4f4f4", "#52525b", "#e5484d"
 
-# half width, outer leg, half of centre leg, lintel, gap under plate, height, top y, reveal
-MASTER = dict(u=32, hw=12, leg=4, half=2, lint=4, gap=2, h=12, y0=3, t=1.5)
+# Master geometry on a 112x112 full-bleed rounded-square grid (rx=19).
+# Vertical wall width = 7 (exact 1/16 of 112), staircase = five 9x9 steps at 45 deg.
+MASTER = dict(
+    u=112.0,
+    rx=19.0,
+    bar_y=96.0,
+    vx=52.5,
+    vw=7.0,
+    hy=51.0,
+    hh=7.0,
+    stair_x0=7.5,
+    steps=5,
+    step=9.0,
+    door_x=80.75,
+    door_w=10.0,
+    door_top_y=20.0,
+    door_bot_y=69.0,
+)
+
+# Pixel-snapped hinting for small raster sizes (keeps T-dividers & bar razor-sharp).
 HINTED = {
-    16: dict(u=16, hw=6, leg=2, half=1, lint=2, gap=1, h=6, y0=2, t=0),
-    20: dict(u=20, hw=7, leg=2, half=1, lint=3, gap=1, h=8, y0=2, t=0),
-    24: dict(u=24, hw=9, leg=3, half=2, lint=3, gap=1, h=9, y0=2.5, t=0),
-    40: dict(u=40, hw=15, leg=5, half=3, lint=5, gap=2, h=15, y0=4, t=0),
+    16: dict(u=16.0, rx=3.0, bar_y=13.0, vx=7.0, vw=2.0, hy=7.0, hh=1.0, stair_x0=1.0, steps=3, step=2.0, door_x=11.0, door_w=2.0, door_top_y=3.0, door_bot_y=10.0),
+    20: dict(u=20.0, rx=3.5, bar_y=17.0, vx=9.0, vw=2.0, hy=9.0, hh=1.5, stair_x0=1.0, steps=4, step=2.0, door_x=14.0, door_w=2.0, door_top_y=4.0, door_bot_y=12.0),
+    24: dict(u=24.0, rx=4.0, bar_y=20.0, vx=11.0, vw=2.0, hy=11.0, hh=2.0, stair_x0=2.0, steps=3, step=3.0, door_x=17.0, door_w=2.0, door_top_y=4.0, door_bot_y=15.0),
+    32: dict(u=32.0, rx=5.5, bar_y=27.0, vx=15.0, vw=2.0, hy=15.0, hh=2.0, stair_x0=3.0, steps=4, step=3.0, door_x=23.0, door_w=3.0, door_top_y=6.0, door_bot_y=20.0),
+    40: dict(u=40.0, rx=7.0, bar_y=34.0, vx=19.0, vw=2.5, hy=18.0, hh=2.5, stair_x0=3.0, steps=4, step=4.0, door_x=29.0, door_w=3.5, door_top_y=7.0, door_bot_y=25.0),
 }
 
 
-def glyph(u, hw, leg, half, lint, gap, h, y0, t):
-    cx, hh = u / 2, hw / 2
-    eave = y0 + gap + hh
-    shapes = [(PLATE, [(cx, y0), (cx + hw, y0 + hh), (cx, y0 + hw), (cx - hw, y0 + hh)])]
-
-    def side(s):
-        pt = lambda a, dy: (cx + s * (hw - a), eave + a / 2 + dy)  # a: distance from outer edge
-        b = hw - half
-        return [pt(0, 0), pt(hw, 0), pt(hw, h), pt(b, h), pt(b, lint), pt(leg, lint), pt(leg, h), pt(0, h)]
-
-    left, right = side(-1), side(1)
-    if t:  # wall thickness seen through each opening
-        for s in (-1, 1):
-            x, y = cx + s * (hw - leg), eave + leg / 2
-            shapes.append((REVEAL, [(x, y + lint), (x - s * t, y + lint + t / 2), (x - s * t, y + h - t / 2), (x, y + h)]))
-    # one outline for both faces, so no seam shows on the fold
-    shapes.append((BODY, left[:2] + right[:1] + right[:1:-1] + left[3:]))
-    return shapes
+def stair_polygon(x0, bar_y, steps, step, vx, hy):
+    pts = [(x0, bar_y)]
+    x, y = x0, bar_y
+    for _ in range(steps):
+        y -= step
+        pts.append((x, y))
+        x += step
+        pts.append((x, y))
+    # Meet vertical wall cleanly and return along the 45-degree soffit line
+    if pts[-1] != (vx, hy):
+        pts.append((vx, hy))
+    pts.append((vx, hy + step))
+    soffit_x = vx - (bar_y - (hy + step))
+    pts.append((soffit_x, bar_y))
+    return pts
 
 
 def render(size, ss=16):
     g = dict(HINTED.get(size, MASTER))
-    if size < 48:
-        g["t"] = 0
     if size >= 256:
         ss = 8
     n, k = size * ss, size * ss / g["u"]
+    r = g["rx"] * k
+    b = max(1.0, size / 128.0) * ss
+
+    # Dark tile with crisp subtle rim (keeps silhouette visible on dark taskbars)
     img = Image.new("RGB", (n, n), EDGE)
     d = ImageDraw.Draw(img)
-    b, r = max(1, size / 128) * ss, n * 6 / 32
-    d.rounded_rectangle([b, b, n - b - 1, n - b - 1], r - b, fill=TILE)
-    for colour, pts in glyph(**g):
-        d.polygon([(x * k, y * k) for x, y in pts], fill=colour)
-    mask = Image.new("L", (n, n))
+    d.rounded_rectangle([b, b, n - b - 1, n - b - 1], max(0.0, r - b), fill=TILE)
+
+    # Architectural cross-section details in subdued graphite (#52525b)
+    stair = stair_polygon(g["stair_x0"], g["bar_y"], g["steps"], g["step"], g["vx"], g["hy"])
+    d.polygon([(x * k, y * k) for x, y in stair], fill=DETAIL)
+    d.rectangle([g["door_x"] * k, g["door_top_y"] * k, (g["door_x"] + g["door_w"]) * k, g["hy"] * k], fill=DETAIL)
+    d.rectangle([g["door_x"] * k, g["door_bot_y"] * k, (g["door_x"] + g["door_w"]) * k, g["bar_y"] * k], fill=DETAIL)
+
+    # Main tmux 3-pane T-frame in crisp off-white (#f4f4f4)
+    d.rectangle([g["vx"] * k, 0, (g["vx"] + g["vw"]) * k, g["bar_y"] * k], fill=STRUCT)
+    d.rectangle([g["vx"] * k, g["hy"] * k, n, (g["hy"] + g["hh"]) * k], fill=STRUCT)
+
+    # Signature {arch++} red bottom status bar (#e5484d)
+    d.rectangle([0, g["bar_y"] * k, n, n], fill=BAR)
+
+    # Rounded-square alpha mask
+    mask = Image.new("L", (n, n), 0)
     ImageDraw.Draw(mask).rounded_rectangle([0, 0, n - 1, n - 1], r, fill=255)
     out = img.resize((size, size), Image.BOX)
     out.putalpha(mask.resize((size, size), Image.BOX))
@@ -69,17 +101,28 @@ def render(size, ss=16):
 
 
 def svg():
+    g = MASTER
     num = lambda v: f"{v:g}"
-    path = lambda pts: "M" + "L".join(f"{num(x)} {num(y)}" for x, y in pts) + "Z"
-    cls = {REVEAL: ' class="reveal"'}
-    rows = [f'  <path{cls.get(c, "")} fill="{c}" d="{path(p)}"/>' for c, p in glyph(**MASTER)]
+    stair = stair_polygon(g["stair_x0"], g["bar_y"], g["steps"], g["step"], g["vx"], g["hy"])
+    stair_pts = " ".join(f"{num(x)},{num(y)}" for x, y in stair)
+    u, rx = num(g["u"]), num(g["rx"])
     return "\n".join([
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">',
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {u} {u}" fill="none">',
         "  <title>bimmux</title>",
-        "  <style>@media (max-width: 47px) { .reveal { display: none } }</style>",
-        f'  <rect width="32" height="32" rx="6" fill="{EDGE}"/>',
-        f'  <rect x=".25" y=".25" width="31.5" height="31.5" rx="5.75" fill="{TILE}"/>',
-        *rows, "</svg>", ""])
+        f'  <defs><clipPath id="r"><rect width="{u}" height="{u}" rx="{rx}"/></clipPath></defs>',
+        '  <g clip-path="url(#r)">',
+        f'    <rect width="{u}" height="{num(g["bar_y"])}" fill="{EDGE}"/>',
+        f'    <rect x="1" y="1" width="{num(g["u"] - 2)}" height="{num(g["u"] - 2)}" rx="{num(g["rx"] - 1)}" fill="{TILE}"/>',
+        f'    <polygon points="{stair_pts}" fill="{DETAIL}"/>',
+        f'    <rect x="{num(g["door_x"])}" y="{num(g["door_top_y"])}" width="{num(g["door_w"])}" height="{num(g["hy"] - g["door_top_y"])}" fill="{DETAIL}"/>',
+        f'    <rect x="{num(g["door_x"])}" y="{num(g["door_bot_y"])}" width="{num(g["door_w"])}" height="{num(g["bar_y"] - g["door_bot_y"])}" fill="{DETAIL}"/>',
+        f'    <rect x="{num(g["vx"])}" width="{num(g["vw"])}" height="{num(g["bar_y"])}" fill="{STRUCT}"/>',
+        f'    <rect x="{num(g["vx"])}" y="{num(g["hy"])}" width="{num(g["u"] - g["vx"])}" height="{num(g["hh"])}" fill="{STRUCT}"/>',
+        f'    <rect y="{num(g["bar_y"])}" width="{u}" height="{num(g["u"] - g["bar_y"])}" fill="{BAR}"/>',
+        "  </g>",
+        "</svg>",
+        "",
+    ])
 
 
 def ico_entry(img):
