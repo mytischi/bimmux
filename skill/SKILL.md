@@ -38,7 +38,8 @@ Heavy geometry stays out-of-band on disk (`.bimc`, `.3dm`, `.blend`, `.ifc`, `.o
    bimmux guard lock --doc-pattern "PROD_*"
    bimmux guard status
    ```
-   Locked models reject `apply`/`doc save` with `READ_ONLY_GUARD`, while allowing `pull`, `plan`, read-only `capture`, `export`, and `clash --revit`.
+   Locked models reject `apply`/`doc save` with `READ_ONLY_GUARD`, while allowing `pull`, `plan`, `verify`, read-only `capture`, `export`, and `clash --revit`.
+   `bimmux doctor` also shows the open document's Project Base Point X, Y, Z shift and rotation (`--json` and human output).
 3. **PowerShell 5.1 pitfall:** Never use `>` to save IR JSON (writes UTF-16LE). Always pass `--out file.ir.json` or pipe `|`.
 
 ---
@@ -118,20 +119,31 @@ Large models are applied in parts:
 - `--batch-seconds <s>` (default `30`) commits about every `<s>` seconds. If an apply is interrupted, repeat the same command: it continues from the last committed part without duplicates. `0` applies everything in one transaction.
 - `--timeout-ms <ms>` (default `120000`) is the wait for one part, not for the whole apply.
 
-Levels and grids: an untracked level or grid with the same name is adopted. One already tracked under another `sync_key` is reported as `LEVEL_NAME_CONFLICT` / `GRID_NAME_CONFLICT`.
+Partial transfer (`--only`):
+- `plan` and `apply` accept repeatable `--only <sync_key glob>` masks (e.g. `--only "wall/floor2/*" --only "door/D*"`) to sync a subset of an IR file.
+- Required dependencies (host walls, inserts of chosen walls, levels, system types, materials, families and nested families) are included automatically; unchanged host walls remain `noop`.
+- `plan --only` shows the exact actions `apply --only` will run and lists added dependencies separately.
+- With `--prune`, `--only` deletes only orphaned tracked elements whose `sync_key` matches a mask, never other elements. An `--only` mask with no matches returns `ONLY_NO_MATCHES` (exit `2`). Works with `--batch-seconds` and resume.
 
-`--prune` never deletes loaded families. It does delete every tracked element of the same `source.id` that is missing from the file: **never use it with a partial IR** (one floor, a few changed elements).
+Levels, grids, and Project Base Point:
+- An untracked level or grid with the same name is adopted. A level tracked under another `sync_key` of the same `source.id` with the same name and elevation is adopted and re-keyed cleanly (`LEVEL_NAME_CONFLICT` stays for other sources or different elevations). `--prune` never deletes an element adopted or updated under a new key in the same run (including across batched apply parts and resume).
+- When the document's Project Base Point has a non-zero shift or rotation, `plan` and `apply` warn with `PROJECT_BASE_POINT_SHIFTED` and name the input IR's `origin` (`internal` vs `project_base`). `plan` also warns with `LEVEL_ELEVATION_CONSTANT_SHIFT` when IR levels differ from same-named Revit levels by a constant value. Zero shift produces no extra messages.
+
+`--prune` never deletes loaded families. Without `--only`, it deletes every tracked element of the same `source.id` that is missing from the file: **never use `--prune` without `--only` on a partial IR** (one floor, a few changed elements).
 
 **Storefronts with doors.** Model a storefront as a curtain wall and put each door in a cell of its grid, not as one big family:
 - Python: `scene.add_storefront(sync_key, start, end, level, columns, rows, doors=[{"column": 1, "row": 0, "hinge": "start", "swing": "left"}])`. `columns` and `rows` are cell sizes between mullion axes.
 - BIMCraft: draw a curtain wall and place the door or window in it; `bimmux-bimcraft` writes the grid and cells to IR v0.3.
 - IR: wall `curtain`, door/window instance `cell`, family `hosting: "curtain_panel"`. The cell sets the door size.
 
-### Step E — Native Revit 3D Verification Screenshot
+### Step E — Post-Apply Geometry Verification (`bimmux verify`) & Revit Screenshot
 ```powershell
+bimmux --target 2026 --doc MyModel verify model.ir.json --json
+bimmux --target 2026 --doc MyModel verify model.ir.json --bbox-tol-mm 1.0 --volume-tol-pct 0.5
 bimmux --target 2026 --doc MyModel capture --out revit_3d.png --view iso3d --width 1600
 ```
-Pass `--sync-keys key1,key2` to frame a tight `SectionBox` around just-modified elements.
+- `bimmux verify` is read-only (works under `bimmux guard lock`). It matches live Revit elements against the IR by `sync_key` and checks project-coordinate bounding box (default `--bbox-tol-mm 1.0`, accounting for shifted Project Base Point), volume (default `--volume-tol-pct 0.5`, supporting wall joins, hosted openings, curtain walls/panels, and sum or union of joined bodies), materials (disable with `--no-materials`), and presence (missing in Revit or empty body). Non-solid kinds (`level`, `grid`, `room`, `area`) and library families whose geometry the IR does not know are listed in `skipped` and never counted as matching. Exits `2` on any mismatch.
+- `bimmux capture` takes a native Revit 3D PNG screenshot; pass `--sync-keys key1,key2` to frame a tight `SectionBox` around just-modified elements.
 
 ---
 
@@ -271,7 +283,7 @@ Every CLI failure (`--json`) emits a structured envelope (`code`, `message`, `re
 | Exit Code | Meaning | Agent Recovery |
 | --- | --- | --- |
 | `0` | Success | Continue |
-| `2` | Client pre-flight error (`SHORT_CURVE`, `UNCLOSED_LOOP`, `AMBIGUOUS_TARGET`, `INVALID_GEOMETRY`), `audit --fail-on`, or `clash --fail-on-clash` | Fix exact JSONPath `error.context.path`, add `--target`, or resolve reported clash IDs |
+| `2` | Client pre-flight error (`SHORT_CURVE`, `UNCLOSED_LOOP`, `AMBIGUOUS_TARGET`, `INVALID_GEOMETRY`, `ONLY_NO_MATCHES`), `verify` mismatch, `audit --fail-on`, or `clash --fail-on-clash` | Fix exact JSONPath `error.context.path`, add `--target`, check `--only` mask, or resolve reported mismatches/clashes |
 | `3` | `DAEMON_UNREACHABLE` / `REVIT_UI_TIMEOUT` (`retryable: true`) | Run `bimmux up` or dismiss blocking Revit modal dialog, then retry |
 | `4` | `DOC_MISMATCH`, `READ_ONLY_GUARD`, `MISSING_LEVEL`, `MISSING_TYPE`, `MAX_PATH_EXCEEDED` | Follow `error.hint` verbatim (pick from `context.available[]`, shorten path, or unlock guard) |
 | `5` | Partial `apply` | Inspect `result.results[]` items where `action == "failed"` |
