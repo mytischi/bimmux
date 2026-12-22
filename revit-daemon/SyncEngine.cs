@@ -553,8 +553,18 @@ namespace Bimmux.RevitDaemon
                 StringComparer.Ordinal);
 
             var pass0Summary = new Dictionary<string, object>(StringComparer.Ordinal);
+            var elementIdToSyncKey = new Dictionary<long, string>();
+            foreach (var kv in tracked)
+                elementIdToSyncKey[kv.Value.ElementId] = kv.Key;
 
-            using (var txContext = new BatchTransactionContext(doc, "bimmux apply (" + sourceId + ")", warnings))
+            // Pre-write warning for Copy/Monitored levels and grids (IsMonitoringLinkElement)
+            WarnOnMonitoredLevelsAndGrids(doc, elements, tracked, warnings);
+
+            using (var txContext = new BatchTransactionContext(
+                doc,
+                "bimmux apply (" + sourceId + ")",
+                warnings,
+                resolveSyncKeyByElementId: id => elementIdToSyncKey.TryGetValue(id, out var sk) ? sk : null))
             {
                 var buildCtx = new BimBuildContext(doc, ctx, fallbackTypes, baseDir, tracked, warnings, txContext, ir);
 
@@ -676,6 +686,8 @@ namespace Bimmux.RevitDaemon
 
                         // Case C — Create or Full Upsert (including SketchEditScope in-place updates & UniqueId adoption)
                         var itemRes = BimBuilder.Upsert(buildCtx, el, existing, applyAnnotations, applyColors);
+                        if (itemRes?.Element != null)
+                            elementIdToSyncKey[itemRes.Element.Id.Value] = syncKey;
                         ElementTracker.Write(itemRes.Element, syncKey, sourceId, hashes.Encoded);
 
                         if (IsMepKind(kind))
@@ -2719,6 +2731,103 @@ namespace Bimmux.RevitDaemon
             }
 
             return result;
+        }
+
+        internal static Dictionary<string, object> BuildMonitoredElementWarning(
+            string syncKey,
+            string kind,
+            long elementId,
+            string elementName,
+            IList<long> monitoredLinkIds)
+        {
+            var w = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["source"] = "copy_monitor_check",
+                ["severity"] = "warning",
+                ["code"] = "MONITORED_LINK_ELEMENT",
+                ["sync_key"] = syncKey ?? string.Empty,
+                ["kind"] = kind ?? string.Empty,
+                ["element_id"] = elementId,
+                ["message"] = $"{kind} '{elementName}' (id={elementId}) is Copy/Monitored from a linked model (IsMonitoringLinkElement=true); modifying it may trigger Revit Copy/Monitor alerts or transaction rollback."
+            };
+            if (monitoredLinkIds != null && monitoredLinkIds.Count > 0)
+                w["monitored_link_ids"] = monitoredLinkIds.Cast<object>().ToList();
+            return w;
+        }
+
+        private static void WarnOnMonitoredLevelsAndGrids(
+            Document doc,
+            List<Dictionary<string, object>> elements,
+            Dictionary<string, TrackRecord> tracked,
+            List<Dictionary<string, object>> warnings)
+        {
+            if (doc == null || elements == null || warnings == null)
+                return;
+
+            Dictionary<string, Level> levelsByName = null;
+            Dictionary<string, Grid> gridsByName = null;
+
+            foreach (var el in elements)
+            {
+                string kind = (JsonCodec.GetString(el, "kind", string.Empty) ?? string.Empty).ToLowerInvariant();
+                if (kind != "level" && kind != "grid")
+                    continue;
+
+                string syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
+                string name = JsonCodec.GetString(el, "name");
+                Element target = null;
+
+                if (tracked != null && tracked.TryGetValue(syncKey, out var tr) && tr?.Element != null && tr.Element.IsValidObject)
+                {
+                    target = tr.Element;
+                }
+                else if (!string.IsNullOrEmpty(name))
+                {
+                    if (kind == "level")
+                    {
+                        if (levelsByName == null)
+                        {
+                            levelsByName = new Dictionary<string, Level>(StringComparer.OrdinalIgnoreCase);
+                            foreach (Level l in new FilteredElementCollector(doc).OfClass(typeof(Level)))
+                                if (!string.IsNullOrEmpty(l.Name) && !levelsByName.ContainsKey(l.Name))
+                                    levelsByName[l.Name] = l;
+                        }
+                        if (levelsByName.TryGetValue(name, out var lvl))
+                            target = lvl;
+                    }
+                    else
+                    {
+                        if (gridsByName == null)
+                        {
+                            gridsByName = new Dictionary<string, Grid>(StringComparer.OrdinalIgnoreCase);
+                            foreach (Grid g in new FilteredElementCollector(doc).OfClass(typeof(Grid)))
+                                if (!string.IsNullOrEmpty(g.Name) && !gridsByName.ContainsKey(g.Name))
+                                    gridsByName[g.Name] = g;
+                        }
+                        if (gridsByName.TryGetValue(name, out var grd))
+                            target = grd;
+                    }
+                }
+
+                if (target == null)
+                    continue;
+
+                try
+                {
+                    if (target.IsMonitoringLinkElement())
+                    {
+                        var linkIds = new List<long>();
+                        try
+                        {
+                            foreach (var lid in target.GetMonitoredLinkElementIds())
+                                linkIds.Add(lid.Value);
+                        }
+                        catch { }
+                        warnings.Add(BuildMonitoredElementWarning(syncKey, kind, target.Id.Value, target.Name ?? name, linkIds));
+                    }
+                }
+                catch { }
+            }
         }
 
         internal static void ApplyPulledIfcExtensions(

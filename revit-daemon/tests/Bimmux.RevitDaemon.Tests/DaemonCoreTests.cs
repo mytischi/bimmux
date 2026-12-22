@@ -1069,5 +1069,46 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.False(cleanErr);
             Assert.Empty(cleanWarns);
         }
+
+        [Fact]
+        public void Arc120_RollbackException_IncludesFailuresAndSyncKeys_And_MonitoredElementWarning()
+        {
+            var capturedErrors = new List<Dictionary<string, object>>
+            {
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "revit_failure_preprocessor",
+                    ["severity"] = "error",
+                    ["failure_id"] = "12345678-1111-2222-3333-444444444444",
+                    ["message"] = "Level elevation cannot be modified while monitored.",
+                    ["element_ids"] = new List<long> { 9001L, 9002L },
+                    ["action"] = "rollback_required"
+                }
+            };
+
+            var ex = BatchTransactionContext.BuildRollbackException(
+                "RolledBack",
+                capturedErrors,
+                id => id == 9001L ? "level/L2" : null);
+
+            Assert.Equal("REVIT_TRANSACTION_ROLLED_BACK", ex.ErrorCode);
+            Assert.Contains("Level elevation cannot be modified while monitored.", ex.Message);
+            Assert.Contains("level/L2", ex.Message);
+            Assert.Equal("RolledBack", ex.Context["transaction_status"]);
+
+            var failures = Assert.IsType<List<Dictionary<string, object>>>(ex.Context["failures"]);
+            Assert.Single(failures);
+            Assert.Equal("12345678-1111-2222-3333-444444444444", failures[0]["failure_id"]);
+            Assert.Equal("level/L2", failures[0]["sync_key"]);
+            var syncKeys = Assert.IsType<List<string>>(failures[0]["sync_keys"]);
+            Assert.Contains("level/L2", syncKeys);
+
+            // Monitored element pre-write warning
+            var warn = SyncEngine.BuildMonitoredElementWarning("level/L2", "level", 9001L, "Level 2", new List<long> { 500L });
+            Assert.Equal("MONITORED_LINK_ELEMENT", warn["code"]);
+            Assert.Equal("level/L2", warn["sync_key"]);
+            Assert.Equal(9001L, warn["element_id"]);
+            Assert.Contains("IsMonitoringLinkElement", Assert.IsType<string>(warn["message"]));
+        }
     }
 }
