@@ -1297,9 +1297,7 @@ pub fn audit_scene(
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_lowercase();
-                    let top_z = if let Some(&tz) =
-                        levels_z.get(&tk).filter(|_| el.get("height").is_none())
-                    {
+                    let top_z = if let Some(&tz) = levels_z.get(&tk) {
                         tz + el.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale
                     } else {
                         let def_h = if units == "mm" {

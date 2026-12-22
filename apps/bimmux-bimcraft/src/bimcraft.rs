@@ -1967,23 +1967,27 @@ pub fn convert_bimc_project(
                         .get(type_guid)
                         .cloned()
                         .unwrap_or_else(|| "Generic - 200mm".to_string());
-                    let top_level = el
+                    let top_level_info = el
                         .get("top_level")
                         .and_then(Value::as_str)
-                        .and_then(|g| levels_by_guid.get(g))
-                        .map(|l| l.name.clone());
-                    let height = el.get("height").and_then(Value::as_f64).unwrap_or(3000.0);
+                        .and_then(|g| levels_by_guid.get(g));
                     let base_offset = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0);
                     let top_offset = el.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0);
-                    let z = winfo.level_elev + base_offset - origin_shift[2];
+                    let base_z = winfo.level_elev + base_offset;
+                    let height = top_level_info
+                        .map(|tl| (tl.elevation + top_offset) - base_z)
+                        .filter(|h| *h > 10.0)
+                        .or_else(|| el.get("height").and_then(Value::as_f64).filter(|h| *h > 10.0))
+                        .unwrap_or(3000.0);
+                    let z = base_z - origin_shift[2];
 
                     let mut obj = Map::new();
                     obj.insert("sync_key".to_string(), json!(winfo.sync_key));
                     obj.insert("kind".to_string(), json!("wall"));
                     obj.insert("name".to_string(), json!(format!("Wall {}", id_str)));
                     obj.insert("level".to_string(), json!(winfo.level_name));
-                    if let Some(tl) = top_level {
-                        obj.insert("top_level".to_string(), json!(tl));
+                    if let Some(tl) = top_level_info {
+                        obj.insert("top_level".to_string(), json!(tl.name));
                     }
                     obj.insert("height".to_string(), json!(height.max(100.0)));
                     obj.insert("base_offset".to_string(), json!(base_offset));
@@ -2291,13 +2295,18 @@ pub fn convert_bimc_project(
                         .get(lvl_guid)
                         .map(|l| (l.name.clone(), l.elevation))
                         .unwrap_or_else(|| (default_level_name.clone(), default_level_elev));
-                    let top_level = el
+                    let top_level_info = el
                         .get("top_level")
                         .and_then(Value::as_str)
-                        .and_then(|g| levels_by_guid.get(g))
-                        .map(|l| l.name.clone());
+                        .and_then(|g| levels_by_guid.get(g));
                     let base_offset = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0);
-                    let height = el.get("height").and_then(Value::as_f64).unwrap_or(3000.0);
+                    let top_offset = el.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0);
+                    let base_z = lvl_elev + base_offset;
+                    let height = top_level_info
+                        .map(|tl| (tl.elevation + top_offset) - base_z)
+                        .filter(|h| *h > 10.0)
+                        .or_else(|| el.get("height").and_then(Value::as_f64).filter(|h| *h > 10.0))
+                        .unwrap_or(3000.0);
                     let angle = el.get("angle").and_then(Value::as_f64).unwrap_or(0.0);
                     let type_guid = el.get("type").and_then(Value::as_str).unwrap_or("");
                     let type_name = guid_to_name
@@ -2311,8 +2320,8 @@ pub fn convert_bimc_project(
                     obj.insert("kind".to_string(), json!("column"));
                     obj.insert("name".to_string(), json!(format!("Column {}", id_str)));
                     obj.insert("level".to_string(), json!(lvl_name));
-                    if let Some(tl) = top_level {
-                        obj.insert("top_level".to_string(), json!(tl));
+                    if let Some(tl) = top_level_info {
+                        obj.insert("top_level".to_string(), json!(tl.name));
                     }
                     obj.insert("height".to_string(), json!(height.max(100.0)));
                     obj.insert("rotation_deg".to_string(), json!(angle));
@@ -6346,5 +6355,37 @@ mod tests {
         let room = els.iter().find(|e| e["kind"] == "room").unwrap();
         let area = room["area_m2"].as_f64().unwrap();
         assert!((area - 18.28).abs() < 0.2, "expected ~18.28 m2 curved room area, got {}", area);
+    }
+
+    #[test]
+    fn arc110_wall_and_column_height_uses_top_level_and_offsets_not_3000() {
+        let project = json!({
+            "uid": 11001,
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "2": { "guid": "lvl-2", "category": "level", "name": "Level 2", "elevation": 3800.0 },
+                // BIMCraft always stores default height=3000 even when top_level is set
+                "3": { "guid": "w-top", "category": "wall", "level": "lvl-1", "top_level": "lvl-2", "start": [0.0, 0.0], "end": [5000.0, 0.0], "height": 3000.0, "base_offset": -200.0, "top_offset": -300.0 },
+                "4": { "guid": "c-top", "category": "column", "level": "lvl-1", "top_level": "lvl-2", "at": [2000.0, 2000.0], "height": 3000.0, "base_offset": -150.0, "top_offset": -250.0 },
+                "5": { "guid": "w-def", "category": "wall", "level": "lvl-1", "start": [0.0, 4000.0], "end": [5000.0, 4000.0] },
+                "6": { "guid": "c-exp", "category": "column", "level": "lvl-1", "at": [4000.0, 2000.0], "height": 4200.0 }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+        let els = ir["elements"].as_array().unwrap();
+
+        let w_top = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "3").unwrap();
+        assert!((w_top["height"].as_f64().unwrap() - 3700.0).abs() < 1e-3, "w_top={:?}", w_top);
+
+        let c_top = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "4").unwrap();
+        assert!((c_top["height"].as_f64().unwrap() - 3700.0).abs() < 1e-3, "c_top={:?}", c_top);
+
+        let w_def = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "5").unwrap();
+        assert!((w_def["height"].as_f64().unwrap() - 3000.0).abs() < 1e-3);
+
+        let c_exp = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "6").unwrap();
+        assert!((c_exp["height"].as_f64().unwrap() - 4200.0).abs() < 1e-3);
     }
 }

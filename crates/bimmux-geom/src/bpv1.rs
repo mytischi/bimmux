@@ -8,8 +8,9 @@ use crate::prebuilt::{parse_inline_mesh_parts, PrebuiltMeshMap};
 use crate::primitives::{
     axis_box, box_prism_along_segment, extract_curve_loop_xy, extruded_polygon_prism_with_holes,
     non_neg_f64, oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, positive_f64,
-    resolve_beam_dims_mm, resolve_column_dims_mm, resolve_element_mesh, resolve_slab_thickness_mm,
-    resolve_wall_thickness_mm, wall_curve_mesh, RawMesh,
+    resolve_beam_dims_mm, resolve_column_dims_mm, resolve_constrained_height_mm,
+    resolve_element_mesh, resolve_slab_thickness_mm, resolve_wall_thickness_mm, wall_curve_mesh,
+    RawMesh,
 };
 use crate::v03::{
     build_family_instance_v03_parts, build_wall_with_openings_meshes, IrV03Context,
@@ -688,24 +689,13 @@ pub(crate) fn build_element_meshes(
                         p0[2] += base_off;
                         p1[2] += base_off;
                     }
-                    let constrained_h = el.get("top_level").and_then(Value::as_str).and_then(|top_lvl| {
-                        let tz = level_z.get(&top_lvl.to_lowercase()).copied()?;
-                        let top_off = el
-                            .get("top_offset")
-                            .and_then(Value::as_f64)
-                            .unwrap_or(0.0)
-                            * scale;
-                        let dh = (tz + top_off) - p0[2];
-                        (dh > 10.0).then_some(dh)
-                    });
-                    let h = constrained_h
-                        .or_else(|| {
-                            el.get("height")
-                                .and_then(Value::as_f64)
-                                .map(|v| v * scale)
-                                .filter(|v| *v > 10.0)
-                        })
-                        .unwrap_or(defs.wall_default_height_mm);
+                    let h = resolve_constrained_height_mm(
+                        el,
+                        p0[2],
+                        level_z,
+                        scale,
+                        defs.wall_default_height_mm,
+                    );
                     if let Some(m) = wall_curve_mesh(curve, p0, p1, scale, wall_thick, 0.0, h) {
                         parts.push((m, ROLE_SOLID, solid_rgba));
                     }
@@ -785,21 +775,13 @@ pub(crate) fn build_element_meshes(
                 } else {
                     bp[2]
                 };
-                let h = el
-                    .get("height")
-                    .and_then(Value::as_f64)
-                    .map(|v| v * scale)
-                    .or_else(|| {
-                        let top_lvl = el.get("top_level").and_then(Value::as_str)?;
-                        let tz = level_z.get(&top_lvl.to_lowercase()).copied()?;
-                        let dh = tz - z0;
-                        if dh > 10.0 {
-                            Some(dh)
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(defs.column_default_height_mm);
+                let h = resolve_constrained_height_mm(
+                    el,
+                    z0,
+                    level_z,
+                    scale,
+                    defs.column_default_height_mm,
+                );
                 let (col_w, col_d) = resolve_column_dims_mm(el, scale, None);
                 let hw = col_w * 0.5;
                 let hd = col_d * 0.5;

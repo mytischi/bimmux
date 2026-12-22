@@ -5,8 +5,9 @@ use bimmux_geom::primitives::{
     axis_box, box_prism_along_segment, default_category_for_kind, extract_connected_keys,
     extract_curve_loop_xy, extruded_polygon_prism_with_holes, non_neg_f64,
     oriented_prism_along_segment_3d, parse_arc_mid, parse_curve_endpoints, parse_pt3, positive_f64,
-    resolve_beam_dims_mm, resolve_column_dims_mm, resolve_element_mesh, resolve_slab_thickness_mm,
-    resolve_wall_thickness_mm, wall_curve_mesh, DimensionHints, RawMesh,
+    resolve_beam_dims_mm, resolve_column_dims_mm, resolve_constrained_height_mm,
+    resolve_element_mesh, resolve_slab_thickness_mm, resolve_wall_thickness_mm, wall_curve_mesh,
+    DimensionHints, RawMesh,
 };
 use bimmux_ir::defaults::geometry_defaults;
 use bimmux_ir::errors::{CliError, EXIT_INTERNAL};
@@ -278,11 +279,13 @@ pub fn bodies_from_ir_with_diagnostics(
                         if parse_arc_mid(curve, scale).is_none() {
                             axis_endpoints = Some((p0, p1));
                         }
-                        let h = el
-                            .get("height")
-                            .and_then(Value::as_f64)
-                            .map(|v| v * scale)
-                            .unwrap_or(defs.wall_default_height_mm);
+                        let h = resolve_constrained_height_mm(
+                            el,
+                            p0[2],
+                            &level_z,
+                            scale,
+                            defs.wall_default_height_mm,
+                        );
                         wall_curve_mesh(curve, p0, p1, scale, wall_thick, 0.0, h)
                     } else {
                         None
@@ -359,16 +362,18 @@ pub fn bodies_from_ir_with_diagnostics(
             }
             "column" => {
                 if let Some(bp) = el.get("base_point").and_then(|p| parse_pt3(p, scale)) {
-                    let h = el
-                        .get("height")
-                        .and_then(Value::as_f64)
-                        .map(|v| v * scale)
-                        .unwrap_or(defs.column_default_height_mm);
                     let z0 = if bp[2].abs() < 1e-3 && level_z.contains_key(&level.to_lowercase()) {
                         lvl_z
                     } else {
                         bp[2]
                     };
+                    let h = resolve_constrained_height_mm(
+                        el,
+                        z0,
+                        &level_z,
+                        scale,
+                        defs.column_default_height_mm,
+                    );
                     let (col_w, col_d) = resolve_column_dims_mm(el, scale, hints);
                     thickness_mm = col_w.max(col_d);
                     let hw = col_w * 0.5;

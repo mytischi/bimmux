@@ -1588,6 +1588,37 @@ pub fn wall_curve_length_mm(curve: &Value, scale: f64) -> Option<f64> {
     Some((p1[0] - p0[0]).hypot(p1[1] - p0[1]))
 }
 
+/// Resolve vertical element height (mm) with uniform priority:
+/// 1) `top_level` (+ optional `top_offset`) minus `base_z_mm` when > 10 mm
+/// 2) explicit `height` (preserving negative sign for downward columns when |h| > 10 mm)
+/// 3) `default_height_mm`
+pub fn resolve_constrained_height_mm(
+    el: &Value,
+    base_z_mm: f64,
+    level_z: &HashMap<String, f64>,
+    scale: f64,
+    default_height_mm: f64,
+) -> f64 {
+    if let Some(top_lvl) = el.get("top_level").and_then(Value::as_str) {
+        if let Some(&tz) = level_z.get(&top_lvl.trim().to_lowercase()) {
+            let top_off = el
+                .get("top_offset")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+                * scale;
+            let dh = (tz + top_off) - base_z_mm;
+            if dh > 10.0 {
+                return dh;
+            }
+        }
+    }
+    el.get("height")
+        .and_then(Value::as_f64)
+        .map(|v| v * scale)
+        .filter(|v| v.abs() > 10.0)
+        .unwrap_or(default_height_mm)
+}
+
 fn tessellate_arc_2d(
     a: [f64; 2],
     b: [f64; 2],

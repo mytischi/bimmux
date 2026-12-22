@@ -7,9 +7,10 @@
 
 use crate::primitives::{
     arc_wall_subsegment_prism, axis_box, extruded_polygon_prism_with_holes, fit_arc_2d,
-    parse_arc_mid, parse_curve_endpoints, parse_inline_mesh, parse_pt3, resolve_wall_thickness_mm,
-    ArcParams2d, RawMesh,
+    parse_arc_mid, parse_curve_endpoints, parse_inline_mesh, parse_pt3,
+    resolve_constrained_height_mm, resolve_wall_thickness_mm, ArcParams2d, RawMesh,
 };
+use bimmux_ir::defaults::geometry_defaults;
 pub use bimmux_ir::expr::{eval_formula_val, eval_visible_cond};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -401,23 +402,13 @@ impl<'a> IrV03Context<'a> {
                 .get(&("wall".to_string(), tname))
                 .map(|(t, _)| *t)
                 .unwrap_or_else(|| resolve_wall_thickness_mm(el, scale, None));
-            let h = el
-                .get("height")
-                .and_then(Value::as_f64)
-                .map(|v| v * scale)
-                .or_else(|| {
-                    let top_lvl = el.get("top_level").and_then(Value::as_str)?;
-                    let tz = level_z.get(&top_lvl.to_lowercase()).copied()?;
-                    let top_off =
-                        el.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
-                    let dh = (tz + top_off) - p0[2];
-                    if dh > 10.0 {
-                        Some(dh)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(3000.0);
+            let h = resolve_constrained_height_mm(
+                el,
+                p0[2],
+                level_z,
+                scale,
+                geometry_defaults().wall_default_height_mm,
+            );
             let arc_params = el
                 .get("curve")
                 .and_then(|c| parse_arc_mid(c, scale))
@@ -2080,5 +2071,113 @@ mod tests {
         let ns_parts = build_family_instance_v03_parts(&door_no_sill, &ctx, 1.0, 0.0, [0.7, 0.7, 0.7, 1.0]);
         let ns_min_z = ns_parts[0].0 .0.iter().map(|v| v[2]).fold(f64::INFINITY, f64::min);
         assert!((ns_min_z - 150.0).abs() < 1e-3, "no-sill min_z={}", ns_min_z);
+    }
+
+    #[test]
+    fn arc110_top_level_takes_priority_over_stale_height_for_walls_openings_and_columns() {
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "family_definitions": [{
+                "key": "f/door",
+                "name": "Door",
+                "category": "OST_Doors",
+                "hosting": "wall_opening",
+                "parameters": [
+                    { "name": "Width", "default": { "value": 900.0, "unit": "mm" } },
+                    { "name": "Height", "default": { "value": 2100.0, "unit": "mm" } }
+                ],
+                "parametric": {
+                    "forms": [{
+                        "id": "d0", "kind": "box_extrusion",
+                        "x0": "-Width / 2", "x1": "Width / 2",
+                        "y0": "-50", "y1": "50",
+                        "z0": "0", "z1": "Height"
+                    }]
+                }
+            }],
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                { "sync_key": "lvl/2", "kind": "level", "name": "Level 2", "elevation": 3800.0 },
+                // Wall WITH opening, stale height=3000, top_level=Level 2, base_offset=-200, top_offset=-300 -> Z=[-200, 3500]
+                {
+                    "sync_key": "w_open",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "top_level": "Level 2",
+                    "base_offset": -200.0,
+                    "top_offset": -300.0,
+                    "height": 3000.0,
+                    "thickness_mm": 200.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, -200.0], "end": [5000.0, 0.0, -200.0] }
+                },
+                {
+                    "sync_key": "d_in_w",
+                    "kind": "family_instance",
+                    "family_ref": "f/door",
+                    "level": "Level 1",
+                    "host_sync_key": "w_open",
+                    "location": [2000.0, 0.0, 0.0],
+                    "sill_height": 0.0
+                },
+                // Wall WITHOUT opening, same levels/offsets
+                {
+                    "sync_key": "w_plain",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "top_level": "Level 2",
+                    "base_offset": -200.0,
+                    "top_offset": -300.0,
+                    "height": 3000.0,
+                    "thickness_mm": 200.0,
+                    "curve": { "type": "line", "start": [0.0, 4000.0, -200.0], "end": [5000.0, 4000.0, -200.0] }
+                },
+                // Column with top_level=Level 2, base_point.z=-150, top_offset=-250, stale height=3000 -> Z=[-150, 3550]
+                {
+                    "sync_key": "col_1",
+                    "kind": "column",
+                    "level": "Level 1",
+                    "top_level": "Level 2",
+                    "top_offset": -250.0,
+                    "height": 3000.0,
+                    "base_point": [2500.0, 2000.0, -150.0]
+                }
+            ]
+        });
+
+        let mut lvl_z = HashMap::new();
+        lvl_z.insert("level 1".to_string(), 0.0);
+        lvl_z.insert("level 2".to_string(), 3800.0);
+        let ctx = IrV03Context::from_doc(&doc, 1.0, &lvl_z);
+
+        // 1. HostWallInfo for wall with opening must have height 3700, not stale 3000
+        assert!(
+            (ctx.host_walls["w_open"].height_mm - 3700.0).abs() < 1e-3,
+            "w_open height_mm={}",
+            ctx.host_walls["w_open"].height_mm
+        );
+
+        let z_bounds = |el: &Value| -> (f64, f64) {
+            let built = crate::bpv1::build_element_meshes(0, el, 1.0, &lvl_z, &HashMap::new(), &ctx, None)
+                .expect("element must build");
+            let mut mn = f64::INFINITY;
+            let mut mx = f64::NEG_INFINITY;
+            for ((vs, _), _, _) in built.parts {
+                for v in vs {
+                    mn = mn.min(v[2]);
+                    mx = mx.max(v[2]);
+                }
+            }
+            (mn, mx)
+        };
+
+        let (wo_min, wo_max) = z_bounds(&doc["elements"][2]);
+        assert!((wo_min - (-200.0)).abs() < 1e-3 && (wo_max - 3500.0).abs() < 1e-3, "w_open Z=[{wo_min}, {wo_max}]");
+
+        let (wp_min, wp_max) = z_bounds(&doc["elements"][4]);
+        assert!((wp_min - (-200.0)).abs() < 1e-3 && (wp_max - 3500.0).abs() < 1e-3, "w_plain Z=[{wp_min}, {wp_max}]");
+
+        let (c_min, c_max) = z_bounds(&doc["elements"][5]);
+        assert!((c_min - (-150.0)).abs() < 1e-3 && (c_max - 3550.0).abs() < 1e-3, "col_1 Z=[{c_min}, {c_max}]");
     }
 }
