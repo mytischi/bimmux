@@ -17,6 +17,7 @@ namespace Bimmux.RevitDaemon
     internal static class ClashGeometryExtractor
     {
         private const double FeetToMm = 304.8;
+        private const double CuFeetToMm3 = 304.8 * 304.8 * 304.8;
 
         private static readonly BuiltInCategory[] DefaultCategories = new[]
         {
@@ -62,6 +63,7 @@ namespace Bimmux.RevitDaemon
 
             bool includeLinks = JsonCodec.GetBool(paramObj, "include_links", true);
             bool trackedOnly = JsonCodec.GetBool(paramObj, "tracked_only", false);
+            bool verifyMode = JsonCodec.GetBool(paramObj, "verify_mode", false);
             double tessLevel = GetDoubleParam(paramObj, "tessellation_lod", 0.5);
             if (tessLevel < 0.05) tessLevel = 0.05;
             if (tessLevel > 1.0) tessLevel = 1.0;
@@ -75,7 +77,7 @@ namespace Bimmux.RevitDaemon
 
             var geomOpts = new Options
             {
-                DetailLevel = ViewDetailLevel.Medium,
+                DetailLevel = verifyMode ? ViewDetailLevel.Fine : ViewDetailLevel.Medium,
                 ComputeReferences = false,
                 IncludeNonVisibleObjects = false
             };
@@ -86,9 +88,11 @@ namespace Bimmux.RevitDaemon
 
             // Pre-load bimmux track map for host doc
             var trackById = new Dictionary<long, string>();
+            var trackedRecords = new Dictionary<string, TrackRecord>(StringComparer.Ordinal);
             try
             {
-                foreach (var kv in ElementTracker.ScanTrackedElements(hostDoc))
+                trackedRecords = ElementTracker.ScanTrackedElements(hostDoc);
+                foreach (var kv in trackedRecords)
                 {
                     if (kv.Value != null)
                         trackById[kv.Value.ElementId] = kv.Key;
@@ -100,54 +104,72 @@ namespace Bimmux.RevitDaemon
             {
                 sw.Write("{\"document\":");
                 WriteJsonString(sw, hostDoc.Title ?? string.Empty);
-                sw.Write(",\"units\":\"mm\",\"elements\":[");
+                sw.Write(",\"units\":\"mm\"");
+                WriteBasePointsJson(sw, hostDoc);
+                sw.Write(",\"elements\":[");
 
-                // 1. Host document elements
-                ExtractDocument(
-                    hostDoc,
-                    Transform.Identity,
-                    string.Empty,
-                    catFilter,
-                    trackedOnly,
-                    syncKeyFilter,
-                    trackById,
-                    geomOpts,
-                    tessLevel,
-                    sw,
-                    ref exportedCount,
-                    ref trianglesTotal);
-
-                // 2. Linked Revit models (RevitLinkInstance)
-                if (includeLinks && !trackedOnly)
+                if (verifyMode)
                 {
-                    var links = new FilteredElementCollector(hostDoc)
-                        .OfClass(typeof(RevitLinkInstance))
-                        .Cast<RevitLinkInstance>();
+                    ExtractTrackedElementsForVerify(
+                        hostDoc,
+                        trackedRecords,
+                        trackById,
+                        syncKeyFilter,
+                        geomOpts,
+                        tessLevel,
+                        sw,
+                        ref exportedCount,
+                        ref trianglesTotal);
+                }
+                else
+                {
+                    // 1. Host document elements
+                    ExtractDocument(
+                        hostDoc,
+                        Transform.Identity,
+                        string.Empty,
+                        catFilter,
+                        trackedOnly,
+                        syncKeyFilter,
+                        trackById,
+                        geomOpts,
+                        tessLevel,
+                        sw,
+                        ref exportedCount,
+                        ref trianglesTotal);
 
-                    foreach (var link in links)
+                    // 2. Linked Revit models (RevitLinkInstance)
+                    if (includeLinks && !trackedOnly)
                     {
-                        Document linkDoc = null;
-                        try { linkDoc = link.GetLinkDocument(); } catch { }
-                        if (linkDoc == null) continue;
+                        var links = new FilteredElementCollector(hostDoc)
+                            .OfClass(typeof(RevitLinkInstance))
+                            .Cast<RevitLinkInstance>();
 
-                        linksScanned++;
-                        Transform xf = Transform.Identity;
-                        try { xf = link.GetTotalTransform(); } catch { }
-                        string linkName = linkDoc.Title ?? link.Name ?? $"link_{IdToLong(link.Id)}";
+                        foreach (var link in links)
+                        {
+                            Document linkDoc = null;
+                            try { linkDoc = link.GetLinkDocument(); } catch { }
+                            if (linkDoc == null) continue;
 
-                        ExtractDocument(
-                            linkDoc,
-                            xf,
-                            linkName,
-                            catFilter,
-                            trackedOnly: false,
-                            syncKeyFilter: null,
-                            trackById: null,
-                            geomOpts: geomOpts,
-                            tessLevel: tessLevel,
-                            sw: sw,
-                            exportedCount: ref exportedCount,
-                            trianglesTotal: ref trianglesTotal);
+                            linksScanned++;
+                            Transform xf = Transform.Identity;
+                            try { xf = link.GetTotalTransform(); } catch { }
+                            string linkName = linkDoc.Title ?? link.Name ?? $"link_{IdToLong(link.Id)}";
+
+                            ExtractDocument(
+                                linkDoc,
+                                xf,
+                                linkName,
+                                catFilter,
+                                trackedOnly: false,
+                                syncKeyFilter: null,
+                                trackById: null,
+                                geomOpts: geomOpts,
+                                tessLevel: tessLevel,
+                                sw: sw,
+                                exportedCount: ref exportedCount,
+                                trianglesTotal: ref trianglesTotal);
+                        }
                     }
                 }
 
@@ -164,6 +186,398 @@ namespace Bimmux.RevitDaemon
                 ["links_scanned"] = linksScanned,
                 ["file_size_bytes"] = fileSize
             };
+        }
+
+        private static void WriteBasePointsJson(StreamWriter sw, Document doc)
+        {
+            if (doc == null || doc.IsFamilyDocument)
+                return;
+            try
+            {
+                var pbp = BasePoint.GetProjectBasePoint(doc);
+                if (pbp != null)
+                {
+                    var pos = pbp.Position;
+                    double angleDeg = 0.0;
+                    try
+                    {
+                        var ap = pbp.get_Parameter(BuiltInParameter.BASEPOINT_ANGLETON_PARAM);
+                        if (ap != null && ap.HasValue)
+                            angleDeg = Math.Round(ap.AsDouble() * 180.0 / Math.PI, 4);
+                    }
+                    catch { }
+                    sw.Write(",\"project_base_point\":{\"x_mm\":");
+                    sw.Write(Math.Round(pos.X * FeetToMm, 3).ToString(CultureInfo.InvariantCulture));
+                    sw.Write(",\"y_mm\":");
+                    sw.Write(Math.Round(pos.Y * FeetToMm, 3).ToString(CultureInfo.InvariantCulture));
+                    sw.Write(",\"z_mm\":");
+                    sw.Write(Math.Round(pos.Z * FeetToMm, 3).ToString(CultureInfo.InvariantCulture));
+                    sw.Write(",\"angle_deg\":");
+                    sw.Write(angleDeg.ToString(CultureInfo.InvariantCulture));
+                    sw.Write('}');
+                }
+            }
+            catch { }
+
+            try
+            {
+                var sp = BasePoint.GetSurveyPoint(doc);
+                if (sp != null)
+                {
+                    var pos = sp.Position;
+                    sw.Write(",\"survey_point\":{\"x_mm\":");
+                    sw.Write(Math.Round(pos.X * FeetToMm, 3).ToString(CultureInfo.InvariantCulture));
+                    sw.Write(",\"y_mm\":");
+                    sw.Write(Math.Round(pos.Y * FeetToMm, 3).ToString(CultureInfo.InvariantCulture));
+                    sw.Write(",\"z_mm\":");
+                    sw.Write(Math.Round(pos.Z * FeetToMm, 3).ToString(CultureInfo.InvariantCulture));
+                    sw.Write('}');
+                }
+            }
+            catch { }
+        }
+
+        private static void ExtractTrackedElementsForVerify(
+            Document doc,
+            Dictionary<string, TrackRecord> trackedRecords,
+            Dictionary<long, string> trackById,
+            HashSet<string> syncKeyFilter,
+            Options geomOpts,
+            double tessLevel,
+            StreamWriter sw,
+            ref int exportedCount,
+            ref long trianglesTotal)
+        {
+            foreach (var kv in trackedRecords.OrderBy(k => k.Key, StringComparer.Ordinal))
+            {
+                string syncKey = kv.Key;
+                if (syncKeyFilter != null && syncKeyFilter.Count > 0 && !syncKeyFilter.Contains(syncKey))
+                    continue;
+
+                Element elem = kv.Value?.Element;
+                if (elem == null || !elem.IsValidObject)
+                    continue;
+
+                long eid = IdToLong(elem.Id);
+                var verts = new List<double>();
+                var indices = new List<int>();
+                double solidVolCuFt = 0.0;
+                var materialNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                bool isCurtainWall = false;
+
+                if (elem is Wall cw && cw.CurtainGrid != null)
+                {
+                    isCurtainWall = true;
+                    CollectCurtainWallGeometryForVerify(
+                        doc, cw, syncKey, trackById, geomOpts, tessLevel,
+                        verts, indices, ref solidVolCuFt, materialNames);
+                }
+                else
+                {
+                    try
+                    {
+                        GeometryElement ge = elem.get_Geometry(geomOpts);
+                        if (ge != null)
+                            CollectGeometryWithVerifyInfo(doc, ge, Transform.Identity, tessLevel, verts, indices, ref solidVolCuFt, materialNames);
+                    }
+                    catch { }
+                    CollectElementMaterialNames(doc, elem, materialNames);
+                }
+
+                bool hasGeom = verts.Count >= 9 && indices.Count >= 3;
+                double solidVolMm3 = solidVolCuFt * CuFeetToMm3;
+                double? computedVolMm3 = TryGetComputedVolumeMm3(elem);
+
+                string bicName = GetBuiltInCategoryName(elem.Category);
+                string kind = MapKind(elem, bicName);
+                string levelName = ResolveLevelName(doc, elem);
+                string elemName = !string.IsNullOrWhiteSpace(syncKey)
+                    ? syncKey
+                    : (!string.IsNullOrWhiteSpace(elem.Name) ? $"{elem.Name} [{eid}]" : $"{kind}_{eid}");
+                string uid = elem.UniqueId ?? string.Empty;
+                string ifcGuid = SafeIfcGuid(doc, elem.Id);
+                string bodyId = $"host:{eid}";
+
+                string hostId = null;
+                if (elem is FamilyInstance fi && fi.Host != null)
+                    hostId = $"host:{IdToLong(fi.Host.Id)}";
+
+                var joinedIds = new List<string>();
+                try
+                {
+                    var joined = JoinGeometryUtils.GetJoinedElements(doc, elem);
+                    if (joined != null)
+                    {
+                        foreach (var jid in joined)
+                            joinedIds.Add($"host:{IdToLong(jid)}");
+                    }
+                }
+                catch { }
+
+                string familyName = string.Empty;
+                string typeName = string.Empty;
+                try
+                {
+                    ElementId typeId = elem.GetTypeId();
+                    if (typeId != null && typeId != ElementId.InvalidElementId && doc.GetElement(typeId) is ElementType et)
+                    {
+                        familyName = et.FamilyName ?? string.Empty;
+                        typeName = et.Name ?? string.Empty;
+                    }
+                }
+                catch { }
+
+                var sortedMats = materialNames.OrderBy(m => m, StringComparer.OrdinalIgnoreCase).ToList();
+
+                if (exportedCount > 0) sw.Write(',');
+                sw.Write("{\"id\":");
+                WriteJsonString(sw, bodyId);
+                sw.Write(",\"sync_key\":");
+                WriteJsonString(sw, syncKey);
+                sw.Write(",\"element_id\":");
+                sw.Write(eid.ToString(CultureInfo.InvariantCulture));
+                sw.Write(",\"unique_id\":");
+                WriteJsonString(sw, uid);
+                sw.Write(",\"ifc_guid\":");
+                WriteJsonString(sw, ifcGuid);
+                sw.Write(",\"name\":");
+                WriteJsonString(sw, elemName);
+                sw.Write(",\"kind\":");
+                WriteJsonString(sw, kind);
+                sw.Write(",\"category\":");
+                WriteJsonString(sw, bicName);
+                sw.Write(",\"family_name\":");
+                WriteJsonString(sw, familyName);
+                sw.Write(",\"type_name\":");
+                WriteJsonString(sw, typeName);
+                sw.Write(",\"level\":");
+                WriteJsonString(sw, levelName);
+                sw.Write(",\"link_name\":\"\"");
+                sw.Write(",\"has_geometry\":");
+                sw.Write(hasGeom ? "true" : "false");
+                sw.Write(",\"is_curtain_wall\":");
+                sw.Write(isCurtainWall ? "true" : "false");
+                sw.Write(",\"solid_volume_mm3\":");
+                sw.Write(Math.Round(solidVolMm3, 2).ToString(CultureInfo.InvariantCulture));
+                if (computedVolMm3.HasValue)
+                {
+                    sw.Write(",\"computed_volume_mm3\":");
+                    sw.Write(Math.Round(computedVolMm3.Value, 2).ToString(CultureInfo.InvariantCulture));
+                }
+                sw.Write(",\"materials\":[");
+                for (int mi = 0; mi < sortedMats.Count; mi++)
+                {
+                    if (mi > 0) sw.Write(',');
+                    WriteJsonString(sw, sortedMats[mi]);
+                }
+                sw.Write(']');
+                if (hostId != null)
+                {
+                    sw.Write(",\"host_id\":");
+                    WriteJsonString(sw, hostId);
+                }
+                if (joinedIds.Count > 0)
+                {
+                    sw.Write(",\"joined_ids\":[");
+                    for (int ji = 0; ji < joinedIds.Count; ji++)
+                    {
+                        if (ji > 0) sw.Write(',');
+                        WriteJsonString(sw, joinedIds[ji]);
+                    }
+                    sw.Write(']');
+                }
+                sw.Write(",\"vertices\":[");
+                for (int vi = 0; vi < verts.Count; vi++)
+                {
+                    if (vi > 0) sw.Write(',');
+                    sw.Write(Math.Round(verts[vi], 2).ToString(CultureInfo.InvariantCulture));
+                }
+                sw.Write("],\"indices\":[");
+                for (int ii = 0; ii < indices.Count; ii++)
+                {
+                    if (ii > 0) sw.Write(',');
+                    sw.Write(indices[ii].ToString(CultureInfo.InvariantCulture));
+                }
+                sw.Write("]}");
+
+                exportedCount++;
+                trianglesTotal += indices.Count / 3;
+            }
+        }
+
+        private static void CollectCurtainWallGeometryForVerify(
+            Document doc,
+            Wall wall,
+            string wallSyncKey,
+            Dictionary<long, string> trackById,
+            Options geomOpts,
+            double tessLevel,
+            List<double> verts,
+            List<int> indices,
+            ref double solidVolCuFt,
+            HashSet<string> materialNames)
+        {
+            var grid = wall.CurtainGrid;
+            if (grid == null)
+                return;
+
+            var subIds = new List<ElementId>();
+            try
+            {
+                var mullions = grid.GetMullionIds();
+                if (mullions != null) subIds.AddRange(mullions);
+            }
+            catch { }
+            try
+            {
+                var panels = grid.GetPanelIds();
+                if (panels != null) subIds.AddRange(panels);
+            }
+            catch { }
+
+            foreach (var subId in subIds)
+            {
+                if (subId == null || subId == ElementId.InvalidElementId)
+                    continue;
+                long sid = IdToLong(subId);
+                // Hosted curtain doors/windows carry their own sync_key and are verified separately.
+                if (trackById != null &&
+                    trackById.TryGetValue(sid, out var subSk) &&
+                    !string.IsNullOrEmpty(subSk) &&
+                    !string.Equals(subSk, wallSyncKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                Element sub = doc.GetElement(subId);
+                if (sub == null || !sub.IsValidObject)
+                    continue;
+
+                if (sub is Panel panel)
+                {
+                    try
+                    {
+                        ElementId hostPanelId = panel.FindHostPanel();
+                        if (hostPanelId != null && hostPanelId != ElementId.InvalidElementId)
+                        {
+                            long hpid = IdToLong(hostPanelId);
+                            if (trackById != null &&
+                                trackById.TryGetValue(hpid, out var hpSk) &&
+                                !string.IsNullOrEmpty(hpSk) &&
+                                !string.Equals(hpSk, wallSyncKey, StringComparison.OrdinalIgnoreCase))
+                            {
+                                continue;
+                            }
+                            Element hosted = doc.GetElement(hostPanelId);
+                            if (hosted != null && hosted.IsValidObject)
+                                sub = hosted;
+                        }
+                    }
+                    catch { }
+                }
+
+                try
+                {
+                    GeometryElement ge = sub.get_Geometry(geomOpts);
+                    if (ge != null)
+                        CollectGeometryWithVerifyInfo(doc, ge, Transform.Identity, tessLevel, verts, indices, ref solidVolCuFt, materialNames);
+                }
+                catch { }
+                CollectElementMaterialNames(doc, sub, materialNames);
+            }
+        }
+
+        private static void CollectGeometryWithVerifyInfo(
+            Document doc,
+            GeometryElement geomElem,
+            Transform xf,
+            double tessLevel,
+            List<double> verts,
+            List<int> indices,
+            ref double solidVolCuFt,
+            HashSet<string> materialNames)
+        {
+            foreach (GeometryObject obj in geomElem)
+            {
+                if (obj is Solid solid && solid.Faces.Size > 0 && solid.Volume > 1e-9)
+                {
+                    solidVolCuFt += solid.Volume;
+                    foreach (Face face in solid.Faces)
+                    {
+                        try
+                        {
+                            ElementId mid = face.MaterialElementId;
+                            if (mid != null && mid != ElementId.InvalidElementId && doc.GetElement(mid) is Material mat && !string.IsNullOrWhiteSpace(mat.Name))
+                                materialNames.Add(mat.Name.Trim());
+                        }
+                        catch { }
+
+                        Mesh mesh = null;
+                        try { mesh = face.Triangulate(tessLevel); } catch { }
+                        if (mesh == null) continue;
+                        AppendMesh(mesh, xf, verts, indices);
+                    }
+                }
+                else if (obj is Mesh m && m.NumTriangles > 0)
+                {
+                    try
+                    {
+                        ElementId mid = m.MaterialElementId;
+                        if (mid != null && mid != ElementId.InvalidElementId && doc.GetElement(mid) is Material mat && !string.IsNullOrWhiteSpace(mat.Name))
+                            materialNames.Add(mat.Name.Trim());
+                    }
+                    catch { }
+                    AppendMesh(m, xf, verts, indices);
+                }
+                else if (obj is GeometryInstance gi)
+                {
+                    try
+                    {
+                        var instGeom = gi.GetInstanceGeometry();
+                        if (instGeom != null)
+                            CollectGeometryWithVerifyInfo(doc, instGeom, xf, tessLevel, verts, indices, ref solidVolCuFt, materialNames);
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        private static void CollectElementMaterialNames(Document doc, Element elem, HashSet<string> materialNames)
+        {
+            try
+            {
+                foreach (var mid in elem.GetMaterialIds(false))
+                {
+                    if (mid != null && mid != ElementId.InvalidElementId && doc.GetElement(mid) is Material mat && !string.IsNullOrWhiteSpace(mat.Name))
+                        materialNames.Add(mat.Name.Trim());
+                }
+            }
+            catch { }
+            try
+            {
+                foreach (var mid in elem.GetMaterialIds(true))
+                {
+                    if (mid != null && mid != ElementId.InvalidElementId && doc.GetElement(mid) is Material mat && !string.IsNullOrWhiteSpace(mat.Name))
+                        materialNames.Add(mat.Name.Trim());
+                }
+            }
+            catch { }
+        }
+
+        private static double? TryGetComputedVolumeMm3(Element elem)
+        {
+            try
+            {
+                var p = elem.get_Parameter(BuiltInParameter.HOST_VOLUME_COMPUTED);
+                if (p != null && p.HasValue && p.StorageType == StorageType.Double)
+                {
+                    double v = p.AsDouble();
+                    if (v > 1e-9)
+                        return v * CuFeetToMm3;
+                }
+            }
+            catch { }
+            return null;
         }
 
         private static void ExtractDocument(

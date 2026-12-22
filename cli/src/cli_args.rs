@@ -149,6 +149,9 @@ pub enum Commands {
         batch_seconds: u64,
     },
 
+    /// Verify live Revit geometry, volumes, materials, and presence against a Scene/BIM IR file (read-only)
+    Verify(VerifyArgs),
+
     /// Capture a PNG screenshot of a Revit 3D inspection view or the active view
     Capture(CaptureArgs),
 
@@ -316,6 +319,36 @@ pub struct PullArgs {
     /// Optional output file path (defaults to stdout)
     #[arg(short, long)]
     pub out: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct VerifyArgs {
+    /// Scene/BIM IR file path or '-' for stdin
+    pub input: Option<PathBuf>,
+
+    /// Maximum allowed bounding-box coordinate difference in millimeters (default: 1.0)
+    #[arg(long, default_value_t = crate::cmd_verify::DEFAULT_BBOX_TOL_MM)]
+    pub bbox_tol_mm: f64,
+
+    /// Maximum allowed volume difference in percent (default: 0.5)
+    #[arg(long, default_value_t = crate::cmd_verify::DEFAULT_VOLUME_TOL_PCT)]
+    pub volume_tol_pct: f64,
+
+    /// Skip material comparison
+    #[arg(long)]
+    pub no_materials: bool,
+
+    /// Optional family mapping profile(s) (repeatable YAML/JSON; extends auto-discovered .bimmux/family-map.yaml)
+    #[arg(long = "map")]
+    pub maps: Vec<PathBuf>,
+
+    /// Disable auto-discovery of %BIMMUX_FAMILY_MAP% and .bimmux/family-map.yaml
+    #[arg(long)]
+    pub no_auto_map: bool,
+
+    /// Timeout in milliseconds to wait for Revit geometry extraction (default: 120000)
+    #[arg(long, default_value_t = 120_000)]
+    pub timeout_ms: u64,
 }
 
 #[derive(Args)]
@@ -1022,6 +1055,7 @@ pub fn command_name(cmd: &Commands) -> &'static str {
         }
         Commands::Plan { .. } => "plan",
         Commands::Apply { .. } => "apply",
+        Commands::Verify(_) => "verify",
         Commands::Capture(_) => "capture_views",
         Commands::Export(e) => {
             if e.list {

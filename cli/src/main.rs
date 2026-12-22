@@ -11,6 +11,7 @@ mod cmd_mcp;
 mod cmd_misc;
 mod cmd_render;
 mod cmd_sync;
+mod cmd_verify;
 mod export;
 mod family_map;
 mod launch;
@@ -111,6 +112,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             *batch_seconds,
             json_mode,
         ),
+        Commands::Verify(v) => cmd_verify::run_verify(cli, v, json_mode),
         Commands::Capture(c) => cmd_sync::run_capture(cli, c, json_mode),
         Commands::Export(e) => cmd_misc::run_export(cli, e, json_mode),
         Commands::Clash(c) => cmd_clash::run_clash(cli, c, json_mode),
