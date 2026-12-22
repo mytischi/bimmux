@@ -11,7 +11,7 @@ use bimmux_geom::{
     extruded_polygon_prism_with_holes, oriented_prism_along_segment_3d, parse_curve_endpoints,
     parse_pt3, resolve_beam_dims_mm, resolve_column_dims_mm, resolve_constrained_height_mm,
     resolve_element_mesh, resolve_slab_thickness_with_source, resolve_wall_thickness_with_source,
-    wall_curve_mesh, IrV03Context, RawMesh, WallOpeningBox,
+    wall_curve_mesh, IrV03Context, RawMesh,
 };
 use bimmux_ir::defaults::geometry_defaults;
 use serde::Serialize;
@@ -1278,9 +1278,8 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
     let v03_ctx = IrV03Context::from_doc(ir, scale, &level_z);
     let defs = geometry_defaults();
 
-    // Collect hosted openings (both slab openings and vertical wall openings from ARC-135)
+    // Collect hosted slab openings (wall openings are already collected inside IrV03Context::from_doc)
     let mut slab_openings_by_host: HashMap<String, Vec<Vec<[f64; 2]>>> = HashMap::new();
-    let mut extra_wall_openings: HashMap<String, Vec<WallOpeningBox>> = HashMap::new();
     for el in elements {
         if el.get("kind").and_then(Value::as_str) != Some("opening") {
             continue;
@@ -1292,11 +1291,7 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
             continue;
         };
         let host_low = host_sk.trim().to_lowercase();
-        if let Some(hw) = v03_ctx.host_walls.get(&host_low) {
-            if let Some(wbox) = project_opening_boundary_onto_wall(bnd, scale, hw) {
-                extra_wall_openings.entry(host_low).or_default().push(wbox);
-            }
-        } else {
+        if !v03_ctx.host_walls.contains_key(&host_low) {
             let (pts_xy, _) = extract_curve_loop_xy(bnd, scale);
             if pts_xy.len() >= 3 {
                 slab_openings_by_host
@@ -1365,26 +1360,12 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
                         parts.push(part.mesh(hw.p0, hw.dir_xy));
                     }
                 } else if let Some(hw) = v03_ctx.host_walls.get(&sk_lower) {
-                    let mut all_ops: Vec<WallOpeningBox> = v03_ctx
+                    if let Some(all_ops) = v03_ctx
                         .wall_openings
                         .get(&sk_lower)
-                        .cloned()
-                        .unwrap_or_default();
-                    if let Some(extra) = extra_wall_openings.get(&sk_lower) {
-                        for op in extra {
-                            let dup = all_ops.iter().any(|e| {
-                                (e.u_min - op.u_min).abs() < 1.0
-                                    && (e.u_max - op.u_max).abs() < 1.0
-                                    && (e.z_min - op.z_min).abs() < 1.0
-                                    && (e.z_max - op.z_max).abs() < 1.0
-                            });
-                            if !dup {
-                                all_ops.push(op.clone());
-                            }
-                        }
-                    }
-                    if !all_ops.is_empty() && hw.arc.is_none() {
-                        parts.extend(build_wall_with_openings_meshes(hw, &all_ops));
+                        .filter(|o| !o.is_empty())
+                    {
+                        parts.extend(build_wall_with_openings_meshes(hw, all_ops));
                     } else if let Some(curve) = el.get("curve") {
                         if let Some((mut p0, mut p1)) = parse_curve_endpoints(curve, scale) {
                             let base_off =
@@ -1603,39 +1584,6 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
     }
 
     out
-}
-
-fn project_opening_boundary_onto_wall(
-    bnd: &[Value],
-    scale: f64,
-    hw: &bimmux_geom::HostWallInfo,
-) -> Option<WallOpeningBox> {
-    let mut u_min = f64::INFINITY;
-    let mut u_max = f64::NEG_INFINITY;
-    let mut z_min = f64::INFINITY;
-    let mut z_max = f64::NEG_INFINITY;
-    for seg in bnd {
-        if let Some((s, e)) = parse_curve_endpoints(seg, scale) {
-            for p in [s, e] {
-                let u = (p[0] - hw.p0[0]) * hw.dir_xy[0] + (p[1] - hw.p0[1]) * hw.dir_xy[1];
-                let z = p[2] - hw.p0[2];
-                u_min = u_min.min(u);
-                u_max = u_max.max(u);
-                z_min = z_min.min(z);
-                z_max = z_max.max(z);
-            }
-        }
-    }
-    if u_min.is_finite() && u_max > u_min + 1.0 && z_max > z_min + 1.0 {
-        Some(WallOpeningBox {
-            u_min,
-            u_max,
-            z_min,
-            z_max,
-        })
-    } else {
-        None
-    }
 }
 
 /// Helper to build a minimal valid GLB 2.0 binary from `(guid, category, id, RawMesh)` tuples

@@ -587,17 +587,23 @@ fn compile_scene_element(
             }
         }
         "opening" => {
-            let rgba = [248.0 / 255.0, 113.0 / 255.0, 113.0 / 255.0, 0.25];
-            if let Some(bnd) = el.get("boundary").and_then(Value::as_array) {
-                let (outer, _) = extract_curve_loop_xy(bnd, scale);
-                if outer.len() >= 3 {
-                    if let Some(m) = extruded_polygon_prism_with_holes(
-                        &outer,
-                        &[],
-                        lvl_z_mm - 125.0,
-                        lvl_z_mm + 125.0,
-                    ) {
-                        parts.push((m, ROLE_SOLID, rgba));
+            let is_wall_opening = el
+                .get("host_sync_key")
+                .and_then(Value::as_str)
+                .is_some_and(|h| v03_ctx.host_walls.contains_key(&h.trim().to_lowercase()));
+            if !is_wall_opening {
+                let rgba = [248.0 / 255.0, 113.0 / 255.0, 113.0 / 255.0, 0.25];
+                if let Some(bnd) = el.get("boundary").and_then(Value::as_array) {
+                    let (outer, _) = extract_curve_loop_xy(bnd, scale);
+                    if outer.len() >= 3 {
+                        if let Some(m) = extruded_polygon_prism_with_holes(
+                            &outer,
+                            &[],
+                            lvl_z_mm - 125.0,
+                            lvl_z_mm + 125.0,
+                        ) {
+                            parts.push((m, ROLE_SOLID, rgba));
+                        }
                     }
                 }
             }
