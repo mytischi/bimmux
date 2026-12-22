@@ -21,6 +21,7 @@ pub const ROLE_CONNECTOR: u32 = 2;
 #[derive(Debug, Clone)]
 pub struct HostWallInfo {
     pub p0: [f64; 3],
+    pub p1: [f64; 3],
     pub dir_xy: [f64; 2],
     pub left_normal_xy: [f64; 2],
     pub len_mm: f64,
@@ -28,6 +29,8 @@ pub struct HostWallInfo {
     pub height_mm: f64,
     pub level_z: f64,
     pub arc: Option<ArcParams2d>,
+    pub join_ends: bool,
+    pub is_curtain: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -429,10 +432,23 @@ impl<'a> IrV03Context<'a> {
             let wall_len_mm = arc_params.map(|a| a.arc_length()).unwrap_or(len_mm);
             let dir_xy = [dx / len_mm, dy / len_mm];
             let left_normal_xy = [-dir_xy[1], dir_xy[0]];
+            let join_ends = el
+                .get("join_ends")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let type_name_low = el
+                .get("type_name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            let is_curtain = el.get("curtain").is_some_and(|v| !v.is_null())
+                || curtain.types.contains_key(&type_name_low);
             host_walls.insert(
                 sk.trim().to_lowercase(),
                 HostWallInfo {
                     p0,
+                    p1,
                     dir_xy,
                     left_normal_xy,
                     len_mm: wall_len_mm,
@@ -440,6 +456,8 @@ impl<'a> IrV03Context<'a> {
                     height_mm: h,
                     level_z: wall_level_z,
                     arc: arc_params,
+                    join_ends,
+                    is_curtain,
                 },
             );
         }

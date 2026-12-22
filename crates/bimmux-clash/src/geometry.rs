@@ -186,6 +186,18 @@ pub fn bodies_from_ir_with_diagnostics(
     }
 
     let v03_ctx = bimmux_geom::IrV03Context::from_doc(doc, scale, &level_z);
+    let wall_orig_keys: HashMap<String, String> = elements
+        .iter()
+        .filter(|e| {
+            e.get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.eq_ignore_ascii_case("wall"))
+        })
+        .filter_map(|e| {
+            let sk = e.get("sync_key").and_then(Value::as_str)?;
+            Some((sk.trim().to_lowercase(), sk.to_string()))
+        })
+        .collect();
     let mut fam_mesh_cache = bimmux_geom::FamilyLocalMeshCache::new();
     let mut bodies = Vec::new();
     let mut warnings = Vec::new();
@@ -252,6 +264,7 @@ pub fn bodies_from_ir_with_diagnostics(
         let connected_keys = extract_connected_keys(el);
         let mut axis_endpoints: Option<([f64; 3], [f64; 3])> = None;
         let mut thickness_mm: f64 = 0.0;
+        let mut joined_ids: HashSet<String> = HashSet::new();
 
         let geom: Option<RawMesh> = match kind.as_str() {
             "wall" => {
@@ -315,15 +328,22 @@ pub fn bodies_from_ir_with_diagnostics(
                                 Some(merged)
                             }
                             None => {
-                                if let (Some(hw), Some(ops)) = (
-                                    v03_ctx.host_walls.get(&sk_lower),
-                                    v03_ctx.wall_openings.get(&sk_lower).filter(|o| !o.is_empty()),
-                                ) {
+                                if let Some(hw) = v03_ctx.host_walls.get(&sk_lower) {
+                                    for peer in
+                                        bimmux_geom::wall_joined_peers(&sk_lower, &v03_ctx.host_walls)
+                                    {
+                                        let orig = wall_orig_keys
+                                            .get(&peer)
+                                            .map(String::as_str)
+                                            .unwrap_or(peer.as_str());
+                                        joined_ids.insert(format!("{}:{}", source_set, orig));
+                                    }
                                     // Preserve catalog/hint wall thickness override if present.
                                     let mut hw_eff = hw.clone();
                                     hw_eff.thickness_mm = wall_thick;
-                                    let pieces =
-                                        bimmux_geom::build_wall_with_openings_meshes(&hw_eff, ops);
+                                    let pieces = bimmux_geom::build_plain_wall_meshes(
+                                        &sk_lower, &hw_eff, &v03_ctx,
+                                    );
                                     if pieces.is_empty() {
                                         None
                                     } else {
@@ -652,7 +672,7 @@ pub fn bodies_from_ir_with_diagnostics(
                     link_name,
                     host_id,
                     host_sync_key,
-                    joined_ids: HashSet::new(),
+                    joined_ids,
                     connected_keys,
                     mesh: bm.mesh,
                     aabb_min: bm.min,
@@ -939,5 +959,35 @@ mod tests {
         ];
         assert!(pair_keys.contains(&"duct/hit"));
         assert!(!pair_keys.contains(&"duct/clear"));
+    }
+
+    #[test]
+    fn arc147_joined_l_t_x_walls_produce_zero_clashes() {
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "kind": "level", "sync_key": "lvl/1", "name": "Level 1", "elevation": 0.0 },
+                // Closed rectangle (4 L-joints) + interior T-joint stem
+                { "kind": "wall", "sync_key": "w/s", "level": "Level 1", "thickness_mm": 200.0, "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [6000.0, 0.0, 0.0] } },
+                { "kind": "wall", "sync_key": "w/e", "level": "Level 1", "thickness_mm": 200.0, "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [6000.0, 0.0, 0.0], "end": [6000.0, 4000.0, 0.0] } },
+                { "kind": "wall", "sync_key": "w/n", "level": "Level 1", "thickness_mm": 200.0, "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [6000.0, 4000.0, 0.0], "end": [0.0, 4000.0, 0.0] } },
+                { "kind": "wall", "sync_key": "w/w", "level": "Level 1", "thickness_mm": 200.0, "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [0.0, 4000.0, 0.0], "end": [0.0, 0.0, 0.0] } },
+                { "kind": "wall", "sync_key": "w/t", "level": "Level 1", "thickness_mm": 150.0, "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [3000.0, 0.0, 0.0], "end": [3000.0, 4000.0, 0.0] } }
+            ]
+        });
+
+        let bodies = bodies_from_ir(&doc, "test");
+        assert_eq!(bodies.len(), 5);
+        // Even with construction joint exclusions disabled, mitred/trimmed walls do not penetrate each other!
+        let mut cfg = crate::types::ClashMatrixConfig::default();
+        cfg.ignore_construction_joints = false;
+        cfg.ignore_joined = false;
+        let report = crate::engine::run_clash_detection(&bodies, &cfg);
+        assert!(
+            report.clashes.is_empty(),
+            "joined walls should not clash even without joint exclusions: {:?}",
+            report.clashes
+        );
     }
 }

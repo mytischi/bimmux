@@ -6,12 +6,12 @@
 //! BIMCraft/IR Z-up millimetres (`[x*1000, -z*1000, y*1000]`).
 
 use bimmux_geom::{
-    axis_box, box_prism_along_segment, build_family_instance_v03_parts,
-    build_wall_with_openings_meshes, curtain_parts, extract_curve_loop_xy,
-    extruded_polygon_prism_with_holes, oriented_prism_along_segment_3d, parse_curve_endpoints,
-    parse_pt3, resolve_beam_dims_mm, resolve_column_dims_mm, resolve_constrained_height_mm,
-    resolve_element_mesh, resolve_slab_thickness_with_source, resolve_wall_thickness_with_source,
-    wall_curve_mesh, IrV03Context, RawMesh,
+    axis_box, box_prism_along_segment, build_family_instance_v03_parts, build_plain_wall_meshes,
+    curtain_parts, extract_curve_loop_xy, extruded_polygon_prism_with_holes,
+    oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, resolve_beam_dims_mm,
+    resolve_column_dims_mm, resolve_constrained_height_mm, resolve_element_mesh,
+    resolve_slab_thickness_with_source, resolve_wall_thickness_with_source, wall_curve_mesh,
+    IrV03Context, RawMesh,
 };
 use bimmux_ir::defaults::geometry_defaults;
 use serde::Serialize;
@@ -1360,46 +1360,7 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
                         parts.push(part.mesh(hw.p0, hw.dir_xy));
                     }
                 } else if let Some(hw) = v03_ctx.host_walls.get(&sk_lower) {
-                    if let Some(all_ops) = v03_ctx
-                        .wall_openings
-                        .get(&sk_lower)
-                        .filter(|o| !o.is_empty())
-                    {
-                        parts.extend(build_wall_with_openings_meshes(hw, all_ops));
-                    } else if let Some(curve) = el.get("curve") {
-                        if let Some((mut p0, mut p1)) = parse_curve_endpoints(curve, scale) {
-                            let base_off =
-                                el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0)
-                                    * scale;
-                            let has_lvl =
-                                !level.is_empty() && level_z.contains_key(&level.to_lowercase());
-                            if has_lvl {
-                                let target_z = lvl_z + base_off;
-                                if (p0[2].abs() < 1e-3 && p1[2].abs() < 1e-3)
-                                    || ((p0[2] - target_z).abs() < 1.0
-                                        && (p1[2] - target_z).abs() < 1.0)
-                                    || base_off.abs() > 1e-3
-                                {
-                                    p0[2] = target_z;
-                                    p1[2] = target_z;
-                                }
-                            } else {
-                                p0[2] += base_off;
-                                p1[2] += base_off;
-                            }
-                            let h = resolve_constrained_height_mm(
-                                el,
-                                p0[2],
-                                &level_z,
-                                scale,
-                                defs.wall_default_height_mm,
-                            );
-                            if let Some(m) = wall_curve_mesh(curve, p0, p1, scale, wall_thick, 0.0, h)
-                            {
-                                parts.push(m);
-                            }
-                        }
-                    }
+                    parts.extend(build_plain_wall_meshes(&sk_lower, hw, &v03_ctx));
                 } else if let Some(curve) = el.get("curve") {
                     if let Some((mut p0, mut p1)) = parse_curve_endpoints(curve, scale) {
                         let base_off =

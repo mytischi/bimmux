@@ -9,6 +9,7 @@ pub mod prebuilt;
 pub mod primitives;
 pub mod scene;
 pub mod v03;
+pub mod wall_joins;
 
 pub use bpv1::{
     pack_ir_to_bpv1, pack_ir_to_bpv1_with_prebuilt, PackOptions, PackStats, BPV1_HEADER_BYTES,
@@ -41,3 +42,4 @@ pub use v03::{
     build_wall_with_openings_meshes, classify_family_tier, compile_family_instance_v03_details,
     FamilyLocalMeshCache, HostWallInfo, IrV03Context, V03FamilyDetails, WallOpeningBox,
 };
+pub use wall_joins::{build_joined_wall_meshes, build_plain_wall_meshes, wall_joined_peers};

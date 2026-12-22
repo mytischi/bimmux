@@ -3113,6 +3113,11 @@ pub fn convert_bimc_project(
                     obj.insert("base_offset".to_string(), json!(base_offset));
                     obj.insert("top_offset".to_string(), json!(top_offset));
                     obj.insert("type_name".to_string(), json!(type_name));
+                    let bimc_join = el.get("join").and_then(Value::as_bool).unwrap_or(true);
+                    let is_panel_wall = el.get("panel_of").is_some_and(|v| !v.is_null());
+                    if bimc_join && !is_panel_wall && !curtain_plans.contains_key(guid) {
+                        obj.insert("join_ends".to_string(), json!(true));
+                    }
                     let arc_opt = Arc2d::from_start_end_turn(s, e, winfo.arc_deg);
                     if let Some(arc) = arc_opt {
                         let m = arc.mid();
@@ -8941,5 +8946,35 @@ mod tests {
         let line_count = bay_bnd.iter().filter(|s| s["type"] == "line").count();
         assert_eq!(arc_count, 1, "expected 1 arc segment in bay room boundary: {:?}", bay_bnd);
         assert_eq!(line_count, 3, "expected 3 line segments in bay room boundary: {:?}", bay_bnd);
+    }
+
+    #[test]
+    fn arc147_join_ends_emitted_only_for_joinable_plain_walls() {
+        let project = json!({
+            "uid": 14701,
+            "library": {
+                "1": { "kind": "type:wall", "name": "W200", "guid": "wt-200" }
+            },
+            "types": {
+                "wall": { "W200": { "thickness": 200.0 } }
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "2": { "guid": "w-default", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [0.0, 0.0], "end": [4000.0, 0.0], "height": 3000.0 },
+                "3": { "guid": "w-nojoin", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [4000.0, 0.0], "end": [4000.0, 3000.0], "height": 3000.0, "join": false },
+                "4": { "guid": "w-panel", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [0.0, 3000.0], "end": [1000.0, 3000.0], "height": 3000.0, "panel_of": { "wall": "cw-1", "cell": [0, 0] } }
+            }
+        });
+
+        let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        let els = ir["elements"].as_array().unwrap();
+        let by_id = |id: &str| {
+            els.iter()
+                .find(|e| e["extensions"]["bimcraft_id"] == id)
+                .unwrap()
+        };
+        assert_eq!(by_id("2").get("join_ends").and_then(Value::as_bool), Some(true));
+        assert!(by_id("3").get("join_ends").is_none());
+        assert!(by_id("4").get("join_ends").is_none());
     }
 }

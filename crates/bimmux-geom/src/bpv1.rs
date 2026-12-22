@@ -13,9 +13,8 @@ use crate::primitives::{
     wall_curve_mesh,
     RawMesh,
 };
-use crate::v03::{
-    build_family_instance_v03_parts, build_wall_with_openings_meshes, IrV03Context,
-};
+use crate::v03::{build_family_instance_v03_parts, IrV03Context};
+use crate::wall_joins::build_plain_wall_meshes;
 use bimmux_ir::defaults::geometry_defaults;
 use bimmux_ir::errors::{CliError, EXIT_INTERNAL, EXIT_VALIDATION_OR_DIFF as EXIT_INPUT_ERROR};
 use rayon::prelude::*;
@@ -699,11 +698,8 @@ pub(crate) fn build_element_meshes(
                         });
                     parts.push((part.mesh(hw.p0, hw.dir_xy), ROLE_SOLID, rgba));
                 }
-            } else if let (Some(hw), Some(ops)) = (
-                v03_ctx.host_walls.get(&sk_lower),
-                v03_ctx.wall_openings.get(&sk_lower).filter(|o| !o.is_empty()),
-            ) {
-                for m in build_wall_with_openings_meshes(hw, ops) {
+            } else if let Some(hw) = v03_ctx.host_walls.get(&sk_lower) {
+                for m in build_plain_wall_meshes(&sk_lower, hw, v03_ctx) {
                     parts.push((m, ROLE_SOLID, solid_rgba));
                 }
             } else if let Some(curve) = el.get("curve") {
