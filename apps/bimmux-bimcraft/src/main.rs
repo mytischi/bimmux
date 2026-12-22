@@ -5,6 +5,7 @@
 
 mod bimcraft;
 mod curtain;
+mod verify;
 
 use bimmux_ir::errors;
 use clap::{Args, Parser, Subcommand};
@@ -67,6 +68,26 @@ pub enum BimcraftAction {
         /// Optional output file path (defaults to stdout)
         #[arg(short, long)]
         out: Option<PathBuf>,
+
+        /// Verify IR geometry against BIMCraft's own GLB export (exits 2 on mismatch or missing reference)
+        #[arg(long)]
+        verify: bool,
+
+        /// Path to an existing BIMCraft .glb export for --verify (implies --verify; if omitted, auto-runs bimcraft-cli when found)
+        #[arg(long)]
+        verify_glb: Option<PathBuf>,
+
+        /// Bounding box tolerance in mm for --verify (default 1.0)
+        #[arg(long, default_value_t = verify::DEFAULT_BBOX_TOL_MM)]
+        verify_bbox_tol_mm: f64,
+
+        /// Closed-body volume tolerance in percent for --verify (default 0.5)
+        #[arg(long, default_value_t = verify::DEFAULT_VOL_TOL_PCT)]
+        verify_vol_tol_pct: f64,
+
+        /// Optional path to bimcraft-cli executable used to generate a temporary GLB for --verify
+        #[arg(long)]
+        bimcraft_cli: Option<PathBuf>,
     },
 
     /// Seed a starter Tier 1 family_map.yaml from a studio Revit families.csv index

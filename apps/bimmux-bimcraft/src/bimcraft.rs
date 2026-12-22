@@ -1,6 +1,7 @@
 use crate::curtain::{middle_offset, CellFamilies, CurtainPlan, CurtainTypes};
+use crate::verify::{verify_ir_against_bimcraft, VerifyOptions};
 use crate::{BimcraftAction, BimcraftArgs};
-use bimmux_ir::errors::{CliError, EXIT_INTERNAL, EXIT_OK};
+use bimmux_ir::errors::{CliError, EXIT_INTERNAL, EXIT_OK, EXIT_VALIDATION_OR_DIFF};
 use bimmux_workspace::family_map::{
     apply_family_map_to_ir, resolve_family_map_cascade, FamilyMapFile, LegacyFamilyMapRule,
     ResolvedFamilyMap,
@@ -34,6 +35,11 @@ pub fn run_bimcraft(args: &BimcraftArgs, json_mode: bool) -> Result<u8, CliError
             ndjson,
             include_unused_families,
             out,
+            verify,
+            verify_glb,
+            verify_bbox_tol_mm,
+            verify_vol_tol_pct,
+            bimcraft_cli,
         } => {
             let resolved_map =
                 resolve_family_map_cascade(maps, file.parent(), *no_auto_map)?;
@@ -52,22 +58,57 @@ pub fn run_bimcraft(args: &BimcraftArgs, json_mode: bool) -> Result<u8, CliError
             )?;
             validate_and_enrich_ir(&mut ir)?;
 
-            let rendered = if *ndjson {
-                serialize_ndjson(&ir).map_err(|e| {
-                    err_internal("NDJSON_SERIALIZE_ERROR", e, "Retry without --ndjson.", None)
-                })?
+            let do_verify = *verify || verify_glb.is_some();
+            let verify_report = if do_verify {
+                let origin_shift = if origin.eq_ignore_ascii_case("project_base") {
+                    ir.get("extensions")
+                        .and_then(|x| x.get("bimcraft_coordinates"))
+                        .and_then(|c| c.get("base"))
+                        .and_then(Value::as_array)
+                        .and_then(|a| {
+                            if a.len() == 3 {
+                                Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?])
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or([0.0, 0.0, 0.0])
+                } else {
+                    [0.0, 0.0, 0.0]
+                };
+                let vopts = VerifyOptions {
+                    glb_path: verify_glb.clone(),
+                    bimcraft_cli: bimcraft_cli.clone(),
+                    bbox_tol_mm: *verify_bbox_tol_mm,
+                    vol_tol_pct: *verify_vol_tol_pct,
+                    only_ids: id_filter.clone(),
+                    origin_shift,
+                };
+                Some(verify_ir_against_bimcraft(file, &ir, &vopts))
             } else {
-                serde_json::to_string_pretty(&ir).map_err(|e| {
-                    err_internal(
-                        "JSON_SERIALIZE_ERROR",
-                        format!("Failed serializing IR v0.3 JSON: {}", e),
-                        "Check input .bimc for non-finite coordinates.",
-                        None,
-                    )
-                })?
+                None
+            };
+
+            let exit_code = match &verify_report {
+                Some(rep) if !rep.passed => EXIT_VALIDATION_OR_DIFF,
+                _ => EXIT_OK,
             };
 
             if let Some(out_path) = out {
+                let rendered = if *ndjson {
+                    serialize_ndjson(&ir).map_err(|e| {
+                        err_internal("NDJSON_SERIALIZE_ERROR", e, "Retry without --ndjson.", None)
+                    })?
+                } else {
+                    serde_json::to_string_pretty(&ir).map_err(|e| {
+                        err_internal(
+                            "JSON_SERIALIZE_ERROR",
+                            format!("Failed serializing IR v0.3 JSON: {}", e),
+                            "Check input .bimc for non-finite coordinates.",
+                            None,
+                        )
+                    })?
+                };
                 if let Some(parent) = out_path.parent() {
                     if !parent.as_os_str().is_empty() {
                         let _ = fs::create_dir_all(parent);
@@ -108,7 +149,8 @@ pub fn run_bimcraft(args: &BimcraftArgs, json_mode: bool) -> Result<u8, CliError
                     .unwrap_or_default();
                 if json_mode {
                     let mut summary = Map::new();
-                    summary.insert("ok".to_string(), json!(true));
+                    let ok = verify_report.as_ref().is_none_or(|r| r.passed);
+                    summary.insert("ok".to_string(), json!(ok));
                     summary.insert("out".to_string(), json!(out_path.display().to_string()));
                     summary.insert("schema_version".to_string(), json!("0.3"));
                     summary.insert("elements".to_string(), json!(el_count));
@@ -119,6 +161,12 @@ pub fn run_bimcraft(args: &BimcraftArgs, json_mode: bool) -> Result<u8, CliError
                         summary.insert(
                             "warnings".to_string(),
                             Value::Array(warn_diags.iter().map(|d| (*d).clone()).collect()),
+                        );
+                    }
+                    if let Some(ref rep) = verify_report {
+                        summary.insert(
+                            "verify".to_string(),
+                            serde_json::to_value(rep).unwrap_or(Value::Null),
                         );
                     }
                     println!("{}", serde_json::to_string(&Value::Object(summary)).unwrap());
@@ -136,12 +184,42 @@ pub fn run_bimcraft(args: &BimcraftArgs, json_mode: bool) -> Result<u8, CliError
                         let msg = w.get("message").and_then(Value::as_str).unwrap_or("");
                         eprintln!("warn [{}]: {}", code, msg);
                     }
+                    if let Some(ref rep) = verify_report {
+                        rep.print_human();
+                    }
+                }
+            } else if let Some(ref rep) = verify_report {
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&json!({
+                            "ok": rep.passed,
+                            "verify": rep,
+                        }))
+                        .unwrap()
+                    );
+                } else {
+                    rep.print_human();
                 }
             } else {
+                let rendered = if *ndjson {
+                    serialize_ndjson(&ir).map_err(|e| {
+                        err_internal("NDJSON_SERIALIZE_ERROR", e, "Retry without --ndjson.", None)
+                    })?
+                } else {
+                    serde_json::to_string_pretty(&ir).map_err(|e| {
+                        err_internal(
+                            "JSON_SERIALIZE_ERROR",
+                            format!("Failed serializing IR v0.3 JSON: {}", e),
+                            "Check input .bimc for non-finite coordinates.",
+                            None,
+                        )
+                    })?
+                };
                 println!("{}", rendered);
             }
 
-            Ok(EXIT_OK)
+            Ok(exit_code)
         }
         BimcraftAction::InitMap {
             csv,

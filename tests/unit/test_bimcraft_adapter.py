@@ -240,3 +240,225 @@ def test_bimmux_bimcraft_room_boundary_validates_against_schema_v03(tmp_path: Pa
     assert sum(1 for seg in bnd if seg["type"] == "arc") == 1
     assert sum(1 for seg in bnd if seg["type"] == "line") == 3
 
+
+def _build_minimal_glb(nodes_spec: list[tuple[str, str, int, list[tuple[float, float, float]], list[tuple[int, int, int]]]]) -> bytes:
+    """Build a minimal valid GLB 2.0 (Y-up metres) from Z-up mm meshes for ARC-142 CLI tests."""
+    import struct
+
+    positions = bytearray()
+    indices = bytearray()
+    accessors = []
+    meshes = []
+    nodes = []
+
+    for guid, category, elem_id, verts_mm, tris in nodes_spec:
+        pos_off = len(positions)
+        gverts = [(x * 0.001, z * 0.001, -y * 0.001) for x, y, z in verts_mm]
+        for gx, gy, gz in gverts:
+            positions.extend(struct.pack("<3f", gx, gy, gz))
+        mn = [min(v[k] for v in gverts) for k in range(3)]
+        mx = [max(v[k] for v in gverts) for k in range(3)]
+        pos_acc = len(accessors)
+        accessors.append(
+            {
+                "bufferView": 0,
+                "byteOffset": pos_off,
+                "componentType": 5126,
+                "count": len(gverts),
+                "type": "VEC3",
+                "min": mn,
+                "max": mx,
+            }
+        )
+        idx_off = len(indices)
+        for a, b, c in tris:
+            indices.extend(struct.pack("<3I", a, b, c))
+        idx_acc = len(accessors)
+        accessors.append(
+            {
+                "bufferView": 1,
+                "byteOffset": idx_off,
+                "componentType": 5125,
+                "count": len(tris) * 3,
+                "type": "SCALAR",
+            }
+        )
+        mesh_idx = len(meshes)
+        meshes.append(
+            {
+                "name": str(elem_id),
+                "primitives": [{"attributes": {"POSITION": pos_acc}, "indices": idx_acc, "mode": 4}],
+            }
+        )
+        nodes.append(
+            {
+                "name": str(elem_id),
+                "mesh": mesh_idx,
+                "extras": {"id": elem_id, "guid": guid, "category": category},
+            }
+        )
+
+    idx_base = len(positions)
+    bin_buf = bytearray(positions)
+    bin_buf.extend(indices)
+
+    doc = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": list(range(len(nodes)))}],
+        "nodes": nodes,
+        "meshes": meshes,
+        "accessors": accessors,
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": idx_base, "byteStride": 12, "target": 34962},
+            {"buffer": 0, "byteOffset": idx_base, "byteLength": len(bin_buf) - idx_base, "target": 34963},
+        ],
+        "buffers": [{"byteLength": len(bin_buf)}],
+    }
+    json_bytes = bytearray(json.dumps(doc, separators=(",", ":")).encode("utf-8"))
+    while len(json_bytes) % 4:
+        json_bytes.append(0x20)
+    while len(bin_buf) % 4:
+        bin_buf.append(0)
+
+    total = 12 + 8 + len(json_bytes) + 8 + len(bin_buf)
+    out = bytearray()
+    out.extend(b"glTF")
+    out.extend(struct.pack("<3I", 2, total, len(json_bytes)))
+    out.extend(b"JSON")
+    out.extend(json_bytes)
+    out.extend(struct.pack("<I", len(bin_buf)))
+    out.extend(b"BIN\x00")
+    out.extend(bin_buf)
+    return bytes(out)
+
+
+def _box_mesh_mm(x0: float, y0: float, z0: float, x1: float, y1: float, z1: float):
+    verts = [
+        (x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
+        (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1),
+    ]
+    tris = [
+        (0, 3, 2), (0, 2, 1),
+        (4, 5, 6), (4, 6, 7),
+        (0, 1, 5), (0, 5, 4),
+        (1, 2, 6), (1, 6, 5),
+        (2, 3, 7), (2, 7, 6),
+        (3, 0, 4), (3, 4, 7),
+    ]
+    return verts, tris
+
+
+def test_bimmux_bimcraft_read_verify_cli_modes(tmp_path: Path):
+    """ARC-142: `bimmux bimcraft read --verify` checks counts, bbox, closed-body volume, and missing reference."""
+    exe = _find_bimmux_bin()
+    if exe is None:
+        pytest.skip("bimmux Rust binary not available in this environment")
+
+    project = {
+        "uid": 14210,
+        "types": {"wall": {"W200": {"thickness": 200.0}}},
+        "library": {
+            "1": {"kind": "type:wall", "name": "W200", "guid": "wt-200"},
+            "2": {"kind": "family", "name": "WallHole", "guid": "f-hole"},
+            "3": {"kind": "family-type", "name": "WallHole: 1000x2000", "guid": "ft-hole"},
+        },
+        "families": {
+            "WallHole": {
+                "category": "window",
+                "parameters": [
+                    {"name": "Width", "kind": "length", "value": None},
+                    {"name": "Height", "kind": "length", "value": None},
+                ],
+                "types": {"1000x2000": {"Width": 1000.0, "Height": 2000.0}},
+                "forms": [],
+            }
+        },
+        "elements": {
+            "1": {"guid": "lvl-1", "category": "level", "name": "Этаж 1", "elevation": 0.0},
+            "2": {"guid": "g-1", "category": "grid", "name": "А", "start": [0.0, 0.0], "end": [5000.0, 0.0]},
+            "10": {
+                "guid": "w-ext",
+                "category": "wall",
+                "type": "wt-200",
+                "level": "lvl-1",
+                "start": [0.0, 0.0],
+                "end": [4000.0, 0.0],
+                "height": 3000.0,
+                "location": "exterior-finish",
+                "params": {"bimmux_sync_key": "wall/front_ext"},
+            },
+        },
+    }
+    bimc = tmp_path / "verify_model.bimc"
+    bimc.write_text(json.dumps(project), encoding="utf-8")
+
+    # 1. Matching GLB (exterior-finish wall of thickness 200 sits at Y in [-200, 0]) -> exit 0
+    w_verts, w_tris = _box_mesh_mm(0.0, -200.0, 0.0, 4000.0, 0.0, 3000.0)
+    match_glb = tmp_path / "match.glb"
+    match_glb.write_bytes(_build_minimal_glb([("w-ext", "wall", 10, w_verts, w_tris)]))
+
+    r_ok = subprocess.run(
+        [str(exe), "bimcraft", "read", str(bimc), "--no-auto-map", "--verify", "--verify-glb", str(match_glb), "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert r_ok.returncode == 0, f"stdout={r_ok.stdout}\nstderr={r_ok.stderr}"
+    ok_payload = json.loads(r_ok.stdout.strip())
+    assert ok_payload["ok"] is True
+    assert ok_payload["verify"]["performed"] is True
+    assert ok_payload["verify"]["passed"] is True
+    assert ok_payload["verify"]["summary"]["matched_ok"] == 1
+    assert ok_payload["verify"]["summary"]["volume_compared"] == 1
+
+    # 2. Missing element in IR (extra stair in GLB) -> exit 2
+    s_verts, s_tris = _box_mesh_mm(1000.0, 1000.0, 0.0, 3000.0, 2000.0, 3000.0)
+    extra_glb = tmp_path / "extra.glb"
+    extra_glb.write_bytes(
+        _build_minimal_glb(
+            [
+                ("w-ext", "wall", 10, w_verts, w_tris),
+                ("st-missing", "stair", 99, s_verts, s_tris),
+            ]
+        )
+    )
+    r_miss = subprocess.run(
+        [str(exe), "bimcraft", "read", str(bimc), "--no-auto-map", "--verify", "--verify-glb", str(extra_glb), "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert r_miss.returncode == 2
+    miss_payload = json.loads(r_miss.stdout.strip())
+    assert miss_payload["ok"] is False
+    assert miss_payload["verify"]["performed"] is True
+    assert miss_payload["verify"]["passed"] is False
+    assert miss_payload["verify"]["summary"]["missing_in_ir"] == 1
+    assert miss_payload["verify"]["missing_in_ir"][0]["guid"] == "st-missing"
+
+    # 3. Missing reference GLB -> NOT performed, exit 2, never ok
+    r_noref = subprocess.run(
+        [
+            str(exe),
+            "bimcraft",
+            "read",
+            str(bimc),
+            "--no-auto-map",
+            "--verify",
+            "--verify-glb",
+            str(tmp_path / "does_not_exist.glb"),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert r_noref.returncode == 2
+    noref_payload = json.loads(r_noref.stdout.strip())
+    assert noref_payload["ok"] is False
+    assert noref_payload["verify"]["performed"] is False
+    assert noref_payload["verify"]["passed"] is False
+    assert "NOT performed" in noref_payload["verify"]["reason"]
+
+
