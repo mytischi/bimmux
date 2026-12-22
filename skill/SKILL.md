@@ -103,7 +103,7 @@ bimmux render out.ir.json --compare prev.ir.json --clash --view iso --size 1600x
 bimmux clash out.ir.json --catalog catalog.json --fail-on-clash --json
 ```
 - `bimmux audit --profile bim-ready` (native Rust, zero Python) catches `FLOATING_ELEMENT`, `Z_GAP_TO_SLAB`, `WALL_CORNER_GAP`, `DUPLICATE_OVERLAP`, `CLASH_3D`, `CLEAR_HEIGHT` (`exit 2` on fail).
-- `bimmux render` (synchronous headless Chromium + WebGPU/Three.js, zero Python, zero Revit) renders any angle (`iso`, `top`/`plan`, `front`, `back`, `left`, `right`) with optional `--compare` 3D-diff and `--clash` overlay so you visually verify geometry before `bimmux apply`.
+- `bimmux render` (synchronous headless Chromium + WebGPU/Three.js, zero Python, zero Revit) renders any angle (`iso`, `top`/`plan`, `front`, `back`, `left`, `right`), orthographic vertical sections (`--section x=<mm>|y=<mm>` with optional `:+`/`:-` look direction; defaults: `x=<mm>` looks `+X` keeping `X >= mm`, `y=<mm>` looks `+Y` keeping `Y >= mm`), horizontal plan cuts (`--plan-cut <mm>`, looks `-Z` keeping `Z <= mm`), and close-up `--crop u0,v0,u1,v1` (2D in section/plan plane) or `x0,y0,z0,x1,y1,z1` (3D box), with filled material cut caps, `--compare` 3D-diff, and `--clash` overlay so you visually verify geometry before `bimmux apply`.
 
 ### Step D — Optional Opt-In Extras (`extras/*`, not installed in core by default)
 ```powershell
@@ -149,6 +149,10 @@ bimmux --target 2026 --doc MyModel clash --revit --capture-dir snaps --bcf clash
 # Offline cross-model IR / IFC4 clash gate (exits 2 if any clash found)
 bimmux clash --set-a ar.ir.json --set-b kr.ir.json --clearance-mm 50 --bcf ar_vs_kr.bcfzip --fail-on-clash --json
 
+# Exact 3D gap search on IR geometry (top of walls/columns to slab above, wall-to-wall, wall-to-column, frame-to-opening)
+bimmux clash model.ir.json --gaps --min-gap-mm 2 --max-gap-mm 400 --json
+bimmux clash model.ir.json --gaps --ignore-gaps ignore-gaps.yaml --fail-on-clash --json
+
 # Pipe filter: annotate colliding elements with RGB + write_parameters, emit BCF, and pass IR through to apply
 python gen_mep.py | bimmux clash --filter --bcf out.bcf | bimmux --target 2026 --doc MyModel apply --colors -
 ```
@@ -178,6 +182,8 @@ python gen.py | bimmux clash --base frame.ir.json --filter - | bimmux cockpit -
 # Headless zero-Python PNG render (for agents & CI, no Revit or Cockpit UI needed)
 bimmux render curr.ir.json --compare prev.ir.json --clash --view iso --size 1600x1000 --out diff.png
 bimmux render curr.ir.json --view plan --theme light --out plan.png
+bimmux render curr.ir.json --section y=3000 --crop 0,0,8000,4500 --out section_y.png
+bimmux render curr.ir.json --plan-cut 1500 --out plan_cut.png
 
 # Compiled viewer scene JSON / binary BPV1 (for custom tools & tests)
 bimmux pack-scene curr.ir.json --scene-json --compare prev.ir.json
