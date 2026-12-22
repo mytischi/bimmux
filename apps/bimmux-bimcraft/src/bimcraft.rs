@@ -2170,10 +2170,16 @@ pub fn convert_bimc_project(
         }
     }
 
+    let used_wall_types: HashSet<String> = sorted_entries
+        .iter()
+        .filter(|(_, el)| el.get("category").and_then(Value::as_str) == Some("wall"))
+        .filter_map(|(_, el)| el.get("type").and_then(Value::as_str))
+        .map(|raw| guid_to_name.get(raw).cloned().unwrap_or_else(|| raw.to_string()))
+        .collect();
     let curtain_types = root
         .get("types")
         .and_then(Value::as_object)
-        .map(|t| CurtainTypes::read(t, &guid_to_name, &mut system_types_out));
+        .map(|t| CurtainTypes::read(t, &guid_to_name, &used_wall_types, &mut system_types_out));
     let mut curtain_plans: HashMap<String, CurtainPlan> = HashMap::new();
     let mut unsupported_location_lines: Vec<String> = Vec::new();
 

@@ -4,7 +4,7 @@
 //! The IR wall curve is the middle of the BIMCraft wall, where its doors stand; mullion and panel offsets are given from there.
 
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const SAME: f64 = 1e-3;
 const MANUAL_LINE: i64 = 1_000_000_000;
@@ -261,7 +261,14 @@ impl CurtainTypes {
     }
 
     /// Reads `types.wall[..].curtain` with the mullion and panel types they use, and adds the IR system types.
-    pub fn read(types: &Map<String, Value>, names: &HashMap<String, String>, system_types: &mut Vec<Value>) -> Self {
+    /// `used` holds the wall types that stand in the model: BIMCraft's stock curtain type is in every project and
+    /// must not reach Revit unless a wall has it.
+    pub fn read(
+        types: &Map<String, Value>,
+        names: &HashMap<String, String>,
+        used: &HashSet<String>,
+        system_types: &mut Vec<Value>,
+    ) -> Self {
         let mut out = CurtainTypes { types: HashMap::new(), names: names.clone(), warnings: Vec::new() };
         let table = |k: &str| types.get(k).and_then(Value::as_object).cloned().unwrap_or_default();
         let (mullions, panels) = (table("mullion"), table("curtain_panel"));
@@ -286,7 +293,7 @@ impl CurtainTypes {
         let mut wall_types = Vec::new();
 
         for (type_name, val) in &table("wall") {
-            let Some(layout) = val.get("curtain").filter(|c| c.is_object()) else { continue };
+            let Some(layout) = val.get("curtain").filter(|c| c.is_object() && used.contains(type_name)) else { continue };
             let pick = |v: Option<&Value>| v.and_then(|p| p.get("type")).and_then(Value::as_str).map(|n| out.resolve(n));
             let grid = |k: &str| -> Vec<Option<String>> {
                 layout
@@ -734,7 +741,11 @@ mod tests {
         });
         let names = HashMap::from([("m1".to_string(), "Metal".to_string())]);
         let mut system = Vec::new();
-        let out = CurtainTypes::read(types.as_object().unwrap(), &names, &mut system);
+        let unused = HashSet::from(["Brick".to_string()]);
+        CurtainTypes::read(types.as_object().unwrap(), &names, &unused, &mut system);
+        assert!(system.is_empty(), "a curtain type no wall has stays out: {system:?}");
+        let used = HashSet::from(["SF".to_string()]);
+        let out = CurtainTypes::read(types.as_object().unwrap(), &names, &used, &mut system);
         assert_eq!(system.len(), 4, "a mullion, two panels and the wall type: {system:?}");
         assert_eq!(system[0]["material"], "Metal");
         assert_eq!(system[0]["offset_mm"], 0.0, "the wall's middle is where its deepest part is");
