@@ -1091,6 +1091,169 @@ fn loop_to_polygon_2d(loop_val: &Value, scale: f64) -> (Option<Poly2D>, f64) {
     (Poly2D::from_pts(pts), max_gap)
 }
 
+fn build_system_type_thickness_map_m(doc: &Value) -> HashMap<(String, String), f64> {
+    let mut out = HashMap::new();
+    let Some(stypes) = doc.get("system_types").and_then(Value::as_array) else {
+        return out;
+    };
+    for st in stypes {
+        let kind = st
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let name = st
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if kind.is_empty() || name.is_empty() {
+            continue;
+        }
+        let layer_sum: f64 = st
+            .get("layers")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|l| l.get("thickness_mm").and_then(Value::as_f64))
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .sum()
+            })
+            .unwrap_or(0.0);
+        let thick_mm = st
+            .get("thickness_mm")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 1.0)
+            .unwrap_or(layer_sum);
+        if thick_mm > 1.0 && thick_mm < 5000.0 {
+            out.insert((kind, name), thick_mm / 1000.0);
+        }
+    }
+    out
+}
+
+fn parse_thickness_mm_from_name(name: &str, min_mm: f64, max_mm: f64) -> Option<f64> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut i = 0;
+    let mut explicit_mm: Option<f64> = None;
+    let mut bare_candidate: Option<f64> = None;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let start = i;
+            let prev_alpha = start > 0 && chars[start - 1].is_alphabetic();
+            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
+                i += 1;
+            }
+            let num_str: String = chars[start..i].iter().collect();
+            if let Ok(v) = num_str.parse::<f64>() {
+                if v.is_finite() && (min_mm..=max_mm).contains(&v) {
+                    let mut j = i;
+                    while j < chars.len() && chars[j].is_whitespace() {
+                        j += 1;
+                    }
+                    let rest: String = chars[j..chars.len().min(j + 3)]
+                        .iter()
+                        .collect::<String>()
+                        .to_lowercase();
+                    if rest.starts_with("mm") || rest.starts_with("мм") {
+                        explicit_mm = Some(v);
+                    } else if !prev_alpha
+                        && (i >= chars.len() || !chars[i].is_alphabetic())
+                    {
+                        bare_candidate = Some(v);
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    explicit_mm.or(bare_candidate)
+}
+
+fn resolve_wall_thickness_m(
+    el: &Value,
+    scale: f64,
+    sys_thick: &HashMap<(String, String), f64>,
+    default_mm: f64,
+) -> f64 {
+    if let Some(v) = el
+        .get("thickness_mm")
+        .or_else(|| el.get("width_mm"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && (5.0..=3000.0).contains(v))
+    {
+        return v / 1000.0;
+    }
+    if let Some(v) = el
+        .get("thickness")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        let m = v * scale;
+        if (0.005..=3.0).contains(&m) {
+            return m;
+        }
+    }
+    let tname = el
+        .get("type_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !tname.is_empty() {
+        if let Some(&m) = sys_thick.get(&("wall".to_string(), tname.to_lowercase())) {
+            return m;
+        }
+        if let Some(mm) = parse_thickness_mm_from_name(tname, 5.0, 2000.0) {
+            return mm / 1000.0;
+        }
+    }
+    default_mm / 1000.0
+}
+
+fn resolve_slab_thickness_m(
+    el: &Value,
+    kind: &str,
+    scale: f64,
+    sys_thick: &HashMap<(String, String), f64>,
+    default_mm: f64,
+) -> f64 {
+    if let Some(v) = el
+        .get("thickness_mm")
+        .or_else(|| el.get("depth_mm"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && (5.0..=3000.0).contains(v))
+    {
+        return v / 1000.0;
+    }
+    if let Some(v) = el
+        .get("thickness")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        let m = v * scale;
+        if (0.005..=3.0).contains(&m) {
+            return m;
+        }
+    }
+    let tname = el
+        .get("type_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !tname.is_empty() {
+        if let Some(&m) = sys_thick.get(&(kind.to_lowercase(), tname.to_lowercase())) {
+            return m;
+        }
+        if let Some(mm) = parse_thickness_mm_from_name(tname, 5.0, 2000.0) {
+            return mm / 1000.0;
+        }
+    }
+    default_mm / 1000.0
+}
+
 struct WallRec {
     idx: usize,
     sync_key: String,
@@ -1098,13 +1261,15 @@ struct WallRec {
     p1: [f64; 3],
     base_z: f64,
     top_z: f64,
+    thickness_m: f64,
 }
 
 struct SlabRec {
     sync_key: String,
     kind: String,
     poly: Poly2D,
-    z: f64,
+    bottom_z: f64,
+    top_z: f64,
 }
 
 struct ColRec {
@@ -1162,6 +1327,7 @@ pub fn audit_scene(
         .cloned()
         .unwrap_or_default();
     let levels_z = levels_map_m(&elements, scale);
+    let sys_thick_m = build_system_type_thickness_map_m(doc);
     let mut unique_lvl_zs: Vec<i64> = levels_z
         .values()
         .map(|z| (z * 1_000_000.0).round() as i64)
@@ -1360,6 +1526,8 @@ pub fn audit_scene(
                         );
                     }
 
+                    let wall_thick_m =
+                        resolve_wall_thickness_m(el, scale, &sys_thick_m, defs.wall_thickness_mm);
                     walls.push(WallRec {
                         idx,
                         sync_key: sk,
@@ -1367,6 +1535,7 @@ pub fn audit_scene(
                         p1,
                         base_z,
                         top_z,
+                        thickness_m: wall_thick_m,
                     });
                 }
             }
@@ -1449,11 +1618,24 @@ pub fn audit_scene(
                                 }
                             }
                         }
+                        let slab_def_mm = match kind.as_str() {
+                            "roof" => defs.roof_thickness_mm,
+                            "ceiling" => defs.ceiling_thickness_mm,
+                            _ => defs.floor_thickness_mm,
+                        };
+                        let slab_thick_m =
+                            resolve_slab_thickness_m(el, &kind, scale, &sys_thick_m, slab_def_mm);
+                        let (bottom_z, top_z) = if kind == "roof" {
+                            (z_lvl, z_lvl + slab_thick_m)
+                        } else {
+                            (z_lvl - slab_thick_m, z_lvl)
+                        };
                         slabs.push(SlabRec {
                             sync_key: sk,
                             kind,
                             poly,
-                            z: z_lvl,
+                            bottom_z,
+                            top_z,
                         });
                     }
                 }
@@ -1534,56 +1716,59 @@ pub fn audit_scene(
         }
     }
 
-    // 1. Check Z-gaps between wall tops and overhead floor/roof slabs
+    // 1. Check Z-gaps between wall tops and overhead floor/roof/ceiling slab undersides
     for w in &walls {
         let mid_xy = [(w.p0[0] + w.p1[0]) * 0.5, (w.p0[1] + w.p1[1]) * 0.5];
-        for s in &slabs {
-            if s.z <= w.base_z + 0.5 {
-                continue;
-            }
-            if s.poly.contains_point_buffered(mid_xy, 0.25) {
-                let gap_m = s.z - w.top_z;
-                if (0.02..=1.2).contains(&gap_m) {
-                    record(
-                        w.idx,
-                        "Z_GAP_TO_SLAB",
-                        "warn",
-                        Some([mid_xy[0], mid_xy[1], w.top_z]),
-                        format!(
-                            "Wall top (Z={:.0}mm) stops {:.0}mm short of overhead {} '{}' (Z={:.0}mm).",
-                            w.top_z * 1000.0,
-                            gap_m * 1000.0,
-                            s.kind,
-                            s.sync_key,
-                            s.z * 1000.0
-                        ),
-                        json!({
-                            "z_gap_mm": round_n(gap_m * 1000.0, 1),
-                            "slab_sync_key": s.sync_key,
-                        }),
-                        None,
-                        None,
-                    );
-                } else if gap_m < -0.15 {
-                    record(
-                        w.idx,
-                        "CLASH_3D",
-                        "warn",
-                        Some([mid_xy[0], mid_xy[1], s.z]),
-                        format!(
-                            "Wall top (Z={:.0}mm) protrudes {:.0}mm above overhead {} '{}' (Z={:.0}mm).",
-                            w.top_z * 1000.0,
-                            -gap_m * 1000.0,
-                            s.kind,
-                            s.sync_key,
-                            s.z * 1000.0
-                        ),
-                        json!({ "protrusion_mm": round_n(-gap_m * 1000.0, 1) }),
-                        None,
-                        None,
-                    );
-                }
-                break;
+        let overhead_slab = slabs
+            .iter()
+            .filter(|s| s.top_z > w.base_z + 0.5 && s.poly.contains_point_buffered(mid_xy, 0.25))
+            .min_by(|a, b| {
+                a.bottom_z
+                    .partial_cmp(&b.bottom_z)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        if let Some(s) = overhead_slab {
+            let gap_to_bottom_m = s.bottom_z - w.top_z;
+            let protrusion_above_top_m = w.top_z - s.top_z;
+            if (0.02..=1.2).contains(&gap_to_bottom_m) {
+                record(
+                    w.idx,
+                    "Z_GAP_TO_SLAB",
+                    "warn",
+                    Some([mid_xy[0], mid_xy[1], w.top_z]),
+                    format!(
+                        "Wall top (Z={:.0}mm) stops {:.0}mm short of overhead {} '{}' underside (Z={:.0}mm).",
+                        w.top_z * 1000.0,
+                        gap_to_bottom_m * 1000.0,
+                        s.kind,
+                        s.sync_key,
+                        s.bottom_z * 1000.0
+                    ),
+                    json!({
+                        "z_gap_mm": round_n(gap_to_bottom_m * 1000.0, 1),
+                        "slab_sync_key": s.sync_key,
+                    }),
+                    None,
+                    None,
+                );
+            } else if protrusion_above_top_m > 0.15 {
+                record(
+                    w.idx,
+                    "CLASH_3D",
+                    "warn",
+                    Some([mid_xy[0], mid_xy[1], s.top_z]),
+                    format!(
+                        "Wall top (Z={:.0}mm) protrudes {:.0}mm above overhead {} '{}' (Z={:.0}mm).",
+                        w.top_z * 1000.0,
+                        protrusion_above_top_m * 1000.0,
+                        s.kind,
+                        s.sync_key,
+                        s.top_z * 1000.0
+                    ),
+                    json!({ "protrusion_mm": round_n(protrusion_above_top_m * 1000.0, 1) }),
+                    None,
+                    None,
+                );
             }
         }
     }
@@ -1596,12 +1781,44 @@ pub fn audit_scene(
             if (wi.base_z - wj.base_z).abs() > 0.5 {
                 continue;
             }
+            let z_overlap = wi.top_z.min(wj.top_z) - wi.base_z.max(wj.base_z);
+            let vi = [wi.p1[0] - wi.p0[0], wi.p1[1] - wi.p0[1]];
+            let vj = [wj.p1[0] - wj.p0[0], wj.p1[1] - wj.p0[1]];
+            let li = vi[0].hypot(vi[1]);
+            let lj = vj[0].hypot(vj[1]);
+            let mut parallel_non_overlapping = false;
+            if li > 1e-6 && lj > 1e-6 {
+                let ui = [vi[0] / li, vi[1] / li];
+                let uj = [vj[0] / lj, vj[1] / lj];
+                let cos_angle = (ui[0] * uj[0] + ui[1] * uj[1]).abs();
+                if cos_angle > 0.998 {
+                    let perp0 = ((wj.p0[0] - wi.p0[0]) * (-ui[1])
+                        + (wj.p0[1] - wi.p0[1]) * ui[0])
+                        .abs();
+                    let perp1 = ((wj.p1[0] - wi.p0[0]) * (-ui[1])
+                        + (wj.p1[1] - wi.p0[1]) * ui[0])
+                        .abs();
+                    let perp_dist_m = 0.5 * (perp0 + perp1);
+                    let touch_dist_m = 0.5 * (wi.thickness_m + wj.thickness_m);
+                    // Face-to-face touching or separated layers (within 5mm tolerance) are NOT duplicates.
+                    if perp_dist_m >= touch_dist_m - 0.005 {
+                        parallel_non_overlapping = true;
+                        let t0 = (wj.p0[0] - wi.p0[0]) * ui[0] + (wj.p0[1] - wi.p0[1]) * ui[1];
+                        let t1 = (wj.p1[0] - wi.p0[0]) * ui[0] + (wj.p1[1] - wi.p0[1]) * ui[1];
+                        let along_overlap_m = t0.max(t1).min(li) - t0.min(t1).max(0.0);
+                        if along_overlap_m > 0.05 {
+                            // Side-by-side parallel wall layers: neither duplicate nor unclosed corner.
+                            continue;
+                        }
+                    }
+                }
+            }
             let d_same = dist_2d([wi.p0[0], wi.p0[1]], [wj.p0[0], wj.p0[1]])
                 .max(dist_2d([wi.p1[0], wi.p1[1]], [wj.p1[0], wj.p1[1]]));
             let d_rev = dist_2d([wi.p0[0], wi.p0[1]], [wj.p1[0], wj.p1[1]])
                 .max(dist_2d([wi.p1[0], wi.p1[1]], [wj.p0[0], wj.p0[1]]));
             let d_min = d_same.min(d_rev);
-            if d_min < 0.15 {
+            if !parallel_non_overlapping && d_min < 0.15 && z_overlap > 0.005 {
                 let mut mid = v3_scale(v3_add(wi.p0, wi.p1), 0.5);
                 mid[2] = (wi.base_z + wi.top_z) * 0.5;
                 record(
@@ -2373,6 +2590,277 @@ mod tests {
             (mx[2] - 3.4).abs() < 1e-4,
             "expected column bbox max_z=3.4m, got {}",
             mx[2]
+        );
+    }
+
+    #[test]
+    fn arc112_z_gap_to_slab_measures_to_slab_underside() {
+        let slab_boundary = json!([
+            { "type": "line", "start": [0, 0, 3000], "end": [6000, 0, 3000] },
+            { "type": "line", "start": [6000, 0, 3000], "end": [6000, 6000, 3000] },
+            { "type": "line", "start": [6000, 6000, 3000], "end": [0, 6000, 3000] },
+            { "type": "line", "start": [0, 6000, 3000], "end": [0, 0, 3000] }
+        ]);
+
+        // 1. False-positive check: wall top abuts underside of 200mm slab (via thickness_mm)
+        //    AND a second wall abuts underside of 220mm slab (via system_types) -> ZERO Z_GAP_TO_SLAB, ZERO CLASH_3D.
+        let mut clean = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "system_types": [
+                {
+                    "kind": "floor",
+                    "name": "Slab_220",
+                    "layers": [{ "function": "structure", "material": "Concrete", "thickness_mm": 220.0 }]
+                }
+            ],
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                { "sync_key": "lvl/2", "kind": "level", "name": "L2", "elevation": 3000.0 },
+                {
+                    "sync_key": "floor/200",
+                    "kind": "floor",
+                    "level": "L2",
+                    "thickness_mm": 200.0,
+                    "boundary": slab_boundary
+                },
+                {
+                    "sync_key": "wall/flush_underside",
+                    "kind": "wall",
+                    "level": "L1",
+                    "top_level": "L2",
+                    "top_offset": -200.0,
+                    "curve": { "type": "line", "start": [1000, 1000, 0], "end": [4000, 1000, 0] }
+                },
+                {
+                    "sync_key": "wall/flush_top",
+                    "kind": "wall",
+                    "level": "L1",
+                    "top_level": "L2",
+                    "top_offset": 0.0,
+                    "curve": { "type": "line", "start": [1000, 3000, 0], "end": [4000, 3000, 0] }
+                },
+                {
+                    "sync_key": "floor/220",
+                    "kind": "floor",
+                    "level": "L2",
+                    "type_name": "Slab_220",
+                    "boundary": [
+                        { "type": "line", "start": [10000, 0, 3000], "end": [16000, 0, 3000] },
+                        { "type": "line", "start": [16000, 0, 3000], "end": [16000, 6000, 3000] },
+                        { "type": "line", "start": [16000, 6000, 3000], "end": [10000, 6000, 3000] },
+                        { "type": "line", "start": [10000, 6000, 3000], "end": [10000, 0, 3000] }
+                    ]
+                },
+                {
+                    "sync_key": "wall/flush_sys_type",
+                    "kind": "wall",
+                    "level": "L1",
+                    "top_level": "L2",
+                    "top_offset": -220.0,
+                    "curve": { "type": "line", "start": [11000, 1000, 0], "end": [14000, 1000, 0] }
+                }
+            ]
+        });
+        let rep_clean = audit_scene(&mut clean, None, "standard").unwrap();
+        let bad_clean: Vec<&Value> = rep_clean["defects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "Z_GAP_TO_SLAB" || d["code"] == "CLASH_3D")
+            .collect();
+        assert!(
+            bad_clean.is_empty(),
+            "walls abutting slab underside/top must not trigger Z_GAP_TO_SLAB or CLASH_3D: {:?}",
+            bad_clean
+        );
+
+        // 2. True-positive check: wall stops 300mm below underside of 200mm slab (Z=2500 vs underside 2800)
+        //    and another wall protrudes 300mm above slab top (Z=3300 vs top 3000).
+        let mut real_gap = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                { "sync_key": "lvl/2", "kind": "level", "name": "L2", "elevation": 3000.0 },
+                {
+                    "sync_key": "floor/200",
+                    "kind": "floor",
+                    "level": "L2",
+                    "thickness_mm": 200.0,
+                    "boundary": slab_boundary
+                },
+                {
+                    "sync_key": "wall/short",
+                    "kind": "wall",
+                    "level": "L1",
+                    "top_level": "L2",
+                    "top_offset": -500.0,
+                    "curve": { "type": "line", "start": [1000, 1000, 0], "end": [4000, 1000, 0] }
+                },
+                {
+                    "sync_key": "wall/protruding",
+                    "kind": "wall",
+                    "level": "L1",
+                    "top_level": "L2",
+                    "top_offset": 300.0,
+                    "curve": { "type": "line", "start": [1000, 3000, 0], "end": [4000, 3000, 0] }
+                }
+            ]
+        });
+        let rep_gap = audit_scene(&mut real_gap, None, "standard").unwrap();
+        let defs_arr = rep_gap["defects"].as_array().unwrap();
+        let z_gap = defs_arr
+            .iter()
+            .find(|d| d["code"] == "Z_GAP_TO_SLAB" && d["sync_key"] == "wall/short")
+            .expect("expected real Z_GAP_TO_SLAB on wall/short");
+        assert!(
+            (z_gap["metrics"]["z_gap_mm"].as_f64().unwrap() - 300.0).abs() < 1.0,
+            "expected gap to slab underside = 300mm, got {:?}",
+            z_gap
+        );
+        let clash = defs_arr
+            .iter()
+            .find(|d| d["code"] == "CLASH_3D" && d["sync_key"] == "wall/protruding")
+            .expect("expected real CLASH_3D on wall/protruding");
+        assert!(
+            (clash["metrics"]["protrusion_mm"].as_f64().unwrap() - 300.0).abs() < 1.0,
+            "expected protrusion above slab top = 300mm, got {:?}",
+            clash
+        );
+    }
+
+    #[test]
+    fn arc112_duplicate_overlap_distinguishes_touching_layers_from_true_duplicates() {
+        // 1. False-positive check: 140mm wall + 30mm finish layer with centerlines offset by 85mm
+        //    (both via thickness_mm and via system_types) -> ZERO DUPLICATE_OVERLAP and ZERO WALL_CORNER_GAP.
+        let mut touching = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "system_types": [
+                {
+                    "kind": "wall",
+                    "name": "Core_140",
+                    "layers": [{ "function": "structure", "material": "Concrete", "thickness_mm": 140.0 }]
+                },
+                {
+                    "kind": "wall",
+                    "name": "Finish_30",
+                    "layers": [{ "function": "finish", "material": "Plaster", "thickness_mm": 30.0 }]
+                }
+            ],
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                { "sync_key": "lvl/2", "kind": "level", "name": "L2", "elevation": 3000.0 },
+                // Pair A: explicit thickness_mm
+                {
+                    "sync_key": "wall/core_a",
+                    "kind": "wall",
+                    "level": "L1",
+                    "top_level": "L2",
+                    "thickness_mm": 140.0,
+                    "curve": { "type": "line", "start": [0, 0, 0], "end": [5000, 0, 0] }
+                },
+                {
+                    "sync_key": "wall/finish_a",
+                    "kind": "wall",
+                    "level": "L1",
+                    "top_level": "L2",
+                    "thickness_mm": 30.0,
+                    "curve": { "type": "line", "start": [0, 85, 0], "end": [5000, 85, 0] }
+                },
+                // Pair B: thickness from system_types (as BIMCraft IR v0.3 emits)
+                {
+                    "sync_key": "wall/core_b",
+                    "kind": "wall",
+                    "level": "L1",
+                    "top_level": "L2",
+                    "type_name": "Core_140",
+                    "curve": { "type": "line", "start": [0, 4000, 0], "end": [5000, 4000, 0] }
+                },
+                {
+                    "sync_key": "wall/finish_b",
+                    "kind": "wall",
+                    "level": "L1",
+                    "top_level": "L2",
+                    "type_name": "Finish_30",
+                    "curve": { "type": "line", "start": [0, 4085, 0], "end": [5000, 4085, 0] }
+                }
+            ]
+        });
+        let rep_touch = audit_scene(&mut touching, None, "standard").unwrap();
+        let bad_touch: Vec<&Value> = rep_touch["defects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "DUPLICATE_OVERLAP" || d["code"] == "WALL_CORNER_GAP")
+            .collect();
+        assert!(
+            bad_touch.is_empty(),
+            "touching parallel wall layers (140mm + 30mm at 85mm offset) must not trigger DUPLICATE_OVERLAP or WALL_CORNER_GAP: {:?}",
+            bad_touch
+        );
+
+        // 2. True-positive check:
+        //    - Two 200mm walls offset by 20mm (180mm interpenetration) -> DUPLICATE_OVERLAP
+        //    - 140mm + 30mm walls offset by 60mm (25mm interpenetration) -> DUPLICATE_OVERLAP
+        let mut real_dup = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                { "sync_key": "lvl/2", "kind": "level", "name": "L2", "elevation": 3000.0 },
+                {
+                    "sync_key": "wall/dup_1",
+                    "kind": "wall",
+                    "level": "L1",
+                    "top_level": "L2",
+                    "thickness_mm": 200.0,
+                    "curve": { "type": "line", "start": [0, 0, 0], "end": [5000, 0, 0] }
+                },
+                {
+                    "sync_key": "wall/dup_2",
+                    "kind": "wall",
+                    "level": "L1",
+                    "top_level": "L2",
+                    "thickness_mm": 200.0,
+                    "curve": { "type": "line", "start": [0, 20, 0], "end": [5000, 20, 0] }
+                },
+                {
+                    "sync_key": "wall/pen_core",
+                    "kind": "wall",
+                    "level": "L1",
+                    "top_level": "L2",
+                    "thickness_mm": 140.0,
+                    "curve": { "type": "line", "start": [0, 5000, 0], "end": [5000, 5000, 0] }
+                },
+                {
+                    "sync_key": "wall/pen_finish",
+                    "kind": "wall",
+                    "level": "L1",
+                    "top_level": "L2",
+                    "thickness_mm": 30.0,
+                    "curve": { "type": "line", "start": [0, 5060, 0], "end": [5000, 5060, 0] }
+                }
+            ]
+        });
+        let rep_dup = audit_scene(&mut real_dup, None, "standard").unwrap();
+        let dups: Vec<&str> = rep_dup["defects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "DUPLICATE_OVERLAP")
+            .filter_map(|d| d["sync_key"].as_str())
+            .collect();
+        assert!(
+            dups.contains(&"wall/dup_2"),
+            "expected DUPLICATE_OVERLAP for wall/dup_2, got {:?}",
+            dups
+        );
+        assert!(
+            dups.contains(&"wall/pen_finish"),
+            "expected DUPLICATE_OVERLAP for interpenetrating wall/pen_finish, got {:?}",
+            dups
         );
     }
 }
