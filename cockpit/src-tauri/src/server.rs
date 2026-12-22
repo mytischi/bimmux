@@ -762,7 +762,7 @@ async fn api_project_scene(
         if !has_any_mesh {
             if let Some(rt_full) = rt_clone {
                 if let Ok(Ok(full_scene)) = tokio::task::spawn_blocking(move || {
-                    pipeline::build_project_scene_with_meshes(&rt_full, compare_ir_opt.as_ref())
+                    pipeline::build_project_scene_with_meshes(&rt_full, compare_ir_opt.as_deref())
                 })
                 .await
                 {
@@ -1430,6 +1430,7 @@ mod tests {
             scene_json: None,
             bpv1_bytes: None,
             metrics_report: None,
+            metrics_cache: HashMap::new(),
             clash_report: None,
             map_check_report: None,
             dashboard_yaml: Value::Null,

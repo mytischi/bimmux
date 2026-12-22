@@ -3,9 +3,8 @@
 use crate::cli_args::{ProjectAction, ProjectArgs};
 use bimmux_ir::errors::{CliError, EXIT_OK};
 pub use bimmux_workspace::config::{
-    default_international_classify_rules, discover_workspace, load_dashboard_yaml, ClassifyRule,
-    DashboardConfig, ElementMatcher, MetricSpec, ProjectConfig, SourceDef, StringOrList,
-    TargetDef, DASHBOARD_SCHEMA_V1, PROJECT_SCHEMA_V1,
+    default_international_classify_rules, discover_workspace, load_dashboard_yaml,
+    DashboardConfig, ProjectConfig, SourceDef, TargetDef, DASHBOARD_SCHEMA_V1, PROJECT_SCHEMA_V1,
 };
 use bimmux_workspace::issues::IssuesStore;
 use serde_json::json;

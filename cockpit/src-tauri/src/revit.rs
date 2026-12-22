@@ -605,7 +605,8 @@ mod tests {
                 bbox_max_m: None,
                 has_bpv1: false,
             },
-            ir_doc: Some(ir),
+            ir_doc: Some(Arc::new(ir)),
+            metrics_facts: None,
             bpv1_bytes: None,
             bpv1_origin_m: None,
             bpv1_offset_mm: [0.0, 0.0, 0.0],
@@ -670,6 +671,7 @@ mod tests {
             scene_json: None,
             bpv1_bytes: None,
             metrics_report: None,
+            metrics_cache: Default::default(),
             clash_report: None,
             map_check_report: None,
             dashboard_yaml: Value::Null,
@@ -743,7 +745,7 @@ mod tests {
             let mut map = state.projects.write().await;
             let rt = map.get_mut("p-test").unwrap();
             rt.summary.target_mode = "writable".to_string();
-            rt.sources[0].ir_doc = Some(ir_kr);
+            rt.sources[0].ir_doc = Some(Arc::new(ir_kr));
         }
         state.plan_tickets.lock().await.insert(
             "tk-drift".to_string(),

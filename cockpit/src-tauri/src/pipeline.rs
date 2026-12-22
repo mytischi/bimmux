@@ -5,9 +5,9 @@ pub use bimmux_ir::paths::clean_windows_path;
 use crate::issues;
 use crate::state::{
     bimmux_data_dir, compute_script_trust_hash, is_script_trusted, now_ms, sha256_hex, AppState,
-    MetricHistorySample, ProjectSourceRuntime, ProjectSourceSummary, ProjectTabRuntime,
-    ProjectTabSummary, SavedSourceEntry, SavedWorkspaceEntry, UntrustedScriptInfo,
-    MAX_SPARKLINE_SAMPLES,
+    CachedSourceFacts, MetricHistorySample, ProjectSourceRuntime, ProjectSourceSummary,
+    ProjectTabRuntime, ProjectTabSummary, SavedSourceEntry, SavedWorkspaceEntry,
+    UntrustedScriptInfo, MAX_SPARKLINE_SAMPLES,
 };
 use bimmux_geom::bpv1::{has_rigid_transform, AUTO_REBASE_THRESHOLD_M};
 use bimmux_workspace::config::{
@@ -17,11 +17,10 @@ use bimmux_workspace::config::{
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -213,6 +212,7 @@ fn make_source_runtime(spec: &ResolvedSourceSpec) -> ProjectSourceRuntime {
             has_bpv1: false,
         },
         ir_doc: None,
+        metrics_facts: None,
         bpv1_bytes: None,
         bpv1_origin_m: None,
         bpv1_offset_mm: [0.0, 0.0, 0.0],
@@ -487,6 +487,7 @@ async fn open_project_tab_internal(
         scene_json: None,
         bpv1_bytes: None,
         metrics_report: None,
+        metrics_cache: HashMap::new(),
         clash_report: None,
         map_check_report: None,
         dashboard_yaml,
@@ -1072,9 +1073,44 @@ pub async fn set_metrics_source_scope(
         let t = s.trim().to_string();
         (!t.is_empty()).then_some(t)
     });
-    let (root_dir, preset, story_height_mm, metrics_ir, compare_ir) = {
+
+    enum ScopePlan {
+        Hit {
+            summary: ProjectTabSummary,
+            root_dir: PathBuf,
+            dash_val: Value,
+        },
+        Compute {
+            root_dir: PathBuf,
+            preset: String,
+            story_height_mm: f64,
+            dash_val: Value,
+            dash_sig: String,
+            sources_input: Vec<MetricsSourceInput>,
+            compare_ir: Option<Arc<Value>>,
+            compare_sig: String,
+            is_multi: bool,
+        },
+        NoIr {
+            summary: ProjectTabSummary,
+            root_dir: PathBuf,
+            dash_val: Value,
+        },
+    }
+
+    let plan = {
         let mut map = state.projects.write().await;
-        let (root_dir, preset, story_height_mm, m_ir, single_src, compare_id, baseline_ir) = {
+        let (
+            root_dir,
+            preset,
+            story_height_mm,
+            dash_val,
+            dash_sig,
+            single_src,
+            compare_id,
+            baseline_ir,
+            has_any_ir,
+        ) = {
             let rt = map
                 .get_mut(project_id)
                 .ok_or_else(|| format!("Project '{}' not found", project_id))?;
@@ -1094,99 +1130,199 @@ pub async fn set_metrics_source_scope(
                     }
                 }
             }
-            let m_ir = build_scoped_metrics_ir(&rt.sources, clean_sid.as_deref());
+            let d_sig = dashboard_metrics_sig(&rt.dashboard_yaml);
+            let any_ir = rt.sources.iter().any(|s| s.ir_doc.is_some());
             (
                 PathBuf::from(&rt.summary.root_dir),
                 rt.summary.preset.clone(),
                 rt.summary.story_height_mm,
-                m_ir,
+                rt.dashboard_yaml.clone(),
+                d_sig,
                 rt.sources.len() == 1,
                 rt.summary.compare_project_id.clone(),
                 rt.baseline_ir_doc.clone(),
+                any_ir,
             )
         };
-        let cmp_ir = if single_src {
+
+        let (compare_ir, compare_sig) = if single_src {
             match compare_id.as_deref() {
-                Some(BASELINE_COMPARE_ID) => baseline_ir,
-                Some(cid) => map.get(cid).and_then(|c| c.ir_doc.clone()),
-                None => None,
+                Some(BASELINE_COMPARE_ID) => {
+                    let sig = baseline_ir
+                        .as_ref()
+                        .map(|_| "baseline".to_string())
+                        .unwrap_or_else(|| "none".to_string());
+                    (baseline_ir, sig)
+                }
+                Some(cid) => {
+                    let c_ir = map.get(cid).and_then(|c| c.ir_doc.clone());
+                    let sig = map
+                        .get(cid)
+                        .map(|c| format!("{}:{}:{}", cid, c.summary.geom_etag, c.summary.meta_etag))
+                        .unwrap_or_else(|| "none".to_string());
+                    (c_ir, sig)
+                }
+                None => (None, "none".to_string()),
             }
         } else {
-            None
+            (None, "none".to_string())
         };
-        (root_dir, preset, story_height_mm, m_ir, cmp_ir)
-    };
 
-    // Only persist into `.bimmux/dashboard.yaml` if the file already exists (never create sidecar .bimmux/ on ad-hoc IFCs)
-    let dash_path = root_dir.join(".bimmux").join("dashboard.yaml");
-    if dash_path.is_file() {
-        let dash_val = state
-            .projects
-            .read()
-            .await
-            .get(project_id)
-            .map(|rt| rt.dashboard_yaml.clone());
-        if let Some(dv) = dash_val {
-            if let Ok(yaml_str) = serde_yaml_ng::to_string(&dv) {
-                let _ = fs::write(
-                    &dash_path,
-                    format!("# bimmux Cockpit dashboard (managed by UI or text)\n{}", yaml_str),
-                );
+        let rt = map
+            .get_mut(project_id)
+            .ok_or_else(|| format!("Project '{}' not found", project_id))?;
+
+        if !has_any_ir {
+            rt.summary.updated_at_ms = now_ms();
+            ScopePlan::NoIr {
+                summary: rt.summary.clone(),
+                root_dir,
+                dash_val,
             }
-        }
-    }
-
-    if let Some(ir_for_metrics) = metrics_ir {
-        let bin = state.bimmux_bin.clone();
-        let root_c = root_dir.clone();
-        let preset_c = preset.clone();
-        let metrics_res = tokio::task::spawn_blocking(move || {
-            run_bimmux_metrics(
-                &bin,
-                &ir_for_metrics,
-                compare_ir.as_ref(),
-                &root_c,
-                &preset_c,
+        } else {
+            let cache_key = build_metrics_cache_key(
+                clean_sid.as_deref(),
+                &rt.sources,
+                &compare_sig,
+                &preset,
                 story_height_mm,
-            )
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-
-        let (metrics_val, metrics_err) = match metrics_res {
-            Ok(v) => (Some(v), None),
-            Err(e) => (None, Some(e)),
-        };
-
-        let mut map = state.projects.write().await;
-        if let Some(rt) = map.get_mut(project_id) {
-            rt.summary.metrics_error = metrics_err;
-            if let Some(ref mv) = metrics_val {
-                rt.metrics_report = Some(mv.clone());
+                &dash_sig,
+            );
+            if let Some(cached) = rt.metrics_cache.get(&cache_key).cloned() {
+                rt.summary.metrics_error = None;
+                rt.metrics_report = Some(cached.clone());
+                rt.summary.updated_at_ms = now_ms();
                 state.emit_ws(
                     "metrics.updated",
                     Some(project_id),
                     json!({
                         "revision": rt.summary.revision,
-                        "metrics": mv,
+                        "metrics": cached,
                         "history": rt.history,
                     }),
                 );
+                state.emit_ws(
+                    "project.state",
+                    Some(project_id),
+                    serde_json::to_value(&rt.summary).unwrap_or(Value::Null),
+                );
+                ScopePlan::Hit {
+                    summary: rt.summary.clone(),
+                    root_dir,
+                    dash_val,
+                }
+            } else {
+                let inputs = collect_metrics_inputs(&rt.sources);
+                ScopePlan::Compute {
+                    root_dir,
+                    preset,
+                    story_height_mm,
+                    dash_val,
+                    dash_sig,
+                    sources_input: inputs,
+                    compare_ir,
+                    compare_sig,
+                    is_multi: rt.sources.len() > 1,
+                }
             }
-            rt.summary.updated_at_ms = now_ms();
-            state.emit_ws(
-                "project.state",
-                Some(project_id),
-                serde_json::to_value(&rt.summary).unwrap_or(Value::Null),
-            );
-            return Ok(rt.summary.clone());
+        }
+    };
+
+    let persist_dash_if_exists = |root_dir: &Path, dash_val: &Value| {
+        let dash_path = root_dir.join(".bimmux").join("dashboard.yaml");
+        if dash_path.is_file() {
+            if let Ok(yaml_str) = serde_yaml_ng::to_string(dash_val) {
+                let _ = fs::write(
+                    &dash_path,
+                    format!(
+                        "# bimmux Cockpit dashboard (managed by UI or text)\n{}",
+                        yaml_str
+                    ),
+                );
+            }
+        }
+    };
+
+    match plan {
+        ScopePlan::Hit {
+            summary,
+            root_dir,
+            dash_val,
+        }
+        | ScopePlan::NoIr {
+            summary,
+            root_dir,
+            dash_val,
+        } => {
+            persist_dash_if_exists(&root_dir, &dash_val);
+            Ok(summary)
+        }
+        ScopePlan::Compute {
+            root_dir,
+            preset,
+            story_height_mm,
+            dash_val,
+            dash_sig,
+            sources_input,
+            compare_ir,
+            compare_sig,
+            is_multi,
+        } => {
+            persist_dash_if_exists(&root_dir, &dash_val);
+            let root_c = root_dir.clone();
+            let preset_c = preset.clone();
+            let scope_c = clean_sid.clone();
+            let cmp_sig_c = compare_sig.clone();
+            let dash_sig_c = dash_sig.clone();
+            let batch_res = tokio::task::spawn_blocking(move || {
+                compute_scoped_metrics_in_process(
+                    &sources_input,
+                    scope_c.as_deref(),
+                    compare_ir.as_deref(),
+                    &cmp_sig_c,
+                    &root_c,
+                    &preset_c,
+                    story_height_mm,
+                    &dash_sig_c,
+                    is_multi,
+                    is_multi,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+
+            let mut map = state.projects.write().await;
+            if let Some(rt) = map.get_mut(project_id) {
+                match batch_res {
+                    Ok(out) => {
+                        apply_metrics_compute_output(rt, &out);
+                        rt.summary.metrics_error = None;
+                        rt.metrics_report = Some(out.active_report.clone());
+                        state.emit_ws(
+                            "metrics.updated",
+                            Some(project_id),
+                            json!({
+                                "revision": rt.summary.revision,
+                                "metrics": out.active_report,
+                                "history": rt.history,
+                            }),
+                        );
+                    }
+                    Err(e) => {
+                        rt.summary.metrics_error = Some(e);
+                    }
+                }
+                rt.summary.updated_at_ms = now_ms();
+                state.emit_ws(
+                    "project.state",
+                    Some(project_id),
+                    serde_json::to_value(&rt.summary).unwrap_or(Value::Null),
+                );
+                return Ok(rt.summary.clone());
+            }
+            Err("Project not found".to_string())
         }
     }
-
-    let map = state.projects.read().await;
-    map.get(project_id)
-        .map(|rt| rt.summary.clone())
-        .ok_or_else(|| "Project not found".to_string())
 }
 
 pub async fn refresh_project(
@@ -1319,7 +1455,8 @@ async fn refresh_project_with_target(
                 let mut map = state.projects.write().await;
                 if let Some(rt) = map.get_mut(project_id) {
                     if let Some(src) = rt.sources.iter_mut().find(|s| s.summary.id == sid) {
-                        src.ir_doc = Some(ir_doc);
+                        src.ir_doc = Some(Arc::new(ir_doc));
+                        src.metrics_facts = None;
                         src.skipped_without_geometry = skipped;
                         src.summary.revision += 1;
                         src.summary.elements_count = el_count;
@@ -1395,7 +1532,7 @@ async fn refresh_project_with_target(
     }
 
     // Fetch optional baseline IR for single-source compare mode
-    let compare_ir: Option<Value> = if !is_multi {
+    let (compare_ir, compare_sig): (Option<Arc<Value>>, String) = if !is_multi {
         if compare_id.as_deref() == Some(BASELINE_COMPARE_ID) {
             if let Some(ref bp) = baseline_path {
                 let bin = bimmux_bin.clone();
@@ -1409,10 +1546,11 @@ async fn refresh_project_with_target(
                 .map_err(|e| e.to_string())?;
                 match loaded {
                     Ok((doc, _)) => {
+                        let doc_arc = Arc::new(doc);
                         if let Some(rt) = state.projects.write().await.get_mut(project_id) {
-                            rt.baseline_ir_doc = Some(doc.clone());
+                            rt.baseline_ir_doc = Some(doc_arc.clone());
                         }
-                        Some(doc)
+                        (Some(doc_arc), "baseline".to_string())
                     }
                     Err(err) => {
                         state
@@ -1425,30 +1563,31 @@ async fn refresh_project_with_target(
                         if let Some(rt) = state.projects.write().await.get_mut(project_id) {
                             rt.baseline_ir_doc = None;
                         }
-                        None
+                        (None, "none".to_string())
                     }
                 }
             } else {
-                None
+                (None, "none".to_string())
             }
         } else if let Some(ref cid) = compare_id {
             if let Some(rt) = state.projects.write().await.get_mut(project_id) {
                 rt.baseline_ir_doc = None;
             }
-            state
-                .projects
-                .read()
-                .await
+            let map = state.projects.read().await;
+            let c_ir = map.get(cid).and_then(|c| c.ir_doc.clone());
+            let c_sig = map
                 .get(cid)
-                .and_then(|c| c.ir_doc.clone())
+                .map(|c| format!("{}:{}:{}", cid, c.summary.geom_etag, c.summary.meta_etag))
+                .unwrap_or_else(|| "none".to_string());
+            (c_ir, c_sig)
         } else {
             if let Some(rt) = state.projects.write().await.get_mut(project_id) {
                 rt.baseline_ir_doc = None;
             }
-            None
+            (None, "none".to_string())
         }
     } else {
-        None
+        (None, "none".to_string())
     };
 
     // Compute project-level ETags (single-source with identity transform preserves exact legacy ETags!)
@@ -1456,20 +1595,39 @@ async fn refresh_project_with_target(
     let geom_changed = force_geometry || !has_scene || project_geom_etag != prev_geom_etag;
     let meta_changed = project_meta_etag != prev_meta_etag;
 
-    // Stage 2a: Run scoped `bimmux metrics` (fast!)
+    // Stage 2a: Run scoped metrics in-process (zero subprocess, zero IR clone, pre-warm all scopes!)
     state.emit_ws(
         "project.progress",
         Some(project_id),
         json!({ "stage": "metrics", "detail": format!("{} els", total_elements) }),
     );
-    let metrics_ir = build_scoped_metrics_ir(&sources_snapshot, metrics_source_id.as_deref());
-    let metrics_res = if let Some(m_ir) = metrics_ir {
-        let bin = bimmux_bin.clone();
+    let dash_sig = {
+        let map = state.projects.read().await;
+        map.get(project_id)
+            .map(|rt| dashboard_metrics_sig(&rt.dashboard_yaml))
+            .unwrap_or_default()
+    };
+    let metrics_inputs = collect_metrics_inputs(&sources_snapshot);
+    let metrics_batch_res = if !metrics_inputs.is_empty() {
         let cmp_c = compare_ir.clone();
+        let cmp_sig_c = compare_sig.clone();
         let root_c = root_dir.clone();
         let preset_c = preset.clone();
+        let scope_c = metrics_source_id.clone();
+        let dash_sig_c = dash_sig.clone();
         tokio::task::spawn_blocking(move || {
-            run_bimmux_metrics(&bin, &m_ir, cmp_c.as_ref(), &root_c, &preset_c, story_height_mm)
+            compute_scoped_metrics_in_process(
+                &metrics_inputs,
+                scope_c.as_deref(),
+                cmp_c.as_deref(),
+                &cmp_sig_c,
+                &root_c,
+                &preset_c,
+                story_height_mm,
+                &dash_sig_c,
+                is_multi,
+                is_multi,
+            )
         })
         .await
         .map_err(|e| e.to_string())?
@@ -1477,8 +1635,8 @@ async fn refresh_project_with_target(
         Err("No loaded model IR for metrics".to_string())
     };
 
-    let (metrics_val, metrics_err) = match metrics_res {
-        Ok(v) => (Some(v), None),
+    let (metrics_out, metrics_err) = match metrics_batch_res {
+        Ok(out) => (Some(out), None),
         Err(e) => (None, Some(e)),
     };
     let t_metrics_ms = t0.elapsed().as_millis();
@@ -1491,7 +1649,9 @@ async fn refresh_project_with_target(
             rt.summary.geom_etag = project_geom_etag.clone();
             rt.summary.meta_etag = project_meta_etag.clone();
             rt.summary.metrics_error = metrics_err.clone();
-            if let Some(ref mv) = metrics_val {
+            if let Some(ref out) = metrics_out {
+                apply_metrics_compute_output(rt, out);
+                let mv = &out.active_report;
                 rt.metrics_report = Some(mv.clone());
                 let mut sample_vals = BTreeMap::new();
                 if let Some(arr) = mv.get("metrics").and_then(Value::as_array) {
@@ -1574,7 +1734,7 @@ async fn refresh_project_with_target(
                 let sc = tokio::task::spawn_blocking(move || {
                     Ok::<Value, String>(bimmux_geom::scene::ir_to_viewer_scene(
                         &ir_c,
-                        cmp_c.as_ref(),
+                        cmp_c.as_deref(),
                         None,
                         &opts,
                     ))
@@ -1684,7 +1844,7 @@ async fn refresh_project_with_target(
                         let fb_scene = tokio::task::spawn_blocking(move || {
                             bimmux_geom::scene::ir_to_viewer_scene(
                                 &ir_fb,
-                                cmp_fb.as_ref(),
+                                cmp_fb.as_deref(),
                                 None,
                                 &sc_opts,
                             )
@@ -1814,7 +1974,7 @@ pub async fn run_project_clash(
     struct ClashSrc {
         id: String,
         label: String,
-        ir_doc: Value,
+        ir_doc: Arc<Value>,
         offset_mm: [f64; 3],
         rotation_deg: f64,
     }
@@ -2478,206 +2638,282 @@ fn build_combined_scene_json(
     })
 }
 
-/// Build an ephemeral metrics-only IR view from either one selected source or all loaded sources.
-/// Stored per-source `ir_doc` values are NEVER mutated or merged.
-fn build_scoped_metrics_ir(
+const MAX_METRICS_CACHE_ENTRIES: usize = 64;
+
+struct MetricsSourceInput {
+    id: String,
+    geom_etag: String,
+    meta_etag: String,
+    ir_doc: Arc<Value>,
+    cached_facts: Option<CachedSourceFacts>,
+}
+
+struct MetricsComputeOutput {
+    active_report: Value,
+    cached_reports: Vec<(String, Value)>,
+    updated_facts: Vec<(String, CachedSourceFacts)>,
+}
+
+fn dashboard_metrics_sig(dashboard_yaml: &Value) -> String {
+    let metrics_val = dashboard_yaml.get("metrics").unwrap_or(&Value::Null);
+    let raw = serde_json::to_vec(metrics_val).unwrap_or_default();
+    sha256_hex(&raw)[..16].to_string()
+}
+
+fn collect_metrics_inputs(sources: &[ProjectSourceRuntime]) -> Vec<MetricsSourceInput> {
+    sources
+        .iter()
+        .filter_map(|s| {
+            s.ir_doc.as_ref().map(|ir| MetricsSourceInput {
+                id: s.summary.id.clone(),
+                geom_etag: s.summary.geom_etag.clone(),
+                meta_etag: s.summary.meta_etag.clone(),
+                ir_doc: ir.clone(),
+                cached_facts: s.metrics_facts.clone(),
+            })
+        })
+        .collect()
+}
+
+fn sources_sig_for_scope(
+    sources: &[(String, String, String)],
+    scope: Option<&str>,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (id, g, m) in sources {
+        if scope.is_none() || scope == Some(id.as_str()) {
+            parts.push(format!("{}:{}:{}", id, g, m));
+        }
+    }
+    parts.join("|")
+}
+
+fn build_metrics_cache_key_from_sigs(
+    scope: Option<&str>,
+    sources_sig: &str,
+    compare_sig: &str,
+    preset: &str,
+    story_height_mm: f64,
+    dash_sig: &str,
+) -> String {
+    format!(
+        "{}|{}|{}|{}|{:.0}|{}",
+        scope.unwrap_or("__all__"),
+        sources_sig,
+        compare_sig,
+        preset,
+        story_height_mm.round(),
+        dash_sig
+    )
+}
+
+fn build_metrics_cache_key(
+    scope: Option<&str>,
     sources: &[ProjectSourceRuntime],
-    metrics_source_id: Option<&str>,
-) -> Option<Value> {
-    let is_multi = sources.len() > 1;
-    if !is_multi {
-        return sources.first().and_then(|s| s.ir_doc.clone());
+    compare_sig: &str,
+    preset: &str,
+    story_height_mm: f64,
+    dash_sig: &str,
+) -> String {
+    let tuples: Vec<(String, String, String)> = sources
+        .iter()
+        .filter(|s| s.ir_doc.is_some())
+        .map(|s| {
+            (
+                s.summary.id.clone(),
+                s.summary.geom_etag.clone(),
+                s.summary.meta_etag.clone(),
+            )
+        })
+        .collect();
+    let s_sig = sources_sig_for_scope(&tuples, scope);
+    build_metrics_cache_key_from_sigs(scope, &s_sig, compare_sig, preset, story_height_mm, dash_sig)
+}
+
+fn apply_metrics_compute_output(rt: &mut ProjectTabRuntime, out: &MetricsComputeOutput) {
+    for (sid, cf) in &out.updated_facts {
+        if let Some(src) = rt.sources.iter_mut().find(|s| &s.summary.id == sid) {
+            src.metrics_facts = Some(cf.clone());
+        }
+    }
+    if rt.metrics_cache.len() + out.cached_reports.len() > MAX_METRICS_CACHE_ENTRIES {
+        rt.metrics_cache.clear();
+    }
+    for (k, v) in &out.cached_reports {
+        rt.metrics_cache.insert(k.clone(), v.clone());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_scoped_metrics_in_process(
+    sources: &[MetricsSourceInput],
+    active_scope: Option<&str>,
+    compare_ir: Option<&Value>,
+    compare_sig: &str,
+    root_dir: &Path,
+    preset: &str,
+    story_height_mm: f64,
+    dash_sig: &str,
+    is_multi: bool,
+    prewarm_all_scopes: bool,
+) -> Result<MetricsComputeOutput, String> {
+    if sources.is_empty() {
+        return Err("No loaded model IR for metrics".to_string());
     }
 
-    let selected: Vec<&ProjectSourceRuntime> = match metrics_source_id {
-        Some(sid) => sources
-            .iter()
-            .filter(|s| s.summary.id == sid && s.ir_doc.is_some())
-            .collect(),
-        None => sources.iter().filter(|s| s.ir_doc.is_some()).collect(),
+    let (classify_rules, dash, effective_preset, effective_story_h) =
+        bimmux_workspace::metrics::resolve_workspace_metrics_config(
+            root_dir,
+            Some(preset),
+            Some(story_height_mm),
+        )
+        .map_err(|e| e.message.clone())?;
+
+    let rules_sig = sha256_hex(
+        serde_json::to_string(&classify_rules)
+            .unwrap_or_default()
+            .as_bytes(),
+    )[..16]
+        .to_string();
+
+    let mut facts_by_id: Vec<(String, Arc<bimmux_workspace::metrics::SourceFacts>)> =
+        Vec::with_capacity(sources.len());
+    let mut updated_facts: Vec<(String, CachedSourceFacts)> = Vec::new();
+    let tuples: Vec<(String, String, String)> = sources
+        .iter()
+        .map(|s| (s.id.clone(), s.geom_etag.clone(), s.meta_etag.clone()))
+        .collect();
+
+    for src in sources {
+        let facts_key = format!(
+            "{}|{}|{}|{:.0}|{}|{}",
+            src.id,
+            src.geom_etag,
+            src.meta_etag,
+            effective_story_h.round(),
+            is_multi,
+            rules_sig
+        );
+        if let Some(ref cf) = src.cached_facts {
+            if cf.cache_key == facts_key {
+                facts_by_id.push((src.id.clone(), cf.facts.clone()));
+                continue;
+            }
+        }
+        let prefix = is_multi.then(|| format!("{}::", src.id));
+        let facts = Arc::new(bimmux_workspace::metrics::build_source_facts(
+            &src.ir_doc,
+            &classify_rules,
+            effective_story_h,
+            None,
+            is_multi.then_some(src.id.as_str()),
+            prefix.as_deref(),
+        ));
+        updated_facts.push((
+            src.id.clone(),
+            CachedSourceFacts {
+                cache_key: facts_key,
+                facts: facts.clone(),
+            },
+        ));
+        facts_by_id.push((src.id.clone(), facts));
+    }
+
+    let only_set = HashSet::new();
+    let prev_report = if !is_multi {
+        if let Some(cmp_doc) = compare_ir {
+            let cmp_facts = bimmux_workspace::metrics::build_source_facts(
+                cmp_doc,
+                &classify_rules,
+                effective_story_h,
+                None,
+                None,
+                None,
+            );
+            Some(
+                bimmux_workspace::metrics::compute_metrics_report_from_facts(
+                    &[&cmp_facts],
+                    &effective_preset,
+                    &dash,
+                    effective_story_h,
+                    &only_set,
+                    None,
+                    false,
+                    true,
+                    None,
+                    sha256_hex(compare_sig.as_bytes()),
+                    None,
+                )
+                .map_err(|e| e.message.clone())?,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
     };
-    if selected.is_empty() {
-        return None;
-    }
 
-    // If exactly one source is scoped, keep its exact units & definitions while stamping `source_id`
-    // and prefixing `sync_key` / `host_sync_key` so clicking metric tiles isolates elements in 3D!
-    if selected.len() == 1 {
-        let src = selected[0];
-        let mut doc = src.ir_doc.clone()?;
-        let prefix = format!("{}::", src.summary.id);
-        if let Some(els) = doc.get_mut("elements").and_then(Value::as_array_mut) {
-            for el in els {
-                if let Some(obj) = el.as_object_mut() {
-                    obj.insert("source_id".into(), Value::String(src.summary.id.clone()));
-                    if let Some(sk) = obj.get("sync_key").and_then(Value::as_str).map(String::from) {
-                        if !sk.is_empty() {
-                            obj.insert("sync_key".into(), Value::String(format!("{}{}", prefix, sk)));
-                        }
-                    }
-                    if let Some(hsk) = obj
-                        .get("host_sync_key")
-                        .and_then(Value::as_str)
-                        .map(String::from)
-                    {
-                        if !hsk.is_empty() {
-                            obj.insert(
-                                "host_sync_key".into(),
-                                Value::String(format!("{}{}", prefix, hsk)),
-                            );
-                        }
-                    }
-                }
+    let eval_scope = |scope: Option<&str>| -> Result<(String, Value), String> {
+        let selected: Vec<&bimmux_workspace::metrics::SourceFacts> = facts_by_id
+            .iter()
+            .filter(|(id, _)| scope.is_none() || scope == Some(id.as_str()))
+            .map(|(_, f)| f.as_ref())
+            .collect();
+        if selected.is_empty() {
+            return Err("No loaded source matches metrics scope".to_string());
+        }
+        let s_sig = sources_sig_for_scope(&tuples, scope);
+        let cache_key = build_metrics_cache_key_from_sigs(
+            scope,
+            &s_sig,
+            compare_sig,
+            preset,
+            story_height_mm,
+            dash_sig,
+        );
+        let ir_sha = sha256_hex(s_sig.as_bytes());
+        let rep = bimmux_workspace::metrics::compute_metrics_report_from_facts(
+            &selected,
+            &effective_preset,
+            &dash,
+            effective_story_h,
+            &only_set,
+            prev_report.as_ref(),
+            false,
+            false,
+            None,
+            ir_sha,
+            None,
+        )
+        .map_err(|e| e.message.clone())?;
+        let val = serde_json::to_value(&rep).map_err(|e| e.to_string())?;
+        Ok((cache_key, val))
+    };
+
+    let mut cached_reports: Vec<(String, Value)> = Vec::new();
+    let (active_key, active_report) = eval_scope(active_scope)?;
+    cached_reports.push((active_key, active_report.clone()));
+
+    if prewarm_all_scopes && is_multi {
+        if active_scope.is_some() {
+            if let Ok(entry) = eval_scope(None) {
+                cached_reports.push(entry);
             }
         }
-        return Some(doc);
-    }
-
-    // Multiple sources ("All models"): assemble transient metrics-only IR normalized to mm with
-    // per-source `source_id` tags and prefixed keys/family_refs so levels/families never collide.
-    let mut elements = Vec::new();
-    let mut family_defs = Vec::new();
-    let mut system_types = Vec::new();
-
-    for src in selected {
-        let Some(ref ir) = src.ir_doc else { continue };
-        let units = ir.get("units").and_then(Value::as_str).unwrap_or("mm");
-        let scale = match units {
-            "m" => 1000.0,
-            "cm" => 10.0,
-            "ft" => 304.8,
-            _ => 1.0,
-        };
-        let prefix = format!("{}::", src.summary.id);
-
-        if let Some(fds) = ir.get("family_definitions").and_then(Value::as_array) {
-            for fd in fds {
-                let mut f = fd.clone();
-                if let Some(obj) = f.as_object_mut() {
-                    if let Some(k) = obj.get("key").and_then(Value::as_str).map(String::from) {
-                        obj.insert("key".into(), Value::String(format!("{}{}", prefix, k)));
-                    }
-                }
-                family_defs.push(f);
-            }
-        }
-        if let Some(sts) = ir.get("system_types").and_then(Value::as_array) {
-            system_types.extend(sts.iter().cloned());
-        }
-        if let Some(els) = ir.get("elements").and_then(Value::as_array) {
-            for el in els {
-                let mut e = el.clone();
-                if (scale - 1.0_f64).abs() > 1e-6 {
-                    scale_ir_element_to_mm(&mut e, scale);
-                }
-                if let Some(obj) = e.as_object_mut() {
-                    obj.insert("source_id".into(), Value::String(src.summary.id.clone()));
-                    if let Some(sk) = obj.get("sync_key").and_then(Value::as_str).map(String::from) {
-                        if !sk.is_empty() {
-                            obj.insert("sync_key".into(), Value::String(format!("{}{}", prefix, sk)));
-                        }
-                    }
-                    if let Some(hsk) = obj
-                        .get("host_sync_key")
-                        .and_then(Value::as_str)
-                        .map(String::from)
-                    {
-                        if !hsk.is_empty() {
-                            obj.insert(
-                                "host_sync_key".into(),
-                                Value::String(format!("{}{}", prefix, hsk)),
-                            );
-                        }
-                    }
-                    if let Some(fref) = obj
-                        .get("family_ref")
-                        .and_then(Value::as_str)
-                        .map(String::from)
-                    {
-                        if !fref.is_empty() {
-                            obj.insert(
-                                "family_ref".into(),
-                                Value::String(format!("{}{}", prefix, fref)),
-                            );
-                        }
-                    }
-                }
-                elements.push(e);
-            }
-        }
-    }
-
-    Some(json!({
-        "schema_version": "0.3",
-        "units": "mm",
-        "source": { "id": "federated" },
-        "family_definitions": family_defs,
-        "system_types": system_types,
-        "elements": elements,
-    }))
-}
-
-fn scale_pt_arr(v: &mut Value, scale: f64) {
-    if let Some(arr) = v.as_array_mut() {
-        for item in arr.iter_mut().take(3) {
-            if let Some(n) = item.as_f64() {
-                *item = json!(n * scale);
-            }
-        }
-    }
-}
-
-fn scale_curve(c: &mut Value, scale: f64) {
-    if let Some(obj) = c.as_object_mut() {
-        if let Some(s) = obj.get_mut("start") {
-            scale_pt_arr(s, scale);
-        }
-        if let Some(e) = obj.get_mut("end") {
-            scale_pt_arr(e, scale);
-        }
-    }
-}
-
-fn scale_ir_element_to_mm(el: &mut Value, scale: f64) {
-    let Some(obj) = el.as_object_mut() else { return };
-    for k in ["elevation", "height", "base_offset", "top_offset", "offset", "width"] {
-        if let Some(n) = obj.get(k).and_then(Value::as_f64) {
-            obj.insert(k.into(), json!(n * scale));
-        }
-    }
-    if let Some(c) = obj.get_mut("curve") {
-        scale_curve(c, scale);
-    }
-    for k in ["base_point", "location"] {
-        if let Some(p) = obj.get_mut(k) {
-            scale_pt_arr(p, scale);
-        }
-    }
-    if let Some(bnd) = obj.get_mut("boundary").and_then(Value::as_array_mut) {
-        for seg in bnd {
-            scale_curve(seg, scale);
-        }
-    }
-    if let Some(ops) = obj.get_mut("openings").and_then(Value::as_array_mut) {
-        for op in ops {
-            if let Some(arr) = op.as_array_mut() {
-                for seg in arr {
-                    scale_curve(seg, scale);
-                }
-            } else if let Some(arr) = op.get_mut("boundary").and_then(Value::as_array_mut) {
-                for seg in arr {
-                    scale_curve(seg, scale);
+        for (sid, _) in &facts_by_id {
+            if active_scope != Some(sid.as_str()) {
+                if let Ok(entry) = eval_scope(Some(sid.as_str())) {
+                    cached_reports.push(entry);
                 }
             }
         }
     }
-    if let Some(mesh) = obj.get_mut("mesh").and_then(Value::as_object_mut) {
-        if let Some(verts) = mesh.get_mut("vertices").and_then(Value::as_array_mut) {
-            for v in verts {
-                scale_pt_arr(v, scale);
-            }
-        }
-    }
+
+    Ok(MetricsComputeOutput {
+        active_report,
+        cached_reports,
+        updated_facts,
+    })
 }
 
 pub(crate) fn build_project_scene_with_meshes(
@@ -3357,59 +3593,6 @@ fn ingest_source_to_ir(
     }
 }
 
-fn run_bimmux_metrics(
-    bimmux_bin: &Path,
-    ir_doc: &Value,
-    compare_ir: Option<&Value>,
-    root_dir: &Path,
-    preset: &str,
-    story_height_mm: f64,
-) -> Result<Value, String> {
-    let mut tmp_prev: Option<PathBuf> = None;
-    let mut args = vec![
-        "metrics".to_string(),
-        "-".to_string(),
-        "--json".to_string(),
-        "--project".to_string(),
-        root_dir.to_string_lossy().to_string(),
-        "--preset".to_string(),
-        preset.to_string(),
-        "--story-height-mm".to_string(),
-        format!("{:.0}", story_height_mm),
-    ];
-
-    if let Some(prev_doc) = compare_ir {
-        let p = std::env::temp_dir().join(format!("bimmux_prev_{}.ir.json", now_ms()));
-        if fs::write(&p, serde_json::to_vec(prev_doc).unwrap_or_default()).is_ok() {
-            args.push("--prev".to_string());
-            args.push(p.to_string_lossy().to_string());
-            tmp_prev = Some(p);
-        }
-    }
-
-    let mut child = make_cmd(bimmux_bin)
-        .args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed spawning bimmux metrics: {}", e))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&serde_json::to_vec(ir_doc).unwrap_or_default());
-    }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if let Some(p) = tmp_prev {
-        let _ = fs::remove_file(p);
-    }
-    if out.stdout.is_empty() {
-        return Err(format!(
-            "bimmux metrics failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
-}
-
 #[cfg(test)]
 fn compile_bpv1_in_process(ir_doc: &Value) -> Result<Vec<u8>, String> {
     let opts = bimmux_geom::bpv1::PackOptions {
@@ -3595,25 +3778,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn metrics_error_is_recorded_on_summary_when_metrics_binary_fails() {
+    async fn metrics_error_is_recorded_on_summary_when_metrics_compute_fails() {
         let dir = std::env::temp_dir().join(format!("bimmux_metrics_err_{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".bimmux")).unwrap();
         let file = dir.join("err_test.ir.json");
         let doc = json!({ "schema_version": "0.2", "units": "mm", "elements": [
             { "kind": "column", "sync_key": "c", "base_point": [0, 0, 0], "height": 3000.0 }
         ]});
         fs::write(&file, doc.to_string()).unwrap();
+        // Invalid metric ID ('bad-id' contains '-') triggers deterministic in-process validation error
+        fs::write(
+            dir.join(".bimmux").join("dashboard.yaml"),
+            "schema: bimmux.dashboard/1\npreset: iso-9836\nmetrics:\n  bad-id:\n    agg: count\n",
+        )
+        .unwrap();
 
-        let mut state = Arc::try_unwrap(AppState::new("t".to_string(), None)).ok().unwrap();
-        state.bimmux_bin = dir.join("nonexistent_bimmux_binary_xyz.exe");
-        let state = Arc::new(state);
-
+        let state = AppState::new("t".to_string(), None);
         let opened = open_project_tab(state.clone(), file.to_string_lossy().into(), None, None, false)
             .await
             .unwrap();
         let refreshed = refresh_project(state.clone(), &opened.id, false).await.unwrap();
         assert!(
-            refreshed.metrics_error.as_deref().unwrap_or("").contains("Failed spawning bimmux metrics"),
+            refreshed
+                .metrics_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("invalid characters"),
             "expected metrics_error to be populated, got {:?}",
             refreshed.metrics_error
         );
@@ -4028,6 +4219,128 @@ END-ISO-10303-21;
             rt.untrusted_scripts
         );
         drop(map);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn metrics_scope_switching_uses_in_process_prewarmed_cache_without_subprocess() {
+        let dir = std::env::temp_dir().join(format!(
+            "bimmux_scope_cache_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let ar_file = dir.join("AR_slab.ir.json");
+        let kr_file = dir.join("KR_slab.ir.json");
+        let make_slab_doc = |src_id: &str, size_mm: f64| {
+            json!({
+                "schema_version": "0.2",
+                "units": "mm",
+                "source": { "id": src_id },
+                "elements": [
+                    { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                    {
+                        "sync_key": "slab/1",
+                        "kind": "floor",
+                        "level": "L1",
+                        "structural": true,
+                        "type_name": "Concrete Slab 200mm",
+                        "boundary": [
+                            { "start": [0.0, 0.0, 0.0], "end": [size_mm, 0.0, 0.0] },
+                            { "start": [size_mm, 0.0, 0.0], "end": [size_mm, 10000.0, 0.0] },
+                            { "start": [size_mm, 10000.0, 0.0], "end": [0.0, 10000.0, 0.0] },
+                            { "start": [0.0, 10000.0, 0.0], "end": [0.0, 0.0, 0.0] }
+                        ]
+                    }
+                ]
+            })
+        };
+        // AR = 10m x 10m = 100 m2; KR = 20m x 10m = 200 m2
+        fs::write(&ar_file, make_slab_doc("ar", 10000.0).to_string()).unwrap();
+        fs::write(&kr_file, make_slab_doc("kr", 20000.0).to_string()).unwrap();
+
+        let mut state = Arc::try_unwrap(AppState::new("t".to_string(), None)).ok().unwrap();
+        // Prove 100% in-process execution (never spawns external bimmux binary)
+        state.bimmux_bin = dir.join("nonexistent_bimmux_binary_xyz.exe");
+        let state = Arc::new(state);
+        let opened = open_project_tab_multi(
+            state.clone(),
+            vec![
+                ar_file.to_string_lossy().into(),
+                kr_file.to_string_lossy().into(),
+            ],
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let refreshed = refresh_project(state.clone(), &opened.id, false).await.unwrap();
+        assert_eq!(refreshed.sources.len(), 2);
+        let ar_id = refreshed.sources[0].id.clone();
+        let kr_id = refreshed.sources[1].id.clone();
+
+        let read_gfa = |rt: &ProjectTabRuntime| -> f64 {
+            rt.metrics_report
+                .as_ref()
+                .unwrap()["metrics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"] == "gfa")
+                .and_then(|m| m["value"].as_f64())
+                .unwrap()
+        };
+
+        // Pre-warmed cache must already hold All models + both individual scopes (3 entries)
+        {
+            let map = state.projects.read().await;
+            let rt = &map[&opened.id];
+            assert!(
+                rt.metrics_cache.len() >= 3,
+                "Expected prewarmed metrics_cache (>=3 entries), got {}",
+                rt.metrics_cache.len()
+            );
+            assert!(
+                rt.sources.iter().all(|s| s.metrics_facts.is_some()),
+                "All sources must have cached SourceFacts"
+            );
+            assert!((read_gfa(rt) - 300.0).abs() < 0.1, "All models GFA should be 300 m2");
+        }
+
+        // Switch to AR -> instant cache hit, GFA = 100 m2
+        set_metrics_source_scope(state.clone(), &opened.id, Some(ar_id.clone()))
+            .await
+            .unwrap();
+        {
+            let map = state.projects.read().await;
+            let rt = &map[&opened.id];
+            assert_eq!(rt.summary.metrics_source_id.as_deref(), Some(ar_id.as_str()));
+            assert!((read_gfa(rt) - 100.0).abs() < 0.1, "AR GFA should be 100 m2");
+        }
+
+        // Switch to KR -> instant cache hit, GFA = 200 m2
+        set_metrics_source_scope(state.clone(), &opened.id, Some(kr_id.clone()))
+            .await
+            .unwrap();
+        {
+            let map = state.projects.read().await;
+            let rt = &map[&opened.id];
+            assert_eq!(rt.summary.metrics_source_id.as_deref(), Some(kr_id.as_str()));
+            assert!((read_gfa(rt) - 200.0).abs() < 0.1, "KR GFA should be 200 m2");
+        }
+
+        // Switch back to All models -> instant cache hit, GFA = 300 m2
+        set_metrics_source_scope(state.clone(), &opened.id, None)
+            .await
+            .unwrap();
+        {
+            let map = state.projects.read().await;
+            let rt = &map[&opened.id];
+            assert!(rt.summary.metrics_source_id.is_none());
+            assert!((read_gfa(rt) - 300.0).abs() < 0.1, "All models GFA should be 300 m2");
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

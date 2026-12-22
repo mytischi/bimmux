@@ -6,8 +6,13 @@ license.workspace = true
 description = "Shared .bimmux workspace config (project.yaml, dashboard.yaml, issues.json) and canonical buildingSMART BCF 2.1 ZIP exporter."
 
 [dependencies]
+bimmux-geom = { workspace = true }
 bimmux-ir = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml_ng = { workspace = true }
+sha2 = { workspace = true }
 zip = { workspace = true }
+
+[dev-dependencies]
+bimmux-import = { workspace = true }

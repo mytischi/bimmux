@@ -5,6 +5,7 @@ pub mod bcf;
 pub mod config;
 pub mod family_map;
 pub mod issues;
+pub mod metrics;
 
 pub use bcf::{
     export_issues_bcf21_zip, write_bcf21_zip_to_file, write_bcf21_zip_to_vec, BcfCamera,

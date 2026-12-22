@@ -64,9 +64,16 @@ pub struct ProjectSourceSummary {
 }
 
 #[derive(Debug, Clone)]
+pub struct CachedSourceFacts {
+    pub cache_key: String,
+    pub facts: Arc<bimmux_workspace::metrics::SourceFacts>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ProjectSourceRuntime {
     pub summary: ProjectSourceSummary,
-    pub ir_doc: Option<Value>,
+    pub ir_doc: Option<Arc<Value>>,
+    pub metrics_facts: Option<CachedSourceFacts>,
     pub bpv1_bytes: Option<Vec<u8>>,
     pub bpv1_origin_m: Option<[f64; 3]>,
     pub bpv1_offset_mm: [f64; 3],
@@ -140,12 +147,14 @@ pub struct ProjectTabRuntime {
     pub summary: ProjectTabSummary,
     pub sources: Vec<ProjectSourceRuntime>,
     pub project_origin_m: [f64; 3],
-    pub ir_doc: Option<Value>,
+    pub ir_doc: Option<Arc<Value>>,
     /// Cached baseline IR when comparing against `BASELINE_COMPARE_ID` (`"__baseline__"`).
-    pub baseline_ir_doc: Option<Value>,
+    pub baseline_ir_doc: Option<Arc<Value>>,
     pub scene_json: Option<Value>,
     pub bpv1_bytes: Option<Vec<u8>>,
     pub metrics_report: Option<Value>,
+    /// In-memory cache of computed metrics reports keyed by `(scope, sources_sig, compare_sig, preset, story_h, dash_sig)`.
+    pub metrics_cache: HashMap<String, Value>,
     pub clash_report: Option<Value>,
     pub map_check_report: Option<Value>,
     pub dashboard_yaml: Value,
