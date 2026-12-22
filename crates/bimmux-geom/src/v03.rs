@@ -24,6 +24,7 @@ pub struct HostWallInfo {
     pub len_mm: f64,
     pub thickness_mm: f64,
     pub height_mm: f64,
+    pub level_z: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +117,7 @@ pub struct IrV03Context<'a> {
     pub family_defs_list: Vec<&'a Value>,
     pub host_walls: HashMap<String, HostWallInfo>,
     pub wall_openings: HashMap<String, Vec<WallOpeningBox>>,
+    pub level_z: HashMap<String, f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -366,7 +368,9 @@ impl<'a> IrV03Context<'a> {
             let level = el.get("level").and_then(Value::as_str).unwrap_or("");
             let lvl_z = level_z.get(&level.to_lowercase()).copied().unwrap_or(0.0);
             let base_off = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * scale;
-            if !level.is_empty() && level_z.contains_key(&level.to_lowercase()) {
+            let has_level = !level.is_empty() && level_z.contains_key(&level.to_lowercase());
+            let wall_level_z = if has_level { lvl_z } else { p0[2] };
+            if has_level {
                 let target_z = lvl_z + base_off;
                 if (p0[2].abs() < 1e-3 && p1[2].abs() < 1e-3)
                     || ((p0[2] - target_z).abs() < 1.0 && (p1[2] - target_z).abs() < 1.0)
@@ -423,6 +427,7 @@ impl<'a> IrV03Context<'a> {
                     len_mm,
                     thickness_mm: thick,
                     height_mm: h,
+                    level_z: wall_level_z,
                 },
             );
         }
@@ -473,16 +478,21 @@ impl<'a> IrV03Context<'a> {
             let height = find_var_ci(&num_vars, "Height")
                 .or_else(|| el.get("height_mm").and_then(Value::as_f64))
                 .unwrap_or(2100.0);
-            let sill = el
+            let el_level_z = el
+                .get("level")
+                .and_then(Value::as_str)
+                .and_then(|l| level_z.get(&l.to_lowercase()).copied())
+                .unwrap_or(wall.level_z);
+            let sill_from_base = el
                 .get("sill_height")
                 .and_then(Value::as_f64)
-                .map(|v| v * scale)
-                .unwrap_or_else(|| (loc[2] - wall.p0[2]).max(0.0));
+                .map(|v| el_level_z + v * scale - wall.p0[2])
+                .unwrap_or_else(|| loc[2] - wall.p0[2]);
             let u = (loc[0] - wall.p0[0]) * wall.dir_xy[0] + (loc[1] - wall.p0[1]) * wall.dir_xy[1];
             let u_min = (u - width * 0.5).max(0.0);
             let u_max = (u + width * 0.5).min(wall.len_mm);
-            let z_min = sill.max(0.0);
-            let z_max = (sill + height).min(wall.height_mm);
+            let z_min = sill_from_base.max(0.0);
+            let z_max = (sill_from_base + height).min(wall.height_mm);
             if u_max - u_min > 50.0 && z_max - z_min > 50.0 {
                 wall_openings.entry(host_key).or_default().push(WallOpeningBox {
                     u_min,
@@ -502,6 +512,7 @@ impl<'a> IrV03Context<'a> {
             family_defs_list,
             host_walls,
             wall_openings,
+            level_z: level_z.clone(),
         }
     }
 
@@ -1431,7 +1442,7 @@ pub fn compile_family_instance_v03_details(
     }
 
     // Compute exact world-space frame (face-hosted vs wall-opening vs level-hosted)
-    let world_frame = compute_family_world_frame(el, host_wall, scale, lvl_z, mirrored)?;
+    let world_frame = compute_family_world_frame(el, ctx, host_wall, scale, lvl_z, mirrored)?;
 
     let type_hint = el
         .get("type_ref")
@@ -1558,6 +1569,7 @@ pub fn build_family_instance_v03_parts(
 
 fn compute_family_world_frame(
     el: &Value,
+    ctx: &IrV03Context,
     host_wall: Option<&HostWallInfo>,
     scale: f64,
     lvl_z: f64,
@@ -1606,12 +1618,17 @@ fn compute_family_world_frame(
         })
     } else if let Some(wall) = host_wall {
         let loc = el.get("location").and_then(|p| parse_pt3(p, scale))?;
-        let sill = el
+        let el_level_z = el
+            .get("level")
+            .and_then(Value::as_str)
+            .and_then(|l| ctx.level_z.get(&l.to_lowercase()).copied())
+            .unwrap_or(wall.level_z);
+        let sill_from_base = el
             .get("sill_height")
             .and_then(Value::as_f64)
-            .map(|v| v * scale)
+            .map(|v| el_level_z + v * scale - wall.p0[2])
             .unwrap_or_else(|| (loc[2] - wall.p0[2]).max(0.0));
-        let origin = [loc[0], loc[1], wall.p0[2] + sill];
+        let origin = [loc[0], loc[1], wall.p0[2] + sill_from_base];
         let sx = if mirrored { -1.0 } else { 1.0 };
         Some(InstanceFrame {
             origin,
@@ -1726,7 +1743,7 @@ pub fn build_family_instance_v03_solid_mesh(
         .and_then(Value::as_str)
         .and_then(|k| ctx.host_walls.get(&k.trim().to_lowercase()));
     let mirrored = el.get("mirrored").and_then(Value::as_bool).unwrap_or(false);
-    let world_frame = compute_family_world_frame(el, host_wall, scale, lvl_z, mirrored)?;
+    let world_frame = compute_family_world_frame(el, ctx, host_wall, scale, lvl_z, mirrored)?;
 
     let type_hint = el
         .get("type_ref")
@@ -1929,5 +1946,103 @@ mod tests {
         let canopy_parts = build_family_instance_v03_parts(&doc["elements"][4], &ctx, 1.0, 0.0, [0.7, 0.7, 0.7, 1.0]);
         assert_eq!(canopy_parts.len(), 5); // 1 translucent glass slab + 4 corner anchor pins
         assert!(canopy_parts[0].2[3] < 0.5); // translucent glass!
+    }
+
+    #[test]
+    fn arc108_sill_height_measured_from_level_not_wall_base_offset() {
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "family_definitions": [{
+                "key": "f/door",
+                "name": "Door",
+                "category": "OST_Doors",
+                "hosting": "wall_opening",
+                "parameters": [
+                    { "name": "Width", "default": { "value": 900.0, "unit": "mm" } },
+                    { "name": "Height", "default": { "value": 2100.0, "unit": "mm" } }
+                ],
+                "parametric": {
+                    "forms": [{
+                        "id": "d0", "kind": "box_extrusion",
+                        "x0": "-Width / 2", "x1": "Width / 2",
+                        "y0": "-50", "y1": "50",
+                        "z0": "0", "z1": "Height"
+                    }]
+                }
+            }],
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                { "sync_key": "lvl/2", "kind": "level", "name": "Level 2", "elevation": 3000.0 },
+                {
+                    "sync_key": "w_neg",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "base_offset": -650.0,
+                    "height": 3650.0,
+                    "thickness_mm": 200.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, -650.0], "end": [5000.0, 0.0, -650.0] }
+                },
+                {
+                    "sync_key": "d_l1",
+                    "kind": "family_instance",
+                    "family_ref": "f/door",
+                    "level": "Level 1",
+                    "host_sync_key": "w_neg",
+                    "location": [2000.0, 0.0, 0.0],
+                    "sill_height": 0.0
+                },
+                {
+                    "sync_key": "w_l2",
+                    "kind": "wall",
+                    "level": "Level 2",
+                    "base_offset": -300.0,
+                    "height": 3300.0,
+                    "thickness_mm": 200.0,
+                    "curve": { "type": "line", "start": [0.0, 4000.0, 2700.0], "end": [5000.0, 4000.0, 2700.0] }
+                },
+                {
+                    "sync_key": "d_l2_win",
+                    "kind": "family_instance",
+                    "family_ref": "f/door",
+                    "level": "Level 2",
+                    "host_sync_key": "w_l2",
+                    "location": [2000.0, 4000.0, 3900.0],
+                    "sill_height": 900.0
+                }
+            ]
+        });
+
+        let mut lvl_z = HashMap::new();
+        lvl_z.insert("level 1".to_string(), 0.0);
+        lvl_z.insert("level 2".to_string(), 3000.0);
+        let ctx = IrV03Context::from_doc(&doc, 1.0, &lvl_z);
+
+        // Level 1 wall base_offset = -650, door sill_height = 0 -> opening z_min = 650 above wall base (world Z = 0)
+        let op1 = &ctx.wall_openings["w_neg"][0];
+        assert!((op1.z_min - 650.0).abs() < 1e-3, "opening z_min={}", op1.z_min);
+        assert!((op1.z_max - 2750.0).abs() < 1e-3, "opening z_max={}", op1.z_max);
+
+        // Door solid mesh bottom must sit at Level 1 (Z = 0), NOT at wall base (Z = -650)
+        let door_parts = build_family_instance_v03_parts(&doc["elements"][3], &ctx, 1.0, 0.0, [0.7, 0.7, 0.7, 1.0]);
+        let min_z = door_parts[0].0 .0.iter().map(|v| v[2]).fold(f64::INFINITY, f64::min);
+        let max_z = door_parts[0].0 .0.iter().map(|v| v[2]).fold(f64::NEG_INFINITY, f64::max);
+        assert!((min_z - 0.0).abs() < 1e-3, "door min_z={}", min_z);
+        assert!((max_z - 2100.0).abs() < 1e-3, "door max_z={}", max_z);
+
+        // Level 2 (elev=3000) wall base_offset = -300 (wall.p0.z = 2700), sill_height = 900 -> world Z = 3900, z_min = 1200
+        let op2 = &ctx.wall_openings["w_l2"][0];
+        assert!((op2.z_min - 1200.0).abs() < 1e-3, "op2 z_min={}", op2.z_min);
+        let win_parts = build_family_instance_v03_parts(&doc["elements"][5], &ctx, 1.0, 3000.0, [0.7, 0.7, 0.7, 1.0]);
+        let w_min_z = win_parts[0].0 .0.iter().map(|v| v[2]).fold(f64::INFINITY, f64::min);
+        assert!((w_min_z - 3900.0).abs() < 1e-3, "win min_z={}", w_min_z);
+
+        // Without sill_height, preserve location.z - wall.p0[2]
+        let mut door_no_sill = doc["elements"][3].clone();
+        door_no_sill.as_object_mut().unwrap().remove("sill_height");
+        door_no_sill["location"] = json!([2000.0, 0.0, 150.0]);
+        let ns_parts = build_family_instance_v03_parts(&door_no_sill, &ctx, 1.0, 0.0, [0.7, 0.7, 0.7, 1.0]);
+        let ns_min_z = ns_parts[0].0 .0.iter().map(|v| v[2]).fold(f64::INFINITY, f64::min);
+        assert!((ns_min_z - 150.0).abs() < 1e-3, "no-sill min_z={}", ns_min_z);
     }
 }
