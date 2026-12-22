@@ -143,6 +143,43 @@ pub struct ElementMatcher {
     pub structural: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, StringOrList>,
+    /// Exclusion matcher (single object or OR-list of matchers). Elements matching any
+    /// non-empty entry in `not` (alias `exclude`) are rejected.
+    #[serde(default, alias = "exclude", skip_serializing_if = "Option::is_none")]
+    pub not: Option<MatcherOrList>,
+}
+
+impl ElementMatcher {
+    pub fn is_empty(&self) -> bool {
+        self.source.is_none()
+            && self.kind.is_none()
+            && self.category.is_none()
+            && self.class.is_none()
+            && self.type_name.is_none()
+            && self.name.is_none()
+            && self.layer.is_none()
+            && self.level.is_none()
+            && self.storey.is_none()
+            && self.structural.is_none()
+            && self.params.is_empty()
+            && self.not.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MatcherOrList {
+    One(Box<ElementMatcher>),
+    Many(Vec<ElementMatcher>),
+}
+
+impl MatcherOrList {
+    pub fn as_slice(&self) -> Vec<&ElementMatcher> {
+        match self {
+            MatcherOrList::One(m) => vec![m.as_ref()],
+            MatcherOrList::Many(v) => v.iter().collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

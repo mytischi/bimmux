@@ -172,6 +172,60 @@ bimmux-cockpit --headless --lan --port 7777
 
 # Scoped metrics on federated multi-source IR (avoids AR+KR slab doubling; supports `by: source` and `where.source`)
 bimmux metrics federated.ir.json --source-scope ar --json
+
+# Reload `.bimmux/dashboard.yaml` in a running Cockpit window and return computed metric values/errors as JSON
+bimmux cockpit --reload --json
+bimmux cockpit --reload path/to/model.ifc --json
+```
+
+### Custom Metrics & TEP Dashboards in Cockpit (`.bimmux/dashboard.yaml`)
+
+Custom architectural metrics (e.g., **СПП в ГНС**, **Общая площадь**, apartment mix, parking count, glazing ratio) are defined declaratively in `<model_dir>/.bimmux/dashboard.yaml` (`schema: bimmux.dashboard/1`). Cockpit **always watches** `.bimmux/dashboard.yaml` and `.bimmux/project.yaml` on every open tab (even when model `--watch` is off and even if `.bimmux/` is created after opening) and recomputes metrics in-process in milliseconds; custom metrics are automatically promoted to the top highlights row in the Metrics panel.
+
+**Recommended 3-step workflow for adding metrics to Cockpit:**
+1. **Inspect real zone/room metadata first** (never guess parameter names):
+   - **Revit (`OST_Rooms` + `OST_Areas`):** `bimmux --target 2026 --doc MyModel pull --categories Rooms,Areas --out zones.ir.json` — pulls `kind: "room"` / `"area"`, `area_scheme` (`parameters.AreaScheme`), `AreaType`, `Department`, `Occupancy`, `RUS_*`, `МССК`, and all Shared/Project parameters.
+   - **IFC (`IfcSpace` + `IfcZone` + `Qto_*`):** `bimmux import read model.ifc --classes IfcSpace --out spaces.ir.json` — maps `IfcSpace` to `kind: "room"` with `type_name` / `parameters.ObjectType`, `parameters.PredefinedType`, `parameters.IfcZone` (from `IfcZone` via `IfcRelAssignsToGroup`, comma-joined when multi-zone), `parameters.IfcZoneType`, `PsetName.PropName`, and numeric `Qto_*` quantities accessible as both `Qto_SpaceBaseQuantities.GrossFloorArea` and short alias `GrossFloorArea` / `NetFloorArea`.
+2. **Write `<model_or_project_dir>/.bimmux/dashboard.yaml`:**
+   - **Metric IDs:** lowercase `[a-z0-9_.]+` only (no `-`, since formulas parse `-` as subtraction).
+   - **Aggregates (`agg`):** `sum | count | avg | min | max | distinct`.
+   - **Quantities (`of`):** `area_plan | area_elevation_gross | area_elevation_net | area_surface | opening_area | volume | length | height | count | param:<Name> | qto:<QtyName>`.
+   - **Filters (`where`):** case-insensitive glob (`*`, `?`) or list of globs (OR) on `source`, `kind`, `category`, `class`, `type_name`, `name`, `layer`, `level`, `storey`, `structural`, `params: { <Key>: <glob|list> }`, plus **`not:`** (alias `exclude:`) accepting a single matcher object or an OR-list of matchers to exclude elements.
+   - **Grouping (`by`):** `storey | level | source | kind | class | category | type_name | layer | param:<Name>`.
+   - **Reduction factor (`coeff_param`):** multiplies each element's numeric value by a numeric parameter (default `1.0`, e.g., `0.5` for loggias, `0.3` for balconies).
+   - **Formulas (`formula`):** arithmetic over other metric IDs (`+ - * / ()`), e.g. `100 * glazing_area / facade_area`.
+   - **Thresholds:** optional `min`, `max`, `warn_below`, `warn_above`. (Note: external `run:` commands require CLI `--exec` and are intentionally disabled inside Cockpit.)
+3. **Verify live values immediately:** Cockpit reloads automatically within ~200 ms, or run `bimmux cockpit --reload --json` (offline: `bimmux import read model.ifc | bimmux metrics - --json`) to confirm exact numbers and zero `metrics_error`.
+
+```yaml
+schema: bimmux.dashboard/1
+preset: iso-9836
+metrics:
+  # IFC example: sum GrossFloorArea of IfcSpace elements assigned to an IfcZone matching "*СПП*"
+  spp_gns:
+    label: "СПП в ГНС"
+    agg: sum
+    of: qto:GrossFloorArea # or `area_plan` for Revit OST_Areas (with kind: area + params.AreaScheme: "*СПП*")
+    where:
+      kind: room
+      params:
+        IfcZone: "*СПП*"
+    by: storey
+    unit: m2
+
+  # Exclude basement & shafts via `not:` (list = OR across exclusions) and apply reduction factor
+  total_area:
+    label: "Общая площадь"
+    agg: sum
+    of: area_plan
+    where:
+      kind: room
+      not:
+        - level: "*Подвал*"
+        - name: ["*Шахта*", "*Тех*"]
+    coeff_param: "ADSK_Коэффициент площади"
+    by: storey
+    unit: m2
 ```
 
 ---

@@ -21,8 +21,8 @@ fn cockpit_instance_path() -> PathBuf {
     base.join("bimmux").join("cockpit").join("instance.json")
 }
 
-/// Try opening `abs_path` as a new tab in a live local Cockpit desktop instance via HTTP POST.
-fn try_open_in_running_cockpit(abs_path: &Path, watch: bool) -> Option<(u16, String)> {
+/// Send an HTTP POST JSON request to a live local Cockpit desktop instance (`instance.json`).
+fn post_to_running_cockpit(api_path: &str, payload: &Value) -> Option<(u16, u16, String)> {
     let raw = fs::read_to_string(cockpit_instance_path()).ok()?;
     let info: Value = serde_json::from_str(&raw).ok()?;
     let port = info.get("port")?.as_u64()? as u16;
@@ -33,17 +33,14 @@ fn try_open_in_running_cockpit(abs_path: &Path, watch: bool) -> Option<(u16, Str
 
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
-    let body = serde_json::to_string(&json!({
-        "path": abs_path.to_string_lossy(),
-        "watch": watch,
-    }))
-    .ok()?;
+    let body = serde_json::to_string(payload).ok()?;
 
     let mut req = format!(
-        "POST /api/projects/open HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        api_path,
         port,
         body.len()
     );
@@ -64,15 +61,109 @@ fn try_open_in_running_cockpit(abs_path: &Path, watch: bool) -> Option<(u16, Str
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse::<u16>().ok())?;
+    let resp_body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.trim().to_string())
+        .unwrap_or_default();
+    Some((port, status, resp_body))
+}
+
+/// Try opening `abs_path` as a new tab in a live local Cockpit desktop instance via HTTP POST.
+fn try_open_in_running_cockpit(abs_path: &Path, watch: bool) -> Option<(u16, String)> {
+    let payload = json!({
+        "path": abs_path.to_string_lossy(),
+        "watch": watch,
+    });
+    let (port, status, resp_body) = post_to_running_cockpit("/api/projects/open", &payload)?;
     if status == 200 || status == 201 {
-        let resp_body = text
-            .split_once("\r\n\r\n")
-            .map(|(_, b)| b.trim().to_string())
-            .unwrap_or_default();
         Some((port, resp_body))
     } else {
         None
     }
+}
+
+fn run_cockpit_reload(path_arg: Option<&str>, json_mode: bool) -> Result<u8, CliError> {
+    let resolved_path = match path_arg {
+        Some(raw) => {
+            let p = PathBuf::from(raw);
+            let abs = if p.exists() {
+                fs::canonicalize(&p).unwrap_or(p)
+            } else {
+                p
+            };
+            Some(abs.to_string_lossy().to_string())
+        }
+        None => None,
+    };
+
+    let payload = json!({ "path": resolved_path });
+    let Some((port, status, resp_body)) =
+        post_to_running_cockpit("/api/projects/reload-dashboard", &payload)
+    else {
+        return Err(CliError::new(
+            3,
+            "COCKPIT_NOT_RUNNING",
+            "No running local bimmux Cockpit instance found to reload.",
+        )
+        .with_hint(
+            "Launch Cockpit first (`bimmux cockpit <model>`), or compute metrics offline with `bimmux metrics <model> --json`.",
+        ));
+    };
+
+    let parsed = serde_json::from_str::<Value>(&resp_body).unwrap_or(Value::Null);
+    if status != 200 || parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+        let msg = parsed
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("Failed to reload Cockpit dashboard.");
+        return Err(CliError::new(2, "COCKPIT_RELOAD_FAILED", msg.to_string()));
+    }
+
+    if json_mode {
+        println!(
+            "{}",
+            json!({
+                "ok": true,
+                "action": "reloaded_cockpit_dashboard",
+                "port": port,
+                "reloaded": parsed.get("reloaded").cloned().unwrap_or(json!([])),
+            })
+        );
+    } else {
+        let items = parsed
+            .get("reloaded")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        println!(
+            "Reloaded dashboard in bimmux Cockpit (127.0.0.1:{}): {} project(s)",
+            port,
+            items.len()
+        );
+        for item in items {
+            let name = item.get("name").and_then(Value::as_str).unwrap_or("project");
+            if let Some(err) = item.get("metrics_error").and_then(Value::as_str) {
+                println!("  [{}] ERROR: {}", name, err);
+            } else if let Some(metrics) = item
+                .get("metrics")
+                .and_then(|m| m.get("metrics"))
+                .and_then(Value::as_array)
+            {
+                println!("  [{}] {} metrics computed", name, metrics.len());
+                for m in metrics {
+                    let id = m.get("id").and_then(Value::as_str).unwrap_or("");
+                    let label = m.get("label").and_then(Value::as_str).unwrap_or(id);
+                    let unit = m.get("unit").and_then(Value::as_str).unwrap_or("");
+                    match m.get("value").and_then(Value::as_f64) {
+                        Some(v) => println!("    - {} ({}): {:.2} {}", label, id, v, unit),
+                        None => println!("    - {} ({}): unavailable", label, id),
+                    }
+                }
+            }
+        }
+    }
+    Ok(0)
 }
 
 fn materialize_input_path(input: &str) -> Result<PathBuf, CliError> {
@@ -116,6 +207,19 @@ fn materialize_input_path(input: &str) -> Result<PathBuf, CliError> {
 }
 
 pub fn run_cockpit(args: &CockpitArgs, json_mode: bool) -> Result<u8, CliError> {
+    // Support both `bimmux cockpit --reload [path]` and `bimmux cockpit reload`
+    if args.reload {
+        return run_cockpit_reload(args.input.as_deref(), json_mode);
+    }
+    if args
+        .input
+        .as_deref()
+        .map(|s| s.eq_ignore_ascii_case("reload") && !Path::new(s).exists())
+        .unwrap_or(false)
+    {
+        return run_cockpit_reload(None, json_mode);
+    }
+
     let resolved_input = match args.input.as_deref() {
         Some(s) => Some(materialize_input_path(s)?),
         None => None,

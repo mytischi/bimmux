@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -480,6 +481,7 @@ async fn open_project_tab_internal(
         scene_revision: 0,
     };
 
+    let config_sig = disk_config_sig(&root_dir);
     let rt = ProjectTabRuntime {
         summary: summary.clone(),
         sources: source_runtimes,
@@ -493,6 +495,7 @@ async fn open_project_tab_internal(
         clash_report: None,
         map_check_report: None,
         dashboard_yaml,
+        config_sig,
         controls_schema,
         history: VecDeque::with_capacity(MAX_SPARKLINE_SAMPLES),
         untrusted_scripts: untrusted,
@@ -524,6 +527,8 @@ async fn open_project_tab_internal(
     for sid in watched_ids {
         let _ = set_source_watch(state.clone(), &id, &sid, true).await;
     }
+    // Always watch `.bimmux/dashboard.yaml` & `project.yaml` (even when model source watch is off)
+    let _ = start_project_config_watch(state.clone(), &id).await;
 
     let st_bg = state.clone();
     let id_bg = id.clone();
@@ -536,6 +541,10 @@ async fn open_project_tab_internal(
 
 pub async fn close_project_tab(state: Arc<AppState>, project_id: &str) -> Result<(), String> {
     let _ = set_project_watch(state.clone(), project_id, false).await;
+    {
+        let mut cw = state.config_watchers.lock().await;
+        cw.remove(project_id);
+    }
     {
         let mut map = state.projects.write().await;
         let mut order = state.project_order.write().await;
@@ -1257,6 +1266,9 @@ pub async fn set_metrics_source_scope(
             dash_val,
         } => {
             persist_dash_if_exists(&root_dir, &dash_val);
+            if let Some(rt) = state.projects.write().await.get_mut(project_id) {
+                rt.config_sig = disk_config_sig(&root_dir);
+            }
             Ok(summary)
         }
         ScopePlan::Compute {
@@ -1271,6 +1283,9 @@ pub async fn set_metrics_source_scope(
             is_multi,
         } => {
             persist_dash_if_exists(&root_dir, &dash_val);
+            if let Some(rt) = state.projects.write().await.get_mut(project_id) {
+                rt.config_sig = disk_config_sig(&root_dir);
+            }
             let root_c = root_dir.clone();
             let preset_c = preset.clone();
             let scope_c = clean_sid.clone();
@@ -2291,7 +2306,444 @@ pub async fn update_project_dashboard(
     )
     .map_err(|e| e.to_string())?;
 
+    if let Some(rt) = state.projects.write().await.get_mut(project_id) {
+        rt.config_sig = disk_config_sig(&root_dir);
+    }
+
     refresh_project_with_target(state, project_id, RefreshTarget::MissingOnly, false).await
+}
+
+fn disk_config_sig(root_dir: &Path) -> String {
+    let dash_bytes = fs::read(root_dir.join(".bimmux").join("dashboard.yaml")).unwrap_or_default();
+    let proj_bytes = fs::read(root_dir.join(".bimmux").join("project.yaml")).unwrap_or_default();
+    let mut buf = Vec::with_capacity(dash_bytes.len() + proj_bytes.len() + 1);
+    buf.extend_from_slice(&dash_bytes);
+    buf.push(0u8);
+    buf.extend_from_slice(&proj_bytes);
+    sha256_hex(&buf)[..24].to_string()
+}
+
+/// Start an always-on lightweight watcher for `.bimmux/dashboard.yaml` and `.bimmux/project.yaml`.
+/// Works even when model source watching is disabled and when `.bimmux/` is created after the tab opens.
+pub async fn start_project_config_watch(
+    state: Arc<AppState>,
+    project_id: &str,
+) -> Result<(), String> {
+    let root_dir = {
+        let map = state.projects.read().await;
+        let rt = map
+            .get(project_id)
+            .ok_or_else(|| format!("Project '{}' not found", project_id))?;
+        PathBuf::from(&rt.summary.root_dir)
+    };
+    if !root_dir.is_dir() {
+        return Ok(());
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(16);
+    let mut watcher = RecommendedWatcher::new(
+        move |res: Result<Event, notify::Error>| {
+            if let Ok(ev) = res {
+                let relevant = ev.paths.iter().any(|p| {
+                    let s = p.to_string_lossy().to_lowercase();
+                    if s.contains("\\.git\\") || s.ends_with(".tmp") || s.ends_with(".lck") {
+                        return false;
+                    }
+                    let fname = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_lowercase())
+                        .unwrap_or_default();
+                    fname == ".bimmux" || fname == "dashboard.yaml" || fname == "project.yaml"
+                });
+                if relevant {
+                    let _ = tx.try_send(());
+                }
+            }
+        },
+        Config::default(),
+    )
+    .map_err(|e| format!("Config watcher init failed: {}", e))?;
+
+    let _ = watcher.watch(&root_dir, RecursiveMode::NonRecursive);
+    let bm_dir = root_dir.join(".bimmux");
+    let initially_watched = bm_dir.is_dir() && watcher.watch(&bm_dir, RecursiveMode::NonRecursive).is_ok();
+    let bm_watched = Arc::new(AtomicBool::new(initially_watched));
+
+    {
+        let mut cw = state.config_watchers.lock().await;
+        cw.insert(project_id.to_string(), watcher);
+    }
+
+    let st_bg = state.clone();
+    let pid_bg = project_id.to_string();
+    let bm_bg = bm_dir.clone();
+    let bm_flag = bm_watched.clone();
+    tokio::spawn(async move {
+        while rx.recv().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            while rx.try_recv().is_ok() {}
+            if bm_bg.is_dir() {
+                if !bm_flag.load(Ordering::Relaxed) {
+                    let mut cw = st_bg.config_watchers.lock().await;
+                    if let Some(w) = cw.get_mut(&pid_bg) {
+                        if w.watch(&bm_bg, RecursiveMode::NonRecursive).is_ok() {
+                            bm_flag.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+            } else {
+                bm_flag.store(false, Ordering::Relaxed);
+            }
+            let _ = reload_project_dashboard_from_disk(st_bg.clone(), &pid_bg, false).await;
+        }
+    });
+
+    Ok(())
+}
+
+/// Reload `.bimmux/dashboard.yaml` and `.bimmux/project.yaml` classification rules for a single
+/// open tab and recompute metrics in-process from cached `SourceFacts` (milliseconds, zero IFC re-import).
+pub async fn reload_project_dashboard_from_disk(
+    state: Arc<AppState>,
+    project_id: &str,
+    force: bool,
+) -> Result<Value, String> {
+    let (root_dir, cur_sig, proj_name) = {
+        let map = state.projects.read().await;
+        let rt = map
+            .get(project_id)
+            .ok_or_else(|| format!("Project '{}' not found", project_id))?;
+        (
+            PathBuf::from(&rt.summary.root_dir),
+            rt.config_sig.clone(),
+            rt.summary.name.clone(),
+        )
+    };
+
+    let new_sig = disk_config_sig(&root_dir);
+    if !force && new_sig == cur_sig {
+        let map = state.projects.read().await;
+        if let Some(rt) = map.get(project_id) {
+            return Ok(json!({
+                "project_id": project_id,
+                "name": rt.summary.name,
+                "root_dir": rt.summary.root_dir,
+                "preset": rt.summary.preset,
+                "unchanged": true,
+                "metrics_error": rt.summary.metrics_error,
+                "metrics": rt.metrics_report,
+            }));
+        }
+        return Err(format!("Project '{}' not found", project_id));
+    }
+
+    let dash_path = root_dir.join(".bimmux").join("dashboard.yaml");
+    let proj_path = root_dir.join(".bimmux").join("project.yaml");
+    let has_project_yaml = proj_path.is_file();
+
+    let parsed_dash: Result<Value, String> = if dash_path.is_file() {
+        fs::read_to_string(&dash_path)
+            .map_err(|e| format!("Failed reading .bimmux/dashboard.yaml: {}", e))
+            .and_then(|raw| {
+                serde_yaml_ng::from_str::<Value>(&raw)
+                    .map_err(|e| format!("Invalid .bimmux/dashboard.yaml: {}", e))
+            })
+    } else {
+        Ok(json!({
+            "schema": "bimmux.dashboard/1",
+            "preset": "iso-9836",
+            "story_height_mm": 3000.0,
+            "metrics": {}
+        }))
+    };
+
+    let new_dash = match parsed_dash {
+        Ok(v) => v,
+        Err(err_msg) => {
+            let mut map = state.projects.write().await;
+            if let Some(rt) = map.get_mut(project_id) {
+                rt.config_sig = new_sig;
+                rt.summary.has_project_yaml = has_project_yaml;
+                rt.summary.metrics_error = Some(err_msg.clone());
+                rt.summary.updated_at_ms = now_ms();
+                state.emit_ws(
+                    "project.state",
+                    Some(project_id),
+                    serde_json::to_value(&rt.summary).unwrap_or(Value::Null),
+                );
+            }
+            return Ok(json!({
+                "project_id": project_id,
+                "name": proj_name,
+                "root_dir": root_dir.to_string_lossy(),
+                "metrics_error": err_msg,
+                "metrics": Value::Null,
+            }));
+        }
+    };
+
+    let (
+        preset,
+        story_height_mm,
+        metrics_source_id,
+        dash_sig,
+        sources_input,
+        compare_ir,
+        compare_sig,
+        is_multi,
+    ) = {
+        let mut map = state.projects.write().await;
+        let (single_src, compare_id, baseline_ir) = {
+            let rt = map
+                .get_mut(project_id)
+                .ok_or_else(|| format!("Project '{}' not found", project_id))?;
+            rt.dashboard_yaml = new_dash.clone();
+            rt.config_sig = new_sig;
+            rt.summary.has_project_yaml = has_project_yaml;
+            rt.summary.preset = new_dash
+                .get("preset")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("iso-9836")
+                .to_string();
+            rt.summary.story_height_mm = new_dash
+                .get("story_height_mm")
+                .and_then(Value::as_f64)
+                .unwrap_or(3000.0)
+                .clamp(1500.0, 12000.0);
+            if let Some(sid) = new_dash.get("metrics_source_id") {
+                rt.summary.metrics_source_id = sid
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && rt.sources.iter().any(|src| src.summary.id == *s))
+                    .map(String::from);
+            }
+            rt.metrics_cache.clear();
+            (
+                rt.sources.len() == 1,
+                rt.summary.compare_project_id.clone(),
+                rt.baseline_ir_doc.clone(),
+            )
+        };
+
+        let (compare_ir, compare_sig) = if single_src {
+            match compare_id.as_deref() {
+                Some(BASELINE_COMPARE_ID) => {
+                    let sig = baseline_ir
+                        .as_ref()
+                        .map(|_| "baseline".to_string())
+                        .unwrap_or_else(|| "none".to_string());
+                    (baseline_ir, sig)
+                }
+                Some(cid) => {
+                    let c_ir = map.get(cid).and_then(|c| c.ir_doc.clone());
+                    let sig = map
+                        .get(cid)
+                        .map(|c| format!("{}:{}:{}", cid, c.summary.geom_etag, c.summary.meta_etag))
+                        .unwrap_or_else(|| "none".to_string());
+                    (c_ir, sig)
+                }
+                None => (None, "none".to_string()),
+            }
+        } else {
+            (None, "none".to_string())
+        };
+
+        let rt = map
+            .get(project_id)
+            .ok_or_else(|| format!("Project '{}' not found", project_id))?;
+        (
+            rt.summary.preset.clone(),
+            rt.summary.story_height_mm,
+            rt.summary.metrics_source_id.clone(),
+            dashboard_metrics_sig(&rt.dashboard_yaml),
+            collect_metrics_inputs(&rt.sources),
+            compare_ir,
+            compare_sig,
+            rt.sources.len() > 1,
+        )
+    };
+
+    if sources_input.is_empty() {
+        let mut map = state.projects.write().await;
+        if let Some(rt) = map.get_mut(project_id) {
+            rt.summary.updated_at_ms = now_ms();
+            state.emit_ws(
+                "project.state",
+                Some(project_id),
+                serde_json::to_value(&rt.summary).unwrap_or(Value::Null),
+            );
+            return Ok(json!({
+                "project_id": project_id,
+                "name": rt.summary.name,
+                "root_dir": rt.summary.root_dir,
+                "preset": rt.summary.preset,
+                "metrics_error": rt.summary.metrics_error,
+                "metrics": rt.metrics_report,
+            }));
+        }
+        return Err(format!("Project '{}' not found", project_id));
+    }
+
+    let root_c = root_dir.clone();
+    let preset_c = preset.clone();
+    let scope_c = metrics_source_id.clone();
+    let cmp_sig_c = compare_sig.clone();
+    let dash_sig_c = dash_sig.clone();
+    let batch_res = tokio::task::spawn_blocking(move || {
+        compute_scoped_metrics_in_process(
+            &sources_input,
+            scope_c.as_deref(),
+            compare_ir.as_deref(),
+            &cmp_sig_c,
+            &root_c,
+            &preset_c,
+            story_height_mm,
+            &dash_sig_c,
+            is_multi,
+            is_multi,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let (result_json, activity_msg) = {
+        let mut map = state.projects.write().await;
+        let rt = map
+            .get_mut(project_id)
+            .ok_or_else(|| format!("Project '{}' not found", project_id))?;
+        let msg = match batch_res {
+            Ok(out) => {
+                apply_metrics_compute_output(rt, &out);
+                let mv = &out.active_report;
+                rt.summary.metrics_error = None;
+                rt.metrics_report = Some(mv.clone());
+                let mut sample_vals = BTreeMap::new();
+                let mut count = 0usize;
+                if let Some(arr) = mv.get("metrics").and_then(Value::as_array) {
+                    count = arr.len();
+                    for m in arr {
+                        if let (Some(mid), Some(v)) = (
+                            m.get("id").and_then(Value::as_str),
+                            m.get("value").and_then(Value::as_f64),
+                        ) {
+                            sample_vals.insert(mid.to_string(), v);
+                        }
+                    }
+                }
+                if !sample_vals.is_empty() {
+                    if rt.history.len() >= MAX_SPARKLINE_SAMPLES {
+                        rt.history.pop_front();
+                    }
+                    rt.history.push_back(MetricHistorySample {
+                        ts_ms: now_ms(),
+                        revision: rt.summary.revision,
+                        values: sample_vals,
+                    });
+                }
+                state.emit_ws(
+                    "metrics.updated",
+                    Some(project_id),
+                    json!({
+                        "revision": rt.summary.revision,
+                        "metrics": mv,
+                        "history": rt.history,
+                    }),
+                );
+                format!("Reloaded .bimmux/dashboard.yaml ({} metrics)", count)
+            }
+            Err(e) => {
+                rt.summary.metrics_error = Some(e.clone());
+                format!("Dashboard reload failed: {}", e)
+            }
+        };
+        rt.summary.updated_at_ms = now_ms();
+        state.emit_ws(
+            "project.state",
+            Some(project_id),
+            serde_json::to_value(&rt.summary).unwrap_or(Value::Null),
+        );
+        (
+            json!({
+                "project_id": project_id,
+                "name": rt.summary.name,
+                "root_dir": rt.summary.root_dir,
+                "preset": rt.summary.preset,
+                "metrics_error": rt.summary.metrics_error,
+                "metrics": rt.metrics_report,
+            }),
+            msg,
+        )
+    };
+
+    state.push_activity("info", Some(project_id), activity_msg).await;
+    Ok(result_json)
+}
+
+/// Reload `.bimmux/dashboard.yaml` for a specific tab (`project_id` or `path`) or all open tabs.
+pub async fn reload_matching_dashboards(
+    state: Arc<AppState>,
+    project_id: Option<&str>,
+    path: Option<&str>,
+) -> Result<Vec<Value>, String> {
+    let target_ids: Vec<String> = {
+        let map = state.projects.read().await;
+        let order = state.project_order.read().await;
+        let ordered_ids: Vec<String> = if order.is_empty() {
+            map.keys().cloned().collect()
+        } else {
+            order
+                .iter()
+                .filter(|id| map.contains_key(*id))
+                .cloned()
+                .collect()
+        };
+
+        if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if map.contains_key(pid) {
+                vec![pid.to_string()]
+            } else {
+                return Err(format!("Project '{}' not found", pid));
+            }
+        } else if let Some(raw_p) = path.map(str::trim).filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(raw_p);
+            let canon = clean_windows_path(&fs::canonicalize(&p).unwrap_or(p));
+            let want_str = canon.to_string_lossy().to_lowercase();
+            let mut matched = Vec::new();
+            for id in &ordered_ids {
+                if let Some(rt) = map.get(id) {
+                    let root_p = PathBuf::from(&rt.summary.root_dir);
+                    let root_s = root_p.to_string_lossy().to_lowercase();
+                    let src_hit = rt.sources.iter().any(|s| {
+                        let sp = PathBuf::from(&s.summary.path);
+                        sp.to_string_lossy().to_lowercase() == want_str
+                    });
+                    let dir_hit = root_s == want_str
+                        || canon.starts_with(&root_p)
+                        || root_p.starts_with(&canon);
+                    if src_hit || dir_hit {
+                        matched.push(id.clone());
+                    }
+                }
+            }
+            if matched.is_empty() {
+                return Err(format!(
+                    "No open Cockpit tab matches path '{}'.",
+                    raw_p
+                ));
+            }
+            matched
+        } else {
+            ordered_ids
+        }
+    };
+
+    let mut out = Vec::with_capacity(target_ids.len());
+    for id in target_ids {
+        out.push(reload_project_dashboard_from_disk(state.clone(), &id, true).await?);
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -4569,6 +5021,157 @@ END-ISO-10303-21;
             assert!((pos[2].as_f64().unwrap() - 1.0).abs() < 1e-3, "pos={:?}", pos);
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_dashboard_reload_picks_up_new_dashboard_yaml_with_ifczone_and_not() {
+        let dir = std::env::temp_dir().join(format!("bimmux_cockpit_dash_reload_{}", now_ms()));
+        let _ = fs::create_dir_all(&dir);
+        let ifc_path = dir.join("house_tep.ifc");
+        let ifc_step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition'),'2;1');
+FILE_NAME('house_tep.ifc','2026-01-01T00:00:00',(''),(''),'bimmux','bimmux','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0000000000000000000001',$,'Proj',$,$,$,$,(#10),#2);
+#2=IFCUNITASSIGNMENT((#3,#4));
+#3=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#4=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);
+#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#11,$);
+#11=IFCAXIS2PLACEMENT3D(#12,$,$);
+#12=IFCCARTESIANPOINT((0.,0.,0.));
+#15=IFCLOCALPLACEMENT($,#11);
+#20=IFCBUILDINGSTOREY('0000000000000000000020',$,'Этаж 1',$,$,#15,$,$,.ELEMENT.,0.);
+#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,#31,4000.,200.);
+#31=IFCAXIS2PLACEMENT2D(#32,$);
+#32=IFCCARTESIANPOINT((2000.,0.));
+#33=IFCDIRECTION((0.,0.,1.));
+#34=IFCEXTRUDEDAREASOLID(#30,#11,#33,3000.);
+#35=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#34));
+#36=IFCPRODUCTDEFINITIONSHAPE($,$,(#35));
+#40=IFCWALL('0000000000000000000040',$,'Wall-1',$,'Wall',#15,#36,'W-1',.STANDARD.);
+#41=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000041',$,$,$,(#40),#20);
+#90=IFCSPACE('1x$yZ9aB8cD7eF6gH5iJ4k',$,'101',$,'Жилое',#15,$,'Квартира 1',.ELEMENT.,.INTERNAL.,$);
+#91=IFCSPACE('2x$yZ9aB8cD7eF6gH5iJ4k',$,'102',$,'Техническое',#15,$,'Шахта',.ELEMENT.,.INTERNAL.,$);
+#92=IFCRELAGGREGATES('0000000000000000000092',$,$,$,#20,(#90,#91));
+#93=IFCQUANTITYAREA('NetFloorArea',$,$,50.0,$);
+#94=IFCQUANTITYAREA('GrossFloorArea',$,$,57.5,$);
+#95=IFCELEMENTQUANTITY('0000000000000000000095',$,'Qto_SpaceBaseQuantities',$,$,(#93,#94));
+#96=IFCRELDEFINESBYPROPERTIES('0000000000000000000096',$,$,$,(#90),#95);
+#97=IFCQUANTITYAREA('NetFloorArea',$,$,4.0,$);
+#98=IFCELEMENTQUANTITY('0000000000000000000098',$,'Qto_SpaceBaseQuantities',$,$,(#97));
+#99=IFCRELDEFINESBYPROPERTIES('0000000000000000000099',$,$,$,(#91),#98);
+#100=IFCZONE('0000000000000000000100',$,'СПП в ГНС',$,'СПП',$);
+#101=IFCRELASSIGNSTOGROUP('0000000000000000000101',$,$,$,(#90),$,#100);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+        fs::write(&ifc_path, ifc_step).unwrap();
+
+        let state = AppState::new("t".to_string(), None);
+        // Open with auto_watch=false and NO `.bimmux/` folder present
+        let opened = open_project_tab(
+            state.clone(),
+            ifc_path.to_string_lossy().into(),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        refresh_project(state.clone(), &opened.id, false).await.unwrap();
+        let geom_etag_before = state.projects.read().await[&opened.id]
+            .summary
+            .geom_etag
+            .clone();
+
+        // Agent creates `.bimmux/dashboard.yaml` AFTER tab is open
+        let bm_dir = dir.join(".bimmux");
+        fs::create_dir_all(&bm_dir).unwrap();
+        let dash_path = bm_dir.join("dashboard.yaml");
+        fs::write(
+            &dash_path,
+            r#"schema: bimmux.dashboard/1
+preset: iso-9836
+metrics:
+  spp_gns:
+    label: "СПП в ГНС"
+    agg: sum
+    of: param:GrossFloorArea
+    where:
+      kind: room
+      params:
+        IfcZone: "*СПП*"
+    by: storey
+    unit: m2
+  total_area:
+    label: "Общая площадь"
+    agg: sum
+    of: area_plan
+    where:
+      kind: room
+      not:
+        name: "*Шахта*"
+    by: storey
+    unit: m2
+"#,
+        )
+        .unwrap();
+
+        // 1. Wait for the always-on config watcher (even though auto_watch=false and `.bimmux/` did
+        //    not exist when the tab opened!) to automatically detect `.bimmux/dashboard.yaml` and recompute metrics.
+        let mut auto_reloaded = false;
+        for _ in 0..30 {
+            {
+                let map = state.projects.read().await;
+                if let Some(arr) = map[&opened.id]
+                    .metrics_report
+                    .as_ref()
+                    .and_then(|m| m["metrics"].as_array())
+                {
+                    if arr.iter().any(|m| m["id"] == "spp_gns") {
+                        auto_reloaded = true;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            auto_reloaded,
+            "Always-on config watcher must auto-reload newly created .bimmux/dashboard.yaml even when auto_watch=false"
+        );
+
+        // 2. Explicit reload API (used by `bimmux cockpit --reload`) must match by path and return exact values
+        let reloaded = reload_matching_dashboards(
+            state.clone(),
+            None,
+            Some(&dash_path.to_string_lossy()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert!(reloaded[0]["metrics_error"].is_null());
+
+        let metrics_arr = reloaded[0]["metrics"]["metrics"].as_array().unwrap();
+        let spp = metrics_arr.iter().find(|m| m["id"] == "spp_gns").unwrap();
+        let tot = metrics_arr.iter().find(|m| m["id"] == "total_area").unwrap();
+        assert!((spp["value"].as_f64().unwrap() - 57.5).abs() < 1e-3);
+        assert!((tot["value"].as_f64().unwrap() - 50.0).abs() < 1e-3);
+
+        let geom_etag_after = state.projects.read().await[&opened.id]
+            .summary
+            .geom_etag
+            .clone();
+        assert_eq!(
+            geom_etag_before, geom_etag_after,
+            "Dashboard reload must recompute metrics in-process without re-ingesting geometry"
+        );
+
+        let _ = close_project_tab(state.clone(), &opened.id).await;
         let _ = fs::remove_dir_all(&dir);
     }
 }

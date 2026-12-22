@@ -952,8 +952,10 @@ pub fn parse_ifc_full(
     let mut building_ids: Vec<u32> = Vec::new();
     let mut storey_ids: Vec<u32> = Vec::new();
     let mut space_ids: Vec<u32> = Vec::new();
+    let mut zone_ids: Vec<u32> = Vec::new();
     let mut rel_contain_ids: Vec<u32> = Vec::new();
     let mut rel_agg_ids: Vec<u32> = Vec::new();
+    let mut rel_group_ids: Vec<u32> = Vec::new();
     let mut rel_void_ids: Vec<u32> = Vec::new();
     let mut rel_pset_ids: Vec<u32> = Vec::new();
     let mut rel_type_ids: Vec<u32> = Vec::new();
@@ -981,8 +983,10 @@ pub fn parse_ifc_full(
             IfcType::IfcBuilding => building_ids.push(id),
             IfcType::IfcBuildingStorey => storey_ids.push(id),
             IfcType::IfcSpace => space_ids.push(id),
+            IfcType::IfcZone => zone_ids.push(id),
             IfcType::IfcRelContainedInSpatialStructure => rel_contain_ids.push(id),
             IfcType::IfcRelAggregates => rel_agg_ids.push(id),
+            IfcType::IfcRelAssignsToGroup => rel_group_ids.push(id),
             IfcType::IfcRelVoidsElement => rel_void_ids.push(id),
             IfcType::IfcRelDefinesByProperties => rel_pset_ids.push(id),
             IfcType::IfcRelDefinesByType => rel_type_ids.push(id),
@@ -1428,7 +1432,76 @@ pub fn parse_ifc_full(
         }
     }
 
-    // 2. IfcSpace -> IR `kind: "room"` (for NIA / Placed Rooms without blocking 3D walls)
+    // Build IfcZone lookup and space/element -> zone assignments via IfcRelAssignsToGroup
+    #[derive(Clone)]
+    struct ZoneInfo {
+        id: u32,
+        name: String,
+        object_type: Option<String>,
+    }
+    let mut zones_by_id: HashMap<u32, ZoneInfo> = HashMap::new();
+    for zid in zone_ids {
+        if let Ok(ent) = decoder.decode_by_id(zid) {
+            let zname = ent
+                .get_string(2)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| ent.get_string(5).map(str::trim).filter(|s| !s.is_empty()))
+                .map(String::from);
+            let ztype = ent
+                .get_string(4)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            if let Some(name) = zname {
+                zones_by_id.insert(
+                    zid,
+                    ZoneInfo {
+                        id: zid,
+                        name,
+                        object_type: ztype,
+                    },
+                );
+            }
+        }
+    }
+    let mut elem_zones: HashMap<u32, Vec<ZoneInfo>> = HashMap::new();
+    if !zones_by_id.is_empty() {
+        for rid in rel_group_ids {
+            let Ok(rel) = decoder.decode_by_id(rid) else {
+                continue;
+            };
+            let (Some(related_ids), Some(group_id)) = (rel.get_refs(4), rel.get_ref(6)) else {
+                continue;
+            };
+            let Some(zinfo) = zones_by_id.get(&group_id) else {
+                continue;
+            };
+            for oid in related_ids {
+                let entry = elem_zones.entry(oid).or_default();
+                if !entry.iter().any(|existing| existing.id == zinfo.id) {
+                    entry.push(zinfo.clone());
+                }
+            }
+        }
+    }
+
+    let insert_qto_params = |params: &mut Map<String, Value>, q: &ElementQuantities| {
+        for (k, v) in &q.raw {
+            if !v.is_finite() {
+                continue;
+            }
+            let jv = json!(round4(*v));
+            params.insert(k.clone(), jv.clone());
+            if let Some(tail) = k.rsplit('.').next() {
+                if !tail.is_empty() && tail != k {
+                    params.entry(tail.to_string()).or_insert(jv);
+                }
+            }
+        }
+    };
+
+    // 2. IfcSpace -> IR `kind: "room"` (for NIA / Placed Rooms / TEP zones without blocking 3D walls)
     let include_spaces = opts
         .class_filter
         .map(|cf| cf.contains("IfcSpace"))
@@ -1445,7 +1518,13 @@ pub fn parse_ifc_full(
                 .unwrap_or_else(|| format!("id_{}", sp_id));
             let sk = unique_key(&format!("ifc:IfcSpace/{}", gid));
             let raw_name = ent.get_string(2).map(str::trim).filter(|s| !s.is_empty());
+            let description = ent.get_string(3).map(str::trim).filter(|s| !s.is_empty());
+            let object_type = ent.get_string(4).map(str::trim).filter(|s| !s.is_empty());
             let long_name = ent.get_string(7).map(str::trim).filter(|s| !s.is_empty());
+            let predefined_type = ent
+                .get_enum(9)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("NOTDEFINED"));
             let display_name = match (long_name, raw_name) {
                 (Some(ln), _) => ln.to_string(),
                 (None, Some(rn)) => rn.to_string(),
@@ -1464,13 +1543,89 @@ pub fn parse_ifc_full(
             if let Some(rn) = raw_name {
                 ifc_ext.insert("space_number".into(), Value::String(rn.to_string()));
             }
+            if let Some(desc) = description {
+                ifc_ext.insert("description".into(), Value::String(desc.to_string()));
+            }
+            if let Some(ot) = object_type {
+                ifc_ext.insert("object_type".into(), Value::String(ot.to_string()));
+            }
             if let Some(ln) = long_name {
                 ifc_ext.insert("long_name".into(), Value::String(ln.to_string()));
+            }
+            if let Some(pt) = predefined_type {
+                ifc_ext.insert("predefined_type".into(), Value::String(pt.to_string()));
             }
 
             let mut revit_params = Map::new();
             if let Some(rn) = raw_name {
                 revit_params.insert("Number".into(), Value::String(rn.to_string()));
+            }
+            if let Some(ln) = long_name {
+                revit_params.insert("LongName".into(), Value::String(ln.to_string()));
+            }
+            if let Some(desc) = description {
+                revit_params.insert("Description".into(), Value::String(desc.to_string()));
+            }
+            if let Some(ot) = object_type {
+                revit_params.insert("ObjectType".into(), Value::String(ot.to_string()));
+            }
+            if let Some(pt) = predefined_type {
+                revit_params.insert("PredefinedType".into(), Value::String(pt.to_string()));
+            }
+            if let Some(zones) = elem_zones.get(&sp_id) {
+                let mut zone_names: Vec<String> = Vec::new();
+                let mut zone_types: Vec<String> = Vec::new();
+                let mut zone_psets_obj = Map::new();
+                for z in zones {
+                    if !zone_names.iter().any(|x| x == &z.name) {
+                        zone_names.push(z.name.clone());
+                    }
+                    if let Some(ref zt) = z.object_type {
+                        if !zone_types.iter().any(|x| x == zt) {
+                            zone_types.push(zt.clone());
+                        }
+                    }
+                    if let Some(zps) = elem_psets.get(&z.id) {
+                        for (zk, zv) in zps {
+                            zone_psets_obj.insert(zk.clone(), zv.clone());
+                            if opts.psets_to_params {
+                                revit_params
+                                    .entry(format!("IfcZone.{}", zk))
+                                    .or_insert_with(|| zv.clone());
+                            }
+                        }
+                    }
+                }
+                if !zone_names.is_empty() {
+                    ifc_ext.insert(
+                        "zones".into(),
+                        Value::Array(
+                            zone_names
+                                .iter()
+                                .cloned()
+                                .map(Value::String)
+                                .collect(),
+                        ),
+                    );
+                    revit_params.insert("IfcZone".into(), Value::String(zone_names.join(", ")));
+                }
+                if !zone_types.is_empty() {
+                    ifc_ext.insert(
+                        "zone_types".into(),
+                        Value::Array(
+                            zone_types
+                                .iter()
+                                .cloned()
+                                .map(Value::String)
+                                .collect(),
+                        ),
+                    );
+                    revit_params
+                        .insert("IfcZoneType".into(), Value::String(zone_types.join(", ")));
+                }
+                if !zone_psets_obj.is_empty() {
+                    ifc_ext.insert("zone_psets".into(), Value::Object(zone_psets_obj));
+                }
             }
             if let Some(psets) = elem_psets.get(&sp_id) {
                 let mut ps_obj = Map::new();
@@ -1494,6 +1649,12 @@ pub fn parse_ifc_full(
                 "layer".into(),
                 Value::String(format!("{}/IfcSpace", storey_name)),
             );
+            if let Some(tname) = object_type
+                .map(String::from)
+                .or_else(|| elem_types.get(&sp_id).cloned())
+            {
+                el.insert("type_name".into(), Value::String(tname));
+            }
 
             let mut area_m2_opt: Option<f64> = None;
             let mut vol_m3_opt: Option<f64> = None;
@@ -1505,6 +1666,9 @@ pub fn parse_ifc_full(
                     area_m2_opt = top_q.get("area_m2").and_then(Value::as_f64);
                     vol_m3_opt = top_q.get("volume_m3").and_then(Value::as_f64);
                     el.insert("quantities".into(), top_q);
+                }
+                if opts.psets_to_params {
+                    insert_qto_params(&mut revit_params, q);
                 }
             }
 
@@ -1916,13 +2080,16 @@ pub fn parse_ifc_full(
             }
         }
 
-        // Qto_* quantities -> extensions.ifc.quantities AND top-level quantities
+        // Qto_* quantities -> extensions.ifc.quantities, top-level quantities, and numeric params
         if let Some(q) = elem_quantities.get(&pid) {
             if let Some(ext_q) = q.to_ext_json() {
                 ifc_ext.insert("quantities".into(), ext_q);
             }
             if let Some(top_q) = q.to_top_level_json(&cls_name) {
                 el.insert("quantities".into(), top_q);
+            }
+            if opts.psets_to_params {
+                insert_qto_params(&mut revit_params, q);
             }
         }
 
@@ -2559,5 +2726,98 @@ END-ISO-10303-21;
         let mc = out.basepoint.map_coords_m.expect("map_coords_m missing");
         assert!((mc[0] - 418500.0).abs() < 1.0, "eastings={:?}", mc);
         assert!((mc[1] - 7509000.0).abs() < 1.0, "northings={:?}", mc);
+    }
+
+    #[test]
+    fn ifc_space_extracts_ifczone_object_type_and_qto_numeric_params() {
+        let ifc_step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition'),'2;1');
+FILE_NAME('space_zone.ifc','2026-01-01T00:00:00',(''),(''),'bimmux','bimmux','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0000000000000000000001',$,'Proj',$,$,$,$,(#10),#2);
+#2=IFCUNITASSIGNMENT((#3,#4));
+#3=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#4=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);
+#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#11,$);
+#11=IFCAXIS2PLACEMENT3D(#12,$,$);
+#12=IFCCARTESIANPOINT((0.,0.,0.));
+#20=IFCBUILDINGSTOREY('0000000000000000000020',$,'Floor 1',$,$,#21,$,$,.ELEMENT.,0.);
+#21=IFCLOCALPLACEMENT($,#11);
+#90=IFCSPACE('1x$yZ9aB8cD7eF6gH5iJ4k',$,'101','Living suite','Жилое помещение',#21,$,'Квартира 1',.ELEMENT.,.INTERNAL.,$);
+#91=IFCRELAGGREGATES('0000000000000000000091',$,$,$,#20,(#90));
+#92=IFCQUANTITYAREA('NetFloorArea',$,$,42.5,$);
+#93=IFCQUANTITYAREA('GrossFloorArea',$,$,48.2,$);
+#94=IFCELEMENTQUANTITY('0000000000000000000094',$,'Qto_SpaceBaseQuantities',$,$,(#92,#93));
+#95=IFCRELDEFINESBYPROPERTIES('0000000000000000000095',$,$,$,(#90),#94);
+#100=IFCZONE('0000000000000000000100',$,'СПП в ГНС',$,'СПП',$);
+#101=IFCZONE('0000000000000000000101',$,'Общая площадь',$,'Общая',$);
+#102=IFCRELASSIGNSTOGROUP('0000000000000000000102',$,$,$,(#90),$,#100);
+#103=IFCRELASSIGNSTOGROUP('0000000000000000000103',$,$,$,(#90),$,#101);
+#104=IFCPROPERTYSINGLEVALUE('ZoneCategory',$,IFCLABEL('Надземная'),$);
+#105=IFCPROPERTYSET('0000000000000000000105',$,'Pset_ZoneCommon',$,(#104));
+#106=IFCRELDEFINESBYPROPERTIES('0000000000000000000106',$,$,$,(#100),#105);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+        let tmp = std::env::temp_dir().join("bimmux_ifc_space_zone_unit.ifc");
+        fs::write(&tmp, ifc_step).unwrap();
+        let blobs = std::env::temp_dir().join("bimmux_ifc_space_zone_blobs");
+        let mut stats = MeshStats::default();
+        let (els, _, ifc_stats) = parse_ifc(
+            &tmp,
+            &IfcImportOptions {
+                out_units: "mm",
+                offset: [0.0, 0.0, 0.0],
+                default_level: "Level 1",
+                class_filter: None,
+                as_family: false,
+                include_levels: true,
+                psets_to_params: true,
+                blobs_dir: &blobs,
+                inline_face_limit: -1,
+                write_blobs: false,
+                prebuilt_meshes_only: false,
+            },
+            &mut stats,
+        )
+        .unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(ifc_stats.exported_spaces, 1);
+        let room = els.iter().find(|e| e["kind"] == "room").unwrap();
+        assert_eq!(room["name"], "Квартира 1");
+        assert_eq!(room["type_name"], "Жилое помещение");
+        assert_eq!(room["parameters"]["ObjectType"], "Жилое помещение");
+        assert_eq!(room["parameters"]["PredefinedType"], "INTERNAL");
+        assert_eq!(room["parameters"]["Description"], "Living suite");
+        let ifc_zone = room["parameters"]["IfcZone"].as_str().unwrap();
+        assert!(ifc_zone.contains("СПП в ГНС"), "IfcZone={}", ifc_zone);
+        assert!(ifc_zone.contains("Общая площадь"), "IfcZone={}", ifc_zone);
+        assert_eq!(
+            room["parameters"]["IfcZone.Pset_ZoneCommon.ZoneCategory"],
+            "Надземная"
+        );
+        // Both qualified Qto_* and short alias must be numeric parameters for `of: param:...`
+        assert!(
+            (room["parameters"]["Qto_SpaceBaseQuantities.GrossFloorArea"]
+                .as_f64()
+                .unwrap()
+                - 48.2)
+                .abs()
+                < 1e-3
+        );
+        assert!(
+            (room["parameters"]["GrossFloorArea"].as_f64().unwrap() - 48.2).abs() < 1e-3
+        );
+        assert!(
+            (room["parameters"]["NetFloorArea"].as_f64().unwrap() - 42.5).abs() < 1e-3
+        );
+        assert_eq!(
+            room["extensions"]["ifc"]["zones"].as_array().unwrap().len(),
+            2
+        );
     }
 }

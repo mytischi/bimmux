@@ -931,6 +931,10 @@ pub struct CockpitArgs {
     /// Enable live file watching in --headless / --lan mode
     #[arg(long)]
     pub watch: bool,
+
+    /// Reload `.bimmux/dashboard.yaml` & `.bimmux/project.yaml` metrics in a running Cockpit instance
+    #[arg(long)]
+    pub reload: bool,
 }
 
 #[derive(Args)]

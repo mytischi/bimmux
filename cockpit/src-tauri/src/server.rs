@@ -64,6 +64,12 @@ struct ReorderProjectsReq {
     ids: Vec<String>,
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct ReloadDashboardReq {
+    project_id: Option<String>,
+    path: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct WatchToggleReq {
     enabled: bool,
@@ -98,6 +104,7 @@ pub fn build_router(ctx: RouterCtx) -> Router {
         .route("/projects", get(api_list_projects))
         .route("/projects/open", post(api_open_project))
         .route("/projects/reorder", post(api_reorder_projects))
+        .route("/projects/reload-dashboard", post(api_reload_dashboards))
         .route("/projects/{id}", delete(api_close_project))
         .route("/projects/{id}/detail", get(api_project_detail))
         .route("/projects/{id}/refresh", post(api_refresh_project))
@@ -313,6 +320,7 @@ async fn security_envelope_mw(
             || path.starts_with("/api/lan/")
             || path == "/api/projects/open"
             || path == "/api/projects/reorder"
+            || path == "/api/projects/reload-dashboard"
             || (method == Method::DELETE && path.starts_with("/api/projects/"))
             || (method == Method::PUT && path.ends_with("/dashboard"))
             || (method == Method::POST && path.ends_with("/watch"))
@@ -838,6 +846,32 @@ async fn api_update_dashboard(
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": { "code": "DASHBOARD_UPDATE_FAILED", "message": e } })),
+        ),
+    }
+}
+
+async fn api_reload_dashboards(
+    State(ctx): State<RouterCtx>,
+    body: Option<Json<ReloadDashboardReq>>,
+) -> impl IntoResponse {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    match pipeline::reload_matching_dashboards(
+        ctx.state.clone(),
+        req.project_id.as_deref(),
+        req.path.as_deref(),
+    )
+    .await
+    {
+        Ok(reloaded) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "reloaded": reloaded })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": { "code": "DASHBOARD_RELOAD_FAILED", "message": e }
+            })),
         ),
     }
 }
@@ -1434,6 +1468,7 @@ mod tests {
             clash_report: None,
             map_check_report: None,
             dashboard_yaml: Value::Null,
+            config_sig: String::new(),
             controls_schema: None,
             history: Default::default(),
             untrusted_scripts: Vec::new(),

@@ -677,6 +677,7 @@ mod tests {
             clash_report: None,
             map_check_report: None,
             dashboard_yaml: Value::Null,
+            config_sig: String::new(),
             controls_schema: None,
             history: Default::default(),
             untrusted_scripts: Vec::new(),

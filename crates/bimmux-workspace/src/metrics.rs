@@ -2646,6 +2646,13 @@ fn matches_element(row: &FactRow, m: &ElementMatcher) -> bool {
             return false;
         }
     }
+    if let Some(ref excluded) = m.not {
+        for ex in excluded.as_slice() {
+            if !ex.is_empty() && matches_element(row, ex) {
+                return false;
+            }
+        }
+    }
     true
 }
 
@@ -2945,20 +2952,59 @@ fn resolve_insert_height_m(el: &Value, fam_defs: &HashMap<String, &Value>, to_m:
 fn extract_params_maps(el: &Value) -> (HashMap<String, String>, HashMap<String, f64>) {
     let mut sp = HashMap::new();
     let mut np = HashMap::new();
+    let mut insert_kv = |k: &str, v: &Value, overwrite: bool| {
+        let kl = k.to_lowercase();
+        if !overwrite && sp.contains_key(&kl) {
+            return;
+        }
+        if let Some(s) = v.as_str() {
+            sp.insert(kl, s.to_string());
+        } else if let Some(n) = v.as_f64().filter(|n| n.is_finite()) {
+            np.insert(kl.clone(), n);
+            sp.insert(kl, format!("{}", n));
+        } else if let Some(b) = v.as_bool() {
+            sp.insert(kl, b.to_string());
+        } else if let Some(o) = v.as_object() {
+            if let Some(val) = o.get("value").and_then(Value::as_f64).filter(|n| n.is_finite()) {
+                np.insert(kl.clone(), val);
+                sp.insert(kl, format!("{}", val));
+            }
+        }
+    };
     if let Some(obj) = el.get("parameters").and_then(Value::as_object) {
         for (k, v) in obj {
-            let kl = k.to_lowercase();
-            if let Some(s) = v.as_str() {
-                sp.insert(kl, s.to_string());
-            } else if let Some(n) = v.as_f64() {
-                np.insert(kl.clone(), n);
-                sp.insert(kl, format!("{}", n));
-            } else if let Some(b) = v.as_bool() {
-                sp.insert(kl, b.to_string());
-            } else if let Some(o) = v.as_object() {
-                if let Some(val) = o.get("value").and_then(Value::as_f64) {
-                    np.insert(kl.clone(), val);
-                    sp.insert(kl, format!("{}", val));
+            insert_kv(k, v, true);
+        }
+    }
+    // Fallback indexing of IFC Psets, Qto_* quantities, and IfcZone arrays from extensions.ifc
+    // so declarative metrics (`of: param:GrossFloorArea`, `of: qto:GrossFloorArea`,
+    // `where.params.IfcZone`) work even when IR was generated with `psets_to_params = false`.
+    if let Some(ifc) = el.get("extensions").and_then(|x| x.get("ifc")) {
+        if let Some(psets) = ifc.get("psets").and_then(Value::as_object) {
+            for (k, v) in psets {
+                insert_kv(k, v, false);
+            }
+        }
+        if let Some(qto) = ifc.get("quantities").and_then(Value::as_object) {
+            for (k, v) in qto {
+                insert_kv(k, v, false);
+                if let Some(tail) = k.rsplit('.').next() {
+                    if !tail.is_empty() && tail != k {
+                        insert_kv(tail, v, false);
+                    }
+                }
+            }
+        }
+        if !sp.contains_key("ifczone") {
+            if let Some(zones) = ifc.get("zones").and_then(Value::as_array) {
+                let names: Vec<&str> = zones
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !names.is_empty() {
+                    sp.insert("ifczone".to_string(), names.join(", "));
                 }
             }
         }
@@ -2981,6 +3027,10 @@ fn row_quantity(r: &FactRow, field: &str) -> Option<(f64, &'static str)> {
         "height" => r.height_m,
         _ if field.starts_with("param:") => {
             let pk = field["param:".len()..].trim().to_lowercase();
+            r.num_params.get(&pk).copied().map(|v| (v, "declared"))
+        }
+        _ if field.starts_with("qto:") => {
+            let pk = field["qto:".len()..].trim().to_lowercase();
             r.num_params.get(&pk).copied().map(|v| (v, "declared"))
         }
         _ => None,
@@ -3796,5 +3846,144 @@ END-ISO-10303-21;
         let ar_by_id: HashMap<&str, &MetricResult> =
             ar_rep.metrics.iter().map(|m| (m.id.as_str(), m)).collect();
         assert!((ar_by_id["gfa"].value.unwrap() - 100.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn not_exclusion_matcher_and_ifc_zone_qto_gross_area_tep_metrics() {
+        let ir = json!({
+            "schema_version": "0.2",
+            "units": "mm",
+            "source": { "id": "ar_tep" },
+            "elements": [
+                {"sync_key":"lvl/b1","kind":"level","name":"Подвал -1","elevation":-3000.0},
+                {"sync_key":"lvl/1","kind":"level","name":"Этаж 1","elevation":0.0},
+                {
+                    "sync_key":"sp/apt1",
+                    "kind":"room",
+                    "name":"Квартира 1",
+                    "level":"Этаж 1",
+                    "area_m2": 50.0,
+                    "parameters": {
+                        "IfcZone": "СПП в ГНС, Общая площадь",
+                        "ADSK_Коэффициент площади": 1.0
+                    },
+                    "extensions": {
+                        "ifc": {
+                            "quantities": {
+                                "Qto_SpaceBaseQuantities.NetFloorArea": 50.0,
+                                "Qto_SpaceBaseQuantities.GrossFloorArea": 58.0
+                            }
+                        }
+                    }
+                },
+                {
+                    "sync_key":"sp/loggia1",
+                    "kind":"room",
+                    "name":"Лоджия 1",
+                    "level":"Этаж 1",
+                    "area_m2": 6.0,
+                    "parameters": {
+                        "IfcZone": "Общая площадь",
+                        "ADSK_Коэффициент площади": 0.5
+                    },
+                    "extensions": {
+                        "ifc": {
+                            "quantities": {
+                                "Qto_SpaceBaseQuantities.NetFloorArea": 6.0,
+                                "Qto_SpaceBaseQuantities.GrossFloorArea": 6.5
+                            }
+                        }
+                    }
+                },
+                {
+                    "sync_key":"sp/shaft1",
+                    "kind":"room",
+                    "name":"Шахта вентиляции",
+                    "level":"Этаж 1",
+                    "area_m2": 4.0,
+                    "parameters": { "IfcZone": "Общая площадь" }
+                },
+                {
+                    "sync_key":"sp/tech_b1",
+                    "kind":"room",
+                    "name":"Техпомещение",
+                    "level":"Подвал -1",
+                    "area_m2": 30.0,
+                    "parameters": { "IfcZone": "Общая площадь" }
+                }
+            ]
+        });
+
+        let dash_yaml = r#"
+schema: bimmux.dashboard/1
+preset: iso-9836
+metrics:
+  spp_gns:
+    label: "СПП в ГНС"
+    agg: sum
+    of: param:GrossFloorArea
+    where:
+      kind: room
+      params:
+        IfcZone: "*СПП*"
+    by: storey
+    unit: m2
+  total_area:
+    label: "Общая площадь"
+    agg: sum
+    of: area_plan
+    where:
+      kind: room
+      not:
+        - level: "*Подвал*"
+        - name: ["*Шахта*", "*Тех*"]
+    coeff_param: "ADSK_Коэффициент площади"
+    by: storey
+    unit: m2
+  single_not_check:
+    label: "Без шахт"
+    agg: sum
+    of: area_plan
+    where:
+      kind: room
+      exclude:
+        name: "*Шахта*"
+    unit: m2
+  empty_not_guard:
+    label: "Пустой not"
+    agg: count
+    of: count
+    where:
+      kind: room
+      not: {}
+    unit: count
+"#;
+        let dash: DashboardConfig = serde_yaml_ng::from_str(dash_yaml).unwrap();
+        let rules = default_international_classify_rules();
+        let rep = compute_metrics_report_scoped(
+            &ir,
+            "iso-9836",
+            &rules,
+            &dash,
+            3000.0,
+            &HashSet::new(),
+            None,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        let by_id: HashMap<&str, &MetricResult> =
+            rep.metrics.iter().map(|m| (m.id.as_str(), m)).collect();
+
+        // СПП в ГНС uses GrossFloorArea (58.0) filtered by IfcZone "*СПП*"
+        assert!((by_id["spp_gns"].value.unwrap() - 58.0).abs() < 1e-3);
+        // Общая площадь = 50*1.0 + 6*0.5 = 53.0 (excludes Подвал -1 AND Шахта!)
+        assert!((by_id["total_area"].value.unwrap() - 53.0).abs() < 1e-3);
+        // Single `exclude:` alias removes only Шахта (50 + 6 + 30 = 86.0)
+        assert!((by_id["single_not_check"].value.unwrap() - 86.0).abs() < 1e-3);
+        // Empty `not: {}` must NOT exclude anything (all 4 rooms remain)
+        assert!((by_id["empty_not_guard"].value.unwrap() - 4.0).abs() < 1e-3);
     }
 }

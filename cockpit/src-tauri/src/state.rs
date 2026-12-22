@@ -160,6 +160,8 @@ pub struct ProjectTabRuntime {
     pub clash_report: Option<Value>,
     pub map_check_report: Option<Value>,
     pub dashboard_yaml: Value,
+    /// Hash of on-disk `.bimmux/dashboard.yaml` + `.bimmux/project.yaml` to avoid redundant config reloads.
+    pub config_sig: String,
     pub controls_schema: Option<Value>,
     pub history: VecDeque<MetricHistorySample>,
     pub untrusted_scripts: Vec<UntrustedScriptInfo>,
@@ -282,6 +284,8 @@ pub struct AppState {
     pub plan_tickets: Mutex<HashMap<String, PlanTicket>>,
     pub activity: Mutex<VecDeque<ActivityEntry>>,
     pub watchers: Mutex<HashMap<String, notify::RecommendedWatcher>>,
+    /// Always-on lightweight `.bimmux/dashboard.yaml` & `project.yaml` watchers keyed by `project_id`.
+    pub config_watchers: Mutex<HashMap<String, notify::RecommendedWatcher>>,
     pub lan_handle: Mutex<LanHandle>,
     pub ws_tx: broadcast::Sender<WsEvent>,
     pub local_port: RwLock<u16>,
@@ -304,6 +308,7 @@ impl AppState {
             plan_tickets: Mutex::new(HashMap::new()),
             activity: Mutex::new(VecDeque::with_capacity(120)),
             watchers: Mutex::new(HashMap::new()),
+            config_watchers: Mutex::new(HashMap::new()),
             lan_handle: Mutex::new(LanHandle {
                 info: LanShareInfo {
                     active: false,
