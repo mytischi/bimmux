@@ -617,6 +617,113 @@ fn sanitize_key_token(raw: &str) -> String {
     }
 }
 
+/// Returns true when a BIMCraft door/window family has no 3D forms, nested instances,
+/// adaptive geometry, or 2D plan symbols, meaning it represents a plain wall opening (ARC-135).
+fn is_plain_opening_family(fam_val: &Value) -> bool {
+    let has_forms = fam_val
+        .get("forms")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let has_nested = fam_val
+        .get("nested_instances")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+        || fam_val
+            .get("nested")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+    let has_adaptive = fam_val.get("adaptive").is_some_and(|v| !v.is_null());
+    let has_symbols = fam_val
+        .get("symbols")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    !has_forms && !has_nested && !has_adaptive && !has_symbols
+}
+
+/// Resolve positive `(Width, Height)` in mm for a door/window insert from family parameter
+/// defaults -> family type values -> element instance overrides (matching BIMCraft `opening_dims`).
+fn resolve_opening_width_height(
+    fam_val: &Value,
+    fam_name: &str,
+    raw_type: &str,
+    type_name: &str,
+    el: &Value,
+    guid_to_name: &HashMap<String, String>,
+) -> Option<(f64, f64)> {
+    let mut vars: HashMap<String, f64> = HashMap::new();
+    if let Some(p_arr) = fam_val.get("parameters").and_then(Value::as_array) {
+        for p in p_arr {
+            if let (Some(name), Some(val)) = (
+                p.get("name").and_then(Value::as_str),
+                p.get("value").and_then(Value::as_f64),
+            ) {
+                if val.is_finite() {
+                    vars.insert(name.to_string(), val);
+                }
+            }
+        }
+    } else if let Some(p_obj) = fam_val.get("parameters").and_then(Value::as_object) {
+        for (name, p) in p_obj {
+            if let Some(val) = p
+                .get("value")
+                .or_else(|| p.get("default"))
+                .and_then(Value::as_f64)
+            {
+                if val.is_finite() {
+                    vars.insert(name.clone(), val);
+                }
+            }
+        }
+    }
+
+    if let Some(types_map) = fam_val.get("types").and_then(Value::as_object) {
+        let type_vals = types_map
+            .get(type_name)
+            .or_else(|| types_map.get(raw_type))
+            .or_else(|| {
+                types_map
+                    .iter()
+                    .find(|(k, _)| strip_family_prefix(fam_name, k) == type_name)
+                    .map(|(_, v)| v)
+            });
+        if let Some(tv_obj) = type_vals.and_then(Value::as_object) {
+            for (k, v) in tv_obj {
+                if let Some(n) = v.as_f64() {
+                    if n.is_finite() {
+                        vars.insert(k.clone(), n);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(p_obj) = el.get("params").and_then(Value::as_object) {
+        for (k, v) in p_obj {
+            if let Some(n) = v.as_f64() {
+                if n.is_finite() {
+                    let pname = guid_to_name.get(k).map(String::as_str).unwrap_or(k.as_str());
+                    vars.insert(pname.to_string(), n);
+                }
+            }
+        }
+    }
+
+    let lookup = |target: &str| -> Option<f64> {
+        vars.get(target).copied().or_else(|| {
+            vars.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(target))
+                .map(|(_, &v)| v)
+        })
+    };
+    let width = lookup("Width")?;
+    let height = lookup("Height")?;
+    if width.is_finite() && height.is_finite() && width > 1.0 && height > 1.0 {
+        Some((width, height))
+    } else {
+        None
+    }
+}
+
 fn map_bimcraft_category_to_revit(cat: &str) -> (&'static str, &'static str) {
     match cat.trim().to_ascii_lowercase().as_str() {
         "door" => ("OST_Doors", "wall_opening"),
@@ -2926,12 +3033,78 @@ pub fn convert_bimc_project(
                     let fam_name = guid_to_name
                         .get(fam_guid)
                         .cloned()
-                        .unwrap_or_else(|| if cat == "door" { "Single Door".to_string() } else { "Fixed Window".to_string() });
+                        .or_else(|| {
+                            families_in
+                                .and_then(|f| f.contains_key(fam_guid).then(|| fam_guid.to_string()))
+                        })
+                        .unwrap_or_else(|| {
+                            if cat == "door" {
+                                "Single Door".to_string()
+                            } else {
+                                "Fixed Window".to_string()
+                            }
+                        });
                     let raw_type = guid_to_name
                         .get(type_guid)
                         .cloned()
+                        .or_else(|| (!type_guid.is_empty()).then(|| type_guid.to_string()))
                         .unwrap_or_else(|| "Default".to_string());
                     let type_name = strip_family_prefix(&fam_name, &raw_type).to_string();
+
+                    // ARC-135: a door/window family without forms in a plain straight wall is a plain opening.
+                    let is_plain_straight_wall = cell.is_none()
+                        && !curtain_plans.contains_key(host_guid)
+                        && Arc2d::from_start_end_turn(wall.start, wall.end, wall.arc_deg).is_none();
+                    if is_plain_straight_wall {
+                        if let Some(fam_val) = families_in.and_then(|f| f.get(&fam_name)) {
+                            if is_plain_opening_family(fam_val) {
+                                if let Some((width, height)) = resolve_opening_width_height(
+                                    fam_val,
+                                    &fam_name,
+                                    &raw_type,
+                                    &type_name,
+                                    el,
+                                    &guid_to_name,
+                                ) {
+                                    let hw = width * 0.5;
+                                    let p0 = [px - ux * hw, py - uy * hw, pz];
+                                    let p1 = [px + ux * hw, py + uy * hw, pz];
+                                    let p2 = [px + ux * hw, py + uy * hw, pz + height];
+                                    let p3 = [px - ux * hw, py - uy * hw, pz + height];
+                                    let boundary = json!([
+                                        { "type": "line", "start": p0, "end": p1 },
+                                        { "type": "line", "start": p1, "end": p2 },
+                                        { "type": "line", "start": p2, "end": p3 },
+                                        { "type": "line", "start": p3, "end": p0 },
+                                    ]);
+                                    let sk = rt_sync_key
+                                        .unwrap_or_else(|| format!("bimcraft/opening/{}", slug));
+                                    let mut obj = Map::new();
+                                    obj.insert("sync_key".to_string(), json!(sk));
+                                    obj.insert("kind".to_string(), json!("opening"));
+                                    obj.insert(
+                                        "name".to_string(),
+                                        json!(format!("{} {}", fam_name, type_name)),
+                                    );
+                                    obj.insert("host_sync_key".to_string(), json!(wall.sync_key));
+                                    obj.insert("boundary".to_string(), boundary);
+                                    attach_bimcraft_params(&mut obj, el, &guid_to_name);
+                                    attach_revit_adoption_hint(&mut obj, rt_unique_id.as_deref());
+                                    obj.insert(
+                                        "extensions".to_string(),
+                                        json!({
+                                            "bimcraft_id": id_str,
+                                            "bimcraft_guid": guid,
+                                            "bimcraft_category": cat
+                                        }),
+                                    );
+                                    elements_out.push(Value::Object(obj));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
                     let (fam_name, type_name) = match (cell, curtain_plans.get(host_guid)) {
                         (Some(c), Some(plan)) => {
                             let fam_val = families_in.and_then(|f| f.get(&fam_name));
@@ -8075,5 +8248,162 @@ mod tests {
             .find(|d| d["code"] == "BIMCRAFT_WALL_LOCATION_LINE")
             .expect("expected BIMCRAFT_WALL_LOCATION_LINE warning for unresolvable walls");
         assert_eq!(w_diag["metrics"]["bimcraft_ids"], json!(["2", "3", "4"]));
+    }
+
+    #[test]
+    fn arc135_empty_form_window_and_door_families_emit_opening_without_family_definition() {
+        let project = json!({
+            "uid": 13501,
+            "library": {
+                "1": { "kind": "type:wall", "name": "Wall200", "guid": "wt-200" },
+                "2": { "kind": "family", "name": "PlainHoleWin", "guid": "f-hole-w" },
+                "3": { "kind": "family-type", "name": "PlainHoleWin: 1400x2400", "guid": "ft-hole-w" },
+                "4": { "kind": "family", "name": "PlainHoleDoor", "guid": "f-hole-d" },
+                "5": { "kind": "family-type", "name": "PlainHoleDoor: 1000x2100", "guid": "ft-hole-d" },
+                "6": { "kind": "family", "name": "SolidWindow", "guid": "f-solid-w" },
+                "7": { "kind": "family-type", "name": "SolidWindow: 1200x1500", "guid": "ft-solid-w" }
+            },
+            "types": {
+                "wall": {
+                    "Wall200": { "thickness": 200.0 }
+                }
+            },
+            "families": {
+                "PlainHoleWin": {
+                    "category": "window",
+                    "parameters": [
+                        { "name": "Width", "kind": "length", "value": null },
+                        { "name": "Height", "kind": "length", "value": null }
+                    ],
+                    "types": {
+                        "1400x2400": { "Width": 1400.0, "Height": 2400.0 }
+                    },
+                    "forms": []
+                },
+                "PlainHoleDoor": {
+                    "category": "door",
+                    "parameters": [
+                        { "name": "Width", "kind": "length", "value": 1000.0 },
+                        { "name": "Height", "kind": "length", "value": 2100.0 }
+                    ],
+                    "types": {
+                        "1000x2100": {}
+                    },
+                    "forms": []
+                },
+                "SolidWindow": {
+                    "category": "window",
+                    "parameters": [
+                        { "name": "Width", "kind": "length", "value": 1200.0 },
+                        { "name": "Height", "kind": "length", "value": 1500.0 }
+                    ],
+                    "types": { "1200x1500": { "Width": 1200.0, "Height": 1500.0 } },
+                    "forms": [{
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                        "sketch": [
+                            { "start": [-600.0, -30.0], "end": [600.0, -30.0] },
+                            { "start": [600.0, -30.0], "end": [600.0, 30.0] },
+                            { "start": [600.0, 30.0], "end": [-600.0, 30.0] },
+                            { "start": [-600.0, 30.0], "end": [-600.0, -30.0] }
+                        ],
+                        "from": 0.0,
+                        "to": 1500.0
+                    }]
+                }
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 500.0 },
+                // Wall drawn along exterior-finish at Y=0 -> middle plane at Y=-100
+                "10": {
+                    "guid": "w-ext",
+                    "category": "wall",
+                    "type": "wt-200",
+                    "level": "lvl-1",
+                    "start": [0.0, 0.0],
+                    "end": [6000.0, 0.0],
+                    "height": 3500.0,
+                    "base_offset": 100.0,
+                    "location": "exterior-finish",
+                    "params": { "bimmux_sync_key": "wall/front" }
+                },
+                // Wall drawn along interior-finish at Y=4000 -> middle plane at Y=4100
+                "11": {
+                    "guid": "w-int",
+                    "category": "wall",
+                    "type": "wt-200",
+                    "level": "lvl-1",
+                    "start": [0.0, 4000.0],
+                    "end": [6000.0, 4000.0],
+                    "height": 3500.0,
+                    "location": "interior-finish",
+                    "params": { "bimmux_sync_key": "wall/back" }
+                },
+                // Empty-form window -> opening with explicit sync_key in exterior-finish wall
+                "20": {
+                    "guid": "op-win",
+                    "category": "window",
+                    "family": "f-hole-w",
+                    "type": "ft-hole-w",
+                    "host": "w-ext",
+                    "offset": 2000.0,
+                    "sill": 300.0,
+                    "params": { "bimmux_sync_key": "opening/front_01" }
+                },
+                // Empty-form door -> opening in interior-finish wall
+                "21": {
+                    "guid": "op-door",
+                    "category": "door",
+                    "family": "f-hole-d",
+                    "type": "ft-hole-d",
+                    "host": "w-int",
+                    "offset": 3000.0,
+                    "sill": 0.0
+                },
+                // Normal window with forms -> stays family_instance and emits family_definition
+                "22": {
+                    "guid": "win-solid",
+                    "category": "window",
+                    "family": "f-solid-w",
+                    "type": "ft-solid-w",
+                    "host": "w-ext",
+                    "offset": 4500.0,
+                    "sill": 900.0
+                }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+
+        // Empty opening families must NOT be emitted in family_definitions[]
+        let fdefs = ir["family_definitions"].as_array().unwrap();
+        assert_eq!(fdefs.len(), 1, "only SolidWindow should be emitted: {:?}", fdefs);
+        assert_eq!(fdefs[0]["name"], "SolidWindow");
+
+        let els = ir["elements"].as_array().unwrap();
+        let op1 = els.iter().find(|e| e["sync_key"] == "opening/front_01").expect("explicit sync_key preserved");
+        assert_eq!(op1["kind"], "opening");
+        assert_eq!(op1["host_sync_key"], "wall/front");
+        let bnd1 = op1["boundary"].as_array().unwrap();
+        assert_eq!(bnd1.len(), 4);
+        // Wall middle is at Y = -100, offset = 2000, width = 1400 -> X in [1300, 2700]
+        // Z = lvl_elev(500) + base_offset(100) + sill(300) = 900 .. 900 + 2400 = 3300
+        assert_eq!(bnd1[0], json!({ "type": "line", "start": [1300.0, -100.0, 900.0], "end": [2700.0, -100.0, 900.0] }));
+        assert_eq!(bnd1[1], json!({ "type": "line", "start": [2700.0, -100.0, 900.0], "end": [2700.0, -100.0, 3300.0] }));
+        assert_eq!(bnd1[2], json!({ "type": "line", "start": [2700.0, -100.0, 3300.0], "end": [1300.0, -100.0, 3300.0] }));
+        assert_eq!(bnd1[3], json!({ "type": "line", "start": [1300.0, -100.0, 3300.0], "end": [1300.0, -100.0, 900.0] }));
+
+        // Door opening in interior-finish wall: middle Y = 4100, X in [2500, 3500], Z in [500, 2600]
+        let op2 = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "21").unwrap();
+        assert_eq!(op2["kind"], "opening");
+        assert_eq!(op2["host_sync_key"], "wall/back");
+        let bnd2 = op2["boundary"].as_array().unwrap();
+        assert_eq!(bnd2.len(), 4);
+        assert_eq!(bnd2[0]["start"], json!([2500.0, 4100.0, 500.0]));
+        assert_eq!(bnd2[1]["end"], json!([3500.0, 4100.0, 2600.0]));
+
+        // Solid window stays family_instance
+        let solid = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "22").unwrap();
+        assert_eq!(solid["kind"], "family_instance");
     }
 }
