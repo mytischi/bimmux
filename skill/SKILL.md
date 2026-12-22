@@ -53,7 +53,11 @@ bimmux --target 2026 --doc MyModel pull --categories MEP --out mep.ir.json
 Always use real level and type names from `catalog.json` (or pass `--fallback-types` during concept massing).
 
 ### Step B — Produce Scene/BIM IR v0.1–v0.3 from Any 3D/BIM Source
+**Read before modeling a building or changing an existing Revit file:** [`docs/building-modeling-workflow.md`](../docs/building-modeling-workflow.md) (sources and datum, questions to ask once, checks after every conversion, partial transfer, existing Revit files).
+
 Follow the CAD Modeling Guideline in [`docs/agent-cad-guideline.md`](../docs/agent-cad-guideline.md) (closed loops/solids, shared datum levels, flush joints, real catalog thicknesses, zero micro-segments or overlaps).
+
+If the links do not open, both files are in `%LOCALAPPDATA%\bimmux\app\docs\`.
 
 | Source | Command | Notes |
 | --- | --- | --- |
@@ -116,7 +120,7 @@ Large models are applied in parts:
 
 Levels and grids: an untracked level or grid with the same name is adopted. One already tracked under another `sync_key` is reported as `LEVEL_NAME_CONFLICT` / `GRID_NAME_CONFLICT`.
 
-`--prune` never deletes loaded families.
+`--prune` never deletes loaded families. It does delete every tracked element of the same `source.id` that is missing from the file: **never use it with a partial IR** (one floor, a few changed elements).
 
 **Storefronts with doors.** Model a storefront as a curtain wall and put each door in a cell of its grid, not as one big family:
 - Python: `scene.add_storefront(sync_key, start, end, level, columns, rows, doors=[{"column": 1, "row": 0, "hinge": "start", "swing": "left"}])`. `columns` and `rows` are cell sizes between mullion axes.
