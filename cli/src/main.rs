@@ -77,6 +77,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             detailed_exitcode,
             maps,
             no_auto_map,
+            only,
         } => cmd_sync::run_plan(
             cli,
             input.as_deref(),
@@ -85,6 +86,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             *detailed_exitcode,
             maps,
             *no_auto_map,
+            only,
             json_mode,
         ),
         Commands::Apply {
@@ -98,6 +100,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             no_auto_map,
             timeout_ms,
             batch_seconds,
+            only,
         } => cmd_sync::run_apply(
             cli,
             input.as_deref(),
@@ -110,6 +113,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             *no_auto_map,
             *timeout_ms,
             *batch_seconds,
+            only,
             json_mode,
         ),
         Commands::Verify(v) => cmd_verify::run_verify(cli, v, json_mode),

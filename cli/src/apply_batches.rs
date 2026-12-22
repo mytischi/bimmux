@@ -251,4 +251,27 @@ mod tests {
         assert_eq!(ctx["timeout_status"]["still_running_in_revit"], true);
         assert!(err.hint.as_deref().unwrap().starts_with("2 of 5 elements are already in the model."));
     }
+
+    #[test]
+    fn arc143_only_patterns_are_preserved_across_batched_parts_and_resume() {
+        let mut params = json!({
+            "expected_doc": "",
+            "prune": true,
+            "only_patterns": ["door/*", "wall/W1"]
+        });
+        let mut parts = vec![
+            part(5, true, 3, json!([])),
+            part(2, false, 2, json!([])),
+        ];
+        let mut seen = Vec::new();
+        run_batches(&mut params, &mut |_, _| {}, |p| {
+            seen.push(p.clone());
+            Ok(parts.pop().unwrap())
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0]["only_patterns"], json!(["door/*", "wall/W1"]));
+        assert_eq!(seen[1]["only_patterns"], json!(["door/*", "wall/W1"]));
+        assert_eq!(seen[1]["resume"]["next_index"], 2);
+    }
 }

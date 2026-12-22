@@ -104,6 +104,10 @@ pub enum Commands {
         /// Disable auto-discovery of %BIMMUX_FAMILY_MAP% and .bimmux/family-map.yaml
         #[arg(long)]
         no_auto_map: bool,
+
+        /// Filter to elements matching one or more sync_key glob masks (repeatable); automatically includes required dependencies
+        #[arg(long = "only")]
+        only: Vec<String>,
     },
 
     /// Idempotently apply Scene/BIM IR to the active Revit document
@@ -147,6 +151,10 @@ pub enum Commands {
         /// from the last committed part. 0 applies everything in one transaction
         #[arg(long, default_value_t = crate::apply_batches::DEFAULT_BATCH_SECONDS)]
         batch_seconds: u64,
+
+        /// Filter to elements matching one or more sync_key glob masks (repeatable); automatically includes required dependencies
+        #[arg(long = "only")]
+        only: Vec<String>,
     },
 
     /// Verify live Revit geometry, volumes, materials, and presence against a Scene/BIM IR file (read-only)

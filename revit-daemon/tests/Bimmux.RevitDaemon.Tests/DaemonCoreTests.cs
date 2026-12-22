@@ -1415,6 +1415,24 @@ namespace Bimmux.RevitDaemon.Tests
         }
 
         [Fact]
+        public void Arc143_PruneWithOnlyPatterns_DeletesOnlyMatchingKeys()
+        {
+            var seen = new HashSet<string> { "door/D1", "wall/W1" };
+            var only = new List<string> { "door/*", "win/W?" };
+
+            // Orphaned door matching mask -> prunable
+            Assert.True(SyncEngine.IsPrunable("door/D2", "src", "src", seen, only));
+            Assert.True(SyncEngine.IsPrunable("win/W9", "src", "src", seen, only));
+            // Seen door -> not prunable
+            Assert.False(SyncEngine.IsPrunable("door/D1", "src", "src", seen, only));
+            // Orphaned wall NOT matching mask -> NEVER prunable
+            Assert.False(SyncEngine.IsPrunable("wall/W2", "src", "src", seen, only));
+            Assert.False(SyncEngine.IsPrunable("win/W10", "src", "src", seen, only));
+            // Different source -> never prunable
+            Assert.False(SyncEngine.IsPrunable("door/D3", "other", "src", seen, only));
+        }
+
+        [Fact]
         public void CurtainLines_AreInnerPositions_AndMustFillTheWall()
         {
             Assert.Equal(new List<double> { 800, 1800 }, BimBuilder.CurtainLinePositionsMm(new List<double> { 800, 1000, 1200 }, 3000, "columns", "w"));

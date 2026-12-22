@@ -9,6 +9,7 @@ use crate::errors::{
 use crate::{family_map, ir, paths, pipe, update};
 use bimmux_rpc::guards::load_guards_config;
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -322,6 +323,7 @@ pub fn run_plan(
     detailed_exitcode: bool,
     maps: &[PathBuf],
     no_auto_map: bool,
+    only: &[String],
     json_mode: bool,
 ) -> Result<u8, CliError> {
     let mut loaded = ir::load_ir(input)?;
@@ -336,6 +338,15 @@ pub fn run_plan(
         family_map::apply_family_map_to_ir(&mut loaded.doc, &resolved_map);
         ir::validate_and_enrich_ir(&mut loaded.doc)?;
     }
+
+    let only_outcome = if !only.is_empty() {
+        let outcome = filter_ir_by_only(&loaded.doc, only, prune)?;
+        loaded.doc = outcome.filtered_ir.clone();
+        Some(outcome)
+    } else {
+        None
+    };
+
     let target = pipe::resolve_target(cli.target.as_deref())?;
     let ir_ver_warn = update::check_ir_source_version(
         &loaded.doc,
@@ -349,7 +360,21 @@ pub fn run_plan(
         "expected_doc".into(),
         Value::String(cli.doc.as_deref().unwrap_or("").to_string()),
     );
+    if let Some(ref outcome) = only_outcome {
+        base_params.insert("only_patterns".into(), json!(outcome.patterns));
+        if !outcome.unmatched_patterns.is_empty() {
+            base_params.insert(
+                "unmatched_ir_only_patterns".into(),
+                json!(outcome.unmatched_patterns),
+            );
+        }
+    }
     let mut resp = call_plan(&target.meta.pipe_name, &loaded.doc, base_params, 35000)?;
+    if let Some(ref outcome) = only_outcome {
+        if let Some(res_obj) = resp.get_mut("result").and_then(Value::as_object_mut) {
+            res_obj.insert("only_filter".into(), outcome.summary_json.clone());
+        }
+    }
     if let Some(ref w) = ir_ver_warn {
         update::attach_ir_version_warning(&mut resp, w);
     }
@@ -391,6 +416,7 @@ pub fn run_apply(
     no_auto_map: bool,
     timeout_ms: u64,
     batch_seconds: u64,
+    only: &[String],
     json_mode: bool,
 ) -> Result<u8, CliError> {
     let effective_timeout_ms = timeout_ms.max(1000);
@@ -406,6 +432,15 @@ pub fn run_apply(
         family_map::apply_family_map_to_ir(&mut loaded.doc, &resolved_map);
         ir::validate_and_enrich_ir(&mut loaded.doc)?;
     }
+
+    let only_outcome = if !only.is_empty() {
+        let outcome = filter_ir_by_only(&loaded.doc, only, prune)?;
+        loaded.doc = outcome.filtered_ir.clone();
+        Some(outcome)
+    } else {
+        None
+    };
+
     let target = pipe::resolve_target(cli.target.as_deref())?;
     let ir_ver_warn = update::check_ir_source_version(
         &loaded.doc,
@@ -422,6 +457,15 @@ pub fn run_apply(
         "expected_doc".into(),
         Value::String(cli.doc.as_deref().unwrap_or("").to_string()),
     );
+    if let Some(ref outcome) = only_outcome {
+        base_params.insert("only_patterns".into(), json!(outcome.patterns));
+        if !outcome.unmatched_patterns.is_empty() {
+            base_params.insert(
+                "unmatched_ir_only_patterns".into(),
+                json!(outcome.unmatched_patterns),
+            );
+        }
+    }
     let mut resp = apply_batches::call_apply(
         &target.meta.pipe_name,
         &loaded.doc,
@@ -434,6 +478,11 @@ pub fn run_apply(
             }
         },
     )?;
+    if let Some(ref outcome) = only_outcome {
+        if let Some(res_obj) = resp.get_mut("result").and_then(Value::as_object_mut) {
+            res_obj.insert("only_filter".into(), outcome.summary_json.clone());
+        }
+    }
     if let Some(ref w) = ir_ver_warn {
         update::attach_ir_version_warning(&mut resp, w);
     }
@@ -564,6 +613,44 @@ pub(crate) fn print_plan_human(res: &Value, latency_ms: f64) {
             println!("  ! Missing levels: {:?}", ml);
         }
     }
+    if let Some(only_f) = res.get("only_filter") {
+        let matched = only_f["matched_elements"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let dep_elems = only_f["added_dependencies"]["elements"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        println!(
+            "  Filter (--only): {} matched element(s), {} added dependency element(s)",
+            matched,
+            dep_elems.len()
+        );
+        if !dep_elems.is_empty() {
+            println!("  Added dependencies:");
+            for d in dep_elems {
+                println!(
+                    "    - {} ({}, {})",
+                    d["sync_key"].as_str().unwrap_or(""),
+                    d["kind"].as_str().unwrap_or(""),
+                    d["reason"].as_str().unwrap_or("dependency")
+                );
+            }
+        }
+        for (label, key) in [
+            ("types", "system_types"),
+            ("families", "family_definitions"),
+            ("materials", "materials"),
+        ] {
+            if let Some(arr) = only_f["added_dependencies"][key].as_array() {
+                if !arr.is_empty() {
+                    let names: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+                    println!("    - {}: {}", label, names.join(", "));
+                }
+            }
+        }
+    }
     if let Some(mt) = res["missing_types"].as_array() {
         if !mt.is_empty() {
             println!(
@@ -621,6 +708,605 @@ pub(crate) fn print_apply_human(res: &Value, warnings: &Value, latency_ms: f64) 
             }
         }
     }
+}
+
+// ------------------------------------------------------------------
+// ARC-143: `--only <sync_key glob>` partial IR filter with dependency closure
+// ------------------------------------------------------------------
+
+pub(crate) struct OnlyFilterOutcome {
+    pub patterns: Vec<String>,
+    pub unmatched_patterns: Vec<String>,
+    pub filtered_ir: Value,
+    pub summary_json: Value,
+}
+
+/// Case-insensitive glob matching (`*` matches any sequence including `/`, `?` matches one char).
+pub(crate) fn sync_key_glob_matches(value: &str, pattern: &str) -> bool {
+    let p_trimmed = pattern.trim();
+    if p_trimmed.is_empty() {
+        return false;
+    }
+    let v: Vec<char> = value.to_lowercase().chars().collect();
+    let p: Vec<char> = p_trimmed.to_lowercase().chars().collect();
+    let (mut vi, mut pi) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None::<usize>, 0usize);
+    while vi < v.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == v[vi]) {
+            vi += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = vi;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            vi = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+pub(crate) fn filter_ir_by_only(
+    ir_doc: &Value,
+    raw_patterns: &[String],
+    allow_empty_for_prune: bool,
+) -> Result<OnlyFilterOutcome, CliError> {
+    let mut patterns: Vec<String> = Vec::new();
+    for raw in raw_patterns {
+        let p = raw.trim();
+        if p.is_empty() {
+            return Err(CliError::validation(
+                "INVALID_ONLY_PATTERN",
+                "--only pattern must not be empty.",
+                "Pass a sync_key or wildcard mask, e.g. --only \"wall/*\".",
+                None,
+            ));
+        }
+        patterns.push(p.to_string());
+    }
+
+    let elements = ir_doc
+        .get("elements")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    // Build lookup indices over all IR elements
+    let mut idx_by_sync_key: HashMap<String, usize> = HashMap::new();
+    let mut level_idx_by_name: HashMap<String, usize> = HashMap::new();
+    let mut inserts_by_host: HashMap<String, Vec<usize>> = HashMap::new();
+
+    for (i, el) in elements.iter().enumerate() {
+        if let Some(sk) = el.get("sync_key").and_then(Value::as_str) {
+            idx_by_sync_key.insert(sk.trim().to_lowercase(), i);
+        }
+        let kind = el
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if kind == "level" {
+            if let Some(name) = el.get("name").and_then(Value::as_str) {
+                level_idx_by_name
+                    .entry(name.trim().to_lowercase())
+                    .or_insert(i);
+            }
+            if let Some(sk) = el.get("sync_key").and_then(Value::as_str) {
+                level_idx_by_name
+                    .entry(sk.trim().to_lowercase())
+                    .or_insert(i);
+            }
+        }
+        if let Some(host_sk) = el
+            .get("host_sync_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            inserts_by_host
+                .entry(host_sk.to_lowercase())
+                .or_default()
+                .push(i);
+        }
+    }
+
+    // 1. Direct pattern matches
+    let mut direct_indices: HashSet<usize> = HashSet::new();
+    let mut pattern_hit_counts: Vec<usize> = vec![0; patterns.len()];
+    for (i, el) in elements.iter().enumerate() {
+        let sk = el.get("sync_key").and_then(Value::as_str).unwrap_or("");
+        for (pi, pat) in patterns.iter().enumerate() {
+            if sync_key_glob_matches(sk, pat) {
+                direct_indices.insert(i);
+                pattern_hit_counts[pi] += 1;
+            }
+        }
+    }
+
+    let unmatched_patterns: Vec<String> = patterns
+        .iter()
+        .enumerate()
+        .filter(|(pi, _)| pattern_hit_counts[*pi] == 0)
+        .map(|(_, p)| p.clone())
+        .collect();
+
+    if !allow_empty_for_prune && !unmatched_patterns.is_empty() {
+        return Err(CliError::validation(
+            "ONLY_NO_MATCHES",
+            format!(
+                "--only pattern(s) matched no elements in the IR: {}.",
+                unmatched_patterns.join(", ")
+            ),
+            "Check sync_key spelling or wildcard mask (e.g. --only \"wall/*\").",
+            Some(json!({ "unmatched_patterns": unmatched_patterns })),
+        ));
+    }
+
+    // 2. Transitive element dependency closure
+    let mut included: HashSet<usize> = direct_indices.clone();
+    let mut dep_reasons: HashMap<usize, &'static str> = HashMap::new();
+    let mut queue: VecDeque<usize> = direct_indices.iter().copied().collect();
+
+    // Inserts of directly chosen walls/hosts are pulled in immediately
+    for &idx in &direct_indices {
+        if let Some(sk) = elements[idx].get("sync_key").and_then(Value::as_str) {
+            if let Some(children) = inserts_by_host.get(&sk.trim().to_lowercase()) {
+                for &ch_idx in children {
+                    if included.insert(ch_idx) {
+                        dep_reasons.insert(ch_idx, "insert");
+                        queue.push_back(ch_idx);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fixed-point expansion: host_sync_key, parent_sync_key, depends_on, level, top_level, base_level
+    while let Some(idx) = queue.pop_front() {
+        let el = &elements[idx];
+
+        for (field, reason) in [
+            ("host_sync_key", "host"),
+            ("parent_sync_key", "host"),
+        ] {
+            if let Some(target_sk) = el
+                .get(field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(&dep_idx) = idx_by_sync_key.get(&target_sk.to_lowercase()) {
+                    if included.insert(dep_idx) {
+                        dep_reasons.insert(dep_idx, reason);
+                        queue.push_back(dep_idx);
+                    }
+                }
+            }
+        }
+
+        if let Some(deps) = el.get("depends_on").and_then(Value::as_array) {
+            for dep in deps {
+                if let Some(dep_sk) = dep
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(&dep_idx) = idx_by_sync_key.get(&dep_sk.to_lowercase()) {
+                        if included.insert(dep_idx) {
+                            dep_reasons.insert(dep_idx, "dependency");
+                            queue.push_back(dep_idx);
+                        }
+                    }
+                }
+            }
+        }
+
+        for lvl_field in ["level", "top_level", "base_level"] {
+            if let Some(lvl_name) = el
+                .get(lvl_field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(&lvl_idx) = level_idx_by_name.get(&lvl_name.to_lowercase()) {
+                    if included.insert(lvl_idx) {
+                        dep_reasons.insert(lvl_idx, "level");
+                        queue.push_back(lvl_idx);
+                    }
+                }
+            }
+        }
+    }
+
+    // Preserve original element order
+    let mut kept_indices: Vec<usize> = included.iter().copied().collect();
+    kept_indices.sort_unstable();
+
+    let kept_elements: Vec<Value> = kept_indices
+        .iter()
+        .map(|&i| elements[i].clone())
+        .collect();
+    let kept_sync_keys_lower: HashSet<String> = kept_elements
+        .iter()
+        .filter_map(|e| e.get("sync_key").and_then(Value::as_str))
+        .map(|s| s.trim().to_lowercase())
+        .collect();
+
+    // 3. Filter system_types[] (including curtain wall mullions & panels)
+    let mut needed_system_types: HashSet<(String, String)> = HashSet::new();
+    let mut needed_curtain_panels: HashSet<String> = HashSet::new();
+    let mut needed_mullions: HashSet<String> = HashSet::new();
+    let mut needed_family_refs: HashSet<String> = HashSet::new();
+    let mut needed_family_names: HashSet<String> = HashSet::new();
+    let mut needed_materials: HashSet<String> = HashSet::new();
+
+    for el in &kept_elements {
+        let kind = el
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if let Some(tn) = el
+            .get("type_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            needed_system_types.insert((kind.clone(), tn.to_lowercase()));
+        }
+        if let Some(curt) = el.get("curtain").and_then(Value::as_object) {
+            if let Some(panels) = curt.get("panels").and_then(Value::as_array) {
+                for p in panels {
+                    if let Some(pt) = p
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        needed_curtain_panels.insert(pt.to_lowercase());
+                    }
+                }
+            }
+        }
+        if let Some(fref) = el
+            .get("family_ref")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            needed_family_refs.insert(fref.to_lowercase());
+        }
+        if let Some(fname) = el
+            .get("family_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            needed_family_names.insert(fname.to_lowercase());
+        }
+        if let Some(mat) = el
+            .get("material")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            needed_materials.insert(mat.to_lowercase());
+        }
+        if let Some(params) = el.get("parameters").and_then(Value::as_object) {
+            for v in params.values() {
+                if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    needed_materials.insert(s.to_lowercase());
+                }
+            }
+        }
+    }
+
+    // First pass over system_types to discover curtain wall panel & mullion references
+    let all_system_types = ir_doc
+        .get("system_types")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    for st in all_system_types {
+        let st_kind = st
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let st_name = st
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if needed_system_types.contains(&(st_kind, st_name)) {
+            if let Some(curt) = st.get("curtain").and_then(Value::as_object) {
+                if let Some(panel) = curt
+                    .get("panel")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    needed_curtain_panels.insert(panel.to_lowercase());
+                }
+                if let Some(mulls) = curt.get("mullions").and_then(Value::as_object) {
+                    for v in mulls.values() {
+                        if let Some(m) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            needed_mullions.insert(m.to_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut kept_system_types: Vec<Value> = Vec::new();
+    let mut kept_system_type_names: BTreeSet<String> = BTreeSet::new();
+    for st in all_system_types {
+        let st_kind = st
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let st_name_raw = st
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let st_name = st_name_raw.to_lowercase();
+        let keep = needed_system_types.contains(&(st_kind.clone(), st_name.clone()))
+            || (st_kind == "curtain_panel" && needed_curtain_panels.contains(&st_name))
+            || (st_kind == "mullion" && needed_mullions.contains(&st_name));
+        if keep {
+            if !st_name_raw.is_empty() {
+                kept_system_type_names.insert(st_name_raw.to_string());
+            }
+            if let Some(m) = st
+                .get("material")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                needed_materials.insert(m.to_lowercase());
+            }
+            if let Some(layers) = st.get("layers").and_then(Value::as_array) {
+                for l in layers {
+                    if let Some(m) = l
+                        .get("material")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        needed_materials.insert(m.to_lowercase());
+                    }
+                }
+            }
+            kept_system_types.push(st.clone());
+        }
+    }
+
+    // 4. Filter family_definitions[] transitively (including nested_instances[])
+    let all_fdefs = ir_doc
+        .get("family_definitions")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut fdef_idx_by_key: HashMap<String, usize> = HashMap::new();
+    let mut fdef_idx_by_name: HashMap<String, usize> = HashMap::new();
+    for (i, fd) in all_fdefs.iter().enumerate() {
+        if let Some(k) = fd
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            fdef_idx_by_key.insert(k.to_lowercase(), i);
+        }
+        if let Some(n) = fd
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            fdef_idx_by_name.entry(n.to_lowercase()).or_insert(i);
+        }
+    }
+
+    let mut included_fdefs: HashSet<usize> = HashSet::new();
+    let mut fdef_queue: VecDeque<usize> = VecDeque::new();
+    for fref in &needed_family_refs {
+        if let Some(&fi) = fdef_idx_by_key.get(fref) {
+            if included_fdefs.insert(fi) {
+                fdef_queue.push_back(fi);
+            }
+        }
+    }
+    for fname in &needed_family_names {
+        if let Some(&fi) = fdef_idx_by_name
+            .get(fname)
+            .or_else(|| fdef_idx_by_key.get(fname))
+        {
+            if included_fdefs.insert(fi) {
+                fdef_queue.push_back(fi);
+            }
+        }
+    }
+
+    while let Some(fi) = fdef_queue.pop_front() {
+        let fd = &all_fdefs[fi];
+        // Collect nested_instances[].family_ref
+        if let Some(nested) = fd.get("nested_instances").and_then(Value::as_array) {
+            for child in nested {
+                if let Some(cref) = child
+                    .get("family_ref")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(&ci) = fdef_idx_by_key.get(&cref.to_lowercase()) {
+                        if included_fdefs.insert(ci) {
+                            fdef_queue.push_back(ci);
+                        }
+                    }
+                }
+            }
+        }
+        // Collect materials referenced by this family definition
+        if let Some(m) = fd
+            .get("material")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            needed_materials.insert(m.to_lowercase());
+        }
+        if let Some(forms) = fd
+            .get("parametric")
+            .and_then(|p| p.get("forms"))
+            .and_then(Value::as_array)
+        {
+            for form in forms {
+                if let Some(m) = form
+                    .get("material")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    needed_materials.insert(m.to_lowercase());
+                }
+            }
+        }
+        if let Some(params) = fd.get("parameters").and_then(Value::as_array) {
+            for p in params {
+                if let Some(s) = p
+                    .get("default")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    needed_materials.insert(s.to_lowercase());
+                }
+            }
+        }
+        if let Some(m) = fd
+            .get("baked")
+            .and_then(|b| b.get("material"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            needed_materials.insert(m.to_lowercase());
+        }
+    }
+
+    let mut kept_fdef_indices: Vec<usize> = included_fdefs.into_iter().collect();
+    kept_fdef_indices.sort_unstable();
+    let kept_fdefs: Vec<Value> = kept_fdef_indices
+        .iter()
+        .map(|&i| all_fdefs[i].clone())
+        .collect();
+    let kept_fdef_keys: Vec<String> = kept_fdefs
+        .iter()
+        .filter_map(|fd| {
+            fd.get("key")
+                .or_else(|| fd.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+
+    // 5. Filter materials[]
+    let mut kept_materials: Vec<Value> = Vec::new();
+    let mut kept_material_names: BTreeSet<String> = BTreeSet::new();
+    if let Some(mats) = ir_doc.get("materials").and_then(Value::as_array) {
+        for mat in mats {
+            let name_raw = mat
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if !name_raw.is_empty() && needed_materials.contains(&name_raw.to_lowercase()) {
+                kept_material_names.insert(name_raw.to_string());
+                kept_materials.push(mat.clone());
+            }
+        }
+    }
+
+    // 6. Assemble filtered IR preserving all top-level metadata
+    let mut filtered = ir_doc.clone();
+    if let Some(obj) = filtered.as_object_mut() {
+        obj.insert("elements".into(), Value::Array(kept_elements));
+        if obj.contains_key("system_types") {
+            obj.insert("system_types".into(), Value::Array(kept_system_types));
+        }
+        if obj.contains_key("family_definitions") {
+            obj.insert("family_definitions".into(), Value::Array(kept_fdefs));
+        }
+        if obj.contains_key("materials") {
+            obj.insert("materials".into(), Value::Array(kept_materials));
+        }
+        if let Some(annots) = obj.get("annotations").and_then(Value::as_array).cloned() {
+            let kept_annots: Vec<Value> = annots
+                .into_iter()
+                .filter(|a| {
+                    a.get("sync_key")
+                        .and_then(Value::as_str)
+                        .map(|s| kept_sync_keys_lower.contains(&s.trim().to_lowercase()))
+                        .unwrap_or(false)
+                })
+                .collect();
+            obj.insert("annotations".into(), Value::Array(kept_annots));
+        }
+    }
+
+    // 7. Build summary JSON listing matched elements and added dependencies separately
+    let mut matched_elements: Vec<String> = Vec::new();
+    let mut added_dep_elements: Vec<Value> = Vec::new();
+    for &idx in &kept_indices {
+        let el = &elements[idx];
+        let sk = el.get("sync_key").and_then(Value::as_str).unwrap_or("");
+        let kind = el.get("kind").and_then(Value::as_str).unwrap_or("");
+        if direct_indices.contains(&idx) {
+            matched_elements.push(sk.to_string());
+        } else {
+            added_dep_elements.push(json!({
+                "sync_key": sk,
+                "kind": kind,
+                "reason": dep_reasons.get(&idx).copied().unwrap_or("dependency")
+            }));
+        }
+    }
+
+    let summary_json = json!({
+        "patterns": patterns,
+        "matched_elements": matched_elements,
+        "added_dependencies": {
+            "elements": added_dep_elements,
+            "system_types": kept_system_type_names.into_iter().collect::<Vec<_>>(),
+            "family_definitions": kept_fdef_keys,
+            "materials": kept_material_names.into_iter().collect::<Vec<_>>()
+        }
+    });
+
+    Ok(OnlyFilterOutcome {
+        patterns,
+        unmatched_patterns,
+        filtered_ir: filtered,
+        summary_json,
+    })
 }
 
 fn oob_threshold_bytes() -> usize {
@@ -746,5 +1432,162 @@ mod tests {
             _ => panic!("expected Apply"),
         }
         assert_eq!(apply_pipe_timeout_ms(50), 6_000);
+    }
+
+    #[test]
+    fn arc143_only_filter_pulls_host_inserts_levels_types_nested_families_and_materials() {
+        let ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "materials": [
+                { "name": "Concrete", "rgb": [180, 180, 180] },
+                { "name": "Wood", "rgb": [150, 100, 60] },
+                { "name": "Brass", "rgb": [200, 170, 50] },
+                { "name": "Glass", "rgb": [160, 210, 230] },
+                { "name": "UnusedMat", "rgb": [10, 10, 10] }
+            ],
+            "system_types": [
+                { "kind": "wall", "name": "Wall200", "layers": [{ "thickness_mm": 200.0, "material": "Concrete" }] },
+                { "kind": "wall", "name": "UnusedWall", "layers": [{ "thickness_mm": 100.0, "material": "UnusedMat" }] },
+                { "kind": "mullion", "name": "M50", "width_mm": 50.0, "depth_mm": 100.0, "material": "Brass" },
+                { "kind": "curtain_panel", "name": "P24", "thickness_mm": 24.0, "material": "Glass" },
+                { "kind": "wall", "name": "Storefront", "curtain": { "panel": "P24", "mullions": { "left": "M50" } } }
+            ],
+            "family_definitions": [
+                {
+                    "key": "fam/handle",
+                    "name": "Handle",
+                    "parametric": { "forms": [{ "kind": "box_extrusion", "material": "Brass" }] }
+                },
+                {
+                    "key": "fam/door",
+                    "name": "DoorFam",
+                    "parametric": { "forms": [{ "kind": "box_extrusion", "material": "Wood" }] },
+                    "nested_instances": [{ "family_ref": "fam/handle" }]
+                },
+                {
+                    "key": "fam/unused",
+                    "name": "UnusedFam",
+                    "parametric": { "forms": [{ "kind": "box_extrusion", "material": "UnusedMat" }] }
+                }
+            ],
+            "elements": [
+                { "sync_key": "level/L1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                { "sync_key": "level/L2", "kind": "level", "name": "L2", "elevation": 3000.0 },
+                { "sync_key": "level/L3", "kind": "level", "name": "L3", "elevation": 6000.0 },
+                { "sync_key": "wall/W1", "kind": "wall", "level": "L1", "top_level": "L2", "type_name": "Wall200" },
+                { "sync_key": "door/D1", "kind": "family_instance", "host_sync_key": "wall/W1", "level": "L1", "family_ref": "fam/door" },
+                { "sync_key": "win/Win1", "kind": "family_instance", "host_sync_key": "wall/W1", "level": "L1", "family_ref": "fam/unused" },
+                { "sync_key": "wall/W2", "kind": "wall", "level": "L1", "type_name": "Storefront" },
+                { "sync_key": "door/D2", "kind": "family_instance", "host_sync_key": "wall/W2", "level": "L1", "family_ref": "fam/door" },
+                { "sync_key": "wall/W3", "kind": "wall", "level": "L3", "type_name": "UnusedWall" }
+            ]
+        });
+
+        // Case 1: Select only door/D1 -> pulls host wall/W1, levels L1+L2, Wall200, fam/door + nested fam/handle, Concrete+Wood+Brass.
+        // Does NOT pull sibling win/Win1 on host wall/W1, nor wall/W2, wall/W3, L3, UnusedMat, fam/unused!
+        let out_door = filter_ir_by_only(&ir, &["door/D1".to_string()], false).unwrap();
+        let elems: Vec<&str> = out_door.filtered_ir["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["sync_key"].as_str().unwrap())
+            .collect();
+        assert_eq!(elems, vec!["level/L1", "level/L2", "wall/W1", "door/D1"]);
+        let fdefs: Vec<&str> = out_door.filtered_ir["family_definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(fdefs, vec!["fam/handle", "fam/door"]);
+        let stypes: Vec<&str> = out_door.filtered_ir["system_types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(stypes, vec!["Wall200"]);
+        let mats: Vec<&str> = out_door.filtered_ir["materials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(mats, vec!["Concrete", "Wood", "Brass"]);
+        assert_eq!(out_door.summary_json["matched_elements"], json!(["door/D1"]));
+        let added_deps = out_door.summary_json["added_dependencies"]["elements"]
+            .as_array()
+            .unwrap();
+        assert_eq!(added_deps.len(), 3);
+        assert!(added_deps.iter().any(|d| d["sync_key"] == "wall/W1" && d["reason"] == "host"));
+
+        // Case 2: Select chosen wall/W2 -> pulls its insert door/D2, curtain mullion/panel types, nested family, Glass+Brass+Wood
+        let out_wall = filter_ir_by_only(&ir, &["wall/W2".to_string()], false).unwrap();
+        let elems2: Vec<&str> = out_wall.filtered_ir["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["sync_key"].as_str().unwrap())
+            .collect();
+        assert_eq!(elems2, vec!["level/L1", "wall/W2", "door/D2"]);
+        let stypes2: Vec<&str> = out_wall.filtered_ir["system_types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(stypes2, vec!["M50", "P24", "Storefront"]);
+
+        // Case 3: Unmatched mask is an error when !allow_empty_for_prune
+        let err = filter_ir_by_only(&ir, &["nonexistent/*".to_string()], false)
+            .err()
+            .expect("unmatched mask must error");
+        assert_eq!(err.code, "ONLY_NO_MATCHES");
+
+        // Case 4: With prune enabled, unmatched IR mask is forwarded in unmatched_patterns for Revit check
+        let out_prune = filter_ir_by_only(&ir, &["wall/old_*".to_string()], true).unwrap();
+        assert_eq!(out_prune.unmatched_patterns, vec!["wall/old_*".to_string()]);
+        assert!(out_prune.filtered_ir["elements"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn arc143_cli_args_repeatable_only_on_plan_and_apply() {
+        use crate::cli_args::Commands;
+        use clap::Parser;
+
+        let p = Cli::try_parse_from([
+            "bimmux", "plan", "m.ir.json", "--only", "wall/*", "--only", "door/D?", "--prune",
+        ])
+        .unwrap();
+        match p.command {
+            Commands::Plan { only, prune, .. } => {
+                assert_eq!(only, vec!["wall/*", "door/D?"]);
+                assert!(prune);
+            }
+            _ => panic!("expected Plan"),
+        }
+
+        let a = Cli::try_parse_from([
+            "bimmux",
+            "apply",
+            "m.ir.json",
+            "--only",
+            "bimcraft/wall/*",
+            "--batch-seconds",
+            "15",
+        ])
+        .unwrap();
+        match a.command {
+            Commands::Apply {
+                only,
+                batch_seconds,
+                ..
+            } => {
+                assert_eq!(only, vec!["bimcraft/wall/*"]);
+                assert_eq!(batch_seconds, 15);
+            }
+            _ => panic!("expected Apply"),
+        }
     }
 }

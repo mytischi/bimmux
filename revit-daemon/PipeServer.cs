@@ -778,6 +778,20 @@ namespace Bimmux.RevitDaemon
             }
         }
 
+        private static List<string> ExtractStringListParam(Dictionary<string, object> paramObj, string key)
+        {
+            if (paramObj == null || !paramObj.TryGetValue(key, out var raw) || !(raw is IList<object> list) || list.Count == 0)
+                return null;
+            var res = new List<string>();
+            foreach (var item in list)
+            {
+                var s = Convert.ToString(item)?.Trim();
+                if (!string.IsNullOrEmpty(s))
+                    res.Add(s);
+            }
+            return res.Count > 0 ? res : null;
+        }
+
         private async Task<Dictionary<string, object>> HandlePlanAsync(
             string reqId,
             Dictionary<string, object> paramObj,
@@ -787,6 +801,8 @@ namespace Bimmux.RevitDaemon
             bool prune = JsonCodec.GetBool(paramObj, "prune", false);
             bool fallbackTypes = JsonCodec.GetBool(paramObj, "fallback_types", false);
             string expectedDoc = JsonCodec.GetString(paramObj, "expected_doc", string.Empty);
+            var onlyPatterns = ExtractStringListParam(paramObj, "only_patterns");
+            var unmatchedIrOnlyPatterns = ExtractStringListParam(paramObj, "unmatched_ir_only_patterns");
 
             string tempFileToCleanup = null;
             try
@@ -813,7 +829,7 @@ namespace Bimmux.RevitDaemon
                     if (doc == null)
                         throw new InvalidOperationException("No active Revit document is open.");
                     GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
-                    return SyncEngine.Plan(doc, ir, prune, fallbackTypes);
+                    return SyncEngine.Plan(doc, ir, prune, fallbackTypes, onlyPatterns, unmatchedIrOnlyPatterns);
                 }, timeoutMs: timeoutMs, suppressDialogs: false).ConfigureAwait(false);
 
                 return outcome.Ok
@@ -838,6 +854,8 @@ namespace Bimmux.RevitDaemon
             bool applyColors = JsonCodec.GetBool(paramObj, "apply_colors", false);
             string baseDir = JsonCodec.GetString(paramObj, "base_dir", string.Empty);
             string expectedDoc = JsonCodec.GetString(paramObj, "expected_doc", string.Empty);
+            var onlyPatterns = ExtractStringListParam(paramObj, "only_patterns");
+            var unmatchedIrOnlyPatterns = ExtractStringListParam(paramObj, "unmatched_ir_only_patterns");
 
             string tempFileToCleanup = null;
             try
@@ -867,7 +885,7 @@ namespace Bimmux.RevitDaemon
                         throw new InvalidOperationException("No active Revit document is open.");
                     GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
                     GuardPolicy.AssertWritable(doc, Process.GetCurrentProcess().Id, uiapp.Application.VersionNumber);
-                    return SyncEngine.Apply(doc, ir, prune, fallbackTypes, applyAnnotations, applyColors, baseDir, warnings, progress, ApplyBatch.FromParams(paramObj));
+                    return SyncEngine.Apply(doc, ir, prune, fallbackTypes, applyAnnotations, applyColors, baseDir, warnings, progress, ApplyBatch.FromParams(paramObj), onlyPatterns, unmatchedIrOnlyPatterns);
                 }, timeoutMs: clampedTimeoutMs, suppressDialogs: true, progress: progress).ConfigureAwait(false);
 
                 return outcome.Ok

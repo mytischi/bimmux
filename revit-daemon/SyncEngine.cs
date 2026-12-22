@@ -248,7 +248,9 @@ namespace Bimmux.RevitDaemon
             Document doc,
             Dictionary<string, object> ir,
             bool prune,
-            bool fallbackTypes)
+            bool fallbackTypes,
+            IList<string> onlyPatterns = null,
+            IList<string> unmatchedIrOnlyPatterns = null)
         {
             ValidateSchemaVersion(ir);
             var elements = ExtractElements(ir);
@@ -257,6 +259,7 @@ namespace Bimmux.RevitDaemon
 
             var planWarnings = new List<Dictionary<string, object>>();
             var tracked = ElementTracker.ScanTrackedElements(doc, planWarnings);
+            ValidateOnlyPatternsAgainstTracked(unmatchedIrOnlyPatterns, tracked, sourceId);
             var existingLevels = new HashSet<string>(
                 new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>().Select(l => l.Name),
                 StringComparer.OrdinalIgnoreCase);
@@ -519,7 +522,7 @@ namespace Bimmux.RevitDaemon
             {
                 foreach (var kv in tracked)
                 {
-                    if (IsPrunable(kv.Key, kv.Value.SourceId, sourceId, seenKeys))
+                    if (IsPrunable(kv.Key, kv.Value.SourceId, sourceId, seenKeys, onlyPatterns))
                     {
                         deleteCount++;
                         changes.Add(new Dictionary<string, object>(StringComparer.Ordinal)
@@ -571,7 +574,9 @@ namespace Bimmux.RevitDaemon
             string baseDir,
             List<Dictionary<string, object>> warnings,
             ApplyProgressTracker progress = null,
-            ApplyBatch batch = null)
+            ApplyBatch batch = null,
+            IList<string> onlyPatterns = null,
+            IList<string> unmatchedIrOnlyPatterns = null)
         {
             batch ??= new ApplyBatch(0, null);
             ValidateSchemaVersion(ir);
@@ -584,6 +589,8 @@ namespace Bimmux.RevitDaemon
 
             var ctx = new CoordContext(doc, ir);
             var tracked = ElementTracker.ScanTrackedElements(doc, warnings);
+            if (batch.NextIndex == 0)
+                ValidateOnlyPatternsAgainstTracked(unmatchedIrOnlyPatterns, tracked, sourceId);
 
             var results = new List<object>();
             var seenKeys = new HashSet<string>(StringComparer.Ordinal);
@@ -848,7 +855,7 @@ namespace Bimmux.RevitDaemon
                     var toDelete = new List<TrackRecord>();
                     foreach (var kv in tracked)
                     {
-                        if (IsPrunable(kv.Key, kv.Value.SourceId, sourceId, seenKeys))
+                        if (IsPrunable(kv.Key, kv.Value.SourceId, sourceId, seenKeys, onlyPatterns))
                             toDelete.Add(kv.Value);
                     }
 
@@ -2756,11 +2763,102 @@ namespace Bimmux.RevitDaemon
         /// Prune removes elements that left the IR. Loaded families carry a track record too, but deleting a family takes
         /// every instance with it, including those just applied and those the user placed by hand, so families always stay.
         /// </summary>
-        internal static bool IsPrunable(string trackedKey, string trackedSourceId, string sourceId, ICollection<string> seenKeys)
+        internal static bool MatchesSyncKeyGlob(string value, string pattern)
         {
-            return string.Equals(trackedSourceId, sourceId, StringComparison.Ordinal)
-                && !seenKeys.Contains(trackedKey)
-                && !trackedKey.StartsWith(BimBuilder.FamilyTrackKeyPrefix, StringComparison.Ordinal);
+            if (string.IsNullOrEmpty(pattern))
+                return false;
+            value ??= string.Empty;
+            string v = value.ToLowerInvariant();
+            string p = pattern.Trim().ToLowerInvariant();
+            int vi = 0, pi = 0, starIdx = -1, matchIdx = 0;
+            while (vi < v.Length)
+            {
+                if (pi < p.Length && (p[pi] == '?' || p[pi] == v[vi]))
+                {
+                    vi++;
+                    pi++;
+                }
+                else if (pi < p.Length && p[pi] == '*')
+                {
+                    starIdx = pi;
+                    matchIdx = vi;
+                    pi++;
+                }
+                else if (starIdx != -1)
+                {
+                    pi = starIdx + 1;
+                    matchIdx++;
+                    vi = matchIdx;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+            while (pi < p.Length && p[pi] == '*')
+                pi++;
+            return pi == p.Length;
+        }
+
+        internal static bool MatchesAnySyncKeyGlob(string value, IList<string> patterns)
+        {
+            if (patterns == null || patterns.Count == 0)
+                return true;
+            foreach (var pat in patterns)
+            {
+                if (MatchesSyncKeyGlob(value, pat))
+                    return true;
+            }
+            return false;
+        }
+
+        private static void ValidateOnlyPatternsAgainstTracked(
+            IList<string> unmatchedIrOnlyPatterns,
+            Dictionary<string, TrackRecord> tracked,
+            string sourceId)
+        {
+            if (unmatchedIrOnlyPatterns == null || unmatchedIrOnlyPatterns.Count == 0)
+                return;
+            var stillUnmatched = new List<string>();
+            foreach (var pat in unmatchedIrOnlyPatterns)
+            {
+                bool matchedTracked = !string.IsNullOrEmpty(sourceId) && tracked.Any(kv =>
+                    string.Equals(kv.Value.SourceId, sourceId, StringComparison.Ordinal) &&
+                    !kv.Key.StartsWith(BimBuilder.FamilyTrackKeyPrefix, StringComparison.Ordinal) &&
+                    MatchesSyncKeyGlob(kv.Key, pat));
+                if (!matchedTracked)
+                    stillUnmatched.Add(pat);
+            }
+            if (stillUnmatched.Count > 0)
+            {
+                throw new BimmuxException(
+                    "ONLY_NO_MATCHES",
+                    $"--only pattern(s) matched no elements in the IR or tracked in Revit: {string.Join(", ", stillUnmatched)}.",
+                    hint: "Check sync_key spelling or wildcard mask (e.g. --only \"wall/*\").",
+                    retryable: false,
+                    context: new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["unmatched_patterns"] = stillUnmatched.Cast<object>().ToList()
+                    });
+            }
+        }
+
+        internal static bool IsPrunable(
+            string trackedKey,
+            string trackedSourceId,
+            string sourceId,
+            ICollection<string> seenKeys,
+            IList<string> onlyPatterns = null)
+        {
+            if (!string.Equals(trackedSourceId, sourceId, StringComparison.Ordinal))
+                return false;
+            if (seenKeys.Contains(trackedKey))
+                return false;
+            if (trackedKey.StartsWith(BimBuilder.FamilyTrackKeyPrefix, StringComparison.Ordinal))
+                return false;
+            if (onlyPatterns != null && onlyPatterns.Count > 0 && !MatchesAnySyncKeyGlob(trackedKey, onlyPatterns))
+                return false;
+            return true;
         }
 
         /// <summary>
