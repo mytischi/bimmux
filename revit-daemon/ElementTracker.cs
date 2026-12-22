@@ -117,6 +117,14 @@ namespace Bimmux.RevitDaemon
             el.SetEntity(entity);
         }
 
+        /// <summary>Forgets an element that bimmux no longer owns but that stays in the model.</summary>
+        public static void Clear(Element el)
+        {
+            var schema = Schema.Lookup(SchemaGuid);
+            if (el != null && schema != null)
+                el.DeleteEntity(schema);
+        }
+
         public static Dictionary<string, TrackRecord> ScanTrackedElements(Document doc)
         {
             return ScanTrackedElements(doc, null);

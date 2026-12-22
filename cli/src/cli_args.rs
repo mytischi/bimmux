@@ -139,9 +139,14 @@ pub enum Commands {
         #[arg(long)]
         no_auto_map: bool,
 
-        /// Timeout in milliseconds to wait for Revit UI execution (default 120000; increase for large models)
+        /// Timeout in milliseconds to wait for Revit UI execution of one part (default 120000)
         #[arg(long, default_value_t = 120_000)]
         timeout_ms: u64,
+
+        /// Commit a large model in parts of about this many seconds; repeating an interrupted apply continues
+        /// from the last committed part. 0 applies everything in one transaction
+        #[arg(long, default_value_t = crate::apply_batches::DEFAULT_BATCH_SECONDS)]
+        batch_seconds: u64,
     },
 
     /// Capture a PNG screenshot of a Revit 3D inspection view or the active view

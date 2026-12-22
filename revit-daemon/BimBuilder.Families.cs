@@ -114,7 +114,7 @@ namespace Bimmux.RevitDaemon
                     subset[k] = val;
             }
             if (subset.ContainsKey("parametric") || subset.ContainsKey("nested_instances") || subset.ContainsKey("connectors") || subset.ContainsKey("adaptive"))
-                subset["_compiler_version"] = "tier2-v8";
+                subset["_compiler_version"] = HasVoidAcrossMaterials(def) ? "tier2-v9" : "tier2-v8";
 
             var canonical = ElementTracker.ComputeHashes(subset, includeAnnotationWriteParams: false);
             return canonical.FullHash;
@@ -273,6 +273,10 @@ namespace Bimmux.RevitDaemon
             public Dictionary<string, object> Tier2Report { get; set; }
         }
 
+        /// <summary>Families compiled by a batched apply that are not loaded yet, by cache path. UI thread only.</summary>
+        private static readonly Dictionary<string, PrecompiledFamilyInfo> CompiledInEarlierCall =
+            new Dictionary<string, PrecompiledFamilyInfo>(StringComparer.OrdinalIgnoreCase);
+
         /// <summary>
         /// Compiles any missing Tier-2 / Tier-3 `.rfa` files into `%LOCALAPPDATA%\bimmux\rfa-cache`
         /// strictly OUTSIDE any active Transaction or TransactionGroup on `b.Doc`.
@@ -281,7 +285,8 @@ namespace Bimmux.RevitDaemon
         /// </summary>
         internal static Dictionary<string, PrecompiledFamilyInfo> PrecompileFamilyDefinitionsOutsideTransaction(
             BimBuildContext b,
-            Dictionary<string, object> ir)
+            Dictionary<string, object> ir,
+            ApplyBatch batch = null)
         {
             var precompiled = new Dictionary<string, PrecompiledFamilyInfo>(StringComparer.OrdinalIgnoreCase);
             if (b?.Doc == null || ir == null)
@@ -293,9 +298,12 @@ namespace Bimmux.RevitDaemon
             string revitVer = b.Doc.Application?.VersionNumber ?? "2024";
             var compiledRfaPathsByKey = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
+            int cachedInThisCall = 0;
             foreach (var def in SortFamilyDefinitionsTopologically(famDefs))
             {
                 string key = JsonCodec.GetString(def, "key", string.Empty) ?? string.Empty;
+                if (batch?.FailedFamilies.Contains(key) == true)
+                    continue;
                 string rawName = JsonCodec.GetString(def, "name") ?? key;
                 string famName = SanitizeFamilyName(rawName);
                 string category = JsonCodec.GetString(def, "category", "OST_GenericModel") ?? "OST_GenericModel";
@@ -326,12 +334,21 @@ namespace Bimmux.RevitDaemon
                 {
                     if (hasLibraryFile && !compiledRfaPathsByKey.ContainsKey(key))
                         compiledRfaPathsByKey[key] = libraryPath;
+                    // Compiled by an earlier call of this batched apply: keep its tier and report.
+                    if (tier == "cached_rfa" && CompiledInEarlierCall.TryGetValue(cachePath, out var earlier))
+                        precompiled[key] = earlier;
                     continue;
                 }
 
                 // Skip compilation if already loaded in doc with matching content hash (unless needed as nested child on disk)
                 if (existingGenerated != null && DoesTrackedFamilyHashMatch(existingHash, defHash) && hasCache)
                     continue;
+
+                if (batch?.ShouldStop(cachedInThisCall) == true)
+                {
+                    batch.StopAt("families");
+                    break;
+                }
 
                 try
                 {
@@ -427,6 +444,13 @@ namespace Bimmux.RevitDaemon
                         ["message"] = $"Failed precompiling family_definition '{key}': {ex.Message}"
                     });
                 }
+
+                if (File.Exists(cachePath))
+                {
+                    cachedInThisCall++;
+                    if (batch?.Enabled == true && precompiled.TryGetValue(key, out var info))
+                        CompiledInEarlierCall[cachePath] = info;
+                }
             }
 
             return precompiled;
@@ -440,7 +464,8 @@ namespace Bimmux.RevitDaemon
             BimBuildContext b,
             Dictionary<string, object> ir,
             string sourceId,
-            Dictionary<string, PrecompiledFamilyInfo> precompiled = null)
+            Dictionary<string, PrecompiledFamilyInfo> precompiled = null,
+            ApplyBatch batch = null)
         {
             int matsCreated = 0;
             int sysTypesCreated = 0;
@@ -462,7 +487,7 @@ namespace Bimmux.RevitDaemon
             // 2. Compound System Family Types (WallType, FloorType, RoofType, CeilingType)
             if (ir.TryGetValue("system_types", out var sysObj) && sysObj is IList<object> sysList)
             {
-                foreach (var item in sysList)
+                foreach (var item in sysList.OfType<Dictionary<string, object>>().OrderBy(SystemTypeOrder))
                 {
                     if (item is Dictionary<string, object> sysDef)
                     {
@@ -476,9 +501,26 @@ namespace Bimmux.RevitDaemon
             if (ir.TryGetValue("family_definitions", out var famObj) && famObj is IList<object> rawFamList)
             {
                 var famDefs = rawFamList.OfType<Dictionary<string, object>>().ToList();
+                int loadedInThisCall = 0;
                 foreach (var famDef in SortFamilyDefinitionsTopologically(famDefs))
                 {
-                    familyResults.Add(ApplyFamilyDefinition(b, famDef, sourceId, precompiled));
+                    string key = JsonCodec.GetString(famDef, "key", string.Empty) ?? string.Empty;
+                    if (batch?.FailedFamilies.Contains(key) == true)
+                        continue;
+                    if (batch?.ShouldStop(loadedInThisCall) == true)
+                    {
+                        batch.StopAt("definitions");
+                        break;
+                    }
+                    var res = ApplyFamilyDefinition(b, famDef, sourceId, precompiled);
+                    familyResults.Add(res);
+                    string action = JsonCodec.GetString(res, "action", string.Empty);
+                    if (action == "failed")
+                        batch?.FailedFamilies.Add(key);
+                    if (action != "noop" && action != "bound_library")
+                        loadedInThisCall++;
+                    if (precompiled != null && precompiled.TryGetValue(key, out var info) && !string.IsNullOrEmpty(info.CachePath))
+                        CompiledInEarlierCall.Remove(info.CachePath);
                 }
             }
 
@@ -489,6 +531,8 @@ namespace Bimmux.RevitDaemon
                 ["families"] = familyResults
             };
         }
+
+        internal const string FamilyTrackKeyPrefix = "family_def:";
 
         private static bool EnsureProjectMaterial(BimBuildContext b, Dictionary<string, object> matDef)
         {
@@ -549,6 +593,13 @@ namespace Bimmux.RevitDaemon
             string name = JsonCodec.GetString(sysDef, "name")?.Trim();
             if (string.IsNullOrEmpty(kind) || string.IsNullOrEmpty(name))
                 return false;
+
+            if (kind == "mullion")
+                return EnsureMullionType(b, sysDef, name);
+            if (kind == "curtain_panel")
+                return EnsureCurtainPanelType(b, sysDef, name);
+            if (kind == "wall" && JsonCodec.FindObject(sysDef, "curtain") is Dictionary<string, object> curtainDef)
+                return EnsureCurtainWallType(b, curtainDef, name);
 
             HostObjAttributes baseType = null;
             if (kind == "wall")
@@ -942,7 +993,7 @@ namespace Bimmux.RevitDaemon
                 string hashPrefix = (resolvedTier != null && resolvedTier.StartsWith("tier3", StringComparison.OrdinalIgnoreCase))
                     ? "tier3:"
                     : "tier2:";
-                ElementTracker.Write(activeFamily, "family_def:" + key, sourceId, hashPrefix + defHash);
+                ElementTracker.Write(activeFamily, FamilyTrackKeyPrefix + key, sourceId, hashPrefix + defHash);
                 b.RegisterFamilySymbols(activeFamily);
                 RegisterFamilyTypesByDef(b, key, activeFamily, def);
 

@@ -1,0 +1,907 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using Autodesk.Revit.DB;
+
+namespace Bimmux.RevitDaemon
+{
+    /// <summary>
+    /// Curtain walls as an editable Revit assembly: grid from cell sizes, mullions and panels driven by the wall type,
+    /// per-cell exceptions, and curtain wall doors/windows that keep their element id across repeated applies.
+    ///
+    /// IR contract (all positions follow the wall curve from its start, rows go from the base up):
+    ///   wall.curtain = { columns:[...], rows:[...], panels:[{column,row,type}], remove_mullions:[{column,row,side}] }
+    ///   family_instance.cell = { column, row }  (0-based, with host_sync_key = the curtain wall)
+    ///   system_types: kind "mullion", kind "curtain_panel", and kind "wall" with a "curtain" object.
+    /// </summary>
+    internal static partial class BimBuilder
+    {
+        internal const double CurtainGridTolMm = 1.0;
+
+        // ------------------------------------------------------------------
+        // Pure-managed helpers (unit-tested without Revit)
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// Converts cell sizes to inner grid line positions. Throws when the sizes do not fill <paramref name="totalMm"/>:
+        /// silently stretching the last cell would give the door another width than the IR says.
+        /// </summary>
+        internal static List<double> CurtainLinePositionsMm(IList<double> cellsMm, double totalMm, string axisName, string syncKey)
+        {
+            var lines = new List<double>();
+            if (cellsMm == null || cellsMm.Count == 0)
+                return lines;
+
+            double at = 0.0;
+            for (int i = 0; i < cellsMm.Count; i++)
+            {
+                if (!(cellsMm[i] > CurtainGridTolMm))
+                    throw CurtainEx("CURTAIN_GRID_INVALID", $"Curtain wall '{syncKey}': {axisName}[{i}] is {cellsMm[i]:F1} mm; a cell size must be positive.", syncKey);
+                at += cellsMm[i];
+                if (i < cellsMm.Count - 1)
+                    lines.Add(at);
+            }
+            if (Math.Abs(at - totalMm) > CurtainGridTolMm)
+            {
+                throw CurtainEx(
+                    "CURTAIN_GRID_MISMATCH",
+                    $"Curtain wall '{syncKey}': {axisName} add up to {at:F1} mm, but the wall measures {totalMm:F1} mm.",
+                    syncKey);
+            }
+            return lines;
+        }
+
+        /// <summary>
+        /// Pairs existing grid lines with wanted positions so that as many lines as possible are moved rather than replaced
+        /// (a moved line keeps the ids of the panels and doors beside it).
+        /// Equal counts pair in order; otherwise nearest pairs are taken first.
+        /// Returns wanted index per existing line (-1 = delete the line).
+        /// </summary>
+        internal static int[] MatchCurtainLines(IList<double> existing, IList<double> wanted)
+        {
+            var result = Enumerable.Repeat(-1, existing.Count).ToArray();
+            if (existing.Count == wanted.Count)
+            {
+                var eo = Enumerable.Range(0, existing.Count).OrderBy(i => existing[i]).ToArray();
+                var wo = Enumerable.Range(0, wanted.Count).OrderBy(i => wanted[i]).ToArray();
+                for (int k = 0; k < eo.Length; k++)
+                    result[eo[k]] = wo[k];
+                return result;
+            }
+
+            var used = new HashSet<int>();
+            var pairs = from e in Enumerable.Range(0, existing.Count)
+                        from w in Enumerable.Range(0, wanted.Count)
+                        orderby Math.Abs(existing[e] - wanted[w]), e, w
+                        select new { e, w };
+            foreach (var p in pairs)
+            {
+                if (result[p.e] >= 0 || used.Contains(p.w))
+                    continue;
+                // Keep the order of the lines: a crossing pair would turn cells inside out.
+                bool crosses = false;
+                for (int i = 0; i < existing.Count && !crosses; i++)
+                {
+                    if (result[i] < 0) continue;
+                    crosses = (existing[i] - existing[p.e]) * (wanted[result[i]] - wanted[p.w]) < 0;
+                }
+                if (crosses)
+                    continue;
+                result[p.e] = p.w;
+                used.Add(p.w);
+            }
+            return result;
+        }
+
+        /// <summary>Index of the cell that holds <paramref name="at"/>, or -1 outside the wall.</summary>
+        internal static int CurtainCellAt(IList<double> innerLines, double total, double at, double tol)
+        {
+            if (at < -tol || at > total + tol)
+                return -1;
+            int idx = 0;
+            foreach (var line in innerLines.OrderBy(x => x))
+            {
+                if (at < line - tol)
+                    return idx;
+                idx++;
+            }
+            return idx;
+        }
+
+        internal static bool TryReadCell(Dictionary<string, object> obj, out int column, out int row)
+        {
+            column = row = -1;
+            if (obj == null || !obj.TryGetValue("column", out var c) || !obj.TryGetValue("row", out var r) || c == null || r == null)
+                return false;
+            try
+            {
+                column = Convert.ToInt32(c);
+                row = Convert.ToInt32(r);
+            }
+            catch
+            {
+                return false;
+            }
+            return column >= 0 && row >= 0;
+        }
+
+        private static List<double> ReadNumberList(Dictionary<string, object> obj, string name)
+        {
+            var list = new List<double>();
+            if (obj != null && obj.TryGetValue(name, out var raw) && raw is IList<object> items)
+                list.AddRange(items.Select(Convert.ToDouble));
+            return list;
+        }
+
+        private static BimmuxException CurtainEx(string code, string message, string syncKey, string hint = null)
+        {
+            return new BimmuxException(
+                code,
+                message,
+                hint: hint ?? "Column sizes must add up to the wall length and row sizes to its height; cells are numbered from 0 at the start of the wall curve and at its base.",
+                retryable: false,
+                syncKey: syncKey,
+                field: "curtain",
+                context: new Dictionary<string, object>(StringComparer.Ordinal));
+        }
+
+        private static void AddCurtainWarning(BimBuildContext b, string code, string syncKey, string message)
+        {
+            b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["source"] = "curtain_wall",
+                ["severity"] = "warning",
+                ["code"] = code,
+                ["sync_key"] = syncKey,
+                ["message"] = message
+            });
+        }
+
+        // ------------------------------------------------------------------
+        // Pass 0: mullion, panel and curtain wall types
+        // ------------------------------------------------------------------
+
+        /// <summary>Mullion and panel types come before the curtain wall types that name them.</summary>
+        internal static int SystemTypeOrder(Dictionary<string, object> sysDef)
+        {
+            string kind = (JsonCodec.GetString(sysDef, "kind", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
+            return kind == "mullion" || kind == "curtain_panel" ? 0 : 1;
+        }
+
+        private static MullionType FindMullionType(BimBuildContext b, string name) =>
+            string.IsNullOrWhiteSpace(name)
+                ? null
+                : new FilteredElementCollector(b.Doc).OfClass(typeof(MullionType)).Cast<MullionType>()
+                    .FirstOrDefault(t => string.Equals(t.Name, name.Trim(), StringComparison.OrdinalIgnoreCase));
+
+        /// <summary>System panel types, loaded curtain panel families, and curtain wall door/window families.</summary>
+        private static ElementType FindPanelType(BimBuildContext b, string name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+                return null;
+            string wanted = name.Trim();
+            var symbols = new FilteredElementCollector(b.Doc).OfClass(typeof(FamilySymbol))
+                .OfCategory(BuiltInCategory.OST_CurtainWallPanels).Cast<FamilySymbol>().ToList();
+            return symbols.FirstOrDefault(t => string.Equals(t.Name, wanted, StringComparison.OrdinalIgnoreCase))
+                ?? symbols.FirstOrDefault(t => string.Equals(t.FamilyName + ": " + t.Name, wanted, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static bool EnsureMullionType(BimBuildContext b, Dictionary<string, object> def, string name)
+        {
+            if (FindMullionType(b, name) != null)
+                return false;
+            var seed = new FilteredElementCollector(b.Doc).OfClass(typeof(MullionType)).Cast<MullionType>()
+                .FirstOrDefault(t => t.get_Parameter(BuiltInParameter.RECT_MULLION_WIDTH1) is Parameter p && !p.IsReadOnly);
+            if (seed == null)
+            {
+                AddCurtainWarning(b, "CURTAIN_TYPE_NOT_CREATED", name, $"No rectangular mullion type in the project to duplicate '{name}' from.");
+                return false;
+            }
+
+            var type = (MullionType)seed.Duplicate(name);
+            double half = GetDouble(def, "width_mm", 50.0) / 2.0 / 304.8;
+            type.get_Parameter(BuiltInParameter.RECT_MULLION_WIDTH1)?.Set(half);
+            type.get_Parameter(BuiltInParameter.RECT_MULLION_WIDTH2)?.Set(half);
+            type.get_Parameter(BuiltInParameter.RECT_MULLION_THICK)?.Set(GetDouble(def, "depth_mm", 100.0) / 304.8);
+            type.get_Parameter(BuiltInParameter.MULLION_OFFSET)?.Set(GetDouble(def, "offset_mm", 0.0) / 304.8);
+            SetTypeMaterial(b, type, JsonCodec.GetString(def, "material"), name);
+            return true;
+        }
+
+        private static bool EnsureCurtainPanelType(BimBuildContext b, Dictionary<string, object> def, string name)
+        {
+            if (FindPanelType(b, name) != null)
+                return false;
+            var seed = FindSystemPanelType(b.Doc);
+            if (seed == null && b.WallTypes.FirstOrDefault(t => t.Kind == WallKind.Curtain) is WallType curtainType)
+            {
+                // A new project has no system panel types until its first curtain wall is drawn; they stay after it is gone.
+                var level = new FilteredElementCollector(b.Doc).OfClass(typeof(Level)).FirstElementId();
+                var probe = Wall.Create(b.Doc, Line.CreateBound(XYZ.Zero, new XYZ(10, 0, 0)), curtainType.Id, level, 10, 0, false, false);
+                b.Doc.Regenerate();
+                b.Doc.Delete(probe.Id);
+                seed = FindSystemPanelType(b.Doc);
+            }
+            if (seed == null)
+            {
+                AddCurtainWarning(b, "CURTAIN_TYPE_NOT_CREATED", name, $"No system panel type in the project to duplicate '{name}' from.");
+                return false;
+            }
+
+            var type = (ElementType)seed.Duplicate(name);
+            type.get_Parameter(BuiltInParameter.CURTAIN_WALL_SYSPANEL_THICKNESS)?.Set(GetDouble(def, "thickness_mm", 25.0) / 304.8);
+            type.get_Parameter(BuiltInParameter.CURTAIN_WALL_SYSPANEL_OFFSET)?.Set(GetDouble(def, "offset_mm", 0.0) / 304.8);
+            SetTypeMaterial(b, type, JsonCodec.GetString(def, "material"), name);
+            return true;
+        }
+
+        /// <summary>A solid or glazed system panel type; the empty one and the one that stands for walls take no size.</summary>
+        private static PanelType FindSystemPanelType(Document doc)
+        {
+            return new FilteredElementCollector(doc).OfClass(typeof(PanelType)).Cast<PanelType>()
+                .Where(t => t.get_Parameter(BuiltInParameter.CURTAIN_WALL_SYSPANEL_THICKNESS) is Parameter p && !p.IsReadOnly)
+                .OrderBy(t => t.Id.Value)
+                .FirstOrDefault(t => t.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM)?.AsElementId() is ElementId m && m != ElementId.InvalidElementId);
+        }
+
+        private static void SetTypeMaterial(BimBuildContext b, ElementType type, string material, string owner)
+        {
+            var id = ResolveMaterialId(b, material, owner);
+            var p = type.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
+            if (id != ElementId.InvalidElementId && p != null && !p.IsReadOnly)
+                p.Set(id);
+        }
+
+        /// <summary>
+        /// Creates a curtain wall type with mullions and panels set on the type, as a modeller would do it:
+        /// Revit then keeps them on every grid line, including lines added later by hand.
+        /// An existing type of that name belongs to the project and stays as it is.
+        /// </summary>
+        private static bool EnsureCurtainWallType(BimBuildContext b, Dictionary<string, object> curtain, string name)
+        {
+            var present = b.WallTypes.FirstOrDefault(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase));
+            if (present != null)
+            {
+                if (present.Kind != WallKind.Curtain)
+                    throw CurtainEx("CURTAIN_TYPE_CONFLICT", $"Wall type '{name}' already exists in the project and is not a curtain wall type.", name);
+                return false;
+            }
+
+            var seed = b.WallTypes.FirstOrDefault(t => t.Kind == WallKind.Curtain);
+            if (seed == null)
+            {
+                AddCurtainWarning(b, "CURTAIN_TYPE_NOT_CREATED", name, $"No curtain wall type in the project to duplicate '{name}' from.");
+                return false;
+            }
+
+            var type = (WallType)seed.Duplicate(name);
+            // The IR gives every grid line, so the type must not add its own.
+            type.get_Parameter(BuiltInParameter.SPACING_LAYOUT_VERT)?.Set(0);
+            type.get_Parameter(BuiltInParameter.SPACING_LAYOUT_HORIZ)?.Set(0);
+            type.get_Parameter(BuiltInParameter.AUTO_JOIN_CONDITION_WALL)?.Set(
+                string.Equals(JsonCodec.GetString(curtain, "continuous"), "horizontal", StringComparison.OrdinalIgnoreCase) ? 4 : 3);
+
+            var mullions = JsonCodec.GetObject(curtain, "mullions");
+            foreach (var slot in new[]
+            {
+                (Side: "vertical", Param: BuiltInParameter.AUTO_MULLION_INTERIOR_VERT),
+                (Side: "horizontal", Param: BuiltInParameter.AUTO_MULLION_INTERIOR_HORIZ),
+                (Side: "left", Param: BuiltInParameter.AUTO_MULLION_BORDER1_VERT),
+                (Side: "right", Param: BuiltInParameter.AUTO_MULLION_BORDER2_VERT),
+                (Side: "bottom", Param: BuiltInParameter.AUTO_MULLION_BORDER1_HORIZ),
+                (Side: "top", Param: BuiltInParameter.AUTO_MULLION_BORDER2_HORIZ)
+            })
+            {
+                string wanted = JsonCodec.GetString(mullions, slot.Side);
+                ElementId id = ElementId.InvalidElementId;
+                if (!string.IsNullOrWhiteSpace(wanted))
+                {
+                    var mt = FindMullionType(b, wanted);
+                    if (mt == null)
+                        AddCurtainWarning(b, "CURTAIN_MULLION_TYPE_MISSING", name, $"Mullion type '{wanted}' ({slot.Side}) of wall type '{name}' is not in the project; that side has no mullion.");
+                    else
+                        id = mt.Id;
+                }
+                var p = type.get_Parameter(slot.Param);
+                if (p != null && !p.IsReadOnly)
+                    p.Set(id);
+            }
+
+            string panel = JsonCodec.GetString(curtain, "panel");
+            if (!string.IsNullOrWhiteSpace(panel))
+            {
+                var pt = FindPanelType(b, panel);
+                if (pt == null)
+                    AddCurtainWarning(b, "CURTAIN_PANEL_TYPE_MISSING", name, $"Panel type '{panel}' of wall type '{name}' is not in the project; the default panel stays.");
+                else
+                    type.get_Parameter(BuiltInParameter.AUTO_PANEL_WALL)?.Set(pt.Id);
+            }
+
+            b.WallTypes.Add(type);
+            return true;
+        }
+
+        /// <summary>
+        /// Curtain templates have no flip arrows, and without them Revit refuses to change the hinge side
+        /// or the swing direction of a placed door.
+        /// </summary>
+        private static void AddFlipControls(Document famDoc, View planView, Dictionary<string, double> varsMm)
+        {
+            double width = varsMm.TryGetValue("Width", out double w) ? w : 900.0;
+            famDoc.FamilyCreate.NewControl(ControlShape.DoubleHorizontalArrow, planView, new XYZ(0, -width * 0.25 / 304.8, 0));
+            famDoc.FamilyCreate.NewControl(ControlShape.DoubleVerticalArrow, planView, new XYZ(0, width * 0.25 / 304.8, 0));
+        }
+
+        // ------------------------------------------------------------------
+        // Grid of one wall
+        // ------------------------------------------------------------------
+
+        private sealed class CurtainFrame
+        {
+            public Wall Wall;
+            public Curve Curve;
+            public double BaseZ;
+            public double Height;
+            public double Length => Curve.Length;
+
+            /// <summary>Distance from the start of the wall curve, ft.</summary>
+            public double Along(XYZ p)
+            {
+                var flat = new XYZ(p.X, p.Y, Curve.GetEndPoint(0).Z);
+                if (Curve is Line line)
+                    return (flat - line.GetEndPoint(0)).DotProduct(line.Direction);
+                var hit = Curve.Project(flat);
+                return hit == null ? 0.0 : Curve.ComputeNormalizedParameter(hit.Parameter) * Curve.Length;
+            }
+
+            public XYZ PointAt(double along, double up)
+            {
+                var p = Curve.Evaluate(along / Curve.Length, true);
+                return new XYZ(p.X, p.Y, BaseZ + up);
+            }
+        }
+
+        private static CurtainFrame ReadCurtainFrame(Wall wall)
+        {
+            var curve = (wall?.Location as LocationCurve)?.Curve;
+            if (curve == null || wall.CurtainGrid == null)
+                return null;
+            var level = wall.Document.GetElement(wall.LevelId) as Level;
+            double baseZ = (level?.ProjectElevation ?? 0.0) + (wall.get_Parameter(BuiltInParameter.WALL_BASE_OFFSET)?.AsDouble() ?? 0.0);
+            double height = wall.get_Parameter(BuiltInParameter.WALL_USER_HEIGHT_PARAM)?.AsDouble() ?? 0.0;
+            return new CurtainFrame { Wall = wall, Curve = curve, BaseZ = baseZ, Height = height };
+        }
+
+        private static double LinePosition(CurtainFrame f, CurtainGridLine line)
+        {
+            var mid = line.FullCurve.Evaluate(0.5, true);
+            return line.IsUGridLine ? mid.Z - f.BaseZ : f.Along(mid);
+        }
+
+        private static List<(CurtainGridLine Line, double At)> GridLines(CurtainFrame f, bool horizontal)
+        {
+            var ids = horizontal ? f.Wall.CurtainGrid.GetUGridLineIds() : f.Wall.CurtainGrid.GetVGridLineIds();
+            return ids.Select(id => f.Wall.Document.GetElement(id) as CurtainGridLine)
+                .Where(l => l != null)
+                .Select(l => (l, LinePosition(f, l)))
+                .OrderBy(x => x.Item2)
+                .ToList();
+        }
+
+        private static void SyncGridLines(BimBuildContext b, CurtainFrame f, bool horizontal, List<double> wantedFt, bool ownsTypeLines, string syncKey)
+        {
+            var present = GridLines(f, horizontal);
+            if (!ownsTypeLines)
+            {
+                // Legacy offsets lists only add to what the wall type lays out itself.
+                var typeDriven = present.Where(p => p.Line.Lock).Select(p => p.At).ToList();
+                present = present.Where(p => !p.Line.Lock).ToList();
+                wantedFt = wantedFt.Where(w => !typeDriven.Any(t => Math.Abs(t - w) < CurtainGridTolMm / 304.8)).ToList();
+            }
+
+            var match = MatchCurtainLines(present.Select(p => p.At).ToList(), wantedFt);
+            var toAdd = new HashSet<int>(Enumerable.Range(0, wantedFt.Count));
+            var moves = new List<(CurtainGridLine Line, double From, double To, int Wanted)>();
+            for (int i = 0; i < present.Count; i++)
+            {
+                if (match[i] < 0)
+                {
+                    if (present[i].Line.Lock) present[i].Line.Lock = false;
+                    b.Doc.Delete(present[i].Line.Id);
+                    continue;
+                }
+                toAdd.Remove(match[i]);
+                double to = wantedFt[match[i]];
+                if (Math.Abs(to - present[i].At) > 1e-5)
+                    moves.Add((present[i].Line, present[i].At, to, match[i]));
+            }
+
+            // Outermost first, so that a line never has to pass its neighbour.
+            foreach (var m in moves.Where(m => m.To > m.From).OrderByDescending(m => m.From)
+                         .Concat(moves.Where(m => m.To < m.From).OrderBy(m => m.From)))
+            {
+                try
+                {
+                    if (m.Line.Lock) m.Line.Lock = false;
+                    ElementTransformUtils.MoveElement(b.Doc, m.Line.Id, horizontal
+                        ? XYZ.BasisZ * (m.To - m.From)
+                        : f.PointAt(m.To, 0) - f.PointAt(m.From, 0));
+                }
+                catch (Autodesk.Revit.Exceptions.ApplicationException)
+                {
+                    // Lines of a curved wall can refuse to move: replace this one.
+                    b.Doc.Delete(m.Line.Id);
+                    toAdd.Add(m.Wanted);
+                }
+            }
+
+            foreach (int w in toAdd.OrderBy(x => x))
+            {
+                try
+                {
+                    f.Wall.CurtainGrid.AddGridLine(horizontal, horizontal
+                        ? f.PointAt(f.Length / 2.0, wantedFt[w])
+                        : f.PointAt(wantedFt[w], f.Height / 2.0), false);
+                }
+                catch (Exception ex)
+                {
+                    AddCurtainWarning(b, "CURTAIN_GRID_LINE_FAILED", syncKey,
+                        $"{(horizontal ? "Horizontal" : "Vertical")} grid line at {wantedFt[w] * 304.8:F1} mm was not added: {ex.Message}");
+                }
+            }
+            b.Doc.Regenerate();
+
+            var got = GridLines(f, horizontal).Select(x => x.At).ToList();
+            foreach (double w in wantedFt)
+            {
+                if (!got.Any(g => Math.Abs(g - w) < CurtainGridTolMm / 304.8))
+                {
+                    AddCurtainWarning(b, "CURTAIN_GRID_DRIFT", syncKey,
+                        $"{(horizontal ? "Horizontal" : "Vertical")} grid line should be at {w * 304.8:F1} mm; the wall has lines at {string.Join(", ", got.Select(g => (g * 304.8).ToString("F1")))} mm.");
+                }
+            }
+        }
+
+        internal static bool HasCurtainSpec(Dictionary<string, object> el)
+        {
+            return JsonCodec.FindObject(el, "curtain") != null
+                || ReadNumberList(el, "curtain_u_offsets").Count > 0
+                || ReadNumberList(el, "curtain_v_offsets").Count > 0;
+        }
+
+        /// <summary>Brings the grid, panels and mullions of a curtain wall to what the IR says, in place.</summary>
+        private static void SyncCurtainWall(BimBuildContext b, Wall wall, Dictionary<string, object> el, string syncKey)
+        {
+            b.Doc.Regenerate();
+            var f = ReadCurtainFrame(wall);
+            if (f == null)
+            {
+                AddCurtainWarning(b, "CURTAIN_GRID_MISSING", syncKey,
+                    $"Wall type '{wall.WallType?.Name}' has no curtain grid; choose a curtain wall type.");
+                return;
+            }
+
+            var spec = JsonCodec.FindObject(el, "curtain");
+            if (spec == null)
+            {
+                double edge = 0.05;
+                SyncGridLines(b, f, true, ReadNumberList(el, "curtain_u_offsets").Select(b.Ctx.ToFeet).Where(u => u > edge && u < f.Height - edge).ToList(), false, syncKey);
+                SyncGridLines(b, f, false, ReadNumberList(el, "curtain_v_offsets").Select(b.Ctx.ToFeet).Where(v => v > edge && v < f.Length - edge).ToList(), false, syncKey);
+                return;
+            }
+
+            List<double> Lines(string axis, double totalFt) =>
+                CurtainLinePositionsMm(ReadNumberList(spec, axis).Select(x => b.Ctx.ToFeet(x) * 304.8).ToList(), totalFt * 304.8, axis, syncKey)
+                    .Select(mm => mm / 304.8).ToList();
+            var columns = Lines("columns", f.Length);
+            var rows = Lines("rows", f.Height);
+            SyncGridLines(b, f, false, columns, true, syncKey);
+            SyncGridLines(b, f, true, rows, true, syncKey);
+
+            SyncCellPanels(b, f, spec, syncKey);
+            SyncRemovedMullions(b, f, spec, syncKey);
+        }
+
+        // ------------------------------------------------------------------
+        // Cells
+        // ------------------------------------------------------------------
+
+        private sealed class CurtainCell
+        {
+            public int Column, Row;
+            public double Left, Right, Bottom, Top;
+            public FamilyInstance Filling;
+        }
+
+        /// <summary>Cells of the wall with what fills them now (a system panel, a door, a window), found by position.</summary>
+        private static List<CurtainCell> ReadCells(CurtainFrame f)
+        {
+            var v = GridLines(f, false).Select(x => x.At).ToList();
+            var u = GridLines(f, true).Select(x => x.At).ToList();
+            var cells = new List<CurtainCell>();
+            for (int c = 0; c <= v.Count; c++)
+            {
+                for (int r = 0; r <= u.Count; r++)
+                {
+                    cells.Add(new CurtainCell
+                    {
+                        Column = c,
+                        Row = r,
+                        Left = c == 0 ? 0.0 : v[c - 1],
+                        Right = c == v.Count ? f.Length : v[c],
+                        Bottom = r == 0 ? 0.0 : u[r - 1],
+                        Top = r == u.Count ? f.Height : u[r]
+                    });
+                }
+            }
+
+            foreach (var id in f.Wall.CurtainGrid.GetPanelIds())
+            {
+                if (!(f.Wall.Document.GetElement(id) is FamilyInstance panel))
+                    continue;
+                var o = panel.GetTransform().Origin;
+                int col = CurtainCellAt(v, f.Length, f.Along(o), 1e-4);
+                // The origin is at the bottom of the cell, on or just above its grid line.
+                int row = CurtainCellAt(u, f.Height, o.Z - f.BaseZ + 0.01, 1e-4);
+                var cell = cells.FirstOrDefault(x => x.Column == col && x.Row == row);
+                if (cell != null)
+                    cell.Filling = panel;
+            }
+            return cells;
+        }
+
+        private static CurtainCell RequireCell(CurtainFrame f, int column, int row, string syncKey)
+        {
+            var cells = ReadCells(f);
+            var cell = cells.FirstOrDefault(c => c.Column == column && c.Row == row);
+            if (cell?.Filling == null)
+            {
+                throw CurtainEx(
+                    "CURTAIN_CELL_NOT_FOUND",
+                    $"'{syncKey}': curtain wall has no cell column {column}, row {row} that can take a panel (columns 0..{cells.Max(c => c.Column)}, rows 0..{cells.Max(c => c.Row)}).",
+                    syncKey);
+            }
+            return cell;
+        }
+
+        private static bool IsCurtainInsert(Element e)
+        {
+            long cat = e?.Category?.Id.Value ?? 0L;
+            return cat == (long)BuiltInCategory.OST_Doors || cat == (long)BuiltInCategory.OST_Windows;
+        }
+
+        private static Element SetCellFilling(Document doc, CurtainFrame f, FamilyInstance filling, ElementId typeId)
+        {
+            if (filling.GetTypeId() == typeId)
+                return filling;
+            if (filling.Pinned)
+                filling.Pinned = false;
+            var type = doc.GetElement(typeId) as ElementType;
+            return f.Wall.CurtainGrid.ChangePanelType(filling, type) ?? filling;
+        }
+
+        private static void SyncCellPanels(BimBuildContext b, CurtainFrame f, Dictionary<string, object> spec, string syncKey)
+        {
+            var wanted = new Dictionary<(int, int), ElementId>();
+            if (spec.TryGetValue("panels", out var raw) && raw is IList<object> list)
+            {
+                foreach (var item in list.OfType<Dictionary<string, object>>())
+                {
+                    if (!TryReadCell(item, out int c, out int r))
+                        continue;
+                    string name = JsonCodec.GetString(item, "type");
+                    var type = FindPanelType(b, name);
+                    if (type == null)
+                        AddCurtainWarning(b, "CURTAIN_PANEL_TYPE_MISSING", syncKey, $"Panel type '{name}' for cell {c}/{r} is not in the project; the default panel stays.");
+                    else
+                        wanted[(c, r)] = type.Id;
+                }
+            }
+
+            var typical = f.Wall.WallType.get_Parameter(BuiltInParameter.AUTO_PANEL_WALL)?.AsElementId() ?? ElementId.InvalidElementId;
+            foreach (var cell in ReadCells(f))
+            {
+                // Doors and windows are elements of their own: they are placed, changed and removed by their own IR element.
+                if (cell.Filling == null || IsCurtainInsert(cell.Filling))
+                {
+                    wanted.Remove((cell.Column, cell.Row));
+                    continue;
+                }
+                if (wanted.TryGetValue((cell.Column, cell.Row), out var typeId))
+                    SetCellFilling(b.Doc, f, cell.Filling, typeId);
+                else if (typical != ElementId.InvalidElementId)
+                    SetCellFilling(b.Doc, f, cell.Filling, typical);
+                wanted.Remove((cell.Column, cell.Row));
+            }
+            foreach (var left in wanted.Keys)
+                AddCurtainWarning(b, "CURTAIN_CELL_NOT_FOUND", syncKey, $"No cell column {left.Item1}, row {left.Item2} for the panel in 'curtain.panels'.");
+        }
+
+        // ------------------------------------------------------------------
+        // Mullions taken out of one side of a cell (a door without a sill bar, for example)
+        // ------------------------------------------------------------------
+
+        private static void SyncRemovedMullions(BimBuildContext b, CurtainFrame f, Dictionary<string, object> spec, string syncKey)
+        {
+            b.Doc.Regenerate();
+            var cells = ReadCells(f);
+            var edges = new List<(bool Horizontal, double At, double Mid, string Name)>();
+            if (spec.TryGetValue("remove_mullions", out var raw) && raw is IList<object> list)
+            {
+                foreach (var item in list.OfType<Dictionary<string, object>>())
+                {
+                    if (!TryReadCell(item, out int c, out int r))
+                        continue;
+                    string side = (JsonCodec.GetString(item, "side", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
+                    var cell = cells.FirstOrDefault(x => x.Column == c && x.Row == r);
+                    if (cell == null || !new[] { "bottom", "top", "left", "right" }.Contains(side))
+                    {
+                        AddCurtainWarning(b, "CURTAIN_CELL_NOT_FOUND", syncKey, $"No cell column {c}, row {r}, side '{side}' for 'curtain.remove_mullions'.");
+                        continue;
+                    }
+                    bool horizontal = side == "bottom" || side == "top";
+                    edges.Add((
+                        horizontal,
+                        side == "bottom" ? cell.Bottom : side == "top" ? cell.Top : side == "left" ? cell.Left : cell.Right,
+                        horizontal ? (cell.Left + cell.Right) / 2.0 : (cell.Bottom + cell.Top) / 2.0,
+                        $"{c}/{r} {side}"));
+                }
+            }
+
+            // Interior mullions missing from a line although the type puts them there: an earlier exception that is gone now.
+            var typeOf = new Dictionary<bool, ElementId>
+            {
+                [true] = f.Wall.WallType.get_Parameter(BuiltInParameter.AUTO_MULLION_INTERIOR_HORIZ)?.AsElementId() ?? ElementId.InvalidElementId,
+                [false] = f.Wall.WallType.get_Parameter(BuiltInParameter.AUTO_MULLION_INTERIOR_VERT)?.AsElementId() ?? ElementId.InvalidElementId
+            };
+            foreach (bool horizontal in new[] { true, false })
+            {
+                if (!(b.Doc.GetElement(typeOf[horizontal]) is MullionType mt))
+                    continue;
+                foreach (var (line, at) in GridLines(f, horizontal))
+                {
+                    foreach (Curve seg in line.ExistingSegmentCurves)
+                    {
+                        double mid = AlongEdge(f, horizontal, seg.Evaluate(0.5, true));
+                        if (edges.Any(e => e.Horizontal == horizontal && Math.Abs(e.At - at) < 1e-3 && InSegment(f, horizontal, seg, e.Mid)))
+                            continue;
+                        if (FindMullionAt(f, horizontal, at, mid) == null)
+                        {
+                            try { line.AddMullions(seg, mt, true); }
+                            catch (Autodesk.Revit.Exceptions.ApplicationException ex)
+                            {
+                                AddCurtainWarning(b, "CURTAIN_MULLION_NOT_RESTORED", syncKey, $"A mullion was not put back on a grid line: {ex.Message}");
+                            }
+                        }
+                    }
+                }
+            }
+
+            foreach (var e in edges)
+            {
+                var m = FindMullionAt(f, e.Horizontal, e.At, e.Mid);
+                if (m == null)
+                    continue;
+                if (m.Lock) m.Lock = false;
+                b.Doc.Delete(m.Id);
+            }
+            b.Doc.Regenerate();
+            WarnAboutMissingBorders(b, f, cells, edges, syncKey);
+        }
+
+        /// <summary>
+        /// Revit puts border mullions on a wall only when the wall is made: the API has no call to add one later.
+        /// </summary>
+        private static void WarnAboutMissingBorders(
+            BimBuildContext b, CurtainFrame f, List<CurtainCell> cells, List<(bool Horizontal, double At, double Mid, string Name)> removed, string syncKey)
+        {
+            var missing = new List<string>();
+            int lastColumn = cells.Max(c => c.Column), lastRow = cells.Max(c => c.Row);
+            foreach (var side in new[]
+            {
+                (Name: "left", Horizontal: false, Type: BuiltInParameter.AUTO_MULLION_BORDER1_VERT),
+                (Name: "right", Horizontal: false, Type: BuiltInParameter.AUTO_MULLION_BORDER2_VERT),
+                (Name: "bottom", Horizontal: true, Type: BuiltInParameter.AUTO_MULLION_BORDER1_HORIZ),
+                (Name: "top", Horizontal: true, Type: BuiltInParameter.AUTO_MULLION_BORDER2_HORIZ)
+            })
+            {
+                if (!(b.Doc.GetElement(f.Wall.WallType.get_Parameter(side.Type)?.AsElementId() ?? ElementId.InvalidElementId) is MullionType))
+                    continue;
+                foreach (var c in cells)
+                {
+                    if (side.Name == "left" ? c.Column != 0 : side.Name == "right" ? c.Column != lastColumn : side.Name == "bottom" ? c.Row != 0 : c.Row != lastRow)
+                        continue;
+                    double at = side.Name == "left" || side.Name == "bottom" ? 0.0 : side.Horizontal ? f.Height : f.Length;
+                    double mid = side.Horizontal ? (c.Left + c.Right) / 2.0 : (c.Bottom + c.Top) / 2.0;
+                    if (removed.Any(e => e.Horizontal == side.Horizontal && Math.Abs(e.At - at) < 1e-3 && Math.Abs(e.Mid - mid) < 1e-3))
+                        continue;
+                    if (FindMullionAt(f, side.Horizontal, at, mid) == null)
+                        missing.Add($"{c.Column}/{c.Row} {side.Name}");
+                }
+            }
+            if (missing.Count > 0)
+                AddCurtainWarning(b, "CURTAIN_BORDER_MULLION_NOT_RESTORED", syncKey,
+                    $"Border mullions are missing at cells (column/row side): {string.Join(", ", missing)}. The Revit API cannot add them to an existing wall; add them in Revit, or delete the wall and apply again.");
+        }
+
+        private static double AlongEdge(CurtainFrame f, bool horizontal, XYZ p) => horizontal ? f.Along(p) : p.Z - f.BaseZ;
+
+        private static bool InSegment(CurtainFrame f, bool horizontal, Curve seg, double at)
+        {
+            double a = AlongEdge(f, horizontal, seg.GetEndPoint(0)), z = AlongEdge(f, horizontal, seg.GetEndPoint(1));
+            return at > Math.Min(a, z) - 1e-4 && at < Math.Max(a, z) + 1e-4;
+        }
+
+        /// <summary>The mullion on the line <paramref name="at"/> that covers the point <paramref name="mid"/> along it.</summary>
+        private static Mullion FindMullionAt(CurtainFrame f, bool horizontal, double at, double mid)
+        {
+            foreach (var id in f.Wall.CurtainGrid.GetMullionIds())
+            {
+                if (!(f.Wall.Document.GetElement(id) is Mullion m) || m.LocationCurve == null)
+                    continue;
+                var a = m.LocationCurve.GetEndPoint(0);
+                var z = m.LocationCurve.GetEndPoint(1);
+                bool isHorizontal = Math.Abs(a.Z - z.Z) < 1e-4;
+                if (isHorizontal != horizontal)
+                    continue;
+                var c = m.LocationCurve.Evaluate(0.5, true);
+                double line = horizontal ? c.Z - f.BaseZ : f.Along(c);
+                // A border mullion lies inside the wall, so its axis is off the edge by up to its width.
+                if (Math.Abs(line - at) > MullionReach(m, at, horizontal ? f.Height : f.Length))
+                    continue;
+                if (InSegment(f, horizontal, m.LocationCurve, mid))
+                    return m;
+            }
+            return null;
+        }
+
+        private static double MullionReach(Mullion m, double at, double total)
+        {
+            bool border = at < 1e-4 || at > total - 1e-4;
+            if (!border)
+                return 1e-3;
+            double w1 = m.MullionType?.get_Parameter(BuiltInParameter.RECT_MULLION_WIDTH1)?.AsDouble() ?? 0.1;
+            double w2 = m.MullionType?.get_Parameter(BuiltInParameter.RECT_MULLION_WIDTH2)?.AsDouble() ?? 0.1;
+            return w1 + w2 + 1e-3;
+        }
+
+        // ------------------------------------------------------------------
+        // A door or window that fills a cell
+        // ------------------------------------------------------------------
+
+        private static BimApplyItemResult UpsertCurtainInsert(
+            BimBuildContext b,
+            Dictionary<string, object> el,
+            TrackRecord existing,
+            FamilySymbol symbol,
+            Element host,
+            XYZ facing,
+            XYZ hand,
+            string syncKey)
+        {
+            var f = host is Wall wall ? ReadCurtainFrame(wall) : null;
+            if (f == null)
+                throw CurtainEx("CURTAIN_HOST_REQUIRED", $"'{syncKey}' has a 'cell', so host_sync_key must name a curtain wall.", syncKey);
+            if (!TryReadCell(JsonCodec.GetObject(el, "cell"), out int column, out int row))
+                throw CurtainEx("CURTAIN_CELL_NOT_FOUND", $"'{syncKey}': cell needs whole numbers column and row, from 0.", syncKey);
+            // Curtain wall doors report the plain level-based placement; ones built for ordinary walls report a host.
+            if (symbol.Family?.FamilyPlacementType == FamilyPlacementType.OneLevelBasedHosted)
+            {
+                throw CurtainEx(
+                    "CURTAIN_FAMILY_REQUIRED",
+                    $"'{syncKey}': family '{symbol.FamilyName}' cannot fill a curtain wall cell. It is made for ordinary walls.",
+                    syncKey,
+                    hint: "Give its family_definition \"hosting\": \"curtain_panel\" (and its own key if the same door is also used in ordinary walls).");
+            }
+
+            var cell = RequireCell(f, column, row, syncKey);
+            var tracked = existing?.Element;
+            // Two doors that trade cells: the first one has already taken this element over.
+            if (tracked != null && (!tracked.IsValidObject ||
+                (ElementTracker.TryRead(tracked) is TrackRecord now && now.SyncKey != syncKey)))
+                tracked = null;
+            bool sameElement = tracked != null && tracked.Id == cell.Filling.Id;
+            if (tracked != null && !sameElement)
+                RemoveCurtainInsertOrDelete(b.Doc, tracked);
+
+            var placed = SetCellFilling(b.Doc, f, cell.Filling, symbol.Id) as FamilyInstance;
+            b.Doc.Regenerate();
+            if (placed == null || placed.GetTypeId() != symbol.Id)
+                throw CurtainEx("CURTAIN_CELL_NOT_FILLED", $"'{syncKey}': Revit did not put '{symbol.FamilyName}: {symbol.Name}' into cell {column}/{row}.", syncKey);
+
+            ApplyFacingAndHand(placed, facing, hand);
+            if ((facing != null && !placed.CanFlipFacing && placed.FacingOrientation.DotProduct(facing) < 0) ||
+                (hand != null && !placed.CanFlipHand && placed.HandOrientation.DotProduct(hand) < 0))
+            {
+                AddCurtainWarning(b, "CURTAIN_INSERT_NOT_FLIPPED", syncKey, $"Family '{symbol.FamilyName}' has no flip controls, so the hinge side or swing direction from the IR was not applied.");
+            }
+            WarnIfInsertDoesNotFillCell(b, placed, symbol, syncKey);
+
+            string action = sameElement ? "updated_in_place" : tracked != null ? "recreated" : "created";
+            return new BimApplyItemResult { Element = placed, Action = action };
+        }
+
+        /// <summary>The family is built for one clear size; any other cell would leave gaps or overlaps at the mullions.</summary>
+        private static void WarnIfInsertDoesNotFillCell(BimBuildContext b, FamilyInstance inst, FamilySymbol symbol, string syncKey)
+        {
+            foreach (var (bip, name) in new[]
+            {
+                (BuiltInParameter.CURTAIN_WALL_PANELS_WIDTH, "Width"),
+                (BuiltInParameter.CURTAIN_WALL_PANELS_HEIGHT, "Height")
+            })
+            {
+                double? clear = inst.get_Parameter(bip)?.AsDouble();
+                double? own = symbol.GetParameters(name).FirstOrDefault(p => p.StorageType == StorageType.Double)?.AsDouble();
+                if (clear > 1e-6 && own > 1e-6 && Math.Abs(clear.Value - own.Value) * 304.8 > CurtainGridTolMm)
+                {
+                    AddCurtainWarning(b, "CURTAIN_INSERT_SIZE_MISMATCH", syncKey,
+                        $"'{symbol.FamilyName}: {symbol.Name}' has {name} {own.Value * 304.8:F1} mm, but the clear cell is {clear.Value * 304.8:F1} mm.");
+                }
+            }
+        }
+
+        /// <summary>
+        /// Takes a curtain wall door or window out of the model. Its cell gets the wall type's panel back:
+        /// deleting the element outright would leave a hole in the wall.
+        /// Returns true when the cell was refilled and the element (same id, now a plain panel) must be untracked.
+        /// </summary>
+        internal static bool RemoveCurtainInsertOrDelete(Document doc, Element e)
+        {
+            if (e is FamilyInstance fi && fi.IsValidObject && IsCurtainInsert(fi) && fi.Host is Wall w && w.CurtainGrid != null &&
+                w.CurtainGrid.GetPanelIds().Contains(fi.Id))
+            {
+                var typical = w.WallType.get_Parameter(BuiltInParameter.AUTO_PANEL_WALL)?.AsElementId() ?? ElementId.InvalidElementId;
+                if (typical == ElementId.InvalidElementId)
+                {
+                    typical = FindSystemPanelType(doc)?.Id ?? ElementId.InvalidElementId;
+                }
+                var f = ReadCurtainFrame(w);
+                if (typical != ElementId.InvalidElementId && f != null)
+                {
+                    var panel = SetCellFilling(doc, f, fi, typical);
+                    ElementTracker.Clear(panel);
+                    return true;
+                }
+            }
+            if (e != null && e.IsValidObject)
+                doc.Delete(e.Id);
+            return false;
+        }
+
+        // ------------------------------------------------------------------
+        // Pull
+        // ------------------------------------------------------------------
+
+        /// <summary>Grid of a pulled curtain wall as IR cell sizes; null for other walls and for grids Revit does not lay out in full lines.</summary>
+        internal static Dictionary<string, object> ReadCurtainForPull(Wall wall, CoordContext ctx)
+        {
+            var f = ReadCurtainFrame(wall);
+            if (f == null || f.Height <= 0)
+                return null;
+            List<object> Sizes(bool horizontal, double total)
+            {
+                var at = new List<double> { 0.0 };
+                at.AddRange(GridLines(f, horizontal).Select(x => x.At));
+                at.Add(total);
+                return at.Zip(at.Skip(1), (p, q) => (object)Math.Round(ctx.FromFeet(q - p), 4)).ToList();
+            }
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["columns"] = Sizes(false, f.Length),
+                ["rows"] = Sizes(true, f.Height)
+            };
+        }
+
+        /// <summary>Cell of a pulled curtain wall door or window; null when it is not in a curtain wall.</summary>
+        internal static Dictionary<string, object> ReadCellForPull(FamilyInstance fi)
+        {
+            if (!IsCurtainInsert(fi) || !(fi.Host is Wall w))
+                return null;
+            var f = ReadCurtainFrame(w);
+            var cell = f == null ? null : ReadCells(f).FirstOrDefault(c => c.Filling?.Id == fi.Id);
+            return cell == null
+                ? null
+                : new Dictionary<string, object>(StringComparer.Ordinal) { ["column"] = cell.Column, ["row"] = cell.Row };
+        }
+    }
+}

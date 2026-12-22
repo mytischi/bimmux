@@ -148,7 +148,7 @@ namespace Bimmux.RevitDaemon
 
             string hint = !started
                 ? "Check if Revit is sitting on Home Screen (no open document), has a modal dialog open, or is inside Sketch/Edit mode, then retry."
-                : "Increase --timeout-ms (e.g. --timeout-ms 600000) for large models. If still_running_in_revit=true, wait for Revit to finish rolling back before retrying.";
+                : "Wait until Revit is idle again, then run the same apply once more: committed parts are skipped, and only the interrupted part is repeated. If a single part needs longer, increase --timeout-ms (e.g. --timeout-ms 600000).";
 
             return new ExecutionOutcome
             {

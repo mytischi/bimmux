@@ -680,7 +680,26 @@ pub(crate) fn build_element_meshes(
             )
             .mm;
             let sk_lower = sync_key.trim().to_lowercase();
-            if let (Some(hw), Some(ops)) = (
+            let curtain = v03_ctx
+                .host_walls
+                .get(&sk_lower)
+                .filter(|hw| hw.arc.is_none())
+                .and_then(|hw| Some((hw, crate::curtain::curtain_parts(el, &v03_ctx.curtain, scale)?)));
+            if let Some((hw, boxes)) = curtain {
+                for part in boxes {
+                    let rgba = part
+                        .material
+                        .as_deref()
+                        .and_then(|m| v03_ctx.lookup_material(m))
+                        .map(|(c, op)| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, op])
+                        .unwrap_or(if part.is_panel {
+                            solid_rgba
+                        } else {
+                            [solid_rgba[0], solid_rgba[1], solid_rgba[2], 1.0]
+                        });
+                    parts.push((part.mesh(hw.p0, hw.dir_xy), ROLE_SOLID, rgba));
+                }
+            } else if let (Some(hw), Some(ops)) = (
                 v03_ctx.host_walls.get(&sk_lower),
                 v03_ctx.wall_openings.get(&sk_lower).filter(|o| !o.is_empty()),
             ) {

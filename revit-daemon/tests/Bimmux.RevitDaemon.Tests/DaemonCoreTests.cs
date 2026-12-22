@@ -1315,5 +1315,157 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(500.0, spanX.Value, 1);
             Assert.Equal(1000.0, spanZ.Value, 1);
         }
+
+        [Fact]
+        public void LinkedOrOpenedDocumentDoesNotReplaceTheActiveOne()
+        {
+            var open = new List<string> { "Link B", "Model A" };
+            Assert.Equal("Model A", InstanceRegistry.ResolveActiveDocument(null, "Model A", "Link B", open));
+            Assert.Equal("Link B", InstanceRegistry.ResolveActiveDocument("Link B", "Model A", null, open));
+            // Saved under a new name: the old title is gone, the saved document takes its place.
+            Assert.Equal("Model A2", InstanceRegistry.ResolveActiveDocument(null, "Model A", "Model A2", new List<string> { "X", "Model A2" }));
+            Assert.Null(InstanceRegistry.ResolveActiveDocument(null, "Model A", null, new List<string>()));
+        }
+
+        [Fact]
+        public void NamedLevelIsAdoptedUnlessTrackedElsewhere()
+        {
+            Assert.Equal("create", BimBuilder.ClassifyNamedLevelAdoption(false, false));
+            Assert.Equal("adopt", BimBuilder.ClassifyNamedLevelAdoption(true, false));
+            Assert.Equal("conflict", BimBuilder.ClassifyNamedLevelAdoption(true, true));
+        }
+
+        [Fact]
+        public void VoidAcrossMaterialsIsSplitIntoOneCopyPerMaterial()
+        {
+            var mats = new Dictionary<string, string> { ["stone1"] = "Stone", ["ring"] = "Green", ["stone2"] = "stone" };
+            var groups = BimBuilder.GroupVoidTargetsByMaterial(new[] { "stone1", "ring", "stone2" }, mats);
+            Assert.Equal(2, groups.Count);
+            Assert.Equal(new[] { "stone1", "stone2" }, groups[0]);
+            Assert.Equal(new[] { "ring" }, groups[1]);
+
+            var copies = BimBuilder.SplitVoidForRemainingMaterials(
+                new Dictionary<string, object> { ["id"] = "cut", ["is_void"] = true },
+                new List<List<string>> { groups[1] });
+            var copy = Assert.Single(copies);
+            Assert.Equal("cut", copy["id"]);
+            Assert.Equal(new object[] { "ring" }, (List<object>)copy["cuts_form_ids"]);
+            Assert.True(copy.ContainsKey(BimBuilder.VoidMaterialCopyKey));
+
+            Dictionary<string, object> Def(string ringMaterial) => new Dictionary<string, object>
+            {
+                ["key"] = "k",
+                ["parametric"] = new Dictionary<string, object>
+                {
+                    ["forms"] = new List<object>
+                    {
+                        new Dictionary<string, object> { ["id"] = "body", ["material"] = "Stone" },
+                        new Dictionary<string, object> { ["id"] = "ring", ["material"] = ringMaterial },
+                        new Dictionary<string, object> { ["id"] = "cut", ["is_void"] = true }
+                    }
+                }
+            };
+            Assert.True(BimBuilder.HasVoidAcrossMaterials(Def("Green")));
+            Assert.False(BimBuilder.HasVoidAcrossMaterials(Def("Stone")));
+        }
+
+        [Fact]
+        public void ApplyBatchStopsOnlyAfterSomeWorkAndReturnsResumeToken()
+        {
+            Assert.False(ApplyBatch.IsBudgetSpent(0, 1000000, 5));
+            Assert.False(ApplyBatch.IsBudgetSpent(1000, 5000, 0));
+            Assert.False(ApplyBatch.IsBudgetSpent(1000, 500, 3));
+            Assert.True(ApplyBatch.IsBudgetSpent(1000, 1000, 1));
+
+            var batch = ApplyBatch.FromParams(new Dictionary<string, object>
+            {
+                ["batch_budget_ms"] = 1000,
+                ["resume"] = new Dictionary<string, object>
+                {
+                    ["next_index"] = 7,
+                    ["mep_mutated"] = true,
+                    ["failed_families"] = new List<object> { "fam/a" }
+                }
+            });
+            Assert.True(batch.Complete);
+            Assert.Equal(7, batch.NextIndex);
+            Assert.True(batch.MepMutated);
+            Assert.Contains("fam/a", batch.FailedFamilies);
+
+            batch.AdvanceTo(9);
+            batch.StopAt("elements");
+            var res = batch.ToResult(20);
+            Assert.Equal(false, res["complete"]);
+            Assert.Equal(9, res["elements_done"]);
+            Assert.Equal(9, ((Dictionary<string, object>)res["resume"])["next_index"]);
+
+            var whole = ApplyBatch.FromParams(new Dictionary<string, object>());
+            Assert.False(whole.Enabled);
+            Assert.False(whole.ToResult(20).ContainsKey("resume"));
+        }
+
+        [Fact]
+        public void Prune_NeverDeletesLoadedFamilies()
+        {
+            var seen = new HashSet<string> { "wall/kept" };
+            Assert.True(SyncEngine.IsPrunable("wall/gone", "src", "src", seen));
+            Assert.False(SyncEngine.IsPrunable("wall/kept", "src", "src", seen));
+            Assert.False(SyncEngine.IsPrunable("wall/gone", "other", "src", seen));
+            Assert.False(SyncEngine.IsPrunable("family_def:src/door", "src", "src", seen));
+        }
+
+        [Fact]
+        public void CurtainLines_AreInnerPositions_AndMustFillTheWall()
+        {
+            Assert.Equal(new List<double> { 800, 1800 }, BimBuilder.CurtainLinePositionsMm(new List<double> { 800, 1000, 1200 }, 3000, "columns", "w"));
+            Assert.Empty(BimBuilder.CurtainLinePositionsMm(new List<double>(), 3000, "columns", "w"));
+            Assert.Equal("CURTAIN_GRID_MISMATCH", Assert.Throws<BimmuxException>(() =>
+                BimBuilder.CurtainLinePositionsMm(new List<double> { 800, 1000 }, 3000, "columns", "w")).ErrorCode);
+            Assert.Equal("CURTAIN_GRID_INVALID", Assert.Throws<BimmuxException>(() =>
+                BimBuilder.CurtainLinePositionsMm(new List<double> { 3000, 0 }, 3000, "columns", "w")).ErrorCode);
+        }
+
+        [Fact]
+        public void CurtainLines_AreMovedRatherThanReplaced()
+        {
+            Assert.Equal(new[] { 0, 1 }, BimBuilder.MatchCurtainLines(new List<double> { 800, 1800 }, new List<double> { 700, 1900 }));
+            // A line is added: the two old ones stay with their nearest new places.
+            Assert.Equal(new[] { 0, 1 }, BimBuilder.MatchCurtainLines(new List<double> { 800, 1800 }, new List<double> { 800, 1800, 2300 }));
+            // A line goes: the middle one has no place left.
+            Assert.Equal(new[] { 0, -1, 1 }, BimBuilder.MatchCurtainLines(new List<double> { 800, 1800, 2300 }, new List<double> { 800, 2300 }));
+        }
+
+        [Fact]
+        public void CurtainCells_AreFoundByPosition()
+        {
+            var lines = new List<double> { 8, 18 };
+            Assert.Equal(0, BimBuilder.CurtainCellAt(lines, 30, 4, 1e-4));
+            Assert.Equal(1, BimBuilder.CurtainCellAt(lines, 30, 13, 1e-4));
+            Assert.Equal(2, BimBuilder.CurtainCellAt(lines, 30, 29, 1e-4));
+            Assert.Equal(-1, BimBuilder.CurtainCellAt(lines, 30, 31, 1e-4));
+            Assert.Equal(-1, BimBuilder.CurtainCellAt(lines, 30, -1, 1e-4));
+
+            Assert.True(BimBuilder.TryReadCell(new Dictionary<string, object> { ["column"] = 2L, ["row"] = 0L }, out int c, out int r));
+            Assert.Equal((2, 0), (c, r));
+            Assert.False(BimBuilder.TryReadCell(new Dictionary<string, object> { ["column"] = -1L, ["row"] = 0L }, out _, out _));
+        }
+
+        [Fact]
+        public void OrdinaryWallsAndFamilies_AreNotTakenForCurtainOnes()
+        {
+            var plain = new Dictionary<string, object> { ["kind"] = "wall", ["type_name"] = "Generic" };
+            Assert.False(BimBuilder.HasCurtainSpec(plain));
+            Assert.Null(JsonCodec.FindObject(plain, "cell"));
+            plain["curtain"] = new Dictionary<string, object> { ["columns"] = new List<object> { 1000.0 } };
+            Assert.True(BimBuilder.HasCurtainSpec(plain));
+        }
+
+        [Fact]
+        public void MullionAndPanelTypes_ComeBeforeWallTypes()
+        {
+            int Order(string kind) => BimBuilder.SystemTypeOrder(new Dictionary<string, object> { ["kind"] = kind });
+            Assert.True(Order("mullion") < Order("wall"));
+            Assert.True(Order("curtain_panel") < Order("wall"));
+        }
     }
 }

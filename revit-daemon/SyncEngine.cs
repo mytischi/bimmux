@@ -346,6 +346,14 @@ namespace Bimmux.RevitDaemon
             var changes = new List<object>();
             var missingTypes = new List<object>();
             var missingLevels = new List<string>();
+            var conflicts = new List<object>();
+            var planCtx = new CoordContext(doc, ir);
+            var levelsByNamePlan = new Dictionary<string, Level>(StringComparer.OrdinalIgnoreCase);
+            foreach (var lvl in new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>())
+            {
+                if (!string.IsNullOrEmpty(lvl.Name) && !levelsByNamePlan.ContainsKey(lvl.Name))
+                    levelsByNamePlan[lvl.Name] = lvl;
+            }
             var seenKeys = new HashSet<string>(StringComparer.Ordinal);
 
             int createCount = 0, updateCount = 0, adoptCount = 0, noopCount = 0, deleteCount = 0;
@@ -405,6 +413,7 @@ namespace Bimmux.RevitDaemon
 
                 string action;
                 long? existingId = null;
+                double? moveMm = null;
                 if (!tracked.TryGetValue(syncKey, out var rec) || rec.Element == null)
                 {
                     var adoptedRec = TryAdoptByUniqueId(doc, el, syncKey, kind, tracked, trackedUniqueIdsPlan);
@@ -417,8 +426,32 @@ namespace Bimmux.RevitDaemon
                     }
                     else
                     {
-                        action = "create";
-                        createCount++;
+                        var datum = kind == "level" || kind == "grid"
+                            ? BimBuilder.PlanNamedDatum(doc, el, kind, syncKey, planCtx, levelsByNamePlan)
+                            : null;
+                        action = datum?.Action ?? "create";
+                        existingId = datum?.ElementId;
+                        if (action == "adopt")
+                        {
+                            adoptCount++;
+                            moveMm = datum.MoveMm;
+                        }
+                        else if (action == "conflict")
+                        {
+                            conflicts.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["sync_key"] = syncKey,
+                                ["kind"] = kind,
+                                ["code"] = datum.Conflict.ErrorCode,
+                                ["message"] = datum.Conflict.Message,
+                                ["hint"] = datum.Conflict.Hint,
+                                ["context"] = datum.Conflict.Context
+                            });
+                        }
+                        else
+                        {
+                            createCount++;
+                        }
                     }
                 }
                 else
@@ -469,21 +502,24 @@ namespace Bimmux.RevitDaemon
                     }
                 }
 
-                changes.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                var change = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["sync_key"] = syncKey,
                     ["kind"] = kind,
                     ["action"] = action,
                     ["element_id"] = existingId,
                     ["content_hash"] = hashes.FullHash
-                });
+                };
+                if (moveMm.HasValue)
+                    change["move_mm"] = moveMm.Value;
+                changes.Add(change);
             }
 
             if (prune && !string.IsNullOrEmpty(sourceId))
             {
                 foreach (var kv in tracked)
                 {
-                    if (string.Equals(kv.Value.SourceId, sourceId, StringComparison.Ordinal) && !seenKeys.Contains(kv.Key))
+                    if (IsPrunable(kv.Key, kv.Value.SourceId, sourceId, seenKeys))
                     {
                         deleteCount++;
                         changes.Add(new Dictionary<string, object>(StringComparer.Ordinal)
@@ -503,7 +539,7 @@ namespace Bimmux.RevitDaemon
                 ["source_id"] = sourceId,
                 ["prune"] = prune,
                 ["fallback_types"] = fallbackTypes,
-                ["has_changes"] = (createCount + updateCount + adoptCount + deleteCount) > 0,
+                ["has_changes"] = (createCount + updateCount + adoptCount + deleteCount + conflicts.Count) > 0,
                 ["summary"] = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["create"] = createCount,
@@ -511,8 +547,10 @@ namespace Bimmux.RevitDaemon
                     ["adopt"] = adoptCount,
                     ["delete"] = deleteCount,
                     ["noop"] = noopCount,
+                    ["conflict"] = conflicts.Count,
                     ["total"] = elements.Count
                 },
+                ["conflicts"] = conflicts,
                 ["missing_levels"] = missingLevels,
                 ["missing_types"] = missingTypes,
                 ["warnings"] = planWarnings,
@@ -532,8 +570,10 @@ namespace Bimmux.RevitDaemon
             bool applyColors,
             string baseDir,
             List<Dictionary<string, object>> warnings,
-            ApplyProgressTracker progress = null)
+            ApplyProgressTracker progress = null,
+            ApplyBatch batch = null)
         {
+            batch ??= new ApplyBatch(0, null);
             ValidateSchemaVersion(ir);
             var elements = SortElementsTopologically(ExtractElements(ir));
             int famTotal = (ir.TryGetValue("family_definitions", out var fdRaw) && fdRaw is IList<object> fdList) ? fdList.Count : 0;
@@ -549,7 +589,6 @@ namespace Bimmux.RevitDaemon
             var seenKeys = new HashSet<string>(StringComparer.Ordinal);
             var mepCurveIds = new List<ElementId>();
             var mepEquipIds = new List<ElementId>();
-            bool mepMutated = false;
             int mepFittingsCreated = 0;
             int created = 0, updated = 0, adopted = 0, recreated = 0, skipped = 0, deleted = 0, failed = 0;
             var trackedUniqueIds = new HashSet<string>(
@@ -562,7 +601,8 @@ namespace Bimmux.RevitDaemon
                 elementIdToSyncKey[kv.Value.ElementId] = kv.Key;
 
             // Pre-write warning for Copy/Monitored levels and grids (IsMonitoringLinkElement)
-            WarnOnMonitoredLevelsAndGrids(doc, elements, tracked, warnings);
+            if (batch.NextIndex == 0)
+                WarnOnMonitoredLevelsAndGrids(doc, elements, tracked, warnings);
 
             using (var txContext = new BatchTransactionContext(
                 doc,
@@ -579,7 +619,7 @@ namespace Bimmux.RevitDaemon
                 if (ir.ContainsKey("family_definitions"))
                 {
                     progress?.SetPhase("precompile_families");
-                    precompiledFamilies = BimBuilder.PrecompileFamilyDefinitionsOutsideTransaction(buildCtx, ir);
+                    precompiledFamilies = BimBuilder.PrecompileFamilyDefinitionsOutsideTransaction(buildCtx, ir, batch);
                     progress?.SetFamiliesProcessed(precompiledFamilies?.Count ?? 0);
                     if (progress?.IsCancelRequested == true)
                     {
@@ -587,6 +627,10 @@ namespace Bimmux.RevitDaemon
                         throw new OperationCanceledException("Apply cancelled due to RPC timeout during family precompilation.");
                     }
                 }
+
+                // Compiled families stay in the .rfa cache, so the next call goes on from here.
+                if (!batch.Complete)
+                    return BuildApplyResult();
 
                 txContext.Start();
 
@@ -596,18 +640,42 @@ namespace Bimmux.RevitDaemon
                 if (ir.ContainsKey("materials") || ir.ContainsKey("system_types") || ir.ContainsKey("family_definitions"))
                 {
                     progress?.SetPhase("pass0_definitions");
-                    pass0Summary = BimBuilder.ApplyPass0Definitions(buildCtx, ir, sourceId, precompiledFamilies);
+                    pass0Summary = BimBuilder.ApplyPass0Definitions(buildCtx, ir, sourceId, precompiledFamilies, batch);
                     if (progress?.IsCancelRequested == true)
                         throw new OperationCanceledException("Apply cancelled due to RPC timeout during Pass 0 definitions.");
                 }
 
                 progress?.SetPhase("elements");
                 int processedIdx = 0;
+                int resumeIndex = batch.NextIndex;
                 foreach (var el in elements)
                 {
+                    if (!batch.Complete)
+                        break;
+                    if (processedIdx < resumeIndex)
+                    {
+                        // Finished by an earlier call: only keep its identity for prune and MEP connections.
+                        var doneKey = JsonCodec.GetString(el, "sync_key", string.Empty);
+                        seenKeys.Add(doneKey);
+                        if (tracked.TryGetValue(doneKey, out var done) && IsElementAlive(doc, done.Element))
+                        {
+                            if (done.Element is MEPCurve)
+                                mepCurveIds.Add(done.Element.Id);
+                            else if (done.Element is FamilyInstance doneFi && doneFi.MEPModel?.ConnectorManager != null)
+                                mepEquipIds.Add(doneFi.Id);
+                        }
+                        processedIdx++;
+                        continue;
+                    }
+                    if (batch.ShouldStop(processedIdx - resumeIndex))
+                    {
+                        batch.StopAt("elements");
+                        break;
+                    }
                     if (progress?.IsCancelRequested == true)
                         throw new OperationCanceledException($"Apply cancelled due to RPC timeout after {processedIdx}/{elements.Count} elements.");
                     processedIdx++;
+                    batch.AdvanceTo(processedIdx);
                     progress?.SetElementsProcessed(processedIdx);
                     var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
                     var kind = (JsonCodec.GetString(el, "kind", string.Empty) ?? string.Empty).ToLowerInvariant();
@@ -714,13 +782,13 @@ namespace Bimmux.RevitDaemon
 
                         if (IsMepKind(kind))
                         {
-                            mepMutated = true;
+                            batch.MepMutated = true;
                             if (itemRes.Element is MEPCurve)
                                 mepCurveIds.Add(itemRes.Element.Id);
                         }
                         if (itemRes.Element is FamilyInstance placedFi && placedFi.MEPModel?.ConnectorManager != null)
                         {
-                            mepMutated = true;
+                            batch.MepMutated = true;
                             mepEquipIds.Add(placedFi.Id);
                         }
 
@@ -775,12 +843,12 @@ namespace Bimmux.RevitDaemon
                     }
                 }
 
-                if (prune && !string.IsNullOrEmpty(sourceId))
+                if (batch.Complete && prune && !string.IsNullOrEmpty(sourceId))
                 {
                     var toDelete = new List<TrackRecord>();
                     foreach (var kv in tracked)
                     {
-                        if (string.Equals(kv.Value.SourceId, sourceId, StringComparison.Ordinal) && !seenKeys.Contains(kv.Key))
+                        if (IsPrunable(kv.Key, kv.Value.SourceId, sourceId, seenKeys))
                             toDelete.Add(kv.Value);
                     }
 
@@ -788,9 +856,10 @@ namespace Bimmux.RevitDaemon
                     {
                         try
                         {
-                            if (doc.GetElement(new ElementId(rec.ElementId)) != null)
+                            var doomed = doc.GetElement(new ElementId(rec.ElementId));
+                            if (doomed != null)
                             {
-                                doc.Delete(new ElementId(rec.ElementId));
+                                BimBuilder.RemoveCurtainInsertOrDelete(doc, doomed);
                                 deleted++;
                                 results.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                                 {
@@ -813,8 +882,8 @@ namespace Bimmux.RevitDaemon
                     }
                 }
 
-                // Auto-connect MEP graph elbows/tees + equipment connectors once per apply transaction
-                if (mepMutated)
+                // Auto-connect MEP graph elbows/tees + equipment connectors once per apply
+                if (batch.Complete && batch.MepMutated)
                 {
                     if (mepCurveIds.Count >= 2)
                     {
@@ -846,6 +915,10 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
+            return BuildApplyResult();
+
+            Dictionary<string, object> BuildApplyResult()
+            {
             var applyRes = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 ["document"] = doc.Title ?? string.Empty,
@@ -866,7 +939,10 @@ namespace Bimmux.RevitDaemon
             };
             if (pass0Summary.Count > 0)
                 applyRes["pass0"] = pass0Summary;
+            if (batch.Enabled)
+                applyRes["batch"] = batch.ToResult(elements.Count);
             return applyRes;
+            }
         }
 
         public static Dictionary<string, object> Pull(Document doc, Dictionary<string, object> paramObj)
@@ -1064,6 +1140,10 @@ namespace Bimmux.RevitDaemon
                         ["curve"] = GeometryConverter.FromRevitCurve(lc.Curve, ctx, linkXf)
                     };
 
+                    var curtain = BimBuilder.ReadCurtainForPull(w, ctx);
+                    if (curtain != null)
+                        fields["curtain"] = curtain;
+
                     if (includeInserts)
                     {
                         var inserts = ExtractWallInserts(targetDoc, w, ctx, linkXf);
@@ -1118,6 +1198,8 @@ namespace Bimmux.RevitDaemon
                                     XYZ rawHand = TryGetOrientationSafe(() => fi.HandOrientation);
                                     var hand = rawHand != null ? ctx.FromRevitVector(XfVec(rawHand)) : null;
                                     if (hand != null) insFields["hand"] = hand;
+                                    var insCell = BimBuilder.ReadCellForPull(fi);
+                                    if (insCell != null) insFields["cell"] = insCell;
 
                                     outElements.Add(Wrap(fi, "family_instance", fiTrack, insFields));
                                 }
@@ -1598,6 +1680,8 @@ namespace Bimmux.RevitDaemon
                 {
                     if (emittedInsertElementIds.Contains(fi.Id.Value)) continue;
                     if (emittedMepEquipmentIds.Contains(fi.Id.Value)) continue;
+                    // Mullions and panels come back with their curtain wall, not as loose instances.
+                    if ((fi is Mullion || fi is Panel) && fi.Host is Wall) continue;
 
                     var track = ElementTracker.TryRead(fi);
                     // Only pull generic/component family instances that aren't already exported as Columns/Beams
@@ -1639,6 +1723,8 @@ namespace Bimmux.RevitDaemon
                         XYZ rawHand = TryGetOrientationSafe(() => fi.HandOrientation);
                         var hand = rawHand != null ? ctx.FromRevitVector(XfVec(rawHand)) : null;
                         if (hand != null) fields["hand"] = hand;
+                        var cell = BimBuilder.ReadCellForPull(fi);
+                        if (cell != null) fields["cell"] = cell;
 
                         outElements.Add(Wrap(fi, "family_instance", track, fields));
                     }
@@ -2664,6 +2750,17 @@ namespace Bimmux.RevitDaemon
                 || (!stored.IsV2 && string.Equals(stored.FullHash, currentHashes.FullHash, StringComparison.OrdinalIgnoreCase));
 
             return isParamsOnly ? "updated_params_only" : "upsert";
+        }
+
+        /// <summary>
+        /// Prune removes elements that left the IR. Loaded families carry a track record too, but deleting a family takes
+        /// every instance with it, including those just applied and those the user placed by hand, so families always stay.
+        /// </summary>
+        internal static bool IsPrunable(string trackedKey, string trackedSourceId, string sourceId, ICollection<string> seenKeys)
+        {
+            return string.Equals(trackedSourceId, sourceId, StringComparison.Ordinal)
+                && !seenKeys.Contains(trackedKey)
+                && !trackedKey.StartsWith(BimBuilder.FamilyTrackKeyPrefix, StringComparison.Ordinal);
         }
 
         /// <summary>

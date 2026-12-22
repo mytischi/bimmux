@@ -299,7 +299,22 @@ pub fn bodies_from_ir_with_diagnostics(
                             scale,
                             defs.wall_default_height_mm,
                         );
-                        wall_curve_mesh(curve, p0, p1, scale, wall_thick, 0.0, h)
+                        let len = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
+                        match bimmux_geom::curtain_parts(el, &v03_ctx.curtain, scale)
+                            .filter(|_| parse_arc_mid(curve, scale).is_none() && len > 1.0)
+                        {
+                            Some(boxes) => {
+                                let dir = [(p1[0] - p0[0]) / len, (p1[1] - p0[1]) / len];
+                                let mut merged: RawMesh = (Vec::new(), Vec::new());
+                                for (verts, tris) in boxes.iter().map(|b| b.mesh(p0, dir)) {
+                                    let base = merged.0.len() as u32;
+                                    merged.0.extend(verts);
+                                    merged.1.extend(tris.into_iter().map(|t| t.map(|i| i + base)));
+                                }
+                                Some(merged)
+                            }
+                            None => wall_curve_mesh(curve, p0, p1, scale, wall_thick, 0.0, h),
+                        }
                     } else {
                         None
                     }

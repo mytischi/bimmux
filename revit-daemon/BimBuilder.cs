@@ -518,6 +518,14 @@ namespace Bimmux.RevitDaemon
                 if (CategoryTemplateBaseNames.TryGetValue(normCat, out var catNames))
                     AddNames(catNames);
             }
+            else if (normHost == "curtain_panel")
+            {
+                AddNames(normCat.Equals("OST_Doors", StringComparison.OrdinalIgnoreCase)
+                    ? new[] { "Metric Door - Curtain Wall.rft", "Метрическая система, дверь - Витраж.rft" }
+                    : normCat.Equals("OST_Windows", StringComparison.OrdinalIgnoreCase)
+                        ? new[] { "Metric Window - Curtain Wall.rft", "Метрическая система, окно - Витраж.rft" }
+                        : new[] { "Metric Curtain Wall Panel.rft", "Метрическая система, панель витража.rft" });
+            }
             else if (normHost == "adaptive")
             {
                 if (HostingTemplateBaseNames.TryGetValue("adaptive", out var adpNames))
@@ -536,6 +544,7 @@ namespace Bimmux.RevitDaemon
                 !normCat.Equals("OST_Doors", StringComparison.OrdinalIgnoreCase) &&
                 !normCat.Equals("OST_Windows", StringComparison.OrdinalIgnoreCase) &&
                 normHost != "wall_opening" &&
+                normHost != "curtain_panel" &&
                 normHost != "profile" &&
                 normHost != "adaptive";
 

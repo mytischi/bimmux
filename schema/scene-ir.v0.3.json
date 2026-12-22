@@ -747,6 +747,84 @@
               "default": false,
               "description": "Controls Revit automatic wall end joins (WallUtils.AllowWallJoinAtEnd / DisallowWallJoinAtEnd). Defaults to false so newly created wall axes and endpoints stay exact to IR coordinates; set true to allow Revit auto-joins."
             },
+            "curtain": {
+              "type": "object",
+              "description": "Curtain wall grid as cell sizes between grid line axes: columns from the start of the wall curve, rows from its base. They must add up to the wall length and height. Doors and windows fill cells through family_instance.cell.",
+              "additionalProperties": true,
+              "properties": {
+                "columns": {
+                  "type": "array",
+                  "items": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  }
+                },
+                "rows": {
+                  "type": "array",
+                  "items": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  }
+                },
+                "panels": {
+                  "type": "array",
+                  "description": "Cells with another panel type than the wall type's.",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "column",
+                      "row",
+                      "type"
+                    ],
+                    "properties": {
+                      "column": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "row": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "type": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    }
+                  }
+                },
+                "remove_mullions": {
+                  "type": "array",
+                  "description": "Cell sides without a mullion, such as the sill of a door.",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "column",
+                      "row",
+                      "side"
+                    ],
+                    "properties": {
+                      "column": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "row": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "side": {
+                        "type": "string",
+                        "enum": [
+                          "bottom",
+                          "top",
+                          "left",
+                          "right"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            },
             "curtain_u_offsets": {
               "type": "array",
               "items": {
@@ -1075,6 +1153,24 @@
             },
             "host_sync_key": {
               "$ref": "#/$defs/sync_key"
+            },
+            "cell": {
+              "type": "object",
+              "description": "Curtain wall cell this door, window or panel fills (host_sync_key is the curtain wall; its family has hosting 'curtain_panel').",
+              "required": [
+                "column",
+                "row"
+              ],
+              "properties": {
+                "column": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "row": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
             },
             "host_face": {
               "type": "object",
@@ -1674,7 +1770,9 @@
             "floor",
             "roof",
             "ceiling",
-            "toposolid"
+            "toposolid",
+            "mullion",
+            "curtain_panel"
           ]
         },
         "name": {
@@ -1682,6 +1780,65 @@
           "minLength": 1
         },
         "base_type": {
+          "type": "string"
+        },
+        "curtain": {
+          "type": "object",
+          "description": "Makes a 'wall' type a curtain wall type: mullion types by side and direction, the typical panel, and which mullions run through.",
+          "additionalProperties": true,
+          "properties": {
+            "mullions": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "left": {
+                  "type": "string"
+                },
+                "right": {
+                  "type": "string"
+                },
+                "bottom": {
+                  "type": "string"
+                },
+                "top": {
+                  "type": "string"
+                },
+                "vertical": {
+                  "type": "string"
+                },
+                "horizontal": {
+                  "type": "string"
+                }
+              }
+            },
+            "panel": {
+              "type": "string"
+            },
+            "continuous": {
+              "type": "string",
+              "enum": [
+                "vertical",
+                "horizontal"
+              ],
+              "default": "vertical"
+            }
+          }
+        },
+        "width_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Mullion width along the wall face."
+        },
+        "depth_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Mullion depth across the wall."
+        },
+        "offset_mm": {
+          "type": "number",
+          "description": "Mullion or panel centre from the wall curve, positive toward the exterior."
+        },
+        "material": {
           "type": "string"
         },
         "thickness_mm": {
@@ -2606,6 +2763,7 @@
           "enum": [
             "level",
             "wall_opening",
+            "curtain_panel",
             "wall",
             "face",
             "face_based",

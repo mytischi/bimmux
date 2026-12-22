@@ -18,6 +18,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_PATH = REPO_ROOT / "schema" / "scene-ir.v0.1.json"
+SCHEMA_V03_PATH = REPO_ROOT / "schema" / "scene-ir.v0.3.json"
 
 # Ensure repo-local packages/scripts are importable regardless of pytest invocation CWD.
 for _rel in (
@@ -231,9 +232,11 @@ def ir_schema() -> dict[str, Any]:
 
 @pytest.fixture(scope="session")
 def validate_ir(ir_schema: dict[str, Any]) -> Callable[[dict[str, Any]], None]:
-    validator = jsonschema.Draft202012Validator(ir_schema)
+    v01 = jsonschema.Draft202012Validator(ir_schema)
+    v03 = jsonschema.Draft202012Validator(json.loads(SCHEMA_V03_PATH.read_text(encoding="utf-8")))
 
     def _validate(doc: dict[str, Any]) -> None:
+        validator = v03 if doc.get("schema_version") == "0.3" else v01
         errors = sorted(validator.iter_errors(doc), key=lambda e: list(e.path))
         if errors:
             formatted = "; ".join(f"{list(e.path)}: {e.message}" for e in errors[:5])

@@ -1395,6 +1395,10 @@ pub fn extract_system_type_thicknesses_mm(doc: &Value) -> HashMap<(String, Strin
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(layer_sum);
+        let thick_mm = match st.get("curtain") {
+            Some(_) => crate::curtain::curtain_type_thickness_mm(doc, &name).unwrap_or(thick_mm),
+            None => thick_mm,
+        };
         if thick_mm.is_finite() && thick_mm > 0.0 && thick_mm <= EXPLICIT_THICK_BOUNDS.1 {
             out.insert((kind, name), thick_mm);
         }
