@@ -12,7 +12,7 @@
     <AppendTargetFrameworkToOutputPath Condition="'$(RevitVersion)' != '2025'">true</AppendTargetFrameworkToOutputPath>
     <AppendTargetFrameworkToOutputPath Condition="'$(RevitVersion)' == '2025'">false</AppendTargetFrameworkToOutputPath>
     <OutputPath Condition="'$(RevitVersion)' == '2025'">bin\$(Configuration)\revit2025\</OutputPath>
-    <Version>0.8.4</Version>
+    <Version>0.8.5</Version>
     <UseNuGetRevitApi Condition="'$(UseNuGetRevitApi)' == ''">false</UseNuGetRevitApi>
 
     <AutodeskProgramFiles Condition="'$(AutodeskProgramFiles)' == '' and '$(ProgramW6432)' != ''">$(ProgramW6432)\Autodesk</AutodeskProgramFiles>
