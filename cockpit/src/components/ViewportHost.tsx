@@ -74,6 +74,7 @@ export interface ViewportHostHandle {
   clearSelection: () => void;
   deselectKey: (syncKey: string) => void;
   setSelection: (syncKeys: string[]) => void;
+  setSidebarOpen: (open: boolean) => void;
   sendShortcut: (key: string, shiftKey?: boolean) => void;
   setMeasureMode: (enabled: boolean) => void;
   clearMeasurements: () => void;
@@ -121,6 +122,7 @@ interface Props {
   onSearchShortcut: () => void;
   onCommandPaletteShortcut?: () => void;
   onOpenProperties?: () => void;
+  onDrawerOpenChange?: (open: boolean) => void;
   onEngineChange?: (engine: string) => void;
 }
 
@@ -178,6 +180,7 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     onSearchShortcut,
     onCommandPaletteShortcut,
     onOpenProperties,
+    onDrawerOpenChange,
     onEngineChange,
   },
   ref
@@ -199,7 +202,7 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
   const [drawer, setDrawer] = useState({
     open: false,
     width: 268,
-    collapsedWidth: 44,
+    collapsedWidth: 0,
     pillsBottom: 0,
     pillsLeft: 0,
     pillsRight: 0,
@@ -341,6 +344,9 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     setSelection(syncKeys) {
       postToViewer({ type: "bimmux:setSelection", syncKeys });
     },
+    setSidebarOpen(open) {
+      postToViewer({ type: "bimmux:setSidebar", open });
+    },
     sendShortcut(key, shiftKey = false) {
       postToViewer({ type: "bimmux:shortcut", key, shiftKey: Boolean(shiftKey) });
     },
@@ -397,16 +403,20 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
             msg.state ? { camera: msg.state as CameraStateZup } : null
           );
           break;
-        case "bimmux:drawerState":
+        case "bimmux:drawerState": {
+          const isOpen = Boolean(msg.open);
           setDrawer((prev) => ({
-            open: Boolean(msg.open),
+            open: isOpen,
             width: Number(msg.width) || prev.width,
-            collapsedWidth: Number(msg.collapsedWidth) || prev.collapsedWidth,
+            collapsedWidth:
+              typeof msg.collapsedWidth === "number" ? msg.collapsedWidth : prev.collapsedWidth,
             pillsBottom: typeof msg.pillsBottom === "number" ? msg.pillsBottom : prev.pillsBottom,
             pillsLeft: typeof msg.pillsLeft === "number" ? msg.pillsLeft : prev.pillsLeft,
             pillsRight: typeof msg.pillsRight === "number" ? msg.pillsRight : prev.pillsRight,
           }));
+          onDrawerOpenChange?.(isOpen);
           break;
+        }
         case "bimmux:searchShortcut":
           onSearchShortcut();
           break;
@@ -430,6 +440,7 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     onSearchShortcut,
     onCommandPaletteShortcut,
     onOpenProperties,
+    onDrawerOpenChange,
     onClearHostFocus,
     onEngineChange,
   ]);
@@ -654,7 +665,11 @@ export const ViewportHost = forwardRef<ViewportHostHandle, Props>(function Viewp
     stageWidth,
   ]);
 
-  const chipsLeft = drawer.open ? drawer.width + 12 : drawer.collapsedWidth + 10;
+  const chipsLeft = drawer.open
+    ? drawer.width + 12
+    : drawer.collapsedWidth > 0
+    ? drawer.collapsedWidth + 10
+    : 12;
   const availTopWidth = stageWidth > 0 ? stageWidth - chipsLeft - 112 : 999;
   const dockChipsBottom = availTopWidth < 156;
   const showVisibilityPill = showIsolatedChip || hiddenCount > 0;

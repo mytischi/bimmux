@@ -282,7 +282,7 @@
   }
   .tree-toggle-btn:hover { color: var(--fg-1); background: var(--bg-hover); }
   .tree-toggle-btn svg { width: 15px; height: 15px; flex-shrink: 0; }
-  body.embedded .tree-toggle-btn { top: 12px; left: 12px; }
+  body.embedded .tree-toggle-btn { display: none !important; }
   .tree-toggle-btn.is-hidden {
     opacity: 0;
     transform: translateX(-8px);
@@ -4959,9 +4959,8 @@ function emitDrawerState() {
   const btn = document.getElementById("btn-toggle-sidebar");
   const dr = settledFixedRect(drawer, 8);
   const openWidth = dr ? Math.ceil(dr.right) : DRAWER_FOOTPRINT_PX;
-  const collapsedWidth = btn && btn.offsetWidth > 0
-    ? Math.ceil(btn.offsetWidth + (IS_EMBEDDED ? 12 : 14))
-    : (IS_EMBEDDED ? 44 : 46);
+  const br = visibleDomRect(btn, 8);
+  const collapsedWidth = br ? Math.ceil(br.right) : 0;
 
   let pillsBottom = 0;
   let pillsLeft = 0;
@@ -8281,6 +8280,10 @@ function wireControls() {
     }
     if (msg.type === "bimmux:shortcut") {
       dispatchViewportShortcut(String(msg.key || ""), Boolean(msg.shiftKey));
+      return;
+    }
+    if (msg.type === "bimmux:setSidebar") {
+      setSidebarOpen(typeof msg.open === "boolean" ? msg.open : !STATE.sidebarOpen);
       return;
     }
     if (msg.type === "bimmux:clearSelection") {

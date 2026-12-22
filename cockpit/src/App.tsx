@@ -13,6 +13,7 @@ import {
   MessageSquare,
   Minus,
   Palette,
+  PanelLeft,
   PanelRight,
   Plug,
   Plus,
@@ -158,6 +159,7 @@ export function App() {
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
   const [rightTab, setRightTab] = useState<RightTab>("metrics");
   const [panelOpen, setPanelOpen] = useState(true);
+  const [treeOpen, setTreeOpen] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
   const [panelWidth, setPanelWidth] = useState(PANEL_DEFAULT);
   const [hiddenSources, setHiddenSources] = useState<Set<string>>(() => new Set());
@@ -303,6 +305,13 @@ export function App() {
   const openPropertiesTab = useCallback(() => {
     setPanelOpen(true);
     setRightTab("properties");
+  }, []);
+  const handleToggleTree = useCallback(() => {
+    setTreeOpen((prev) => {
+      const next = !prev;
+      viewportRef.current?.setSidebarOpen(next);
+      return next;
+    });
   }, []);
 
   // Bootstrap client (Tauri IPC or Browser / LAN auto-discovery)
@@ -1357,6 +1366,19 @@ export function App() {
           <span className="brand-mark mono">{"{++}"}</span>
         </div>
 
+        {activeProject ? (
+          <button
+            type="button"
+            className={`icon-btn ${treeOpen ? "active" : ""}`}
+            aria-pressed={treeOpen}
+            onClick={handleToggleTree}
+            title={treeOpen ? t("tree.hide") : t("tree.show")}
+            aria-label={treeOpen ? t("tree.hide") : t("tree.show")}
+          >
+            <PanelLeft size={15} />
+          </button>
+        ) : null}
+
         <TabStrip
           projects={projects}
           activeId={activeId}
@@ -1663,6 +1685,7 @@ export function App() {
             onSearchShortcut={focusSearch}
             onCommandPaletteShortcut={toggleCommandPalette}
             onOpenProperties={openPropertiesTab}
+            onDrawerOpenChange={setTreeOpen}
             onEngineChange={setEngine}
           />
 

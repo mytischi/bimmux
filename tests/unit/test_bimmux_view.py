@@ -870,6 +870,18 @@ selectElement("wall/B", { modifiers: { ctrlKey: true, shiftKey: false, metaKey: 
 window.BIMMUX_VIEWPORT.send({ type: "bimmux:deselectKey", syncKey: "wall/A" });
 assert.deepEqual(Array.from(STATE.selectedKeys), ["wall/B"]);
 
+// 18. Cockpit topbar owns model tree toggle via bimmux:setSidebar + bimmux:drawerState
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:setSidebar", open: true });
+assert.equal(STATE.sidebarOpen, true);
+assert.equal(getEl("left-drawer").classList.contains("collapsed"), false);
+const drawerOpenedMsg = [...postedMessages].reverse().find((m) => m.type === "bimmux:drawerState");
+assert.equal(drawerOpenedMsg.open, true);
+window.BIMMUX_VIEWPORT.send({ type: "bimmux:setSidebar", open: false });
+assert.equal(STATE.sidebarOpen, false);
+assert.equal(getEl("left-drawer").classList.contains("collapsed"), true);
+const drawerClosedMsg = [...postedMessages].reverse().find((m) => m.type === "bimmux:drawerState");
+assert.equal(drawerClosedMsg.open, false);
+
 console.log("ARC79_OK");
 """.replace("__VIEWER_JS__", viewer_js_no_main)
 
@@ -886,6 +898,8 @@ def test_arc92_unified_cockpit_properties_omnibox_i18n_and_section_plane_contrac
     for marker in (
         "body.embedded #inspector",
         "body.embedded #cmd-overlay",
+        "body.embedded .tree-toggle-btn { display: none !important; }",
+        "bimmux:setSidebar",
         "bimmux:openProperties",
         "bimmux:commandPaletteShortcut",
         "bimmux:setSectionPlane",
@@ -923,5 +937,7 @@ def test_arc92_unified_cockpit_properties_omnibox_i18n_and_section_plane_contrac
         "BASELINE_COMPARE_ID",
         "section_box",
         "handleRevitPull",
+        "PanelLeft",
+        "onDrawerOpenChange={setTreeOpen}",
     ):
         assert marker in app_tsx, f"Missing {marker} in App.tsx"

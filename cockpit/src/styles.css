@@ -730,7 +730,7 @@ input[type="checkbox"] {
   align-items: baseline;
   gap: 7px;
   flex-shrink: 0;
-  margin-right: 10px;
+  margin-right: 6px;
   font-size: 14px;
 }
 .brand > * {
@@ -1200,7 +1200,7 @@ input[type="checkbox"] {
   margin-top: 12px;
 }
 
-/* Starts right of the viewer's model tree (button or open drawer) and stops short of the ViewCube */
+/* Starts right of the viewer's model tree drawer (when open) and stops short of the ViewCube */
 .viewport-context {
   position: absolute;
   top: var(--chips-top, 10px);
@@ -3119,7 +3119,7 @@ input[type="range"]::-webkit-slider-thumb {
 
 @media (max-width: 960px) {
   .brand {
-    margin-right: 8px;
+    margin-right: 4px;
   }
   .topbar-space {
     min-width: 4px;
