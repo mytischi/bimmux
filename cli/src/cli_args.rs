@@ -564,6 +564,22 @@ pub struct ClashArgs {
     /// Exit with code 2 if one or more blocking clashes are detected
     #[arg(long)]
     pub fail_on_clash: bool,
+
+    /// Exact 3D geometry gap search mode (finds unintended gaps between near elements such as walls/columns below slabs, wall-to-wall, wall-to-column, and frame-to-opening)
+    #[arg(long)]
+    pub gaps: bool,
+
+    /// Minimum gap distance in millimeters to report in --gaps mode (default: 2.0)
+    #[arg(long, default_value_t = 2.0)]
+    pub min_gap_mm: f64,
+
+    /// Maximum gap distance in millimeters to report in --gaps mode (default: 400.0)
+    #[arg(long, default_value_t = 400.0)]
+    pub max_gap_mm: f64,
+
+    /// Optional YAML or JSON list of intended gap pairs [sync_key_a, sync_key_b] to exclude in --gaps mode
+    #[arg(long)]
+    pub ignore_gaps: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]

@@ -220,6 +220,7 @@ fn default_rules(cfg: &ClashMatrixConfig) -> Vec<ClashRule> {
             tolerance_mm: 5.0,
             clearance_mm: 0.0,
             severity: None,
+            exclude: false,
             set_a: SetFilter::default(),
             set_b: SetFilter::default(),
         }]

@@ -227,10 +227,21 @@ pub fn bodies_from_ir_with_diagnostics(
             .unwrap_or("")
             .to_string();
         let lvl_z = level_z.get(&level.to_lowercase()).copied().unwrap_or(0.0);
+        let fdef_cat = if matches!(kind.as_str(), "family_instance" | "door" | "window") {
+            el.get("family_ref")
+                .or_else(|| el.get("family_name"))
+                .and_then(Value::as_str)
+                .and_then(|k| v03_ctx.family_defs.get(&k.trim().to_lowercase()))
+                .and_then(|fd| fd.get("category"))
+                .and_then(Value::as_str)
+        } else {
+            None
+        };
         let category = el
             .get("category")
             .or_else(|| el.get("revit").and_then(|r| r.get("category")))
             .and_then(Value::as_str)
+            .or(fdef_cat)
             .unwrap_or_else(|| default_category_for_kind(&kind))
             .to_string();
         let unique_id = el
