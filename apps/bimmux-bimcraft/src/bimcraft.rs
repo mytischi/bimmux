@@ -255,9 +255,55 @@ struct WallInfo {
     start: [f64; 2],
     end: [f64; 2],
     arc_deg: f64,
+    /// Scale factor from BIMCraft location-line arc length to IR centreline arc length
+    /// (1.0 for straight walls; `r_mid / r_loc` for shifted arc walls).
+    loc_to_mid_ratio: f64,
     level_name: String,
     level_elev: f64,
     base_offset: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WallTypeGeom {
+    thickness_mm: f64,
+    /// Core layer span `(c0, c1)` measured inward from the exterior face in mm
+    /// (matches BIMCraft `walls::depth`: first `structure` layer start to last `structure` layer end,
+    /// or `(0.0, thickness_mm)` when the wall type has no `structure` layer).
+    core_span: (f64, f64),
+}
+
+/// How far to the left of its BIMCraft location line the middle of a plain wall lies (ARC-129).
+/// Matches BIMCraft `crates/core/src/walls.rs::{depth, faces, centre}`.
+/// Returns `None` when the location line cannot be resolved (unknown location name, unknown wall
+/// thickness for a non-centre location, or a slanted non-centre wall).
+fn plain_wall_middle_offset(el: &Value, geom: Option<WallTypeGeom>) -> Option<f64> {
+    let loc = el
+        .get("location")
+        .and_then(Value::as_str)
+        .unwrap_or("centre")
+        .trim()
+        .to_ascii_lowercase();
+    if loc == "centre" || loc == "center" {
+        return Some(0.0);
+    }
+    if el
+        .get("slant")
+        .and_then(Value::as_f64)
+        .is_some_and(|s| s.is_finite() && s.abs() > 1e-4)
+    {
+        return None;
+    }
+    let g = geom.filter(|g| g.thickness_mm.is_finite() && g.thickness_mm > 0.0)?;
+    let (c0, c1) = g.core_span;
+    let ext = match loc.as_str() {
+        "core-centre" | "core-center" => (c0 + c1) * 0.5,
+        "exterior-finish" => 0.0,
+        "interior-finish" => g.thickness_mm,
+        "exterior-core" => c0,
+        "interior-core" => c1,
+        _ => return None,
+    };
+    Some(ext - g.thickness_mm * 0.5)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2168,6 +2214,7 @@ pub fn convert_bimc_project(
     // 3. Compound System Types (`types.wall`, `types.floor`, `types.roof`, `types.ceiling`)
     let mut system_types_out: Vec<Value> = Vec::new();
     let mut wall_type_thick_mm: HashMap<String, f64> = HashMap::new();
+    let mut wall_type_geom: HashMap<String, WallTypeGeom> = HashMap::new();
     let mut column_type_dims_mm: HashMap<String, (f64, f64)> = HashMap::new();
     if let Some(types_obj) = root.get("types").and_then(Value::as_object) {
         if let Some(col_types) = types_obj.get("column").and_then(Value::as_object) {
@@ -2202,6 +2249,7 @@ pub fn convert_bimc_project(
                             sum_layer_th = th;
                         }
                     }
+                    let mut core_span_opt: Option<(f64, f64)> = None;
                     if let Some(layers) = t_val.get("layers").and_then(Value::as_array) {
                         let mut out_layers = Vec::new();
                         let mut layers_acc = 0.0f64;
@@ -2217,11 +2265,17 @@ pub fn convert_bimc_project(
                                 "insulation" => "thermal".to_string(),
                                 _ => "structure".to_string(),
                             };
-                            let thick = l.get("thickness").and_then(Value::as_f64).unwrap_or(0.0);
-                            layers_acc += thick.max(0.0);
+                            let thick = l.get("thickness").and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
+                            if norm_fn == "structure" {
+                                core_span_opt = Some((
+                                    core_span_opt.map_or(layers_acc, |c| c.0),
+                                    layers_acc + thick,
+                                ));
+                            }
+                            layers_acc += thick;
                             let mut lo = Map::new();
                             lo.insert("function".to_string(), json!(norm_fn));
-                            lo.insert("thickness_mm".to_string(), json!(thick.max(0.0)));
+                            lo.insert("thickness_mm".to_string(), json!(thick));
                             if let Some(m_ref) = l.get("material").and_then(Value::as_str) {
                                 let resolved = guid_to_name
                                     .get(m_ref)
@@ -2242,9 +2296,15 @@ pub fn convert_bimc_project(
                         }
                     }
                     if sys_kind == "wall" && sum_layer_th > 0.0 {
+                        let wgeom = WallTypeGeom {
+                            thickness_mm: sum_layer_th,
+                            core_span: core_span_opt.unwrap_or((0.0, sum_layer_th)),
+                        };
                         wall_type_thick_mm.insert(t_name.clone(), sum_layer_th);
+                        wall_type_geom.insert(t_name.clone(), wgeom);
                         if let Some(g) = t_val.get("guid").and_then(Value::as_str) {
                             wall_type_thick_mm.insert(g.to_string(), sum_layer_th);
+                            wall_type_geom.insert(g.to_string(), wgeom);
                         }
                     }
                     system_types_out.push(Value::Object(st));
@@ -2455,16 +2515,19 @@ pub fn convert_bimc_project(
             let mut end = get_point2(el.get("end")).unwrap_or([1000.0, 0.0]);
             let arc_deg = el.get("arc").and_then(Value::as_f64).unwrap_or(0.0);
             let lvl_guid = el.get("level").and_then(Value::as_str).unwrap_or("");
-            let wall_type = {
-                let raw = el.get("type").and_then(Value::as_str).unwrap_or("");
-                guid_to_name.get(raw).map(String::as_str).unwrap_or(raw)
-            };
+            let raw_wall_type = el.get("type").and_then(Value::as_str).unwrap_or("");
+            let wall_type = guid_to_name
+                .get(raw_wall_type)
+                .map(String::as_str)
+                .unwrap_or(raw_wall_type);
+            let mut loc_to_mid_ratio = 1.0f64;
             if let Some(ct) = curtain_types.as_ref().and_then(|c| c.get(wall_type)) {
                 // The grid is laid along the BIMCraft location line; the IR curve is the wall's middle.
                 let shift = middle_offset(el, ct.thickness);
                 let length = wall_length(start, end, arc_deg);
                 (start, end) = offset_wall_line(start, end, arc_deg, shift);
                 let ratio = wall_length(start, end, arc_deg) / length.max(1e-6);
+                loc_to_mid_ratio = ratio;
                 let base_z = levels_by_guid.get(lvl_guid).map_or(default_level_elev, |l| l.elevation)
                     + el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0);
                 let height = wall_height(el, base_z, &levels_by_guid).max(100.0);
@@ -2474,8 +2537,31 @@ pub fn convert_bimc_project(
                     curtain_plans.insert(guid.to_string(), plan);
                 }
                 wall_type_thick_mm.entry(wall_type.to_string()).or_insert(ct.thickness);
-            } else if el.get("location").and_then(Value::as_str).is_some_and(|l| l != "centre" && l != "center") {
-                unsupported_location_lines.push(id_str.to_string());
+            } else {
+                let wgeom = wall_type_geom
+                    .get(raw_wall_type)
+                    .or_else(|| wall_type_geom.get(wall_type))
+                    .copied();
+                match plain_wall_middle_offset(el, wgeom) {
+                    Some(shift) if shift.abs() > 1e-6 => {
+                        let can_offset = if let Some(arc) = Arc2d::from_start_end_turn(start, end, arc_deg) {
+                            (arc.radius - arc.sweep.signum() * shift) > 1.0
+                        } else {
+                            true
+                        };
+                        if can_offset {
+                            let orig_len = wall_length(start, end, arc_deg);
+                            (start, end) = offset_wall_line(start, end, arc_deg, shift);
+                            loc_to_mid_ratio = wall_length(start, end, arc_deg) / orig_len.max(1e-6);
+                        } else {
+                            unsupported_location_lines.push(id_str.to_string());
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        unsupported_location_lines.push(id_str.to_string());
+                    }
+                }
             }
             let is_room_bounding = el
                 .get("room_bounding")
@@ -2514,6 +2600,7 @@ pub fn convert_bimc_project(
                     start,
                     end,
                     arc_deg,
+                    loc_to_mid_ratio,
                     level_name: lvl_name,
                     level_elev: lvl_elev,
                     base_offset,
@@ -2797,7 +2884,11 @@ pub fn convert_bimc_project(
                         if let Some(arc) = Arc2d::from_start_end_turn(wall.start, wall.end, wall.arc_deg) {
                             let offset = cell
                                 .map(|c| c.left + c.width * 0.5)
-                                .or_else(|| el.get("offset").and_then(Value::as_f64))
+                                .or_else(|| {
+                                    el.get("offset")
+                                        .and_then(Value::as_f64)
+                                        .map(|o| o * wall.loc_to_mid_ratio)
+                                })
                                 .unwrap_or(arc.arc_length() * 0.5);
                             let (pt, tang) = arc.point_and_tangent_at_offset(offset);
                             (
@@ -7833,5 +7924,156 @@ mod tests {
 
         let l_cyr = ka.iter().find(|(id, _, _)| id == "1").unwrap();
         assert!(l_cyr.2.starts_with("bimcraft/level/Etazh_1_"), "cyrillic level key={}", l_cyr.2);
+    }
+
+    #[test]
+    fn arc129_plain_wall_location_lines_shift_to_middle_for_all_modes_flips_arcs_and_openings() {
+        // Asymmetric 300mm wall: 80mm exterior finish + 200mm structure (core [80, 280]) + 20mm interior finish
+        let project = json!({
+            "uid": 12901,
+            "library": {
+                "1": { "kind": "type:wall", "name": "Comp300", "guid": "wt-300" },
+                "2": { "kind": "family", "name": "SwingDoor", "guid": "f-door" },
+                "3": { "kind": "family-type", "name": "SwingDoor: 900x2100", "guid": "ft-door" }
+            },
+            "types": {
+                "wall": {
+                    "Comp300": {
+                        "thickness": 300.0,
+                        "layers": [
+                            { "function": "finish", "thickness": 80.0 },
+                            { "function": "structure", "thickness": 200.0 },
+                            { "function": "finish", "thickness": 20.0 }
+                        ]
+                    }
+                }
+            },
+            "families": {
+                "SwingDoor": {
+                    "category": "door",
+                    "parameters": [
+                        { "name": "Width", "kind": "length", "value": 900.0 },
+                        { "name": "Height", "kind": "length", "value": 2100.0 }
+                    ],
+                    "types": { "900x2100": { "Width": 900.0, "Height": 2100.0 } },
+                    "forms": [{
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                        "sketch": [
+                            { "start": [-450.0, -25.0], "end": [450.0, -25.0] },
+                            { "start": [450.0, -25.0], "end": [450.0, 25.0] },
+                            { "start": [450.0, 25.0], "end": [-450.0, 25.0] },
+                            { "start": [-450.0, 25.0], "end": [-450.0, -25.0] }
+                        ],
+                        "from": 0.0,
+                        "to": 2100.0
+                    }]
+                }
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                // Straight walls along X from 0 to 5000 (exterior is +Y)
+                "10": { "guid": "w-centre", "category": "wall", "type": "wt-300", "level": "lvl-1", "start": [0.0, 0.0], "end": [5000.0, 0.0], "height": 3000.0, "location": "centre" },
+                "11": { "guid": "w-ext-fin", "category": "wall", "type": "wt-300", "level": "lvl-1", "start": [0.0, 0.0], "end": [5000.0, 0.0], "height": 3000.0, "location": "exterior-finish" },
+                "12": { "guid": "w-int-fin", "category": "wall", "type": "wt-300", "level": "lvl-1", "start": [0.0, 0.0], "end": [5000.0, 0.0], "height": 3000.0, "location": "interior-finish" },
+                "13": { "guid": "w-ext-core", "category": "wall", "type": "wt-300", "level": "lvl-1", "start": [0.0, 0.0], "end": [5000.0, 0.0], "height": 3000.0, "location": "exterior-core" },
+                "14": { "guid": "w-int-core", "category": "wall", "type": "wt-300", "level": "lvl-1", "start": [0.0, 0.0], "end": [5000.0, 0.0], "height": 3000.0, "location": "interior-core" },
+                "15": { "guid": "w-core-ctr", "category": "wall", "type": "wt-300", "level": "lvl-1", "start": [0.0, 0.0], "end": [5000.0, 0.0], "height": 3000.0, "location": "core-centre" },
+                // Flipped wall (start/end reversed, exterior is now -Y, so exterior-finish shifts middle to +150)
+                "16": { "guid": "w-ext-flip", "category": "wall", "type": "wt-300", "level": "lvl-1", "start": [5000.0, 0.0], "end": [0.0, 0.0], "height": 3000.0, "location": "exterior-finish" },
+                // Doors in exterior-finish and interior-finish walls
+                "20": { "guid": "d-ext", "category": "door", "family": "f-door", "type": "ft-door", "host": "w-ext-fin", "offset": 2000.0, "sill": 0.0 },
+                "21": { "guid": "d-int", "category": "door", "family": "f-door", "type": "ft-door", "host": "w-int-fin", "offset": 3000.0, "sill": 0.0 },
+                // Curved wall: 90 deg CCW arc from [0, 0] to [4000, 0] -> center [2000, 2000], r_loc = 2000*sqrt(2) ~= 2828.427
+                // exterior-finish (shift=-150): r_mid = r_loc + 150 ~= 2978.427; mid point at [2000, 2000 - r_mid] = [2000, -978.427]
+                "30": { "guid": "w-arc-ext", "category": "wall", "type": "wt-300", "level": "lvl-1", "start": [0.0, 0.0], "end": [4000.0, 0.0], "arc": 90.0, "height": 3000.0, "location": "exterior-finish" },
+                // Door at 25% of location-line arc length (r_loc * pi / 8)
+                "31": { "guid": "d-arc-ext", "category": "door", "family": "f-door", "type": "ft-door", "host": "w-arc-ext", "offset": 1110.7207345395915, "sill": 0.0 },
+                // Flipped curved wall: start/end swapped, arc=-90 -> center STILL [2000, 2000], exterior points away from center -> r_mid = r_loc - 150
+                "32": { "guid": "w-arc-flip", "category": "wall", "type": "wt-300", "level": "lvl-1", "start": [4000.0, 0.0], "end": [0.0, 0.0], "arc": -90.0, "height": 3000.0, "location": "exterior-finish" }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+
+        // No BIMCRAFT_WALL_LOCATION_LINE warning when every wall is resolvable!
+        let loc_warns: Vec<&Value> = ir
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|d| d["code"] == "BIMCRAFT_WALL_LOCATION_LINE")
+            .collect();
+        assert!(loc_warns.is_empty(), "unexpected location-line warnings: {:?}", loc_warns);
+
+        let els = ir["elements"].as_array().unwrap();
+        let by_id = |id: &str| els.iter().find(|e| e["extensions"]["bimcraft_id"] == id).unwrap();
+
+        for (id, expected_y) in [
+            ("10", 0.0),
+            ("11", -150.0),
+            ("12", 150.0),
+            ("13", -70.0),
+            ("14", 130.0),
+            ("15", 30.0),
+            ("16", 150.0),
+        ] {
+            let w = by_id(id);
+            let sy = w["curve"]["start"][1].as_f64().unwrap();
+            let ey = w["curve"]["end"][1].as_f64().unwrap();
+            assert!((sy - expected_y).abs() < 1e-4 && (ey - expected_y).abs() < 1e-4, "wall {id}: y=({sy}, {ey}) expected {expected_y}");
+        }
+
+        // Doors stay on their shifted wall middle lines
+        let d_ext = by_id("20");
+        assert!((d_ext["location"][0].as_f64().unwrap() - 2000.0).abs() < 1e-4);
+        assert!((d_ext["location"][1].as_f64().unwrap() - (-150.0)).abs() < 1e-4);
+        let d_int = by_id("21");
+        assert!((d_int["location"][0].as_f64().unwrap() - 3000.0).abs() < 1e-4);
+        assert!((d_int["location"][1].as_f64().unwrap() - 150.0).abs() < 1e-4);
+
+        // Arc wall exterior-finish: r_loc = 2000*sqrt(2), r_mid = r_loc + 150
+        let r_loc = 2000.0 * std::f64::consts::SQRT_2;
+        let r_mid_ext = r_loc + 150.0;
+        let w_arc = by_id("30");
+        assert_eq!(w_arc["curve"]["type"], "arc");
+        let mid_arc = w_arc["curve"]["mid"].as_array().unwrap();
+        assert!((mid_arc[0].as_f64().unwrap() - 2000.0).abs() < 0.05);
+        assert!((mid_arc[1].as_f64().unwrap() - (2000.0 - r_mid_ext)).abs() < 0.05, "mid={:?}", mid_arc);
+
+        // Door at 25% of location-line arc stays at angle -135 + 22.5 = -112.5 deg on radius r_mid_ext!
+        let ang = (-112.5_f64).to_radians();
+        let exp_dx = 2000.0 + r_mid_ext * ang.cos();
+        let exp_dy = 2000.0 + r_mid_ext * ang.sin();
+        let d_arc = by_id("31");
+        assert!((d_arc["location"][0].as_f64().unwrap() - exp_dx).abs() < 0.1, "d_arc={:?} exp=({exp_dx}, {exp_dy})", d_arc["location"]);
+        assert!((d_arc["location"][1].as_f64().unwrap() - exp_dy).abs() < 0.1, "d_arc={:?} exp=({exp_dx}, {exp_dy})", d_arc["location"]);
+
+        // Flipped arc wall exterior-finish: r_mid = r_loc - 150
+        let r_mid_flip = r_loc - 150.0;
+        let w_arc_flip = by_id("32");
+        let mid_flip = w_arc_flip["curve"]["mid"].as_array().unwrap();
+        assert!((mid_flip[0].as_f64().unwrap() - 2000.0).abs() < 0.05);
+        assert!((mid_flip[1].as_f64().unwrap() - (2000.0 - r_mid_flip)).abs() < 0.05, "mid_flip={:?}", mid_flip);
+
+        // Unresolvable cases (unknown location, unknown wall type, slanted non-centre wall) still warn
+        let bad_proj = json!({
+            "uid": 12902,
+            "types": { "wall": { "W200": { "thickness": 200.0 } } },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "2": { "guid": "w-bad-loc", "category": "wall", "type": "W200", "level": "lvl-1", "start": [0.0, 0.0], "end": [3000.0, 0.0], "location": "custom-line" },
+                "3": { "guid": "w-no-type", "category": "wall", "type": "MissingType", "level": "lvl-1", "start": [0.0, 1000.0], "end": [3000.0, 1000.0], "location": "exterior-finish" },
+                "4": { "guid": "w-slanted", "category": "wall", "type": "W200", "level": "lvl-1", "start": [0.0, 2000.0], "end": [3000.0, 2000.0], "location": "exterior-finish", "slant": 10.0 }
+            }
+        });
+        let bad_ir = convert_bimc_project(&bad_proj, None, None, "internal", None, false).unwrap();
+        let w_diag = bad_ir["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["code"] == "BIMCRAFT_WALL_LOCATION_LINE")
+            .expect("expected BIMCRAFT_WALL_LOCATION_LINE warning for unresolvable walls");
+        assert_eq!(w_diag["metrics"]["bimcraft_ids"], json!(["2", "3", "4"]));
     }
 }
