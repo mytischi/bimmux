@@ -224,8 +224,21 @@ fn direct_shape_bim_style(el: &Value) -> Option<([u8; 3], f32, &'static str)> {
     let ifc_class = el
         .get("extensions")
         .and_then(|x| x.get("ifc"))
-        .and_then(|i| i.get("class"))
-        .and_then(Value::as_str)
+        .and_then(|i| {
+            i.get("class")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    i.get("type_class")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+        })
+        .or_else(|| {
+            el.get("ifc_class")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
         .unwrap_or("");
     let cat = el.get("category").and_then(Value::as_str).unwrap_or("");
 

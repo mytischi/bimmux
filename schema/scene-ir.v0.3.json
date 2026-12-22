@@ -597,7 +597,32 @@
           }
         },
         "extensions": {
-          "type": "object"
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "ifc": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "class": {
+                  "type": "string",
+                  "description": "Language-independent IFC export class (written to Revit BuiltInParameter.IFC_EXPORT_ELEMENT_AS)."
+                },
+                "type_class": {
+                  "type": "string",
+                  "description": "Language-independent IFC export type class (written to Revit BuiltInParameter.IFC_EXPORT_ELEMENT_TYPE_AS)."
+                },
+                "predefined_type": {
+                  "type": "string",
+                  "description": "IFC predefined type override (BuiltInParameter.IFC_EXPORT_PREDEFINEDTYPE)."
+                },
+                "type_predefined_type": {
+                  "type": "string",
+                  "description": "IFC type predefined type override (BuiltInParameter.IFC_EXPORT_PREDEFINEDTYPE_TYPE)."
+                }
+              }
+            }
+          }
         }
       }
     },

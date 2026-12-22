@@ -622,6 +622,15 @@ namespace Bimmux.RevitDaemon
                         hasWriteParams: hasWriteParams,
                         colorsRequested: colorsRequested);
 
+                    // extensions.ifc is excluded from canonical content_hash, so detect changes against
+                    // live Revit IFC_EXPORT_ELEMENT_AS / IFC_EXPORT_ELEMENT_TYPE_AS on otherwise-noop updates.
+                    if (plannedAction == "noop" &&
+                        existing?.Element != null &&
+                        BimBuilder.NeedsIfcExportUpdate(doc, existing.Element, el))
+                    {
+                        plannedAction = "updated_params_only";
+                    }
+
                     // Case A — True No-Op
                     if (plannedAction == "noop")
                     {
@@ -1907,6 +1916,25 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
+            string ifcClass = el.get_Parameter(BuiltInParameter.IFC_EXPORT_ELEMENT_AS)?.AsString();
+            string ifcPredef = el.get_Parameter(BuiltInParameter.IFC_EXPORT_PREDEFINEDTYPE)?.AsString();
+            string ifcTypeClass = null;
+            string ifcTypePredef = null;
+            if (el.Document != null)
+            {
+                var typeId = el.GetTypeId();
+                if (typeId != null && typeId != ElementId.InvalidElementId)
+                {
+                    var typeEl = el.Document.GetElement(typeId);
+                    if (typeEl != null)
+                    {
+                        ifcTypeClass = typeEl.get_Parameter(BuiltInParameter.IFC_EXPORT_ELEMENT_TYPE_AS)?.AsString();
+                        ifcTypePredef = typeEl.get_Parameter(BuiltInParameter.IFC_EXPORT_PREDEFINEDTYPE_TYPE)?.AsString();
+                    }
+                }
+            }
+            ApplyPulledIfcExtensions(obj, ifcClass, ifcTypeClass, ifcPredef, ifcTypePredef);
+
             obj["revit"] = revitMeta;
             return obj;
         }
@@ -2691,6 +2719,41 @@ namespace Bimmux.RevitDaemon
             }
 
             return result;
+        }
+
+        internal static void ApplyPulledIfcExtensions(
+            Dictionary<string, object> obj,
+            string ifcClass,
+            string ifcTypeClass,
+            string ifcPredefinedType,
+            string ifcTypePredefinedType)
+        {
+            if (obj == null)
+                return;
+
+            string c = string.IsNullOrWhiteSpace(ifcClass) ? null : ifcClass.Trim();
+            string tc = string.IsNullOrWhiteSpace(ifcTypeClass) ? null : ifcTypeClass.Trim();
+            string pt = string.IsNullOrWhiteSpace(ifcPredefinedType) ? null : ifcPredefinedType.Trim();
+            string tpt = string.IsNullOrWhiteSpace(ifcTypePredefinedType) ? null : ifcTypePredefinedType.Trim();
+
+            if (c == null && tc == null && pt == null && tpt == null)
+                return;
+
+            if (!obj.TryGetValue("extensions", out var extObj) || !(extObj is Dictionary<string, object> extMap))
+            {
+                extMap = new Dictionary<string, object>(StringComparer.Ordinal);
+                obj["extensions"] = extMap;
+            }
+            if (!extMap.TryGetValue("ifc", out var ifcObj) || !(ifcObj is Dictionary<string, object> ifcMap))
+            {
+                ifcMap = new Dictionary<string, object>(StringComparer.Ordinal);
+                extMap["ifc"] = ifcMap;
+            }
+
+            if (c != null) ifcMap["class"] = c;
+            if (tc != null) ifcMap["type_class"] = tc;
+            if (pt != null) ifcMap["predefined_type"] = pt;
+            if (tpt != null) ifcMap["type_predefined_type"] = tpt;
         }
 
         internal static void ApplyPulledColumnTopFields(

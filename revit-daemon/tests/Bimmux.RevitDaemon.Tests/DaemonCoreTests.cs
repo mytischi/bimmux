@@ -714,5 +714,141 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.False(pulledNone.ContainsKey("top_level"));
             Assert.False(pulledNone.ContainsKey("top_offset"));
         }
+
+        [Fact]
+        public void Arc113_ResolveParameterWithStrategies_SupportsBipPrefixAndEnglishIfcFallbacks()
+        {
+            var builtins = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["IFC_EXPORT_ELEMENT_AS"] = "bip:IFC_EXPORT_ELEMENT_AS",
+                ["IFC_EXPORT_ELEMENT_TYPE_AS"] = "bip:IFC_EXPORT_ELEMENT_TYPE_AS",
+                ["IFC_EXPORT_PREDEFINEDTYPE"] = "bip:IFC_EXPORT_PREDEFINEDTYPE",
+                ["IFC_EXPORT_PREDEFINEDTYPE_TYPE"] = "bip:IFC_EXPORT_PREDEFINEDTYPE_TYPE",
+                ["ALL_MODEL_MARK"] = "bip:ALL_MODEL_MARK"
+            };
+            var localizedDisplay = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["Экспорт в IFC как"] = "display:ru_ifc_as",
+                ["Марка"] = "display:ru_mark"
+            };
+            Guid sampleGuid = new Guid("11111111-2222-3333-4444-555555555555");
+
+            string Resolve(string name, object val = null) =>
+                BimBuilder.ResolveParameterWithStrategies(
+                    name,
+                    val,
+                    lookupByBuiltInName: k => builtins.TryGetValue(k, out var v) ? v : null,
+                    lookupByGuid: g => g == sampleGuid ? "guid:matched" : null,
+                    lookupByDisplayName: n => localizedDisplay.TryGetValue(n, out var v) ? v : null);
+
+            // 1. Explicit bip: prefix resolves BuiltInParameter regardless of Revit UI language
+            Assert.Equal("bip:IFC_EXPORT_ELEMENT_AS", Resolve("bip:IFC_EXPORT_ELEMENT_AS"));
+            Assert.Equal("bip:IFC_EXPORT_ELEMENT_TYPE_AS", Resolve("BIP:ifc_export_element_type_as"));
+
+            // 2. Structured dict with "bip" key resolves BuiltInParameter even when display key is localized/arbitrary
+            var bipDict = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["bip"] = "IFC_EXPORT_PREDEFINEDTYPE",
+                ["value"] = "STRAIGHT_RUN_STAIR"
+            };
+            Assert.Equal("bip:IFC_EXPORT_PREDEFINEDTYPE", Resolve("CustomLabel", bipDict));
+
+            // 3. Unknown explicit bip: returns null strictly (does not fall through to display lookup)
+            Assert.Null(Resolve("bip:NON_EXISTENT_BIP"));
+
+            // 4. Invalid / numeric bip tokens are rejected by TryExtractBuiltInParameterName
+            Assert.False(BimBuilder.TryExtractBuiltInParameterName("bip:INVALID", null, out _));
+            Assert.False(BimBuilder.TryExtractBuiltInParameterName("bip:-1019001", null, out _));
+            Assert.False(BimBuilder.TryExtractBuiltInParameterName("bip:12345", null, out _));
+
+            // 5. Shared GUID lookup still works
+            Assert.Equal("guid:matched", Resolve("guid:11111111-2222-3333-4444-555555555555"));
+
+            // 6. Localized Russian display name still works
+            Assert.Equal("display:ru_ifc_as", Resolve("Экспорт в IFC как"));
+
+            // 7. English fallback maps "Export to IFC As" / "Export Type to IFC As" / "Mark" to BuiltInParameter on Russian Revit
+            Assert.Equal("bip:IFC_EXPORT_ELEMENT_AS", Resolve("Export to IFC As"));
+            Assert.Equal("bip:IFC_EXPORT_ELEMENT_TYPE_AS", Resolve("Export Type to IFC As"));
+            Assert.Equal("bip:ALL_MODEL_MARK", Resolve("Mark"));
+        }
+
+        [Fact]
+        public void Arc113_IfcExportSpec_ExtractDiffWarnAndPullRoundtrip()
+        {
+            // 1. Legacy IR without extensions.ifc -> empty spec, no diff, pull emits no empty extensions
+            var legacyEl = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["sync_key"] = "wall/legacy",
+                ["kind"] = "wall"
+            };
+            var legacySpec = BimBuilder.ExtractIfcExportSpec(legacyEl);
+            Assert.False(legacySpec.HasAny);
+            Assert.False(BimBuilder.HasIfcExportDiff(legacySpec, null, null, null, null));
+
+            var pulledLegacy = new Dictionary<string, object>(StringComparer.Ordinal) { ["sync_key"] = "wall/legacy" };
+            SyncEngine.ApplyPulledIfcExtensions(pulledLegacy, null, "", "   ", null);
+            Assert.False(pulledLegacy.ContainsKey("extensions"));
+
+            // 2. Full extensions.ifc extraction (class, type_class, predefined_type, type_predefined_type)
+            var ifcEl = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["sync_key"] = "gm/stair_01",
+                ["kind"] = "family_instance",
+                ["extensions"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["ifc"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["class"] = "  IfcStair  ",
+                        ["type_class"] = "IfcStairType",
+                        ["predefined_type"] = "STRAIGHT_RUN_STAIR",
+                        ["type_predefined_type"] = "STRAIGHT_RUN_STAIR"
+                    }
+                }
+            };
+            var spec = BimBuilder.ExtractIfcExportSpec(ifcEl);
+            Assert.True(spec.HasAny);
+            Assert.Equal("IfcStair", spec.ElementClass);
+            Assert.Equal("IfcStairType", spec.TypeClass);
+            Assert.Equal("STRAIGHT_RUN_STAIR", spec.PredefinedType);
+            Assert.Equal("STRAIGHT_RUN_STAIR", spec.TypePredefinedType);
+
+            // 3. Diff detection: identical values -> false; changed class -> true
+            Assert.False(BimBuilder.HasIfcExportDiff(spec, "IfcStair", "IfcStairType", "STRAIGHT_RUN_STAIR", "STRAIGHT_RUN_STAIR"));
+            Assert.True(BimBuilder.HasIfcExportDiff(spec, "IfcBuildingElementProxy", "IfcStairType", "STRAIGHT_RUN_STAIR", "STRAIGHT_RUN_STAIR"));
+            Assert.True(BimBuilder.HasIfcExportDiff(spec, "IfcStair", "", "STRAIGHT_RUN_STAIR", "STRAIGHT_RUN_STAIR"));
+
+            // 4. Optional top-level ifc_class fallback
+            var topLevelEl = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["sync_key"] = "gm/curtain_01",
+                ["ifc_class"] = "IfcCurtainWall"
+            };
+            Assert.Equal("IfcCurtainWall", BimBuilder.ExtractIfcExportSpec(topLevelEl).ElementClass);
+
+            // 5. OST_GenericModel missing IFC class warning logic
+            Assert.True(BimBuilder.ShouldWarnGenericModelMissingIfcClass(isGenericModelCategory: true, instanceIfcClass: null, typeIfcClass: ""));
+            Assert.False(BimBuilder.ShouldWarnGenericModelMissingIfcClass(isGenericModelCategory: true, instanceIfcClass: "IfcStair", typeIfcClass: null));
+            Assert.False(BimBuilder.ShouldWarnGenericModelMissingIfcClass(isGenericModelCategory: true, instanceIfcClass: null, typeIfcClass: "IfcRailing"));
+            Assert.False(BimBuilder.ShouldWarnGenericModelMissingIfcClass(isGenericModelCategory: false, instanceIfcClass: null, typeIfcClass: null));
+
+            // 6. Pull roundtrip into extensions.ifc while preserving existing sibling extension keys
+            var pulled = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["sync_key"] = "gm/stair_01",
+                ["extensions"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["custom_tag"] = "keep_me"
+                }
+            };
+            SyncEngine.ApplyPulledIfcExtensions(pulled, "IfcStair", "IfcStairType", "STRAIGHT_RUN_STAIR", null);
+            var extOut = Assert.IsType<Dictionary<string, object>>(pulled["extensions"]);
+            Assert.Equal("keep_me", extOut["custom_tag"]);
+            var ifcOut = Assert.IsType<Dictionary<string, object>>(extOut["ifc"]);
+            Assert.Equal("IfcStair", ifcOut["class"]);
+            Assert.Equal("IfcStairType", ifcOut["type_class"]);
+            Assert.Equal("STRAIGHT_RUN_STAIR", ifcOut["predefined_type"]);
+            Assert.False(ifcOut.ContainsKey("type_predefined_type"));
+        }
     }
 }

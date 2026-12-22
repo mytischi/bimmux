@@ -838,8 +838,21 @@ fn compile_scene_element(
     let ifc_class = el
         .get("extensions")
         .and_then(|x| x.get("ifc"))
-        .and_then(|i| i.get("class"))
-        .and_then(Value::as_str)
+        .and_then(|i| {
+            i.get("class")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    i.get("type_class")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+        })
+        .or_else(|| {
+            el.get("ifc_class")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
         .unwrap_or("");
     let raw_host_sync_key = el
         .get("host_sync_key")
@@ -1765,5 +1778,41 @@ mod tests {
         );
         assert_eq!(door["symbols_2d_world"].as_array().unwrap().len(), 2);
         assert!(!door["meshes"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn arc113_scene_reads_extensions_ifc_class_and_type_class_fallback() {
+        let ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "kind": "level", "sync_key": "lvl/L1", "name": "L1", "elevation": 0.0 },
+                {
+                    "kind": "family_instance",
+                    "sync_key": "gm/inst_class",
+                    "level": "L1",
+                    "family_name": "StairFam",
+                    "type_name": "Type1",
+                    "location": [0, 0, 0],
+                    "extensions": { "ifc": { "class": "IfcStair" } }
+                },
+                {
+                    "kind": "family_instance",
+                    "sync_key": "gm/type_class_only",
+                    "level": "L1",
+                    "family_name": "RailingFam",
+                    "type_name": "Type1",
+                    "location": [2000, 0, 0],
+                    "extensions": { "ifc": { "type_class": "IfcRailing" } }
+                }
+            ]
+        });
+
+        let scene = ir_to_viewer_scene(&ir, None, None, &SceneOptions::default());
+        let els = scene["elements"].as_array().unwrap();
+        let inst = els.iter().find(|e| e["sync_key"] == "gm/inst_class").unwrap();
+        assert_eq!(inst["ifc_class"], "IfcStair");
+        let type_only = els.iter().find(|e| e["sync_key"] == "gm/type_class_only").unwrap();
+        assert_eq!(type_only["ifc_class"], "IfcRailing");
     }
 }
