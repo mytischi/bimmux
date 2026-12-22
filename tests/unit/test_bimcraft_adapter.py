@@ -192,3 +192,51 @@ def test_bimmux_bimcraft_read_zip_and_init_map_validate_against_ir_v03(tmp_path:
     fdef = ir_doc["family_definitions"][0]
     assert fdef["resolve"]["target_family"] == "NWDS_Door"
     assert "NWDS_Door.rfa" in fdef["resolve"]["library_path"]
+
+
+def test_bimmux_bimcraft_room_boundary_validates_against_schema_v03(tmp_path: Path):
+    """ARC-136: room boundary must be emitted as a closed curve_loop (lines + arcs) passing scene-ir.v0.3.json."""
+    exe = _find_bimmux_bin()
+    if exe is None:
+        pytest.skip("bimmux Rust binary not available in this environment")
+    jsonschema = pytest.importorskip("jsonschema")
+
+    project = {
+        "uid": 13602,
+        "room_area": "centerline",
+        "types": {"wall": {"W200": {"thickness": 200.0}}},
+        "library": {"1": {"kind": "type:wall", "name": "W200", "guid": "wt-200"}},
+        "elements": {
+            "1": {"guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0},
+            "10": {"guid": "w1", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [0.0, 0.0], "end": [4000.0, 0.0]},
+            "11": {"guid": "w2", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [4000.0, 0.0], "end": [4000.0, 3000.0]},
+            "12": {"guid": "w3", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [0.0, 3000.0], "end": [4000.0, 3000.0], "arc": -90.0},
+            "13": {"guid": "w4", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [0.0, 3000.0], "end": [0.0, 0.0]},
+            "14": {"guid": "rm-1", "category": "room", "level": "lvl-1", "point": [2000.0, 1500.0], "name": "Bay Room", "number": "101"},
+        },
+    }
+    bimc = tmp_path / "room_test.bimc"
+    bimc.write_text(json.dumps(project), encoding="utf-8")
+    ir_out = tmp_path / "room_test.ir.json"
+
+    subprocess.run(
+        [str(exe), "bimcraft", "read", str(bimc), "--no-auto-map", "--out", str(ir_out), "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+
+    ir_doc = json.loads(ir_out.read_text(encoding="utf-8"))
+    schema = json.loads(SCHEMA_V03_PATH.read_text(encoding="utf-8"))
+    validator = jsonschema.Draft202012Validator(schema)
+    errs = list(validator.iter_errors(ir_doc))
+    assert not errs, f"IR v0.3 schema errors for room boundary: {[e.message for e in errs]}"
+
+    rooms = [e for e in ir_doc["elements"] if e["kind"] == "room"]
+    assert len(rooms) == 1
+    bnd = rooms[0]["boundary"]
+    assert isinstance(bnd, list) and len(bnd) == 4
+    assert sum(1 for seg in bnd if seg["type"] == "arc") == 1
+    assert sum(1 for seg in bnd if seg["type"] == "line") == 3
+

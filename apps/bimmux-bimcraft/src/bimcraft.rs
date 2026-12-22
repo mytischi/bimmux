@@ -763,6 +763,176 @@ fn get_point2(val: Option<&Value>) -> Option<[f64; 2]> {
     Some([arr[0].as_f64()?, arr[1].as_f64()?])
 }
 
+fn normalize_angle_rad(mut a: f64) -> f64 {
+    while a <= -std::f64::consts::PI {
+        a += std::f64::consts::TAU;
+    }
+    while a > std::f64::consts::PI {
+        a -= std::f64::consts::TAU;
+    }
+    a
+}
+
+/// Convert an enclosed 2D room boundary polygon into an IR `curve_loop` (ARC-136),
+/// reconstructing `arc` segments when consecutive polygon edges lie on a known curved wall circle.
+fn room_polygon_to_curve_loop(
+    poly_xy: &[[f64; 2]],
+    z: f64,
+    origin_shift: [f64; 3],
+    arc_circles: &[([f64; 2], f64)],
+) -> Option<Vec<Value>> {
+    if poly_xy.len() < 3 {
+        return None;
+    }
+    let mut clean: Vec<[f64; 2]> = Vec::with_capacity(poly_xy.len());
+    for &p in poly_xy {
+        if let Some(&last) = clean.last() {
+            if (p[0] - last[0]).hypot(p[1] - last[1]) < 1e-3 {
+                continue;
+            }
+        }
+        clean.push(p);
+    }
+    if clean.len() >= 2 {
+        let first = clean[0];
+        let last = *clean.last().unwrap();
+        if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-3 {
+            clean.pop();
+        }
+    }
+    let n = clean.len();
+    if n < 3 {
+        return None;
+    }
+
+    let shifted = |p: [f64; 2]| [p[0] - origin_shift[0], p[1] - origin_shift[1], z];
+
+    if arc_circles.is_empty() {
+        let pts: Vec<[f64; 2]> = clean
+            .iter()
+            .map(|p| [p[0] - origin_shift[0], p[1] - origin_shift[1]])
+            .collect();
+        return polygon_to_curve_loop(&pts, z);
+    }
+
+    // Tag each edge with the best-matching curved wall circle `(circle_idx, dir_sign)` if it is a chord of that arc.
+    const ARC_RADIAL_TOL: f64 = 2.0;
+    let mut edge_arc: Vec<Option<(usize, i8, f64)>> = vec![None; n];
+    for i in 0..n {
+        let a = clean[i];
+        let b = clean[(i + 1) % n];
+        let chord = (b[0] - a[0]).hypot(b[1] - a[1]);
+        if chord < 1.0 {
+            continue;
+        }
+        let mut best: Option<(usize, i8, f64, f64)> = None;
+        for (ci, &(c, r)) in arc_circles.iter().enumerate() {
+            if r < 10.0 || chord >= r * 0.65 {
+                continue;
+            }
+            let ra = (a[0] - c[0]).hypot(a[1] - c[1]);
+            let rb = (b[0] - c[0]).hypot(b[1] - c[1]);
+            let err = (ra - r).abs().max((rb - r).abs());
+            if err > ARC_RADIAL_TOL {
+                continue;
+            }
+            let aa = (a[1] - c[1]).atan2(a[0] - c[0]);
+            let ab = (b[1] - c[1]).atan2(b[0] - c[0]);
+            let da = normalize_angle_rad(ab - aa);
+            if da.abs() < 0.005 || da.abs() > 0.65 {
+                continue;
+            }
+            let dir = if da > 0.0 { 1i8 } else { -1i8 };
+            if best.is_none_or(|(_, _, _, be)| err < be) {
+                best = Some((ci, dir, da, err));
+            }
+        }
+        if let Some((ci, dir, da, _)) = best {
+            edge_arc[i] = Some((ci, dir, da));
+        }
+    }
+
+    let same_tag = |x: Option<(usize, i8, f64)>, y: Option<(usize, i8, f64)>| match (x, y) {
+        (Some((c1, d1, _)), Some((c2, d2, _))) => c1 == c2 && d1 == d2,
+        _ => false,
+    };
+
+    // Start at a corner so we don't split a single arc across vertex 0.
+    let start_v = (0..n)
+        .find(|&i| !same_tag(edge_arc[(i + n - 1) % n], edge_arc[i]))
+        .unwrap_or(0);
+
+    let mut curves: Vec<Value> = Vec::with_capacity(n);
+    let mut k = 0usize;
+    while k < n {
+        let idx = (start_v + k) % n;
+        if let Some((ci, dir, _)) = edge_arc[idx] {
+            let mut run_len = 1usize;
+            while k + run_len < n {
+                let next_idx = (start_v + k + run_len) % n;
+                if same_tag(edge_arc[idx], edge_arc[next_idx]) {
+                    run_len += 1;
+                } else {
+                    break;
+                }
+            }
+            if run_len >= 2 {
+                let (c, r) = arc_circles[ci];
+                let total_da: f64 = (0..run_len)
+                    .filter_map(|j| edge_arc[(start_v + k + j) % n].map(|(_, _, da)| da))
+                    .sum();
+                let total_abs = total_da.abs();
+                if total_abs >= 1.0_f64.to_radians() {
+                    // Split arcs wider than 175 deg into <= 175 deg pieces so start/mid/end is unambiguous.
+                    let pieces = ((total_abs / 175.0_f64.to_radians()).ceil() as usize).max(1);
+                    let p_start = clean[(start_v + k) % n];
+                    let p_end = clean[(start_v + k + run_len) % n];
+                    let a_start = (p_start[1] - c[1]).atan2(p_start[0] - c[0]);
+                    let mut prev_pt = p_start;
+                    for piece in 0..pieces {
+                        let a0 = a_start + total_da * (piece as f64) / (pieces as f64);
+                        let a1 = a_start + total_da * ((piece + 1) as f64) / (pieces as f64);
+                        let am = (a0 + a1) * 0.5;
+                        let mid_pt = [c[0] + r * am.cos(), c[1] + r * am.sin()];
+                        let end_pt = if piece + 1 == pieces {
+                            p_end
+                        } else {
+                            [c[0] + r * a1.cos(), c[1] + r * a1.sin()]
+                        };
+                        let _ = dir;
+                        curves.push(json!({
+                            "type": "arc",
+                            "start": shifted(prev_pt),
+                            "mid": shifted(mid_pt),
+                            "end": shifted(end_pt),
+                        }));
+                        prev_pt = end_pt;
+                    }
+                    k += run_len;
+                    continue;
+                }
+            }
+        }
+
+        let a = clean[idx];
+        let b = clean[(idx + 1) % n];
+        if (b[0] - a[0]).hypot(b[1] - a[1]) >= 1e-3 {
+            curves.push(json!({
+                "type": "line",
+                "start": shifted(a),
+                "end": shifted(b),
+            }));
+        }
+        k += 1;
+    }
+
+    if curves.is_empty() {
+        None
+    } else {
+        Some(curves)
+    }
+}
+
 fn polygon_to_curve_loop(pts: &[[f64; 2]], z: f64) -> Option<Vec<Value>> {
     if pts.len() < 3 {
         return None;
@@ -2601,6 +2771,7 @@ pub fn convert_bimc_project(
     let mut host_sync_keys_by_guid: HashMap<String, String> = HashMap::new();
     type RoomBoundSeg = ([f64; 2], [f64; 2], f64);
     let mut room_bounds_by_level: HashMap<String, Vec<RoomBoundSeg>> = HashMap::new();
+    let mut room_arcs_by_level: HashMap<String, Vec<([f64; 2], f64)>> = HashMap::new();
     let room_area_at_finish = root
         .get("room_area")
         .and_then(Value::as_str)
@@ -2686,6 +2857,16 @@ pub fn convert_bimc_project(
                     .entry(lvl_guid.to_string())
                     .or_default();
                 if let Some(arc) = Arc2d::from_start_end_turn(start, end, arc_deg) {
+                    let arcs_entry = room_arcs_by_level
+                        .entry(lvl_guid.to_string())
+                        .or_default();
+                    arcs_entry.push((arc.center, arc.radius));
+                    if thick > 2.0 {
+                        if arc.radius > thick * 0.5 + 1.0 {
+                            arcs_entry.push((arc.center, arc.radius - thick * 0.5));
+                        }
+                        arcs_entry.push((arc.center, arc.radius + thick * 0.5));
+                    }
                     for (a, b) in arc.tessellate_segments(10.0) {
                         entry.push((a, b, thick));
                     }
@@ -3444,17 +3625,18 @@ pub fn convert_bimc_project(
                         if let Some((poly_xy, area_m2)) = enclosed {
                             let rounded_a = (area_m2 * 1000.0).round() / 1000.0;
                             obj.insert("area_m2".to_string(), json!(rounded_a));
-                            let bnd_3d: Vec<Value> = poly_xy
-                                .iter()
-                                .map(|p| {
-                                    json!([
-                                        p[0] - origin_shift[0],
-                                        p[1] - origin_shift[1],
-                                        z_base - origin_shift[2]
-                                    ])
-                                })
-                                .collect();
-                            obj.insert("boundary".to_string(), Value::Array(bnd_3d));
+                            let arc_circles = room_arcs_by_level
+                                .get(lvl_guid)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            if let Some(loop_curves) = room_polygon_to_curve_loop(
+                                &poly_xy,
+                                z_base - origin_shift[2],
+                                origin_shift,
+                                arc_circles,
+                            ) {
+                                obj.insert("boundary".to_string(), Value::Array(loop_curves));
+                            }
 
                             // Compute volume_m3 when upper limit / limit_offset yields positive height
                             let top_z = el
@@ -8405,5 +8587,73 @@ mod tests {
         // Solid window stays family_instance
         let solid = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "22").unwrap();
         assert_eq!(solid["kind"], "family_instance");
+    }
+
+    #[test]
+    fn arc136_room_boundary_is_curve_loop_with_lines_and_arcs() {
+        let project = json!({
+            "uid": 13601,
+            "room_area": "centerline",
+            "types": {
+                "wall": { "W200": { "thickness": 200.0 } }
+            },
+            "library": {
+                "1": { "kind": "type:wall", "name": "W200", "guid": "wt-200" }
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                // Straight 4m x 3m room
+                "10": { "guid": "w1", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [0.0, 0.0], "end": [4000.0, 0.0] },
+                "11": { "guid": "w2", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [4000.0, 0.0], "end": [4000.0, 3000.0] },
+                "12": { "guid": "w3", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [4000.0, 3000.0], "end": [0.0, 3000.0] },
+                "13": { "guid": "w4", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [0.0, 3000.0], "end": [0.0, 0.0] },
+                "14": { "guid": "rm-rect", "category": "room", "level": "lvl-1", "point": [2000.0, 1500.0], "name": "RectRoom", "number": "101" },
+                // Bay room with one -90 deg curved wall on top
+                "20": { "guid": "bw1", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [10000.0, 0.0], "end": [14000.0, 0.0] },
+                "21": { "guid": "bw2", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [14000.0, 0.0], "end": [14000.0, 4000.0] },
+                "22": { "guid": "bw3", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [10000.0, 4000.0], "end": [14000.0, 4000.0], "arc": -90.0 },
+                "23": { "guid": "bw4", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [10000.0, 4000.0], "end": [10000.0, 0.0] },
+                "24": { "guid": "rm-bay", "category": "room", "level": "lvl-1", "point": [12000.0, 2000.0], "name": "BayRoom", "number": "102" }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+        let els = ir["elements"].as_array().unwrap();
+
+        let assert_closed_curve_loop = |bnd: &[Value]| {
+            assert!(!bnd.is_empty());
+            for (i, seg) in bnd.iter().enumerate() {
+                let kind = seg["type"].as_str().expect("curve segment must have type");
+                assert!(kind == "line" || kind == "arc", "unexpected curve type: {kind}");
+                assert_eq!(seg["start"].as_array().unwrap().len(), 3);
+                assert_eq!(seg["end"].as_array().unwrap().len(), 3);
+                if kind == "arc" {
+                    assert_eq!(seg["mid"].as_array().unwrap().len(), 3);
+                }
+                let next = &bnd[(i + 1) % bnd.len()];
+                let e = seg["end"].as_array().unwrap();
+                let s = next["start"].as_array().unwrap();
+                let gap = (0..3)
+                    .map(|k| (e[k].as_f64().unwrap() - s[k].as_f64().unwrap()).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                assert!(gap < 1e-3, "open gap {gap} between segments {i} and {}", (i + 1) % bnd.len());
+            }
+        };
+
+        let rect = els.iter().find(|e| e["kind"] == "room" && e["name"] == "RectRoom").unwrap();
+        let rect_bnd = rect["boundary"].as_array().unwrap();
+        assert_eq!(rect_bnd.len(), 4, "rect_bnd={:?}", rect_bnd);
+        assert!(rect_bnd.iter().all(|s| s["type"] == "line"));
+        assert_closed_curve_loop(rect_bnd);
+
+        let bay = els.iter().find(|e| e["kind"] == "room" && e["name"] == "BayRoom").unwrap();
+        let bay_bnd = bay["boundary"].as_array().unwrap();
+        assert_closed_curve_loop(bay_bnd);
+        let arc_count = bay_bnd.iter().filter(|s| s["type"] == "arc").count();
+        let line_count = bay_bnd.iter().filter(|s| s["type"] == "line").count();
+        assert_eq!(arc_count, 1, "expected 1 arc segment in bay room boundary: {:?}", bay_bnd);
+        assert_eq!(line_count, 3, "expected 3 line segments in bay room boundary: {:?}", bay_bnd);
     }
 }
