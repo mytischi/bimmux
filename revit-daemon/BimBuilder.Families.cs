@@ -114,7 +114,7 @@ namespace Bimmux.RevitDaemon
                     subset[k] = val;
             }
             if (subset.ContainsKey("parametric") || subset.ContainsKey("nested_instances") || subset.ContainsKey("connectors") || subset.ContainsKey("adaptive"))
-                subset["_compiler_version"] = "tier2-v7";
+                subset["_compiler_version"] = "tier2-v8";
 
             var canonical = ElementTracker.ComputeHashes(subset, includeAnnotationWriteParams: false);
             return canonical.FullHash;

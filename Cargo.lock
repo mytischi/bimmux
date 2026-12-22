@@ -382,6 +382,7 @@ dependencies = [
 name = "bimmux-bimcraft"
 version = "0.8.4"
 dependencies = [
+ "bimmux-geom",
  "bimmux-ir",
  "bimmux-workspace",
  "clap",

@@ -6,8 +6,8 @@
 //! and 3D MEP `connectors[]`).
 
 use crate::primitives::{
-    axis_box, parse_curve_endpoints, parse_inline_mesh, parse_pt3, resolve_wall_thickness_mm,
-    RawMesh,
+    axis_box, extruded_polygon_prism_with_holes, parse_curve_endpoints, parse_inline_mesh,
+    parse_pt3, resolve_wall_thickness_mm, RawMesh,
 };
 pub use bimmux_ir::expr::{eval_formula_val, eval_visible_cond};
 use serde_json::{json, Map, Value};
@@ -919,6 +919,59 @@ fn build_adaptive_quad_slab(pts: &[[f64; 3]], thickness_mm: f64) -> Option<RawMe
     Some((verts, tris))
 }
 
+fn eval_profile_loop_2d(arr: &[Value], vars: &HashMap<String, f64>) -> Option<Vec<[f64; 2]>> {
+    let mut pts = Vec::with_capacity(arr.len());
+    for pt in arr {
+        let pair = pt.as_array()?;
+        if pair.len() < 2 {
+            return None;
+        }
+        let u = eval_formula_val(pair.first(), vars)?;
+        let v = eval_formula_val(pair.get(1), vars)?;
+        if !u.is_finite() || !v.is_finite() {
+            return None;
+        }
+        pts.push([u, v]);
+    }
+    if pts.len() >= 3 {
+        Some(pts)
+    } else {
+        None
+    }
+}
+
+fn build_polygon_extrusion_form_mesh(form: &Value, vars: &HashMap<String, f64>) -> Option<RawMesh> {
+    let outer = eval_profile_loop_2d(form.get("profile")?.as_array()?, vars)?;
+    let from_v = eval_formula_val(form.get("from"), vars)?;
+    let to_v = eval_formula_val(form.get("to"), vars)?;
+    if !from_v.is_finite() || !to_v.is_finite() || (to_v - from_v).abs() < 0.1 {
+        return None;
+    }
+    let mut holes: Vec<Vec<[f64; 2]>> = Vec::new();
+    if let Some(holes_arr) = form.get("holes").and_then(Value::as_array) {
+        for h in holes_arr {
+            if let Some(h_arr) = h.as_array() {
+                if let Some(h_pts) = eval_profile_loop_2d(h_arr, vars) {
+                    holes.push(h_pts);
+                }
+            }
+        }
+    }
+    let (verts, idx) = extruded_polygon_prism_with_holes(&outer, &holes, from_v, to_v)?;
+    let plane = form
+        .get("plane")
+        .and_then(Value::as_str)
+        .unwrap_or("xy")
+        .trim()
+        .to_ascii_lowercase();
+    let mapped_verts: Vec<[f64; 3]> = match plane.as_str() {
+        "xz" => verts.into_iter().map(|[u, v, w]| [u, -w, v]).collect(),
+        "yz" => verts.into_iter().map(|[u, v, w]| [w, u, v]).collect(),
+        _ => verts,
+    };
+    Some((mapped_verts, idx))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_fdef_parts_recursive(
     fdef: &Value,
@@ -1028,6 +1081,17 @@ fn build_fdef_parts_recursive(
                         let raw = axis_box([b[0], b[2], b[4]], [b[1], b[3], b[5]]);
                         out_parts.push((world_frame.transform_mesh(raw), ROLE_SOLID, rgba));
                     }
+                    continue;
+                }
+            }
+
+            if f
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.eq_ignore_ascii_case("polygon_extrusion"))
+            {
+                if let Some(raw) = build_polygon_extrusion_form_mesh(f, num_vars) {
+                    out_parts.push((world_frame.transform_mesh(raw), ROLE_SOLID, rgba));
                     continue;
                 }
             }

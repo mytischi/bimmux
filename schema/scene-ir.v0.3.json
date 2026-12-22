@@ -1857,6 +1857,65 @@
             "number"
           ]
         },
+        "plane": {
+          "type": "string",
+          "enum": [
+            "xy",
+            "xz",
+            "yz"
+          ],
+          "default": "xy",
+          "description": "Sketch plane for polygon_extrusion: xy=(u,v,w), xz=(u,-w,v), yz=(w,u,v)."
+        },
+        "profile": {
+          "type": "array",
+          "description": "Closed 2D outer contour [[u, v], ...] in sketch-plane coordinates (mm or formulas) for polygon_extrusion.",
+          "minItems": 3,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": [
+                "string",
+                "number"
+              ]
+            }
+          }
+        },
+        "holes": {
+          "type": "array",
+          "description": "Optional inner hole contours [[[u, v], ...], ...] for polygon_extrusion.",
+          "items": {
+            "type": "array",
+            "minItems": 3,
+            "items": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {
+                "type": [
+                  "string",
+                  "number"
+                ]
+              }
+            }
+          }
+        },
+        "from": {
+          "type": [
+            "string",
+            "number"
+          ],
+          "description": "Extrusion start offset along sketch-plane normal (mm or formula) for polygon_extrusion."
+        },
+        "to": {
+          "type": [
+            "string",
+            "number"
+          ],
+          "description": "Extrusion end offset along sketch-plane normal (mm or formula) for polygon_extrusion."
+        },
         "visible": {
           "type": [
             "string",
