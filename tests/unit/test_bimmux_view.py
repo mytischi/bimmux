@@ -683,6 +683,7 @@ VIEWER = {
   focusElement(sk) { focusedGroups.push([sk]); },
   focusElements(keys) { focusedGroups.push([...keys]); },
   focusPoint() {},
+  projectPointZup(pt) { return { x: 520 + (pt[0] || 0) * 10, y: 380 - (pt[1] || 0) * 10, visible: true, inFront: true, w: 1, depth: 0.5 }; },
 };
 
 wireControls();
@@ -882,6 +883,27 @@ assert.equal(getEl("left-drawer").classList.contains("collapsed"), true);
 const drawerClosedMsg = [...postedMessages].reverse().find((m) => m.type === "bimmux:drawerState");
 assert.equal(drawerClosedMsg.open, false);
 
+// 19. ARC-95: Model Basepoints overlay toggles cleanly, projects filename pills, and respects hiddenSources
+STATE.scene.basepoints = [
+  { source_id: "ar", label: "Model_AR.ifc", position_m: [0, 0, 0], origin_source: "ifc_site" },
+  { source_id: "kr", label: "Model_KR.ifc", position_m: [0, 0, 0], origin_source: "origin" },
+];
+assert.equal(STATE.showBasepoints, false);
+toggleBasepointsOverlay(true);
+assert.equal(STATE.showBasepoints, true);
+assert.equal(getEl("btn-basepoints").classList.contains("active"), true);
+assert.ok(getEl("basepoints-svg").innerHTML.includes("Model_AR.ifc"));
+assert.ok(getEl("basepoints-svg").innerHTML.includes("Model_KR.ifc"));
+// Hiding a source must hide its basepoint pin immediately
+STATE.hiddenSources.add("kr");
+renderBasepointsOverlay();
+assert.ok(getEl("basepoints-svg").innerHTML.includes("Model_AR.ifc"));
+assert.ok(!getEl("basepoints-svg").innerHTML.includes("Model_KR.ifc"));
+STATE.hiddenSources.delete("kr");
+toggleBasepointsOverlay(false);
+assert.equal(STATE.showBasepoints, false);
+assert.equal(getEl("basepoints-svg").innerHTML, "");
+
 console.log("ARC79_OK");
 """.replace("__VIEWER_JS__", viewer_js_no_main)
 
@@ -929,6 +951,18 @@ def test_arc92_unified_cockpit_properties_omnibox_i18n_and_section_plane_contrac
     assert "data-isolate" in html_doc
     assert '"tree.isolate"' in html_doc
     assert '"tree.stopIsolate"' in html_doc
+
+    # ARC-95: Model Basepoints overlay & toggle button
+    for bp_marker in (
+        'id="btn-basepoints"',
+        'id="basepoints-svg"',
+        "body.bimmux-hide-ui #basepoints-svg",
+        "renderBasepointsOverlay",
+        "toggleBasepointsOverlay",
+        '"dock.basepointsShow"',
+        '"dock.basepointsHide"',
+    ):
+        assert bp_marker in html_doc, f"Missing ARC-95 basepoints marker {bp_marker}"
 
     models_tsx = (REPO_ROOT / "cockpit" / "src" / "components" / "ModelsPanel.tsx").read_text(encoding="utf-8")
     assert "createPortal(" in models_tsx

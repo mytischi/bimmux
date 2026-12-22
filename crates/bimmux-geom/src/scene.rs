@@ -1622,6 +1622,30 @@ pub fn ir_to_viewer_scene_with_prebuilt(
 
     let v03_summary = v03_ctx.build_v03_summary(ir_doc, &compiled_elements);
 
+    let bp_pt_mm = transform_point_mm([0.0, 0.0, 0.0], opts.offset_mm, opts.rotation_deg);
+    let bp_file = ir_doc
+        .get("source")
+        .and_then(|s| s.get("file"))
+        .and_then(Value::as_str)
+        .and_then(|p| std::path::Path::new(p).file_name())
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty());
+    let bp_label = bp_file
+        .map(String::from)
+        .or_else(|| opts.source_label.clone().filter(|s| !s.is_empty()))
+        .or_else(|| (!source_id.is_empty()).then(|| source_id.to_string()))
+        .unwrap_or_else(|| "Model".to_string());
+    let default_basepoints = json!([{
+        "source_id": opts.source_id.clone().unwrap_or_else(|| "default".to_string()),
+        "label": bp_label,
+        "short_label": opts.source_label.clone().unwrap_or_else(|| bp_label.clone()),
+        "discipline": opts.source_discipline.clone().unwrap_or_else(|| "other".to_string()),
+        "position_m": [r4(bp_pt_mm[0] * 0.001), r4(bp_pt_mm[1] * 0.001), r4(bp_pt_mm[2] * 0.001)],
+        "origin_source": "origin",
+        "offset_mm": opts.offset_mm,
+        "rotation_deg": opts.rotation_deg,
+    }]);
+
     json!({
         "viewer_schema_version": VIEWER_SCHEMA_VERSION,
         "title": title,
@@ -1633,6 +1657,7 @@ pub fn ir_to_viewer_scene_with_prebuilt(
         "clash_status": clash_status,
         "clashes": clashes,
         "bbox_m": bbox_m,
+        "basepoints": default_basepoints,
         "levels": levels_list,
         "summary": {
             "total": compiled_elements.len(),

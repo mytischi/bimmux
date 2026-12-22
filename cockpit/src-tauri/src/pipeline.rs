@@ -9,7 +9,7 @@ use crate::state::{
     ProjectTabRuntime, ProjectTabSummary, SavedSourceEntry, SavedWorkspaceEntry,
     UntrustedScriptInfo, MAX_SPARKLINE_SAMPLES,
 };
-use bimmux_geom::bpv1::{has_rigid_transform, AUTO_REBASE_THRESHOLD_M};
+use bimmux_geom::bpv1::{has_rigid_transform, transform_point_mm, AUTO_REBASE_THRESHOLD_M};
 use bimmux_workspace::config::{
     default_international_classify_rules, load_project_yaml, ProjectConfig, SourceDef, TargetDef,
     PROJECT_SCHEMA_V1,
@@ -2482,12 +2482,80 @@ fn r4(v: f64) -> f64 {
     if rv == 0.0 { 0.0 } else { rv }
 }
 
+fn build_source_basepoints_json(sources: &[ProjectSourceRuntime]) -> Vec<Value> {
+    sources
+        .iter()
+        .map(|s| {
+            let raw_origin_m = s
+                .basepoint
+                .as_ref()
+                .map(|b| b.origin_m)
+                .unwrap_or([0.0, 0.0, 0.0]);
+            let world_mm = transform_point_mm(
+                [
+                    raw_origin_m[0] * 1000.0,
+                    raw_origin_m[1] * 1000.0,
+                    raw_origin_m[2] * 1000.0,
+                ],
+                s.summary.offset_mm,
+                s.summary.rotation_deg,
+            );
+            let file_label = Path::new(&s.summary.path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.trim().is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| s.summary.label.clone());
+            let mut obj = Map::new();
+            obj.insert("source_id".into(), Value::String(s.summary.id.clone()));
+            obj.insert("label".into(), Value::String(file_label));
+            obj.insert("short_label".into(), Value::String(s.summary.label.clone()));
+            obj.insert(
+                "discipline".into(),
+                Value::String(s.summary.discipline.clone()),
+            );
+            obj.insert(
+                "position_m".into(),
+                json!([
+                    r4(world_mm[0] * 0.001),
+                    r4(world_mm[1] * 0.001),
+                    r4(world_mm[2] * 0.001),
+                ]),
+            );
+            obj.insert(
+                "origin_source".into(),
+                Value::String(
+                    s.basepoint
+                        .as_ref()
+                        .map(|b| b.source.clone())
+                        .unwrap_or_else(|| "origin".to_string()),
+                ),
+            );
+            obj.insert("offset_mm".into(), json!(s.summary.offset_mm));
+            obj.insert("rotation_deg".into(), json!(r4(s.summary.rotation_deg)));
+            if let Some(ref bp) = s.basepoint {
+                if let Some(ref crs) = bp.crs_name {
+                    obj.insert("crs_name".into(), Value::String(crs.clone()));
+                }
+                if let Some(mc) = bp.map_coords_m {
+                    obj.insert("map_coords_m".into(), json!(mc));
+                }
+                if let Some(tn) = bp.true_north_deg {
+                    obj.insert("true_north_deg".into(), json!(tn));
+                }
+            }
+            Value::Object(obj)
+        })
+        .collect()
+}
+
 fn build_combined_scene_json(
     project_name: &str,
     sources: &[ProjectSourceRuntime],
     primary_source_id: &str,
     origin_m: [f64; 3],
 ) -> Value {
+    let basepoints = build_source_basepoints_json(sources);
     let source_meta: Vec<Value> = sources
         .iter()
         .map(|s| {
@@ -2511,6 +2579,7 @@ fn build_combined_scene_json(
                 obj.insert("primary_source_id".into(), Value::String(primary_source_id.to_string()));
                 obj.insert("origin_m".into(), json!(origin_m));
                 obj.insert("sources".into(), Value::Array(source_meta));
+                obj.insert("basepoints".into(), Value::Array(basepoints));
             }
             return single;
         }
@@ -2632,6 +2701,7 @@ fn build_combined_scene_json(
         "origin_m": origin_m,
         "primary_source_id": primary_source_id,
         "sources": source_meta,
+        "basepoints": basepoints,
         "levels": levels_list,
         "summary": {
             "total": elements.len(),
@@ -4410,6 +4480,93 @@ END-ISO-10303-21;
             let rt = &map[&opened.id];
             assert!(rt.summary.metrics_source_id.is_none());
             assert!((read_gfa(rt) - 300.0).abs() < 0.1, "All models GFA should be 300 m2");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn scene_json_exposes_transformed_ifc_site_basepoints() {
+        let dir = std::env::temp_dir().join(format!("bimmux_basepoints_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ifc_path = dir.join("НН_К01_С01_АР_АГР.ifc");
+        let ifc_step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+FILE_NAME('bp.ifc','2026-01-01T00:00:00',(''),(''),'bimmux','bimmux','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0000000000000000000001',$,'BpProj',$,$,$,$,(#10),#2);
+#2=IFCUNITASSIGNMENT((#3));
+#3=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#11,$);
+#11=IFCAXIS2PLACEMENT3D(#12,$,$);
+#12=IFCCARTESIANPOINT((0.,0.,0.));
+#13=IFCCARTESIANPOINT((10000.,0.,0.));
+#14=IFCAXIS2PLACEMENT3D(#13,$,$);
+#15=IFCLOCALPLACEMENT($,#14);
+#16=IFCSITE('0000000000000000000016',$,'Site',$,$,#15,$,$,.ELEMENT.,$,$,$,$,$);
+#20=IFCBUILDINGSTOREY('0000000000000000000020',$,'Level 1',$,$,#15,$,$,.ELEMENT.,0.);
+#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,#31,4000.,200.);
+#31=IFCAXIS2PLACEMENT2D(#32,$);
+#32=IFCCARTESIANPOINT((2000.,0.));
+#33=IFCDIRECTION((0.,0.,1.));
+#34=IFCEXTRUDEDAREASOLID(#30,#11,#33,3000.);
+#35=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#34));
+#36=IFCPRODUCTDEFINITIONSHAPE($,$,(#35));
+#40=IFCWALL('0000000000000000000040',$,'Wall-1',$,'Wall',#15,#36,'W-1',.STANDARD.);
+#41=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000041',$,$,$,(#40),#20);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+        fs::write(&ifc_path, ifc_step).unwrap();
+
+        let state = AppState::new("t".to_string(), None);
+        let opened = open_project_tab(
+            state.clone(),
+            ifc_path.to_string_lossy().into(),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        refresh_project(state.clone(), &opened.id, false).await.unwrap();
+
+        let sid = opened.primary_source_id.clone();
+        // Verify initial IfcSite origin (10, 0, 0) m + filename label
+        {
+            let map = state.projects.read().await;
+            let sc = map[&opened.id].scene_json.as_ref().unwrap();
+            let bps = sc["basepoints"].as_array().unwrap();
+            assert_eq!(bps.len(), 1);
+            assert_eq!(bps[0]["label"], "НН_К01_С01_АР_АГР.ifc");
+            assert_eq!(bps[0]["origin_source"], "ifc_site");
+            assert!((bps[0]["position_m"][0].as_f64().unwrap() - 10.0).abs() < 1e-3);
+        }
+
+        // Apply 90 deg rotation + (5000, 2000, 1000) mm offset -> (10, 0, 0) rotated 90 deg = (0, 10, 0), + (5, 2, 1) = (5, 12, 1) m
+        patch_project_source(
+            state.clone(),
+            &opened.id,
+            &sid,
+            SourcePatchReq {
+                offset_mm: Some([5000.0, 2000.0, 1000.0]),
+                rotation_deg: Some(90.0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        {
+            let map = state.projects.read().await;
+            let sc = map[&opened.id].scene_json.as_ref().unwrap();
+            let pos = sc["basepoints"][0]["position_m"].as_array().unwrap();
+            assert!((pos[0].as_f64().unwrap() - 5.0).abs() < 1e-3, "pos={:?}", pos);
+            assert!((pos[1].as_f64().unwrap() - 12.0).abs() < 1e-3, "pos={:?}", pos);
+            assert!((pos[2].as_f64().unwrap() - 1.0).abs() < 1e-3, "pos={:?}", pos);
         }
 
         let _ = fs::remove_dir_all(&dir);

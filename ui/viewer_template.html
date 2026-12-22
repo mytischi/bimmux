@@ -1265,7 +1265,7 @@
   .ctx-sep { height: 1px; background: var(--border-1); margin: 3px 4px; }
 
   /* 3D SVG overlays live inside #viewport-layer (z-index: 1, isolated) strictly below UI chrome */
-  #plan-overlay-svg, #measure-svg, #section-svg {
+  #plan-overlay-svg, #measure-svg, #section-svg, #basepoints-svg {
     position: absolute;
     inset: 0;
     width: 100%;
@@ -1276,6 +1276,14 @@
   }
   #measure-svg { z-index: 3; }
   #section-svg { z-index: 4; }
+  #basepoints-svg { z-index: 5; }
+  #basepoints-svg .bp-marker {
+    pointer-events: auto;
+    cursor: pointer;
+  }
+  #basepoints-svg .bp-marker:hover .bp-pill-bg {
+    stroke-width: 1.5;
+  }
 
   /* ARC-55: IR v0.3 Tier Badges, Nested Tree Rows, Compound Layers & KPI Panel */
   .tier-badge {
@@ -1494,6 +1502,7 @@ body.bimmux-hide-ui #section-pill,
 body.bimmux-hide-ui #plan-overlay-svg,
 body.bimmux-hide-ui #measure-svg,
 body.bimmux-hide-ui #section-svg,
+body.bimmux-hide-ui #basepoints-svg,
 body.bimmux-hide-ui #lens-popover,
 body.bimmux-hide-ui #ctx-menu,
 body.bimmux-hide-ui #measure-pill,
@@ -1513,6 +1522,7 @@ body.bimmux-hide-ui #toast {
   <svg id="plan-overlay-svg" aria-hidden="true"></svg>
   <svg id="measure-svg" aria-hidden="true"></svg>
   <svg id="section-svg" aria-hidden="true"></svg>
+  <svg id="basepoints-svg" aria-hidden="true"></svg>
 </div>
 <div class="tool-pills" id="tool-pills">
   <div class="section-pill glass-panel" id="section-pill">
@@ -1676,6 +1686,13 @@ body.bimmux-hide-ui #toast {
         <path d="M10 10l2 2M13 7l2 2M7 13l2 2" />
       </svg>
     </button>
+    <button type="button" class="dock-btn" id="btn-basepoints" data-tip="Show model basepoints" data-key="0" aria-pressed="false" aria-label="Show model basepoints">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="7" />
+        <circle cx="12" cy="12" r="2.2" />
+        <path d="M12 2v4M12 18v4M2 12h4M18 12h4" />
+      </svg>
+    </button>
   </div>
 
   <span class="v-sep" aria-hidden="true"></span>
@@ -1754,6 +1771,7 @@ const INITIAL_VIEW = _VIEW_ALIASES[(URL_PARAMS.get("view") || "").trim().toLower
 const INITIAL_PLAN_2D = URL_PARAMS.get("plan") === "1" || (URL_PARAMS.get("view") || "").trim().toLowerCase() === "plan";
 const INITIAL_SELECT = (URL_PARAMS.get("select") || "").trim();
 const INITIAL_CONNECTORS = URL_PARAMS.get("connectors");
+const INITIAL_BASEPOINTS = URL_PARAMS.get("basepoints") === "1";
 
 const LEVEL_PALETTE = [
   [56, 189, 248],
@@ -1805,6 +1823,7 @@ const STATE = {
   showEdges: true,
   showPlan2d: INITIAL_PLAN_2D,
   showConnectors: INITIAL_CONNECTORS === null ? true : INITIAL_CONNECTORS !== "0",
+  showBasepoints: INITIAL_BASEPOINTS,
   isolated: false,
   sidebarOpen: false,
   selectedKey: null,
@@ -1887,8 +1906,16 @@ const VIEWER_I18N = {
     "cam.fit": "Fit visible geometry (F)",
     "dock.section": "Section",
     "dock.measure": "Measure",
+    "dock.basepointsShow": "Show model basepoints",
+    "dock.basepointsHide": "Hide model basepoints",
     "dock.plan": "Floor plan (top view)",
     "dock.png": "Save image",
+    "bp.origin": "Model basepoint",
+    "bp.site": "IFC Site origin",
+    "bp.building": "IFC Building origin",
+    "bp.coords": "Local",
+    "bp.mapCoords": "Map",
+    "bp.offset": "Offset",
     "tree.toggle": "Model tree (T)",
     "tree.hide": "Hide model tree (T)",
     "tree.grouping": "Change grouping",
@@ -2003,8 +2030,16 @@ const VIEWER_I18N = {
     "cam.fit": "Вписать видимую геометрию (F)",
     "dock.section": "Сечение",
     "dock.measure": "Измерения",
+    "dock.basepointsShow": "Показать базовые точки моделей",
+    "dock.basepointsHide": "Скрыть базовые точки моделей",
     "dock.plan": "2D-план (вид сверху)",
     "dock.png": "Сохранить PNG",
+    "bp.origin": "Базовая точка модели",
+    "bp.site": "Начало координат IfcSite",
+    "bp.building": "Начало координат IfcBuilding",
+    "bp.coords": "Локальные",
+    "bp.mapCoords": "Геопривязка",
+    "bp.offset": "Смещение",
     "tree.toggle": "Дерево модели (T)",
     "tree.hide": "Скрыть дерево модели (T)",
     "tree.grouping": "Изменить группировку",
@@ -2190,6 +2225,7 @@ function applyViewerI18n() {
 
   setTip("btn-section-box", "dock.section");
   setTip("btn-measure", "dock.measure");
+  updateBasepointsButtonState();
   setTip("btn-png", "dock.png");
 
   setTip("btn-toggle-sidebar", "tree.toggle");
@@ -4287,6 +4323,7 @@ class ThreeWebGLViewer {
       renderSectionGizmo();
     }
     renderPlanAndConnectorsOverlay();
+    renderBasepointsOverlay();
   }
 }
 
@@ -4699,6 +4736,7 @@ async function tryCreateWebGPUViewer(mount) {
           renderSectionGizmo();
         }
         renderPlanAndConnectorsOverlay();
+        renderBasepointsOverlay();
       },
       onUpdateViewCube: (rx, ry, rz, ux, uy, uz, bx, by, bz) => {
         updateViewCubeFromBasis(rx, ry, rz, ux, uy, uz, bx, by, bz);
@@ -4959,6 +4997,7 @@ function refreshAllOverlays() {
   renderSectionGizmo();
   renderMeasurementsOverlay();
   renderPlanAndConnectorsOverlay();
+  renderBasepointsOverlay();
 }
 
 // Tells the host how much of the left edge the drawer or its collapsed button covers, plus top tool pills bounds
@@ -5493,6 +5532,248 @@ function toggleConnectorsOverlay(force = null) {
   if (VIEWER) VIEWER.refreshStyles();
   renderPlanAndConnectorsOverlay();
   emitDisplayState();
+}
+
+// ---------------------------------------------------------------------------
+// ARC-95: Model Basepoints Overlay & Toggle (MIT SVG projected pins + labels)
+// ---------------------------------------------------------------------------
+
+const BASEPOINT_PIN_PALETTE = [
+  "#8492c4",
+  "#4f9d8c",
+  "#c69356",
+  "#a67cc4",
+  "#5a9ec8",
+  "#c2747c",
+];
+
+function resolveSceneBasepoints() {
+  if (!STATE.scene) return [];
+  if (Array.isArray(STATE.scene.basepoints) && STATE.scene.basepoints.length > 0) {
+    return STATE.scene.basepoints;
+  }
+  if (Array.isArray(STATE.scene.sources) && STATE.scene.sources.length > 0) {
+    return STATE.scene.sources.map((s) => ({
+      source_id: s.id || "default",
+      label: s.label || s.id || "Model",
+      short_label: s.label || s.id || "Model",
+      discipline: s.discipline || "other",
+      position_m: [0, 0, 0],
+      origin_source: "origin",
+      offset_mm: [0, 0, 0],
+      rotation_deg: 0,
+    }));
+  }
+  return [{
+    source_id: STATE.primarySourceId || "default",
+    label: STATE.scene.title || "Model",
+    short_label: STATE.scene.title || "Model",
+    discipline: "other",
+    position_m: [0, 0, 0],
+    origin_source: "origin",
+    offset_mm: [0, 0, 0],
+    rotation_deg: 0,
+  }];
+}
+
+function updateBasepointsButtonState() {
+  const btn = document.getElementById("btn-basepoints");
+  if (!btn) return;
+  const tip = vt(STATE.showBasepoints ? "dock.basepointsHide" : "dock.basepointsShow");
+  btn.classList.toggle("active", STATE.showBasepoints);
+  btn.setAttribute("aria-pressed", STATE.showBasepoints ? "true" : "false");
+  btn.setAttribute("data-tip", tip);
+  btn.setAttribute("aria-label", tip);
+}
+
+function toggleBasepointsOverlay(force = null) {
+  const next = force === null ? !STATE.showBasepoints : Boolean(force);
+  STATE.showBasepoints = next;
+  updateBasepointsButtonState();
+  if (!next) hideHoverTooltip();
+  renderBasepointsOverlay();
+  emitDisplayState();
+}
+
+function renderBasepointsOverlay() {
+  const svg = document.getElementById("basepoints-svg");
+  if (!svg) return;
+  if (!STATE.showBasepoints || !STATE.scene || !VIEWER || typeof VIEWER.projectPointZup !== "function") {
+    if (svg.innerHTML) svg.innerHTML = "";
+    return;
+  }
+
+  const allBps = resolveSceneBasepoints();
+  const visibleBps = allBps.filter((bp) => {
+    const sid = bp && bp.source_id ? String(bp.source_id) : "";
+    if (!sid) return true;
+    if (STATE.hiddenSources.has(sid)) return false;
+    if (STATE.isolatedSourceId && STATE.isolatedSourceId !== sid) return false;
+    return true;
+  });
+  if (visibleBps.length === 0) {
+    if (svg.innerHTML) svg.innerHTML = "";
+    return;
+  }
+
+  const viewW = Math.max(1, window.innerWidth);
+  const viewH = Math.max(1, window.innerHeight);
+  const occluders = getVisibleUiOccluderRects();
+  const maskDef = buildUiCutoutMaskDef("bp-ui-mask", occluders, viewW, viewH);
+
+  const isLight = isLightTheme();
+  const pillBg = isLight ? "rgba(255,255,255,0.95)" : "rgba(18,18,18,0.92)";
+  const pillStroke = isLight ? "rgba(23,23,23,0.18)" : "rgba(255,255,255,0.18)";
+  const pillText = isLight ? "#171717" : "#f3f4f6";
+  const pinStroke = isLight ? "#171717" : "#111111";
+  const crossStroke = isLight ? "rgba(23,23,23,0.55)" : "rgba(245,245,245,0.65)";
+
+  const projected = [];
+  for (let i = 0; i < visibleBps.length; i++) {
+    const bp = visibleBps[i];
+    const pos = Array.isArray(bp.position_m) && bp.position_m.length >= 3 ? bp.position_m : [0, 0, 0];
+    const p = VIEWER.projectPointZup(pos);
+    if (!p || !p.visible || isPointOccludedByUi(p.x, p.y, 6, occluders)) continue;
+    projected.push({ bp, index: i, px: p.x, py: p.y, depth: p.depth });
+  }
+  if (projected.length === 0) {
+    if (svg.innerHTML) svg.innerHTML = "";
+    return;
+  }
+
+  // Draw farthest first so nearer pins sit on top
+  projected.sort((a, b) => b.depth - a.depth);
+
+  const placedPills = [];
+  const itemsSvg = [];
+
+  for (const item of projected) {
+    const { bp, index, px, py } = item;
+    const pinFill = BASEPOINT_PIN_PALETTE[index % BASEPOINT_PIN_PALETTE.length];
+    const rawLabel = String(bp.label || bp.short_label || bp.source_id || "Model");
+    const displayLabel = rawLabel.length > 40 ? `${rawLabel.slice(0, 39)}…` : rawLabel;
+    const pillH = 22;
+    const pillW = Math.max(64, Math.min(280, Math.round(displayLabel.length * 6.7 + 16)));
+
+    // Preferred placement: right beside the pin (matching crisp horizontal callout style).
+    // If multiple models share the same basepoint, stack pills cleanly so every filename stays legible.
+    let lx = px + 14;
+    let ly = py - pillH * 0.5;
+    if (lx + pillW > viewW - 10) lx = px - 14 - pillW;
+    lx = Math.max(8, Math.min(viewW - pillW - 8, lx));
+    ly = Math.max(8, Math.min(viewH - pillH - 8, ly));
+
+    let shiftStep = 0;
+    const overlapsAny = (x, y) =>
+      placedPills.some((r) => x < r.x + r.w + 4 && x + pillW + 4 > r.x && y < r.y + r.h + 4 && y + pillH + 4 > r.y)
+      || occluders.some((o) => x < o.right && x + pillW > o.left && y < o.bottom && y + pillH > o.top);
+    while (shiftStep < 10 && overlapsAny(lx, ly)) {
+      shiftStep++;
+      const dir = shiftStep % 2 === 1 ? -1 : 1;
+      const mag = Math.ceil(shiftStep / 2) * (pillH + 4);
+      const candY = py - pillH * 0.5 + dir * mag;
+      if (candY >= 8 && candY + pillH <= viewH - 8) {
+        ly = candY;
+      }
+    }
+    placedPills.push({ x: lx, y: ly, w: pillW, h: pillH });
+
+    const needsLeader = Math.abs(ly + pillH * 0.5 - py) > 12;
+    const leaderEndX = lx > px ? lx : lx + pillW;
+    const leaderSvg = needsLeader
+      ? `<line x1="${px.toFixed(1)}" y1="${py.toFixed(1)}" x2="${leaderEndX.toFixed(1)}" y2="${(ly + pillH * 0.5).toFixed(1)}" stroke="${pinFill}" stroke-width="1.2" stroke-dasharray="2.5 2" opacity="0.85" />`
+      : "";
+
+    // Teardrop pin anchored with tip at exact projected origin (px, py)
+    const tipX = px.toFixed(1);
+    const tipY = py.toFixed(1);
+    const pinPath = `M ${tipX} ${tipY} C ${(px - 9).toFixed(1)} ${(py - 7).toFixed(1)}, ${(px - 9).toFixed(1)} ${(py - 19).toFixed(1)}, ${tipX} ${(py - 19).toFixed(1)} C ${(px + 9).toFixed(1)} ${(py - 19).toFixed(1)}, ${(px + 9).toFixed(1)} ${(py - 7).toFixed(1)}, ${tipX} ${tipY} Z`;
+
+    itemsSvg.push(
+      `<g class="bp-marker" data-bp-idx="${index}" data-bp-source="${escapeHtml(String(bp.source_id || ""))}">` +
+        leaderSvg +
+        `<line x1="${(px - 4.5).toFixed(1)}" y1="${tipY}" x2="${(px + 4.5).toFixed(1)}" y2="${tipY}" stroke="${crossStroke}" stroke-width="1.1" />` +
+        `<line x1="${tipX}" y1="${(py - 4.5).toFixed(1)}" x2="${tipX}" y2="${(py + 4.5).toFixed(1)}" stroke="${crossStroke}" stroke-width="1.1" />` +
+        `<path d="${pinPath}" fill="${pinFill}" stroke="${pinStroke}" stroke-width="1.4" />` +
+        `<circle cx="${tipX}" cy="${(py - 11.5).toFixed(1)}" r="2.6" fill="${isLight ? "#ffffff" : "#141414"}" opacity="0.9" />` +
+        `<rect class="bp-pill-bg" x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" width="${pillW}" height="${pillH}" rx="4" fill="${pillBg}" stroke="${pillStroke}" stroke-width="1" />` +
+        `<text x="${(lx + 8).toFixed(1)}" y="${(ly + 14.5).toFixed(1)}" fill="${pillText}" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="500">${escapeHtml(displayLabel)}</text>` +
+      `</g>`
+    );
+  }
+
+  const maskAttr = maskDef ? ' mask="url(#bp-ui-mask)"' : "";
+  svg.innerHTML = `${maskDef}<g${maskAttr}>${itemsSvg.join("")}</g>`;
+}
+
+function showBasepointTooltipAt(bp, clientX, clientY) {
+  const tip = document.getElementById("hover-tip");
+  if (!tip || !bp) return;
+  const pos = Array.isArray(bp.position_m) && bp.position_m.length >= 3 ? bp.position_m : [0, 0, 0];
+  const srcKey = bp.origin_source === "ifc_site"
+    ? "bp.site"
+    : bp.origin_source === "ifc_building"
+      ? "bp.building"
+      : "bp.origin";
+  const fmtM = (n) => (Number.isFinite(Number(n)) ? Number(n).toFixed(2) : "0.00");
+  const lines = [
+    `<div class="hover-tip-name">${escapeHtml(String(bp.label || bp.short_label || bp.source_id || ""))}</div>`,
+    `<div class="hover-tip-meta"><span>${escapeHtml(vt(srcKey))}</span><span class="hover-tip-sep" aria-hidden="true">·</span><span>${escapeHtml(vt("bp.coords"))}: ${fmtM(pos[0])}, ${fmtM(pos[1])}, ${fmtM(pos[2])} m</span></div>`,
+  ];
+  if (Array.isArray(bp.map_coords_m) && bp.map_coords_m.length >= 3) {
+    const crs = bp.crs_name ? `${bp.crs_name} · ` : "";
+    lines.push(
+      `<div class="hover-tip-meta"><span>${escapeHtml(vt("bp.mapCoords"))}: ${escapeHtml(crs)}E ${fmtM(bp.map_coords_m[0])}, N ${fmtM(bp.map_coords_m[1])}, Z ${fmtM(bp.map_coords_m[2])} m</span></div>`
+    );
+  }
+  const off = Array.isArray(bp.offset_mm) && bp.offset_mm.length >= 3 ? bp.offset_mm : [0, 0, 0];
+  const rot = Number(bp.rotation_deg) || 0;
+  if (Math.abs(off[0]) > 1e-3 || Math.abs(off[1]) > 1e-3 || Math.abs(off[2]) > 1e-3 || Math.abs(rot) > 1e-3) {
+    lines.push(
+      `<div class="hover-tip-meta"><span>${escapeHtml(vt("bp.offset"))}: (${Math.round(off[0])}, ${Math.round(off[1])}, ${Math.round(off[2])}) mm${Math.abs(rot) > 1e-3 ? ` · ${rot.toFixed(1)}°` : ""}</span></div>`
+    );
+  }
+  tip.innerHTML = lines.join("");
+  tip.classList.add("visible");
+  tip.setAttribute("aria-hidden", "false");
+  const w = tip.offsetWidth || 220;
+  const h = tip.offsetHeight || 48;
+  const pad = 14;
+  let left = clientX + pad;
+  let top = clientY + pad;
+  if (left + w > window.innerWidth - 8) left = Math.max(8, clientX - w - pad);
+  if (top + h > window.innerHeight - 8) top = Math.max(8, clientY - h - pad);
+  tip.style.left = `${Math.round(left)}px`;
+  tip.style.top = `${Math.round(top)}px`;
+}
+
+function initBasepointsEvents() {
+  const svg = document.getElementById("basepoints-svg");
+  if (!svg || typeof svg.addEventListener !== "function") return;
+  const findBp = (target) => {
+    const g = target && target.closest ? target.closest(".bp-marker") : null;
+    if (!g) return null;
+    const sid = g.getAttribute("data-bp-source") || "";
+    const list = resolveSceneBasepoints();
+    return list.find((b) => String(b.source_id || "") === sid) || null;
+  };
+  svg.addEventListener("pointermove", (e) => {
+    const bp = findBp(e.target);
+    if (bp) showBasepointTooltipAt(bp, e.clientX, e.clientY);
+    else hideHoverTooltip();
+  });
+  svg.addEventListener("pointerleave", () => hideHoverTooltip());
+  svg.addEventListener("click", (e) => {
+    const bp = findBp(e.target);
+    if (!bp || !VIEWER) return;
+    e.stopPropagation();
+    const sid = String(bp.source_id || "");
+    if (sid && typeof VIEWER.focusSource === "function" && Array.isArray(STATE.scene?.sources) && STATE.scene.sources.length > 1) {
+      VIEWER.focusSource(sid);
+    } else if (typeof VIEWER.setPreset === "function") {
+      VIEWER.setPreset("fit");
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -6070,6 +6351,7 @@ function afterVisibilityChange({ refreshStyles = true } = {}) {
     if (refreshStyles) VIEWER.refreshStyles();
   }
   renderPlanAndConnectorsOverlay();
+  renderBasepointsOverlay();
   emitDisplayState();
 }
 
@@ -7622,6 +7904,7 @@ function buildCommandItems(query) {
     { title: "Section box", sub: "Cut the model with a box", kbd: "S", run: () => toggleSectionBox() },
     { title: "Fit section box to selection", run: () => cutSectionBoxToSelection() },
     { title: "Measure", sub: "Distance between two points", kbd: "M", run: () => toggleMeasureMode() },
+    { title: "Toggle model basepoints", sub: "Show or hide model origin pins", kbd: "0", run: () => toggleBasepointsOverlay() },
     { title: "Clear measurements", run: () => clearMeasurements() },
     { title: "Hide selection", sub: "Hide selected elements", kbd: "H", run: () => hideSelectedElements() },
     { title: "Isolate selection", kbd: "I", run: () => toggleIsolate() },
@@ -7797,6 +8080,7 @@ function toggleTheme(forceLight = null) {
   renderMeasurementsOverlay();
   renderSectionGizmo();
   renderPlanAndConnectorsOverlay();
+  renderBasepointsOverlay();
 }
 
 function exportPng() {
@@ -7927,12 +8211,14 @@ async function loadScene(payload, {
   }
 
   document.getElementById("btn-plan-2d")?.classList.toggle("active", STATE.showPlan2d);
+  updateBasepointsButtonState();
   if (!STATE.hasLoadedOnce) {
     if (INITIAL_SELECT && STATE.elMap.has(INITIAL_SELECT)) {
       selectElement(INITIAL_SELECT);
     }
   }
   renderPlanAndConnectorsOverlay();
+  renderBasepointsOverlay();
   emitDisplayState();
 
   STATE.hasLoadedOnce = true;
@@ -8081,6 +8367,7 @@ function dispatchViewportShortcut(k, shiftKey = false) {
     if (sel.length > 0) focusElementsByKeys(sel);
     else if (VIEWER) VIEWER.setPreset("fit");
   }
+  else if (k === "0") toggleBasepointsOverlay();
   else if (k === "p") exportPng();
 }
 
@@ -8109,10 +8396,12 @@ function wireControls() {
   document.getElementById("btn-sec-reset")?.addEventListener("click", () => resetSectionBox());
   document.getElementById("btn-sec-off")?.addEventListener("click", () => toggleSectionBox(false));
   document.getElementById("btn-measure")?.addEventListener("click", () => toggleMeasureMode());
+  document.getElementById("btn-basepoints")?.addEventListener("click", () => toggleBasepointsOverlay());
   document.getElementById("btn-measure-clear")?.addEventListener("click", () => clearMeasurements());
   document.getElementById("btn-measure-done")?.addEventListener("click", () => toggleMeasureMode(false));
 
   initTreeEvents();
+  initBasepointsEvents();
 
   // The viewer draws its own context menus; text fields keep the native one
   window.addEventListener("contextmenu", (e) => {
@@ -8372,6 +8661,7 @@ function wireControls() {
         }
         renderTreeRows();
         renderPlanAndConnectorsOverlay();
+        renderBasepointsOverlay();
         emitDisplayState();
       }
     } else if (msg.type === "bimmux:setSourceGhost") {
@@ -8401,6 +8691,7 @@ function wireControls() {
       }
       renderTreeRows();
       renderPlanAndConnectorsOverlay();
+      renderBasepointsOverlay();
       emitDisplayState();
     } else if (msg.type === "bimmux:focusSource") {
       const sid = String(msg.sourceId || "");
