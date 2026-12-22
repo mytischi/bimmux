@@ -236,14 +236,15 @@ namespace Bimmux.RevitDaemon
 
                 if (wall.Location is LocationCurve lc)
                 {
-                    bool join0 = WallUtils.IsWallJoinAllowedAtEnd(wall, 0);
-                    bool join1 = WallUtils.IsWallJoinAllowedAtEnd(wall, 1);
+                    bool curJoin0 = WallUtils.IsWallJoinAllowedAtEnd(wall, 0);
+                    bool curJoin1 = WallUtils.IsWallJoinAllowedAtEnd(wall, 1);
+                    var (targetJoin0, targetJoin1) = ResolveWallJoinEnds(el, curJoin0, curJoin1);
                     WallUtils.DisallowWallJoinAtEnd(wall, 0);
                     WallUtils.DisallowWallJoinAtEnd(wall, 1);
                     lc.Curve = curve;
                     b.Doc.Regenerate();
-                    if (join0) WallUtils.AllowWallJoinAtEnd(wall, 0);
-                    if (join1) WallUtils.AllowWallJoinAtEnd(wall, 1);
+                    if (targetJoin0) WallUtils.AllowWallJoinAtEnd(wall, 0);
+                    if (targetJoin1) WallUtils.AllowWallJoinAtEnd(wall, 1);
                 }
 
                 var structParam = wall.get_Parameter(BuiltInParameter.WALL_STRUCTURAL_SIGNIFICANT);
@@ -265,7 +266,22 @@ namespace Bimmux.RevitDaemon
                     b.Doc.Delete(existingWallRec.Id);
                     recreated = true;
                 }
+
+                var (targetJoin0, targetJoin1) = ResolveWallJoinEnds(el, null, null);
                 wall = Wall.Create(b.Doc, curve, wallType.Id, baseLevel.Id, heightFt, baseOffsetFt, flipped, structural);
+
+                // Prevent Revit auto-join from shifting wall axes/endpoints during creation
+                // (especially multi-layer facade walls placed face-to-face).
+                if (!targetJoin0) WallUtils.DisallowWallJoinAtEnd(wall, 0);
+                if (!targetJoin1) WallUtils.DisallowWallJoinAtEnd(wall, 1);
+                if ((!targetJoin0 || !targetJoin1) && wall.Location is LocationCurve newLc)
+                {
+                    newLc.Curve = curve;
+                    b.Doc.Regenerate();
+                }
+                if (targetJoin0) WallUtils.AllowWallJoinAtEnd(wall, 0);
+                if (targetJoin1) WallUtils.AllowWallJoinAtEnd(wall, 1);
+
                 action = recreated ? "recreated" : "created";
             }
 
@@ -294,7 +310,106 @@ namespace Bimmux.RevitDaemon
             if (hasCurtainLines)
                 ApplyCurtainGridDivisions(b, wall, el, baseLevel.Elevation + baseOffsetFt, syncKey);
 
+            VerifyWallCurveAndWarn(b, wall, curve, syncKey);
+
             return new BimApplyItemResult { Element = wall, Action = action };
+        }
+
+        /// <summary>
+        /// Pure-managed wall end-join policy resolver:
+        /// - Explicit <c>join_ends</c> in IR sets both ends (create and update).
+        /// - When omitted on creation (<paramref name="existingJoin0"/> == null), defaults to (false, false)
+        ///   so Revit auto-join does not shift wall axes or endpoints.
+        /// - When omitted on update, preserves the existing wall's join flags so repeated apply is idempotent.
+        /// </summary>
+        internal static (bool Join0, bool Join1) ResolveWallJoinEnds(
+            Dictionary<string, object> el,
+            bool? existingJoin0,
+            bool? existingJoin1)
+        {
+            if (el != null && el.TryGetValue("join_ends", out var raw) && raw != null)
+            {
+                bool allow = JsonCodec.GetBool(el, "join_ends", false);
+                return (allow, allow);
+            }
+
+            if (existingJoin0.HasValue && existingJoin1.HasValue)
+                return (existingJoin0.Value, existingJoin1.Value);
+
+            return (false, false);
+        }
+
+        internal static (bool ExceedsTolerance, double MaxDriftMm, double StartDriftMm, double EndDriftMm, double MidDriftMm)
+            EvaluateWallCurveDeviationMm(
+                (double X, double Y, double Z) expStartFt,
+                (double X, double Y, double Z) expEndFt,
+                (double X, double Y, double Z) actStartFt,
+                (double X, double Y, double Z) actEndFt,
+                (double X, double Y, double Z)? expMidFt = null,
+                (double X, double Y, double Z)? actMidFt = null,
+                double toleranceMm = 0.5)
+        {
+            const double MmPerFoot = 304.8;
+            double DistXyMm((double X, double Y, double Z) a, (double X, double Y, double Z) b)
+            {
+                double dx = (b.X - a.X) * MmPerFoot;
+                double dy = (b.Y - a.Y) * MmPerFoot;
+                return Math.Sqrt(dx * dx + dy * dy);
+            }
+
+            double d0 = DistXyMm(expStartFt, actStartFt);
+            double d1 = DistXyMm(expEndFt, actEndFt);
+            double dm = (expMidFt.HasValue && actMidFt.HasValue) ? DistXyMm(expMidFt.Value, actMidFt.Value) : 0.0;
+            double maxD = Math.Max(Math.Max(d0, d1), dm);
+            return (maxD > toleranceMm, maxD, d0, d1, dm);
+        }
+
+        private static void VerifyWallCurveAndWarn(
+            BimBuildContext b,
+            Wall wall,
+            Curve expectedCurve,
+            string syncKey,
+            double toleranceMm = 0.5)
+        {
+            if (b == null || wall == null || expectedCurve == null)
+                return;
+
+            b.Doc.Regenerate();
+            if (!(wall.Location is LocationCurve lc) || lc.Curve == null)
+                return;
+
+            var actCurve = lc.Curve;
+            var e0 = expectedCurve.GetEndPoint(0);
+            var e1 = expectedCurve.GetEndPoint(1);
+            var em = expectedCurve.Evaluate(0.5, true);
+            var a0 = actCurve.GetEndPoint(0);
+            var a1 = actCurve.GetEndPoint(1);
+            var am = actCurve.Evaluate(0.5, true);
+
+            var (exceeds, maxDrift, d0, d1, dm) = EvaluateWallCurveDeviationMm(
+                (e0.X, e0.Y, e0.Z),
+                (e1.X, e1.Y, e1.Z),
+                (a0.X, a0.Y, a0.Z),
+                (a1.X, a1.Y, a1.Z),
+                (em.X, em.Y, em.Z),
+                (am.X, am.Y, am.Z),
+                toleranceMm);
+
+            if (exceeds)
+            {
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "placement_verifier",
+                    ["severity"] = "warning",
+                    ["code"] = "WALL_AXIS_DRIFT",
+                    ["sync_key"] = syncKey,
+                    ["max_drift_mm"] = Math.Round(maxDrift, 2),
+                    ["start_drift_mm"] = Math.Round(d0, 2),
+                    ["end_drift_mm"] = Math.Round(d1, 2),
+                    ["mid_drift_mm"] = Math.Round(dm, 2),
+                    ["message"] = $"Wall '{syncKey}' (id={wall.Id.Value}) axis/endpoints drifted {maxDrift:F1}mm from IR curve (start={d0:F1}mm, mid={dm:F1}mm, end={d1:F1}mm)."
+                });
+            }
         }
 
         private static void ApplyCurtainGridDivisions(BimBuildContext b, Wall wall, Dictionary<string, object> el, double baseZFt, string syncKey)

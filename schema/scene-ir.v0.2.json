@@ -393,6 +393,7 @@
             "type_name": { "type": "string" },
             "structural": { "type": "boolean", "default": false },
             "flipped": { "type": "boolean", "default": false },
+            "join_ends": { "type": "boolean", "default": false },
             "curtain_u_offsets": {
               "type": "array",
               "items": { "type": "number" }

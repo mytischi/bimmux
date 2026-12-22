@@ -742,6 +742,11 @@
               "type": "boolean",
               "default": false
             },
+            "join_ends": {
+              "type": "boolean",
+              "default": false,
+              "description": "Controls Revit automatic wall end joins (WallUtils.AllowWallJoinAtEnd / DisallowWallJoinAtEnd). Defaults to false so newly created wall axes and endpoints stay exact to IR coordinates; set true to allow Revit auto-joins."
+            },
             "curtain_u_offsets": {
               "type": "array",
               "items": {

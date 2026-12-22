@@ -958,5 +958,46 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.True(badSpan);
             Assert.Equal(300.0, spanDrift, 1);
         }
+
+        [Fact]
+        public void Arc117_WallJoinEndsPolicy_And_AxisDriftVerification()
+        {
+            const double mm = 1.0 / 304.8;
+
+            // 1. New wall without join_ends -> defaults to (false, false) (disallow auto-join for exact IR axes)
+            var plainWall = new Dictionary<string, object>(StringComparer.Ordinal) { ["sync_key"] = "wall/1" };
+            Assert.Equal((false, false), BimBuilder.ResolveWallJoinEnds(plainWall, null, null));
+
+            // 2. Existing wall without join_ends -> preserves existing join flags on update (idempotent)
+            Assert.Equal((true, false), BimBuilder.ResolveWallJoinEnds(plainWall, true, false));
+            Assert.Equal((false, false), BimBuilder.ResolveWallJoinEnds(plainWall, false, false));
+
+            // 3. Explicit join_ends: true overrides both creation and update
+            var joinTrue = new Dictionary<string, object>(StringComparer.Ordinal) { ["join_ends"] = true };
+            Assert.Equal((true, true), BimBuilder.ResolveWallJoinEnds(joinTrue, null, null));
+            Assert.Equal((true, true), BimBuilder.ResolveWallJoinEnds(joinTrue, false, false));
+
+            // 4. Explicit join_ends: false overrides even an existing joined wall
+            var joinFalse = new Dictionary<string, object>(StringComparer.Ordinal) { ["join_ends"] = false };
+            Assert.Equal((false, false), BimBuilder.ResolveWallJoinEnds(joinFalse, true, true));
+
+            // 5. Post-Regenerate curve deviation verification (0.5mm tolerance)
+            var (ok, okMax, _, _, _) = BimBuilder.EvaluateWallCurveDeviationMm(
+                (0, 0, 0), (5000 * mm, 0, 0),
+                (0.2 * mm, 0, 0), (5000.1 * mm, 0, 0),
+                (2500 * mm, 0, 0), (2500.1 * mm, 0, 0));
+            Assert.False(ok);
+            Assert.True(okMax <= 0.5);
+
+            var (shifted, maxShift, d0, d1, dm) = BimBuilder.EvaluateWallCurveDeviationMm(
+                (0, 0, 0), (5000 * mm, 0, 0),
+                (0, 85 * mm, 0), (5100 * mm, 85 * mm, 0),
+                (2500 * mm, 0, 0), (2550 * mm, 85 * mm, 0));
+            Assert.True(shifted);
+            Assert.True(maxShift > 130.0);
+            Assert.Equal(85.0, d0, 1);
+            Assert.True(d1 > 130.0);
+            Assert.True(dm > 95.0);
+        }
     }
 }
