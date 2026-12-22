@@ -598,12 +598,18 @@ pub fn run_gap_detection(
     let gap_include_rules: Vec<&ClashRule> = cfg
         .rules
         .iter()
-        .filter(|r| r.mode.eq_ignore_ascii_case("gap") && !r.exclude)
+        .filter(|r| r.mode.eq_ignore_ascii_case("gap"))
         .collect();
     let gap_exclude_rules: Vec<&ClashRule> = cfg
         .rules
         .iter()
-        .filter(|r| r.exclude && (r.mode.eq_ignore_ascii_case("gap") || r.mode.eq_ignore_ascii_case("all")))
+        .filter(|r| {
+            let m = r.mode.to_ascii_lowercase();
+            matches!(
+                m.as_str(),
+                "gap_ignore" | "ignore_gap" | "gap_exclude" | "ignore" | "exclude"
+            )
+        })
         .collect();
 
     // 1. Build R*-tree over all bodies

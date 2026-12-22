@@ -97,15 +97,13 @@ fn matches_any_ci(allowed: &[String], val: &str) -> bool {
 pub struct ClashRule {
     pub name: String,
     #[serde(default = "default_mode")]
-    pub mode: String, // "hard", "clearance", "duplicate", "gap", "all"
+    pub mode: String, // "hard", "clearance", "duplicate", "gap", "gap_ignore", "ignore", "all"
     #[serde(default = "default_tol")]
     pub tolerance_mm: f64,
     #[serde(default)]
     pub clearance_mm: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub severity: Option<String>,
-    #[serde(default)]
-    pub exclude: bool,
     #[serde(default)]
     pub set_a: SetFilter,
     #[serde(default)]

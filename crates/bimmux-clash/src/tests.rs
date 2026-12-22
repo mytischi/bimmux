@@ -177,7 +177,6 @@ fn detects_containment_clearance_and_respects_joined() {
             tolerance_mm: 5.0,
             clearance_mm: 50.0,
             severity: None,
-            exclude: false,
             set_a: SetFilter::default(),
             set_b: SetFilter::default(),
         }],
@@ -1279,7 +1278,6 @@ fn filter_mode_injects_valid_ir_v02_annotations_and_diagnostics() {
             tolerance_mm: 5.0,
             clearance_mm: 50.0,
             severity: None,
-            exclude: false,
             set_a: SetFilter::default(),
             set_b: SetFilter::default(),
         }],
@@ -1644,7 +1642,6 @@ fn arc109_family_instance_uses_real_mesh_not_500mm_cube() {
         tolerance_mm: 5.0,
         clearance_mm: 0.0,
         severity: None,
-        exclude: false,
         set_a: SetFilter { sources: vec!["set_a".into()], ..Default::default() },
         set_b: SetFilter { sources: vec!["set_b".into()], ..Default::default() },
     });

@@ -22,7 +22,6 @@ fn ensure_default_rule(cfg: &mut clash::ClashMatrixConfig, c: &ClashArgs) {
             tolerance_mm: c.tolerance_mm,
             clearance_mm: c.clearance_mm,
             severity: None,
-            exclude: false,
             set_a: clash::SetFilter::default(),
             set_b: clash::SetFilter::default(),
         });
@@ -253,7 +252,6 @@ pub fn run_clash(cli: &Cli, c: &ClashArgs, json_mode: bool) -> Result<u8, CliErr
                 tolerance_mm: c.tolerance_mm,
                 clearance_mm: c.clearance_mm,
                 severity: None,
-                exclude: false,
                 set_a: clash::SetFilter {
                     sources: vec!["set_a".into()],
                     ..Default::default()
