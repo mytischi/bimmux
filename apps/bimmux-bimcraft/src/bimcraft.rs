@@ -235,9 +235,99 @@ struct WallInfo {
     sync_key: String,
     start: [f64; 2],
     end: [f64; 2],
+    arc_deg: f64,
     level_name: String,
     level_elev: f64,
     base_offset: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Arc2d {
+    center: [f64; 2],
+    radius: f64,
+    start_ang: f64,
+    sweep: f64,
+}
+
+impl Arc2d {
+    /// Build a circular arc from `start` to `end` turning `arc_deg` degrees counter-clockwise
+    /// (BIMCraft convention: positive `arc_deg` bulges to the right of `start -> end`).
+    fn from_start_end_turn(start: [f64; 2], end: [f64; 2], arc_deg: f64) -> Option<Self> {
+        if !arc_deg.is_finite() || arc_deg.abs() <= 1e-4 || arc_deg.abs() >= 359.999 {
+            return None;
+        }
+        let dx = end[0] - start[0];
+        let dy = end[1] - start[1];
+        let chord = dx.hypot(dy);
+        if chord < 1e-4 {
+            return None;
+        }
+        let theta = arc_deg.to_radians();
+        let half = theta * 0.5;
+        let left = [-dy / chord, dx / chord];
+        let d_left = if (half.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-9 {
+            0.0
+        } else {
+            (chord * 0.5) / half.tan()
+        };
+        let center = [
+            (start[0] + end[0]) * 0.5 + left[0] * d_left,
+            (start[1] + end[1]) * 0.5 + left[1] * d_left,
+        ];
+        let radius = (start[0] - center[0]).hypot(start[1] - center[1]);
+        if !radius.is_finite() || radius < 1e-3 {
+            return None;
+        }
+        let start_ang = (start[1] - center[1]).atan2(start[0] - center[0]);
+        Some(Self {
+            center,
+            radius,
+            start_ang,
+            sweep: theta,
+        })
+    }
+
+    fn arc_length(&self) -> f64 {
+        self.radius * self.sweep.abs()
+    }
+
+    fn point_at_t(&self, t: f64) -> [f64; 2] {
+        let ang = self.start_ang + self.sweep * t;
+        [
+            self.center[0] + self.radius * ang.cos(),
+            self.center[1] + self.radius * ang.sin(),
+        ]
+    }
+
+    fn mid(&self) -> [f64; 2] {
+        self.point_at_t(0.5)
+    }
+
+    fn point_and_tangent_at_offset(&self, offset: f64) -> ([f64; 2], [f64; 2]) {
+        let len = self.arc_length().max(1e-6);
+        let t = (offset / len).clamp(0.0, 1.0);
+        let ang = self.start_ang + self.sweep * t;
+        let pt = [
+            self.center[0] + self.radius * ang.cos(),
+            self.center[1] + self.radius * ang.sin(),
+        ];
+        let sign = self.sweep.signum();
+        let tang = [-sign * ang.sin(), sign * ang.cos()];
+        (pt, tang)
+    }
+
+    fn tessellate_segments(&self, max_step_deg: f64) -> Vec<([f64; 2], [f64; 2])> {
+        let n = ((self.sweep.abs().to_degrees() / max_step_deg.max(1.0)).ceil() as usize)
+            .clamp(4, 36);
+        let mut out = Vec::with_capacity(n);
+        let mut prev = self.point_at_t(0.0);
+        for k in 1..=n {
+            let cur = self.point_at_t(k as f64 / n as f64);
+            out.push((prev, cur));
+            prev = cur;
+        }
+        out
+    }
 }
 
 fn short_guid_slug(guid: &str, fallback_id: &str) -> String {
@@ -1734,6 +1824,7 @@ pub fn convert_bimc_project(
         if cat == "wall" {
             let start = get_point2(el.get("start")).unwrap_or([0.0, 0.0]);
             let end = get_point2(el.get("end")).unwrap_or([1000.0, 0.0]);
+            let arc_deg = el.get("arc").and_then(Value::as_f64).unwrap_or(0.0);
             let lvl_guid = el.get("level").and_then(Value::as_str).unwrap_or("");
             let is_room_bounding = el
                 .get("room_bounding")
@@ -1747,10 +1838,16 @@ pub fn convert_bimc_project(
                     .or_else(|| wall_type_thick_mm.get(resolved_t))
                     .copied()
                     .unwrap_or(200.0);
-                room_bounds_by_level
+                let entry = room_bounds_by_level
                     .entry(lvl_guid.to_string())
-                    .or_default()
-                    .push((start, end, thick));
+                    .or_default();
+                if let Some(arc) = Arc2d::from_start_end_turn(start, end, arc_deg) {
+                    for (a, b) in arc.tessellate_segments(10.0) {
+                        entry.push((a, b, thick));
+                    }
+                } else {
+                    entry.push((start, end, thick));
+                }
             }
             let (lvl_name, lvl_elev) = levels_by_guid
                 .get(lvl_guid)
@@ -1765,6 +1862,7 @@ pub fn convert_bimc_project(
                     sync_key: sk,
                     start,
                     end,
+                    arc_deg,
                     level_name: lvl_name,
                     level_elev: lvl_elev,
                     base_offset,
@@ -1890,17 +1988,33 @@ pub fn convert_bimc_project(
                     obj.insert("base_offset".to_string(), json!(base_offset));
                     obj.insert("top_offset".to_string(), json!(top_offset));
                     obj.insert("type_name".to_string(), json!(type_name));
-                    obj.insert(
-                        "curve".to_string(),
-                        json!({
-                            "type": "line",
-                            "start": [s[0] - origin_shift[0], s[1] - origin_shift[1], z],
-                            "end": [e[0] - origin_shift[0], e[1] - origin_shift[1], z],
-                        }),
-                    );
+                    let arc_opt = Arc2d::from_start_end_turn(s, e, winfo.arc_deg);
+                    if let Some(arc) = arc_opt {
+                        let m = arc.mid();
+                        obj.insert(
+                            "curve".to_string(),
+                            json!({
+                                "type": "arc",
+                                "start": [s[0] - origin_shift[0], s[1] - origin_shift[1], z],
+                                "mid": [m[0] - origin_shift[0], m[1] - origin_shift[1], z],
+                                "end": [e[0] - origin_shift[0], e[1] - origin_shift[1], z],
+                            }),
+                        );
+                    } else {
+                        obj.insert(
+                            "curve".to_string(),
+                            json!({
+                                "type": "line",
+                                "start": [s[0] - origin_shift[0], s[1] - origin_shift[1], z],
+                                "end": [e[0] - origin_shift[0], e[1] - origin_shift[1], z],
+                            }),
+                        );
+                    }
 
                     if let Some((u_segs, v_segs)) = curtain_wall_types.get(&type_name) {
-                        let wall_len = (e[0] - s[0]).hypot(e[1] - s[1]);
+                        let wall_len = arc_opt
+                            .map(|a| a.arc_length())
+                            .unwrap_or_else(|| (e[0] - s[0]).hypot(e[1] - s[1]));
                         if let Some(&step_u) = u_segs.first() {
                             if step_u > 50.0 && wall_len > step_u {
                                 let mut u_offs = Vec::new();
@@ -2012,15 +2126,34 @@ pub fn convert_bimc_project(
             "door" | "window" => {
                 let host_guid = el.get("host").and_then(Value::as_str).unwrap_or("");
                 if let Some(wall) = walls_by_guid.get(host_guid) {
-                    let dx = wall.end[0] - wall.start[0];
-                    let dy = wall.end[1] - wall.start[1];
-                    let len = dx.hypot(dy).max(1e-6);
-                    let ux = dx / len;
-                    let uy = dy / len;
-                    let offset = el.get("offset").and_then(Value::as_f64).unwrap_or(len * 0.5);
+                    let (px, py, ux, uy) =
+                        if let Some(arc) = Arc2d::from_start_end_turn(wall.start, wall.end, wall.arc_deg) {
+                            let offset = el
+                                .get("offset")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(arc.arc_length() * 0.5);
+                            let (pt, tang) = arc.point_and_tangent_at_offset(offset);
+                            (
+                                pt[0] - origin_shift[0],
+                                pt[1] - origin_shift[1],
+                                tang[0],
+                                tang[1],
+                            )
+                        } else {
+                            let dx = wall.end[0] - wall.start[0];
+                            let dy = wall.end[1] - wall.start[1];
+                            let len = dx.hypot(dy).max(1e-6);
+                            let ux = dx / len;
+                            let uy = dy / len;
+                            let offset = el.get("offset").and_then(Value::as_f64).unwrap_or(len * 0.5);
+                            (
+                                wall.start[0] + ux * offset - origin_shift[0],
+                                wall.start[1] + uy * offset - origin_shift[1],
+                                ux,
+                                uy,
+                            )
+                        };
                     let sill = el.get("sill").and_then(Value::as_f64).unwrap_or(0.0);
-                    let px = wall.start[0] + ux * offset - origin_shift[0];
-                    let py = wall.start[1] + uy * offset - origin_shift[1];
                     let sill_above_level = wall.base_offset + sill;
                     let pz = wall.level_elev + sill_above_level - origin_shift[2];
 
@@ -4507,6 +4640,15 @@ pub fn convert_ir_to_bimc_project(
                 rec.insert("level".to_string(), json!(lvl_guid));
                 rec.insert("start".to_string(), json!([s[0], s[1]]));
                 rec.insert("end".to_string(), json!([e[0], e[1]]));
+                if el.get("curve").and_then(|c| c.get("type")).and_then(Value::as_str) == Some("arc") {
+                    if let Some(m) = read_point3_mm(el.get("curve").and_then(|c| c.get("mid")), unit_scale) {
+                        if let Some(arc) = bimmux_geom::fit_arc_2d([s[0], s[1]], [m[0], m[1]], [e[0], e[1]]) {
+                            rec.insert("arc".to_string(), json!(arc.sweep.to_degrees()));
+                        }
+                    }
+                } else {
+                    rec.remove("arc");
+                }
                 rec.insert("height".to_string(), json!(height));
                 rec.insert("base_offset".to_string(), json!(base_offset));
                 if let Some(tl) = el.get("top_level").and_then(Value::as_str) {
@@ -6136,5 +6278,72 @@ mod tests {
         });
         let err = convert_bimc_project(&colliding, None, None, "internal", None, false).unwrap_err();
         assert_eq!(err.code, "FAMILY_KEY_COLLISION");
+    }
+
+    #[test]
+    fn arc104_arc_wall_emits_arc_curve_places_door_on_arc_and_computes_curved_room_area() {
+        let project = json!({
+            "uid": 10401,
+            "room_area": "centerline",
+            "types": {
+                "wall": { "T290": { "thickness": 290.0 } }
+            },
+            "library": {
+                "1": { "kind": "type:wall", "name": "T290", "guid": "wt-290" },
+                "2": { "kind": "family", "name": "Door", "guid": "fam-d" },
+                "3": { "kind": "family-type", "name": "Door: 900", "guid": "ft-d" }
+            },
+            "families": {
+                "Door": {
+                    "category": "door",
+                    "parameters": [
+                        { "name": "Width", "kind": "length", "value": 900.0 },
+                        { "name": "Height", "kind": "length", "value": 2100.0 }
+                    ],
+                    "types": { "900": {} }
+                }
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "2": { "guid": "w-pos12", "category": "wall", "type": "wt-290", "level": "lvl-1", "start": [0.0, 5000.0], "end": [10000.0, 5000.0], "height": 3000.0, "arc": 12.0 },
+                "3": { "guid": "w-neg20", "category": "wall", "type": "wt-290", "level": "lvl-1", "start": [0.0, 0.0], "end": [10000.0, 0.0], "height": 3000.0, "arc": -20.0 },
+                "4": { "guid": "w-arc60", "category": "wall", "type": "wt-290", "level": "lvl-1", "start": [0.0, 15000.0], "end": [10000.0, 15000.0], "height": 3000.0, "arc": 60.0 },
+                "5": { "guid": "d-arc", "category": "door", "family": "fam-d", "type": "ft-d", "host": "w-arc60", "offset": 5235.99, "sill": 0.0 },
+                // Curved room: 4000x4000 square with top wall bulging outward (+Y) by -90 deg (arc=-90 from [0,4000] to [4000,4000])
+                "10": { "guid": "rw1", "category": "wall", "type": "wt-290", "level": "lvl-1", "start": [20000.0, 0.0], "end": [24000.0, 0.0], "height": 3000.0 },
+                "11": { "guid": "rw2", "category": "wall", "type": "wt-290", "level": "lvl-1", "start": [24000.0, 0.0], "end": [24000.0, 4000.0], "height": 3000.0 },
+                "12": { "guid": "rw3", "category": "wall", "type": "wt-290", "level": "lvl-1", "start": [20000.0, 4000.0], "end": [24000.0, 4000.0], "height": 3000.0, "arc": -90.0 },
+                "13": { "guid": "rw4", "category": "wall", "type": "wt-290", "level": "lvl-1", "start": [20000.0, 4000.0], "end": [20000.0, 0.0], "height": 3000.0 },
+                "14": { "guid": "rm-arc", "category": "room", "level": "lvl-1", "point": [22000.0, 2000.0], "name": "BayRoom", "number": "1" }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+        let els = ir["elements"].as_array().unwrap();
+
+        // +12 deg wall: bulges right (-Y) by 5000*tan(3 deg) = 262.039 mm -> mid.y = 4737.961
+        let w12 = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "2").unwrap();
+        assert_eq!(w12["curve"]["type"], "arc");
+        let mid12 = w12["curve"]["mid"].as_array().unwrap();
+        assert!((mid12[0].as_f64().unwrap() - 5000.0).abs() < 0.1);
+        assert!((mid12[1].as_f64().unwrap() - 4737.961).abs() < 0.2, "mid12={:?}", mid12);
+
+        // -20 deg wall: bulges left (+Y) by 5000*tan(5 deg) = 437.443 mm -> mid.y = 437.443
+        let w20 = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "3").unwrap();
+        assert_eq!(w20["curve"]["type"], "arc");
+        let mid20 = w20["curve"]["mid"].as_array().unwrap();
+        assert!((mid20[1].as_f64().unwrap() - 437.443).abs() < 0.2, "mid20={:?}", mid20);
+
+        // Door at half arc length on 60 deg wall sits on the arc midpoint (Y = 15000 - 1339.746 = 13660.254), NOT chord (Y = 15000)!
+        let door = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "5").unwrap();
+        let dloc = door["location"].as_array().unwrap();
+        assert!((dloc[0].as_f64().unwrap() - 5000.0).abs() < 0.5, "dloc={:?}", dloc);
+        assert!((dloc[1].as_f64().unwrap() - 13660.254).abs() < 0.5, "dloc={:?}", dloc);
+
+        // Curved bay room area: 4x4 = 16 m2 + 90 deg circular segment of chord 4m (R = 2*sqrt(2), area = R^2/2*(pi/2 - 1) = 4*(0.5708) = 2.283 m2) -> ~18.28 m2
+        let room = els.iter().find(|e| e["kind"] == "room").unwrap();
+        let area = room["area_m2"].as_f64().unwrap();
+        assert!((area - 18.28).abs() < 0.2, "expected ~18.28 m2 curved room area, got {}", area);
     }
 }

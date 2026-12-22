@@ -13,7 +13,7 @@ use crate::prebuilt::PrebuiltMeshMap;
 use crate::primitives::{
     axis_box, extract_curve_loop_xy, extruded_polygon_prism_with_holes, parse_curve_endpoints,
     parse_pt3, positive_f64, resolve_beam_dims_mm, resolve_column_dims_mm,
-    resolve_slab_thickness_mm, resolve_wall_thickness_mm, RawMesh,
+    resolve_slab_thickness_mm, resolve_wall_thickness_mm, wall_curve_length_mm, RawMesh,
 };
 use crate::v03::{compile_family_instance_v03_details, IrV03Context, ROLE_CONNECTOR};
 use bimmux_ir::defaults::geometry_defaults;
@@ -689,8 +689,7 @@ fn compile_scene_element(
                     if let Some(h) = el.get("height").and_then(Value::as_f64) {
                         dimensions.insert("height_mm".into(), json!((h * scale * 10.0).round() / 10.0));
                     }
-                    if let Some((p0, p1)) = el.get("curve").and_then(|c| parse_curve_endpoints(c, scale)) {
-                        let len = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
+                    if let Some(len) = el.get("curve").and_then(|c| wall_curve_length_mm(c, scale)) {
                         dimensions.insert("length_mm".into(), json!((len * 10.0).round() / 10.0));
                     }
                 }

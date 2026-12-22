@@ -4,9 +4,9 @@ use crate::types::ClashBody;
 use bimmux_geom::primitives::{
     axis_box, box_prism_along_segment, default_category_for_kind, extract_connected_keys,
     extract_curve_loop_xy, extruded_polygon_prism_with_holes, non_neg_f64,
-    oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, positive_f64,
+    oriented_prism_along_segment_3d, parse_arc_mid, parse_curve_endpoints, parse_pt3, positive_f64,
     resolve_beam_dims_mm, resolve_column_dims_mm, resolve_element_mesh, resolve_slab_thickness_mm,
-    resolve_wall_thickness_mm, DimensionHints, RawMesh,
+    resolve_wall_thickness_mm, wall_curve_mesh, DimensionHints, RawMesh,
 };
 use bimmux_ir::defaults::geometry_defaults;
 use bimmux_ir::errors::{CliError, EXIT_INTERNAL};
@@ -275,13 +275,15 @@ pub fn bodies_from_ir_with_diagnostics(
                             p0[2] += base_off;
                             p1[2] += base_off;
                         }
-                        axis_endpoints = Some((p0, p1));
+                        if parse_arc_mid(curve, scale).is_none() {
+                            axis_endpoints = Some((p0, p1));
+                        }
                         let h = el
                             .get("height")
                             .and_then(Value::as_f64)
                             .map(|v| v * scale)
                             .unwrap_or(defs.wall_default_height_mm);
-                        box_prism_along_segment(p0, p1, wall_thick, 0.0, h)
+                        wall_curve_mesh(curve, p0, p1, scale, wall_thick, 0.0, h)
                     } else {
                         None
                     }

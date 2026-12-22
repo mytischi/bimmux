@@ -1421,21 +1421,57 @@ pub fn resolve_beam_dims_mm(el: &Value, scale: f64, hints: Option<&DimensionHint
     (explicit_w.unwrap_or(fw), explicit_d.unwrap_or(fd))
 }
 
-fn tessellate_arc_2d(
-    a: [f64; 2],
-    b: [f64; 2],
-    c: [f64; 2],
-    segments: usize,
-    out: &mut Vec<[f64; 2]>,
-) {
+#[derive(Debug, Clone, Copy)]
+pub struct ArcParams2d {
+    pub center: [f64; 2],
+    pub radius: f64,
+    pub start_ang: f64,
+    pub sweep: f64,
+}
+
+impl ArcParams2d {
+    pub fn arc_length(&self) -> f64 {
+        self.radius * self.sweep.abs()
+    }
+
+    pub fn point_at_t(&self, t: f64) -> [f64; 2] {
+        let ang = self.start_ang + self.sweep * t;
+        [
+            self.center[0] + self.radius * ang.cos(),
+            self.center[1] + self.radius * ang.sin(),
+        ]
+    }
+
+    pub fn tangent_at_t(&self, t: f64) -> [f64; 2] {
+        let ang = self.start_ang + self.sweep * t;
+        let s = self.sweep.signum();
+        [-s * ang.sin(), s * ang.cos()]
+    }
+
+    pub fn parameter_for_point(&self, pt: [f64; 2]) -> f64 {
+        let ang = (pt[1] - self.center[1]).atan2(pt[0] - self.center[0]);
+        let tau = std::f64::consts::TAU;
+        let delta = if self.sweep >= 0.0 {
+            (ang - self.start_ang).rem_euclid(tau)
+        } else {
+            -((self.start_ang - ang).rem_euclid(tau))
+        };
+        if self.sweep.abs() > 1e-9 {
+            (delta / self.sweep).clamp(0.0, 1.0)
+        } else {
+            0.5
+        }
+    }
+}
+
+pub fn fit_arc_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<ArcParams2d> {
     let bx = b[0] - a[0];
     let by = b[1] - a[1];
     let cx = c[0] - a[0];
     let cy = c[1] - a[1];
     let denom = 2.0 * (bx * cy - by * cx);
-    if denom.abs() < 1e-6 || segments < 2 {
-        out.push(a);
-        return;
+    if denom.abs() < 1e-6 {
+        return None;
     }
     let b2 = bx * bx + by * by;
     let c2 = cx * cx + cy * cy;
@@ -1444,8 +1480,7 @@ fn tessellate_arc_2d(
     let center = [a[0] + ux, a[1] + uy];
     let radius = (ux * ux + uy * uy).sqrt();
     if !radius.is_finite() || !(1e-3..=1e8).contains(&radius) {
-        out.push(a);
-        return;
+        return None;
     }
     let tau = std::f64::consts::TAU;
     let ang_a = (a[1] - center[1]).atan2(a[0] - center[0]);
@@ -1454,14 +1489,123 @@ fn tessellate_arc_2d(
     let db = (ang_b - ang_a).rem_euclid(tau);
     let dc = (ang_c - ang_a).rem_euclid(tau);
     let sweep = if db < dc { dc } else { -(tau - dc) };
+    if sweep.abs() < 1e-6 {
+        return None;
+    }
+    Some(ArcParams2d {
+        center,
+        radius,
+        start_ang: ang_a,
+        sweep,
+    })
+}
 
+pub fn arc_wall_subsegment_prism(
+    arc: &ArcParams2d,
+    z_base: f64,
+    t0: f64,
+    t1: f64,
+    thickness: f64,
+    z_min_off: f64,
+    z_max_off: f64,
+) -> Option<RawMesh> {
+    let ta = t0.clamp(0.0, 1.0);
+    let tb = t1.clamp(0.0, 1.0);
+    let sub_sweep = arc.sweep * (tb - ta);
+    if sub_sweep.abs() * arc.radius < 1.0 {
+        return None;
+    }
+    let half_t = (thickness.max(10.0)) * 0.5;
+    let r_out = arc.radius + half_t;
+    let r_in = (arc.radius - half_t).max(1.0);
+    let n = ((sub_sweep.abs().to_degrees() / 5.0).ceil() as usize).clamp(6, 64);
+    let start_ang = arc.start_ang + arc.sweep * ta;
+
+    let mut footprint: Vec<[f64; 2]> = Vec::with_capacity((n + 1) * 2);
+    for i in 0..=n {
+        let ang = start_ang + sub_sweep * (i as f64 / n as f64);
+        footprint.push([
+            arc.center[0] + r_out * ang.cos(),
+            arc.center[1] + r_out * ang.sin(),
+        ]);
+    }
+    for i in (0..=n).rev() {
+        let ang = start_ang + sub_sweep * (i as f64 / n as f64);
+        footprint.push([
+            arc.center[0] + r_in * ang.cos(),
+            arc.center[1] + r_in * ang.sin(),
+        ]);
+    }
+    extruded_polygon_prism_with_holes(&footprint, &[], z_base + z_min_off, z_base + z_max_off)
+}
+
+pub fn arc_wall_prism(
+    p0: [f64; 3],
+    pm: [f64; 3],
+    p1: [f64; 3],
+    thickness: f64,
+    z_min_off: f64,
+    z_max_off: f64,
+) -> Option<RawMesh> {
+    if let Some(arc) = fit_arc_2d([p0[0], p0[1]], [pm[0], pm[1]], [p1[0], p1[1]]) {
+        arc_wall_subsegment_prism(&arc, p0[2], 0.0, 1.0, thickness, z_min_off, z_max_off)
+    } else {
+        box_prism_along_segment(p0, p1, thickness, z_min_off, z_max_off)
+    }
+}
+
+pub fn parse_arc_mid(c: &Value, scale: f64) -> Option<[f64; 3]> {
+    if c.get("type").and_then(Value::as_str)? != "arc" {
+        return None;
+    }
+    parse_pt3(c.get("mid")?, scale)
+}
+
+pub fn wall_curve_mesh(
+    curve: &Value,
+    p0: [f64; 3],
+    p1: [f64; 3],
+    scale: f64,
+    thickness: f64,
+    z_min_off: f64,
+    z_max_off: f64,
+) -> Option<RawMesh> {
+    if let Some(mut pm) = parse_arc_mid(curve, scale) {
+        pm[2] = p0[2];
+        arc_wall_prism(p0, pm, p1, thickness, z_min_off, z_max_off)
+    } else {
+        box_prism_along_segment(p0, p1, thickness, z_min_off, z_max_off)
+    }
+}
+
+pub fn wall_curve_length_mm(curve: &Value, scale: f64) -> Option<f64> {
+    let (p0, p1) = parse_curve_endpoints(curve, scale)?;
+    if let Some(pm) = parse_arc_mid(curve, scale) {
+        if let Some(arc) = fit_arc_2d([p0[0], p0[1]], [pm[0], pm[1]], [p1[0], p1[1]]) {
+            return Some(arc.arc_length());
+        }
+    }
+    Some((p1[0] - p0[0]).hypot(p1[1] - p0[1]))
+}
+
+fn tessellate_arc_2d(
+    a: [f64; 2],
+    b: [f64; 2],
+    c: [f64; 2],
+    segments: usize,
+    out: &mut Vec<[f64; 2]>,
+) {
+    let Some(arc) = fit_arc_2d(a, b, c) else {
+        out.push(a);
+        return;
+    };
+    if segments < 2 {
+        out.push(a);
+        return;
+    }
     out.push(a);
     for step in 1..segments {
-        let ang = ang_a + sweep * (step as f64 / segments as f64);
-        out.push([
-            center[0] + radius * ang.cos(),
-            center[1] + radius * ang.sin(),
-        ]);
+        out.push(arc.point_at_t(step as f64 / segments as f64));
     }
 }
 

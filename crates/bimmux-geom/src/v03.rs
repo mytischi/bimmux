@@ -6,8 +6,9 @@
 //! and 3D MEP `connectors[]`).
 
 use crate::primitives::{
-    axis_box, extruded_polygon_prism_with_holes, parse_curve_endpoints, parse_inline_mesh,
-    parse_pt3, resolve_wall_thickness_mm, RawMesh,
+    arc_wall_subsegment_prism, axis_box, extruded_polygon_prism_with_holes, fit_arc_2d,
+    parse_arc_mid, parse_curve_endpoints, parse_inline_mesh, parse_pt3, resolve_wall_thickness_mm,
+    ArcParams2d, RawMesh,
 };
 pub use bimmux_ir::expr::{eval_formula_val, eval_visible_cond};
 use serde_json::{json, Map, Value};
@@ -25,6 +26,7 @@ pub struct HostWallInfo {
     pub thickness_mm: f64,
     pub height_mm: f64,
     pub level_z: f64,
+    pub arc: Option<ArcParams2d>,
 }
 
 #[derive(Debug, Clone)]
@@ -416,6 +418,11 @@ impl<'a> IrV03Context<'a> {
                     }
                 })
                 .unwrap_or(3000.0);
+            let arc_params = el
+                .get("curve")
+                .and_then(|c| parse_arc_mid(c, scale))
+                .and_then(|pm| fit_arc_2d([p0[0], p0[1]], [pm[0], pm[1]], [p1[0], p1[1]]));
+            let wall_len_mm = arc_params.map(|a| a.arc_length()).unwrap_or(len_mm);
             let dir_xy = [dx / len_mm, dy / len_mm];
             let left_normal_xy = [-dir_xy[1], dir_xy[0]];
             host_walls.insert(
@@ -424,10 +431,11 @@ impl<'a> IrV03Context<'a> {
                     p0,
                     dir_xy,
                     left_normal_xy,
-                    len_mm,
+                    len_mm: wall_len_mm,
                     thickness_mm: thick,
                     height_mm: h,
                     level_z: wall_level_z,
+                    arc: arc_params,
                 },
             );
         }
@@ -488,7 +496,11 @@ impl<'a> IrV03Context<'a> {
                 .and_then(Value::as_f64)
                 .map(|v| el_level_z + v * scale - wall.p0[2])
                 .unwrap_or_else(|| loc[2] - wall.p0[2]);
-            let u = (loc[0] - wall.p0[0]) * wall.dir_xy[0] + (loc[1] - wall.p0[1]) * wall.dir_xy[1];
+            let u = if let Some(arc) = wall.arc {
+                arc.parameter_for_point([loc[0], loc[1]]) * wall.len_mm
+            } else {
+                (loc[0] - wall.p0[0]) * wall.dir_xy[0] + (loc[1] - wall.p0[1]) * wall.dir_xy[1]
+            };
             let u_min = (u - width * 0.5).max(0.0);
             let u_max = (u + width * 0.5).min(wall.len_mm);
             let z_min = sill_from_base.max(0.0);
@@ -795,6 +807,23 @@ pub fn build_wall_with_openings_meshes(
             next.extend(subtract_aabb_3d(b, void_box));
         }
         boxes = next;
+    }
+    if let Some(arc) = wall.arc {
+        let total_len = wall.len_mm.max(1e-6);
+        return boxes
+            .into_iter()
+            .filter_map(|b| {
+                arc_wall_subsegment_prism(
+                    &arc,
+                    wall.p0[2],
+                    b[0] / total_len,
+                    b[1] / total_len,
+                    wall.thickness_mm,
+                    b[4],
+                    b[5],
+                )
+            })
+            .collect();
     }
     let frame = InstanceFrame {
         origin: wall.p0,
@@ -1630,10 +1659,17 @@ fn compute_family_world_frame(
             .unwrap_or_else(|| (loc[2] - wall.p0[2]).max(0.0));
         let origin = [loc[0], loc[1], wall.p0[2] + sill_from_base];
         let sx = if mirrored { -1.0 } else { 1.0 };
+        let (dir_xy, left_n) = if let Some(arc) = wall.arc {
+            let t = arc.parameter_for_point([loc[0], loc[1]]);
+            let tang = arc.tangent_at_t(t);
+            (tang, [-tang[1], tang[0]])
+        } else {
+            (wall.dir_xy, wall.left_normal_xy)
+        };
         Some(InstanceFrame {
             origin,
-            ax: [wall.dir_xy[0] * sx, wall.dir_xy[1] * sx, 0.0],
-            ay: [wall.left_normal_xy[0], wall.left_normal_xy[1], 0.0],
+            ax: [dir_xy[0] * sx, dir_xy[1] * sx, 0.0],
+            ay: [left_n[0], left_n[1], 0.0],
             az: [0.0, 0.0, 1.0],
         })
     } else {

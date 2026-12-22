@@ -17,12 +17,14 @@ pub use prebuilt::{
     PrebuiltMeshMap, PrebuiltMeshPart, PrebuiltMeshSummary,
 };
 pub use primitives::{
-    axis_box, box_prism_along_segment, default_category_for_kind, extract_connected_keys,
-    extract_curve_loop_xy, extruded_polygon_prism_with_holes, load_catalog_dimensions, non_neg_f64,
-    oriented_prism_along_segment_3d, parse_catalog_dimensions, parse_curve_endpoints,
-    parse_inline_mesh, parse_obj_file_to_raw_mesh, parse_pt3, positive_f64, resolve_beam_dims_mm,
-    resolve_column_dims_mm, resolve_element_mesh, resolve_slab_thickness_mm,
-    resolve_wall_thickness_mm, CatalogDimHints, DimensionHints, RawMesh,
+    arc_wall_prism, arc_wall_subsegment_prism, axis_box, box_prism_along_segment,
+    default_category_for_kind, extract_connected_keys, extract_curve_loop_xy,
+    extruded_polygon_prism_with_holes, fit_arc_2d, load_catalog_dimensions, non_neg_f64,
+    oriented_prism_along_segment_3d, parse_arc_mid, parse_catalog_dimensions,
+    parse_curve_endpoints, parse_inline_mesh, parse_obj_file_to_raw_mesh, parse_pt3,
+    positive_f64, resolve_beam_dims_mm, resolve_column_dims_mm, resolve_element_mesh,
+    resolve_slab_thickness_mm, resolve_wall_thickness_mm, wall_curve_length_mm, wall_curve_mesh,
+    ArcParams2d, CatalogDimHints, DimensionHints, RawMesh,
 };
 pub use scene::{
     compare_ir_scenes, ir_to_viewer_scene, ir_to_viewer_scene_with_prebuilt, SceneOptions,

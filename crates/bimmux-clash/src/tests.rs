@@ -1675,3 +1675,53 @@ fn arc109_family_instance_uses_real_mesh_not_500mm_cube() {
     assert_eq!(rep_many.clashes.len(), 0);
     assert!(elapsed_ms < 5000, "2000 family instances took too long: {}ms", elapsed_ms);
 }
+
+#[test]
+fn arc104_arc_wall_clash_follows_curve_not_chord() {
+    // 60 deg arc wall from [0, 5000] to [10000, 5000] bulging toward -Y: mid = [5000, 3660.254]
+    let ir = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "wall/arc",
+                "kind": "wall",
+                "level": "Level 1",
+                "thickness_mm": 290.0,
+                "height": 3000.0,
+                "curve": {
+                    "type": "arc",
+                    "start": [0.0, 5000.0, 0.0],
+                    "mid": [5000.0, 3660.254, 0.0],
+                    "end": [10000.0, 5000.0, 0.0]
+                }
+            },
+            // Pipe piercing straight across chord midpoint [5000, 5000, 1500] -> curved wall bows 1340mm away, so NO clash!
+            {
+                "sync_key": "pipe/chord_miss",
+                "kind": "pipe",
+                "level": "Level 1",
+                "diameter_mm": 150.0,
+                "curve": { "type": "line", "start": [5000.0, 4700.0, 1500.0], "end": [5000.0, 5300.0, 1500.0] }
+            },
+            // Pipe piercing straight across real arc midpoint [5000, 3660, 1500] -> MUST hard clash!
+            {
+                "sync_key": "pipe/arc_hit",
+                "kind": "pipe",
+                "level": "Level 1",
+                "diameter_mm": 150.0,
+                "curve": { "type": "line", "start": [5000.0, 3300.0, 1500.0], "end": [5000.0, 4000.0, 1500.0] }
+            }
+        ]
+    });
+
+    let bodies = bodies_from_ir(&ir, "test");
+    let rep = run_clash_detection(&bodies, &ClashMatrixConfig::default());
+    assert_eq!(rep.clashes.len(), 1, "Only pipe/arc_hit must clash with arc wall: {:?}", rep.clashes);
+    let ks = [
+        rep.clashes[0].element_a.sync_key.as_str(),
+        rep.clashes[0].element_b.sync_key.as_str(),
+    ];
+    assert!(ks.contains(&"wall/arc") && ks.contains(&"pipe/arc_hit"), "got {:?}", ks);
+}

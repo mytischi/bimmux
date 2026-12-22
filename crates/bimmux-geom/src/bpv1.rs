@@ -9,7 +9,7 @@ use crate::primitives::{
     axis_box, box_prism_along_segment, extract_curve_loop_xy, extruded_polygon_prism_with_holes,
     non_neg_f64, oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, positive_f64,
     resolve_beam_dims_mm, resolve_column_dims_mm, resolve_element_mesh, resolve_slab_thickness_mm,
-    resolve_wall_thickness_mm, RawMesh,
+    resolve_wall_thickness_mm, wall_curve_mesh, RawMesh,
 };
 use crate::v03::{
     build_family_instance_v03_parts, build_wall_with_openings_meshes, IrV03Context,
@@ -706,7 +706,7 @@ pub(crate) fn build_element_meshes(
                                 .filter(|v| *v > 10.0)
                         })
                         .unwrap_or(defs.wall_default_height_mm);
-                    if let Some(m) = box_prism_along_segment(p0, p1, wall_thick, 0.0, h) {
+                    if let Some(m) = wall_curve_mesh(curve, p0, p1, scale, wall_thick, 0.0, h) {
                         parts.push((m, ROLE_SOLID, solid_rgba));
                     }
                 }
