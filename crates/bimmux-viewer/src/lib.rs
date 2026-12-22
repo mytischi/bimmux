@@ -1118,6 +1118,10 @@ mod tests {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..");
+        assert!(
+            find_viewer_asset("bimmux-three.js", Some(&repo_root)).is_some(),
+            "viewer bundle is missing: run `npm ci && npm run build` in ui/webgpu first"
+        );
         let tmp = std::env::temp_dir().join(format!("bimmux_arc145_unit_{}", std::process::id()));
         let _ = fs::create_dir_all(&tmp);
 

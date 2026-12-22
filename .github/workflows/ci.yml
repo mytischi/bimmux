@@ -17,10 +17,6 @@ jobs:
           components: clippy
       - name: Clippy (-D warnings)
         run: cargo clippy --workspace --exclude bimmux-cockpit --all-targets -- -D warnings
-      - name: Unit tests
-        run: cargo test --workspace --exclude bimmux-cockpit
-      - name: Release build
-        run: cargo build --release -p bimmux -p bimmux-bimcraft -p bimmux-import-cli
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -32,6 +28,10 @@ jobs:
           npm ci
           npm run typecheck
           npm run build
+      - name: Unit tests
+        run: cargo test --workspace --exclude bimmux-cockpit
+      - name: Release build
+        run: cargo build --release -p bimmux -p bimmux-bimcraft -p bimmux-import-cli
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
