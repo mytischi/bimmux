@@ -498,6 +498,7 @@ dependencies = [
  "bimmux-clash",
  "bimmux-geom",
  "bimmux-ir",
+ "png",
  "serde",
  "serde_json",
 ]

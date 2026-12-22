@@ -107,6 +107,8 @@ pub struct PackOptions {
     pub source_id: Option<String>,
     pub source_label: Option<String>,
     pub source_discipline: Option<String>,
+    /// Optional section / plan cut plane: clips every mesh and generates solid planar caps.
+    pub section_plane: Option<crate::section::SectionCutPlane>,
 }
 
 impl Default for PackOptions {
@@ -123,6 +125,7 @@ impl Default for PackOptions {
             source_id: None,
             source_label: None,
             source_discipline: None,
+            section_plane: None,
         }
     }
 }
@@ -1310,6 +1313,7 @@ pub fn pack_ir_to_bpv1_with_prebuilt(
     let apply_xform = has_rigid_transform(opts.offset_mm, opts.rotation_deg);
     let offset_mm = opts.offset_mm;
     let rotation_deg = opts.rotation_deg;
+    let section_plane = opts.section_plane;
     let built: Vec<ElementBuildOutput> = elements
         .par_iter()
         .enumerate()
@@ -1324,10 +1328,30 @@ pub fn pack_ir_to_bpv1_with_prebuilt(
                 prebuilt,
             )?;
             if apply_xform {
-                let mut mn = [f64::INFINITY; 3];
-                let mut mx = [f64::NEG_INFINITY; 3];
                 for (raw, _, _) in &mut out.parts {
                     transform_raw_mesh_mm(raw, offset_mm, rotation_deg);
+                }
+            }
+            if let Some(plane) = section_plane {
+                let mut clipped_parts = Vec::with_capacity(out.parts.len() * 2);
+                for (raw, role, rgba) in out.parts {
+                    let res = crate::section::clip_and_cap_mesh(&raw, plane);
+                    if let Some(body) = res.body {
+                        clipped_parts.push((body, role, rgba));
+                    }
+                    if let Some(cap) = res.cap {
+                        clipped_parts.push((cap, role, crate::section::section_cap_rgba(rgba)));
+                    }
+                }
+                if clipped_parts.is_empty() {
+                    return None;
+                }
+                out.parts = clipped_parts;
+            }
+            if apply_xform || section_plane.is_some() {
+                let mut mn = [f64::INFINITY; 3];
+                let mut mx = [f64::NEG_INFINITY; 3];
+                for (raw, _, _) in &out.parts {
                     for v in &raw.0 {
                         if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
                             for k in 0..3 {

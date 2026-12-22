@@ -668,6 +668,86 @@ fn triangulate_polygon_2d(pts: &[[f64; 2]], mut poly: Vec<usize>) -> Vec<[u32; 3
     triangles
 }
 
+/// Triangulate a 2D outer polygon with optional interior holes into CCW triangles `(all_pts, tris)`.
+pub(crate) fn triangulate_polygon_2d_with_holes(
+    outer_xy: &[[f64; 2]],
+    holes_xy: &[Vec<[f64; 2]>],
+) -> Option<(Vec<[f64; 2]>, Vec<[u32; 3]>)> {
+    let outer = clean_ring_2d(outer_xy, true);
+    if outer.len() < 3 {
+        return None;
+    }
+
+    let mut valid_holes: Vec<(Vec<[f64; 2]>, usize, [f64; 2])> = Vec::new();
+    for raw_hole in holes_xy {
+        let hole = clean_ring_2d(raw_hole, false);
+        if hole.len() < 3 {
+            continue;
+        }
+        let mut m_pos = 0usize;
+        let mut m_pt = hole[0];
+        for (i, &p) in hole.iter().enumerate().skip(1) {
+            if p[0] > m_pt[0] + 1e-9 || ((p[0] - m_pt[0]).abs() <= 1e-9 && p[1] > m_pt[1]) {
+                m_pos = i;
+                m_pt = p;
+            }
+        }
+        if point_in_polygon_2d(m_pt, &outer) {
+            valid_holes.push((hole, m_pos, m_pt));
+        }
+    }
+
+    valid_holes.sort_by(|a, b| {
+        b.2[0]
+            .partial_cmp(&a.2[0])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.2[1].partial_cmp(&a.2[1]).unwrap_or(std::cmp::Ordering::Equal))
+    });
+
+    let origin = outer[0];
+    let mut all_pts: Vec<[f64; 2]> = Vec::with_capacity(
+        outer.len() + valid_holes.iter().map(|(h, _, _)| h.len()).sum::<usize>(),
+    );
+    let mut work_pts: Vec<[f64; 2]> = Vec::with_capacity(all_pts.capacity());
+    for &p in &outer {
+        all_pts.push(p);
+        work_pts.push([p[0] - origin[0], p[1] - origin[1]]);
+    }
+
+    let outer_len = outer.len();
+    let mut poly: Vec<usize> = (0..outer_len).collect();
+
+    for (hole, m_pos, _) in valid_holes {
+        let base_idx = all_pts.len();
+        let h_len = hole.len();
+        for &p in &hole {
+            all_pts.push(p);
+            work_pts.push([p[0] - origin[0], p[1] - origin[1]]);
+        }
+        let m_global = base_idx + m_pos;
+        if let Some(vis_pos) = find_bridge_vertex(&work_pts, &poly, m_global) {
+            let mut merged = Vec::with_capacity(poly.len() + h_len + 2);
+            merged.extend_from_slice(&poly[..=vis_pos]);
+            for step in 0..h_len {
+                merged.push(base_idx + (m_pos + step) % h_len);
+            }
+            merged.push(m_global);
+            merged.push(poly[vis_pos]);
+            merged.extend_from_slice(&poly[(vis_pos + 1)..]);
+            poly = merged;
+        } else {
+            all_pts.truncate(base_idx);
+            work_pts.truncate(base_idx);
+        }
+    }
+
+    let tris_2d = triangulate_polygon_2d(&work_pts, poly);
+    if tris_2d.is_empty() {
+        return None;
+    }
+    Some((all_pts, tris_2d))
+}
+
 pub fn extruded_polygon_prism_with_holes(
     outer_xy: &[[f64; 2]],
     holes_xy: &[Vec<[f64; 2]>],

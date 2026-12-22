@@ -40,6 +40,8 @@ pub struct SceneOptions {
     pub source_id: Option<String>,
     pub source_label: Option<String>,
     pub source_discipline: Option<String>,
+    /// Optional section / plan cut plane: clips every mesh and generates solid planar caps.
+    pub section_plane: Option<crate::section::SectionCutPlane>,
 }
 
 impl Default for SceneOptions {
@@ -55,6 +57,7 @@ impl Default for SceneOptions {
             source_id: None,
             source_label: None,
             source_discipline: None,
+            section_plane: None,
         }
     }
 }
@@ -801,6 +804,32 @@ fn compile_scene_element(
         }
     }
 
+    if let Some(plane) = opts.section_plane {
+        let mut clipped_parts = Vec::with_capacity(parts.len() * 2);
+        for (raw, role, rgba) in parts {
+            let res = crate::section::clip_and_cap_mesh(&raw, plane);
+            if let Some(body) = res.body {
+                clipped_parts.push((body, role, rgba));
+            }
+            if let Some(cap) = res.cap {
+                clipped_parts.push((cap, role, crate::section::section_cap_rgba(rgba)));
+            }
+        }
+        parts = clipped_parts;
+        // Hide 2D plan symbols that lie on the clipped (front) side of the plane
+        symbols_2d_world.retain(|sym| {
+            let Some(pts) = sym.get("points").and_then(Value::as_array) else {
+                return false;
+            };
+            pts.iter().any(|pt| {
+                pt.as_array()
+                    .filter(|a| a.len() >= 3)
+                    .and_then(|a| Some([a[0].as_f64()? * 1000.0, a[1].as_f64()? * 1000.0, a[2].as_f64()? * 1000.0]))
+                    .is_some_and(|p| plane.signed_distance_mm(p) <= 1.0)
+            })
+        });
+    }
+
     let (ann_status, ann_color, norm_anns) = extract_annotations_meta(el);
 
     let (bbox_dict, center, has_geom) = if let Some((bmin, bmax)) = prebuilt_bbox_m
@@ -1511,11 +1540,24 @@ pub fn ir_to_viewer_scene_with_prebuilt(
     }
 
     // Optional live clash overlay or pre-annotated IR clash diagnostics
-    let (clashes, clash_status) = if let Some(rep) = clash_report {
+    let (mut clashes, clash_status) = if let Some(rep) = clash_report {
         normalize_clashes_from_report(rep, &mut compiled_elements)
     } else {
         extract_clashes_from_ir(ir_doc, &compiled_elements)
     };
+    if let Some(plane) = opts.section_plane {
+        clashes.retain(|c| {
+            let Some(pt) = c.get("point_m").and_then(Value::as_array).filter(|a| a.len() >= 3) else {
+                return true;
+            };
+            match (pt[0].as_f64(), pt[1].as_f64(), pt[2].as_f64()) {
+                (Some(x), Some(y), Some(z)) => {
+                    plane.signed_distance_mm([x * 1000.0, y * 1000.0, z * 1000.0]) <= 50.0
+                }
+                _ => true,
+            }
+        });
+    }
 
     // Summary & issues extraction
     let mut issues: Vec<Value> = Vec::new();

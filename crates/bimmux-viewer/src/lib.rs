@@ -11,6 +11,7 @@ use bimmux_clash::{
 };
 use bimmux_geom::bpv1::{pack_ir_to_bpv1, PackOptions};
 use bimmux_geom::scene::{ir_to_viewer_scene, SceneOptions};
+use bimmux_geom::section::{SectionAxis, SectionCutPlane};
 use bimmux_ir::errors::now_ms;
 use serde_json::{json, Value};
 use std::fs;
@@ -327,6 +328,64 @@ pub struct RenderSceneInput<'a> {
     pub default_mode: Option<&'a str>,
 }
 
+/// Close-up crop window in model millimeters for `bimmux render --crop`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RenderCrop {
+    /// 2D rectangle `[u0, v0, u1, v1]` in model mm on the cut/view plane's axes:
+    /// - `--plan-cut` / `top` / `plan` / `bottom`: `x0,y0,x1,y1`
+    /// - `--section y=...` / `front` / `south` / `back` / `north`: `x0,z0,x1,z1`
+    /// - `--section x=...` / `left` / `west` / `right` / `east`: `y0,z0,y1,z1`
+    Rect2d { u0: f64, v0: f64, u1: f64, v1: f64 },
+    /// 3D model bounding box `[x0, y0, z0, x1, y1, z1]` in model mm.
+    Box3d { min: [f64; 3], max: [f64; 3] },
+}
+
+/// Parse `--crop` specification: either 4 comma-separated numbers `u0,v0,u1,v1` (2D frame in mm)
+/// or 6 comma-separated numbers `x0,y0,z0,x1,y1,z1` (3D box in mm).
+pub fn parse_crop_spec(raw: &str) -> Result<RenderCrop, String> {
+    let nums: Result<Vec<f64>, _> = raw
+        .split(',')
+        .map(|s| s.trim().parse::<f64>())
+        .collect();
+    let vals = nums.map_err(|_| {
+        format!(
+            "Invalid --crop {:?}; expected 'u0,v0,u1,v1' or 'x0,y0,z0,x1,y1,z1' in millimeters.",
+            raw
+        )
+    })?;
+    if vals.iter().any(|v| !v.is_finite()) {
+        return Err(format!("Invalid --crop {:?}; all coordinates must be finite.", raw));
+    }
+    match vals.as_slice() {
+        [a0, b0, a1, b1] => {
+            let (u0, u1) = (a0.min(*a1), a0.max(*a1));
+            let (v0, v1) = (b0.min(*b1), b0.max(*b1));
+            if u1 - u0 < 1.0 || v1 - v0 < 1.0 {
+                return Err(format!(
+                    "Invalid --crop {:?}; crop width and height must each be >= 1 mm.",
+                    raw
+                ));
+            }
+            Ok(RenderCrop::Rect2d { u0, v0, u1, v1 })
+        }
+        [x0, y0, z0, x1, y1, z1] => {
+            let mn = [x0.min(*x1), y0.min(*y1), z0.min(*z1)];
+            let mx = [x0.max(*x1), y0.max(*y1), z0.max(*z1)];
+            if (mx[0] - mn[0]) < 1.0 && (mx[1] - mn[1]) < 1.0 && (mx[2] - mn[2]) < 1.0 {
+                return Err(format!(
+                    "Invalid --crop {:?}; 3D crop box must have non-zero extent.",
+                    raw
+                ));
+            }
+            Ok(RenderCrop::Box3d { min: mn, max: mx })
+        }
+        _ => Err(format!(
+            "Invalid --crop {:?}; expected 4 numbers (u0,v0,u1,v1) or 6 numbers (x0,y0,z0,x1,y1,z1) in mm.",
+            raw
+        )),
+    }
+}
+
 pub struct ScreenshotOptions<'a> {
     pub out_path: &'a Path,
     pub view: &'a str,
@@ -337,6 +396,8 @@ pub struct ScreenshotOptions<'a> {
     pub theme: &'a str,
     pub browser_bin: Option<&'a Path>,
     pub hint_root: Option<&'a Path>,
+    pub section: Option<SectionCutPlane>,
+    pub crop: Option<RenderCrop>,
 }
 
 struct OneShotAssets {
@@ -549,6 +610,7 @@ pub fn capture_viewer_screenshot(
             title: scene_input.title.map(String::from),
             default_mode: scene_input.default_mode.map(String::from),
             include_meshes: true,
+            section_plane: opts.section,
             ..Default::default()
         },
     );
@@ -557,6 +619,7 @@ pub fn capture_viewer_screenshot(
         scene_input.ir_doc,
         &PackOptions {
             y_up: true,
+            section_plane: opts.section,
             ..Default::default()
         },
     )
@@ -566,18 +629,35 @@ pub fn capture_viewer_screenshot(
         scene_input.ir_doc,
         &PackOptions {
             y_up: false,
+            section_plane: opts.section,
             ..Default::default()
         },
     )
     .ok()
     .map(|(b, _)| b);
 
+    let effective_view = opts
+        .section
+        .map(|s| s.view_preset())
+        .unwrap_or(opts.view);
+    let effective_ortho = opts.ortho || opts.section.is_some();
+
+    let camera_override = compute_render_camera_override(
+        &payload,
+        effective_view,
+        effective_ortho,
+        opts.width,
+        opts.height,
+        opts.section,
+        opts.crop,
+    )?;
+
     let webgpu_js = find_viewer_asset("bimmux-webgpu.js", opts.hint_root)
         .and_then(|p| fs::read(p).ok());
     let three_js =
         find_viewer_asset("bimmux-three.js", opts.hint_root).and_then(|p| fs::read(p).ok());
 
-    let html = render_viewer_html(&RenderHtmlOptions {
+    let mut html_str = render_viewer_html(&RenderHtmlOptions {
         scene: None,
         api_url: Some("/api/scene"),
         bin_api_url: Some("/api/scene.bin"),
@@ -590,8 +670,20 @@ pub fn capture_viewer_screenshot(
         title: scene_input.title,
         inline_three_js: None,
         hint_root: opts.hint_root,
-    })
-    .into_bytes();
+    });
+    if let Some(cam_json) = camera_override {
+        let cam_raw = escape_json_for_script_tag(&cam_json.to_string());
+        let hook = format!(
+            "<script>(function(){{const st={};const apply=()=>window.postMessage({{type:\"bimmux:setCameraState\",state:st,animate:false}},\"*\");window.addEventListener(\"load\",()=>{{setTimeout(apply,350);setTimeout(apply,1000);setTimeout(apply,2000);}});}})();</script></body>",
+            cam_raw
+        );
+        if html_str.contains("</body>") {
+            html_str = html_str.replacen("</body>", &hook, 1);
+        } else {
+            html_str.push_str(&hook);
+        }
+    }
+    let html = html_str.into_bytes();
 
     let assets = Arc::new(OneShotAssets {
         html,
@@ -604,15 +696,15 @@ pub fn capture_viewer_screenshot(
 
     let (port, stop, srv_handle) = spawn_one_shot_server(assets)?;
 
-    let mut q_parts = vec![format!("view={}", opts.view)];
-    if opts.view == "plan" {
+    let mut q_parts = vec![format!("view={}", effective_view)];
+    if effective_view == "plan" && opts.section.is_none() {
         q_parts.push("plan=1".into());
         q_parts.push("ortho=1".into());
     }
     if opts.hide_ui {
         q_parts.push("ui=0".into());
     }
-    if opts.ortho {
+    if effective_ortho {
         q_parts.push("ortho=1".into());
     }
     if opts.theme == "light" || opts.theme == "dark" {
@@ -684,16 +776,30 @@ pub fn capture_viewer_screenshot(
         ));
     }
 
+    let section_summary = opts.section.map(|s| {
+        json!({
+            "axis": match s.axis { SectionAxis::X => "x", SectionAxis::Y => "y", SectionAxis::Z => "z" },
+            "coord_mm": s.coord_mm,
+            "look_direction": s.look_direction_label(),
+        })
+    });
+    let crop_summary = opts.crop.map(|c| match c {
+        RenderCrop::Rect2d { u0, v0, u1, v1 } => json!([u0, v0, u1, v1]),
+        RenderCrop::Box3d { min, max } => json!([min[0], min[1], min[2], max[0], max[1], max[2]]),
+    });
+
     Ok(json!({
         "ok": true,
         "mode": "render",
         "out": out_abs.to_string_lossy(),
         "width": opts.width,
         "height": opts.height,
-        "view": opts.view,
-        "ortho": opts.ortho,
+        "view": effective_view,
+        "ortho": effective_ortho,
         "hide_ui": opts.hide_ui,
         "theme": opts.theme,
+        "section": section_summary,
+        "crop": crop_summary,
         "bytes": bytes.len(),
         "browser": browser.to_string_lossy(),
         "elements": payload.get("elements").and_then(Value::as_array).map_or(0, Vec::len),
@@ -702,6 +808,172 @@ pub fn capture_viewer_screenshot(
         "clash_errors": payload.get("clash_status").and_then(|c| c.get("errors")).and_then(Value::as_u64).unwrap_or(0),
         "default_mode": payload.get("default_mode").and_then(Value::as_str).unwrap_or("kind"),
     }))
+}
+
+/// Compute exact orthographic camera `{ pos, target, up, ortho, zoom }` in metres for
+/// `--section`, `--plan-cut`, and/or `--crop`.
+fn compute_render_camera_override(
+    payload: &Value,
+    effective_view: &str,
+    effective_ortho: bool,
+    width: u32,
+    height: u32,
+    section: Option<SectionCutPlane>,
+    crop: Option<RenderCrop>,
+) -> Result<Option<Value>, String> {
+    if section.is_none() && crop.is_none() {
+        return Ok(None);
+    }
+
+    let parse_vec3 = |val: Option<&Value>, fallback: [f64; 3]| -> [f64; 3] {
+        val.and_then(Value::as_array)
+            .filter(|a| a.len() >= 3)
+            .and_then(|a| Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?]))
+            .unwrap_or(fallback)
+    };
+    let bb = payload.get("bbox_m");
+    let smin = parse_vec3(bb.and_then(|b| b.get("min")), [-5.0, -5.0, 0.0]);
+    let smax = parse_vec3(bb.and_then(|b| b.get("max")), [5.0, 5.0, 3.0]);
+    let scenter = [
+        0.5 * (smin[0] + smax[0]),
+        0.5 * (smin[1] + smax[1]),
+        0.5 * (smin[2] + smax[2]),
+    ];
+
+    // Resolve view direction (look vector from camera toward target) and axis-aligned frame
+    let (axis_opt, look_dir) = if let Some(sec) = section {
+        (Some(sec.axis), sec.look_dir())
+    } else {
+        match effective_view {
+            "top" | "plan" => (Some(SectionAxis::Z), [0.0, 0.0, -1.0]),
+            "bottom" => (Some(SectionAxis::Z), [0.0, 0.0, 1.0]),
+            "front" | "south" => (Some(SectionAxis::Y), [0.0, 1.0, 0.0]),
+            "back" | "north" => (Some(SectionAxis::Y), [0.0, -1.0, 0.0]),
+            "left" | "west" => (Some(SectionAxis::X), [1.0, 0.0, 0.0]),
+            "right" | "east" => (Some(SectionAxis::X), [-1.0, 0.0, 0.0]),
+            "iso_ne" => (None, [-0.72, -0.72, -0.56]),
+            "iso_nw" => (None, [0.72, -0.72, -0.56]),
+            "iso_sw" => (None, [0.72, 0.72, -0.56]),
+            _ => (None, [-0.72, 0.72, -0.58]),
+        }
+    };
+    let lnorm = (look_dir[0] * look_dir[0] + look_dir[1] * look_dir[1] + look_dir[2] * look_dir[2]).sqrt();
+    let look = [look_dir[0] / lnorm, look_dir[1] / lnorm, look_dir[2] / lnorm];
+
+    let (target, w_m, h_m, depth_m) = match crop {
+        Some(RenderCrop::Rect2d { u0, v0, u1, v1 }) => {
+            let axis = axis_opt.ok_or_else(|| {
+                "4-value --crop u0,v0,u1,v1 requires --section, --plan-cut, or an axis-aligned --view (top, plan, front, back, left, right); use 6-value x0,y0,z0,x1,y1,z1 for 3D views.".to_string()
+            })?;
+            let (u0m, u1m, v0m, v1m) = (u0 * 0.001, u1 * 0.001, v0 * 0.001, v1 * 0.001);
+            let um = 0.5 * (u0m + u1m);
+            let vm = 0.5 * (v0m + v1m);
+            let wm = (u1m - u0m).max(0.05);
+            let hm = (v1m - v0m).max(0.05);
+            match axis {
+                SectionAxis::Z => ([um, vm, scenter[2]], wm, hm, (smax[2] - smin[2]).abs().max(1.0)),
+                SectionAxis::Y => ([um, scenter[1], vm], wm, hm, (smax[1] - smin[1]).abs().max(1.0)),
+                SectionAxis::X => ([scenter[0], um, vm], wm, hm, (smax[0] - smin[0]).abs().max(1.0)),
+            }
+        }
+        Some(RenderCrop::Box3d { min, max }) => {
+            let mn = [min[0] * 0.001, min[1] * 0.001, min[2] * 0.001];
+            let mx = [max[0] * 0.001, max[1] * 0.001, max[2] * 0.001];
+            let ctr = [0.5 * (mn[0] + mx[0]), 0.5 * (mn[1] + mx[1]), 0.5 * (mn[2] + mx[2])];
+            let up_ref = if look[2].abs() > 0.95 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+            let right_raw = [
+                look[1] * up_ref[2] - look[2] * up_ref[1],
+                look[2] * up_ref[0] - look[0] * up_ref[2],
+                look[0] * up_ref[1] - look[1] * up_ref[0],
+            ];
+            let rlen = (right_raw[0] * right_raw[0] + right_raw[1] * right_raw[1] + right_raw[2] * right_raw[2]).sqrt().max(1e-9);
+            let right = [right_raw[0] / rlen, right_raw[1] / rlen, right_raw[2] / rlen];
+            let cam_up = [
+                right[1] * look[2] - right[2] * look[1],
+                right[2] * look[0] - right[0] * look[2],
+                right[0] * look[1] - right[1] * look[0],
+            ];
+            let mut max_r = 0.05f64;
+            let mut max_u = 0.05f64;
+            let mut max_d = 0.5f64;
+            for x in [mn[0], mx[0]] {
+                for y in [mn[1], mx[1]] {
+                    for z in [mn[2], mx[2]] {
+                        let rel = [x - ctr[0], y - ctr[1], z - ctr[2]];
+                        max_r = max_r.max((rel[0] * right[0] + rel[1] * right[1] + rel[2] * right[2]).abs());
+                        max_u = max_u.max((rel[0] * cam_up[0] + rel[1] * cam_up[1] + rel[2] * cam_up[2]).abs());
+                        max_d = max_d.max((rel[0] * look[0] + rel[1] * look[1] + rel[2] * look[2]).abs());
+                    }
+                }
+            }
+            (ctr, max_r * 2.0, max_u * 2.0, max_d * 2.0)
+        }
+        None => {
+            // Section or plan-cut full model framing with 8% margin
+            let axis = axis_opt.unwrap_or(SectionAxis::Z);
+            let pad = 1.08;
+            match axis {
+                SectionAxis::Z => (
+                    scenter,
+                    ((smax[0] - smin[0]).abs().max(0.5)) * pad,
+                    ((smax[1] - smin[1]).abs().max(0.5)) * pad,
+                    (smax[2] - smin[2]).abs().max(1.0),
+                ),
+                SectionAxis::Y => (
+                    scenter,
+                    ((smax[0] - smin[0]).abs().max(0.5)) * pad,
+                    ((smax[2] - smin[2]).abs().max(0.5)) * pad,
+                    (smax[1] - smin[1]).abs().max(1.0),
+                ),
+                SectionAxis::X => (
+                    scenter,
+                    ((smax[1] - smin[1]).abs().max(0.5)) * pad,
+                    ((smax[2] - smin[2]).abs().max(0.5)) * pad,
+                    (smax[0] - smin[0]).abs().max(1.0),
+                ),
+            }
+        }
+    };
+
+    let aspect = (width.max(1) as f64) / (height.max(1) as f64);
+    let tan_half_fov = 21.0_f64.to_radians().tan();
+    let needed_half_h = (h_m * 0.5).max((w_m * 0.5) / aspect).max(0.05);
+    let use_ortho = effective_ortho || section.is_some();
+    let dist = if use_ortho {
+        (depth_m + 10.0).max(needed_half_h / tan_half_fov)
+    } else {
+        (needed_half_h / tan_half_fov) + depth_m * 0.65
+    };
+
+    // Slight Y offset for top/bottom views keeps Three.js OrbitControls (up = +Z) oriented North-up (+Y).
+    let pos = if look[2].abs() > 0.99 {
+        [
+            target[0],
+            target[1] - dist * 0.0005,
+            target[2] - look[2] * dist,
+        ]
+    } else {
+        [
+            target[0] - look[0] * dist,
+            target[1] - look[1] * dist,
+            target[2] - look[2] * dist,
+        ]
+    };
+
+    let zoom = if use_ortho {
+        let base_half_h = (dist * tan_half_fov).max(0.5);
+        (base_half_h / needed_half_h).clamp(0.01, 500.0)
+    } else {
+        1.0
+    };
+
+    Ok(Some(json!({
+        "pos": pos,
+        "target": target,
+        "up": [0.0, 0.0, 1.0],
+        "ortho": use_ortho,
+        "zoom": zoom,
+    })))
 }
 
 #[cfg(test)]
@@ -794,5 +1066,286 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn parse_crop_spec_validates_2d_and_3d_specs() {
+        assert_eq!(
+            parse_crop_spec("1000,0,0,3000").unwrap(),
+            RenderCrop::Rect2d {
+                u0: 0.0,
+                v0: 0.0,
+                u1: 1000.0,
+                v1: 3000.0
+            }
+        );
+        assert_eq!(
+            parse_crop_spec("0,0,0,1000,2000,3000").unwrap(),
+            RenderCrop::Box3d {
+                min: [0.0, 0.0, 0.0],
+                max: [1000.0, 2000.0, 3000.0]
+            }
+        );
+        assert!(parse_crop_spec("100,100,100,500").is_err());
+        assert!(parse_crop_spec("1,2,3").is_err());
+        assert!(parse_crop_spec("a,b,c,d").is_err());
+    }
+
+    fn decode_png_rgb(path: &Path) -> (u32, u32, Vec<[u8; 3]>) {
+        let file = fs::File::open(path).expect("open png");
+        let decoder = png::Decoder::new(std::io::BufReader::new(file));
+        let mut reader = decoder.read_info().expect("read png info");
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).expect("decode png frame");
+        let bytes = &buf[..info.buffer_size()];
+        let stride = match info.color_type {
+            png::ColorType::Rgb => 3,
+            png::ColorType::Rgba => 4,
+            other => panic!("unexpected PNG color type: {:?}", other),
+        };
+        let mut pixels = Vec::with_capacity((info.width * info.height) as usize);
+        for chunk in bytes.chunks_exact(stride) {
+            pixels.push([chunk[0], chunk[1], chunk[2]]);
+        }
+        (info.width, info.height, pixels)
+    }
+
+    #[test]
+    fn arc145_section_plan_cut_crop_compare_and_clash_pixel_check() {
+        if find_headless_browser(None).is_none() {
+            return;
+        }
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let tmp = std::env::temp_dir().join(format!("bimmux_arc145_unit_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "materials": [
+                { "name": "BrickRed", "color_rgb": [210, 80, 60] },
+                { "name": "ConcreteBlue", "color_rgb": [70, 140, 220] },
+                { "name": "TimberGold", "color_rgb": [230, 180, 60] },
+                { "name": "SteelGreen", "color_rgb": [60, 190, 110] }
+            ],
+            "elements": [
+                { "kind": "level", "sync_key": "lvl/1", "name": "Level 1", "elevation": 0.0 },
+                { "kind": "level", "sync_key": "lvl/2", "name": "Level 2", "elevation": 3000.0 },
+                {
+                    "kind": "floor", "sync_key": "slab/base", "level": "Level 1", "thickness_mm": 300.0,
+                    "material": "ConcreteBlue",
+                    "boundary": [
+                        { "type": "line", "start": [0, 0, 0], "end": [6000, 0, 0] },
+                        { "type": "line", "start": [6000, 0, 0], "end": [6000, 4000, 0] },
+                        { "type": "line", "start": [6000, 4000, 0], "end": [0, 4000, 0] },
+                        { "type": "line", "start": [0, 4000, 0], "end": [0, 0, 0] }
+                    ]
+                },
+                {
+                    "kind": "floor", "sync_key": "slab/roof", "level": "Level 2", "thickness_mm": 300.0,
+                    "material": "ConcreteBlue",
+                    "boundary": [
+                        { "type": "line", "start": [0, 0, 3000], "end": [6000, 0, 3000] },
+                        { "type": "line", "start": [6000, 0, 3000], "end": [6000, 4000, 3000] },
+                        { "type": "line", "start": [6000, 4000, 3000], "end": [0, 4000, 3000] },
+                        { "type": "line", "start": [0, 4000, 3000], "end": [0, 0, 3000] }
+                    ]
+                },
+                {
+                    "kind": "wall", "sync_key": "wall/west", "level": "Level 1", "thickness_mm": 300.0, "height": 2700.0,
+                    "material": "BrickRed", "join_ends": true,
+                    "curve": { "type": "line", "start": [150, 0, 0], "end": [150, 4000, 0] }
+                },
+                {
+                    "kind": "wall", "sync_key": "wall/east", "level": "Level 1", "thickness_mm": 300.0, "height": 2700.0,
+                    "material": "TimberGold", "join_ends": true,
+                    "curve": { "type": "line", "start": [5850, 0, 0], "end": [5850, 4000, 0] }
+                },
+                {
+                    "kind": "wall", "sync_key": "wall/back", "level": "Level 1", "thickness_mm": 250.0, "height": 2700.0,
+                    "material": "BrickRed", "join_ends": true,
+                    "curve": { "type": "line", "start": [150, 3875, 0], "end": [5850, 3875, 0] }
+                },
+                {
+                    "kind": "opening", "sync_key": "op/back_win", "host_sync_key": "wall/back",
+                    "boundary": [
+                        { "type": "line", "start": [2000, 3875, 900], "end": [4000, 3875, 900] },
+                        { "type": "line", "start": [4000, 3875, 900], "end": [4000, 3875, 2200] },
+                        { "type": "line", "start": [4000, 3875, 2200], "end": [2000, 3875, 2200] },
+                        { "type": "line", "start": [2000, 3875, 2200], "end": [2000, 3875, 900] }
+                    ]
+                },
+                {
+                    "kind": "column", "sync_key": "col/center", "level": "Level 1",
+                    "base_point": [3000, 2000, 0], "height": 2700.0, "width_mm": 400.0, "depth_mm": 400.0,
+                    "material": "SteelGreen"
+                }
+            ]
+        });
+
+        // 1. Vertical section y=2000: solid capped blue slabs, green center column, red west wall, gold east wall
+        let sec_png = tmp.join("sec_y.png");
+        let summary = capture_viewer_screenshot(
+            &RenderSceneInput {
+                ir_doc: &doc,
+                compare_doc: None,
+                base_doc: None,
+                run_clash: false,
+                no_joint_exclusions: false,
+                title: None,
+                default_mode: None,
+            },
+            &ScreenshotOptions {
+                out_path: &sec_png,
+                view: "iso",
+                width: 640,
+                height: 480,
+                ortho: false,
+                hide_ui: true,
+                theme: "light",
+                browser_bin: None,
+                hint_root: Some(&repo_root),
+                section: Some(SectionCutPlane::parse_section_spec("y=2000").unwrap()),
+                crop: None,
+            },
+        )
+        .expect("section render must succeed");
+        assert_eq!(summary["ortho"], true);
+        assert_eq!(summary["section"]["look_direction"], "+Y");
+
+        let (w, h, px) = decode_png_rgb(&sec_png);
+        assert_eq!((w, h), (640, 480));
+        let at = |x: u32, y: u32| px[(y * w + x) as usize];
+        // Center pixel lies directly on the sliced green SteelGreen column cap (solid, not hollow!)
+        let center_c = at(w / 2, h / 2);
+        assert!(
+            center_c[1] > center_c[0].saturating_add(30) && center_c[1] > center_c[2].saturating_add(15),
+            "center column cap must be green, got {:?}",
+            center_c
+        );
+        // Count distinct material pixels across the image: blue (slabs), green (column), red (brick), gold (timber)
+        let blue_cnt = px.iter().filter(|p| p[2] > p[0].saturating_add(30) && p[2] > p[1].saturating_add(10)).count();
+        let green_cnt = px.iter().filter(|p| p[1] > p[0].saturating_add(30) && p[1] > p[2].saturating_add(15)).count();
+        let red_cnt = px.iter().filter(|p| p[0] > p[1].saturating_add(30) && p[0] > p[2].saturating_add(30)).count();
+        let gold_cnt = px.iter().filter(|p| p[0] > p[2].saturating_add(40) && p[1] > p[2].saturating_add(25) && p[0].saturating_sub(p[1]) < 60).count();
+        assert!(blue_cnt > 5000, "expected solid blue slab caps, got {blue_cnt}");
+        assert!(green_cnt > 5000, "expected solid green column cap, got {green_cnt}");
+        assert!(red_cnt > 5000, "expected brick red wall, got {red_cnt}");
+        assert!(gold_cnt > 1500, "expected distinct timber gold east wall cap, got {gold_cnt}");
+
+        // 2. Horizontal plan-cut z=1500: roof clipped away, center column capped green, floor blue around it
+        let plan_png = tmp.join("plan_z.png");
+        let plan_sum = capture_viewer_screenshot(
+            &RenderSceneInput {
+                ir_doc: &doc,
+                compare_doc: None,
+                base_doc: None,
+                run_clash: false,
+                no_joint_exclusions: false,
+                title: None,
+                default_mode: None,
+            },
+            &ScreenshotOptions {
+                out_path: &plan_png,
+                view: "iso",
+                width: 640,
+                height: 480,
+                ortho: false,
+                hide_ui: true,
+                theme: "light",
+                browser_bin: None,
+                hint_root: Some(&repo_root),
+                section: Some(SectionCutPlane::plan_cut(1500.0)),
+                crop: None,
+            },
+        )
+        .expect("plan-cut render must succeed");
+        assert_eq!(plan_sum["section"]["look_direction"], "-Z");
+        let (pw, ph, ppx) = decode_png_rgb(&plan_png);
+        let p_center = ppx[((ph / 2) * pw + (pw / 2)) as usize];
+        assert!(
+            p_center[1] > p_center[0].saturating_add(30) && p_center[1] > p_center[2].saturating_add(15),
+            "plan-cut center must show green capped column (roof removed), got {:?}",
+            p_center
+        );
+        // Point on floor slab away from column must be blue
+        let p_floor = ppx[((ph / 2) * pw + (pw / 4)) as usize];
+        assert!(
+            p_floor[2] > p_floor[0].saturating_add(30),
+            "plan-cut floor behind plane must be blue, got {:?}",
+            p_floor
+        );
+
+        // 3. --compare and --clash work with --section
+        let mut doc_v2 = doc.clone();
+        doc_v2["elements"].as_array_mut().unwrap().push(json!({
+            "kind": "pipe", "sync_key": "pipe/clash", "diameter_mm": 250.0,
+            "curve": { "type": "line", "start": [1200, 2000, 1600], "end": [4800, 2000, 1600] }
+        }));
+        let clash_png = tmp.join("sec_clash.png");
+        let clash_sum = capture_viewer_screenshot(
+            &RenderSceneInput {
+                ir_doc: &doc_v2,
+                compare_doc: None,
+                base_doc: None,
+                run_clash: true,
+                no_joint_exclusions: false,
+                title: None,
+                default_mode: None,
+            },
+            &ScreenshotOptions {
+                out_path: &clash_png,
+                view: "iso",
+                width: 640,
+                height: 480,
+                ortho: false,
+                hide_ui: true,
+                theme: "light",
+                browser_bin: None,
+                hint_root: Some(&repo_root),
+                section: Some(SectionCutPlane::parse_section_spec("y=2000").unwrap()),
+                crop: Some(parse_crop_spec("1000,0,5000,3000").unwrap()),
+            },
+        )
+        .expect("section + clash + crop render must succeed");
+        assert_eq!(clash_sum["clashes"], 1);
+        let (_, _, cpx) = decode_png_rgb(&clash_png);
+        let clash_red = cpx.iter().filter(|p| p[0] > 170 && p[1] < 80 && p[2] < 80).count();
+        assert!(clash_red > 5000, "expected red clash highlight in section, got {clash_red}");
+
+        let cmp_png = tmp.join("sec_compare.png");
+        let cmp_sum = capture_viewer_screenshot(
+            &RenderSceneInput {
+                ir_doc: &doc_v2,
+                compare_doc: Some(&doc),
+                base_doc: None,
+                run_clash: false,
+                no_joint_exclusions: false,
+                title: None,
+                default_mode: None,
+            },
+            &ScreenshotOptions {
+                out_path: &cmp_png,
+                view: "iso",
+                width: 640,
+                height: 480,
+                ortho: false,
+                hide_ui: true,
+                theme: "light",
+                browser_bin: None,
+                hint_root: Some(&repo_root),
+                section: Some(SectionCutPlane::parse_section_spec("y=2000").unwrap()),
+                crop: None,
+            },
+        )
+        .expect("section + compare render must succeed");
+        assert_eq!(cmp_sum["default_mode"], "diff");
+        let (_, _, dpx) = decode_png_rgb(&cmp_png);
+        let diff_green = dpx.iter().filter(|p| p[1] > 120 && p[1] > p[0].saturating_add(40) && p[1] > p[2].saturating_add(40)).count();
+        assert!(diff_green > 2000, "expected green added pipe in section diff, got {diff_green}");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

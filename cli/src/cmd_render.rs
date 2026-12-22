@@ -6,9 +6,10 @@
 use crate::cli_args::RenderArgs;
 use crate::errors::CliError;
 use crate::plugin;
+use bimmux_geom::SectionCutPlane;
 use bimmux_viewer::{
-    capture_viewer_screenshot, parse_screenshot_size, RenderSceneInput, ScreenshotOptions,
-    CAMERA_VIEWS,
+    capture_viewer_screenshot, parse_crop_spec, parse_screenshot_size, RenderSceneInput,
+    ScreenshotOptions, CAMERA_VIEWS,
 };
 use serde_json::Value;
 use std::fs;
@@ -111,6 +112,36 @@ pub fn run_render(args: &RenderArgs) -> Result<u8, CliError> {
     let (w, h) = parse_screenshot_size(&args.size)
         .map_err(|m| CliError::new(2, "INVALID_ARGUMENT", m))?;
 
+    if args.section.is_some() && args.plan_cut.is_some() {
+        return Err(CliError::new(
+            2,
+            "INVALID_ARGUMENT",
+            "Cannot combine --section and --plan-cut in the same render; pass only one cut plane.",
+        ));
+    }
+    let section_plane = if let Some(ref spec) = args.section {
+        Some(
+            SectionCutPlane::parse_section_spec(spec)
+                .map_err(|m| CliError::new(2, "INVALID_ARGUMENT", m))?,
+        )
+    } else if let Some(z_mm) = args.plan_cut {
+        if !z_mm.is_finite() {
+            return Err(CliError::new(
+                2,
+                "INVALID_ARGUMENT",
+                "Invalid --plan-cut value; must be a finite elevation in millimeters.",
+            ));
+        }
+        Some(SectionCutPlane::plan_cut(z_mm))
+    } else {
+        None
+    };
+
+    let crop = match &args.crop {
+        Some(spec) => Some(parse_crop_spec(spec).map_err(|m| CliError::new(2, "INVALID_ARGUMENT", m))?),
+        None => None,
+    };
+
     let ir_doc = load_ir_source(&args.input, args.family_map.as_deref())?;
     let compare_doc = match &args.compare {
         Some(p) => Some(load_ir_source(&p.to_string_lossy(), args.family_map.as_deref())?),
@@ -142,6 +173,8 @@ pub fn run_render(args: &RenderArgs) -> Result<u8, CliError> {
             theme: &theme_norm,
             browser_bin: args.browser_bin.as_deref(),
             hint_root: None,
+            section: section_plane,
+            crop,
         },
     )
     .map_err(|m| CliError::new(1, "RENDER_FAILED", m))?;

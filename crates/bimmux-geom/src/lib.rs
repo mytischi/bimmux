@@ -8,6 +8,7 @@ pub mod curtain;
 pub mod prebuilt;
 pub mod primitives;
 pub mod scene;
+pub mod section;
 pub mod v03;
 pub mod wall_joins;
 
@@ -36,6 +37,9 @@ pub use primitives::{
 pub use scene::{
     compare_ir_scenes, ir_to_viewer_scene, ir_to_viewer_scene_with_prebuilt, SceneOptions,
     VIEWER_SCHEMA_VERSION,
+};
+pub use section::{
+    clip_and_cap_mesh, section_cap_rgba, ClippedMeshResult, SectionAxis, SectionCutPlane,
 };
 pub use v03::{
     build_family_instance_v03_parts, build_family_instance_v03_solid_mesh,

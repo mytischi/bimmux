@@ -926,6 +926,18 @@ pub struct RenderArgs {
     /// Optional path to Chrome/Edge/Chromium executable
     #[arg(long)]
     pub browser_bin: Option<PathBuf>,
+
+    /// Vertical section cut in model mm: x=<mm> (looks +X, keeps x>=mm) or y=<mm> (looks +Y, keeps y>=mm); suffix :- flips look direction
+    #[arg(long)]
+    pub section: Option<String>,
+
+    /// Horizontal plan cut at model Z in mm (looks -Z straight down, keeps z<=mm)
+    #[arg(long)]
+    pub plan_cut: Option<f64>,
+
+    /// Close-up crop window in model mm: u0,v0,u1,v1 on the cut/view plane (XY for plan-cut, XZ for y-section, YZ for x-section) or x0,y0,z0,x1,y1,z1
+    #[arg(long)]
+    pub crop: Option<String>,
 }
 
 #[derive(Args)]
