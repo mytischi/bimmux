@@ -1268,8 +1268,39 @@ struct SlabRec {
     sync_key: String,
     kind: String,
     poly: Poly2D,
+    openings: Vec<Poly2D>,
     bottom_z: f64,
     top_z: f64,
+}
+
+fn slab_covers_wall_xy(s: &SlabRec, mid_xy: [f64; 2], wall_half_thick_m: f64) -> bool {
+    // Only consider a slab to cover the wall in plan if the wall solid actually overlaps the slab
+    // (tolerance = half wall thickness minus 5mm, so exterior insulation/cladding outside the slab
+    // edge or touching face-to-face is excluded while bearing walls centered on the edge remain covered).
+    let tol_m = if wall_half_thick_m > 0.005 {
+        wall_half_thick_m - 0.005
+    } else {
+        0.001
+    };
+    if !s.poly.contains_point_buffered(mid_xy, tol_m) {
+        return false;
+    }
+    for op in &s.openings {
+        if op.contains_point(mid_xy) && op.dist_to_boundary(mid_xy) > wall_half_thick_m {
+            return false;
+        }
+    }
+    true
+}
+
+fn dist_z_to_slab(z: f64, s: &SlabRec) -> f64 {
+    if z < s.bottom_z {
+        s.bottom_z - z
+    } else if z > s.top_z {
+        z - s.top_z
+    } else {
+        0.0
+    }
 }
 
 struct ColRec {
@@ -1579,6 +1610,7 @@ pub fn audit_scene(
                         if kind == "floor" {
                             total_floor_area_m2 += poly.area;
                         }
+                        let mut valid_openings = Vec::new();
                         if let Some(openings) = el.get("openings").and_then(Value::as_array) {
                             for (oi, op) in openings.iter().enumerate() {
                                 let (op_poly_opt, op_gap) = loop_to_polygon_2d(op, scale);
@@ -1612,8 +1644,11 @@ pub fn audit_scene(
                                             None,
                                             None,
                                         );
-                                    } else if kind == "floor" {
-                                        total_floor_area_m2 -= op_poly.area;
+                                    } else {
+                                        if kind == "floor" {
+                                            total_floor_area_m2 -= op_poly.area;
+                                        }
+                                        valid_openings.push(op_poly);
                                     }
                                 }
                             }
@@ -1634,6 +1669,7 @@ pub fn audit_scene(
                             sync_key: sk,
                             kind,
                             poly,
+                            openings: valid_openings,
                             bottom_z,
                             top_z,
                         });
@@ -1716,17 +1752,26 @@ pub fn audit_scene(
         }
     }
 
-    // 1. Check Z-gaps between wall tops and overhead floor/roof/ceiling slab undersides
+    // 1. Check Z-gaps between wall tops and overhead structural floor/roof slab undersides.
+    // Suspended ceilings are excluded (walls normally run past them to the slab above).
+    // Among candidate slabs covering the wall in plan, pick the one closest to the WALL TOP
+    // so floor screeds or intermediate landings near the wall base do not mask the real overhead slab.
     for w in &walls {
         let mid_xy = [(w.p0[0] + w.p1[0]) * 0.5, (w.p0[1] + w.p1[1]) * 0.5];
-        let overhead_slab = slabs
+        let wall_half_thick_m = w.thickness_m * 0.5;
+        let candidates: Vec<&SlabRec> = slabs
             .iter()
-            .filter(|s| s.top_z > w.base_z + 0.5 && s.poly.contains_point_buffered(mid_xy, 0.25))
-            .min_by(|a, b| {
-                a.bottom_z
-                    .partial_cmp(&b.bottom_z)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
+            .filter(|s| {
+                s.kind != "ceiling"
+                    && s.top_z > w.base_z + 0.5
+                    && slab_covers_wall_xy(s, mid_xy, wall_half_thick_m)
+            })
+            .collect();
+        let overhead_slab = candidates.iter().copied().min_by(|a, b| {
+            dist_z_to_slab(w.top_z, a)
+                .partial_cmp(&dist_z_to_slab(w.top_z, b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         if let Some(s) = overhead_slab {
             let gap_to_bottom_m = s.bottom_z - w.top_z;
             let protrusion_above_top_m = w.top_z - s.top_z;
@@ -1751,24 +1796,37 @@ pub fn audit_scene(
                     None,
                     None,
                 );
-            } else if protrusion_above_top_m > 0.15 {
-                record(
-                    w.idx,
-                    "CLASH_3D",
-                    "warn",
-                    Some([mid_xy[0], mid_xy[1], s.top_z]),
-                    format!(
-                        "Wall top (Z={:.0}mm) protrudes {:.0}mm above overhead {} '{}' (Z={:.0}mm).",
-                        w.top_z * 1000.0,
-                        protrusion_above_top_m * 1000.0,
-                        s.kind,
-                        s.sync_key,
-                        s.top_z * 1000.0
-                    ),
-                    json!({ "protrusion_mm": round_n(protrusion_above_top_m * 1000.0, 1) }),
-                    None,
-                    None,
-                );
+            } else if protrusion_above_top_m > 0.15 && protrusion_above_top_m <= 1.2 {
+                // Parapets along the perimeter of a roof (or topmost slab when roof build-up is a floor)
+                // intentionally rise above the slab top and are not 3D clashes.
+                let is_topmost = !candidates.iter().any(|other| other.top_z > s.top_z + 0.05);
+                let perim_tol = w.thickness_m + 0.15;
+                let strictly_deep_inside = |pt: [f64; 2]| -> bool {
+                    s.poly.contains_point(pt) && s.poly.dist_to_boundary(pt) > perim_tol
+                };
+                let on_perimeter = !strictly_deep_inside([w.p0[0], w.p0[1]])
+                    && !strictly_deep_inside(mid_xy)
+                    && !strictly_deep_inside([w.p1[0], w.p1[1]]);
+                let is_parapet = (s.kind == "roof" || is_topmost) && on_perimeter;
+                if !is_parapet {
+                    record(
+                        w.idx,
+                        "CLASH_3D",
+                        "warn",
+                        Some([mid_xy[0], mid_xy[1], s.top_z]),
+                        format!(
+                            "Wall top (Z={:.0}mm) protrudes {:.0}mm above overhead {} '{}' (Z={:.0}mm).",
+                            w.top_z * 1000.0,
+                            protrusion_above_top_m * 1000.0,
+                            s.kind,
+                            s.sync_key,
+                            s.top_z * 1000.0
+                        ),
+                        json!({ "protrusion_mm": round_n(protrusion_above_top_m * 1000.0, 1) }),
+                        None,
+                        None,
+                    );
+                }
             }
         }
     }
@@ -2862,5 +2920,350 @@ mod tests {
             "expected DUPLICATE_OVERLAP for interpenetrating wall/pen_finish, got {:?}",
             dups
         );
+    }
+
+    #[test]
+    fn arc112_regression_overhead_slab_ignores_screed_ceiling_landing_parapet_and_exterior_cladding() {
+        let rect_loop = |x0: f64, y0: f64, x1: f64, y1: f64, z: f64| {
+            json!([
+                { "type": "line", "start": [x0, y0, z], "end": [x1, y0, z] },
+                { "type": "line", "start": [x1, y0, z], "end": [x1, y1, z] },
+                { "type": "line", "start": [x1, y1, z], "end": [x0, y1, z] },
+                { "type": "line", "start": [x0, y1, z], "end": [x0, y0, z] }
+            ])
+        };
+
+        // Case 1: Floor screed ~510mm above wall base (wall -850..4700, screed top -340, overhead floor 4900 thick 200 -> underside 4700)
+        // AND wall without overhead slab above screed -> ZERO CLASH_3D, ZERO Z_GAP_TO_SLAB.
+        let mut screed_clean = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/0", "kind": "level", "name": "L0", "elevation": 0.0 },
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 4900.0 },
+                {
+                    "sync_key": "floor/screed",
+                    "kind": "floor",
+                    "level": "L0",
+                    "offset": -340.0,
+                    "thickness_mm": 80.0,
+                    "boundary": rect_loop(0.0, 0.0, 12000.0, 6000.0, -340.0)
+                },
+                {
+                    "sync_key": "floor/upper",
+                    "kind": "floor",
+                    "level": "L1",
+                    "thickness_mm": 200.0,
+                    "boundary": rect_loop(0.0, 0.0, 6000.0, 6000.0, 4900.0)
+                },
+                {
+                    "sync_key": "wall/with_screed_and_slab",
+                    "kind": "wall",
+                    "level": "L0",
+                    "base_offset": -850.0,
+                    "top_level": "L1",
+                    "top_offset": -200.0,
+                    "curve": { "type": "line", "start": [1000.0, 2000.0, 0.0], "end": [4000.0, 2000.0, 0.0] }
+                },
+                {
+                    "sync_key": "wall/with_screed_only",
+                    "kind": "wall",
+                    "level": "L0",
+                    "base_offset": -850.0,
+                    "top_level": "L1",
+                    "top_offset": -200.0,
+                    "curve": { "type": "line", "start": [7000.0, 2000.0, 0.0], "end": [10000.0, 2000.0, 0.0] }
+                }
+            ]
+        });
+        let rep1 = audit_scene(&mut screed_clean, None, "standard").unwrap();
+        let bad1: Vec<&Value> = rep1["defects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "CLASH_3D" || d["code"] == "Z_GAP_TO_SLAB")
+            .collect();
+        assert!(bad1.is_empty(), "screed 500mm above wall base must not cause CLASH_3D: {:?}", bad1);
+
+        // Case 2: Suspended ceiling 300mm below floor slab underside -> wall running up to floor underside is normal.
+        let mut ceiling_case = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                { "sync_key": "lvl/2", "kind": "level", "name": "L2", "elevation": 3200.0 },
+                {
+                    "sync_key": "ceiling/susp",
+                    "kind": "ceiling",
+                    "level": "L1",
+                    "offset": 2700.0,
+                    "thickness_mm": 50.0,
+                    "boundary": rect_loop(0.0, 0.0, 6000.0, 6000.0, 2700.0)
+                },
+                {
+                    "sync_key": "floor/slab",
+                    "kind": "floor",
+                    "level": "L2",
+                    "thickness_mm": 200.0,
+                    "boundary": rect_loop(0.0, 0.0, 6000.0, 6000.0, 3200.0)
+                },
+                {
+                    "sync_key": "wall/to_slab_through_ceiling",
+                    "kind": "wall",
+                    "level": "L1",
+                    "top_level": "L2",
+                    "top_offset": -200.0,
+                    "curve": { "type": "line", "start": [1000.0, 2000.0, 0.0], "end": [4000.0, 2000.0, 0.0] }
+                }
+            ]
+        });
+        let rep2 = audit_scene(&mut ceiling_case, None, "standard").unwrap();
+        let bad2: Vec<&Value> = rep2["defects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "CLASH_3D" || d["code"] == "Z_GAP_TO_SLAB")
+            .collect();
+        assert!(bad2.is_empty(), "wall extending above suspended ceiling must not cause CLASH_3D: {:?}", bad2);
+
+        // Case 3: Intermediate stair landing at Z=1650 next to stairwell wall 0..3000 (1350mm above landing, open above shaft).
+        let mut landing_case = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                { "sync_key": "lvl/2", "kind": "level", "name": "L2", "elevation": 3000.0 },
+                {
+                    "sync_key": "floor/landing",
+                    "kind": "floor",
+                    "level": "L1",
+                    "offset": 1650.0,
+                    "thickness_mm": 200.0,
+                    "boundary": rect_loop(0.0, 0.0, 3000.0, 2000.0, 1650.0)
+                },
+                {
+                    "sync_key": "wall/stairwell",
+                    "kind": "wall",
+                    "level": "L1",
+                    "top_level": "L2",
+                    "thickness_mm": 200.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [3000.0, 0.0, 0.0] }
+                }
+            ]
+        });
+        let rep3 = audit_scene(&mut landing_case, None, "standard").unwrap();
+        let bad3: Vec<&Value> = rep3["defects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "CLASH_3D" || d["code"] == "Z_GAP_TO_SLAB")
+            .collect();
+        assert!(bad3.is_empty(), "stairwell wall passing intermediate landing must not cause CLASH_3D: {:?}", bad3);
+
+        // Case 4: Parapet wall extending above roof and roof build-up (modeled as roof and as top-most floor).
+        let mut parapet_case = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                { "sync_key": "lvl/roof", "kind": "level", "name": "Roof", "elevation": 3000.0 },
+                {
+                    "sync_key": "roof/main",
+                    "kind": "roof",
+                    "level": "Roof",
+                    "thickness_mm": 250.0,
+                    "boundary": rect_loop(0.0, 0.0, 6000.0, 6000.0, 3000.0)
+                },
+                {
+                    "sync_key": "wall/parapet_on_roof",
+                    "kind": "wall",
+                    "level": "L1",
+                    "height": 3900.0,
+                    "thickness_mm": 250.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [6000.0, 0.0, 0.0] }
+                },
+                {
+                    "sync_key": "floor/roof_pie",
+                    "kind": "floor",
+                    "level": "Roof",
+                    "offset": 350.0,
+                    "thickness_mm": 350.0,
+                    "boundary": rect_loop(10000.0, 0.0, 16000.0, 6000.0, 3350.0)
+                },
+                {
+                    "sync_key": "wall/parapet_on_roof_pie",
+                    "kind": "wall",
+                    "level": "L1",
+                    "height": 4000.0,
+                    "thickness_mm": 250.0,
+                    "curve": { "type": "line", "start": [10000.0, 0.0, 0.0], "end": [16000.0, 0.0, 0.0] }
+                }
+            ]
+        });
+        let rep4 = audit_scene(&mut parapet_case, None, "standard").unwrap();
+        let bad4: Vec<&Value> = rep4["defects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "CLASH_3D" || d["code"] == "Z_GAP_TO_SLAB")
+            .collect();
+        assert!(bad4.is_empty(), "parapet above roof / roof build-up must not cause CLASH_3D: {:?}", bad4);
+
+        // Case 5: Screed 500mm above wall base + REAL 300mm gap to overhead floor underside -> Z_GAP_TO_SLAB MUST fire!
+        let mut screed_plus_real_gap = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/0", "kind": "level", "name": "L0", "elevation": 0.0 },
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 4900.0 },
+                {
+                    "sync_key": "floor/screed",
+                    "kind": "floor",
+                    "level": "L0",
+                    "offset": -340.0,
+                    "thickness_mm": 80.0,
+                    "boundary": rect_loop(0.0, 0.0, 6000.0, 6000.0, -340.0)
+                },
+                {
+                    "sync_key": "floor/upper",
+                    "kind": "floor",
+                    "level": "L1",
+                    "thickness_mm": 200.0,
+                    "boundary": rect_loop(0.0, 0.0, 6000.0, 6000.0, 4900.0)
+                },
+                {
+                    "sync_key": "wall/short_above_screed",
+                    "kind": "wall",
+                    "level": "L0",
+                    "base_offset": -850.0,
+                    "top_level": "L1",
+                    "top_offset": -500.0,
+                    "curve": { "type": "line", "start": [1000.0, 2000.0, 0.0], "end": [4000.0, 2000.0, 0.0] }
+                }
+            ]
+        });
+        let rep5 = audit_scene(&mut screed_plus_real_gap, None, "standard").unwrap();
+        let defs5 = rep5["defects"].as_array().unwrap();
+        assert!(
+            defs5.iter().all(|d| d["code"] != "CLASH_3D"),
+            "screed must not trigger CLASH_3D when real gap exists: {:?}",
+            defs5
+        );
+        let z_gap5 = defs5
+            .iter()
+            .find(|d| d["code"] == "Z_GAP_TO_SLAB" && d["sync_key"] == "wall/short_above_screed")
+            .expect("expected real 300mm Z_GAP_TO_SLAB to floor/upper despite screed");
+        assert!(
+            (z_gap5["metrics"]["z_gap_mm"].as_f64().unwrap() - 300.0).abs() < 1.0,
+            "expected 300mm gap, got {:?}",
+            z_gap5
+        );
+
+        // Case 6 (Point 2): Exterior insulation/cladding outside slab perimeter along slab edge
+        // must NOT trigger CLASH_3D or Z_GAP_TO_SLAB, while bearing wall on slab edge with 300mm gap STILL triggers Z_GAP_TO_SLAB.
+        let mut facade_case = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                { "sync_key": "lvl/2", "kind": "level", "name": "L2", "elevation": 3000.0 },
+                { "sync_key": "lvl/3", "kind": "level", "name": "L3", "elevation": 6000.0 },
+                {
+                    "sync_key": "floor/l2",
+                    "kind": "floor",
+                    "level": "L2",
+                    "thickness_mm": 200.0,
+                    "boundary": rect_loop(0.0, 0.0, 6000.0, 6000.0, 3000.0)
+                },
+                {
+                    "sync_key": "floor/l3",
+                    "kind": "floor",
+                    "level": "L3",
+                    "thickness_mm": 200.0,
+                    "boundary": rect_loop(0.0, 0.0, 6000.0, 6000.0, 6000.0)
+                },
+                // Exterior insulation 100mm outside slab edge (centerline Y=-150, inner face Y=-100) passing L2 slab by 400mm
+                {
+                    "sync_key": "wall/insulation_outside",
+                    "kind": "wall",
+                    "level": "L1",
+                    "height": 3400.0,
+                    "thickness_mm": 100.0,
+                    "curve": { "type": "line", "start": [0.0, -150.0, 0.0], "end": [6000.0, -150.0, 0.0] }
+                },
+                // Exterior cladding 30mm right against slab edge (centerline Y=-15, inner face Y=0) stopping at Z=2500
+                {
+                    "sync_key": "wall/cladding_touching_edge",
+                    "kind": "wall",
+                    "level": "L1",
+                    "height": 2500.0,
+                    "thickness_mm": 30.0,
+                    "curve": { "type": "line", "start": [0.0, 6015.0, 0.0], "end": [6000.0, 6015.0, 0.0] }
+                },
+                // Bearing wall on slab perimeter (centerline X=0, thickness 200mm -> overlaps slab by 100mm) stopping 300mm short
+                {
+                    "sync_key": "wall/bearing_edge_short",
+                    "kind": "wall",
+                    "level": "L1",
+                    "top_level": "L2",
+                    "top_offset": -500.0,
+                    "thickness_mm": 200.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [0.0, 6000.0, 0.0] }
+                }
+            ]
+        });
+        let rep6 = audit_scene(&mut facade_case, None, "standard").unwrap();
+        let defs6 = rep6["defects"].as_array().unwrap();
+        let bad_facade: Vec<&Value> = defs6
+            .iter()
+            .filter(|d| {
+                (d["sync_key"] == "wall/insulation_outside"
+                    || d["sync_key"] == "wall/cladding_touching_edge")
+                    && (d["code"] == "CLASH_3D" || d["code"] == "Z_GAP_TO_SLAB")
+            })
+            .collect();
+        assert!(
+            bad_facade.is_empty(),
+            "exterior insulation/cladding outside slab edge must not trigger CLASH_3D or Z_GAP_TO_SLAB: {:?}",
+            bad_facade
+        );
+        let bearing_gap = defs6
+            .iter()
+            .find(|d| d["code"] == "Z_GAP_TO_SLAB" && d["sync_key"] == "wall/bearing_edge_short")
+            .expect("bearing wall on slab perimeter stopping 300mm short must still trigger Z_GAP_TO_SLAB");
+        assert!((bearing_gap["metrics"]["z_gap_mm"].as_f64().unwrap() - 300.0).abs() < 1.0);
+
+        // Case 7: True-positive check — interior wall piercing a roof by 300mm MUST still trigger CLASH_3D.
+        let mut interior_pierce_roof = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                { "sync_key": "lvl/roof", "kind": "level", "name": "Roof", "elevation": 3000.0 },
+                {
+                    "sync_key": "roof/main",
+                    "kind": "roof",
+                    "level": "Roof",
+                    "thickness_mm": 250.0,
+                    "boundary": rect_loop(0.0, 0.0, 6000.0, 6000.0, 3000.0)
+                },
+                {
+                    "sync_key": "wall/interior_pierce",
+                    "kind": "wall",
+                    "level": "L1",
+                    "height": 3550.0,
+                    "thickness_mm": 200.0,
+                    "curve": { "type": "line", "start": [1500.0, 3000.0, 0.0], "end": [4500.0, 3000.0, 0.0] }
+                }
+            ]
+        });
+        let rep7 = audit_scene(&mut interior_pierce_roof, None, "standard").unwrap();
+        let clash7 = rep7["defects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["code"] == "CLASH_3D" && d["sync_key"] == "wall/interior_pierce")
+            .expect("interior wall piercing roof top by 300mm must still trigger CLASH_3D");
+        assert!((clash7["metrics"]["protrusion_mm"].as_f64().unwrap() - 300.0).abs() < 1.0);
     }
 }
