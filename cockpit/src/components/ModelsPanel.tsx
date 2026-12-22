@@ -1,4 +1,5 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   ArrowDown,
@@ -22,7 +23,7 @@ import {
 import type { PatchSourcePayload } from "../api";
 import { useI18n, type MsgKey } from "../i18n";
 import type { ProjectSourceSummary, ProjectTabSummary } from "../types";
-import { cleanPath, useDismiss } from "./ui";
+import { cleanPath } from "./ui";
 
 const FORMAT_LABEL: Record<string, string> = {
   ifc: "IFC",
@@ -92,10 +93,97 @@ export function ModelsPanel({
   onSaveConfig,
 }: Props) {
   const { t, tn } = useI18n();
-  const [menuSourceId, setMenuSourceId] = useState<string | null>(null);
+  const [menuState, setMenuState] = useState<{
+    sourceId: string;
+    triggerEl: HTMLButtonElement;
+  } | null>(null);
+  const [menuPos, setMenuPos] = useState<{
+    top: number;
+    left: number;
+    maxHeight: number;
+    up: boolean;
+  } | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
-  const closeMenu = useCallback(() => setMenuSourceId(null), []);
-  useDismiss(menuSourceId !== null, menuRef, closeMenu);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const closeMenu = useCallback(() => {
+    setMenuState(null);
+    setMenuPos(null);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!menuState) {
+      setMenuPos(null);
+      return;
+    }
+    const updatePosition = () => {
+      const trigger = menuState.triggerEl;
+      if (!trigger.isConnected) {
+        closeMenu();
+        return;
+      }
+      const rect = trigger.getBoundingClientRect();
+      const menuRect = menuRef.current?.getBoundingClientRect();
+      const menuW = menuRect?.width || 216;
+      const menuH = menuRect?.height || 360;
+      const pad = 8;
+      const gap = 4;
+      const left = Math.max(pad, Math.min(rect.left, window.innerWidth - menuW - pad));
+      const spaceBelow = window.innerHeight - rect.bottom - gap - pad;
+      const spaceAbove = rect.top - gap - pad;
+      const openUp = menuH > spaceBelow && spaceAbove > spaceBelow;
+      if (openUp) {
+        const maxHeight = Math.max(140, spaceAbove);
+        const usedH = Math.min(menuH, maxHeight);
+        setMenuPos({
+          top: Math.max(pad, rect.top - gap - usedH),
+          left,
+          maxHeight,
+          up: true,
+        });
+      } else {
+        const top = Math.min(rect.bottom + gap, window.innerHeight - 140 - pad);
+        setMenuPos({
+          top: Math.max(pad, top),
+          left,
+          maxHeight: Math.max(140, window.innerHeight - Math.max(pad, top) - pad),
+          up: false,
+        });
+      }
+    };
+    updatePosition();
+    const raf = window.requestAnimationFrame(updatePosition);
+    window.addEventListener("resize", updatePosition);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener("resize", updatePosition);
+    };
+  }, [menuState, closeMenu]);
+
+  useEffect(() => {
+    if (!menuState) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (menuRef.current?.contains(target) || menuState.triggerEl.contains(target)) return;
+      closeMenu();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeMenu();
+    };
+    const onBlur = () => {
+      if (document.activeElement?.tagName === "IFRAME") closeMenu();
+    };
+    const listEl = listRef.current;
+    document.addEventListener("pointerdown", onDown);
+    document.addEventListener("keydown", onKey);
+    window.addEventListener("blur", onBlur);
+    listEl?.addEventListener("scroll", closeMenu, { passive: true });
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      document.removeEventListener("keydown", onKey);
+      window.removeEventListener("blur", onBlur);
+      listEl?.removeEventListener("scroll", closeMenu);
+    };
+  }, [menuState, closeMenu]);
 
   const [offsetEditId, setOffsetEditId] = useState<string | null>(null);
   const [dx, setDx] = useState("0");
@@ -138,7 +226,7 @@ export function ModelsPanel({
     setDy(String(Math.round(src.offset_mm[1] || 0)));
     setDz(String(Math.round(src.offset_mm[2] || 0)));
     setYaw(String(Number((src.rotation_deg || 0).toFixed(3))));
-    setMenuSourceId(null);
+    closeMenu();
   };
 
   const applyOffset = async (src: ProjectSourceSummary) => {
@@ -171,7 +259,7 @@ export function ModelsPanel({
     const ids = sources.map((s) => s.id);
     const [moved] = ids.splice(index, 1);
     ids.splice(target, 0, moved);
-    setMenuSourceId(null);
+    closeMenu();
     setErr(null);
     try {
       await onReorderSources(ids);
@@ -230,7 +318,7 @@ export function ModelsPanel({
         </div>
       ) : null}
 
-      <div className="models-list">
+      <div className="models-list" ref={listRef}>
         {sources.map((src, idx) => {
           const isHidden = hiddenSources.has(src.id);
           const isGhosted = ghostSources.has(src.id);
@@ -244,7 +332,7 @@ export function ModelsPanel({
           const disc = (src.discipline || "other").toLowerCase();
           const discCode = DISC_CODE[disc] || "—";
           const discColor = DISC_SWATCH[disc] || DISC_SWATCH.other;
-          const isMenuOpen = menuSourceId === src.id;
+          const isMenuOpen = menuState?.sourceId === src.id;
           const isEditingOffset = offsetEditId === src.id;
           const isBusy = busyId === src.id || src.loading;
 
@@ -335,7 +423,7 @@ export function ModelsPanel({
                     <Focus size={13} />
                   </button>
 
-                  <div className="anchor" ref={isMenuOpen ? menuRef : undefined}>
+                  <div className="anchor">
                     <button
                       type="button"
                       className={`icon-btn sm ${isMenuOpen ? "active" : ""}`}
@@ -343,13 +431,34 @@ export function ModelsPanel({
                       aria-expanded={isMenuOpen}
                       aria-label={t("mod.more")}
                       title={t("mod.more")}
-                      onClick={() => setMenuSourceId((cur) => (cur === src.id ? null : src.id))}
+                      onClick={(e) => {
+                        const btn = e.currentTarget;
+                        setMenuState((cur) =>
+                          cur?.sourceId === src.id ? null : { sourceId: src.id, triggerEl: btn }
+                        );
+                      }}
                     >
                       <MoreHorizontal size={13} />
                     </button>
 
-                    {isMenuOpen ? (
-                      <div className="popover menu left model-menu" role="menu">
+                    {isMenuOpen && typeof document !== "undefined"
+                      ? createPortal(
+                          <div
+                            ref={menuRef}
+                            className={`popover menu model-menu model-menu-portal ${
+                              menuPos?.up ? "up" : ""
+                            }`}
+                            role="menu"
+                            style={
+                              menuPos
+                                ? {
+                                    top: `${menuPos.top}px`,
+                                    left: `${menuPos.left}px`,
+                                    maxHeight: `${menuPos.maxHeight}px`,
+                                  }
+                                : { top: "-9999px", left: "-9999px" }
+                            }
+                          >
                         <button
                           type="button"
                           role="menuitem"
@@ -519,8 +628,10 @@ export function ModelsPanel({
                             ) : null}
                           </>
                         ) : null}
-                      </div>
-                    ) : null}
+                      </div>,
+                          document.body
+                        )
+                      : null}
                   </div>
                 </div>
               </div>

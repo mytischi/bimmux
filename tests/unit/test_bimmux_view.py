@@ -920,6 +920,23 @@ def test_arc92_unified_cockpit_properties_omnibox_i18n_and_section_plane_contrac
     bridge_ts = (UI_DIR / "webgpu" / "src" / "bridge.ts").read_text(encoding="utf-8")
     assert "clip.mode === 'plane'" in bridge_ts
     assert "axis_${clip.plane.axis}" in bridge_ts
+    # ARC-97: bridge must keep outward normal unflipped because @ifc-lite/renderer applies `flipped` itself
+    assert "ax === 0 ? [1, 0, 0] : ax === 1 ? [0, 0, -1] : [0, 1, 0]" in bridge_ts
+    assert "const sign = clip.plane.flipped" not in bridge_ts
+
+    # ARC-101 & ARC-102: Model tree row isolate button + Floor plan dock button removed
+    assert 'id="btn-plan-2d"' not in html_doc
+    assert "data-isolate" in html_doc
+    assert '"tree.isolate"' in html_doc
+    assert '"tree.stopIsolate"' in html_doc
+
+    models_tsx = (REPO_ROOT / "cockpit" / "src" / "components" / "ModelsPanel.tsx").read_text(encoding="utf-8")
+    assert "createPortal(" in models_tsx
+    assert "model-menu-portal" in models_tsx
+
+    styles_css = (REPO_ROOT / "cockpit" / "src" / "styles.css").read_text(encoding="utf-8")
+    assert ".popover.model-menu-portal" in styles_css
+    assert "display: inline-block;" in styles_css
 
     props_tsx = (REPO_ROOT / "cockpit" / "src" / "components" / "PropertiesPanel.tsx").read_text(encoding="utf-8")
     for marker in ("splitPropertySets", "extensions?.ifc?.quantities", "onDeselectKey", "onFocusClash"):

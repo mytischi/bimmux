@@ -1297,10 +1297,11 @@ export class BimmuxWebGPUViewer {
       const bmax = Array.isArray(clip.boundsMax) ? clip.boundsMax : this.lastBBoxZ.max;
       const pct = Math.max(0, Math.min(100, Number.isFinite(clip.plane.position) ? clip.plane.position : 50));
       const cutM = bmin[ax] + (bmax[ax] - bmin[ax]) * (pct / 100);
-      const sign = clip.plane.flipped ? -1 : 1;
-      // Outward-clipped normal in BIM Z-up -> renderer Y-up: (nx, ny, nz)_Z -> (nx, nz, -ny)_Y
+      // Positive outward normal in BIM Z-up -> renderer Y-up: (nx, ny, nz)_Z -> (nx, nz, -ny)_Y.
+      // Keep `normal` unflipped: @ifc-lite/renderer applies `flipped` itself in shaders,
+      // clip-half-spaces, cap overlays, and GPU picker (negating both would double-flip).
       const nY: [number, number, number] =
-        ax === 0 ? [sign, 0, 0] : ax === 1 ? [0, 0, -sign] : [0, sign, 0];
+        ax === 0 ? [1, 0, 0] : ax === 1 ? [0, 0, -1] : [0, 1, 0];
       const ptZ: [number, number, number] = [
         ax === 0 ? cutM : (bmin[0] + bmax[0]) * 0.5,
         ax === 1 ? cutM : (bmin[1] + bmax[1]) * 0.5,

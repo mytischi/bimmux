@@ -3397,6 +3397,17 @@ input[type="range"]::-webkit-slider-thumb {
 .model-menu {
   min-width: 204px;
 }
+.popover.model-menu-portal {
+  position: fixed;
+  right: auto;
+  bottom: auto;
+  z-index: 300;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.popover.model-menu-portal.up {
+  animation-name: pop-up;
+}
 .model-stale-msg {
   padding: 4px 6px;
   border-radius: var(--r-in);
@@ -3586,10 +3597,13 @@ input[type="range"]::-webkit-slider-thumb {
   min-width: 0;
 }
 .source-badge {
-  flex-shrink: 0;
-  max-width: 110px;
+  display: inline-block;
+  max-width: 100%;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
 }
 .revit-prune-hint {
   padding-left: 22px;

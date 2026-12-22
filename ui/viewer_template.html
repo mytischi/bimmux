@@ -608,7 +608,14 @@
     white-space: nowrap;
   }
   .tree-row.nested .tree-label { color: var(--fg-3); }
-  .tree-eye {
+  .tree-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+  .tree-eye,
+  .tree-iso {
     appearance: none;
     border: none;
     background: transparent;
@@ -623,12 +630,18 @@
     cursor: pointer;
     opacity: 0;
   }
-  .tree-eye svg { width: 14px; height: 14px; }
+  .tree-eye svg,
+  .tree-iso svg { width: 14px; height: 14px; }
   .tree-row:hover .tree-eye,
+  .tree-row:hover .tree-iso,
   .tree-row.cursor .tree-eye,
+  .tree-row.cursor .tree-iso,
   .tree-row.is-hidden .tree-eye,
-  .tree-row.is-partial .tree-eye { opacity: 1; }
-  .tree-eye:hover { color: var(--fg-1); background: var(--bg-active); }
+  .tree-row.is-partial .tree-eye,
+  .tree-row.is-isolated .tree-iso { opacity: 1; }
+  .tree-eye:hover,
+  .tree-iso:hover,
+  .tree-iso.active { color: var(--fg-1); background: var(--bg-active); }
   .tree-meta {
     flex-shrink: 0;
     min-width: 22px;
@@ -1663,13 +1676,6 @@ body.bimmux-hide-ui #toast {
         <path d="M10 10l2 2M13 7l2 2M7 13l2 2" />
       </svg>
     </button>
-    <button type="button" class="dock-btn" id="btn-plan-2d" data-tip="Floor plan (top view)" data-key="G" aria-label="Floor plan, top view with 2D symbols">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M12 20H4V4h16v10" />
-        <path d="M4 12h5M12 4v8" />
-        <path d="M20 14a6 6 0 0 0-6 6h6z" />
-      </svg>
-    </button>
   </div>
 
   <span class="v-sep" aria-hidden="true"></span>
@@ -1895,6 +1901,8 @@ const VIEWER_I18N = {
     "tree.emptyModel": "No elements in this model.",
     "tree.show": "Show",
     "tree.hideRow": "Hide",
+    "tree.isolate": "Isolate",
+    "tree.stopIsolate": "Stop isolating",
     "tree.of": "{shown} of {all}",
     "tree.mode.spatial": "Spatial",
     "tree.mode.class": "Class",
@@ -2009,6 +2017,8 @@ const VIEWER_I18N = {
     "tree.emptyModel": "В модели нет элементов.",
     "tree.show": "Показать",
     "tree.hideRow": "Скрыть",
+    "tree.isolate": "Изолировать",
+    "tree.stopIsolate": "Снять изоляцию",
     "tree.of": "{shown} из {all}",
     "tree.mode.spatial": "Этажи",
     "tree.mode.class": "Классы",
@@ -2180,7 +2190,6 @@ function applyViewerI18n() {
 
   setTip("btn-section-box", "dock.section");
   setTip("btn-measure", "dock.measure");
-  setTip("btn-plan-2d", "dock.plan");
   setTip("btn-png", "dock.png");
 
   setTip("btn-toggle-sidebar", "tree.toggle");
@@ -5462,7 +5471,7 @@ function togglePlan2dMode(force = null) {
     STATE.planReturnView = VIEWER.getCameraState();
   }
   STATE.showPlan2d = next;
-  document.getElementById("btn-plan-2d").classList.toggle("active", next);
+  document.getElementById("btn-plan-2d")?.classList.toggle("active", next);
   if (VIEWER) {
     VIEWER.refreshVisibility();
     VIEWER.refreshStyles();
@@ -5498,6 +5507,7 @@ const TREE_ICONS = {
   leaf: svgIcon("", "tree-chev leaf"),
   eye: svgIcon('<path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z" /><circle cx="12" cy="12" r="2.8" />'),
   eyeOff: svgIcon('<path d="M4 4l16 16M9.9 5.7A10.6 10.6 0 0 1 12 5.5c6.4 0 10 6.5 10 6.5a17 17 0 0 1-3 3.7M6 7.4A16.6 16.6 0 0 0 2 12s3.6 6.5 10 6.5a10 10 0 0 0 4.2-.9" />'),
+  isolate: svgIcon('<circle cx="12" cy="12" r="3" /><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2" />'),
   caret: svgIcon('<path d="M6 9l6 6 6-6" />', "xp-caret"),
   tick: svgIcon('<path d="M5 12.5l4.5 4.5L19 7.5" />', "xp-tick"),
   expand: svgIcon('<path d="M7 9.5L12 5l5 4.5M7 14.5l5 4.5 5-4.5" />'),
@@ -5730,6 +5740,8 @@ function renderTreeRows() {
     let hiddenCount = 0;
     for (const el of els) if (STATE.hiddenKeys.has(el.sync_key)) hiddenCount++;
     const allHidden = els.length > 0 && hiddenCount === els.length;
+    const rowKeys = row.type === "nested" ? [] : els.map((el) => el.sync_key);
+    const isRowIsolated = rowKeys.length > 0 && isExactIsolatedSet(rowKeys);
     const selected = row.type === "element" && STATE.selectedKeys.has(row.el.sync_key);
     const label = isGroup ? row.node.label : (row.type === "element" ? elementLabel(row.el) : row.label);
     const cls = [
@@ -5739,19 +5751,24 @@ function renderTreeRows() {
       selected ? "selected" : "",
       i === TREE.cursor ? "cursor" : "",
       allHidden ? "is-hidden" : (hiddenCount > 0 ? "is-partial" : ""),
+      isRowIsolated ? "is-isolated" : "",
     ].filter(Boolean).join(" ");
     const aria = `role="treeitem" aria-level="${row.depth + 1}"` +
       (isGroup && row.hasChildren ? ` aria-expanded="${row.open}"` : "") +
       (selected ? ' aria-selected="true"' : "");
     const swatch = isGroup && row.node.swatch ? `<span class="swatch" style="background:${rgbToCss(row.node.swatch)}"></span>` : "";
     const eyeLabel = allHidden ? vt("tree.show") : vt("tree.hideRow");
-    const eye = row.type === "nested" || els.length === 0
+    const isoLabel = isRowIsolated ? vt("tree.stopIsolate") : vt("tree.isolate");
+    const actions = row.type === "nested" || els.length === 0
       ? ""
-      : `<button type="button" class="tree-eye" tabindex="-1" data-eye title="${escapeHtml(eyeLabel)}" aria-label="${escapeHtml(eyeLabel)}">${allHidden ? TREE_ICONS.eyeOff : TREE_ICONS.eye}</button>`;
+      : `<span class="tree-actions">` +
+        `<button type="button" class="tree-eye" tabindex="-1" data-eye title="${escapeHtml(eyeLabel)}" aria-label="${escapeHtml(eyeLabel)}">${allHidden ? TREE_ICONS.eyeOff : TREE_ICONS.eye}</button>` +
+        `<button type="button" class="tree-iso${isRowIsolated ? " active" : ""}" tabindex="-1" data-isolate aria-pressed="${isRowIsolated}" title="${escapeHtml(isoLabel)}" aria-label="${escapeHtml(isoLabel)}">${TREE_ICONS.isolate}</button>` +
+        `</span>`;
     const meta = isGroup ? `<span class="tree-meta">${escapeHtml(row.node.meta || row.node.els.length)}</span>` : "";
     const tip = isGroup ? `${label} (${els.length})` : row.el.sync_key;
     html += `<div class="${cls}" ${aria} data-row="${i}" title="${escapeHtml(tip)}" style="top:${i * TREE_ROW_H + 6}px;padding-left:${4 + row.depth * 14}px">` +
-      `${isGroup && row.hasChildren ? TREE_ICONS.chevron : TREE_ICONS.leaf}${swatch}<span class="tree-label">${escapeHtml(label)}</span>${eye}${meta}</div>`;
+      `${isGroup && row.hasChildren ? TREE_ICONS.chevron : TREE_ICONS.leaf}${swatch}<span class="tree-label">${escapeHtml(label)}</span>${actions}${meta}</div>`;
   }
   canvas.innerHTML = html;
 }
@@ -5909,12 +5926,17 @@ function initTreeEvents() {
       setElementsHidden(keys, keys.some((k) => !STATE.hiddenKeys.has(k)));
       return;
     }
+    if (e.target.closest("[data-isolate]")) {
+      const keys = row.type === "group" ? row.node.els.map((el) => el.sync_key) : [row.el.sync_key];
+      isolateElements(keys, { toggleIfSame: true, fit: false });
+      return;
+    }
     if (e.detail > 1) return; // second half of a double click: the dblclick handler zooms
     activateTreeRow(i, { modifiers: { ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, metaKey: e.metaKey } });
   });
   wrap.addEventListener("dblclick", (e) => {
     const i = rowIndex(e);
-    if (i >= 0 && !e.target.closest("[data-eye]")) activateTreeRow(i, { focus: true });
+    if (i >= 0 && !e.target.closest("[data-eye], [data-isolate]")) activateTreeRow(i, { focus: true });
   });
   wrap.addEventListener("contextmenu", (e) => {
     const row = TREE.rows[rowIndex(e)];
@@ -7904,7 +7926,7 @@ async function loadScene(payload, {
     selectElement(null);
   }
 
-  document.getElementById("btn-plan-2d").classList.toggle("active", STATE.showPlan2d);
+  document.getElementById("btn-plan-2d")?.classList.toggle("active", STATE.showPlan2d);
   if (!STATE.hasLoadedOnce) {
     if (INITIAL_SELECT && STATE.elMap.has(INITIAL_SELECT)) {
       selectElement(INITIAL_SELECT);
@@ -8109,7 +8131,6 @@ function wireControls() {
   });
 
   document.getElementById("btn-proj")?.addEventListener("click", () => toggleProjection());
-  document.getElementById("btn-plan-2d")?.addEventListener("click", () => togglePlan2dMode());
   document.getElementById("btn-isolate")?.addEventListener("click", () => toggleIsolate());
   document.getElementById("btn-png")?.addEventListener("click", () => exportPng());
   document.getElementById("btn-cmd-palette")?.addEventListener("click", () => openCommandPalette());
