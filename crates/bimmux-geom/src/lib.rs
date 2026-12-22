@@ -3,6 +3,7 @@
 //! (zero `parry3d-f64` or `clap` dependency).
 
 pub mod bpv1;
+pub mod csg;
 pub mod curtain;
 pub mod prebuilt;
 pub mod primitives;
@@ -13,6 +14,7 @@ pub use bpv1::{
     pack_ir_to_bpv1, pack_ir_to_bpv1_with_prebuilt, PackOptions, PackStats, BPV1_HEADER_BYTES,
     BPV1_MAGIC, BPV1_MESH_DESC_BYTES, BPV1_VERSION,
 };
+pub use csg::{mesh_is_closed, mesh_signed_volume, subtract_mesh, subtract_meshes};
 pub use curtain::{curtain_parts, CurtainCatalog};
 pub use prebuilt::{
     merge_parts_to_raw_mesh, parse_inline_mesh_parts, summarize_parts_mm, PrebuiltElementGeom,

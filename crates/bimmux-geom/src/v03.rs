@@ -1169,63 +1169,25 @@ fn build_fdef_parts_recursive(
 
     let before_count = out_parts.len();
 
-    // 1. Parametric forms (box_extrusion with exact AABB Void subtraction + fallback_mesh)
+    // 1. Parametric forms (box_extrusion, polygon_extrusion, blend, fallback_mesh) with general void cuts
     if let Some(forms) = fdef
         .get("parametric")
         .and_then(|p| p.get("forms"))
         .and_then(Value::as_array)
     {
-        // Collect evaluated voids first
-        let mut voids: Vec<(Vec<String>, [f64; 6])> = Vec::new();
-        for f in forms {
-            if f.get("is_void").and_then(Value::as_bool) != Some(true) {
-                continue;
-            }
-            if !eval_visible_cond(f.get("visible"), num_vars) {
-                continue;
-            }
-            if let (Some(x0), Some(x1), Some(y0), Some(y1), Some(z0), Some(z1)) = (
-                eval_formula_val(f.get("x0"), num_vars),
-                eval_formula_val(f.get("x1"), num_vars),
-                eval_formula_val(f.get("y0"), num_vars),
-                eval_formula_val(f.get("y1"), num_vars),
-                eval_formula_val(f.get("z0"), num_vars),
-                eval_formula_val(f.get("z1"), num_vars),
-            ) {
-                let targets: Vec<String> = f
-                    .get("cuts_form_ids")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                voids.push((
-                    targets,
-                    [
-                        x0.min(x1),
-                        x0.max(x1),
-                        y0.min(y1),
-                        y0.max(y1),
-                        z0.min(z1),
-                        z0.max(z1),
-                    ],
-                ));
+        enum EvalFormGeom {
+            Box([f64; 6]),
+            Mesh(RawMesh),
+        }
+        impl EvalFormGeom {
+            fn to_mesh(&self) -> RawMesh {
+                match self {
+                    Self::Box(b) => axis_box([b[0], b[2], b[4]], [b[1], b[3], b[5]]),
+                    Self::Mesh(m) => m.clone(),
+                }
             }
         }
-
-        for f in forms {
-            if f.get("is_void").and_then(Value::as_bool) == Some(true) {
-                continue;
-            }
-            if !eval_visible_cond(f.get("visible"), num_vars) {
-                continue;
-            }
-            let fid = f.get("id").and_then(Value::as_str).unwrap_or("");
-            let rgba = resolve_form_rgba(f, ctx, str_vars, fallback_rgba);
-
+        let eval_form_geom = |f: &Value| -> Option<EvalFormGeom> {
             if let (Some(x0), Some(x1), Some(y0), Some(y1), Some(z0), Some(z1)) = (
                 eval_formula_val(f.get("x0"), num_vars),
                 eval_formula_val(f.get("x1"), num_vars),
@@ -1243,13 +1205,96 @@ fn build_fdef_parts_recursive(
                     z0.max(z1),
                 ];
                 if bx[1] - bx[0] > 0.5 && bx[3] - bx[2] > 0.5 && bx[5] - bx[4] > 0.5 {
+                    return Some(EvalFormGeom::Box(bx));
+                }
+            }
+            if f.get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.eq_ignore_ascii_case("polygon_extrusion"))
+            {
+                if let Some(raw) = build_polygon_extrusion_form_mesh(f, num_vars) {
+                    return Some(EvalFormGeom::Mesh(raw));
+                }
+            }
+            if f.get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.eq_ignore_ascii_case("blend"))
+            {
+                if let Some(raw) = build_blend_form_mesh(f, num_vars) {
+                    return Some(EvalFormGeom::Mesh(raw));
+                }
+            }
+            if let Some(fm) = f.get("fallback_mesh") {
+                if let Some(raw) = parse_inline_mesh(fm, 1.0) {
+                    return Some(EvalFormGeom::Mesh(raw));
+                }
+            }
+            None
+        };
+
+        struct EvalVoid {
+            form_idx: usize,
+            targets: Option<Vec<String>>,
+            geom: EvalFormGeom,
+        }
+
+        // Collect all evaluated voids (any form kind: box_extrusion, polygon_extrusion, blend, fallback_mesh)
+        let mut voids: Vec<EvalVoid> = Vec::new();
+        for (f_idx, f) in forms.iter().enumerate() {
+            if f.get("is_void").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            if !eval_visible_cond(f.get("visible"), num_vars) {
+                continue;
+            }
+            if let Some(geom) = eval_form_geom(f) {
+                let targets = f.get("cuts_form_ids").and_then(Value::as_array).map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                });
+                voids.push(EvalVoid {
+                    form_idx: f_idx,
+                    targets,
+                    geom,
+                });
+            }
+        }
+
+        for (s_idx, f) in forms.iter().enumerate() {
+            if f.get("is_void").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            if !eval_visible_cond(f.get("visible"), num_vars) {
+                continue;
+            }
+            let fid = f.get("id").and_then(Value::as_str).unwrap_or("");
+            let rgba = resolve_form_rgba(f, ctx, str_vars, fallback_rgba);
+            let Some(solid_geom) = eval_form_geom(f) else {
+                continue;
+            };
+
+            let applicable_voids: Vec<&EvalVoid> = voids
+                .iter()
+                .filter(|v| match &v.targets {
+                    Some(tlist) => !fid.is_empty() && tlist.iter().any(|t| t == fid),
+                    None => s_idx < v.form_idx,
+                })
+                .collect();
+
+            match solid_geom {
+                EvalFormGeom::Box(bx)
+                    if applicable_voids
+                        .iter()
+                        .all(|v| matches!(v.geom, EvalFormGeom::Box(_))) =>
+                {
                     let mut boxes = vec![bx];
-                    for (targets, vbox) in &voids {
-                        if targets.is_empty() || (!fid.is_empty() && targets.iter().any(|t| t == fid))
-                        {
+                    for v in applicable_voids {
+                        if let EvalFormGeom::Box(vbox) = v.geom {
                             let mut next = Vec::with_capacity(boxes.len() + 4);
                             for b in boxes {
-                                next.extend(subtract_aabb_3d(b, *vbox));
+                                next.extend(subtract_aabb_3d(b, vbox));
                             }
                             boxes = next;
                         }
@@ -1258,35 +1303,19 @@ fn build_fdef_parts_recursive(
                         let raw = axis_box([b[0], b[2], b[4]], [b[1], b[3], b[5]]);
                         out_parts.push((world_frame.transform_mesh(raw), ROLE_SOLID, rgba));
                     }
-                    continue;
                 }
-            }
-
-            if f
-                .get("kind")
-                .and_then(Value::as_str)
-                .is_some_and(|k| k.eq_ignore_ascii_case("polygon_extrusion"))
-            {
-                if let Some(raw) = build_polygon_extrusion_form_mesh(f, num_vars) {
-                    out_parts.push((world_frame.transform_mesh(raw), ROLE_SOLID, rgba));
-                    continue;
-                }
-            }
-
-            if f
-                .get("kind")
-                .and_then(Value::as_str)
-                .is_some_and(|k| k.eq_ignore_ascii_case("blend"))
-            {
-                if let Some(raw) = build_blend_form_mesh(f, num_vars) {
-                    out_parts.push((world_frame.transform_mesh(raw), ROLE_SOLID, rgba));
-                    continue;
-                }
-            }
-
-            if let Some(fm) = f.get("fallback_mesh") {
-                if let Some(raw) = parse_inline_mesh(fm, 1.0) {
-                    out_parts.push((world_frame.transform_mesh(raw), ROLE_SOLID, rgba));
+                other => {
+                    let mut cur = Some(other.to_mesh());
+                    for v in applicable_voids {
+                        let Some(solid_mesh) = cur else {
+                            break;
+                        };
+                        let void_mesh = v.geom.to_mesh();
+                        cur = crate::csg::subtract_mesh(&solid_mesh, &void_mesh);
+                    }
+                    if let Some(raw) = cur {
+                        out_parts.push((world_frame.transform_mesh(raw), ROLE_SOLID, rgba));
+                    }
                 }
             }
         }
@@ -2448,5 +2477,78 @@ mod tests {
         let max_x = yz_mesh.0.iter().map(|v| v[0]).fold(f64::NEG_INFINITY, f64::max);
         let min_x = yz_mesh.0.iter().map(|v| v[0]).fold(f64::INFINITY, f64::min);
         assert!((min_x - 0.0).abs() < 1e-3 && (max_x - 500.0).abs() < 1e-3, "YZ X bounds=[{min_x}, {max_x}]");
+    }
+
+    #[test]
+    fn arc133_polygon_extrusion_cut_by_blend_void_checks_volume_closed_and_materials() {
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "materials": [
+                { "name": "Concrete", "color_rgb": [160, 160, 165] },
+                { "name": "Copper", "color_rgb": [200, 120, 60] }
+            ],
+            "family_definitions": [{
+                "key": "f/cut_poly",
+                "name": "CutPoly",
+                "category": "OST_GenericModel",
+                "parametric": {
+                    "forms": [
+                        {
+                            "id": "poly_body",
+                            "kind": "polygon_extrusion",
+                            "plane": "xy",
+                            "material": "Concrete",
+                            "profile": [[0.0, 0.0], [1000.0, 0.0], [1000.0, 600.0], [600.0, 600.0], [600.0, 1000.0], [0.0, 1000.0]],
+                            "from": 0.0,
+                            "to": 1000.0
+                        },
+                        {
+                            "id": "uncut_cap",
+                            "kind": "box_extrusion",
+                            "material": "Copper",
+                            "x0": "200", "x1": "400", "y0": "150", "y1": "250", "z0": "400", "z1": "600"
+                        },
+                        {
+                            "id": "blend_void",
+                            "kind": "blend",
+                            "is_void": true,
+                            "cuts_form_ids": ["poly_body"],
+                            "plane": "xy",
+                            "from": 100.0,
+                            "to": 900.0,
+                            "bottom_profile": [[100.0, 100.0], [500.0, 100.0], [500.0, 300.0], [100.0, 300.0]],
+                            "top_profile": [[200.0, 150.0], [400.0, 150.0], [400.0, 250.0], [200.0, 250.0]]
+                        }
+                    ]
+                }
+            }],
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                { "sync_key": "inst/1", "kind": "family_instance", "family_ref": "f/cut_poly", "level": "Level 1", "location": [0.0, 0.0, 0.0] }
+            ]
+        });
+
+        let mut lvl_z = HashMap::new();
+        lvl_z.insert("level 1".to_string(), 0.0);
+        let ctx = IrV03Context::from_doc(&doc, 1.0, &lvl_z);
+        let parts = build_family_instance_v03_parts(&doc["elements"][1], &ctx, 1.0, 0.0, [0.5, 0.5, 0.5, 1.0]);
+        assert_eq!(parts.len(), 2, "separate bodies must stay separate with distinct materials");
+        assert_ne!(parts[0].2, parts[1].2, "Concrete and Copper colors must stay distinct");
+        assert!(crate::csg::mesh_is_closed(&parts[0].0), "cut polygon_extrusion must be closed");
+        assert!(crate::csg::mesh_is_closed(&parts[1].0), "uncut cap must be closed");
+
+        let exp_poly = 840_000_000.0 - (800.0 / 3.0) * 140_000.0;
+        let exp_cap = 200.0 * 100.0 * 200.0;
+        let v_poly = crate::csg::mesh_signed_volume(&parts[0].0);
+        let v_cap = crate::csg::mesh_signed_volume(&parts[1].0);
+        assert!(
+            (v_poly - exp_poly).abs() / exp_poly < 1e-4,
+            "v_poly={v_poly} exp={exp_poly}"
+        );
+        assert!(
+            (v_cap - exp_cap).abs() / exp_cap < 1e-4,
+            "v_cap={v_cap} exp={exp_cap} (not listed in cuts_form_ids)"
+        );
     }
 }

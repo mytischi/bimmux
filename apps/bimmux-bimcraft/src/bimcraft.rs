@@ -4862,70 +4862,146 @@ fn emit_family_definition_recursive(
                     }
                 }
             }
-            let mut evaluated_meshes: Vec<bimmux_geom::RawMesh> = Vec::new();
-            let mut resolved_baked_mat: Option<String> = None;
+            let mut baked_solids: Vec<(bimmux_geom::RawMesh, Option<String>)> = Vec::new();
+            let mut has_any_solid_form = false;
+            let mut fallback_baked_mat: Option<String> = None;
             if let Some(forms_arr) = fam_val.get("forms").and_then(Value::as_array) {
                 for form in forms_arr {
-                    if form.get("void").and_then(Value::as_bool).unwrap_or(false) {
-                        continue;
-                    }
-                    if resolved_baked_mat.is_none() {
-                        if let Some(raw_m) = form.get("material").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                            let m_name = if material_param_names.contains(raw_m) || out_vals.contains_key(raw_m) {
-                                out_vals
-                                    .get(raw_m)
-                                    .and_then(Value::as_str)
-                                    .map(|s| s.to_string())
-                                    .or_else(|| {
-                                        params_out.iter().find_map(|p| {
-                                            if p.get("name").and_then(Value::as_str) == Some(raw_m) {
-                                                p.get("default").and_then(Value::as_str).map(|s| s.to_string())
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                    })
-                            } else {
-                                Some(guid_to_name.get(raw_m).cloned().unwrap_or_else(|| raw_m.to_string()))
-                            };
-                            if let Some(mn) = m_name.filter(|s| !s.trim().is_empty()) {
-                                resolved_baked_mat = Some(mn);
-                            }
+                    if let Some(vis) = form.get("visible") {
+                        if !bimmux_geom::v03::eval_visible_cond(Some(vis), &type_vars) {
+                            continue;
                         }
                     }
-                    evaluated_meshes.extend(eval_form_meshes_for_vars(
+                    let is_void = form.get("void").and_then(Value::as_bool).unwrap_or(false);
+                    let form_mat = if !is_void {
+                        let m = form
+                            .get("material")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .and_then(|raw_m| {
+                                if material_param_names.contains(raw_m) || out_vals.contains_key(raw_m) {
+                                    out_vals
+                                        .get(raw_m)
+                                        .and_then(Value::as_str)
+                                        .map(|s| s.to_string())
+                                        .or_else(|| {
+                                            params_out.iter().find_map(|p| {
+                                                if p.get("name").and_then(Value::as_str) == Some(raw_m) {
+                                                    p.get("default").and_then(Value::as_str).map(|s| s.to_string())
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                        })
+                                } else {
+                                    Some(guid_to_name.get(raw_m).cloned().unwrap_or_else(|| raw_m.to_string()))
+                                }
+                            })
+                            .filter(|s| !s.trim().is_empty());
+                        if fallback_baked_mat.is_none() {
+                            fallback_baked_mat = m.clone();
+                        }
+                        m
+                    } else {
+                        None
+                    };
+                    let form_meshes = eval_form_meshes_for_vars(
                         form,
                         &plane_axes_for_baked,
                         &type_vars,
-                    ));
+                    );
+                    if form_meshes.is_empty() {
+                        continue;
+                    }
+                    if is_void {
+                        // In BIMCraft, a void cuts only the solids that stand before it in the form list.
+                        let mut next_solids = Vec::with_capacity(baked_solids.len());
+                        for (mut solid_mesh, mat) in baked_solids {
+                            let mut alive = true;
+                            for vm in &form_meshes {
+                                match bimmux_geom::subtract_mesh(&solid_mesh, vm) {
+                                    Some(cut) => solid_mesh = cut,
+                                    None => {
+                                        alive = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if alive {
+                                next_solids.push((solid_mesh, mat));
+                            }
+                        }
+                        baked_solids = next_solids;
+                    } else {
+                        has_any_solid_form = true;
+                        for m in form_meshes {
+                            baked_solids.push((m, form_mat.clone()));
+                        }
+                    }
                 }
             }
-            let baked_mesh = if !evaluated_meshes.is_empty() {
-                merge_raw_meshes(&evaluated_meshes)
-            } else if let Some(ref tm) = form_triangle_mesh {
-                tm.clone()
-            } else {
-                let w = type_vars
-                    .get("Width")
-                    .or_else(|| type_vars.get("Diameter"))
-                    .copied()
-                    .unwrap_or(600.0);
-                let d = type_vars
-                    .get("Depth")
-                    .or_else(|| type_vars.get("Thickness"))
-                    .or_else(|| type_vars.get("Diameter"))
-                    .copied()
-                    .unwrap_or(if bc_cat == "door" || bc_cat == "window" { 150.0 } else { 600.0 });
-                let h = type_vars.get("Height").copied().unwrap_or(900.0);
-                build_box_mesh(w, d, h)
-            };
 
-            let mut baked_entry = Map::new();
-            baked_entry.insert("mesh".to_string(), baked_mesh);
-            if let Some(bm) = resolved_baked_mat {
-                baked_entry.insert("material".to_string(), json!(bm));
+            if !baked_solids.is_empty() {
+                // Keep materials of separate bodies separate.
+                let mut mat_groups: Vec<(Option<String>, Vec<bimmux_geom::RawMesh>)> = Vec::new();
+                for (m, mat) in baked_solids {
+                    if let Some((_, list)) = mat_groups.iter_mut().find(|(gm, _)| gm == &mat) {
+                        list.push(m);
+                    } else {
+                        mat_groups.push((mat, vec![m]));
+                    }
+                }
+                if mat_groups.len() == 1 {
+                    let (mat, meshes) = mat_groups.into_iter().next().unwrap();
+                    let mut baked_entry = Map::new();
+                    baked_entry.insert("mesh".to_string(), merge_raw_meshes(&meshes));
+                    if let Some(bm) = mat {
+                        baked_entry.insert("material".to_string(), json!(bm));
+                    }
+                    baked_map.insert(t_name.clone(), Value::Object(baked_entry));
+                } else {
+                    let entries: Vec<Value> = mat_groups
+                        .into_iter()
+                        .map(|(mat, meshes)| {
+                            let mut entry = Map::new();
+                            entry.insert("mesh".to_string(), merge_raw_meshes(&meshes));
+                            if let Some(bm) = mat {
+                                entry.insert("material".to_string(), json!(bm));
+                            }
+                            Value::Object(entry)
+                        })
+                        .collect();
+                    baked_map.insert(t_name.clone(), Value::Array(entries));
+                }
+            } else if has_any_solid_form {
+                // All solid forms were completely cut away by voids -> emit empty array so no phantom box appears.
+                baked_map.insert(t_name.clone(), Value::Array(Vec::new()));
+            } else {
+                let baked_mesh = if let Some(ref tm) = form_triangle_mesh {
+                    tm.clone()
+                } else {
+                    let w = type_vars
+                        .get("Width")
+                        .or_else(|| type_vars.get("Diameter"))
+                        .copied()
+                        .unwrap_or(600.0);
+                    let d = type_vars
+                        .get("Depth")
+                        .or_else(|| type_vars.get("Thickness"))
+                        .or_else(|| type_vars.get("Diameter"))
+                        .copied()
+                        .unwrap_or(if bc_cat == "door" || bc_cat == "window" { 150.0 } else { 600.0 });
+                    let h = type_vars.get("Height").copied().unwrap_or(900.0);
+                    build_box_mesh(w, d, h)
+                };
+                let mut baked_entry = Map::new();
+                baked_entry.insert("mesh".to_string(), baked_mesh);
+                if let Some(bm) = fallback_baked_mat {
+                    baked_entry.insert("material".to_string(), json!(bm));
+                }
+                baked_map.insert(t_name.clone(), Value::Object(baked_entry));
             }
-            baked_map.insert(t_name.clone(), Value::Object(baked_entry));
             types_out.push(json!({
                 "key": t_name,
                 "name": t_name,
@@ -8099,19 +8175,21 @@ mod tests {
         let cuts = bv["cuts_form_ids"].as_array().unwrap();
         assert!(cuts.iter().any(|c| c == "form_0"), "void blend must cut form_0: {:?}", cuts);
 
-        // Total solid volume of fallback_mesh sum == baked["A"]["mesh"] volume
+        // Total net volume (solids minus void blend strictly inside form_0) == baked["A"]["mesh"] volume
         let sum_solid_vol: f64 = forms
             .iter()
             .filter(|f| f.get("is_void").and_then(Value::as_bool) != Some(true))
             .map(|f| signed_mesh_volume(&f["fallback_mesh"]))
             .sum();
+        let void_vol = signed_mesh_volume(&bv["fallback_mesh"]);
+        let expected_net_vol = sum_solid_vol - void_vol;
         let baked_vol = signed_mesh_volume(&fdef["baked"]["A"]["mesh"]);
         assert!(
-            (sum_solid_vol - baked_vol).abs() / sum_solid_vol < 1e-4,
-            "sum_solid_vol={sum_solid_vol} vs baked_vol={baked_vol}"
+            (expected_net_vol - baked_vol).abs() / expected_net_vol < 1e-4,
+            "expected_net_vol={expected_net_vol} vs baked_vol={baked_vol}"
         );
 
-        // And bimmux-geom (viewer/clash/audit) sees the exact same solid volume!
+        // And bimmux-geom (viewer/clash/audit) sees the exact same net volume (with void cut)!
         let mut lvl_z = HashMap::new();
         lvl_z.insert("level 1".to_string(), 0.0);
         let ctx = bimmux_geom::IrV03Context::from_doc(&ir, 1.0, &lvl_z);
@@ -8127,9 +8205,139 @@ mod tests {
                 .expect("bimmux-geom must compile blend family");
         let geom_vol = signed_mesh_volume(&raw_mesh_to_json(&geom_mesh));
         assert!(
-            (geom_vol - sum_solid_vol).abs() / sum_solid_vol < 1e-3,
-            "bimmux-geom vol={geom_vol} vs IR sum_solid_vol={sum_solid_vol}"
+            (geom_vol - expected_net_vol).abs() / expected_net_vol < 1e-3,
+            "bimmux-geom vol={geom_vol} vs expected_net_vol={expected_net_vol}"
         );
+        assert!(bimmux_geom::mesh_is_closed(&geom_mesh), "bimmux-geom cut mesh must be closed");
+    }
+
+    #[test]
+    fn arc133_void_cuts_only_prior_solids_preserves_materials_and_closed_baked() {
+        // form_0: L-shaped polygon_extrusion (840_000 mm^2 * 1000 mm = 840_000_000 mm^3), material Stone
+        // form_1: blend void strictly inside form_0 (vol = 37_333_333.33 mm^3)
+        // form_2: solid box overlapping form_1's space AFTER form_1 (vol = 100*100*200 = 2_000_000 mm^3), material Brass
+        //         In BIMCraft, form_1 must NOT cut form_2 because form_2 stands after form_1.
+        let project = json!({
+            "uid": 13301,
+            "library": {
+                "1": { "kind": "material", "name": "Stone", "guid": "mat-stone" },
+                "2": { "kind": "material", "name": "Brass", "guid": "mat-brass" },
+                "3": { "kind": "family", "name": "CarvedPlinth", "guid": "fam-cp" },
+                "4": { "kind": "family-type", "name": "CarvedPlinth: A", "guid": "ft-cp" }
+            },
+            "families": {
+                "CarvedPlinth": {
+                    "category": "generic",
+                    "types": { "A": {} },
+                    "forms": [
+                        {
+                            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                            "material": "mat-stone",
+                            "sketch": [
+                                { "start": [0.0, 0.0], "end": [1000.0, 0.0] },
+                                { "start": [1000.0, 0.0], "end": [1000.0, 600.0] },
+                                { "start": [1000.0, 600.0], "end": [600.0, 600.0] },
+                                { "start": [600.0, 600.0], "end": [600.0, 1000.0] },
+                                { "start": [600.0, 1000.0], "end": [0.0, 1000.0] },
+                                { "start": [0.0, 1000.0], "end": [0.0, 0.0] }
+                            ],
+                            "from": 0.0,
+                            "to": 1000.0
+                        },
+                        {
+                            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                            "void": true,
+                            "sketch": [
+                                { "start": [100.0, 100.0], "end": [500.0, 100.0] },
+                                { "start": [500.0, 100.0], "end": [500.0, 300.0] },
+                                { "start": [500.0, 300.0], "end": [100.0, 300.0] },
+                                { "start": [100.0, 300.0], "end": [100.0, 100.0] }
+                            ],
+                            "top": [
+                                { "start": [200.0, 150.0], "end": [400.0, 150.0] },
+                                { "start": [400.0, 150.0], "end": [400.0, 250.0] },
+                                { "start": [400.0, 250.0], "end": [200.0, 250.0] },
+                                { "start": [200.0, 250.0], "end": [200.0, 150.0] }
+                            ],
+                            "from": 100.0,
+                            "to": 900.0
+                        },
+                        {
+                            "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                            "material": "mat-brass",
+                            "sketch": [
+                                { "start": [250.0, 175.0], "end": [350.0, 175.0] },
+                                { "start": [350.0, 175.0], "end": [350.0, 275.0] },
+                                { "start": [350.0, 275.0], "end": [250.0, 275.0] },
+                                { "start": [250.0, 275.0], "end": [250.0, 175.0] }
+                            ],
+                            "from": 400.0,
+                            "to": 600.0
+                        }
+                    ]
+                }
+            },
+            "elements": {
+                "10": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "11": { "guid": "c-cp", "category": "component", "family": "fam-cp", "type": "ft-cp", "level": "lvl-1", "at": [0.0, 0.0] }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+
+        let fdef = ir["family_definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "CarvedPlinth")
+            .unwrap();
+
+        // Baked must keep the two materials separate
+        let baked_arr = fdef["baked"]["A"]
+            .as_array()
+            .expect("multi-material baked payload must be an array of per-material entries");
+        assert_eq!(baked_arr.len(), 2);
+        assert_eq!(baked_arr[0]["material"], "Stone");
+        assert_eq!(baked_arr[1]["material"], "Brass");
+
+        let stone_vol = signed_mesh_volume(&baked_arr[0]["mesh"]);
+        let brass_vol = signed_mesh_volume(&baked_arr[1]["mesh"]);
+        let exp_stone = 840_000_000.0 - (800.0 / 3.0) * 140_000.0;
+        let exp_brass = 100.0 * 100.0 * 200.0;
+        assert!(
+            (stone_vol - exp_stone).abs() / exp_stone < 1e-4,
+            "stone_vol={stone_vol} exp={exp_stone}"
+        );
+        assert!(
+            (brass_vol - exp_brass).abs() / exp_brass < 1e-4,
+            "brass_vol={brass_vol} exp={exp_brass} (later solid must not be cut by earlier void)"
+        );
+
+        // Both baked meshes are closed
+        let stone_raw = bimmux_geom::parse_inline_mesh(&baked_arr[0]["mesh"], 1.0).unwrap();
+        let brass_raw = bimmux_geom::parse_inline_mesh(&baked_arr[1]["mesh"], 1.0).unwrap();
+        assert!(bimmux_geom::mesh_is_closed(&stone_raw));
+        assert!(bimmux_geom::mesh_is_closed(&brass_raw));
+
+        // bimmux-geom parametric compilation produces the same two bodies with matching volumes and closed meshes
+        let mut lvl_z = HashMap::new();
+        lvl_z.insert("level 1".to_string(), 0.0);
+        let ctx = bimmux_geom::IrV03Context::from_doc(&ir, 1.0, &lvl_z);
+        let inst = ir["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "family_instance")
+            .unwrap();
+        let parts = bimmux_geom::build_family_instance_v03_parts(inst, &ctx, 1.0, 0.0, [0.7, 0.7, 0.7, 1.0]);
+        assert_eq!(parts.len(), 2);
+        assert!(bimmux_geom::mesh_is_closed(&parts[0].0));
+        assert!(bimmux_geom::mesh_is_closed(&parts[1].0));
+        let v0 = bimmux_geom::mesh_signed_volume(&parts[0].0);
+        let v1 = bimmux_geom::mesh_signed_volume(&parts[1].0);
+        assert!((v0 - exp_stone).abs() / exp_stone < 1e-4, "v0={v0} exp={exp_stone}");
+        assert!((v1 - exp_brass).abs() / exp_brass < 1e-4, "v1={v1} exp={exp_brass}");
     }
 
     #[test]
