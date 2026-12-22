@@ -999,5 +999,75 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.True(d1 > 130.0);
             Assert.True(dm > 95.0);
         }
+
+        [Fact]
+        public void Arc118_FamilyMaterialResolution_EmptyFamilyError_And_PostBuildAudit()
+        {
+            // 1. ResolveFormMaterialName resolves material_param via typeValues & paramDefs default, plus fallback_mesh.material
+            var paramDefs = new List<Dictionary<string, object>>
+            {
+                new Dictionary<string, object>(StringComparer.Ordinal) { ["name"] = "Panel Mat", ["default"] = "Oak Default" }
+            };
+            var typeVals = new Dictionary<string, object>(StringComparer.Ordinal) { ["Panel Mat"] = "Walnut Type" };
+            var formWithParam = new Dictionary<string, object>(StringComparer.Ordinal) { ["material_param"] = "Panel Mat" };
+
+            Assert.Equal("Walnut Type", BimBuilder.ResolveFormMaterialName(formWithParam, null, typeVals, paramDefs, out string mp1));
+            Assert.Equal("Panel Mat", mp1);
+
+            Assert.Equal("Oak Default", BimBuilder.ResolveFormMaterialName(formWithParam, null, null, paramDefs, out string mp2));
+            Assert.Equal("Panel Mat", mp2);
+
+            var meshWithMat = new Dictionary<string, object>(StringComparer.Ordinal) { ["material"] = "Glass Clear" };
+            Assert.Equal("Glass Clear", BimBuilder.ResolveFormMaterialName(new Dictionary<string, object>(StringComparer.Ordinal), meshWithMat, null, null, out string mp3));
+            Assert.Null(mp3);
+
+            // 2. ResolveTier3FallbackMaterialName falls back from baked geomEl -> parametric.forms material_param
+            var famDef = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["parametric"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["forms"] = new List<object> { formWithParam }
+                }
+            };
+            var bakedNoMat = new Dictionary<string, object>(StringComparer.Ordinal) { ["mesh"] = new Dictionary<string, object>(StringComparer.Ordinal) };
+            Assert.Equal("Walnut Type", BimBuilder.ResolveTier3FallbackMaterialName(famDef, bakedNoMat, typeVals, paramDefs, out string mp4));
+            Assert.Equal("Panel Mat", mp4);
+
+            // 3. ComputeMeshVolumeM3 on a 1000x1000x1000mm unit cube == 1.0 m^3
+            var unitCube = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["vertices"] = new List<object>
+                {
+                    new List<object> { 0, 0, 0 }, new List<object> { 1000, 0, 0 },
+                    new List<object> { 1000, 1000, 0 }, new List<object> { 0, 1000, 0 },
+                    new List<object> { 0, 0, 1000 }, new List<object> { 1000, 0, 1000 },
+                    new List<object> { 1000, 1000, 1000 }, new List<object> { 0, 1000, 1000 }
+                },
+                ["faces"] = new List<object>
+                {
+                    new List<object> { 0, 3, 2 }, new List<object> { 0, 2, 1 },
+                    new List<object> { 4, 5, 6 }, new List<object> { 4, 6, 7 },
+                    new List<object> { 0, 1, 5 }, new List<object> { 0, 5, 4 },
+                    new List<object> { 1, 2, 6 }, new List<object> { 1, 6, 5 },
+                    new List<object> { 2, 3, 7 }, new List<object> { 2, 7, 6 },
+                    new List<object> { 3, 0, 4 }, new List<object> { 3, 4, 7 }
+                }
+            };
+            Assert.Equal(1.0, BimBuilder.ComputeMeshVolumeM3(unitCube, 0.001), 4);
+
+            // 4. Empty family (0 solids) MUST be classified as build error (IsEmptyError == true)
+            var (emptyErr, _) = BimBuilder.EvaluateCompiledFamilyAudit("fam/empty", 2, 0, 0.5, 0.0, 2, 0, 0, 0);
+            Assert.True(emptyErr);
+
+            // 5. Partial solids / volume mismatch / missing material emit structured warnings (not empty error)
+            var (partialErr, warns) = BimBuilder.EvaluateCompiledFamilyAudit("fam/partial", 3, 2, 1.0, 0.4, 2, 1, 0, 0);
+            Assert.False(partialErr);
+            Assert.Equal(3, warns.Count);
+
+            // 6. Exact match -> no error, no warnings
+            var (cleanErr, cleanWarns) = BimBuilder.EvaluateCompiledFamilyAudit("fam/clean", 2, 2, 1.0, 1.02, 2, 2, 0, 0);
+            Assert.False(cleanErr);
+            Assert.Empty(cleanWarns);
+        }
     }
 }

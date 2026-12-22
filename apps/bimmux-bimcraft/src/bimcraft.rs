@@ -3648,10 +3648,35 @@ fn emit_family_definition_recursive(
                 }
             }
             let mut evaluated_meshes: Vec<bimmux_geom::RawMesh> = Vec::new();
+            let mut resolved_baked_mat: Option<String> = None;
             if let Some(forms_arr) = fam_val.get("forms").and_then(Value::as_array) {
                 for form in forms_arr {
                     if form.get("void").and_then(Value::as_bool).unwrap_or(false) {
                         continue;
+                    }
+                    if resolved_baked_mat.is_none() {
+                        if let Some(raw_m) = form.get("material").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                            let m_name = if material_param_names.contains(raw_m) || out_vals.contains_key(raw_m) {
+                                out_vals
+                                    .get(raw_m)
+                                    .and_then(Value::as_str)
+                                    .map(|s| s.to_string())
+                                    .or_else(|| {
+                                        params_out.iter().find_map(|p| {
+                                            if p.get("name").and_then(Value::as_str) == Some(raw_m) {
+                                                p.get("default").and_then(Value::as_str).map(|s| s.to_string())
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                    })
+                            } else {
+                                Some(guid_to_name.get(raw_m).cloned().unwrap_or_else(|| raw_m.to_string()))
+                            };
+                            if let Some(mn) = m_name.filter(|s| !s.trim().is_empty()) {
+                                resolved_baked_mat = Some(mn);
+                            }
+                        }
                     }
                     evaluated_meshes.extend(eval_form_meshes_for_vars(
                         form,
@@ -3680,7 +3705,12 @@ fn emit_family_definition_recursive(
                 build_box_mesh(w, d, h)
             };
 
-            baked_map.insert(t_name.clone(), json!({ "mesh": baked_mesh }));
+            let mut baked_entry = Map::new();
+            baked_entry.insert("mesh".to_string(), baked_mesh);
+            if let Some(bm) = resolved_baked_mat {
+                baked_entry.insert("material".to_string(), json!(bm));
+            }
+            baked_map.insert(t_name.clone(), Value::Object(baked_entry));
             types_out.push(json!({
                 "key": t_name,
                 "name": t_name,
@@ -6557,5 +6587,54 @@ mod tests {
         assert_eq!(col.get("width_mm").and_then(Value::as_f64), Some(600.0));
         assert_eq!(col.get("depth_mm").and_then(Value::as_f64), Some(300.0));
         assert_eq!(col.get("rotation_deg").and_then(Value::as_f64), Some(90.0));
+    }
+
+    #[test]
+    fn arc118_baked_family_payload_preserves_material_from_forms() {
+        let project = json!({
+            "uid": 11801,
+            "library": {
+                "1": { "kind": "material", "name": "Oak Wood", "guid": "mat-oak" },
+                "2": { "kind": "family", "name": "TriPanel", "guid": "fam-tri" }
+            },
+            "families": {
+                "TriPanel": {
+                    "category": "generic",
+                    "parameters": {
+                        "Panel Mat": { "type": "material", "default": "mat-oak" }
+                    },
+                    "types": {
+                        "A": { "Panel Mat": "mat-oak" }
+                    },
+                    "forms": [
+                        {
+                            "plane": "00000000-0000-0000-0000-0000000000a3",
+                            "from": 0.0,
+                            "to": 200.0,
+                            "material": "Panel Mat",
+                            "profile": [
+                                { "line": [[0.0, 0.0], [100.0, 0.0]] },
+                                { "line": [[100.0, 0.0], [100.0, 500.0]] },
+                                { "line": [[100.0, 500.0], [0.0, 0.0]] }
+                            ]
+                        }
+                    ]
+                }
+            },
+            "elements": {
+                "10": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "11": { "guid": "inst-1", "category": "component", "family": "TriPanel", "type": "A", "level": "lvl-1", "at": [0.0, 0.0] }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+        let fdef = ir["family_definitions"].as_array().unwrap().first().unwrap();
+        assert_eq!(
+            fdef["baked"]["A"].get("material").and_then(Value::as_str),
+            Some("Oak Wood"),
+            "baked payload must preserve resolved form material: {:?}",
+            fdef["baked"]["A"]
+        );
     }
 }

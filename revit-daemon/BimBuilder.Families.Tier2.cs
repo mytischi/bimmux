@@ -1478,6 +1478,12 @@ namespace Bimmux.RevitDaemon
                     SketchPlane yzSketchPlane = null;
                     var localCtx = b.Ctx.CreateLocalZeroOrigin();
                     var compiledFormsById = new Dictionary<string, CombinableElement>(StringComparer.OrdinalIgnoreCase);
+                    var failedForms = new List<Dictionary<string, object>>();
+                    var fallbackFreeFormIds = new HashSet<long>();
+                    int expectedSolidForms = 0;
+                    int expectedMaterializedForms = 0;
+                    double expectedFallbackVolM3 = 0.0;
+                    int expectedVolMeshCount = 0;
 
                     foreach (var fd in formDefs)
                     {
@@ -1488,6 +1494,24 @@ namespace Bimmux.RevitDaemon
                         string fixedMatName = JsonCodec.GetString(fd, "material");
                         string subcatTag = (JsonCodec.GetString(fd, "subcategory", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
                         string visExpr = JsonCodec.GetString(fd, "visible");
+
+                        if (!isVoid)
+                        {
+                            expectedSolidForms++;
+                            var fbMeshForAudit = fd.TryGetValue("fallback_mesh", out var fbmA) ? fbmA as Dictionary<string, object> : null;
+                            string resolvedMatCheck = ResolveFormMaterialName(fd, fbMeshForAudit, firstTypeVals, paramDefs, out string mpCheck);
+                            if (!string.IsNullOrWhiteSpace(resolvedMatCheck) || !string.IsNullOrWhiteSpace(mpCheck))
+                                expectedMaterializedForms++;
+                            if (fbMeshForAudit != null)
+                            {
+                                double mv = ComputeMeshVolumeM3(fbMeshForAudit, 0.001);
+                                if (mv > 1e-9)
+                                {
+                                    expectedFallbackVolM3 += mv;
+                                    expectedVolMeshCount++;
+                                }
+                            }
+                        }
 
                         bool formCompiled = false;
                         if (formKind == "box_extrusion")
@@ -1899,34 +1923,128 @@ namespace Bimmux.RevitDaemon
                         }
 
                         // Per-form fallback: emit single form as FreeFormElement solid so sibling forms stay 100% parametric!
-                        if (!formCompiled && !isVoid && fd.TryGetValue("fallback_mesh", out var fbMeshObj) && fbMeshObj is Dictionary<string, object> fbMesh)
+                        if (!formCompiled && !isVoid)
                         {
-                            try
+                            if (fd.TryGetValue("fallback_mesh", out var fbMeshObj) && fbMeshObj is Dictionary<string, object> fbMesh)
                             {
-                                double zShiftMm = 0.0;
-                                if (isWindow && pBuiltInSill != null)
-                                    zShiftMm = (famMgr.CurrentType?.AsDouble(pBuiltInSill) ?? (800.0 * Tier2MmToFt)) * Tier2FtToMm;
-
-                                var meshWrapper = new Dictionary<string, object>(StringComparer.Ordinal) { ["mesh"] = fbMesh };
-                                ElementId matId = !string.IsNullOrWhiteSpace(fixedMatName)
-                                    ? ResolveOrCreateFamilyMaterial(b, famDoc, fixedMatName, key)
-                                    : ElementId.InvalidElementId;
-                                var geomObjs = GeometryConverter.BuildDirectShapeGeometry(famDoc, meshWrapper, localCtx, b.BaseDir, b.Warnings, out _, matId);
-                                foreach (var g in geomObjs)
+                                try
                                 {
-                                    if (g is Solid solid && solid.Volume > 1e-9)
+                                    double zShiftMm = 0.0;
+                                    if (isWindow && pBuiltInSill != null)
+                                        zShiftMm = (famMgr.CurrentType?.AsDouble(pBuiltInSill) ?? (800.0 * Tier2MmToFt)) * Tier2FtToMm;
+
+                                    var meshWrapper = new Dictionary<string, object>(StringComparer.Ordinal) { ["mesh"] = fbMesh };
+                                    string resolvedMatName = ResolveFormMaterialName(fd, fbMesh, firstTypeVals, paramDefs, out string resolvedMatParam);
+                                    ElementId matId = !string.IsNullOrWhiteSpace(resolvedMatName)
+                                        ? ResolveOrCreateFamilyMaterial(b, famDoc, resolvedMatName, key)
+                                        : ElementId.InvalidElementId;
+                                    var geomObjs = GeometryConverter.BuildDirectShapeGeometry(famDoc, meshWrapper, localCtx, b.BaseDir, b.Warnings, out _, matId);
+                                    int formSolidsCreated = 0;
+                                    int nonSolidCount = 0;
+                                    foreach (var g in geomObjs)
                                     {
-                                        Solid placed = Math.Abs(zShiftMm) > 1e-3
-                                            ? SolidUtils.CreateTransformed(solid, Transform.CreateTranslation(new XYZ(0, 0, zShiftMm * Tier2MmToFt)))
-                                            : solid;
-                                        var ffe = FreeFormElement.Create(famDoc, placed);
-                                        if (ffe != null && matId != null && matId != ElementId.InvalidElementId)
-                                            ffe.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM)?.Set(matId);
+                                        if (g is Solid solid && solid.Volume > 1e-9)
+                                        {
+                                            Solid placed = Math.Abs(zShiftMm) > 1e-3
+                                                ? SolidUtils.CreateTransformed(solid, Transform.CreateTranslation(new XYZ(0, 0, zShiftMm * Tier2MmToFt)))
+                                                : solid;
+                                            var ffe = FreeFormElement.Create(famDoc, placed);
+                                            if (ffe != null)
+                                            {
+                                                fallbackFreeFormIds.Add(ffe.Id.Value);
+                                                var mp = ffe.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
+                                                if (mp != null)
+                                                {
+                                                    if (!string.IsNullOrWhiteSpace(resolvedMatParam) && paramMap.TryGetValue(resolvedMatParam, out var matFp))
+                                                    {
+                                                        try { famMgr.AssociateElementParameterToFamilyParameter(mp, matFp); }
+                                                        catch
+                                                        {
+                                                            if (!mp.IsReadOnly && matId != null && matId != ElementId.InvalidElementId)
+                                                                mp.Set(matId);
+                                                        }
+                                                    }
+                                                    else if (!mp.IsReadOnly && matId != null && matId != ElementId.InvalidElementId)
+                                                    {
+                                                        mp.Set(matId);
+                                                    }
+                                                }
+                                                formSolidsCreated++;
+                                            }
+                                        }
+                                        else
+                                        {
+                                            nonSolidCount++;
+                                        }
+                                    }
+
+                                    if (formSolidsCreated > 0)
+                                    {
                                         fallbackBakedForms++;
                                     }
+                                    else
+                                    {
+                                        string reason = nonSolidCount > 0
+                                            ? $"fallback_mesh produced {nonSolidCount} non-Solid mesh object(s) (cannot create FreeFormElement)"
+                                            : "fallback_mesh produced zero geometry objects";
+                                        failedForms.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                        {
+                                            ["form_id"] = formId,
+                                            ["kind"] = formKind,
+                                            ["family_key"] = key,
+                                            ["reason"] = reason
+                                        });
+                                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                        {
+                                            ["source"] = "tier2_form_failed",
+                                            ["severity"] = "warning",
+                                            ["code"] = "FAMILY_FORM_FAILED",
+                                            ["sync_key"] = key,
+                                            ["form_id"] = formId,
+                                            ["message"] = $"Form '{formId}' ({formKind}) in family '{famName}' ({key}) was not created: {reason}."
+                                        });
+                                    }
+                                }
+                                catch (Exception ex)
+                                {
+                                    failedForms.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                    {
+                                        ["form_id"] = formId,
+                                        ["kind"] = formKind,
+                                        ["family_key"] = key,
+                                        ["reason"] = ex.Message
+                                    });
+                                    b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                    {
+                                        ["source"] = "tier2_form_failed",
+                                        ["severity"] = "warning",
+                                        ["code"] = "FAMILY_FORM_FAILED",
+                                        ["sync_key"] = key,
+                                        ["form_id"] = formId,
+                                        ["message"] = $"Form '{formId}' ({formKind}) in family '{famName}' ({key}) failed in FreeFormElement fallback: {ex.Message}"
+                                    });
                                 }
                             }
-                            catch { }
+                            else
+                            {
+                                string reason = "native compilation skipped/failed and no fallback_mesh present in IR";
+                                failedForms.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                {
+                                    ["form_id"] = formId,
+                                    ["kind"] = formKind,
+                                    ["family_key"] = key,
+                                    ["reason"] = reason
+                                });
+                                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                {
+                                    ["source"] = "tier2_form_failed",
+                                    ["severity"] = "warning",
+                                    ["code"] = "FAMILY_FORM_FAILED",
+                                    ["sync_key"] = key,
+                                    ["form_id"] = formId,
+                                    ["message"] = $"Form '{formId}' ({formKind}) in family '{famName}' ({key}) was not created: {reason}."
+                                });
+                            }
                         }
                     }
 
@@ -2072,14 +2190,61 @@ namespace Bimmux.RevitDaemon
                     foreach (FamilyType ft in famMgr.Types)
                         if (string.Equals(ft.Name, firstTypeName, StringComparison.OrdinalIgnoreCase)) { famMgr.CurrentType = ft; break; }
 
-                    if (compiledParametricForms == 0 && compiledNested == 0 && compiledConnectors == 0)
+                    if (compiledParametricForms == 0 && fallbackBakedForms == 0 && compiledNested == 0 && compiledConnectors == 0)
                     {
                         ftx.RollBack();
-                        report["reason"] = "zero_parametric_forms_compiled";
+                        report["reason"] = "empty_family_zero_solids";
+                        if (failedForms.Count > 0)
+                            report["failed_forms"] = failedForms;
                         return null;
                     }
 
                     famDoc.Regenerate();
+
+                    // Post-build audit: verify actual solid count, volume, and materials against IR
+                    var (actSolids, actVolM3, actMatSolids) = MeasureFamilySolidsAndMaterials(famDoc, famMgr, templateExtrusionIds);
+                    double? expVolM3 = (expectedVolMeshCount > 0 && expectedVolMeshCount == expectedSolidForms)
+                        ? (double?)expectedFallbackVolM3
+                        : null;
+                    var (isEmptyErr, auditWarns) = EvaluateCompiledFamilyAudit(
+                        key,
+                        expectedSolidForms,
+                        actSolids,
+                        expVolM3,
+                        actVolM3,
+                        expectedMaterializedForms,
+                        actMatSolids,
+                        compiledNested,
+                        compiledConnectors);
+                    if (isEmptyErr)
+                    {
+                        ftx.RollBack();
+                        report["reason"] = "empty_family_zero_solids";
+                        if (failedForms.Count > 0)
+                            report["failed_forms"] = failedForms;
+                        return null;
+                    }
+                    foreach (var aw in auditWarns)
+                    {
+                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["source"] = "family_build_audit",
+                            ["severity"] = "warning",
+                            ["code"] = "FAMILY_BUILD_AUDIT_MISMATCH",
+                            ["sync_key"] = key,
+                            ["message"] = aw
+                        });
+                    }
+                    if (failedForms.Count > 0)
+                        report["failed_forms"] = failedForms;
+                    report["audit"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["expected_solids"] = expectedSolidForms,
+                        ["actual_solids"] = actSolids,
+                        ["actual_volume_m3"] = Math.Round(actVolM3, 6),
+                        ["expected_materialized"] = expectedMaterializedForms,
+                        ["actual_materialized"] = actMatSolids
+                    };
                     var buildStatus = ftx.Commit();
                     if (buildStatus != TransactionStatus.Committed || buildPrep.CapturedErrors.Count > 0)
                     {
@@ -2252,6 +2417,202 @@ namespace Bimmux.RevitDaemon
             {
                 CloseFamilyDocumentSafe(famDoc, didSaveAs, tempRftCopy);
             }
+        }
+
+        /// <summary>
+        /// Pure-managed material resolver for parametric forms and their FreeFormElement fallbacks.
+        /// Checks: (1) form.material, (2) form.material_param (resolving value from typeValues or paramDefs default),
+        /// (3) fallbackMesh.material.
+        /// </summary>
+        internal static string ResolveFormMaterialName(
+            Dictionary<string, object> formDef,
+            Dictionary<string, object> fallbackMesh,
+            Dictionary<string, object> typeValues,
+            List<Dictionary<string, object>> paramDefs,
+            out string matParamName)
+        {
+            matParamName = null;
+            if (formDef != null)
+            {
+                string fixedMat = JsonCodec.GetString(formDef, "material");
+                if (!string.IsNullOrWhiteSpace(fixedMat))
+                    return fixedMat.Trim();
+
+                string mp = JsonCodec.GetString(formDef, "material_param");
+                if (!string.IsNullOrWhiteSpace(mp))
+                {
+                    matParamName = mp.Trim();
+                    if (typeValues != null && typeValues.TryGetValue(matParamName, out var tv) && tv != null)
+                    {
+                        string s = tv is Dictionary<string, object> vd ? JsonCodec.GetString(vd, "value") : Convert.ToString(tv);
+                        if (!string.IsNullOrWhiteSpace(s))
+                            return s.Trim();
+                    }
+                    if (paramDefs != null)
+                    {
+                        foreach (var pd in paramDefs)
+                        {
+                            if (string.Equals(JsonCodec.GetString(pd, "name")?.Trim(), matParamName, StringComparison.OrdinalIgnoreCase) &&
+                                pd.TryGetValue("default", out var dv) && dv != null)
+                            {
+                                string s = dv is Dictionary<string, object> vd ? JsonCodec.GetString(vd, "value") : Convert.ToString(dv);
+                                if (!string.IsNullOrWhiteSpace(s))
+                                    return s.Trim();
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (fallbackMesh != null)
+            {
+                string meshMat = JsonCodec.GetString(fallbackMesh, "material");
+                if (!string.IsNullOrWhiteSpace(meshMat))
+                    return meshMat.Trim();
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Pure-managed signed volume calculator (in m^3) for an IR triangulated mesh (<c>{vertices, faces}</c>).
+        /// </summary>
+        internal static double ComputeMeshVolumeM3(Dictionary<string, object> meshObj, double unitToM = 0.001)
+        {
+            if (meshObj == null)
+                return 0.0;
+            if (!meshObj.TryGetValue("vertices", out var vObj) || !(vObj is IList<object> verts) || verts.Count < 4)
+                return 0.0;
+            if (!meshObj.TryGetValue("faces", out var fObj) || !(fObj is IList<object> faces) || faces.Count < 4)
+                return 0.0;
+
+            var pts = new (double X, double Y, double Z)[verts.Count];
+            for (int i = 0; i < verts.Count; i++)
+            {
+                if (!(verts[i] is IList<object> p) || p.Count < 3)
+                    return 0.0;
+                pts[i] = (
+                    Convert.ToDouble(p[0], CultureInfo.InvariantCulture) * unitToM,
+                    Convert.ToDouble(p[1], CultureInfo.InvariantCulture) * unitToM,
+                    Convert.ToDouble(p[2], CultureInfo.InvariantCulture) * unitToM);
+            }
+
+            double vol6 = 0.0;
+            foreach (var rawF in faces)
+            {
+                if (!(rawF is IList<object> f) || f.Count < 3)
+                    continue;
+                int i0 = Convert.ToInt32(f[0], CultureInfo.InvariantCulture);
+                for (int k = 1; k + 1 < f.Count; k++)
+                {
+                    int i1 = Convert.ToInt32(f[k], CultureInfo.InvariantCulture);
+                    int i2 = Convert.ToInt32(f[k + 1], CultureInfo.InvariantCulture);
+                    if (i0 < 0 || i1 < 0 || i2 < 0 || i0 >= pts.Length || i1 >= pts.Length || i2 >= pts.Length)
+                        continue;
+                    var a = pts[i0];
+                    var b = pts[i1];
+                    var c = pts[i2];
+                    vol6 += a.X * (b.Y * c.Z - b.Z * c.Y)
+                          + a.Y * (b.Z * c.X - b.X * c.Z)
+                          + a.Z * (b.X * c.Y - b.Y * c.X);
+                }
+            }
+            return Math.Abs(vol6) / 6.0;
+        }
+
+        /// <summary>
+        /// Pure-managed post-build family audit verifying solid count, volume, and materials against IR.
+        /// Empty families (0 solids when geometry was expected, with no nested families/connectors) are flagged as build errors.
+        /// </summary>
+        internal static (bool IsEmptyError, List<string> Warnings) EvaluateCompiledFamilyAudit(
+            string familyKey,
+            int expectedSolidForms,
+            int actualSolidCount,
+            double? expectedVolumeM3,
+            double actualVolumeM3,
+            int expectedMaterializedForms,
+            int actualMaterializedSolids,
+            int compiledNested,
+            int compiledConnectors)
+        {
+            var warnings = new List<string>();
+            bool isEmptyError = (expectedSolidForms > 0 && actualSolidCount == 0 && compiledNested == 0)
+                || (actualSolidCount == 0 && compiledNested == 0 && compiledConnectors == 0);
+
+            if (isEmptyError)
+                return (true, warnings);
+
+            if (expectedSolidForms > 0 && actualSolidCount < expectedSolidForms)
+            {
+                warnings.Add($"Family '{familyKey}' compiled {actualSolidCount}/{expectedSolidForms} expected solid form(s).");
+            }
+
+            if (expectedVolumeM3.HasValue && expectedVolumeM3.Value > 1e-4)
+            {
+                double diff = Math.Abs(actualVolumeM3 - expectedVolumeM3.Value);
+                double rel = diff / expectedVolumeM3.Value;
+                if (rel > 0.15 && diff > 1e-4)
+                {
+                    warnings.Add($"Family '{familyKey}' volume mismatch: actual={actualVolumeM3:F4} m3 vs expected={expectedVolumeM3.Value:F4} m3 ({rel * 100.0:F1}% diff).");
+                }
+            }
+
+            if (expectedMaterializedForms > 0 && actualMaterializedSolids < expectedMaterializedForms)
+            {
+                warnings.Add($"Family '{familyKey}' material assignment mismatch: {actualMaterializedSolids}/{expectedMaterializedForms} solid(s) have a material assigned.");
+            }
+
+            return (false, warnings);
+        }
+
+        internal static (int SolidCount, double VolumeM3, int MaterializedCount) MeasureFamilySolidsAndMaterials(
+            Document famDoc,
+            FamilyManager famMgr,
+            HashSet<long> templateExtrusionIds)
+        {
+            const double CuFtToM3 = 0.028316846592;
+            int count = 0;
+            double volFt3 = 0.0;
+            int matCount = 0;
+            var opts = new Options { ComputeReferences = false, IncludeNonVisibleObjects = false };
+
+            void InspectElement(Element e)
+            {
+                count++;
+                try
+                {
+                    var ge = e.get_Geometry(opts);
+                    if (ge != null)
+                    {
+                        foreach (GeometryObject go in ge)
+                            if (go is Solid s && s.Volume > 1e-9)
+                                volFt3 += s.Volume;
+                    }
+                }
+                catch { }
+
+                var mp = e.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
+                if (mp != null)
+                {
+                    var assoc = famMgr?.GetAssociatedFamilyParameter(mp);
+                    var mId = mp.AsElementId();
+                    if (assoc != null || (mId != null && mId != ElementId.InvalidElementId))
+                        matCount++;
+                }
+            }
+
+            foreach (Extrusion ex in new FilteredElementCollector(famDoc).OfClass(typeof(Extrusion)).Cast<Extrusion>())
+            {
+                if (!ex.IsSolid) continue;
+                if (templateExtrusionIds != null && templateExtrusionIds.Contains(ex.Id.Value)) continue;
+                InspectElement(ex);
+            }
+            foreach (FreeFormElement ffe in new FilteredElementCollector(famDoc).OfClass(typeof(FreeFormElement)).Cast<FreeFormElement>())
+            {
+                InspectElement(ffe);
+            }
+
+            return (count, volFt3 * CuFtToM3, matCount);
         }
 
         private static string ReadExprString(Dictionary<string, object> dict, string key)
