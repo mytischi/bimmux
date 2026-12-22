@@ -2,6 +2,9 @@
 
 > How to author 3D geometry in **Rhino 8/9**, **Blender**, **SketchUp**, **CadQuery / build123d**, and **Python (`bimmux_py`)** so every element transfers into native **Autodesk Revit** BIM elements via `bimmux` cleanly, idempotently, and without manual rebuilding.
 
+This file is the contract for single elements. For the whole job (sources, datum, questions to ask, checks, transfer to an
+existing Revit file) read [building-modeling-workflow.md](building-modeling-workflow.md) first.
+
 ---
 
 ## Why This Contract Exists
@@ -206,9 +209,12 @@ bimmux-inspect floor_L2.ir.json --diff floor_L2_prev.ir.json --out inspect_L2.pn
 
 # 4. Dry-run plan -> idempotent apply -> native Revit 3D verification screenshot
 bimmux --target 2024 --doc MyModel plan floor_L2.ir.json --json
-bimmux --target 2024 --doc MyModel apply floor_L2.ir.json --prune --json
+bimmux --target 2024 --doc MyModel apply floor_L2.ir.json --json
 bimmux --target 2024 --doc MyModel capture --out revit_L2.png --view iso3d
 ```
+
+Add `--prune` only when the file holds **everything** of its `source.id`. `--prune` deletes tracked elements of that source
+that are missing from the file, so one floor of a larger model would delete the other floors.
 
 For final delivery / zero-warning sign-off, tighten step 1 to `--fail-on warn`.
 

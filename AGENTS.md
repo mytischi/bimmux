@@ -21,6 +21,14 @@ If you cannot open that file, follow the short version:
 
 These rules cover the website only. The README, `docs/` and the agent skill may stay technical.
 
+## Modeling guides
+
+- `docs/building-modeling-workflow.md`: how to model a building and transfer it to Revit. Read it before such a task.
+- `docs/agent-cad-guideline.md`: the contract for single elements.
+
+Add a rule when a mistake cost real rework, and remove it when `bimmux` starts to prevent that mistake.
+This repository is public: no names of clients, projects or people in docs, examples, tests or commit messages.
+
 ## Agent skill
 
 `skill/SKILL.md` is the source for `https://archplusplus.com/bimmux/skill.md`. The site copy does not update itself.

@@ -1,0 +1,184 @@
+# Modeling a Building with an Agent: Working Rules
+
+How an agent takes a real building from source files to a native Revit model without rework.
+Read this before the first element. For the element contract (axes, levels, `sync_key`, tolerances, audit codes) see
+[agent-cad-guideline.md](agent-cad-guideline.md).
+
+The rules come from modeling a real multi-storey building: BIMCraft, then `bimmux`, then an existing Revit project.
+Most of the time was lost on three things: data lost silently between tools, checks that looked at the wrong
+representation, and assumptions that should have been one question.
+
+## The short version
+
+1. Settle sources, datum and scope **before** modeling. Ask the open questions in one message.
+2. Fix geometry in the authoring source. Never repair it by hand in Revit.
+3. After **every** conversion, compare the result with what went in. "No errors" is not proof.
+4. Check contacts and gaps, not only clashes. Look at the pictures.
+5. Transfer to a **copy** of the Revit file first, then to the working file after approval.
+6. Touch only what was approved. Prove that everything else stayed the same.
+
+---
+
+## 1. Before modeling
+
+### Sources
+
+List every source with its date and what it is trusted for (plan, heights, facade, materials).
+When two sources disagree, do not average them and do not pick silently. Write down the conflict, propose the newer source,
+and get a decision if the choice changes geometry. Keep the decisions next to the model, so the next agent does not ask again.
+
+### Datum
+
+Do this first. An error here moves everything.
+
+- Read the project base point: `bimmux pull --catalog`. Internal Z may not be zero at elevation ±0.000.
+- Write down one formula, for example `internal Z = elevation + 500`, and use elevations everywhere else in the script.
+- Check X and Y against at least two grid lines, and Z against one level and one slab top in the target model.
+- Know which `--origin` each tool uses. `bimcraft read` defaults to `internal`, `pull` defaults to `project_base`.
+
+### Questions to ask once
+
+Ask only what changes the result, in one message, with a recommended answer for each:
+
+- Which source wins where they disagree?
+- What is the scope? What must not be touched: neighbouring buildings, linked files, levels, existing views?
+- Which existing families and types must be reused?
+- For each storefront: how many doors, single or double leaf, which cell, which way they open?
+- Which classification and parameters are filled in, and which stay empty on purpose?
+- Who approves, and at which points?
+
+Decide the rest yourself and state the assumption.
+
+### Neighbours
+
+Load adjoining buildings, the parking level and stairs as read-only context from the start. Check openings above and below
+every stair and shaft before you draw the slab.
+
+---
+
+## 2. Modeling
+
+- **One source of truth.** Keep a generator script or the authoring file. A manual fix in Revit is lost, or doubled, at the next transfer.
+  If `bimmux` cannot carry something, report the defect instead of patching the target.
+- **Explicit `sync_key` for every element, levels and grids included.** In BIMCraft, set the `bimmux_sync_key` parameter.
+  Without it the key comes from an internal id, which changes when the element is recreated.
+  BIMCraft levels and grids cannot carry parameters: after `bimcraft read`, give them stable keys in the IR,
+  for example `level/L1` and `grid/A`.
+- **Bind vertical extents to levels.** Use `top_level` + `top_offset`, so that walls and columns end at the underside of the slab.
+  Do not rely on default heights.
+- **Let layers touch.** Structure, insulation, cladding, reveal and frame share faces. Every free edge of insulation needs
+  a lining or a frame.
+- **Size from the real opening,** not from the bounding box of a neighbour or from the same opening on another floor.
+- **One family per real object.** Do not merge a storefront and its door into one family.
+- **Give every solid its material** and compare it with the source by name and by picture. Similar tones are easy to mix up.
+- **Set the IFC class in `extensions.ifc.class`,** for example `"IfcCovering"`. Do not write it through a parameter name:
+  Revit parameter names depend on the interface language.
+- **Doors need a plan symbol:** leaf and 90° arc, on the side where the door opens.
+
+### Storefronts with doors
+
+- Model a curtain wall. Each door goes into its own cell and replaces the panel.
+- Every glass cell has a mullion or frame on all four sides. The only bottom mullion to remove is the one under a door.
+- A double-leaf door is **one** door element, not two elements side by side.
+- If a storefront stands in front of a backing wall, that wall needs its own plain opening.
+- Turn off room bounding on the storefront when the backing wall already bounds the room.
+
+### Working in BIMCraft
+
+- Curtain walls are placed by a face line, not by the centre. Calculate the line from the face you need.
+- Draw ordinary walls by the centre line. A wall drawn along a face reaches Revit shifted: warning `BIMCRAFT_WALL_LOCATION_LINE`.
+- Turn wall joining off when the ends are already exact.
+- In family forms on the `xz` plane, `from` and `to` run along **-Y**.
+- Curtain wall doors have no leaf and arc on the BIMCraft plan. This is a drawing limit: check the symbol in the IR or in Revit.
+- A rebuild overwrites the `.bimc` file. Tell the user before they edit it by hand.
+
+---
+
+## 3. Checking
+
+### Look at the right representation
+
+The model exists several times: authoring file, IR, viewer, Revit. Each step can lose something.
+A clean picture in the authoring tool says nothing about the IR.
+
+| Step | Compare | Typical loss |
+| --- | --- | --- |
+| Source files to authoring model | Overlay plan and section on the source | Wrong datum, outdated source |
+| Authoring model to IR | Number of elements, bounding boxes, heights, materials; read `diagnostics` | Skipped element types, profile replaced by a box, default height |
+| IR to viewer | `bimmux render` of the same IR | Openings or voids not cut |
+| IR to Revit | Bounding box, volume and material by `sync_key` | Shifted elements, empty families, merged materials |
+
+Pass criterion used in practice: position within 1 mm, volume within 0.5 %.
+
+### Clashes and gaps
+
+- `bimmux clash` finds overlaps. It does not prove that parts touch: a 150 mm hole passes with zero clashes.
+- Measure the distance from each face of a new element to its neighbours and state it in mm.
+- Cut sections through every typical node: slab edge, window head and sill, storefront, parapet, stair, junction with the neighbour.
+- Do not trust a report without testing it once: put in a known clash and a known gap and see that both are found.
+
+### Pictures
+
+- Take at least a plan and a section or 3D close-up of the changed node with its neighbours, after the **last** edit. Open every picture.
+- Hide reference drawings and imports on check views. Their lines look like defects of the model.
+- If a view looks odd, check the camera and the crop before you blame the model.
+
+### Definition of done for a floor
+
+- [ ] Every wall and column reaches the slab above.
+- [ ] Slab openings match stairs and shafts above and below.
+- [ ] No unexpected clashes. Gaps are measured or intended.
+- [ ] Ceilings follow the real wall outline, and none are placed in shafts.
+- [ ] Glass has frames on all sides. Doors open the right way, handles are on the outside.
+- [ ] Materials match the source.
+- [ ] Junctions with neighbouring buildings are checked in plan and section.
+
+---
+
+## 4. Transfer to Revit
+
+1. **Same version everywhere.** Run `bimmux --version`, `bimmux doctor` and `bimmux update --check`. An add-in update waits
+   until Revit is closed; then run `bimmux update --apply-pending`. Make sure the converter you call is the one you updated.
+2. **Copy the file** and work on the copy, outside the working folder.
+3. **Take a snapshot** of all model elements: id, type, bounding box, volume, room area, number of warnings.
+4. **Plan.** Read every `create`, `update` and `delete`. An unexpected line means stop.
+5. **Apply.** Large models go in parts. After an interruption, repeat the same command.
+6. **Plan again.** Everything must be `noop`.
+7. **Compare the snapshots.** Only the intended elements differ, and there are no new warnings.
+8. **Compare with the IR** by `sync_key`, then look at plan, section and 3D.
+9. **Show the user** and wait for approval.
+10. **Repeat on the working file** with a backup. The result must match the copy.
+
+### Transferring only a part
+
+- Put the needed elements, their host walls, types and families into a smaller IR. Keep the same `source.id` and the same keys.
+- **Never use `--prune` with a partial IR.** It deletes every tracked element of that `source.id` that is missing from the file.
+- If new elements replace old ones under other keys, delete the old ones explicitly by id. Check the family name first,
+  and stop if Revit deletes more than you listed.
+- Look for tags and dimensions on the old elements: they have to be placed again.
+
+### Existing Revit files
+
+- Copied and monitored levels belong to coordination. Do not move them; the user decides. Until then use offsets.
+- `apply` replaces the content of a family with the same name. Give your families their own prefix.
+- Load structural column families into the target file before `apply`.
+- Do not press "load" on an unsigned add-in prompt for the user. That is their decision.
+- Before closing Revit, check for unsaved changes. Close it normally, never by killing the process.
+- Remove temporary views, or roll them back after the pictures are taken.
+
+### Revit family limits
+
+- `JoinGeometry` and solid-solid cuts are not allowed in ordinary families.
+- Combined forms share one material. To keep materials apart, use separate combinations, each with its own copy of the void.
+- `NewBlend` needs the top profile drawn at the top elevation.
+
+---
+
+## 5. Reporting
+
+- Say which files changed and which did **not**. A new tool feature does not change the model until the model is rebuilt with it.
+- Separate "checked" from "assumed". State numbers, not "looks good".
+- Report problems you did not cause, for example a missing porch under a door, as a question.
+- When a tool is at fault, record version, steps, expected and actual result, and the workaround.
+  Reproduce it on the raw tool output, not on a file your own script has changed.
+- Remove a workaround once the fix is released. Test this: run the raw tool and compare it with the patched result.

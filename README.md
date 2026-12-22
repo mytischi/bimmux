@@ -68,7 +68,7 @@ bimmux/
 ├── install.ps1                     # One-line binary release installer
 ├── uninstall.ps1                   # Clean uninstaller
 ├── install-all.ps1                 # Developer source-build installer
-├── docs/                           # User handbook & CAD modeling guideline
+├── docs/                           # Building workflow for agents & CAD modeling guideline
 ├── skill/SKILL.md                  # Agent skill reference
 ├── schema/                         # Scene/BIM IR v0.1..v0.3, geometry-defaults, export-preset
 ├── Cargo.toml                      # Root Cargo workspace (single Cargo.lock)
