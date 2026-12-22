@@ -1,6 +1,7 @@
 //! Sync & query command handlers: `plan`, `apply`, `pull`, `catalog`, `capture`,
 //! `ping`, `info`, `doctor`, and out-of-band IR RPC payload preparation.
 
+use crate::apply_batches;
 use crate::cli_args::{CaptureArgs, Cli, PullArgs};
 use crate::errors::{
     CliError, EXIT_INTERNAL, EXIT_OK, EXIT_PARTIAL, EXIT_VALIDATION_OR_DIFF,
@@ -289,6 +290,22 @@ pub fn run_pull(cli: &Cli, p: &PullArgs) -> Result<u8, CliError> {
     Ok(EXIT_OK)
 }
 
+pub(crate) fn call_plan(
+    pipe_name: &str,
+    ir_doc: &Value,
+    base_params: Map<String, Value>,
+    pipe_timeout_ms: u64,
+) -> Result<Value, CliError> {
+    let (rpc_params, oob_tmp) = prepare_ir_rpc_params(ir_doc, base_params)?;
+    let pipe_res = pipe::call_pipe(pipe_name, "plan", rpc_params, pipe_timeout_ms);
+    if let Some(tmp) = oob_tmp {
+        let _ = fs::remove_file(tmp);
+    }
+    let resp = pipe_res.map_err(pipe_err)?;
+    check_rpc_ok(&resp)?;
+    Ok(resp)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_plan(
     cli: &Cli,
@@ -320,14 +337,7 @@ pub fn run_plan(
         "expected_doc".into(),
         Value::String(cli.doc.as_deref().unwrap_or("").to_string()),
     );
-    let (rpc_params, oob_tmp) = prepare_ir_rpc_params(&loaded.doc, base_params)?;
-    let pipe_res = pipe::call_pipe(&target.meta.pipe_name, "plan", rpc_params, 35000);
-    if let Some(tmp) = oob_tmp {
-        let _ = fs::remove_file(tmp);
-    }
-    let resp = pipe_res.map_err(pipe_err)?;
-
-    check_rpc_ok(&resp)?;
+    let resp = call_plan(&target.meta.pipe_name, &loaded.doc, base_params, 35000)?;
     let res = &resp["result"];
     if json_mode {
         println!("{}", serde_json::to_string(&resp).unwrap());
@@ -362,6 +372,7 @@ pub fn run_apply(
     maps: &[PathBuf],
     no_auto_map: bool,
     timeout_ms: u64,
+    batch_seconds: u64,
     json_mode: bool,
 ) -> Result<u8, CliError> {
     let effective_timeout_ms = timeout_ms.max(1000);
@@ -384,24 +395,22 @@ pub fn run_apply(
     base_params.insert("apply_annotations".into(), Value::Bool(!no_annotations));
     base_params.insert("apply_colors".into(), Value::Bool(colors));
     base_params.insert("base_dir".into(), Value::String(loaded.base_dir));
-    base_params.insert("timeout_ms".into(), json!(effective_timeout_ms));
     base_params.insert(
         "expected_doc".into(),
         Value::String(cli.doc.as_deref().unwrap_or("").to_string()),
     );
-    let (rpc_params, oob_tmp) = prepare_ir_rpc_params(&loaded.doc, base_params)?;
-    let pipe_res = pipe::call_pipe(
+    let resp = apply_batches::call_apply(
         &target.meta.pipe_name,
-        "apply",
-        rpc_params,
-        apply_pipe_timeout_ms(effective_timeout_ms),
-    );
-    if let Some(tmp) = oob_tmp {
-        let _ = fs::remove_file(tmp);
-    }
-    let resp = pipe_res.map_err(pipe_err)?;
-
-    check_rpc_ok(&resp)?;
+        &loaded.doc,
+        base_params,
+        effective_timeout_ms,
+        batch_seconds,
+        |done, total| {
+            if !json_mode {
+                eprintln!("Applied part: {}/{} elements are in the model...", done, total);
+            }
+        },
+    )?;
     let res = &resp["result"];
     if json_mode {
         println!("{}", serde_json::to_string(&resp).unwrap());
@@ -482,11 +491,12 @@ pub fn run_capture(cli: &Cli, c: &CaptureArgs, json_mode: bool) -> Result<u8, Cl
 pub(crate) fn print_plan_human(res: &Value, latency_ms: f64) {
     let s = &res["summary"];
     println!(
-        "Plan on '{}' ({:.1} ms): +{} create, ~{} update, -{} delete, ={} noop (total {})",
+        "Plan on '{}' ({:.1} ms): +{} create, ~{} update, @{} adopt, -{} delete, ={} noop (total {})",
         res["document"].as_str().unwrap_or("?"),
         latency_ms,
         s["create"].as_u64().unwrap_or(0),
         s["update"].as_u64().unwrap_or(0),
+        s["adopt"].as_u64().unwrap_or(0),
         s["delete"].as_u64().unwrap_or(0),
         s["noop"].as_u64().unwrap_or(0),
         s["total"].as_u64().unwrap_or(0),
@@ -499,16 +509,28 @@ pub(crate) fn print_plan_human(res: &Value, latency_ms: f64) {
             }
             let sym = match act {
                 "create" => "+",
-                "update" => "~",
+                "update" | "update_params" => "~",
+                "adopt" => "@",
+                "conflict" => "!",
                 "delete" => "-",
                 _ => "?",
             };
             println!(
-                "  {} {:<14} {}",
+                "  {} {:<14} {}{}",
                 sym,
                 c["kind"].as_str().unwrap_or(""),
-                c["sync_key"].as_str().unwrap_or("")
+                c["sync_key"].as_str().unwrap_or(""),
+                c["move_mm"]
+                    .as_f64()
+                    .map(|m| format!(" (existing level moves {:+.1} mm)", m))
+                    .unwrap_or_default()
             );
+        }
+    }
+    for c in res["conflicts"].as_array().into_iter().flatten() {
+        println!("  ! {}", c["message"].as_str().unwrap_or(""));
+        if let Some(hint) = c["hint"].as_str() {
+            println!("      hint: {}", hint);
         }
     }
     if let Some(ml) = res["missing_levels"].as_array() {
@@ -537,11 +559,12 @@ pub(crate) fn print_plan_human(res: &Value, latency_ms: f64) {
 pub(crate) fn print_apply_human(res: &Value, warnings: &Value, latency_ms: f64) {
     let s = &res["summary"];
     println!(
-        "Apply on '{}' ({:.1} ms): +{} created, ~{} updated, ↻{} recreated, -{} deleted, ={} skipped, !{} failed",
+        "Apply on '{}' ({:.1} ms): +{} created, ~{} updated, @{} adopted, ↻{} recreated, -{} deleted, ={} skipped, !{} failed",
         res["document"].as_str().unwrap_or("?"),
         latency_ms,
         s["created"].as_u64().unwrap_or(0),
         s["updated"].as_u64().unwrap_or(0),
+        s["adopted"].as_u64().unwrap_or(0),
         s["recreated"].as_u64().unwrap_or(0),
         s["deleted"].as_u64().unwrap_or(0),
         s["skipped"].as_u64().unwrap_or(0),

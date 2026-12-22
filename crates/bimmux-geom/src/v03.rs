@@ -122,6 +122,7 @@ pub struct IrV03Context<'a> {
     pub host_walls: HashMap<String, HostWallInfo>,
     pub wall_openings: HashMap<String, Vec<WallOpeningBox>>,
     pub level_z: HashMap<String, f64>,
+    pub curtain: crate::curtain::CurtainCatalog,
 }
 
 #[derive(Debug, Clone)]
@@ -334,6 +335,15 @@ impl<'a> IrV03Context<'a> {
             }
         }
 
+        let curtain = crate::curtain::CurtainCatalog::from_doc(doc);
+        for (name, ct) in &curtain.types {
+            let thick = ct.thickness_mm();
+            if thick > 0.0 {
+                let material = ct.panel.as_ref().and_then(|p| p.material.clone());
+                system_types.insert(("wall".to_string(), name.clone()), (thick, material));
+            }
+        }
+
         let system_types_mm: HashMap<(String, String), f64> = system_types
             .iter()
             .map(|(k, (t, _))| (k.clone(), *t))
@@ -520,6 +530,7 @@ impl<'a> IrV03Context<'a> {
             host_walls,
             wall_openings,
             level_z: level_z.clone(),
+            curtain,
         }
     }
 
@@ -1786,7 +1797,6 @@ fn compute_family_world_frame(
             .map(|v| el_level_z + v * scale - wall.p0[2])
             .unwrap_or_else(|| (loc[2] - wall.p0[2]).max(0.0));
         let origin = [loc[0], loc[1], wall.p0[2] + sill_from_base];
-        let sx = if mirrored { -1.0 } else { 1.0 };
         let (dir_xy, left_n) = if let Some(arc) = wall.arc {
             let t = arc.parameter_for_point([loc[0], loc[1]]);
             let tang = arc.tangent_at_t(t);
@@ -1794,10 +1804,20 @@ fn compute_family_world_frame(
         } else {
             (wall.dir_xy, wall.left_normal_xy)
         };
+        // `hand` and `facing` say which way the hinge side and the swing go, as Revit flips the placed door.
+        let against = |key: &str, axis: [f64; 2]| {
+            el.get(key)
+                .and_then(|v| parse_pt3(v, 1.0))
+                .map(|v| v[0] * axis[0] + v[1] * axis[1])
+                .filter(|d| d.abs() > 1e-6)
+                .map(|d| d < 0.0)
+        };
+        let sx = if against("hand", dir_xy).unwrap_or(mirrored) { -1.0 } else { 1.0 };
+        let sy = if against("facing", left_n).unwrap_or(false) { -1.0 } else { 1.0 };
         Some(InstanceFrame {
             origin,
             ax: [dir_xy[0] * sx, dir_xy[1] * sx, 0.0],
-            ay: [left_n[0], left_n[1], 0.0],
+            ay: [left_n[0] * sy, left_n[1] * sy, 0.0],
             az: [0.0, 0.0, 1.0],
         })
     } else {

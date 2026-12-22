@@ -1779,6 +1779,59 @@ def rect_loop(
     return poly_loop(pts)
 
 
+def curtain_door_family(
+    name: str,
+    width: float,
+    height: float,
+    depth: float = 60.0,
+    frame_material: str | None = None,
+    glass_material: str | None = None,
+    stile: float = 70.0,
+    glass_thickness: float = 24.0,
+) -> dict[str, Any]:
+    """Glazed door leaf (mm) for one curtain wall cell: hinges at -X, opens to +Y, with its 90 degree swing in plan."""
+    leaf = min(depth, 60.0) / 2.0
+    g = glass_thickness / 2.0
+
+    def box(form_id: str, x0: str, x1: str, z0: str, z1: str, half: float, material: str | None) -> dict[str, Any]:
+        form: dict[str, Any] = {
+            "id": form_id, "kind": "box_extrusion", "is_void": False,
+            "x0": x0, "x1": x1, "y0": f"{-half:g}", "y1": f"{half:g}", "z0": z0, "z1": z1,
+        }
+        if material:
+            form["material"] = material
+        return form
+
+    left, right = "-Width/2", "Width/2"
+    in_l, in_r = f"-Width/2 + {stile:g}", f"Width/2 - {stile:g}"
+    forms = [
+        box("stile_hinge", left, in_l, "0", "Height", leaf, frame_material),
+        box("stile_lock", in_r, right, "0", "Height", leaf, frame_material),
+        box("rail_bottom", in_l, in_r, "0", f"{stile:g}", leaf, frame_material),
+        box("rail_top", in_l, in_r, f"Height - {stile:g}", "Height", leaf, frame_material),
+        box("glass", in_l, in_r, f"{stile:g}", f"Height - {stile:g}", g, glass_material),
+    ]
+    type_name = f"{width:g}x{height:g}"
+    return {
+        "key": sanitize_sync_key(name),
+        "name": name,
+        "category": "OST_Doors",
+        "hosting": "curtain_panel",
+        "parameters": [
+            {"key": "Width", "name": "Width", "spec": "length", "scope": "type", "default": _num(width)},
+            {"key": "Height", "name": "Height", "spec": "length", "scope": "type", "default": _num(height)},
+        ],
+        "types": [{"key": type_name, "name": type_name, "values": {"Width": _num(width), "Height": _num(height)}}],
+        "parametric": {
+            "forms": forms,
+            "symbols_2d": [
+                {"type": "line", "x0": left, "y0": "0", "x1": left, "y1": "Width"},
+                {"type": "arc", "cx": left, "cy": "0", "radius": "Width", "start_deg": 0.0, "end_deg": 90.0},
+            ],
+        },
+    }
+
+
 def mep_connector(
     point: Sequence[float],
     *,
@@ -2862,6 +2915,7 @@ class Scene:
         curve: dict[str, Any] | None = None,
         curtain_u_offsets: Sequence[float] | None = None,
         curtain_v_offsets: Sequence[float] | None = None,
+        curtain: dict[str, Any] | None = None,
         **common: Any,
     ) -> Scene:
         el: dict[str, Any] = {
@@ -2884,7 +2938,116 @@ class Scene:
             el["curtain_u_offsets"] = [_num(u) for u in curtain_u_offsets]
         if curtain_v_offsets is not None:
             el["curtain_v_offsets"] = [_num(v) for v in curtain_v_offsets]
+        if curtain is not None:
+            el["curtain"] = dict(curtain)
         self._attach_common(el, **common)
+        return self
+
+    def define(self, section: str, definition: dict[str, Any]) -> Scene:
+        """Add an IR v0.3 definition ('materials', 'system_types', 'family_definitions') once."""
+        ident = ("kind", "name") if section == "system_types" else ("key",) if section == "family_definitions" else ("name",)
+        items = self._extra_top_level.setdefault(section, [])
+        for item in items:
+            if all(item.get(k) == definition.get(k) for k in ident):
+                if item != definition:
+                    raise ValueError(f"{section}: two different definitions of '{definition.get(ident[-1])}'.")
+                return self
+        items.append(definition)
+        self.schema_version = "0.3"
+        return self
+
+    def add_storefront(
+        self,
+        sync_key: str,
+        start: Sequence[float],
+        end: Sequence[float],
+        level: str,
+        columns: Sequence[float],
+        rows: Sequence[float],
+        doors: Sequence[dict[str, Any]] = (),
+        type_name: str = "Storefront",
+        profile: Sequence[float] = (50.0, 100.0),
+        glass_thickness: float = 24.0,
+        frame_material: str | None = None,
+        glass_material: str | None = None,
+        base_offset: float = 0.0,
+        **common: Any,
+    ) -> Scene:
+        """Storefront as a curtain wall with separate doors in its cells.
+
+        ``columns`` (from ``start``) and ``rows`` (from the bottom) are cell sizes measured between mullion axes and the
+        outer edges of the storefront; they must add up to its length and height.
+        Each door is ``{"column", "row", "hinge": "start"|"end", "swing": "left"|"right", "sill": bool}``:
+        ``hinge`` is the end of the storefront the leaf hangs on, ``swing`` the side it opens to when looking from
+        ``start`` to ``end``, and ``sill=True`` keeps the mullion under the door. The door family gets the clear size of its cell.
+        """
+        s, e = _pt3(start), _pt3(end)
+        length = math.hypot(e[0] - s[0], e[1] - s[1])
+        tol = 1.0 if self.units == "mm" else 0.001
+        if abs(sum(columns) - length) > tol:
+            raise ValueError(f"Storefront '{sync_key}': columns add up to {sum(columns)}, but its length is {length:.3f}.")
+        to_mm = self._scale * 1000.0
+        bar_w, bar_d = float(profile[0]), float(profile[1])
+
+        bar = f"{type_name} {bar_w:g}x{bar_d:g}"
+        glass = f"{type_name} glass {glass_thickness:g}"
+        bar_def: dict[str, Any] = {"kind": "mullion", "name": bar, "width_mm": bar_w, "depth_mm": bar_d}
+        glass_def: dict[str, Any] = {"kind": "curtain_panel", "name": glass, "thickness_mm": float(glass_thickness)}
+        if frame_material:
+            bar_def["material"] = frame_material
+        if glass_material:
+            glass_def["material"] = glass_material
+        self.define("system_types", bar_def)
+        self.define("system_types", glass_def)
+        sides = ("left", "right", "bottom", "top", "vertical", "horizontal")
+        self.define(
+            "system_types",
+            {"kind": "wall", "name": type_name, "curtain": {"mullions": {k: bar for k in sides}, "panel": glass}},
+        )
+
+        curtain: dict[str, Any] = {"columns": [_num(c) for c in columns], "rows": [_num(r) for r in rows]}
+        no_sill = [
+            {"column": int(d["column"]), "row": int(d["row"]), "side": "bottom"} for d in doors if not d.get("sill", False)
+        ]
+        if no_sill:
+            curtain["remove_mullions"] = no_sill
+        self.add_wall(
+            sync_key, s, e, level, height=sum(rows), type_name=type_name, base_offset=base_offset, curtain=curtain, **common
+        )
+
+        ux, uy = (e[0] - s[0]) / length, (e[1] - s[1]) / length
+        for d in doors:
+            col, row = int(d["column"]), int(d["row"])
+            hinge, swing = d.get("hinge", "start"), d.get("swing", "left")
+            if hinge not in ("start", "end") or swing not in ("left", "right"):
+                raise ValueError(f"Storefront '{sync_key}': hinge is 'start' or 'end', swing is 'left' or 'right'.")
+
+            def edge(idx: int, count: int) -> float:
+                return bar_w if idx in (0, count) else bar_w / 2.0
+
+            width = columns[col] * to_mm - edge(col, len(columns)) - edge(col + 1, len(columns))
+            bottom = edge(row, len(rows)) if d.get("sill", False) else 0.0
+            height = rows[row] * to_mm - bottom - edge(row + 1, len(rows))
+            family = curtain_door_family(
+                f"{type_name} door {width:g}x{height:g}", width, height, bar_d, frame_material, glass_material
+            )
+            self.define("family_definitions", family)
+            along = sum(columns[:col]) + columns[col] / 2.0
+            h, f = (1.0 if hinge == "start" else -1.0), (1.0 if swing == "left" else -1.0)
+            self._attach_common({
+                "sync_key": d.get("sync_key") or f"{sync_key}/door-{col}-{row}",
+                "kind": "family_instance",
+                "family_ref": family["key"],
+                "type_ref": family["types"][0]["key"],
+                "family_name": family["name"],
+                "type_name": family["types"][0]["name"],
+                "level": level,
+                "host_sync_key": sync_key,
+                "cell": {"column": col, "row": row},
+                "location": _pt3([s[0] + ux * along, s[1] + uy * along, s[2] + base_offset + sum(rows[:row]) + bottom / to_mm]),
+                "hand": [_num(ux * h), _num(uy * h), 0.0],
+                "facing": [_num(-uy * f), _num(ux * f), 0.0],
+            }, parameters=d.get("parameters"))
         return self
 
     def add_wall_profile(

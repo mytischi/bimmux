@@ -184,5 +184,10 @@ jobs:
               'Unix-modular zero-Python core release: unified root Cargo workspace with 8 shared pure-Rust crates (`bimmux-ir`, `bimmux-rpc`, `bimmux-workspace`, `bimmux-geom`, `bimmux-clash`, `bimmux-viewer`, `bimmux-audit`, `bimmux-import`), slim synchronous `bimmux.exe` (no `tokio`/`axum` in core CLI) with `bimmux render` (headless PNG), `bimmux cockpit` (CLI handoff into running desktop Cockpit), `bimmux pack-scene --scene-json`, native Rust `bimmux mcp` and `bimmux audit`, unified **`bimmux-cockpit`** (`--open` handoff + `--headless --lan` server + zero-CDN WebGPU/Three.js stage + native in-process IFC & multi-file federation), plus git-style external native plugins **`bimmux-bimcraft`** (`.bimc` ↔ IR v0.3) and **`bimmux-import`** (OBJ/STL/GLB/glTF + pure-Rust IFC2x3/IFC4/IFC4X3 via `ifc-lite`). Optional heavy and regional Python plugins (`struct`, `insolation`, `report`, `inspect`, `agr`) live opt-in under `extras/`.'
             )
             $notesText = $notesLines -join "`n"
+            # What changed in this version, when docs/release-notes/<tag>.md exists.
+            $whatsNew = "docs/release-notes/$tag.md"
+            if (Test-Path $whatsNew) {
+              $notesText = (Get-Content $whatsNew -Raw -Encoding utf8).Trim() + "`n`n" + $notesText
+            }
             gh release create $tag @assets --title "bimmux $tag" --notes $notesText --generate-notes
           }

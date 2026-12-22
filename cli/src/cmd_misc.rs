@@ -1,8 +1,9 @@
 //! Miscellaneous command handlers: `targets`, `up`, `guard`, `doc`, `export`, `watch`, `logs`, `update`.
 
+use crate::apply_batches;
 use crate::cli_args::{Cli, DocAction, ExportArgs, GuardAction};
 use crate::cmd_sync::{
-    check_rpc_ok, output_rpc, pipe_err, prepare_ir_rpc_params, print_apply_human, print_plan_human,
+    call_plan, check_rpc_ok, output_rpc, pipe_err, print_apply_human, print_plan_human,
 };
 use crate::errors::{CliError, EXIT_INTERNAL, EXIT_OK};
 use crate::{export, family_map, ir, launch, logs, paths, pipe, plugin, update};
@@ -452,7 +453,6 @@ pub fn run_watch(
             match ir_res {
                 Ok(loaded) => match pipe::resolve_target(cli.target.as_deref()) {
                     Ok(target) => {
-                        let method = if apply { "apply" } else { "plan" };
                         let mut base_params = Map::new();
                         base_params.insert("prune".into(), Value::Bool(prune));
                         base_params.insert("fallback_types".into(), Value::Bool(fallback_types));
@@ -461,50 +461,32 @@ pub fn run_watch(
                             "expected_doc".into(),
                             Value::String(cli.doc.as_deref().unwrap_or("").to_string()),
                         );
-                        match prepare_ir_rpc_params(&loaded.doc, base_params) {
-                            Ok((params, oob_tmp)) => {
-                                let pipe_res =
-                                    pipe::call_pipe(&target.meta.pipe_name, method, params, 125000);
-                                if let Some(tmp) = oob_tmp {
-                                    let _ = fs::remove_file(tmp);
-                                }
-                                match pipe_res {
-                                    Ok(resp) if resp["ok"].as_bool() == Some(true) => {
-                                        if apply {
-                                            print_apply_human(
-                                                &resp["result"],
-                                                &resp["warnings"],
-                                                resp["latency_ms"].as_f64().unwrap_or(0.0),
-                                            );
-                                        } else {
-                                            print_plan_human(
-                                                &resp["result"],
-                                                resp["latency_ms"].as_f64().unwrap_or(0.0),
-                                            );
-                                        }
-                                    }
-                                    Ok(resp) => {
-                                        let err = CliError::from_rpc(&resp);
-                                        eprintln!(
-                                            "[watch] Revit RPC error [{}]: {}",
-                                            err.code, err.message
-                                        );
-                                        if let Some(h) = &err.hint {
-                                            eprintln!("  hint: {}", h);
-                                        }
-                                        once_err = Some(err);
-                                    }
-                                    Err(e) => {
-                                        eprintln!("[watch] Pipe error: {}", e);
-                                        once_err = Some(pipe_err(e));
-                                    }
+                        let sync_res = if apply {
+                            apply_batches::call_apply(
+                                &target.meta.pipe_name,
+                                &loaded.doc,
+                                base_params,
+                                120_000,
+                                apply_batches::DEFAULT_BATCH_SECONDS,
+                                |done, total| eprintln!("[watch] Applied part: {}/{} elements", done, total),
+                            )
+                        } else {
+                            call_plan(&target.meta.pipe_name, &loaded.doc, base_params, 125_000)
+                        };
+                        match sync_res {
+                            Ok(resp) => {
+                                let latency_ms = resp["latency_ms"].as_f64().unwrap_or(0.0);
+                                if apply {
+                                    print_apply_human(&resp["result"], &resp["warnings"], latency_ms);
+                                } else {
+                                    print_plan_human(&resp["result"], latency_ms);
                                 }
                             }
                             Err(e) => {
-                                eprintln!(
-                                    "[watch] IR transport error [{}]: {}",
-                                    e.code, e.message
-                                );
+                                eprintln!("[watch] Sync error [{}]: {}", e.code, e.message);
+                                if let Some(h) = &e.hint {
+                                    eprintln!("  hint: {}", h);
+                                }
                                 once_err = Some(e);
                             }
                         }

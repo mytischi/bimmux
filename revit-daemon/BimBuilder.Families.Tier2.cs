@@ -1560,19 +1560,23 @@ namespace Bimmux.RevitDaemon
             }
 
             string key = JsonCodec.GetString(def, "key", famName) ?? famName;
-            bool isWallOpening =
+            // A curtain wall door/window fills a grid cell: no host wall, no opening, and the cell gives its size.
+            bool isCurtainPanel = hosting.Equals("curtain_panel", StringComparison.OrdinalIgnoreCase);
+            bool isWallOpening = !isCurtainPanel && (
                 hosting.Equals("wall_opening", StringComparison.OrdinalIgnoreCase) ||
                 category.Equals("OST_Doors", StringComparison.OrdinalIgnoreCase) ||
-                category.Equals("OST_Windows", StringComparison.OrdinalIgnoreCase);
+                category.Equals("OST_Windows", StringComparison.OrdinalIgnoreCase));
             bool isFaceHosted =
                 hosting.Equals("face", StringComparison.OrdinalIgnoreCase) ||
                 hosting.Equals("face_based", StringComparison.OrdinalIgnoreCase);
-            bool isWindow = category.Equals("OST_Windows", StringComparison.OrdinalIgnoreCase);
+            // A window's Z counts from its sill, except in a curtain wall cell, where the cell starts at the bottom edge.
+            bool isCurtainWindow = isCurtainPanel && category.Equals("OST_Windows", StringComparison.OrdinalIgnoreCase);
+            bool isWindow = !isCurtainWindow && category.Equals("OST_Windows", StringComparison.OrdinalIgnoreCase);
             bool isDoor = category.Equals("OST_Doors", StringComparison.OrdinalIgnoreCase);
 
             // Doors/Windows & Face-Based families require dedicated .rft templates;
             // level/work-plane categories use clean Generic Model.rft + OwnerFamily.FamilyCategory.
-            string rftPath = (isWallOpening || isFaceHosted)
+            string rftPath = (isWallOpening || isFaceHosted || isCurtainPanel)
                 ? ResolveFamilyTemplatePathForDef(b, def, category, hosting)
                 : ResolveFamilyTemplatePath(JsonCodec.GetString(def, "template_path", string.Empty), b.Doc);
             if (string.IsNullOrEmpty(rftPath) || !File.Exists(rftPath))
@@ -1648,8 +1652,9 @@ namespace Bimmux.RevitDaemon
 
                 var rpCenterLR = FindTemplatePlane(rp => Math.Abs(rp.GetPlane().Normal.X) > 0.99 && Math.Abs(rp.GetPlane().Origin.X) < 1e-4);
                 var rpCenterFB = FindTemplatePlane(rp => Math.Abs(rp.GetPlane().Normal.Y) > 0.99 && Math.Abs(rp.GetPlane().Origin.Y) < 1e-4);
-                var rpLeft     = FindTemplatePlane(rp => Math.Abs(rp.GetPlane().Normal.X) > 0.99 && rp.GetPlane().Origin.X < -0.1);
-                var rpRight    = FindTemplatePlane(rp => Math.Abs(rp.GetPlane().Normal.X) > 0.99 && rp.GetPlane().Origin.X > 0.1);
+                // Left/right planes of the curtain templates are driven by the cell, not by a family parameter.
+                var rpLeft     = isCurtainPanel ? null : FindTemplatePlane(rp => Math.Abs(rp.GetPlane().Normal.X) > 0.99 && rp.GetPlane().Origin.X < -0.1);
+                var rpRight    = isCurtainPanel ? null : FindTemplatePlane(rp => Math.Abs(rp.GetPlane().Normal.X) > 0.99 && rp.GetPlane().Origin.X > 0.1);
                 var rpExtWall  = dummyWall != null
                     ? FindTemplatePlane(rp => Math.Abs(rp.GetPlane().Normal.Y) > 0.99 && Math.Abs(rp.GetPlane().Origin.Y - halfWallFt) < 5.0 * Tier2MmToFt)
                     : null;
@@ -1773,7 +1778,7 @@ namespace Bimmux.RevitDaemon
 
                 // Resolve subcategories for Doors / Windows
                 Category subFrame = null, subPanel = null, subGlass = null, subPlanSwing = null;
-                if (isDoor || isWindow)
+                if (isDoor || isWindow || isCurtainWindow)
                 {
                     var catObj = famDoc.Settings.Categories.get_Item(isDoor ? BuiltInCategory.OST_Doors : BuiltInCategory.OST_Windows);
                     if (catObj != null)
@@ -2176,8 +2181,11 @@ namespace Bimmux.RevitDaemon
                     double expectedFallbackVolM3 = 0.0;
                     int expectedVolMeshCount = 0;
 
-                    foreach (var fd in formDefs)
+                    // A void whose targets have different materials is queued again once per extra material (see SplitVoidForRemainingMaterials).
+                    var formQueue = new List<Dictionary<string, object>>(formDefs);
+                    for (int formIdx = 0; formIdx < formQueue.Count; formIdx++)
                     {
+                        var fd = formQueue[formIdx];
                         string formId = JsonCodec.GetString(fd, "id", "form");
                         string formKind = (JsonCodec.GetString(fd, "kind", "box_extrusion") ?? "box_extrusion").Trim().ToLowerInvariant();
                         bool isVoid = JsonCodec.GetBool(fd, "is_void", false);
@@ -2312,76 +2320,22 @@ namespace Bimmux.RevitDaemon
                                     // Lock all 4 vertical planar side faces of the Extrusion to the lowered ReferencePlanes
                                     AlignExtrusionSideFaces(famDoc, planView, ext, rpX0, rpX1, rpY0, rpY1, x0Ft, x1Ft, y0Ft, y1Ft, formId);
 
-                                    // In Revit Family API, NewExtrusion(isSolid: false) creates an uncut Void until
-                                    // explicitly combined with its target solid(s) via Document.CombineElements.
-                                    GeomCombination voidCutResult = null;
-                                    var cutTargetKeys = new List<string>();
-                                    if (isVoid)
-                                    {
-                                        var targetElems = new List<CombinableElement>();
-                                        var seenTargetIds = new HashSet<long>();
-                                        if (fd.TryGetValue("cuts_form_ids", out var cutsObj) && cutsObj is IList<object> cutsList && cutsList.Count > 0)
-                                        {
-                                            foreach (var cidObj in cutsList)
-                                            {
-                                                string cid = Convert.ToString(cidObj)?.Trim();
-                                                if (!string.IsNullOrEmpty(cid) &&
-                                                    compiledFormsById.TryGetValue(cid, out var targetCe) &&
-                                                    targetCe != null && targetCe.IsValidObject &&
-                                                    seenTargetIds.Add(targetCe.Id.Value))
-                                                {
-                                                    targetElems.Add(targetCe);
-                                                    cutTargetKeys.Add(cid);
-                                                }
-                                            }
-                                        }
-                                        else
-                                        {
-                                            // Fallback when cuts_form_ids is omitted: combine with any prior solid whose bbox overlaps this void
-                                            var vBb = ext.get_BoundingBox(null);
-                                            if (vBb != null)
-                                            {
-                                                foreach (var kv in compiledFormsById)
-                                                {
-                                                    var ce = kv.Value;
-                                                    if (ce == null || !ce.IsValidObject || !seenTargetIds.Add(ce.Id.Value))
-                                                        continue;
-                                                    var sBb = ce.get_BoundingBox(null);
-                                                    if (sBb != null &&
-                                                        sBb.Min.X < vBb.Max.X && sBb.Max.X > vBb.Min.X &&
-                                                        sBb.Min.Y < vBb.Max.Y && sBb.Max.Y > vBb.Min.Y &&
-                                                        sBb.Min.Z < vBb.Max.Z && sBb.Max.Z > vBb.Min.Z)
-                                                    {
-                                                        targetElems.Add(ce);
-                                                        cutTargetKeys.Add(kv.Key);
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        if (targetElems.Count > 0)
-                                        {
-                                            var ca = new CombinableElementArray();
-                                            foreach (var te in targetElems)
-                                                ca.Append(te);
-                                            ca.Append(ext);
-                                            voidCutResult = famDoc.CombineElements(ca);
-                                            famDoc.Regenerate();
-                                        }
-                                    }
+                                    // NewExtrusion/NewBlend(isSolid: false) creates an uncut void until it is combined with its targets.
+                                    var voidCut = isVoid ? CombineVoidWithTargets(famDoc, fd, ext, compiledFormsById, compiledFormMaterialKey) : null;
 
                                     stx.Commit();
                                     if (!isVoid)
                                     {
                                         compiledFormsById[formId] = ext;
-                                        compiledFormMaterialKey[formId] = !string.IsNullOrWhiteSpace(matParamName) ? ("param:" + matParamName) : (fixedMatName ?? string.Empty);
+                                        compiledFormMaterialKey[formId] = FormMaterialKey(matParamName, fixedMatName);
                                     }
-                                    else if (voidCutResult != null && voidCutResult.IsValidObject)
+                                    else
                                     {
-                                        foreach (var tk in cutTargetKeys)
-                                            compiledFormsById[tk] = voidCutResult;
+                                        voidCut.RegisterResult(compiledFormsById);
+                                        formQueue.InsertRange(formIdx + 1, SplitVoidForRemainingMaterials(fd, voidCut.RemainingGroups));
                                     }
-                                    compiledParametricForms++;
+                                    if (!fd.ContainsKey(VoidMaterialCopyKey))
+                                        compiledParametricForms++;
                                     formCompiled = true;
                                 }
                                 catch (Exception ex)
@@ -2531,73 +2485,22 @@ namespace Bimmux.RevitDaemon
 
                                     famDoc.Regenerate();
 
-                                    GeomCombination voidCutResult = null;
-                                    var cutTargetKeys = new List<string>();
-                                    if (isVoid)
-                                    {
-                                        var targetElems = new List<CombinableElement>();
-                                        var seenTargetIds = new HashSet<long>();
-                                        if (fd.TryGetValue("cuts_form_ids", out var cutsObj) && cutsObj is IList<object> cutsList && cutsList.Count > 0)
-                                        {
-                                            foreach (var cidObj in cutsList)
-                                            {
-                                                string cid = Convert.ToString(cidObj)?.Trim();
-                                                if (!string.IsNullOrEmpty(cid) &&
-                                                    compiledFormsById.TryGetValue(cid, out var targetCe) &&
-                                                    targetCe != null && targetCe.IsValidObject &&
-                                                    seenTargetIds.Add(targetCe.Id.Value))
-                                                {
-                                                    targetElems.Add(targetCe);
-                                                    cutTargetKeys.Add(cid);
-                                                }
-                                            }
-                                        }
-                                        else
-                                        {
-                                            var vBb = ext.get_BoundingBox(null);
-                                            if (vBb != null)
-                                            {
-                                                foreach (var kv in compiledFormsById)
-                                                {
-                                                    var ce = kv.Value;
-                                                    if (ce == null || !ce.IsValidObject || !seenTargetIds.Add(ce.Id.Value))
-                                                        continue;
-                                                    var sBb = ce.get_BoundingBox(null);
-                                                    if (sBb != null &&
-                                                        sBb.Min.X < vBb.Max.X && sBb.Max.X > vBb.Min.X &&
-                                                        sBb.Min.Y < vBb.Max.Y && sBb.Max.Y > vBb.Min.Y &&
-                                                        sBb.Min.Z < vBb.Max.Z && sBb.Max.Z > vBb.Min.Z)
-                                                    {
-                                                        targetElems.Add(ce);
-                                                        cutTargetKeys.Add(kv.Key);
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        if (targetElems.Count > 0)
-                                        {
-                                            var ca = new CombinableElementArray();
-                                            foreach (var te in targetElems)
-                                                ca.Append(te);
-                                            ca.Append(ext);
-                                            voidCutResult = famDoc.CombineElements(ca);
-                                            famDoc.Regenerate();
-                                        }
-                                    }
+                                    // NewExtrusion/NewBlend(isSolid: false) creates an uncut void until it is combined with its targets.
+                                    var voidCut = isVoid ? CombineVoidWithTargets(famDoc, fd, ext, compiledFormsById, compiledFormMaterialKey) : null;
 
                                     stx.Commit();
                                     if (!isVoid)
                                     {
                                         compiledFormsById[formId] = ext;
-                                        compiledFormMaterialKey[formId] = !string.IsNullOrWhiteSpace(matParamName) ? ("param:" + matParamName) : (fixedMatName ?? string.Empty);
+                                        compiledFormMaterialKey[formId] = FormMaterialKey(matParamName, fixedMatName);
                                     }
-                                    else if (voidCutResult != null && voidCutResult.IsValidObject)
+                                    else
                                     {
-                                        foreach (var tk in cutTargetKeys)
-                                            compiledFormsById[tk] = voidCutResult;
+                                        voidCut.RegisterResult(compiledFormsById);
+                                        formQueue.InsertRange(formIdx + 1, SplitVoidForRemainingMaterials(fd, voidCut.RemainingGroups));
                                     }
-                                    compiledParametricForms++;
+                                    if (!fd.ContainsKey(VoidMaterialCopyKey))
+                                        compiledParametricForms++;
                                     formCompiled = true;
                                 }
                                 catch (Exception ex)
@@ -2705,99 +2608,22 @@ namespace Bimmux.RevitDaemon
 
                                         famDoc.Regenerate();
 
-                                        GeomCombination voidCutResult = null;
-                                        var cutTargetKeys = new List<string>();
-                                        if (isVoid)
-                                        {
-                                            var targetElems = new List<CombinableElement>();
-                                            var seenTargetIds = new HashSet<long>();
-                                            if (fd.TryGetValue("cuts_form_ids", out var cutsObj) && cutsObj is IList<object> cutsList && cutsList.Count > 0)
-                                            {
-                                                foreach (var cidObj in cutsList)
-                                                {
-                                                    string cid = Convert.ToString(cidObj)?.Trim();
-                                                    if (!string.IsNullOrEmpty(cid) &&
-                                                        compiledFormsById.TryGetValue(cid, out var targetCe) &&
-                                                        targetCe != null && targetCe.IsValidObject &&
-                                                        seenTargetIds.Add(targetCe.Id.Value))
-                                                    {
-                                                        targetElems.Add(targetCe);
-                                                        cutTargetKeys.Add(cid);
-                                                    }
-                                                }
-                                            }
-                                            else
-                                            {
-                                                var vBb = blend.get_BoundingBox(null);
-                                                if (vBb != null)
-                                                {
-                                                    foreach (var kv in compiledFormsById)
-                                                    {
-                                                        var ce = kv.Value;
-                                                        if (ce == null || !ce.IsValidObject || !seenTargetIds.Add(ce.Id.Value))
-                                                            continue;
-                                                        var sBb = ce.get_BoundingBox(null);
-                                                        if (sBb != null &&
-                                                            sBb.Min.X < vBb.Max.X && sBb.Max.X > vBb.Min.X &&
-                                                            sBb.Min.Y < vBb.Max.Y && sBb.Max.Y > vBb.Min.Y &&
-                                                            sBb.Min.Z < vBb.Max.Z && sBb.Max.Z > vBb.Min.Z)
-                                                        {
-                                                            targetElems.Add(ce);
-                                                            cutTargetKeys.Add(kv.Key);
-                                                        }
-                                                    }
-                                                }
-                                            }
-
-                                            if (targetElems.Count > 0)
-                                            {
-                                                // Avoid merging solids of different materials in one CombineElements call (ARC-123).
-                                                var distinctMats = new HashSet<string>(
-                                                    cutTargetKeys.Select(k => compiledFormMaterialKey.TryGetValue(k, out var mk) ? mk : string.Empty),
-                                                    StringComparer.OrdinalIgnoreCase);
-                                                bool cutViaSolidSolid = false;
-                                                if (distinctMats.Count > 1)
-                                                {
-                                                    int cutOk = 0;
-                                                    foreach (var te in targetElems)
-                                                    {
-                                                        try
-                                                        {
-                                                            SolidSolidCutUtils.AddCutBetweenSolids(famDoc, te, blend);
-                                                            cutOk++;
-                                                        }
-                                                        catch { }
-                                                    }
-                                                    if (cutOk > 0)
-                                                    {
-                                                        cutViaSolidSolid = true;
-                                                        famDoc.Regenerate();
-                                                    }
-                                                }
-                                                if (!cutViaSolidSolid)
-                                                {
-                                                    var ca = new CombinableElementArray();
-                                                    foreach (var te in targetElems)
-                                                        ca.Append(te);
-                                                    ca.Append(blend);
-                                                    voidCutResult = famDoc.CombineElements(ca);
-                                                    famDoc.Regenerate();
-                                                }
-                                            }
-                                        }
+                                        // NewExtrusion/NewBlend(isSolid: false) creates an uncut void until it is combined with its targets.
+                                        var voidCut = isVoid ? CombineVoidWithTargets(famDoc, fd, blend, compiledFormsById, compiledFormMaterialKey) : null;
 
                                         stx.Commit();
                                         if (!isVoid)
                                         {
                                             compiledFormsById[formId] = blend;
-                                            compiledFormMaterialKey[formId] = !string.IsNullOrWhiteSpace(matParamName) ? ("param:" + matParamName) : (fixedMatName ?? string.Empty);
+                                            compiledFormMaterialKey[formId] = FormMaterialKey(matParamName, fixedMatName);
                                         }
-                                        else if (voidCutResult != null && voidCutResult.IsValidObject)
+                                        else
                                         {
-                                            foreach (var tk in cutTargetKeys)
-                                                compiledFormsById[tk] = voidCutResult;
+                                            voidCut.RegisterResult(compiledFormsById);
+                                            formQueue.InsertRange(formIdx + 1, SplitVoidForRemainingMaterials(fd, voidCut.RemainingGroups));
                                         }
-                                        compiledParametricForms++;
+                                        if (!fd.ContainsKey(VoidMaterialCopyKey))
+                                            compiledParametricForms++;
                                         formCompiled = true;
                                     }
                                     catch (Exception ex)
@@ -3100,6 +2926,9 @@ namespace Bimmux.RevitDaemon
                         }
                     }
 
+                    if (isCurtainPanel)
+                        AddFlipControls(famDoc, planView, buildVarsMm);
+
                     // 1g-bis. Compile nested & shared child family instances with formula-driven helper parameters & <Family Type...> selectors
                     compiledNested = CompileNestedInstancesInFamily(
                         b, famDoc, famMgr, def, key, famName, compiledRfaPathsByKey,
@@ -3143,7 +2972,12 @@ namespace Bimmux.RevitDaemon
 
                     // Post-build audit: verify actual solid count, volume, and materials against IR
                     var (actSolids, actVolM3, actMatSolids) = MeasureFamilySolidsAndMaterials(famDoc, famMgr, templateExtrusionIds);
-                    double? expVolM3 = (expectedVolMeshCount > 0 && expectedVolMeshCount == expectedSolidForms)
+                    // The meshes hold the parameter defaults, so the volume compares only when the first type has those sizes too.
+                    bool firstTypeIsDefault = firstTypeVals == null || firstTypeVals.All(kv =>
+                        !TryExtractNumericMm(kv.Value, out double typeMm)
+                        || !defaultVarsMm.TryGetValue(kv.Key, out double defaultMm)
+                        || Math.Abs(typeMm - defaultMm) < 0.5);
+                    double? expVolM3 = (firstTypeIsDefault && expectedVolMeshCount > 0 && expectedVolMeshCount == expectedSolidForms)
                         ? (double?)expectedFallbackVolM3
                         : null;
                     var (isEmptyErr, auditWarns) = EvaluateCompiledFamilyAudit(

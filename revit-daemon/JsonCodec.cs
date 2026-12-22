@@ -164,5 +164,11 @@ namespace Bimmux.RevitDaemon
                 return sub;
             return new Dictionary<string, object>(StringComparer.Ordinal);
         }
+
+        /// <summary>The object under <paramref name="key"/>, or null when it is absent: <see cref="GetObject"/> gives an empty one.</summary>
+        public static Dictionary<string, object> FindObject(Dictionary<string, object> dict, string key)
+        {
+            return dict != null && dict.TryGetValue(key, out var val) ? val as Dictionary<string, object> : null;
+        }
     }
 }

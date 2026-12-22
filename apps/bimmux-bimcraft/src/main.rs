@@ -4,6 +4,7 @@
 //! git-style plugin dispatch as `bimmux bimcraft read|write|init-map ...`.
 
 mod bimcraft;
+mod curtain;
 
 use bimmux_ir::errors;
 use clap::{Args, Parser, Subcommand};

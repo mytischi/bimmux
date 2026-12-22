@@ -355,12 +355,14 @@ namespace Bimmux.RevitDaemon
                 foreach (Document d in app.Documents)
                 {
                     if (d == null) continue;
-                    docNames.Add(d.Title ?? string.Empty);
+                    if (!d.IsLinked)
+                        docNames.Add(d.Title ?? string.Empty);
                     docs.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                     {
                         ["title"] = d.Title ?? string.Empty,
                         ["path"] = d.PathName ?? string.Empty,
                         ["is_family"] = d.IsFamilyDocument,
+                        ["is_linked"] = d.IsLinked,
                         ["is_workshared"] = d.IsWorkshared,
                         ["is_modified"] = d.IsModified,
                         ["is_active"] = activeDoc != null && d.Equals(activeDoc)
@@ -865,7 +867,7 @@ namespace Bimmux.RevitDaemon
                         throw new InvalidOperationException("No active Revit document is open.");
                     GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
                     GuardPolicy.AssertWritable(doc, Process.GetCurrentProcess().Id, uiapp.Application.VersionNumber);
-                    return SyncEngine.Apply(doc, ir, prune, fallbackTypes, applyAnnotations, applyColors, baseDir, warnings, progress);
+                    return SyncEngine.Apply(doc, ir, prune, fallbackTypes, applyAnnotations, applyColors, baseDir, warnings, progress, ApplyBatch.FromParams(paramObj));
                 }, timeoutMs: clampedTimeoutMs, suppressDialogs: true, progress: progress).ConfigureAwait(false);
 
                 return outcome.Ok

@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-BIMMUX_EXE = REPO_ROOT / "cli" / "target" / "release" / "bimmux.exe"
+BIMMUX_EXE = REPO_ROOT / "target" / "release" / "bimmux.exe"
 SIMPLE_BOX = REPO_ROOT / "schema" / "examples" / "simple-box.ir.json"
 DEFAULT_TEMPLATE = Path(r"C:\ProgramData\Autodesk\RVT 2024\Templates\Default_M_ENU.rte")
 

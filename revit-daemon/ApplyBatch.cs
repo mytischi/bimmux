@@ -1,0 +1,76 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+
+namespace Bimmux.RevitDaemon
+{
+    /// <summary>
+    /// Time budget and resume point of one <c>apply</c> call. A large model is applied in several calls: every call
+    /// commits what it finished within the budget and returns a resume token that the client sends back (ARC-119).
+    /// Without a budget the whole model is applied in one transaction group, as before.
+    /// </summary>
+    internal sealed class ApplyBatch
+    {
+        private readonly Stopwatch _elapsed = Stopwatch.StartNew();
+        private readonly int _budgetMs;
+
+        public int NextIndex { get; private set; }
+        public bool MepMutated { get; set; }
+        public HashSet<string> FailedFamilies { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>Part of the work this call stopped at: "families", "definitions", "elements" or null when finished.</summary>
+        public string StoppedAt { get; private set; }
+
+        public bool Enabled => _budgetMs > 0;
+        public bool Complete => StoppedAt == null;
+
+        public ApplyBatch(int budgetMs, Dictionary<string, object> resume)
+        {
+            _budgetMs = Math.Max(0, budgetMs);
+            NextIndex = Math.Max(0, JsonCodec.GetInt(resume, "next_index", 0));
+            MepMutated = JsonCodec.GetBool(resume, "mep_mutated", false);
+            if (resume != null && resume.TryGetValue("failed_families", out var ffObj) && ffObj is IList<object> ff)
+            {
+                foreach (var k in ff.Select(Convert.ToString).Where(k => !string.IsNullOrEmpty(k)))
+                    FailedFamilies.Add(k);
+            }
+        }
+
+        public static ApplyBatch FromParams(Dictionary<string, object> paramObj) =>
+            new ApplyBatch(JsonCodec.GetInt(paramObj, "batch_budget_ms", 0), JsonCodec.GetObject(paramObj, "resume"));
+
+        /// <summary>
+        /// True when the budget is used up. At least one unit of work must be done first, so every call moves forward.
+        /// </summary>
+        public bool ShouldStop(int unitsDone) => IsBudgetSpent(_budgetMs, _elapsed.ElapsedMilliseconds, unitsDone);
+
+        internal static bool IsBudgetSpent(int budgetMs, long elapsedMs, int unitsDone) =>
+            budgetMs > 0 && unitsDone > 0 && elapsedMs >= budgetMs;
+
+        public void StopAt(string part) => StoppedAt = part;
+
+        public void AdvanceTo(int nextIndex) => NextIndex = nextIndex;
+
+        public Dictionary<string, object> ToResult(int elementsTotal)
+        {
+            var map = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["complete"] = Complete,
+                ["elements_done"] = Math.Min(NextIndex, elementsTotal),
+                ["elements_total"] = elementsTotal
+            };
+            if (!Complete)
+            {
+                map["stopped_at"] = StoppedAt;
+                map["resume"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["next_index"] = NextIndex,
+                    ["mep_mutated"] = MepMutated,
+                    ["failed_families"] = FailedFamilies.OrderBy(k => k, StringComparer.Ordinal).Cast<object>().ToList()
+                };
+            }
+            return map;
+        }
+    }
+}

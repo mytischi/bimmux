@@ -1,3 +1,4 @@
+use crate::curtain::{middle_offset, CellFamilies, CurtainPlan, CurtainTypes};
 use crate::{BimcraftAction, BimcraftArgs};
 use bimmux_ir::errors::{CliError, EXIT_INTERNAL, EXIT_OK};
 use bimmux_workspace::family_map::{
@@ -346,6 +347,36 @@ impl Arc2d {
         }
         out
     }
+}
+
+fn wall_length(start: [f64; 2], end: [f64; 2], arc_deg: f64) -> f64 {
+    Arc2d::from_start_end_turn(start, end, arc_deg)
+        .map(|a| a.arc_length())
+        .unwrap_or_else(|| (end[0] - start[0]).hypot(end[1] - start[1]))
+}
+
+/// The wall line moved `shift` mm to its left; an arc keeps its centre and turn.
+fn offset_wall_line(start: [f64; 2], end: [f64; 2], arc_deg: f64, shift: f64) -> ([f64; 2], [f64; 2]) {
+    let moved = |p: [f64; 2], t: [f64; 2]| [p[0] - t[1] * shift, p[1] + t[0] * shift];
+    if let Some(arc) = Arc2d::from_start_end_turn(start, end, arc_deg) {
+        let (_, t0) = arc.point_and_tangent_at_offset(0.0);
+        let (_, t1) = arc.point_and_tangent_at_offset(arc.arc_length());
+        return (moved(start, t0), moved(end, t1));
+    }
+    let len = (end[0] - start[0]).hypot(end[1] - start[1]).max(1e-6);
+    let t = [(end[0] - start[0]) / len, (end[1] - start[1]) / len];
+    (moved(start, t), moved(end, t))
+}
+
+fn wall_height(el: &Value, base_z: f64, levels: &HashMap<String, LevelInfo>) -> f64 {
+    let top_offset = el.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0);
+    el.get("top_level")
+        .and_then(Value::as_str)
+        .and_then(|g| levels.get(g))
+        .map(|tl| (tl.elevation + top_offset) - base_z)
+        .filter(|h| *h > 10.0)
+        .or_else(|| el.get("height").and_then(Value::as_f64).filter(|h| *h > 10.0))
+        .unwrap_or(3000.0)
 }
 
 fn short_guid_slug(guid: &str, fallback_id: &str) -> String {
@@ -1999,7 +2030,6 @@ pub fn convert_bimc_project(
 
     // 3. Compound System Types (`types.wall`, `types.floor`, `types.roof`, `types.ceiling`)
     let mut system_types_out: Vec<Value> = Vec::new();
-    let mut curtain_wall_types: HashMap<String, (Vec<f64>, Vec<f64>)> = HashMap::new();
     let mut wall_type_thick_mm: HashMap<String, f64> = HashMap::new();
     let mut column_type_dims_mm: HashMap<String, (f64, f64)> = HashMap::new();
     if let Some(types_obj) = root.get("types").and_then(Value::as_object) {
@@ -2019,20 +2049,8 @@ pub fn convert_bimc_project(
             if let Some(kind_map) = types_obj.get(sys_kind).and_then(Value::as_object) {
                 for (t_name, t_val) in kind_map {
                     if sys_kind == "wall" {
-                        if let Some(curtain) = t_val.get("curtain").and_then(Value::as_object) {
-                            let u_seg = curtain
-                                .get("columns")
-                                .and_then(|c| c.get("segments"))
-                                .and_then(Value::as_array)
-                                .map(|a| a.iter().filter_map(Value::as_f64).collect::<Vec<_>>())
-                                .unwrap_or_default();
-                            let v_seg = curtain
-                                .get("rows")
-                                .and_then(|r| r.get("segments"))
-                                .and_then(Value::as_array)
-                                .map(|a| a.iter().filter_map(Value::as_f64).collect::<Vec<_>>())
-                                .unwrap_or_default();
-                            curtain_wall_types.insert(t_name.clone(), (u_seg, v_seg));
+                        // Curtain wall types come from `CurtainTypes::read`, with their mullions and panels.
+                        if t_val.get("curtain").is_some_and(Value::is_object) {
                             continue;
                         }
                     }
@@ -2152,6 +2170,19 @@ pub fn convert_bimc_project(
         }
     }
 
+    let used_wall_types: HashSet<String> = sorted_entries
+        .iter()
+        .filter(|(_, el)| el.get("category").and_then(Value::as_str) == Some("wall"))
+        .filter_map(|(_, el)| el.get("type").and_then(Value::as_str))
+        .map(|raw| guid_to_name.get(raw).cloned().unwrap_or_else(|| raw.to_string()))
+        .collect();
+    let curtain_types = root
+        .get("types")
+        .and_then(Value::as_object)
+        .map(|t| CurtainTypes::read(t, &guid_to_name, &used_wall_types, &mut system_types_out));
+    let mut curtain_plans: HashMap<String, CurtainPlan> = HashMap::new();
+    let mut unsupported_location_lines: Vec<String> = Vec::new();
+
     let mut walls_by_guid: HashMap<String, WallInfo> = HashMap::new();
     let mut host_sync_keys_by_guid: HashMap<String, String> = HashMap::new();
     type RoomBoundSeg = ([f64; 2], [f64; 2], f64);
@@ -2173,10 +2204,32 @@ pub fn convert_bimc_project(
             continue;
         }
         if cat == "wall" {
-            let start = get_point2(el.get("start")).unwrap_or([0.0, 0.0]);
-            let end = get_point2(el.get("end")).unwrap_or([1000.0, 0.0]);
+            let mut start = get_point2(el.get("start")).unwrap_or([0.0, 0.0]);
+            let mut end = get_point2(el.get("end")).unwrap_or([1000.0, 0.0]);
             let arc_deg = el.get("arc").and_then(Value::as_f64).unwrap_or(0.0);
             let lvl_guid = el.get("level").and_then(Value::as_str).unwrap_or("");
+            let wall_type = {
+                let raw = el.get("type").and_then(Value::as_str).unwrap_or("");
+                guid_to_name.get(raw).map(String::as_str).unwrap_or(raw)
+            };
+            if let Some(ct) = curtain_types.as_ref().and_then(|c| c.get(wall_type)) {
+                // The grid is laid along the BIMCraft location line; the IR curve is the wall's middle.
+                let shift = middle_offset(el, ct.thickness);
+                let length = wall_length(start, end, arc_deg);
+                (start, end) = offset_wall_line(start, end, arc_deg, shift);
+                let ratio = wall_length(start, end, arc_deg) / length.max(1e-6);
+                let base_z = levels_by_guid.get(lvl_guid).map_or(default_level_elev, |l| l.elevation)
+                    + el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0);
+                let height = wall_height(el, base_z, &levels_by_guid).max(100.0);
+                if let Some(plan) =
+                    curtain_types.as_ref().and_then(|c| c.plan(wall_type, el, length, height, ratio))
+                {
+                    curtain_plans.insert(guid.to_string(), plan);
+                }
+                wall_type_thick_mm.entry(wall_type.to_string()).or_insert(ct.thickness);
+            } else if el.get("location").and_then(Value::as_str).is_some_and(|l| l != "centre" && l != "center") {
+                unsupported_location_lines.push(id_str.to_string());
+            }
             let is_room_bounding = el
                 .get("room_bounding")
                 .and_then(Value::as_bool)
@@ -2245,7 +2298,23 @@ pub fn convert_bimc_project(
     let mut elements_out: Vec<Value> = Vec::new();
     let mut referenced_families: BTreeSet<String> = BTreeSet::new();
     let mut face_hosted_families: BTreeSet<String> = BTreeSet::new();
-    let mut diagnostics_out: Vec<Value> = Vec::new();
+    let mut cell_families = CellFamilies::default();
+    let families_in = root.get("families").and_then(Value::as_object);
+    let mut diagnostics_out: Vec<Value> =
+        curtain_types.as_ref().map(|c| c.warnings.clone()).unwrap_or_default();
+    if !unsupported_location_lines.is_empty() {
+        diagnostics_out.push(json!({
+            "filter": "bimmux-bimcraft",
+            "level": "warn",
+            "code": "BIMCRAFT_WALL_LOCATION_LINE",
+            "message": format!(
+                "{} wall(s) are drawn by a face or core line in BIMCraft, but are placed with that line as their centreline (bimcraft_id: {}).",
+                unsupported_location_lines.len(),
+                unsupported_location_lines.join(", ")
+            ),
+            "metrics": { "bimcraft_ids": unsupported_location_lines }
+        }));
+    }
     let mut skipped_non_model = 0usize;
     let mut skipped_nested_elements = 0usize;
     let mut skipped_unsupported_3d: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -2309,9 +2378,9 @@ pub fn convert_bimc_project(
                 }
             }
             "wall" => {
-                if let (Some(s), Some(e)) = (get_point2(el.get("start")), get_point2(el.get("end")))
-                {
+                if get_point2(el.get("start")).is_some() && get_point2(el.get("end")).is_some() {
                     let winfo = &walls_by_guid[guid];
+                    let (s, e) = (winfo.start, winfo.end);
                     let type_guid = el.get("type").and_then(Value::as_str).unwrap_or("");
                     let type_name = guid_to_name
                         .get(type_guid)
@@ -2324,11 +2393,7 @@ pub fn convert_bimc_project(
                     let base_offset = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0);
                     let top_offset = el.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0);
                     let base_z = winfo.level_elev + base_offset;
-                    let height = top_level_info
-                        .map(|tl| (tl.elevation + top_offset) - base_z)
-                        .filter(|h| *h > 10.0)
-                        .or_else(|| el.get("height").and_then(Value::as_f64).filter(|h| *h > 10.0))
-                        .unwrap_or(3000.0);
+                    let height = wall_height(el, base_z, &levels_by_guid);
                     let z = base_z - origin_shift[2];
 
                     let mut obj = Map::new();
@@ -2367,35 +2432,16 @@ pub fn convert_bimc_project(
                         );
                     }
 
-                    if let Some((u_segs, v_segs)) = curtain_wall_types.get(&type_name) {
-                        let wall_len = arc_opt
-                            .map(|a| a.arc_length())
-                            .unwrap_or_else(|| (e[0] - s[0]).hypot(e[1] - s[1]));
-                        if let Some(&step_u) = u_segs.first() {
-                            if step_u > 50.0 && wall_len > step_u {
-                                let mut u_offs = Vec::new();
-                                let mut cur = step_u;
-                                while cur < wall_len - 50.0 {
-                                    u_offs.push(cur);
-                                    cur += step_u;
-                                }
-                                if !u_offs.is_empty() {
-                                    obj.insert("curtain_u_offsets".to_string(), json!(u_offs));
-                                }
-                            }
-                        }
-                        if let Some(&step_v) = v_segs.first() {
-                            if step_v > 50.0 && height > step_v {
-                                let mut v_offs = Vec::new();
-                                let mut cur = step_v;
-                                while cur < height - 50.0 {
-                                    v_offs.push(cur);
-                                    cur += step_v;
-                                }
-                                if !v_offs.is_empty() {
-                                    obj.insert("curtain_v_offsets".to_string(), json!(v_offs));
-                                }
-                            }
+                    if let Some(plan) = curtain_plans.get(guid) {
+                        obj.insert("curtain".to_string(), plan.spec.clone());
+                        if !plan.notes.is_empty() {
+                            diagnostics_out.push(json!({
+                                "filter": "bimmux-bimcraft",
+                                "level": "warn",
+                                "code": "BIMCRAFT_CURTAIN_SIMPLIFIED",
+                                "message": format!("Curtain wall {}: {}.", id_str, plan.notes.join("; ")),
+                                "metrics": { "bimcraft_id": id_str, "notes": plan.notes }
+                            }));
                         }
                     }
 
@@ -2481,12 +2527,26 @@ pub fn convert_bimc_project(
             }
             "door" | "window" => {
                 let host_guid = el.get("host").and_then(Value::as_str).unwrap_or("");
+                let cell_ref = el.get("cell").and_then(|c| {
+                    Some((c.get("column")?.as_i64()?, c.get("row")?.as_i64()?))
+                });
+                let cell = cell_ref.and_then(|(c, r)| curtain_plans.get(host_guid)?.cell(c, r));
+                if let (Some((c, r)), None) = (cell_ref, cell) {
+                    diagnostics_out.push(json!({
+                        "filter": "bimmux-bimcraft",
+                        "level": "warn",
+                        "code": "BIMCRAFT_CURTAIN_CELL_NOT_FOUND",
+                        "message": format!("Skipped {} {}: its curtain wall has no cell column {}, row {}.", cat, id_str, c, r),
+                        "metrics": { "bimcraft_id": id_str, "column": c, "row": r }
+                    }));
+                    continue;
+                }
                 if let Some(wall) = walls_by_guid.get(host_guid) {
                     let (px, py, ux, uy) =
                         if let Some(arc) = Arc2d::from_start_end_turn(wall.start, wall.end, wall.arc_deg) {
-                            let offset = el
-                                .get("offset")
-                                .and_then(Value::as_f64)
+                            let offset = cell
+                                .map(|c| c.left + c.width * 0.5)
+                                .or_else(|| el.get("offset").and_then(Value::as_f64))
                                 .unwrap_or(arc.arc_length() * 0.5);
                             let (pt, tang) = arc.point_and_tangent_at_offset(offset);
                             (
@@ -2501,7 +2561,10 @@ pub fn convert_bimc_project(
                             let len = dx.hypot(dy).max(1e-6);
                             let ux = dx / len;
                             let uy = dy / len;
-                            let offset = el.get("offset").and_then(Value::as_f64).unwrap_or(len * 0.5);
+                            let offset = cell
+                                .map(|c| c.left + c.width * 0.5)
+                                .or_else(|| el.get("offset").and_then(Value::as_f64))
+                                .unwrap_or(len * 0.5);
                             (
                                 wall.start[0] + ux * offset - origin_shift[0],
                                 wall.start[1] + uy * offset - origin_shift[1],
@@ -2509,7 +2572,10 @@ pub fn convert_bimc_project(
                                 uy,
                             )
                         };
-                    let sill = el.get("sill").and_then(Value::as_f64).unwrap_or(0.0);
+                    let sill = cell
+                        .map(|c| c.bottom)
+                        .or_else(|| el.get("sill").and_then(Value::as_f64))
+                        .unwrap_or(0.0);
                     let sill_above_level = wall.base_offset + sill;
                     let pz = wall.level_elev + sill_above_level - origin_shift[2];
 
@@ -2524,8 +2590,17 @@ pub fn convert_bimc_project(
                         .cloned()
                         .unwrap_or_else(|| "Default".to_string());
                     let type_name = strip_family_prefix(&fam_name, &raw_type).to_string();
+                    let (fam_name, type_name) = match (cell, curtain_plans.get(host_guid)) {
+                        (Some(c), Some(plan)) => {
+                            let fam_val = families_in.and_then(|f| f.get(&fam_name));
+                            cell_families.add(&fam_name, fam_val, &type_name, &c, plan.thickness)
+                        }
+                        _ => {
+                            referenced_families.insert(fam_name.clone());
+                            (fam_name, type_name)
+                        }
+                    };
                     let fam_ref = format!("{}/{}", source_id, sanitize_key_token(&fam_name));
-                    referenced_families.insert(fam_name.clone());
 
                     let flip_facing = el.get("flip_facing").and_then(Value::as_bool).unwrap_or(false);
                     let flip_hand = el.get("flip_hand").and_then(Value::as_bool).unwrap_or(false);
@@ -2545,7 +2620,11 @@ pub fn convert_bimc_project(
                     obj.insert("level".to_string(), json!(wall.level_name));
                     obj.insert("host_sync_key".to_string(), json!(wall.sync_key));
                     obj.insert("location".to_string(), json!([px, py, pz]));
-                    obj.insert("sill_height".to_string(), json!(sill_above_level));
+                    if let Some(c) = cell {
+                        obj.insert("cell".to_string(), json!({ "column": c.column, "row": c.row }));
+                    } else {
+                        obj.insert("sill_height".to_string(), json!(sill_above_level));
+                    }
                     obj.insert("facing".to_string(), json!([-uy * f_sign, ux * f_sign, 0.0]));
                     obj.insert("hand".to_string(), json!([ux * h_sign, uy * h_sign, 0.0]));
                     attach_bimcraft_params(&mut obj, el, &guid_to_name);
@@ -3098,6 +3177,29 @@ pub fn convert_bimc_project(
                 &mut diagnostics_out,
                 0,
             )?;
+        }
+
+        for (fam_name, fam_val) in
+            cell_families.definitions(fams_obj, |f, t| strip_family_prefix(f, t).to_string())
+        {
+            let def_key = format!("{}/{}", source_id, sanitize_key_token(&fam_name));
+            emit_family_definition_recursive(
+                &fam_name,
+                &fam_val,
+                &def_key,
+                &source_id,
+                fams_obj,
+                &canonical_shared,
+                &face_hosted_families,
+                &guid_to_name,
+                &mut emitted_fam_keys,
+                &mut family_defs_out,
+                &mut diagnostics_out,
+                0,
+            )?;
+            if let Some(def) = family_defs_out.last_mut().filter(|d| d["key"] == json!(def_key)) {
+                def["hosting"] = json!("curtain_panel");
+            }
         }
     }
 
@@ -5279,11 +5381,15 @@ pub fn convert_ir_to_bimc_project(
                                 .unwrap_or_default();
                             rec.insert("guid".to_string(), json!(guid));
                             rec.insert("category".to_string(), json!(cat_s));
-                            rec.insert("family".to_string(), json!(fam_guid));
-                            rec.insert("type".to_string(), json!(ft_guid));
-                            rec.insert("host".to_string(), json!(w_guid));
-                            rec.insert("offset".to_string(), json!(along));
-                            rec.insert("sill".to_string(), json!(sill));
+                            // One that fills a curtain wall cell keeps its BIMCraft family and cell: the IR names a
+                            // family made for that cell size, which BIMCraft doesn't have.
+                            if !(el.get("cell").is_some_and(Value::is_object) && rec.contains_key("cell")) {
+                                rec.insert("family".to_string(), json!(fam_guid));
+                                rec.insert("type".to_string(), json!(ft_guid));
+                                rec.insert("host".to_string(), json!(w_guid));
+                                rec.insert("offset".to_string(), json!(along));
+                                rec.insert("sill".to_string(), json!(sill));
+                            }
                             stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
                             project
                                 .get_mut("elements")

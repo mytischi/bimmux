@@ -22,6 +22,34 @@ from bimmux_py import Scene, box_mesh, poly_loop, rect_loop, sanitize_sync_key
 # ---------------------------------------------------------------------------
 
 
+def test_storefront_is_a_curtain_wall_with_doors_in_cells(validate_ir: Callable[[dict[str, Any]], None]) -> None:
+    sc = Scene(source_id="t", units="mm")
+    sc.add_level("l1", 0.0, name="L1")
+    args = dict(columns=[800, 1000, 1200], rows=[2150, 650], frame_material="Frame", glass_material="Glass")
+    sc.add_storefront(
+        "sf", [0, 0, 0], [3000, 0, 0], "L1",
+        doors=[{"column": 1, "row": 0, "hinge": "end", "swing": "right"}, {"column": 2, "row": 0, "sill": True}], **args,
+    )
+    doc = sc.to_dict()
+    validate_ir(doc)
+    assert doc["schema_version"] == "0.3"
+    wall = next(e for e in doc["elements"] if e["kind"] == "wall")
+    assert wall["height"] == 2800
+    assert wall["curtain"]["remove_mullions"] == [{"column": 1, "row": 0, "side": "bottom"}]
+
+    a, b = [e for e in doc["elements"] if e["kind"] == "family_instance"]
+    assert (a["cell"], a["host_sync_key"]) == ({"column": 1, "row": 0}, "sf")
+    assert (a["hand"], a["facing"]) == ([-1.0, 0.0, 0.0], [0.0, -1.0, 0.0])
+    sizes = {f["key"]: f["types"][0]["values"] for f in doc["family_definitions"]}
+    # Clear between 50 mm mullions: half of one on a grid line, all of one on the border, none under a door without a sill.
+    assert sizes[a["family_ref"]] == {"Width": 950.0, "Height": 2125.0}
+    assert sizes[b["family_ref"]] == {"Width": 1125.0, "Height": 2075.0}
+    assert all(f["hosting"] == "curtain_panel" for f in doc["family_definitions"])
+
+    with pytest.raises(ValueError, match="columns add up"):
+        Scene(source_id="t", units="mm").add_storefront("sf", [0, 0, 0], [3100, 0, 0], "L1", **args)
+
+
 def test_bimmux_py_helpers_and_scene_schema_validation(validate_ir: Callable[[dict[str, Any]], None]) -> None:
     outer = rect_loop(0, 0, 8000, 6000, z=3600, ccw=True)
     assert len(outer) == 4

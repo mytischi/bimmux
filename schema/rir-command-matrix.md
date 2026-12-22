@@ -36,7 +36,7 @@ Reference study of [`mcneel/rhino.inside-revit`](https://github.com/mcneel/rhino
 | Domain | RiR Reference | `bimmux` Planned Capability | Target Milestone |
 | --- | --- | --- | --- |
 | **Rooms & Areas** | `Query Rooms`, `Room Boundary`, `Add Room` | `pull` rooms/areas + window openings for insolation/daylight/ТЭП checks (`kind: "room" \| "area"`) | M2 / M3 |
-| **Curtain Systems & Mullions** | `CurtainGrid`, `CurtainPanel`, `CurtainMullion` | Driven via `wall` curtain types + `family_instance` (`adaptive_points`) or dedicated `curtain_grid` IR kind | M2 |
+| **Curtain Systems & Mullions** | `CurtainGrid`, `CurtainPanel`, `CurtainMullion` | Wall `curtain` (grid lines, mullions, panels) + door/window `cell` with family hosting `curtain_panel`; adaptive panels via `family_instance` (`adaptive_points`) | M2 |
 | **Visual Overrides / Feedback** | `Element View Override` | Apply `annotations[].color_rgb` to active view (`OverrideGraphicSettings`) so FEA/insolation/AGR failures highlight directly in Revit | M3 (`ARC-32`) |
 | **New Family from Geometry** | `New Component Family` | `doc.Application.NewFamilyDocument(template)` + `FreeFormElement` / `ShapeImporter` → load `.rfa` into project | M2 |
 | **Materials & Subcategories** | `Add Material`, `Element Material` | Material lookup/create by name + assignment to `DirectShape` / `Family` | M2 |

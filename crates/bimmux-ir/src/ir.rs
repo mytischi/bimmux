@@ -322,6 +322,29 @@ fn preflight_validate_element(idx: usize, sync_key: &str, kind: &str, el: &Map<S
             if let Some(prof) = el.get("profile").and_then(Value::as_array) {
                 validate_curve_loop(&format!("{}.profile", base_path), sync_key, prof, to_mm)?;
             }
+            if let Some(cw) = el.get("curtain").filter(|v| !v.is_null()) {
+                validate_curtain(&base_path, sync_key, el, cw, to_mm)?;
+            }
+        }
+        "family_instance" => {
+            if let Some(cell) = el.get("cell").filter(|v| !v.is_null()) {
+                if cell_address(cell).is_none() {
+                    return Err(CliError::validation(
+                        "INVALID_CURTAIN_CELL",
+                        format!("'{}' has an invalid 'cell'.", sync_key),
+                        "Set 'cell': {\"column\": 0, \"row\": 0}: non-negative integers, counted from the wall start and base.",
+                        Some(json!({ "path": format!("{}.cell", base_path), "sync_key": sync_key })),
+                    ));
+                }
+                if el.get("host_sync_key").and_then(Value::as_str).is_none() {
+                    return Err(CliError::validation(
+                        "INVALID_CURTAIN_CELL",
+                        format!("'{}' has a 'cell' but no 'host_sync_key'.", sync_key),
+                        "Set 'host_sync_key' to the curtain wall whose cell it fills.",
+                        Some(json!({ "path": base_path, "sync_key": sync_key })),
+                    ));
+                }
+            }
         }
         "beam" | "grid" => {
             let c = el.get("curve").and_then(Value::as_object).ok_or_else(|| {
@@ -419,6 +442,65 @@ fn preflight_validate_element(idx: usize, sync_key: &str, kind: &str, el: &Map<S
             validate_optional_positive_dim(&base_path, sync_key, el, "height_mm")?;
         }
         _ => {}
+    }
+    Ok(())
+}
+
+fn cell_address(v: &Value) -> Option<(u64, u64)> {
+    Some((v.get("column")?.as_u64()?, v.get("row")?.as_u64()?))
+}
+
+/// `wall.curtain`: cell sizes must fill the wall, or the doors in it would get other sizes than the IR says.
+fn validate_curtain(base_path: &str, sync_key: &str, el: &Map<String, Value>, cw: &Value, to_mm: f64) -> Result<(), CliError> {
+    let fail = |at: &str, msg: String, hint: &str| {
+        Err(CliError::validation(
+            "INVALID_CURTAIN_GRID",
+            format!("Curtain wall '{}': {}", sync_key, msg),
+            hint,
+            Some(json!({ "path": format!("{}.curtain{}", base_path, at), "sync_key": sync_key })),
+        ))
+    };
+    let line_length = el.get("curve").filter(|c| c.get("type").and_then(Value::as_str).unwrap_or("line") == "line").and_then(|c| {
+        let (a, b) = (parse_pt3(c.get("start"))?, parse_pt3(c.get("end"))?);
+        Some((b[0] - a[0]).hypot(b[1] - a[1]))
+    });
+    // With a top level, Revit takes the height from the levels.
+    let height = if el.get("top_level").is_some_and(|v| !v.is_null()) { None } else { el.get("height").and_then(Value::as_f64) };
+    let mut counts = [1usize; 2];
+    for (i, (axis, total)) in [("columns", line_length), ("rows", height)].into_iter().enumerate() {
+        let Some(raw) = cw.get(axis).filter(|v| !v.is_null()) else { continue };
+        let sizes: Option<Vec<f64>> = raw.as_array().map(|a| a.iter().map(|v| v.as_f64().unwrap_or(f64::NAN)).collect());
+        let Some(sizes) = sizes.filter(|s| s.iter().all(|x| x.is_finite() && *x * to_mm > 1.0)) else {
+            return fail(&format!(".{axis}"), format!("'{axis}' must be a list of positive cell sizes."), "Give each cell size between grid line axes, in document units.");
+        };
+        if sizes.is_empty() {
+            continue;
+        }
+        counts[i] = sizes.len();
+        if let Some(total) = total {
+            let sum: f64 = sizes.iter().sum();
+            if ((sum - total) * to_mm).abs() > 1.0 {
+                return fail(
+                    &format!(".{axis}"),
+                    format!("'{axis}' add up to {sum:.3}, but the wall is {total:.3}."),
+                    "Cell sizes run between grid line axes and the outer edges of the wall; they must add up to its length or height.",
+                );
+            }
+        }
+    }
+    for key in ["panels", "remove_mullions"] {
+        for (i, item) in cw.get(key).and_then(Value::as_array).into_iter().flatten().enumerate() {
+            let inside = cell_address(item).is_some_and(|(c, r)| (c as usize) < counts[0] && (r as usize) < counts[1]);
+            let side_ok = key == "panels"
+                || item.get("side").and_then(Value::as_str).is_some_and(|s| ["bottom", "top", "left", "right"].contains(&s));
+            if !inside || !side_ok {
+                return fail(
+                    &format!(".{key}[{i}]"),
+                    format!("'{key}[{i}]' names no cell or side of this wall."),
+                    "Use column and row from 0, and for remove_mullions a side: bottom, top, left or right.",
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -763,6 +845,36 @@ mod tests {
             ]
         });
         assert!(validate_and_enrich_ir(&mut bad).is_err());
+    }
+
+    #[test]
+    fn preflight_checks_curtain_grid_and_cells() {
+        let check = |curtain: Value, cell: Value| {
+            let mut ir = json!({
+                "schema_version": "0.3",
+                "units": "mm",
+                "elements": [
+                    { "sync_key": "wall/cw", "kind": "wall", "level": "Level 1", "height": 2800, "curtain": curtain,
+                      "curve": { "type": "line", "start": [0, 0, 0], "end": [2400, 1800, 0] } },
+                    { "sync_key": "door/a", "kind": "family_instance", "host_sync_key": "wall/cw", "cell": cell, "location": [0, 0, 0] }
+                ]
+            });
+            validate_and_enrich_ir(&mut ir).map(|_| ()).map_err(|e| e.code.clone())
+        };
+        let good = json!({ "columns": [800, 1000, 1200], "rows": [2150, 650],
+            "remove_mullions": [{ "column": 1, "row": 0, "side": "bottom" }] });
+        let cell = json!({ "column": 1, "row": 0 });
+        assert!(check(good.clone(), cell.clone()).is_ok());
+        assert_eq!(check(good, json!({ "column": -1, "row": 0 })).unwrap_err(), "INVALID_CURTAIN_CELL");
+        for bad in [
+            json!({ "columns": [800, 1000] }),
+            json!({ "rows": [2150, 600] }),
+            json!({ "columns": [3000, 0] }),
+            json!({ "columns": [1500, 1500], "panels": [{ "column": 2, "row": 0, "type": "x" }] }),
+            json!({ "remove_mullions": [{ "column": 0, "row": 0, "side": "sill" }] }),
+        ] {
+            assert_eq!(check(bad.clone(), cell.clone()).unwrap_err(), "INVALID_CURTAIN_GRID", "{bad}");
+        }
     }
 
     #[test]

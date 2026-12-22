@@ -73,13 +73,16 @@ namespace Bimmux.RevitDaemon
                 return new BimApplyItemResult { Element = existingLvl, Action = "updated_in_place" };
             }
 
-            // Adopt an untracked template level if its name matches exactly
-            if (!string.IsNullOrEmpty(name) && b.LevelsByName.TryGetValue(name, out var namedLvl) && ElementTracker.TryRead(namedLvl) == null)
+            // Adopt an untracked level (template or copied) if its name matches
+            if (!string.IsNullOrEmpty(name) && b.LevelsByName.TryGetValue(name, out var namedLvl))
             {
+                string decision = ClassifyNamedLevelAdoption(true, ElementTracker.TryRead(namedLvl) != null);
+                if (decision == "conflict")
+                    throw LevelNameConflict(namedLvl, name, syncKey);
                 SetLevelInternalElevation(b, namedLvl, elevFt, syncKey);
                 if (createView)
                     EnsureFloorPlanViewForLevel(b, namedLvl, syncKey);
-                return new BimApplyItemResult { Element = namedLvl, Action = "updated_in_place" };
+                return new BimApplyItemResult { Element = namedLvl, Action = "adopted" };
             }
 
             var created = Level.Create(b.Doc, elevFt);
@@ -91,6 +94,98 @@ namespace Bimmux.RevitDaemon
             if (createView)
                 EnsureFloorPlanViewForLevel(b, created, syncKey);
             return new BimApplyItemResult { Element = created, Action = "created" };
+        }
+
+        /// <summary>An untracked level with the IR name is adopted; one tracked under another sync_key is a conflict.</summary>
+        internal static string ClassifyNamedLevelAdoption(bool hasNamedLevel, bool namedLevelTracked)
+        {
+            if (!hasNamedLevel)
+                return "create";
+            return namedLevelTracked ? "conflict" : "adopt";
+        }
+
+        private static BimmuxException LevelNameConflict(Level named, string name, string syncKey) =>
+            new BimmuxException(
+                "LEVEL_NAME_CONFLICT",
+                $"Level '{name}' (id={named.Id.Value}) already exists in document and is tracked under another sync_key.",
+                hint: "Rename the level in IR, reuse the existing level's sync_key, or omit the level from IR.",
+                retryable: false,
+                syncKey: syncKey,
+                field: "name",
+                context: new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["level_name"] = name,
+                    ["existing_element_id"] = named.Id.Value
+                });
+
+        private static BimmuxException GridNameConflict(Grid named, string name, string syncKey) =>
+            new BimmuxException(
+                "GRID_NAME_CONFLICT",
+                $"Grid '{name}' (id={named.Id.Value}) already exists in document with different geometry; refusing to delete or overwrite foreign grid.",
+                hint: "Align the IR grid curve with the existing Revit grid, rename the grid in IR, or omit existing grids from IR.",
+                retryable: false,
+                syncKey: syncKey,
+                field: "name",
+                context: new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["grid_name"] = name,
+                    ["existing_element_id"] = named.Id.Value
+                });
+
+        internal sealed class NamedDatumPlan
+        {
+            public string Action;
+            public long? ElementId;
+            public double? MoveMm;
+            public BimmuxException Conflict;
+        }
+
+        /// <summary>
+        /// What apply will do with an untracked IR level or grid: adopt the document element of the same name,
+        /// report a name conflict, or create a new one. Read-only, so plan and apply agree (ARC-128).
+        /// </summary>
+        internal static NamedDatumPlan PlanNamedDatum(
+            Document doc,
+            Dictionary<string, object> el,
+            string kind,
+            string syncKey,
+            CoordContext ctx,
+            Dictionary<string, Level> levelsByName)
+        {
+            string name = JsonCodec.GetString(el, "name")?.Trim();
+            if (string.IsNullOrEmpty(name))
+                return new NamedDatumPlan { Action = "create" };
+
+            if (kind == "level" && levelsByName.TryGetValue(name, out var lvl))
+            {
+                string decision = ClassifyNamedLevelAdoption(true, ElementTracker.TryRead(lvl) != null);
+                double moveMm = (ctx.ToFeet(GetDouble(el, "elevation", 0.0)) + ctx.OriginFeet.Z - lvl.ProjectElevation) * 304.8;
+                return new NamedDatumPlan
+                {
+                    Action = decision,
+                    ElementId = lvl.Id.Value,
+                    MoveMm = decision == "adopt" && Math.Abs(moveMm) > 0.5 ? Math.Round(moveMm, 1) : (double?)null,
+                    Conflict = decision == "conflict" ? LevelNameConflict(lvl, name, syncKey) : null
+                };
+            }
+
+            if (kind == "grid")
+            {
+                var named = FindExistingGridByName(doc, name);
+                if (named != null)
+                {
+                    var curve = GeometryConverter.ToRevitCurve(JsonCodec.GetObject(el, "curve"), ctx, doc.Application.ShortCurveTolerance);
+                    string decision = ClassifyNamedGridAdoption(true, GridCurvesMatchInPlan(named.Curve, curve));
+                    return new NamedDatumPlan
+                    {
+                        Action = decision,
+                        ElementId = named.Id.Value,
+                        Conflict = decision == "conflict" ? GridNameConflict(named, name, syncKey) : null
+                    };
+                }
+            }
+
+            return new NamedDatumPlan { Action = "create" };
         }
 
         private static void EnsureFloorPlanViewForLevel(BimBuildContext b, Level lvl, string syncKey)
@@ -257,22 +352,11 @@ namespace Bimmux.RevitDaemon
 
                 if (decision == "adopt")
                 {
-                    return new BimApplyItemResult { Element = namedGrid, Action = "updated_in_place" };
+                    return new BimApplyItemResult { Element = namedGrid, Action = "adopted" };
                 }
                 if (decision == "conflict")
                 {
-                    throw new BimmuxException(
-                        "GRID_NAME_CONFLICT",
-                        $"Grid '{name}' (id={namedGrid.Id.Value}) already exists in document with different geometry; refusing to delete or overwrite foreign grid.",
-                        hint: "Align the IR grid curve with the existing Revit grid, rename the grid in IR, or omit existing grids from IR.",
-                        retryable: false,
-                        syncKey: syncKey,
-                        field: "name",
-                        context: new Dictionary<string, object>(StringComparer.Ordinal)
-                        {
-                            ["grid_name"] = name,
-                            ["existing_element_id"] = namedGrid.Id.Value
-                        });
+                    throw GridNameConflict(namedGrid, name, syncKey);
                 }
             }
 
@@ -297,9 +381,7 @@ namespace Bimmux.RevitDaemon
             var topLevelName = JsonCodec.GetString(el, "top_level");
             Level topLevel = !string.IsNullOrEmpty(topLevelName) ? ResolveLevel(b, topLevelName, syncKey) : null;
 
-            bool hasCurtainLines =
-                (el.TryGetValue("curtain_u_offsets", out var cuObj) && cuObj is IList<object> cuList && cuList.Count > 0) ||
-                (el.TryGetValue("curtain_v_offsets", out var cvObj) && cvObj is IList<object> cvList && cvList.Count > 0);
+            bool hasCurtainLines = HasCurtainSpec(el);
 
             var wallType = ResolveWallType(b, JsonCodec.GetString(el, "type_name"), syncKey, preferCurtain: hasCurtainLines);
             bool structural = JsonCodec.GetBool(el, "structural", false);
@@ -333,7 +415,7 @@ namespace Bimmux.RevitDaemon
                         catch { }
                     }
 
-                    if (b.TxContext != null && wallSketchId != null && wallSketchId != ElementId.InvalidElementId && !hasCurtainLines)
+                    if (b.TxContext != null && wallSketchId != null && wallSketchId != ElementId.InvalidElementId)
                     {
                         bool sketchOk = b.TxContext.RunOutsideTransaction(() =>
                             TryUpdateSketchInPlace(b.Doc, wallSketchId, new List<CurveLoop> { profileLoop }, syncKey, b.Warnings));
@@ -355,6 +437,8 @@ namespace Bimmux.RevitDaemon
                                     if (val.HasValue)
                                         updatedWall.get_Parameter(BuiltInParameter.WALL_KEY_REF_PARAM)?.Set(val.Value);
                                 }
+                                if (hasCurtainLines)
+                                    SyncCurtainWall(b, updatedWall, el, syncKey);
                                 return new BimApplyItemResult { Element = updatedWall, Action = "updated_in_place" };
                             }
                         }
@@ -379,7 +463,7 @@ namespace Bimmux.RevitDaemon
                 }
 
                 if (hasCurtainLines)
-                    ApplyCurtainGridDivisions(b, profileWall, el, baseLevel.ProjectElevation + baseOffsetFt, syncKey);
+                    SyncCurtainWall(b, profileWall, el, syncKey);
 
                 return new BimApplyItemResult { Element = profileWall, Action = recreated ? "recreated" : "created" };
             }
@@ -397,7 +481,7 @@ namespace Bimmux.RevitDaemon
             Wall wall;
             string action;
 
-            if (existing?.Element is Wall existingWall && !hasCurtainLines)
+            if (existing?.Element is Wall existingWall)
             {
                 wall = existingWall;
                 if (wall.GetTypeId() != wallType.Id)
@@ -477,7 +561,7 @@ namespace Bimmux.RevitDaemon
             }
 
             if (hasCurtainLines)
-                ApplyCurtainGridDivisions(b, wall, el, baseLevel.ProjectElevation + baseOffsetFt, syncKey);
+                SyncCurtainWall(b, wall, el, syncKey);
 
             VerifyWallCurveAndWarn(b, wall, curve, syncKey);
 
@@ -578,82 +662,6 @@ namespace Bimmux.RevitDaemon
                     ["mid_drift_mm"] = Math.Round(dm, 2),
                     ["message"] = $"Wall '{syncKey}' (id={wall.Id.Value}) axis/endpoints drifted {maxDrift:F1}mm from IR curve (start={d0:F1}mm, mid={dm:F1}mm, end={d1:F1}mm)."
                 });
-            }
-        }
-
-        private static void ApplyCurtainGridDivisions(BimBuildContext b, Wall wall, Dictionary<string, object> el, double baseZFt, string syncKey)
-        {
-            b.Doc.Regenerate();
-            var grid = wall.CurtainGrid;
-            if (grid == null)
-            {
-                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
-                {
-                    ["source"] = "curtain_grid",
-                    ["severity"] = "warning",
-                    ["sync_key"] = syncKey,
-                    ["message"] = $"Wall '{wall.WallType?.Name}' has no CurtainGrid; choose a Curtain WallType to apply curtain_u_offsets/curtain_v_offsets."
-                });
-                return;
-            }
-
-            var lc = wall.Location as LocationCurve;
-            var baseCurve = lc?.Curve;
-            if (baseCurve == null) return;
-
-            double heightFt = wall.get_Parameter(BuiltInParameter.WALL_USER_HEIGHT_PARAM)?.AsDouble() ?? b.Ctx.ToFeet(3000.0);
-            XYZ midCurvePt = baseCurve.Evaluate(0.5, true);
-
-            // U-grid lines are horizontal lines at specified heights above baseZFt
-            if (el.TryGetValue("curtain_u_offsets", out var uObj) && uObj is IList<object> uList)
-            {
-                foreach (var rawU in uList)
-                {
-                    try
-                    {
-                        double uFt = b.Ctx.ToFeet(Convert.ToDouble(rawU));
-                        var pt = new XYZ(midCurvePt.X, midCurvePt.Y, baseZFt + uFt);
-                        grid.AddGridLine(true, pt, false);
-                    }
-                    catch (Exception ex)
-                    {
-                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
-                        {
-                            ["source"] = "curtain_grid",
-                            ["severity"] = "warning",
-                            ["sync_key"] = syncKey,
-                            ["message"] = $"CurtainGrid U-line at {rawU} skipped: {ex.Message}"
-                        });
-                    }
-                }
-            }
-
-            // V-grid lines are vertical mullions along wall curve length
-            if (el.TryGetValue("curtain_v_offsets", out var vObj) && vObj is IList<object> vList)
-            {
-                double totalLen = baseCurve.Length;
-                foreach (var rawV in vList)
-                {
-                    try
-                    {
-                        double vFt = b.Ctx.ToFeet(Convert.ToDouble(rawV));
-                        if (vFt <= 0.05 || vFt >= totalLen - 0.05) continue;
-                        double norm = vFt / totalLen;
-                        var curvePt = baseCurve.Evaluate(norm, true);
-                        var pt = new XYZ(curvePt.X, curvePt.Y, baseZFt + heightFt * 0.5);
-                        grid.AddGridLine(false, pt, false);
-                    }
-                    catch (Exception ex)
-                    {
-                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
-                        {
-                            ["source"] = "curtain_grid",
-                            ["severity"] = "warning",
-                            ["sync_key"] = syncKey,
-                            ["message"] = $"CurtainGrid V-line at {rawV} skipped: {ex.Message}"
-                        });
-                    }
-                }
             }
         }
 

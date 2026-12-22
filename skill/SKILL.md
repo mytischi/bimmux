@@ -110,7 +110,18 @@ bimmux-rhino read concept.3dm --map mapping.yaml `
   | python extras/report/bimmux_report.py - --png board.png --svg board.svg --passthrough `
   | bimmux --target 2026 --doc MyModel apply - --fallback-types --colors --prune --timeout-ms 300000 --json
 ```
-Pass `--timeout-ms <ms>` on `bimmux apply` (default `120000`) when syncing large models with many families/elements.
+Large models are applied in parts:
+- `--batch-seconds <s>` (default `30`) commits about every `<s>` seconds. If an apply is interrupted, repeat the same command: it continues from the last committed part without duplicates. `0` applies everything in one transaction.
+- `--timeout-ms <ms>` (default `120000`) is the wait for one part, not for the whole apply.
+
+Levels and grids: an untracked level or grid with the same name is adopted. One already tracked under another `sync_key` is reported as `LEVEL_NAME_CONFLICT` / `GRID_NAME_CONFLICT`.
+
+`--prune` never deletes loaded families.
+
+**Storefronts with doors.** Model a storefront as a curtain wall and put each door in a cell of its grid, not as one big family:
+- Python: `scene.add_storefront(sync_key, start, end, level, columns, rows, doors=[{"column": 1, "row": 0, "hinge": "start", "swing": "left"}])`. `columns` and `rows` are cell sizes between mullion axes.
+- BIMCraft: draw a curtain wall and place the door or window in it; `bimmux-bimcraft` writes the grid and cells to IR v0.3.
+- IR: wall `curtain`, door/window instance `cell`, family `hosting: "curtain_panel"`. The cell sets the door size.
 
 ### Step E — Native Revit 3D Verification Screenshot
 ```powershell

@@ -740,6 +740,10 @@ namespace Bimmux.RevitDaemon
             XYZ desiredFacing = TryReadDirectionVector(b.Ctx, el, "facing");
             XYZ desiredHand = TryReadDirectionVector(b.Ctx, el, "hand");
 
+            // Curtain wall door/window: fills a cell of the host's grid instead of cutting a hole at a point
+            if (JsonCodec.FindObject(el, "cell") != null)
+                return UpsertCurtainInsert(b, el, existing, symbol, host, desiredFacing, desiredHand, syncKey);
+
             // Face-hosted placement path (BIMCraft HostRef::Face -> Revit HostObjectUtils face reference)
             if (hostFaceObj != null && hostFaceObj.Count > 0 && host is HostObject faceHostObj)
             {

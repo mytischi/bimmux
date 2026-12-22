@@ -2,6 +2,7 @@ pub(crate) use bimmux_clash as clash;
 pub(crate) use bimmux_ir::{errors, ir, paths};
 pub(crate) use bimmux_rpc::pipe;
 
+mod apply_batches;
 mod cli_args;
 mod cmd_audit;
 mod cmd_clash;
@@ -95,6 +96,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             maps,
             no_auto_map,
             timeout_ms,
+            batch_seconds,
         } => cmd_sync::run_apply(
             cli,
             input.as_deref(),
@@ -106,6 +108,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             maps,
             *no_auto_map,
             *timeout_ms,
+            *batch_seconds,
             json_mode,
         ),
         Commands::Capture(c) => cmd_sync::run_capture(cli, c, json_mode),

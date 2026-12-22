@@ -90,7 +90,7 @@ namespace Bimmux.RevitDaemon
             {
                 _registry.SetInitialized(true);
                 if (sender is Application app)
-                    RefreshDocumentsFromApplication(app, activeTitleOverride: null);
+                    RefreshDocumentsFromApplication(app, activatedTitle: null, candidateTitle: null);
                 _registry.Log("ApplicationInitialized fired");
             }
             catch (Exception ex)
@@ -103,9 +103,10 @@ namespace Bimmux.RevitDaemon
         {
             try
             {
+                // Links open (and save) as documents too, but the user never works in them.
                 var doc = e.Document;
-                if (doc?.Application != null)
-                    RefreshDocumentsFromApplication(doc.Application, activeTitleOverride: doc.Title);
+                if (doc?.Application != null && !doc.IsLinked)
+                    RefreshDocumentsFromApplication(doc.Application, activatedTitle: null, candidateTitle: doc.Title);
             }
             catch (Exception ex)
             {
@@ -118,7 +119,7 @@ namespace Bimmux.RevitDaemon
             try
             {
                 if (sender is Application app)
-                    RefreshDocumentsFromApplication(app, activeTitleOverride: null);
+                    RefreshDocumentsFromApplication(app, activatedTitle: null, candidateTitle: null);
             }
             catch (Exception ex)
             {
@@ -132,7 +133,7 @@ namespace Bimmux.RevitDaemon
             {
                 var doc = e.CurrentActiveView?.Document;
                 if (doc?.Application != null)
-                    RefreshDocumentsFromApplication(doc.Application, activeTitleOverride: doc.Title);
+                    RefreshDocumentsFromApplication(doc.Application, activatedTitle: doc.Title, candidateTitle: null);
             }
             catch (Exception ex)
             {
@@ -140,15 +141,15 @@ namespace Bimmux.RevitDaemon
             }
         }
 
-        private void RefreshDocumentsFromApplication(Application app, string activeTitleOverride)
+        private void RefreshDocumentsFromApplication(Application app, string activatedTitle, string candidateTitle)
         {
             var names = new List<string>();
             foreach (Document d in app.Documents)
             {
-                if (d != null)
+                if (d != null && !d.IsLinked)
                     names.Add(d.Title ?? string.Empty);
             }
-            string active = activeTitleOverride ?? (names.Count > 0 ? names[0] : null);
+            string active = InstanceRegistry.ResolveActiveDocument(activatedTitle, _registry.ActiveDocument, candidateTitle, names);
             _registry.UpdateDocuments(active, names);
         }
     }

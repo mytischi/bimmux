@@ -27,7 +27,7 @@ namespace Bimmux.RevitDaemon
                 if (!string.IsNullOrEmpty(clean)) return clean;
             }
             var ver = typeof(InstanceRegistry).Assembly.GetName().Version;
-            return ver != null ? $"{ver.Major}.{ver.Minor}.{ver.Build}" : "0.8.4";
+            return ver != null ? $"{ver.Major}.{ver.Minor}.{ver.Build}" : "0.8.5";
         }
 
 #if NET8_0_OR_GREATER
@@ -94,6 +94,25 @@ namespace Bimmux.RevitDaemon
                 _initialized = initialized;
             }
             Flush();
+        }
+
+        /// <summary>
+        /// Picks the active document title. Only view activation makes a document active; opening, creating or saving
+        /// one keeps the current document while it is still open and otherwise falls back to that document.
+        /// </summary>
+        internal static string ResolveActiveDocument(
+            string activatedTitle,
+            string currentTitle,
+            string candidateTitle,
+            IList<string> openTitles)
+        {
+            if (!string.IsNullOrEmpty(activatedTitle))
+                return activatedTitle;
+            if (!string.IsNullOrEmpty(currentTitle) && openTitles.Contains(currentTitle))
+                return currentTitle;
+            if (!string.IsNullOrEmpty(candidateTitle) && openTitles.Contains(candidateTitle))
+                return candidateTitle;
+            return openTitles.Count > 0 ? openTitles[0] : null;
         }
 
         public void UpdateDocuments(string activeDocument, List<string> openDocuments)
