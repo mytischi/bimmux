@@ -1110,5 +1110,47 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(9001L, warn["element_id"]);
             Assert.Contains("IsMonitoringLinkElement", Assert.IsType<string>(warn["message"]));
         }
+
+        [Fact]
+        public void Arc119_ApplyProgressTracker_And_HonestTimeoutOutcome()
+        {
+            // 1. Timed out while still queued (never started in Revit UI thread)
+            var queuedOutcome = ApplyProgressTracker.BuildTimeoutOutcome(120000, started: false, completed: false, null);
+            Assert.Equal("REVIT_UI_TIMEOUT", queuedOutcome.ErrorCode);
+            Assert.True(queuedOutcome.Retryable);
+            var qStatus = Assert.IsType<Dictionary<string, object>>(queuedOutcome.ErrorContext["timeout_status"]);
+            Assert.False(Assert.IsType<bool>(qStatus["started"]));
+            Assert.False(Assert.IsType<bool>(qStatus["still_running_in_revit"]));
+            Assert.Equal(0, Assert.IsType<int>(qStatus["committed_elements"]));
+            Assert.False(Assert.IsType<bool>(qStatus["rolled_back"]));
+
+            // 2. Timed out mid-apply -> reports phase, in-flight count, still_running_in_revit=true, and cancellation_requested=true
+            var tracker = new ApplyProgressTracker();
+            tracker.SetTotals(120, 520);
+            tracker.SetPhase("elements");
+            tracker.SetFamiliesProcessed(120);
+            tracker.SetElementsProcessed(210);
+            tracker.RequestCancel();
+
+            var snap = tracker.ToSnapshot(started: true, completed: false);
+            var runningOutcome = ApplyProgressTracker.BuildTimeoutOutcome(120000, started: true, completed: false, snap);
+            Assert.Equal("REVIT_UI_TIMEOUT", runningOutcome.ErrorCode);
+            Assert.Contains("elements", runningOutcome.ErrorMessage);
+            Assert.Contains("still_running_in_revit=True", runningOutcome.ErrorMessage);
+            var rStatus = Assert.IsType<Dictionary<string, object>>(runningOutcome.ErrorContext["timeout_status"]);
+            Assert.True(Assert.IsType<bool>(rStatus["still_running_in_revit"]));
+            Assert.True(Assert.IsType<bool>(rStatus["cancellation_requested"]));
+            Assert.Equal(120, Assert.IsType<int>(rStatus["families_processed"]));
+            Assert.Equal(210, Assert.IsType<int>(rStatus["in_flight_elements"]));
+            Assert.Equal(0, Assert.IsType<int>(rStatus["committed_elements"]));
+            Assert.False(Assert.IsType<bool>(rStatus["rolled_back"]));
+
+            // 3. After cooperative rollback finishes -> rolled_back=true, still_running_in_revit=false
+            tracker.MarkRolledBack();
+            var rbSnap = tracker.ToSnapshot(started: true, completed: true);
+            Assert.False(Assert.IsType<bool>(rbSnap["still_running_in_revit"]));
+            Assert.True(Assert.IsType<bool>(rbSnap["rolled_back"]));
+            Assert.Equal(0, Assert.IsType<int>(rbSnap["committed_elements"]));
+        }
     }
 }

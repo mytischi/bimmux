@@ -531,10 +531,14 @@ namespace Bimmux.RevitDaemon
             bool applyAnnotations,
             bool applyColors,
             string baseDir,
-            List<Dictionary<string, object>> warnings)
+            List<Dictionary<string, object>> warnings,
+            ApplyProgressTracker progress = null)
         {
             ValidateSchemaVersion(ir);
             var elements = SortElementsTopologically(ExtractElements(ir));
+            int famTotal = (ir.TryGetValue("family_definitions", out var fdRaw) && fdRaw is IList<object> fdList) ? fdList.Count : 0;
+            progress?.SetTotals(famTotal, elements.Count);
+            progress?.SetPhase("prepare");
             var sourceObj = JsonCodec.GetObject(ir, "source");
             var sourceId = JsonCodec.GetString(sourceObj, "id", "default") ?? "default";
 
@@ -574,19 +578,37 @@ namespace Bimmux.RevitDaemon
                 Dictionary<string, BimBuilder.PrecompiledFamilyInfo> precompiledFamilies = null;
                 if (ir.ContainsKey("family_definitions"))
                 {
+                    progress?.SetPhase("precompile_families");
                     precompiledFamilies = BimBuilder.PrecompileFamilyDefinitionsOutsideTransaction(buildCtx, ir);
+                    progress?.SetFamiliesProcessed(precompiledFamilies?.Count ?? 0);
+                    if (progress?.IsCancelRequested == true)
+                    {
+                        progress.MarkRolledBack();
+                        throw new OperationCanceledException("Apply cancelled due to RPC timeout during family precompilation.");
+                    }
                 }
 
                 txContext.Start();
 
+                try
+                {
                 // IR v0.3 Pass 0: materials -> system_types (CompoundStructure) -> LoadFamily (Tier 1 / 2 / 3)
                 if (ir.ContainsKey("materials") || ir.ContainsKey("system_types") || ir.ContainsKey("family_definitions"))
                 {
+                    progress?.SetPhase("pass0_definitions");
                     pass0Summary = BimBuilder.ApplyPass0Definitions(buildCtx, ir, sourceId, precompiledFamilies);
+                    if (progress?.IsCancelRequested == true)
+                        throw new OperationCanceledException("Apply cancelled due to RPC timeout during Pass 0 definitions.");
                 }
 
+                progress?.SetPhase("elements");
+                int processedIdx = 0;
                 foreach (var el in elements)
                 {
+                    if (progress?.IsCancelRequested == true)
+                        throw new OperationCanceledException($"Apply cancelled due to RPC timeout after {processedIdx}/{elements.Count} elements.");
+                    processedIdx++;
+                    progress?.SetElementsProcessed(processedIdx);
                     var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
                     var kind = (JsonCodec.GetString(el, "kind", string.Empty) ?? string.Empty).ToLowerInvariant();
                     var hashes = ElementTracker.ComputeHashes(el, includeAnnotationWriteParams: applyAnnotations);
@@ -813,7 +835,15 @@ namespace Bimmux.RevitDaemon
                     }
                 }
 
+                progress?.SetPhase("committing");
                 txContext.Complete();
+                progress?.MarkCommitted(created + updated + adopted + recreated);
+                }
+                catch
+                {
+                    progress?.MarkRolledBack();
+                    throw;
+                }
             }
 
             var applyRes = new Dictionary<string, object>(StringComparer.Ordinal)

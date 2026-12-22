@@ -94,6 +94,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             strict,
             maps,
             no_auto_map,
+            timeout_ms,
         } => cmd_sync::run_apply(
             cli,
             input.as_deref(),
@@ -104,6 +105,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             *strict,
             maps,
             *no_auto_map,
+            *timeout_ms,
             json_mode,
         ),
         Commands::Capture(c) => cmd_sync::run_capture(cli, c, json_mode),

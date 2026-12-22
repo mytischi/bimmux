@@ -183,6 +183,30 @@ impl CliError {
             let _ = writeln!(&mut out, "  retryable: true");
         }
         if let Some(ctx) = &self.context {
+            if let Some(ts) = ctx.get("timeout_status").and_then(Value::as_object) {
+                let phase = ts.get("phase").and_then(Value::as_str).unwrap_or("unknown");
+                let still_running = ts
+                    .get("still_running_in_revit")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let committed = ts
+                    .get("committed_elements")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let in_flight = ts
+                    .get("in_flight_elements")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let rolled_back = ts
+                    .get("rolled_back")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let _ = writeln!(
+                    &mut out,
+                    "  timeout status: phase={}, still_running_in_revit={}, committed={}, in_flight={}, rolled_back={}",
+                    phase, still_running, committed, in_flight, rolled_back
+                );
+            }
             if let Some(failures) = ctx.get("failures").and_then(Value::as_array) {
                 if !failures.is_empty() {
                     let _ = writeln!(&mut out, "  revit failures ({}):", failures.len());

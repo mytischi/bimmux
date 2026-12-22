@@ -856,6 +856,8 @@ namespace Bimmux.RevitDaemon
                         hint: "Ensure 'ir' is a valid Scene/BIM IR object or 'ir_path' points to a readable UTF-8 JSON/NDJSON file.");
                 }
 
+                int clampedTimeoutMs = Math.Max(1000, timeoutMs);
+                var progress = new ApplyProgressTracker();
                 var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
                 {
                     var doc = uiapp.ActiveUIDocument?.Document;
@@ -863,8 +865,8 @@ namespace Bimmux.RevitDaemon
                         throw new InvalidOperationException("No active Revit document is open.");
                     GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
                     GuardPolicy.AssertWritable(doc, Process.GetCurrentProcess().Id, uiapp.Application.VersionNumber);
-                    return SyncEngine.Apply(doc, ir, prune, fallbackTypes, applyAnnotations, applyColors, baseDir, warnings);
-                }, timeoutMs: timeoutMs, suppressDialogs: true).ConfigureAwait(false);
+                    return SyncEngine.Apply(doc, ir, prune, fallbackTypes, applyAnnotations, applyColors, baseDir, warnings, progress);
+                }, timeoutMs: clampedTimeoutMs, suppressDialogs: true, progress: progress).ConfigureAwait(false);
 
                 return outcome.Ok
                     ? OkResponse(reqId, outcome.Result, outcome.Warnings, sw)

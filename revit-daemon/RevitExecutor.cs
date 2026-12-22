@@ -22,6 +22,151 @@ namespace Bimmux.RevitDaemon
     }
 
     /// <summary>
+    /// Thread-safe progress &amp; cooperative cancellation tracker for long-running <c>apply</c> calls.
+    /// Allows <see cref="RevitExecutor"/> to return an honest timeout snapshot showing what was
+    /// committed, what was in-flight/rolled back, and whether Revit is still executing on the UI thread.
+    /// </summary>
+    internal sealed class ApplyProgressTracker
+    {
+        private readonly object _lock = new object();
+        private volatile bool _cancelRequested;
+        private string _phase = "queued";
+        private int _familiesProcessed;
+        private int _familiesTotal;
+        private int _elementsProcessed;
+        private int _elementsTotal;
+        private int _committedElements;
+        private bool _rolledBack;
+
+        public bool IsCancelRequested => _cancelRequested;
+
+        public void RequestCancel() => _cancelRequested = true;
+
+        public void SetPhase(string phase)
+        {
+            lock (_lock) { _phase = phase ?? "unknown"; }
+        }
+
+        public void SetTotals(int familiesTotal, int elementsTotal)
+        {
+            lock (_lock)
+            {
+                _familiesTotal = familiesTotal;
+                _elementsTotal = elementsTotal;
+            }
+        }
+
+        public void SetFamiliesProcessed(int count)
+        {
+            lock (_lock) { _familiesProcessed = count; }
+        }
+
+        public void SetElementsProcessed(int count)
+        {
+            lock (_lock) { _elementsProcessed = count; }
+        }
+
+        public void MarkCommitted(int committedElements)
+        {
+            lock (_lock)
+            {
+                _committedElements = committedElements;
+                _rolledBack = false;
+                _phase = "completed";
+            }
+        }
+
+        public void MarkRolledBack()
+        {
+            lock (_lock)
+            {
+                _committedElements = 0;
+                _rolledBack = true;
+                _phase = "rolled_back";
+            }
+        }
+
+        public Dictionary<string, object> ToSnapshot(bool started, bool completed)
+        {
+            lock (_lock)
+            {
+                bool stillRunning = started && !completed;
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["started"] = started,
+                    ["completed"] = completed,
+                    ["still_running_in_revit"] = stillRunning,
+                    ["cancellation_requested"] = _cancelRequested,
+                    ["phase"] = _phase,
+                    ["families_processed"] = _familiesProcessed,
+                    ["families_total"] = _familiesTotal,
+                    ["elements_processed"] = _elementsProcessed,
+                    ["elements_total"] = _elementsTotal,
+                    ["committed_elements"] = _committedElements,
+                    ["in_flight_elements"] = Math.Max(0, _elementsProcessed - _committedElements),
+                    ["rolled_back"] = _rolledBack
+                };
+            }
+        }
+
+        /// <summary>
+        /// Pure-managed builder for honest <c>REVIT_UI_TIMEOUT</c> responses reporting whether
+        /// execution started, is still running in Revit, how much was committed, and whether rollback occurred.
+        /// </summary>
+        internal static ExecutionOutcome BuildTimeoutOutcome(
+            int timeoutMs,
+            bool started,
+            bool completed,
+            Dictionary<string, object> progressSnapshot = null)
+        {
+            bool stillRunning = started && !completed;
+            var status = progressSnapshot != null
+                ? new Dictionary<string, object>(progressSnapshot, StringComparer.Ordinal)
+                : new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["started"] = started,
+                    ["completed"] = completed,
+                    ["still_running_in_revit"] = stillRunning,
+                    ["phase"] = started ? "running" : "queued",
+                    ["committed_elements"] = 0,
+                    ["in_flight_elements"] = 0,
+                    ["rolled_back"] = false
+                };
+            status["started"] = started;
+            status["completed"] = completed;
+            status["still_running_in_revit"] = stillRunning;
+            status["timeout_ms"] = timeoutMs;
+
+            string phase = JsonCodec.GetString(status, "phase", started ? "running" : "queued");
+            int committed = JsonCodec.GetInt(status, "committed_elements", 0);
+            int inFlight = JsonCodec.GetInt(status, "in_flight_elements", 0);
+            bool rolledBack = JsonCodec.GetBool(status, "rolled_back", false);
+
+            string msg = !started
+                ? $"Revit UI thread did not start ExternalEvent within {timeoutMs} ms (queued, not executed; committed=0, rolled_back=false)."
+                : $"Revit operation exceeded timeout of {timeoutMs} ms at phase '{phase}' (still_running_in_revit={stillRunning}, committed={committed}, in_flight={inFlight}, rolled_back={rolledBack}).";
+
+            string hint = !started
+                ? "Check if Revit is sitting on Home Screen (no open document), has a modal dialog open, or is inside Sketch/Edit mode, then retry."
+                : "Increase --timeout-ms (e.g. --timeout-ms 600000) for large models. If still_running_in_revit=true, wait for Revit to finish rolling back before retrying.";
+
+            return new ExecutionOutcome
+            {
+                Ok = false,
+                ErrorCode = "REVIT_UI_TIMEOUT",
+                ErrorMessage = msg,
+                ErrorHint = hint,
+                Retryable = true,
+                ErrorContext = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["timeout_ms"] = timeoutMs,
+                    ["timeout_status"] = status
+                }
+            };
+        }
+    }
+
+    /// <summary>
     /// Marshals RPC work items onto Revit's single-threaded UI loop via ExternalEvent,
     /// with scoped dialog suppression and IFailuresPreprocessor-backed TransactionGroup execution.
     /// </summary>
@@ -32,6 +177,9 @@ namespace Bimmux.RevitDaemon
             public Func<UIApplication, List<Dictionary<string, object>>, Dictionary<string, object>> Action;
             public TaskCompletionSource<ExecutionOutcome> Completion;
             public bool SuppressDialogs;
+            public ApplyProgressTracker Progress;
+            public volatile bool Started;
+            public volatile bool Completed;
             public volatile bool Cancelled;
         }
 
@@ -56,7 +204,8 @@ namespace Bimmux.RevitDaemon
         public async Task<ExecutionOutcome> ExecuteAsync(
             Func<UIApplication, List<Dictionary<string, object>>, Dictionary<string, object>> action,
             int timeoutMs = 10000,
-            bool suppressDialogs = true)
+            bool suppressDialogs = true,
+            ApplyProgressTracker progress = null)
         {
             if (_externalEvent == null)
             {
@@ -74,7 +223,8 @@ namespace Bimmux.RevitDaemon
             {
                 Action = action,
                 Completion = new TaskCompletionSource<ExecutionOutcome>(TaskCreationOptions.RunContinuationsAsynchronously),
-                SuppressDialogs = suppressDialogs
+                SuppressDialogs = suppressDialogs,
+                Progress = progress
             };
 
             _queue.Enqueue(item);
@@ -97,14 +247,9 @@ namespace Bimmux.RevitDaemon
             if (completed != item.Completion.Task)
             {
                 item.Cancelled = true;
-                return new ExecutionOutcome
-                {
-                    Ok = false,
-                    ErrorCode = "REVIT_UI_TIMEOUT",
-                    ErrorMessage = $"Revit UI thread did not execute ExternalEvent within {timeoutMs} ms.",
-                    ErrorHint = "Check if Revit is sitting on Home Screen (no open document), has a modal dialog open, or is inside Sketch/Edit mode, then retry.",
-                    Retryable = true
-                };
+                item.Progress?.RequestCancel();
+                var snap = item.Progress?.ToSnapshot(item.Started, item.Completed);
+                return ApplyProgressTracker.BuildTimeoutOutcome(timeoutMs, item.Started, item.Completed, snap);
             }
 
             return await item.Completion.Task.ConfigureAwait(false);
@@ -117,6 +262,7 @@ namespace Bimmux.RevitDaemon
                 if (item.Cancelled)
                     continue;
 
+                item.Started = true;
                 var warnings = new List<Dictionary<string, object>>();
                 try
                 {
@@ -130,6 +276,7 @@ namespace Bimmux.RevitDaemon
                     }
 
                     var result = item.Action(app, warnings);
+                    item.Completed = true;
                     item.Completion.TrySetResult(new ExecutionOutcome
                     {
                         Ok = true,
@@ -139,6 +286,7 @@ namespace Bimmux.RevitDaemon
                 }
                 catch (GuardViolationException gex)
                 {
+                    item.Completed = true;
                     _registry.Log($"GUARD [{gex.ErrorCode}]: {gex.Message}");
                     item.Completion.TrySetResult(new ExecutionOutcome
                     {
@@ -153,6 +301,7 @@ namespace Bimmux.RevitDaemon
                 }
                 catch (Exception ex)
                 {
+                    item.Completed = true;
                     var classified = BimmuxException.Classify(ex);
                     _registry.Log($"ERROR [{classified.ErrorCode}] UI execution failed: {ex}");
                     item.Completion.TrySetResult(new ExecutionOutcome
@@ -168,6 +317,7 @@ namespace Bimmux.RevitDaemon
                 }
                 finally
                 {
+                    item.Completed = true;
                     if (item.SuppressDialogs)
                     {
                         lock (_dialogLock)
