@@ -127,10 +127,21 @@ def test_audit_detects_z_gap_to_slab_and_protrusion(clean_box_ir: dict[str, Any]
     for el in clean_box_ir["elements"]:
         if el["sync_key"] == "wall/south":
             el.pop("top_level", None)
-            el["height"] = 3300  # 300mm gap below L02 slab at 3600mm
+            el["height"] = 3050  # 300mm gap below L02 slab underside at 3350mm (3600 top, 250 thick)
         elif el["sync_key"] == "wall/north":
             el.pop("top_level", None)
-            el["height"] = 4000  # 400mm protrusion above L02 slab
+            el["height"] = 4000  # perimeter wall above the topmost slab is a parapet, not a clash
+    clean_box_ir["elements"].append(
+        {
+            "sync_key": "wall/interior",
+            "kind": "wall",
+            "name": "Wall Interior",
+            "level": "L01",
+            "type_name": "Generic - 200mm",
+            "height": 4000,  # 400mm protrusion through the L02 slab
+            "curve": {"type": "line", "start": [1500, 1500, 0], "end": [4000, 1500, 0]},
+        }
+    )
 
     report = _audit_scene(bimmux_bin, clean_box_ir)
     z_gaps = [d for d in report["defects"] if d["code"] == "Z_GAP_TO_SLAB"]
@@ -142,7 +153,7 @@ def test_audit_detects_z_gap_to_slab_and_protrusion(clean_box_ir: dict[str, Any]
     assert z_gaps[0]["metrics"]["z_gap_mm"] == 300.0
 
     assert len(clashes) == 1
-    assert clashes[0]["sync_key"] == "wall/north"
+    assert clashes[0]["sync_key"] == "wall/interior"
     assert clashes[0]["metrics"]["protrusion_mm"] == 400.0
 
 
