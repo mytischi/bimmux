@@ -14,6 +14,13 @@ pub const DEFAULT_REPO: &str = "mytischi/bimmux";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CACHE_TTL_SECS: u64 = 24 * 60 * 60;
 const REVIT_YEARS: [&str; 3] = ["2024", "2025", "2026"];
+const CANONICAL_SKILL_MD: &str = include_str!("../../skill/SKILL.md");
+const CANONICAL_WORKFLOW_DOC: &str = include_str!("../../docs/building-modeling-workflow.md");
+const CANONICAL_CAD_DOC: &str = include_str!("../../docs/agent-cad-guideline.md");
+const SKILL_DOC_FILES: [(&str, &str); 2] = [
+    ("building-modeling-workflow.md", CANONICAL_WORKFLOW_DOC),
+    ("agent-cad-guideline.md", CANONICAL_CAD_DOC),
+];
 
 #[derive(Args, Debug, Clone)]
 pub struct UpdateArgs {
@@ -153,6 +160,219 @@ pub struct UpdateCheckStatus {
 pub struct PendingRevitReport {
     pub applied: Vec<String>,
     pub still_pending: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SkillInstallStatus {
+    pub host: String,
+    pub host_present: bool,
+    pub path: String,
+    pub installed: bool,
+    pub is_link: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_target: Option<String>,
+    pub outdated: bool,
+    pub status: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+}
+
+fn normalize_lf(s: &str) -> String {
+    s.replace("\r\n", "\n")
+}
+
+fn is_reparse_or_symlink(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_docs_in_dir(docs_dir: &Path, label_prefix: &str, reasons: &mut Vec<String>) {
+    for (name, canonical) in SKILL_DOC_FILES {
+        let p = docs_dir.join(name);
+        if !p.is_file() {
+            reasons.push(format!("missing {}{}", label_prefix, name));
+            continue;
+        }
+        match fs::read_to_string(&p) {
+            Ok(actual) => {
+                if normalize_lf(&actual) != normalize_lf(canonical) {
+                    reasons.push(format!("outdated {}{}", label_prefix, name));
+                }
+            }
+            Err(_) => {
+                reasons.push(format!("unreadable {}{}", label_prefix, name));
+            }
+        }
+    }
+}
+
+pub fn inspect_skill_at(host: &str, host_present: bool, skill_dir: &Path) -> SkillInstallStatus {
+    let skill_md = skill_dir.join("SKILL.md");
+    let dir_is_link = is_reparse_or_symlink(skill_dir);
+    let file_is_link = is_reparse_or_symlink(&skill_md);
+    let is_link = dir_is_link || file_is_link;
+    let link_target = if dir_is_link {
+        fs::read_link(skill_dir)
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+    } else if file_is_link {
+        fs::read_link(&skill_md)
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+    } else {
+        None
+    };
+
+    if !skill_md.is_file() {
+        return SkillInstallStatus {
+            host: host.to_string(),
+            host_present,
+            path: skill_md.to_string_lossy().to_string(),
+            installed: false,
+            is_link,
+            link_target,
+            outdated: false,
+            status: if host_present {
+                "not_installed".to_string()
+            } else {
+                "host_not_detected".to_string()
+            },
+            reasons: Vec::new(),
+        };
+    }
+
+    let expected_raw = normalize_lf(CANONICAL_SKILL_MD);
+    let expected_bundled = expected_raw.replace("](../docs/", "](docs/");
+    let mut reasons = Vec::new();
+
+    match fs::read_to_string(&skill_md) {
+        Ok(raw_actual) => {
+            let actual = normalize_lf(&raw_actual);
+            if actual == expected_bundled {
+                check_docs_in_dir(&skill_dir.join("docs"), "docs/", &mut reasons);
+            } else if actual == expected_raw {
+                // Only valid if ../docs/<file> resolves relative to the skill directory (e.g. direct repo/app link)
+                let parent_docs = fs::canonicalize(skill_dir)
+                    .ok()
+                    .and_then(|p| p.parent().map(|pp| pp.join("docs")));
+                if let Some(ref pdocs) = parent_docs {
+                    let all_present = SKILL_DOC_FILES.iter().all(|(n, _)| pdocs.join(n).is_file());
+                    if all_present {
+                        check_docs_in_dir(pdocs, "../docs/", &mut reasons);
+                    } else {
+                        reasons.push("broken relative doc links (../docs/...)".to_string());
+                    }
+                } else {
+                    reasons.push("broken relative doc links (../docs/...)".to_string());
+                }
+            } else {
+                reasons.push(format!("SKILL.md differs from bimmux v{}", CURRENT_VERSION));
+                if actual.contains("](../docs/") {
+                    let parent_docs = skill_dir.parent().map(|p| p.join("docs"));
+                    let ok = parent_docs
+                        .as_ref()
+                        .map(|d| SKILL_DOC_FILES.iter().all(|(n, _)| d.join(n).is_file()))
+                        .unwrap_or(false);
+                    if !ok {
+                        reasons.push("broken relative doc links (../docs/...)".to_string());
+                    }
+                } else if actual.contains("](docs/") {
+                    for (name, _) in SKILL_DOC_FILES {
+                        if !skill_dir.join("docs").join(name).is_file() {
+                            reasons.push(format!("missing docs/{}", name));
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            reasons.push(format!("failed reading SKILL.md: {}", e));
+        }
+    }
+
+    let outdated = !reasons.is_empty();
+    SkillInstallStatus {
+        host: host.to_string(),
+        host_present,
+        path: skill_md.to_string_lossy().to_string(),
+        installed: true,
+        is_link,
+        link_target,
+        outdated,
+        status: if outdated {
+            "outdated".to_string()
+        } else {
+            "up_to_date".to_string()
+        },
+        reasons,
+    }
+}
+
+pub fn inspect_installed_skills_in(user_profile: &Path) -> Vec<SkillInstallStatus> {
+    let agents_dir = user_profile.join(".agents").join("skills").join("bimmux");
+    let claude_root = user_profile.join(".claude");
+    let claude_dir = claude_root.join("skills").join("bimmux");
+    vec![
+        inspect_skill_at("agents", true, &agents_dir),
+        inspect_skill_at("claude", claude_root.is_dir(), &claude_dir),
+    ]
+}
+
+pub fn inspect_installed_skills() -> Vec<SkillInstallStatus> {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_default();
+    if home.trim().is_empty() {
+        return Vec::new();
+    }
+    inspect_installed_skills_in(Path::new(&home))
+}
+
+pub fn print_skills_human(skills: &[SkillInstallStatus]) {
+    if skills.is_empty() {
+        return;
+    }
+    println!("  Skills       :");
+    for s in skills {
+        let link_note = if s.is_link {
+            match &s.link_target {
+                Some(t) => format!(" [link -> {}]", t),
+                None => " [link]".to_string(),
+            }
+        } else {
+            String::new()
+        };
+        let state = match s.status.as_str() {
+            "up_to_date" => "up to date".to_string(),
+            "outdated" => {
+                if s.reasons.is_empty() {
+                    "outdated -> run 'bimmux update'".to_string()
+                } else {
+                    format!("outdated ({}) -> run 'bimmux update'", s.reasons.join("; "))
+                }
+            }
+            "not_installed" => "not installed".to_string(),
+            _ => "not detected (~/.claude absent)".to_string(),
+        };
+        if s.installed {
+            println!("    {:<6} : {}{} ({})", s.host, s.path, link_note, state);
+        } else {
+            println!("    {:<6} : {} ({})", s.host, state, s.path);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1148,6 +1368,56 @@ mod tests {
         }
         let err = extract_zip_safe(&bad_zip, &tmp.join("bad_out")).unwrap_err();
         assert!(err.contains("unsafe ZIP path"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn skill_inspection_detects_up_to_date_outdated_missing_and_claude_host() {
+        let tmp = std::env::temp_dir().join(format!("bimmux_skill_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Neither installed, .claude absent
+        let res0 = inspect_installed_skills_in(&tmp);
+        assert_eq!(res0.len(), 2);
+        assert_eq!(res0[0].host, "agents");
+        assert!(!res0[0].installed);
+        assert_eq!(res0[0].status, "not_installed");
+        assert_eq!(res0[1].host, "claude");
+        assert!(!res0[1].host_present);
+        assert_eq!(res0[1].status, "host_not_detected");
+
+        // 2. Old agents copy with broken ../docs/ links -> outdated
+        let agents_dir = tmp.join(".agents").join("skills").join("bimmux");
+        fs::create_dir_all(&agents_dir).unwrap();
+        fs::write(agents_dir.join("SKILL.md"), CANONICAL_SKILL_MD).unwrap();
+        let res1 = inspect_installed_skills_in(&tmp);
+        assert!(res1[0].installed);
+        assert!(res1[0].outdated);
+        assert_eq!(res1[0].status, "outdated");
+        assert!(res1[0].reasons.iter().any(|r| r.contains("broken relative doc links")));
+
+        // 3. Proper bundled install in both .agents and .claude -> up_to_date
+        let bundled = normalize_lf(CANONICAL_SKILL_MD).replace("](../docs/", "](docs/");
+        for dir in [
+            agents_dir.clone(),
+            tmp.join(".claude").join("skills").join("bimmux"),
+        ] {
+            fs::create_dir_all(dir.join("docs")).unwrap();
+            fs::write(dir.join("SKILL.md"), &bundled).unwrap();
+            fs::write(dir.join("docs").join("building-modeling-workflow.md"), CANONICAL_WORKFLOW_DOC).unwrap();
+            fs::write(dir.join("docs").join("agent-cad-guideline.md"), CANONICAL_CAD_DOC).unwrap();
+        }
+        let res2 = inspect_installed_skills_in(&tmp);
+        assert!(res2[0].installed && !res2[0].outdated && res2[0].status == "up_to_date");
+        assert!(res2[1].host_present && res2[1].installed && !res2[1].outdated && res2[1].status == "up_to_date");
+
+        // 4. Missing one bundled doc in claude -> outdated
+        fs::remove_file(tmp.join(".claude").join("skills").join("bimmux").join("docs").join("agent-cad-guideline.md")).unwrap();
+        let res3 = inspect_installed_skills_in(&tmp);
+        assert!(res3[1].outdated);
+        assert!(res3[1].reasons.iter().any(|r| r.contains("agent-cad-guideline.md")));
 
         let _ = fs::remove_dir_all(&tmp);
     }

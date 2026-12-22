@@ -21,7 +21,7 @@ What gets installed (no administrator rights needed):
 - **`Bimmux.RevitDaemon.dll`** + `.addin` manifest for detected **Revit 2024** (`net48`), **Revit 2025**, and **Revit 2026** (`net8.0-windows`).
 - **`bimmux_bridge.rb`** live Ruby bridge for detected **SketchUp 2021–2026**.
 - **Python host adapters** (Rhino, Blender, SketchUp, `bimmux_py`) when Python 3 is installed. Optional heavy/regional plugins (`extras/struct`, `extras/insolation`, `extras/report`, `extras/inspect`, `extras/agr`) live in `extras/` and are opt-in.
-- **Agent skill (`SKILL.md`)** → `%USERPROFILE%\.agents\skills\bimmux\SKILL.md`.
+- **Agent skill (`SKILL.md` + bundled docs)** → `%USERPROFILE%\.agents\skills\bimmux\` (and `%USERPROFILE%\.claude\skills\bimmux\` when `%USERPROFILE%\.claude` exists).
 
 Optional Python extras (only needed for specific adapters/filters):
 ```powershell

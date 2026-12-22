@@ -123,12 +123,14 @@ pub fn run_doctor(json_mode: bool) -> Result<u8, CliError> {
         })
         .unwrap_or(0);
     let guards_cfg = load_guards_config();
+    let skills = update::inspect_installed_skills();
 
     let report = json!({
         "ok": true,
         "revit_connected": live_count > 0,
         "version": update::CURRENT_VERSION,
         "update": update_status,
+        "skills": skills,
         "applied_pending_revit_years": Vec::<String>::new(),
         "pending_revit_years": pending_years,
         "revit_versions": versions,
@@ -186,6 +188,7 @@ pub fn run_doctor(json_mode: bool) -> Result<u8, CliError> {
             "  Guards (R/O) : docs={} pids={} versions={}",
             g_docs, g_pids, g_vers
         );
+        update::print_skills_human(&skills);
         if update_status.update_available {
             if let Some(ref latest) = update_status.latest_version {
                 println!("  Update       : v{} available -> run 'bimmux update'", latest);

@@ -57,7 +57,7 @@ Always use real level and type names from `catalog.json` (or pass `--fallback-ty
 
 Follow the CAD Modeling Guideline in [`docs/agent-cad-guideline.md`](../docs/agent-cad-guideline.md) (closed loops/solids, shared datum levels, flush joints, real catalog thicknesses, zero micro-segments or overlaps).
 
-If the links do not open, both files are in `%LOCALAPPDATA%\bimmux\app\docs\`.
+Installed copies bundle both files under `docs/` next to `SKILL.md` (canonical copies live in `%LOCALAPPDATA%\bimmux\app\docs\`).
 
 | Source | Command | Notes |
 | --- | --- | --- |
