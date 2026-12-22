@@ -43,6 +43,15 @@ struct InstanceFrame {
 }
 
 impl InstanceFrame {
+    fn identity() -> Self {
+        Self {
+            origin: [0.0, 0.0, 0.0],
+            ax: [1.0, 0.0, 0.0],
+            ay: [0.0, 1.0, 0.0],
+            az: [0.0, 0.0, 1.0],
+        }
+    }
+
     fn from_pos_rot(origin: [f64; 3], rot_deg: f64, mirrored: bool) -> Self {
         let (sr, cr) = rot_deg.to_radians().sin_cos();
         let sx = if mirrored { -1.0 } else { 1.0 };
@@ -1422,75 +1431,7 @@ pub fn compile_family_instance_v03_details(
     }
 
     // Compute exact world-space frame (face-hosted vs wall-opening vs level-hosted)
-    let world_frame = if let (Some(wall), Some(hf)) = (host_wall, el.get("host_face")) {
-        let face_str = hf
-            .get("face")
-            .and_then(Value::as_str)
-            .unwrap_or("exterior")
-            .to_lowercase();
-        let is_ext = face_str != "interior";
-        let out_n = if is_ext {
-            wall.left_normal_xy
-        } else {
-            [-wall.left_normal_xy[0], -wall.left_normal_xy[1]]
-        };
-        let half_t = wall.thickness_mm * 0.5;
-        let origin = if let Some(uv) = hf.get("uv").and_then(Value::as_array) {
-            let u = uv.first().and_then(Value::as_f64).unwrap_or(0.0) * scale;
-            let v = uv.get(1).and_then(Value::as_f64).unwrap_or(0.0) * scale;
-            [
-                wall.p0[0] + wall.dir_xy[0] * u + out_n[0] * half_t,
-                wall.p0[1] + wall.dir_xy[1] * u + out_n[1] * half_t,
-                wall.p0[2] + v,
-            ]
-        } else if let Some(loc) = el.get("location").and_then(|p| parse_pt3(p, scale)) {
-            [
-                loc[0] + out_n[0] * half_t,
-                loc[1] + out_n[1] * half_t,
-                if loc[2].abs() < 1e-3 { lvl_z } else { loc[2] },
-            ]
-        } else {
-            wall.p0
-        };
-        let ax = if is_ext {
-            [-wall.dir_xy[0], -wall.dir_xy[1], 0.0]
-        } else {
-            [wall.dir_xy[0], wall.dir_xy[1], 0.0]
-        };
-        InstanceFrame {
-            origin,
-            ax,
-            ay: [0.0, 0.0, 1.0],
-            az: [out_n[0], out_n[1], 0.0],
-        }
-    } else if let Some(wall) = host_wall {
-        let loc = el.get("location").and_then(|p| parse_pt3(p, scale))?;
-        let sill = el
-            .get("sill_height")
-            .and_then(Value::as_f64)
-            .map(|v| v * scale)
-            .unwrap_or_else(|| (loc[2] - wall.p0[2]).max(0.0));
-        let origin = [loc[0], loc[1], wall.p0[2] + sill];
-        let sx = if mirrored { -1.0 } else { 1.0 };
-        InstanceFrame {
-            origin,
-            ax: [wall.dir_xy[0] * sx, wall.dir_xy[1] * sx, 0.0],
-            ay: [wall.left_normal_xy[0], wall.left_normal_xy[1], 0.0],
-            az: [0.0, 0.0, 1.0],
-        }
-    } else {
-        let loc = el.get("location").and_then(|p| parse_pt3(p, scale))?;
-        let z0 = if loc[2].abs() < 1e-3 && lvl_z.abs() > 1e-3 {
-            lvl_z
-        } else {
-            loc[2]
-        };
-        let rot = el
-            .get("rotation_deg")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        InstanceFrame::from_pos_rot([loc[0], loc[1], z0], rot, mirrored)
-    };
+    let world_frame = compute_family_world_frame(el, host_wall, scale, lvl_z, mirrored)?;
 
     let type_hint = el
         .get("type_ref")
@@ -1613,6 +1554,238 @@ pub fn build_family_instance_v03_parts(
     compile_family_instance_v03_details(el, ctx, scale, lvl_z, fallback_rgba)
         .map(|d| d.parts)
         .unwrap_or_default()
+}
+
+fn compute_family_world_frame(
+    el: &Value,
+    host_wall: Option<&HostWallInfo>,
+    scale: f64,
+    lvl_z: f64,
+    mirrored: bool,
+) -> Option<InstanceFrame> {
+    if let (Some(wall), Some(hf)) = (host_wall, el.get("host_face")) {
+        let face_str = hf
+            .get("face")
+            .and_then(Value::as_str)
+            .unwrap_or("exterior")
+            .to_lowercase();
+        let is_ext = face_str != "interior";
+        let out_n = if is_ext {
+            wall.left_normal_xy
+        } else {
+            [-wall.left_normal_xy[0], -wall.left_normal_xy[1]]
+        };
+        let half_t = wall.thickness_mm * 0.5;
+        let origin = if let Some(uv) = hf.get("uv").and_then(Value::as_array) {
+            let u = uv.first().and_then(Value::as_f64).unwrap_or(0.0) * scale;
+            let v = uv.get(1).and_then(Value::as_f64).unwrap_or(0.0) * scale;
+            [
+                wall.p0[0] + wall.dir_xy[0] * u + out_n[0] * half_t,
+                wall.p0[1] + wall.dir_xy[1] * u + out_n[1] * half_t,
+                wall.p0[2] + v,
+            ]
+        } else if let Some(loc) = el.get("location").and_then(|p| parse_pt3(p, scale)) {
+            [
+                loc[0] + out_n[0] * half_t,
+                loc[1] + out_n[1] * half_t,
+                if loc[2].abs() < 1e-3 { lvl_z } else { loc[2] },
+            ]
+        } else {
+            wall.p0
+        };
+        let ax = if is_ext {
+            [-wall.dir_xy[0], -wall.dir_xy[1], 0.0]
+        } else {
+            [wall.dir_xy[0], wall.dir_xy[1], 0.0]
+        };
+        Some(InstanceFrame {
+            origin,
+            ax,
+            ay: [0.0, 0.0, 1.0],
+            az: [out_n[0], out_n[1], 0.0],
+        })
+    } else if let Some(wall) = host_wall {
+        let loc = el.get("location").and_then(|p| parse_pt3(p, scale))?;
+        let sill = el
+            .get("sill_height")
+            .and_then(Value::as_f64)
+            .map(|v| v * scale)
+            .unwrap_or_else(|| (loc[2] - wall.p0[2]).max(0.0));
+        let origin = [loc[0], loc[1], wall.p0[2] + sill];
+        let sx = if mirrored { -1.0 } else { 1.0 };
+        Some(InstanceFrame {
+            origin,
+            ax: [wall.dir_xy[0] * sx, wall.dir_xy[1] * sx, 0.0],
+            ay: [wall.left_normal_xy[0], wall.left_normal_xy[1], 0.0],
+            az: [0.0, 0.0, 1.0],
+        })
+    } else {
+        let loc = el.get("location").and_then(|p| parse_pt3(p, scale))?;
+        let z0 = if loc[2].abs() < 1e-3 && lvl_z.abs() > 1e-3 {
+            lvl_z
+        } else {
+            loc[2]
+        };
+        let rot = el
+            .get("rotation_deg")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        Some(InstanceFrame::from_pos_rot([loc[0], loc[1], z0], rot, mirrored))
+    }
+}
+
+/// Cache of local-space merged solid meshes keyed by `(family_key, type_hint, host_wall_thick_0_1mm)`.
+pub type FamilyLocalMeshCache = HashMap<(String, String, Option<i64>), Option<RawMesh>>;
+
+fn merge_solid_parts(parts: Vec<(RawMesh, u32, [f32; 4])>) -> Option<RawMesh> {
+    let mut total_v = 0usize;
+    let mut total_t = 0usize;
+    for ((vs, ts), role, _) in &parts {
+        if *role == ROLE_SOLID {
+            total_v += vs.len();
+            total_t += ts.len();
+        }
+    }
+    if total_v < 3 || total_t == 0 {
+        return None;
+    }
+    let mut verts = Vec::with_capacity(total_v);
+    let mut tris = Vec::with_capacity(total_t);
+    for ((vs, ts), role, _) in parts {
+        if role != ROLE_SOLID || vs.len() < 3 || ts.is_empty() {
+            continue;
+        }
+        let base = verts.len() as u32;
+        verts.extend(vs);
+        for [a, b, c] in ts {
+            tris.push([base + a, base + b, base + c]);
+        }
+    }
+    if verts.len() >= 3 && !tris.is_empty() {
+        Some((verts, tris))
+    } else {
+        None
+    }
+}
+
+fn instance_overrides_family_param(el: &Value, fdef: &Value) -> bool {
+    let Some(el_params) = el.get("parameters").and_then(Value::as_object) else {
+        return false;
+    };
+    if el_params.is_empty() {
+        return false;
+    }
+    let Some(f_params) = fdef.get("parameters").and_then(Value::as_array) else {
+        return false;
+    };
+    for fp in f_params {
+        if let Some(name) = fp.get("name").and_then(Value::as_str) {
+            if el_params.keys().any(|k| k.eq_ignore_ascii_case(name)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Fast solid-only world-space `RawMesh` compiler for `family_instance` / `door` / `window`,
+/// suitable for 3D clash detection on thousands of elements (omits cosmetic connectors & 2D symbols,
+/// and reuses cached local meshes per `(family, type, wall_thickness)` when no instance overrides exist).
+pub fn build_family_instance_v03_solid_mesh(
+    el: &Value,
+    ctx: &IrV03Context,
+    scale: f64,
+    lvl_z: f64,
+    local_cache: &mut FamilyLocalMeshCache,
+) -> Option<RawMesh> {
+    let fdef = lookup_fdef(&ctx.family_defs, el)?;
+
+    // Adaptive component family
+    if let Some(apts_raw) = el.get("adaptive_points").and_then(Value::as_array) {
+        let apts: Vec<[f64; 3]> = apts_raw
+            .iter()
+            .filter_map(|p| parse_pt3(p, scale))
+            .collect();
+        if apts.len() >= 3 {
+            let thick = fdef
+                .get("adaptive")
+                .and_then(|a| a.get("forms"))
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|f| f.get("distance"))
+                .and_then(Value::as_f64)
+                .filter(|d| d.abs() > 5.0)
+                .map(f64::abs)
+                .unwrap_or(36.0);
+            return build_adaptive_quad_slab(&apts, thick);
+        }
+    }
+
+    let host_wall = el
+        .get("host_sync_key")
+        .and_then(Value::as_str)
+        .and_then(|k| ctx.host_walls.get(&k.trim().to_lowercase()));
+    let mirrored = el.get("mirrored").and_then(Value::as_bool).unwrap_or(false);
+    let world_frame = compute_family_world_frame(el, host_wall, scale, lvl_z, mirrored)?;
+
+    let type_hint = el
+        .get("type_ref")
+        .and_then(Value::as_str)
+        .or_else(|| el.get("type_name").and_then(Value::as_str))
+        .unwrap_or("");
+    let fallback_rgba = [0.8, 0.8, 0.8, 1.0];
+
+    if !instance_overrides_family_param(el, fdef) {
+        let fkey = fdef
+            .get("key")
+            .or_else(|| fdef.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let wall_bucket = host_wall.map(|w| (w.thickness_mm * 10.0).round() as i64);
+        let cache_key = (fkey, type_hint.trim().to_lowercase(), wall_bucket);
+        let local_mesh = local_cache
+            .entry(cache_key)
+            .or_insert_with(|| {
+                let (num_vars, str_vars) =
+                    build_param_env(fdef, el, host_wall.map(|w| w.thickness_mm));
+                let mut parts = Vec::new();
+                build_fdef_parts_recursive(
+                    fdef,
+                    &num_vars,
+                    &str_vars,
+                    type_hint,
+                    &InstanceFrame::identity(),
+                    ctx,
+                    fallback_rgba,
+                    &mut parts,
+                    None,
+                    None,
+                    0,
+                );
+                merge_solid_parts(parts)
+            })
+            .clone()?;
+        return Some(world_frame.transform_mesh(local_mesh));
+    }
+
+    let (num_vars, str_vars) = build_param_env(fdef, el, host_wall.map(|w| w.thickness_mm));
+    let mut parts = Vec::new();
+    build_fdef_parts_recursive(
+        fdef,
+        &num_vars,
+        &str_vars,
+        type_hint,
+        &world_frame,
+        ctx,
+        fallback_rgba,
+        &mut parts,
+        None,
+        None,
+        0,
+    );
+    merge_solid_parts(parts)
 }
 
 #[cfg(test)]

@@ -29,7 +29,7 @@ pub use scene::{
     VIEWER_SCHEMA_VERSION,
 };
 pub use v03::{
-    build_family_instance_v03_parts, build_wall_with_openings_meshes, classify_family_tier,
-    compile_family_instance_v03_details, HostWallInfo, IrV03Context, V03FamilyDetails,
-    WallOpeningBox,
+    build_family_instance_v03_parts, build_family_instance_v03_solid_mesh,
+    build_wall_with_openings_meshes, classify_family_tier, compile_family_instance_v03_details,
+    FamilyLocalMeshCache, HostWallInfo, IrV03Context, V03FamilyDetails, WallOpeningBox,
 };

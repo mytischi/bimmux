@@ -100,20 +100,28 @@ pub fn transform_clash_bodies(bodies: &mut [ClashBody], offset_mm: [f64; 3], rot
     }
 }
 
-/// Convert a Scene/BIM IR v0.1/v0.2 JSON document into `ClashBody` instances in millimeters.
-#[allow(dead_code)]
-pub fn bodies_from_ir(doc: &Value, source_set: &str) -> Vec<ClashBody> {
-    bodies_from_ir_with_prebuilt(doc, source_set, None, None)
+/// Result of compiling Scene/BIM IR elements into 3D clash bodies plus any non-fatal warnings
+/// (such as family instances skipped because they lack real mesh/family_definition geometry).
+#[derive(Debug, Clone, Default)]
+pub struct BodiesBuildResult {
+    pub bodies: Vec<ClashBody>,
+    pub warnings: Vec<String>,
 }
 
-/// Convert a Scene/BIM IR v0.1/v0.2 JSON document into `ClashBody` instances in millimeters,
+/// Convert a Scene/BIM IR v0.1/v0.2/v0.3 JSON document into `ClashBody` instances in millimeters.
+#[allow(dead_code)]
+pub fn bodies_from_ir(doc: &Value, source_set: &str) -> Vec<ClashBody> {
+    bodies_from_ir_with_diagnostics(doc, source_set, None, None).bodies
+}
+
+/// Convert a Scene/BIM IR v0.1/v0.2/v0.3 JSON document into `ClashBody` instances in millimeters,
 /// optionally using real element thicknesses/cross-sections from a Revit catalog (`--catalog`).
 pub fn bodies_from_ir_with_hints(
     doc: &Value,
     source_set: &str,
     hints: Option<&DimensionHints>,
 ) -> Vec<ClashBody> {
-    bodies_from_ir_with_prebuilt(doc, source_set, hints, None)
+    bodies_from_ir_with_diagnostics(doc, source_set, hints, None).bodies
 }
 
 /// Convert a Scene/BIM IR document into `ClashBody` instances in millimeters, using typed
@@ -124,6 +132,17 @@ pub fn bodies_from_ir_with_prebuilt(
     hints: Option<&DimensionHints>,
     prebuilt: Option<&bimmux_geom::PrebuiltMeshMap>,
 ) -> Vec<ClashBody> {
+    bodies_from_ir_with_diagnostics(doc, source_set, hints, prebuilt).bodies
+}
+
+/// Convert a Scene/BIM IR document into `ClashBody` instances in millimeters and return any
+/// geometry warnings (e.g. `family_instance`/`door`/`window` lacking geometry).
+pub fn bodies_from_ir_with_diagnostics(
+    doc: &Value,
+    source_set: &str,
+    hints: Option<&DimensionHints>,
+    prebuilt: Option<&bimmux_geom::PrebuiltMeshMap>,
+) -> BodiesBuildResult {
     let defs = geometry_defaults();
     let units = doc.get("units").and_then(Value::as_str).unwrap_or("mm");
     let scale = if units.eq_ignore_ascii_case("m") {
@@ -133,7 +152,7 @@ pub fn bodies_from_ir_with_prebuilt(
     };
     let elements = match doc.get("elements").and_then(Value::as_array) {
         Some(a) => a,
-        None => return Vec::new(),
+        None => return BodiesBuildResult::default(),
     };
 
     let mut level_z: HashMap<String, f64> = HashMap::new();
@@ -164,7 +183,10 @@ pub fn bodies_from_ir_with_prebuilt(
         }
     }
 
+    let v03_ctx = bimmux_geom::IrV03Context::from_doc(doc, scale, &level_z);
+    let mut fam_mesh_cache = bimmux_geom::FamilyLocalMeshCache::new();
     let mut bodies = Vec::new();
+    let mut warnings = Vec::new();
     for (idx, el) in elements.iter().enumerate() {
         let kind = el
             .get("kind")
@@ -510,15 +532,32 @@ pub fn bodies_from_ir_with_prebuilt(
                         .and_then(|mp| bimmux_geom::merge_parts_to_raw_mesh(&mp))
                 })
                 .or_else(|| resolve_element_mesh(el, scale)),
-            "family_instance" | "door" | "window" => el
-                .get("location")
-                .and_then(|p| parse_pt3(p, scale))
-                .map(|loc| {
-                    axis_box(
-                        [loc[0] - 250.0, loc[1] - 250.0, loc[2]],
-                        [loc[0] + 250.0, loc[1] + 250.0, loc[2] + 500.0],
-                    )
-                }),
+            "family_instance" | "door" | "window" => {
+                let resolved = prebuilt
+                    .and_then(|m| m.get(&sync_key))
+                    .and_then(|pg| bimmux_geom::merge_parts_to_raw_mesh(&pg.parts))
+                    .or_else(|| {
+                        bimmux_geom::build_family_instance_v03_solid_mesh(
+                            el,
+                            &v03_ctx,
+                            scale,
+                            lvl_z,
+                            &mut fam_mesh_cache,
+                        )
+                    })
+                    .or_else(|| {
+                        bimmux_geom::parse_inline_mesh_parts(el, scale)
+                            .and_then(|mp| bimmux_geom::merge_parts_to_raw_mesh(&mp))
+                    })
+                    .or_else(|| resolve_element_mesh(el, scale));
+                if resolved.is_none() {
+                    warnings.push(format!(
+                        "Skipped {} '{}' from 3D clash check: no family_definition, baked, or inline mesh geometry available.",
+                        kind, sync_key
+                    ));
+                }
+                resolved
+            }
             _ => None,
         };
 
@@ -550,7 +589,7 @@ pub fn bodies_from_ir_with_prebuilt(
             }
         }
     }
-    bodies
+    BodiesBuildResult { bodies, warnings }
 }
 
 // ---------------------------------------------------------------------------

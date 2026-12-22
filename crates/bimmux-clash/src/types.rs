@@ -241,6 +241,8 @@ pub struct ClashReport {
     pub summary: ClashSummary,
     pub clusters: Vec<ClashCluster>,
     pub clashes: Vec<ClashFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub geometry_warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,6 +255,8 @@ pub struct IncrementalClashReport {
     pub warnings: Vec<ClashFinding>,
     pub excluded_joints: usize,
     pub elapsed_ms: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub geometry_warnings: Vec<String>,
 }
 
 pub(crate) fn round2(v: f64) -> f64 {

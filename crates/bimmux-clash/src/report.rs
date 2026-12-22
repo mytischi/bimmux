@@ -68,6 +68,7 @@ pub fn incremental_to_clash_report(
         },
         clusters,
         clashes,
+        geometry_warnings: inc.geometry_warnings.clone(),
     }
 }
 
@@ -96,6 +97,7 @@ fn inject_annotations_and_summary(
     doc: &mut Value,
     findings_with_severity: &[(&ClashFinding, bool)],
     excluded_joints: usize,
+    geometry_warnings: &[String],
 ) -> (usize, usize) {
     let mut per_key: HashMap<String, Vec<Value>> = HashMap::new();
     let mut errors_count = 0usize;
@@ -180,6 +182,14 @@ fn inject_annotations_and_summary(
             root.insert("diagnostics".into(), Value::Array(Vec::new()));
         }
         if let Some(arr) = root.get_mut("diagnostics").and_then(Value::as_array_mut) {
+            for w in geometry_warnings {
+                arr.push(json!({
+                    "filter": "bimmux-clash",
+                    "level": "warn",
+                    "code": "CLASH_MISSING_GEOMETRY",
+                    "message": w
+                }));
+            }
             arr.push(diag);
         }
     }
@@ -196,7 +206,12 @@ pub fn annotate_ir_with_clashes(doc: &mut Value, report: &ClashReport) -> (usize
         .iter()
         .map(|f| (f, is_blocking_clash(f)))
         .collect();
-    inject_annotations_and_summary(doc, &items, report.summary.excluded_joints)
+    inject_annotations_and_summary(
+        doc,
+        &items,
+        report.summary.excluded_joints,
+        &report.geometry_warnings,
+    )
 }
 
 /// Inject valid `scene-ir.v0.2.json` `annotations[]` onto clashing elements and append
@@ -214,7 +229,7 @@ pub fn annotate_ir_with_incremental_clashes(
     for f in &report.warnings {
         items.push((f, false));
     }
-    inject_annotations_and_summary(doc, &items, report.excluded_joints)
+    inject_annotations_and_summary(doc, &items, report.excluded_joints, &report.geometry_warnings)
 }
 
 pub fn print_clash_human(report: &ClashReport) {
@@ -268,6 +283,15 @@ pub fn print_clash_human(report: &ClashReport) {
             report.clashes.len() - 20
         );
     }
+    for w in report.geometry_warnings.iter().take(10) {
+        println!("  [WARN] {}", w);
+    }
+    if report.geometry_warnings.len() > 10 {
+        println!(
+            "  ... and {} more geometry warnings",
+            report.geometry_warnings.len() - 10
+        );
+    }
 }
 
 pub fn print_incremental_clash_human(report: &IncrementalClashReport) {
@@ -316,5 +340,14 @@ pub fn print_incremental_clash_human(report: &IncrementalClashReport) {
     }
     if !report.warnings.is_empty() {
         print_list("WARN", &report.warnings);
+    }
+    for w in report.geometry_warnings.iter().take(10) {
+        println!("  [WARN] {}", w);
+    }
+    if report.geometry_warnings.len() > 10 {
+        println!(
+            "  ... and {} more geometry warnings",
+            report.geometry_warnings.len() - 10
+        );
     }
 }

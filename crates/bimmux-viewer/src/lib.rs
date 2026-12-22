@@ -6,8 +6,8 @@
 //! Chromium PNG captures.
 
 use bimmux_clash::{
-    bodies_from_ir, incremental_to_clash_report, run_clash_detection, run_incremental_clash,
-    ClashMatrixConfig,
+    bodies_from_ir_with_diagnostics, incremental_to_clash_report, run_clash_detection,
+    run_incremental_clash, ClashMatrixConfig,
 };
 use bimmux_geom::bpv1::{pack_ir_to_bpv1, PackOptions};
 use bimmux_geom::scene::{ir_to_viewer_scene, SceneOptions};
@@ -206,14 +206,17 @@ pub fn run_in_process_clash(
     if no_joint_exclusions {
         cfg.ignore_construction_joints = false;
     }
-    let bodies = bodies_from_ir(ir_doc, "viewer");
+    let res = bodies_from_ir_with_diagnostics(ir_doc, "viewer", None, None);
     if let Some(base) = base_doc {
-        let base_bodies = bodies_from_ir(base, "base");
-        let inc = run_incremental_clash(&base_bodies, &bodies, &cfg);
+        let base_res = bodies_from_ir_with_diagnostics(base, "base", None, None);
+        let mut inc = run_incremental_clash(&base_res.bodies, &res.bodies, &cfg);
+        inc.geometry_warnings.extend(base_res.warnings);
+        inc.geometry_warnings.extend(res.warnings);
         let full = incremental_to_clash_report(&inc, cfg.cluster_radius_mm);
         serde_json::to_value(&full).unwrap_or_else(|_| json!({}))
     } else {
-        let report = run_clash_detection(&bodies, &cfg);
+        let mut report = run_clash_detection(&res.bodies, &cfg);
+        report.geometry_warnings = res.warnings;
         serde_json::to_value(&report).unwrap_or_else(|_| json!({}))
     }
 }

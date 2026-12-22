@@ -1,7 +1,9 @@
 //! Unit tests for the clash detection engine, geometry builders, MEP primitives/joints,
 //! and `--filter` IR annotation injector.
 
-use super::geometry::{bodies_from_ir, bodies_from_ir_with_hints, build_trimesh};
+use super::geometry::{
+    bodies_from_ir, bodies_from_ir_with_diagnostics, bodies_from_ir_with_hints, build_trimesh,
+};
 use super::joints::is_construction_joint;
 use super::report::{annotate_ir_with_clashes, annotate_ir_with_incremental_clashes};
 use super::types::{
@@ -669,8 +671,24 @@ fn slab_with_two_openings_and_reversed_winding() {
 #[test]
 fn corner_and_t_junction_walls_excluded_while_parallel_and_x_crossing_clash() {
     let ir_joints = json!({
-        "schema_version": "0.1",
+        "schema_version": "0.3",
         "units": "mm",
+        "family_definitions": [{
+            "key": "test/door_900",
+            "name": "Door 900",
+            "category": "OST_Doors",
+            "hosting": "wall_opening",
+            "types": [{ "key": "Std", "name": "Std", "values": {} }],
+            "parametric": {
+                "forms": [{
+                    "id": "leaf",
+                    "kind": "box_extrusion",
+                    "x0": "-450", "x1": "450",
+                    "y0": "-100", "y1": "100",
+                    "z0": "0", "z1": "2100"
+                }]
+            }
+        }],
         "elements": [
             {
                 "sync_key": "wall/south",
@@ -700,6 +718,8 @@ fn corner_and_t_junction_walls_excluded_while_parallel_and_x_crossing_clash() {
                 "sync_key": "door/main",
                 "kind": "door",
                 "level": "Level 1",
+                "family_ref": "test/door_900",
+                "type_ref": "Std",
                 "host_sync_key": "wall/south",
                 "location": [1500, 0, 0]
             }
@@ -1407,4 +1427,251 @@ fn mep_duplicate_pipe_and_pipe_piercing_equipment_still_clash() {
     let types: Vec<&str> = rep.clashes.iter().map(|c| c.clash_type.as_str()).collect();
     assert!(types.contains(&"duplicate"), "Expected duplicate pipe clash: {:?}", rep.clashes);
     assert!(types.contains(&"hard"), "Expected hard clash through AHU: {:?}", rep.clashes);
+}
+
+#[test]
+fn arc109_family_instance_uses_real_mesh_not_500mm_cube() {
+    let long_bar_def = json!({
+        "key": "test/long_bar",
+        "name": "LongBar",
+        "category": "OST_GenericModel",
+        "hosting": "level",
+        "types": [{ "key": "Std", "name": "Std", "values": {} }],
+        "parametric": {
+            "forms": [{
+                "id": "bar",
+                "kind": "box_extrusion",
+                "x0": "0", "x1": "3000",
+                "y0": "-100", "y1": "100",
+                "z0": "0", "z1": "1000"
+            }]
+        }
+    });
+    let thin_peg_def = json!({
+        "key": "test/thin_peg",
+        "name": "ThinPeg",
+        "category": "OST_GenericModel",
+        "hosting": "level",
+        "types": [{ "key": "Std", "name": "Std", "values": {} }],
+        "baked": {
+            "Std": {
+                "mesh": {
+                    "vertices": [
+                        [0.0, -40.0, 0.0], [80.0, -40.0, 0.0], [80.0, 40.0, 0.0], [0.0, 40.0, 0.0],
+                        [0.0, -40.0, 200.0], [80.0, -40.0, 200.0], [80.0, 40.0, 200.0], [0.0, 40.0, 200.0]
+                    ],
+                    "faces": [
+                        [0, 3, 2], [0, 2, 1], [4, 5, 6], [4, 6, 7],
+                        [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5],
+                        [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]
+                    ]
+                }
+            }
+        }
+    });
+
+    // 1. Long family hits wall 2800 mm away from insertion point
+    let ir_far_hit = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "family_definitions": [long_bar_def],
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            { "sync_key": "wall/far", "kind": "wall", "level": "Level 1", "thickness_mm": 200.0, "height": 3000.0, "curve": { "type": "line", "start": [2800.0, -1000.0, 0.0], "end": [2800.0, 1000.0, 0.0] } },
+            { "sync_key": "fam/long", "kind": "family_instance", "family_ref": "test/long_bar", "type_ref": "Std", "level": "Level 1", "location": [0.0, 0.0, 0.0], "rotation_deg": 0.0 }
+        ]
+    });
+    let rep_far = run_clash_detection(&bodies_from_ir(&ir_far_hit, "test"), &ClashMatrixConfig::default());
+    assert_eq!(rep_far.clashes.len(), 1, "Long bar must clash with wall at X=2800: {:?}", rep_far.clashes);
+
+    // 2. Nearby wall without touching (thin peg ends at X=80, wall face starts at X=100; old 250mm cube falsely clashed!)
+    let ir_near_miss = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "family_definitions": [thin_peg_def],
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            { "sync_key": "wall/near", "kind": "wall", "level": "Level 1", "thickness_mm": 200.0, "height": 3000.0, "curve": { "type": "line", "start": [200.0, -1000.0, 0.0], "end": [200.0, 1000.0, 0.0] } },
+            { "sync_key": "fam/peg", "kind": "family_instance", "family_ref": "test/thin_peg", "type_ref": "Std", "level": "Level 1", "location": [0.0, 0.0, 0.0] }
+        ]
+    });
+    let rep_near = run_clash_detection(&bodies_from_ir(&ir_near_miss, "test"), &ClashMatrixConfig::default());
+    assert_eq!(rep_near.clashes.len(), 0, "Non-touching peg must NOT clash: {:?}", rep_near.clashes);
+
+    // 3. Rotated 90 deg: long bar now extends along +Y (hits wall at Y=2800, misses wall at X=2800)
+    let ir_rot = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "family_definitions": [long_bar_def],
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            { "sync_key": "wall/x", "kind": "wall", "level": "Level 1", "thickness_mm": 200.0, "height": 3000.0, "curve": { "type": "line", "start": [2800.0, -1000.0, 0.0], "end": [2800.0, 1000.0, 0.0] } },
+            { "sync_key": "wall/y", "kind": "wall", "level": "Level 1", "thickness_mm": 200.0, "height": 3000.0, "curve": { "type": "line", "start": [-1000.0, 2800.0, 0.0], "end": [1000.0, 2800.0, 0.0] } },
+            { "sync_key": "fam/rot", "kind": "family_instance", "family_ref": "test/long_bar", "type_ref": "Std", "level": "Level 1", "location": [0.0, 0.0, 0.0], "rotation_deg": 90.0 }
+        ]
+    });
+    let rep_rot = run_clash_detection(&bodies_from_ir(&ir_rot, "test"), &ClashMatrixConfig::default());
+    assert_eq!(rep_rot.clashes.len(), 1, "Rotated bar must hit only wall/y: {:?}", rep_rot.clashes);
+    let hit_keys = [
+        rep_rot.clashes[0].element_a.sync_key.as_str(),
+        rep_rot.clashes[0].element_b.sync_key.as_str(),
+    ];
+    assert!(hit_keys.contains(&"wall/y") && hit_keys.contains(&"fam/rot"));
+
+    // 4. Mirrored: long bar extends along -X (hits wall at X=-2800, misses X=+2800)
+    let ir_mir = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "family_definitions": [long_bar_def],
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            { "sync_key": "wall/pos", "kind": "wall", "level": "Level 1", "thickness_mm": 200.0, "height": 3000.0, "curve": { "type": "line", "start": [2800.0, -1000.0, 0.0], "end": [2800.0, 1000.0, 0.0] } },
+            { "sync_key": "wall/neg", "kind": "wall", "level": "Level 1", "thickness_mm": 200.0, "height": 3000.0, "curve": { "type": "line", "start": [-2800.0, -1000.0, 0.0], "end": [-2800.0, 1000.0, 0.0] } },
+            { "sync_key": "fam/mir", "kind": "family_instance", "family_ref": "test/long_bar", "type_ref": "Std", "level": "Level 1", "location": [0.0, 0.0, 0.0], "mirrored": true }
+        ]
+    });
+    let rep_mir = run_clash_detection(&bodies_from_ir(&ir_mir, "test"), &ClashMatrixConfig::default());
+    assert_eq!(rep_mir.clashes.len(), 1, "Mirrored bar must hit only wall/neg: {:?}", rep_mir.clashes);
+    let mir_keys = [
+        rep_mir.clashes[0].element_a.sync_key.as_str(),
+        rep_mir.clashes[0].element_b.sync_key.as_str(),
+    ];
+    assert!(mir_keys.contains(&"wall/neg") && mir_keys.contains(&"fam/mir"));
+
+    // 5. Face-touching without penetration (bar ends at X=3000, wall face starts at X=3000) -> 0 clashes
+    let ir_touch = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "family_definitions": [long_bar_def],
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            { "sync_key": "wall/touch", "kind": "wall", "level": "Level 1", "thickness_mm": 200.0, "height": 3000.0, "curve": { "type": "line", "start": [3100.0, -1000.0, 0.0], "end": [3100.0, 1000.0, 0.0] } },
+            { "sync_key": "fam/touch", "kind": "family_instance", "family_ref": "test/long_bar", "type_ref": "Std", "level": "Level 1", "location": [0.0, 0.0, 0.0] }
+        ]
+    });
+    let rep_touch = run_clash_detection(&bodies_from_ir(&ir_touch, "test"), &ClashMatrixConfig::default());
+    assert_eq!(rep_touch.clashes.len(), 0, "Exact face touch without penetration must NOT clash: {:?}", rep_touch.clashes);
+
+    // 6. Missing geometry produces warning and skips body (no fake 500x500x500 cube)
+    let ir_missing = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            { "sync_key": "wall/w1", "kind": "wall", "level": "Level 1", "thickness_mm": 200.0, "height": 3000.0, "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [5000.0, 0.0, 0.0] } },
+            { "sync_key": "fam/ghost", "kind": "family_instance", "family_name": "MissingFam", "type_name": "A", "level": "Level 1", "location": [1000.0, 0.0, 0.0] }
+        ]
+    });
+    let res_missing = bodies_from_ir_with_diagnostics(&ir_missing, "test", None, None);
+    assert_eq!(res_missing.bodies.len(), 1, "Only wall body should be built");
+    assert_eq!(res_missing.warnings.len(), 1);
+    assert!(res_missing.warnings[0].contains("fam/ghost"));
+
+    // 7. Wall-hosted insert oriented along host wall (Y-axis wall) hits pipe at its real frame, not its host wall
+    let door_def = json!({
+        "key": "test/wide_door",
+        "name": "WideDoor",
+        "category": "OST_Doors",
+        "hosting": "wall_opening",
+        "types": [{ "key": "Std", "name": "Std", "values": {} }],
+        "parametric": {
+            "forms": [{
+                "id": "leaf",
+                "kind": "box_extrusion",
+                "x0": "-1000", "x1": "1000",
+                "y0": "-60", "y1": "60",
+                "z0": "0", "z1": "2100"
+            }]
+        }
+    });
+    let ir_hosted = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "family_definitions": [door_def],
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            { "sync_key": "wall/y_host", "kind": "wall", "level": "Level 1", "thickness_mm": 200.0, "height": 3000.0, "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [0.0, 6000.0, 0.0] } },
+            { "sync_key": "door/y_ins", "kind": "family_instance", "family_ref": "test/wide_door", "type_ref": "Std", "level": "Level 1", "host_sync_key": "wall/y_host", "location": [0.0, 3000.0, 0.0], "sill_height": 0.0 },
+            // Pipe passes through Y=3800 (800mm from door insertion point along host wall Y axis, well outside old 250mm cube!)
+            { "sync_key": "pipe/hit_door", "kind": "pipe", "level": "Level 1", "diameter_mm": 100.0, "curve": { "type": "line", "start": [-500.0, 3800.0, 1000.0], "end": [500.0, 3800.0, 1000.0] } }
+        ]
+    });
+    let rep_hosted = run_clash_detection(&bodies_from_ir(&ir_hosted, "test"), &ClashMatrixConfig::default());
+    assert!(
+        rep_hosted.clashes.iter().any(|c| {
+            let ks = [c.element_a.sync_key.as_str(), c.element_b.sync_key.as_str()];
+            ks.contains(&"door/y_ins") && ks.contains(&"pipe/hit_door")
+        }),
+        "Hosted wide door must clash with pipe crossing at Y=3800: {:?}",
+        rep_hosted.clashes
+    );
+    assert!(
+        !rep_hosted.clashes.iter().any(|c| {
+            let ks = [c.element_a.sync_key.as_str(), c.element_b.sync_key.as_str()];
+            ks.contains(&"door/y_ins") && ks.contains(&"wall/y_host")
+        }),
+        "Hosted door must NOT clash with its own host wall: {:?}",
+        rep_hosted.clashes
+    );
+
+    // 8. Cross-model --set-a vs --set-b with family_definitions
+    let ir_set_a = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "family_definitions": [long_bar_def],
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            { "sync_key": "fam/a_long", "kind": "family_instance", "family_ref": "test/long_bar", "type_ref": "Std", "level": "Level 1", "location": [0.0, 0.0, 0.0] }
+        ]
+    });
+    let ir_set_b = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            { "sync_key": "wall/b_far", "kind": "wall", "level": "Level 1", "thickness_mm": 200.0, "height": 3000.0, "curve": { "type": "line", "start": [2700.0, -1000.0, 0.0], "end": [2700.0, 1000.0, 0.0] } }
+        ]
+    });
+    let mut cross_bodies = bodies_from_ir(&ir_set_a, "set_a");
+    cross_bodies.extend(bodies_from_ir(&ir_set_b, "set_b"));
+    let mut cross_cfg = ClashMatrixConfig::default();
+    cross_cfg.rules.push(ClashRule {
+        name: "set_a vs set_b".into(),
+        mode: "hard".into(),
+        tolerance_mm: 5.0,
+        clearance_mm: 0.0,
+        severity: None,
+        set_a: SetFilter { sources: vec!["set_a".into()], ..Default::default() },
+        set_b: SetFilter { sources: vec!["set_b".into()], ..Default::default() },
+    });
+    let rep_cross = run_clash_detection(&cross_bodies, &cross_cfg);
+    assert_eq!(rep_cross.clashes.len(), 1, "Cross-set long family vs wall must clash: {:?}", rep_cross.clashes);
+
+    // 9. Performance sanity: 2000 cached family instances build & check quickly
+    let mut many_els = vec![json!({ "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 })];
+    for i in 0..2000usize {
+        let x = (i % 50) as f64 * 4000.0;
+        let y = (i / 50) as f64 * 4000.0;
+        many_els.push(json!({
+            "sync_key": format!("fam/inst_{}", i),
+            "kind": "family_instance",
+            "family_ref": "test/long_bar",
+            "type_ref": "Std",
+            "level": "Level 1",
+            "location": [x, y, 0.0]
+        }));
+    }
+    let ir_many = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "family_definitions": [long_bar_def],
+        "elements": many_els
+    });
+    let t0 = std::time::Instant::now();
+    let many_bodies = bodies_from_ir(&ir_many, "perf");
+    let rep_many = run_clash_detection(&many_bodies, &ClashMatrixConfig::default());
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert_eq!(many_bodies.len(), 2000);
+    assert_eq!(rep_many.clashes.len(), 0);
+    assert!(elapsed_ms < 5000, "2000 family instances took too long: {}ms", elapsed_ms);
 }
