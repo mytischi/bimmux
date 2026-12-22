@@ -396,6 +396,143 @@ fn short_guid_slug(guid: &str, fallback_id: &str) -> String {
     }
 }
 
+fn transliterate_cyrillic(c: char) -> Option<&'static str> {
+    Some(match c {
+        'А' => "A",
+        'а' => "a",
+        'Б' => "B",
+        'б' => "b",
+        'В' => "V",
+        'в' => "v",
+        'Г' => "G",
+        'г' => "g",
+        'Д' => "D",
+        'д' => "d",
+        'Е' => "E",
+        'е' => "e",
+        'Ё' => "Yo",
+        'ё' => "yo",
+        'Ж' => "Zh",
+        'ж' => "zh",
+        'З' => "Z",
+        'з' => "z",
+        'И' => "I",
+        'и' => "i",
+        'Й' => "Y",
+        'й' => "y",
+        'К' => "K",
+        'к' => "k",
+        'Л' => "L",
+        'л' => "l",
+        'М' => "M",
+        'м' => "m",
+        'Н' => "N",
+        'н' => "n",
+        'О' => "O",
+        'о' => "o",
+        'П' => "P",
+        'п' => "p",
+        'Р' => "R",
+        'р' => "r",
+        'С' => "S",
+        'с' => "s",
+        'Т' => "T",
+        'т' => "t",
+        'У' => "U",
+        'у' => "u",
+        'Ф' => "F",
+        'ф' => "f",
+        'Х' => "Kh",
+        'х' => "kh",
+        'Ц' => "Ts",
+        'ц' => "ts",
+        'Ч' => "Ch",
+        'ч' => "ch",
+        'Ш' => "Sh",
+        'ш' => "sh",
+        'Щ' => "Shch",
+        'щ' => "shch",
+        'Ъ' | 'ъ' | 'Ь' | 'ь' => "",
+        'Ы' => "Y",
+        'ы' => "y",
+        'Э' => "E",
+        'э' => "e",
+        'Ю' => "Yu",
+        'ю' => "yu",
+        'Я' => "Ya",
+        'я' => "ya",
+        'Є' => "Ye",
+        'є' => "ye",
+        'І' => "I",
+        'і' => "i",
+        'Ї' => "Yi",
+        'ї' => "yi",
+        'Ґ' => "G",
+        'ґ' => "g",
+        'Ў' => "U",
+        'ў' => "u",
+        _ => return None,
+    })
+}
+
+/// Deterministic, ASCII-safe slug derived from a level or grid name (ARC-138).
+/// Pure schema-safe ASCII names (`[A-Za-z0-9._-]`, <= 64 bytes) stay verbatim;
+/// any transformed name (spaces, punctuation, Cyrillic/Unicode, > 64 bytes) is
+/// transliterated and suffixed with an 8-hex SHA-256 of the exact original name
+/// so distinct names that collapse to one stem (e.g. Latin "A" vs Cyrillic "А",
+/// "Level 1" vs "Level_1") never produce equal keys.
+fn stable_datum_slug(raw: &str) -> String {
+    let is_safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    if !raw.is_empty() && raw.len() <= 64 && raw.chars().all(is_safe) {
+        return raw.to_string();
+    }
+
+    let mut stem = String::new();
+    let mut prev_sep = false;
+    for c in raw.chars() {
+        if is_safe(c) {
+            stem.push(c);
+            prev_sep = false;
+        } else if let Some(tr) = transliterate_cyrillic(c) {
+            if !tr.is_empty() {
+                stem.push_str(tr);
+                prev_sep = false;
+            }
+        } else if !prev_sep {
+            stem.push('_');
+            prev_sep = true;
+        }
+    }
+    let stem = stem.trim_matches('_');
+    let stem_trunc: String = stem.chars().take(48).collect();
+    let stem_clean = stem_trunc.trim_end_matches('_');
+
+    let digest = Sha256::digest(raw.as_bytes());
+    let hash8 = format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    );
+    if stem_clean.is_empty() {
+        format!("item_{}", hash8)
+    } else {
+        format!("{}_{}", stem_clean, hash8)
+    }
+}
+
+fn assign_unique_datum_key(base_key: &str, used: &mut HashSet<String>) -> String {
+    if used.insert(base_key.to_string()) {
+        return base_key.to_string();
+    }
+    let mut n = 2usize;
+    loop {
+        let cand = format!("{}_{}", base_key, n);
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
 fn sanitize_key_token(raw: &str) -> String {
     let out: String = raw
         .chars()
@@ -2144,7 +2281,17 @@ pub fn convert_bimc_project(
     let mut default_level_name = "Level 1".to_string();
     let mut default_level_elev = 0.0f64;
 
-    for (id_str, el) in &sorted_entries {
+    // Collect levels and assign deterministic name-based default sync_keys (ARC-138).
+    struct PendingLevel {
+        guid: String,
+        name: String,
+        elevation: f64,
+        explicit_key: Option<String>,
+        order_idx: usize,
+    }
+    let mut pending_levels: Vec<PendingLevel> = Vec::new();
+    let mut used_level_keys: HashSet<String> = HashSet::new();
+    for (order_idx, (id_str, el)) in sorted_entries.iter().enumerate() {
         if el.get("category").and_then(Value::as_str) == Some("level") {
             let guid = el.get("guid").and_then(Value::as_str).unwrap_or(id_str);
             let name = el
@@ -2154,20 +2301,120 @@ pub fn convert_bimc_project(
                 .to_string();
             let elev = el.get("elevation").and_then(Value::as_f64).unwrap_or(0.0);
             let (rt_sk, _) = extract_roundtrip_identity(el, &guid_to_name);
-            let sk = rt_sk.unwrap_or_else(|| format!("bimcraft/level/{}", short_guid_slug(guid, id_str)));
-            if levels_by_guid.is_empty() {
+            if let Some(ref k) = rt_sk {
+                used_level_keys.insert(k.clone());
+            }
+            if pending_levels.is_empty() {
                 default_level_name = name.clone();
                 default_level_elev = elev;
             }
-            levels_by_guid.insert(
-                guid.to_string(),
-                LevelInfo {
-                    sync_key: sk,
-                    name,
-                    elevation: elev,
-                },
-            );
+            pending_levels.push(PendingLevel {
+                guid: guid.to_string(),
+                name,
+                elevation: elev,
+                explicit_key: rt_sk,
+                order_idx,
+            });
         }
+    }
+    // Sort unnamed-key levels deterministically by (base_key, elevation, creation order)
+    // so equal-named levels always get the same disambiguation suffix across rebuilds.
+    let mut auto_level_indices: Vec<usize> = pending_levels
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.explicit_key.is_none())
+        .map(|(i, _)| i)
+        .collect();
+    auto_level_indices.sort_by(|&a, &b| {
+        let la = &pending_levels[a];
+        let lb = &pending_levels[b];
+        let ka = format!("bimcraft/level/{}", stable_datum_slug(&la.name));
+        let kb = format!("bimcraft/level/{}", stable_datum_slug(&lb.name));
+        let ea = (la.elevation * 1000.0).round() as i64;
+        let eb = (lb.elevation * 1000.0).round() as i64;
+        (ka, ea, la.order_idx).cmp(&(kb, eb, lb.order_idx))
+    });
+    let mut resolved_level_keys: Vec<String> = vec![String::new(); pending_levels.len()];
+    for (i, lvl) in pending_levels.iter().enumerate() {
+        if let Some(ref k) = lvl.explicit_key {
+            resolved_level_keys[i] = k.clone();
+        }
+    }
+    for i in auto_level_indices {
+        let base_key = format!("bimcraft/level/{}", stable_datum_slug(&pending_levels[i].name));
+        resolved_level_keys[i] = assign_unique_datum_key(&base_key, &mut used_level_keys);
+    }
+    for (lvl, sk) in pending_levels.into_iter().zip(resolved_level_keys) {
+        levels_by_guid.insert(
+            lvl.guid,
+            LevelInfo {
+                sync_key: sk,
+                name: lvl.name,
+                elevation: lvl.elevation,
+            },
+        );
+    }
+
+    // Collect grids and assign deterministic name-based default sync_keys (ARC-138).
+    struct PendingGrid {
+        guid: String,
+        name: String,
+        geom_key: (i64, i64, i64, i64),
+        explicit_key: Option<String>,
+        order_idx: usize,
+    }
+    let mut pending_grids: Vec<PendingGrid> = Vec::new();
+    let mut used_grid_keys: HashSet<String> = HashSet::new();
+    for (order_idx, (id_str, el)) in sorted_entries.iter().enumerate() {
+        if el.get("category").and_then(Value::as_str) == Some("grid") {
+            if let (Some(s), Some(e)) = (get_point2(el.get("start")), get_point2(el.get("end"))) {
+                let guid = el.get("guid").and_then(Value::as_str).unwrap_or(id_str);
+                let name = el
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(id_str)
+                    .to_string();
+                let (rt_sk, _) = extract_roundtrip_identity(el, &guid_to_name);
+                if let Some(ref k) = rt_sk {
+                    used_grid_keys.insert(k.clone());
+                }
+                let q = |v: f64| (v * 10.0).round() as i64;
+                let (a, b) = ((q(s[0]), q(s[1])), (q(e[0]), q(e[1])));
+                let (p0, p1) = if a <= b { (a, b) } else { (b, a) };
+                pending_grids.push(PendingGrid {
+                    guid: guid.to_string(),
+                    name,
+                    geom_key: (p0.0, p0.1, p1.0, p1.1),
+                    explicit_key: rt_sk,
+                    order_idx,
+                });
+            }
+        }
+    }
+    let mut auto_grid_indices: Vec<usize> = pending_grids
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| g.explicit_key.is_none())
+        .map(|(i, _)| i)
+        .collect();
+    auto_grid_indices.sort_by(|&a, &b| {
+        let ga = &pending_grids[a];
+        let gb = &pending_grids[b];
+        let ka = format!("bimcraft/grid/{}", stable_datum_slug(&ga.name));
+        let kb = format!("bimcraft/grid/{}", stable_datum_slug(&gb.name));
+        (ka, ga.geom_key, ga.order_idx).cmp(&(kb, gb.geom_key, gb.order_idx))
+    });
+    let mut grid_keys_by_guid: HashMap<String, String> = HashMap::with_capacity(pending_grids.len());
+    for g in &pending_grids {
+        if let Some(ref k) = g.explicit_key {
+            grid_keys_by_guid.insert(g.guid.clone(), k.clone());
+        }
+    }
+    for i in auto_grid_indices {
+        let g = &pending_grids[i];
+        let base_key = format!("bimcraft/grid/{}", stable_datum_slug(&g.name));
+        let sk = assign_unique_datum_key(&base_key, &mut used_grid_keys);
+        grid_keys_by_guid.insert(g.guid.clone(), sk);
     }
 
     let used_wall_types: HashSet<String> = sorted_entries
@@ -2356,7 +2603,11 @@ pub fn convert_bimc_project(
                 if let (Some(s), Some(e)) = (get_point2(el.get("start")), get_point2(el.get("end")))
                 {
                     let name = el.get("name").and_then(Value::as_str).unwrap_or(id_str);
-                    let sk = rt_sync_key.unwrap_or_else(|| format!("bimcraft/grid/{}", slug));
+                    let sk = grid_keys_by_guid
+                        .get(guid)
+                        .cloned()
+                        .or(rt_sync_key)
+                        .unwrap_or_else(|| format!("bimcraft/grid/{}", stable_datum_slug(name)));
                     let mut obj = Map::new();
                     obj.insert("sync_key".to_string(), json!(sk));
                     obj.insert("kind".to_string(), json!("grid"));
@@ -7514,5 +7765,73 @@ mod tests {
         assert!(top_syms.iter().any(|s| s["type"] == "line" && s["subcategory"] == "Plan Swing"));
         assert!(top_syms.iter().any(|s| s["type"] == "arc" && s["subcategory"] == "Swing Arc"));
         assert!(param_syms.iter().any(|s| s["type"] == "arc" && s["subcategory"] == "Swing Arc"));
+    }
+
+    #[test]
+    fn arc138_level_and_grid_default_keys_are_stable_across_rebuilds_and_never_collide() {
+        let build = |prefix: &str| {
+            json!({
+                "uid": 13801,
+                "elements": {
+                    "1": { "guid": format!("{prefix}-l1"), "category": "level", "name": "Этаж 1", "elevation": 0.0 },
+                    "2": { "guid": format!("{prefix}-l2"), "category": "level", "name": "Этаж 2", "elevation": 3300.0 },
+                    "3": { "guid": format!("{prefix}-l3"), "category": "level", "name": "Level 1", "elevation": 6600.0 },
+                    "4": { "guid": format!("{prefix}-l4"), "category": "level", "name": "Level_1", "elevation": 9900.0 },
+                    "5": { "guid": format!("{prefix}-l5"), "category": "level", "name": "Level 1", "elevation": 13200.0 },
+                    "6": { "guid": format!("{prefix}-l6"), "category": "level", "name": "Кровля", "elevation": 16500.0, "params": { "bimmux_sync_key": "custom/level/roof" } },
+                    "10": { "guid": format!("{prefix}-g1"), "category": "grid", "name": "1", "start": [0.0, 0.0], "end": [0.0, 10000.0] },
+                    "11": { "guid": format!("{prefix}-g2"), "category": "grid", "name": "1.1", "start": [3000.0, 0.0], "end": [3000.0, 10000.0] },
+                    "12": { "guid": format!("{prefix}-g3"), "category": "grid", "name": "A", "start": [0.0, 0.0], "end": [10000.0, 0.0] },
+                    "13": { "guid": format!("{prefix}-g4"), "category": "grid", "name": "А", "start": [0.0, 6000.0], "end": [10000.0, 6000.0] },
+                    "14": { "guid": format!("{prefix}-g5"), "category": "grid", "name": "Б1-1", "start": [0.0, 9000.0], "end": [10000.0, 9000.0] },
+                    "15": { "guid": format!("{prefix}-g6"), "category": "grid", "name": "Grid/1", "start": [6000.0, 0.0], "end": [6000.0, 10000.0] },
+                    "16": { "guid": format!("{prefix}-g7"), "category": "grid", "name": "Grid:1", "start": [9000.0, 0.0], "end": [9000.0, 10000.0] },
+                    "17": { "guid": format!("{prefix}-g8"), "category": "grid", "name": "1", "start": [12000.0, 0.0], "end": [12000.0, 10000.0] }
+                }
+            })
+        };
+
+        let mut ir_a = convert_bimc_project(&build("build-a-guid"), None, None, "internal", None, false).unwrap();
+        let mut ir_b = convert_bimc_project(&build("build-b-guid"), None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir_a).unwrap();
+        validate_and_enrich_ir(&mut ir_b).unwrap();
+
+        let keys_of = |doc: &Value| -> Vec<(String, String, String)> {
+            doc["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| {
+                    (
+                        e["extensions"]["bimcraft_id"].as_str().unwrap().to_string(),
+                        e["kind"].as_str().unwrap().to_string(),
+                        e["sync_key"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect()
+        };
+
+        let ka = keys_of(&ir_a);
+        let kb = keys_of(&ir_b);
+        assert_eq!(ka.len(), 14);
+        assert_eq!(ka, kb, "all 14 level/grid keys must match across rebuilds with new GUIDs");
+
+        // All keys must be strictly unique (no collisions across Cyrillic/Latin, space/underscore, slash/colon, or duplicate names).
+        let unique: HashSet<&str> = ka.iter().map(|(_, _, k)| k.as_str()).collect();
+        assert_eq!(unique.len(), ka.len(), "duplicate keys found: {:?}", ka);
+
+        // Explicit bimmux_sync_key still wins.
+        let roof = ka.iter().find(|(id, _, _)| id == "6").unwrap();
+        assert_eq!(roof.2, "custom/level/roof");
+
+        // Pure ASCII safe names stay clean and readable; Cyrillic gets transliterated + hash.
+        let g_lat_a = ka.iter().find(|(id, _, _)| id == "12").unwrap();
+        let g_cyr_a = ka.iter().find(|(id, _, _)| id == "13").unwrap();
+        assert_eq!(g_lat_a.2, "bimcraft/grid/A");
+        assert!(g_cyr_a.2.starts_with("bimcraft/grid/A_"), "cyrillic grid key={}", g_cyr_a.2);
+        assert_ne!(g_lat_a.2, g_cyr_a.2);
+
+        let l_cyr = ka.iter().find(|(id, _, _)| id == "1").unwrap();
+        assert!(l_cyr.2.starts_with("bimcraft/level/Etazh_1_"), "cyrillic level key={}", l_cyr.2);
     }
 }
