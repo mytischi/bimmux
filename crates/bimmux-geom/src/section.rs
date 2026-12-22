@@ -415,7 +415,7 @@ fn build_cap_mesh_from_segments(
     let mut verts: Vec<[f64; 3]> = Vec::new();
     let mut tris: Vec<[u32; 3]> = Vec::new();
 
-    for ((outer, _), hlist) in outers.into_iter().zip(holes_by_outer.into_iter()) {
+    for ((outer, _), hlist) in outers.into_iter().zip(holes_by_outer) {
         if let Some((pts_2d, tris_2d)) = triangulate_polygon_2d_with_holes(&outer, &hlist) {
             let base = verts.len() as u32;
             for uv in pts_2d {

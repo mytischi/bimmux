@@ -747,14 +747,15 @@ pub fn mesh_is_closed(mesh: &RawMesh) -> bool {
     if tris.len() < 4 {
         return false;
     }
-    let quant = |p: [f64; 3]| -> (i64, i64, i64) {
+    type QuantPt = (i64, i64, i64);
+    let quant = |p: [f64; 3]| -> QuantPt {
         (
             (p[0] * 20.0).round() as i64,
             (p[1] * 20.0).round() as i64,
             (p[2] * 20.0).round() as i64,
         )
     };
-    let mut half_edges: HashMap<((i64, i64, i64), (i64, i64, i64)), usize> = HashMap::new();
+    let mut half_edges: HashMap<(QuantPt, QuantPt), usize> = HashMap::new();
     let mut valid_tris = 0usize;
     for &[i0, i1, i2] in tris {
         let (Some(&a), Some(&b), Some(&c)) = (

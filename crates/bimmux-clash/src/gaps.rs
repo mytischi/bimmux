@@ -340,22 +340,24 @@ fn classify_default_pair(a: &ClashBody, b: &ClashBody) -> Option<(&'static str, 
     }
 
     // 2. Frame / mullion / insert to wall opening edge
-    if a.kind == "wall" && is_frame_or_insert(b) && b.kind != "wall" {
-        if z_overlap_mm(a, b) > 5.0 || b.host_sync_key.as_deref() == Some(a.sync_key.as_str()) {
-            return Some(("frame_to_opening", true));
-        }
+    if a.kind == "wall"
+        && is_frame_or_insert(b)
+        && b.kind != "wall"
+        && (z_overlap_mm(a, b) > 5.0 || b.host_sync_key.as_deref() == Some(a.sync_key.as_str()))
+    {
+        return Some(("frame_to_opening", true));
     }
-    if b.kind == "wall" && is_frame_or_insert(a) && a.kind != "wall" {
-        if z_overlap_mm(a, b) > 5.0 || a.host_sync_key.as_deref() == Some(b.sync_key.as_str()) {
-            return Some(("frame_to_opening", false));
-        }
+    if b.kind == "wall"
+        && is_frame_or_insert(a)
+        && a.kind != "wall"
+        && (z_overlap_mm(a, b) > 5.0 || a.host_sync_key.as_deref() == Some(b.sync_key.as_str()))
+    {
+        return Some(("frame_to_opening", false));
     }
 
     // 3. Wall to wall (horizontal gap on overlapping Z range)
-    if a.kind == "wall" && b.kind == "wall" {
-        if z_overlap_mm(a, b) > 20.0 {
-            return Some(("wall_to_wall", false));
-        }
+    if a.kind == "wall" && b.kind == "wall" && z_overlap_mm(a, b) > 20.0 {
+        return Some(("wall_to_wall", false));
     }
 
     // 4. Wall to column (horizontal gap on overlapping Z range)
@@ -735,15 +737,11 @@ pub fn run_gap_detection(
                     // Enforce directional intent for default categories so e.g. side-by-side walls/slabs aren't misclassified
                     if gap_include_rules.is_empty() {
                         match gap_kind.as_str() {
-                            "top_to_slab" => {
-                                if dir.z < 0.70 {
-                                    return (Vec::new(), 0);
-                                }
+                            "top_to_slab" if dir.z < 0.70 => {
+                                return (Vec::new(), 0);
                             }
-                            "wall_to_wall" | "wall_to_column" => {
-                                if dir.z.abs() >= 0.50 {
-                                    return (Vec::new(), 0);
-                                }
+                            "wall_to_wall" | "wall_to_column" if dir.z.abs() >= 0.50 => {
+                                return (Vec::new(), 0);
                             }
                             _ => {}
                         }
@@ -781,8 +779,8 @@ pub fn run_gap_detection(
     }
 
     // 4. Group repeated cases by (gap_kind, kind_a, kind_b, level, direction, quantized 5mm bucket)
-    let mut buckets: HashMap<(String, String, String, String, String, i64), Vec<usize>> =
-        HashMap::new();
+    type GapGroupKey = (String, String, String, String, String, i64);
+    let mut buckets: HashMap<GapGroupKey, Vec<usize>> = HashMap::new();
     for (idx, g) in gaps.iter().enumerate() {
         let bucket_mm = (g.gap_mm / 5.0).round() as i64;
         let key = (

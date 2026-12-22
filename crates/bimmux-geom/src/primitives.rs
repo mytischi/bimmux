@@ -668,11 +668,13 @@ fn triangulate_polygon_2d(pts: &[[f64; 2]], mut poly: Vec<usize>) -> Vec<[u32; 3
     triangles
 }
 
+pub(crate) type TriangulatedPolygon2d = (Vec<[f64; 2]>, Vec<[u32; 3]>);
+
 /// Triangulate a 2D outer polygon with optional interior holes into CCW triangles `(all_pts, tris)`.
 pub(crate) fn triangulate_polygon_2d_with_holes(
     outer_xy: &[[f64; 2]],
     holes_xy: &[Vec<[f64; 2]>],
-) -> Option<(Vec<[f64; 2]>, Vec<[u32; 3]>)> {
+) -> Option<TriangulatedPolygon2d> {
     let outer = clean_ring_2d(outer_xy, true);
     if outer.len() < 3 {
         return None;

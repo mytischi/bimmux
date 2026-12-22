@@ -991,9 +991,11 @@ mod tests {
         let bodies = bodies_from_ir(&doc, "test");
         assert_eq!(bodies.len(), 5);
         // Even with construction joint exclusions disabled, mitred/trimmed walls do not penetrate each other!
-        let mut cfg = crate::types::ClashMatrixConfig::default();
-        cfg.ignore_construction_joints = false;
-        cfg.ignore_joined = false;
+        let cfg = crate::types::ClashMatrixConfig {
+            ignore_construction_joints: false,
+            ignore_joined: false,
+            ..Default::default()
+        };
         let report = crate::engine::run_clash_detection(&bodies, &cfg);
         assert!(
             report.clashes.is_empty(),
