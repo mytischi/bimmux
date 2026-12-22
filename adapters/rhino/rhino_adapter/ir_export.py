@@ -36,7 +36,7 @@ from .geometry import (
 )
 
 MEP_LINEAR_KINDS = ("pipe", "duct", "cable_tray", "conduit")
-BIMMUX_VERSION = "0.8.5"
+BIMMUX_VERSION = "0.8.6"
 
 
 def _bimmux_version() -> str:

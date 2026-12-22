@@ -20,7 +20,7 @@ import bpy  # type: ignore
 from mathutils import Matrix, Vector  # type: ignore
 
 
-BIMMUX_VERSION = "0.8.5"
+BIMMUX_VERSION = "0.8.6"
 
 
 def _bimmux_version() -> str:
