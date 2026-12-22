@@ -1590,7 +1590,14 @@ pub fn parse_ifc_full(
         DecodeFailed,
         NoGeometry,
         MeshFailed,
-        Built(TessellatedProduct),
+        Built(Box<TessellatedProduct>),
+    }
+
+    struct StyledMeshBucket {
+        color_key: Option<[u8; 4]>,
+        appearance: Option<SurfaceAppearance>,
+        verts: Vec<[f64; 3]>,
+        tris: Vec<[u32; 3]>,
     }
 
     let empty_textures: FxHashMap<u32, ResolvedTextureMap> = FxHashMap::default();
@@ -1634,12 +1641,7 @@ pub fn parse_ifc_full(
 
                 // Merge submeshes sharing the exact same resolved RGBA key into compact parts
                 // (so a 14-item IfcWindow collapses cleanly into 1 Frame part + 1 Glass part).
-                let mut buckets: Vec<(
-                    Option<[u8; 4]>,
-                    Option<SurfaceAppearance>,
-                    Vec<[f64; 3]>,
-                    Vec<[u32; 3]>,
-                )> = Vec::new();
+                let mut buckets: Vec<StyledMeshBucket> = Vec::new();
                 let mut any_styled = false;
                 let mut any_unstyled = false;
 
@@ -1667,14 +1669,21 @@ pub fn parse_ifc_full(
                     }
                     let color_key = sub_app.map(SurfaceAppearance::to_rgba_key);
                     let bucket_idx = if let Some(idx) =
-                        buckets.iter().position(|(k, _, _, _)| *k == color_key)
+                        buckets.iter().position(|b| b.color_key == color_key)
                     {
                         idx
                     } else {
-                        buckets.push((color_key, sub_app, Vec::new(), Vec::new()));
+                        buckets.push(StyledMeshBucket {
+                            color_key,
+                            appearance: sub_app,
+                            verts: Vec::new(),
+                            tris: Vec::new(),
+                        });
                         buckets.len() - 1
                     };
-                    let (_, _, ref mut b_verts, ref mut b_tris) = buckets[bucket_idx];
+                    let bucket = &mut buckets[bucket_idx];
+                    let b_verts = &mut bucket.verts;
+                    let b_tris = &mut bucket.tris;
                     let base_v = b_verts.len();
                     let (rx, ry, rz) = if mesh.rtc_applied {
                         rtc
@@ -1726,7 +1735,10 @@ pub fn parse_ifc_full(
                 let mut parts: Vec<PrebuiltMeshPart> = Vec::with_capacity(buckets.len());
                 let mut first_opaque_app: Option<SurfaceAppearance> = None;
                 let mut first_any_app: Option<SurfaceAppearance> = None;
-                for (_, app_opt, b_verts, b_tris) in buckets {
+                for bucket in buckets {
+                    let app_opt = bucket.appearance;
+                    let b_verts = bucket.verts;
+                    let b_tris = bucket.tris;
                     if b_verts.len() < 3 || b_tris.is_empty() {
                         continue;
                     }
@@ -1777,7 +1789,7 @@ pub fn parse_ifc_full(
                     .filter(|s| !s.trim().is_empty())
                     .map(String::from);
 
-                ProductTaskOutcome::Built(TessellatedProduct {
+                ProductTaskOutcome::Built(Box::new(TessellatedProduct {
                     pid,
                     cls_name: cls_name.clone(),
                     gid,
@@ -1787,7 +1799,7 @@ pub fn parse_ifc_full(
                     parts,
                     summary,
                     elem_appearance,
-                })
+                }))
             },
         )
         .collect();
@@ -1812,7 +1824,7 @@ pub fn parse_ifc_full(
             }
             ProductTaskOutcome::Built(b) => {
                 ifc_stats.total_products += 1;
-                b
+                *b
             }
         };
 

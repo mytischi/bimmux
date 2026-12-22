@@ -5718,19 +5718,20 @@ function showBasepointTooltipAt(bp, clientX, clientY) {
   const fmtM = (n) => (Number.isFinite(Number(n)) ? Number(n).toFixed(2) : "0.00");
   const lines = [
     `<div class="hover-tip-name">${escapeHtml(String(bp.label || bp.short_label || bp.source_id || ""))}</div>`,
-    `<div class="hover-tip-meta"><span>${escapeHtml(vt(srcKey))}</span><span class="hover-tip-sep" aria-hidden="true">·</span><span>${escapeHtml(vt("bp.coords"))}: ${fmtM(pos[0])}, ${fmtM(pos[1])}, ${fmtM(pos[2])} m</span></div>`,
+    `<div class="hover-tip-meta"><span>${escapeHtml(vt(srcKey))}</span><span>${escapeHtml(vt("bp.coords"))}: ${fmtM(pos[0])}, ${fmtM(pos[1])}, ${fmtM(pos[2])} m</span></div>`,
   ];
   if (Array.isArray(bp.map_coords_m) && bp.map_coords_m.length >= 3) {
-    const crs = bp.crs_name ? `${bp.crs_name} · ` : "";
+    const crsSpan = bp.crs_name ? `<span>${escapeHtml(bp.crs_name)}</span>` : "";
     lines.push(
-      `<div class="hover-tip-meta"><span>${escapeHtml(vt("bp.mapCoords"))}: ${escapeHtml(crs)}E ${fmtM(bp.map_coords_m[0])}, N ${fmtM(bp.map_coords_m[1])}, Z ${fmtM(bp.map_coords_m[2])} m</span></div>`
+      `<div class="hover-tip-meta"><span>${escapeHtml(vt("bp.mapCoords"))}:</span>${crsSpan}<span>E ${fmtM(bp.map_coords_m[0])}, N ${fmtM(bp.map_coords_m[1])}, Z ${fmtM(bp.map_coords_m[2])} m</span></div>`
     );
   }
   const off = Array.isArray(bp.offset_mm) && bp.offset_mm.length >= 3 ? bp.offset_mm : [0, 0, 0];
   const rot = Number(bp.rotation_deg) || 0;
   if (Math.abs(off[0]) > 1e-3 || Math.abs(off[1]) > 1e-3 || Math.abs(off[2]) > 1e-3 || Math.abs(rot) > 1e-3) {
+    const rotSpan = Math.abs(rot) > 1e-3 ? `<span>${rot.toFixed(1)}°</span>` : "";
     lines.push(
-      `<div class="hover-tip-meta"><span>${escapeHtml(vt("bp.offset"))}: (${Math.round(off[0])}, ${Math.round(off[1])}, ${Math.round(off[2])}) mm${Math.abs(rot) > 1e-3 ? ` · ${rot.toFixed(1)}°` : ""}</span></div>`
+      `<div class="hover-tip-meta"><span>${escapeHtml(vt("bp.offset"))}: (${Math.round(off[0])}, ${Math.round(off[1])}, ${Math.round(off[2])}) mm</span>${rotSpan}</div>`
     );
   }
   tip.innerHTML = lines.join("");
