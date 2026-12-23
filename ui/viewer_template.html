@@ -1772,6 +1772,7 @@ const INITIAL_PLAN_2D = URL_PARAMS.get("plan") === "1" || (URL_PARAMS.get("view"
 const INITIAL_SELECT = (URL_PARAMS.get("select") || "").trim();
 const INITIAL_CONNECTORS = URL_PARAMS.get("connectors");
 const INITIAL_BASEPOINTS = URL_PARAMS.get("basepoints") === "1";
+const INITIAL_SHOW_ZONES = URL_PARAMS.get("zones") === "1" || URL_PARAMS.get("show_zones") === "1";
 
 const LEVEL_PALETTE = [
   [56, 189, 248],
@@ -2656,8 +2657,9 @@ function isElementVisible(el) {
   const isoKeys = getActiveIsolatedKeys();
   if (el.kind === "room" || el.kind === "area") {
     // Spatial volumes (rooms / area zones) stay hidden during normal 3D browsing
-    // and appear automatically when highlighted by a metric, isolated, or selected.
+    // and appear automatically when highlighted by a metric, isolated, selected, or when ?zones=1 is set.
     const active =
+      INITIAL_SHOW_ZONES ||
       STATE.selectedKeys.has(el.sync_key) ||
       (STATE.hostHighlightKeys && STATE.hostHighlightKeys.has(el.sync_key)) ||
       (STATE.hostColorOverrides && STATE.hostColorOverrides.has(el.sync_key)) ||

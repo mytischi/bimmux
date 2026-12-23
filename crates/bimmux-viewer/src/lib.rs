@@ -398,6 +398,7 @@ pub struct ScreenshotOptions<'a> {
     pub hint_root: Option<&'a Path>,
     pub section: Option<SectionCutPlane>,
     pub crop: Option<RenderCrop>,
+    pub show_zones: bool,
 }
 
 struct OneShotAssets {
@@ -725,6 +726,9 @@ pub fn capture_viewer_screenshot(
     }
     if opts.theme == "light" || opts.theme == "dark" {
         q_parts.push(format!("theme={}", opts.theme));
+    }
+    if opts.show_zones {
+        q_parts.push("zones=1".into());
     }
     let target_url = format!("http://127.0.0.1:{}/?{}", port, q_parts.join("&"));
 
@@ -1248,6 +1252,7 @@ mod tests {
                 hint_root: Some(&repo_root),
                 section: Some(SectionCutPlane::parse_section_spec("y=2000").unwrap()),
                 crop: None,
+                show_zones: false,
             },
         )
         .expect("section render must succeed");
@@ -1303,6 +1308,7 @@ mod tests {
                 hint_root: Some(&repo_root),
                 section: Some(SectionCutPlane::plan_cut(1500.0)),
                 crop: None,
+                show_zones: false,
             },
         )
         .expect("plan-cut render must succeed");
@@ -1351,6 +1357,7 @@ mod tests {
                 hint_root: Some(&repo_root),
                 section: Some(SectionCutPlane::parse_section_spec("y=2000").unwrap()),
                 crop: Some(parse_crop_spec("1000,0,5000,3000").unwrap()),
+                show_zones: false,
             },
         )
         .expect("section + clash + crop render must succeed");
@@ -1382,6 +1389,7 @@ mod tests {
                 hint_root: Some(&repo_root),
                 section: Some(SectionCutPlane::parse_section_spec("y=2000").unwrap()),
                 crop: None,
+                show_zones: false,
             },
         )
         .expect("section + compare render must succeed");

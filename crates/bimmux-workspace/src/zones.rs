@@ -87,8 +87,9 @@ struct StoreyAccum {
     level: String,
     elevation_m: f64,
     above_grade: bool,
-    slabs_struct: Vec<PolyWithHoles>,
-    slabs_other: Vec<PolyWithHoles>,
+    has_roof: bool,
+    has_rooms: bool,
+    slabs: Vec<PolyWithHoles>,
     walls: Vec<WallBand>,
     element_keys: Vec<String>,
 }
@@ -151,15 +152,20 @@ pub fn derive_storey_envelopes(
     // 1. Collect levels
     let mut levels: Vec<LevelRec> = Vec::new();
     let mut levels_z: HashMap<String, f64> = HashMap::new();
+    let mut levels_canon: HashMap<String, (String, f64)> = HashMap::new();
     for &el in &elements {
         if el.get("kind").and_then(Value::as_str) == Some("level") {
             let name = el
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("Level")
+                .trim()
                 .to_string();
             let elev = el.get("elevation").and_then(Value::as_f64).unwrap_or(0.0) * to_m;
             levels_z.insert(name.to_lowercase(), elev);
+            levels_canon
+                .entry(name.to_lowercase())
+                .or_insert_with(|| (name.clone(), elev));
             if !levels
                 .iter()
                 .any(|l| l.name.eq_ignore_ascii_case(&name) && (l.z_m - elev).abs() < 0.05)
@@ -183,20 +189,22 @@ pub fn derive_storey_envelopes(
             if name.is_empty() {
                 continue;
             }
-            if let Some(t) = st
-                .get("thickness")
-                .or_else(|| st.get("thickness_mm"))
-                .and_then(Value::as_f64)
-                .filter(|v| *v > 1.0)
-            {
+            if let Some(t_mm) = st.get("thickness_mm").and_then(Value::as_f64).filter(|v| *v > 1.0) {
+                wall_type_thick_m.insert(name, t_mm * 0.001);
+            } else if let Some(t) = st.get("thickness").and_then(Value::as_f64).filter(|v| *v > 1.0) {
                 wall_type_thick_m.insert(name, t * to_m);
             } else if let Some(layers) = st.get("layers").and_then(Value::as_array) {
-                let sum: f64 = layers
+                let sum_m: f64 = layers
                     .iter()
-                    .filter_map(|l| l.get("thickness").and_then(Value::as_f64))
+                    .filter_map(|l| {
+                        l.get("thickness_mm")
+                            .and_then(Value::as_f64)
+                            .map(|v| v * 0.001)
+                            .or_else(|| l.get("thickness").and_then(Value::as_f64).map(|v| v * to_m))
+                    })
                     .sum();
-                if sum > 1.0 {
-                    wall_type_thick_m.insert(name, sum * to_m);
+                if sum_m > 0.01 {
+                    wall_type_thick_m.insert(name, sum_m);
                 }
             }
         }
@@ -255,7 +263,7 @@ pub fn derive_storey_envelopes(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_lowercase();
-        if kind != "floor" && kind != "wall" {
+        if !matches!(kind.as_str(), "floor" | "wall" | "roof" | "room") {
             continue;
         }
 
@@ -266,12 +274,13 @@ pub fn derive_storey_envelopes(
             .to_string();
         let out_sk = match key_prefix {
             Some(p) if !p.is_empty() => format!("{}{}", p, sync_key),
-            _ => sync_key,
+            _ => sync_key.clone(),
         };
         let level = el
             .get("level")
             .and_then(Value::as_str)
             .unwrap_or("")
+            .trim()
             .to_string();
         let type_name = el
             .get("type_name")
@@ -294,6 +303,28 @@ pub fn derive_storey_envelopes(
             .unwrap_or("")
             .to_string();
 
+        if kind == "roof" || kind == "room" {
+            let z_hint = levels_z.get(&level.to_lowercase()).copied().unwrap_or(0.0);
+            let (storey, lvl_name, lvl_elev) =
+                resolve_element_storey(&level, z_hint, &levels_canon, &levels, story_height_m);
+            let entry = by_storey
+                .entry((src.clone(), storey.clone()))
+                .or_insert_with(|| StoreyAccum {
+                    source: src.clone(),
+                    storey: storey.clone(),
+                    level: lvl_name,
+                    elevation_m: lvl_elev,
+                    above_grade: infer_storey_above_grade(&level, &storey, lvl_elev),
+                    ..Default::default()
+                });
+            if kind == "roof" {
+                entry.has_roof = true;
+            } else {
+                entry.has_rooms = true;
+            }
+            continue;
+        }
+
         let assigned_class = classify_simple(
             &kind,
             &category,
@@ -302,11 +333,19 @@ pub fn derive_storey_envelopes(
             &layer,
             classify_rules,
         );
-        if matches!(assigned_class.as_str(), "site" | "finish_floor" | "roof" | "ceiling") {
+        if matches!(assigned_class.as_str(), "site" | "roof" | "ceiling") {
             continue;
         }
 
         if kind == "floor" {
+            if is_non_floor_slab(&type_name, &name, &sync_key) {
+                continue;
+            }
+            let slab_off_m = el.get("offset").and_then(Value::as_f64).unwrap_or(0.0) * to_m;
+            if !level.is_empty() && slab_off_m.abs() > 0.60 {
+                // Skip mid-flight stair landings (+1.6m..+3.6m) and dropped soffits (<-0.6m)
+                continue;
+            }
             let Some(bnd) = el.get("boundary").and_then(Value::as_array) else {
                 continue;
             };
@@ -315,11 +354,8 @@ pub fn derive_storey_envelopes(
                 continue;
             }
             let z_ref = resolve_slab_z_m(el, z_mean, &levels_z, to_m);
-            let storey = derive_storey(z_ref, &levels, story_height_m);
-            let lvl_elev = levels_z
-                .get(&level.to_lowercase())
-                .copied()
-                .unwrap_or(z_ref);
+            let (storey, lvl_name, lvl_elev) =
+                resolve_element_storey(&level, z_ref, &levels_canon, &levels, story_height_m);
 
             let mut holes: Vec<Vec<[f64; 2]>> = Vec::new();
             if let Some(ops) = el.get("openings").and_then(Value::as_array) {
@@ -329,7 +365,7 @@ pub fn derive_storey_envelopes(
                         .or_else(|| op.get("boundary").and_then(Value::as_array));
                     if let Some(arr) = segs {
                         let (hp, _) = extract_loop_xy_m(arr, to_m);
-                        if hp.len() >= 3 && polygon_area_2d(&hp) > 0.01 {
+                        if hp.len() >= 3 && polygon_area_2d(&hp) > 0.05 {
                             holes.push(hp);
                         }
                     }
@@ -340,22 +376,31 @@ pub fn derive_storey_envelopes(
             let entry = by_storey.entry(key).or_insert_with(|| StoreyAccum {
                 source: src.clone(),
                 storey: storey.clone(),
-                level: if level.is_empty() { storey.clone() } else { level.clone() },
+                level: lvl_name.clone(),
                 elevation_m: lvl_elev,
-                above_grade: infer_storey_above_grade(&level, &storey, lvl_elev),
+                above_grade: infer_storey_above_grade(&lvl_name, &storey, lvl_elev),
                 ..Default::default()
             });
-            let is_struct = el.get("structural").and_then(Value::as_bool) == Some(true);
-            let poly = PolyWithHoles { outer, holes };
-            if is_struct {
-                entry.slabs_struct.push(poly);
-            } else {
-                entry.slabs_other.push(poly);
-            }
+            entry.slabs.push(PolyWithHoles { outer, holes });
             if !out_sk.is_empty() {
                 entry.element_keys.push(out_sk);
             }
         } else if kind == "wall" {
+            if is_non_bounding_wall(&type_name, &name, &sync_key) {
+                continue;
+            }
+            let base_off_m = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * to_m;
+            if base_off_m > 1.2 {
+                // Skip window lintels, spandrel aprons, and upper facade trims
+                continue;
+            }
+            if let Some(h_raw) = el.get("height").and_then(Value::as_f64) {
+                let h_m = h_raw * to_m;
+                if h_m > 0.0 && h_m < 1.4 {
+                    // Skip low parapets, curbs, and glass railings/balustrades
+                    continue;
+                }
+            }
             let Some((p0, p1, z_curve)) = extract_wall_endpoints_m(el, to_m) else {
                 continue;
             };
@@ -366,19 +411,16 @@ pub fn derive_storey_envelopes(
             let z_base = levels_z
                 .get(&level.to_lowercase())
                 .copied()
-                .map(|lz| lz + el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0) * to_m)
+                .map(|lz| lz + base_off_m)
                 .unwrap_or(z_curve);
-            let storey = derive_storey(z_base, &levels, story_height_m);
-            let lvl_elev = levels_z
-                .get(&level.to_lowercase())
-                .copied()
-                .unwrap_or(z_base);
+            let (storey, lvl_name, lvl_elev) =
+                resolve_element_storey(&level, z_base, &levels_canon, &levels, story_height_m);
 
             let thick_m = el
-                .get("thickness")
-                .or_else(|| el.get("thickness_mm"))
+                .get("thickness_mm")
                 .and_then(Value::as_f64)
-                .map(|t| t * to_m)
+                .map(|t| t * 0.001)
+                .or_else(|| el.get("thickness").and_then(Value::as_f64).map(|t| t * to_m))
                 .or_else(|| wall_type_thick_m.get(&type_name.to_lowercase()).copied())
                 .unwrap_or(defs.wall_thickness_mm * 0.001)
                 .clamp(0.04, 1.5);
@@ -393,9 +435,9 @@ pub fn derive_storey_envelopes(
             let entry = by_storey.entry(key).or_insert_with(|| StoreyAccum {
                 source: src.clone(),
                 storey: storey.clone(),
-                level: if level.is_empty() { storey.clone() } else { level.clone() },
+                level: lvl_name.clone(),
                 elevation_m: lvl_elev,
-                above_grade: infer_storey_above_grade(&level, &storey, lvl_elev),
+                above_grade: infer_storey_above_grade(&lvl_name, &storey, lvl_elev),
                 ..Default::default()
             });
             entry.walls.push(WallBand { rect, is_exterior });
@@ -417,16 +459,27 @@ pub fn derive_storey_envelopes(
             })
     });
 
+    let total_non_empty_storeys = accums
+        .iter()
+        .filter(|a| !a.slabs.is_empty() || !a.walls.is_empty())
+        .count();
+
     let mut result: Vec<StoreyEnvelope> = Vec::new();
     for (idx, acc) in accums.iter().enumerate() {
-        let primary_slabs: &[PolyWithHoles] = if !acc.slabs_struct.is_empty() {
-            &acc.slabs_struct
-        } else {
-            &acc.slabs_other
-        };
+        if acc.slabs.is_empty() && acc.walls.is_empty() {
+            continue;
+        }
+        if is_non_habitable_level(&acc.level, &acc.storey) {
+            continue;
+        }
+        if acc.has_roof && !acc.has_rooms && total_non_empty_storeys > 1 {
+            continue;
+        }
+
+        let primary_slabs: &[PolyWithHoles] = &acc.slabs;
 
         // Determine exterior walls: if any walls are explicitly classified as exterior, use those;
-        // otherwise infer perimeter walls (walls whose outer face touches the exterior).
+        // otherwise use all storey walls.
         let explicit_ext: Vec<&WallBand> = acc.walls.iter().filter(|w| w.is_exterior).collect();
         let ext_walls: Vec<&WallBand> = if !explicit_ext.is_empty() {
             explicit_ext
@@ -434,13 +487,8 @@ pub fn derive_storey_envelopes(
             acc.walls.iter().collect()
         };
 
-        // Collect all vertical shaft cutouts intersecting this storey
+        // Collect standalone vertical shaft cutouts intersecting this storey
         let mut active_shafts: Vec<&Vec<[f64; 2]>> = Vec::new();
-        for s in primary_slabs {
-            for h in &s.holes {
-                active_shafts.push(h);
-            }
-        }
         for sh in &shafts {
             if acc.elevation_m >= sh.z_min_m && acc.elevation_m <= sh.z_max_m {
                 active_shafts.push(&sh.poly);
@@ -678,6 +726,9 @@ fn compute_storey_gross_and_net(
 
     for s in primary_slabs {
         push_poly(&s.outer, &mut raw_segs);
+        for h in &s.holes {
+            push_poly(h, &mut raw_segs);
+        }
     }
     for w in ext_walls {
         push_poly(&w.rect, &mut raw_segs);
@@ -739,30 +790,83 @@ fn compute_storey_gross_and_net(
             .map(|&ci| &face_pts[ci])
             .collect();
         let sample = interior_point_2d(&face_pts[fi], &child_holes);
-        let in_slab = primary_slabs
+        let in_slab_outer = primary_slabs
             .iter()
             .any(|s| point_in_polygon_2d(sample, &s.outer));
+        let in_slab_solid = primary_slabs.iter().any(|s| {
+            point_in_polygon_2d(sample, &s.outer)
+                && !s.holes.iter().any(|h| point_in_polygon_2d(sample, h))
+        });
         let in_ext_wall = ext_walls
             .iter()
             .any(|w| point_in_polygon_2d(sample, &w.rect));
         let in_shaft = shafts.iter().any(|sh| point_in_polygon_2d(sample, sh));
 
-        // If no slabs exist yet (walls-only early concept), every bounded face enclosed by walls is gross!
+        // If no slabs exist yet (walls-only early concept), every bounded face enclosed by walls is gross.
+        // For gross (IPMS 1), internal stair openings inside a floor slab stay enclosed by the outer contour;
+        // for net (IPMS 2), open slab cutouts (not filled by another floor slab) and vertical shafts are subtracted.
         let in_gross = if has_slabs {
-            in_slab || in_ext_wall
+            in_slab_outer || in_ext_wall
         } else {
             true
         };
-        let in_net = in_gross && !in_ext_wall && !in_shaft;
+        let in_net = if has_slabs {
+            in_slab_solid && !in_ext_wall && !in_shaft
+        } else {
+            in_gross && !in_ext_wall && !in_shaft
+        };
 
         gross_flags[fi] = in_gross;
         net_flags[fi] = in_net;
     }
 
-    let (gross_outers, gross_holes, gross_area) =
+    let (raw_gross_outers, raw_gross_holes, _) =
         extract_boolean_region_loops(&verts, &faces, &gross_flags);
-    let (net_outers, net_holes, net_area) =
+    let (raw_net_outers, raw_net_holes, _) =
         extract_boolean_region_loops(&verts, &faces, &net_flags);
+
+    // Drop sub-0.5 m2 sliver fragments (mullion/cladding air gaps, stray wall pockets) and recompute exact area
+    let gross_outers: Vec<Vec<[f64; 2]>> = raw_gross_outers
+        .into_iter()
+        .filter(|p| polygon_area_2d(p) >= 0.5)
+        .collect();
+    let gross_holes: Vec<Vec<[f64; 2]>> = raw_gross_holes
+        .into_iter()
+        .filter(|h| polygon_area_2d(h) >= 1.0)
+        .collect();
+    let gross_area: f64 = gross_outers
+        .iter()
+        .map(|o| {
+            let oa = polygon_area_2d(o);
+            let ha: f64 = gross_holes
+                .iter()
+                .filter(|h| point_in_polygon_2d(face_interior_sample(h), o))
+                .map(|h| polygon_area_2d(h))
+                .sum();
+            (oa - ha).max(0.0)
+        })
+        .sum();
+
+    let net_outers: Vec<Vec<[f64; 2]>> = raw_net_outers
+        .into_iter()
+        .filter(|p| polygon_area_2d(p) >= 0.5)
+        .collect();
+    let net_holes: Vec<Vec<[f64; 2]>> = raw_net_holes
+        .into_iter()
+        .filter(|h| polygon_area_2d(h) >= 0.25)
+        .collect();
+    let net_area: f64 = net_outers
+        .iter()
+        .map(|o| {
+            let oa = polygon_area_2d(o);
+            let ha: f64 = net_holes
+                .iter()
+                .filter(|h| point_in_polygon_2d(face_interior_sample(h), o))
+                .map(|h| polygon_area_2d(h))
+                .sum();
+            (oa - ha).max(0.0)
+        })
+        .sum();
 
     (
         gross_outers,
@@ -1230,30 +1334,71 @@ fn face_interior_sample(poly: &[[f64; 2]]) -> [f64; 2] {
     c
 }
 
-/// Guaranteed interior point inside `outer` and outside all `holes`.
+/// Guaranteed well-centered interior point inside `outer` and outside all `holes`,
+/// chosen as the midpoint of the longest horizontal interior chord across 7 scanlines.
 fn interior_point_2d(outer: &[[f64; 2]], holes: &[&Vec<[f64; 2]>]) -> [f64; 2] {
+    let min_y = outer.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+    let max_y = outer.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+    let span_y = max_y - min_y;
+    let ring_xs = |pts: &[[f64; 2]], y: f64| -> Vec<(f64, f64)> {
+        let n = pts.len();
+        let mut xs = Vec::new();
+        for i in 0..n {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            if (a[1] > y) != (b[1] > y) {
+                xs.push(a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]));
+            }
+        }
+        xs.sort_by(|u, v| u.partial_cmp(v).unwrap_or(std::cmp::Ordering::Equal));
+        xs.as_chunks::<2>()
+            .0
+            .iter()
+            .filter(|p| p[1] > p[0] + 1e-6)
+            .map(|p| (p[0], p[1]))
+            .collect()
+    };
+    if span_y > 1e-4 {
+        let mut best: Option<(f64, [f64; 2])> = None;
+        for step in 1..=7 {
+            let y = min_y + span_y * (step as f64 / 8.0);
+            let mut ivs = ring_xs(outer, y);
+            for h in holes {
+                let hivs = ring_xs(h, y);
+                for (h0, h1) in hivs {
+                    let mut next = Vec::with_capacity(ivs.len());
+                    for (a0, a1) in ivs {
+                        if h1 <= a0 || h0 >= a1 {
+                            next.push((a0, a1));
+                        } else {
+                            if h0 > a0 + 1e-6 {
+                                next.push((a0, h0));
+                            }
+                            if h1 < a1 - 1e-6 {
+                                next.push((h1, a1));
+                            }
+                        }
+                    }
+                    ivs = next;
+                }
+            }
+            for (x0, x1) in ivs {
+                let len = x1 - x0;
+                if best.map(|(bl, _)| len > bl).unwrap_or(true) {
+                    best = Some((len, [0.5 * (x0 + x1), y]));
+                }
+            }
+        }
+        if let Some((_, pt)) = best {
+            return pt;
+        }
+    }
     let is_valid = |p: [f64; 2]| -> bool {
         point_in_polygon_2d(p, outer) && !holes.iter().any(|h| point_in_polygon_2d(p, h))
     };
     let c = face_interior_sample(outer);
     if is_valid(c) {
         return c;
-    }
-    // Grid scan across bounding box to find a clean interior point away from holes
-    let min_x = outer.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
-    let max_x = outer.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
-    let min_y = outer.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
-    let max_y = outer.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
-    for iy in 1..12 {
-        for ix in 1..12 {
-            let p = [
-                min_x + (max_x - min_x) * (ix as f64 / 12.0),
-                min_y + (max_y - min_y) * (iy as f64 / 12.0),
-            ];
-            if is_valid(p) {
-                return p;
-            }
-        }
     }
     c
 }
@@ -1330,7 +1475,29 @@ fn resolve_slab_z_m(el: &Value, z_mean: f64, levels_z: &HashMap<String, f64>, to
     z_mean
 }
 
-fn derive_storey(z_m: f64, levels: &[LevelRec], story_height_m: f64) -> String {
+fn resolve_element_storey(
+    declared_level: &str,
+    z_fallback_m: f64,
+    levels_canon: &HashMap<String, (String, f64)>,
+    levels: &[LevelRec],
+    story_height_m: f64,
+) -> (String, String, f64) {
+    let trimmed = declared_level.trim();
+    if !trimmed.is_empty() {
+        if let Some((canon_name, elev)) = levels_canon.get(&trimmed.to_lowercase()) {
+            return (canon_name.clone(), canon_name.clone(), *elev);
+        }
+    }
+    let (storey, elev) = derive_storey_with_elev(z_fallback_m, levels, story_height_m);
+    let lvl = if trimmed.is_empty() {
+        storey.clone()
+    } else {
+        trimmed.to_string()
+    };
+    (storey, lvl, elev)
+}
+
+fn derive_storey_with_elev(z_m: f64, levels: &[LevelRec], story_height_m: f64) -> (String, f64) {
     if !levels.is_empty() {
         let mut best: Option<(&LevelRec, f64)> = None;
         for l in levels {
@@ -1340,15 +1507,77 @@ fn derive_storey(z_m: f64, levels: &[LevelRec], story_height_m: f64) -> String {
             }
         }
         if let Some((l, _)) = best {
-            return l.name.clone();
+            return (l.name.clone(), l.z_m);
         }
     }
     let idx = (z_m / story_height_m).floor() as i64;
-    if idx < 0 {
-        format!("B{:02} ({:+.1}m)", -idx, idx as f64 * story_height_m)
+    let bucket_z = idx as f64 * story_height_m;
+    let name = if idx < 0 {
+        format!("B{:02} ({:+.1}m)", -idx, bucket_z)
     } else {
-        format!("S{:02} ({:+.1}m)", idx + 1, idx as f64 * story_height_m)
+        format!("S{:02} ({:+.1}m)", idx + 1, bucket_z)
+    };
+    (name, bucket_z)
+}
+
+fn is_non_habitable_level(level: &str, storey: &str) -> bool {
+    let hay = format!("{} {}", level, storey).to_lowercase();
+    for kw in [
+        "кровл",
+        "roof",
+        "парапет",
+        "parapet",
+        "конек",
+        "конёк",
+        "ridge",
+        "фундамент",
+        "foundation",
+        "сваи",
+        "pile",
+        "инж. об",
+        "инж.об",
+    ] {
+        if hay.contains(kw) {
+            return true;
+        }
     }
+    false
+}
+
+fn is_non_floor_slab(type_name: &str, name: &str, sync_key: &str) -> bool {
+    let hay = format!("{} {} {}", type_name, name, sync_key).to_lowercase();
+    for kw in [
+        "soffit",
+        "подшив",
+        "утеплит",
+        "insulation",
+        "отмостк",
+        "apron",
+        "козыр",
+        "canopy",
+    ] {
+        if hay.contains(kw) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_non_bounding_wall(type_name: &str, name: &str, sync_key: &str) -> bool {
+    let hay = format!("{} {} {}", type_name, name, sync_key).to_lowercase();
+    for kw in [
+        "огражден",
+        "railing",
+        "balustr",
+        "перил",
+        "парапет",
+        "parapet",
+    ] {
+        if hay.contains(kw) {
+            return true;
+        }
+    }
+    false
 }
 
 fn infer_storey_above_grade(level: &str, storey: &str, elev_m: f64) -> bool {
@@ -1527,5 +1756,52 @@ mod tests {
             .unwrap();
         assert_eq!(net_area_el["openings"].as_array().unwrap().len(), 1);
         assert!((net_area_el["area_m2"].as_f64().unwrap() - 68.96).abs() < 0.05);
+    }
+
+    #[test]
+    fn arc155_respects_declared_levels_screed_floors_and_skips_roof_and_mid_landings() {
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64, z: f64| -> Value {
+            json!([
+                { "type": "line", "start": [x0, y0, z], "end": [x1, y0, z] },
+                { "type": "line", "start": [x1, y0, z], "end": [x1, y1, z] },
+                { "type": "line", "start": [x1, y1, z], "end": [x0, y1, z] },
+                { "type": "line", "start": [x0, y1, z], "end": [x0, y0, z] }
+            ])
+        };
+        let ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Floor 1", "elevation": -200.0 },
+                { "sync_key": "lvl/roof", "kind": "level", "name": "Roof", "elevation": 3300.0 },
+                // Ground floor modeled as non-structural screed + finish floor (with a tiny structural exit slab)
+                { "sync_key": "fl/screed", "kind": "floor", "level": "Floor 1", "offset": -150.0, "structural": false, "type_name": "Finish Screed 150", "boundary": rect(0.0, 0.0, 10000.0, 8000.0, -350.0) },
+                { "sync_key": "fl/exit", "kind": "floor", "level": "Floor 1", "offset": 50.0, "structural": true, "type_name": "Concrete Slab 150", "boundary": rect(0.0, 0.0, 1500.0, 1000.0, -150.0) },
+                // Mid-flight stair landing at +1750mm must be excluded
+                { "sync_key": "fl/landing_mid", "kind": "floor", "level": "Floor 1", "offset": 1750.0, "structural": true, "type_name": "Concrete Slab 150", "boundary": rect(2000.0, 2000.0, 4000.0, 4000.0, 1550.0) },
+                // Exterior walls on Floor 1 with negative base_offset (-650mm) must stay on Floor 1 (no B01 bucket!)
+                { "sync_key": "w/s", "kind": "wall", "level": "Floor 1", "base_offset": -650.0, "height": 3950.0, "thickness_mm": 400.0, "exterior": true, "curve": { "type": "line", "start": [0.0, 0.0, -850.0], "end": [10000.0, 0.0, -850.0] } },
+                { "sync_key": "w/e", "kind": "wall", "level": "Floor 1", "base_offset": -650.0, "height": 3950.0, "thickness_mm": 400.0, "exterior": true, "curve": { "type": "line", "start": [10000.0, 0.0, -850.0], "end": [10000.0, 8000.0, -850.0] } },
+                { "sync_key": "w/n", "kind": "wall", "level": "Floor 1", "base_offset": -650.0, "height": 3950.0, "thickness_mm": 400.0, "exterior": true, "curve": { "type": "line", "start": [10000.0, 8000.0, -850.0], "end": [0.0, 8000.0, -850.0] } },
+                { "sync_key": "w/w", "kind": "wall", "level": "Floor 1", "base_offset": -650.0, "height": 3950.0, "thickness_mm": 400.0, "exterior": true, "curve": { "type": "line", "start": [0.0, 8000.0, -850.0], "end": [0.0, 0.0, -850.0] } },
+                // Non-habitable Roof level with structural roof deck + parapet wall must be excluded
+                { "sync_key": "fl/roof_deck", "kind": "floor", "level": "Roof", "structural": true, "type_name": "Concrete Slab 250", "boundary": rect(0.0, 0.0, 10000.0, 8000.0, 3300.0) },
+                { "sync_key": "rf/main", "kind": "roof", "level": "Roof", "boundary": rect(0.0, 0.0, 10000.0, 8000.0, 3300.0) }
+            ]
+        });
+
+        let envs = derive_storey_envelopes(
+            &ir,
+            &default_international_classify_rules(),
+            3000.0,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(envs.len(), 1, "expected only Floor 1 (no B01, no Roof): {:?}", envs.iter().map(|e| &e.storey).collect::<Vec<_>>());
+        assert_eq!(envs[0].storey, "Floor 1");
+        assert!(envs[0].above_grade);
+        assert!((envs[0].gross_area_m2 - 87.36).abs() < 0.05, "got {}", envs[0].gross_area_m2);
+        assert!((envs[0].net_area_m2 - 72.96).abs() < 0.05, "got {}", envs[0].net_area_m2);
     }
 }

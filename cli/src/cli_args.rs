@@ -982,6 +982,10 @@ pub struct RenderArgs {
     /// Close-up crop window in model mm: u0,v0,u1,v1 on the cut/view plane (XY for plan-cut, XZ for y-section, YZ for x-section) or x0,y0,z0,x1,y1,z1
     #[arg(long)]
     pub crop: Option<String>,
+
+    /// Show room and area zone volumes (`kind: "room"` / `"area"`) in the rendered image
+    #[arg(long)]
+    pub show_zones: bool,
 }
 
 #[derive(Args)]

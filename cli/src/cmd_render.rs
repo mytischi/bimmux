@@ -175,6 +175,7 @@ pub fn run_render(args: &RenderArgs) -> Result<u8, CliError> {
             hint_root: None,
             section: section_plane,
             crop,
+            show_zones: args.show_zones,
         },
     )
     .map_err(|m| CliError::new(1, "RENDER_FAILED", m))?;

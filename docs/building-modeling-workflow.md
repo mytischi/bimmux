@@ -126,7 +126,7 @@ Pass criterion used in practice: position within 1 mm, volume within 0.5 %.
 - Take at least a plan and a section or 3D close-up of the changed node with its neighbours, after the **last** edit. Open every picture.
 - Hide reference drawings and imports on check views. Their lines look like defects of the model.
 - If a view looks odd, check the camera and the crop before you blame the model.
-- **Derived area zones (`bimmux zones derive`):** after generating gross/net storey envelope zones (`IPMS 1` / `IPMS 2` or local area schemes), **always inspect the generated zone polygons visually** overlaid on walls, slabs, and shafts (via `bimmux render --plan-cut` or 3D highlight in Cockpit, opening every captured PNG) before applying to Revit or reporting area figures — verify no balconies/canopies were over-included, no shafts/voids were missed, and every boundary loop is closed.
+- **Derived area zones (`bimmux zones derive`):** after generating gross/net storey envelope zones (`IPMS 1` / `IPMS 2` or local area schemes), **always inspect the generated zone polygons visually** overlaid on walls, slabs, and shafts (via `bimmux render --plan-cut <Z> --show-zones` or 3D highlight in Cockpit, opening every captured PNG) before applying to Revit or reporting area figures — verify no balconies/canopies were over-included, no shafts/voids were missed, and every boundary loop is closed.
 
 ### Spatial audit & opt-in KPI gating
 
