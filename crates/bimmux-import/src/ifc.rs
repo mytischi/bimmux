@@ -1256,7 +1256,9 @@ pub fn parse_ifc_full(
             IfcType::IfcBuilding => building_ids.push(id),
             IfcType::IfcBuildingStorey => storey_ids.push(id),
             IfcType::IfcSpace => space_ids.push(id),
-            IfcType::IfcZone => zone_ids.push(id),
+            // Revit Area Schemes / zone groupings are often exported as IfcGroup (supertype of IfcZone)
+            // linked to IfcSpace via IfcRelAssignsToGroup; collect both so `params.IfcZone` matches either.
+            IfcType::IfcZone | IfcType::IfcGroup => zone_ids.push(id),
             IfcType::IfcRelContainedInSpatialStructure => rel_contain_ids.push(id),
             IfcType::IfcRelAggregates => rel_agg_ids.push(id),
             IfcType::IfcRelAssignsToGroup => rel_group_ids.push(id),
@@ -3070,7 +3072,7 @@ DATA;
 #94=IFCELEMENTQUANTITY('0000000000000000000094',$,'Qto_SpaceBaseQuantities',$,$,(#92,#93));
 #95=IFCRELDEFINESBYPROPERTIES('0000000000000000000095',$,$,$,(#90),#94);
 #100=IFCZONE('0000000000000000000100',$,'СПП в ГНС',$,'СПП',$);
-#101=IFCZONE('0000000000000000000101',$,'Общая площадь',$,'Общая',$);
+#101=IFCGROUP('0000000000000000000101',$,'Общая площадь',$,'Общая');
 #102=IFCRELASSIGNSTOGROUP('0000000000000000000102',$,$,$,(#90),$,#100);
 #103=IFCRELASSIGNSTOGROUP('0000000000000000000103',$,$,$,(#90),$,#101);
 #104=IFCPROPERTYSINGLEVALUE('ZoneCategory',$,IFCLABEL('Надземная'),$);
