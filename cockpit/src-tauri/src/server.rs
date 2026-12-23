@@ -98,9 +98,30 @@ struct CaptureReq {
     expected_doc: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct SaveUserPresetReq {
+    title: Option<String>,
+    project_id: String,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct OpenDashboardFileReq {
+    #[serde(default)]
+    target: Option<String>,
+}
+
 pub fn build_router(ctx: RouterCtx) -> Router {
     let api = Router::new()
         .route("/health", get(api_health))
+        .route("/metric-presets", get(api_list_metric_presets))
+        .route(
+            "/metric-presets/{slug}",
+            put(api_save_metric_preset).delete(api_delete_metric_preset),
+        )
         .route("/projects", get(api_list_projects))
         .route("/projects/open", post(api_open_project))
         .route("/projects/reorder", post(api_reorder_projects))
@@ -130,6 +151,10 @@ pub fn build_router(ctx: RouterCtx) -> Router {
         .route("/projects/{id}/metrics-scope", post(api_set_metrics_scope))
         .route("/projects/{id}/metrics", get(api_project_metrics))
         .route("/projects/{id}/dashboard", put(api_update_dashboard))
+        .route(
+            "/projects/{id}/open-dashboard-file",
+            post(api_open_dashboard_file),
+        )
         .route("/projects/{id}/clash", post(api_run_clash))
         .route("/projects/{id}/map-check", get(api_map_check))
         .route("/projects/{id}/issues", get(api_list_issues).post(api_create_issue))
@@ -323,6 +348,8 @@ async fn security_envelope_mw(
             || path == "/api/projects/reload-dashboard"
             || (method == Method::DELETE && path.starts_with("/api/projects/"))
             || (method == Method::PUT && path.ends_with("/dashboard"))
+            || (method != Method::GET && path.starts_with("/api/metric-presets"))
+            || (method == Method::POST && path.ends_with("/open-dashboard-file"))
             || (method == Method::POST && path.ends_with("/watch"))
             || (method == Method::POST && path.ends_with("/compare"))
             || (method == Method::POST && path.ends_with("/refresh"))
@@ -872,6 +899,83 @@ async fn api_reload_dashboards(
                 "ok": false,
                 "error": { "code": "DASHBOARD_RELOAD_FAILED", "message": e }
             })),
+        ),
+    }
+}
+
+async fn api_list_metric_presets() -> impl IntoResponse {
+    let builtin = vec![
+        json!({ "id": "iso-9836", "label": "ISO 9836 / IPMS" }),
+        json!({ "id": "envelope", "label": "Envelope & WWR" }),
+        json!({ "id": "volumes", "label": "Volumes & MEP" }),
+        json!({ "id": "qa", "label": "Model QA" }),
+    ];
+    let user = bimmux_workspace::config::list_user_presets();
+    let presets_dir = bimmux_workspace::config::user_presets_dir()
+        .to_string_lossy()
+        .to_string();
+    Json(json!({
+        "ok": true,
+        "builtin": builtin,
+        "user": user,
+        "presets_dir": presets_dir,
+    }))
+}
+
+async fn api_save_metric_preset(
+    State(ctx): State<RouterCtx>,
+    AxumPath(slug): AxumPath<String>,
+    Json(req): Json<SaveUserPresetReq>,
+) -> impl IntoResponse {
+    let mode = req.mode.as_deref().unwrap_or("own");
+    match pipeline::save_project_as_user_preset(
+        ctx.state.clone(),
+        &slug,
+        req.title,
+        &req.project_id,
+        mode,
+        req.overwrite,
+    )
+    .await
+    {
+        Ok(preset) => (StatusCode::OK, Json(json!({ "ok": true, "preset": preset }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": { "code": "PRESET_SAVE_FAILED", "message": e } })),
+        ),
+    }
+}
+
+async fn api_delete_metric_preset(
+    State(ctx): State<RouterCtx>,
+    AxumPath(slug): AxumPath<String>,
+) -> impl IntoResponse {
+    match pipeline::delete_user_preset_guarded(ctx.state.clone(), &slug).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err((409, msg)) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": { "code": "PRESET_IN_USE", "message": msg } })),
+        ),
+        Err((_, msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": { "code": "PRESET_DELETE_FAILED", "message": msg } })),
+        ),
+    }
+}
+
+async fn api_open_dashboard_file(
+    State(ctx): State<RouterCtx>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<OpenDashboardFileReq>>,
+) -> impl IntoResponse {
+    let target = body
+        .and_then(|Json(r)| r.target)
+        .unwrap_or_else(|| "file".to_string());
+    match pipeline::open_dashboard_target_in_os(ctx.state.clone(), &id, &target).await {
+        Ok(path) => (StatusCode::OK, Json(json!({ "ok": true, "path": path }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": { "code": "OPEN_DASHBOARD_FAILED", "message": e } })),
         ),
     }
 }
@@ -1469,6 +1573,7 @@ mod tests {
             map_check_report: None,
             dashboard_yaml: Value::Null,
             config_sig: String::new(),
+            config_dependencies: Vec::new(),
             controls_schema: None,
             history: Default::default(),
             untrusted_scripts: Vec::new(),
@@ -1605,6 +1710,9 @@ mod tests {
             ("POST", "/api/revit/apply"),
             ("POST", "/api/projects/open"),
             ("PUT", "/api/projects/p1/dashboard"),
+            ("PUT", "/api/metric-presets/custom"),
+            ("DELETE", "/api/metric-presets/custom"),
+            ("POST", "/api/projects/p1/open-dashboard-file"),
             ("POST", "/api/trust/approve"),
             ("POST", "/api/projects/p1/compare"),
             ("DELETE", "/api/projects/p1"),

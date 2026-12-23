@@ -115,7 +115,14 @@ export function Dropdown<T extends string>({
   className = "",
 }: {
   value: T;
-  options: ReadonlyArray<{ id: T; label: string; hint?: string }>;
+  options: ReadonlyArray<{
+    id: T;
+    label: string;
+    hint?: string;
+    section?: string;
+    disabled?: boolean;
+    title?: string;
+  }>;
   onChange: (id: T) => void;
   label: string;
   disabled?: boolean;
@@ -145,8 +152,9 @@ export function Dropdown<T extends string>({
   };
   const pick = (index: number) => {
     const option = options[index];
+    if (!option || option.disabled) return;
     close();
-    if (option && option.id !== value) onChange(option.id);
+    if (option.id !== value) onChange(option.id);
   };
 
   // The scrolling panel clips its content, so fit the menu inside that panel, not the window
@@ -174,7 +182,7 @@ export function Dropdown<T extends string>({
   // Keep the highlighted option in view without scrolling the panel behind the menu
   useLayoutEffect(() => {
     const menu = menuRef.current;
-    const row = menu?.children[cursor] as HTMLElement | undefined;
+    const row = menu?.querySelector(`[data-opt-idx="${cursor}"]`) as HTMLElement | null;
     if (!open || !menu || !row) return;
     if (row.offsetTop < menu.scrollTop + 4) menu.scrollTop = row.offsetTop - 4;
     const overflow = row.offsetTop + row.offsetHeight + 4 - menu.clientHeight;
@@ -256,23 +264,38 @@ export function Dropdown<T extends string>({
           onMouseDown={(e) => e.preventDefault()} // focus stays on the trigger
           onClick={(e) => e.preventDefault()} // a surrounding <label> would press the trigger again
         >
-          {options.map((o, i) => (
-            <button
-              key={o.id}
-              id={`${id}-${i}`}
-              type="button"
-              role="option"
-              tabIndex={-1}
-              aria-selected={i === selected}
-              className={i === cursor ? "active" : ""}
-              onPointerMove={() => setCursor(i)}
-              onClick={() => pick(i)}
-            >
-              <span className="menu-check">{i === selected ? <Check size={14} /> : null}</span>
-              <span className="ellipsis">{o.label}</span>
-              {o.hint ? <span className="dropdown-hint">{o.hint}</span> : null}
-            </button>
-          ))}
+          {options.map((o, i) => {
+            const prevSection = i > 0 ? options[i - 1].section : undefined;
+            const showSection = Boolean(o.section && o.section !== prevSection);
+            return (
+              <div key={o.id} className="dropdown-opt-wrap">
+                {showSection ? (
+                  <div className="dropdown-section" role="presentation">
+                    {o.section}
+                  </div>
+                ) : null}
+                <button
+                  id={`${id}-${i}`}
+                  data-opt-idx={i}
+                  type="button"
+                  role="option"
+                  tabIndex={-1}
+                  disabled={o.disabled}
+                  title={o.title}
+                  aria-selected={i === selected}
+                  className={`${i === cursor ? "active" : ""} ${o.disabled ? "disabled" : ""}`}
+                  onPointerMove={() => {
+                    if (!o.disabled) setCursor(i);
+                  }}
+                  onClick={() => pick(i)}
+                >
+                  <span className="menu-check">{i === selected ? <Check size={14} /> : null}</span>
+                  <span className="ellipsis">{o.label}</span>
+                  {o.hint ? <span className="dropdown-hint">{o.hint}</span> : null}
+                </button>
+              </div>
+            );
+          })}
         </div>
       ) : null}
     </div>

@@ -823,7 +823,7 @@ pub struct MetricsArgs {
     #[arg(long)]
     pub project: Option<PathBuf>,
 
-    /// Built-in international preset: iso-9836 (default), envelope, volumes, qa
+    /// Metrics preset: iso-9836 (default), envelope, volumes, qa, none, or user:<slug>
     #[arg(long)]
     pub preset: Option<String>,
 

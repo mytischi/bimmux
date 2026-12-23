@@ -112,6 +112,12 @@ pub struct ProjectTabSummary {
     pub metrics_source_id: Option<String>,
     #[serde(default)]
     pub has_project_yaml: bool,
+    /// Active `.bimmux/dashboard.yaml` file path bound to this tab (may live in a parent folder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dashboard_path: Option<String>,
+    /// Ordered layer chain resolved for the active dashboard (`builtin`, `user`, `workspace`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_layers: Vec<Value>,
     pub preset: String,
     pub story_height_mm: f64,
     pub watching: bool,
@@ -160,8 +166,10 @@ pub struct ProjectTabRuntime {
     pub clash_report: Option<Value>,
     pub map_check_report: Option<Value>,
     pub dashboard_yaml: Value,
-    /// Hash of on-disk `.bimmux/dashboard.yaml` + `.bimmux/project.yaml` to avoid redundant config reloads.
+    /// Hash of on-disk `.bimmux/dashboard.yaml` + `.bimmux/project.yaml` + preset dependencies.
     pub config_sig: String,
+    /// Resolved file dependencies (`dashboard.yaml`, `project.yaml`, `user:<slug>`, `extends`).
+    pub config_dependencies: Vec<PathBuf>,
     pub controls_schema: Option<Value>,
     pub history: VecDeque<MetricHistorySample>,
     pub untrusted_scripts: Vec<UntrustedScriptInfo>,

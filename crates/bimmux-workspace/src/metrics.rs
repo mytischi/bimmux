@@ -13,17 +13,19 @@
 //! national or studio standards belong in external `.bimmux/dashboard.yaml` / presets.
 
 use crate::config::{
-    default_international_classify_rules, discover_workspace, ClassifyRule, DashboardConfig,
-    ElementMatcher, MetricSpec, StringOrList,
+    default_international_classify_rules, discover_workspace, load_dashboard_yaml,
+    resolve_user_preset_path, ClassifyRule, DashboardConfig, ElementMatcher, MetricSpec,
+    StringOrList,
 };
 use bimmux_ir::errors::{CliError, EXIT_INTERNAL};
 use bimmux_ir::expr::eval_formula_val;
+use bimmux_ir::paths::clean_windows_path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub const METRICS_SCHEMA_V1: &str = "bimmux.metrics/1";
@@ -69,6 +71,42 @@ pub struct ReportSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetricOrigin {
+    /// `"builtin"` | `"user"` | `"workspace"`
+    pub kind: String,
+    #[serde(rename = "ref")]
+    pub ref_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overrides: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LayerInfo {
+    #[serde(rename = "ref")]
+    pub ref_id: String,
+    pub kind: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub sha: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedDashboard {
+    pub preset_label: String,
+    pub dashboard_path: Option<PathBuf>,
+    pub project_path: Option<PathBuf>,
+    pub specs: BTreeMap<String, MetricSpec>,
+    pub order: Vec<String>,
+    pub hidden: BTreeSet<String>,
+    pub origins: BTreeMap<String, MetricOrigin>,
+    pub layers: Vec<LayerInfo>,
+    pub story_height_mm: f64,
+    pub dependencies: Vec<PathBuf>,
+    pub sig: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricResult {
     pub id: String,
     pub label: String,
@@ -92,6 +130,11 @@ pub struct MetricResult {
     pub cli_command: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub messages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<MetricOrigin>,
+    /// Machine-readable unavailable/error reason: `"no_match"` | `"no_quantity"` | `"missing_dependency"` | `"unknown_identifier"` | `"formula_error"` | `"exec_disabled"`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -197,16 +240,491 @@ pub fn resolve_workspace_metrics_config(
         .and_then(|w| w.dashboard.clone())
         .unwrap_or_default();
 
+    let default_preset = if !dash.extends.is_empty() {
+        "none"
+    } else {
+        "iso-9836"
+    };
     let preset_name = preset_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(String::from)
         .or_else(|| dash.preset.clone())
-        .unwrap_or_else(|| "iso-9836".to_string());
+        .unwrap_or_else(|| default_preset.to_string());
     let story_height_mm = story_height_override
         .or(dash.story_height_mm)
         .unwrap_or(3000.0)
         .clamp(1500.0, 12000.0);
 
     Ok((classify_rules, dash, preset_name, story_height_mm))
+}
+
+const MAX_EXTENDS_DEPTH: usize = 8;
+
+fn is_builtin_preset(name: &str) -> bool {
+    matches!(
+        name.trim().to_lowercase().as_str(),
+        "iso-9836" | "envelope" | "volumes" | "qa" | "none"
+    )
+}
+
+fn builtin_preset_title(name: &str) -> &'static str {
+    match name.trim().to_lowercase().as_str() {
+        "envelope" => "Envelope & WWR",
+        "volumes" => "Volumes & MEP",
+        "qa" => "Model QA",
+        "none" => "Project metrics only",
+        _ => "ISO 9836 / IPMS",
+    }
+}
+
+/// Resolve a layered dashboard (built-in preset, `none`, `user:<slug>`, relative YAML files,
+/// `extends`, `hide`, `order`, and workspace `metrics`) with cycle & depth protection.
+pub fn resolve_dashboard_layers(
+    preset_override: Option<&str>,
+    dash: &DashboardConfig,
+    dashboard_path: Option<&Path>,
+    project_path: Option<&Path>,
+    story_height_override: Option<f64>,
+) -> Result<ResolvedDashboard, CliError> {
+    let mut specs: BTreeMap<String, MetricSpec> = BTreeMap::new();
+    let mut origins: BTreeMap<String, MetricOrigin> = BTreeMap::new();
+    let mut hidden: BTreeSet<String> = BTreeSet::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut layers: Vec<LayerInfo> = Vec::new();
+    let mut dependencies: Vec<PathBuf> = Vec::new();
+    let mut story_height_mm = 3000.0f64;
+
+    let push_order = |ids: &[String], order_vec: &mut Vec<String>| {
+        for id in ids {
+            if !order_vec.contains(id) {
+                order_vec.push(id.clone());
+            }
+        }
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_layer_ref(
+        ref_str: &str,
+        base_dir: Option<&Path>,
+        depth: usize,
+        stack: &mut Vec<String>,
+        specs: &mut BTreeMap<String, MetricSpec>,
+        origins: &mut BTreeMap<String, MetricOrigin>,
+        hidden: &mut BTreeSet<String>,
+        order: &mut Vec<String>,
+        layers: &mut Vec<LayerInfo>,
+        dependencies: &mut Vec<PathBuf>,
+        story_height_mm: &mut f64,
+    ) -> Result<(), CliError> {
+        let trimmed = ref_str.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if depth > MAX_EXTENDS_DEPTH {
+            return Err(CliError::validation(
+                "PRESET_DEPTH_EXCEEDED",
+                format!(
+                    "Dashboard preset/extends nesting exceeded max depth {} at '{}': {}",
+                    MAX_EXTENDS_DEPTH,
+                    trimmed,
+                    stack.join(" -> ")
+                ),
+                "Simplify extends chains in dashboard.yaml or user presets.",
+                None,
+            ));
+        }
+
+        let lower = trimmed.to_lowercase();
+        if is_builtin_preset(&lower) {
+            let b_specs = preset_metric_specs(&lower);
+            let b_order = preset_order(&lower);
+            for (k, v) in b_specs {
+                let prev = origins.get(&k).map(|o| o.ref_id.clone());
+                specs.insert(k.clone(), v);
+                origins.insert(
+                    k.clone(),
+                    MetricOrigin {
+                        kind: "builtin".to_string(),
+                        ref_id: lower.clone(),
+                        overrides: prev,
+                    },
+                );
+                hidden.remove(&k);
+            }
+            for id in b_order {
+                if !order.contains(&id) {
+                    order.push(id);
+                }
+            }
+            layers.push(LayerInfo {
+                ref_id: lower.clone(),
+                kind: "builtin".to_string(),
+                title: builtin_preset_title(&lower).to_string(),
+                path: None,
+                sha: sha256_hex(lower.as_bytes())[..12].to_string(),
+            });
+            return Ok(());
+        }
+
+        // Resolve file-backed layer: `user:<slug>` or relative path (`./...`, `../...`, `*.yaml`)
+        let (layer_kind, canonical_ref, file_path) = if let Some(slug) = lower.strip_prefix("user:") {
+            let p = resolve_user_preset_path(slug)?;
+            let clean = clean_windows_path(&p);
+            dependencies.push(clean.clone());
+            if !clean.is_file() {
+                return Err(CliError::validation(
+                    "UNKNOWN_METRIC_PRESET",
+                    format!(
+                        "User preset '{}' not found at '{}'.",
+                        trimmed,
+                        clean.display()
+                    ),
+                    "Create the preset file in the presets directory or select another preset.",
+                    None,
+                ));
+            }
+            ("user".to_string(), format!("user:{}", slug.trim()), clean)
+        } else if trimmed.starts_with("./")
+            || trimmed.starts_with("../")
+            || trimmed.ends_with(".yaml")
+            || trimmed.ends_with(".yml")
+        {
+            let rel = Path::new(trimmed);
+            let resolved = if rel.is_absolute() {
+                rel.to_path_buf()
+            } else if let Some(bd) = base_dir {
+                bd.join(rel)
+            } else {
+                rel.to_path_buf()
+            };
+            let clean = clean_windows_path(&std::fs::canonicalize(&resolved).unwrap_or(resolved));
+            dependencies.push(clean.clone());
+            if !clean.is_file() {
+                return Err(CliError::validation(
+                    "MISSING_EXTENDS_FILE",
+                    format!(
+                        "Extended dashboard file '{}' not found at '{}'.",
+                        trimmed,
+                        clean.display()
+                    ),
+                    "Fix the relative path in `extends:`.",
+                    None,
+                ));
+            }
+            (
+                "user".to_string(),
+                trimmed.to_string(),
+                clean,
+            )
+        } else {
+            return Err(CliError::validation(
+                "UNKNOWN_METRIC_PRESET",
+                format!(
+                    "Unknown metric preset '{}'. Valid built-ins: iso-9836, envelope, volumes, qa, none (or user:<slug>).",
+                    trimmed
+                ),
+                "Set `preset` to a built-in id, `none`, or `user:<slug>`.",
+                None,
+            ));
+        };
+
+        let cycle_key = file_path.to_string_lossy().to_lowercase();
+        if stack.contains(&cycle_key) {
+            return Err(CliError::validation(
+                "PRESET_CYCLE",
+                format!(
+                    "Circular preset/extends dependency detected involving '{}': {}",
+                    canonical_ref,
+                    stack.join(" -> ")
+                ),
+                "Remove the circular `preset` or `extends` reference.",
+                None,
+            ));
+        }
+
+        let raw_bytes = std::fs::read(&file_path).unwrap_or_default();
+        let file_sha = sha256_hex(&raw_bytes)[..12].to_string();
+        let cfg = load_dashboard_yaml(&file_path)?;
+
+        stack.push(cycle_key);
+        let child_base = file_path.parent();
+        // Inside a user/extended preset, missing `preset` defaults to `none` (never silently pulls ISO 9836)
+        if let Some(ref p) = cfg.preset {
+            let pt = p.trim();
+            if !pt.is_empty() && !pt.eq_ignore_ascii_case("none") {
+                apply_layer_ref(
+                    pt,
+                    child_base,
+                    depth + 1,
+                    stack,
+                    specs,
+                    origins,
+                    hidden,
+                    order,
+                    layers,
+                    dependencies,
+                    story_height_mm,
+                )?;
+            }
+        }
+        for ext in &cfg.extends {
+            apply_layer_ref(
+                ext,
+                child_base,
+                depth + 1,
+                stack,
+                specs,
+                origins,
+                hidden,
+                order,
+                layers,
+                dependencies,
+                story_height_mm,
+            )?;
+        }
+        stack.pop();
+
+        if let Some(sh) = cfg.story_height_mm {
+            *story_height_mm = sh.clamp(1500.0, 12000.0);
+        }
+        for h in &cfg.hide {
+            let ht = h.trim();
+            if !ht.is_empty() {
+                hidden.insert(ht.to_string());
+            }
+        }
+        for (k, v) in &cfg.metrics {
+            let prev = origins.get(k).map(|o| o.ref_id.clone());
+            specs.insert(k.clone(), v.clone());
+            origins.insert(
+                k.clone(),
+                MetricOrigin {
+                    kind: layer_kind.clone(),
+                    ref_id: canonical_ref.clone(),
+                    overrides: prev,
+                },
+            );
+            hidden.remove(k);
+        }
+        for id in &cfg.order {
+            if !order.contains(id) {
+                order.push(id.clone());
+            }
+        }
+        for id in cfg.metrics.keys() {
+            if !order.contains(id) {
+                order.push(id.clone());
+            }
+        }
+        let title = cfg
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| canonical_ref.clone());
+        layers.push(LayerInfo {
+            ref_id: canonical_ref,
+            kind: layer_kind,
+            title,
+            path: Some(file_path.to_string_lossy().to_string()),
+            sha: file_sha,
+        });
+        Ok(())
+    }
+
+    let base_dir = dashboard_path.and_then(|p| p.parent());
+    let default_preset = if !dash.extends.is_empty() {
+        "none"
+    } else {
+        "iso-9836"
+    };
+    let effective_preset = preset_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| dash.preset.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or(default_preset);
+
+    let mut stack = Vec::new();
+    if let Some(dp) = dashboard_path {
+        let clean = clean_windows_path(dp);
+        dependencies.push(clean.clone());
+        stack.push(clean.to_string_lossy().to_lowercase());
+    }
+    if let Some(pp) = project_path {
+        dependencies.push(clean_windows_path(pp));
+    }
+
+    apply_layer_ref(
+        effective_preset,
+        base_dir,
+        0,
+        &mut stack,
+        &mut specs,
+        &mut origins,
+        &mut hidden,
+        &mut order,
+        &mut layers,
+        &mut dependencies,
+        &mut story_height_mm,
+    )?;
+
+    for ext in &dash.extends {
+        apply_layer_ref(
+            ext,
+            base_dir,
+            0,
+            &mut stack,
+            &mut specs,
+            &mut origins,
+            &mut hidden,
+            &mut order,
+            &mut layers,
+            &mut dependencies,
+            &mut story_height_mm,
+        )?;
+    }
+
+    if let Some(sh) = dash.story_height_mm {
+        story_height_mm = sh.clamp(1500.0, 12000.0);
+    }
+    if let Some(sh) = story_height_override {
+        story_height_mm = sh.clamp(1500.0, 12000.0);
+    }
+
+    for h in &dash.hide {
+        let ht = h.trim();
+        if !ht.is_empty() {
+            hidden.insert(ht.to_string());
+        }
+    }
+
+    // Apply workspace dashboard's own metrics last (highest precedence)
+    let ws_ref = dashboard_path
+        .map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "dashboard.yaml".to_string())
+        })
+        .unwrap_or_else(|| "dashboard.yaml".to_string());
+
+    if !dash.metrics.is_empty() {
+        for (k, v) in &dash.metrics {
+            let prev = origins.get(k).map(|o| o.ref_id.clone());
+            specs.insert(k.clone(), v.clone());
+            origins.insert(
+                k.clone(),
+                MetricOrigin {
+                    kind: "workspace".to_string(),
+                    ref_id: ws_ref.clone(),
+                    overrides: prev,
+                },
+            );
+            hidden.remove(k);
+        }
+    }
+
+    // Build final deterministic order: explicit `dash.order` first, then remaining layer order, then alphabetical
+    let mut final_order: Vec<String> = Vec::new();
+    push_order(&dash.order, &mut final_order);
+    push_order(&order, &mut final_order);
+    for id in specs.keys() {
+        if !final_order.contains(id) {
+            final_order.push(id.clone());
+        }
+    }
+
+    if let Some(dp) = dashboard_path {
+        let raw_bytes = std::fs::read(dp).unwrap_or_default();
+        let sha = sha256_hex(&raw_bytes)[..12].to_string();
+        let title = dash
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| ws_ref.clone());
+        layers.push(LayerInfo {
+            ref_id: ws_ref,
+            kind: "workspace".to_string(),
+            title,
+            path: Some(clean_windows_path(dp).to_string_lossy().to_string()),
+            sha,
+        });
+    }
+
+    // Deduplicate dependencies while preserving order
+    let mut seen_deps: HashSet<String> = HashSet::new();
+    dependencies.retain(|p| seen_deps.insert(p.to_string_lossy().to_lowercase()));
+
+    let sig_payload = serde_json::json!({
+        "preset": effective_preset,
+        "specs": &specs,
+        "order": &final_order,
+        "hidden": &hidden,
+        "story_height_mm": story_height_mm.round() as i64,
+        "layers": &layers,
+    });
+    let sig = sha256_hex(
+        serde_json::to_string(&sig_payload)
+            .unwrap_or_default()
+            .as_bytes(),
+    )[..24]
+        .to_string();
+
+    Ok(ResolvedDashboard {
+        preset_label: effective_preset.to_string(),
+        dashboard_path: dashboard_path.map(clean_windows_path),
+        project_path: project_path.map(clean_windows_path),
+        specs,
+        order: final_order,
+        hidden,
+        origins,
+        layers,
+        story_height_mm,
+        dependencies,
+        sig,
+    })
+}
+
+/// Discover workspace config + resolve all dashboard preset/extends layers in one call.
+pub fn resolve_workspace_dashboard(
+    discover_start: &Path,
+    preset_override: Option<&str>,
+    story_height_override: Option<f64>,
+) -> Result<(Vec<ClassifyRule>, DashboardConfig, ResolvedDashboard), CliError> {
+    let workspace = discover_workspace(discover_start)?;
+
+    let mut classify_rules = workspace
+        .as_ref()
+        .map(|w| w.project.classify.clone())
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(default_international_classify_rules);
+    if workspace
+        .as_ref()
+        .map(|w| !w.project.classify.is_empty())
+        .unwrap_or(false)
+    {
+        classify_rules.extend(default_international_classify_rules());
+    }
+
+    let dash = workspace
+        .as_ref()
+        .and_then(|w| w.dashboard.clone())
+        .unwrap_or_default();
+    let dash_path = workspace.as_ref().and_then(|w| w.dashboard_path.as_deref());
+    let proj_path = workspace.as_ref().and_then(|w| w.project_path.as_deref());
+
+    let resolved = resolve_dashboard_layers(
+        preset_override,
+        &dash,
+        dash_path,
+        proj_path,
+        story_height_override,
+    )?;
+
+    Ok((classify_rules, dash, resolved))
 }
 
 #[allow(dead_code, clippy::too_many_arguments)]
@@ -285,10 +803,42 @@ pub fn compute_metrics_report_from_facts(
     ir_sha256: String,
     external_ir_doc: Option<&Value>,
 ) -> Result<MetricsReport, CliError> {
-    let mut effective_specs = preset_metric_specs(preset_name);
-    for (k, v) in &dash.metrics {
-        effective_specs.insert(k.clone(), v.clone());
-    }
+    let resolved = resolve_dashboard_layers(
+        Some(preset_name),
+        dash,
+        None,
+        None,
+        Some(story_height_mm),
+    )?;
+    compute_metrics_report_resolved(
+        sources,
+        &resolved,
+        only_set,
+        prev_report,
+        allow_exec,
+        no_keys,
+        input_path_hint,
+        ir_sha256,
+        external_ir_doc,
+    )
+}
+
+/// Evaluate metrics directly from a `ResolvedDashboard` (supports `none`, `user:<slug>`, `extends`, `hide`, `order`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_metrics_report_resolved(
+    sources: &[&SourceFacts],
+    resolved: &ResolvedDashboard,
+    only_set: &HashSet<String>,
+    prev_report: Option<&MetricsReport>,
+    allow_exec: bool,
+    no_keys: bool,
+    input_path_hint: Option<&Path>,
+    ir_sha256: String,
+    external_ir_doc: Option<&Value>,
+) -> Result<MetricsReport, CliError> {
+    let effective_specs = &resolved.specs;
+    let preset_name = resolved.preset_label.as_str();
+    let story_height_mm = resolved.story_height_mm;
 
     // Validate metric IDs (formulas parse '-' as subtraction!)
     for id in effective_specs.keys() {
@@ -306,7 +856,7 @@ pub fn compute_metrics_report_from_facts(
     }
 
     let spec_sha256 = sha256_hex(
-        serde_json::to_string(&effective_specs)
+        serde_json::to_string(effective_specs)
             .unwrap_or_default()
             .as_bytes(),
     );
@@ -342,7 +892,7 @@ pub fn compute_metrics_report_from_facts(
     let mut results_by_id: BTreeMap<String, MetricResult> = BTreeMap::new();
     let mut formula_ids: Vec<String> = Vec::new();
 
-    for (id, spec) in &effective_specs {
+    for (id, spec) in effective_specs {
         if spec.formula.is_some() {
             formula_ids.push(id.clone());
             continue;
@@ -356,6 +906,7 @@ pub fn compute_metrics_report_from_facts(
         } else {
             eval_declarative_metric(id, spec, &fact_ctx, &cmd_str)
         };
+        res.origin = resolved.origins.get(id).cloned();
         apply_thresholds(&mut res, spec);
         apply_delta(&mut res, prev_map.get(id.as_str()).copied());
         if no_keys {
@@ -398,6 +949,7 @@ pub fn compute_metrics_report_from_facts(
                 src_label, preset_name, id
             );
             let mut res = eval_formula_metric(&id, spec, &numeric_vars, &results_by_id, &cmd_str);
+            res.origin = resolved.origins.get(&id).cloned();
             apply_thresholds(&mut res, spec);
             apply_delta(&mut res, prev_map.get(id.as_str()).copied());
             if no_keys {
@@ -420,10 +972,12 @@ pub fn compute_metrics_report_from_facts(
         unresolved = next_unresolved;
     }
 
-    // Preserve deterministic presentation order (preset order first, then custom alphabetical)
-    let mut ordered_ids: Vec<String> = preset_order(preset_name)
-        .into_iter()
-        .filter(|id| results_by_id.contains_key(id))
+    // Preserve deterministic authored/layer presentation order and apply `hide` AFTER formula evaluation
+    let mut ordered_ids: Vec<String> = resolved
+        .order
+        .iter()
+        .filter(|id| results_by_id.contains_key(*id))
+        .cloned()
         .collect();
     for id in results_by_id.keys() {
         if !ordered_ids.contains(id) {
@@ -434,6 +988,9 @@ pub fn compute_metrics_report_from_facts(
     let mut metrics = Vec::new();
     let mut summary = ReportSummary::default();
     for id in ordered_ids {
+        if resolved.hidden.contains(&id) && only_set.is_empty() {
+            continue;
+        }
         if !only_set.is_empty() && !only_set.contains(&id) {
             continue;
         }
@@ -479,6 +1036,7 @@ pub fn compute_metrics_report_from_facts(
 
 fn preset_order(preset: &str) -> Vec<String> {
     match preset.to_lowercase().as_str() {
+        "none" => Vec::new(),
         "envelope" => vec![
             "facade_area",
             "facade_net_area",
@@ -680,6 +1238,7 @@ fn preset_metric_specs(preset: &str) -> BTreeMap<String, MetricSpec> {
     };
 
     match preset.to_lowercase().as_str() {
+        "none" => {}
         "envelope" => {
             add_iso_base(&mut m);
             m.insert(
@@ -1967,6 +2526,12 @@ fn eval_declarative_metric(
             } else {
                 Vec::new()
             },
+            origin: None,
+            reason_code: if val.is_none() {
+                Some(if eligible_count == 0 { "no_match" } else { "no_quantity" }.to_string())
+            } else {
+                None
+            },
         };
     }
 
@@ -2006,6 +2571,8 @@ fn eval_declarative_metric(
             formula_note: spec.note.clone().unwrap_or_default(),
             cli_command: cli_command.to_string(),
             messages: Vec::new(),
+            origin: None,
+            reason_code: None,
         };
     }
 
@@ -2090,6 +2657,15 @@ fn eval_declarative_metric(
             formula_note: spec.note.clone().unwrap_or_default(),
             cli_command: cli_command.to_string(),
             messages: vec![reason],
+            origin: None,
+            reason_code: Some(
+                if eligible_count == 0 {
+                    "no_match"
+                } else {
+                    "no_quantity"
+                }
+                .to_string(),
+            ),
         };
     }
 
@@ -2131,6 +2707,8 @@ fn eval_declarative_metric(
         formula_note: note,
         cli_command: cli_command.to_string(),
         messages: Vec::new(),
+        origin: None,
+        reason_code: None,
     }
 }
 
@@ -2146,6 +2724,7 @@ fn eval_formula_metric(
     let unit = spec.unit.clone().unwrap_or_default();
     let deps = extract_formula_identifiers(formula);
 
+    let mut unknown: Vec<String> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
     let mut keys: Vec<String> = Vec::new();
     let mut bases: BTreeSet<&'static str> = BTreeSet::new();
@@ -2162,10 +2741,12 @@ fn eval_formula_metric(
                     _ => "derived",
                 });
             }
+        } else {
+            unknown.push(d.clone());
         }
     }
 
-    let val = if missing.is_empty() {
+    let val = if missing.is_empty() && unknown.is_empty() {
         eval_formula_val(Some(&Value::String(formula.to_string())), vars)
     } else {
         None
@@ -2177,6 +2758,27 @@ fn eval_formula_metric(
         worst_basis(&bases)
     };
     let tier = if basis == "declared" { "C" } else { "B" };
+
+    let (messages, reason_code) = if val.is_none() {
+        if !unknown.is_empty() {
+            (
+                vec![format!("Unknown metric identifier(s) in formula: {}", unknown.join(", "))],
+                Some("unknown_identifier".to_string()),
+            )
+        } else if !missing.is_empty() {
+            (
+                vec![format!("Unavailable dependency metric(s): {}", missing.join(", "))],
+                Some("missing_dependency".to_string()),
+            )
+        } else {
+            (
+                vec![format!("Formula '{}' evaluated to null/division-by-zero.", formula)],
+                Some("formula_error".to_string()),
+            )
+        }
+    } else {
+        (Vec::new(), None)
+    };
 
     MetricResult {
         id: id.to_string(),
@@ -2198,15 +2800,9 @@ fn eval_formula_metric(
             .clone()
             .unwrap_or_else(|| format!("Formula: {}", formula)),
         cli_command: cli_command.to_string(),
-        messages: if val.is_none() {
-            if !missing.is_empty() {
-                vec![format!("Unavailable dependency metric(s): {}", missing.join(", "))]
-            } else {
-                vec![format!("Formula '{}' evaluated to null/division-by-zero.", formula)]
-            }
-        } else {
-            Vec::new()
-        },
+        messages,
+        origin: None,
+        reason_code,
     }
 }
 
@@ -2243,6 +2839,8 @@ fn eval_external_metric(
             formula_note: format!("External command (pass --exec to run): {}", spec.run.join(" ")),
             cli_command: format!("{} --exec", cli_command),
             messages: vec!["External metric skipped because --exec was not specified.".to_string()],
+            origin: None,
+            reason_code: Some("exec_disabled".to_string()),
         });
     }
 
@@ -2298,6 +2896,8 @@ fn eval_external_metric(
                 output.status,
                 String::from_utf8_lossy(&output.stderr).trim()
             )],
+            origin: None,
+            reason_code: None,
         });
     }
 
@@ -2349,6 +2949,8 @@ fn eval_external_metric(
             formula_note: spec.note.clone().unwrap_or_default(),
             cli_command: format!("{} --exec", cli_command),
             messages: Vec::new(),
+            origin: None,
+            reason_code: None,
         });
     }
 
@@ -2384,6 +2986,8 @@ fn eval_external_metric(
             formula_note: spec.note.clone().unwrap_or_default(),
             cli_command: format!("{} --exec", cli_command),
             messages: Vec::new(),
+            origin: None,
+            reason_code: None,
         });
     }
 
@@ -2405,6 +3009,8 @@ fn eval_external_metric(
         formula_note: spec.note.clone().unwrap_or_default(),
         cli_command: format!("{} --exec", cli_command),
         messages: vec!["External command output did not contain 'value' or 'diagnostics'.".to_string()],
+        origin: None,
+        reason_code: Some("no_quantity".to_string()),
     })
 }
 
@@ -4199,5 +4805,106 @@ metrics:
             "gross_zone_declared={:?}",
             by_id["gross_zone_declared"].value
         );
+    }
+
+    #[test]
+    fn arc151_presets_none_extends_hide_order_and_unknown_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "bimmux_arc151_presets_{}",
+            bimmux_ir::errors::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let base_path = dir.join("base.dashboard.yaml");
+        std::fs::write(
+            &base_path,
+            r#"
+schema: bimmux.dashboard/1
+title: Base Layer
+preset: none
+metrics:
+  rooms_all:
+    label: All Rooms
+    agg: sum
+    of: area_plan
+    where: { kind: room }
+    unit: m2
+  helper_divisor:
+    label: Helper
+    agg: count
+    of: count
+    where: { kind: room }
+    unit: count
+"#,
+        )
+        .unwrap();
+
+        let ws_path = dir.join("dashboard.yaml");
+        let ws_yaml = r#"
+schema: bimmux.dashboard/1
+preset: none
+extends: ["./base.dashboard.yaml"]
+hide: [helper_divisor]
+order: [avg_room, rooms_all]
+metrics:
+  avg_room:
+    label: Average Room
+    formula: "rooms_all / helper_divisor"
+    unit: m2
+  bad_formula:
+    label: Broken Ref
+    formula: "gfa / 2"
+    unit: m2
+"#;
+        std::fs::write(&ws_path, ws_yaml).unwrap();
+        let dash: DashboardConfig = serde_yaml_ng::from_str(ws_yaml).unwrap();
+
+        let resolved =
+            resolve_dashboard_layers(None, &dash, Some(&ws_path), None, None).unwrap();
+        assert_eq!(resolved.preset_label, "none");
+        assert!(resolved.hidden.contains("helper_divisor"));
+        assert_eq!(resolved.order[0], "avg_room");
+        assert_eq!(resolved.order[1], "rooms_all");
+
+        let ir = serde_json::json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                { "sync_key": "rm/1", "kind": "room", "name": "A", "level": "L1", "area_m2": 20.0 },
+                { "sync_key": "rm/2", "kind": "room", "name": "B", "level": "L1", "area_m2": 40.0 }
+            ]
+        });
+        let facts = build_source_facts(&ir, &default_international_classify_rules(), 3000.0, None, None, None);
+        let rep = compute_metrics_report_resolved(
+            &[&facts],
+            &resolved,
+            &HashSet::new(),
+            None,
+            false,
+            false,
+            None,
+            "sha".to_string(),
+            None,
+        )
+        .unwrap();
+
+        // `helper_divisor` is hidden from report output, yet `avg_room` formula still evaluated using it (60 / 2 = 30.0)!
+        let ids: Vec<&str> = rep.metrics.iter().map(|m| m.id.as_str()).collect();
+        assert!(!ids.contains(&"helper_divisor"), "hidden metric must be omitted");
+        assert_eq!(ids[0], "avg_room");
+        assert_eq!(ids[1], "rooms_all");
+        let avg = rep.metrics.iter().find(|m| m.id == "avg_room").unwrap();
+        assert!((avg.value.unwrap() - 30.0).abs() < 1e-3);
+        assert_eq!(avg.origin.as_ref().unwrap().kind, "workspace");
+
+        // Unknown formula identifier `gfa` under `preset: none` must report `unknown_identifier`
+        let bad = rep.metrics.iter().find(|m| m.id == "bad_formula").unwrap();
+        assert_eq!(bad.reason_code.as_deref(), Some("unknown_identifier"));
+
+        // Unknown preset name must return an error instead of silently falling back to iso-9836
+        let err = resolve_dashboard_layers(Some("nonexistent-preset"), &DashboardConfig::default(), None, None, None);
+        assert!(err.is_err(), "unknown preset must fail loudly");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

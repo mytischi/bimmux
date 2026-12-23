@@ -220,16 +220,17 @@ Custom architectural metrics (e.g., **СПП в ГНС**, **Общая площ�
 1. **Inspect real zone/room metadata first** (never guess parameter names):
    - **Revit (`OST_Rooms` + `OST_Areas`):** `bimmux --target 2026 --doc MyModel pull --categories Rooms,Areas --out zones.ir.json` — pulls `kind: "room"` / `"area"`, `area_scheme` (`parameters.AreaScheme`), `AreaType`, `Department`, `Occupancy`, `RUS_*`, `МССК`, and all Shared/Project parameters.
    - **IFC (`IfcSpace` + `IfcZone` + `Qto_*`):** `bimmux import read model.ifc --classes IfcSpace --out spaces.ir.json` — maps `IfcSpace` to `kind: "room"` with `type_name` / `parameters.ObjectType`, `parameters.PredefinedType`, `parameters.IfcZone` (from `IfcZone` via `IfcRelAssignsToGroup`, comma-joined when multi-zone), `parameters.IfcZoneType`, `PsetName.PropName`, and numeric `Qto_*` quantities accessible as both `Qto_SpaceBaseQuantities.GrossFloorArea` and short alias `GrossFloorArea` / `NetFloorArea`.
-2. **Write `<model_or_project_dir>/.bimmux/dashboard.yaml`:**
+2. **Write `<model_or_project_dir>/.bimmux/dashboard.yaml` (or a reusable local preset `<bimmux_data_dir>/presets/<slug>.dashboard.yaml`, overridable via `BIMMUX_PRESETS_DIR`):**
+   - **Base preset & composition:** `preset: iso-9836 | envelope | volumes | qa | none | user:<slug>`, optional `extends: [envelope, user:<slug>, ./shared.dashboard.yaml]`, `hide: [<metric_id>]` (applied after formulas so hidden helpers still evaluate), and `order: [<metric_id>]`.
    - **Metric IDs:** lowercase `[a-z0-9_.]+` only (no `-`, since formulas parse `-` as subtraction).
    - **Aggregates (`agg`):** `sum | count | avg | min | max | distinct`.
-   - **Quantities (`of`):** `area_plan | area_elevation_gross | area_elevation_net | area_surface | opening_area | volume | length | height | count | param:<Name> | qto:<QtyName>`.
+   - **Quantities (`of`):** `area_plan | area_elevation_gross | area_elevation_net | area_surface | opening_area | volume | length | height | count | param:<Name> | qto:<QtyName>` (IFC Psets also expose short unprefixed aliases like `param:RUS_Area`).
    - **Filters (`where`):** case-insensitive glob (`*`, `?`) or list of globs (OR) on `source`, `kind`, `category`, `class`, `type_name`, `name`, `layer`, `level`, `storey`, `structural`, `params: { <Key>: <glob|list> }`, plus **`not:`** (alias `exclude:`) accepting a single matcher object or an OR-list of matchers to exclude elements.
    - **Grouping (`by`):** `storey | level | source | kind | class | category | type_name | layer | param:<Name>`.
    - **Reduction factor (`coeff_param`):** multiplies each element's numeric value by a numeric parameter (default `1.0`, e.g., `0.5` for loggias, `0.3` for balconies).
    - **Formulas (`formula`):** arithmetic over other metric IDs (`+ - * / ()`), e.g. `100 * glazing_area / facade_area`.
    - **Thresholds:** optional `min`, `max`, `warn_below`, `warn_above`. (Note: external `run:` commands require CLI `--exec` and are intentionally disabled inside Cockpit.)
-3. **Verify live values immediately:** Cockpit reloads automatically within ~200 ms, or run `bimmux cockpit --reload --json` (offline: `bimmux import read model.ifc | bimmux metrics - --json`) to confirm exact numbers and zero `metrics_error`.
+3. **Verify live values immediately:** Cockpit watches both ancestor `.bimmux/dashboard.yaml` files and the local presets folder and hot-reloads metrics in-process within ~200 ms without touching 3D geometry; or run `bimmux cockpit --reload --json` (offline: `bimmux metrics model.ifc --json` or `bimmux metrics model.ir.json --preset user:<slug> --json`).
 
 ```yaml
 schema: bimmux.dashboard/1

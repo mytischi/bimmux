@@ -5,10 +5,13 @@ use crate::cli_args::MetricsArgs;
 use crate::errors::{CliError, EXIT_INTERNAL, EXIT_OK};
 use crate::ir;
 use crate::project::load_dashboard_yaml;
+use bimmux_workspace::config::discover_workspace;
 use bimmux_workspace::metrics::{
-    compute_metrics_report_scoped, print_metrics_human, resolve_workspace_metrics_config,
+    build_source_facts, compute_metrics_report_resolved, print_metrics_human,
+    resolve_dashboard_layers, resolve_workspace_metrics_config,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -26,16 +29,44 @@ pub fn run_metrics(args: &MetricsArgs, json_mode: bool) -> Result<u8, CliError> 
         .or(input_path_hint)
         .unwrap_or_else(|| Path::new("."));
 
+    let ws = discover_workspace(discover_start)?;
     let (classify_rules, mut dash, _, _) =
         resolve_workspace_metrics_config(discover_start, None, None)?;
 
+    let mut base_dashboard_path = ws.as_ref().and_then(|w| w.dashboard_path.clone());
+    let project_path = ws.as_ref().and_then(|w| w.project_path.clone());
+
     for sp in &args.specs {
         let extra = load_dashboard_yaml(sp)?;
+        if extra.title.is_some() {
+            dash.title = extra.title;
+        }
         if extra.preset.is_some() {
             dash.preset = extra.preset;
         }
         if extra.story_height_mm.is_some() {
             dash.story_height_mm = extra.story_height_mm;
+        }
+        if !extra.extends.is_empty() {
+            let sp_dir = sp.parent();
+            for ext in extra.extends {
+                if let Some(dir) = sp_dir.filter(|_| ext.starts_with("./") || ext.starts_with("../")) {
+                    let abs = dir.join(&ext);
+                    dash.extends.push(abs.to_string_lossy().to_string());
+                } else {
+                    dash.extends.push(ext);
+                }
+            }
+        }
+        for h in extra.hide {
+            if !dash.hide.contains(&h) {
+                dash.hide.push(h);
+            }
+        }
+        for id in extra.order {
+            if !dash.order.contains(&id) {
+                dash.order.push(id);
+            }
         }
         for (k, v) in extra.metrics {
             dash.metrics.insert(k, v);
@@ -43,18 +74,18 @@ pub fn run_metrics(args: &MetricsArgs, json_mode: bool) -> Result<u8, CliError> 
         if !extra.layout.is_empty() {
             dash.layout = extra.layout;
         }
+        if base_dashboard_path.is_none() {
+            base_dashboard_path = Some(sp.clone());
+        }
     }
 
-    let preset_name = args
-        .preset
-        .clone()
-        .or_else(|| dash.preset.clone())
-        .unwrap_or_else(|| "iso-9836".to_string());
-    let story_height_mm = args
-        .story_height_mm
-        .or(dash.story_height_mm)
-        .unwrap_or(3000.0)
-        .clamp(1500.0, 12000.0);
+    let resolved = resolve_dashboard_layers(
+        args.preset.as_deref(),
+        &dash,
+        base_dashboard_path.as_deref(),
+        project_path.as_deref(),
+        args.story_height_mm,
+    )?;
 
     let only_set: HashSet<String> = args
         .only
@@ -66,35 +97,51 @@ pub fn run_metrics(args: &MetricsArgs, json_mode: bool) -> Result<u8, CliError> 
 
     let prev_report = if let Some(ref prev_path) = args.prev {
         let prev_ir = ir::load_ir(Some(prev_path))?;
-        Some(compute_metrics_report_scoped(
+        let prev_bytes = serde_json::to_vec(&prev_ir.doc).unwrap_or_default();
+        let prev_sha = format!("{:x}", Sha256::digest(&prev_bytes));
+        let prev_facts = build_source_facts(
             &prev_ir.doc,
-            &preset_name,
             &classify_rules,
-            &dash,
-            story_height_mm,
+            resolved.story_height_mm,
+            args.source_scope.as_deref(),
+            None,
+            None,
+        );
+        Some(compute_metrics_report_resolved(
+            &[&prev_facts],
+            &resolved,
             &only_set,
             None,
             args.exec,
             true,
             input_path_hint,
-            args.source_scope.as_deref(),
+            prev_sha,
+            Some(&prev_ir.doc),
         )?)
     } else {
         None
     };
 
-    let report = compute_metrics_report_scoped(
+    let ir_bytes = serde_json::to_vec(&ir_doc).unwrap_or_default();
+    let ir_sha = format!("{:x}", Sha256::digest(&ir_bytes));
+    let facts = build_source_facts(
         &ir_doc,
-        &preset_name,
         &classify_rules,
-        &dash,
-        story_height_mm,
+        resolved.story_height_mm,
+        args.source_scope.as_deref(),
+        None,
+        None,
+    );
+    let report = compute_metrics_report_resolved(
+        &[&facts],
+        &resolved,
         &only_set,
         prev_report.as_ref(),
         args.exec,
         args.no_keys,
         input_path_hint,
-        args.source_scope.as_deref(),
+        ir_sha,
+        Some(&ir_doc),
     )?;
 
     if let Some(ref rep_path) = args.report {

@@ -1,29 +1,50 @@
-import { useState, type KeyboardEvent, type ReactNode } from "react";
-import { Check, ChevronDown, ChevronRight, Copy, Plus, Trash2, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import {
+  BookmarkPlus,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  EyeOff,
+  FileCode2,
+  FolderOpen,
+  MoreHorizontal,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Trash2,
+  X,
+} from "lucide-react";
 import type {
   BreakdownBucket,
   MetricHistorySample,
   MetricResult,
   MetricsReport,
   ProjectTabSummary,
+  UserPresetInfo,
 } from "../types";
 import { Sparkline } from "./AsciiMascot";
 import { getLang, metricLabel, t, useI18n } from "../i18n";
-import { cleanPath, Dropdown, Field, Segmented } from "./ui";
+import { cleanPath, Dropdown, Field, Segmented, useDismiss } from "./ui";
 
 interface Props {
   project: ProjectTabSummary;
   metrics: MetricsReport | null;
   history: MetricHistorySample[];
   dashboard: Record<string, unknown>;
+  userPresets?: UserPresetInfo[];
+  metricsUpdatedAt?: number;
   readOnly: boolean;
   activeHighlightId: string | null;
   onIsolateElements: (id: string, keys: string[], ghostRest?: boolean) => void;
   onSaveDashboard: (nextDashboard: Record<string, unknown>) => Promise<void>;
+  onReloadDashboard?: () => Promise<void>;
+  onSaveUserPreset?: (slug: string, title: string, mode: "own" | "effective") => Promise<void>;
+  onOpenDashboardFile?: (target: "file" | "folder" | "presets") => Promise<void>;
   onChangeMetricsScope?: (sourceId: string | null) => Promise<void>;
 }
 
-const presets = () => [
+const builtinPresets = () => [
   { id: "iso-9836", label: "ISO 9836 / IPMS" },
   { id: "envelope", label: t("m.presetEnvelope") },
   { id: "volumes", label: t("m.presetVolumes") },
@@ -59,32 +80,75 @@ const GROUPINGS = [
 /** Breakdowns by type or kind can run long; the hero shows this many before "Show all". */
 const BREAKDOWN_PREVIEW = 6;
 
+function slugifyPreset(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+}
+
+function formatMatcherVal(v: unknown): string {
+  if (typeof v === "string") return v;
+  if (Array.isArray(v)) return v.map((x) => String(x)).join(", ");
+  return "";
+}
+
+function parseMatcherVal(raw: string): string | string[] {
+  const parts = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return parts.length <= 1 ? parts[0] || "" : parts;
+}
+
 export function MetricsPanel({
   project,
   metrics,
   history,
   dashboard,
+  userPresets = [],
+  metricsUpdatedAt = 0,
   readOnly,
   activeHighlightId,
   onIsolateElements,
   onSaveDashboard,
+  onReloadDashboard,
+  onSaveUserPreset,
+  onOpenDashboardFile,
   onChangeMetricsScope,
 }: Props) {
   useI18n();
-  const PRESETS = presets();
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [builderOpen, setBuilderOpen] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [presetModalOpen, setPresetModalOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [reloading, setReloading] = useState(false);
   const [showAllBars, setShowAllBars] = useState(false);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [unavailOpen, setUnavailOpen] = useState<boolean | null>(null);
+  const [flashUpdated, setFlashUpdated] = useState(false);
+  const [presetTitle, setPresetTitle] = useState("");
+  const [presetSlug, setPresetSlug] = useState("");
+  const [presetMode, setPresetMode] = useState<"own" | "effective">("own");
+  const [presetErr, setPresetErr] = useState("");
+  const [presetNotice, setPresetNotice] = useState("");
 
-  // Metric Builder form state
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  useDismiss(menuOpen, menuRef, () => setMenuOpen(false));
+
+  // Metric Builder form state (shared for add and edit)
   const [mId, setMId] = useState("");
   const [mLabel, setMLabel] = useState("");
   const [mMode, setMMode] = useState<"declarative" | "formula">("declarative");
   const [mAgg, setMAgg] = useState("sum");
   const [mOf, setMOf] = useState("area_plan");
   const [mOfParam, setMOfParam] = useState("");
+  const [mName, setMName] = useState("");
+  const [mExcludeName, setMExcludeName] = useState("");
   const [mClass, setMClass] = useState("");
   const [mCategory, setMCategory] = useState("");
   const [mKind, setMKind] = useState("");
@@ -99,10 +163,50 @@ export function MetricsPanel({
   const [mMax, setMMax] = useState("");
   const [builderErr, setBuilderErr] = useState("");
 
+  useEffect(() => {
+    if (!metricsUpdatedAt) return;
+    setFlashUpdated(true);
+    const timer = window.setTimeout(() => setFlashUpdated(false), 2000);
+    return () => window.clearTimeout(timer);
+  }, [metricsUpdatedAt]);
+
   const customMetrics = ((dashboard?.metrics as Record<string, unknown>) || {}) as Record<
     string,
     Record<string, unknown>
   >;
+  const hasOwnMetrics = Object.keys(customMetrics).length > 0;
+
+  const presetOptions = useMemo(() => {
+    const opts: Array<{
+      id: string;
+      label: string;
+      hint?: string;
+      section?: string;
+      disabled?: boolean;
+      title?: string;
+    }> = [];
+    for (const b of builtinPresets()) {
+      opts.push({ id: b.id, label: b.label, section: t("m.secBuiltin") });
+    }
+    for (const u of userPresets) {
+      opts.push({
+        id: u.ref,
+        label: u.title,
+        hint: u.error ? "ERR" : String(u.count),
+        section: t("m.secUser"),
+        disabled: Boolean(u.error),
+        title: u.error ? `${u.path}\n${u.error}` : u.path,
+      });
+    }
+    if (hasOwnMetrics || project.preset === "none") {
+      opts.push({
+        id: "none",
+        label: t("m.presetNone"),
+        section: t("m.secProject"),
+      });
+    }
+    return opts;
+  }, [userPresets, hasOwnMetrics, project.preset]);
 
   const copyCommand = async (m: MetricResult) => {
     if (!m.cli_command) return;
@@ -137,8 +241,91 @@ export function MetricsPanel({
     }
   };
 
-  const addCustomMetric = async () => {
-    const cleanId = mId.trim().toLowerCase().replace(/[^a-z0-9_.]/g, "_");
+  const resetBuilderForm = () => {
+    setEditingId(null);
+    setMId("");
+    setMLabel("");
+    setMMode("declarative");
+    setMAgg("sum");
+    setMOf("area_plan");
+    setMOfParam("");
+    setMName("");
+    setMExcludeName("");
+    setMClass("");
+    setMCategory("");
+    setMKind("");
+    setMParamKey("");
+    setMParamVal("");
+    setMBy("storey");
+    setMByParam("");
+    setMCoeffParam("");
+    setMFormula("");
+    setMUnit("m2");
+    setMMin("");
+    setMMax("");
+    setBuilderErr("");
+  };
+
+  const openEditMetric = (id: string) => {
+    const spec = customMetrics[id];
+    if (!spec) return;
+    resetBuilderForm();
+    setEditingId(id);
+    setMId(id);
+    setMLabel(String(spec.label || id));
+    setMUnit(String(spec.unit || ""));
+    if (typeof spec.formula === "string" && spec.formula.trim()) {
+      setMMode("formula");
+      setMFormula(spec.formula);
+    } else {
+      setMMode("declarative");
+      setMAgg(String(spec.agg || "sum"));
+      const ofVal = String(spec.of || "area_plan");
+      if (ofVal.startsWith("param:")) {
+        setMOf("__param__");
+        setMOfParam(ofVal.slice("param:".length));
+      } else {
+        setMOf(ofVal);
+      }
+      const byVal = String(spec.by || "");
+      if (byVal.startsWith("param:")) {
+        setMBy("__param__");
+        setMByParam(byVal.slice("param:".length));
+      } else {
+        setMBy(byVal);
+      }
+      const w = (spec.where as Record<string, unknown> | undefined) || {};
+      setMName(formatMatcherVal(w.name));
+      setMKind(formatMatcherVal(w.kind));
+      setMCategory(formatMatcherVal(w.category));
+      setMClass(formatMatcherVal(w.class));
+      const pObj = w.params as Record<string, unknown> | undefined;
+      if (pObj && typeof pObj === "object") {
+        const firstKey = Object.keys(pObj)[0];
+        if (firstKey) {
+          setMParamKey(firstKey);
+          setMParamVal(formatMatcherVal(pObj[firstKey]));
+        }
+      }
+      const notVal = w.not ?? w.exclude;
+      if (Array.isArray(notVal)) {
+        const names = notVal
+          .map((item) => (item && typeof item === "object" ? formatMatcherVal((item as Record<string, unknown>).name) : ""))
+          .filter(Boolean);
+        setMExcludeName(names.join(", "));
+      } else if (notVal && typeof notVal === "object") {
+        setMExcludeName(formatMatcherVal((notVal as Record<string, unknown>).name));
+      }
+      if (typeof spec.coeff_param === "string") setMCoeffParam(spec.coeff_param);
+    }
+    if (typeof spec.min === "number") setMMin(String(spec.min));
+    if (typeof spec.max === "number") setMMax(String(spec.max));
+    setPresetModalOpen(false);
+    setBuilderOpen(true);
+  };
+
+  const saveCustomMetric = async () => {
+    const cleanId = (editingId || mId).trim().toLowerCase().replace(/[^a-z0-9_.]/g, "_");
     if (!cleanId) {
       setBuilderErr(t("mb.errId"));
       return;
@@ -165,11 +352,23 @@ export function MetricsPanel({
         spec.of = mOf;
       }
       const where: Record<string, unknown> = {};
-      if (mClass.trim()) where.class = mClass.trim();
-      if (mCategory.trim()) where.category = mCategory.trim();
-      if (mKind.trim()) where.kind = mKind.trim();
+      if (mName.trim()) where.name = parseMatcherVal(mName);
+      if (mClass.trim()) where.class = parseMatcherVal(mClass);
+      if (mCategory.trim()) where.category = parseMatcherVal(mCategory);
+      if (mKind.trim()) where.kind = parseMatcherVal(mKind);
       if (mParamKey.trim() && mParamVal.trim()) {
-        where.params = { [mParamKey.trim()]: mParamVal.trim() };
+        where.params = { [mParamKey.trim()]: parseMatcherVal(mParamVal) };
+      }
+      if (mExcludeName.trim()) {
+        const exNames = mExcludeName
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (exNames.length === 1) {
+          where.not = { name: exNames[0] };
+        } else if (exNames.length > 1) {
+          where.not = exNames.map((n) => ({ name: n }));
+        }
       }
       if (Object.keys(where).length > 0) spec.where = where;
       if (mBy === "__param__") {
@@ -193,17 +392,7 @@ export function MetricsPanel({
         preset: project.preset,
         metrics: { ...customMetrics, [cleanId]: spec },
       });
-      setMId("");
-      setMLabel("");
-      setMOfParam("");
-      setMCategory("");
-      setMParamKey("");
-      setMParamVal("");
-      setMByParam("");
-      setMCoeffParam("");
-      setMFormula("");
-      setMMin("");
-      setMMax("");
+      resetBuilderForm();
       setBuilderOpen(false);
     } catch (e) {
       setBuilderErr(String(e));
@@ -228,9 +417,64 @@ export function MetricsPanel({
     }
   };
 
+  const hideInheritedMetric = async (id: string) => {
+    if (readOnly) return;
+    const curHide = Array.isArray(dashboard?.hide)
+      ? (dashboard.hide as unknown[]).map((x) => String(x))
+      : [];
+    if (curHide.includes(id)) return;
+    setSaving(true);
+    try {
+      await onSaveDashboard({
+        ...dashboard,
+        schema: "bimmux.dashboard/1",
+        hide: [...curHide, id],
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleManualReload = async () => {
+    if (!onReloadDashboard || reloading) return;
+    setMenuOpen(false);
+    setReloading(true);
+    try {
+      await onReloadDashboard();
+    } finally {
+      setReloading(false);
+    }
+  };
+
+  const handleSavePresetSubmit = async () => {
+    if (!onSaveUserPreset) return;
+    const cleanSlug = slugifyPreset(presetSlug || presetTitle);
+    if (!cleanSlug) {
+      setPresetErr("Enter a preset slug (e.g. housing-metrics).");
+      return;
+    }
+    setPresetErr("");
+    setSaving(true);
+    try {
+      await onSaveUserPreset(cleanSlug, presetTitle.trim() || cleanSlug, presetMode);
+      setPresetModalOpen(false);
+      setPresetTitle("");
+      setPresetSlug("");
+      setPresetNotice(`${t("m.savedPreset")}: user:${cleanSlug}`);
+      window.setTimeout(() => setPresetNotice(""), 2800);
+    } catch (e) {
+      setPresetErr(String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const list = metrics?.metrics || [];
   const customIdSet = new Set(Object.keys(customMetrics));
-  const { hero, highlights, ledger } = arrange(list, customIdSet);
+  const { hero, highlights, primaryLedger, builtinLedger, unavailable, hasCustomUnavailable } =
+    arrange(list, customIdSet);
+
+  const isUnavailExpanded = unavailOpen ?? hasCustomUnavailable;
 
   const isolateMetric = (m: MetricResult) => {
     const keys = m.element_keys || [];
@@ -270,7 +514,8 @@ export function MetricsPanel({
 
   const actions = (m: MetricResult): ReactNode => {
     const isCustom = Boolean(customMetrics[m.id]);
-    if (!m.cli_command && !(isCustom && !readOnly)) return null;
+    const canHide = !isCustom && !readOnly;
+    if (!m.cli_command && !(isCustom && !readOnly) && !canHide) return null;
     return (
       <span className="kpi-actions" onClick={(e) => e.stopPropagation()}>
         {m.cli_command ? (
@@ -287,12 +532,33 @@ export function MetricsPanel({
         {isCustom && !readOnly ? (
           <button
             type="button"
+            className="icon-btn sm"
+            title={t("m.edit")}
+            aria-label={t("m.editNamed", { name: m.label })}
+            onClick={() => openEditMetric(m.id)}
+          >
+            <Pencil size={13} />
+          </button>
+        ) : null}
+        {isCustom && !readOnly ? (
+          <button
+            type="button"
             className="icon-btn sm danger"
             title={t("m.remove")}
             aria-label={t("m.removeNamed", { name: m.label })}
             onClick={() => deleteCustomMetric(m.id)}
           >
             <Trash2 size={13} />
+          </button>
+        ) : canHide ? (
+          <button
+            type="button"
+            className="icon-btn sm"
+            title={t("m.hide")}
+            aria-label={t("m.hideNamed", { name: metricLabel(m.label) })}
+            onClick={() => hideInheritedMetric(m.id)}
+          >
+            <EyeOff size={13} />
           </button>
         ) : null}
       </span>
@@ -358,8 +624,67 @@ export function MetricsPanel({
     );
   };
 
+  const renderLedgerRow = (m: MetricResult) => {
+    const hasBd =
+      (m.breakdown?.length || 0) > 1 ||
+      (Boolean(customMetrics[m.id]) && (m.breakdown?.length || 0) > 0);
+    const isExp = Boolean(expandedIds[m.id]);
+    return (
+      <div key={m.id} className="ledger-item">
+        <div {...tileProps(m, "ledger-row")}>
+          {hasBd ? (
+            <button
+              type="button"
+              className={`bd-toggle ${isExp ? "open" : ""}`}
+              title={isExp ? t("m.hideBreakdown") : t("m.showBreakdown", { n: m.breakdown!.length })}
+              aria-expanded={isExp}
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleBreakdown(m.id);
+              }}
+            >
+              {isExp ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            </button>
+          ) : null}
+          <span className="ledger-label">{metricLabel(m.label)}</span>
+          {actions(m)}
+          <Footnote m={m} />
+          <Figure m={m} />
+        </div>
+        {isExp && hasBd ? <div className="ledger-bars">{renderBreakdownBars(m)}</div> : null}
+      </div>
+    );
+  };
+
   const hasEstimated = list.some((m) => m.value !== null && m.tier === "B");
   const hasDeclared = list.some((m) => m.value !== null && m.tier === "C");
+
+  // Compact active config caption & tooltip (hide absolute FS paths on LAN readOnly)
+  const configCaption = useMemo(() => {
+    if (project.metrics_error) return t("m.configError");
+    if (project.dashboard_path) {
+      const cleaned = cleanPath(project.dashboard_path);
+      const tail = cleaned.split(/[\\/]/).slice(-2).join("/");
+      return tail || "dashboard.yaml";
+    }
+    const found = presetOptions.find((o) => o.id === project.preset);
+    return found?.label || project.preset;
+  }, [project.metrics_error, project.dashboard_path, project.preset, presetOptions]);
+
+  const configTooltip = useMemo(() => {
+    if (readOnly) return configCaption;
+    const lines: string[] = [];
+    if (project.dashboard_path) lines.push(cleanPath(project.dashboard_path));
+    if (project.config_layers?.length) {
+      lines.push(
+        `Layers: ${project.config_layers.map((l) => l.title || l.ref).join(" -> ")}`
+      );
+    }
+    return lines.join("\n") || configCaption;
+  }, [readOnly, project.dashboard_path, project.config_layers, configCaption]);
+
+  const activePresetLabel =
+    presetOptions.find((o) => o.id === project.preset)?.label || project.preset;
 
   return (
     <div className="panel-body">
@@ -367,21 +692,122 @@ export function MetricsPanel({
         <Dropdown
           label={t("m.preset")}
           value={project.preset}
-          options={PRESETS}
+          options={presetOptions}
           disabled={readOnly || saving}
           onChange={changePreset}
         />
         {!readOnly ? (
-          <button
-            type="button"
-            className={`icon-btn ${builderOpen ? "active" : ""}`}
-            aria-expanded={builderOpen}
-            aria-label={builderOpen ? t("common.cancel") : t("m.add")}
-            onClick={() => setBuilderOpen((v) => !v)}
-            title={builderOpen ? t("common.cancel") : t("m.addHint")}
-          >
-            {builderOpen ? <X size={15} /> : <Plus size={15} />}
-          </button>
+          <div className="metrics-toolbar-actions" ref={menuRef}>
+            <button
+              type="button"
+              className={`icon-btn ${builderOpen ? "active" : ""}`}
+              aria-expanded={builderOpen}
+              aria-label={builderOpen ? t("common.cancel") : t("m.add")}
+              onClick={() => {
+                if (builderOpen) {
+                  setBuilderOpen(false);
+                  resetBuilderForm();
+                } else {
+                  resetBuilderForm();
+                  setPresetModalOpen(false);
+                  setBuilderOpen(true);
+                }
+              }}
+              title={builderOpen ? t("common.cancel") : t("m.addHint")}
+            >
+              {builderOpen ? <X size={15} /> : <Plus size={15} />}
+            </button>
+            <button
+              type="button"
+              className={`icon-btn ${menuOpen ? "active" : ""}`}
+              aria-expanded={menuOpen}
+              aria-label={t("m.menuMore")}
+              title={t("m.menuMore")}
+              onClick={() => setMenuOpen((v) => !v)}
+            >
+              <MoreHorizontal size={15} />
+            </button>
+            {menuOpen ? (
+              <div className="popover menu metrics-menu-pop" role="menu">
+                {onReloadDashboard ? (
+                  <button type="button" role="menuitem" onClick={handleManualReload}>
+                    <RefreshCw size={13} />
+                    <span>{t("m.reload")}</span>
+                  </button>
+                ) : null}
+                {onSaveUserPreset ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setBuilderOpen(false);
+                      setPresetTitle(project.name || "");
+                      setPresetSlug(slugifyPreset(project.name || "custom"));
+                      setPresetMode(hasOwnMetrics ? "own" : "effective");
+                      setPresetErr("");
+                      setPresetModalOpen(true);
+                    }}
+                  >
+                    <BookmarkPlus size={13} />
+                    <span>{t("m.savePreset")}</span>
+                  </button>
+                ) : null}
+                {onOpenDashboardFile ? (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onOpenDashboardFile("file").catch(() => {});
+                      }}
+                    >
+                      <FileCode2 size={13} />
+                      <span>{t("m.openYaml")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onOpenDashboardFile("folder").catch(() => {});
+                      }}
+                    >
+                      <FolderOpen size={13} />
+                      <span>{t("m.openFolder")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onOpenDashboardFile("presets").catch(() => {});
+                      }}
+                    >
+                      <FolderOpen size={13} />
+                      <span>{t("m.openPresetsDir")}</span>
+                    </button>
+                  </>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
+      {/* Live config binding strip */}
+      <div className="metrics-config-bar" title={configTooltip}>
+        <span
+          className={`cfg-dot ${
+            project.metrics_error ? "err" : flashUpdated ? "flash" : ""
+          }`}
+        />
+        <span className="ellipsis">{configCaption}</span>
+        {flashUpdated && !project.metrics_error ? (
+          <span className="cfg-badge">{t("m.updated")}</span>
+        ) : presetNotice ? (
+          <span className="cfg-badge">{presetNotice}</span>
         ) : null}
       </div>
 
@@ -407,6 +833,71 @@ export function MetricsPanel({
             }}
           />
         </div>
+      ) : null}
+
+      {/* Save as local preset form */}
+      {presetModalOpen && !readOnly ? (
+        <section className="card form-card">
+          <div className="card-head">
+            <h2>{t("m.savePresetTitle")}</h2>
+            <button
+              type="button"
+              className="icon-btn sm"
+              onClick={() => setPresetModalOpen(false)}
+              aria-label={t("common.cancel")}
+            >
+              <X size={14} />
+            </button>
+          </div>
+          <div className="form-grid-2">
+            <Field label={t("m.savePresetName")}>
+              <input
+                className="input"
+                placeholder="Housing summary"
+                value={presetTitle}
+                onChange={(e) => {
+                  setPresetTitle(e.target.value);
+                  if (!presetSlug) setPresetSlug(slugifyPreset(e.target.value));
+                }}
+              />
+            </Field>
+            <Field label={t("m.savePresetSlug")}>
+              <input
+                className="input mono"
+                placeholder="housing-summary"
+                value={presetSlug}
+                onChange={(e) => setPresetSlug(e.target.value)}
+              />
+            </Field>
+          </div>
+          <Segmented
+            label={t("m.savePresetTitle")}
+            value={presetMode}
+            onChange={setPresetMode}
+            options={[
+              { id: "own", label: t("m.savePresetModeOwn") },
+              { id: "effective", label: t("m.savePresetModeEff") },
+            ]}
+          />
+          {presetErr ? (
+            <div className="note note-fail" role="alert">
+              {presetErr}
+            </div>
+          ) : null}
+          <div className="card-foot">
+            <span className="muted mono">
+              user:{slugifyPreset(presetSlug || presetTitle) || "custom"}
+            </span>
+            <button
+              type="button"
+              className="btn solid"
+              disabled={saving}
+              onClick={handleSavePresetSubmit}
+            >
+              {t("m.savePresetBtn")}
+            </button>
+          </div>
+        </section>
       ) : null}
 
       {/* SketchUp massing has no storeys of its own, so GFA needs a slice height */}
@@ -435,11 +926,11 @@ export function MetricsPanel({
         </label>
       ) : null}
 
-      {/* Inline custom metric builder (writes .bimmux/dashboard.yaml only) */}
+      {/* Inline custom metric builder (add OR edit, writes .bimmux/dashboard.yaml only) */}
       {builderOpen && !readOnly ? (
         <section className="card form-card">
           <div className="card-head">
-            <h2>{t("mb.title")}</h2>
+            <h2>{editingId ? t("mb.editTitle") : t("mb.title")}</h2>
             <Segmented
               label={t("mb.definition")}
               value={mMode}
@@ -456,6 +947,7 @@ export function MetricsPanel({
               <input
                 className="input mono"
                 placeholder="usable_ratio"
+                disabled={Boolean(editingId)}
                 value={mId}
                 onChange={(e) => setMId(e.target.value)}
               />
@@ -507,7 +999,7 @@ export function MetricsPanel({
                     <Field label={t("mb.quantityParam")}>
                       <input
                         className="input mono"
-                        placeholder="Apt_No, ADSK_Area…"
+                        placeholder="Unit_No, Gross_Area"
                         value={mOfParam}
                         onChange={(e) => setMOfParam(e.target.value)}
                       />
@@ -519,7 +1011,7 @@ export function MetricsPanel({
                     <Field label={t("mb.groupParam")}>
                       <input
                         className="input mono"
-                        placeholder="Apt_Type, AreaScheme…"
+                        placeholder="Unit_Type, AreaScheme"
                         value={mByParam}
                         onChange={(e) => setMByParam(e.target.value)}
                       />
@@ -527,11 +1019,29 @@ export function MetricsPanel({
                   ) : null}
                 </div>
               ) : null}
+              <div className="form-grid-2">
+                <Field label={t("mb.whereName")}>
+                  <input
+                    className="input mono"
+                    placeholder="*Gross*, *Office*"
+                    value={mName}
+                    onChange={(e) => setMName(e.target.value)}
+                  />
+                </Field>
+                <Field label={t("mb.excludeName")}>
+                  <input
+                    className="input mono"
+                    placeholder="*Shaft*, *Void*"
+                    value={mExcludeName}
+                    onChange={(e) => setMExcludeName(e.target.value)}
+                  />
+                </Field>
+              </div>
               <div className="form-grid-3">
                 <Field label={t("mb.whereKind")}>
                   <input
                     className="input mono"
-                    placeholder="room, area, mass…"
+                    placeholder="room, area, mass"
                     value={mKind}
                     onChange={(e) => setMKind(e.target.value)}
                   />
@@ -539,7 +1049,7 @@ export function MetricsPanel({
                 <Field label={t("mb.whereCategory")}>
                   <input
                     className="input mono"
-                    placeholder="OST_Parking…"
+                    placeholder="OST_Parking"
                     value={mCategory}
                     onChange={(e) => setMCategory(e.target.value)}
                   />
@@ -547,7 +1057,7 @@ export function MetricsPanel({
                 <Field label={t("mb.whereClass")}>
                   <input
                     className="input mono"
-                    placeholder="gfa_slab…"
+                    placeholder="gfa_slab"
                     value={mClass}
                     onChange={(e) => setMClass(e.target.value)}
                   />
@@ -565,7 +1075,7 @@ export function MetricsPanel({
                 <Field label={t("mb.equals")}>
                   <input
                     className="input mono"
-                    placeholder="СПП / ГНС"
+                    placeholder="Gross Building"
                     value={mParamVal}
                     onChange={(e) => setMParamVal(e.target.value)}
                   />
@@ -629,7 +1139,7 @@ export function MetricsPanel({
 
           <div className="card-foot">
             <span className="muted">{t("mb.saved")}</span>
-            <button type="button" className="btn solid" disabled={saving} onClick={addCustomMetric}>
+            <button type="button" className="btn solid" disabled={saving} onClick={saveCustomMetric}>
               {t("mb.save")}
             </button>
           </div>
@@ -643,121 +1153,132 @@ export function MetricsPanel({
       ) : null}
 
       {list.length === 0 && !project.metrics_error ? (
-        <p className="empty">
-          {metrics ? t("m.empty") : t("m.measuring")}
-        </p>
+        <p className="empty">{metrics ? t("m.empty") : t("m.measuring")}</p>
       ) : null}
 
-      {/* Primary metric with its breakdown */}
-      {hero ? (
-        <section className="card hero">
-          <div {...tileProps(hero, "hero-main")}>
-            <div className="hero-top">
-              <span className="kpi-label">{metricLabel(hero.label)}</span>
-              {actions(hero)}
+      <div className={`metrics-stale-wrap ${project.metrics_error ? "is-stale" : ""}`}>
+        {/* Primary metric with its breakdown */}
+        {hero ? (
+          <section className="card hero">
+            <div {...tileProps(hero, "hero-main")}>
+              <div className="hero-top">
+                <span className="kpi-label">{metricLabel(hero.label)}</span>
+                {actions(hero)}
+              </div>
+              <div className="hero-mid">
+                <Figure m={hero} />
+                <Sparkline values={trend(hero.id)} width={104} height={30} />
+              </div>
+              <Footnote m={hero} />
             </div>
-            <div className="hero-mid">
-              <Figure m={hero} />
-              <Sparkline values={trend(hero.id)} width={104} height={30} />
-            </div>
-            <Footnote m={hero} />
-          </div>
-          {renderBreakdownBars(hero)}
-        </section>
-      ) : null}
+            {renderBreakdownBars(hero)}
+          </section>
+        ) : null}
 
-      {/* Key highlights (with expandable breakdown support for any custom or grouped metric) */}
-      {highlights.length > 0 ? (
-        <>
-          <div className={`highlights n-${highlights.length}`}>
-            {highlights.map((m) => {
-              const hasBd = (m.breakdown?.length || 0) > 1 || (Boolean(customMetrics[m.id]) && (m.breakdown?.length || 0) > 0);
-              const isExp = Boolean(expandedIds[m.id]);
-              return (
-                <div key={m.id} {...tileProps(m, "highlight")}>
-                  <div className="hl-top">
+        {/* Key highlights */}
+        {highlights.length > 0 ? (
+          <>
+            <div className={`highlights n-${highlights.length}`}>
+              {highlights.map((m) => {
+                const hasBd =
+                  (m.breakdown?.length || 0) > 1 ||
+                  (Boolean(customMetrics[m.id]) && (m.breakdown?.length || 0) > 0);
+                const isExp = Boolean(expandedIds[m.id]);
+                return (
+                  <div key={m.id} {...tileProps(m, "highlight")}>
+                    <div className="hl-top">
+                      <span className="kpi-label">{metricLabel(m.label)}</span>
+                      <span className="hl-tools" onClick={(e) => e.stopPropagation()}>
+                        {hasBd ? (
+                          <button
+                            type="button"
+                            className={`bd-toggle ${isExp ? "open" : ""}`}
+                            title={
+                              isExp
+                                ? t("m.hideBreakdown")
+                                : t("m.showBreakdown", { n: m.breakdown!.length })
+                            }
+                            aria-expanded={isExp}
+                            onClick={() => toggleBreakdown(m.id)}
+                          >
+                            {isExp ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                          </button>
+                        ) : null}
+                        {actions(m)}
+                      </span>
+                    </div>
+                    <div className="hl-mid">
+                      <Figure m={m} />
+                      <Sparkline values={trend(m.id)} />
+                    </div>
+                    <Footnote m={m} />
+                  </div>
+                );
+              })}
+            </div>
+            {highlights
+              .filter((m) => expandedIds[m.id] && (m.breakdown?.length || 0) > 0)
+              .map((m) => (
+                <section key={`bd-card-${m.id}`} className="card bd-expanded-card">
+                  <div className="bd-card-head">
                     <span className="kpi-label">{metricLabel(m.label)}</span>
-                    <span className="hl-tools" onClick={(e) => e.stopPropagation()}>
-                      {hasBd ? (
-                        <button
-                          type="button"
-                          className={`bd-toggle ${isExp ? "open" : ""}`}
-                          title={isExp ? t("m.hideBreakdown") : t("m.showBreakdown", { n: m.breakdown!.length })}
-                          aria-expanded={isExp}
-                          onClick={() => toggleBreakdown(m.id)}
-                        >
-                          {isExp ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                        </button>
-                      ) : null}
-                      {actions(m)}
-                    </span>
-                  </div>
-                  <div className="hl-mid">
-                    <Figure m={m} />
-                    <Sparkline values={trend(m.id)} />
-                  </div>
-                  <Footnote m={m} />
-                </div>
-              );
-            })}
-          </div>
-          {highlights
-            .filter((m) => expandedIds[m.id] && (m.breakdown?.length || 0) > 0)
-            .map((m) => (
-              <section key={`bd-card-${m.id}`} className="card bd-expanded-card">
-                <div className="bd-card-head">
-                  <span className="kpi-label">{metricLabel(m.label)}</span>
-                  <button
-                    type="button"
-                    className="bd-toggle open"
-                    onClick={() => toggleBreakdown(m.id)}
-                    aria-label={t("m.hideBreakdownNamed", { name: metricLabel(m.label) })}
-                  >
-                    <ChevronDown size={13} />
-                  </button>
-                </div>
-                {renderBreakdownBars(m)}
-              </section>
-            ))}
-        </>
-      ) : null}
-
-      {/* Everything else, including what this model cannot answer */}
-      {ledger.length > 0 ? (
-        <section className="card ledger">
-          {ledger.map((m) => {
-            const hasBd = (m.breakdown?.length || 0) > 1 || (Boolean(customMetrics[m.id]) && (m.breakdown?.length || 0) > 0);
-            const isExp = Boolean(expandedIds[m.id]);
-            return (
-              <div key={m.id} className="ledger-item">
-                <div {...tileProps(m, "ledger-row")}>
-                  {hasBd ? (
                     <button
                       type="button"
-                      className={`bd-toggle ${isExp ? "open" : ""}`}
-                      title={isExp ? t("m.hideBreakdown") : t("m.showBreakdown", { n: m.breakdown!.length })}
-                      aria-expanded={isExp}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        toggleBreakdown(m.id);
-                      }}
+                      className="bd-toggle open"
+                      onClick={() => toggleBreakdown(m.id)}
+                      aria-label={t("m.hideBreakdownNamed", { name: metricLabel(m.label) })}
                     >
-                      {isExp ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                      <ChevronDown size={13} />
                     </button>
-                  ) : null}
-                  <span className="ledger-label">{metricLabel(m.label)}</span>
-                  {actions(m)}
-                  <Footnote m={m} />
-                  <Figure m={m} />
-                </div>
-                {isExp && hasBd ? (
-                  <div className="ledger-bars">{renderBreakdownBars(m)}</div>
-                ) : null}
-              </div>
-            );
-          })}
-        </section>
-      ) : null}
+                  </div>
+                  {renderBreakdownBars(m)}
+                </section>
+              ))}
+          </>
+        ) : null}
+
+        {/* Remaining available metrics */}
+        {primaryLedger.length > 0 ? (
+          <section className="card ledger">{primaryLedger.map(renderLedgerRow)}</section>
+        ) : null}
+
+        {/* Inherited built-in metrics separated cleanly when project/user preset defines its own */}
+        {builtinLedger.length > 0 ? (
+          <section className="card ledger">
+            <div className="metrics-section-head">
+              {t("m.builtinSection", { preset: activePresetLabel })}
+            </div>
+            {builtinLedger.map(renderLedgerRow)}
+          </section>
+        ) : null}
+
+        {/* Collapsible unavailable metrics with inline diagnostic reasons */}
+        {unavailable.length > 0 ? (
+          <section className="card ledger">
+            <button
+              type="button"
+              className="metrics-unavail-toggle"
+              aria-expanded={isUnavailExpanded}
+              onClick={() => setUnavailOpen(!isUnavailExpanded)}
+            >
+              {isUnavailExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              <span>{t("m.unavailableTitle", { n: unavailable.length })}</span>
+            </button>
+            {isUnavailExpanded
+              ? unavailable.map((m) => (
+                  <div key={m.id} className="ledger-item">
+                    <div {...tileProps(m, "ledger-row")}>
+                      <span className="ledger-label">{metricLabel(m.label)}</span>
+                      {actions(m)}
+                      <Figure m={m} />
+                    </div>
+                    <div className="metrics-unavail-reason">{formatUnavailableReason(m)}</div>
+                  </div>
+                ))
+              : null}
+          </section>
+        ) : null}
+      </div>
 
       {hasEstimated || hasDeclared ? (
         <p className="legend">
@@ -767,6 +1288,25 @@ export function MetricsPanel({
       ) : null}
     </div>
   );
+}
+
+function formatUnavailableReason(m: MetricResult): string {
+  switch (m.reason_code) {
+    case "no_match":
+      return t("m.reasonNoMatch");
+    case "no_quantity":
+      return t("m.reasonNoQty");
+    case "missing_dependency":
+      return m.messages?.[0] || t("m.reasonMissingDep");
+    case "unknown_identifier":
+      return m.messages?.[0] || t("m.reasonUnknownId");
+    case "formula_error":
+      return t("m.reasonFormulaErr");
+    case "exec_disabled":
+      return t("m.reasonExecDisabled");
+    default:
+      return m.messages?.[0] || t("m.na");
+  }
 }
 
 /** Number with its unit and a typographic accuracy mark (~ estimated, † declared). */
@@ -814,14 +1354,39 @@ function Footnote({ m }: { m: MetricResult }) {
 }
 
 const isTally = (m: MetricResult) => m.unit === "count" || m.unit === "els";
+const isUserOrWorkspace = (m: MetricResult, customIds: Set<string>) =>
+  m.origin?.kind === "workspace" || m.origin?.kind === "user" || customIds.has(m.id);
 
 /**
- * One hero, an even row of key quantities, and a ledger for the rest.
- * Failing metrics and user-defined custom metrics from `.bimmux/dashboard.yaml`
- * are promoted to highlights so custom TEPs (parking, СПП, apartment mix) are visible above the fold.
+ * Promote user/workspace metrics to hero & highlights when defined; separate inherited built-ins
+ * cleanly into their own ledger section and move unavailable metrics into a collapsible section.
  */
 function arrange(list: MetricResult[], customIds: Set<string>) {
   const available = list.filter((m) => m.value !== null);
+  const unavailable = list.filter((m) => m.value === null);
+  const hasCustomUnavailable = unavailable.some((m) => isUserOrWorkspace(m, customIds));
+
+  const customAvail = available.filter((m) => isUserOrWorkspace(m, customIds));
+  const builtinAvail = available.filter((m) => !isUserOrWorkspace(m, customIds));
+
+  if (customAvail.length > 0) {
+    const hero =
+      customAvail.find((m) => (m.breakdown?.length || 0) > 0) || customAvail[0] || null;
+    const restCustom = customAvail.filter((m) => m !== hero);
+    const highlights = restCustom.slice(0, restCustom.length >= 4 ? 4 : restCustom.length);
+    const placed = new Set<MetricResult>(highlights);
+    const primaryLedger = restCustom.filter((m) => !placed.has(m));
+    return {
+      hero,
+      highlights,
+      primaryLedger,
+      builtinLedger: builtinAvail,
+      unavailable,
+      hasCustomUnavailable,
+    };
+  }
+
+  // Built-in preset only: preserve GFA-first hero rule
   const hero =
     available.find((m) => m.id === "gfa") ||
     available.find((m) => (m.breakdown?.length || 0) > 0) ||
@@ -830,24 +1395,22 @@ function arrange(list: MetricResult[], customIds: Set<string>) {
 
   const rest = available.filter((m) => m !== hero);
   const failing = rest.filter((m) => m.status === "fail");
-  const customOk = rest.filter((m) => m.status !== "fail" && customIds.has(m.id));
-  const quantities = rest.filter(
-    (m) => m.status !== "fail" && !customIds.has(m.id) && !isTally(m)
-  );
-  const tallies = rest.filter(
-    (m) => m.status !== "fail" && !customIds.has(m.id) && isTally(m)
-  );
-  let key = [...failing, ...customOk, ...quantities];
+  const quantities = rest.filter((m) => m.status !== "fail" && !isTally(m));
+  const tallies = rest.filter((m) => m.status !== "fail" && isTally(m));
+  let key = [...failing, ...quantities];
   if (key.length < 2) key = [...key, ...tallies];
   const highlights = key.slice(0, key.length >= 4 ? 4 : key.length >= 2 ? 2 : key.length);
 
   const placed = new Set<MetricResult>(highlights);
-  const ledger = [
-    ...customOk.filter((m) => !placed.has(m)),
-    ...rest.filter((m) => !placed.has(m) && !customIds.has(m.id)),
-    ...list.filter((m) => m.value === null),
-  ];
-  return { hero, highlights, ledger };
+  const primaryLedger = rest.filter((m) => !placed.has(m));
+  return {
+    hero,
+    highlights,
+    primaryLedger,
+    builtinLedger: [] as MetricResult[],
+    unavailable,
+    hasCustomUnavailable,
+  };
 }
 
 /** Storeys labelled with an elevation, e.g. "2F (+2.4m)", read top-down like a section. */

@@ -3,10 +3,12 @@ import type {
   BootstrapInfo,
   IssueTicket,
   LanShareInfo,
+  MetricPresetsResponse,
   ProjectDetail,
   ProjectSourceSummary,
   ProjectTabSummary,
   RevitTargetItem,
+  UserPresetInfo,
 } from "./types";
 
 export interface SourceBpvBuffer {
@@ -344,6 +346,45 @@ export class CockpitClient {
       method: "PUT",
       body: JSON.stringify(dashboard),
     });
+  }
+
+  async reloadDashboard(projectId: string) {
+    return this.req<{ reloaded: Array<Record<string, unknown>> }>("/api/projects/reload-dashboard", {
+      method: "POST",
+      body: JSON.stringify({ project_id: projectId }),
+    });
+  }
+
+  async listMetricPresets(): Promise<MetricPresetsResponse> {
+    return this.req<MetricPresetsResponse>("/api/metric-presets");
+  }
+
+  async saveMetricPreset(
+    slug: string,
+    payload: { title?: string; project_id: string; mode?: "own" | "effective"; overwrite?: boolean }
+  ): Promise<UserPresetInfo> {
+    const res = await this.req<{ preset: UserPresetInfo }>(
+      `/api/metric-presets/${encodeURIComponent(slug)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }
+    );
+    return res.preset;
+  }
+
+  async deleteMetricPreset(slug: string) {
+    await this.req(`/api/metric-presets/${encodeURIComponent(slug)}`, { method: "DELETE" });
+  }
+
+  async openDashboardFile(projectId: string, target: "file" | "folder" | "presets" = "file") {
+    return this.req<{ path: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/open-dashboard-file`,
+      {
+        method: "POST",
+        body: JSON.stringify({ target }),
+      }
+    );
   }
 
   /**

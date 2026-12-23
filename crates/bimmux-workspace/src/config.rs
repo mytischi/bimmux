@@ -217,13 +217,240 @@ pub struct DashboardConfig {
     #[serde(default = "default_dashboard_schema")]
     pub schema: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extends: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub story_height_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics_source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hide: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metrics: BTreeMap<String, MetricSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layout: Vec<TileLayout>,
+}
+
+/// Summary of one reusable local preset YAML file in `user_presets_dir()`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserPresetInfo {
+    /// Reference string usable in `preset:` / `extends:` / `--preset`, e.g. `"user:housing"`.
+    #[serde(rename = "ref")]
+    pub ref_id: String,
+    pub slug: String,
+    pub title: String,
+    pub path: String,
+    pub count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Resolve the local user presets directory (`BIMMUX_PRESETS_DIR` override or `<bimmux_data_dir>/presets`).
+pub fn user_presets_dir() -> PathBuf {
+    if let Ok(raw) = std::env::var("BIMMUX_PRESETS_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return clean_windows_path(&PathBuf::from(trimmed));
+        }
+    }
+    clean_windows_path(&bimmux_ir::errors::bimmux_data_dir().join("presets"))
+}
+
+/// Validate a user preset slug (`[a-z0-9_-]+`, rejecting Windows reserved device names).
+pub fn is_valid_preset_slug(slug: &str) -> bool {
+    if slug.is_empty() || slug.len() > 64 {
+        return false;
+    }
+    if !slug
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    {
+        return false;
+    }
+    const RESERVED: &[&str] = &[
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
+    !RESERVED.contains(&slug)
+}
+
+/// Resolve `<presets_dir>/<slug>.dashboard.yaml`, validating slug & containment.
+pub fn resolve_user_preset_path(slug: &str) -> Result<PathBuf, CliError> {
+    let clean = slug.trim().to_lowercase();
+    if !is_valid_preset_slug(&clean) {
+        return Err(CliError::validation(
+            "INVALID_PRESET_SLUG",
+            format!("Invalid preset slug '{}': use [a-z0-9_-]+ only.", slug),
+            "Choose a lowercase slug with letters, digits, '-' or '_'.",
+            None,
+        ));
+    }
+    let dir = user_presets_dir();
+    Ok(dir.join(format!("{}.dashboard.yaml", clean)))
+}
+
+/// Write UTF-8 text atomically via a sibling temp file + rename so watchers never see half-written YAML.
+pub fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed creating '{}': {}", parent.display(), e))?;
+    }
+    let tmp = path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        bimmux_ir::errors::now_ms()
+    ));
+    fs::write(&tmp, content).map_err(|e| format!("Failed writing temp '{}': {}", tmp.display(), e))?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        // Fallback overwrite on Windows when target is momentarily open
+        let write_res = fs::write(path, content);
+        let _ = fs::remove_file(&tmp);
+        write_res.map_err(|e2| format!("Failed saving '{}' ({}; {})", path.display(), e, e2))?;
+    }
+    Ok(())
+}
+
+/// Enumerate all `*.dashboard.yaml` files in `user_presets_dir()`.
+/// Invalid YAML files are included with `error: Some(...)` so the UI can surface parse issues cleanly.
+pub fn list_user_presets() -> Vec<UserPresetInfo> {
+    let dir = user_presets_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let fname = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let Some(raw_slug) = fname.strip_suffix(".dashboard.yaml") else {
+            continue;
+        };
+        let slug = raw_slug.to_lowercase();
+        if !is_valid_preset_slug(&slug) {
+            continue;
+        }
+        let clean_p = clean_windows_path(&path);
+        match load_dashboard_yaml(&clean_p) {
+            Ok(cfg) => {
+                let title = cfg
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| slug.replace(['-', '_'], " "));
+                out.push(UserPresetInfo {
+                    ref_id: format!("user:{}", slug),
+                    slug,
+                    title,
+                    path: clean_p.to_string_lossy().to_string(),
+                    count: cfg.metrics.len(),
+                    error: None,
+                });
+            }
+            Err(e) => {
+                out.push(UserPresetInfo {
+                    ref_id: format!("user:{}", slug),
+                    slug: slug.clone(),
+                    title: slug.replace(['-', '_'], " "),
+                    path: clean_p.to_string_lossy().to_string(),
+                    count: 0,
+                    error: Some(e.message.clone()),
+                });
+            }
+        }
+    }
+    out.sort_by_key(|a| a.title.to_lowercase());
+    out
+}
+
+/// Save a sanitized reusable local preset to `<user_presets_dir>/<slug>.dashboard.yaml`.
+/// Strips project-specific `metrics_source_id` and any `run:` external commands for safety.
+pub fn save_user_preset(
+    slug: &str,
+    title: Option<String>,
+    mut cfg: DashboardConfig,
+    overwrite: bool,
+) -> Result<UserPresetInfo, CliError> {
+    let clean_slug = slug.trim().to_lowercase();
+    let path = resolve_user_preset_path(&clean_slug)?;
+    if path.exists() && !overwrite {
+        return Err(CliError::validation(
+            "PRESET_ALREADY_EXISTS",
+            format!("Preset 'user:{}' already exists.", clean_slug),
+            "Pass overwrite=true or choose another slug.",
+            None,
+        ));
+    }
+    cfg.schema = DASHBOARD_SCHEMA_V1.to_string();
+    cfg.title = title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| cfg.title.take())
+        .or_else(|| Some(clean_slug.replace(['-', '_'], " ")));
+    cfg.metrics_source_id = None;
+    for spec in cfg.metrics.values_mut() {
+        spec.run.clear();
+    }
+    if cfg.preset.is_none() && cfg.extends.is_empty() {
+        cfg.preset = Some("none".to_string());
+    }
+    let yaml_body = serde_yaml_ng::to_string(&cfg).map_err(|e| {
+        CliError::validation(
+            "PRESET_SERIALIZE_FAILED",
+            format!("Failed serializing preset '{}': {}", clean_slug, e),
+            "Check metric definitions.",
+            None,
+        )
+    })?;
+    let header = format!(
+        "# bimmux local metric preset (user:{})\n",
+        clean_slug
+    );
+    atomic_write_text(&path, &format!("{}{}", header, yaml_body)).map_err(|e| {
+        CliError::validation("PRESET_WRITE_FAILED", e, "Check presets directory permissions.", None)
+    })?;
+
+    Ok(UserPresetInfo {
+        ref_id: format!("user:{}", clean_slug),
+        slug: clean_slug,
+        title: cfg.title.unwrap_or_default(),
+        path: clean_windows_path(&path).to_string_lossy().to_string(),
+        count: cfg.metrics.len(),
+        error: None,
+    })
+}
+
+/// Delete a reusable local preset file from `user_presets_dir()`.
+pub fn delete_user_preset(slug: &str) -> Result<PathBuf, CliError> {
+    let clean_slug = slug.trim().to_lowercase();
+    let path = resolve_user_preset_path(&clean_slug)?;
+    if !path.is_file() {
+        return Err(CliError::validation(
+            "PRESET_NOT_FOUND",
+            format!("Local preset 'user:{}' does not exist.", clean_slug),
+            "Check available presets in the presets directory.",
+            None,
+        ));
+    }
+    fs::remove_file(&path).map_err(|e| {
+        CliError::validation(
+            "PRESET_DELETE_FAILED",
+            format!("Failed removing '{}': {}", path.display(), e),
+            "Check file permissions.",
+            None,
+        )
+    })?;
+    Ok(path)
 }
 
 fn default_dashboard_schema() -> String {
@@ -299,44 +526,48 @@ pub fn discover_workspace(start: &Path) -> Result<Option<DiscoveredWorkspace>, C
     } else {
         start
     };
+    let data_dir = clean_windows_path(&bimmux_ir::errors::bimmux_data_dir());
     let mut cur = clean_windows_path(&fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf()));
     loop {
         let bm_dir = cur.join(".bimmux");
-        let proj_p = bm_dir.join("project.yaml");
-        let dash_p = bm_dir.join("dashboard.yaml");
-        let iss_p = bm_dir.join("issues.json");
-        if proj_p.is_file() || dash_p.is_file() {
-            let project = if proj_p.is_file() {
-                load_project_yaml(&proj_p)?
-            } else {
-                ProjectConfig {
-                    schema: PROJECT_SCHEMA_V1.to_string(),
-                    name: cur
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "project".to_string()),
-                    ..Default::default()
-                }
-            };
-            let dashboard = if dash_p.is_file() {
-                Some(load_dashboard_yaml(&dash_p)?)
-            } else {
-                None
-            };
-            let issues = if iss_p.is_file() {
-                load_issues_json(&iss_p)?
-            } else {
-                IssuesStore::new_empty()
-            };
-            return Ok(Some(DiscoveredWorkspace {
-                root: cur,
-                project_path: proj_p.is_file().then_some(proj_p),
-                dashboard_path: dash_p.is_file().then_some(dash_p),
-                issues_path: iss_p.is_file().then_some(iss_p),
-                project,
-                dashboard,
-                issues,
-            }));
+        // Skip global user data directory (~/.bimmux on Unix) during workspace discovery
+        if bm_dir != data_dir {
+            let proj_p = bm_dir.join("project.yaml");
+            let dash_p = bm_dir.join("dashboard.yaml");
+            let iss_p = bm_dir.join("issues.json");
+            if proj_p.is_file() || dash_p.is_file() {
+                let project = if proj_p.is_file() {
+                    load_project_yaml(&proj_p)?
+                } else {
+                    ProjectConfig {
+                        schema: PROJECT_SCHEMA_V1.to_string(),
+                        name: cur
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "project".to_string()),
+                        ..Default::default()
+                    }
+                };
+                let dashboard = if dash_p.is_file() {
+                    Some(load_dashboard_yaml(&dash_p)?)
+                } else {
+                    None
+                };
+                let issues = if iss_p.is_file() {
+                    load_issues_json(&iss_p)?
+                } else {
+                    IssuesStore::new_empty()
+                };
+                return Ok(Some(DiscoveredWorkspace {
+                    root: cur,
+                    project_path: proj_p.is_file().then_some(proj_p),
+                    dashboard_path: dash_p.is_file().then_some(dash_p),
+                    issues_path: iss_p.is_file().then_some(iss_p),
+                    project,
+                    dashboard,
+                    issues,
+                }));
+            }
         }
         if !cur.pop() {
             break;

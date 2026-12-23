@@ -37,6 +37,8 @@ export interface ProjectTabSummary {
   target_mode?: string;
   metrics_source_id?: string | null;
   has_project_yaml?: boolean;
+  dashboard_path?: string | null;
+  config_layers?: ConfigLayerInfo[];
   preset: string;
   story_height_mm: number;
   watching: boolean;
@@ -255,6 +257,35 @@ export interface BreakdownBucket {
   element_keys?: string[];
 }
 
+export interface ConfigLayerInfo {
+  ref: string;
+  kind: "builtin" | "user" | "workspace" | string;
+  title: string;
+  path?: string | null;
+  sha: string;
+}
+
+export interface UserPresetInfo {
+  ref: string;
+  slug: string;
+  title: string;
+  path: string;
+  count: number;
+  error?: string | null;
+}
+
+export interface MetricPresetsResponse {
+  builtin: Array<{ id: string; label: string }>;
+  user: UserPresetInfo[];
+  presets_dir: string;
+}
+
+export interface MetricOrigin {
+  kind: "builtin" | "user" | "workspace" | string;
+  ref: string;
+  overrides?: string | null;
+}
+
 export interface MetricResult {
   id: string;
   label: string;
@@ -270,6 +301,8 @@ export interface MetricResult {
   formula_note?: string;
   cli_command?: string;
   messages?: string[];
+  origin?: MetricOrigin | null;
+  reason_code?: string | null;
 }
 
 export interface MetricsReport {

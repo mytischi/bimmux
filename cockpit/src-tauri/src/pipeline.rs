@@ -21,7 +21,6 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -307,12 +306,23 @@ pub async fn restore_saved_workspace(
         .into_iter()
         .filter(|s| Path::new(&s.path).exists())
         .collect();
+    let probe_path = existing_sources
+        .first()
+        .map(|s| Path::new(s.path.as_str()))
+        .unwrap_or_else(|| Path::new(entry.path.as_str()));
+    // Disk `.bimmux/dashboard.yaml` always wins over stale `cockpit_workspaces.json` preset on restart
+    let has_disk_dashboard = bimmux_workspace::config::discover_workspace(probe_path)
+        .ok()
+        .flatten()
+        .and_then(|w| w.dashboard_path)
+        .is_some();
+    let preset_fallback = if has_disk_dashboard { None } else { entry.preset };
     if existing_sources.is_empty() {
         return open_project_tab_internal(
             state,
             vec![entry.path],
             entry.name,
-            entry.preset,
+            preset_fallback,
             entry.watching.unwrap_or(false),
             entry.id,
             None,
@@ -324,7 +334,7 @@ pub async fn restore_saved_workspace(
         state,
         paths,
         entry.name,
-        entry.preset,
+        preset_fallback,
         entry.watching.unwrap_or(false),
         entry.id,
         Some(existing_sources),
@@ -457,6 +467,12 @@ async fn open_project_tab_internal(
         target_mode,
         metrics_source_id,
         has_project_yaml,
+        dashboard_path: bimmux_workspace::config::discover_workspace(&root_dir)
+            .ok()
+            .flatten()
+            .and_then(|w| w.dashboard_path)
+            .map(|p| p.to_string_lossy().to_string()),
+        config_layers: Vec::new(),
         preset: detected_preset,
         story_height_mm,
         watching: any_watching,
@@ -481,7 +497,7 @@ async fn open_project_tab_internal(
         scene_revision: 0,
     };
 
-    let config_sig = disk_config_sig(&root_dir);
+    let config_sig = disk_config_sig(&root_dir, &[]);
     let rt = ProjectTabRuntime {
         summary: summary.clone(),
         sources: source_runtimes,
@@ -496,6 +512,7 @@ async fn open_project_tab_internal(
         map_check_report: None,
         dashboard_yaml,
         config_sig,
+        config_dependencies: Vec::new(),
         controls_schema,
         history: VecDeque::with_capacity(MAX_SPARKLINE_SAMPLES),
         untrusted_scripts: untrusted,
@@ -670,10 +687,9 @@ pub async fn set_source_watch(
                         .file_name()
                         .map(|n| n.to_string_lossy().to_lowercase())
                         .unwrap_or_default();
-                    fname == src_name
-                        || fname == "dashboard.yaml"
-                        || fname == "project.yaml"
-                        || fname == "family-map.yaml"
+                    // Never re-ingest 3D geometry on dashboard.yaml / project.yaml edits:
+                    // the dedicated config watcher handles metrics-only hot-reload instantaneously.
+                    fname == src_name || fname == "family-map.yaml"
                 });
                 if relevant {
                     let _ = tx.try_send(());
@@ -1267,7 +1283,7 @@ pub async fn set_metrics_source_scope(
         } => {
             persist_dash_if_exists(&root_dir, &dash_val);
             if let Some(rt) = state.projects.write().await.get_mut(project_id) {
-                rt.config_sig = disk_config_sig(&root_dir);
+                rt.config_sig = disk_config_sig(&root_dir, &rt.config_dependencies);
             }
             Ok(summary)
         }
@@ -1284,7 +1300,7 @@ pub async fn set_metrics_source_scope(
         } => {
             persist_dash_if_exists(&root_dir, &dash_val);
             if let Some(rt) = state.projects.write().await.get_mut(project_id) {
-                rt.config_sig = disk_config_sig(&root_dir);
+                rt.config_sig = disk_config_sig(&root_dir, &rt.config_dependencies);
             }
             let root_c = root_dir.clone();
             let preset_c = preset.clone();
@@ -2272,7 +2288,7 @@ pub async fn update_project_dashboard(
     project_id: &str,
     new_dashboard: Value,
 ) -> Result<ProjectTabSummary, String> {
-    let root_dir = {
+    let (root_dir, target_dash_path) = {
         let mut map = state.projects.write().await;
         let rt = map
             .get_mut(project_id)
@@ -2291,40 +2307,94 @@ pub async fn update_project_dashboard(
                 .map(String::from);
         }
         rt.dashboard_yaml = new_dashboard.clone();
-        PathBuf::from(&rt.summary.root_dir)
+        let rdir = PathBuf::from(&rt.summary.root_dir);
+        let bound = rt
+            .summary
+            .dashboard_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                bimmux_workspace::config::discover_workspace(&rdir)
+                    .ok()
+                    .flatten()
+                    .and_then(|w| w.dashboard_path)
+            })
+            .unwrap_or_else(|| rdir.join(".bimmux").join("dashboard.yaml"));
+        (rdir, bound)
     };
 
-    // Persist ONLY `.bimmux/dashboard.yaml` (never touches hand-written `project.yaml`)
-    let dash_path = root_dir.join(".bimmux").join("dashboard.yaml");
-    if let Some(parent) = dash_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
+    // Persist ONLY `.bimmux/dashboard.yaml` atomically (never touches hand-written `project.yaml`)
     let yaml_str = serde_yaml_ng::to_string(&new_dashboard).map_err(|e| e.to_string())?;
-    fs::write(
-        &dash_path,
-        format!("# bimmux Cockpit dashboard (managed by UI or text)\n{}", yaml_str),
-    )
-    .map_err(|e| e.to_string())?;
+    bimmux_workspace::config::atomic_write_text(
+        &target_dash_path,
+        &format!("# bimmux Cockpit dashboard (managed by UI or text)\n{}", yaml_str),
+    )?;
 
     if let Some(rt) = state.projects.write().await.get_mut(project_id) {
-        rt.config_sig = disk_config_sig(&root_dir);
+        rt.summary.dashboard_path = Some(clean_windows_path(&target_dash_path).to_string_lossy().to_string());
     }
 
-    refresh_project_with_target(state, project_id, RefreshTarget::MissingOnly, false).await
+    // Recompute metrics in-process without touching 3D geometry, loading state, or scene_revision
+    let _ = reload_project_dashboard_from_disk(state.clone(), project_id, true).await?;
+
+    let summary = state
+        .projects
+        .read()
+        .await
+        .get(project_id)
+        .map(|rt| rt.summary.clone())
+        .ok_or_else(|| format!("Project '{}' not found", project_id))?;
+    let _ = root_dir;
+    state.save_workspaces_to_disk().await;
+    Ok(summary)
 }
 
-fn disk_config_sig(root_dir: &Path) -> String {
-    let dash_bytes = fs::read(root_dir.join(".bimmux").join("dashboard.yaml")).unwrap_or_default();
-    let proj_bytes = fs::read(root_dir.join(".bimmux").join("project.yaml")).unwrap_or_default();
-    let mut buf = Vec::with_capacity(dash_bytes.len() + proj_bytes.len() + 1);
-    buf.extend_from_slice(&dash_bytes);
-    buf.push(0u8);
-    buf.extend_from_slice(&proj_bytes);
+fn find_effective_config_paths(root_dir: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+    let data_dir = clean_windows_path(&bimmux_data_dir());
+    let mut cur = clean_windows_path(&fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf()));
+    loop {
+        let bm = cur.join(".bimmux");
+        if bm != data_dir {
+            let dp = bm.join("dashboard.yaml");
+            let pp = bm.join("project.yaml");
+            if dp.is_file() || pp.is_file() {
+                return (dp.is_file().then_some(dp), pp.is_file().then_some(pp));
+            }
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    (None, None)
+}
+
+fn disk_config_sig(root_dir: &Path, extra_deps: &[PathBuf]) -> String {
+    let (dash_p, proj_p) = find_effective_config_paths(root_dir);
+    let mut buf = Vec::new();
+    let mut append_file = |p: &Path| {
+        buf.extend_from_slice(p.to_string_lossy().as_bytes());
+        buf.push(0u8);
+        if let Ok(bytes) = fs::read(p) {
+            buf.extend_from_slice(&bytes);
+        }
+        buf.push(0xffu8);
+    };
+    if let Some(ref dp) = dash_p {
+        append_file(dp);
+    }
+    if let Some(ref pp) = proj_p {
+        append_file(pp);
+    }
+    for dep in extra_deps {
+        append_file(dep);
+    }
     sha256_hex(&buf)[..24].to_string()
 }
 
-/// Start an always-on lightweight watcher for `.bimmux/dashboard.yaml` and `.bimmux/project.yaml`.
-/// Works even when model source watching is disabled and when `.bimmux/` is created after the tab opens.
+/// Start an always-on lightweight watcher for `.bimmux/dashboard.yaml`, `.bimmux/project.yaml`
+/// (walking ancestors so a parent `.bimmux/` created later is picked up automatically), and the
+/// user presets directory (`user_presets_dir()`).
 pub async fn start_project_config_watch(
     state: Arc<AppState>,
     project_id: &str,
@@ -2340,23 +2410,36 @@ pub async fn start_project_config_watch(
         return Ok(());
     }
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(16);
+    let presets_dir = bimmux_workspace::config::user_presets_dir();
+    let _ = fs::create_dir_all(&presets_dir);
+    let presets_dir_lc = presets_dir.to_string_lossy().to_lowercase();
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<bool>(16);
+    let p_lc_for_cb = presets_dir_lc.clone();
     let mut watcher = RecommendedWatcher::new(
         move |res: Result<Event, notify::Error>| {
             if let Ok(ev) = res {
+                let mut is_preset_ev = false;
                 let relevant = ev.paths.iter().any(|p| {
                     let s = p.to_string_lossy().to_lowercase();
-                    if s.contains("\\.git\\") || s.ends_with(".tmp") || s.ends_with(".lck") {
+                    if s.contains("\\.git\\") || s.contains(".tmp.") || s.ends_with(".tmp") || s.ends_with(".lck") {
                         return false;
                     }
                     let fname = p
                         .file_name()
                         .map(|n| n.to_string_lossy().to_lowercase())
                         .unwrap_or_default();
-                    fname == ".bimmux" || fname == "dashboard.yaml" || fname == "project.yaml"
+                    if s.starts_with(&p_lc_for_cb) && fname.ends_with(".dashboard.yaml") {
+                        is_preset_ev = true;
+                        return true;
+                    }
+                    fname == ".bimmux"
+                        || fname == "dashboard.yaml"
+                        || fname == "project.yaml"
+                        || fname.ends_with(".dashboard.yaml")
                 });
                 if relevant {
-                    let _ = tx.try_send(());
+                    let _ = tx.try_send(is_preset_ev);
                 }
             }
         },
@@ -2364,10 +2447,30 @@ pub async fn start_project_config_watch(
     )
     .map_err(|e| format!("Config watcher init failed: {}", e))?;
 
-    let _ = watcher.watch(&root_dir, RecursiveMode::NonRecursive);
-    let bm_dir = root_dir.join(".bimmux");
-    let initially_watched = bm_dir.is_dir() && watcher.watch(&bm_dir, RecursiveMode::NonRecursive).is_ok();
-    let bm_watched = Arc::new(AtomicBool::new(initially_watched));
+    // Collect root_dir + up to 6 ancestor directories (skipping global user data dir)
+    let data_dir = clean_windows_path(&bimmux_data_dir());
+    let mut ancestor_dirs: Vec<PathBuf> = Vec::new();
+    let mut cur = clean_windows_path(&fs::canonicalize(&root_dir).unwrap_or_else(|_| root_dir.clone()));
+    for _ in 0..7 {
+        if cur.is_dir() {
+            ancestor_dirs.push(cur.clone());
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+
+    let mut watched_bm: HashSet<PathBuf> = HashSet::new();
+    for anc in &ancestor_dirs {
+        let _ = watcher.watch(anc, RecursiveMode::NonRecursive);
+        let bm = anc.join(".bimmux");
+        if bm != data_dir && bm.is_dir() && watcher.watch(&bm, RecursiveMode::NonRecursive).is_ok() {
+            watched_bm.insert(bm);
+        }
+    }
+    if presets_dir.is_dir() {
+        let _ = watcher.watch(&presets_dir, RecursiveMode::NonRecursive);
+    }
 
     {
         let mut cw = state.config_watchers.lock().await;
@@ -2376,25 +2479,39 @@ pub async fn start_project_config_watch(
 
     let st_bg = state.clone();
     let pid_bg = project_id.to_string();
-    let bm_bg = bm_dir.clone();
-    let bm_flag = bm_watched.clone();
+    let anc_bg = ancestor_dirs;
+    let data_bg = data_dir;
     tokio::spawn(async move {
-        while rx.recv().await.is_some() {
+        let mut watched_bm_bg = watched_bm;
+        while let Some(mut preset_changed) = rx.recv().await {
             tokio::time::sleep(Duration::from_millis(160)).await;
-            while rx.try_recv().is_ok() {}
-            if bm_bg.is_dir() {
-                if !bm_flag.load(Ordering::Relaxed) {
-                    let mut cw = st_bg.config_watchers.lock().await;
-                    if let Some(w) = cw.get_mut(&pid_bg) {
-                        if w.watch(&bm_bg, RecursiveMode::NonRecursive).is_ok() {
-                            bm_flag.store(true, Ordering::Relaxed);
+            while let Ok(more_preset) = rx.try_recv() {
+                preset_changed |= more_preset;
+            }
+            // Attach watch to any newly created `.bimmux/` folder along the ancestor chain
+            {
+                let mut cw = st_bg.config_watchers.lock().await;
+                if let Some(w) = cw.get_mut(&pid_bg) {
+                    for anc in &anc_bg {
+                        let bm = anc.join(".bimmux");
+                        if bm != data_bg
+                            && bm.is_dir()
+                            && !watched_bm_bg.contains(&bm)
+                            && w.watch(&bm, RecursiveMode::NonRecursive).is_ok()
+                        {
+                            watched_bm_bg.insert(bm);
                         }
                     }
                 }
-            } else {
-                bm_flag.store(false, Ordering::Relaxed);
             }
-            let _ = reload_project_dashboard_from_disk(st_bg.clone(), &pid_bg, false).await;
+            if preset_changed {
+                st_bg.emit_ws(
+                    "presets.changed",
+                    None,
+                    json!({ "presets": bimmux_workspace::config::list_user_presets() }),
+                );
+            }
+            let _ = reload_project_dashboard_from_disk(st_bg.clone(), &pid_bg, preset_changed).await;
         }
     });
 
@@ -2408,7 +2525,7 @@ pub async fn reload_project_dashboard_from_disk(
     project_id: &str,
     force: bool,
 ) -> Result<Value, String> {
-    let (root_dir, cur_sig, proj_name) = {
+    let (root_dir, cur_sig, proj_name, cur_deps) = {
         let map = state.projects.read().await;
         let rt = map
             .get(project_id)
@@ -2417,10 +2534,11 @@ pub async fn reload_project_dashboard_from_disk(
             PathBuf::from(&rt.summary.root_dir),
             rt.config_sig.clone(),
             rt.summary.name.clone(),
+            rt.config_dependencies.clone(),
         )
     };
 
-    let new_sig = disk_config_sig(&root_dir);
+    let new_sig = disk_config_sig(&root_dir, &cur_deps);
     if !force && new_sig == cur_sig {
         let map = state.projects.read().await;
         if let Some(rt) = map.get(project_id) {
@@ -2437,16 +2555,15 @@ pub async fn reload_project_dashboard_from_disk(
         return Err(format!("Project '{}' not found", project_id));
     }
 
-    let dash_path = root_dir.join(".bimmux").join("dashboard.yaml");
-    let proj_path = root_dir.join(".bimmux").join("project.yaml");
-    let has_project_yaml = proj_path.is_file();
+    let (dash_path_opt, proj_path_opt) = find_effective_config_paths(&root_dir);
+    let has_project_yaml = proj_path_opt.is_some();
 
-    let parsed_dash: Result<Value, String> = if dash_path.is_file() {
-        fs::read_to_string(&dash_path)
-            .map_err(|e| format!("Failed reading .bimmux/dashboard.yaml: {}", e))
+    let parsed_dash: Result<Value, String> = if let Some(ref dp) = dash_path_opt {
+        fs::read_to_string(dp)
+            .map_err(|e| format!("Failed reading '{}': {}", dp.display(), e))
             .and_then(|raw| {
                 serde_yaml_ng::from_str::<Value>(&raw)
-                    .map_err(|e| format!("Invalid .bimmux/dashboard.yaml: {}", e))
+                    .map_err(|e| format!("Invalid '{}': {}", dp.display(), e))
             })
     } else {
         Ok(json!({
@@ -2460,26 +2577,54 @@ pub async fn reload_project_dashboard_from_disk(
     let new_dash = match parsed_dash {
         Ok(v) => v,
         Err(err_msg) => {
-            let mut map = state.projects.write().await;
-            if let Some(rt) = map.get_mut(project_id) {
-                rt.config_sig = new_sig;
-                rt.summary.has_project_yaml = has_project_yaml;
-                rt.summary.metrics_error = Some(err_msg.clone());
-                rt.summary.updated_at_ms = now_ms();
-                state.emit_ws(
-                    "project.state",
-                    Some(project_id),
-                    serde_json::to_value(&rt.summary).unwrap_or(Value::Null),
-                );
-            }
+            // Keep the last good metrics_report intact while surfacing the YAML parse error!
+            let (summary_json, kept_metrics, dash_val) = {
+                let mut map = state.projects.write().await;
+                if let Some(rt) = map.get_mut(project_id) {
+                    rt.config_sig = new_sig;
+                    rt.summary.has_project_yaml = has_project_yaml;
+                    rt.summary.dashboard_path = dash_path_opt
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().to_string());
+                    rt.summary.metrics_error = Some(err_msg.clone());
+                    rt.summary.updated_at_ms = now_ms();
+                    let sj = serde_json::to_value(&rt.summary).unwrap_or(Value::Null);
+                    state.emit_ws("project.state", Some(project_id), sj.clone());
+                    state.emit_ws(
+                        "metrics.updated",
+                        Some(project_id),
+                        json!({
+                            "revision": rt.summary.revision,
+                            "metrics": rt.metrics_report,
+                            "history": rt.history,
+                            "dashboard": rt.dashboard_yaml,
+                            "summary": sj,
+                        }),
+                    );
+                    (sj, rt.metrics_report.clone(), rt.dashboard_yaml.clone())
+                } else {
+                    (Value::Null, None, Value::Null)
+                }
+            };
+            let _ = (summary_json, dash_val);
             return Ok(json!({
                 "project_id": project_id,
                 "name": proj_name,
                 "root_dir": root_dir.to_string_lossy(),
                 "metrics_error": err_msg,
-                "metrics": Value::Null,
+                "metrics": kept_metrics,
             }));
         }
+    };
+
+    let default_preset_for_dash = if new_dash
+        .get("extends")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        "none"
+    } else {
+        "iso-9836"
     };
 
     let (
@@ -2500,12 +2645,15 @@ pub async fn reload_project_dashboard_from_disk(
             rt.dashboard_yaml = new_dash.clone();
             rt.config_sig = new_sig;
             rt.summary.has_project_yaml = has_project_yaml;
+            rt.summary.dashboard_path = dash_path_opt
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string());
             rt.summary.preset = new_dash
                 .get("preset")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("iso-9836")
+                .unwrap_or(default_preset_for_dash)
                 .to_string();
             rt.summary.story_height_mm = new_dash
                 .get("story_height_mm")
@@ -2642,6 +2790,8 @@ pub async fn reload_project_dashboard_from_disk(
                         values: sample_vals,
                     });
                 }
+                rt.summary.updated_at_ms = now_ms();
+                let sj = serde_json::to_value(&rt.summary).unwrap_or(Value::Null);
                 state.emit_ws(
                     "metrics.updated",
                     Some(project_id),
@@ -2649,16 +2799,30 @@ pub async fn reload_project_dashboard_from_disk(
                         "revision": rt.summary.revision,
                         "metrics": mv,
                         "history": rt.history,
+                        "dashboard": rt.dashboard_yaml,
+                        "summary": sj,
                     }),
                 );
-                format!("Reloaded .bimmux/dashboard.yaml ({} metrics)", count)
+                format!("Reloaded dashboard ({} metrics)", count)
             }
             Err(e) => {
                 rt.summary.metrics_error = Some(e.clone());
+                rt.summary.updated_at_ms = now_ms();
+                let sj = serde_json::to_value(&rt.summary).unwrap_or(Value::Null);
+                state.emit_ws(
+                    "metrics.updated",
+                    Some(project_id),
+                    json!({
+                        "revision": rt.summary.revision,
+                        "metrics": rt.metrics_report,
+                        "history": rt.history,
+                        "dashboard": rt.dashboard_yaml,
+                        "summary": sj,
+                    }),
+                );
                 format!("Dashboard reload failed: {}", e)
             }
         };
-        rt.summary.updated_at_ms = now_ms();
         state.emit_ws(
             "project.state",
             Some(project_id),
@@ -2710,19 +2874,56 @@ pub async fn reload_matching_dashboards(
             let p = PathBuf::from(raw_p);
             let canon = clean_windows_path(&fs::canonicalize(&p).unwrap_or(p));
             let want_str = canon.to_string_lossy().to_lowercase();
+            let presets_dir = bimmux_workspace::config::user_presets_dir();
+            let is_user_preset = canon.starts_with(&presets_dir);
+            // If caller passed `<parent>/.bimmux/dashboard.yaml` or `<parent>/.bimmux`, also derive `<parent>`
+            let effective_ws_root = if canon
+                .file_name()
+                .map(|n| n.to_string_lossy().eq_ignore_ascii_case("dashboard.yaml")
+                    || n.to_string_lossy().eq_ignore_ascii_case("project.yaml"))
+                .unwrap_or(false)
+            {
+                canon
+                    .parent()
+                    .and_then(|bm| {
+                        if bm.file_name().map(|n| n == ".bimmux").unwrap_or(false) {
+                            bm.parent()
+                        } else {
+                            Some(bm)
+                        }
+                    })
+                    .map(Path::to_path_buf)
+            } else if canon.file_name().map(|n| n == ".bimmux").unwrap_or(false) {
+                canon.parent().map(Path::to_path_buf)
+            } else {
+                None
+            };
+
             let mut matched = Vec::new();
             for id in &ordered_ids {
                 if let Some(rt) = map.get(id) {
+                    if is_user_preset {
+                        matched.push(id.clone());
+                        continue;
+                    }
                     let root_p = PathBuf::from(&rt.summary.root_dir);
                     let root_s = root_p.to_string_lossy().to_lowercase();
                     let src_hit = rt.sources.iter().any(|s| {
                         let sp = PathBuf::from(&s.summary.path);
                         sp.to_string_lossy().to_lowercase() == want_str
+                            || effective_ws_root.as_ref().is_some_and(|wr| sp.starts_with(wr))
                     });
+                    let dep_hit = rt
+                        .config_dependencies
+                        .iter()
+                        .any(|d| d.to_string_lossy().to_lowercase() == want_str);
                     let dir_hit = root_s == want_str
                         || canon.starts_with(&root_p)
-                        || root_p.starts_with(&canon);
-                    if src_hit || dir_hit {
+                        || root_p.starts_with(&canon)
+                        || effective_ws_root
+                            .as_ref()
+                            .is_some_and(|wr| root_p.starts_with(wr) || wr.starts_with(&root_p));
+                    if src_hit || dep_hit || dir_hit {
                         matched.push(id.clone());
                     }
                 }
@@ -2744,6 +2945,157 @@ pub async fn reload_matching_dashboards(
         out.push(reload_project_dashboard_from_disk(state.clone(), &id, true).await?);
     }
     Ok(out)
+}
+
+/// Save a project's metrics as a reusable local preset in `user_presets_dir()`.
+pub async fn save_project_as_user_preset(
+    state: Arc<AppState>,
+    slug: &str,
+    title: Option<String>,
+    project_id: &str,
+    mode: &str,
+    overwrite: bool,
+) -> Result<bimmux_workspace::config::UserPresetInfo, String> {
+    let (root_dir, cur_preset, cur_dash, story_h) = {
+        let map = state.projects.read().await;
+        let rt = map
+            .get(project_id)
+            .ok_or_else(|| format!("Project '{}' not found", project_id))?;
+        (
+            PathBuf::from(&rt.summary.root_dir),
+            rt.summary.preset.clone(),
+            rt.dashboard_yaml.clone(),
+            rt.summary.story_height_mm,
+        )
+    };
+
+    let mut cfg: bimmux_workspace::config::DashboardConfig =
+        serde_json::from_value(cur_dash).unwrap_or_default();
+    if mode.eq_ignore_ascii_case("effective") {
+        let (_, _, resolved) = bimmux_workspace::metrics::resolve_workspace_dashboard(
+            &root_dir,
+            Some(&cur_preset),
+            Some(story_h),
+        )
+        .map_err(|e| e.message.clone())?;
+        cfg.preset = Some("none".to_string());
+        cfg.extends.clear();
+        cfg.metrics = resolved.specs;
+        cfg.order = resolved.order;
+        cfg.hide = resolved.hidden.into_iter().collect();
+        cfg.story_height_mm = Some(resolved.story_height_mm);
+    } else {
+        // "own": preserve only the workspace's own metrics & extends as a standalone preset
+        cfg.preset = Some("none".to_string());
+        cfg.story_height_mm = Some(story_h);
+    }
+
+    let info = bimmux_workspace::config::save_user_preset(slug, title, cfg, overwrite)
+        .map_err(|e| e.message.clone())?;
+    state.emit_ws(
+        "presets.changed",
+        None,
+        json!({ "presets": bimmux_workspace::config::list_user_presets() }),
+    );
+    Ok(info)
+}
+
+/// Delete a local user preset, refusing with 409-style message if an open tab uses it.
+pub async fn delete_user_preset_guarded(
+    state: Arc<AppState>,
+    slug: &str,
+) -> Result<(), (u16, String)> {
+    let want_ref = format!("user:{}", slug.trim().to_lowercase());
+    let in_use: Vec<String> = {
+        let map = state.projects.read().await;
+        map.values()
+            .filter(|rt| rt.summary.preset.eq_ignore_ascii_case(&want_ref))
+            .map(|rt| rt.summary.name.clone())
+            .collect()
+    };
+    if !in_use.is_empty() {
+        return Err((
+            409,
+            format!(
+                "Preset '{}' is currently active in open tab(s): {}.",
+                want_ref,
+                in_use.join(", ")
+            ),
+        ));
+    }
+    bimmux_workspace::config::delete_user_preset(slug).map_err(|e| (400, e.message.clone()))?;
+    state.emit_ws(
+        "presets.changed",
+        None,
+        json!({ "presets": bimmux_workspace::config::list_user_presets() }),
+    );
+    Ok(())
+}
+
+/// Open the tab's active `.bimmux/dashboard.yaml` (or local presets folder) in the OS shell.
+pub async fn open_dashboard_target_in_os(
+    state: Arc<AppState>,
+    project_id: &str,
+    target: &str,
+) -> Result<String, String> {
+    let path = if target.eq_ignore_ascii_case("presets") {
+        let dir = bimmux_workspace::config::user_presets_dir();
+        let _ = fs::create_dir_all(&dir);
+        dir
+    } else {
+        let (root_dir, bound) = {
+            let map = state.projects.read().await;
+            let rt = map
+                .get(project_id)
+                .ok_or_else(|| format!("Project '{}' not found", project_id))?;
+            (
+                PathBuf::from(&rt.summary.root_dir),
+                rt.summary.dashboard_path.clone(),
+            )
+        };
+        let p = bound
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| find_effective_config_paths(&root_dir).0)
+            .unwrap_or_else(|| root_dir.join(".bimmux").join("dashboard.yaml"));
+        if target.eq_ignore_ascii_case("folder") {
+            let folder = p.parent().unwrap_or(&root_dir).to_path_buf();
+            let _ = fs::create_dir_all(&folder);
+            folder
+        } else {
+            if !p.is_file() {
+                let default_yaml = "# bimmux Cockpit dashboard\nschema: bimmux.dashboard/1\npreset: iso-9836\nmetrics: {}\n";
+                bimmux_workspace::config::atomic_write_text(&p, default_yaml)?;
+            }
+            p
+        }
+    };
+
+    let clean = clean_windows_path(&path);
+    let path_str = clean.to_string_lossy().to_string();
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("cmd");
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .args(["/C", "start", "", &path_str]);
+        cmd.spawn()
+            .map_err(|e| format!("Failed opening '{}': {}", path_str, e))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&path_str)
+            .spawn()
+            .map_err(|e| format!("Failed opening '{}': {}", path_str, e))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&path_str)
+            .spawn()
+            .map_err(|e| format!("Failed opening '{}': {}", path_str, e))?;
+    }
+    Ok(path_str)
 }
 
 // ---------------------------------------------------------------------------
@@ -3198,11 +3550,14 @@ struct MetricsComputeOutput {
     active_report: Value,
     cached_reports: Vec<(String, Value)>,
     updated_facts: Vec<(String, CachedSourceFacts)>,
+    dashboard_path: Option<String>,
+    config_layers: Vec<Value>,
+    dependencies: Vec<PathBuf>,
+    resolved_sig: String,
 }
 
 fn dashboard_metrics_sig(dashboard_yaml: &Value) -> String {
-    let metrics_val = dashboard_yaml.get("metrics").unwrap_or(&Value::Null);
-    let raw = serde_json::to_vec(metrics_val).unwrap_or_default();
+    let raw = serde_json::to_vec(dashboard_yaml).unwrap_or_default();
     sha256_hex(&raw)[..16].to_string()
 }
 
@@ -3283,12 +3638,16 @@ fn apply_metrics_compute_output(rt: &mut ProjectTabRuntime, out: &MetricsCompute
             src.metrics_facts = Some(cf.clone());
         }
     }
+    rt.summary.dashboard_path = out.dashboard_path.clone();
+    rt.summary.config_layers = out.config_layers.clone();
+    rt.config_dependencies = out.dependencies.clone();
     if rt.metrics_cache.len() + out.cached_reports.len() > MAX_METRICS_CACHE_ENTRIES {
         rt.metrics_cache.clear();
     }
     for (k, v) in &out.cached_reports {
         rt.metrics_cache.insert(k.clone(), v.clone());
     }
+    let _ = &out.resolved_sig;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3308,13 +3667,15 @@ fn compute_scoped_metrics_in_process(
         return Err("No loaded model IR for metrics".to_string());
     }
 
-    let (classify_rules, dash, effective_preset, effective_story_h) =
-        bimmux_workspace::metrics::resolve_workspace_metrics_config(
+    let (classify_rules, _dash, resolved) =
+        bimmux_workspace::metrics::resolve_workspace_dashboard(
             root_dir,
             Some(preset),
             Some(story_height_mm),
         )
         .map_err(|e| e.message.clone())?;
+    let effective_story_h = resolved.story_height_mm;
+    let effective_dash_sig = format!("{}:{}", dash_sig, resolved.sig);
 
     let rules_sig = sha256_hex(
         serde_json::to_string(&classify_rules)
@@ -3379,11 +3740,9 @@ fn compute_scoped_metrics_in_process(
                 None,
             );
             Some(
-                bimmux_workspace::metrics::compute_metrics_report_from_facts(
+                bimmux_workspace::metrics::compute_metrics_report_resolved(
                     &[&cmp_facts],
-                    &effective_preset,
-                    &dash,
-                    effective_story_h,
+                    &resolved,
                     &only_set,
                     None,
                     false,
@@ -3416,15 +3775,13 @@ fn compute_scoped_metrics_in_process(
             &s_sig,
             compare_sig,
             preset,
-            story_height_mm,
-            dash_sig,
+            effective_story_h,
+            &effective_dash_sig,
         );
         let ir_sha = sha256_hex(s_sig.as_bytes());
-        let rep = bimmux_workspace::metrics::compute_metrics_report_from_facts(
+        let rep = bimmux_workspace::metrics::compute_metrics_report_resolved(
             &selected,
-            &effective_preset,
-            &dash,
-            effective_story_h,
+            &resolved,
             &only_set,
             prev_report.as_ref(),
             false,
@@ -3457,10 +3814,23 @@ fn compute_scoped_metrics_in_process(
         }
     }
 
+    let config_layers: Vec<Value> = resolved
+        .layers
+        .iter()
+        .filter_map(|l| serde_json::to_value(l).ok())
+        .collect();
+
     Ok(MetricsComputeOutput {
         active_report,
         cached_reports,
         updated_facts,
+        dashboard_path: resolved
+            .dashboard_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string()),
+        config_layers,
+        dependencies: resolved.dependencies,
+        resolved_sig: resolved.sig,
     })
 }
 
@@ -3986,15 +4356,24 @@ fn audit_workspace_scripts(
 }
 
 fn find_workspace_root(start: &Path) -> Option<PathBuf> {
-    let mut cur = start.to_path_buf();
+    let data_dir = clean_windows_path(&bimmux_data_dir());
+    // Pass 1: align 100% with `bimmux_workspace::config::discover_workspace` — climb until an
+    // actual `.bimmux/project.yaml` or `.bimmux/dashboard.yaml` is found (never stop on empty `.bimmux/blobs`).
+    let mut cur = clean_windows_path(&fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf()));
+    let mut git_fallback: Option<PathBuf> = None;
     loop {
-        if cur.join(".bimmux").is_dir() || cur.join(".git").exists() {
+        let bm = cur.join(".bimmux");
+        if bm != data_dir && (bm.join("project.yaml").is_file() || bm.join("dashboard.yaml").is_file()) {
             return Some(cur);
         }
+        if git_fallback.is_none() && cur.join(".git").exists() {
+            git_fallback = Some(cur.clone());
+        }
         if !cur.pop() {
-            return None;
+            break;
         }
     }
+    git_fallback
 }
 
 async fn wait_for_file_size_stable(path: &Path) {
@@ -5173,5 +5552,121 @@ metrics:
 
         let _ = close_project_tab(state.clone(), &opened.id).await;
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn arc151_parent_dashboard_with_blobs_reload_broken_yaml_and_zero_3d_touch() {
+        let root = std::env::temp_dir().join(format!("bimmux_arc151_parent_{}", now_ms()));
+        let child = root.join("sub");
+        let _ = fs::create_dir_all(child.join(".bimmux").join("blobs"));
+        let ir_path = child.join("model.ir.json");
+        fs::write(
+            &ir_path,
+            serde_json::to_string(&json!({
+                "schema_version": "0.3",
+                "units": "mm",
+                "elements": [
+                    { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                    { "sync_key": "rm/1", "kind": "room", "name": "Hall", "level": "L1", "area_m2": 42.0 }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let state = AppState::new("t".to_string(), None);
+        let opened = open_project_tab(
+            state.clone(),
+            ir_path.to_string_lossy().into(),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        refresh_project(state.clone(), &opened.id, false).await.unwrap();
+        let (scene_rev_before, geom_etag_before) = {
+            let map = state.projects.read().await;
+            let s = &map[&opened.id].summary;
+            (s.scene_revision, s.geom_etag.clone())
+        };
+
+        // Create parent `.bimmux/dashboard.yaml` AFTER tab opened (while child has empty `.bimmux/blobs`)
+        let parent_bm = root.join(".bimmux");
+        fs::create_dir_all(&parent_bm).unwrap();
+        let parent_dash = parent_bm.join("dashboard.yaml");
+        fs::write(
+            &parent_dash,
+            r#"schema: bimmux.dashboard/1
+preset: none
+metrics:
+  hall_area:
+    label: "Hall Area"
+    agg: sum
+    of: area_plan
+    where: { kind: room, name: "*Hall*" }
+    unit: m2
+"#,
+        )
+        .unwrap();
+
+        // Explicit reload with `<parent>/.bimmux/dashboard.yaml` must match the child tab and pick up `preset: none`
+        let reloaded = reload_matching_dashboards(
+            state.clone(),
+            None,
+            Some(&parent_dash.to_string_lossy()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert!(reloaded[0]["metrics_error"].is_null(), "err={:?}", reloaded[0]["metrics_error"]);
+        assert_eq!(reloaded[0]["preset"], "none");
+        let arr = reloaded[0]["metrics"]["metrics"].as_array().unwrap();
+        assert_eq!(arr.len(), 1, "preset: none must not pull ISO 9836 metrics: {:?}", arr);
+        assert!((arr[0]["value"].as_f64().unwrap() - 42.0).abs() < 1e-3);
+
+        // Broken YAML must surface `metrics_error` while preserving last good `metrics_report`
+        fs::write(&parent_dash, "schema: bimmux.dashboard/1\nmetrics: [invalid: yaml:\n").unwrap();
+        let broken = reload_project_dashboard_from_disk(state.clone(), &opened.id, true)
+            .await
+            .unwrap();
+        assert!(broken["metrics_error"].is_string());
+        assert!(
+            broken["metrics"]["metrics"].is_array(),
+            "last good metrics must be preserved on broken YAML"
+        );
+
+        // UI save via `update_project_dashboard` must NOT bump `scene_revision` or `geom_etag`
+        let (scene_rev_pre_save, geom_etag_pre_save) = {
+            let map = state.projects.read().await;
+            let s = &map[&opened.id].summary;
+            (s.scene_revision, s.geom_etag.clone())
+        };
+        let saved = update_project_dashboard(
+            state.clone(),
+            &opened.id,
+            json!({
+                "schema": "bimmux.dashboard/1",
+                "preset": "none",
+                "metrics": {
+                    "hall_area": {
+                        "label": "Hall Area",
+                        "agg": "sum",
+                        "of": "area_plan",
+                        "where": { "kind": "room" },
+                        "unit": "m2"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let _ = (scene_rev_before, geom_etag_before);
+        assert_eq!(saved.scene_revision, scene_rev_pre_save);
+        assert_eq!(saved.geom_etag, geom_etag_pre_save);
+        assert!(!saved.loading);
+
+        let _ = close_project_tab(state.clone(), &opened.id).await;
+        let _ = fs::remove_dir_all(&root);
     }
 }

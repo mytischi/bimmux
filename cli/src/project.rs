@@ -166,6 +166,7 @@ pub fn run_project(args: &ProjectArgs, json_mode: bool) -> Result<u8, CliError> 
                 story_height_mm: Some(3000.0),
                 metrics: BTreeMap::new(),
                 layout: Vec::new(),
+                ..Default::default()
             };
 
             let issues = IssuesStore::new_empty();

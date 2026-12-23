@@ -34,12 +34,15 @@ import type {
   IssueTicket,
   LanShareInfo,
   LoadingProgress,
+  MetricHistorySample,
+  MetricsReport,
   MultiSelectKey,
   ProjectDetail,
   ProjectTabSummary,
   RevitTargetItem,
   SceneElement,
   SceneLevel,
+  UserPresetInfo,
   ViewportDisplayState,
 } from "./types";
 import { AsciiMascot, type MascotMood } from "./components/AsciiMascot";
@@ -180,6 +183,8 @@ export function App() {
   const [activityCopied, setActivityCopied] = useState(false);
 
   const [activities, setActivities] = useState<ActivityEntry[]>([]);
+  const [userPresets, setUserPresets] = useState<UserPresetInfo[]>([]);
+  const [metricsUpdatedAt, setMetricsUpdatedAt] = useState<number>(0);
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [activeHighlightId, setActiveHighlightId] = useState<string | null>(null);
   const [isolatedCount, setIsolatedCount] = useState(0);
@@ -382,7 +387,24 @@ export function App() {
       .listActivity()
       .then((entries) => setActivities(entries))
       .catch(() => {});
+    client
+      .listMetricPresets()
+      .then((res) => setUserPresets(res.user || []))
+      .catch(() => {});
   }, [client, loadProjects]);
+
+  // Check for external dashboard edits on window focus (covers network drives that miss FS events)
+  useEffect(() => {
+    if (!client || boot?.readOnly) return;
+    const onFocus = () => {
+      const pid = activeIdRef.current;
+      if (pid && rightTab === "metrics") {
+        client.reloadDashboard(pid).catch(() => {});
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [client, boot?.readOnly, rightTab]);
 
   // Fetch active project detail on tab change and clear transient per-tab viewer source overrides
   useEffect(() => {
@@ -444,13 +466,57 @@ export function App() {
             setProgressByProject((prev) => ({ ...prev, [pid]: { stage, detail } }));
             return;
           }
+          if (evName === "presets.changed") {
+            const p = payload as { presets?: UserPresetInfo[] } | undefined;
+            if (Array.isArray(p?.presets)) {
+              setUserPresets(p.presets);
+            } else {
+              client
+                .listMetricPresets()
+                .then((res) => setUserPresets(res.user || []))
+                .catch(() => {});
+            }
+            return;
+          }
+          if (evName === "metrics.updated" && pid && payload) {
+            const nextMetrics = (payload.metrics ?? null) as MetricsReport | null;
+            const nextHistory = Array.isArray(payload.history)
+              ? (payload.history as MetricHistorySample[])
+              : undefined;
+            const nextDash =
+              payload.dashboard && typeof payload.dashboard === "object"
+                ? (payload.dashboard as Record<string, unknown>)
+                : undefined;
+            const nextSummary =
+              payload.summary && typeof payload.summary === "object"
+                ? (payload.summary as ProjectTabSummary)
+                : undefined;
+            if (nextSummary) {
+              setProjects((prev) =>
+                prev.map((proj) => (proj.id === pid ? { ...proj, ...nextSummary } : proj))
+              );
+            }
+            if (pid === activeIdRef.current) {
+              setDetail((prev) => {
+                if (!prev || prev.summary.id !== pid) return prev;
+                return {
+                  ...prev,
+                  summary: nextSummary ? { ...prev.summary, ...nextSummary } : prev.summary,
+                  metrics: nextMetrics ?? prev.metrics,
+                  history: nextHistory ?? prev.history,
+                  dashboard: nextDash ?? prev.dashboard,
+                };
+              });
+              setMetricsUpdatedAt(Date.now());
+            }
+            return;
+          }
           if (
             evName === "project.opened" ||
             evName === "project.closed" ||
             evName === "projects.reordered" ||
             evName === "project.state" ||
             evName === "scene.ready" ||
-            evName === "metrics.updated" ||
             evName === "clash.updated" ||
             evName === "issues.updated"
           ) {
@@ -1900,13 +1966,34 @@ export function App() {
                     metrics={activeDetail?.metrics || null}
                     history={activeDetail?.history || []}
                     dashboard={activeDetail?.dashboard || {}}
+                    userPresets={userPresets}
+                    metricsUpdatedAt={metricsUpdatedAt}
                     readOnly={boot.readOnly}
                     activeHighlightId={activeHighlightId}
                     onIsolateElements={handleIsolateElements}
                     onSaveDashboard={async (nextDash) => {
                       await client.updateDashboard(activeProject.id, nextDash);
-                      await loadProjects();
                       await loadDetail(activeProject.id);
+                    }}
+                    onReloadDashboard={async () => {
+                      await client.reloadDashboard(activeProject.id);
+                      const res = await client.listMetricPresets().catch(() => null);
+                      if (res?.user) setUserPresets(res.user);
+                      await loadDetail(activeProject.id);
+                      setMetricsUpdatedAt(Date.now());
+                    }}
+                    onSaveUserPreset={async (slug, title, mode) => {
+                      await client.saveMetricPreset(slug, {
+                        title,
+                        project_id: activeProject.id,
+                        mode,
+                        overwrite: true,
+                      });
+                      const res = await client.listMetricPresets().catch(() => null);
+                      if (res?.user) setUserPresets(res.user);
+                    }}
+                    onOpenDashboardFile={async (target) => {
+                      await client.openDashboardFile(activeProject.id, target);
                     }}
                     onChangeMetricsScope={async (sourceId) => {
                       await client.setMetricsScope(activeProject.id, sourceId);
