@@ -1395,6 +1395,117 @@ namespace Bimmux.RevitDaemon
             return -1;
         }
 
+        internal static string AreaBoundaryOwnerTag(string syncKey)
+        {
+            return "bimmux:area_boundary:" + (syncKey ?? string.Empty).Trim();
+        }
+
+        internal static bool IsOwnedAreaBoundaryComment(string comment, string syncKey)
+        {
+            if (string.IsNullOrWhiteSpace(comment) || string.IsNullOrWhiteSpace(syncKey))
+                return false;
+            return string.Equals(comment.Trim(), AreaBoundaryOwnerTag(syncKey), StringComparison.Ordinal);
+        }
+
+        internal static List<IList<object>> CollectAreaBoundaryLoops(Dictionary<string, object> el)
+        {
+            var loops = new List<IList<object>>();
+            if (el == null) return loops;
+
+            if (el.TryGetValue("boundary", out var bndObj) && bndObj is IList<object> bndList && bndList.Count >= 3)
+            {
+                loops.Add(bndList);
+            }
+            if (el.TryGetValue("openings", out var opsObj) && opsObj is IList<object> openings)
+            {
+                foreach (var op in openings)
+                {
+                    if (op is IList<object> opLoop && opLoop.Count >= 3)
+                    {
+                        loops.Add(opLoop);
+                    }
+                    else if (op is Dictionary<string, object> opDict
+                        && opDict.TryGetValue("boundary", out var innerObj)
+                        && innerObj is IList<object> innerLoop
+                        && innerLoop.Count >= 3)
+                    {
+                        loops.Add(innerLoop);
+                    }
+                }
+            }
+            return loops;
+        }
+
+        internal static int DeleteOwnedAreaBoundaryLines(Document doc, string syncKey, ElementId viewFilterId = null)
+        {
+            if (doc == null || string.IsNullOrWhiteSpace(syncKey))
+                return 0;
+
+            var collector = viewFilterId != null
+                ? new FilteredElementCollector(doc, viewFilterId)
+                : new FilteredElementCollector(doc);
+
+            var ownedIds = new List<ElementId>();
+            foreach (var elem in collector.OfCategory(BuiltInCategory.OST_AreaSchemeLines).WhereElementIsNotElementType())
+            {
+                var p = elem.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS);
+                if (p != null && IsOwnedAreaBoundaryComment(p.AsString(), syncKey))
+                {
+                    ownedIds.Add(elem.Id);
+                }
+            }
+
+            if (ownedIds.Count > 0)
+                doc.Delete(ownedIds);
+
+            return ownedIds.Count;
+        }
+
+        private static int SyncAreaBoundaryLines(
+            BimBuildContext b,
+            ViewPlan areaPlan,
+            Dictionary<string, object> el,
+            string syncKey)
+        {
+            var rawLoops = CollectAreaBoundaryLoops(el);
+            if (rawLoops.Count == 0)
+                return 0;
+
+            // Remove any previous bimmux-owned boundary lines for this sync_key before drawing fresh loops
+            DeleteOwnedAreaBoundaryLines(b.Doc, syncKey);
+
+            double zFt = areaPlan.GenLevel != null ? areaPlan.GenLevel.Elevation : 0.0;
+            var levelPlane = Plane.CreateByNormalAndOrigin(XYZ.BasisZ, new XYZ(0.0, 0.0, zFt));
+            var sketchPlane = areaPlan.SketchPlane ?? SketchPlane.Create(b.Doc, levelPlane);
+            var ownerTag = AreaBoundaryOwnerTag(syncKey);
+
+            int createdCount = 0;
+            foreach (var rawLoop in rawLoops)
+            {
+                var curveLoop = GeometryConverter.ToRevitCurveLoop(rawLoop, b.Ctx, b.ShortCurveTol);
+                foreach (Curve c in curveLoop)
+                {
+                    var planarCurve = ProjectCurveOntoPlane(c, levelPlane, b.ShortCurveTol);
+                    if (planarCurve == null || planarCurve.Length <= b.ShortCurveTol)
+                        continue;
+
+                    var boundaryLine = b.Doc.Create.NewAreaBoundaryLine(sketchPlane, planarCurve, areaPlan);
+                    if (boundaryLine != null)
+                    {
+                        var commentParam = boundaryLine.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS);
+                        if (commentParam != null && !commentParam.IsReadOnly)
+                            commentParam.Set(ownerTag);
+                        createdCount++;
+                    }
+                }
+            }
+
+            if (createdCount > 0)
+                b.Doc.Regenerate();
+
+            return createdCount;
+        }
+
         private static BimApplyItemResult UpsertArea(BimBuildContext b, Dictionary<string, object> el, TrackRecord existing)
         {
             var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
@@ -1404,6 +1515,17 @@ namespace Bimmux.RevitDaemon
             var number = JsonCodec.GetString(el, "number");
             var requestedScheme = ResolveRequestedAreaScheme(el);
 
+            var areaPlansOnLevel = new FilteredElementCollector(b.Doc)
+                .OfClass(typeof(ViewPlan))
+                .Cast<ViewPlan>()
+                .Where(v => !v.IsTemplate && v.ViewType == ViewType.AreaPlan && v.GenLevel != null && v.GenLevel.Id == level.Id)
+                .ToList();
+
+            var candidateSchemeNames = areaPlansOnLevel
+                .Select(v => v.AreaScheme?.Name ?? string.Empty)
+                .ToList();
+            int selectedIdx = SelectAreaPlanIndex(candidateSchemeNames, requestedScheme);
+
             bool recreated = false;
             if (existing?.Element is Area existingArea)
             {
@@ -1412,6 +1534,20 @@ namespace Bimmux.RevitDaemon
 
                 if (existingArea.LevelId == level.Id && sameScheme)
                 {
+                    // Update boundary lines on the matching AreaPlan when boundary is present in IR
+                    if (selectedIdx >= 0)
+                    {
+                        SyncAreaBoundaryLines(b, areaPlansOnLevel[selectedIdx], el, syncKey);
+                    }
+                    else
+                    {
+                        // Match existing Area's scheme if no explicit scheme was requested
+                        var curScheme = (existingArea.AreaScheme?.Name ?? string.Empty).Trim();
+                        int curIdx = SelectAreaPlanIndex(candidateSchemeNames, curScheme);
+                        if (curIdx >= 0)
+                            SyncAreaBoundaryLines(b, areaPlansOnLevel[curIdx], el, syncKey);
+                    }
+
                     if (existingArea.Location is LocationPoint lp)
                     {
                         var delta = new XYZ(pt.X - lp.Point.X, pt.Y - lp.Point.Y, 0.0);
@@ -1425,25 +1561,16 @@ namespace Bimmux.RevitDaemon
                     return new BimApplyItemResult { Element = existingArea, Action = "updated_in_place" };
                 }
 
+                DeleteOwnedAreaBoundaryLines(b.Doc, syncKey);
                 b.Doc.Delete(existingArea.Id);
                 recreated = true;
             }
             else if (existing?.Element != null)
             {
+                DeleteOwnedAreaBoundaryLines(b.Doc, syncKey);
                 b.Doc.Delete(existing.Element.Id);
                 recreated = true;
             }
-
-            var areaPlansOnLevel = new FilteredElementCollector(b.Doc)
-                .OfClass(typeof(ViewPlan))
-                .Cast<ViewPlan>()
-                .Where(v => !v.IsTemplate && v.ViewType == ViewType.AreaPlan && v.GenLevel != null && v.GenLevel.Id == level.Id)
-                .ToList();
-
-            var candidateSchemeNames = areaPlansOnLevel
-                .Select(v => v.AreaScheme?.Name ?? string.Empty)
-                .ToList();
-            int selectedIdx = SelectAreaPlanIndex(candidateSchemeNames, requestedScheme);
 
             if (selectedIdx < 0)
             {
@@ -1482,6 +1609,8 @@ namespace Bimmux.RevitDaemon
             }
 
             var areaPlan = areaPlansOnLevel[selectedIdx];
+            SyncAreaBoundaryLines(b, areaPlan, el, syncKey);
+
             var created = b.Doc.Create.NewArea(areaPlan, new UV(pt.X, pt.Y));
             if (created == null)
                 throw new InvalidOperationException($"Revit returned null creating Area '{syncKey}' on AreaPlan '{areaPlan.Name}'.");

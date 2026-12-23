@@ -1660,5 +1660,31 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(-1, BimBuilder.SelectAreaPlanIndex(schemes, "Missing Scheme"));
             Assert.Equal(-1, BimBuilder.SelectAreaPlanIndex(new List<string>(), "Rentable"));
         }
+
+        [Fact]
+        public void Arc156_AreaBoundaryOwnerTagAndLoopCollection()
+        {
+            Assert.Equal("bimmux:area_boundary:zones/bldg/l1/gross", BimBuilder.AreaBoundaryOwnerTag("zones/bldg/l1/gross"));
+            Assert.True(BimBuilder.IsOwnedAreaBoundaryComment("bimmux:area_boundary:zones/bldg/l1/gross", "zones/bldg/l1/gross"));
+            Assert.False(BimBuilder.IsOwnedAreaBoundaryComment("bimmux:area_boundary:zones/bldg/l1/net", "zones/bldg/l1/gross"));
+            Assert.False(BimBuilder.IsOwnedAreaBoundaryComment("manual user line", "zones/bldg/l1/gross"));
+
+            var dummySeg = new Dictionary<string, object>(StringComparer.Ordinal) { ["type"] = "line" };
+            var el = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["boundary"] = new List<object> { dummySeg, dummySeg, dummySeg, dummySeg },
+                ["openings"] = new List<object>
+                {
+                    new List<object> { dummySeg, dummySeg, dummySeg, dummySeg },
+                    new List<object> { dummySeg, dummySeg } // malformed < 3 segments -> skipped
+                }
+            };
+            var loops = BimBuilder.CollectAreaBoundaryLoops(el);
+            Assert.Equal(2, loops.Count);
+            Assert.Equal(4, loops[0].Count);
+            Assert.Equal(4, loops[1].Count);
+
+            Assert.Empty(BimBuilder.CollectAreaBoundaryLoops(new Dictionary<string, object>()));
+        }
     }
 }

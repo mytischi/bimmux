@@ -927,6 +927,8 @@ namespace Bimmux.RevitDaemon
                             var doomed = doc.GetElement(new ElementId(rec.ElementId));
                             if (doomed != null)
                             {
+                                if (doomed is Area)
+                                    BimBuilder.DeleteOwnedAreaBoundaryLines(doc, rec.SyncKey);
                                 BimBuilder.RemoveCurtainInsertOrDelete(doc, doomed);
                                 deleted++;
                                 results.Add(new Dictionary<string, object>(StringComparer.Ordinal)
