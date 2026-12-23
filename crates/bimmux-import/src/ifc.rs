@@ -782,6 +782,15 @@ impl ElementQuantities {
     }
 }
 
+/// Extracted 2D footprint & elevation span of an `IfcSpace` solid representation (in world meters).
+struct SpaceFootprint {
+    outer_xy_m: Vec<[f64; 2]>,
+    holes_xy_m: Vec<Vec<[f64; 2]>>,
+    z_min_m: f64,
+    z_max_m: f64,
+    centroid_xy_m: [f64; 2],
+}
+
 /// Upward-facing projected XY area in m² for a mesh (used as fallback for `IfcSpace` without `Qto_*`).
 fn compute_upward_area_m2(verts_m: &[[f64; 3]], faces: &[[usize; 3]]) -> f64 {
     let mut area = 0.0;
@@ -800,6 +809,270 @@ fn compute_upward_area_m2(verts_m: &[[f64; 3]], faces: &[[usize; 3]]) -> f64 {
         }
     }
     area
+}
+
+fn signed_area_xy_m2(loop_xy: &[[f64; 2]]) -> f64 {
+    if loop_xy.len() < 3 {
+        return 0.0;
+    }
+    let mut s = 0.0;
+    for i in 0..loop_xy.len() {
+        let a = loop_xy[i];
+        let b = loop_xy[(i + 1) % loop_xy.len()];
+        s += a[0] * b[1] - b[0] * a[1];
+    }
+    s * 0.5
+}
+
+fn simplify_collinear_xy(pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    if pts.len() <= 3 {
+        return pts;
+    }
+    let mut out: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+    let n = pts.len();
+    for i in 0..n {
+        let prev = pts[(i + n - 1) % n];
+        let cur = pts[i];
+        let next = pts[(i + 1) % n];
+        let dx1 = cur[0] - prev[0];
+        let dy1 = cur[1] - prev[1];
+        let dx2 = next[0] - cur[0];
+        let dy2 = next[1] - cur[1];
+        let len1 = (dx1 * dx1 + dy1 * dy1).sqrt();
+        let len2 = (dx2 * dx2 + dy2 * dy2).sqrt();
+        if len1 < 1e-4 || len2 < 1e-4 {
+            continue;
+        }
+        let cross = (dx1 * dy2 - dy1 * dx2).abs();
+        let dot = dx1 * dx2 + dy1 * dy2;
+        // Skip collinear continuation vertices (sin(theta) < 1e-3 and same direction)
+        if cross / (len1 * len2) < 1e-3 && dot > 0.0 {
+            continue;
+        }
+        out.push(cur);
+    }
+    if out.len() >= 3 { out } else { pts }
+}
+
+/// Extract clean 2D horizontal footprint loops (outer + holes) and Z bounds from a tessellated `IfcSpace`.
+fn extract_space_footprint_m(verts_m: &[[f64; 3]], faces: &[[usize; 3]]) -> Option<SpaceFootprint> {
+    if verts_m.len() < 3 || faces.is_empty() {
+        return None;
+    }
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for v in verts_m {
+        if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
+            continue;
+        }
+        z_min = z_min.min(v[2]);
+        z_max = z_max.max(v[2]);
+        min_x = min_x.min(v[0]);
+        max_x = max_x.max(v[0]);
+        min_y = min_y.min(v[1]);
+        max_y = max_y.max(v[1]);
+    }
+    if !z_min.is_finite() || !z_max.is_finite() {
+        return None;
+    }
+
+    type GridPt = (i64, i64);
+    // Quantize XY to 0.5 mm grid so shared interior cap edges cancel even across duplicate vertices.
+    let quant = |p: [f64; 3]| -> GridPt {
+        ((p[0] * 2000.0).round() as i64, (p[1] * 2000.0).round() as i64)
+    };
+
+    let collect_cap_loops = |want_upward: bool| -> Vec<Vec<[f64; 2]>> {
+        let mut edge_counts: HashMap<(GridPt, GridPt), i32> = HashMap::new();
+        let mut coords: HashMap<GridPt, [f64; 2]> = HashMap::new();
+
+        for &[a, b, c] in faces {
+            let p0 = verts_m[a];
+            let p1 = verts_m[b];
+            let p2 = verts_m[c];
+            let ab = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let ac = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let cx = ab[1] * ac[2] - ab[2] * ac[1];
+            let cy = ab[2] * ac[0] - ab[0] * ac[2];
+            let cz = ab[0] * ac[1] - ab[1] * ac[0];
+            let len = (cx * cx + cy * cy + cz * cz).sqrt();
+            if len <= 1e-9 {
+                continue;
+            }
+            let nz = cz / len;
+            let keep = if want_upward { nz > 0.7 } else { nz < -0.7 };
+            if !keep {
+                continue;
+            }
+            let q0 = quant(p0);
+            let q1 = quant(p1);
+            let q2 = quant(p2);
+            if q0 == q1 || q1 == q2 || q2 == q0 {
+                continue;
+            }
+            coords.entry(q0).or_insert([p0[0], p0[1]]);
+            coords.entry(q1).or_insert([p1[0], p1[1]]);
+            coords.entry(q2).or_insert([p2[0], p2[1]]);
+
+            // Orient every cap triangle CCW in XY so shared edges always cancel oppositely.
+            let tri_edges = if want_upward {
+                [(q0, q1), (q1, q2), (q2, q0)]
+            } else {
+                [(q0, q2), (q2, q1), (q1, q0)]
+            };
+            for (u, v) in tri_edges {
+                if let Some(rev) = edge_counts.get_mut(&(v, u)) {
+                    if *rev > 0 {
+                        *rev -= 1;
+                        if *rev == 0 {
+                            edge_counts.remove(&(v, u));
+                        }
+                        continue;
+                    }
+                }
+                *edge_counts.entry((u, v)).or_insert(0) += 1;
+            }
+        }
+
+        // Build adjacency list from surviving boundary half-edges
+        let mut adj: HashMap<GridPt, Vec<GridPt>> = HashMap::new();
+        for ((u, v), cnt) in edge_counts {
+            for _ in 0..cnt {
+                adj.entry(u).or_default().push(v);
+            }
+        }
+
+        let mut loops: Vec<Vec<[f64; 2]>> = Vec::new();
+        while let Some(&start) = adj.iter().find(|(_, vs)| !vs.is_empty()).map(|(k, _)| k) {
+            let mut ring_q: Vec<GridPt> = vec![start];
+            let mut cur = start;
+            let mut steps = 0usize;
+            while steps < 10_000 {
+                steps += 1;
+                let next_opt = adj.get_mut(&cur).and_then(|vs| vs.pop());
+                let Some(nxt) = next_opt else {
+                    break;
+                };
+                if nxt == start {
+                    break;
+                }
+                ring_q.push(nxt);
+                cur = nxt;
+            }
+            if ring_q.len() >= 3 {
+                let raw_pts: Vec<[f64; 2]> = ring_q
+                    .into_iter()
+                    .filter_map(|q| coords.get(&q).copied())
+                    .collect();
+                let simp = simplify_collinear_xy(raw_pts);
+                if simp.len() >= 3 && signed_area_xy_m2(&simp).abs() > 1e-4 {
+                    loops.push(simp);
+                }
+            }
+        }
+        loops
+    };
+
+    let mut loops = collect_cap_loops(true);
+    if loops.is_empty() {
+        loops = collect_cap_loops(false);
+    }
+
+    let centroid_bbox = [(min_x + max_x) * 0.5, (min_y + max_y) * 0.5];
+    if loops.is_empty() {
+        // Fallback to XY bounding box rectangle when mesh has no horizontal cap faces
+        if (max_x - min_x) > 0.05 && (max_y - min_y) > 0.05 {
+            return Some(SpaceFootprint {
+                outer_xy_m: vec![
+                    [min_x, min_y],
+                    [max_x, min_y],
+                    [max_x, max_y],
+                    [min_x, max_y],
+                ],
+                holes_xy_m: Vec::new(),
+                z_min_m: z_min,
+                z_max_m: z_max,
+                centroid_xy_m: centroid_bbox,
+            });
+        }
+        return None;
+    }
+
+    // Sort by absolute area descending: largest loop is the outer boundary, smaller negative-area loops are holes
+    loops.sort_by(|a, b| {
+        signed_area_xy_m2(b)
+            .abs()
+            .total_cmp(&signed_area_xy_m2(a).abs())
+    });
+    let mut outer = loops.remove(0);
+    if signed_area_xy_m2(&outer) < 0.0 {
+        outer.reverse();
+    }
+    let mut holes: Vec<Vec<[f64; 2]>> = Vec::new();
+    for lp in loops {
+        if signed_area_xy_m2(&lp) < -1e-4 {
+            holes.push(lp);
+        }
+    }
+
+    // Centroid of outer polygon (falls back to bbox center if degenerate)
+    let mut cx = 0.0;
+    let mut cy = 0.0;
+    let area2 = signed_area_xy_m2(&outer) * 2.0;
+    let centroid = if area2.abs() > 1e-6 {
+        for i in 0..outer.len() {
+            let a = outer[i];
+            let b = outer[(i + 1) % outer.len()];
+            let cr = a[0] * b[1] - b[0] * a[1];
+            cx += (a[0] + b[0]) * cr;
+            cy += (a[1] + b[1]) * cr;
+        }
+        let denom = 3.0 * area2;
+        [cx / denom, cy / denom]
+    } else {
+        centroid_bbox
+    };
+
+    Some(SpaceFootprint {
+        outer_xy_m: outer,
+        holes_xy_m: holes,
+        z_min_m: z_min,
+        z_max_m: z_max,
+        centroid_xy_m: centroid,
+    })
+}
+
+fn xy_loop_to_ir_curve_loop(
+    pts_xy_m: &[[f64; 2]],
+    z_m: f64,
+    geom_scale: f64,
+    offset: [f64; 3],
+) -> Vec<Value> {
+    let z_out = round4(z_m * geom_scale + offset[2]);
+    let n = pts_xy_m.len();
+    let mut segs = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = pts_xy_m[i];
+        let b = pts_xy_m[(i + 1) % n];
+        segs.push(json!({
+            "type": "line",
+            "start": [
+                round4(a[0] * geom_scale + offset[0]),
+                round4(a[1] * geom_scale + offset[1]),
+                z_out
+            ],
+            "end": [
+                round4(b[0] * geom_scale + offset[0]),
+                round4(b[1] * geom_scale + offset[1]),
+                z_out
+            ]
+        }));
+    }
+    segs
 }
 
 /// Summary statistics from [`parse_ifc`], including counts of skipped elements without geometry.
@@ -1672,9 +1945,10 @@ pub fn parse_ifc_full(
                 }
             }
 
-            // If IfcSpace has no declared Qto_* area, derive floor area from its 3D representation
-            // (without emitting a solid 3D mesh that would block interior walls in the viewport).
-            if area_m2_opt.is_none() && ent.get_ref(6).is_some() {
+            // Extract 2D footprint (`boundary` + `openings`), `location` centroid, and `height` from
+            // the `IfcSpace` 3D representation (ARC-149) so Cockpit can highlight/isolate spaces and zones
+            // in 3D, and also derive floor area when `Qto_*` quantities are absent.
+            if ent.get_ref(6).is_some() {
                 if let Ok(parts) = router.process_element_parts(&ent, &mut decoder) {
                     let mut sp_verts_m: Vec<[f64; 3]> = Vec::new();
                     let mut sp_faces: Vec<[usize; 3]> = Vec::new();
@@ -1703,9 +1977,52 @@ pub fn parse_ifc_full(
                             }
                         }
                     }
-                    let derived_a = compute_upward_area_m2(&sp_verts_m, &sp_faces);
-                    if derived_a > 0.01 {
-                        area_m2_opt = Some(round4(derived_a));
+                    if area_m2_opt.is_none() {
+                        let derived_a = compute_upward_area_m2(&sp_verts_m, &sp_faces);
+                        if derived_a > 0.01 {
+                            area_m2_opt = Some(round4(derived_a));
+                        }
+                    }
+                    if let Some(fp) = extract_space_footprint_m(&sp_verts_m, &sp_faces) {
+                        let bnd_segs = xy_loop_to_ir_curve_loop(
+                            &fp.outer_xy_m,
+                            fp.z_min_m,
+                            geom_scale,
+                            opts.offset,
+                        );
+                        if bnd_segs.len() >= 3 {
+                            el.insert("boundary".into(), Value::Array(bnd_segs));
+                        }
+                        if !fp.holes_xy_m.is_empty() {
+                            let openings: Vec<Value> = fp
+                                .holes_xy_m
+                                .iter()
+                                .filter(|h| h.len() >= 3)
+                                .map(|h| {
+                                    Value::Array(xy_loop_to_ir_curve_loop(
+                                        h,
+                                        fp.z_min_m,
+                                        geom_scale,
+                                        opts.offset,
+                                    ))
+                                })
+                                .collect();
+                            if !openings.is_empty() {
+                                el.insert("openings".into(), Value::Array(openings));
+                            }
+                        }
+                        el.insert(
+                            "location".into(),
+                            json!([
+                                round4(fp.centroid_xy_m[0] * geom_scale + opts.offset[0]),
+                                round4(fp.centroid_xy_m[1] * geom_scale + opts.offset[1]),
+                                round4(fp.z_min_m * geom_scale + opts.offset[2]),
+                            ]),
+                        );
+                        let h_m = fp.z_max_m - fp.z_min_m;
+                        if h_m > 0.05 && h_m < 100.0 {
+                            el.insert("height".into(), json!(round4(h_m * geom_scale)));
+                        }
                     }
                 }
             }
@@ -2818,6 +3135,98 @@ END-ISO-10303-21;
         assert_eq!(
             room["extensions"]["ifc"]["zones"].as_array().unwrap().len(),
             2
+        );
+    }
+
+    #[test]
+    fn arc149_ifc_space_emits_boundary_location_height_and_compiles_in_3d() {
+        let ifc_step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition'),'2;1');
+FILE_NAME('space_geom.ifc','2026-01-01T00:00:00',(''),(''),'bimmux','bimmux','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0000000000000000000001',$,'Proj',$,$,$,$,(#10),#2);
+#2=IFCUNITASSIGNMENT((#3,#4));
+#3=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#4=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);
+#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#11,$);
+#11=IFCAXIS2PLACEMENT3D(#12,$,$);
+#12=IFCCARTESIANPOINT((0.,0.,0.));
+#20=IFCBUILDINGSTOREY('0000000000000000000020',$,'Floor 1',$,$,#21,$,$,.ELEMENT.,0.);
+#21=IFCLOCALPLACEMENT($,#11);
+#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,#31,6000.,4000.);
+#31=IFCAXIS2PLACEMENT2D(#32,$);
+#32=IFCCARTESIANPOINT((3000.,2000.));
+#33=IFCDIRECTION((0.,0.,1.));
+#34=IFCEXTRUDEDAREASOLID(#30,#11,#33,3200.);
+#35=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#34));
+#36=IFCPRODUCTDEFINITIONSHAPE($,$,(#35));
+#90=IFCSPACE('1x$yZ9aB8cD7eF6gH5iJ4k',$,'101',$,'Office',#21,#36,'Main Office',.ELEMENT.,.INTERNAL.,$);
+#91=IFCRELAGGREGATES('0000000000000000000091',$,$,$,#20,(#90));
+#92=IFCQUANTITYAREA('NetFloorArea',$,$,24.0,$);
+#93=IFCELEMENTQUANTITY('0000000000000000000093',$,'Qto_SpaceBaseQuantities',$,$,(#92));
+#94=IFCRELDEFINESBYPROPERTIES('0000000000000000000094',$,$,$,(#90),#93);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+        let tmp = std::env::temp_dir().join("bimmux_arc149_ifc_space_geom.ifc");
+        fs::write(&tmp, ifc_step).unwrap();
+        let blobs = std::env::temp_dir().join("bimmux_arc149_blobs");
+        let mut stats = MeshStats::default();
+        let (els, _, ifc_stats) = parse_ifc(
+            &tmp,
+            &IfcImportOptions {
+                out_units: "mm",
+                offset: [0.0, 0.0, 0.0],
+                default_level: "Floor 1",
+                class_filter: None,
+                as_family: false,
+                include_levels: true,
+                psets_to_params: true,
+                blobs_dir: &blobs,
+                inline_face_limit: -1,
+                write_blobs: false,
+                prebuilt_meshes_only: false,
+            },
+            &mut stats,
+        )
+        .unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(ifc_stats.exported_spaces, 1);
+        let room = els.iter().find(|e| e["kind"] == "room").unwrap();
+        // Even with Qto_SpaceBaseQuantities present, boundary, location and height must be emitted
+        let bnd = room["boundary"].as_array().expect("boundary must be present on IfcSpace");
+        assert_eq!(bnd.len(), 4, "rectangle space should simplify to 4 line segments: {:?}", bnd);
+        assert!(bnd.iter().all(|s| s["type"] == "line"));
+        let loc = room["location"].as_array().expect("location centroid must be present");
+        assert!((loc[0].as_f64().unwrap() - 3000.0).abs() < 2.0, "loc={:?}", loc);
+        assert!((loc[1].as_f64().unwrap() - 2000.0).abs() < 2.0, "loc={:?}", loc);
+        assert!((room["height"].as_f64().unwrap() - 3200.0).abs() < 2.0);
+        assert!((room["area_m2"].as_f64().unwrap() - 24.0).abs() < 1e-3);
+
+        // Must compile to 3D prism geometry in bimmux-geom so Cockpit isolation highlights it
+        let ir = json!({ "schema_version": "0.3", "units": "mm", "elements": els });
+        let compiled = bimmux_geom::scene::ir_to_viewer_scene(
+            &ir,
+            None,
+            None,
+            &bimmux_geom::scene::SceneOptions::default(),
+        );
+        let space_mesh = compiled
+            .get("elements")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.iter().find(|e| e["kind"] == "room"));
+        assert!(space_mesh.is_some(), "IfcSpace must compile to 3D geometry in bimmux-geom");
+        let meshes = space_mesh.unwrap()["meshes"]
+            .as_array()
+            .expect("IfcSpace compiled scene element must have meshes");
+        assert!(
+            meshes.iter().any(|m| !m["indices"].as_array().map(|a| a.is_empty()).unwrap_or(true)),
+            "IfcSpace compiled prism must contain triangles: {:?}",
+            meshes
         );
     }
 }

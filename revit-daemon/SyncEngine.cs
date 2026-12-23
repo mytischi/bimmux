@@ -1830,8 +1830,15 @@ namespace Bimmux.RevitDaemon
                     };
                     if (r.Volume > 1e-6)
                         fields["volume_m3"] = Math.Round(UnitUtils.ConvertFromInternalUnits(r.Volume, UnitTypeId.CubicMeters), 3);
+                    if (r.UnboundedHeight > 1e-4)
+                        fields["height"] = ctx.FromFeet(r.UnboundedHeight);
                     if (r.Location is LocationPoint rlp)
                         fields["location"] = ctx.FromRevitXyz(XfPt(rlp.Point));
+                    ExtractSpatialBoundaries(r, ctx, linkXf, out var roomOuter, out var roomHoles);
+                    if (roomOuter != null && roomOuter.Count >= 3)
+                        fields["boundary"] = roomOuter;
+                    if (roomHoles != null && roomHoles.Count > 0)
+                        fields["openings"] = roomHoles;
                     outElements.Add(Wrap(r, "room", track, fields));
                 }
                 if (unenclosedRooms > 0 && outDiagnostics != null)
@@ -1869,6 +1876,11 @@ namespace Bimmux.RevitDaemon
                         fields["area_scheme"] = schemeName;
                     if (a.Location is LocationPoint alp)
                         fields["location"] = ctx.FromRevitXyz(XfPt(alp.Point));
+                    ExtractSpatialBoundaries(a, ctx, linkXf, out var areaOuter, out var areaHoles);
+                    if (areaOuter != null && areaOuter.Count >= 3)
+                        fields["boundary"] = areaOuter;
+                    if (areaHoles != null && areaHoles.Count > 0)
+                        fields["openings"] = areaHoles;
                     outElements.Add(Wrap(a, "area", track, fields));
                 }
             }
@@ -2462,6 +2474,60 @@ namespace Bimmux.RevitDaemon
                 }
             }
             return null;
+        }
+
+        private static void ExtractSpatialBoundaries(
+            SpatialElement se,
+            CoordContext ctx,
+            Transform linkXf,
+            out List<object> outerLoop,
+            out List<object> holeLoops)
+        {
+            outerLoop = null;
+            holeLoops = new List<object>();
+            if (se == null) return;
+
+            IList<IList<BoundarySegment>> loops;
+            try
+            {
+                loops = se.GetBoundarySegments(new SpatialElementBoundaryOptions());
+            }
+            catch
+            {
+                return;
+            }
+            if (loops == null || loops.Count == 0) return;
+
+            var scored = new List<(double area2, List<object> curves)>();
+            foreach (var segList in loops)
+            {
+                if (segList == null || segList.Count < 3) continue;
+                var irCurves = new List<object>(segList.Count);
+                var pts = new List<XYZ>(segList.Count);
+                foreach (var seg in segList)
+                {
+                    var c = seg?.GetCurve();
+                    if (c == null) continue;
+                    irCurves.Add(GeometryConverter.FromRevitCurve(c, ctx, linkXf));
+                    pts.Add(c.GetEndPoint(0));
+                }
+                if (irCurves.Count < 3) continue;
+
+                double a2 = 0.0;
+                for (int i = 0; i < pts.Count; i++)
+                {
+                    var p0 = pts[i];
+                    var p1 = pts[(i + 1) % pts.Count];
+                    a2 += p0.X * p1.Y - p1.X * p0.Y;
+                }
+                scored.Add((Math.Abs(a2), irCurves));
+            }
+
+            if (scored.Count == 0) return;
+            scored.Sort((x, y) => y.area2.CompareTo(x.area2));
+            outerLoop = scored[0].curves;
+            for (int i = 1; i < scored.Count; i++)
+                holeLoops.Add(scored[i].curves);
         }
 
         private static List<object> ExtractOpeningBoundary(Opening op, CoordContext ctx, Transform linkXf)

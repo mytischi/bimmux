@@ -556,7 +556,10 @@ fn compile_scene_element(
             }
         }
         "room" | "area" => {
-            let h_mm = if kind == "room" { 2800.0 } else { 150.0 };
+            let default_h_mm = if kind == "room" { 2800.0 } else { 150.0 };
+            let h_mm = positive_f64(el.get("height"))
+                .map(|h| (h * scale).clamp(50.0, 20000.0))
+                .unwrap_or(default_h_mm);
             let rgba = [
                 color_rgb[0] as f32 / 255.0,
                 color_rgb[1] as f32 / 255.0,
@@ -564,10 +567,25 @@ fn compile_scene_element(
                 opacity.min(0.24),
             ];
             if let Some(bnd) = el.get("boundary").and_then(Value::as_array) {
-                let (outer, _) = extract_curve_loop_xy(bnd, scale);
+                let (outer, bnd_z_mm) = extract_curve_loop_xy(bnd, scale);
+                let z0_mm = bnd_z_mm.unwrap_or(lvl_z_mm);
+                let mut holes: Vec<Vec<[f64; 2]>> = Vec::new();
+                if let Some(ops) = el.get("openings").and_then(Value::as_array) {
+                    for op in ops {
+                        let segs = op
+                            .as_array()
+                            .or_else(|| op.get("boundary").and_then(Value::as_array));
+                        if let Some(s) = segs {
+                            let (h, _) = extract_curve_loop_xy(s, scale);
+                            if h.len() >= 3 {
+                                holes.push(h);
+                            }
+                        }
+                    }
+                }
                 if outer.len() >= 3 {
                     if let Some(m) =
-                        extruded_polygon_prism_with_holes(&outer, &[], lvl_z_mm, lvl_z_mm + h_mm)
+                        extruded_polygon_prism_with_holes(&outer, &holes, z0_mm, z0_mm + h_mm)
                     {
                         parts.push((m, ROLE_SOLID, rgba));
                     }
