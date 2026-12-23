@@ -230,7 +230,9 @@ Custom architectural metrics (e.g., **СПП в ГНС**, **Общая площ�
    - **Grouping (`by`):** `storey | level | source | kind | class | category | type_name | layer | param:<Name>`.
    - **Reduction factor (`coeff_param`):** multiplies each element's numeric value by a numeric parameter (default `1.0`, e.g., `0.5` for loggias, `0.3` for balconies).
    - **Formulas (`formula`):** arithmetic over other metric IDs (`+ - * / ()`), e.g. `100 * glazing_area / facade_area`.
-   - **Thresholds:** optional `min`, `max`, `warn_below`, `warn_above`. (Note: external `run:` commands require CLI `--exec` and are intentionally disabled inside Cockpit.)
+   - **Thresholds & opt-in KPI gating:** optional `min`, `max`, `warn_below`, `warn_above` plus CLI `--prev prev.ir.json --fail-on fail` (works for areas, parking stall counts via `agg: count`, unit counts, WWR, etc.). **Strictly opt-in:** only enable target bounds or `--fail-on` when the user explicitly asks to monitor/enforce those KPIs during design. (External `run:` commands require CLI `--exec` and are intentionally disabled inside Cockpit.)
+   - **Spatial audit (`bimmux audit`):** automatically checks `ROOM_UNENCLOSED`, `ROOM_NO_FLOOR_BELOW`, and `AREA_SCHEME_OVERLAP` alongside clash/gap/BIM-ready rules.
+   - **Federated multi-building projects:** declare multiple `.bimc` / `.ifc` / `.ir.json` sources in `.bimmux/project.yaml` (`sources: [{id, path, base_offset?, watch: true}]`) to inspect combined or per-building metrics via `--source-scope` and Cockpit's Scope selector.
 3. **Verify live values immediately:** Cockpit watches both ancestor `.bimmux/dashboard.yaml` files and the local presets folder and hot-reloads metrics in-process within ~200 ms without touching 3D geometry; or run `bimmux cockpit --reload --json` (offline: `bimmux metrics model.ifc --json` or `bimmux metrics model.ir.json --preset user:<slug> --json`).
 
 ```yaml

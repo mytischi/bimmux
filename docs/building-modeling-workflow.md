@@ -128,6 +128,31 @@ Pass criterion used in practice: position within 1 mm, volume within 0.5 %.
 - If a view looks odd, check the camera and the crop before you blame the model.
 - **Derived area zones (`bimmux zones derive`):** after generating gross/net storey envelope zones (`IPMS 1` / `IPMS 2` or local area schemes), **always inspect the generated zone polygons visually** overlaid on walls, slabs, and shafts (via `bimmux render --plan-cut` or 3D highlight in Cockpit, opening every captured PNG) before applying to Revit or reporting area figures — verify no balconies/canopies were over-included, no shafts/voids were missed, and every boundary loop is closed.
 
+### Spatial audit & opt-in KPI gating
+
+- `bimmux audit` also flags spatial issues automatically:
+  - `ROOM_UNENCLOSED` — a room has neither a valid closed boundary nor a positive declared area (check `room_bounding: false` on storefronts/partitions or add a room separator).
+  - `ROOM_NO_FLOOR_BELOW` — a room placement point falls outside every floor slab on its level or inside a slab opening/shaft.
+  - `AREA_SCHEME_OVERLAP` — two `kind: "area"` zones in the same `(level, area_scheme)` overlap by more than `0.25 m²`, which would double-count floor area.
+- **Opt-in KPI / TEP gating (strictly on user request):** `bimmux metrics` supports thresholds (`min`, `max`, `warn_below`, `warn_above`), per-storey deltas (`--prev prev.ir.json`), and exit-code gating (`--fail-on fail`) for any metric — gross/net floor area, parking stall count (`agg: count`), unit count, or glazing ratio.
+  **Do not enforce target KPI limits by default.** Enable `--fail-on` or add `min`/`max` target bounds only when the user explicitly asks to track or guard specific project targets during design.
+- **Federated multi-building tracking (`.bimmux/project.yaml`):** for complexes with multiple authoring models (e.g. separate `.bimc` files and shared context `.ifc`), declare them in `.bimmux/project.yaml` so Cockpit aggregates metrics across all buildings and lets the user switch scope per source:
+
+```yaml
+schema: bimmux.project/1
+sources:
+  - id: building-a
+    path: ./building-a.bimc
+    watch: true
+  - id: building-b
+    path: ./building-b.bimc
+    base_offset: [32000, 0, 0]
+    watch: true
+  - id: parking-context
+    path: ./parking.ifc
+    role: reference
+```
+
 ### Definition of done for a floor
 
 - [ ] Every wall and column reaches the slab above.

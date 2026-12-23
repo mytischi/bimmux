@@ -771,6 +771,9 @@ fn default_hint(code: &str, loop_gap_mm: f64) -> String {
         "CLASH_3D" => "Trim wall top or bind top_level to the overhead slab so it does not protrude through the slab.".to_string(),
         "DUPLICATE_OVERLAP" => "Remove duplicate or overlapping element definitions sharing the same footprint.".to_string(),
         "WALL_CORNER_GAP" => "Extend or trim wall centerlines so endpoints meet cleanly axis-to-axis at corners and T-junctions.".to_string(),
+        "ROOM_UNENCLOSED" => "Verify surrounding walls/curtain walls form a closed loop with room_bounding enabled, or add room separator lines.".to_string(),
+        "AREA_SCHEME_OVERLAP" => "Trim or split overlapping area boundaries so zones in the same (level, area_scheme) do not double-count floor area.".to_string(),
+        "ROOM_NO_FLOOR_BELOW" => "Move the room placement point onto a floor slab on its level, or verify the floor boundary/openings on this level.".to_string(),
         _ => String::new(),
     }
 }
@@ -1065,6 +1068,17 @@ fn loop_to_polygon_2d(loop_val: &Value, scale: f64) -> (Option<Poly2D>, f64) {
     let Some(arr) = loop_val.as_array() else {
         return (None, 0.0);
     };
+    if arr.is_empty() {
+        return (None, 0.0);
+    }
+    if !arr[0].is_object() {
+        let pts_3d: Vec<[f64; 3]> = arr.iter().filter_map(|p| as_pt3_m(Some(p), scale)).collect();
+        if pts_3d.len() < 3 {
+            return (None, 0.0);
+        }
+        let pts_2d: Vec<[f64; 2]> = pts_3d.iter().map(|p| [p[0], p[1]]).collect();
+        return (Poly2D::from_pts(pts_2d), 0.0);
+    }
     let segs: Vec<Vec<[f64; 3]>> = arr
         .iter()
         .map(|s| curve_pts_m(s, scale))
@@ -1091,6 +1105,253 @@ fn loop_to_polygon_2d(loop_val: &Value, scale: f64) -> (Option<Poly2D>, f64) {
     (Poly2D::from_pts(pts), max_gap)
 }
 
+fn poly2d_bbox(poly: &Poly2D) -> ([f64; 2], [f64; 2]) {
+    let mut mn = [f64::INFINITY; 2];
+    let mut mx = [f64::NEG_INFINITY; 2];
+    for p in &poly.pts {
+        mn[0] = mn[0].min(p[0]);
+        mn[1] = mn[1].min(p[1]);
+        mx[0] = mx[0].max(p[0]);
+        mx[1] = mx[1].max(p[1]);
+    }
+    (mn, mx)
+}
+
+fn ring_x_intervals(pts: &[[f64; 2]], y: f64) -> Vec<(f64, f64)> {
+    let n = pts.len();
+    let mut xs = Vec::new();
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        if (a[1] > y) != (b[1] > y) {
+            let x = a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            xs.push(x);
+        }
+    }
+    xs.sort_by(|u, v| u.partial_cmp(v).unwrap_or(std::cmp::Ordering::Equal));
+    let mut out = Vec::with_capacity(xs.len() / 2);
+    for pair in xs.as_chunks::<2>().0 {
+        if pair[1] > pair[0] + 1e-12 {
+            out.push((pair[0], pair[1]));
+        }
+    }
+    out
+}
+
+fn subtract_intervals(base: Vec<(f64, f64)>, holes: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut cur = base;
+    for &(h0, h1) in holes {
+        let mut next = Vec::with_capacity(cur.len());
+        for (a0, a1) in cur {
+            if h1 <= a0 || h0 >= a1 {
+                next.push((a0, a1));
+            } else {
+                if h0 > a0 + 1e-12 {
+                    next.push((a0, h0));
+                }
+                if h1 < a1 - 1e-12 {
+                    next.push((h1, a1));
+                }
+            }
+        }
+        cur = next;
+    }
+    cur
+}
+
+fn scanline_x_intervals(outer: &Poly2D, holes: &[Poly2D], y: f64) -> Vec<(f64, f64)> {
+    let mut iv = ring_x_intervals(&outer.pts, y);
+    for h in holes {
+        let hiv = ring_x_intervals(&h.pts, y);
+        if !hiv.is_empty() {
+            iv = subtract_intervals(iv, &hiv);
+        }
+    }
+    iv
+}
+
+fn intersect_intervals_len(a: &[(f64, f64)], b: &[(f64, f64)]) -> f64 {
+    let mut total = 0.0;
+    let mut i = 0;
+    let mut j = 0;
+    while i < a.len() && j < b.len() {
+        let lo = a[i].0.max(b[j].0);
+        let hi = a[i].1.min(b[j].1);
+        if hi > lo {
+            total += hi - lo;
+        }
+        if a[i].1 < b[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    total
+}
+
+fn segment_intersection_y(a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f64; 2]) -> Option<f64> {
+    let dax = a1[0] - a0[0];
+    let day = a1[1] - a0[1];
+    let dbx = b1[0] - b0[0];
+    let dby = b1[1] - b0[1];
+    let denom = dax * dby - day * dbx;
+    if denom.abs() <= 1e-12 {
+        return None;
+    }
+    let rx = b0[0] - a0[0];
+    let ry = b0[1] - a0[1];
+    let t = (rx * dby - ry * dbx) / denom;
+    let u = (rx * day - ry * dax) / denom;
+    if (-1e-9..=1.0 + 1e-9).contains(&t) && (-1e-9..=1.0 + 1e-9).contains(&u) {
+        Some(a0[1] + t * day)
+    } else {
+        None
+    }
+}
+
+/// Exact 2D overlap area (in m^2) between two simple polygons with optional openings (holes).
+fn polygons_overlap_area_m2(
+    a_outer: &Poly2D,
+    a_holes: &[Poly2D],
+    b_outer: &Poly2D,
+    b_holes: &[Poly2D],
+) -> f64 {
+    let (a_mn, a_mx) = poly2d_bbox(a_outer);
+    let (b_mn, b_mx) = poly2d_bbox(b_outer);
+    let y_lo = a_mn[1].max(b_mn[1]);
+    let y_hi = a_mx[1].min(b_mx[1]);
+    let x_lo = a_mn[0].max(b_mn[0]);
+    let x_hi = a_mx[0].min(b_mx[0]);
+    if x_hi <= x_lo + 1e-6 || y_hi <= y_lo + 1e-6 {
+        return 0.0;
+    }
+
+    let mut segs_a: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    let mut segs_b: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    let mut ys: Vec<f64> = vec![y_lo, y_hi];
+
+    for ring in std::iter::once(a_outer).chain(a_holes.iter()) {
+        let n = ring.pts.len();
+        for i in 0..n {
+            let p0 = ring.pts[i];
+            let p1 = ring.pts[(i + 1) % n];
+            segs_a.push((p0, p1));
+            if p0[1] > y_lo && p0[1] < y_hi {
+                ys.push(p0[1]);
+            }
+        }
+    }
+    for ring in std::iter::once(b_outer).chain(b_holes.iter()) {
+        let n = ring.pts.len();
+        for i in 0..n {
+            let p0 = ring.pts[i];
+            let p1 = ring.pts[(i + 1) % n];
+            segs_b.push((p0, p1));
+            if p0[1] > y_lo && p0[1] < y_hi {
+                ys.push(p0[1]);
+            }
+        }
+    }
+    for &(a0, a1) in &segs_a {
+        for &(b0, b1) in &segs_b {
+            if let Some(yi) = segment_intersection_y(a0, a1, b0, b1) {
+                if yi > y_lo && yi < y_hi {
+                    ys.push(yi);
+                }
+            }
+        }
+    }
+
+    ys.sort_by(|u, v| u.partial_cmp(v).unwrap_or(std::cmp::Ordering::Equal));
+    let mut unique_ys: Vec<f64> = Vec::with_capacity(ys.len());
+    for y in ys {
+        if unique_ys.last().is_none_or(|&prev| (y - prev).abs() > 1e-9) {
+            unique_ys.push(y);
+        }
+    }
+
+    let mut total = 0.0;
+    for w in unique_ys.windows(2) {
+        let dy = w[1] - w[0];
+        if dy <= 1e-9 {
+            continue;
+        }
+        let y_mid = 0.5 * (w[0] + w[1]);
+        let ia = scanline_x_intervals(a_outer, a_holes, y_mid);
+        if ia.is_empty() {
+            continue;
+        }
+        let ib = scanline_x_intervals(b_outer, b_holes, y_mid);
+        if ib.is_empty() {
+            continue;
+        }
+        total += intersect_intervals_len(&ia, &ib) * dy;
+    }
+    total
+}
+
+fn declared_area_m2(el: &Value) -> Option<f64> {
+    let parse_f64 = |v: &Value| -> Option<f64> {
+        if let Some(n) = v.as_f64() {
+            return n.is_finite().then_some(n);
+        }
+        if let Some(s) = v.as_str() {
+            return s.trim().replace(',', ".").parse::<f64>().ok().filter(|n| n.is_finite());
+        }
+        None
+    };
+    for key in ["area_m2", "area"] {
+        if let Some(v) = el.get(key).and_then(parse_f64) {
+            if v > 0.0 {
+                return Some(v);
+            }
+        }
+    }
+    for container in ["quantities", "parameters", "params"] {
+        if let Some(obj) = el.get(container).and_then(Value::as_object) {
+            for key in [
+                "Area",
+                "area",
+                "area_m2",
+                "RUS_Area",
+                "GrossFloorArea",
+                "NetFloorArea",
+                "Qto_SpaceBaseQuantities.GrossFloorArea",
+                "Qto_SpaceBaseQuantities.NetFloorArea",
+            ] {
+                if let Some(v) = obj.get(key).and_then(parse_f64) {
+                    if v > 0.0 {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn area_scheme_str(el: &Value) -> String {
+    if let Some(s) = el.get("area_scheme").and_then(Value::as_str) {
+        let t = s.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    for container in ["parameters", "params"] {
+        if let Some(obj) = el.get(container).and_then(Value::as_object) {
+            for key in ["AreaScheme", "area_scheme", "Area Scheme"] {
+                if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        return t.to_string();
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
 struct WallRec {
     idx: usize,
     sync_key: String,
@@ -1104,10 +1365,33 @@ struct WallRec {
 struct SlabRec {
     sync_key: String,
     kind: String,
+    level_lower: String,
     poly: Poly2D,
     openings: Vec<Poly2D>,
     bottom_z: f64,
     top_z: f64,
+}
+
+struct RoomRec {
+    idx: usize,
+    sync_key: String,
+    name: String,
+    level_raw: String,
+    level_lower: String,
+    loc_m: Option<[f64; 3]>,
+    poly: Option<Poly2D>,
+}
+
+struct AreaRec {
+    idx: usize,
+    sync_key: String,
+    level_raw: String,
+    level_lower: String,
+    scheme_raw: String,
+    scheme_lower: String,
+    poly: Poly2D,
+    openings: Vec<Poly2D>,
+    z_m: f64,
 }
 
 fn slab_covers_wall_xy(s: &SlabRec, mid_xy: [f64; 2], wall_half_thick_m: f64) -> bool {
@@ -1297,6 +1581,8 @@ pub fn audit_scene(
     let mut slabs: Vec<SlabRec> = Vec::new();
     let mut columns: Vec<ColRec> = Vec::new();
     let mut beams: Vec<BeamRec> = Vec::new();
+    let mut rooms: Vec<RoomRec> = Vec::new();
+    let mut areas: Vec<AreaRec> = Vec::new();
     let mut total_wall_len_m = 0.0f64;
     let mut total_floor_area_m2 = 0.0f64;
 
@@ -1512,6 +1798,7 @@ pub fn audit_scene(
                         slabs.push(SlabRec {
                             sync_key: sk,
                             kind,
+                            level_lower: lvl_str.trim().to_lowercase(),
                             poly,
                             openings: valid_openings,
                             bottom_z,
@@ -1590,6 +1877,102 @@ pub fn audit_scene(
                         p0: cpts[0],
                         p1: *cpts.last().unwrap(),
                     });
+                }
+            }
+            "room" => {
+                let lvl_str = el.get("level").and_then(Value::as_str).unwrap_or("").trim();
+                let lvl_low = lvl_str.to_lowercase();
+                let name = el
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let loc_m = as_pt3_m(el.get("location").or_else(|| el.get("point")), scale);
+                let has_boundary = el
+                    .get("boundary")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                let (poly_opt, gap) = el
+                    .get("boundary")
+                    .map(|b| loop_to_polygon_2d(b, scale))
+                    .unwrap_or((None, 0.0));
+                let has_valid_boundary = poly_opt
+                    .as_ref()
+                    .is_some_and(|p| p.valid && p.area > 1e-4)
+                    && gap <= loop_gap_m + FLOAT_EPS_M;
+                let decl_area = declared_area_m2(el);
+                if !has_valid_boundary && decl_area.is_none() {
+                    let z_lvl = levels_z.get(&lvl_low).copied().unwrap_or(0.0);
+                    let pt = loc_m.or_else(|| {
+                        poly_opt
+                            .as_ref()
+                            .map(|p| [p.centroid[0], p.centroid[1], z_lvl])
+                    });
+                    record(
+                        idx,
+                        "ROOM_UNENCLOSED",
+                        "warn",
+                        pt,
+                        format!(
+                            "Room '{}' ({}) has no closed boundary and zero/missing area.",
+                            if name.is_empty() { &sk } else { &name },
+                            sk
+                        ),
+                        json!({
+                            "level": lvl_str,
+                            "has_boundary": has_boundary,
+                            "boundary_gap_mm": round_n(gap * 1000.0, 1),
+                        }),
+                        None,
+                        None,
+                    );
+                }
+                rooms.push(RoomRec {
+                    idx,
+                    sync_key: sk,
+                    name,
+                    level_raw: lvl_str.to_string(),
+                    level_lower: lvl_low,
+                    loc_m,
+                    poly: poly_opt.filter(|p| p.valid && p.area > 1e-4),
+                });
+            }
+            "area" => {
+                let lvl_str = el.get("level").and_then(Value::as_str).unwrap_or("").trim();
+                let lvl_low = lvl_str.to_lowercase();
+                let scheme_raw = area_scheme_str(el);
+                let scheme_lower = scheme_raw.to_lowercase();
+                let (poly_opt, gap) = el
+                    .get("boundary")
+                    .map(|b| loop_to_polygon_2d(b, scale))
+                    .unwrap_or((None, 0.0));
+                if let Some(poly) = poly_opt.filter(|p| p.valid && p.area > 1e-4) {
+                    if gap <= loop_gap_m + FLOAT_EPS_M {
+                        let mut valid_openings = Vec::new();
+                        if let Some(openings) = el.get("openings").and_then(Value::as_array) {
+                            for op in openings {
+                                let (op_poly_opt, op_gap) = loop_to_polygon_2d(op, scale);
+                                if let Some(op_poly) = op_poly_opt.filter(|p| p.valid && p.area > 1e-4) {
+                                    if op_gap <= loop_gap_m + FLOAT_EPS_M {
+                                        valid_openings.push(op_poly);
+                                    }
+                                }
+                            }
+                        }
+                        let z_m = levels_z.get(&lvl_low).copied().unwrap_or(0.0);
+                        areas.push(AreaRec {
+                            idx,
+                            sync_key: sk,
+                            level_raw: lvl_str.to_string(),
+                            level_lower: lvl_low,
+                            scheme_raw,
+                            scheme_lower,
+                            poly,
+                            openings: valid_openings,
+                            z_m,
+                        });
+                    }
                 }
             }
             _ => {}
@@ -1850,6 +2233,118 @@ pub fn audit_scene(
                     json!({
                         "other_sync_key": columns[i].sync_key,
                         "distance_mm": round_n(d * 1000.0, 1),
+                    }),
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+
+    // 4b. Check room floor support (ROOM_NO_FLOOR_BELOW) when floor slabs exist on the room's level
+    let floor_slabs: Vec<&SlabRec> = slabs.iter().filter(|s| s.kind == "floor").collect();
+    if !floor_slabs.is_empty() {
+        for r in &rooms {
+            let ref_xy = if let Some(pt) = r.loc_m {
+                [pt[0], pt[1]]
+            } else if let Some(ref poly) = r.poly {
+                poly.centroid
+            } else {
+                continue;
+            };
+            let mut candidates: Vec<&SlabRec> = if !r.level_lower.is_empty() {
+                floor_slabs
+                    .iter()
+                    .copied()
+                    .filter(|s| s.level_lower == r.level_lower)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if candidates.is_empty() {
+                let r_z = levels_z
+                    .get(&r.level_lower)
+                    .copied()
+                    .or_else(|| r.loc_m.map(|p| p[2]));
+                if let Some(rz) = r_z {
+                    candidates = floor_slabs
+                        .iter()
+                        .copied()
+                        .filter(|s| (s.top_z - rz).abs() <= 0.50)
+                        .collect();
+                }
+            }
+            if candidates.is_empty() {
+                continue;
+            }
+            let supported = candidates.iter().any(|s| {
+                s.poly.contains_point_buffered(ref_xy, 0.15)
+                    && !s
+                        .openings
+                        .iter()
+                        .any(|op| op.contains_point(ref_xy) && op.dist_to_boundary(ref_xy) > 0.05)
+            });
+            if !supported {
+                let z = r
+                    .loc_m
+                    .map(|p| p[2])
+                    .or_else(|| levels_z.get(&r.level_lower).copied())
+                    .unwrap_or(0.0);
+                record(
+                    r.idx,
+                    "ROOM_NO_FLOOR_BELOW",
+                    "warn",
+                    Some([ref_xy[0], ref_xy[1], z]),
+                    format!(
+                        "Room '{}' ({}) on level '{}' lies outside all floor slabs (or inside a slab opening) on that level.",
+                        if r.name.is_empty() { &r.sync_key } else { &r.name },
+                        r.sync_key,
+                        r.level_raw
+                    ),
+                    json!({
+                        "level": r.level_raw,
+                        "floor_slabs_on_level": candidates.len(),
+                    }),
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+
+    // 4c. Check overlapping area zones within the same (level, area_scheme)
+    for i in 0..areas.len() {
+        for j in (i + 1)..areas.len() {
+            let a = &areas[i];
+            let b = &areas[j];
+            if a.level_lower != b.level_lower || a.scheme_lower != b.scheme_lower {
+                continue;
+            }
+            let overlap_m2 = polygons_overlap_area_m2(&a.poly, &a.openings, &b.poly, &b.openings);
+            if overlap_m2 > 0.25 {
+                let mid = [
+                    0.5 * (a.poly.centroid[0] + b.poly.centroid[0]),
+                    0.5 * (a.poly.centroid[1] + b.poly.centroid[1]),
+                    b.z_m,
+                ];
+                record(
+                    b.idx,
+                    "AREA_SCHEME_OVERLAP",
+                    "warn",
+                    Some(mid),
+                    format!(
+                        "Area '{}' overlaps '{}' in scheme '{}' on level '{}' by {:.2} m2.",
+                        b.sync_key,
+                        a.sync_key,
+                        if b.scheme_raw.is_empty() { "default" } else { &b.scheme_raw },
+                        b.level_raw,
+                        overlap_m2
+                    ),
+                    json!({
+                        "other_sync_key": a.sync_key,
+                        "area_scheme": b.scheme_raw,
+                        "level": b.level_raw,
+                        "overlap_area_m2": round_n(overlap_m2, 2),
                     }),
                     None,
                     None,
@@ -3159,5 +3654,133 @@ mod tests {
             "two 20mm system_types walls spaced 25mm apart must not overlap in audit: {:?}",
             dup_defects
         );
+    }
+
+    #[test]
+    fn arc157_spatial_audit_detects_unenclosed_room_area_overlap_and_floating_room() {
+        let rect_loop = |x0: f64, y0: f64, x1: f64, y1: f64, z: f64| -> Value {
+            json!([
+                { "type": "line", "start": [x0, y0, z], "end": [x1, y0, z] },
+                { "type": "line", "start": [x1, y0, z], "end": [x1, y1, z] },
+                { "type": "line", "start": [x1, y1, z], "end": [x0, y1, z] },
+                { "type": "line", "start": [x0, y1, z], "end": [x0, y0, z] }
+            ])
+        };
+        let mut doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                {
+                    "sync_key": "floor/l1",
+                    "kind": "floor",
+                    "level": "L1",
+                    "thickness_mm": 200.0,
+                    "boundary": rect_loop(0.0, 0.0, 10000.0, 10000.0, 0.0),
+                    "openings": [rect_loop(4000.0, 4000.0, 6000.0, 6000.0, 0.0)]
+                },
+                // Valid enclosed room on the floor
+                {
+                    "sync_key": "room/ok",
+                    "kind": "room",
+                    "name": "Office",
+                    "level": "L1",
+                    "location": [2000.0, 2000.0, 0.0],
+                    "boundary": rect_loop(0.0, 0.0, 4000.0, 4000.0, 0.0)
+                },
+                // Unenclosed room (no boundary, zero area) -> ROOM_UNENCLOSED
+                {
+                    "sync_key": "room/open",
+                    "kind": "room",
+                    "name": "Lobby",
+                    "level": "L1",
+                    "location": [2000.0, 8000.0, 0.0],
+                    "area_m2": 0.0
+                },
+                // Room placed inside floor shaft opening -> ROOM_NO_FLOOR_BELOW
+                {
+                    "sync_key": "room/in_shaft",
+                    "kind": "room",
+                    "name": "Shaft Room",
+                    "level": "L1",
+                    "location": [5000.0, 5000.0, 0.0],
+                    "area_m2": 4.0
+                },
+                // Two overlapping areas in same scheme "Gross" -> AREA_SCHEME_OVERLAP (2m x 4m = 8 m2)
+                {
+                    "sync_key": "area/gross_a",
+                    "kind": "area",
+                    "level": "L1",
+                    "area_scheme": "Gross",
+                    "boundary": rect_loop(0.0, 0.0, 6000.0, 4000.0, 0.0)
+                },
+                {
+                    "sync_key": "area/gross_b",
+                    "kind": "area",
+                    "level": "L1",
+                    "area_scheme": "Gross",
+                    "boundary": rect_loop(4000.0, 0.0, 10000.0, 4000.0, 0.0)
+                },
+                // Adjacent non-overlapping area touching gross_b along Y=4000 -> must NOT warn
+                {
+                    "sync_key": "area/gross_adj",
+                    "kind": "area",
+                    "level": "L1",
+                    "area_scheme": "Gross",
+                    "boundary": rect_loop(4000.0, 4000.0, 10000.0, 10000.0, 0.0)
+                },
+                // Same footprint in a DIFFERENT scheme "Net" -> must NOT warn
+                {
+                    "sync_key": "area/net_a",
+                    "kind": "area",
+                    "level": "L1",
+                    "area_scheme": "Net",
+                    "boundary": rect_loop(0.0, 0.0, 6000.0, 4000.0, 0.0)
+                },
+                // Zone with courtyard opening + inner zone strictly inside that opening -> must NOT warn
+                {
+                    "sync_key": "area/ring_outer",
+                    "kind": "area",
+                    "level": "L1",
+                    "area_scheme": "Courtyard",
+                    "boundary": rect_loop(0.0, 0.0, 10000.0, 10000.0, 0.0),
+                    "openings": [rect_loop(3000.0, 3000.0, 7000.0, 7000.0, 0.0)]
+                },
+                {
+                    "sync_key": "area/ring_inner",
+                    "kind": "area",
+                    "level": "L1",
+                    "area_scheme": "Courtyard",
+                    "boundary": rect_loop(3000.0, 3000.0, 7000.0, 7000.0, 0.0)
+                }
+            ]
+        });
+
+        let rep = audit_scene(&mut doc, None, "standard").unwrap();
+        let defs = rep["defects"].as_array().unwrap();
+
+        let unenclosed: Vec<&Value> = defs
+            .iter()
+            .filter(|d| d["code"] == "ROOM_UNENCLOSED")
+            .collect();
+        assert_eq!(unenclosed.len(), 1, "expected 1 ROOM_UNENCLOSED: {:?}", defs);
+        assert_eq!(unenclosed[0]["sync_key"], "room/open");
+
+        let no_floor: Vec<&Value> = defs
+            .iter()
+            .filter(|d| d["code"] == "ROOM_NO_FLOOR_BELOW")
+            .collect();
+        assert_eq!(no_floor.len(), 1, "expected 1 ROOM_NO_FLOOR_BELOW: {:?}", defs);
+        assert_eq!(no_floor[0]["sync_key"], "room/in_shaft");
+
+        let overlaps: Vec<&Value> = defs
+            .iter()
+            .filter(|d| d["code"] == "AREA_SCHEME_OVERLAP")
+            .collect();
+        assert_eq!(overlaps.len(), 1, "expected 1 AREA_SCHEME_OVERLAP: {:?}", defs);
+        assert_eq!(overlaps[0]["sync_key"], "area/gross_b");
+        assert_eq!(overlaps[0]["metrics"]["other_sync_key"], "area/gross_a");
+        let ov_m2 = overlaps[0]["metrics"]["overlap_area_m2"].as_f64().unwrap();
+        assert!((ov_m2 - 8.0).abs() < 0.05, "expected 8.0 m2 overlap, got {}", ov_m2);
     }
 }
