@@ -6,6 +6,7 @@ pub mod config;
 pub mod family_map;
 pub mod issues;
 pub mod metrics;
+pub mod zones;
 
 pub use bcf::{
     export_issues_bcf21_zip, write_bcf21_zip_to_file, write_bcf21_zip_to_vec, BcfCamera,
@@ -21,4 +22,7 @@ pub use issues::{
     add_comment, create_issue, issues_file_path, load_issues, load_issues_json, save_issues,
     update_issue, AddCommentReq, CreateIssueReq, IssueComment, IssueTicket, IssuesStore,
     UpdateIssueReq,
+};
+pub use zones::{
+    derive_storey_envelopes, envelopes_to_ir_area_elements, DeriveZonesOptions, StoreyEnvelope,
 };

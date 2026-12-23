@@ -273,6 +273,9 @@ pub enum Commands {
     /// Deterministic 3D spatial & topology audit filter (standard & bim-ready profiles)
     Audit(AuditArgs),
 
+    /// Derive IPMS 1/2 storey envelope area zones (gross exterior & net interior) from walls, slabs, and shafts
+    Zones(ZonesArgs),
+
     /// Git-style external plugin dispatch (`bimmux <tool> ...` -> `bimmux-<tool> ...`)
     #[command(external_subcommand)]
     External(Vec<String>),
@@ -1045,6 +1048,60 @@ pub struct AuditArgs {
     pub fail_on: String,
 }
 
+#[derive(Args)]
+pub struct ZonesArgs {
+    #[command(subcommand)]
+    pub action: ZonesAction,
+}
+
+#[derive(Subcommand)]
+pub enum ZonesAction {
+    /// Derive IPMS 1 (gross exterior) and IPMS 2 (net interior) kind='area' zones from model walls, slabs, and shafts
+    Derive(ZonesDeriveArgs),
+}
+
+#[derive(Args)]
+pub struct ZonesDeriveArgs {
+    /// Input model file (.ir.json, .bimc, .ifc) or '-' for stdin IR
+    pub input: Option<PathBuf>,
+
+    /// Output Scene/BIM IR JSON file path (defaults to stdout)
+    #[arg(short, long)]
+    pub out: Option<PathBuf>,
+
+    /// Unix filter mode: append derived area zones onto the input IR (instead of emitting zones + levels only)
+    #[arg(long)]
+    pub filter: bool,
+
+    /// AreaScheme name for gross exterior (IPMS 1) zones
+    #[arg(long, default_value = "IPMS 1 Gross")]
+    pub gross_scheme: String,
+
+    /// AreaScheme name for net interior (IPMS 2) zones
+    #[arg(long, default_value = "IPMS 2 Net")]
+    pub net_scheme: String,
+
+    /// Emit only gross exterior (IPMS 1) zones
+    #[arg(long, conflicts_with = "only_net")]
+    pub only_gross: bool,
+
+    /// Emit only net interior (IPMS 2) zones
+    #[arg(long, conflicts_with = "only_gross")]
+    pub only_net: bool,
+
+    /// Emit zones only for above-grade storeys
+    #[arg(long)]
+    pub above_grade_only: bool,
+
+    /// Default storey height (mm) when levels do not provide inter-storey height
+    #[arg(long)]
+    pub story_height_mm: Option<f64>,
+
+    /// Optional source ID scope filter for federated IR
+    #[arg(long)]
+    pub source_scope: Option<String>,
+}
+
 pub fn command_name(cmd: &Commands) -> &'static str {
     match cmd {
         Commands::Targets => "targets",
@@ -1084,6 +1141,7 @@ pub fn command_name(cmd: &Commands) -> &'static str {
         Commands::Render(_) => "render",
         Commands::Cockpit(_) => "cockpit",
         Commands::Audit(_) => "audit",
+        Commands::Zones(_) => "zones",
         Commands::External(_) => "plugin",
     }
 }

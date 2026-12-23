@@ -214,6 +214,7 @@ struct ShaftCutout {
 #[derive(Debug, Clone)]
 pub struct SourceFacts {
     rows: Vec<FactRow>,
+    storey_envelopes: Vec<crate::zones::StoreyEnvelope>,
     pub elements_count: usize,
     pub has_semantic_gfa: bool,
     pub schema_version: String,
@@ -870,15 +871,18 @@ pub fn compute_metrics_report_resolved(
 
     let total_rows: usize = sources.iter().map(|s| s.rows.len()).sum();
     let mut combined_rows: Vec<FactRow> = Vec::with_capacity(total_rows);
+    let mut combined_envelopes: Vec<crate::zones::StoreyEnvelope> = Vec::new();
     let mut has_semantic_gfa = false;
     let mut total_els: usize = 0;
     for s in sources {
         combined_rows.extend(s.rows.iter().cloned());
+        combined_envelopes.extend(s.storey_envelopes.iter().cloned());
         has_semantic_gfa |= s.has_semantic_gfa;
         total_els += s.elements_count;
     }
     let fact_ctx = FactContext {
         rows: combined_rows,
+        storey_envelopes: combined_envelopes,
         has_semantic_gfa,
         story_height_m: (story_height_mm * 0.001).max(1.5),
     };
@@ -1340,6 +1344,7 @@ fn preset_metric_specs(preset: &str) -> BTreeMap<String, MetricSpec> {
 
 struct FactContext {
     rows: Vec<FactRow>,
+    storey_envelopes: Vec<crate::zones::StoreyEnvelope>,
     has_semantic_gfa: bool,
     story_height_m: f64,
 }
@@ -1411,8 +1416,17 @@ pub fn build_source_facts_with_prebuilt(
         .and_then(Value::as_array)
         .map(|a| a.len())
         .unwrap_or(0);
+    let storey_envelopes = crate::zones::derive_storey_envelopes(
+        ir_doc,
+        classify_rules,
+        story_height_mm,
+        source_scope,
+        source_id_override,
+        key_prefix,
+    );
     SourceFacts {
         rows: ctx.rows,
+        storey_envelopes,
         elements_count: els_count,
         has_semantic_gfa: ctx.has_semantic_gfa,
         schema_version: schema_ver,
@@ -2434,6 +2448,7 @@ fn build_fact_table_inner(
 
     FactContext {
         rows,
+        storey_envelopes: Vec::new(),
         has_semantic_gfa,
         story_height_m,
     }
@@ -2476,6 +2491,11 @@ fn eval_declarative_metric(
         .unit
         .clone()
         .unwrap_or_else(|| default_unit_for_field(field, &agg).to_string());
+
+    // Direct IPMS 1 / IPMS 2 storey envelope query (`of: storey_envelope_gross` / `storey_envelope_net`)
+    if matches!(field, "storey_envelope_gross" | "storey_envelope_net") {
+        return eval_storey_envelope_metric(id, &label, &agg, field, &unit, spec, ctx, cli_command);
+    }
 
     let eligible: Vec<&FactRow> = ctx
         .rows
@@ -2682,6 +2702,19 @@ fn eval_declarative_metric(
 
     let measured_count = dedup_keys(keys.clone()).len();
     if values.is_empty() {
+        // Fallback chain support: if `of: [param:..., area_plan, storey_envelope_gross|net]`
+        // matched no explicit zone/room values, fall back to derived IPMS 1/2 storey envelopes
+        // while still honoring spatial filters (`above_grade`, `storey`, `level`, `source`).
+        if let Some(&env_field) = fields
+            .iter()
+            .find(|&&f| matches!(f, "storey_envelope_gross" | "storey_envelope_net"))
+        {
+            let env_res =
+                eval_storey_envelope_metric(id, &label, &agg, env_field, &unit, spec, ctx, cli_command);
+            if env_res.value.is_some() {
+                return env_res;
+            }
+        }
         let reason = if eligible_count == 0 {
             format!("No matching elements for '{}' (returning unavailable instead of 0).", id)
         } else {
@@ -2768,6 +2801,172 @@ fn eval_declarative_metric(
         reason_code: None,
         resolved_of,
         source_label,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_storey_envelope_metric(
+    id: &str,
+    label: &str,
+    agg: &str,
+    env_field: &str,
+    unit: &str,
+    spec: &MetricSpec,
+    ctx: &FactContext,
+    cli_command: &str,
+) -> MetricResult {
+    let is_gross = env_field == "storey_envelope_gross";
+    let matched: Vec<&crate::zones::StoreyEnvelope> = ctx
+        .storey_envelopes
+        .iter()
+        .filter(|e| {
+            let area = if is_gross {
+                e.gross_area_m2
+            } else {
+                e.net_area_m2
+            };
+            if area <= 1e-4 {
+                return false;
+            }
+            if let Some(ref f) = spec.filter {
+                if let Some(want_ag) = f.above_grade {
+                    if e.above_grade != want_ag {
+                        return false;
+                    }
+                }
+                if let Some(ref want_src) = f.source {
+                    if !matches_any_glob(&e.source, &want_src.as_slice()) {
+                        return false;
+                    }
+                }
+                if let Some(ref want_st) = f.storey {
+                    if !matches_any_glob(&e.storey, &want_st.as_slice()) {
+                        return false;
+                    }
+                }
+                if let Some(ref want_lvl) = f.level {
+                    if !matches_any_glob(&e.level, &want_lvl.as_slice()) {
+                        return false;
+                    }
+                }
+                // Also respect explicit basement boolean param filters (e.g. RUS_BasementFloor: "true"/"false")
+                for (pk, pv) in &f.params {
+                    let tail = pk.rsplit('.').next().unwrap_or(pk).trim().to_lowercase();
+                    if matches!(
+                        tail.as_str(),
+                        "rus_basementfloor" | "isbasement" | "is_basement" | "basement" | "below_grade"
+                    ) {
+                        let wants_basement = pv
+                            .as_slice()
+                            .iter()
+                            .any(|v| matches!(v.trim().to_lowercase().as_str(), "true" | "1" | "yes" | "да"));
+                        let wants_above = pv
+                            .as_slice()
+                            .iter()
+                            .any(|v| matches!(v.trim().to_lowercase().as_str(), "false" | "0" | "no" | "нет"));
+                        if wants_basement && !wants_above && e.above_grade {
+                            return false;
+                        }
+                        if wants_above && !wants_basement && !e.above_grade {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        })
+        .collect();
+
+    if matched.is_empty() {
+        return MetricResult {
+            id: id.to_string(),
+            label: label.to_string(),
+            value: None,
+            unit: unit.to_string(),
+            status: "unavailable".to_string(),
+            tier: "B".to_string(),
+            basis: "derived".to_string(),
+            coverage: MetricCoverage {
+                measured: 0,
+                eligible: 0,
+            },
+            delta: None,
+            breakdown: Vec::new(),
+            element_keys: Vec::new(),
+            formula_note: spec.note.clone().unwrap_or_default(),
+            cli_command: cli_command.to_string(),
+            messages: vec![format!(
+                "No derived storey envelopes matching '{}' (returning unavailable instead of 0).",
+                id
+            )],
+            origin: None,
+            reason_code: Some("no_match".to_string()),
+            resolved_of: None,
+            source_label: None,
+        };
+    }
+
+    let mut values: Vec<f64> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    let mut buckets: BTreeMap<String, (Vec<f64>, Vec<String>)> = BTreeMap::new();
+    for e in &matched {
+        let a = if is_gross {
+            e.gross_area_m2
+        } else {
+            e.net_area_m2
+        };
+        values.push(a);
+        keys.extend(e.element_keys.iter().cloned());
+        if let Some(ref by_dim) = spec.by {
+            let bk = match by_dim.trim().to_lowercase().as_str() {
+                "source" => e.source.clone(),
+                "level" => e.level.clone(),
+                _ => e.storey.clone(),
+            };
+            let entry = buckets.entry(bk).or_default();
+            entry.0.push(a);
+            entry.1.extend(e.element_keys.iter().cloned());
+        }
+    }
+
+    let agg_val = aggregate_slice(&values, agg);
+    let breakdown: Vec<BreakdownBucket> = buckets
+        .into_iter()
+        .map(|(k, (vs, bkeys))| BreakdownBucket {
+            key: k,
+            value: round2(aggregate_slice(&vs, agg)),
+            element_keys: dedup_keys(bkeys),
+        })
+        .collect();
+
+    MetricResult {
+        id: id.to_string(),
+        label: label.to_string(),
+        value: Some(round2(agg_val)),
+        unit: unit.to_string(),
+        status: "ok".to_string(),
+        tier: "B".to_string(),
+        basis: "derived".to_string(),
+        coverage: MetricCoverage {
+            measured: matched.len(),
+            eligible: matched.len(),
+        },
+        delta: None,
+        breakdown,
+        element_keys: dedup_keys(keys),
+        formula_note: spec.note.clone().unwrap_or_else(|| {
+            if is_gross {
+                "IPMS 1 gross exterior storey contour derived from exterior walls & slabs.".to_string()
+            } else {
+                "IPMS 2 net interior storey contour derived inside exterior walls minus shafts.".to_string()
+            }
+        }),
+        cli_command: cli_command.to_string(),
+        messages: Vec::new(),
+        origin: None,
+        reason_code: None,
+        resolved_of: Some(env_field.to_string()),
+        source_label: Some(env_field.to_string()),
     }
 }
 
@@ -5139,5 +5338,85 @@ metrics:
         assert_eq!(above2.resolved_of.as_deref(), Some("area_plan"));
         assert_eq!(above2.source_label.as_deref(), Some("geometry"));
         assert!((below2.value.unwrap() - 200.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn arc155_metrics_storey_envelope_direct_and_fallback_chain() {
+        let yaml = r#"
+schema: bimmux.dashboard/1
+preset: none
+metrics:
+  gross_zone:
+    label: Gross Envelope
+    agg: sum
+    of: [param:DeclaredArea, area_plan, storey_envelope_gross]
+    by: storey
+    unit: m2
+    where:
+      kind: [room, area]
+      name: "*GrossZone*"
+      above_grade: true
+  net_zone:
+    label: Net Envelope
+    agg: sum
+    of: [param:DeclaredArea, area_plan, storey_envelope_net]
+    by: storey
+    unit: m2
+    where:
+      kind: [room, area]
+      name: "*NetZone*"
+      above_grade: true
+"#;
+        let dash: DashboardConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let resolved = resolve_dashboard_layers(None, &dash, None, None, None).unwrap();
+
+        // Model with structural slab + 400mm exterior walls + shaft, but ZERO explicit area zones
+        let ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                { "sync_key": "lvl/2", "kind": "level", "name": "Level 2", "elevation": 3300.0 },
+                {
+                    "sync_key": "fl/1",
+                    "kind": "floor",
+                    "level": "Level 1",
+                    "structural": true,
+                    "type_name": "Concrete Slab 200",
+                    "boundary": [
+                        { "type": "line", "start": [0.0, 0.0, 0.0], "end": [10000.0, 0.0, 0.0] },
+                        { "type": "line", "start": [10000.0, 0.0, 0.0], "end": [10000.0, 8000.0, 0.0] },
+                        { "type": "line", "start": [10000.0, 8000.0, 0.0], "end": [0.0, 8000.0, 0.0] },
+                        { "type": "line", "start": [0.0, 8000.0, 0.0], "end": [0.0, 0.0, 0.0] }
+                    ]
+                },
+                { "sync_key": "w/s", "kind": "wall", "level": "Level 1", "type_name": "Exterior Wall 400", "thickness": 400.0, "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [10000.0, 0.0, 0.0] } },
+                { "sync_key": "w/e", "kind": "wall", "level": "Level 1", "type_name": "Exterior Wall 400", "thickness": 400.0, "curve": { "type": "line", "start": [10000.0, 0.0, 0.0], "end": [10000.0, 8000.0, 0.0] } },
+                { "sync_key": "w/n", "kind": "wall", "level": "Level 1", "type_name": "Exterior Wall 400", "thickness": 400.0, "curve": { "type": "line", "start": [10000.0, 8000.0, 0.0], "end": [0.0, 8000.0, 0.0] } },
+                { "sync_key": "w/w", "kind": "wall", "level": "Level 1", "type_name": "Exterior Wall 400", "thickness": 400.0, "curve": { "type": "line", "start": [0.0, 8000.0, 0.0], "end": [0.0, 0.0, 0.0] } },
+                {
+                    "sync_key": "sh/1",
+                    "kind": "opening",
+                    "base_level": "Level 1",
+                    "top_level": "Level 2",
+                    "boundary": [
+                        { "type": "line", "start": [4000.0, 3000.0, 0.0], "end": [6000.0, 3000.0, 0.0] },
+                        { "type": "line", "start": [6000.0, 3000.0, 0.0], "end": [6000.0, 5000.0, 0.0] },
+                        { "type": "line", "start": [6000.0, 5000.0, 0.0], "end": [4000.0, 5000.0, 0.0] },
+                        { "type": "line", "start": [4000.0, 5000.0, 0.0], "end": [4000.0, 3000.0, 0.0] }
+                    ]
+                }
+            ]
+        });
+
+        let facts = build_source_facts(&ir, &default_international_classify_rules(), 3000.0, None, None, None);
+        let rep = compute_metrics_report_resolved(&[&facts], &resolved, &HashSet::new(), None, false, false, None, "s".into(), None).unwrap();
+        let g = rep.metrics.iter().find(|m| m.id == "gross_zone").unwrap();
+        let n = rep.metrics.iter().find(|m| m.id == "net_zone").unwrap();
+        assert!((g.value.unwrap() - 87.36).abs() < 0.05, "got {:?}", g.value);
+        assert_eq!(g.source_label.as_deref(), Some("storey_envelope_gross"));
+        assert!(!g.element_keys.is_empty());
+        assert!((n.value.unwrap() - 68.96).abs() < 0.05, "got {:?}", n.value);
+        assert_eq!(n.source_label.as_deref(), Some("storey_envelope_net"));
     }
 }

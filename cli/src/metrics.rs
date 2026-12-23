@@ -23,7 +23,7 @@ const EXIT_THRESHOLD: u8 = 2;
 
 /// Load Scene/BIM IR directly from `.ir.json` / stdin, OR automatically ingest `.ifc`, `.bimc`,
 /// `.obj`, `.stl`, `.glb`, `.gltf` without requiring a manual `bimmux-import read | ...` pipe.
-fn load_metrics_input(
+pub(crate) fn load_metrics_input(
     path: Option<&Path>,
     prebuilt_only: bool,
 ) -> Result<(Value, Option<PrebuiltMeshMap>), CliError> {

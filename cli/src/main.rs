@@ -12,6 +12,7 @@ mod cmd_misc;
 mod cmd_render;
 mod cmd_sync;
 mod cmd_verify;
+mod cmd_zones;
 mod export;
 mod family_map;
 mod launch;
@@ -175,6 +176,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
         Commands::Render(r) => cmd_render::run_render(r),
         Commands::Cockpit(c) => cmd_cockpit::run_cockpit(c, json_mode),
         Commands::Audit(a) => cmd_audit::run_audit(a),
+        Commands::Zones(z) => cmd_zones::run_zones(z, json_mode),
         Commands::External(args) => plugin::run_external_plugin(args, cli.json),
     }
 }
