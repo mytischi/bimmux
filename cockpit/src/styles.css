@@ -1937,23 +1937,30 @@ section.card > p {
 .highlights {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  column-gap: 8px;
+  gap: 8px;
 }
 .highlights.n-1 {
   grid-template-columns: 1fr;
 }
 .highlight {
-  display: grid;
-  grid-row: span 3;
-  grid-template-rows: subgrid;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 4px;
   min-width: 0;
   overflow: hidden;
   padding: 13px 14px;
   border-radius: var(--r-card);
   background: var(--card);
 }
-.highlight:nth-child(n + 3) {
-  margin-top: 8px;
+.highlight.is-wide {
+  grid-column: 1 / -1;
+}
+.highlight.is-wide .figure {
+  font-size: 24px;
+}
+.highlight .hl-inline-bars {
+  margin: 6px -6px -4px;
 }
 .highlight .kpi-actions {
   margin: -4px -8px -4px 0;

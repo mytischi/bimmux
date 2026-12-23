@@ -9,6 +9,8 @@ import {
   EyeOff,
   FileCode2,
   FolderOpen,
+  Maximize2,
+  Minimize2,
   MoreHorizontal,
   Pencil,
   Plus,
@@ -178,6 +180,41 @@ export function MetricsPanel({
         : [],
     [dashboard?.hide]
   );
+  const wideIdSet = useMemo(() => {
+    const out = new Set<string>();
+    const rawLayout = Array.isArray(dashboard?.layout) ? dashboard.layout : [];
+    for (const item of rawLayout) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const tile = String(rec.tile || "").trim();
+      const size = String(rec.size || "").trim().toLowerCase();
+      if (tile && (size === "wide" || size === "hero" || size === "lg" || size === "full")) {
+        out.add(tile);
+      }
+    }
+    return out;
+  }, [dashboard?.layout]);
+
+  const toggleWideTile = async (id: string) => {
+    if (readOnly) return;
+    const rawLayout = Array.isArray(dashboard?.layout)
+      ? (dashboard.layout as Array<Record<string, unknown>>)
+      : [];
+    const filtered = rawLayout.filter((item) => String(item?.tile || "").trim() !== id);
+    const nextLayout = wideIdSet.has(id)
+      ? filtered
+      : [...filtered, { tile: id, size: "wide" }];
+    setSaving(true);
+    try {
+      await onSaveDashboard({
+        ...dashboard,
+        schema: "bimmux.dashboard/1",
+        layout: nextLayout,
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const presetOptions = useMemo(() => {
     const opts: Array<{
@@ -503,7 +540,7 @@ export function MetricsPanel({
 
   const list = metrics?.metrics || [];
   const customIdSet = new Set(Object.keys(customMetrics));
-  const { hero, highlights, primaryLedger, builtinLedger, unavailable, hasCustomUnavailable } =
+  const { highlights, primaryLedger, builtinLedger, unavailable, hasCustomUnavailable } =
     arrange(list, customIdSet);
 
   const isUnavailExpanded = unavailOpen ?? hasCustomUnavailable;
@@ -544,12 +581,25 @@ export function MetricsPanel({
     };
   };
 
-  const actions = (m: MetricResult): ReactNode => {
+  const actions = (m: MetricResult, allowResize = false): ReactNode => {
     const isCustom = Boolean(customMetrics[m.id]);
     const canHide = !isCustom && !readOnly;
-    if (!m.cli_command && !(isCustom && !readOnly) && !canHide) return null;
+    const canResize = allowResize && !readOnly;
+    const isWide = wideIdSet.has(m.id);
+    if (!m.cli_command && !(isCustom && !readOnly) && !canHide && !canResize) return null;
     return (
       <span className="kpi-actions" onClick={(e) => e.stopPropagation()}>
+        {canResize ? (
+          <button
+            type="button"
+            className="icon-btn sm"
+            title={isWide ? t("m.makeCompact") : t("m.makeWide")}
+            aria-label={isWide ? t("m.makeCompact") : t("m.makeWide")}
+            onClick={() => toggleWideTile(m.id)}
+          >
+            {isWide ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+          </button>
+        ) : null}
         {m.cli_command ? (
           <button
             type="button"
@@ -609,8 +659,8 @@ export function MetricsPanel({
   const renderBreakdownBars = (m: MetricResult, maxPreview = BREAKDOWN_PREVIEW) => {
     const bList = sortBuckets(m.breakdown || []);
     if (bList.length === 0) return null;
-    const isHero = hero?.id === m.id;
-    const shown = isHero && !showAllBars ? bList.slice(0, maxPreview) : bList;
+    const isWide = wideIdSet.has(m.id);
+    const shown = isWide && !showAllBars ? bList.slice(0, maxPreview) : bList;
     const mMaxVal = Math.max(0.01, ...bList.map((b) => Math.abs(b.value)));
     const picked = Boolean(activeHighlightId?.startsWith(`bd:${m.id}:`));
     const u = prettyUnit(m.unit);
@@ -643,7 +693,7 @@ export function MetricsPanel({
             </button>
           );
         })}
-        {isHero && bList.length > maxPreview ? (
+        {isWide && bList.length > maxPreview ? (
           <button
             type="button"
             className="bars-more"
@@ -1153,25 +1203,7 @@ export function MetricsPanel({
       ) : null}
 
       <div className={`metrics-stale-wrap ${project.metrics_error ? "is-stale" : ""}`}>
-        {/* Primary metric with its breakdown */}
-        {hero ? (
-          <section className="card hero">
-            <div {...tileProps(hero, "hero-main")}>
-              <div className="hero-top">
-                <span className="kpi-label">{metricLabel(hero.label)}</span>
-                {actions(hero)}
-              </div>
-              <div className="hero-mid">
-                <Figure m={hero} />
-                <Sparkline values={trend(hero.id)} width={104} height={30} />
-              </div>
-              <Footnote m={hero} />
-            </div>
-            {renderBreakdownBars(hero)}
-          </section>
-        ) : null}
-
-        {/* Key highlights */}
+        {/* Equal-weight KPI grid (any tile can be manually toggled wide <-> compact) */}
         {highlights.length > 0 ? (
           <>
             <div className={`highlights n-${highlights.length}`}>
@@ -1179,13 +1211,17 @@ export function MetricsPanel({
                 const hasBd =
                   (m.breakdown?.length || 0) > 1 ||
                   (Boolean(customMetrics[m.id]) && (m.breakdown?.length || 0) > 0);
+                const isWide = wideIdSet.has(m.id);
                 const isExp = Boolean(expandedIds[m.id]);
                 return (
-                  <div key={m.id} {...tileProps(m, "highlight")}>
+                  <div
+                    key={m.id}
+                    {...tileProps(m, isWide ? "highlight is-wide" : "highlight")}
+                  >
                     <div className="hl-top">
                       <span className="kpi-label">{metricLabel(m.label)}</span>
                       <span className="hl-tools" onClick={(e) => e.stopPropagation()}>
-                        {hasBd ? (
+                        {hasBd && !isWide ? (
                           <button
                             type="button"
                             className={`bd-toggle ${isExp ? "open" : ""}`}
@@ -1200,20 +1236,25 @@ export function MetricsPanel({
                             {isExp ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                           </button>
                         ) : null}
-                        {actions(m)}
+                        {actions(m, true)}
                       </span>
                     </div>
                     <div className="hl-mid">
                       <Figure m={m} />
-                      <Sparkline values={trend(m.id)} />
+                      <Sparkline values={trend(m.id)} width={isWide ? 104 : undefined} height={isWide ? 30 : undefined} />
                     </div>
                     <Footnote m={m} />
+                    {isWide && hasBd ? (
+                      <div className="hl-inline-bars" onClick={(e) => e.stopPropagation()}>
+                        {renderBreakdownBars(m)}
+                      </div>
+                    ) : null}
                   </div>
                 );
               })}
             </div>
             {highlights
-              .filter((m) => expandedIds[m.id] && (m.breakdown?.length || 0) > 0)
+              .filter((m) => !wideIdSet.has(m.id) && expandedIds[m.id] && (m.breakdown?.length || 0) > 0)
               .map((m) => (
                 <section key={`bd-card-${m.id}`} className="card bd-expanded-card">
                   <div className="bd-card-head">
@@ -1388,8 +1429,9 @@ const isUserOrWorkspace = (m: MetricResult, customIds: Set<string>) =>
   m.origin?.kind === "workspace" || m.origin?.kind === "user" || customIds.has(m.id);
 
 /**
- * Promote user/workspace metrics to hero & highlights when defined; separate inherited built-ins
- * cleanly into their own ledger section and move unavailable metrics into a collapsible section.
+ * Keep all primary metrics at equal visual weight (no arbitrary auto-hero);
+ * separate inherited built-ins into their own section when user/workspace metrics exist,
+ * and move unavailable metrics into a collapsible section.
  */
 function arrange(list: MetricResult[], customIds: Set<string>) {
   const available = list.filter((m) => m.value !== null);
@@ -1400,41 +1442,26 @@ function arrange(list: MetricResult[], customIds: Set<string>) {
   const builtinAvail = available.filter((m) => !isUserOrWorkspace(m, customIds));
 
   if (customAvail.length > 0) {
-    const hero =
-      customAvail.find((m) => (m.breakdown?.length || 0) > 0) || customAvail[0] || null;
-    const restCustom = customAvail.filter((m) => m !== hero);
-    const highlights = restCustom.slice(0, restCustom.length >= 4 ? 4 : restCustom.length);
-    const placed = new Set<MetricResult>(highlights);
-    const primaryLedger = restCustom.filter((m) => !placed.has(m));
     return {
-      hero,
-      highlights,
-      primaryLedger,
+      highlights: customAvail,
+      primaryLedger: [] as MetricResult[],
       builtinLedger: builtinAvail,
       unavailable,
       hasCustomUnavailable,
     };
   }
 
-  // Built-in preset only: preserve GFA-first hero rule
-  const hero =
-    available.find((m) => m.id === "gfa") ||
-    available.find((m) => (m.breakdown?.length || 0) > 0) ||
-    available[0] ||
-    null;
-
-  const rest = available.filter((m) => m !== hero);
-  const failing = rest.filter((m) => m.status === "fail");
-  const quantities = rest.filter((m) => m.status !== "fail" && !isTally(m));
-  const tallies = rest.filter((m) => m.status !== "fail" && isTally(m));
+  // Built-in preset only: equal-weight KPI tiles for main quantities, ledger for tallies/rest
+  const failing = available.filter((m) => m.status === "fail");
+  const quantities = available.filter((m) => m.status !== "fail" && !isTally(m));
+  const tallies = available.filter((m) => m.status !== "fail" && isTally(m));
   let key = [...failing, ...quantities];
   if (key.length < 2) key = [...key, ...tallies];
-  const highlights = key.slice(0, key.length >= 4 ? 4 : key.length >= 2 ? 2 : key.length);
+  const highlights = key.slice(0, key.length >= 6 ? 6 : key.length);
 
   const placed = new Set<MetricResult>(highlights);
-  const primaryLedger = rest.filter((m) => !placed.has(m));
+  const primaryLedger = available.filter((m) => !placed.has(m));
   return {
-    hero,
     highlights,
     primaryLedger,
     builtinLedger: [] as MetricResult[],
