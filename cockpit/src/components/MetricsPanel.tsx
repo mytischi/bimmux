@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
   BookmarkPlus,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
+  Eye,
   EyeOff,
   FileCode2,
   FolderOpen,
@@ -130,7 +131,7 @@ export function MetricsPanel({
   const [showAllBars, setShowAllBars] = useState(false);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [unavailOpen, setUnavailOpen] = useState<boolean | null>(null);
-  const [flashUpdated, setFlashUpdated] = useState(false);
+  const [hiddenOpen, setHiddenOpen] = useState(false);
   const [presetTitle, setPresetTitle] = useState("");
   const [presetSlug, setPresetSlug] = useState("");
   const [presetMode, setPresetMode] = useState<"own" | "effective">("own");
@@ -163,18 +164,20 @@ export function MetricsPanel({
   const [mMax, setMMax] = useState("");
   const [builderErr, setBuilderErr] = useState("");
 
-  useEffect(() => {
-    if (!metricsUpdatedAt) return;
-    setFlashUpdated(true);
-    const timer = window.setTimeout(() => setFlashUpdated(false), 2000);
-    return () => window.clearTimeout(timer);
-  }, [metricsUpdatedAt]);
+  void metricsUpdatedAt;
 
   const customMetrics = ((dashboard?.metrics as Record<string, unknown>) || {}) as Record<
     string,
     Record<string, unknown>
   >;
   const hasOwnMetrics = Object.keys(customMetrics).length > 0;
+  const hiddenIds = useMemo(
+    () =>
+      Array.isArray(dashboard?.hide)
+        ? (dashboard.hide as unknown[]).map((x) => String(x).trim()).filter(Boolean)
+        : [],
+    [dashboard?.hide]
+  );
 
   const presetOptions = useMemo(() => {
     const opts: Array<{
@@ -435,6 +438,35 @@ export function MetricsPanel({
     }
   };
 
+  const unhideMetric = async (id: string) => {
+    if (readOnly) return;
+    const nextHide = hiddenIds.filter((x) => x !== id);
+    setSaving(true);
+    try {
+      await onSaveDashboard({
+        ...dashboard,
+        schema: "bimmux.dashboard/1",
+        hide: nextHide,
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const unhideAllMetrics = async () => {
+    if (readOnly || hiddenIds.length === 0) return;
+    setSaving(true);
+    try {
+      await onSaveDashboard({
+        ...dashboard,
+        schema: "bimmux.dashboard/1",
+        hide: [],
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleManualReload = async () => {
     if (!onReloadDashboard || reloading) return;
     setMenuOpen(false);
@@ -595,7 +627,7 @@ export function MetricsPanel({
               disabled={keys.length === 0}
               aria-pressed={activeHighlightId === bid}
               title={keys.length > 0 ? t("m.showIn3d", { name: b.key, n: keys.length }) : b.key}
-              onClick={() => onIsolateElements(bid, keys, false)}
+              onClick={() => onIsolateElements(bid, keys, true)}
             >
               <span className="bd-key">{b.key}</span>
               <span className="bd-track">
@@ -658,30 +690,6 @@ export function MetricsPanel({
 
   const hasEstimated = list.some((m) => m.value !== null && m.tier === "B");
   const hasDeclared = list.some((m) => m.value !== null && m.tier === "C");
-
-  // Compact active config caption & tooltip (hide absolute FS paths on LAN readOnly)
-  const configCaption = useMemo(() => {
-    if (project.metrics_error) return t("m.configError");
-    if (project.dashboard_path) {
-      const cleaned = cleanPath(project.dashboard_path);
-      const tail = cleaned.split(/[\\/]/).slice(-2).join("/");
-      return tail || "dashboard.yaml";
-    }
-    const found = presetOptions.find((o) => o.id === project.preset);
-    return found?.label || project.preset;
-  }, [project.metrics_error, project.dashboard_path, project.preset, presetOptions]);
-
-  const configTooltip = useMemo(() => {
-    if (readOnly) return configCaption;
-    const lines: string[] = [];
-    if (project.dashboard_path) lines.push(cleanPath(project.dashboard_path));
-    if (project.config_layers?.length) {
-      lines.push(
-        `Layers: ${project.config_layers.map((l) => l.title || l.ref).join(" -> ")}`
-      );
-    }
-    return lines.join("\n") || configCaption;
-  }, [readOnly, project.dashboard_path, project.config_layers, configCaption]);
 
   const activePresetLabel =
     presetOptions.find((o) => o.id === project.preset)?.label || project.preset;
@@ -796,20 +804,11 @@ export function MetricsPanel({
         ) : null}
       </div>
 
-      {/* Live config binding strip */}
-      <div className="metrics-config-bar" title={configTooltip}>
-        <span
-          className={`cfg-dot ${
-            project.metrics_error ? "err" : flashUpdated ? "flash" : ""
-          }`}
-        />
-        <span className="ellipsis">{configCaption}</span>
-        {flashUpdated && !project.metrics_error ? (
-          <span className="cfg-badge">{t("m.updated")}</span>
-        ) : presetNotice ? (
-          <span className="cfg-badge">{presetNotice}</span>
-        ) : null}
-      </div>
+      {presetNotice ? (
+        <div className="note" role="status">
+          {presetNotice}
+        </div>
+      ) : null}
 
       {(project.sources?.length ?? 0) > 1 && onChangeMetricsScope ? (
         <div className="metrics-scope-row">
@@ -1273,6 +1272,49 @@ export function MetricsPanel({
                       <Figure m={m} />
                     </div>
                     <div className="metrics-unavail-reason">{formatUnavailableReason(m)}</div>
+                  </div>
+                ))
+              : null}
+          </section>
+        ) : null}
+        {/* Collapsible hidden metrics with 1-click restore */}
+        {hiddenIds.length > 0 && !readOnly ? (
+          <section className="card ledger">
+            <div className="metrics-hidden-head">
+              <button
+                type="button"
+                className="metrics-unavail-toggle"
+                aria-expanded={hiddenOpen}
+                onClick={() => setHiddenOpen((v) => !v)}
+              >
+                {hiddenOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                <span>{t("m.hiddenTitle", { n: hiddenIds.length })}</span>
+              </button>
+              <button
+                type="button"
+                className="btn-link metrics-restore-all"
+                disabled={saving}
+                onClick={unhideAllMetrics}
+              >
+                {t("m.restoreAll")}
+              </button>
+            </div>
+            {hiddenOpen
+              ? hiddenIds.map((hid) => (
+                  <div key={hid} className="ledger-item">
+                    <div className="kpi-tile ledger-row">
+                      <span className="ledger-label mono">{hid}</span>
+                      <button
+                        type="button"
+                        className="icon-btn sm"
+                        disabled={saving}
+                        title={t("m.showMetric")}
+                        aria-label={t("m.showMetricNamed", { name: hid })}
+                        onClick={() => unhideMetric(hid)}
+                      >
+                        <Eye size={13} />
+                      </button>
+                    </div>
                   </div>
                 ))
               : null}

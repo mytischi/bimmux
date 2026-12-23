@@ -2654,6 +2654,16 @@ function isElementVisible(el) {
     return false;
   }
   const isoKeys = getActiveIsolatedKeys();
+  if (el.kind === "room" || el.kind === "area") {
+    // Spatial volumes (rooms / area zones) stay hidden during normal 3D browsing
+    // and appear automatically when highlighted by a metric, isolated, or selected.
+    const active =
+      STATE.selectedKeys.has(el.sync_key) ||
+      (STATE.hostHighlightKeys && STATE.hostHighlightKeys.has(el.sync_key)) ||
+      (STATE.hostColorOverrides && STATE.hostColorOverrides.has(el.sync_key)) ||
+      (isoKeys && isoKeys.has(el.sync_key));
+    if (!active) return false;
+  }
   if (isoKeys && isoKeys.size > 0) {
     return isoKeys.has(el.sync_key);
   }
@@ -8771,6 +8781,7 @@ function wireControls() {
       STATE.hostGhostRest = Boolean(msg.ghostRest);
       updateIsolateButtons();
       if (VIEWER) {
+        VIEWER.refreshVisibility();
         VIEWER.refreshStyles();
         if (msg.fit && arr.length > 0 && typeof VIEWER.focusElements === "function") {
           VIEWER.focusElements(arr);
@@ -8790,7 +8801,10 @@ function wireControls() {
         STATE.hostColorOverrides = null;
         STATE.hostGhostRest = false;
       }
-      if (VIEWER) VIEWER.refreshStyles();
+      if (VIEWER) {
+        VIEWER.refreshVisibility();
+        VIEWER.refreshStyles();
+      }
     } else if (msg.type === "bimmux:setCameraState") {
       if (VIEWER && typeof VIEWER.setCameraState === "function" && msg.state) {
         VIEWER.setCameraState(msg.state, Boolean(msg.animate));

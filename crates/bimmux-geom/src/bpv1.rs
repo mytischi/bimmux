@@ -599,7 +599,7 @@ pub(crate) fn build_element_meshes(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_lowercase();
-    if kind == "level" || kind == "grid" || kind == "room" || kind == "area" || kind == "opening" {
+    if kind == "level" || kind == "grid" || kind == "opening" {
         return None;
     }
 
@@ -1027,6 +1027,55 @@ pub(crate) fn build_element_meshes(
                 ));
             }
         }
+        "room" | "area" => {
+            let default_h_mm = if kind == "room" { 2800.0 } else { 2400.0 };
+            let h_mm = positive_f64(el.get("height"))
+                .map(|h| (h * scale).clamp(50.0, 20000.0))
+                .unwrap_or(default_h_mm);
+            // Keep rooms/areas in the crisp opaque GPU batch; the viewer hides them by default
+            // and reveals them cleanly when highlighted by a metric, isolated, or selected.
+            opacity = 0.92;
+            let space_rgba = [
+                color_rgb[0] as f32 / 255.0,
+                color_rgb[1] as f32 / 255.0,
+                color_rgb[2] as f32 / 255.0,
+                opacity,
+            ];
+            if let Some(bnd) = el.get("boundary").and_then(Value::as_array) {
+                let (outer, bnd_z_mm) = extract_curve_loop_xy(bnd, scale);
+                let z0_mm = bnd_z_mm.unwrap_or(lvl_z);
+                let mut holes: Vec<Vec<[f64; 2]>> = Vec::new();
+                if let Some(ops) = el.get("openings").and_then(Value::as_array) {
+                    for op in ops {
+                        let segs = op
+                            .as_array()
+                            .or_else(|| op.get("boundary").and_then(Value::as_array));
+                        if let Some(s) = segs {
+                            let (h, _) = extract_curve_loop_xy(s, scale);
+                            if h.len() >= 3 {
+                                holes.push(h);
+                            }
+                        }
+                    }
+                }
+                if outer.len() >= 3 {
+                    if let Some(m) =
+                        extruded_polygon_prism_with_holes(&outer, &holes, z0_mm, z0_mm + h_mm)
+                    {
+                        parts.push((m, ROLE_SOLID, space_rgba));
+                    }
+                }
+            } else if let Some(loc) = el.get("location").and_then(|p| parse_pt3(p, scale)) {
+                parts.push((
+                    axis_box(
+                        [loc[0] - 400.0, loc[1] - 400.0, loc[2]],
+                        [loc[0] + 400.0, loc[1] + 400.0, loc[2] + 800.0],
+                    ),
+                    ROLE_SOLID,
+                    space_rgba,
+                ));
+            }
+        }
         _ => {}
     }
 
@@ -1035,7 +1084,7 @@ pub(crate) fn build_element_meshes(
     }
     if matches!(
         kind.as_str(),
-        "direct_shape" | "component_family" | "family_instance" | "door" | "window"
+        "direct_shape" | "component_family" | "family_instance" | "door" | "window" | "room" | "area"
     ) {
         for (mesh, _, _) in &mut parts {
             orient_closed_shells_outward(mesh);
@@ -2094,5 +2143,47 @@ mod tests {
         });
         let (_, _, s_disc) = infer_color_and_opacity(&site, "direct_shape");
         assert_eq!(s_disc, "site");
+    }
+
+    #[test]
+    fn bpv1_packs_room_and_area_3d_prisms() {
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                {
+                    "sync_key": "room/101",
+                    "kind": "room",
+                    "name": "Office",
+                    "level": "L1",
+                    "height": 3000.0,
+                    "boundary": [
+                        { "type": "line", "start": [0.0, 0.0, 0.0], "end": [5000.0, 0.0, 0.0] },
+                        { "type": "line", "start": [5000.0, 0.0, 0.0], "end": [5000.0, 4000.0, 0.0] },
+                        { "type": "line", "start": [5000.0, 4000.0, 0.0], "end": [0.0, 4000.0, 0.0] },
+                        { "type": "line", "start": [0.0, 4000.0, 0.0], "end": [0.0, 0.0, 0.0] }
+                    ]
+                },
+                {
+                    "sync_key": "area/gross",
+                    "kind": "area",
+                    "name": "Gross Zone",
+                    "level": "L1",
+                    "boundary": [
+                        { "type": "line", "start": [0.0, 0.0, 0.0], "end": [10000.0, 0.0, 0.0] },
+                        { "type": "line", "start": [10000.0, 0.0, 0.0], "end": [10000.0, 8000.0, 0.0] },
+                        { "type": "line", "start": [10000.0, 8000.0, 0.0], "end": [0.0, 8000.0, 0.0] },
+                        { "type": "line", "start": [0.0, 8000.0, 0.0], "end": [0.0, 0.0, 0.0] }
+                    ]
+                }
+            ]
+        });
+
+        let (bytes, stats) = pack_ir_to_bpv1(&doc, &PackOptions::default()).unwrap();
+        assert!(!bytes.is_empty());
+        assert_eq!(stats.elements, 2, "expected room and area packed into BPV1");
+        assert!(stats.meshes >= 2);
+        assert!(stats.triangles >= 24);
     }
 }

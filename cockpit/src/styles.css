@@ -592,6 +592,27 @@ textarea.input {
   color: var(--fg-0);
   background: var(--hover);
 }
+.metrics-hidden-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.metrics-hidden-head .metrics-unavail-toggle {
+  flex: 1;
+}
+.metrics-restore-all {
+  font-size: 11px;
+  color: var(--fg-2);
+  background: none;
+  border: 0;
+  padding: 4px 10px 4px 4px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.metrics-restore-all:hover {
+  color: var(--fg-0);
+}
 .metrics-unavail-reason {
   font-size: 11px;
   color: var(--fg-2);
