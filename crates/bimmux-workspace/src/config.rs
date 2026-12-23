@@ -586,10 +586,14 @@ pub fn default_international_classify_rules() -> Vec<ClassifyRule> {
         ClassifyRule {
             class: "room".to_string(),
             matcher: ElementMatcher {
-                kind: Some(StringOrList::Many(vec![
-                    "room".to_string(),
-                    "area".to_string(),
-                ])),
+                kind: Some(StringOrList::One("room".to_string())),
+                ..Default::default()
+            },
+        },
+        ClassifyRule {
+            class: "area_zone".to_string(),
+            matcher: ElementMatcher {
+                kind: Some(StringOrList::One("area".to_string())),
                 ..Default::default()
             },
         },

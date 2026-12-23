@@ -546,11 +546,12 @@ fn preset_metric_specs(preset: &str) -> BTreeMap<String, MetricSpec> {
                 of: Some("area_plan".to_string()),
                 filter: Some(ElementMatcher {
                     kind: Some(StringOrList::One("room".to_string())),
+                    class: Some(StringOrList::One("room".to_string())),
                     ..Default::default()
                 }),
                 by: Some("storey".to_string()),
                 unit: Some("m2".to_string()),
-                note: Some("Sum of placed room areas without national reduction factors. Returns unavailable if model has no room areas.".to_string()),
+                note: Some("Sum of placed room areas without national reduction factors (overlapping aggregate IfcSpace area-scheme zones excluded). Returns unavailable if model has no room areas.".to_string()),
                 ..Default::default()
             },
         );
@@ -1059,6 +1060,16 @@ fn build_fact_table_inner(
     }
 
     // 7. Build one FactRow per non-datum model element
+    struct IfcRoomFootprint {
+        row_idx: usize,
+        source_lc: String,
+        storey: String,
+        outer_xy: Vec<[f64; 2]>,
+        holes_xy: Vec<Vec<[f64; 2]>>,
+        centroid_xy: [f64; 2],
+        area_m2: f64,
+    }
+    let mut ifc_room_footprints: Vec<IfcRoomFootprint> = Vec::new();
     let mut rows: Vec<FactRow> = Vec::new();
     for &el in &elements {
         let kind = el
@@ -1730,7 +1741,97 @@ fn build_fact_table_inner(
                 _ => {}
             }
         }
+        let row_idx = rows.len();
+        if row.is_ifc && row.kind == "room" && row.class == "room" {
+            let mut outer_xy: Vec<[f64; 2]> = Vec::new();
+            let mut holes_xy: Vec<Vec<[f64; 2]>> = Vec::new();
+            if let Some(bnd) = el.get("boundary").and_then(Value::as_array) {
+                let (poly, _) = extract_loop_xy_m(bnd, to_m);
+                if poly.len() >= 3 {
+                    outer_xy = poly;
+                }
+            }
+            if let Some(ops) = el.get("openings").and_then(Value::as_array) {
+                for op in ops {
+                    let segs = op
+                        .as_array()
+                        .or_else(|| op.get("boundary").and_then(Value::as_array));
+                    if let Some(s) = segs {
+                        let (hp, _) = extract_loop_xy_m(s, to_m);
+                        if hp.len() >= 3 {
+                            holes_xy.push(hp);
+                        }
+                    }
+                }
+            }
+            let centroid_opt = el
+                .get("location")
+                .and_then(Value::as_array)
+                .and_then(|a| Some([a.first()?.as_f64()? * to_m, a.get(1)?.as_f64()? * to_m]))
+                .or_else(|| {
+                    if outer_xy.len() >= 3 {
+                        let n = outer_xy.len() as f64;
+                        let sx: f64 = outer_xy.iter().map(|p| p[0]).sum();
+                        let sy: f64 = outer_xy.iter().map(|p| p[1]).sum();
+                        Some([sx / n, sy / n])
+                    } else {
+                        None
+                    }
+                });
+            let area_m2 = row
+                .area_plan_m2
+                .map(|(a, _)| a)
+                .unwrap_or_else(|| polygon_area_2d(&outer_xy));
+            if let Some(centroid_xy) = centroid_opt {
+                if area_m2 > 1e-3 && (!outer_xy.is_empty() || centroid_xy[0].is_finite()) {
+                    ifc_room_footprints.push(IfcRoomFootprint {
+                        row_idx,
+                        source_lc: row.source.to_lowercase(),
+                        storey: row.storey.clone(),
+                        outer_xy,
+                        holes_xy,
+                        centroid_xy,
+                        area_m2,
+                    });
+                }
+            }
+        }
         rows.push(row);
+    }
+
+    // Anti-double-count guard for IFC Area Schemes exported as IfcSpace (ARC-150):
+    // When an IFC space polygon (excluding holes) encloses the centroid of at least one strictly
+    // smaller IFC room on the same (source, storey), classify it as `area_zone` instead of `room`
+    // so built-in `nia` does not sum aggregate gross/net area zones together with atomic rooms.
+    if ifc_room_footprints.len() >= 2 {
+        let mut zone_row_indices: HashSet<usize> = HashSet::new();
+        for (i, a) in ifc_room_footprints.iter().enumerate() {
+            if a.outer_xy.len() < 3 {
+                continue;
+            }
+            let contains_smaller = ifc_room_footprints.iter().enumerate().any(|(j, b)| {
+                if i == j || a.source_lc != b.source_lc || a.storey != b.storey {
+                    return false;
+                }
+                if !(a.area_m2 > b.area_m2 * 1.01 && a.area_m2 > b.area_m2 + 0.5) {
+                    return false;
+                }
+                if !point_in_polygon_2d(b.centroid_xy, &a.outer_xy) {
+                    return false;
+                }
+                !a.holes_xy
+                    .iter()
+                    .any(|h| point_in_polygon_2d(b.centroid_xy, h))
+            });
+            if contains_smaller {
+                zone_row_indices.insert(a.row_idx);
+            }
+        }
+        for idx in zone_row_indices {
+            if let Some(r) = rows.get_mut(idx) {
+                r.class = "area_zone".to_string();
+            }
+        }
     }
 
     let has_semantic_gfa = rows.iter().any(|r| {
@@ -2975,14 +3076,29 @@ fn extract_params_maps(el: &Value) -> (HashMap<String, String>, HashMap<String, 
         for (k, v) in obj {
             insert_kv(k, v, true);
         }
+        // Add non-conflicting short tail aliases for dotted Pset keys copied into `parameters`
+        for (k, v) in obj {
+            if let Some(tail) = k.rsplit('.').next() {
+                if !tail.is_empty() && tail != k {
+                    insert_kv(tail, v, false);
+                }
+            }
+        }
     }
     // Fallback indexing of IFC Psets, Qto_* quantities, and IfcZone arrays from extensions.ifc
-    // so declarative metrics (`of: param:GrossFloorArea`, `of: qto:GrossFloorArea`,
-    // `where.params.IfcZone`) work even when IR was generated with `psets_to_params = false`.
+    // so declarative metrics (`of: param:GrossFloorArea`, `of: param:RUS_Area`,
+    // `where.params.IfcZone`) work identically across IFC and Revit pull IR.
     if let Some(ifc) = el.get("extensions").and_then(|x| x.get("ifc")) {
         if let Some(psets) = ifc.get("psets").and_then(Value::as_object) {
             for (k, v) in psets {
                 insert_kv(k, v, false);
+            }
+            for (k, v) in psets {
+                if let Some(tail) = k.rsplit('.').next() {
+                    if !tail.is_empty() && tail != k {
+                        insert_kv(tail, v, false);
+                    }
+                }
             }
         }
         if let Some(qto) = ifc.get("quantities").and_then(Value::as_object) {
@@ -3985,5 +4101,103 @@ metrics:
         assert!((by_id["single_not_check"].value.unwrap() - 86.0).abs() < 1e-3);
         // Empty `not: {}` must NOT exclude anything (all 4 rooms remain)
         assert!((by_id["empty_not_guard"].value.unwrap() - 4.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn arc150_pset_short_aliases_and_overlapping_ifc_space_zone_dedup() {
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            serde_json::json!([
+                {"type": "line", "start": [x0, y0, 0.0], "end": [x1, y0, 0.0]},
+                {"type": "line", "start": [x1, y0, 0.0], "end": [x1, y1, 0.0]},
+                {"type": "line", "start": [x1, y1, 0.0], "end": [x0, y1, 0.0]},
+                {"type": "line", "start": [x0, y1, 0.0], "end": [x0, y0, 0.0]}
+            ])
+        };
+        let ir = serde_json::json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                // Two atomic rooms inside a 10m x 10m floor plate
+                {
+                    "sync_key": "ifc:IfcSpace/r1",
+                    "kind": "room",
+                    "name": "Office",
+                    "level": "Level 1",
+                    "area_m2": 60.0,
+                    "location": [3000.0, 5000.0, 0.0],
+                    "boundary": rect(0.0, 0.0, 6000.0, 10000.0),
+                    "extensions": { "ifc": { "class": "IfcSpace", "psets": { "CustomSet.DeclaredArea": 60.2, "CustomSet.IsBasement": false } } }
+                },
+                {
+                    "sync_key": "ifc:IfcSpace/r2",
+                    "kind": "room",
+                    "name": "Lobby",
+                    "level": "Level 1",
+                    "area_m2": 30.0,
+                    "location": [8000.0, 5000.0, 0.0],
+                    "boundary": rect(6000.0, 0.0, 10000.0, 7500.0),
+                    "extensions": { "ifc": { "class": "IfcSpace", "psets": { "CustomSet.DeclaredArea": 30.1, "CustomSet.IsBasement": false } } }
+                },
+                // Aggregate Gross Area envelope exported as IfcSpace spanning across both rooms
+                {
+                    "sync_key": "ifc:IfcSpace/zone_gross",
+                    "kind": "room",
+                    "name": "Gross Area Zone",
+                    "level": "Level 1",
+                    "area_m2": 110.0,
+                    "location": [5000.0, 5000.0, 0.0],
+                    "boundary": rect(-500.0, -500.0, 10500.0, 10500.0),
+                    "extensions": { "ifc": { "class": "IfcSpace", "psets": { "CustomSet.DeclaredArea": 110.5, "CustomSet.IsBasement": false } } }
+                }
+            ]
+        });
+
+        let dash_yaml = r#"
+schema: bimmux.dashboard/1
+preset: iso-9836
+metrics:
+  gross_zone_declared:
+    label: "Gross Zone (short alias)"
+    agg: sum
+    of: param:DeclaredArea
+    where:
+      kind: [room, area]
+      name: "*Gross Area*"
+      params:
+        IsBasement: "false"
+    unit: m2
+"#;
+        let dash: DashboardConfig = serde_yaml_ng::from_str(dash_yaml).unwrap();
+        let rules = default_international_classify_rules();
+        let rep = compute_metrics_report_scoped(
+            &ir,
+            "iso-9836",
+            &rules,
+            &dash,
+            3000.0,
+            &HashSet::new(),
+            None,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        let by_id: HashMap<&str, &MetricResult> =
+            rep.metrics.iter().map(|m| (m.id.as_str(), m)).collect();
+
+        // Built-in `nia` must exclude the overlapping aggregate Gross Area Zone (60 + 30 = 90.0, NOT 200.0!)
+        assert!(
+            (by_id["nia"].value.unwrap() - 90.0).abs() < 1e-3,
+            "nia should be 90.0 without aggregate zone double-count, got {:?}",
+            by_id["nia"].value
+        );
+        // Custom metric using short Pset aliases (`param:DeclaredArea` and `params.IsBasement`) must still read the zone!
+        assert!(
+            (by_id["gross_zone_declared"].value.unwrap() - 110.5).abs() < 1e-3,
+            "gross_zone_declared={:?}",
+            by_id["gross_zone_declared"].value
+        );
     }
 }
