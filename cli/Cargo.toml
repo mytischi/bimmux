@@ -13,6 +13,7 @@ path = "src/main.rs"
 bimmux-audit = { workspace = true }
 bimmux-clash = { workspace = true }
 bimmux-geom = { workspace = true }
+bimmux-import = { workspace = true }
 bimmux-ir = { workspace = true }
 bimmux-rpc = { workspace = true }
 bimmux-viewer = { workspace = true }
@@ -24,6 +25,3 @@ serde_json = { workspace = true }
 serde_yaml_ng = { workspace = true }
 sha2 = { workspace = true }
 zip = { workspace = true }
-
-[dev-dependencies]
-bimmux-import = { workspace = true }

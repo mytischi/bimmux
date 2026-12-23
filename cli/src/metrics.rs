@@ -4,10 +4,13 @@
 use crate::cli_args::MetricsArgs;
 use crate::errors::{CliError, EXIT_INTERNAL, EXIT_OK};
 use crate::ir;
+use crate::plugin::read_bimcraft_via_plugin;
 use crate::project::load_dashboard_yaml;
+use bimmux_geom::PrebuiltMeshMap;
+use bimmux_import::{build_ir_from_file, ImportFileOptions};
 use bimmux_workspace::config::discover_workspace;
 use bimmux_workspace::metrics::{
-    build_source_facts, compute_metrics_report_resolved, print_metrics_human,
+    build_source_facts_with_prebuilt, compute_metrics_report_resolved, print_metrics_human,
     resolve_dashboard_layers, resolve_workspace_metrics_config,
 };
 use serde_json::{json, Value};
@@ -18,9 +21,52 @@ use std::path::Path;
 
 const EXIT_THRESHOLD: u8 = 2;
 
+/// Load Scene/BIM IR directly from `.ir.json` / stdin, OR automatically ingest `.ifc`, `.bimc`,
+/// `.obj`, `.stl`, `.glb`, `.gltf` without requiring a manual `bimmux-import read | ...` pipe.
+fn load_metrics_input(
+    path: Option<&Path>,
+    prebuilt_only: bool,
+) -> Result<(Value, Option<PrebuiltMeshMap>), CliError> {
+    if let Some(p) = path.filter(|p| p.as_os_str() != "-") {
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "bimc" | "bimcraft") {
+            let doc = read_bimcraft_via_plugin(p)?;
+            return Ok((doc, None));
+        }
+        if matches!(ext.as_str(), "ifc" | "obj" | "stl" | "glb" | "gltf") {
+            if !p.exists() {
+                return Err(CliError::validation(
+                    "INPUT_NOT_FOUND",
+                    format!("Model file not found: '{}'.", p.display()),
+                    "Check the input file path.",
+                    None,
+                ));
+            }
+            let mut opts = ImportFileOptions::for_cockpit(
+                p.to_path_buf(),
+                std::env::temp_dir().join("bimmux_cli_metrics_blobs"),
+            );
+            opts.prebuilt_meshes_only = prebuilt_only;
+            let imported = build_ir_from_file(&opts).map_err(|e| {
+                CliError::new(
+                    EXIT_INTERNAL,
+                    "MODEL_IMPORT_FAILED",
+                    format!("Failed importing '{}': {}", p.display(), e),
+                )
+            })?;
+            return Ok((imported.ir_doc, imported.prebuilt_meshes));
+        }
+    }
+    let loaded = ir::load_ir(path)?;
+    Ok((loaded.doc, None))
+}
+
 pub fn run_metrics(args: &MetricsArgs, json_mode: bool) -> Result<u8, CliError> {
-    let loaded = ir::load_ir(args.input.as_deref())?;
-    let mut ir_doc = loaded.doc;
+    let (mut ir_doc, prebuilt) = load_metrics_input(args.input.as_deref(), !args.filter)?;
 
     let input_path_hint = args.input.as_deref().filter(|p| p.as_os_str() != "-");
     let discover_start = args
@@ -96,16 +142,17 @@ pub fn run_metrics(args: &MetricsArgs, json_mode: bool) -> Result<u8, CliError> 
         .collect();
 
     let prev_report = if let Some(ref prev_path) = args.prev {
-        let prev_ir = ir::load_ir(Some(prev_path))?;
-        let prev_bytes = serde_json::to_vec(&prev_ir.doc).unwrap_or_default();
+        let (prev_doc, prev_prebuilt) = load_metrics_input(Some(prev_path), true)?;
+        let prev_bytes = serde_json::to_vec(&prev_doc).unwrap_or_default();
         let prev_sha = format!("{:x}", Sha256::digest(&prev_bytes));
-        let prev_facts = build_source_facts(
-            &prev_ir.doc,
+        let prev_facts = build_source_facts_with_prebuilt(
+            &prev_doc,
             &classify_rules,
             resolved.story_height_mm,
             args.source_scope.as_deref(),
             None,
             None,
+            prev_prebuilt.as_ref(),
         );
         Some(compute_metrics_report_resolved(
             &[&prev_facts],
@@ -116,7 +163,7 @@ pub fn run_metrics(args: &MetricsArgs, json_mode: bool) -> Result<u8, CliError> 
             true,
             input_path_hint,
             prev_sha,
-            Some(&prev_ir.doc),
+            Some(&prev_doc),
         )?)
     } else {
         None
@@ -124,13 +171,14 @@ pub fn run_metrics(args: &MetricsArgs, json_mode: bool) -> Result<u8, CliError> 
 
     let ir_bytes = serde_json::to_vec(&ir_doc).unwrap_or_default();
     let ir_sha = format!("{:x}", Sha256::digest(&ir_bytes));
-    let facts = build_source_facts(
+    let facts = build_source_facts_with_prebuilt(
         &ir_doc,
         &classify_rules,
         resolved.story_height_mm,
         args.source_scope.as_deref(),
         None,
         None,
+        prebuilt.as_ref(),
     );
     let report = compute_metrics_report_resolved(
         &[&facts],
@@ -218,4 +266,94 @@ pub fn run_metrics(args: &MetricsArgs, json_mode: bool) -> Result<u8, CliError> 
     }
 
     Ok(exit_code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bimmux_workspace::config::{default_international_classify_rules, DashboardConfig};
+
+    #[test]
+    fn arc153_load_metrics_input_reads_ifc_directly_and_computes_metrics() {
+        let ifc = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');
+FILE_NAME('direct_metrics.ifc','2026-01-01T00:00:00',(''),(''),'','','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0000000000000000000001',$,'TestProj',$,$,$,$,(#2),#3);
+#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.0E-5,#4,$);
+#3=IFCUNITASSIGNMENT((#5,#6,#7));
+#4=IFCAXIS2PLACEMENT3D(#8,$,$);
+#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#6=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);
+#7=IFCSIUNIT(*,.VOLUMEUNIT.,$,.CUBIC_METRE.);
+#8=IFCCARTESIANPOINT((0.,0.,0.));
+#9=IFCSITE('0000000000000000000002',$,'Site',$,$,#10,$,$,.ELEMENT.,$,$,$,$,$);
+#10=IFCLOCALPLACEMENT($,#4);
+#11=IFCBUILDING('0000000000000000000003',$,'Bldg',$,$,#12,$,$,.ELEMENT.,$,$,$);
+#12=IFCLOCALPLACEMENT(#10,#4);
+#13=IFCBUILDINGSTOREY('0000000000000000000004',$,'Level 1',$,$,#14,$,$,.ELEMENT.,0.);
+#14=IFCLOCALPLACEMENT(#12,#4);
+#15=IFCRELAGGREGATES('0000000000000000000005',$,$,$,#1,(#9));
+#16=IFCRELAGGREGATES('0000000000000000000006',$,$,$,#9,(#11));
+#17=IFCRELAGGREGATES('0000000000000000000007',$,$,$,#11,(#13));
+#20=IFCCARTESIANPOINT((5.,4.,0.));
+#21=IFCAXIS2PLACEMENT2D(#20,$);
+#22=IFCRECTANGLEPROFILEDEF(.AREA.,$,#21,10.,8.);
+#23=IFCDIRECTION((0.,0.,1.));
+#24=IFCEXTRUDEDAREASOLID(#22,#4,#23,0.2);
+#25=IFCSHAPEREPRESENTATION(#2,'Body','SweptSolid',(#24));
+#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25));
+#27=IFCLOCALPLACEMENT(#14,#4);
+#28=IFCSLAB('0000000000000000000008',$,'Slab 1',$,'Concrete 200',#27,#26,$,.FLOOR.);
+#29=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000009',$,$,$,(#28),#13);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+        let tmp = std::env::temp_dir().join(format!(
+            "bimmux_arc153_direct_ifc_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+        let ifc_path = tmp.join("direct_metrics.ifc");
+        fs::write(&ifc_path, ifc).unwrap();
+
+        let (ir_doc, prebuilt) = load_metrics_input(Some(&ifc_path), true).unwrap();
+        let rules = default_international_classify_rules();
+        let dash = DashboardConfig::default();
+        let resolved = resolve_dashboard_layers(Some("iso-9836"), &dash, None, None, None).unwrap();
+        let facts = build_source_facts_with_prebuilt(
+            &ir_doc,
+            &rules,
+            resolved.story_height_mm,
+            None,
+            None,
+            None,
+            prebuilt.as_ref(),
+        );
+        let report = compute_metrics_report_resolved(
+            &[&facts],
+            &resolved,
+            &HashSet::new(),
+            None,
+            false,
+            true,
+            Some(&ifc_path),
+            "test-sha".to_string(),
+            Some(&ir_doc),
+        )
+        .unwrap();
+        let gfa = report.metrics.iter().find(|m| m.id == "gfa").unwrap();
+        assert!(
+            (gfa.value.unwrap() - 80.0).abs() < 0.2,
+            "expected direct IFC GFA ~80 m2, got {:?}",
+            gfa.value
+        );
+
+        // Must not create sidecar .bimmux/blobs next to the IFC file
+        assert!(!tmp.join(".bimmux").exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

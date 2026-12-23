@@ -812,7 +812,7 @@ pub enum MapAction {
 
 #[derive(Args)]
 pub struct MetricsArgs {
-    /// Scene/BIM IR file path or '-' for stdin
+    /// Model file (.ir.json, .ifc, .bimc, .obj, .stl, .glb, .gltf) or '-' for stdin IR
     pub input: Option<PathBuf>,
 
     /// Additional dashboard/metric YAML spec file(s) (repeatable)
@@ -831,7 +831,7 @@ pub struct MetricsArgs {
     #[arg(long)]
     pub only: Vec<String>,
 
-    /// Previous Scene/BIM IR file to compute exact abs/% deltas against
+    /// Previous model file (.ir.json, .ifc, .bimc) to compute exact abs/% deltas against
     #[arg(long)]
     pub prev: Option<PathBuf>,
 

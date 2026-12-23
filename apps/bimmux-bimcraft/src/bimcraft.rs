@@ -3219,6 +3219,13 @@ pub fn convert_bimc_project(
                     obj.insert("offset".to_string(), json!(offset));
                     obj.insert("type_name".to_string(), json!(type_name));
                     obj.insert("boundary".to_string(), Value::Array(loop_curves));
+                    if cat == "floor" {
+                        let is_structural = el
+                            .get("structural")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        obj.insert("structural".to_string(), json!(is_structural));
+                    }
                     if cat == "roof" {
                         if let Some(slope) = el.get("slope").and_then(Value::as_f64) {
                             if (0.0..90.0).contains(&slope) {
@@ -6371,6 +6378,13 @@ pub fn convert_ir_to_bimc_project(
                 if let Some(off) = el.get("offset").and_then(Value::as_f64) {
                     rec.insert("offset".to_string(), json!(off * unit_scale));
                 }
+                if kind == "floor" {
+                    if el.get("structural").and_then(Value::as_bool) == Some(true) {
+                        rec.insert("structural".to_string(), json!(true));
+                    } else if el.get("structural").and_then(Value::as_bool) == Some(false) {
+                        rec.remove("structural");
+                    }
+                }
                 if kind == "roof" {
                     if let Some(sl) = el.get("slope_deg").and_then(Value::as_f64) {
                         rec.insert("slope".to_string(), json!(sl));
@@ -9373,5 +9387,95 @@ mod tests {
             .expect("roundtripped area in bimc");
         assert_eq!(rt_area["area_scheme"], "Gross Building");
         assert_eq!(rt_area["boundary"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn arc153_floor_structural_flag_propagates_and_prevents_gfa_double_count() {
+        let project = json!({
+            "uid": 15301,
+            "library": {
+                "1": { "kind": "type:floor", "name": "Concrete Slab 200", "guid": "ft-slab" },
+                "2": { "kind": "type:floor", "name": "Floor Layer 50", "guid": "ft-finish" }
+            },
+            "types": {
+                "floor": {
+                    "Concrete Slab 200": { "thickness": 200.0 },
+                    "Floor Layer 50": { "thickness": 50.0 }
+                }
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "2": {
+                    "guid": "fl-struct",
+                    "category": "floor",
+                    "type": "ft-slab",
+                    "level": "lvl-1",
+                    "offset": -50.0,
+                    "structural": true,
+                    "boundary": [[0.0, 0.0], [10000.0, 0.0], [10000.0, 8000.0], [0.0, 8000.0]]
+                },
+                "3": {
+                    "guid": "fl-finish",
+                    "category": "floor",
+                    "type": "ft-finish",
+                    "level": "lvl-1",
+                    "offset": 0.0,
+                    "boundary": [[0.0, 0.0], [10000.0, 0.0], [10000.0, 8000.0], [0.0, 8000.0]]
+                }
+            }
+        });
+
+        let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        let els = ir["elements"].as_array().unwrap();
+        let fl_struct = els
+            .iter()
+            .find(|e| e["extensions"]["bimcraft_id"] == "2")
+            .unwrap();
+        let fl_finish = els
+            .iter()
+            .find(|e| e["extensions"]["bimcraft_id"] == "3")
+            .unwrap();
+        assert_eq!(fl_struct["structural"], json!(true));
+        assert_eq!(fl_finish["structural"], json!(false));
+
+        // Verify metrics engine GFA anti-double-count uses the propagated structural flags -> 80 m2, not 160 m2
+        let rules = bimmux_workspace::config::default_international_classify_rules();
+        let dash = bimmux_workspace::config::DashboardConfig::default();
+        let report = bimmux_workspace::metrics::compute_metrics_report(
+            &ir,
+            "iso-9836",
+            &rules,
+            &dash,
+            3000.0,
+            &std::collections::HashSet::new(),
+            None,
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+        let gfa = report.metrics.iter().find(|m| m.id == "gfa").unwrap();
+        assert!(
+            (gfa.value.unwrap() - 80.0).abs() < 0.05,
+            "expected GFA=80 m2 without finish double-count, got {:?}",
+            gfa.value
+        );
+
+        // Roundtrip IR -> BIMCraft preserves structural: true and omits false
+        let (rt_bimc, _, _) = convert_ir_to_bimc_project(&ir, None, None).unwrap();
+        let rt_floors: Vec<&Value> = rt_bimc["elements"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|e| e["category"] == "floor")
+            .collect();
+        assert_eq!(rt_floors.len(), 2);
+        assert_eq!(
+            rt_floors
+                .iter()
+                .filter(|f| f.get("structural").and_then(Value::as_bool) == Some(true))
+                .count(),
+            1
+        );
     }
 }
