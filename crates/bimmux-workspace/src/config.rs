@@ -141,6 +141,8 @@ pub struct ElementMatcher {
     pub storey: Option<StringOrList>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structural: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub above_grade: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, StringOrList>,
     /// Exclusion matcher (single object or OR-list of matchers). Elements matching any
@@ -464,7 +466,7 @@ pub struct MetricSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agg: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub of: Option<String>,
+    pub of: Option<StringOrList>,
     #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
     pub filter: Option<ElementMatcher>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

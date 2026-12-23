@@ -303,6 +303,8 @@ export interface MetricResult {
   messages?: string[];
   origin?: MetricOrigin | null;
   reason_code?: string | null;
+  resolved_of?: string | null;
+  source_label?: string | null;
 }
 
 export interface MetricsReport {

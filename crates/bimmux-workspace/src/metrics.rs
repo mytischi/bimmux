@@ -135,6 +135,12 @@ pub struct MetricResult {
     /// Machine-readable unavailable/error reason: `"no_match"` | `"no_quantity"` | `"missing_dependency"` | `"unknown_identifier"` | `"formula_error"` | `"exec_disabled"`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<String>,
+    /// Actual resolved `of` field(s) used when evaluating this metric (especially useful for fallback chains `of: [param:X, area_plan]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_of: Option<String>,
+    /// Short human-readable data source label for subtle UI captioning (e.g. `"RUS_Area"`, `"geometry"`, `"storey_envelope_gross"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -173,6 +179,7 @@ struct FactRow {
     name: String,
     layer: String,
     structural: Option<bool>,
+    above_grade: bool,
     is_ifc: bool,
     params: HashMap<String, String>,
     num_params: HashMap<String, f64>,
@@ -1085,7 +1092,7 @@ fn preset_metric_specs(preset: &str) -> BTreeMap<String, MetricSpec> {
             MetricSpec {
                 label: Some("Gross Floor Area (GFA)".to_string()),
                 agg: Some("sum".to_string()),
-                of: Some("area_plan".to_string()),
+                of: Some(StringOrList::One("area_plan".to_string())),
                 filter: Some(ElementMatcher {
                     class: Some(StringOrList::One("gfa_slab".to_string())),
                     ..Default::default()
@@ -1101,7 +1108,7 @@ fn preset_metric_specs(preset: &str) -> BTreeMap<String, MetricSpec> {
             MetricSpec {
                 label: Some("Placed Rooms (Unreduced 1.0x)".to_string()),
                 agg: Some("sum".to_string()),
-                of: Some("area_plan".to_string()),
+                of: Some(StringOrList::One("area_plan".to_string())),
                 filter: Some(ElementMatcher {
                     kind: Some(StringOrList::One("room".to_string())),
                     class: Some(StringOrList::One("room".to_string())),
@@ -1118,7 +1125,7 @@ fn preset_metric_specs(preset: &str) -> BTreeMap<String, MetricSpec> {
             MetricSpec {
                 label: Some("Exterior Envelope Area".to_string()),
                 agg: Some("sum".to_string()),
-                of: Some("area_elevation_gross".to_string()),
+                of: Some(StringOrList::One("area_elevation_gross".to_string())),
                 filter: Some(ElementMatcher {
                     class: Some(StringOrList::One("facade".to_string())),
                     ..Default::default()
@@ -1134,7 +1141,7 @@ fn preset_metric_specs(preset: &str) -> BTreeMap<String, MetricSpec> {
             MetricSpec {
                 label: Some("Window Opening Area".to_string()),
                 agg: Some("sum".to_string()),
-                of: Some("opening_area".to_string()),
+                of: Some(StringOrList::One("opening_area".to_string())),
                 filter: Some(ElementMatcher {
                     class: Some(StringOrList::One("glazing".to_string())),
                     ..Default::default()
@@ -1161,7 +1168,7 @@ fn preset_metric_specs(preset: &str) -> BTreeMap<String, MetricSpec> {
             MetricSpec {
                 label: Some("Structural Volume".to_string()),
                 agg: Some("sum".to_string()),
-                of: Some("volume".to_string()),
+                of: Some(StringOrList::One("volume".to_string())),
                 filter: Some(ElementMatcher {
                     class: Some(StringOrList::Many(vec![
                         "gfa_slab".to_string(),
@@ -1182,7 +1189,7 @@ fn preset_metric_specs(preset: &str) -> BTreeMap<String, MetricSpec> {
             MetricSpec {
                 label: Some("Max Building Height".to_string()),
                 agg: Some("max".to_string()),
-                of: Some("height".to_string()),
+                of: Some(StringOrList::One("height".to_string())),
                 unit: Some("m".to_string()),
                 note: Some("Maximum top Z elevation above 0.000 datum across non-site model elements.".to_string()),
                 ..Default::default()
@@ -1193,7 +1200,7 @@ fn preset_metric_specs(preset: &str) -> BTreeMap<String, MetricSpec> {
             MetricSpec {
                 label: Some("Storeys".to_string()),
                 agg: Some("distinct".to_string()),
-                of: Some("storey".to_string()),
+                of: Some(StringOrList::One("storey".to_string())),
                 filter: Some(ElementMatcher {
                     class: Some(StringOrList::Many(vec![
                         "gfa_slab".to_string(),
@@ -1212,7 +1219,7 @@ fn preset_metric_specs(preset: &str) -> BTreeMap<String, MetricSpec> {
             MetricSpec {
                 label: Some("Model Elements".to_string()),
                 agg: Some("count".to_string()),
-                of: Some("count".to_string()),
+                of: Some(StringOrList::One("count".to_string())),
                 by: Some("kind".to_string()),
                 unit: Some("els".to_string()),
                 ..Default::default()
@@ -1223,7 +1230,7 @@ fn preset_metric_specs(preset: &str) -> BTreeMap<String, MetricSpec> {
             MetricSpec {
                 label: Some("Unclassified Elements".to_string()),
                 agg: Some("count".to_string()),
-                of: Some("count".to_string()),
+                of: Some(StringOrList::One("count".to_string())),
                 filter: Some(ElementMatcher {
                     class: Some(StringOrList::One("unclassified".to_string())),
                     ..Default::default()
@@ -1246,7 +1253,7 @@ fn preset_metric_specs(preset: &str) -> BTreeMap<String, MetricSpec> {
                 MetricSpec {
                     label: Some("Exterior Wall Net Area".to_string()),
                     agg: Some("sum".to_string()),
-                    of: Some("area_elevation_net".to_string()),
+                    of: Some(StringOrList::One("area_elevation_net".to_string())),
                     filter: Some(ElementMatcher {
                         class: Some(StringOrList::One("facade".to_string())),
                         ..Default::default()
@@ -1261,7 +1268,7 @@ fn preset_metric_specs(preset: &str) -> BTreeMap<String, MetricSpec> {
                 MetricSpec {
                     label: Some("Roof Surface Area".to_string()),
                     agg: Some("sum".to_string()),
-                    of: Some("area_surface".to_string()),
+                    of: Some(StringOrList::One("area_surface".to_string())),
                     filter: Some(ElementMatcher {
                         class: Some(StringOrList::One("roof".to_string())),
                         ..Default::default()
@@ -1279,7 +1286,7 @@ fn preset_metric_specs(preset: &str) -> BTreeMap<String, MetricSpec> {
                 MetricSpec {
                     label: Some("Wall Volume".to_string()),
                     agg: Some("sum".to_string()),
-                    of: Some("volume".to_string()),
+                    of: Some(StringOrList::One("volume".to_string())),
                     filter: Some(ElementMatcher {
                         kind: Some(StringOrList::One("wall".to_string())),
                         ..Default::default()
@@ -1294,7 +1301,7 @@ fn preset_metric_specs(preset: &str) -> BTreeMap<String, MetricSpec> {
                 MetricSpec {
                     label: Some("Floor Slab Volume".to_string()),
                     agg: Some("sum".to_string()),
-                    of: Some("volume".to_string()),
+                    of: Some(StringOrList::One("volume".to_string())),
                     filter: Some(ElementMatcher {
                         class: Some(StringOrList::One("gfa_slab".to_string())),
                         ..Default::default()
@@ -1309,7 +1316,7 @@ fn preset_metric_specs(preset: &str) -> BTreeMap<String, MetricSpec> {
                 MetricSpec {
                     label: Some("MEP Run Length".to_string()),
                     agg: Some("sum".to_string()),
-                    of: Some("length".to_string()),
+                    of: Some(StringOrList::One("length".to_string())),
                     filter: Some(ElementMatcher {
                         class: Some(StringOrList::One("mep".to_string())),
                         ..Default::default()
@@ -2144,6 +2151,11 @@ fn build_fact_table_inner(
         }
 
         let storey = derive_storey(z_min_m, &levels, story_height_m);
+        let level_elev_m = levels_z
+            .get(&level.to_lowercase())
+            .copied()
+            .unwrap_or(z_min_m);
+        let above_grade = infer_above_grade(&params, &level, &storey, level_elev_m);
 
         let out_sync_key = match key_prefix {
             Some(p) if !p.is_empty() => format!("{}{}", p, sync_key),
@@ -2162,6 +2174,7 @@ fn build_fact_table_inner(
             name,
             layer,
             structural,
+            above_grade,
             is_ifc,
             params,
             num_params,
@@ -2443,7 +2456,22 @@ fn eval_declarative_metric(
         .unwrap_or("sum")
         .trim()
         .to_lowercase();
-    let field = spec.of.as_deref().unwrap_or("count").trim();
+    let of_candidates: Vec<String> = match spec.of.as_ref() {
+        Some(v) => v
+            .as_slice()
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        None => Vec::new(),
+    };
+    let fields: Vec<&str> = if of_candidates.is_empty() {
+        vec!["count"]
+    } else {
+        of_candidates.iter().map(String::as_str).collect()
+    };
+    let field = fields[0];
+    let is_fallback_chain = fields.len() > 1;
     let unit = spec
         .unit
         .clone()
@@ -2473,20 +2501,29 @@ fn eval_declarative_metric(
 
     if agg == "distinct" {
         let mut distinct_buckets: BTreeMap<String, (BTreeSet<String>, Vec<String>)> = BTreeMap::new();
+        let mut used_fields: Vec<&str> = Vec::new();
         for r in &eligible {
-            let v = row_dimension(r, field);
-            let trimmed = v.trim();
-            if !trimmed.is_empty() && trimmed != "(empty)" && trimmed != "(none)" {
-                distinct_vals.insert(trimmed.to_string());
-                keys.push(r.sync_key.clone());
-                if let Some(ref by_dim) = spec.by {
-                    let bk = row_dimension(r, by_dim);
-                    let entry = distinct_buckets.entry(bk).or_default();
-                    entry.0.insert(trimmed.to_string());
-                    entry.1.push(r.sync_key.clone());
+            for &cand in &fields {
+                let v = row_dimension(r, cand);
+                let trimmed = v.trim();
+                if !trimmed.is_empty() && trimmed != "(empty)" && trimmed != "(none)" {
+                    if !used_fields.contains(&cand) {
+                        used_fields.push(cand);
+                    }
+                    distinct_vals.insert(trimmed.to_string());
+                    keys.push(r.sync_key.clone());
+                    if let Some(ref by_dim) = spec.by {
+                        let bk = row_dimension(r, by_dim);
+                        let entry = distinct_buckets.entry(bk).or_default();
+                        entry.0.insert(trimmed.to_string());
+                        entry.1.push(r.sync_key.clone());
+                    }
+                    break;
                 }
             }
         }
+        let (resolved_of, source_label) =
+            summarize_resolved_sources(&used_fields, is_fallback_chain);
         let breakdown: Vec<BreakdownBucket> = distinct_buckets
             .into_iter()
             .map(|(k, (set, bkeys))| BreakdownBucket {
@@ -2521,7 +2558,7 @@ fn eval_declarative_metric(
                 vec![if eligible_count == 0 {
                     "No matching elements in IR.".to_string()
                 } else {
-                    format!("No populated '{}' values on matching elements.", field)
+                    format!("No populated '{}' values on matching elements.", fields.join(" / "))
                 }]
             } else {
                 Vec::new()
@@ -2532,6 +2569,8 @@ fn eval_declarative_metric(
             } else {
                 None
             },
+            resolved_of,
+            source_label,
         };
     }
 
@@ -2573,6 +2612,8 @@ fn eval_declarative_metric(
             messages: Vec::new(),
             origin: None,
             reason_code: None,
+            resolved_of: Some("count".to_string()),
+            source_label: None,
         };
     }
 
@@ -2584,6 +2625,7 @@ fn eval_declarative_metric(
         .filter(|s| !s.is_empty())
         .map(|s| s.strip_prefix("param:").unwrap_or(s).trim().to_lowercase());
 
+    let mut used_fields: Vec<&str> = Vec::new();
     for r in &eligible {
         let coeff = coeff_key
             .as_ref()
@@ -2591,40 +2633,49 @@ fn eval_declarative_metric(
             .filter(|c| c.is_finite() && *c >= 0.0)
             .unwrap_or(1.0);
 
-        // Special handling for Z-sliced direct_shape or Mass massing when grouping by storey
-        if field == "area_plan"
-            && !r.massing_slices.is_empty()
-            && (r.kind == "mass" || (!ctx.has_semantic_gfa && !r.is_ifc))
-        {
-            bases.insert(if r.kind == "mass" { "derived" } else { "approximate" });
-            keys.push(r.sync_key.clone());
-            for (st_lbl, slice_a) in &r.massing_slices {
-                let adj = *slice_a * coeff;
+        for &cand in &fields {
+            // Special handling for Z-sliced direct_shape or Mass massing when grouping by storey
+            if cand == "area_plan"
+                && !r.massing_slices.is_empty()
+                && (r.kind == "mass" || (!ctx.has_semantic_gfa && !r.is_ifc))
+            {
+                if !used_fields.contains(&cand) {
+                    used_fields.push(cand);
+                }
+                bases.insert(if r.kind == "mass" { "derived" } else { "approximate" });
+                keys.push(r.sync_key.clone());
+                for (st_lbl, slice_a) in &r.massing_slices {
+                    let adj = *slice_a * coeff;
+                    values.push(adj);
+                    if let Some(ref by_dim) = spec.by {
+                        let bk = if by_dim == "storey" {
+                            st_lbl.clone()
+                        } else {
+                            row_dimension(r, by_dim)
+                        };
+                        let e = buckets.entry(bk).or_default();
+                        e.0.push(adj);
+                        e.1.push(r.sync_key.clone());
+                    }
+                }
+                break;
+            }
+
+            if let Some((v, basis)) = row_quantity(r, cand) {
+                if !used_fields.contains(&cand) {
+                    used_fields.push(cand);
+                }
+                let adj = v * coeff;
+                bases.insert(basis);
                 values.push(adj);
+                keys.push(r.sync_key.clone());
                 if let Some(ref by_dim) = spec.by {
-                    let bk = if by_dim == "storey" {
-                        st_lbl.clone()
-                    } else {
-                        row_dimension(r, by_dim)
-                    };
+                    let bk = row_dimension(r, by_dim);
                     let e = buckets.entry(bk).or_default();
                     e.0.push(adj);
                     e.1.push(r.sync_key.clone());
                 }
-            }
-            continue;
-        }
-
-        if let Some((v, basis)) = row_quantity(r, field) {
-            let adj = v * coeff;
-            bases.insert(basis);
-            values.push(adj);
-            keys.push(r.sync_key.clone());
-            if let Some(ref by_dim) = spec.by {
-                let bk = row_dimension(r, by_dim);
-                let e = buckets.entry(bk).or_default();
-                e.0.push(adj);
-                e.1.push(r.sync_key.clone());
+                break;
             }
         }
     }
@@ -2636,7 +2687,8 @@ fn eval_declarative_metric(
         } else {
             format!(
                 "{} matching element(s) lack '{}' quantity data (returning unavailable instead of 0).",
-                eligible_count, field
+                eligible_count,
+                fields.join(" / ")
             )
         };
         return MetricResult {
@@ -2666,14 +2718,19 @@ fn eval_declarative_metric(
                 }
                 .to_string(),
             ),
+            resolved_of: None,
+            source_label: None,
         };
     }
 
     let agg_val = aggregate_slice(&values, &agg);
     let basis = worst_basis(&bases);
-    let tier = tier_for_basis(basis, id, field);
+    let primary_used = used_fields.first().copied().unwrap_or(field);
+    let tier = tier_for_basis(basis, id, primary_used);
+    let (resolved_of, source_label) =
+        summarize_resolved_sources(&used_fields, is_fallback_chain);
     let mut note = spec.note.clone().unwrap_or_default();
-    if basis == "approximate" && !ctx.has_semantic_gfa && field == "area_plan" {
+    if basis == "approximate" && !ctx.has_semantic_gfa && primary_used == "area_plan" {
         note = format!(
             "Z-sliced mesh massing proxy every {:.2} m (~EST; no semantic floors in IR).",
             ctx.story_height_m
@@ -2709,6 +2766,8 @@ fn eval_declarative_metric(
         messages: Vec::new(),
         origin: None,
         reason_code: None,
+        resolved_of,
+        source_label,
     }
 }
 
@@ -2803,6 +2862,8 @@ fn eval_formula_metric(
         messages,
         origin: None,
         reason_code,
+        resolved_of: None,
+        source_label: None,
     }
 }
 
@@ -2841,6 +2902,8 @@ fn eval_external_metric(
             messages: vec!["External metric skipped because --exec was not specified.".to_string()],
             origin: None,
             reason_code: Some("exec_disabled".to_string()),
+            resolved_of: None,
+            source_label: None,
         });
     }
 
@@ -2898,6 +2961,8 @@ fn eval_external_metric(
             )],
             origin: None,
             reason_code: None,
+            resolved_of: None,
+            source_label: None,
         });
     }
 
@@ -2951,6 +3016,8 @@ fn eval_external_metric(
             messages: Vec::new(),
             origin: None,
             reason_code: None,
+            resolved_of: None,
+            source_label: None,
         });
     }
 
@@ -2988,6 +3055,8 @@ fn eval_external_metric(
             messages: Vec::new(),
             origin: None,
             reason_code: None,
+            resolved_of: None,
+            source_label: None,
         });
     }
 
@@ -3011,6 +3080,8 @@ fn eval_external_metric(
         messages: vec!["External command output did not contain 'value' or 'diagnostics'.".to_string()],
         origin: None,
         reason_code: Some("no_quantity".to_string()),
+        resolved_of: None,
+        source_label: None,
     })
 }
 
@@ -3292,6 +3363,94 @@ fn slice_mesh_area_at_z(verts: &[[f64; 3]], tris: &[[usize; 3]], z_cut: f64) -> 
 // Geometry & Matching Helpers
 // ---------------------------------------------------------------------------
 
+/// Determine whether an element sits above grade (`true`) or below grade / basement (`false`).
+/// Checks explicit boolean parameters first, then basement level/storey naming, then elevation >= -1.0 m.
+fn infer_above_grade(
+    params: &HashMap<String, String>,
+    level: &str,
+    storey: &str,
+    elev_m: f64,
+) -> bool {
+    let parse_bool = |v: &str| -> Option<bool> {
+        match v.trim().to_lowercase().as_str() {
+            "true" | "1" | "yes" | "да" => Some(true),
+            "false" | "0" | "no" | "нет" => Some(false),
+            _ => None,
+        }
+    };
+    for key in [
+        "rus_basementfloor",
+        "isbasement",
+        "is_basement",
+        "basement",
+        "below_grade",
+    ] {
+        if let Some(val) = params.get(key).and_then(|s| parse_bool(s)) {
+            return !val;
+        }
+    }
+    for key in ["above_grade", "abovegrade", "isabovegrade"] {
+        if let Some(val) = params.get(key).and_then(|s| parse_bool(s)) {
+            return val;
+        }
+    }
+    let hay = format!("{} {}", level, storey).to_lowercase();
+    if hay.contains("подвал")
+        || hay.contains("подзем")
+        || hay.contains("basement")
+        || hay.contains("underground")
+        || hay.starts_with("b0")
+        || hay.starts_with("b1")
+        || hay.starts_with("b-")
+    {
+        return false;
+    }
+    elev_m >= -1.0
+}
+
+/// Produce `(resolved_of, source_label)` from the actual field(s) matched during metric evaluation.
+fn summarize_resolved_sources(
+    used_fields: &[&str],
+    is_fallback_chain: bool,
+) -> (Option<String>, Option<String>) {
+    if used_fields.is_empty() {
+        return (None, None);
+    }
+    let resolved = used_fields.join(" + ");
+    let has_param = used_fields.iter().any(|f| f.starts_with("param:"));
+    let has_env = used_fields.iter().any(|f| f.starts_with("storey_envelope_"));
+    let label = if is_fallback_chain || has_param || has_env {
+        if used_fields.len() == 1 {
+            let f = used_fields[0];
+            if let Some(p) = f.strip_prefix("param:") {
+                let short = p.rsplit('.').next().unwrap_or(p).trim();
+                Some(short.to_string())
+            } else if f.starts_with("storey_envelope_") {
+                Some(f.to_string())
+            } else {
+                Some("geometry".to_string())
+            }
+        } else {
+            let parts: Vec<String> = used_fields
+                .iter()
+                .map(|f| {
+                    if let Some(p) = f.strip_prefix("param:") {
+                        p.rsplit('.').next().unwrap_or(p).trim().to_string()
+                    } else if f.starts_with("storey_envelope_") {
+                        (*f).to_string()
+                    } else {
+                        "geometry".to_string()
+                    }
+                })
+                .collect();
+            Some(parts.join(" + "))
+        }
+    } else {
+        None
+    };
+    (Some(resolved), label)
+}
+
 fn matches_element(row: &FactRow, m: &ElementMatcher) -> bool {
     if let Some(ref want) = m.source {
         if !matches_any_glob(&row.source, &want.as_slice()) {
@@ -3340,6 +3499,11 @@ fn matches_element(row: &FactRow, m: &ElementMatcher) -> bool {
     }
     if let Some(want_st) = m.structural {
         if row.structural != Some(want_st) {
+            return false;
+        }
+    }
+    if let Some(want_ag) = m.above_grade {
+        if row.above_grade != want_ag {
             return false;
         }
     }
@@ -4209,7 +4373,7 @@ mod tests {
             MetricSpec {
                 label: Some("Parking slots".into()),
                 agg: Some("count".into()),
-                of: Some("count".into()),
+                of: Some(StringOrList::One("count".into())),
                 filter: Some(ElementMatcher {
                     category: Some(StringOrList::One("OST_Parking".into())),
                     ..Default::default()
@@ -4224,7 +4388,7 @@ mod tests {
             MetricSpec {
                 label: Some("СПП в ГНС".into()),
                 agg: Some("sum".into()),
-                of: Some("area_plan".into()),
+                of: Some(StringOrList::One("area_plan".into())),
                 filter: Some(ElementMatcher {
                     kind: Some(StringOrList::One("area".into())),
                     params: BTreeMap::from([(
@@ -4243,7 +4407,7 @@ mod tests {
             MetricSpec {
                 label: Some("Квартирография (шт)".into()),
                 agg: Some("distinct".into()),
-                of: Some("param:Apt_No".into()),
+                of: Some(StringOrList::One("param:Apt_No".into())),
                 filter: Some(ElementMatcher {
                     kind: Some(StringOrList::One("room".into())),
                     ..Default::default()
@@ -4258,7 +4422,7 @@ mod tests {
             MetricSpec {
                 label: Some("Продаваемая площадь (с коэф.)".into()),
                 agg: Some("sum".into()),
-                of: Some("area_plan".into()),
+                of: Some(StringOrList::One("area_plan".into())),
                 coeff_param: Some("Area_Coeff".into()),
                 filter: Some(ElementMatcher {
                     kind: Some(StringOrList::One("room".into())),
@@ -4497,7 +4661,7 @@ END-ISO-10303-21;
             MetricSpec {
                 label: Some("GFA by Source".into()),
                 agg: Some("sum".into()),
-                of: Some("area_plan".into()),
+                of: Some(StringOrList::One("area_plan".into())),
                 filter: Some(ElementMatcher {
                     class: Some(StringOrList::One("gfa_slab".into())),
                     ..Default::default()
@@ -4512,7 +4676,7 @@ END-ISO-10303-21;
             MetricSpec {
                 label: Some("AR GFA".into()),
                 agg: Some("sum".into()),
-                of: Some("area_plan".into()),
+                of: Some(StringOrList::One("area_plan".into())),
                 filter: Some(ElementMatcher {
                     source: Some(StringOrList::One("ar".into())),
                     class: Some(StringOrList::One("gfa_slab".into())),
@@ -4906,5 +5070,74 @@ metrics:
         assert!(err.is_err(), "unknown preset must fail loudly");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arc154_fallback_of_chain_and_above_grade_filter() {
+        let yaml = r#"
+schema: bimmux.dashboard/1
+preset: none
+metrics:
+  rooms_above:
+    label: Above-grade rooms
+    agg: sum
+    of: [param:DeclaredArea, area_plan]
+    by: storey
+    unit: m2
+    where:
+      kind: room
+      above_grade: true
+  rooms_below:
+    label: Below-grade rooms
+    agg: sum
+    of: [param:DeclaredArea, area_plan]
+    by: storey
+    unit: m2
+    where:
+      kind: room
+      above_grade: false
+"#;
+        let dash: DashboardConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let resolved = resolve_dashboard_layers(None, &dash, None, None, None).unwrap();
+
+        // 1. Model with DeclaredArea parameter + explicit RUS_BasementFloor flags -> uses DeclaredArea
+        let ir_with_param = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/b1", "kind": "level", "name": "Basement -1", "elevation": -3300.0 },
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": -200.0 },
+                { "sync_key": "rm/1", "kind": "room", "name": "Lobby", "level": "Level 1", "area_m2": 99.0, "parameters": { "DeclaredArea": 100.5, "RUS_BasementFloor": "false" } },
+                { "sync_key": "rm/b1", "kind": "room", "name": "Parking", "level": "Basement -1", "area_m2": 200.0, "parameters": { "DeclaredArea": 205.0, "RUS_BasementFloor": "true" } }
+            ]
+        });
+        let facts1 = build_source_facts(&ir_with_param, &default_international_classify_rules(), 3000.0, None, None, None);
+        let rep1 = compute_metrics_report_resolved(&[&facts1], &resolved, &HashSet::new(), None, false, true, None, "s1".into(), None).unwrap();
+        let above1 = rep1.metrics.iter().find(|m| m.id == "rooms_above").unwrap();
+        let below1 = rep1.metrics.iter().find(|m| m.id == "rooms_below").unwrap();
+        assert!((above1.value.unwrap() - 100.5).abs() < 1e-3);
+        assert_eq!(above1.resolved_of.as_deref(), Some("param:DeclaredArea"));
+        assert_eq!(above1.source_label.as_deref(), Some("DeclaredArea"));
+        assert!((below1.value.unwrap() - 205.0).abs() < 1e-3);
+
+        // 2. Raw BIMCraft-like model without DeclaredArea or RUS_BasementFloor -> falls back to area_plan & elevation >= -1.0m
+        let ir_geom_only = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/b1", "kind": "level", "name": "B01", "elevation": -3300.0 },
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": -200.0 },
+                { "sync_key": "rm/1", "kind": "room", "name": "Lobby", "level": "L1", "area_m2": 99.0 },
+                { "sync_key": "rm/b1", "kind": "room", "name": "Parking", "level": "B01", "area_m2": 200.0 }
+            ]
+        });
+        let facts2 = build_source_facts(&ir_geom_only, &default_international_classify_rules(), 3000.0, None, None, None);
+        let rep2 = compute_metrics_report_resolved(&[&facts2], &resolved, &HashSet::new(), None, false, true, None, "s2".into(), None).unwrap();
+        let above2 = rep2.metrics.iter().find(|m| m.id == "rooms_above").unwrap();
+        let below2 = rep2.metrics.iter().find(|m| m.id == "rooms_below").unwrap();
+        assert!((above2.value.unwrap() - 99.0).abs() < 1e-3);
+        assert_eq!(above2.resolved_of.as_deref(), Some("area_plan"));
+        assert_eq!(above2.source_label.as_deref(), Some("geometry"));
+        assert!((below2.value.unwrap() - 200.0).abs() < 1e-3);
     }
 }

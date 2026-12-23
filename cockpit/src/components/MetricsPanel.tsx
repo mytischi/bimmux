@@ -320,7 +320,8 @@ export function MetricsPanel({
     } else {
       setMMode("declarative");
       setMAgg(String(spec.agg || "sum"));
-      const ofVal = String(spec.of || "area_plan");
+      const ofRaw = Array.isArray(spec.of) ? spec.of[0] : spec.of;
+      const ofVal = String(ofRaw || "area_plan");
       if (ofVal.startsWith("param:")) {
         setMOf("__param__");
         setMOfParam(ofVal.slice("param:".length));
@@ -1400,28 +1401,50 @@ function Figure({ m }: { m: MetricResult }) {
   );
 }
 
-/** Second line of a tile: change against the compared project, or coverage when it is partial. */
+/** Second line of a tile: change against the compared project, coverage, or subtle data source caption. */
 function Footnote({ m }: { m: MetricResult }) {
   if (m.value === null) return null;
+  const srcText = formatSourceCaption(m.source_label);
+  let primary: ReactNode = null;
   if (m.delta) {
     const { abs, pct } = m.delta;
-    return (
+    primary = (
       <span className="kpi-note num">
         {abs >= 0 ? "+" : "−"}
         {formatNum(Math.abs(abs))}
         {pct !== null && pct !== undefined ? ` (${pct >= 0 ? "+" : "−"}${Math.abs(pct).toFixed(1)}%)` : ""}
       </span>
     );
-  }
-  if (m.status === "fail") return <span className="kpi-note">{t("m.outside")}</span>;
-  if (m.coverage.measured < m.coverage.eligible) {
-    return (
+  } else if (m.status === "fail") {
+    primary = <span className="kpi-note">{t("m.outside")}</span>;
+  } else if (m.coverage.measured < m.coverage.eligible) {
+    primary = (
       <span className="kpi-note num">
         {t("m.coverage", { n: m.coverage.measured, total: m.coverage.eligible })}
       </span>
     );
   }
-  return null;
+  if (!primary && !srcText) return null;
+  return (
+    <>
+      {primary}
+      {srcText ? <span className="kpi-source">{srcText}</span> : null}
+    </>
+  );
+}
+
+function formatSourceCaption(raw?: string | null): string {
+  if (!raw) return "";
+  return raw
+    .split(" + ")
+    .map((part) => {
+      const p = part.trim();
+      if (p === "geometry") return t("m.srcGeometry");
+      if (p === "storey_envelope_gross") return t("m.srcEnvelopeGross");
+      if (p === "storey_envelope_net") return t("m.srcEnvelopeNet");
+      return p;
+    })
+    .join(" / ");
 }
 
 const isTally = (m: MetricResult) => m.unit === "count" || m.unit === "els";

@@ -1791,6 +1791,11 @@ section.card > p {
   color: var(--fg-2);
   font-size: 11.5px;
 }
+.kpi-source {
+  color: var(--fg-3);
+  font-size: 10.5px;
+  line-height: 1.25;
+}
 .kpi-actions {
   display: inline-flex;
   flex-shrink: 0;
