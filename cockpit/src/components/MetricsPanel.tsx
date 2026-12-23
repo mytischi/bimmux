@@ -688,9 +688,6 @@ export function MetricsPanel({
     );
   };
 
-  const hasEstimated = list.some((m) => m.value !== null && m.tier === "B");
-  const hasDeclared = list.some((m) => m.value !== null && m.tier === "C");
-
   const activePresetLabel =
     presetOptions.find((o) => o.id === project.preset)?.label || project.preset;
 
@@ -1321,13 +1318,6 @@ export function MetricsPanel({
           </section>
         ) : null}
       </div>
-
-      {hasEstimated || hasDeclared ? (
-        <p className="legend">
-          {hasEstimated ? <span>{t("m.estimated")}</span> : null}
-          {hasDeclared ? <span>{t("m.declared")}</span> : null}
-        </p>
-      ) : null}
     </div>
   );
 }
@@ -1351,7 +1341,7 @@ function formatUnavailableReason(m: MetricResult): string {
   }
 }
 
-/** Number with its unit and a typographic accuracy mark (~ estimated, † declared). */
+/** Number with its unit. */
 function Figure({ m }: { m: MetricResult }) {
   if (m.value === null) {
     return (
@@ -1363,9 +1353,7 @@ function Figure({ m }: { m: MetricResult }) {
   const unit = prettyUnit(m.unit);
   return (
     <span className="figure num">
-      {m.tier === "B" ? <span className="fig-mark">~</span> : null}
       <span className="fig-val">{formatNum(m.value)}</span>
-      {m.tier === "C" ? <span className="fig-mark sup">†</span> : null}
       {unit ? <span className="fig-unit">{unit}</span> : null}
     </span>
   );
