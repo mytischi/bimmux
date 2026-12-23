@@ -1633,5 +1633,32 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.True(Order("mullion") < Order("wall"));
             Assert.True(Order("curtain_panel") < Order("wall"));
         }
+
+        [Fact]
+        public void Arc152_AreaSchemeResolutionAndSelection()
+        {
+            var direct = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["area_scheme"] = "Gross Building"
+            };
+            Assert.Equal("Gross Building", BimBuilder.ResolveRequestedAreaScheme(direct));
+
+            var fromParam = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["parameters"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["AreaScheme"] = "Rentable"
+                }
+            };
+            Assert.Equal("Rentable", BimBuilder.ResolveRequestedAreaScheme(fromParam));
+            Assert.Equal(string.Empty, BimBuilder.ResolveRequestedAreaScheme(new Dictionary<string, object>()));
+
+            var schemes = new List<string> { "Gross Building", "Rentable", "Net Floor" };
+            Assert.Equal(0, BimBuilder.SelectAreaPlanIndex(schemes, string.Empty));
+            Assert.Equal(1, BimBuilder.SelectAreaPlanIndex(schemes, "Rentable"));
+            Assert.Equal(2, BimBuilder.SelectAreaPlanIndex(schemes, "net floor"));
+            Assert.Equal(-1, BimBuilder.SelectAreaPlanIndex(schemes, "Missing Scheme"));
+            Assert.Equal(-1, BimBuilder.SelectAreaPlanIndex(new List<string>(), "Rentable"));
+        }
     }
 }

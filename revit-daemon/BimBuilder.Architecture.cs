@@ -1357,6 +1357,44 @@ namespace Bimmux.RevitDaemon
             return new BimApplyItemResult { Element = created, Action = recreated ? "recreated" : "created" };
         }
 
+        internal static string ResolveRequestedAreaScheme(Dictionary<string, object> el)
+        {
+            if (el == null) return string.Empty;
+            var direct = JsonCodec.GetString(el, "area_scheme", string.Empty)?.Trim();
+            if (!string.IsNullOrEmpty(direct))
+                return direct;
+            if (el.TryGetValue("parameters", out var pObj) && pObj is Dictionary<string, object> pDict)
+            {
+                var fromParam = JsonCodec.GetString(pDict, "AreaScheme", string.Empty)?.Trim();
+                if (!string.IsNullOrEmpty(fromParam))
+                    return fromParam;
+                var fromSnake = JsonCodec.GetString(pDict, "area_scheme", string.Empty)?.Trim();
+                if (!string.IsNullOrEmpty(fromSnake))
+                    return fromSnake;
+            }
+            return string.Empty;
+        }
+
+        internal static int SelectAreaPlanIndex(IReadOnlyList<string> candidateSchemes, string requestedScheme)
+        {
+            if (candidateSchemes == null || candidateSchemes.Count == 0)
+                return -1;
+            var req = (requestedScheme ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(req))
+                return 0;
+            for (int i = 0; i < candidateSchemes.Count; i++)
+            {
+                if (string.Equals((candidateSchemes[i] ?? string.Empty).Trim(), req, StringComparison.Ordinal))
+                    return i;
+            }
+            for (int i = 0; i < candidateSchemes.Count; i++)
+            {
+                if (string.Equals((candidateSchemes[i] ?? string.Empty).Trim(), req, StringComparison.OrdinalIgnoreCase))
+                    return i;
+            }
+            return -1;
+        }
+
         private static BimApplyItemResult UpsertArea(BimBuildContext b, Dictionary<string, object> el, TrackRecord existing)
         {
             var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
@@ -1364,11 +1402,15 @@ namespace Bimmux.RevitDaemon
             var pt = ResolveSpatialLocation(b, el, "Area");
             var name = JsonCodec.GetString(el, "name");
             var number = JsonCodec.GetString(el, "number");
+            var requestedScheme = ResolveRequestedAreaScheme(el);
 
             bool recreated = false;
             if (existing?.Element is Area existingArea)
             {
-                if (existingArea.LevelId == level.Id)
+                bool sameScheme = string.IsNullOrEmpty(requestedScheme)
+                    || string.Equals((existingArea.AreaScheme?.Name ?? string.Empty).Trim(), requestedScheme, StringComparison.OrdinalIgnoreCase);
+
+                if (existingArea.LevelId == level.Id && sameScheme)
                 {
                     if (existingArea.Location is LocationPoint lp)
                     {
@@ -1392,26 +1434,54 @@ namespace Bimmux.RevitDaemon
                 recreated = true;
             }
 
-            var areaPlan = new FilteredElementCollector(b.Doc)
+            var areaPlansOnLevel = new FilteredElementCollector(b.Doc)
                 .OfClass(typeof(ViewPlan))
                 .Cast<ViewPlan>()
-                .FirstOrDefault(v => !v.IsTemplate && v.ViewType == ViewType.AreaPlan && v.GenLevel != null && v.GenLevel.Id == level.Id);
+                .Where(v => !v.IsTemplate && v.ViewType == ViewType.AreaPlan && v.GenLevel != null && v.GenLevel.Id == level.Id)
+                .ToList();
 
-            if (areaPlan == null)
+            var candidateSchemeNames = areaPlansOnLevel
+                .Select(v => v.AreaScheme?.Name ?? string.Empty)
+                .ToList();
+            int selectedIdx = SelectAreaPlanIndex(candidateSchemeNames, requestedScheme);
+
+            if (selectedIdx < 0)
             {
+                var availableSchemes = candidateSchemeNames
+                    .Where(s => !string.IsNullOrWhiteSpace(s))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                bool schemeSpecified = !string.IsNullOrEmpty(requestedScheme);
+                string message = schemeSpecified
+                    ? $"No AreaPlan view exists on level '{level.Name}' for area_scheme '{requestedScheme}' to place area '{syncKey}'."
+                    : $"No AreaPlan view exists on level '{level.Name}' to place area '{syncKey}'.";
+                string availText = availableSchemes.Count > 0
+                    ? $" Available AreaSchemes on this level: {string.Join(", ", availableSchemes)}."
+                    : string.Empty;
+                string hint = schemeSpecified
+                    ? $"Create an Area Plan view for scheme '{requestedScheme}' on level '{level.Name}' in Revit (Architecture -> Room & Area -> Area Plan) before applying kind='area' elements.{availText}"
+                    : $"Create an Area Plan view for level '{level.Name}' in Revit (Architecture -> Room & Area -> Area Plan) before applying kind='area' elements on this level.";
+                var ctx = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["level"] = level.Name
+                };
+                if (schemeSpecified)
+                {
+                    ctx["area_scheme"] = requestedScheme;
+                    ctx["available_area_schemes"] = availableSchemes.Cast<object>().ToList();
+                }
+
                 throw new BimmuxException(
                     "MISSING_AREA_PLAN",
-                    $"No AreaPlan view exists on level '{level.Name}' to place area '{syncKey}'.",
-                    hint: $"Create an Area Plan view for level '{level.Name}' in Revit (Architecture -> Room & Area -> Area Plan) before applying kind='area' elements on this level.",
+                    message,
+                    hint: hint,
                     retryable: false,
                     syncKey: syncKey,
-                    field: "level",
-                    context: new Dictionary<string, object>(StringComparer.Ordinal)
-                    {
-                        ["level"] = level.Name
-                    });
+                    field: schemeSpecified ? "area_scheme" : "level",
+                    context: ctx);
             }
 
+            var areaPlan = areaPlansOnLevel[selectedIdx];
             var created = b.Doc.Create.NewArea(areaPlan, new UV(pt.X, pt.Y));
             if (created == null)
                 throw new InvalidOperationException($"Revit returned null creating Area '{syncKey}' on AreaPlan '{areaPlan.Name}'.");

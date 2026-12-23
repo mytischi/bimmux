@@ -2849,6 +2849,8 @@ pub fn convert_bimc_project(
     let mut host_sync_keys_by_guid: HashMap<String, String> = HashMap::new();
     type RoomBoundSeg = ([f64; 2], [f64; 2], f64);
     let mut room_bounds_by_level: HashMap<String, Vec<RoomBoundSeg>> = HashMap::new();
+    let mut area_bounds_by_level_scheme: HashMap<(String, String), Vec<RoomBoundSeg>> =
+        HashMap::new();
     let mut room_arcs_by_level: HashMap<String, Vec<([f64; 2], f64)>> = HashMap::new();
     let room_area_at_finish = root
         .get("room_area")
@@ -2863,6 +2865,23 @@ pub fn convert_bimc_project(
             if let (Some(s), Some(e)) = (get_point2(el.get("start")), get_point2(el.get("end"))) {
                 let lvl_guid = el.get("level").and_then(Value::as_str).unwrap_or("").to_string();
                 room_bounds_by_level.entry(lvl_guid).or_default().push((s, e, 0.0));
+            }
+            continue;
+        }
+        if cat == "areaseparator" {
+            if let (Some(s), Some(e)) = (get_point2(el.get("start")), get_point2(el.get("end"))) {
+                let lvl_guid = el.get("level").and_then(Value::as_str).unwrap_or("").to_string();
+                let scheme_key = el
+                    .get("area_scheme")
+                    .or_else(|| el.get("scheme"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase();
+                area_bounds_by_level_scheme
+                    .entry((lvl_guid, scheme_key))
+                    .or_default()
+                    .push((s, e, 0.0));
             }
             continue;
         }
@@ -3018,6 +3037,8 @@ pub fn convert_bimc_project(
     let mut skipped_non_model = 0usize;
     let mut skipped_nested_elements = 0usize;
     let mut skipped_unsupported_3d: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut unenclosed_rooms: Vec<Value> = Vec::new();
+    let mut unenclosed_areas: Vec<Value> = Vec::new();
 
     for (id_str, el) in &sorted_entries {
         let cat = el
@@ -3664,17 +3685,13 @@ pub fn convert_bimc_project(
                         .map(|l| (l.name.clone(), l.elevation))
                         .unwrap_or_else(|| (default_level_name.clone(), default_level_elev));
                     let sk = rt_sync_key.unwrap_or_else(|| format!("bimcraft/room/{}", slug));
+                    let room_name = el.get("name").and_then(Value::as_str).unwrap_or("Room");
+                    let room_num = el.get("number").and_then(Value::as_str).unwrap_or(id_str);
                     let mut obj = Map::new();
                     obj.insert("sync_key".to_string(), json!(sk));
                     obj.insert("kind".to_string(), json!("room"));
-                    obj.insert(
-                        "name".to_string(),
-                        json!(el.get("name").and_then(Value::as_str).unwrap_or("Room")),
-                    );
-                    obj.insert(
-                        "number".to_string(),
-                        json!(el.get("number").and_then(Value::as_str).unwrap_or(id_str)),
-                    );
+                    obj.insert("name".to_string(), json!(room_name));
+                    obj.insert("number".to_string(), json!(room_num));
                     if let Some(t_ref) = el.get("type").and_then(Value::as_str) {
                         let t_name = guid_to_name
                             .get(t_ref)
@@ -3696,47 +3713,226 @@ pub fn convert_bimc_project(
                     );
 
                     // Compute exact enclosed room polygon & net area from surrounding walls + roomseparators
-                    if let Some(segs) = room_bounds_by_level.get(lvl_guid) {
-                        let enclosed = compute_room_boundary_polygon(pt, segs, room_area_at_finish)
-                            .or_else(|| {
-                                if room_area_at_finish {
-                                    compute_room_boundary_polygon(pt, segs, false)
-                                } else {
-                                    None
-                                }
-                            });
-                        if let Some((poly_xy, area_m2)) = enclosed {
-                            let rounded_a = (area_m2 * 1000.0).round() / 1000.0;
-                            obj.insert("area_m2".to_string(), json!(rounded_a));
-                            let arc_circles = room_arcs_by_level
-                                .get(lvl_guid)
-                                .map(Vec::as_slice)
-                                .unwrap_or(&[]);
-                            if let Some(loop_curves) = room_polygon_to_curve_loop(
-                                &poly_xy,
-                                z_base - origin_shift[2],
-                                origin_shift,
-                                arc_circles,
-                            ) {
-                                obj.insert("boundary".to_string(), Value::Array(loop_curves));
+                    let enclosed = room_bounds_by_level.get(lvl_guid).and_then(|segs| {
+                        compute_room_boundary_polygon(pt, segs, room_area_at_finish).or_else(|| {
+                            if room_area_at_finish {
+                                compute_room_boundary_polygon(pt, segs, false)
+                            } else {
+                                None
                             }
+                        })
+                    });
+                    if let Some((poly_xy, area_m2)) = enclosed {
+                        let rounded_a = (area_m2 * 1000.0).round() / 1000.0;
+                        obj.insert("area_m2".to_string(), json!(rounded_a));
+                        let arc_circles = room_arcs_by_level
+                            .get(lvl_guid)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        if let Some(loop_curves) = room_polygon_to_curve_loop(
+                            &poly_xy,
+                            z_base - origin_shift[2],
+                            origin_shift,
+                            arc_circles,
+                        ) {
+                            obj.insert("boundary".to_string(), Value::Array(loop_curves));
+                        }
 
-                            // Compute volume_m3 when upper limit / limit_offset yields positive height
-                            let top_z = el
-                                .get("top_level")
-                                .and_then(Value::as_str)
-                                .and_then(|tg| levels_by_guid.get(tg).map(|l| l.elevation))
-                                .unwrap_or(lvl_elev)
-                                + el.get("limit_offset").and_then(Value::as_f64).unwrap_or(2800.0);
-                            let h_m = (top_z - z_base) * 0.001;
-                            if h_m > 0.1 {
-                                let vol = (area_m2 * h_m * 1000.0).round() / 1000.0;
-                                obj.insert("volume_m3".to_string(), json!(vol));
+                        // Compute height & volume_m3 when upper limit / limit_offset yields positive height
+                        let top_z = el
+                            .get("top_level")
+                            .and_then(Value::as_str)
+                            .and_then(|tg| levels_by_guid.get(tg).map(|l| l.elevation))
+                            .unwrap_or(lvl_elev)
+                            + el.get("limit_offset").and_then(Value::as_f64).unwrap_or(2800.0);
+                        let h_mm = top_z - z_base;
+                        let h_m = h_mm * 0.001;
+                        if h_m > 0.1 {
+                            obj.insert("height".to_string(), json!(h_mm.round()));
+                            let vol = (area_m2 * h_m * 1000.0).round() / 1000.0;
+                            obj.insert("volume_m3".to_string(), json!(vol));
+                        }
+                    } else {
+                        unenclosed_rooms.push(json!({
+                            "sync_key": sk,
+                            "bimcraft_id": id_str,
+                            "name": room_name,
+                            "number": room_num,
+                            "level": lvl_name,
+                        }));
+                    }
+
+                    attach_bimcraft_params(&mut obj, el, &guid_to_name);
+                    attach_revit_adoption_hint(&mut obj, rt_unique_id.as_deref());
+                    obj.insert(
+                        "extensions".to_string(),
+                        json!({ "bimcraft_id": id_str, "bimcraft_guid": guid }),
+                    );
+                    elements_out.push(Value::Object(obj));
+                }
+            }
+            "area" => {
+                let lvl_guid = el.get("level").and_then(Value::as_str).unwrap_or("");
+                let (lvl_name, lvl_elev) = levels_by_guid
+                    .get(lvl_guid)
+                    .map(|l| (l.name.clone(), l.elevation))
+                    .unwrap_or_else(|| (default_level_name.clone(), default_level_elev));
+                let z_base = lvl_elev + el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0);
+                let z_out = z_base - origin_shift[2];
+                let area_name = el.get("name").and_then(Value::as_str).unwrap_or("Area");
+                let area_num = el.get("number").and_then(Value::as_str).unwrap_or(id_str);
+                let explicit_bnd = extract_points2_mm(el.get("boundary"));
+                let pt_opt = get_point2(el.get("point"));
+                if pt_opt.is_some() || explicit_bnd.len() >= 3 {
+                    let sk = rt_sync_key.unwrap_or_else(|| format!("bimcraft/area/{}", slug));
+                    let mut obj = Map::new();
+                    obj.insert("sync_key".to_string(), json!(sk));
+                    obj.insert("kind".to_string(), json!("area"));
+                    obj.insert("name".to_string(), json!(area_name));
+                    obj.insert("number".to_string(), json!(area_num));
+                    obj.insert("level".to_string(), json!(lvl_name));
+
+                    let mut scheme_name = el
+                        .get("area_scheme")
+                        .or_else(|| el.get("scheme"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    if let Some(t_ref) = el.get("type").and_then(Value::as_str) {
+                        let t_name = guid_to_name
+                            .get(t_ref)
+                            .map(String::as_str)
+                            .unwrap_or(t_ref)
+                            .trim();
+                        if !t_name.is_empty() {
+                            obj.insert("type_name".to_string(), json!(t_name));
+                            if scheme_name.is_none() {
+                                scheme_name = Some(t_name.to_string());
                             }
                         }
                     }
 
+                    let mut resolved_poly_xy: Option<Vec<[f64; 2]>> = None;
+                    let mut resolved_area_m2: Option<f64> = el.get("area_m2").and_then(Value::as_f64).filter(|a| *a > 0.0);
+
+                    if explicit_bnd.len() >= 3 {
+                        let shifted: Vec<[f64; 2]> = explicit_bnd
+                            .iter()
+                            .map(|p| [p[0] - origin_shift[0], p[1] - origin_shift[1]])
+                            .collect();
+                        let mut net_mm2 = polygon_area_xy_mm2(&explicit_bnd);
+                        if let Some(openings) = el.get("openings").and_then(Value::as_array) {
+                            let mut out_ops = Vec::new();
+                            for op in openings {
+                                let opts = extract_points2_mm(Some(op));
+                                if opts.len() >= 3 {
+                                    net_mm2 = (net_mm2 - polygon_area_xy_mm2(&opts)).max(0.0);
+                                    let shifted_op: Vec<[f64; 2]> = opts
+                                        .iter()
+                                        .map(|p| [p[0] - origin_shift[0], p[1] - origin_shift[1]])
+                                        .collect();
+                                    if let Some(op_loop) = polygon_to_curve_loop(&shifted_op, z_out) {
+                                        out_ops.push(Value::Array(op_loop));
+                                    }
+                                }
+                            }
+                            if !out_ops.is_empty() {
+                                obj.insert("openings".to_string(), Value::Array(out_ops));
+                            }
+                        }
+                        if let Some(loop_curves) = polygon_to_curve_loop(&shifted, z_out) {
+                            obj.insert("boundary".to_string(), Value::Array(loop_curves));
+                        }
+                        if resolved_area_m2.is_none() && net_mm2 > 1.0 {
+                            resolved_area_m2 = Some(net_mm2 * 1e-6);
+                        }
+                        resolved_poly_xy = Some(explicit_bnd);
+                    } else if let Some(pt) = pt_opt {
+                        let scheme_key = scheme_name
+                            .as_deref()
+                            .unwrap_or("")
+                            .trim()
+                            .to_lowercase();
+                        let segs_opt = area_bounds_by_level_scheme
+                            .get(&(lvl_guid.to_string(), scheme_key))
+                            .or_else(|| {
+                                area_bounds_by_level_scheme
+                                    .get(&(lvl_guid.to_string(), String::new()))
+                            })
+                            .or_else(|| room_bounds_by_level.get(lvl_guid));
+                        if let Some(segs) = segs_opt {
+                            if let Some((poly_xy, area_m2)) =
+                                compute_room_boundary_polygon(pt, segs, false)
+                            {
+                                let shifted: Vec<[f64; 2]> = poly_xy
+                                    .iter()
+                                    .map(|p| [p[0] - origin_shift[0], p[1] - origin_shift[1]])
+                                    .collect();
+                                if let Some(loop_curves) = polygon_to_curve_loop(&shifted, z_out) {
+                                    obj.insert("boundary".to_string(), Value::Array(loop_curves));
+                                }
+                                if resolved_area_m2.is_none() {
+                                    resolved_area_m2 = Some(area_m2);
+                                }
+                                resolved_poly_xy = Some(poly_xy);
+                            }
+                        }
+                    }
+
+                    if let Some(pt) = pt_opt {
+                        obj.insert(
+                            "location".to_string(),
+                            json!([pt[0] - origin_shift[0], pt[1] - origin_shift[1], z_out]),
+                        );
+                    } else if let Some(ref poly) = resolved_poly_xy {
+                        if !poly.is_empty() {
+                            let n = poly.len() as f64;
+                            let cx = poly.iter().map(|p| p[0]).sum::<f64>() / n;
+                            let cy = poly.iter().map(|p| p[1]).sum::<f64>() / n;
+                            obj.insert(
+                                "location".to_string(),
+                                json!([cx - origin_shift[0], cy - origin_shift[1], z_out]),
+                            );
+                        }
+                    }
+
+                    if let Some(a) = resolved_area_m2 {
+                        let rounded_a = (a * 1000.0).round() / 1000.0;
+                        obj.insert("area_m2".to_string(), json!(rounded_a));
+                    } else if !obj.contains_key("boundary") {
+                        unenclosed_areas.push(json!({
+                            "sync_key": sk,
+                            "bimcraft_id": id_str,
+                            "name": area_name,
+                            "number": area_num,
+                            "level": lvl_name,
+                            "area_scheme": scheme_name.clone().unwrap_or_default(),
+                        }));
+                    }
+
                     attach_bimcraft_params(&mut obj, el, &guid_to_name);
+                    if scheme_name.is_none() {
+                        scheme_name = obj
+                            .get("parameters")
+                            .and_then(Value::as_object)
+                            .and_then(|pm| pm.get("AreaScheme").or_else(|| pm.get("area_scheme")))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from);
+                    }
+                    if let Some(ref s_name) = scheme_name {
+                        obj.insert("area_scheme".to_string(), json!(s_name));
+                        let params_entry = obj
+                            .entry("parameters".to_string())
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        if let Some(pm) = params_entry.as_object_mut() {
+                            pm.entry("AreaScheme".to_string())
+                                .or_insert_with(|| json!(s_name));
+                        }
+                    }
+
                     attach_revit_adoption_hint(&mut obj, rt_unique_id.as_deref());
                     obj.insert(
                         "extensions".to_string(),
@@ -3981,6 +4177,64 @@ pub fn convert_bimc_project(
                 def["hosting"] = json!("curtain_panel");
             }
         }
+    }
+
+    if !unenclosed_rooms.is_empty() {
+        let labels: Vec<String> = unenclosed_rooms
+            .iter()
+            .take(8)
+            .map(|r| {
+                format!(
+                    "{} ({})",
+                    r.get("number").and_then(Value::as_str).unwrap_or("?"),
+                    r.get("name").and_then(Value::as_str).unwrap_or("Room")
+                )
+            })
+            .collect();
+        diagnostics_out.push(json!({
+            "filter": "bimmux-bimcraft",
+            "level": "warn",
+            "code": "BIMCRAFT_ROOMS_UNENCLOSED",
+            "message": format!(
+                "{} room(s) could not be enclosed by room-bounding walls/separators and have no boundary or area_m2 ({}{}). Check room_bounding flags on surrounding walls/storefronts or add room separators.",
+                unenclosed_rooms.len(),
+                labels.join(", "),
+                if unenclosed_rooms.len() > 8 { ", ..." } else { "" }
+            ),
+            "metrics": {
+                "unenclosed_rooms": unenclosed_rooms.len(),
+                "rooms": unenclosed_rooms,
+            }
+        }));
+    }
+
+    if !unenclosed_areas.is_empty() {
+        let labels: Vec<String> = unenclosed_areas
+            .iter()
+            .take(8)
+            .map(|r| {
+                format!(
+                    "{} ({})",
+                    r.get("number").and_then(Value::as_str).unwrap_or("?"),
+                    r.get("name").and_then(Value::as_str).unwrap_or("Area")
+                )
+            })
+            .collect();
+        diagnostics_out.push(json!({
+            "filter": "bimmux-bimcraft",
+            "level": "warn",
+            "code": "BIMCRAFT_AREAS_UNENCLOSED",
+            "message": format!(
+                "{} area(s) could not be enclosed and have no boundary or area_m2 ({}{}). Provide an explicit boundary or enclosing area separators.",
+                unenclosed_areas.len(),
+                labels.join(", "),
+                if unenclosed_areas.len() > 8 { ", ..." } else { "" }
+            ),
+            "metrics": {
+                "unenclosed_areas": unenclosed_areas.len(),
+                "areas": unenclosed_areas,
+            }
+        }));
     }
 
     for (cat, ids) in skipped_unsupported_3d {
@@ -5620,6 +5874,7 @@ const ROUNDTRIP_PARAM_CATEGORIES: &[&str] = &[
     "cabletray",
     "conduit",
     "room",
+    "area",
 ];
 
 fn deterministic_guid(namespace: &str, seed: &str) -> String {
@@ -6485,6 +6740,83 @@ pub fn convert_ir_to_bimc_project(
                 );
                 rec.insert("level".to_string(), json!(lvl_guid));
                 rec.insert("point".to_string(), json!([loc[0], loc[1]]));
+                stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
+                project
+                    .get_mut("elements")
+                    .and_then(Value::as_object_mut)
+                    .unwrap()
+                    .insert(id_str, Value::Object(rec));
+                written_count += 1;
+                if is_upd {
+                    updated_count += 1;
+                }
+            }
+            "area" => {
+                let loc_opt = read_point3_mm(el.get("location"), unit_scale);
+                let bnd_pts = curve_loop_to_pts2(el.get("boundary"), unit_scale);
+                if loc_opt.is_none() && bnd_pts.len() < 3 {
+                    continue;
+                }
+                let (lvl_guid, _) =
+                    resolve_level(&level_guid_by_name, el.get("level").and_then(Value::as_str));
+                let (id_str, guid, is_upd) = resolve_or_alloc_bimc_slot(
+                    &mut project,
+                    &mut next_id,
+                    sk,
+                    el,
+                    &existing_id_by_sync_key,
+                    &existing_id_by_guid,
+                    "area",
+                );
+                let mut rec = Map::new();
+                rec.insert("guid".to_string(), json!(guid));
+                rec.insert("category".to_string(), json!("area"));
+                rec.insert(
+                    "name".to_string(),
+                    json!(el.get("name").and_then(Value::as_str).unwrap_or("Area")),
+                );
+                rec.insert(
+                    "number".to_string(),
+                    json!(el.get("number").and_then(Value::as_str).unwrap_or("1")),
+                );
+                rec.insert("level".to_string(), json!(lvl_guid));
+                if let Some(scheme) = el
+                    .get("area_scheme")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        el.get("parameters")
+                            .and_then(Value::as_object)
+                            .and_then(|p| p.get("AreaScheme"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    rec.insert("area_scheme".to_string(), json!(scheme));
+                }
+                if let Some(loc) = loc_opt {
+                    rec.insert("point".to_string(), json!([loc[0], loc[1]]));
+                }
+                if bnd_pts.len() >= 3 {
+                    rec.insert("boundary".to_string(), json!(bnd_pts));
+                }
+                if let Some(ops) = el.get("openings").and_then(Value::as_array) {
+                    let mut out_ops: Vec<Value> = Vec::new();
+                    for op in ops {
+                        let opts = curve_loop_to_pts2(Some(op), unit_scale);
+                        if opts.len() >= 3 {
+                            out_ops.push(json!(opts));
+                        }
+                    }
+                    if !out_ops.is_empty() {
+                        rec.insert("openings".to_string(), Value::Array(out_ops));
+                    }
+                }
+                if let Some(a) = el.get("area_m2").and_then(Value::as_f64) {
+                    if a > 0.0 {
+                        rec.insert("area_m2".to_string(), json!(a));
+                    }
+                }
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
                 project
                     .get_mut("elements")
@@ -8976,5 +9308,70 @@ mod tests {
         assert_eq!(by_id("2").get("join_ends").and_then(Value::as_bool), Some(true));
         assert!(by_id("3").get("join_ends").is_none());
         assert!(by_id("4").get("join_ends").is_none());
+    }
+
+    #[test]
+    fn arc152_unenclosed_room_diagnostic_and_area_scheme_roundtrip() {
+        let project = json!({
+            "uid": 15201,
+            "library": {
+                "1": { "kind": "type:wall", "name": "W200", "guid": "wt-200" }
+            },
+            "types": {
+                "wall": { "W200": { "thickness": 200.0 } }
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                // Three walls + one non-room-bounding storefront leaves Room 101 unenclosed
+                "2": { "guid": "w-1", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [0.0, 0.0], "end": [5000.0, 0.0], "height": 3000.0 },
+                "3": { "guid": "w-2", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [5000.0, 0.0], "end": [5000.0, 4000.0], "height": 3000.0 },
+                "4": { "guid": "w-3", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [5000.0, 4000.0], "end": [0.0, 4000.0], "height": 3000.0 },
+                "5": { "guid": "w-4", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [0.0, 4000.0], "end": [0.0, 0.0], "height": 3000.0, "room_bounding": false },
+                "6": { "guid": "rm-open", "category": "room", "level": "lvl-1", "point": [2500.0, 2000.0], "name": "Open Hall", "number": "101" },
+                // Explicit area polygon with scheme and hole
+                "7": {
+                    "guid": "ar-1",
+                    "category": "area",
+                    "level": "lvl-1",
+                    "name": "Gross Zone",
+                    "number": "A1",
+                    "area_scheme": "Gross Building",
+                    "boundary": [[0.0, 0.0], [10000.0, 0.0], [10000.0, 5000.0], [0.0, 5000.0]],
+                    "openings": [[[1000.0, 1000.0], [2000.0, 1000.0], [2000.0, 2000.0], [1000.0, 2000.0]]]
+                }
+            }
+        });
+
+        let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        let diags = ir["diagnostics"].as_array().expect("diagnostics array");
+        let unenclosed = diags
+            .iter()
+            .find(|d| d["code"] == "BIMCRAFT_ROOMS_UNENCLOSED")
+            .expect("BIMCRAFT_ROOMS_UNENCLOSED warning");
+        assert_eq!(unenclosed["metrics"]["unenclosed_rooms"], 1);
+
+        let els = ir["elements"].as_array().unwrap();
+        let area = els
+            .iter()
+            .find(|e| e["kind"] == "area" && e["name"] == "Gross Zone")
+            .expect("area element");
+        assert_eq!(area["area_scheme"], "Gross Building");
+        assert_eq!(area["parameters"]["AreaScheme"], "Gross Building");
+        // 50 m2 outer - 1 m2 opening = 49 m2
+        assert!((area["area_m2"].as_f64().unwrap() - 49.0).abs() < 0.01);
+        assert_eq!(area["boundary"].as_array().unwrap().len(), 4);
+        assert_eq!(area["openings"].as_array().unwrap().len(), 1);
+
+        // Roundtrip IR -> BIMCraft preserves area_scheme and boundary
+        let (rt_bimc, written, _) = convert_ir_to_bimc_project(&ir, None, None).unwrap();
+        assert!(written >= 2);
+        let rt_area = rt_bimc["elements"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|e| e["category"] == "area")
+            .expect("roundtripped area in bimc");
+        assert_eq!(rt_area["area_scheme"], "Gross Building");
+        assert_eq!(rt_area["boundary"].as_array().unwrap().len(), 4);
     }
 }
