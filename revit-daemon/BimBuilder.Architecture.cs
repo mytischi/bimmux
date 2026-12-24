@@ -2449,6 +2449,23 @@ namespace Bimmux.RevitDaemon
                 throw new ArgumentException($"Stair '{syncKey}' has non-positive effective height between '{baseLevel.Name}' and '{topLevel.Name}'.");
 
             int desiredRisers = ComputeDesiredRisers(effectiveHeightFt, explicitRiserCount);
+            // Respect StairsType calculation rules (MaxRiserHeight / MinTreadDepth) so Revit does not roll back the run transaction.
+            try
+            {
+                if (stairsType.MaxRiserHeight > 1e-4)
+                {
+                    int minRisersByType = (int)Math.Ceiling((effectiveHeightFt - 1e-5) / stairsType.MaxRiserHeight);
+                    if (minRisersByType > desiredRisers)
+                        desiredRisers = minRisersByType;
+                }
+                if (stairsType.MinTreadDepth > 1e-4 && treadDepthFt < stairsType.MinTreadDepth)
+                {
+                    treadDepthFt = stairsType.MinTreadDepth;
+                    if (explicitTreadDepthFt.HasValue && explicitTreadDepthFt.Value < stairsType.MinTreadDepth)
+                        explicitTreadDepthFt = stairsType.MinTreadDepth;
+                }
+            }
+            catch { }
             double stairsBaseZFt = baseLevel.ProjectElevation + baseOffsetFt;
 
             var baseLevelId = baseLevel.Id;
@@ -2696,7 +2713,12 @@ namespace Bimmux.RevitDaemon
                             if (txPrep.CapturedWarnings.Count > 0)
                                 b.Warnings.AddRange(txPrep.CapturedWarnings);
                             if (txStatus != TransactionStatus.Committed)
-                                throw new InvalidOperationException($"Inner stair transaction finished with status '{txStatus}'.");
+                            {
+                                var errDetails = txPrep.CapturedErrors.Count > 0
+                                    ? " Errors: " + string.Join("; ", txPrep.CapturedErrors.Select(e => e.TryGetValue("message", out var m) ? m?.ToString() : ""))
+                                    : string.Empty;
+                                throw new InvalidOperationException($"Inner stair transaction finished with status '{txStatus}'.{errDetails}");
+                            }
                         }
 
                         var commitPrep = new BimmuxFailuresPreprocessor(false);
@@ -3284,6 +3306,13 @@ namespace Bimmux.RevitDaemon
             return (0.0, 0.0);
         }
 
+        private static void TrySetRailingHeightOffset(Railing railing, double offsetFt)
+        {
+            var p = railing?.get_Parameter(BuiltInParameter.STAIRS_RAILING_HEIGHT_OFFSET);
+            if (p != null && !p.IsReadOnly)
+                p.Set(offsetFt);
+        }
+
         private static BimApplyItemResult UpsertRailing(BimBuildContext b, Dictionary<string, object> el, TrackRecord existing)
         {
             var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
@@ -3323,7 +3352,7 @@ namespace Bimmux.RevitDaemon
                 {
                     if (existingStairRail.GetTypeId() != railingType.Id)
                         existingStairRail.ChangeTypeId(railingType.Id);
-                    existingStairRail.get_Parameter(BuiltInParameter.STAIRS_RAILING_HEIGHT_OFFSET)?.Set(baseOffsetFt);
+                    TrySetRailingHeightOffset(existingStairRail, baseOffsetFt);
                     return new BimApplyItemResult { Element = existingStairRail, Action = "updated_in_place" };
                 }
 
@@ -3356,7 +3385,7 @@ namespace Bimmux.RevitDaemon
                         {
                             if (claimedRailing.GetTypeId() != railingType.Id)
                                 claimedRailing.ChangeTypeId(railingType.Id);
-                            claimedRailing.get_Parameter(BuiltInParameter.STAIRS_RAILING_HEIGHT_OFFSET)?.Set(baseOffsetFt);
+                            TrySetRailingHeightOffset(claimedRailing, baseOffsetFt);
                             return new BimApplyItemResult { Element = claimedRailing, Action = recreated ? "recreated" : "created" };
                         }
                     }
@@ -3413,7 +3442,7 @@ namespace Bimmux.RevitDaemon
 
                 if (chosenRailing.GetTypeId() != railingType.Id)
                     chosenRailing.ChangeTypeId(railingType.Id);
-                chosenRailing.get_Parameter(BuiltInParameter.STAIRS_RAILING_HEIGHT_OFFSET)?.Set(baseOffsetFt);
+                TrySetRailingHeightOffset(chosenRailing, baseOffsetFt);
 
                 if (remainingToStash.Count > 0)
                 {
@@ -3435,7 +3464,7 @@ namespace Bimmux.RevitDaemon
                         {
                             if (otherR.GetTypeId() != railingType.Id)
                                 otherR.ChangeTypeId(railingType.Id);
-                            otherR.get_Parameter(BuiltInParameter.STAIRS_RAILING_HEIGHT_OFFSET)?.Set(baseOffsetFt);
+                            TrySetRailingHeightOffset(otherR, baseOffsetFt);
                         }
                     }
                 }
@@ -3463,7 +3492,7 @@ namespace Bimmux.RevitDaemon
                     if (existingRailing.GetTypeId() != railingType.Id)
                         existingRailing.ChangeTypeId(railingType.Id);
                     existingRailing.SetPath(curveLoop);
-                    existingRailing.get_Parameter(BuiltInParameter.STAIRS_RAILING_HEIGHT_OFFSET)?.Set(baseOffsetFt);
+                    TrySetRailingHeightOffset(existingRailing, baseOffsetFt);
                     if ((hostElem is Floor || hostElem is RoofBase) && existingRailing.HostId != hostElem.Id)
                     {
                         if (existingRailing.RailingCanBeHostedByElement(hostElem.Id))
@@ -3493,7 +3522,7 @@ namespace Bimmux.RevitDaemon
             }
 
             var createdRailing = Railing.Create(b.Doc, curveLoop, railingType.Id, level.Id);
-            createdRailing.get_Parameter(BuiltInParameter.STAIRS_RAILING_HEIGHT_OFFSET)?.Set(baseOffsetFt);
+            TrySetRailingHeightOffset(createdRailing, baseOffsetFt);
 
             if (hostElem is Floor || hostElem is RoofBase)
             {

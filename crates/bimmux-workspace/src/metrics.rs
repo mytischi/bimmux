@@ -1639,6 +1639,30 @@ fn build_fact_table_inner(
         }
     }
 
+    // Pre-index stair/ramp flight segments so hosted railings without explicit `path` compute length accurately
+    let scale_mm = to_m * 1000.0;
+    let lvl_z_mm_global: HashMap<String, f64> = levels_z
+        .iter()
+        .map(|(k, &v)| (k.clone(), v * 1000.0))
+        .collect();
+    let mut host_flights_by_key: HashMap<String, Vec<bimmux_geom::HostFlightSegment>> =
+        HashMap::new();
+    for &el in &elements {
+        let k = el
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        if matches!(k.as_str(), "stair" | "ramp") {
+            if let Some(sk) = el.get("sync_key").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let fl = bimmux_geom::extract_stair_or_ramp_flights(el, scale_mm, &lvl_z_mm_global);
+                if !fl.is_empty() {
+                    host_flights_by_key.insert(sk.to_string(), fl);
+                }
+            }
+        }
+    }
+
     // 7. Build one FactRow per non-datum model element
     struct IfcRoomFootprint {
         row_idx: usize,
@@ -2167,8 +2191,11 @@ fn build_fact_table_inner(
                 if min_z_mm.is_finite() {
                     z_min_m = min_z_mm * 0.001;
                 }
-                if max_z_mm.is_finite() && max_z_mm > 10.0 {
-                    height_m = Some((max_z_mm * 0.001, "derived"));
+                if min_z_mm.is_finite() && max_z_mm.is_finite() {
+                    let rise_mm = (max_z_mm - min_z_mm).abs();
+                    if rise_mm > 10.0 {
+                        height_m = Some((rise_mm * 0.001, "derived"));
+                    }
                 }
                 if length_m.is_none() && run_len_m > 1e-4 {
                     length_m = Some((run_len_m, "derived"));
@@ -2211,6 +2238,32 @@ fn build_fact_table_inner(
                                 let zm = z * to_m;
                                 min_z_m = min_z_m.min(zm);
                                 max_z_m = max_z_m.max(zm);
+                            }
+                        }
+                    }
+                }
+                if total_len_m <= 1e-4 {
+                    if let Some(hk) = el
+                        .get("host_sync_key")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Some(flights) = host_flights_by_key.get(hk) {
+                            let side = el
+                                .get("side")
+                                .and_then(Value::as_str)
+                                .unwrap_or("left")
+                                .trim()
+                                .to_lowercase();
+                            let side_mult = if side == "both" { 2.0 } else { 1.0 };
+                            for fl in flights {
+                                let dx = fl.p1[0] - fl.p0[0];
+                                let dy = fl.p1[1] - fl.p0[1];
+                                let dz = fl.p1[2] - fl.p0[2];
+                                total_len_m += (dx * dx + dy * dy + dz * dz).sqrt() * 0.001 * side_mult;
+                                min_z_m = min_z_m.min(fl.p0[2] * 0.001).min(fl.p1[2] * 0.001);
+                                max_z_m = max_z_m.max(fl.p0[2] * 0.001).max(fl.p1[2] * 0.001);
                             }
                         }
                     }

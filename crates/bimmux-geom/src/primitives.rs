@@ -3165,7 +3165,11 @@ fn resolve_ramp_parts(
         .and_then(|c| parse_curve_endpoints(c, scale))
         .map(|(p0, _)| p0[2])
         .or_else(|| el.get("start").and_then(|p| parse_pt2_or_pt3_xy(p, scale)).and_then(|(_, z)| z));
-    let base_z = resolve_element_base_z_mm(el, scale, level_z, fallback_z);
+    let base_z = if el.get("base_offset").is_none() {
+        fallback_z.unwrap_or_else(|| resolve_element_base_z_mm(el, scale, level_z, None))
+    } else {
+        resolve_element_base_z_mm(el, scale, level_z, fallback_z)
+    };
 
     let explicit_height = || -> Option<f64> {
         if let Some(top_lvl) = el.get("top_level").and_then(Value::as_str) {
