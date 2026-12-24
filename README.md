@@ -6,7 +6,7 @@ You describe the task to your AI assistant, and the assistant runs bimmux. You c
 
 [Download](https://github.com/mytischi/bimmux/releases/latest) | [Website](https://archplusplus.com/bimmux/) | Revit 2024–2026, Windows
 
-![Example house in the bimmux Cockpit 3D viewer](docs/images/model.png)
+![Example house in bimmux Cockpit, with areas and volumes on the right](docs/images/cockpit.png)
 
 ## What it makes easier
 
