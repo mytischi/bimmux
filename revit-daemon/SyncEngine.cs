@@ -42,8 +42,11 @@ namespace Bimmux.RevitDaemon
             ["ceiling"] = 35,
             ["column"] = 40,
             ["beam"] = 45,
+            ["stair"] = 48,
+            ["ramp"] = 48,
             ["direct_shape"] = 50,
             ["component_family"] = 52,
+            ["railing"] = 55,
             ["opening"] = 60,
             ["family_instance"] = 70,
             ["pipe"] = 72,
@@ -54,6 +57,12 @@ namespace Bimmux.RevitDaemon
             ["room"] = 80,
             ["area"] = 80
         };
+
+        internal static int GetKindOrder(string kind)
+        {
+            if (string.IsNullOrWhiteSpace(kind)) return 90;
+            return KindOrder.TryGetValue(kind.Trim(), out var o) ? o : 90;
+        }
 
         internal static bool IsSupportedSchemaVersion(string version)
         {
@@ -119,6 +128,12 @@ namespace Bimmux.RevitDaemon
                 case "area": return candidate is Area;
                 case "direct_shape": return candidate is DirectShape;
                 case "opening": return candidate is Opening;
+                case "stair": return candidate is Stairs || candidate is DirectShape;
+                case "ramp":
+                    return candidate is Floor
+                        || candidate is DirectShape
+                        || (candidate.Category != null && candidate.Category.Id.Value == (long)BuiltInCategory.OST_Ramps);
+                case "railing": return candidate is Railing;
                 case "column":
                 case "beam":
                 case "family_instance":
@@ -195,6 +210,18 @@ namespace Bimmux.RevitDaemon
                     {
                         cats.Add("Conduits");
                     }
+                    else if (string.Equals(s, "OST_Stairs", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cats.Add("Stairs");
+                    }
+                    else if (string.Equals(s, "OST_Ramps", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cats.Add("Ramps");
+                    }
+                    else if (string.Equals(s, "OST_StairsRailing", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cats.Add("Railings");
+                    }
                     else if (string.Equals(s, "OST_MechanicalEquipment", StringComparison.OrdinalIgnoreCase) ||
                              string.Equals(s, "OST_ElectricalEquipment", StringComparison.OrdinalIgnoreCase) ||
                              string.Equals(s, "OST_PlumbingFixtures", StringComparison.OrdinalIgnoreCase) ||
@@ -217,7 +244,8 @@ namespace Bimmux.RevitDaemon
                 cats.UnionWith(new[]
                 {
                     "Levels", "Grids", "Walls", "Floors", "Roofs", "Ceilings", "Toposolids",
-                    "Columns", "Beams", "Openings", "DirectShapes", "FamilyInstances", "Rooms", "Areas",
+                    "Columns", "Beams", "Stairs", "Ramps", "Railings",
+                    "Openings", "DirectShapes", "FamilyInstances", "Rooms", "Areas",
                     "Pipes", "Ducts", "CableTrays", "Conduits"
                 });
             }
@@ -289,6 +317,8 @@ namespace Bimmux.RevitDaemon
             var floorTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(FloorType)).Cast<FloorType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
             var ceilingTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(CeilingType)).Cast<CeilingType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
             var roofTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(RoofType)).Cast<RoofType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
+            var stairsTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(StairsType)).Cast<StairsType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
+            var railingTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(RailingType)).Cast<RailingType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
             var pipeTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(PipeType)).Cast<PipeType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
             var ductTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(DuctType)).Cast<DuctType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
             var cableTrayTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(CableTrayType)).Cast<CableTrayType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
@@ -421,6 +451,12 @@ namespace Bimmux.RevitDaemon
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "ceiling_type", ["requested"] = reqType });
                 else if (kind == "roof" && !string.IsNullOrEmpty(reqType) && !roofTypes.Contains(reqType))
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "roof_type", ["requested"] = reqType });
+                else if (kind == "stair" && !string.IsNullOrEmpty(reqType) && !stairsTypes.Contains(reqType))
+                    missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "stairs_type", ["requested"] = reqType });
+                else if (kind == "ramp" && !string.IsNullOrEmpty(reqType) && !floorTypes.Contains(reqType) && BimBuilder.SelectRampRepresentation(el) != "direct_shape")
+                    missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "floor_type", ["requested"] = reqType });
+                else if (kind == "railing" && !string.IsNullOrEmpty(reqType) && !railingTypes.Contains(reqType))
+                    missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "railing_type", ["requested"] = reqType });
                 else if (kind == "pipe" && !string.IsNullOrEmpty(reqType) && !pipeTypes.Contains(reqType))
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "pipe_type", ["requested"] = reqType });
                 else if (kind == "duct" && !string.IsNullOrEmpty(reqType) && !ductTypes.Contains(reqType))
@@ -952,6 +988,36 @@ namespace Bimmux.RevitDaemon
                     }
                 }
 
+                // Clean up any unclaimed auto-created stair side railings left over from single-side stair railing creation
+                if (batch.Complete && buildCtx.PendingStairSideRailings.Count > 0)
+                {
+                    foreach (var kv in buildCtx.PendingStairSideRailings)
+                    {
+                        foreach (var pending in kv.Value)
+                        {
+                            try
+                            {
+                                if (pending.Id != null && pending.Id != ElementId.InvalidElementId)
+                                {
+                                    var rElem = doc.GetElement(pending.Id);
+                                    if (rElem != null && rElem.IsValidObject && ElementTracker.TryRead(rElem) == null)
+                                        doc.Delete(pending.Id);
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                {
+                                    ["source"] = "railing_cleanup",
+                                    ["severity"] = "warning",
+                                    ["message"] = $"Failed deleting unclaimed auto-created stair railing {pending.Id?.Value}: {ex.Message}"
+                                });
+                            }
+                        }
+                    }
+                    buildCtx.PendingStairSideRailings.Clear();
+                }
+
                 // Auto-connect MEP graph elbows/tees + equipment connectors once per apply
                 if (batch.Complete && batch.MepMutated)
                 {
@@ -1136,6 +1202,7 @@ namespace Bimmux.RevitDaemon
             var elementSyncKeys = new Dictionary<long, string>();
             var emittedInsertElementIds = new HashSet<long>();
             var emittedMepEquipmentIds = new HashSet<long>();
+            var emittedRampIds = new HashSet<long>();
 
             Dictionary<string, object> Wrap(Element el, string kind, TrackRecord track, Dictionary<string, object> fields)
             {
@@ -1290,6 +1357,11 @@ namespace Bimmux.RevitDaemon
             {
                 foreach (Floor f in new FilteredElementCollector(targetDoc).OfClass(typeof(Floor)))
                 {
+                    // Floors tagged as IfcRamp are pulled as kind="ramp" when Ramps are requested
+                    if (Want("Ramps") &&
+                        string.Equals(f.get_Parameter(BuiltInParameter.IFC_EXPORT_ELEMENT_AS)?.AsString()?.Trim(), "IfcRamp", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
                     var track = ElementTracker.TryRead(f);
                     if (trackedOnly && track == null) continue;
                     var lvl = targetDoc.GetElement(f.LevelId) as Level;
@@ -1468,6 +1540,217 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
+            if (Want("Stairs"))
+            {
+                foreach (Stairs st in new FilteredElementCollector(targetDoc).OfClass(typeof(Stairs)))
+                {
+                    var track = ElementTracker.TryRead(st);
+                    if (trackedOnly && track == null) continue;
+
+                    var baseLvlId = st.get_Parameter(BuiltInParameter.STAIRS_BASE_LEVEL_PARAM)?.AsElementId();
+                    var topLvlId = st.get_Parameter(BuiltInParameter.STAIRS_TOP_LEVEL_PARAM)?.AsElementId();
+                    var baseLvl = (baseLvlId != null && baseLvlId != ElementId.InvalidElementId) ? targetDoc.GetElement(baseLvlId) as Level : null;
+                    var topLvl = (topLvlId != null && topLvlId != ElementId.InvalidElementId) ? targetDoc.GetElement(topLvlId) as Level : null;
+                    var typeEl = targetDoc.GetElement(st.GetTypeId());
+
+                    double baseOffsetFt = st.get_Parameter(BuiltInParameter.STAIRS_BASE_OFFSET)?.AsDouble() ?? 0.0;
+                    double topOffsetFt = st.get_Parameter(BuiltInParameter.STAIRS_TOP_OFFSET)?.AsDouble() ?? 0.0;
+
+                    var fields = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["level"] = baseLvl?.Name ?? string.Empty,
+                        ["type_name"] = typeEl?.Name ?? string.Empty,
+                        ["base_offset"] = ctx.FromFeet(baseOffsetFt),
+                        ["top_offset"] = ctx.FromFeet(topOffsetFt),
+                        ["height"] = ctx.FromFeet(st.Height),
+                        ["riser_count"] = st.ActualRisersNumber,
+                        ["tread_depth"] = ctx.FromFeet(st.ActualTreadDepth)
+                    };
+                    if (topLvl != null && !string.IsNullOrEmpty(topLvl.Name))
+                        fields["top_level"] = topLvl.Name;
+
+                    var pulledRuns = new List<object>();
+                    double? firstRunWidth = null;
+                    try
+                    {
+                        var runIds = st.GetStairsRuns();
+                        if (runIds != null)
+                        {
+                            foreach (var rid in runIds)
+                            {
+                                if (!(targetDoc.GetElement(rid) is StairsRun run)) continue;
+                                double runW = ctx.FromFeet(run.ActualRunWidth);
+                                if (!firstRunWidth.HasValue && run.ActualRunWidth > 1e-4)
+                                    firstRunWidth = runW;
+
+                                var runDict = new Dictionary<string, object>(StringComparer.Ordinal)
+                                {
+                                    ["type"] = run.StairsRunStyle == StairsRunStyle.Sketched ? "sketched" : "straight",
+                                    ["width"] = runW,
+                                    ["riser_count"] = run.ActualRisersNumber,
+                                    ["base_elevation"] = ctx.FromFeet(run.BaseElevation - st.BaseElevation)
+                                };
+
+                                var runPath = run.GetStairsPath();
+                                if (runPath != null)
+                                {
+                                    var pathCurves = runPath.ToList();
+                                    if (run.StairsRunStyle == StairsRunStyle.Straight && pathCurves.Count > 0)
+                                    {
+                                        runDict["start"] = ctx.FromRevitXyz(XfPt(pathCurves[0].GetEndPoint(0)));
+                                        runDict["end"] = ctx.FromRevitXyz(XfPt(pathCurves[pathCurves.Count - 1].GetEndPoint(1)));
+                                    }
+                                    else if (pathCurves.Count > 0)
+                                    {
+                                        runDict["path"] = pathCurves.Select(c => (object)GeometryConverter.FromRevitCurve(c, ctx, linkXf)).ToList();
+                                    }
+                                }
+
+                                if (run.StairsRunStyle == StairsRunStyle.Sketched)
+                                {
+                                    var runBnd = run.GetFootprintBoundary();
+                                    if (runBnd != null)
+                                        runDict["boundary"] = runBnd.Select(c => (object)GeometryConverter.FromRevitCurve(c, ctx, linkXf)).ToList();
+                                }
+
+                                pulledRuns.Add(runDict);
+                            }
+                        }
+                    }
+                    catch { }
+
+                    if (firstRunWidth.HasValue)
+                        fields["width"] = firstRunWidth.Value;
+                    if (pulledRuns.Count > 0)
+                        fields["runs"] = pulledRuns;
+
+                    var pulledLandings = new List<object>();
+                    try
+                    {
+                        var landIds = st.GetStairsLandings();
+                        if (landIds != null)
+                        {
+                            foreach (var lid in landIds)
+                            {
+                                if (!(targetDoc.GetElement(lid) is StairsLanding landing)) continue;
+                                var bndLoop = landing.GetFootprintBoundary();
+                                if (bndLoop == null) continue;
+                                var bndCurves = bndLoop.Select(c => (object)GeometryConverter.FromRevitCurve(c, ctx, linkXf)).ToList();
+                                if (bndCurves.Count == 0) continue;
+
+                                pulledLandings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                {
+                                    ["elevation"] = ctx.FromFeet(landing.BaseElevation - st.BaseElevation),
+                                    ["thickness"] = ctx.FromFeet(landing.Thickness),
+                                    ["boundary"] = bndCurves
+                                });
+                            }
+                        }
+                    }
+                    catch { }
+                    if (pulledLandings.Count > 0)
+                        fields["landings"] = pulledLandings;
+
+                    outElements.Add(Wrap(st, "stair", track, fields));
+                }
+            }
+
+            if (Want("Ramps"))
+            {
+                // 1) Sloped Floor ramps exported as IfcRamp
+                foreach (Floor f in new FilteredElementCollector(targetDoc).OfClass(typeof(Floor)))
+                {
+                    if (!string.Equals(f.get_Parameter(BuiltInParameter.IFC_EXPORT_ELEMENT_AS)?.AsString()?.Trim(), "IfcRamp", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    var track = ElementTracker.TryRead(f);
+                    if (trackedOnly && track == null) continue;
+
+                    var lvl = targetDoc.GetElement(f.LevelId) as Level;
+                    var (outerLoop, _) = ExtractSketchLoops(targetDoc, f.SketchId, ctx, linkXf);
+                    double offsetFt = f.get_Parameter(BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM)?.AsDouble() ?? 0.0;
+
+                    var fields = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["level"] = lvl?.Name ?? string.Empty,
+                        ["type_name"] = f.FloorType?.Name ?? string.Empty,
+                        ["base_offset"] = ctx.FromFeet(offsetFt),
+                        ["representation"] = "sloped_floor",
+                        ["boundary"] = outerLoop
+                    };
+                    var slopeP = f.get_Parameter(BuiltInParameter.ROOF_SLOPE);
+                    if (slopeP != null && slopeP.HasValue && Math.Abs(slopeP.AsDouble()) > 1e-6)
+                        fields["slope"] = Math.Round(slopeP.AsDouble(), 6);
+
+                    emittedRampIds.Add(f.Id.Value);
+                    outElements.Add(Wrap(f, "ramp", track, fields));
+                }
+
+                // 2) Native OST_Ramps elements (including DirectShape ramps)
+                foreach (Element rEl in new FilteredElementCollector(targetDoc).OfCategory(BuiltInCategory.OST_Ramps).WhereElementIsNotElementType())
+                {
+                    if (emittedRampIds.Contains(rEl.Id.Value)) continue;
+                    var track = ElementTracker.TryRead(rEl);
+                    if (trackedOnly && track == null) continue;
+
+                    var lvl = (rEl.LevelId != null && rEl.LevelId != ElementId.InvalidElementId) ? targetDoc.GetElement(rEl.LevelId) as Level : null;
+                    var typeEl = (rEl.GetTypeId() != null && rEl.GetTypeId() != ElementId.InvalidElementId) ? targetDoc.GetElement(rEl.GetTypeId()) : null;
+                    var fields = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["level"] = lvl?.Name ?? string.Empty,
+                        ["type_name"] = typeEl?.Name ?? string.Empty,
+                        ["representation"] = "direct_shape"
+                    };
+                    var meshDict = ExtractElementMesh(rEl, ctx, linkXf);
+                    if (meshDict != null)
+                        fields["mesh"] = meshDict;
+
+                    emittedRampIds.Add(rEl.Id.Value);
+                    outElements.Add(Wrap(rEl, "ramp", track, fields));
+                }
+            }
+
+            if (Want("Railings"))
+            {
+                foreach (Railing rl in new FilteredElementCollector(targetDoc).OfClass(typeof(Railing)))
+                {
+                    var track = ElementTracker.TryRead(rl);
+                    if (trackedOnly && track == null) continue;
+
+                    var lvl = targetDoc.GetElement(rl.LevelId) as Level;
+                    var typeEl = targetDoc.GetElement(rl.GetTypeId());
+                    double baseOffsetFt = rl.get_Parameter(BuiltInParameter.STAIRS_RAILING_HEIGHT_OFFSET)?.AsDouble() ?? 0.0;
+
+                    var fields = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["level"] = lvl?.Name ?? string.Empty,
+                        ["type_name"] = typeEl?.Name ?? string.Empty,
+                        ["base_offset"] = ctx.FromFeet(baseOffsetFt)
+                    };
+
+                    try
+                    {
+                        var rPath = rl.GetPath();
+                        if (rPath != null)
+                        {
+                            var pathCurves = rPath.Select(c => (object)GeometryConverter.FromRevitCurve(c, ctx, linkXf)).ToList();
+                            if (pathCurves.Count > 0)
+                                fields["path"] = pathCurves;
+                        }
+                    }
+                    catch { }
+
+                    if (rl.HasHost && rl.HostId != null && rl.HostId != ElementId.InvalidElementId)
+                    {
+                        var hostEl = targetDoc.GetElement(rl.HostId);
+                        var hostSyncKey = ResolvePulledHostSyncKey(hostEl, elementSyncKeys, isLink, linkSlug);
+                        if (!string.IsNullOrEmpty(hostSyncKey))
+                            fields["host_sync_key"] = hostSyncKey;
+                    }
+
+                    outElements.Add(Wrap(rl, "railing", track, fields));
+                }
+            }
+
             if (Want("Openings"))
             {
                 foreach (Opening op in new FilteredElementCollector(targetDoc).OfClass(typeof(Opening)))
@@ -1493,6 +1776,7 @@ namespace Bimmux.RevitDaemon
             {
                 foreach (DirectShape ds in new FilteredElementCollector(targetDoc).OfClass(typeof(DirectShape)))
                 {
+                    if (emittedRampIds.Contains(ds.Id.Value)) continue;
                     var track = ElementTracker.TryRead(ds);
                     if (trackedOnly && track == null) continue;
                     var fields = new Dictionary<string, object>(StringComparer.Ordinal)
@@ -2588,6 +2872,7 @@ namespace Bimmux.RevitDaemon
             else if (host is FootPrintRoof || host is RoofBase) hostKind = "roof";
             else if (host is Ceiling) hostKind = "ceiling";
             else if (host is Toposolid) hostKind = "toposolid";
+            else if (host is Stairs) hostKind = "stair";
             else if (host is Pipe) hostKind = "pipe";
             else if (host is Duct) hostKind = "duct";
             else if (host is CableTray) hostKind = "cable_tray";

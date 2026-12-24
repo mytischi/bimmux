@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using Autodesk.Revit.DB;
+using Autodesk.Revit.DB.Architecture;
 
 namespace Bimmux.RevitDaemon
 {
@@ -32,6 +33,8 @@ namespace Bimmux.RevitDaemon
             BuiltInCategory.OST_Doors,
             BuiltInCategory.OST_Windows,
             BuiltInCategory.OST_Stairs,
+            BuiltInCategory.OST_Ramps,
+            BuiltInCategory.OST_StairsRailing,
             BuiltInCategory.OST_GenericModel,
             BuiltInCategory.OST_Mass,
             BuiltInCategory.OST_Furniture,
@@ -829,6 +832,15 @@ namespace Bimmux.RevitDaemon
                     case "generic":
                         result.Add(BuiltInCategory.OST_GenericModel);
                         break;
+                    case "stairs":
+                        result.Add(BuiltInCategory.OST_Stairs);
+                        break;
+                    case "ramps":
+                        result.Add(BuiltInCategory.OST_Ramps);
+                        break;
+                    case "railings":
+                        result.Add(BuiltInCategory.OST_StairsRailing);
+                        break;
                 }
             }
 
@@ -871,12 +883,17 @@ namespace Bimmux.RevitDaemon
             if (elem is Floor) return "floor";
             if (elem is RoofBase) return "roof";
             if (elem is Ceiling) return "ceiling";
-            if (elem is DirectShape) return "direct_shape";
+            if (elem is Stairs) return "stair";
+            if (elem is Railing) return "railing";
+            if (elem is DirectShape) return bicName == "OST_Ramps" ? "ramp" : (bicName == "OST_Stairs" ? "stair" : "direct_shape");
             switch (bicName)
             {
                 case "OST_Columns":
                 case "OST_StructuralColumns": return "column";
                 case "OST_StructuralFraming": return "beam";
+                case "OST_Stairs": return "stair";
+                case "OST_Ramps": return "ramp";
+                case "OST_StairsRailing": return "railing";
                 case "OST_DuctCurves": return "duct";
                 case "OST_PipeCurves": return "pipe";
                 case "OST_CableTray": return "cable_tray";

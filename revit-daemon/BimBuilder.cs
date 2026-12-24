@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using Autodesk.Revit.DB;
+using Autodesk.Revit.DB.Architecture;
 using Autodesk.Revit.DB.Electrical;
 using Autodesk.Revit.DB.Mechanical;
 using Autodesk.Revit.DB.Plumbing;
@@ -65,6 +66,42 @@ namespace Bimmux.RevitDaemon
             }
             finally
             {
+                EnsureTransactionStarted();
+            }
+        }
+
+        /// <summary>
+        /// Commits the active inner Transaction, assimilates the outer TransactionGroup,
+        /// executes <paramref name="action"/> outside any open TransactionGroup (required by
+        /// <see cref="StairsEditScope"/> when <c>scope.IsPermitted</c> is false inside an outer
+        /// TransactionGroup), and then opens a fresh TransactionGroup and inner Transaction so
+        /// subsequent elements in the apply batch continue seamlessly.
+        /// </summary>
+        public bool RunOutsideTransactionGroup(Func<bool> action)
+        {
+            CommitActiveTransaction();
+            if (_group != null)
+            {
+                try
+                {
+                    if (_group.HasStarted() && !_group.HasEnded())
+                        _group.Assimilate();
+                }
+                finally
+                {
+                    try { _group.Dispose(); } catch { }
+                    _group = null;
+                }
+            }
+
+            try
+            {
+                return action();
+            }
+            finally
+            {
+                _group = new TransactionGroup(_doc, _groupName);
+                _group.Start();
                 EnsureTransactionStarted();
             }
         }
@@ -260,7 +297,11 @@ namespace Bimmux.RevitDaemon
         public List<CeilingType> CeilingTypes { get; }
         public List<RoofType> RoofTypes { get; }
         public List<ToposolidType> ToposolidTypes { get; }
+        public List<StairsType> StairsTypes { get; }
+        public List<RailingType> RailingTypes { get; }
         public List<FamilySymbol> FamilySymbols { get; }
+        public Dictionary<long, List<(ElementId Id, string Side)>> PendingStairSideRailings { get; } =
+            new Dictionary<long, List<(ElementId Id, string Side)>>();
         public Dictionary<string, Material> MaterialsByName { get; }
         public Dictionary<string, Workset> WorksetsByName { get; }
         public Dictionary<string, Phase> PhasesByName { get; }
@@ -355,6 +396,8 @@ namespace Bimmux.RevitDaemon
             CeilingTypes = new FilteredElementCollector(doc).OfClass(typeof(CeilingType)).Cast<CeilingType>().ToList();
             RoofTypes = new FilteredElementCollector(doc).OfClass(typeof(RoofType)).Cast<RoofType>().ToList();
             ToposolidTypes = new FilteredElementCollector(doc).OfClass(typeof(ToposolidType)).Cast<ToposolidType>().ToList();
+            StairsTypes = new FilteredElementCollector(doc).OfClass(typeof(StairsType)).Cast<StairsType>().ToList();
+            RailingTypes = new FilteredElementCollector(doc).OfClass(typeof(RailingType)).Cast<RailingType>().ToList();
             FamilySymbols = new FilteredElementCollector(doc).OfClass(typeof(FamilySymbol)).Cast<FamilySymbol>().ToList();
 
             MaterialsByName = new Dictionary<string, Material>(StringComparer.OrdinalIgnoreCase);
@@ -622,6 +665,9 @@ namespace Bimmux.RevitDaemon
                 case "roof": res = UpsertRoof(b, el, existing); break;
                 case "column": res = UpsertColumn(b, el, existing); break;
                 case "beam": res = UpsertBeam(b, el, existing); break;
+                case "stair": res = UpsertStair(b, el, existing); break;
+                case "ramp": res = UpsertRamp(b, el, existing); break;
+                case "railing": res = UpsertRailing(b, el, existing); break;
                 case "opening": res = UpsertOpening(b, el, existing); break;
                 case "family_instance": res = UpsertFamilyInstance(b, el, existing); break;
                 case "component_family": res = UpsertComponentFamily(b, el, existing); break;
@@ -1639,6 +1685,40 @@ namespace Bimmux.RevitDaemon
                 return fb;
             }
             throw MissingTypeEx("RoofType", typeName, syncKey, b.RoofTypes.Select(t => t.Name));
+        }
+
+        private static StairsType ResolveStairsType(BimBuildContext b, string typeName, string syncKey)
+        {
+            if (!string.IsNullOrEmpty(typeName))
+            {
+                var exact = b.StairsTypes.FirstOrDefault(t => string.Equals(t.Name, typeName, StringComparison.OrdinalIgnoreCase));
+                if (exact != null) return exact;
+            }
+            var fb = b.StairsTypes.FirstOrDefault();
+            if ((b.FallbackTypes || string.IsNullOrEmpty(typeName)) && fb != null)
+            {
+                if (!string.IsNullOrEmpty(typeName))
+                    AddFallbackWarning(b, syncKey, "StairsType", typeName, fb.Name);
+                return fb;
+            }
+            throw MissingTypeEx("StairsType", typeName, syncKey, b.StairsTypes.Select(t => t.Name));
+        }
+
+        private static RailingType ResolveRailingType(BimBuildContext b, string typeName, string syncKey)
+        {
+            if (!string.IsNullOrEmpty(typeName))
+            {
+                var exact = b.RailingTypes.FirstOrDefault(t => string.Equals(t.Name, typeName, StringComparison.OrdinalIgnoreCase));
+                if (exact != null) return exact;
+            }
+            var fb = b.RailingTypes.FirstOrDefault();
+            if ((b.FallbackTypes || string.IsNullOrEmpty(typeName)) && fb != null)
+            {
+                if (!string.IsNullOrEmpty(typeName))
+                    AddFallbackWarning(b, syncKey, "RailingType", typeName, fb.Name);
+                return fb;
+            }
+            throw MissingTypeEx("RailingType", typeName, syncKey, b.RailingTypes.Select(t => t.Name));
         }
 
         /// <summary>

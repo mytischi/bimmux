@@ -11,6 +11,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Autodesk.Revit.DB;
+using Autodesk.Revit.DB.Architecture;
 using Autodesk.Revit.UI;
 
 namespace Bimmux.RevitDaemon
@@ -513,6 +514,30 @@ namespace Bimmux.RevitDaemon
                     });
                 }
 
+                var stairsTypes = new List<object>();
+                foreach (StairsType st in new FilteredElementCollector(doc).OfClass(typeof(StairsType)))
+                {
+                    if (stairsTypes.Count >= limit) break;
+                    stairsTypes.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["id"] = st.Id.Value,
+                        ["family"] = st.FamilyName ?? string.Empty,
+                        ["name"] = st.Name ?? string.Empty
+                    });
+                }
+
+                var railingTypes = new List<object>();
+                foreach (RailingType rt in new FilteredElementCollector(doc).OfClass(typeof(RailingType)))
+                {
+                    if (railingTypes.Count >= limit) break;
+                    railingTypes.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["id"] = rt.Id.Value,
+                        ["family"] = rt.FamilyName ?? string.Empty,
+                        ["name"] = rt.Name ?? string.Empty
+                    });
+                }
+
                 var familySymbols = new List<object>();
                 foreach (FamilySymbol fs in new FilteredElementCollector(doc).OfClass(typeof(FamilySymbol)))
                 {
@@ -605,6 +630,10 @@ namespace Bimmux.RevitDaemon
                     ["wall_types"] = wallTypes,
                     ["floor_types_count"] = floorTypes.Count,
                     ["floor_types"] = floorTypes,
+                    ["stairs_types_count"] = stairsTypes.Count,
+                    ["stairs_types"] = stairsTypes,
+                    ["railing_types_count"] = railingTypes.Count,
+                    ["railing_types"] = railingTypes,
                     ["family_symbols_count"] = familySymbols.Count,
                     ["family_symbols"] = familySymbols,
                     ["families_count"] = families.Count,

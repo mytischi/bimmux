@@ -1686,5 +1686,213 @@ namespace Bimmux.RevitDaemon.Tests
 
             Assert.Empty(BimBuilder.CollectAreaBoundaryLoops(new Dictionary<string, object>()));
         }
+
+        [Fact]
+        public void StairsRampsRailings_KindOrderAndTopologicalSort()
+        {
+            Assert.Equal(48, SyncEngine.GetKindOrder("stair"));
+            Assert.Equal(48, SyncEngine.GetKindOrder("ramp"));
+            Assert.Equal(55, SyncEngine.GetKindOrder("railing"));
+            Assert.True(SyncEngine.GetKindOrder("beam") < SyncEngine.GetKindOrder("stair"));
+            Assert.True(SyncEngine.GetKindOrder("stair") < SyncEngine.GetKindOrder("railing"));
+            Assert.True(SyncEngine.GetKindOrder("ramp") < SyncEngine.GetKindOrder("railing"));
+
+            var input = new List<Dictionary<string, object>>
+            {
+                new Dictionary<string, object> { ["sync_key"] = "rail/left", ["kind"] = "railing", ["host_sync_key"] = "stair/main" },
+                new Dictionary<string, object> { ["sync_key"] = "stair/main", ["kind"] = "stair" },
+                new Dictionary<string, object> { ["sync_key"] = "ramp/entry", ["kind"] = "ramp" },
+                new Dictionary<string, object> { ["sync_key"] = "floor/l1", ["kind"] = "floor" }
+            };
+
+            var sorted = SyncEngine.SortElementsTopologically(input);
+            Assert.Equal("floor/l1", sorted[0]["sync_key"]);
+            Assert.Equal("stair/main", sorted[1]["sync_key"]);
+            Assert.Equal("ramp/entry", sorted[2]["sync_key"]);
+            Assert.Equal("rail/left", sorted[3]["sync_key"]);
+
+            // ExpandPullCategories includes Stairs, Ramps, Railings by default and maps OST_* tokens
+            var defaults = SyncEngine.ExpandPullCategories(null);
+            Assert.Contains("Stairs", defaults);
+            Assert.Contains("Ramps", defaults);
+            Assert.Contains("Railings", defaults);
+
+            var mapped = SyncEngine.ExpandPullCategories(new[] { "OST_Stairs", "OST_Ramps", "OST_StairsRailing" });
+            Assert.Contains("Stairs", mapped);
+            Assert.Contains("Ramps", mapped);
+            Assert.Contains("Railings", mapped);
+        }
+
+        [Fact]
+        public void StairRunAndRiserCalculation_HandlesExplicitAndShorthandGeometry()
+        {
+            // 1. Desired risers: 3000 mm height at default 180 mm max riser -> ceil(3000 / 180) = 17
+            double h3000Ft = 3000.0 / 304.8;
+            Assert.Equal(17, BimBuilder.ComputeDesiredRisers(h3000Ft, null));
+            Assert.Equal(18, BimBuilder.ComputeDesiredRisers(h3000Ft, 18));
+            Assert.Equal(2, BimBuilder.ComputeDesiredRisers(0.1, 1)); // clamped >= 2
+
+            // 2. Top offset relative to upper level when explicit height differs from level delta
+            var (topOffFt, effHeightFt) = BimBuilder.ComputeStairTopOffsetFt(
+                baseLevelElevFt: 0.0,
+                baseOffsetFt: 100.0 / 304.8,
+                topLevelElevFt: 3000.0 / 304.8,
+                explicitTopOffsetFt: null,
+                explicitHeightFt: 2800.0 / 304.8);
+            Assert.Equal(-100.0 / 304.8, topOffFt, 6);
+            Assert.Equal(2800.0 / 304.8, effHeightFt, 6);
+
+            // 3. Explicit start + end run geometry (always flattened horizontally to runBaseElevFt)
+            double treadFt = 280.0 / 304.8;
+            double widthFt = 1200.0 / 304.8;
+            var explicitRun = BimBuilder.ComputeStairRunGeometry(
+                startFt: (0.0, 0.0, 0.0),
+                endFt: (10.0, 0.0, 5.0),
+                angleDeg: null,
+                lengthFt: null,
+                widthFt: widthFt,
+                defaultWidthFt: widthFt,
+                treadDepthFt: treadFt,
+                riserCount: 10,
+                runBaseElevFt: 1.5);
+            Assert.Equal(0.0, explicitRun.StartFt.X, 6);
+            Assert.Equal(10.0, explicitRun.EndFt.X, 6);
+            Assert.Equal(1.5, explicitRun.StartFt.Z, 6);
+            Assert.Equal(1.5, explicitRun.EndFt.Z, 6);
+            Assert.Equal(10.0, explicitRun.RunLengthFt, 6);
+            Assert.Equal(1.0, explicitRun.DirX, 6);
+            Assert.Equal(0.0, explicitRun.DirY, 6);
+
+            // 4. Shorthand start + angle_deg (90 deg -> +Y) with omitted length -> (risers - 1) * treadDepth
+            var shorthandRun = BimBuilder.ComputeStairRunGeometry(
+                startFt: (2.0, 3.0, 0.0),
+                endFt: null,
+                angleDeg: 90.0,
+                lengthFt: null,
+                widthFt: null,
+                defaultWidthFt: widthFt,
+                treadDepthFt: treadFt,
+                riserCount: 11,
+                runBaseElevFt: 0.0);
+            Assert.Equal(10.0 * treadFt, shorthandRun.RunLengthFt, 6);
+            Assert.Equal(2.0, shorthandRun.EndFt.X, 6);
+            Assert.Equal(3.0 + 10.0 * treadFt, shorthandRun.EndFt.Y, 6);
+            Assert.Equal(widthFt, shorthandRun.WidthFt, 6);
+
+            // 5. Relative vs absolute landing elevation resolution
+            Assert.Equal(5.0, BimBuilder.ComputeRelativeStairElevationFt(5.0, 10.0, 10.0), 6);
+            Assert.Equal(5.0, BimBuilder.ComputeRelativeStairElevationFt(15.0, 10.0, 10.0), 6);
+        }
+
+        [Fact]
+        public void RampBoundaryAndSlopeCalculation_UsesTangentRiseOverRunAndSelectsRepresentation()
+        {
+            // 1. Centerline straight ramp (10 ft run, 5 ft rise -> tan = 0.5, NOT radians 0.4636!)
+            //    This verifies Revit Floor.Create slope convention ("Slope is Slope, Not Radians").
+            var steepSpec = BimBuilder.ComputeRampBoundaryAndSlope(
+                curveStartFt: (0.0, 0.0, 0.0),
+                curveEndFt: (10.0, 0.0, 0.0),
+                widthFt: 4.0,
+                baseLevelElevFt: 0.0,
+                baseOffsetFt: 0.0,
+                topLevelElevFt: null,
+                explicitHeightFt: 5.0,
+                explicitSlopeTan: null);
+
+            Assert.Equal(4, steepSpec.BoundaryEdgesFt.Count);
+            Assert.Equal(10.0, steepSpec.RunLengthFt, 6);
+            Assert.Equal(5.0, steepSpec.RiseFt, 6);
+            Assert.Equal(0.5, steepSpec.SlopeTan, 6);
+            Assert.Equal(Math.Atan2(5.0, 10.0), steepSpec.SlopeAngleRad, 6);
+            Assert.NotEqual(steepSpec.SlopeAngleRad, steepSpec.SlopeTan);
+
+            // Tail lies on lower boundary edge p3(0, +2) -> p0(0, -2) at midpoint (0, 0)
+            Assert.Equal((0.0, 0.0), steepSpec.SlopeArrowTailFt);
+            Assert.Equal((10.0, 0.0), steepSpec.SlopeArrowHeadFt);
+            // Verify rectangle corners span Y in [-2, +2] and X in [0, 10]
+            Assert.Equal((0.0, -2.0), steepSpec.BoundaryEdgesFt[0].Start);
+            Assert.Equal((10.0, -2.0), steepSpec.BoundaryEdgesFt[0].End);
+            Assert.Equal((10.0, 2.0), steepSpec.BoundaryEdgesFt[1].End);
+            Assert.Equal((0.0, 2.0), steepSpec.BoundaryEdgesFt[2].End);
+
+            // 2. Explicit 1:12 ADA slope ratio without height -> rise = run / 12
+            var adaSpec = BimBuilder.ComputeRampBoundaryAndSlope(
+                curveStartFt: (0.0, 0.0, 0.0),
+                curveEndFt: (0.0, 24.0, 0.0),
+                widthFt: 5.0,
+                baseLevelElevFt: 0.0,
+                baseOffsetFt: 0.0,
+                topLevelElevFt: null,
+                explicitHeightFt: null,
+                explicitSlopeTan: 1.0 / 12.0);
+            Assert.Equal(24.0, adaSpec.RunLengthFt, 6);
+            Assert.Equal(2.0, adaSpec.RiseFt, 6);
+            Assert.Equal(1.0 / 12.0, adaSpec.SlopeTan, 6);
+
+            // 3. Representation auto-selection
+            Assert.Equal("sloped_floor", BimBuilder.SelectRampRepresentation(new Dictionary<string, object>
+            {
+                ["curve"] = new Dictionary<string, object> { ["type"] = "line" }
+            }));
+            Assert.Equal("direct_shape", BimBuilder.SelectRampRepresentation(new Dictionary<string, object>
+            {
+                ["representation"] = "direct_shape"
+            }));
+            Assert.Equal("direct_shape", BimBuilder.SelectRampRepresentation(new Dictionary<string, object>
+            {
+                ["curve"] = new Dictionary<string, object> { ["type"] = "arc" }
+            }));
+            Assert.Equal("direct_shape", BimBuilder.SelectRampRepresentation(new Dictionary<string, object>
+            {
+                ["runs"] = new List<object> { new Dictionary<string, object>(), new Dictionary<string, object>() }
+            }));
+            Assert.Equal("direct_shape", BimBuilder.SelectRampRepresentation(new Dictionary<string, object>
+            {
+                ["landings"] = new List<object> { new Dictionary<string, object>() }
+            }));
+        }
+
+        [Fact]
+        public void RailingSideSelection_ClassifiesLeftRightAndStashesUnclaimedSibling()
+        {
+            // Stair climbing along +X from (0, 0): +Y is left, -Y is right
+            var (leftLabel, leftCross) = BimBuilder.ClassifyRailingSide((0.0, 0.0), (1.0, 0.0), (5.0, 2.0));
+            var (rightLabel, rightCross) = BimBuilder.ClassifyRailingSide((0.0, 0.0), (1.0, 0.0), (5.0, -2.0));
+            Assert.Equal("left", leftLabel);
+            Assert.True(leftCross > 0.0);
+            Assert.Equal("right", rightLabel);
+            Assert.True(rightCross < 0.0);
+
+            // Stair climbing along +Y from (0, 0): -X is left, +X is right
+            var (northLeft, _) = BimBuilder.ClassifyRailingSide((0.0, 0.0), (0.0, 1.0), (-2.0, 5.0));
+            var (northRight, _) = BimBuilder.ClassifyRailingSide((0.0, 0.0), (0.0, 1.0), (2.0, 5.0));
+            Assert.Equal("left", northLeft);
+            Assert.Equal("right", northRight);
+
+            var candidates = new List<(long Id, double Cross)>
+            {
+                (101L, leftCross),
+                (102L, rightCross)
+            };
+
+            // Requesting "left" chooses 101 and stashes 102 as "right"
+            var pickLeft = BimBuilder.SelectRailingForSide(candidates, "left");
+            Assert.Equal(101L, pickLeft.ChosenId);
+            var stashedRight = Assert.Single(pickLeft.RemainingToStash);
+            Assert.Equal(102L, stashedRight.Id);
+            Assert.Equal("right", stashedRight.Side);
+
+            // Requesting "right" chooses 102 and stashes 101 as "left"
+            var pickRight = BimBuilder.SelectRailingForSide(candidates, "right");
+            Assert.Equal(102L, pickRight.ChosenId);
+            var stashedLeft = Assert.Single(pickRight.RemainingToStash);
+            Assert.Equal(101L, stashedLeft.Id);
+            Assert.Equal("left", stashedLeft.Side);
+
+            // Requesting "both" chooses primary and stashes NOTHING so both sides stay in the document
+            var pickBoth = BimBuilder.SelectRailingForSide(candidates, "both");
+            Assert.Equal(101L, pickBoth.ChosenId);
+            Assert.Empty(pickBoth.RemainingToStash);
+        }
     }
 }
