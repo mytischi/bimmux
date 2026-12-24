@@ -6,9 +6,10 @@
 //! and 3D MEP `connectors[]`).
 
 use crate::primitives::{
-    arc_wall_subsegment_prism, axis_box, build_blend_prism_mesh, extruded_polygon_prism_with_holes,
-    fit_arc_2d, parse_arc_mid, parse_curve_endpoints, parse_inline_mesh, parse_pt3,
-    resolve_constrained_height_mm, ArcParams2d, RawMesh, SketchCurve2dEval,
+    arc_wall_subsegment_prism, axis_box, build_blend_prism_mesh, extract_stair_or_ramp_flights,
+    extruded_polygon_prism_with_holes, fit_arc_2d, parse_arc_mid, parse_curve_endpoints,
+    parse_inline_mesh, parse_pt3, resolve_constrained_height_mm, ArcParams2d, HostFlightSegment,
+    RawMesh, SketchCurve2dEval,
 };
 use bimmux_ir::defaults::geometry_defaults;
 pub use bimmux_ir::expr::{eval_formula_val, eval_visible_cond};
@@ -123,6 +124,7 @@ pub struct IrV03Context<'a> {
     pub family_defs: HashMap<String, &'a Value>,
     pub family_defs_list: Vec<&'a Value>,
     pub host_walls: HashMap<String, HostWallInfo>,
+    pub host_flights: HashMap<String, Vec<HostFlightSegment>>,
     pub wall_openings: HashMap<String, Vec<WallOpeningBox>>,
     pub level_z: HashMap<String, f64>,
     pub curtain: crate::curtain::CurtainCatalog,
@@ -565,6 +567,21 @@ impl<'a> IrV03Context<'a> {
             }
         }
 
+        let mut host_flights: HashMap<String, Vec<HostFlightSegment>> = HashMap::new();
+        for el in elements {
+            let kind = el.get("kind").and_then(Value::as_str).unwrap_or("");
+            if !kind.eq_ignore_ascii_case("stair") && !kind.eq_ignore_ascii_case("ramp") {
+                continue;
+            }
+            let Some(sk) = el.get("sync_key").and_then(Value::as_str) else {
+                continue;
+            };
+            let flights = extract_stair_or_ramp_flights(el, scale, level_z);
+            if !flights.is_empty() {
+                host_flights.insert(sk.trim().to_lowercase(), flights);
+            }
+        }
+
         Self {
             schema_version,
             materials,
@@ -574,6 +591,7 @@ impl<'a> IrV03Context<'a> {
             family_defs,
             family_defs_list,
             host_walls,
+            host_flights,
             wall_openings,
             level_z: level_z.clone(),
             curtain,

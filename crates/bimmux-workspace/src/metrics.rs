@@ -2128,6 +2128,118 @@ fn build_fact_table_inner(
                     volume_m3 = Some((w * d * len, "derived"));
                 }
             }
+            "stair" | "ramp" => {
+                let scale_mm = to_m * 1000.0;
+                let lvl_z_mm: HashMap<String, f64> = levels_z
+                    .iter()
+                    .map(|(k, &v)| (k.clone(), v * 1000.0))
+                    .collect();
+                let flights = bimmux_geom::extract_stair_or_ramp_flights(el, scale_mm, &lvl_z_mm);
+                let mut run_len_m = 0.0;
+                let mut run_area_m2 = 0.0;
+                let mut min_z_mm = f64::INFINITY;
+                let mut max_z_mm = f64::NEG_INFINITY;
+                for fl in &flights {
+                    let l_m = (fl.p1[0] - fl.p0[0]).hypot(fl.p1[1] - fl.p0[1]) * 0.001;
+                    run_len_m += l_m;
+                    run_area_m2 += l_m * (fl.width_mm * 0.001);
+                    min_z_mm = min_z_mm.min(fl.p0[2]).min(fl.p1[2]);
+                    max_z_mm = max_z_mm.max(fl.p0[2]).max(fl.p1[2]);
+                }
+                if let Some(landings) = el.get("landings").and_then(Value::as_array) {
+                    for landing in landings {
+                        if let Some(bnd) = landing.get("boundary").and_then(Value::as_array) {
+                            let (poly, _) = extract_loop_xy_m(bnd, to_m);
+                            if poly.len() >= 3 {
+                                run_area_m2 += polygon_area_2d(&poly);
+                            }
+                        }
+                    }
+                }
+                if kind == "ramp" && run_area_m2 <= 1e-4 {
+                    if let Some(bnd) = el.get("boundary").and_then(Value::as_array) {
+                        let (poly, _) = extract_loop_xy_m(bnd, to_m);
+                        if poly.len() >= 3 {
+                            run_area_m2 = polygon_area_2d(&poly);
+                        }
+                    }
+                }
+                if min_z_mm.is_finite() {
+                    z_min_m = min_z_mm * 0.001;
+                }
+                if max_z_mm.is_finite() && max_z_mm > 10.0 {
+                    height_m = Some((max_z_mm * 0.001, "derived"));
+                }
+                if length_m.is_none() && run_len_m > 1e-4 {
+                    length_m = Some((run_len_m, "derived"));
+                }
+                if area_plan_m2.is_none() {
+                    if let Some(da) = decl_area {
+                        area_plan_m2 = Some((da, "declared"));
+                    } else if run_area_m2 > 1e-4 {
+                        area_plan_m2 = Some((run_area_m2, "derived"));
+                    }
+                }
+                if volume_m3.is_none() {
+                    let mesh_opt = if kind == "stair" {
+                        bimmux_geom::build_stair_mesh(el, scale_mm, &lvl_z_mm)
+                    } else {
+                        bimmux_geom::build_ramp_mesh(el, scale_mm, &lvl_z_mm)
+                    };
+                    if let Some(m) = mesh_opt {
+                        let v_m3 = bimmux_geom::mesh_signed_volume(&m).abs() * 1e-9;
+                        if v_m3 > 1e-5 {
+                            volume_m3 = Some((v_m3, "derived"));
+                        }
+                    }
+                }
+            }
+            "railing" => {
+                let mut total_len_m = 0.0;
+                let mut min_z_m = f64::INFINITY;
+                let mut max_z_m = f64::NEG_INFINITY;
+                if let Some(segs) = el.get("path").and_then(Value::as_array) {
+                    for seg in segs {
+                        total_len_m += curve_length_m(seg, to_m);
+                        for key in ["start", "end"] {
+                            if let Some(z) = seg
+                                .get(key)
+                                .and_then(Value::as_array)
+                                .and_then(|a| a.get(2))
+                                .and_then(Value::as_f64)
+                            {
+                                let zm = z * to_m;
+                                min_z_m = min_z_m.min(zm);
+                                max_z_m = max_z_m.max(zm);
+                            }
+                        }
+                    }
+                }
+                let rail_h_m = el
+                    .get("height")
+                    .and_then(Value::as_f64)
+                    .map(|v| v * to_m)
+                    .unwrap_or(bimmux_ir::defaults::geometry_defaults().railing_height_mm * 0.001);
+                if min_z_m.is_finite() {
+                    z_min_m = min_z_m;
+                }
+                let top_z_m = if max_z_m.is_finite() {
+                    max_z_m + rail_h_m
+                } else {
+                    z_min_m + rail_h_m
+                };
+                if top_z_m > 0.01 {
+                    height_m = Some((top_z_m, "derived"));
+                }
+                if length_m.is_none() && total_len_m > 1e-4 {
+                    length_m = Some((total_len_m, "derived"));
+                }
+                if area_plan_m2.is_none() {
+                    if let Some(da) = decl_area {
+                        area_plan_m2 = Some((da, "declared"));
+                    }
+                }
+            }
             "direct_shape" => {
                 let allow_massing_slice =
                     !is_ifc && (category.is_empty() || category.eq_ignore_ascii_case("OST_GenericModel"));

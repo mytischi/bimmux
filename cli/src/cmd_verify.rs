@@ -10,8 +10,8 @@ use crate::errors::{CliError, EXIT_INTERNAL, EXIT_OK, EXIT_VALIDATION_OR_DIFF};
 use crate::{family_map, ir, pipe};
 use bimmux_geom::{
     axis_box, box_prism_along_segment, build_family_instance_v03_parts, build_plain_wall_meshes,
-    classify_family_tier, curtain_parts, extract_curve_loop_xy,
-    extruded_polygon_prism_with_holes, mesh_is_closed, mesh_signed_volume,
+    build_railing_mesh, build_ramp_mesh, build_stair_mesh, classify_family_tier, curtain_parts,
+    extract_curve_loop_xy, extruded_polygon_prism_with_holes, mesh_is_closed, mesh_signed_volume,
     oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, resolve_beam_dims_mm,
     resolve_column_dims_mm, resolve_constrained_height_mm, resolve_element_mesh,
     resolve_slab_thickness_with_source, resolve_wall_thickness_with_source, subtract_mesh,
@@ -1137,6 +1137,37 @@ fn build_expected_element(
                 parts,
                 override_volume_mm3: None,
                 expected_materials,
+            }
+        }
+        "stair" => {
+            let parts = build_stair_mesh(el, scale, level_z).into_iter().collect();
+            ExpectedGeom::Comparable {
+                parts,
+                override_volume_mm3: None,
+                expected_materials: collect_direct_material(el),
+            }
+        }
+        "ramp" => {
+            let parts = build_ramp_mesh(el, scale, level_z).into_iter().collect();
+            ExpectedGeom::Comparable {
+                parts,
+                override_volume_mm3: None,
+                expected_materials: collect_direct_material(el),
+            }
+        }
+        "railing" => {
+            let host_flights = el
+                .get("host_sync_key")
+                .and_then(Value::as_str)
+                .and_then(|hk| v03_ctx.host_flights.get(&hk.trim().to_lowercase()))
+                .map(Vec::as_slice);
+            let parts = build_railing_mesh(el, scale, level_z, host_flights)
+                .into_iter()
+                .collect();
+            ExpectedGeom::Comparable {
+                parts,
+                override_volume_mm3: None,
+                expected_materials: collect_direct_material(el),
             }
         }
         "family_instance" | "door" | "window" | "mep_equipment" => {

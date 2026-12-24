@@ -341,6 +341,345 @@ struct WallInfo {
     base_offset: f64,
 }
 
+struct FlightHostInfo {
+    sync_key: String,
+    level_name: String,
+    level_elev: f64,
+    flights: Vec<([f64; 3], [f64; 3], f64)>,
+}
+
+fn bimc_pts2_to_curve_loop(
+    raw: Option<&Value>,
+    z: f64,
+    origin_shift: [f64; 3],
+) -> Vec<Value> {
+    let Some(arr) = raw.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    if arr.is_empty() {
+        return Vec::new();
+    }
+    // Already IR-style curve objects
+    if arr[0].is_object() {
+        let mut out = Vec::with_capacity(arr.len());
+        for seg in arr {
+            let mut s = seg.clone();
+            if let Some(obj) = s.as_object_mut() {
+                for key in ["start", "mid", "end"] {
+                    if let Some(pt_val) = obj.get(key) {
+                        if let Some(p2) = get_point2(Some(pt_val)) {
+                            let pz = pt_val
+                                .as_array()
+                                .and_then(|a| a.get(2))
+                                .and_then(Value::as_f64)
+                                .unwrap_or(z);
+                            obj.insert(
+                                key.to_string(),
+                                json!([
+                                    p2[0] - origin_shift[0],
+                                    p2[1] - origin_shift[1],
+                                    pz - origin_shift[2]
+                                ]),
+                            );
+                        }
+                    }
+                }
+            }
+            out.push(s);
+        }
+        return out;
+    }
+    let pts = extract_points2_mm(raw);
+    if pts.len() < 3 {
+        return Vec::new();
+    }
+    let mut loop_curves = Vec::with_capacity(pts.len());
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        loop_curves.push(json!({
+            "type": "line",
+            "start": [a[0] - origin_shift[0], a[1] - origin_shift[1], z - origin_shift[2]],
+            "end": [b[0] - origin_shift[0], b[1] - origin_shift[1], z - origin_shift[2]]
+        }));
+    }
+    loop_curves
+}
+
+#[allow(clippy::type_complexity)]
+fn extract_bimc_stair_flights(
+    el: &Value,
+    levels_by_guid: &HashMap<String, LevelInfo>,
+    default_level_name: &str,
+    default_level_elev: f64,
+) -> (
+    String,
+    f64,
+    f64,
+    Option<String>,
+    f64,
+    f64,
+    u64,
+    f64,
+    f64,
+    Vec<([f64; 3], [f64; 3], f64)>,
+) {
+    let defs = bimmux_ir::defaults::geometry_defaults();
+    let lvl_guid = el.get("level").and_then(Value::as_str).unwrap_or("");
+    let (lvl_name, lvl_elev) = levels_by_guid
+        .get(lvl_guid)
+        .map(|l| (l.name.clone(), l.elevation))
+        .unwrap_or_else(|| (default_level_name.to_string(), default_level_elev));
+    let base_offset = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0);
+    let top_offset = el.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0);
+    let z_base = lvl_elev + base_offset;
+    let top_lvl_info = el
+        .get("top_level")
+        .and_then(Value::as_str)
+        .and_then(|g| levels_by_guid.get(g));
+    let height = top_lvl_info
+        .map(|tl| (tl.elevation + top_offset) - z_base)
+        .filter(|h| *h > 10.0)
+        .or_else(|| el.get("height").and_then(Value::as_f64).filter(|h| *h > 10.0))
+        .unwrap_or(defs.wall_default_height_mm);
+    let width = el
+        .get("width")
+        .and_then(Value::as_f64)
+        .filter(|w| *w > 10.0)
+        .unwrap_or(defs.stair_width_mm);
+    let tread_depth = el
+        .get("tread_depth")
+        .or_else(|| el.get("tread"))
+        .and_then(Value::as_f64)
+        .filter(|t| *t > 10.0)
+        .unwrap_or(defs.stair_tread_depth_mm);
+    let riser_count = el
+        .get("riser_count")
+        .or_else(|| el.get("risers").filter(|v| v.is_u64() || v.is_f64()))
+        .and_then(Value::as_u64)
+        .filter(|&n| n >= 1)
+        .unwrap_or_else(|| (height / defs.stair_riser_height_mm).round().max(1.0) as u64);
+    let waist = el
+        .get("waist_thickness")
+        .or_else(|| el.get("thickness"))
+        .and_then(Value::as_f64)
+        .filter(|t| *t > 10.0)
+        .unwrap_or(defs.stair_waist_mm);
+
+    let mut flights = Vec::new();
+    if let Some(runs) = el.get("runs").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+        let mut weights = Vec::with_capacity(runs.len());
+        for run in runs {
+            let w = run
+                .get("riser_count")
+                .and_then(Value::as_f64)
+                .filter(|&v| v > 0.0)
+                .or_else(|| {
+                    let s = get_point2(run.get("start"))?;
+                    let e = get_point2(run.get("end"))?;
+                    let l = (e[0] - s[0]).hypot(e[1] - s[1]);
+                    (l > 1.0).then_some(l / tread_depth)
+                })
+                .unwrap_or(1.0);
+            weights.push(w);
+        }
+        let wsum: f64 = weights.iter().sum::<f64>().max(1e-6);
+        let mut cur_z = z_base;
+        for (ri, run) in runs.iter().enumerate() {
+            let z0 = run
+                .get("base_elevation")
+                .and_then(Value::as_f64)
+                .unwrap_or(cur_z);
+            let z1 = if ri + 1 == runs.len() {
+                (z_base + height).max(z0 + 50.0)
+            } else {
+                z0 + height * (weights[ri] / wsum)
+            };
+            cur_z = z1;
+            if let (Some(s), Some(e)) = (get_point2(run.get("start")), get_point2(run.get("end"))) {
+                let rw = run
+                    .get("width")
+                    .and_then(Value::as_f64)
+                    .filter(|w| *w > 10.0)
+                    .unwrap_or(width);
+                flights.push(([s[0], s[1], z0], [e[0], e[1], z1], rw));
+            }
+        }
+    } else if let Some(s) = get_point2(el.get("start")) {
+        let e = get_point2(el.get("end")).unwrap_or_else(|| {
+            let ang_deg = el
+                .get("angle_deg")
+                .or_else(|| el.get("angle"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let len = el
+                .get("length")
+                .and_then(Value::as_f64)
+                .filter(|l| *l > 10.0)
+                .unwrap_or(riser_count as f64 * tread_depth);
+            let (sa, ca) = ang_deg.to_radians().sin_cos();
+            [s[0] + len * ca, s[1] + len * sa]
+        });
+        flights.push(([s[0], s[1], z_base], [e[0], e[1], z_base + height], width));
+    }
+
+    (
+        lvl_name,
+        lvl_elev,
+        base_offset,
+        top_lvl_info.map(|tl| tl.name.clone()),
+        height,
+        width,
+        riser_count,
+        tread_depth,
+        waist,
+        flights,
+    )
+}
+
+#[allow(clippy::type_complexity)]
+fn extract_bimc_ramp_flights(
+    el: &Value,
+    levels_by_guid: &HashMap<String, LevelInfo>,
+    default_level_name: &str,
+    default_level_elev: f64,
+) -> (
+    String,
+    f64,
+    f64,
+    Option<String>,
+    f64,
+    f64,
+    f64,
+    f64,
+    Vec<([f64; 3], [f64; 3], f64)>,
+) {
+    let defs = bimmux_ir::defaults::geometry_defaults();
+    let lvl_guid = el.get("level").and_then(Value::as_str).unwrap_or("");
+    let (lvl_name, lvl_elev) = levels_by_guid
+        .get(lvl_guid)
+        .map(|l| (l.name.clone(), l.elevation))
+        .unwrap_or_else(|| (default_level_name.to_string(), default_level_elev));
+    let base_offset = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0);
+    let top_offset = el.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0);
+    let z_base = lvl_elev + base_offset;
+    let top_lvl_info = el
+        .get("top_level")
+        .and_then(Value::as_str)
+        .and_then(|g| levels_by_guid.get(g));
+    let width = el
+        .get("width")
+        .and_then(Value::as_f64)
+        .filter(|w| *w > 10.0)
+        .unwrap_or(defs.ramp_width_mm);
+    let thickness = el
+        .get("thickness")
+        .and_then(Value::as_f64)
+        .filter(|t| *t > 10.0)
+        .unwrap_or(defs.ramp_thickness_mm);
+    let explicit_slope = el.get("slope").and_then(Value::as_f64).filter(|s| *s > 1e-4);
+    let explicit_height = top_lvl_info
+        .map(|tl| (tl.elevation + top_offset) - z_base)
+        .filter(|h| *h > 10.0)
+        .or_else(|| el.get("height").and_then(Value::as_f64).filter(|h| *h > 10.0));
+
+    let mut flights = Vec::new();
+    let mut derived_height = explicit_height.unwrap_or(600.0);
+    let mut derived_slope = explicit_slope.unwrap_or(defs.ramp_default_slope);
+
+    if let Some(runs) = el.get("runs").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+        let mut total_l = 0.0;
+        let mut lens = Vec::with_capacity(runs.len());
+        for run in runs {
+            let l = get_point2(run.get("start"))
+                .zip(get_point2(run.get("end")))
+                .map(|(s, e)| (e[0] - s[0]).hypot(e[1] - s[1]))
+                .unwrap_or(1000.0);
+            lens.push(l);
+            total_l += l;
+        }
+        derived_height = explicit_height.unwrap_or(total_l * derived_slope);
+        if total_l > 1.0 && explicit_slope.is_none() {
+            derived_slope = derived_height / total_l;
+        }
+        let mut cur_z = z_base;
+        for (ri, run) in runs.iter().enumerate() {
+            let dh = if total_l > 1.0 {
+                derived_height * (lens[ri] / total_l)
+            } else {
+                derived_height / runs.len() as f64
+            };
+            let z0 = run.get("base_elevation").and_then(Value::as_f64).unwrap_or(cur_z);
+            let z1 = z0 + dh;
+            cur_z = z1;
+            if let (Some(s), Some(e)) = (get_point2(run.get("start")), get_point2(run.get("end"))) {
+                let rw = run
+                    .get("width")
+                    .and_then(Value::as_f64)
+                    .filter(|w| *w > 10.0)
+                    .unwrap_or(width);
+                flights.push(([s[0], s[1], z0], [e[0], e[1], z1], rw));
+            }
+        }
+    } else if let Some(s) = get_point2(el.get("start")) {
+        let e = get_point2(el.get("end")).unwrap_or_else(|| {
+            let ang_deg = el
+                .get("angle_deg")
+                .or_else(|| el.get("angle"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let len = el
+                .get("length")
+                .and_then(Value::as_f64)
+                .filter(|l| *l > 10.0)
+                .unwrap_or_else(|| (derived_height / derived_slope.max(0.01)).max(500.0));
+            let (sa, ca) = ang_deg.to_radians().sin_cos();
+            [s[0] + len * ca, s[1] + len * sa]
+        });
+        let len = (e[0] - s[0]).hypot(e[1] - s[1]).max(1.0);
+        if explicit_height.is_none() {
+            derived_height = len * derived_slope;
+        } else if explicit_slope.is_none() {
+            derived_slope = derived_height / len;
+        }
+        flights.push(([s[0], s[1], z_base], [e[0], e[1], z_base + derived_height], width));
+    } else if let Some(c) = el.get("curve") {
+        if let (Some(s), Some(e)) = (get_point2(c.get("start")), get_point2(c.get("end"))) {
+            let len = (e[0] - s[0]).hypot(e[1] - s[1]).max(1.0);
+            let z0 = c
+                .get("start")
+                .and_then(Value::as_array)
+                .and_then(|a| a.get(2))
+                .and_then(Value::as_f64)
+                .unwrap_or(z_base);
+            let z1 = c
+                .get("end")
+                .and_then(Value::as_array)
+                .and_then(|a| a.get(2))
+                .and_then(Value::as_f64)
+                .filter(|z| (z - z0).abs() > 1.0)
+                .unwrap_or(z0 + explicit_height.unwrap_or(len * derived_slope));
+            derived_height = (z1 - z0).abs().max(1.0);
+            if explicit_slope.is_none() {
+                derived_slope = derived_height / len;
+            }
+            flights.push(([s[0], s[1], z0], [e[0], e[1], z1], width));
+        }
+    }
+
+    (
+        lvl_name,
+        lvl_elev,
+        base_offset,
+        top_lvl_info.map(|tl| tl.name.clone()),
+        derived_height,
+        width,
+        thickness,
+        derived_slope,
+        flights,
+    )
+}
+
 #[derive(Clone, Copy, Debug)]
 struct WallTypeGeom {
     thickness_mm: f64,
@@ -2846,6 +3185,7 @@ pub fn convert_bimc_project(
     let mut unsupported_location_lines: Vec<String> = Vec::new();
 
     let mut walls_by_guid: HashMap<String, WallInfo> = HashMap::new();
+    let mut flight_hosts_by_guid: HashMap<String, FlightHostInfo> = HashMap::new();
     let mut host_sync_keys_by_guid: HashMap<String, String> = HashMap::new();
     type RoomBoundSeg = ([f64; 2], [f64; 2], f64);
     let mut room_bounds_by_level: HashMap<String, Vec<RoomBoundSeg>> = HashMap::new();
@@ -2994,6 +3334,42 @@ pub fn convert_bimc_project(
         } else if matches!(cat, "floor" | "roof" | "ceiling") {
             let sk = rt_sk.unwrap_or_else(|| format!("bimcraft/{}/{}", cat, short_guid_slug(guid, id_str)));
             host_sync_keys_by_guid.insert(guid.to_string(), sk);
+        } else if cat == "stair" {
+            let (lvl_name, lvl_elev, _, _, _, _, _, _, _, flights) = extract_bimc_stair_flights(
+                el,
+                &levels_by_guid,
+                &default_level_name,
+                default_level_elev,
+            );
+            let sk = rt_sk.unwrap_or_else(|| format!("bimcraft/stair/{}", short_guid_slug(guid, id_str)));
+            host_sync_keys_by_guid.insert(guid.to_string(), sk.clone());
+            flight_hosts_by_guid.insert(
+                guid.to_string(),
+                FlightHostInfo {
+                    sync_key: sk,
+                    level_name: lvl_name,
+                    level_elev: lvl_elev,
+                    flights,
+                },
+            );
+        } else if cat == "ramp" {
+            let (lvl_name, lvl_elev, _, _, _, _, _, _, flights) = extract_bimc_ramp_flights(
+                el,
+                &levels_by_guid,
+                &default_level_name,
+                default_level_elev,
+            );
+            let sk = rt_sk.unwrap_or_else(|| format!("bimcraft/ramp/{}", short_guid_slug(guid, id_str)));
+            host_sync_keys_by_guid.insert(guid.to_string(), sk.clone());
+            flight_hosts_by_guid.insert(
+                guid.to_string(),
+                FlightHostInfo {
+                    sync_key: sk,
+                    level_name: lvl_name,
+                    level_elev: lvl_elev,
+                    flights,
+                },
+            );
         }
     }
 
@@ -3944,6 +4320,544 @@ pub fn convert_bimc_project(
                     obj.insert(
                         "extensions".to_string(),
                         json!({ "bimcraft_id": id_str, "bimcraft_guid": guid }),
+                    );
+                    elements_out.push(Value::Object(obj));
+                }
+            }
+            "stair" => {
+                let (
+                    lvl_name,
+                    lvl_elev,
+                    base_offset,
+                    top_lvl_name,
+                    height,
+                    width,
+                    riser_count,
+                    tread_depth,
+                    waist_thickness,
+                    flights,
+                ) = extract_bimc_stair_flights(
+                    el,
+                    &levels_by_guid,
+                    &default_level_name,
+                    default_level_elev,
+                );
+                let sk = flight_hosts_by_guid
+                    .get(guid)
+                    .map(|f| f.sync_key.clone())
+                    .or(rt_sync_key)
+                    .unwrap_or_else(|| format!("bimcraft/stair/{}", slug));
+                let z_base = lvl_elev + base_offset;
+                let mut obj = Map::new();
+                obj.insert("sync_key".to_string(), json!(sk));
+                obj.insert("kind".to_string(), json!("stair"));
+                obj.insert(
+                    "name".to_string(),
+                    json!(el.get("name").and_then(Value::as_str).unwrap_or("Stair")),
+                );
+                obj.insert("level".to_string(), json!(lvl_name));
+                if let Some(tl) = top_lvl_name {
+                    obj.insert("top_level".to_string(), json!(tl));
+                }
+                if base_offset.abs() > 1e-6 {
+                    obj.insert("base_offset".to_string(), json!(base_offset));
+                }
+                if let Some(to) = el.get("top_offset").and_then(Value::as_f64) {
+                    if to.abs() > 1e-6 {
+                        obj.insert("top_offset".to_string(), json!(to));
+                    }
+                }
+                obj.insert("height".to_string(), json!(height));
+                obj.insert("width".to_string(), json!(width));
+                obj.insert("riser_count".to_string(), json!(riser_count));
+                obj.insert("tread_depth".to_string(), json!(tread_depth));
+                obj.insert("waist_thickness".to_string(), json!(waist_thickness));
+                if let Some(ar) = el.get("auto_railings").and_then(Value::as_bool) {
+                    obj.insert("auto_railings".to_string(), json!(ar));
+                }
+                if let Some(tg) = el.get("type").and_then(Value::as_str) {
+                    if let Some(tn) = guid_to_name.get(tg) {
+                        obj.insert("type_name".to_string(), json!(tn));
+                    }
+                }
+
+                if let Some(raw_runs) = el.get("runs").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+                    let mut ir_runs = Vec::with_capacity(raw_runs.len());
+                    for (ri, run) in raw_runs.iter().enumerate() {
+                        let rtype = run
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("straight");
+                        let mut ro = Map::new();
+                        ro.insert("type".to_string(), json!(rtype));
+                        if rtype.eq_ignore_ascii_case("sketched") {
+                            let be = run
+                                .get("base_elevation")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(z_base);
+                            ro.insert("base_elevation".to_string(), json!(be - origin_shift[2]));
+                            let bnd = bimc_pts2_to_curve_loop(run.get("boundary"), be, origin_shift);
+                            if !bnd.is_empty() {
+                                ro.insert("boundary".to_string(), Value::Array(bnd));
+                            }
+                        } else if let Some((p0, p1, rw)) = flights.get(ri) {
+                            ro.insert(
+                                "start".to_string(),
+                                json!([
+                                    p0[0] - origin_shift[0],
+                                    p0[1] - origin_shift[1],
+                                    p0[2] - origin_shift[2]
+                                ]),
+                            );
+                            ro.insert(
+                                "end".to_string(),
+                                json!([
+                                    p1[0] - origin_shift[0],
+                                    p1[1] - origin_shift[1],
+                                    p1[2] - origin_shift[2]
+                                ]),
+                            );
+                            ro.insert("width".to_string(), json!(rw));
+                            ro.insert("base_elevation".to_string(), json!(p0[2] - origin_shift[2]));
+                            if let Some(just) = run.get("justification").and_then(Value::as_str) {
+                                ro.insert("justification".to_string(), json!(just));
+                            }
+                            if let Some(rc) = run.get("riser_count").and_then(Value::as_u64) {
+                                ro.insert("riser_count".to_string(), json!(rc));
+                            }
+                        }
+                        ir_runs.push(Value::Object(ro));
+                    }
+                    obj.insert("runs".to_string(), Value::Array(ir_runs));
+                } else if let Some((p0, p1, rw)) = flights.first() {
+                    let s = [
+                        p0[0] - origin_shift[0],
+                        p0[1] - origin_shift[1],
+                        p0[2] - origin_shift[2],
+                    ];
+                    let e = [
+                        p1[0] - origin_shift[0],
+                        p1[1] - origin_shift[1],
+                        p0[2] - origin_shift[2],
+                    ];
+                    let len = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
+                    let ang_deg = el
+                        .get("angle_deg")
+                        .or_else(|| el.get("angle"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or_else(|| (p1[1] - p0[1]).atan2(p1[0] - p0[0]).to_degrees());
+                    obj.insert("start".to_string(), json!(s));
+                    obj.insert("end".to_string(), json!(e));
+                    obj.insert("angle_deg".to_string(), json!(ang_deg));
+                    obj.insert("length".to_string(), json!(len));
+                    obj.insert(
+                        "runs".to_string(),
+                        json!([{
+                            "type": "straight",
+                            "start": s,
+                            "end": e,
+                            "width": rw,
+                            "riser_count": riser_count,
+                            "base_elevation": p0[2] - origin_shift[2]
+                        }]),
+                    );
+                }
+
+                if let Some(raw_landings) = el.get("landings").and_then(Value::as_array) {
+                    let mut ir_landings = Vec::new();
+                    for landing in raw_landings {
+                        let elev = landing
+                            .get("elevation")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(z_base + height * 0.5);
+                        let bnd =
+                            bimc_pts2_to_curve_loop(landing.get("boundary"), elev, origin_shift);
+                        if !bnd.is_empty() {
+                            let mut lo = Map::new();
+                            lo.insert("elevation".to_string(), json!(elev - origin_shift[2]));
+                            let lt = landing
+                                .get("thickness")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(waist_thickness);
+                            lo.insert("thickness".to_string(), json!(lt));
+                            lo.insert("boundary".to_string(), Value::Array(bnd));
+                            ir_landings.push(Value::Object(lo));
+                        }
+                    }
+                    if !ir_landings.is_empty() {
+                        obj.insert("landings".to_string(), Value::Array(ir_landings));
+                    }
+                }
+
+                if obj.contains_key("runs") || obj.contains_key("start") {
+                    attach_bimcraft_params(&mut obj, el, &guid_to_name);
+                    attach_revit_adoption_hint(&mut obj, rt_unique_id.as_deref());
+                    obj.insert(
+                        "extensions".to_string(),
+                        json!({
+                            "bimcraft_id": id_str,
+                            "bimcraft_guid": guid,
+                            "ifc": { "class": "IfcStair" }
+                        }),
+                    );
+                    elements_out.push(Value::Object(obj));
+                }
+            }
+            "ramp" => {
+                let (
+                    lvl_name,
+                    lvl_elev,
+                    base_offset,
+                    top_lvl_name,
+                    height,
+                    width,
+                    thickness,
+                    slope,
+                    flights,
+                ) = extract_bimc_ramp_flights(
+                    el,
+                    &levels_by_guid,
+                    &default_level_name,
+                    default_level_elev,
+                );
+                let sk = flight_hosts_by_guid
+                    .get(guid)
+                    .map(|f| f.sync_key.clone())
+                    .or(rt_sync_key)
+                    .unwrap_or_else(|| format!("bimcraft/ramp/{}", slug));
+                let z_base = lvl_elev + base_offset;
+                let mut obj = Map::new();
+                obj.insert("sync_key".to_string(), json!(sk));
+                obj.insert("kind".to_string(), json!("ramp"));
+                obj.insert(
+                    "name".to_string(),
+                    json!(el.get("name").and_then(Value::as_str).unwrap_or("Ramp")),
+                );
+                obj.insert("level".to_string(), json!(lvl_name));
+                if let Some(tl) = top_lvl_name {
+                    obj.insert("top_level".to_string(), json!(tl));
+                }
+                if base_offset.abs() > 1e-6 {
+                    obj.insert("base_offset".to_string(), json!(base_offset));
+                }
+                obj.insert("height".to_string(), json!(height));
+                obj.insert("width".to_string(), json!(width));
+                obj.insert("thickness".to_string(), json!(thickness));
+                obj.insert("slope".to_string(), json!(slope));
+                if let Some(rep) = el.get("representation").and_then(Value::as_str) {
+                    obj.insert("representation".to_string(), json!(rep));
+                }
+                if let Some(tg) = el.get("type").and_then(Value::as_str) {
+                    if let Some(tn) = guid_to_name.get(tg) {
+                        obj.insert("type_name".to_string(), json!(tn));
+                    }
+                }
+
+                let mut has_geom = false;
+                if let Some(raw_runs) = el.get("runs").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+                    let mut ir_runs = Vec::new();
+                    for (ri, _) in raw_runs.iter().enumerate() {
+                        if let Some((p0, p1, rw)) = flights.get(ri) {
+                            ir_runs.push(json!({
+                                "type": "straight",
+                                "start": [
+                                    p0[0] - origin_shift[0],
+                                    p0[1] - origin_shift[1],
+                                    p0[2] - origin_shift[2]
+                                ],
+                                "end": [
+                                    p1[0] - origin_shift[0],
+                                    p1[1] - origin_shift[1],
+                                    p1[2] - origin_shift[2]
+                                ],
+                                "width": rw,
+                                "base_elevation": p0[2] - origin_shift[2]
+                            }));
+                        }
+                    }
+                    if !ir_runs.is_empty() {
+                        obj.insert("runs".to_string(), Value::Array(ir_runs));
+                        has_geom = true;
+                    }
+                } else if el.get("boundary").is_some() {
+                    let bnd = bimc_pts2_to_curve_loop(el.get("boundary"), z_base, origin_shift);
+                    if !bnd.is_empty() {
+                        obj.insert("boundary".to_string(), Value::Array(bnd));
+                        has_geom = true;
+                    }
+                    if let Some(sa) = el.get("slope_arrow") {
+                        if let (Some(s), Some(e)) = (get_point2(sa.get("start")), get_point2(sa.get("end"))) {
+                            let sz = sa
+                                .get("start")
+                                .and_then(Value::as_array)
+                                .and_then(|a| a.get(2))
+                                .and_then(Value::as_f64)
+                                .unwrap_or(z_base);
+                            let ez = sa
+                                .get("end")
+                                .and_then(Value::as_array)
+                                .and_then(|a| a.get(2))
+                                .and_then(Value::as_f64)
+                                .unwrap_or(z_base + height);
+                            obj.insert(
+                                "slope_arrow".to_string(),
+                                json!({
+                                    "type": "line",
+                                    "start": [s[0] - origin_shift[0], s[1] - origin_shift[1], sz - origin_shift[2]],
+                                    "end": [e[0] - origin_shift[0], e[1] - origin_shift[1], ez - origin_shift[2]]
+                                }),
+                            );
+                        }
+                    }
+                } else if let Some((p0, p1, _)) = flights.first() {
+                    let s = [
+                        p0[0] - origin_shift[0],
+                        p0[1] - origin_shift[1],
+                        p0[2] - origin_shift[2],
+                    ];
+                    let e = [
+                        p1[0] - origin_shift[0],
+                        p1[1] - origin_shift[1],
+                        p1[2] - origin_shift[2],
+                    ];
+                    obj.insert(
+                        "curve".to_string(),
+                        json!({
+                            "type": "line",
+                            "start": s,
+                            "end": e
+                        }),
+                    );
+                    obj.insert("start".to_string(), json!(s));
+                    obj.insert("end".to_string(), json!(e));
+                    let len = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
+                    let ang_deg = el
+                        .get("angle_deg")
+                        .or_else(|| el.get("angle"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or_else(|| (p1[1] - p0[1]).atan2(p1[0] - p0[0]).to_degrees());
+                    obj.insert("angle_deg".to_string(), json!(ang_deg));
+                    obj.insert("length".to_string(), json!(len));
+                    has_geom = true;
+                }
+
+                if let Some(raw_landings) = el.get("landings").and_then(Value::as_array) {
+                    let mut ir_landings = Vec::new();
+                    for landing in raw_landings {
+                        let elev = landing
+                            .get("elevation")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(z_base + height * 0.5);
+                        let bnd =
+                            bimc_pts2_to_curve_loop(landing.get("boundary"), elev, origin_shift);
+                        if !bnd.is_empty() {
+                            ir_landings.push(json!({
+                                "elevation": elev - origin_shift[2],
+                                "thickness": landing.get("thickness").and_then(Value::as_f64).unwrap_or(thickness),
+                                "boundary": bnd
+                            }));
+                        }
+                    }
+                    if !ir_landings.is_empty() {
+                        obj.insert("landings".to_string(), Value::Array(ir_landings));
+                    }
+                }
+
+                if has_geom {
+                    attach_bimcraft_params(&mut obj, el, &guid_to_name);
+                    attach_revit_adoption_hint(&mut obj, rt_unique_id.as_deref());
+                    obj.insert(
+                        "extensions".to_string(),
+                        json!({
+                            "bimcraft_id": id_str,
+                            "bimcraft_guid": guid,
+                            "ifc": { "class": "IfcRamp" }
+                        }),
+                    );
+                    elements_out.push(Value::Object(obj));
+                }
+            }
+            "railing" => {
+                let defs = bimmux_ir::defaults::geometry_defaults();
+                let host_guid = el.get("host").and_then(Value::as_str).unwrap_or("");
+                let flight_host = (!host_guid.is_empty())
+                    .then(|| flight_hosts_by_guid.get(host_guid))
+                    .flatten();
+                let host_sk = flight_host
+                    .map(|fh| fh.sync_key.clone())
+                    .or_else(|| {
+                        (!host_guid.is_empty())
+                            .then(|| host_sync_keys_by_guid.get(host_guid).cloned())
+                            .flatten()
+                    });
+
+                let lvl_guid = el.get("level").and_then(Value::as_str).unwrap_or("");
+                let (lvl_name, lvl_elev) = levels_by_guid
+                    .get(lvl_guid)
+                    .map(|l| (l.name.clone(), l.elevation))
+                    .or_else(|| flight_host.map(|fh| (fh.level_name.clone(), fh.level_elev)))
+                    .unwrap_or_else(|| (default_level_name.clone(), default_level_elev));
+                let base_offset = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0);
+                let z_base = lvl_elev + base_offset;
+                let height = el
+                    .get("height")
+                    .and_then(Value::as_f64)
+                    .filter(|h| *h > 10.0)
+                    .unwrap_or(defs.railing_height_mm);
+                let thickness_mm = el
+                    .get("thickness_mm")
+                    .or_else(|| el.get("thickness"))
+                    .and_then(Value::as_f64)
+                    .filter(|t| *t > 1.0)
+                    .unwrap_or(defs.railing_thickness_mm);
+                let side = el.get("side").and_then(Value::as_str).map(str::to_string);
+
+                let mut path_curves: Vec<Value> = Vec::new();
+                if let Some(raw_path) = el.get("path").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+                    if raw_path[0].is_object() {
+                        for seg in raw_path {
+                            let mut s = seg.clone();
+                            if let Some(so) = s.as_object_mut() {
+                                for k in ["start", "mid", "end"] {
+                                    if let Some(pv) = so.get(k) {
+                                        if let Some(p2) = get_point2(Some(pv)) {
+                                            let pz = pv
+                                                .as_array()
+                                                .and_then(|a| a.get(2))
+                                                .and_then(Value::as_f64)
+                                                .unwrap_or(z_base);
+                                            so.insert(
+                                                k.to_string(),
+                                                json!([
+                                                    p2[0] - origin_shift[0],
+                                                    p2[1] - origin_shift[1],
+                                                    pz - origin_shift[2]
+                                                ]),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            path_curves.push(s);
+                        }
+                    } else {
+                        let pts3: Vec<[f64; 3]> = raw_path
+                            .iter()
+                            .filter_map(|pv| {
+                                let p2 = get_point2(Some(pv))?;
+                                let pz = pv
+                                    .as_array()
+                                    .and_then(|a| a.get(2))
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(z_base);
+                                Some([
+                                    p2[0] - origin_shift[0],
+                                    p2[1] - origin_shift[1],
+                                    pz - origin_shift[2],
+                                ])
+                            })
+                            .collect();
+                        for w in pts3.windows(2) {
+                            let dist = (w[1][0] - w[0][0])
+                                .hypot(w[1][1] - w[0][1])
+                                .hypot(w[1][2] - w[0][2]);
+                            if dist >= 1.0 {
+                                path_curves.push(json!({
+                                    "type": "line",
+                                    "start": w[0],
+                                    "end": w[1]
+                                }));
+                            }
+                        }
+                    }
+                } else if let Some(fh) = flight_host {
+                    // Derive fallback 3D path curves along the host stair/ramp edge(s)
+                    let side_low = side.as_deref().unwrap_or("both").trim().to_ascii_lowercase();
+                    let want_left = side_low != "right";
+                    let want_right = side_low != "left";
+                    for &(p0, p1, fw) in &fh.flights {
+                        let dx = p1[0] - p0[0];
+                        let dy = p1[1] - p0[1];
+                        let len = dx.hypot(dy);
+                        if len < 1.0 {
+                            continue;
+                        }
+                        let left_n = [-dy / len, dx / len];
+                        let lat = (fw * 0.5 - thickness_mm * 0.5).max(0.0);
+                        if want_left {
+                            path_curves.push(json!({
+                                "type": "line",
+                                "start": [
+                                    p0[0] + lat * left_n[0] - origin_shift[0],
+                                    p0[1] + lat * left_n[1] - origin_shift[1],
+                                    p0[2] + base_offset - origin_shift[2]
+                                ],
+                                "end": [
+                                    p1[0] + lat * left_n[0] - origin_shift[0],
+                                    p1[1] + lat * left_n[1] - origin_shift[1],
+                                    p1[2] + base_offset - origin_shift[2]
+                                ]
+                            }));
+                        }
+                        if want_right {
+                            path_curves.push(json!({
+                                "type": "line",
+                                "start": [
+                                    p0[0] - lat * left_n[0] - origin_shift[0],
+                                    p0[1] - lat * left_n[1] - origin_shift[1],
+                                    p0[2] + base_offset - origin_shift[2]
+                                ],
+                                "end": [
+                                    p1[0] - lat * left_n[0] - origin_shift[0],
+                                    p1[1] - lat * left_n[1] - origin_shift[1],
+                                    p1[2] + base_offset - origin_shift[2]
+                                ]
+                            }));
+                        }
+                    }
+                }
+
+                if host_sk.is_some() || !path_curves.is_empty() {
+                    let sk = rt_sync_key.unwrap_or_else(|| format!("bimcraft/railing/{}", slug));
+                    let mut obj = Map::new();
+                    obj.insert("sync_key".to_string(), json!(sk));
+                    obj.insert("kind".to_string(), json!("railing"));
+                    obj.insert(
+                        "name".to_string(),
+                        json!(el.get("name").and_then(Value::as_str).unwrap_or("Railing")),
+                    );
+                    obj.insert("level".to_string(), json!(lvl_name));
+                    if base_offset.abs() > 1e-6 {
+                        obj.insert("base_offset".to_string(), json!(base_offset));
+                    }
+                    obj.insert("height".to_string(), json!(height));
+                    obj.insert("thickness_mm".to_string(), json!(thickness_mm));
+                    if let Some(hsk) = host_sk {
+                        obj.insert("host_sync_key".to_string(), json!(hsk));
+                    }
+                    if let Some(s) = side {
+                        obj.insert("side".to_string(), json!(s));
+                    }
+                    if let Some(pp) = el.get("placement_position").and_then(Value::as_str) {
+                        obj.insert("placement_position".to_string(), json!(pp));
+                    }
+                    if !path_curves.is_empty() {
+                        obj.insert("path".to_string(), Value::Array(path_curves));
+                    }
+                    if let Some(tg) = el.get("type").and_then(Value::as_str) {
+                        if let Some(tn) = guid_to_name.get(tg) {
+                            obj.insert("type_name".to_string(), json!(tn));
+                        }
+                    }
+                    attach_bimcraft_params(&mut obj, el, &guid_to_name);
+                    attach_revit_adoption_hint(&mut obj, rt_unique_id.as_deref());
+                    obj.insert(
+                        "extensions".to_string(),
+                        json!({
+                            "bimcraft_id": id_str,
+                            "bimcraft_guid": guid,
+                            "ifc": { "class": "IfcRailing" }
+                        }),
                     );
                     elements_out.push(Value::Object(obj));
                 }
@@ -6402,6 +7316,275 @@ pub fn convert_ir_to_bimc_project(
                     updated_count += 1;
                 }
             }
+            "stair" => {
+                let (lvl_guid, _) =
+                    resolve_level(&level_guid_by_name, el.get("level").and_then(Value::as_str));
+                let (id_str, guid, is_upd) = resolve_or_alloc_bimc_slot(
+                    &mut project,
+                    &mut next_id,
+                    sk,
+                    el,
+                    &existing_id_by_sync_key,
+                    &existing_id_by_guid,
+                    "stair",
+                );
+                let mut rec = project
+                    .get("elements")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get(&id_str))
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                rec.insert("guid".to_string(), json!(guid));
+                rec.insert("category".to_string(), json!("stair"));
+                rec.insert("level".to_string(), json!(lvl_guid));
+                if let Some(name) = el.get("name").and_then(Value::as_str) {
+                    rec.insert("name".to_string(), json!(name));
+                }
+                if let Some(tl) = el.get("top_level").and_then(Value::as_str) {
+                    if let Some((tlg, _)) = level_guid_by_name.get(tl) {
+                        rec.insert("top_level".to_string(), json!(tlg));
+                    }
+                }
+                if let Some(bo) = el.get("base_offset").and_then(Value::as_f64) {
+                    rec.insert("base_offset".to_string(), json!(bo * unit_scale));
+                }
+                if let Some(to) = el.get("top_offset").and_then(Value::as_f64) {
+                    rec.insert("top_offset".to_string(), json!(to * unit_scale));
+                }
+                if let Some(h) = el.get("height").and_then(Value::as_f64) {
+                    rec.insert("height".to_string(), json!(h * unit_scale));
+                }
+                if let Some(w) = el.get("width").and_then(Value::as_f64) {
+                    rec.insert("width".to_string(), json!(w * unit_scale));
+                }
+                if let Some(rc) = el.get("riser_count").and_then(Value::as_u64) {
+                    rec.insert("riser_count".to_string(), json!(rc));
+                }
+                if let Some(td) = el.get("tread_depth").and_then(Value::as_f64) {
+                    rec.insert("tread_depth".to_string(), json!(td * unit_scale));
+                }
+                if let Some(wt) = el.get("waist_thickness").and_then(Value::as_f64) {
+                    rec.insert("waist_thickness".to_string(), json!(wt * unit_scale));
+                }
+                if let Some(ar) = el.get("auto_railings").and_then(Value::as_bool) {
+                    rec.insert("auto_railings".to_string(), json!(ar));
+                }
+                if let Some(s) = read_point3_mm(el.get("start"), unit_scale) {
+                    rec.insert("start".to_string(), json!([s[0], s[1]]));
+                    if let Some(e) = read_point3_mm(el.get("end"), unit_scale) {
+                        rec.insert("end".to_string(), json!([e[0], e[1]]));
+                        rec.insert(
+                            "angle".to_string(),
+                            json!((e[1] - s[1]).atan2(e[0] - s[0]).to_degrees()),
+                        );
+                        rec.insert("length".to_string(), json!((e[0] - s[0]).hypot(e[1] - s[1])));
+                    } else {
+                        if let Some(ang) = el
+                            .get("angle_deg")
+                            .or_else(|| el.get("angle"))
+                            .and_then(Value::as_f64)
+                        {
+                            rec.insert("angle".to_string(), json!(ang));
+                        }
+                        if let Some(l) = el.get("length").and_then(Value::as_f64) {
+                            rec.insert("length".to_string(), json!(l * unit_scale));
+                        }
+                    }
+                }
+                if let Some(runs) = el.get("runs").and_then(Value::as_array) {
+                    let mut out_runs = Vec::new();
+                    for run in runs {
+                        let mut ro = Map::new();
+                        if let Some(rt) = run.get("type").and_then(Value::as_str) {
+                            ro.insert("type".to_string(), json!(rt));
+                        }
+                        if let Some(s) = read_point3_mm(run.get("start"), unit_scale) {
+                            ro.insert("start".to_string(), json!([s[0], s[1]]));
+                        }
+                        if let Some(e) = read_point3_mm(run.get("end"), unit_scale) {
+                            ro.insert("end".to_string(), json!([e[0], e[1]]));
+                        }
+                        if let Some(w) = run.get("width").and_then(Value::as_f64) {
+                            ro.insert("width".to_string(), json!(w * unit_scale));
+                        }
+                        if let Some(just) = run.get("justification").and_then(Value::as_str) {
+                            ro.insert("justification".to_string(), json!(just));
+                        }
+                        if let Some(rc) = run.get("riser_count").and_then(Value::as_u64) {
+                            ro.insert("riser_count".to_string(), json!(rc));
+                        }
+                        if let Some(be) = run.get("base_elevation").and_then(Value::as_f64) {
+                            ro.insert("base_elevation".to_string(), json!(be * unit_scale));
+                        }
+                        let bpts = curve_loop_to_pts2(run.get("boundary"), unit_scale);
+                        if bpts.len() >= 3 {
+                            ro.insert("boundary".to_string(), json!(bpts));
+                        }
+                        out_runs.push(Value::Object(ro));
+                    }
+                    if !out_runs.is_empty() {
+                        rec.insert("runs".to_string(), Value::Array(out_runs));
+                    }
+                }
+                if let Some(landings) = el.get("landings").and_then(Value::as_array) {
+                    let mut out_landings = Vec::new();
+                    for landing in landings {
+                        let bpts = curve_loop_to_pts2(landing.get("boundary"), unit_scale);
+                        if bpts.len() >= 3 {
+                            let mut lo = Map::new();
+                            lo.insert("boundary".to_string(), json!(bpts));
+                            if let Some(ev) = landing.get("elevation").and_then(Value::as_f64) {
+                                lo.insert("elevation".to_string(), json!(ev * unit_scale));
+                            }
+                            if let Some(th) = landing.get("thickness").and_then(Value::as_f64) {
+                                lo.insert("thickness".to_string(), json!(th * unit_scale));
+                            }
+                            out_landings.push(Value::Object(lo));
+                        }
+                    }
+                    if !out_landings.is_empty() {
+                        rec.insert("landings".to_string(), Value::Array(out_landings));
+                    }
+                }
+                stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
+                host_guid_by_sync_key.insert(sk.to_string(), guid);
+                project
+                    .get_mut("elements")
+                    .and_then(Value::as_object_mut)
+                    .unwrap()
+                    .insert(id_str, Value::Object(rec));
+                written_count += 1;
+                if is_upd {
+                    updated_count += 1;
+                }
+            }
+            "ramp" => {
+                let (lvl_guid, _) =
+                    resolve_level(&level_guid_by_name, el.get("level").and_then(Value::as_str));
+                let (id_str, guid, is_upd) = resolve_or_alloc_bimc_slot(
+                    &mut project,
+                    &mut next_id,
+                    sk,
+                    el,
+                    &existing_id_by_sync_key,
+                    &existing_id_by_guid,
+                    "ramp",
+                );
+                let mut rec = project
+                    .get("elements")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get(&id_str))
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                rec.insert("guid".to_string(), json!(guid));
+                rec.insert("category".to_string(), json!("ramp"));
+                rec.insert("level".to_string(), json!(lvl_guid));
+                if let Some(name) = el.get("name").and_then(Value::as_str) {
+                    rec.insert("name".to_string(), json!(name));
+                }
+                if let Some(tl) = el.get("top_level").and_then(Value::as_str) {
+                    if let Some((tlg, _)) = level_guid_by_name.get(tl) {
+                        rec.insert("top_level".to_string(), json!(tlg));
+                    }
+                }
+                if let Some(bo) = el.get("base_offset").and_then(Value::as_f64) {
+                    rec.insert("base_offset".to_string(), json!(bo * unit_scale));
+                }
+                if let Some(h) = el.get("height").and_then(Value::as_f64) {
+                    rec.insert("height".to_string(), json!(h * unit_scale));
+                }
+                if let Some(w) = el.get("width").and_then(Value::as_f64) {
+                    rec.insert("width".to_string(), json!(w * unit_scale));
+                }
+                if let Some(th) = el.get("thickness").and_then(Value::as_f64) {
+                    rec.insert("thickness".to_string(), json!(th * unit_scale));
+                }
+                if let Some(sl) = el.get("slope").and_then(Value::as_f64) {
+                    rec.insert("slope".to_string(), json!(sl));
+                }
+                if let Some(rep) = el.get("representation").and_then(Value::as_str) {
+                    rec.insert("representation".to_string(), json!(rep));
+                }
+                if let (Some(s), Some(e)) = (
+                    read_point3_mm(
+                        el.get("curve")
+                            .and_then(|c| c.get("start"))
+                            .or_else(|| el.get("start")),
+                        unit_scale,
+                    ),
+                    read_point3_mm(
+                        el.get("curve")
+                            .and_then(|c| c.get("end"))
+                            .or_else(|| el.get("end")),
+                        unit_scale,
+                    ),
+                ) {
+                    rec.insert("start".to_string(), json!([s[0], s[1]]));
+                    rec.insert("end".to_string(), json!([e[0], e[1]]));
+                    rec.insert(
+                        "angle".to_string(),
+                        json!((e[1] - s[1]).atan2(e[0] - s[0]).to_degrees()),
+                    );
+                    rec.insert("length".to_string(), json!((e[0] - s[0]).hypot(e[1] - s[1])));
+                }
+                let bpts = curve_loop_to_pts2(el.get("boundary"), unit_scale);
+                if bpts.len() >= 3 {
+                    rec.insert("boundary".to_string(), json!(bpts));
+                }
+                if let Some(runs) = el.get("runs").and_then(Value::as_array) {
+                    let mut out_runs = Vec::new();
+                    for run in runs {
+                        if let (Some(s), Some(e)) = (
+                            read_point3_mm(run.get("start"), unit_scale),
+                            read_point3_mm(run.get("end"), unit_scale),
+                        ) {
+                            let mut ro = Map::new();
+                            ro.insert("start".to_string(), json!([s[0], s[1]]));
+                            ro.insert("end".to_string(), json!([e[0], e[1]]));
+                            if let Some(w) = run.get("width").and_then(Value::as_f64) {
+                                ro.insert("width".to_string(), json!(w * unit_scale));
+                            }
+                            if let Some(be) = run.get("base_elevation").and_then(Value::as_f64) {
+                                ro.insert("base_elevation".to_string(), json!(be * unit_scale));
+                            }
+                            out_runs.push(Value::Object(ro));
+                        }
+                    }
+                    if !out_runs.is_empty() {
+                        rec.insert("runs".to_string(), Value::Array(out_runs));
+                    }
+                }
+                if let Some(landings) = el.get("landings").and_then(Value::as_array) {
+                    let mut out_landings = Vec::new();
+                    for landing in landings {
+                        let bpts = curve_loop_to_pts2(landing.get("boundary"), unit_scale);
+                        if bpts.len() >= 3 {
+                            let mut lo = Map::new();
+                            lo.insert("boundary".to_string(), json!(bpts));
+                            if let Some(ev) = landing.get("elevation").and_then(Value::as_f64) {
+                                lo.insert("elevation".to_string(), json!(ev * unit_scale));
+                            }
+                            out_landings.push(Value::Object(lo));
+                        }
+                    }
+                    if !out_landings.is_empty() {
+                        rec.insert("landings".to_string(), Value::Array(out_landings));
+                    }
+                }
+                stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
+                host_guid_by_sync_key.insert(sk.to_string(), guid);
+                project
+                    .get_mut("elements")
+                    .and_then(Value::as_object_mut)
+                    .unwrap()
+                    .insert(id_str, Value::Object(rec));
+                written_count += 1;
+                if is_upd {
+                    updated_count += 1;
+                }
+            }
             _ => {}
         }
     }
@@ -6829,6 +8012,80 @@ pub fn convert_ir_to_bimc_project(
                 if let Some(a) = el.get("area_m2").and_then(Value::as_f64) {
                     if a > 0.0 {
                         rec.insert("area_m2".to_string(), json!(a));
+                    }
+                }
+                stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
+                project
+                    .get_mut("elements")
+                    .and_then(Value::as_object_mut)
+                    .unwrap()
+                    .insert(id_str, Value::Object(rec));
+                written_count += 1;
+                if is_upd {
+                    updated_count += 1;
+                }
+            }
+            "railing" => {
+                let (lvl_guid, _) =
+                    resolve_level(&level_guid_by_name, el.get("level").and_then(Value::as_str));
+                let (id_str, guid, is_upd) = resolve_or_alloc_bimc_slot(
+                    &mut project,
+                    &mut next_id,
+                    sk,
+                    el,
+                    &existing_id_by_sync_key,
+                    &existing_id_by_guid,
+                    "railing",
+                );
+                let mut rec = project
+                    .get("elements")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get(&id_str))
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                rec.insert("guid".to_string(), json!(guid));
+                rec.insert("category".to_string(), json!("railing"));
+                rec.insert("level".to_string(), json!(lvl_guid));
+                if let Some(name) = el.get("name").and_then(Value::as_str) {
+                    rec.insert("name".to_string(), json!(name));
+                }
+                if let Some(bo) = el.get("base_offset").and_then(Value::as_f64) {
+                    rec.insert("base_offset".to_string(), json!(bo * unit_scale));
+                }
+                if let Some(h) = el.get("height").and_then(Value::as_f64) {
+                    rec.insert("height".to_string(), json!(h * unit_scale));
+                }
+                if let Some(tm) = el.get("thickness_mm").and_then(Value::as_f64) {
+                    rec.insert("thickness_mm".to_string(), json!(tm));
+                }
+                if let Some(hsk) = el.get("host_sync_key").and_then(Value::as_str) {
+                    if let Some(hg) = host_guid_by_sync_key.get(hsk) {
+                        rec.insert("host".to_string(), json!(hg));
+                    }
+                }
+                if let Some(side) = el.get("side").and_then(Value::as_str) {
+                    rec.insert("side".to_string(), json!(side));
+                }
+                if let Some(pp) = el.get("placement_position").and_then(Value::as_str) {
+                    rec.insert("placement_position".to_string(), json!(pp));
+                }
+                if let Some(path_arr) = el.get("path").and_then(Value::as_array) {
+                    let mut out_path = Vec::new();
+                    for seg in path_arr {
+                        if let (Some(s), Some(e)) = (
+                            read_point3_mm(seg.get("start"), unit_scale),
+                            read_point3_mm(seg.get("end"), unit_scale),
+                        ) {
+                            out_path.push(json!({
+                                "type": seg.get("type").and_then(Value::as_str).unwrap_or("line"),
+                                "start": s,
+                                "end": e
+                            }));
+                        }
+                    }
+                    if !out_path.is_empty() {
+                        rec.insert("path".to_string(), Value::Array(out_path));
                     }
                 }
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
@@ -7943,10 +9200,9 @@ mod tests {
             "elements": {
                 "100000": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
                 "100001": { "guid": "lvl-2", "category": "level", "name": "Level 2", "elevation": 3000.0 },
-                "100002": { "guid": "st-1", "category": "stair", "level": "lvl-1", "top_level": "lvl-2", "start": [1000.0, 2000.0], "angle": 0.0, "width": 1000.0 },
-                "100003": { "guid": "rl-1", "category": "railing", "host": "st-1", "side": "left" },
-                "100004": { "guid": "rl-2", "category": "railing", "host": "st-1", "side": "right" },
-                "100005": { "guid": "rmp-1", "category": "ramp", "level": "lvl-1", "start": [5000.0, 2000.0], "height": 600.0, "width": 1200.0 },
+                "100002": { "guid": "cs-1", "category": "curtain_system", "level": "lvl-1" },
+                "100003": { "guid": "st-1", "category": "sculpted_terrain", "level": "lvl-1" },
+                "100004": { "guid": "st-2", "category": "sculpted_terrain", "level": "lvl-1" },
                 "100006": { "guid": "dim-1", "category": "dimension" }
             }
         });
@@ -7962,23 +9218,123 @@ mod tests {
             })
         };
 
-        let w_stair = find_warn("stair").expect("expected warn for stair");
-        assert_eq!(w_stair["metrics"]["bimcraft_ids"], json!(["100002"]));
-        assert!(w_stair["message"].as_str().unwrap().contains("100002"));
+        let w_cs = find_warn("curtain_system").expect("expected warn for curtain_system");
+        assert_eq!(w_cs["metrics"]["bimcraft_ids"], json!(["100002"]));
+        assert!(w_cs["message"].as_str().unwrap().contains("100002"));
 
-        let w_railing = find_warn("railing").expect("expected warn for railing");
-        assert_eq!(w_railing["metrics"]["bimcraft_ids"], json!(["100003", "100004"]));
+        let w_terrain = find_warn("sculpted_terrain").expect("expected warn for sculpted_terrain");
+        assert_eq!(w_terrain["metrics"]["bimcraft_ids"], json!(["100003", "100004"]));
 
-        let w_ramp = find_warn("ramp").expect("expected warn for ramp");
-        assert_eq!(w_ramp["metrics"]["bimcraft_ids"], json!(["100005"]));
-
-        // Only the 2D dimension should be counted as non-3D skipped (not stair/railing/ramp!)
+        // Only the 2D dimension should be counted as non-3D skipped
         let info_skip = diags
             .iter()
             .find(|d| d["code"] == "BIMCRAFT_SKIPPED_NON_MODEL")
             .expect("expected info for 2D dimension");
         assert_eq!(info_skip["level"], "info");
         assert_eq!(info_skip["metrics"]["skipped"], 1);
+    }
+
+    #[test]
+    fn stair_ramp_railing_roundtrip_bimc_ir_bimc() {
+        let project = json!({
+            "uid": 10599,
+            "elements": {
+                "100000": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                "100001": { "guid": "lvl-2", "category": "level", "name": "Level 2", "elevation": 3000.0 },
+                "100002": {
+                    "guid": "st-1",
+                    "category": "stair",
+                    "level": "lvl-1",
+                    "top_level": "lvl-2",
+                    "start": [1000.0, 2000.0],
+                    "angle": 0.0,
+                    "width": 1200.0
+                },
+                "100003": {
+                    "guid": "rl-1",
+                    "category": "railing",
+                    "host": "st-1",
+                    "side": "left",
+                    "height": 1100.0
+                },
+                "100004": {
+                    "guid": "rl-2",
+                    "category": "railing",
+                    "host": "st-1",
+                    "side": "right",
+                    "height": 1100.0
+                },
+                "100005": {
+                    "guid": "rmp-1",
+                    "category": "ramp",
+                    "level": "lvl-1",
+                    "start": [5000.0, 2000.0],
+                    "height": 600.0,
+                    "width": 1500.0
+                },
+                "100006": {
+                    "guid": "rl-3",
+                    "category": "railing",
+                    "level": "lvl-2",
+                    "path": [[0.0, 0.0], [4000.0, 0.0]],
+                    "height": 1100.0
+                }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).expect("converted stair/ramp/railing IR must validate");
+
+        let els = ir["elements"].as_array().unwrap();
+        let stair = els.iter().find(|e| e["kind"] == "stair").expect("stair element");
+        let ramp = els.iter().find(|e| e["kind"] == "ramp").expect("ramp element");
+        let railings: Vec<&Value> = els.iter().filter(|e| e["kind"] == "railing").collect();
+        assert_eq!(railings.len(), 3);
+
+        assert_eq!(stair["extensions"]["ifc"]["class"], "IfcStair");
+        assert_eq!(ramp["extensions"]["ifc"]["class"], "IfcRamp");
+        assert_eq!(stair["width"], 1200.0);
+        assert_eq!(stair["height"], 3000.0);
+        assert_eq!(ramp["width"], 1500.0);
+        assert_eq!(ramp["height"], 600.0);
+
+        let left_rail = railings
+            .iter()
+            .find(|r| r["side"] == "left")
+            .expect("left hosted railing");
+        assert_eq!(left_rail["extensions"]["ifc"]["class"], "IfcRailing");
+        assert_eq!(left_rail["host_sync_key"], stair["sync_key"]);
+        let left_path = left_rail["path"].as_array().expect("derived left railing path");
+        assert_eq!(left_path.len(), 1);
+        // Stair runs +X along Y=2000, width=1200 -> left edge is Y = 2000 + (600 - 25) = 2575
+        let ly = left_path[0]["start"][1].as_f64().unwrap();
+        assert!((ly - 2575.0).abs() < 1.0, "expected left rail Y~2575, got {}", ly);
+
+        let right_rail = railings
+            .iter()
+            .find(|r| r["side"] == "right")
+            .expect("right hosted railing");
+        let ry = right_rail["path"][0]["start"][1].as_f64().unwrap();
+        assert!((ry - 1425.0).abs() < 1.0, "expected right rail Y~1425, got {}", ry);
+
+        // Reverse IR -> .bimc -> IR roundtrip
+        let (bimc2, written, _) = convert_ir_to_bimc_project(&ir, None, Some("Roundtrip")).unwrap();
+        assert!(written >= 7, "expected >= 7 elements written, got {}", written);
+
+        let mut ir2 = convert_bimc_project(&bimc2, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir2).expect("roundtripped IR must validate");
+        let els2 = ir2["elements"].as_array().unwrap();
+        let stair2 = els2.iter().find(|e| e["kind"] == "stair").expect("roundtrip stair");
+        let ramp2 = els2.iter().find(|e| e["kind"] == "ramp").expect("roundtrip ramp");
+        let railings2: Vec<&Value> = els2.iter().filter(|e| e["kind"] == "railing").collect();
+        assert_eq!(stair2["sync_key"], stair["sync_key"]);
+        assert_eq!(ramp2["sync_key"], ramp["sync_key"]);
+        assert_eq!(railings2.len(), 3);
+        let left_rail2 = railings2
+            .iter()
+            .find(|r| r["side"] == "left")
+            .expect("roundtrip left railing");
+        assert_eq!(left_rail2["host_sync_key"], stair["sync_key"]);
     }
 
     #[test]

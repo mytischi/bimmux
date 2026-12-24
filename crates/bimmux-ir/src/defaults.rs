@@ -4,6 +4,34 @@
 use serde::Deserialize;
 use std::sync::OnceLock;
 
+fn default_stair_width_mm() -> f64 {
+    1200.0
+}
+fn default_stair_tread_depth_mm() -> f64 {
+    280.0
+}
+fn default_stair_riser_height_mm() -> f64 {
+    165.0
+}
+fn default_stair_waist_mm() -> f64 {
+    150.0
+}
+fn default_ramp_width_mm() -> f64 {
+    1200.0
+}
+fn default_ramp_thickness_mm() -> f64 {
+    150.0
+}
+fn default_ramp_default_slope() -> f64 {
+    0.0833
+}
+fn default_railing_height_mm() -> f64 {
+    1100.0
+}
+fn default_railing_thickness_mm() -> f64 {
+    50.0
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct GeometryDefaults {
     pub wall_thickness_mm: f64,
@@ -24,6 +52,24 @@ pub struct GeometryDefaults {
     pub cable_tray_height_mm: f64,
     pub conduit_diameter_mm: f64,
     pub mep_equipment_size_mm: [f64; 3],
+    #[serde(default = "default_stair_width_mm")]
+    pub stair_width_mm: f64,
+    #[serde(default = "default_stair_tread_depth_mm")]
+    pub stair_tread_depth_mm: f64,
+    #[serde(default = "default_stair_riser_height_mm")]
+    pub stair_riser_height_mm: f64,
+    #[serde(default = "default_stair_waist_mm")]
+    pub stair_waist_mm: f64,
+    #[serde(default = "default_ramp_width_mm")]
+    pub ramp_width_mm: f64,
+    #[serde(default = "default_ramp_thickness_mm")]
+    pub ramp_thickness_mm: f64,
+    #[serde(default = "default_ramp_default_slope")]
+    pub ramp_default_slope: f64,
+    #[serde(default = "default_railing_height_mm")]
+    pub railing_height_mm: f64,
+    #[serde(default = "default_railing_thickness_mm")]
+    pub railing_thickness_mm: f64,
     pub short_segment_min_mm: f64,
     pub loop_closure_max_gap_mm: f64,
     pub large_coord_max_m: f64,

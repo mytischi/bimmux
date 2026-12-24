@@ -278,7 +278,7 @@ pub fn validate_and_enrich_ir(doc: &mut Value) -> Result<(), CliError> {
                 CliError::validation(
                     "MISSING_KIND",
                     format!("Element '{}' is missing required 'kind'.", sync_key),
-                    "Set 'kind' to level, grid, wall, floor, roof, ceiling, toposolid, column, beam, opening, family_instance, component_family, direct_shape, pipe, duct, cable_tray, conduit, or mep_equipment.",
+                    "Set 'kind' to level, grid, wall, floor, roof, ceiling, toposolid, column, beam, stair, ramp, railing, opening, family_instance, component_family, direct_shape, pipe, duct, cable_tray, conduit, or mep_equipment.",
                     Some(json!({ "path": format!("$.elements[{}].kind", idx), "sync_key": sync_key })),
                 )
             })?
@@ -427,6 +427,215 @@ fn preflight_validate_element(idx: usize, sync_key: &str, kind: &str, el: &Map<S
                     ));
                 }
             }
+        }
+        "stair" => {
+            let runs = el.get("runs").and_then(Value::as_array);
+            let has_runs = runs.is_some_and(|a| !a.is_empty());
+            let start_pt = parse_pt3(el.get("start"));
+            let end_pt = parse_pt3(el.get("end"));
+            let has_len = el
+                .get("length")
+                .and_then(Value::as_f64)
+                .is_some_and(|n| n.is_finite() && n > 0.0);
+            if !has_runs && !(start_pt.is_some() && (end_pt.is_some() || has_len)) {
+                return Err(CliError::validation(
+                    "INVALID_GEOMETRY",
+                    format!(
+                        "Stair '{}' requires either non-empty 'runs' or shorthand 'start' + ('end' or 'length').",
+                        sync_key
+                    ),
+                    "Provide 'runs': [{type:'straight', start:[x,y,z], end:[x,y,z]}] or shorthand 'start' and 'end' (or 'angle_deg' + 'length').",
+                    Some(json!({ "path": base_path, "sync_key": sync_key })),
+                ));
+            }
+            if let Some(runs_arr) = runs {
+                for (ri, run) in runs_arr.iter().enumerate() {
+                    let rpath = format!("{}.runs[{}]", base_path, ri);
+                    let Some(robj) = run.as_object() else {
+                        return Err(CliError::validation(
+                            "INVALID_GEOMETRY",
+                            format!("Stair '{}' run at {} must be a JSON object.", sync_key, rpath),
+                            "Provide a straight run {type:'straight', start, end} or sketched run {type:'sketched', boundary}.",
+                            Some(json!({ "path": rpath, "sync_key": sync_key })),
+                        ));
+                    };
+                    let rtype = robj
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("straight")
+                        .to_ascii_lowercase();
+                    if rtype == "sketched" {
+                        let bnd = robj.get("boundary").and_then(Value::as_array).ok_or_else(|| {
+                            CliError::validation(
+                                "INVALID_GEOMETRY",
+                                format!("Sketched stair run '{}' at {} requires a closed 'boundary' curve loop.", sync_key, rpath),
+                                "Add 'boundary': [ {type:'line', start:..., end:...}, ... ] forming a closed loop.",
+                                Some(json!({ "path": format!("{}.boundary", rpath), "sync_key": sync_key })),
+                            )
+                        })?;
+                        validate_curve_loop(&format!("{}.boundary", rpath), sync_key, bnd, to_mm)?;
+                    } else {
+                        let (Some(p0), Some(p1)) = (parse_pt3(robj.get("start")), parse_pt3(robj.get("end"))) else {
+                            return Err(CliError::validation(
+                                "INVALID_GEOMETRY",
+                                format!("Straight stair run '{}' at {} requires 'start' and 'end' as [x, y, z].", sync_key, rpath),
+                                "Provide numeric [x, y, z] arrays for 'start' and 'end'.",
+                                Some(json!({ "path": rpath, "sync_key": sync_key })),
+                            ));
+                        };
+                        let len_mm = ((p1[0] - p0[0]).hypot(p1[1] - p0[1])) * to_mm;
+                        if len_mm < 1.0 {
+                            return Err(CliError::validation(
+                                "SHORT_CURVE",
+                                format!("Stair '{}' run at {} has horizontal length {:.3} mm (< 1.0 mm minimum).", sync_key, rpath, len_mm),
+                                "Increase horizontal distance between run 'start' and 'end'.",
+                                Some(json!({ "path": rpath, "sync_key": sync_key, "length_mm": len_mm })),
+                            ));
+                        }
+                    }
+                    validate_optional_positive_dim(&rpath, sync_key, robj, "width")?;
+                    validate_optional_positive_dim(&rpath, sync_key, robj, "riser_count")?;
+                    validate_optional_positive_dim(&rpath, sync_key, robj, "tread_depth")?;
+                }
+            }
+            if let (Some(p0), Some(p1)) = (start_pt, end_pt) {
+                let len_mm = ((p1[0] - p0[0]).hypot(p1[1] - p0[1])) * to_mm;
+                if len_mm < 1.0 {
+                    return Err(CliError::validation(
+                        "SHORT_CURVE",
+                        format!("Stair '{}' shorthand start->end horizontal length is {:.3} mm (< 1.0 mm minimum).", sync_key, len_mm),
+                        "Increase horizontal distance between 'start' and 'end'.",
+                        Some(json!({ "path": base_path, "sync_key": sync_key, "length_mm": len_mm })),
+                    ));
+                }
+            }
+            if let Some(landings) = el.get("landings").and_then(Value::as_array) {
+                for (li, landing) in landings.iter().enumerate() {
+                    let lpath = format!("{}.landings[{}]", base_path, li);
+                    let bnd = landing.get("boundary").and_then(Value::as_array).ok_or_else(|| {
+                        CliError::validation(
+                            "INVALID_GEOMETRY",
+                            format!("Stair '{}' landing at {} requires a closed 'boundary' curve loop.", sync_key, lpath),
+                            "Add 'boundary': [ {type:'line', start:..., end:...}, ... ] forming a closed loop.",
+                            Some(json!({ "path": format!("{}.boundary", lpath), "sync_key": sync_key })),
+                        )
+                    })?;
+                    validate_curve_loop(&format!("{}.boundary", lpath), sync_key, bnd, to_mm)?;
+                }
+            }
+            validate_optional_positive_dim(&base_path, sync_key, el, "width")?;
+            validate_optional_positive_dim(&base_path, sync_key, el, "height")?;
+            validate_optional_positive_dim(&base_path, sync_key, el, "tread_depth")?;
+            validate_optional_positive_dim(&base_path, sync_key, el, "waist_thickness")?;
+            validate_optional_positive_dim(&base_path, sync_key, el, "riser_count")?;
+            validate_optional_positive_dim(&base_path, sync_key, el, "length")?;
+        }
+        "ramp" => {
+            let has_curve = el.get("curve").and_then(Value::as_object).is_some();
+            let has_boundary = el
+                .get("boundary")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            let has_runs = el
+                .get("runs")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            let has_shorthand = parse_pt3(el.get("start")).is_some()
+                && (parse_pt3(el.get("end")).is_some()
+                    || el
+                        .get("length")
+                        .and_then(Value::as_f64)
+                        .is_some_and(|n| n.is_finite() && n > 0.0));
+            if !has_curve && !has_boundary && !has_runs && !has_shorthand {
+                return Err(CliError::validation(
+                    "INVALID_GEOMETRY",
+                    format!(
+                        "Ramp '{}' requires 'curve', 'boundary', 'runs', or shorthand 'start' + ('end' or 'length').",
+                        sync_key
+                    ),
+                    "Add 'curve': {type:'line', start:[x,y,z], end:[x,y,z]} or closed 'boundary' curve loop.",
+                    Some(json!({ "path": base_path, "sync_key": sync_key })),
+                ));
+            }
+            if let Some(c) = el.get("curve").and_then(Value::as_object) {
+                validate_curve(&format!("{}.curve", base_path), sync_key, c, to_mm)?;
+            }
+            if let Some(bnd) = el.get("boundary").and_then(Value::as_array) {
+                validate_curve_loop(&format!("{}.boundary", base_path), sync_key, bnd, to_mm)?;
+            }
+            if let Some(sa) = el.get("slope_arrow").and_then(Value::as_object) {
+                validate_curve(&format!("{}.slope_arrow", base_path), sync_key, sa, to_mm)?;
+            }
+            if let Some(runs_arr) = el.get("runs").and_then(Value::as_array) {
+                for (ri, run) in runs_arr.iter().enumerate() {
+                    let rpath = format!("{}.runs[{}]", base_path, ri);
+                    if let Some(robj) = run.as_object() {
+                        if let Some(bnd) = robj.get("boundary").and_then(Value::as_array) {
+                            validate_curve_loop(&format!("{}.boundary", rpath), sync_key, bnd, to_mm)?;
+                        } else if let (Some(p0), Some(p1)) =
+                            (parse_pt3(robj.get("start")), parse_pt3(robj.get("end")))
+                        {
+                            let len_mm = ((p1[0] - p0[0]).hypot(p1[1] - p0[1])) * to_mm;
+                            if len_mm < 1.0 {
+                                return Err(CliError::validation(
+                                    "SHORT_CURVE",
+                                    format!("Ramp '{}' run at {} has horizontal length {:.3} mm (< 1.0 mm minimum).", sync_key, rpath, len_mm),
+                                    "Increase horizontal distance between run 'start' and 'end'.",
+                                    Some(json!({ "path": rpath, "sync_key": sync_key, "length_mm": len_mm })),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(landings) = el.get("landings").and_then(Value::as_array) {
+                for (li, landing) in landings.iter().enumerate() {
+                    let lpath = format!("{}.landings[{}]", base_path, li);
+                    if let Some(bnd) = landing.get("boundary").and_then(Value::as_array) {
+                        validate_curve_loop(&format!("{}.boundary", lpath), sync_key, bnd, to_mm)?;
+                    }
+                }
+            }
+            validate_optional_positive_dim(&base_path, sync_key, el, "width")?;
+            validate_optional_positive_dim(&base_path, sync_key, el, "thickness")?;
+            validate_optional_positive_dim(&base_path, sync_key, el, "height")?;
+            validate_optional_positive_dim(&base_path, sync_key, el, "slope")?;
+            validate_optional_positive_dim(&base_path, sync_key, el, "length")?;
+        }
+        "railing" => {
+            let path_arr = el.get("path").and_then(Value::as_array);
+            let has_path = path_arr.is_some_and(|a| !a.is_empty());
+            let has_host = el
+                .get("host_sync_key")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_path && !has_host {
+                return Err(CliError::validation(
+                    "INVALID_GEOMETRY",
+                    format!(
+                        "Railing '{}' requires either non-empty 'path' curves or 'host_sync_key'.",
+                        sync_key
+                    ),
+                    "Add 'path': [ {type:'line', start:[x,y,z], end:[x,y,z]} ] or set 'host_sync_key' to a stair or ramp.",
+                    Some(json!({ "path": base_path, "sync_key": sync_key })),
+                ));
+            }
+            if let Some(segs) = path_arr {
+                for (si, seg) in segs.iter().enumerate() {
+                    let spath = format!("{}.path[{}]", base_path, si);
+                    let c = seg.as_object().ok_or_else(|| {
+                        CliError::validation(
+                            "INVALID_GEOMETRY",
+                            format!("Railing '{}' path segment at {} must be a curve object.", sync_key, spath),
+                            "Expected {type:'line'|'arc'|'nurbs', ...}.",
+                            Some(json!({ "path": spath, "sync_key": sync_key })),
+                        )
+                    })?;
+                    validate_curve(&spath, sync_key, c, to_mm)?;
+                }
+            }
+            validate_optional_positive_dim(&base_path, sync_key, el, "height")?;
+            validate_optional_positive_dim(&base_path, sync_key, el, "thickness_mm")?;
         }
         "mep_equipment" => {
             if parse_pt3(el.get("location")).is_none() {
@@ -1215,5 +1424,77 @@ mod tests {
         });
         let err_d = validate_and_enrich_ir(&mut bad_diam).expect_err("negative diameter should fail");
         assert_eq!(err_d.code, "INVALID_GEOMETRY");
+    }
+
+    #[test]
+    fn validates_stair_ramp_and_railing_preflight() {
+        let mut valid = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0 },
+                { "sync_key": "lvl/2", "kind": "level", "name": "L2", "elevation": 3000 },
+                {
+                    "sync_key": "stair/main",
+                    "kind": "stair",
+                    "level": "L1",
+                    "top_level": "L2",
+                    "width": 1200,
+                    "runs": [{ "type": "straight", "start": [0, 0, 0], "end": [4500, 0, 0], "riser_count": 18 }]
+                },
+                {
+                    "sync_key": "ramp/entry",
+                    "kind": "ramp",
+                    "level": "L1",
+                    "width": 1500,
+                    "height": 600,
+                    "curve": { "type": "line", "start": [0, 3000, 0], "end": [7200, 3000, 600] }
+                },
+                {
+                    "sync_key": "rail/hosted",
+                    "kind": "railing",
+                    "level": "L1",
+                    "host_sync_key": "stair/main",
+                    "side": "left"
+                },
+                {
+                    "sync_key": "rail/free",
+                    "kind": "railing",
+                    "level": "L2",
+                    "path": [{ "type": "line", "start": [0, 0, 3000], "end": [4000, 0, 3000] }]
+                }
+            ]
+        });
+        validate_and_enrich_ir(&mut valid).expect("valid stair/ramp/railing IR should pass");
+
+        let mut bad_stair = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [{ "sync_key": "stair/empty", "kind": "stair", "level": "L1" }]
+        });
+        assert_eq!(
+            validate_and_enrich_ir(&mut bad_stair).unwrap_err().code,
+            "INVALID_GEOMETRY"
+        );
+
+        let mut bad_ramp = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [{ "sync_key": "ramp/empty", "kind": "ramp", "level": "L1" }]
+        });
+        assert_eq!(
+            validate_and_enrich_ir(&mut bad_ramp).unwrap_err().code,
+            "INVALID_GEOMETRY"
+        );
+
+        let mut bad_rail = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [{ "sync_key": "rail/empty", "kind": "railing", "level": "L1" }]
+        });
+        assert_eq!(
+            validate_and_enrich_ir(&mut bad_rail).unwrap_err().code,
+            "INVALID_GEOMETRY"
+        );
     }
 }

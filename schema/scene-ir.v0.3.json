@@ -1635,6 +1635,409 @@
         }
       ]
     },
+    "stair_run": {
+      "type": "object",
+      "description": "Single stair flight: either a straight run (start/end) or a sketched run (boundary + optional risers/path).",
+      "additionalProperties": true,
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "straight",
+            "sketched"
+          ],
+          "default": "straight"
+        },
+        "start": {
+          "$ref": "#/$defs/point3"
+        },
+        "end": {
+          "$ref": "#/$defs/point3"
+        },
+        "width": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "justification": {
+          "type": "string",
+          "enum": [
+            "center",
+            "left",
+            "right"
+          ],
+          "default": "center"
+        },
+        "riser_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "tread_depth": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "base_elevation": {
+          "type": "number"
+        },
+        "boundary": {
+          "$ref": "#/$defs/curve_loop"
+        },
+        "risers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/curve"
+          }
+        },
+        "path": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/curve"
+          }
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "start",
+            "end"
+          ]
+        },
+        {
+          "required": [
+            "boundary"
+          ]
+        }
+      ]
+    },
+    "stair_landing": {
+      "type": "object",
+      "required": [
+        "boundary"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "elevation": {
+          "type": "number"
+        },
+        "thickness": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "boundary": {
+          "$ref": "#/$defs/curve_loop"
+        }
+      }
+    },
+    "stair_element": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/element_common"
+        },
+        {
+          "required": [
+            "level"
+          ],
+          "anyOf": [
+            {
+              "required": [
+                "runs"
+              ]
+            },
+            {
+              "required": [
+                "start",
+                "end"
+              ]
+            },
+            {
+              "required": [
+                "start",
+                "length"
+              ]
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "stair"
+            },
+            "level": {
+              "type": "string"
+            },
+            "top_level": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "base_offset": {
+              "type": "number",
+              "default": 0
+            },
+            "top_offset": {
+              "type": "number",
+              "default": 0
+            },
+            "height": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "width": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "riser_count": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "tread_depth": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "waist_thickness": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "auto_railings": {
+              "type": "boolean",
+              "default": false
+            },
+            "type_name": {
+              "type": "string"
+            },
+            "material": {
+              "type": "string"
+            },
+            "runs": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/stair_run"
+              },
+              "minItems": 1
+            },
+            "landings": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/stair_landing"
+              }
+            },
+            "start": {
+              "$ref": "#/$defs/point3"
+            },
+            "end": {
+              "$ref": "#/$defs/point3"
+            },
+            "angle_deg": {
+              "type": "number"
+            },
+            "angle": {
+              "type": "number"
+            },
+            "length": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
+          }
+        }
+      ]
+    },
+    "ramp_element": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/element_common"
+        },
+        {
+          "required": [
+            "level"
+          ],
+          "anyOf": [
+            {
+              "required": [
+                "curve"
+              ]
+            },
+            {
+              "required": [
+                "boundary"
+              ]
+            },
+            {
+              "required": [
+                "runs"
+              ]
+            },
+            {
+              "required": [
+                "start"
+              ]
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "ramp"
+            },
+            "level": {
+              "type": "string"
+            },
+            "top_level": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "base_offset": {
+              "type": "number",
+              "default": 0
+            },
+            "top_offset": {
+              "type": "number",
+              "default": 0
+            },
+            "height": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "width": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "thickness": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "slope": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "representation": {
+              "type": "string",
+              "enum": [
+                "sloped_floor",
+                "direct_shape"
+              ],
+              "default": "sloped_floor"
+            },
+            "type_name": {
+              "type": "string"
+            },
+            "material": {
+              "type": "string"
+            },
+            "curve": {
+              "$ref": "#/$defs/curve"
+            },
+            "boundary": {
+              "$ref": "#/$defs/curve_loop"
+            },
+            "slope_arrow": {
+              "$ref": "#/$defs/line_curve"
+            },
+            "runs": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/stair_run"
+              },
+              "minItems": 1
+            },
+            "landings": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/stair_landing"
+              }
+            },
+            "start": {
+              "$ref": "#/$defs/point3"
+            },
+            "end": {
+              "$ref": "#/$defs/point3"
+            },
+            "angle_deg": {
+              "type": "number"
+            },
+            "angle": {
+              "type": "number"
+            },
+            "length": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
+          }
+        }
+      ]
+    },
+    "railing_element": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/element_common"
+        },
+        {
+          "required": [
+            "level"
+          ],
+          "anyOf": [
+            {
+              "required": [
+                "path"
+              ]
+            },
+            {
+              "required": [
+                "host_sync_key"
+              ]
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "railing"
+            },
+            "level": {
+              "type": "string"
+            },
+            "base_offset": {
+              "type": "number",
+              "default": 0
+            },
+            "height": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "thickness_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "type_name": {
+              "type": "string"
+            },
+            "material": {
+              "type": "string"
+            },
+            "host_sync_key": {
+              "$ref": "#/$defs/sync_key"
+            },
+            "side": {
+              "type": "string",
+              "enum": [
+                "left",
+                "right",
+                "both"
+              ]
+            },
+            "placement_position": {
+              "type": "string",
+              "enum": [
+                "treads",
+                "stringer"
+              ]
+            },
+            "path": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/curve"
+              },
+              "minItems": 1
+            }
+          }
+        }
+      ]
+    },
     "element": {
       "oneOf": [
         {
@@ -1654,6 +2057,15 @@
         },
         {
           "$ref": "#/$defs/beam_element"
+        },
+        {
+          "$ref": "#/$defs/stair_element"
+        },
+        {
+          "$ref": "#/$defs/ramp_element"
+        },
+        {
+          "$ref": "#/$defs/railing_element"
         },
         {
           "$ref": "#/$defs/opening_element"

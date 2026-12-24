@@ -6,12 +6,12 @@
 
 use crate::prebuilt::{parse_inline_mesh_parts, PrebuiltMeshMap};
 use crate::primitives::{
-    axis_box, box_prism_along_segment, extract_curve_loop_xy, extruded_polygon_prism_with_holes,
-    non_neg_f64, oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, positive_f64,
+    axis_box, box_prism_along_segment, build_railing_mesh, build_ramp_mesh, build_stair_mesh,
+    extract_curve_loop_xy, extruded_polygon_prism_with_holes, non_neg_f64,
+    oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, positive_f64,
     resolve_beam_dims_mm, resolve_column_dims_mm, resolve_constrained_height_mm,
     resolve_element_mesh, resolve_slab_thickness_with_source, resolve_wall_thickness_with_source,
-    wall_curve_mesh,
-    RawMesh,
+    wall_curve_mesh, RawMesh,
 };
 use crate::v03::{build_family_instance_v03_parts, IrV03Context};
 use crate::wall_joins::build_plain_wall_meshes;
@@ -210,6 +210,9 @@ pub(crate) fn kind_style(kind: &str) -> ([u8; 3], f32, &'static str) {
         "toposolid" => ([140, 168, 134], 1.0, "site"),
         "column" => ([148, 163, 184], 1.0, "struct"),
         "beam" => ([120, 144, 176], 1.0, "struct"),
+        "stair" => ([182, 188, 196], 1.0, "arch"),
+        "ramp" => ([178, 184, 192], 1.0, "arch"),
+        "railing" => ([120, 145, 168], 0.92, "arch"),
         "door" => ([217, 155, 96], 0.96, "arch"),
         "window" => ([125, 200, 235], 0.42, "arch"),
         "pipe" => ([56, 189, 248], 1.0, "mep"),
@@ -859,6 +862,26 @@ pub(crate) fn build_element_meshes(
                         parts.push((m, ROLE_SOLID, solid_rgba));
                     }
                 }
+            }
+        }
+        "stair" => {
+            if let Some(m) = build_stair_mesh(el, scale, level_z) {
+                parts.push((m, ROLE_SOLID, solid_rgba));
+            }
+        }
+        "ramp" => {
+            if let Some(m) = build_ramp_mesh(el, scale, level_z) {
+                parts.push((m, ROLE_SOLID, solid_rgba));
+            }
+        }
+        "railing" => {
+            let host_flights = el
+                .get("host_sync_key")
+                .and_then(Value::as_str)
+                .and_then(|hk| v03_ctx.host_flights.get(&hk.trim().to_lowercase()))
+                .map(Vec::as_slice);
+            if let Some(m) = build_railing_mesh(el, scale, level_z, host_flights) {
+                parts.push((m, ROLE_SOLID, solid_rgba));
             }
         }
         "pipe" => {

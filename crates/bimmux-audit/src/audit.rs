@@ -371,10 +371,48 @@ fn iter_element_points_m(el: &Value, idx: usize, scale: f64) -> Vec<(String, [f6
         }
     }
 
-    for loop_field in ["boundary", "profile"] {
+    for loop_field in ["boundary", "profile", "path"] {
         if let Some(lv) = obj.get(loop_field) {
             if lv.is_array() {
                 iter_loop_points_m(lv, &format!("{}.{}", base, loop_field), scale, &mut pts);
+            }
+        }
+    }
+
+    if let Some(sa) = obj.get("slope_arrow") {
+        if sa.is_object() {
+            iter_curve_points_m(sa, &format!("{}.slope_arrow", base), scale, &mut pts);
+        }
+    }
+
+    if let Some(runs) = obj.get("runs").and_then(Value::as_array) {
+        for (ri, run) in runs.iter().enumerate() {
+            let rbase = format!("{}.runs[{}]", base, ri);
+            if let Some(robj) = run.as_object() {
+                for field in ["start", "end"] {
+                    if let Some(pt) = as_pt3_m(robj.get(field), scale) {
+                        pts.push((format!("{}.{}", rbase, field), pt));
+                    }
+                }
+                if let Some(c) = robj.get("curve") {
+                    iter_curve_points_m(c, &format!("{}.curve", rbase), scale, &mut pts);
+                }
+                if let Some(bnd) = robj.get("boundary") {
+                    iter_loop_points_m(bnd, &format!("{}.boundary", rbase), scale, &mut pts);
+                }
+            }
+        }
+    }
+
+    if let Some(landings) = obj.get("landings").and_then(Value::as_array) {
+        for (li, landing) in landings.iter().enumerate() {
+            if let Some(bnd) = landing.get("boundary") {
+                iter_loop_points_m(
+                    bnd,
+                    &format!("{}.landings[{}].boundary", base, li),
+                    scale,
+                    &mut pts,
+                );
             }
         }
     }
@@ -752,6 +790,9 @@ fn native_direct_shape_suggested_kind(cat: &str) -> Option<&'static str> {
             Some("column")
         }
         "ost_structuralframing" | "structural framing" | "beams" | "beam" => Some("beam"),
+        "ost_stairs" | "stairs" | "stair" => Some("stair"),
+        "ost_ramps" | "ramps" | "ramp" => Some("ramp"),
+        "ost_stairsrailing" | "ost_railings" | "railings" | "railing" => Some("railing"),
         _ => None,
     }
 }
@@ -928,6 +969,24 @@ fn element_bbox_m(
             let hw = (defs.beam_width_mm / 1000.0) * 0.5;
             let bh = defs.beam_height_mm / 1000.0;
             Some(([mn[0] - hw, mn[1] - hw, mn[2] - bh], [mx[0] + hw, mx[1] + hw, mx[2]]))
+        }
+        "stair" | "ramp" | "railing" => {
+            let scale_mm = scale * 1000.0;
+            let lvl_z_mm: HashMap<String, f64> = levels_z
+                .iter()
+                .map(|(k, &v)| (k.clone(), v * 1000.0))
+                .collect();
+            let mesh = match kind.as_str() {
+                "stair" => bimmux_geom::build_stair_mesh(el, scale_mm, &lvl_z_mm),
+                "ramp" => bimmux_geom::build_ramp_mesh(el, scale_mm, &lvl_z_mm),
+                _ => bimmux_geom::build_railing_mesh(el, scale_mm, &lvl_z_mm, None),
+            }?;
+            let pts_m: Vec<[f64; 3]> = mesh
+                .0
+                .into_iter()
+                .map(|v| [v[0] * 0.001, v[1] * 0.001, v[2] * 0.001])
+                .collect();
+            minmax(&pts_m)
         }
         "pipe" | "duct" | "cable_tray" | "conduit" => {
             let mut cpts = el

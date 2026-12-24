@@ -745,6 +745,91 @@ fn compile_scene_element(
                     dimensions.insert("width_mm".into(), json!((w * 10.0).round() / 10.0));
                     dimensions.insert("height_mm".into(), json!((h * 10.0).round() / 10.0));
                 }
+                "stair" => {
+                    let w = positive_f64(el.get("width"))
+                        .map(|v| v * scale)
+                        .unwrap_or(defs.stair_width_mm);
+                    dimensions.insert("width_mm".into(), json!((w * 10.0).round() / 10.0));
+                    let base_z = lvl_z_mm
+                        + el.get("base_offset")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0)
+                            * scale;
+                    let h = crate::primitives::resolve_constrained_height_mm(
+                        el,
+                        base_z,
+                        level_z,
+                        scale,
+                        defs.wall_default_height_mm,
+                    )
+                    .abs();
+                    dimensions.insert("height_mm".into(), json!((h * 10.0).round() / 10.0));
+                    let risers = el
+                        .get("riser_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_else(|| {
+                            (h / defs.stair_riser_height_mm).round().max(1.0) as u64
+                        });
+                    dimensions.insert("riser_count".into(), json!(risers));
+                    let td = positive_f64(el.get("tread_depth"))
+                        .map(|v| v * scale)
+                        .unwrap_or(defs.stair_tread_depth_mm);
+                    dimensions.insert("tread_depth_mm".into(), json!((td * 10.0).round() / 10.0));
+                }
+                "ramp" => {
+                    let w = positive_f64(el.get("width"))
+                        .map(|v| v * scale)
+                        .unwrap_or(defs.ramp_width_mm);
+                    let t = positive_f64(el.get("thickness"))
+                        .map(|v| v * scale)
+                        .unwrap_or(defs.ramp_thickness_mm);
+                    dimensions.insert("width_mm".into(), json!((w * 10.0).round() / 10.0));
+                    dimensions.insert("thickness_mm".into(), json!((t * 10.0).round() / 10.0));
+                    if let Some(h) = positive_f64(el.get("height")) {
+                        dimensions.insert("height_mm".into(), json!((h * scale * 10.0).round() / 10.0));
+                    }
+                    if let Some(s) = positive_f64(el.get("slope")) {
+                        dimensions.insert("slope".into(), json!((s * 10000.0).round() / 10000.0));
+                    }
+                }
+                "railing" => {
+                    let h = positive_f64(el.get("height"))
+                        .map(|v| v * scale)
+                        .or_else(|| positive_f64(el.get("height_mm")))
+                        .unwrap_or(defs.railing_height_mm);
+                    let t = positive_f64(el.get("thickness_mm"))
+                        .unwrap_or(defs.railing_thickness_mm);
+                    dimensions.insert("height_mm".into(), json!((h * 10.0).round() / 10.0));
+                    dimensions.insert("thickness_mm".into(), json!((t * 10.0).round() / 10.0));
+                    let mut total_len = 0.0;
+                    if let Some(segs) = el.get("path").and_then(Value::as_array) {
+                        for seg in segs {
+                            if let Some(l) = wall_curve_length_mm(seg, scale) {
+                                total_len += l;
+                            }
+                        }
+                    } else if let Some(flights) = el
+                        .get("host_sync_key")
+                        .and_then(Value::as_str)
+                        .and_then(|hk| v03_ctx.host_flights.get(&hk.trim().to_lowercase()))
+                    {
+                        let mult = if el
+                            .get("side")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("left") || s.eq_ignore_ascii_case("right"))
+                        {
+                            1.0
+                        } else {
+                            2.0
+                        };
+                        for fl in flights {
+                            total_len += (fl.p1[0] - fl.p0[0]).hypot(fl.p1[1] - fl.p0[1]) * mult;
+                        }
+                    }
+                    if total_len > 1.0 {
+                        dimensions.insert("length_mm".into(), json!((total_len * 10.0).round() / 10.0));
+                    }
+                }
                 "pipe" => {
                     let d = positive_f64(el.get("diameter_mm")).unwrap_or(defs.pipe_diameter_mm);
                     dimensions.insert("diameter_mm".into(), json!((d * 10.0).round() / 10.0));

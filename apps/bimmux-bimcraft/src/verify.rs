@@ -7,11 +7,11 @@
 
 use bimmux_geom::{
     axis_box, box_prism_along_segment, build_family_instance_v03_parts, build_plain_wall_meshes,
-    curtain_parts, extract_curve_loop_xy, extruded_polygon_prism_with_holes,
-    oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, resolve_beam_dims_mm,
-    resolve_column_dims_mm, resolve_constrained_height_mm, resolve_element_mesh,
-    resolve_slab_thickness_with_source, resolve_wall_thickness_with_source, wall_curve_mesh,
-    IrV03Context, RawMesh,
+    build_railing_mesh, build_ramp_mesh, build_stair_mesh, curtain_parts, extract_curve_loop_xy,
+    extruded_polygon_prism_with_holes, oriented_prism_along_segment_3d, parse_curve_endpoints,
+    parse_pt3, resolve_beam_dims_mm, resolve_column_dims_mm, resolve_constrained_height_mm,
+    resolve_element_mesh, resolve_slab_thickness_with_source, resolve_wall_thickness_with_source,
+    wall_curve_mesh, IrV03Context, RawMesh,
 };
 use bimmux_ir::defaults::geometry_defaults;
 use serde::Serialize;
@@ -1473,6 +1473,26 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
                     }
                 }
             }
+            "stair" => {
+                if let Some(m) = build_stair_mesh(el, scale, &level_z) {
+                    parts.push(m);
+                }
+            }
+            "ramp" => {
+                if let Some(m) = build_ramp_mesh(el, scale, &level_z) {
+                    parts.push(m);
+                }
+            }
+            "railing" => {
+                let host_flights = el
+                    .get("host_sync_key")
+                    .and_then(Value::as_str)
+                    .and_then(|hk| v03_ctx.host_flights.get(&hk.trim().to_lowercase()))
+                    .map(Vec::as_slice);
+                if let Some(m) = build_railing_mesh(el, scale, &level_z, host_flights) {
+                    parts.push(m);
+                }
+            }
             "family_instance" | "door" | "window" | "mep_equipment" => {
                 let compiled =
                     build_family_instance_v03_parts(el, &v03_ctx, scale, lvl_z, [1.0; 4]);
@@ -1730,28 +1750,28 @@ mod tests {
             "elements": {
                 "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
                 "2": { "guid": "w-1", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [0.0, 0.0], "end": [4000.0, 0.0], "height": 3000.0 },
-                // Unsupported 3D stair is skipped by converter, but appears in GLB
-                "3": { "guid": "st-1", "category": "stair", "level": "lvl-1", "start": [1000.0, 1000.0], "width": 1000.0 }
+                // Unsupported 3D curtain_system is skipped by converter, but appears in GLB
+                "3": { "guid": "cs-1", "category": "curtain_system", "level": "lvl-1" }
             }
         });
         let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
         validate_and_enrich_ir(&mut ir).unwrap();
 
         let wall_mesh = axis_box([0.0, -100.0, 0.0], [4000.0, 100.0, 3000.0]);
-        let stair_mesh = axis_box([1000.0, 1000.0, 0.0], [3000.0, 2000.0, 3000.0]);
+        let cs_mesh = axis_box([1000.0, 1000.0, 0.0], [3000.0, 2000.0, 3000.0]);
         let glb = build_test_glb(&[
             ("w-1", "wall", 2, &wall_mesh),
-            ("st-1", "stair", 3, &stair_mesh),
+            ("cs-1", "curtain_system", 3, &cs_mesh),
         ]);
 
         let report = verify_ir_against_glb_bytes(&ir, &glb, "test.glb", &VerifyOptions::default());
         assert!(report.performed);
         assert!(!report.passed);
         assert_eq!(report.summary.missing_in_ir, 1);
-        assert_eq!(report.missing_in_ir[0].guid, "st-1");
-        assert_eq!(report.missing_in_ir[0].kind, "stair");
-        assert_eq!(report.counts_by_kind["stair"].ir, 0);
-        assert_eq!(report.counts_by_kind["stair"].glb, 1);
+        assert_eq!(report.missing_in_ir[0].guid, "cs-1");
+        assert_eq!(report.missing_in_ir[0].kind, "curtain_system");
+        assert_eq!(report.counts_by_kind["curtain_system"].ir, 0);
+        assert_eq!(report.counts_by_kind["curtain_system"].glb, 1);
     }
 
     #[test]
