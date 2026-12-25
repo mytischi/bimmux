@@ -1916,6 +1916,10 @@
               "type": "number",
               "exclusiveMinimum": 0
             },
+            "solid": {
+              "type": "boolean",
+              "default": false
+            },
             "slope": {
               "type": "number",
               "exclusiveMinimum": 0

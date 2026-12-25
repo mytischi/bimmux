@@ -9,25 +9,31 @@ use bimmux_clash::{
     bodies_from_ir_with_diagnostics, incremental_to_clash_report, run_clash_detection,
     run_incremental_clash, ClashMatrixConfig,
 };
-use bimmux_geom::bpv1::{pack_ir_to_bpv1, PackOptions};
 use bimmux_geom::scene::{ir_to_viewer_scene, SceneOptions};
 use bimmux_geom::section::{SectionAxis, SectionCutPlane};
-use bimmux_ir::errors::now_ms;
+use bimmux_ir::errors::{now_ms, CliError, EXIT_INTERNAL};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Default wall-clock time limit for headless browser screenshot capture.
+pub const DEFAULT_RENDER_TIMEOUT: Duration = Duration::from_secs(60);
+
+static PROFILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Embedded copy of `ui/viewer_template.html` so standalone binaries work from any folder.
 pub const VIEWER_TEMPLATE_HTML: &str = include_str!("../../../ui/viewer_template.html");
@@ -399,6 +405,8 @@ pub struct ScreenshotOptions<'a> {
     pub section: Option<SectionCutPlane>,
     pub crop: Option<RenderCrop>,
     pub show_zones: bool,
+    /// Optional wall-clock time limit for headless browser capture (defaults to `DEFAULT_RENDER_TIMEOUT`).
+    pub timeout: Option<Duration>,
 }
 
 struct OneShotAssets {
@@ -412,9 +420,268 @@ struct OneShotAssets {
     ready_engine: Mutex<Option<String>>,
 }
 
-/// Virtual time budget (ms) and engine override per screenshot attempt. A slow machine can use up the first budget
-/// before the model is drawn; WebGL starts faster than WebGPU without a GPU.
-const RENDER_ATTEMPTS: [(u32, &str); 3] = [(6_000, ""), (20_000, "&engine=webgl"), (60_000, "&engine=webgl")];
+/// Virtual time budget (ms) and engine override per screenshot attempt. Headless SwiftShader uses WebGL2,
+/// so going straight to `engine=webgl` skips a doomed WebGPU probe; a second attempt covers slow machines.
+const RENDER_ATTEMPTS: [(u32, &str); 2] = [(6_000, "&engine=webgl"), (20_000, "&engine=webgl")];
+
+/// RAII guard for a temporary browser profile directory; retries removal briefly so Windows file locks clear.
+struct TempProfileDir(PathBuf);
+
+impl TempProfileDir {
+    fn new(path: PathBuf) -> Self {
+        let _ = fs::create_dir_all(&path);
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempProfileDir {
+    fn drop(&mut self) {
+        remove_dir_all_with_retry(&self.0);
+    }
+}
+
+fn remove_dir_all_with_retry(dir: &Path) {
+    if !dir.exists() {
+        return;
+    }
+    for attempt in 0..12 {
+        if fs::remove_dir_all(dir).is_ok() || !dir.exists() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25 * (attempt + 1)));
+    }
+}
+
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::ptr::null_mut;
+
+    type Handle = *mut c_void;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            h_job: Handle,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> i32;
+        fn TerminateJobObject(h_job: Handle, u_exit_code: u32) -> i32;
+        fn CloseHandle(h_object: Handle) -> i32;
+    }
+
+    /// Windows Job Object configured with `KILL_ON_JOB_CLOSE` so the spawned browser and all of its
+    /// renderer/GPU/utility child processes are terminated together without touching unrelated processes.
+    pub(super) struct ProcessTreeJob {
+        handle: Handle,
+    }
+
+    impl ProcessTreeJob {
+        pub(super) fn attach(process_handle: Handle) -> Option<Self> {
+            unsafe {
+                let job = CreateJobObjectW(null_mut(), null_mut());
+                if job.is_null() {
+                    return None;
+                }
+                let mut info: JobObjectExtendedLimitInformation = zeroed();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok_set = SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if ok_set == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
+                if AssignProcessToJobObject(job, process_handle) == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
+                Some(Self { handle: job })
+            }
+        }
+
+        pub(super) fn terminate(&self) {
+            unsafe {
+                TerminateJobObject(self.handle, 1);
+            }
+        }
+    }
+
+    impl Drop for ProcessTreeJob {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+mod unix_pgroup {
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    extern "C" {
+        fn setpgid(pid: i32, pgid: i32) -> i32;
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    const SIGKILL: i32 = 9;
+
+    pub(super) fn configure_process_group(cmd: &mut Command) {
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = setpgid(0, 0);
+                Ok(())
+            });
+        }
+    }
+
+    pub(super) fn kill_process_group(pid: u32) {
+        unsafe {
+            let _ = kill(-(pid as i32), SIGKILL);
+        }
+    }
+}
+
+#[derive(Debug)]
+enum CommandRunOutcome {
+    Exited(Output),
+    TimedOut {
+        elapsed: Duration,
+        stderr: Vec<u8>,
+    },
+}
+
+/// Run a child command with a strict wall-clock time limit, draining stdout and stderr concurrently
+/// so pipes cannot fill up, and killing the entire spawned process tree on timeout.
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Result<CommandRunOutcome, std::io::Error> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    unix_pgroup::configure_process_group(cmd);
+
+    let mut child = cmd.spawn()?;
+
+    #[cfg(windows)]
+    let job = win_job::ProcessTreeJob::attach(child.as_raw_handle());
+
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let started = Instant::now();
+    let status_opt = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if started.elapsed() >= timeout {
+            break None;
+        }
+        let left = timeout.saturating_sub(started.elapsed());
+        thread::sleep(left.min(Duration::from_millis(25)));
+    };
+
+    if let Some(status) = status_opt {
+        // Ensure no background helper from the browser tree stays alive holding stdout/stderr open.
+        #[cfg(windows)]
+        if let Some(ref j) = job {
+            j.terminate();
+        }
+        #[cfg(unix)]
+        unix_pgroup::kill_process_group(child.id());
+
+        let stdout = stdout_reader
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr = stderr_reader
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        Ok(CommandRunOutcome::Exited(Output {
+            status,
+            stdout,
+            stderr,
+        }))
+    } else {
+        let elapsed = started.elapsed();
+        #[cfg(windows)]
+        if let Some(ref j) = job {
+            j.terminate();
+        }
+        #[cfg(unix)]
+        unix_pgroup::kill_process_group(child.id());
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stdout_reader.and_then(|h| h.join().ok());
+        let stderr = stderr_reader
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        Ok(CommandRunOutcome::TimedOut { elapsed, stderr })
+    }
+}
 
 fn write_http_response(
     stream: &mut TcpStream,
@@ -589,14 +856,28 @@ fn spawn_one_shot_server(
 pub fn capture_viewer_screenshot(
     scene_input: &RenderSceneInput<'_>,
     opts: &ScreenshotOptions<'_>,
-) -> Result<Value, String> {
+) -> Result<Value, CliError> {
+    capture_viewer_screenshot_with_profile_root(scene_input, opts, &std::env::temp_dir())
+}
+
+fn capture_viewer_screenshot_with_profile_root(
+    scene_input: &RenderSceneInput<'_>,
+    opts: &ScreenshotOptions<'_>,
+    profile_root: &Path,
+) -> Result<Value, CliError> {
     let browser = find_headless_browser(opts.browser_bin).ok_or_else(|| {
-        "No Chromium/Chrome/Edge browser found for `bimmux render` (install Chrome/Edge/Chromium or pass --browser-bin / BIMMUX_BROWSER_BIN).".to_string()
+        CliError::new(
+            EXIT_INTERNAL,
+            "BROWSER_NOT_FOUND",
+            "No Chromium/Chrome/Edge browser found for `bimmux render`.",
+        )
+        .with_hint("Install Chrome, Edge, or Chromium, or pass --browser-bin / BIMMUX_BROWSER_BIN.")
     })?;
 
     if let Some(parent) = opts.out_path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            fs::create_dir_all(parent)
+                .map_err(|e| CliError::new(EXIT_INTERNAL, "RENDER_FAILED", e.to_string()))?;
         }
     }
     let out_abs = if opts.out_path.is_absolute() {
@@ -626,27 +907,12 @@ pub fn capture_viewer_screenshot(
             ..Default::default()
         },
     );
-    let scene_json = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-    let bpv1_yup = pack_ir_to_bpv1(
-        scene_input.ir_doc,
-        &PackOptions {
-            y_up: true,
-            section_plane: opts.section,
-            ..Default::default()
-        },
-    )
-    .ok()
-    .map(|(b, _)| b);
-    let bpv1_zup = pack_ir_to_bpv1(
-        scene_input.ir_doc,
-        &PackOptions {
-            y_up: false,
-            section_plane: opts.section,
-            ..Default::default()
-        },
-    )
-    .ok()
-    .map(|(b, _)| b);
+    let element_count = payload
+        .get("elements")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let scene_json = serde_json::to_vec(&payload)
+        .map_err(|e| CliError::new(EXIT_INTERNAL, "RENDER_FAILED", e.to_string()))?;
 
     let effective_view = opts
         .section
@@ -662,18 +928,17 @@ pub fn capture_viewer_screenshot(
         opts.height,
         opts.section,
         opts.crop,
-    )?;
+    )
+    .map_err(|m| CliError::new(EXIT_INTERNAL, "RENDER_FAILED", m))?;
 
-    let webgpu_js = find_viewer_asset("bimmux-webgpu.js", opts.hint_root)
-        .and_then(|p| fs::read(p).ok());
     let three_js =
         find_viewer_asset("bimmux-three.js", opts.hint_root).and_then(|p| fs::read(p).ok());
 
     let mut html_str = render_viewer_html(&RenderHtmlOptions {
         scene: None,
         api_url: Some("/api/scene"),
-        bin_api_url: Some("/api/scene.bin"),
-        webgpu_asset_url: webgpu_js.as_ref().map(|_| "/bimmux-webgpu.js"),
+        bin_api_url: None,
+        webgpu_asset_url: None,
         three_asset_url: three_js.as_ref().map(|_| "/bimmux-three.js"),
         clash_api_url: None,
         watch_poll_ms: 0,
@@ -704,14 +969,15 @@ pub fn capture_viewer_screenshot(
     let assets = Arc::new(OneShotAssets {
         html,
         scene_json,
-        bpv1_yup,
-        bpv1_zup,
-        webgpu_js,
+        bpv1_yup: None,
+        bpv1_zup: None,
+        webgpu_js: None,
         three_js,
         ready_engine: Mutex::new(None),
     });
 
-    let (port, stop, srv_handle) = spawn_one_shot_server(assets.clone())?;
+    let (port, stop, srv_handle) = spawn_one_shot_server(assets.clone())
+        .map_err(|m| CliError::new(EXIT_INTERNAL, "RENDER_FAILED", m))?;
 
     let mut q_parts = vec![format!("view={}", effective_view)];
     if effective_view == "plan" && opts.section.is_none() {
@@ -732,25 +998,46 @@ pub fn capture_viewer_screenshot(
     }
     let target_url = format!("http://127.0.0.1:{}/?{}", port, q_parts.join("&"));
 
-    let mut run_res = Err(std::io::Error::other("not started"));
+    let total_timeout = opts.timeout.unwrap_or(DEFAULT_RENDER_TIMEOUT);
+    let render_started = Instant::now();
+    let mut last_outcome: Option<Result<CommandRunOutcome, std::io::Error>> = None;
     let mut ready_engine: Option<String> = None;
+    let mut attempts_run: usize = 0;
+
     for (budget_ms, engine_query) in RENDER_ATTEMPTS {
+        let Some(remaining) = total_timeout.checked_sub(render_started.elapsed()) else {
+            last_outcome = Some(Ok(CommandRunOutcome::TimedOut {
+                elapsed: render_started.elapsed(),
+                stderr: Vec::new(),
+            }));
+            break;
+        };
+        if remaining.is_zero() {
+            last_outcome = Some(Ok(CommandRunOutcome::TimedOut {
+                elapsed: render_started.elapsed(),
+                stderr: Vec::new(),
+            }));
+            break;
+        }
+        attempts_run += 1;
         let _ = fs::remove_file(&out_abs);
-        let prof_dir = std::env::temp_dir().join(format!(
-            "bimmux_render_{}_{}",
+        let seq = PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let prof_guard = TempProfileDir::new(profile_root.join(format!(
+            "bimmux_render_{}_{}_{}_{}",
             std::process::id(),
-            now_ms()
-        ));
-        let _ = fs::create_dir_all(&prof_dir);
+            now_ms(),
+            seq,
+            attempts_run
+        )));
 
         let mut cmd = Command::new(&browser);
         #[cfg(windows)]
         {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        run_res = cmd.args([
+        cmd.args([
             "--headless=new",
-            &format!("--user-data-dir={}", prof_dir.display()),
+            &format!("--user-data-dir={}", prof_guard.path().display()),
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-gpu-sandbox",
@@ -762,14 +1049,19 @@ pub fn capture_viewer_screenshot(
             &format!("--virtual-time-budget={budget_ms}"),
             &format!("--screenshot={}", out_abs.display()),
             &format!("{target_url}{engine_query}"),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
-        let _ = fs::remove_dir_all(&prof_dir);
+        ]);
+        let outcome = run_command_with_timeout(&mut cmd, remaining);
+        drop(prof_guard);
+
+        let timed_out = matches!(outcome, Ok(CommandRunOutcome::TimedOut { .. }));
+        let failed_spawn_or_exit = match &outcome {
+            Err(_) => true,
+            Ok(CommandRunOutcome::Exited(out)) => !out.status.success(),
+            Ok(CommandRunOutcome::TimedOut { .. }) => true,
+        };
+        last_outcome = Some(outcome);
         ready_engine = assets.ready_engine.lock().unwrap().take();
-        if ready_engine.is_some() || run_res.is_err() {
+        if ready_engine.is_some() || timed_out || failed_spawn_or_exit {
             break;
         }
     }
@@ -777,8 +1069,56 @@ pub fn capture_viewer_screenshot(
     stop.store(true, Ordering::Relaxed);
     let _ = srv_handle.join();
 
-    let proc_out = run_res.map_err(|e| format!("Failed launching browser: {}", e))?;
+    let proc_out = match last_outcome {
+        Some(Ok(CommandRunOutcome::Exited(out))) => out,
+        Some(Ok(CommandRunOutcome::TimedOut { elapsed, stderr })) => {
+            let _ = fs::remove_file(&out_abs);
+            let err_tail = String::from_utf8_lossy(&stderr);
+            let mut ctx = json!({
+                "timeout_ms": total_timeout.as_millis() as u64,
+                "elapsed_ms": elapsed.as_millis() as u64,
+                "attempts": attempts_run,
+                "elements": element_count,
+                "browser": browser.to_string_lossy(),
+            });
+            if !err_tail.trim().is_empty() {
+                let tail: String = err_tail.trim().chars().take(400).collect();
+                ctx["browser_stderr"] = Value::String(tail);
+            }
+            return Err(CliError::new(
+                EXIT_INTERNAL,
+                "RENDER_TIMEOUT",
+                format!(
+                    "Headless browser render timed out after {:.1}s (limit {:.1}s) on {} element(s); browser process terminated and no picture was saved.",
+                    render_started.elapsed().as_secs_f64(),
+                    total_timeout.as_secs_f64(),
+                    element_count
+                ),
+            )
+            .with_retryable(true)
+            .with_hint("Close other heavy programs or try a smaller --size, then retry.")
+            .with_context(ctx));
+        }
+        Some(Err(e)) => {
+            let _ = fs::remove_file(&out_abs);
+            return Err(CliError::new(
+                EXIT_INTERNAL,
+                "RENDER_FAILED",
+                format!("Failed launching browser '{}': {}", browser.display(), e),
+            ));
+        }
+        None => {
+            let _ = fs::remove_file(&out_abs);
+            return Err(CliError::new(
+                EXIT_INTERNAL,
+                "RENDER_FAILED",
+                "Headless browser render did not start.",
+            ));
+        }
+    };
+
     if !proc_out.status.success() || !out_abs.is_file() {
+        let _ = fs::remove_file(&out_abs);
         let err_tail = String::from_utf8_lossy(&proc_out.stderr);
         let out_tail = String::from_utf8_lossy(&proc_out.stdout);
         let msg = if !err_tail.trim().is_empty() {
@@ -786,31 +1126,53 @@ pub fn capture_viewer_screenshot(
         } else {
             out_tail.trim()
         };
-        return Err(format!(
-            "Headless browser render failed (rc={:?}): {}",
-            proc_out.status.code(),
-            if msg.is_empty() {
-                "output PNG not created"
-            } else {
-                msg
-            }
+        return Err(CliError::new(
+            EXIT_INTERNAL,
+            "RENDER_FAILED",
+            format!(
+                "Headless browser render failed (rc={:?}): {}",
+                proc_out.status.code(),
+                if msg.is_empty() {
+                    "output PNG not created"
+                } else {
+                    msg
+                }
+            ),
         ));
     }
-    let bytes = fs::read(&out_abs).map_err(|e| e.to_string())?;
+    let bytes = fs::read(&out_abs)
+        .map_err(|e| CliError::new(EXIT_INTERNAL, "RENDER_FAILED", e.to_string()))?;
     if bytes.len() < 8 || &bytes[..8] != PNG_SIGNATURE {
-        return Err(format!(
-            "Rendered file {} is not a valid PNG image.",
-            out_abs.display()
+        let _ = fs::remove_file(&out_abs);
+        return Err(CliError::new(
+            EXIT_INTERNAL,
+            "RENDER_FAILED",
+            format!("Rendered file {} is not a valid PNG image.", out_abs.display()),
         ));
     }
 
     let Some(engine) = ready_engine else {
         let _ = fs::remove_file(&out_abs);
-        return Err("The model was not drawn in time, so no picture was saved. Close other heavy programs and try again.".to_string());
+        return Err(CliError::new(
+            EXIT_INTERNAL,
+            "RENDER_TIMEOUT",
+            "The model was not drawn in time, so no picture was saved.",
+        )
+        .with_retryable(true)
+        .with_hint("Close other heavy programs or try a smaller --size, then retry.")
+        .with_context(json!({
+            "attempts": attempts_run,
+            "elapsed_ms": render_started.elapsed().as_millis() as u64,
+            "elements": element_count,
+        })));
     };
     if engine == "canvas" && opts.section.is_some() {
         let _ = fs::remove_file(&out_abs);
-        return Err("Sections need the viewer bundle (`ui/webgpu/dist`), which is missing. Reinstall bimmux or build `ui/webgpu`.".to_string());
+        return Err(CliError::new(
+            EXIT_INTERNAL,
+            "RENDER_FAILED",
+            "Sections need the viewer bundle (`ui/webgpu/dist`), which is missing. Reinstall bimmux or build `ui/webgpu`.",
+        ));
     }
 
     let section_summary = opts.section.map(|s| {
@@ -1017,6 +1379,7 @@ fn compute_render_camera_override(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bimmux_geom::bpv1::{pack_ir_to_bpv1, PackOptions};
 
     fn raw_http(port: u16, req: &str) -> (u16, String) {
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -1253,6 +1616,7 @@ mod tests {
                 section: Some(SectionCutPlane::parse_section_spec("y=2000").unwrap()),
                 crop: None,
                 show_zones: false,
+                timeout: None,
             },
         )
         .expect("section render must succeed");
@@ -1309,6 +1673,7 @@ mod tests {
                 section: Some(SectionCutPlane::plan_cut(1500.0)),
                 crop: None,
                 show_zones: false,
+                timeout: None,
             },
         )
         .expect("plan-cut render must succeed");
@@ -1358,6 +1723,7 @@ mod tests {
                 section: Some(SectionCutPlane::parse_section_spec("y=2000").unwrap()),
                 crop: Some(parse_crop_spec("1000,0,5000,3000").unwrap()),
                 show_zones: false,
+                timeout: None,
             },
         )
         .expect("section + clash + crop render must succeed");
@@ -1390,6 +1756,7 @@ mod tests {
                 section: Some(SectionCutPlane::parse_section_spec("y=2000").unwrap()),
                 crop: None,
                 show_zones: false,
+                timeout: None,
             },
         )
         .expect("section + compare render must succeed");
@@ -1399,5 +1766,147 @@ mod tests {
         assert!(diff_green > 2000, "expected green added pipe in section diff, got {diff_green}");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn arc166_render_timeout_kills_process_tree_cleans_profile_and_returns_structured_error() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bimmux_arc166_timeout_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&tmp).expect("create test temp dir");
+
+        // Create a dummy "browser" script that sleeps far longer than the render timeout (no real browser needed).
+        #[cfg(windows)]
+        let fake_browser = {
+            let p = tmp.join("hang_browser.cmd");
+            fs::write(&p, "@echo off\r\nping -n 30 127.0.0.1 >nul\r\n").expect("write cmd");
+            p
+        };
+        #[cfg(not(windows))]
+        let fake_browser = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = tmp.join("hang_browser.sh");
+            fs::write(&p, "#!/bin/sh\nsleep 30\n").expect("write sh");
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).expect("chmod");
+            p
+        };
+
+        let profile_root = tmp.join("profiles");
+        fs::create_dir_all(&profile_root).expect("create isolated profile root");
+
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                {
+                    "kind": "wall", "sync_key": "w/1", "height": 3000.0, "thickness_mm": 200.0,
+                    "curve": { "type": "line", "start": [0, 0, 0], "end": [3000, 0, 0] }
+                }
+            ]
+        });
+        let out_png = tmp.join("never_written.png");
+        let t0 = Instant::now();
+        let err = capture_viewer_screenshot_with_profile_root(
+            &RenderSceneInput {
+                ir_doc: &doc,
+                compare_doc: None,
+                base_doc: None,
+                run_clash: false,
+                no_joint_exclusions: false,
+                title: None,
+                default_mode: None,
+            },
+            &ScreenshotOptions {
+                out_path: &out_png,
+                view: "iso",
+                width: 640,
+                height: 480,
+                ortho: false,
+                hide_ui: true,
+                theme: "dark",
+                browser_bin: Some(&fake_browser),
+                hint_root: None,
+                section: None,
+                crop: None,
+                show_zones: false,
+                timeout: Some(Duration::from_millis(400)),
+            },
+            &profile_root,
+        )
+        .expect_err("hanging browser must time out");
+
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "timeout path must abort promptly, took {:?}",
+            elapsed
+        );
+        assert_eq!(err.code, "RENDER_TIMEOUT");
+        assert_ne!(err.exit_code, 0);
+        assert!(err.retryable);
+        assert!(
+            err.message.contains("timed out"),
+            "unexpected timeout message: {}",
+            err.message
+        );
+        assert!(!out_png.exists(), "no partial PNG may remain after timeout");
+
+        let env = err.to_json_envelope();
+        assert_eq!(env["ok"], false);
+        assert_eq!(env["error"]["code"], "RENDER_TIMEOUT");
+        assert_eq!(env["error"]["context"]["elements"], 1);
+
+        let leftover_profiles: Vec<PathBuf> = fs::read_dir(&profile_root)
+            .expect("read profile root")
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert!(
+            leftover_profiles.is_empty(),
+            "temp browser profile directory must be cleaned up on timeout, found {:?}",
+            leftover_profiles
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn arc166_run_command_with_timeout_drains_large_output_without_deadlock() {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd");
+            c.creation_flags(CREATE_NO_WINDOW).args([
+                "/C",
+                "for /L %i in (1,1,1500) do @echo 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            ]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = Command::new("sh");
+            c.args([
+                "-c",
+                "i=0; while [ $i -lt 1500 ]; do echo 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef; i=$((i+1)); done",
+            ]);
+            c
+        };
+
+        let outcome = run_command_with_timeout(&mut cmd, Duration::from_secs(10))
+            .expect("spawn noisy child");
+        match outcome {
+            CommandRunOutcome::Exited(out) => {
+                assert!(out.status.success());
+                assert!(
+                    out.stdout.len() > 65_536,
+                    "expected >64 KiB drained stdout, got {}",
+                    out.stdout.len()
+                );
+            }
+            CommandRunOutcome::TimedOut { elapsed, .. } => {
+                panic!("noisy child deadlocked/timed out after {:?}", elapsed);
+            }
+        }
     }
 }
