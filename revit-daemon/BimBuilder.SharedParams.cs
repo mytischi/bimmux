@@ -597,6 +597,19 @@ namespace Bimmux.RevitDaemon
             return false;
         }
 
+        /// <summary>
+        /// Reads a plain number written as text ("42", "12.5"): some sources, such as Rhino UserText, hold only text.
+        /// </summary>
+        private static bool TryParseInvariantNumber(string text, out double number) =>
+            double.TryParse(
+                text,
+                NumberStyles.AllowLeadingWhite | NumberStyles.AllowTrailingWhite | NumberStyles.AllowLeadingSign |
+                NumberStyles.AllowDecimalPoint | NumberStyles.AllowExponent,
+                CultureInfo.InvariantCulture,
+                out number)
+            && !double.IsNaN(number)
+            && !double.IsInfinity(number);
+
         public static bool TryConvertInteger(object effectiveValue, out int revitInt, out string errorReason)
         {
             revitInt = 0;
@@ -608,8 +621,12 @@ namespace Bimmux.RevitDaemon
             }
             if (effectiveValue is string s)
             {
-                errorReason = $"Text value '{s}' cannot be written to an integer parameter; pass a number.";
-                return false;
+                if (!TryParseInvariantNumber(s, out double parsed))
+                {
+                    errorReason = $"Text value '{s}' cannot be written to an integer parameter; pass a number.";
+                    return false;
+                }
+                effectiveValue = parsed;
             }
             if (effectiveValue is bool)
             {
@@ -670,8 +687,12 @@ namespace Bimmux.RevitDaemon
             }
             if (effectiveValue is string s)
             {
-                errorReason = $"Text value '{s}' cannot be written to a numeric parameter; pass a number.";
-                return false;
+                if (!TryParseInvariantNumber(s, out double parsed))
+                {
+                    errorReason = $"Text value '{s}' cannot be written to a numeric parameter; pass a number.";
+                    return false;
+                }
+                effectiveValue = parsed;
             }
             if (effectiveValue is bool)
             {

@@ -451,11 +451,14 @@ pub fn parse_property_set_names_file(path: &Path, not_found_hint: &str) -> Resul
             continue;
         }
         let prefix = "propertyset:";
-        if trimmed.len() < prefix.len()
-            || !trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
-        {
+        // `get` returns None when the prefix length falls inside a multi-byte letter.
+        let Some(rest) = trimmed
+            .get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| &trimmed[prefix.len()..])
+        else {
             continue;
-        }
+        };
         let mut set_name: Option<&str> = None;
         let tab_parts: Vec<&str> = line.split('\t').filter(|s| !s.is_empty()).collect();
         if tab_parts.len() >= 2 && tab_parts[0].trim().eq_ignore_ascii_case("PropertySet:") {
@@ -464,7 +467,6 @@ pub fn parse_property_set_names_file(path: &Path, not_found_hint: &str) -> Resul
                 set_name = Some(candidate);
             }
         } else {
-            let rest = trimmed[prefix.len()..].trim();
             if let Some(first) = rest.split_whitespace().next() {
                 if !first.is_empty() {
                     set_name = Some(first);
@@ -993,6 +995,22 @@ mod tests {
             nwc_view: None,
             expected_doc: None,
         }
+    }
+
+    #[test]
+    fn property_set_file_with_cyrillic_names_is_parsed() {
+        let dir = make_temp_test_dir("cyr");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("psets.txt");
+        fs::write(
+            &path,
+            "\u{feff}# Наборы свойств\nPropertySet:\tНабор_Один\tI\tIfcWall\n\tМССК_Код\tText\n\tADSK_Наименование\tText\n\
+             ééééééééé\n日本語日本語\n\nPropertySet: Набор_Два I IfcSlab\nPropertySet:\n",
+        )
+        .unwrap();
+        let names = parse_property_set_names_file(&path, "hint").expect("valid UTF-8 is parsed");
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(names, vec!["Набор_Один", "Набор_Два"]);
     }
 
     #[test]

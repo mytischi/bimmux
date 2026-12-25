@@ -387,7 +387,65 @@ def _parse_float(raw: str) -> float | None:
         return None
 
 
+# IR unit -> (dimension, factor to SI). IDS value constraints of measures are written in SI units.
+UNIT_TO_SI: dict[str, tuple[str, float]] = {
+    "mm": ("length", 0.001),
+    "cm": ("length", 0.01),
+    "m": ("length", 1.0),
+    "ft": ("length", 0.3048),
+    "in": ("length", 0.0254),
+    "mm2": ("area", 1e-6),
+    "m2": ("area", 1.0),
+    "ft2": ("area", 0.3048**2),
+    "sqft": ("area", 0.3048**2),
+    "mm3": ("volume", 1e-9),
+    "m3": ("volume", 1.0),
+    "ft3": ("volume", 0.3048**3),
+    "cuft": ("volume", 0.3048**3),
+    "deg": ("angle", math.pi / 180.0),
+    "rad": ("angle", 1.0),
+}
+
+MEASURE_DIMENSIONS: dict[str, str] = {
+    "IFCLENGTHMEASURE": "length",
+    "IFCPOSITIVELENGTHMEASURE": "length",
+    "IFCNONNEGATIVELENGTHMEASURE": "length",
+    "IFCAREAMEASURE": "area",
+    "IFCVOLUMEMEASURE": "volume",
+    "IFCPLANEANGLEMEASURE": "angle",
+    "IFCPOSITIVEPLANEANGLEMEASURE": "angle",
+}
+
+
+def _unwrap_unit_value(val: Any) -> tuple[Any, str | None]:
+    """Split the IR value form {"value": 50, "unit": "mm"} into the number and its unit."""
+    if isinstance(val, dict) and "value" in val and isinstance(val.get("unit"), str):
+        return val["value"], val["unit"].strip().lower().replace("\u00b2", "2").replace("\u00b3", "3")
+    return val, None
+
+
+def _comparable_value(val: Any, data_type: str | None, length_unit: str | None) -> tuple[Any, bool, str | None]:
+    """Return (value in the unit of the IDS constraint, whether its unit is known, dimension mismatch message)."""
+    number, unit = _unwrap_unit_value(val)
+    expected = MEASURE_DIMENSIONS.get((data_type or "").strip().upper())
+    if unit is None and expected == "length":
+        unit = length_unit  # a bare length uses the document unit
+    if unit is None:
+        return val, True, None
+    known = UNIT_TO_SI.get(unit)
+    if known is None or expected is None:
+        # An unknown unit, or a type without a unit (IFCREAL): the number cannot be compared with the constraint.
+        return number, False, None
+    dimension, factor = known
+    if dimension != expected:
+        return number, True, f"unit {unit!r} is not a unit of {expected}"
+    if isinstance(number, (int, float)) and not isinstance(number, bool):
+        return number * factor, True, None
+    return number, True, None
+
+
 def _is_empty_value(val: Any) -> bool:
+    val, _ = _unwrap_unit_value(val)
     if val is None:
         return True
     if isinstance(val, str) and val.strip() == "":
@@ -907,6 +965,7 @@ class ElementRecord:
     prefixed_props: dict[tuple[str, str], Any]
     unprefixed_props: dict[str, Any]
     by_base: dict[str, list[tuple[str | None, str, Any]]]
+    length_unit: str | None = None  # unit of bare length values; None for IFC imports, which keep the values of the file
 
     def lookup_properties(
         self,
@@ -1365,6 +1424,9 @@ def build_model_index(doc: dict[str, Any]) -> ModelIndex:
     source = doc.get("source") if isinstance(doc.get("source"), dict) else {}
     tool = str(source.get("tool") or "").lower()
     is_ifc_import = "bimmux-import" in tool or "ifc" in tool
+    if not is_ifc_import:
+        for rec in records:
+            rec.length_unit = str(doc.get("units") or "mm").strip().lower()
 
     return ModelIndex(
         records=records,
@@ -1491,11 +1553,17 @@ def _eval_facet(rec: ElementRecord, facet: Facet, *, for_requirement: bool) -> t
                 return "pass", None
             if facet.value is None:
                 return "fail", f"prohibited property {prop_label} is present"
+            unit_unknown = False
             for _, _, v in non_empty:
-                if _value_matches_datatype(v, facet.datatype_kind) and facet.value.matches(
-                    v, datatype_kind=facet.datatype_kind
-                ):
+                cmp_val, unit_known, mismatch = _comparable_value(v, facet.data_type, rec.length_unit)
+                if mismatch is not None or not _value_matches_datatype(cmp_val, facet.datatype_kind):
+                    continue
+                if not unit_known:
+                    unit_unknown = True
+                elif facet.value.matches(cmp_val, datatype_kind=facet.datatype_kind):
                     return "fail", f"prohibited property {prop_label}={v!r}"
+            if unit_unknown:
+                return "not_checked", f"unit of {prop_label} cannot be compared with the IDS value"
             return "pass", None
 
         if not non_empty:
@@ -1511,17 +1579,27 @@ def _eval_facet(rec: ElementRecord, facet: Facet, *, for_requirement: bool) -> t
         # At least one matching property exists; check datatype and value constraint.
         dt_errors: list[str] = []
         val_errors: list[str] = []
+        unit_unknown = False
         for _, _, v in non_empty:
-            if not _value_matches_datatype(v, facet.datatype_kind):
+            cmp_val, unit_known, mismatch = _comparable_value(v, facet.data_type, rec.length_unit)
+            if mismatch is not None:
+                dt_errors.append(f"wrong type {prop_label}={v!r} ({mismatch})")
+                continue
+            if not _value_matches_datatype(cmp_val, facet.datatype_kind):
                 dt_errors.append(
                     f"wrong type {prop_label}={v!r} ({type(v).__name__}, expected {facet.datatype_kind}/{facet.data_type})"
                 )
                 continue
-            if facet.value is not None and not facet.value.matches(v, datatype_kind=facet.datatype_kind):
+            if facet.value is not None and not unit_known:
+                unit_unknown = True
+                continue
+            if facet.value is not None and not facet.value.matches(cmp_val, datatype_kind=facet.datatype_kind):
                 val_errors.append(f"wrong {prop_label}={v!r} (expected {facet.value.describe()})")
                 continue
             return "pass", None
 
+        if unit_unknown:
+            return "not_checked", f"unit of {prop_label} cannot be compared with the IDS value"
         if val_errors:
             return "fail", val_errors[0]
         return "fail", dt_errors[0]

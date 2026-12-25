@@ -294,16 +294,29 @@ namespace Bimmux.RevitDaemon.Tests
         }
 
         [Fact]
-        public void ValueConverter_NumericParameters_RejectTextWithWarning()
+        public void ValueConverter_NumericParameters_AcceptInvariantNumbersInText_RejectOtherText()
         {
-            Assert.False(ParameterValueConverter.TryConvertInteger("42", out _, out string intErr));
+            // Rhino UserText is always text, so a plain number in text is a number.
+            Assert.True(ParameterValueConverter.TryConvertInteger("42", out int textInt, out _));
+            Assert.Equal(42, textInt);
+            Assert.True(ParameterValueConverter.TryConvertInteger(" -7 ", out textInt, out _));
+            Assert.Equal(-7, textInt);
+            foreach (var bad in new[] { "abc", "", "3.5", "1,000", "42 mm", "NaN", "Infinity", "99999999999" })
+                Assert.False(ParameterValueConverter.TryConvertInteger(bad, out _, out _), bad);
+            Assert.False(ParameterValueConverter.TryConvertInteger("abc", out _, out string intErr));
             Assert.Contains("Text value", intErr);
             Assert.False(ParameterValueConverter.TryConvertInteger(3.5, out _, out _));
             Assert.False(ParameterValueConverter.TryConvertInteger(true, out _, out _));
             Assert.True(ParameterValueConverter.TryConvertInteger(3.0, out int okInt, out _));
             Assert.Equal(3, okInt);
 
-            Assert.False(ParameterValueConverter.TryConvertDoubleToRevitInternal("12.5", null, DoubleParameterKind.Area, 1.0 / 304.8, out _, out string dblErr));
+            Assert.True(ParameterValueConverter.TryConvertDoubleToRevitInternal("12.5", null, DoubleParameterKind.Number, 1.0 / 304.8, out double textNum, out _));
+            Assert.Equal(12.5, textNum, 8);
+            Assert.True(ParameterValueConverter.TryConvertDoubleToRevitInternal("300", null, DoubleParameterKind.Length, 1.0 / 304.8, out double textLen, out _));
+            Assert.Equal(300.0 / 304.8, textLen, 8);
+            foreach (var bad in new[] { "abc", "", "300 mm", "NaN", "Infinity", "1e999" })
+                Assert.False(ParameterValueConverter.TryConvertDoubleToRevitInternal(bad, null, DoubleParameterKind.Number, 1.0 / 304.8, out _, out _), bad);
+            Assert.False(ParameterValueConverter.TryConvertDoubleToRevitInternal("abc", null, DoubleParameterKind.Area, 1.0 / 304.8, out _, out string dblErr));
             Assert.Contains("Text value", dblErr);
             Assert.False(ParameterValueConverter.TryConvertDoubleToRevitInternal("1,5", null, DoubleParameterKind.Number, 1.0 / 304.8, out _, out _));
             Assert.False(ParameterValueConverter.TryConvertDoubleToRevitInternal(true, null, DoubleParameterKind.Number, 1.0 / 304.8, out _, out _));

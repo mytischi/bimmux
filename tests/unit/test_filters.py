@@ -591,6 +591,78 @@ def test_agr_pset_matching_exact_entity_and_project_info(repo_root: Path, tmp_pa
     assert by_spec2["WallStandardCase exact only"]["status"] == "not_checked"
 
 
+def test_agr_values_with_units_are_compared_in_si(repo_root: Path, tmp_path: Path) -> None:
+    script = repo_root / "extras" / "agr" / "bimmux_agr.py"
+
+    def run(value: Any, data_type: str, constraint: str, name: str, units: str = "mm") -> tuple[int, dict[str, Any]]:
+        ids_path = tmp_path / "units.ids"
+        ids_path.write_text(
+            f"""<?xml version="1.0" encoding="UTF-8"?>
+<ids xmlns="http://standards.buildingsmart.org/IDS" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <info><title>Units</title></info>
+  <specifications>
+    <specification name="Wall value" ifcVersion="IFC4">
+      <applicability minOccurs="0" maxOccurs="unbounded">
+        <entity><name><simpleValue>IFCWALL</simpleValue></name></entity>
+      </applicability>
+      <requirements>
+        <property dataType="{data_type}" cardinality="required">
+          <propertySet><simpleValue>Set_A</simpleValue></propertySet>
+          <baseName><simpleValue>Param_A</simpleValue></baseName>{constraint}
+        </property>
+      </requirements>
+    </specification>
+  </specifications>
+</ids>
+""",
+            encoding="utf-8",
+        )
+        report = tmp_path / "units.json"
+        doc = {
+            "schema_version": "0.3",
+            "units": units,
+            "elements": [{"sync_key": "w/1", "kind": "wall", "parameters": {"Param_A": value}}],
+        }
+        proc = _run_script(
+            sys.executable,
+            script,
+            ["-", "--ids", str(ids_path), "--report", str(report), "--fail-on", "fail"],
+            stdin_doc=doc,
+        )
+        spec = json.loads(report.read_text(encoding="utf-8"))["ids_files"][0]["specifications"][0]
+        assert spec["name"] == "Wall value", name
+        return proc.returncode, spec
+
+    def bound(low: float, high: float) -> str:
+        return (
+            '<value><xs:restriction base="xs:double">'
+            f'<xs:minInclusive value="{low}"/><xs:maxInclusive value="{high}"/></xs:restriction></value>'
+        )
+
+    fifty_mm = {"value": 50, "unit": "mm"}
+    cases: list[tuple[str, Any, str, str, str, str]] = [
+        # name, IR value, dataType, constraint in SI, document units, expected status
+        ("length without a constraint", fifty_mm, "IFCLENGTHMEASURE", "", "mm", "pass"),
+        ("length in metres", fifty_mm, "IFCLENGTHMEASURE", bound(0.04, 0.06), "mm", "pass"),
+        ("length out of range", fifty_mm, "IFCLENGTHMEASURE", bound(1, 100), "mm", "fail"),
+        ("exact length", fifty_mm, "IFCPOSITIVELENGTHMEASURE", "<value><simpleValue>0.05</simpleValue></value>", "mm", "pass"),
+        ("bare length in mm", 50, "IFCLENGTHMEASURE", bound(0.04, 0.06), "mm", "pass"),
+        ("bare length in m", 0.05, "IFCLENGTHMEASURE", bound(0.04, 0.06), "m", "pass"),
+        ("area", {"value": 12.5, "unit": "m2"}, "IFCAREAMEASURE", bound(12, 13), "mm", "pass"),
+        ("volume", {"value": 2e9, "unit": "mm\u00b3"}, "IFCVOLUMEMEASURE", bound(1.9, 2.1), "mm", "pass"),
+        ("angle in radians", {"value": 180, "unit": "deg"}, "IFCPLANEANGLEMEASURE", bound(3.1, 3.2), "mm", "pass"),
+        ("unit of another quantity", fifty_mm, "IFCAREAMEASURE", "", "mm", "fail"),
+        ("real without a constraint", fifty_mm, "IFCREAL", "", "mm", "pass"),
+        ("real has no unit to compare in", fifty_mm, "IFCREAL", bound(1, 100), "mm", "not_checked"),
+        ("unknown unit", {"value": 5, "unit": "furlong"}, "IFCLENGTHMEASURE", bound(1, 100), "mm", "not_checked"),
+        ("text expected", fifty_mm, "IFCTEXT", "", "mm", "fail"),
+    ]
+    for name, value, data_type, constraint, units, expected in cases:
+        code, spec = run(value, data_type, constraint, name, units)
+        assert spec["status"] == expected, (name, spec)
+        assert code == (2 if expected == "fail" else 0), name
+
+
 def test_agr_xsd_patterns_attributes_bounds_and_not_checked(repo_root: Path, tmp_path: Path) -> None:
     script = repo_root / "extras" / "agr" / "bimmux_agr.py"
     ids_xml = """\

@@ -138,7 +138,8 @@ Shared parameters (`--shared-params`) and project information (`project_info`):
 - `plan`, `apply`, and `watch` accept `--shared-params <file.txt>` (or `shared_params` in `.bimmux/project.yaml`; the flag wins) to bind missing shared parameters from a Revit shared parameter file.
 - `plan --shared-params` lists the parameters and categories that `apply` will bind without changing the model.
 - Existing bindings keep their kind and categories. Only parameters present in the file are created.
-- Top-level `project_info.parameters` writes project-level parameters to Revit `ProjectInformation` (skipped with `--only`).
+- Top-level `project_info.parameters` writes project-level parameters to Revit `ProjectInformation` (skipped with `--only`). `pull` always writes `project_info`: before you apply a pulled IR to another document, remove `project_info` from it, or it overwrites the project name, number, client, and address there.
+- Bare numbers: lengths use the document `units`, areas are m2, volumes are m3, angles are degrees. IR files pulled by version 0.8.7 or older hold angle parameters as bare radians: pull them again before you apply them.
 
 Levels, grids, and Project Base Point:
 - An untracked level or grid with the same name is adopted. A level tracked under another `sync_key` of the same `source.id` with the same name and elevation is adopted and re-keyed cleanly (`LEVEL_NAME_CONFLICT` stays for other sources or different elevations). `--prune` never deletes an element adopted or updated under a new key in the same run (including across batched apply parts and resume).

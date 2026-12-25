@@ -44,6 +44,10 @@ bimmux --target 2026 --doc MyModel apply model.ir.json --shared-params shared_pa
 ```
 `plan`, `apply`, and `watch` accept `--shared-params <file.txt>` (or `shared_params` in `.bimmux/project.yaml`) to bind missing parameters from a Revit shared parameter file. On curtain walls, `curtain.mullion_parameters`, `curtain.panel_parameters`, and `curtain.panel_parameters_by_type` (per panel or basic wall type name, overlaying `panel_parameters`) write instance parameters to every mullion and every panel (skipping doors/windows and own IR inserts), and `--shared-params` binds them to curtain wall mullions and panels as well.
 
+Parameter values: a bare number uses the document `units` for lengths, m2 for areas, m3 for volumes, and degrees for angles. To be explicit, write `{"value": 50, "unit": "mm"}`. A plain number written as text (`"12.5"`) is accepted. IR files pulled by version 0.8.7 or older hold angle parameters as bare radians, so pull them again before applying.
+
+`pull` always writes `project_info`. Remove it before you apply a pulled IR to another document: it overwrites the project name, number, client, and address there.
+
 ### 2. BIMCraft ↔ Revit Parametric Families, Studio Mapping & Live Watch
 ```powershell
 # Generate a company-agnostic family mapping profile from your Revit template or .rfa/.gsm library

@@ -1061,7 +1061,8 @@ namespace Bimmux.RevitDaemon
                 }
 
                 // Refresh curtain panel parameters on any wall whose cell insert moved or was pruned.
-                if (batch.Complete && buildCtx.CurtainWallsNeedingPartParamRefresh.Count > 0)
+                // Every part does it for its own inserts: the next part starts with a new build context.
+                if (buildCtx.CurtainWallsNeedingPartParamRefresh.Count > 0)
                 {
                     doc.Regenerate();
                     foreach (var el in elements)
