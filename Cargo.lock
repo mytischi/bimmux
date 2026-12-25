@@ -387,6 +387,7 @@ dependencies = [
  "bimmux-ir",
  "bimmux-workspace",
  "clap",
+ "i_overlay",
  "serde",
  "serde_json",
  "serde_yaml_ng",

@@ -5,6 +5,7 @@
 
 mod bimcraft;
 mod curtain;
+mod shafts;
 mod verify;
 
 use bimmux_ir::errors;
