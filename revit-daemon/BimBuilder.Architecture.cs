@@ -2887,6 +2887,22 @@ namespace Bimmux.RevitDaemon
                 TrySetBuiltInStringParam(b, elem, BuiltInParameter.IFC_EXPORT_PREDEFINEDTYPE, "default ramp ifc predefined_type", "STRAIGHT_RUN_RAMP", syncKey);
         }
 
+        /// <summary>
+        /// Vertical cut height (along Z) of a ramp slab whose perpendicular thickness is
+        /// <paramref name="thicknessFt"/> over horizontal length <paramref name="horizLenFt"/> and
+        /// vertical rise <paramref name="riseFt"/>. Matches <c>build_straight_ramp_run_mesh</c> in
+        /// <c>crates/bimmux-geom</c> (<c>thickness / cos(pitch)</c>, clamped for steep pitches).
+        /// </summary>
+        internal static double ComputeVerticalRampThicknessFt(double thicknessFt, double horizLenFt, double riseFt)
+        {
+            double thick = Math.Max(0.0, thicknessFt);
+            if (thick <= 0.0 || horizLenFt <= 1e-6)
+                return thick;
+            double slopeLen = Math.Sqrt(horizLenFt * horizLenFt + riseFt * riseFt);
+            double cosPitch = slopeLen > 1e-9 ? horizLenFt / slopeLen : 1.0;
+            return Math.Min(thick / Math.Max(cosPitch, 0.35), thick * 2.5);
+        }
+
         private static Solid BuildSlopedPrismSolid(
             XYZ startTop,
             XYZ endTop,
@@ -2902,7 +2918,7 @@ namespace Bimmux.RevitDaemon
             var dirXy = new XYZ(dx / horizLen, dy / horizLen, 0.0);
             var right = new XYZ(dirXy.Y, -dirXy.X, 0.0);
             double halfW = Math.Max(0.05, widthFt) * 0.5;
-            double thick = Math.Max(0.05, thicknessFt);
+            double thick = Math.Max(0.05, ComputeVerticalRampThicknessFt(thicknessFt, horizLen, endTop.Z - startTop.Z));
 
             var offsetLeft = right.Multiply(-halfW);
             var a = startTop + offsetLeft;
@@ -2951,7 +2967,7 @@ namespace Bimmux.RevitDaemon
                 throw new ArgumentException("Curved ramp centerline has zero length.");
 
             double halfW = Math.Max(0.05, widthFt) * 0.5;
-            double thick = Math.Max(0.05, thicknessFt);
+            double thick = Math.Max(0.05, ComputeVerticalRampThicknessFt(thicknessFt, totalLen, endZFt - startZFt));
             var matId = materialId ?? ElementId.InvalidElementId;
 
             var topL = new List<XYZ>(flatPts.Count);
@@ -3179,7 +3195,11 @@ namespace Bimmux.RevitDaemon
             double? topElevFt = topLevel?.ProjectElevation + b.Ctx.ToFeet(GetDouble(el, "top_offset", 0.0));
             double baseOffsetFt = b.Ctx.ToFeet(GetDouble(el, "base_offset", 0.0));
             double defaultWidthFt = b.Ctx.ToFeet(GetDouble(el, "width", b.Ctx.Units == "m" ? 1.5 : 1500.0));
-            double thicknessFt = b.Ctx.ToFeet(GetDouble(el, "thickness", b.Ctx.Units == "m" ? 0.2 : 200.0));
+            double? rawThickness = TryGetOptionalDouble(el, "thickness");
+            bool thicknessIsKnown = rawThickness.HasValue && rawThickness.Value > 1e-6;
+            double thicknessFt = thicknessIsKnown
+                ? b.Ctx.ToFeet(rawThickness.Value)
+                : b.Ctx.ToFeet(b.Ctx.Units == "m" ? 0.2 : 200.0);
             double? explicitHeightFt = TryGetOptionalDouble(el, "height") is double hv ? (double?)b.Ctx.ToFeet(hv) : null;
             double? explicitSlopeTan = TryGetOptionalDouble(el, "slope");
 
@@ -3192,8 +3212,6 @@ namespace Bimmux.RevitDaemon
             }
 
             // Single-flight straight sloped_floor representation using Revit Floor.Create(..., slopeArrow, slopeTan)
-            var floorType = ResolveFloorType(b, JsonCodec.GetString(el, "type_name"), syncKey);
-
             // Extract optional single run fallback if 'curve' and 'boundary' are omitted but 'runs' has 1 item
             Dictionary<string, object> geomSource = el;
             if (!el.ContainsKey("curve") && !el.ContainsKey("boundary") &&
@@ -3203,11 +3221,20 @@ namespace Bimmux.RevitDaemon
                 geomSource = firstRun;
                 if (TryGetOptionalDouble(firstRun, "width") is double rw && rw > 1e-4)
                     defaultWidthFt = b.Ctx.ToFeet(rw);
+                if (!thicknessIsKnown && TryGetOptionalDouble(firstRun, "thickness") is double rth && rth > 1e-6)
+                {
+                    thicknessFt = b.Ctx.ToFeet(rth);
+                    thicknessIsKnown = true;
+                }
                 if (!explicitHeightFt.HasValue && TryGetOptionalDouble(firstRun, "height") is double rh)
                     explicitHeightFt = b.Ctx.ToFeet(rh);
                 if (!explicitSlopeTan.HasValue && TryGetOptionalDouble(firstRun, "slope") is double rs)
                     explicitSlopeTan = rs;
             }
+
+            // FloorType CompoundStructure thickness is measured perpendicular to the sloped surface,
+            // matching build_ramp_mesh in bimmux-geom (vertical cut = thickness / cos(pitch)).
+            var floorType = ResolveRampFloorType(b, el, JsonCodec.GetString(el, "type_name"), thicknessFt, thicknessIsKnown, syncKey);
 
             (double X, double Y, double Z)? curveStartFt = null;
             (double X, double Y, double Z)? curveEndFt = null;

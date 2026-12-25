@@ -404,5 +404,336 @@ namespace Bimmux.RevitDaemon
             }
             fm.AssociateElementParameterToFamilyParameter(body.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM), param);
         }
+
+        // ---------------------------------------------------------------- ramps
+
+        internal enum RampFloorTypeDecisionKind
+        {
+            UseExisting,
+            CreateOwn,
+            WarnAndUseExisting,
+            FallbackOrMissing
+        }
+
+        internal sealed class RampFloorTypeDecision
+        {
+            public RampFloorTypeDecisionKind Kind { get; set; }
+            public string TargetTypeName { get; set; }
+            public double? ExistingThicknessMm { get; set; }
+        }
+
+        /// <summary>
+        /// Whether <c>apply</c> will create an own floor type for a sloped-floor ramp when the requested name is
+        /// absent from the document. Used by <c>plan</c> so types that will be built are not reported as missing.
+        /// </summary>
+        internal static bool WillCreateOwnRampFloorType(bool fallbackTypes, string requestedType, bool hasCompoundFloorSeed) =>
+            (fallbackTypes || string.IsNullOrWhiteSpace(requestedType)) && hasCompoundFloorSeed;
+
+        /// <summary>
+        /// Pure decision for selecting or creating a ramp <see cref="FloorType"/> with the IR perpendicular thickness.
+        /// An existing type with the requested name and matching thickness is always used as-is; a type that bimmux did
+        /// not create is never modified. When the name is taken by another thickness, <see cref="PickOwnTypeName"/>
+        /// appends the thickness in mm.
+        /// </summary>
+        internal static RampFloorTypeDecision DecideRampFloorType(
+            string requestedName,
+            double? requestedThicknessMm,
+            double defaultThicknessMm,
+            bool allowCreate,
+            bool hasSeed,
+            IReadOnlyList<(string Name, double? ThicknessMm, bool IsOwn, bool MaterialMatches)> existingTypes)
+        {
+            const double tolMm = 0.05;
+            var list = existingTypes ?? Array.Empty<(string Name, double? ThicknessMm, bool IsOwn, bool MaterialMatches)>();
+            bool hasReqName = !string.IsNullOrWhiteSpace(requestedName);
+            string trimmedReq = hasReqName ? requestedName.Trim() : string.Empty;
+
+            int FindIndex(string name)
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (string.Equals(list[i].Name, name, StringComparison.OrdinalIgnoreCase))
+                        return i;
+                }
+                return -1;
+            }
+
+            int exactIdx = hasReqName ? FindIndex(trimmedReq) : -1;
+
+            if (!requestedThicknessMm.HasValue)
+            {
+                if (exactIdx >= 0)
+                {
+                    return new RampFloorTypeDecision
+                    {
+                        Kind = RampFloorTypeDecisionKind.UseExisting,
+                        TargetTypeName = list[exactIdx].Name
+                    };
+                }
+
+                string defSize = FormatSizeMm(defaultThicknessMm);
+                string defBase = OwnTypeName(trimmedReq, "bimmux Ramp " + defSize);
+                bool DefFits(string n)
+                {
+                    int idx = FindIndex(n);
+                    return idx >= 0 && list[idx].IsOwn &&
+                        list[idx].ThicknessMm.HasValue &&
+                        Math.Abs(list[idx].ThicknessMm.Value - defaultThicknessMm) < tolMm &&
+                        list[idx].MaterialMatches;
+                }
+                string defPicked = PickOwnTypeName(defBase, defSize, n => FindIndex(n) >= 0, DefFits);
+                int defPickedIdx = FindIndex(defPicked);
+                if (defPickedIdx >= 0)
+                {
+                    return new RampFloorTypeDecision
+                    {
+                        Kind = RampFloorTypeDecisionKind.UseExisting,
+                        TargetTypeName = list[defPickedIdx].Name
+                    };
+                }
+                if (allowCreate && hasSeed)
+                {
+                    return new RampFloorTypeDecision
+                    {
+                        Kind = RampFloorTypeDecisionKind.CreateOwn,
+                        TargetTypeName = defPicked
+                    };
+                }
+                return new RampFloorTypeDecision { Kind = RampFloorTypeDecisionKind.FallbackOrMissing };
+            }
+
+            double reqMm = requestedThicknessMm.Value;
+            bool ThicknessFits(double? mm) => mm.HasValue && Math.Abs(mm.Value - reqMm) < tolMm;
+
+            if (exactIdx >= 0 && ThicknessFits(list[exactIdx].ThicknessMm) &&
+                (!list[exactIdx].IsOwn || list[exactIdx].MaterialMatches))
+            {
+                return new RampFloorTypeDecision
+                {
+                    Kind = RampFloorTypeDecisionKind.UseExisting,
+                    TargetTypeName = list[exactIdx].Name
+                };
+            }
+
+            string size = FormatSizeMm(reqMm);
+            string baseName = OwnTypeName(trimmedReq, "bimmux Ramp " + size);
+            bool Fits(string n)
+            {
+                int idx = FindIndex(n);
+                return idx >= 0 && list[idx].IsOwn && ThicknessFits(list[idx].ThicknessMm) && list[idx].MaterialMatches;
+            }
+
+            string picked = PickOwnTypeName(baseName, size, n => FindIndex(n) >= 0, Fits);
+            int pickedIdx = FindIndex(picked);
+            if (pickedIdx >= 0)
+            {
+                return new RampFloorTypeDecision
+                {
+                    Kind = RampFloorTypeDecisionKind.UseExisting,
+                    TargetTypeName = list[pickedIdx].Name
+                };
+            }
+
+            if (allowCreate && hasSeed)
+            {
+                return new RampFloorTypeDecision
+                {
+                    Kind = RampFloorTypeDecisionKind.CreateOwn,
+                    TargetTypeName = picked
+                };
+            }
+
+            if (exactIdx >= 0)
+            {
+                return new RampFloorTypeDecision
+                {
+                    Kind = RampFloorTypeDecisionKind.WarnAndUseExisting,
+                    TargetTypeName = list[exactIdx].Name,
+                    ExistingThicknessMm = list[exactIdx].ThicknessMm
+                };
+            }
+
+            return new RampFloorTypeDecision { Kind = RampFloorTypeDecisionKind.FallbackOrMissing };
+        }
+
+        internal static double? GetFloorTypeThicknessFt(FloorType ft)
+        {
+            if (ft == null) return null;
+            try
+            {
+                var cs = ft.GetCompoundStructure();
+                if (cs != null)
+                {
+                    double w = cs.GetWidth();
+                    if (w > 1e-6) return w;
+                }
+            }
+            catch { }
+            var p = ft.get_Parameter(BuiltInParameter.FLOOR_ATTR_THICKNESS_PARAM);
+            if (p != null && p.HasValue)
+            {
+                double w = p.AsDouble();
+                if (w > 1e-6) return w;
+            }
+            return null;
+        }
+
+        private static ElementId GetFloorTypeMaterialId(FloorType ft)
+        {
+            if (ft == null) return ElementId.InvalidElementId;
+            try
+            {
+                var cs = ft.GetCompoundStructure();
+                var layers = cs?.GetLayers();
+                if (layers == null || layers.Count == 0)
+                    return ElementId.InvalidElementId;
+                int smIdx = cs.StructuralMaterialIndex;
+                if (smIdx >= 0 && smIdx < layers.Count && layers[smIdx].MaterialId != ElementId.InvalidElementId)
+                    return layers[smIdx].MaterialId;
+                foreach (var layer in layers)
+                {
+                    if (layer.Function == MaterialFunctionAssignment.Structure && layer.MaterialId != ElementId.InvalidElementId)
+                        return layer.MaterialId;
+                }
+                foreach (var layer in layers)
+                {
+                    if (layer.MaterialId != ElementId.InvalidElementId)
+                        return layer.MaterialId;
+                }
+            }
+            catch { }
+            return ElementId.InvalidElementId;
+        }
+
+        /// <summary>
+        /// Single-layer structural floor type with the perpendicular thickness of the IR ramp, duplicated from a
+        /// compound floor type of the document and marked with <see cref="OwnTypeMark"/>.
+        /// </summary>
+        private static FloorType CreateOwnRampFloorType(
+            BimBuildContext b,
+            string name,
+            double thicknessFt,
+            ElementId materialId,
+            FloorType preferredSeed,
+            string syncKey)
+        {
+            var seed = (preferredSeed != null && preferredSeed.GetCompoundStructure() != null)
+                ? preferredSeed
+                : b.FloorTypes.FirstOrDefault(t => t.GetCompoundStructure() != null);
+            if (seed == null)
+                return null;
+
+            var created = seed.Duplicate(name) as FloorType;
+            if (created == null)
+                return null;
+
+            try
+            {
+                double clampedFt = Math.Max(thicknessFt, 0.001 / 304.8);
+                var cs = created.GetCompoundStructure();
+                var matId = materialId ?? ElementId.InvalidElementId;
+                cs.SetLayers(new List<CompoundStructureLayer>
+                {
+                    new CompoundStructureLayer(clampedFt, MaterialFunctionAssignment.Structure, matId)
+                });
+                if (matId != ElementId.InvalidElementId)
+                {
+                    try { cs.StructuralMaterialIndex = 0; } catch { }
+                }
+                if (!cs.IsValid(b.Doc, out var errMap, out _))
+                {
+                    AddOwnTypeWarning(b, syncKey,
+                        $"Own ramp floor type '{name}' failed CompoundStructure validation ({errMap?.Count ?? 0} issues).");
+                    try { b.Doc.Delete(created.Id); } catch { }
+                    return null;
+                }
+                created.SetCompoundStructure(cs);
+                created.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_COMMENTS)?.Set(OwnTypeMark);
+                b.FloorTypes.Add(created);
+                return created;
+            }
+            catch (Exception ex)
+            {
+                AddOwnTypeWarning(b, syncKey, $"Own ramp floor type '{name}' could not be built: {ex.Message}");
+                try { b.Doc.Delete(created.Id); } catch { }
+                return null;
+            }
+        }
+
+        private static FloorType ResolveRampFloorType(
+            BimBuildContext b,
+            Dictionary<string, object> el,
+            string typeName,
+            double thicknessFt,
+            bool thicknessIsKnown,
+            string syncKey)
+        {
+            var exact = string.IsNullOrWhiteSpace(typeName)
+                ? null
+                : b.FloorTypes.FirstOrDefault(t => string.Equals(t.Name, typeName.Trim(), StringComparison.OrdinalIgnoreCase));
+
+            string elMatName = JsonCodec.GetString(el, "material");
+            ElementId explicitMatId = !string.IsNullOrWhiteSpace(elMatName)
+                ? ResolveMaterialId(b, elMatName, syncKey)
+                : ElementId.InvalidElementId;
+            bool hasExplicitMat = explicitMatId != ElementId.InvalidElementId;
+            ElementId targetMatId = hasExplicitMat
+                ? explicitMatId
+                : GetFloorTypeMaterialId(exact);
+
+            bool hasSeed = b.FloorTypes.Any(t => t.GetCompoundStructure() != null);
+            bool allowCreate = b.FallbackTypes || string.IsNullOrWhiteSpace(typeName);
+            double? reqMm = thicknessIsKnown ? (double?)(thicknessFt * 304.8) : null;
+            double defaultMm = thicknessFt * 304.8;
+
+            var existing = b.FloorTypes
+                .Select(ft =>
+                {
+                    double? ftFt = GetFloorTypeThicknessFt(ft);
+                    ElementId ftMat = GetFloorTypeMaterialId(ft);
+                    bool matMatches = !hasExplicitMat || ftMat == explicitMatId;
+                    return (ft.Name, ftFt.HasValue ? (double?)(ftFt.Value * 304.8) : null, IsOwnType(ft), matMatches);
+                })
+                .ToList();
+
+            var decision = DecideRampFloorType(typeName, reqMm, defaultMm, allowCreate, hasSeed, existing);
+            switch (decision.Kind)
+            {
+                case RampFloorTypeDecisionKind.UseExisting:
+                    return b.FloorTypes.First(t => string.Equals(t.Name, decision.TargetTypeName, StringComparison.OrdinalIgnoreCase));
+
+                case RampFloorTypeDecisionKind.CreateOwn:
+                {
+                    var created = CreateOwnRampFloorType(b, decision.TargetTypeName, thicknessFt, targetMatId, exact, syncKey);
+                    if (created != null)
+                        return created;
+                    break;
+                }
+
+                case RampFloorTypeDecisionKind.WarnAndUseExisting:
+                {
+                    var existingType = b.FloorTypes.First(t => string.Equals(t.Name, decision.TargetTypeName, StringComparison.OrdinalIgnoreCase));
+                    string gotStr = decision.ExistingThicknessMm.HasValue
+                        ? FormatSizeMm(decision.ExistingThicknessMm.Value) + " mm"
+                        : "unknown thickness";
+                    AddOwnTypeWarning(b, syncKey,
+                        $"Ramp floor type '{existingType.Name}' has {gotStr} instead of {FormatSizeMm(thicknessFt * 304.8)} mm of the ramp. " +
+                        "Pass --fallback-types to build the exact type.");
+                    return existingType;
+                }
+            }
+
+            var fb = b.FloorTypes.FirstOrDefault();
+            if (allowCreate && fb != null)
+            {
+                if (!string.IsNullOrWhiteSpace(typeName))
+                    AddFallbackWarning(b, syncKey, "FloorType", typeName, fb.Name);
+                else if (thicknessIsKnown)
+                    AddOwnTypeWarning(b, syncKey,
+                        $"Could not build a {FormatSizeMm(thicknessFt * 304.8)} mm floor type for ramp; fell back to '{fb.Name}'.");
+                return fb;
+            }
+            throw MissingTypeEx("FloorType", typeName, syncKey, b.FloorTypes.Select(t => t.Name));
+        }
     }
 }
