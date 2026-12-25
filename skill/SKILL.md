@@ -59,6 +59,13 @@ A column with known sizes (`width_mm` + `depth_mm`, or a BIMCraft round column w
 
 Without `--fallback-types` a named type must exist in the document. Own types from earlier runs count; if such a type has another section or waist, `apply` warns with the source `own_types`.
 
+Site and circulation elements get own types in the same way:
+- **Ramp** (`thickness`): a sloped floor whose type has the exact thickness. If the named type has another thickness, a type like `Ramp - 200mm (180)` appears next to it. A ramp with landings stays a shape.
+- **Terrain** (`toposolid`, `thickness_mm` or `system_types[kind=toposolid]` with layers): a toposolid type with the same layers. `pull` returns points, openings, offset, split lines and thickness.
+- **Railing** (`system_types[kind=railing]` or inline `railing_type`): a railing type with its own rails, posts, balusters and glass panels. On a stair, `edge_inset_mm` (default 50) sets the distance from the edge. What Revit cannot repeat (rail end extensions, bends, a panel without post spacing) comes as one warning per type.
+
+`bimmux verify` compares railings with the geometry of their type. On stairs Revit cuts the rail ends in another way, so `verify` can show about 10 mm and 1 % there.
+
 With `--fallback-types`, other kinds still borrow the first type of the document: read the `type_resolver` warnings.
 
 ### Step B — Produce Scene/BIM IR v0.1–v0.3 from Any 3D/BIM Source

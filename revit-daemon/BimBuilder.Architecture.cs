@@ -1156,24 +1156,529 @@ namespace Bimmux.RevitDaemon
             });
         }
 
+        internal const double ToposolidVertexSnapTolFt = 1.0 / 304.8; // 1.0 mm matching bimmux-geom SNAP_TOL_MM
+
+        /// <summary>
+        /// Pure-managed extractor for toposolid opening curve lists.
+        /// Accepts either bare curve loops (<c>[curve, ...]</c>) or wrapper objects (<c>{"boundary": [curve, ...]}</c>).
+        /// </summary>
+        internal static List<IList<object>> ExtractToposolidOpeningLoopsRaw(Dictionary<string, object> el)
+        {
+            var result = new List<IList<object>>();
+            if (el == null || !el.TryGetValue("openings", out var opObj) || !(opObj is IList<object> openings))
+                return result;
+
+            foreach (var op in openings)
+            {
+                if (op is IList<object> opLoop && opLoop.Count > 0)
+                {
+                    result.Add(opLoop);
+                }
+                else if (op is Dictionary<string, object> opDict &&
+                    opDict.TryGetValue("boundary", out var bObj) &&
+                    bObj is IList<object> bLoop &&
+                    bLoop.Count > 0)
+                {
+                    result.Add(bLoop);
+                }
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// Pure-managed extractor for toposolid split lines (pairs of XY points in document units).
+        /// Reads <c>split_lines</c> first, falling back to <c>extensions.bimcraft_split_lines</c>.
+        /// </summary>
+        internal static List<((double X, double Y) Start, (double X, double Y) End)> ExtractToposolidSplitLinesRaw(
+            Dictionary<string, object> el)
+        {
+            var result = new List<((double X, double Y) Start, (double X, double Y) End)>();
+            if (el == null)
+                return result;
+
+            IList<object> rawLines = null;
+            if (el.TryGetValue("split_lines", out var slObj) && slObj is IList<object> slList)
+                rawLines = slList;
+            else if (el.TryGetValue("extensions", out var extObj) && extObj is Dictionary<string, object> extMap &&
+                extMap.TryGetValue("bimcraft_split_lines", out var extSlObj) && extSlObj is IList<object> extSlList)
+                rawLines = extSlList;
+
+            if (rawLines == null)
+                return result;
+
+            bool TryReadXy(object obj, out (double X, double Y) pt)
+            {
+                pt = (0.0, 0.0);
+                if (!(obj is IList<object> arr) || arr.Count < 2)
+                    return false;
+                try
+                {
+                    double x = Convert.ToDouble(arr[0], System.Globalization.CultureInfo.InvariantCulture);
+                    double y = Convert.ToDouble(arr[1], System.Globalization.CultureInfo.InvariantCulture);
+                    if (double.IsNaN(x) || double.IsInfinity(x) || double.IsNaN(y) || double.IsInfinity(y))
+                        return false;
+                    pt = (x, y);
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+
+            foreach (var item in rawLines)
+            {
+                if (!(item is IList<object> pair) || pair.Count != 2)
+                    continue;
+                if (!TryReadXy(pair[0], out var a) || !TryReadXy(pair[1], out var b))
+                    continue;
+                double dx = b.X - a.X;
+                double dy = b.Y - a.Y;
+                if (Math.Sqrt(dx * dx + dy * dy) <= 1e-6)
+                    continue;
+                result.Add((a, b));
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// Pure-managed XY deduplicator for toposolid elevation points (keeps the first point within <paramref name="xyTol"/>).
+        /// </summary>
+        internal static List<(double X, double Y, double Z)> DeduplicatePointsXy(
+            IReadOnlyList<(double X, double Y, double Z)> points,
+            double xyTol = ToposolidVertexSnapTolFt)
+        {
+            var result = new List<(double X, double Y, double Z)>();
+            if (points == null)
+                return result;
+
+            double tolSq = xyTol * xyTol;
+            foreach (var p in points)
+            {
+                if (double.IsNaN(p.X) || double.IsInfinity(p.X) ||
+                    double.IsNaN(p.Y) || double.IsInfinity(p.Y) ||
+                    double.IsNaN(p.Z) || double.IsInfinity(p.Z))
+                    continue;
+
+                bool dup = false;
+                for (int i = 0; i < result.Count; i++)
+                {
+                    double dx = p.X - result[i].X;
+                    double dy = p.Y - result[i].Y;
+                    if (dx * dx + dy * dy <= tolSq)
+                    {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup)
+                    result.Add(p);
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// Pure-managed nearest-XY index lookup within <paramref name="xyTol"/>. Returns -1 when no point matches.
+        /// </summary>
+        internal static int FindNearestPointXyIndex(
+            IReadOnlyList<(double X, double Y, double Z)> points,
+            double x,
+            double y,
+            double xyTol = ToposolidVertexSnapTolFt)
+        {
+            if (points == null || points.Count == 0)
+                return -1;
+
+            int bestIdx = -1;
+            double bestDistSq = xyTol * xyTol;
+            for (int i = 0; i < points.Count; i++)
+            {
+                double dx = points[i].X - x;
+                double dy = points[i].Y - y;
+                double dSq = dx * dx + dy * dy;
+                if (dSq <= bestDistSq)
+                {
+                    bestDistSq = dSq;
+                    bestIdx = i;
+                }
+            }
+            return bestIdx;
+        }
+
+        /// <summary>
+        /// Pure-managed vertex offset delta from the vertex's current absolute Z to its absolute IR target Z.
+        /// Keeps <c>points</c> absolute so a non-zero <c>offset</c> is never added twice.
+        /// </summary>
+        internal static double ComputeToposolidVertexOffsetDeltaFt(double targetAbsZFt, double currentAbsZFt) =>
+            targetAbsZFt - currentAbsZFt;
+
+        /// <summary>
+        /// Pure-managed check for whether a pulled toposolid's slab shape was edited and should emit <c>points</c>.
+        /// </summary>
+        internal static bool ShouldEmitPulledToposolidPoints(
+            IReadOnlyList<(double X, double Y, double Z)> verticesFt,
+            double flatZFt,
+            bool hasNonCornerVertex,
+            bool hasUserSplitLines,
+            double zTolFt = 1e-4)
+        {
+            if (verticesFt == null || verticesFt.Count == 0)
+                return false;
+            if (hasNonCornerVertex || hasUserSplitLines)
+                return true;
+            for (int i = 0; i < verticesFt.Count; i++)
+            {
+                if (Math.Abs(verticesFt[i].Z - flatZFt) > zTolFt)
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Pure-managed deduplication and deterministic ordering of pulled user-drawn split lines.
+        /// </summary>
+        internal static List<((double X, double Y) Start, (double X, double Y) End)> CanonicalizePulledSplitLines(
+            IReadOnlyList<((double X, double Y) Start, (double X, double Y) End)> lines,
+            double tol = 1e-4)
+        {
+            var result = new List<((double X, double Y) Start, (double X, double Y) End)>();
+            if (lines == null)
+                return result;
+
+            double tolSq = tol * tol;
+            foreach (var raw in lines)
+            {
+                var a = raw.Start;
+                var b = raw.End;
+                double lenSq = (b.X - a.X) * (b.X - a.X) + (b.Y - a.Y) * (b.Y - a.Y);
+                if (lenSq <= tolSq)
+                    continue;
+
+                if (b.X < a.X - tol || (Math.Abs(b.X - a.X) <= tol && b.Y < a.Y - tol))
+                {
+                    var tmp = a;
+                    a = b;
+                    b = tmp;
+                }
+
+                bool dup = false;
+                for (int i = 0; i < result.Count; i++)
+                {
+                    var ex = result[i];
+                    double d0 = (ex.Start.X - a.X) * (ex.Start.X - a.X) + (ex.Start.Y - a.Y) * (ex.Start.Y - a.Y);
+                    double d1 = (ex.End.X - b.X) * (ex.End.X - b.X) + (ex.End.Y - b.Y) * (ex.End.Y - b.Y);
+                    if (d0 <= tolSq && d1 <= tolSq)
+                    {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup)
+                    result.Add((a, b));
+            }
+
+            result.Sort((p, q) =>
+            {
+                int cmp = p.Start.X.CompareTo(q.Start.X);
+                if (cmp != 0) return cmp;
+                cmp = p.Start.Y.CompareTo(q.Start.Y);
+                if (cmp != 0) return cmp;
+                cmp = p.End.X.CompareTo(q.End.X);
+                if (cmp != 0) return cmp;
+                return p.End.Y.CompareTo(q.End.Y);
+            });
+            return result;
+        }
+
+        private static void AddToposolidWarning(BimBuildContext b, string syncKey, string message)
+        {
+            b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["source"] = "toposolid",
+                ["severity"] = "warning",
+                ["sync_key"] = syncKey,
+                ["message"] = message
+            });
+        }
+
+        private static SlabShapeVertex AddSlabShapePointCompat(SlabShapeEditor sse, XYZ pt)
+        {
+#if REVIT2024
+            return sse.DrawPoint(pt);
+#else
+            return sse.AddPoint(pt);
+#endif
+        }
+
+        private static bool TryAddSlabShapeSplitLineCompat(
+            SlabShapeEditor sse,
+            SlabShapeVertex startVertex,
+            SlabShapeVertex endVertex)
+        {
+#if REVIT2024
+            var creases = sse.DrawSplitLine(startVertex, endVertex);
+            return creases != null && !creases.IsEmpty;
+#else
+            var creases = sse.AddSplitLine(startVertex, endVertex);
+            return creases != null && creases.Count > 0;
+#endif
+        }
+
+        private static double TrySampleToposolidTopFaceZ(Toposolid topo, double x, double y, double fallbackZFt)
+        {
+            try
+            {
+                var geom = topo.get_Geometry(new Options { DetailLevel = ViewDetailLevel.Fine });
+                if (geom == null)
+                    return fallbackZFt;
+
+                var ray = Line.CreateBound(
+                    new XYZ(x, y, fallbackZFt - 1000.0),
+                    new XYZ(x, y, fallbackZFt + 1000.0));
+                double bestZ = double.NegativeInfinity;
+
+                foreach (GeometryObject obj in geom)
+                {
+                    if (!(obj is Solid solid) || solid.Faces.Size == 0)
+                        continue;
+                    foreach (Face face in solid.Faces)
+                    {
+                        if (face.Intersect(ray, out IntersectionResultArray results) == SetComparisonResult.Overlap && results != null)
+                        {
+                            for (int i = 0; i < results.Size; i++)
+                            {
+                                var pt = results.get_Item(i)?.XYZPoint;
+                                if (pt != null && pt.Z > bestZ)
+                                    bestZ = pt.Z;
+                            }
+                        }
+                    }
+                }
+
+                return double.IsNegativeInfinity(bestZ) ? fallbackZFt : bestZ;
+            }
+            catch
+            {
+                return fallbackZFt;
+            }
+        }
+
+        private static void ApplyToposolidOffsetAndShape(
+            BimBuildContext b,
+            Toposolid topo,
+            Level level,
+            double offsetFt,
+            IReadOnlyList<XYZ> pointsFt,
+            IReadOnlyList<(XYZ Start, XYZ End)> splitLinesFt,
+            string syncKey)
+        {
+            var sse = topo.GetSlabShapeEditor();
+            if (sse != null && sse.IsEnabled)
+            {
+                sse.ResetSlabShape();
+                b.Doc.Regenerate();
+            }
+
+            var offParam = topo.get_Parameter(BuiltInParameter.TOPOSOLID_HEIGHTABOVELEVEL_PARAM);
+            if (offParam != null && !offParam.IsReadOnly)
+                offParam.Set(offsetFt);
+            b.Doc.Regenerate();
+
+            bool hasPoints = pointsFt != null && pointsFt.Count > 0;
+            bool hasSplitLines = splitLinesFt != null && splitLinesFt.Count > 0;
+            if (!hasPoints && !hasSplitLines)
+                return;
+
+            if (sse == null)
+            {
+                AddToposolidWarning(b, syncKey,
+                    "Toposolid SlabShapeEditor is unavailable; elevation points and split lines were not applied.");
+                return;
+            }
+
+            sse.Enable();
+            b.Doc.Regenerate();
+
+            List<SlabShapeVertex> ReadVertices()
+            {
+                var list = new List<SlabShapeVertex>();
+                foreach (SlabShapeVertex v in sse.SlabShapeVertices)
+                {
+                    if (v != null && v.IsValidObject && v.VertexType != SlabShapeVertexType.Invalid)
+                        list.Add(v);
+                }
+                return list;
+            }
+
+            var initialVerts = ReadVertices();
+            double baseZFt = initialVerts.Count > 0
+                ? initialVerts[0].Position.Z
+                : (level.ProjectElevation + offsetFt);
+
+            if (hasPoints)
+            {
+                var existingCoords = initialVerts.Select(v => (v.Position.X, v.Position.Y, v.Position.Z)).ToList();
+                var flatToAdd = new List<XYZ>();
+                foreach (var pt in pointsFt)
+                {
+                    if (FindNearestPointXyIndex(existingCoords, pt.X, pt.Y, ToposolidVertexSnapTolFt) < 0)
+                        flatToAdd.Add(new XYZ(pt.X, pt.Y, baseZFt));
+                }
+
+                if (flatToAdd.Count > 0)
+                {
+                    bool batchOk = false;
+                    try
+                    {
+                        sse.AddPoints(flatToAdd);
+                        batchOk = true;
+                    }
+                    catch
+                    {
+                        batchOk = false;
+                    }
+
+                    if (!batchOk)
+                    {
+                        foreach (var fp in flatToAdd)
+                        {
+                            try
+                            {
+                                var added = AddSlabShapePointCompat(sse, fp);
+                                if (added == null)
+                                {
+                                    AddToposolidWarning(b, syncKey,
+                                        $"Toposolid point ({fp.X * 304.8:F1}, {fp.Y * 304.8:F1}) mm could not be added to the top surface.");
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                AddToposolidWarning(b, syncKey,
+                                    $"Toposolid point ({fp.X * 304.8:F1}, {fp.Y * 304.8:F1}) mm failed: {ex.Message}");
+                            }
+                        }
+                    }
+                    b.Doc.Regenerate();
+                }
+
+                var targetCoords = pointsFt.Select(p => (p.X, p.Y, p.Z)).ToList();
+                var allVerts = ReadVertices();
+                foreach (var v in allVerts)
+                {
+                    int idx = FindNearestPointXyIndex(targetCoords, v.Position.X, v.Position.Y, ToposolidVertexSnapTolFt);
+                    if (idx < 0)
+                        continue;
+                    double deltaFt = ComputeToposolidVertexOffsetDeltaFt(pointsFt[idx].Z, v.Position.Z);
+                    if (Math.Abs(deltaFt) > 1e-5)
+                    {
+                        try
+                        {
+                            sse.ModifySubElement(v, deltaFt);
+                        }
+                        catch (Exception ex)
+                        {
+                            AddToposolidWarning(b, syncKey,
+                                $"Toposolid vertex elevation update at ({v.Position.X * 304.8:F1}, {v.Position.Y * 304.8:F1}) mm failed: {ex.Message}");
+                        }
+                    }
+                }
+                b.Doc.Regenerate();
+            }
+
+            if (hasSplitLines)
+            {
+                bool EnsureSplitEndpointVertex(XYZ targetXy)
+                {
+                    var verts = ReadVertices();
+                    var coords = verts.Select(v => (v.Position.X, v.Position.Y, v.Position.Z)).ToList();
+                    if (FindNearestPointXyIndex(coords, targetXy.X, targetXy.Y, ToposolidVertexSnapTolFt) >= 0)
+                        return true;
+
+                    double sampleZ = TrySampleToposolidTopFaceZ(topo, targetXy.X, targetXy.Y, baseZFt);
+                    var added = AddSlabShapePointCompat(sse, new XYZ(targetXy.X, targetXy.Y, sampleZ));
+                    if (added == null)
+                        return false;
+                    b.Doc.Regenerate();
+                    return true;
+                }
+
+                for (int i = 0; i < splitLinesFt.Count; i++)
+                {
+                    var (sPt, ePt) = splitLinesFt[i];
+                    try
+                    {
+                        if (!EnsureSplitEndpointVertex(sPt) || !EnsureSplitEndpointVertex(ePt))
+                        {
+                            AddToposolidWarning(b, syncKey,
+                                $"Toposolid split line #{i + 1} endpoints could not be placed on the top surface; keeping terrain.");
+                            continue;
+                        }
+
+                        var verts = ReadVertices();
+                        var coords = verts.Select(v => (v.Position.X, v.Position.Y, v.Position.Z)).ToList();
+                        int sIdx = FindNearestPointXyIndex(coords, sPt.X, sPt.Y, ToposolidVertexSnapTolFt);
+                        int eIdx = FindNearestPointXyIndex(coords, ePt.X, ePt.Y, ToposolidVertexSnapTolFt);
+                        if (sIdx < 0 || eIdx < 0 || sIdx == eIdx)
+                        {
+                            AddToposolidWarning(b, syncKey,
+                                $"Toposolid split line #{i + 1} did not resolve two distinct vertices; keeping terrain.");
+                            continue;
+                        }
+
+                        if (!TryAddSlabShapeSplitLineCompat(sse, verts[sIdx], verts[eIdx]))
+                        {
+                            AddToposolidWarning(b, syncKey,
+                                $"Toposolid split line #{i + 1} created no creases; keeping terrain.");
+                        }
+                        else
+                        {
+                            b.Doc.Regenerate();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        AddToposolidWarning(b, syncKey,
+                            $"Toposolid split line #{i + 1} failed ({ex.Message}); keeping terrain.");
+                    }
+                }
+            }
+        }
+
         private static BimApplyItemResult UpsertToposolid(BimBuildContext b, Dictionary<string, object> el, TrackRecord existing)
         {
             var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
             var level = ResolveLevel(b, JsonCodec.GetString(el, "level"), syncKey);
-            var topoType = ResolveToposolidType(b, JsonCodec.GetString(el, "type_name"), syncKey);
+            double? thicknessMm = ResolveToposolidThicknessMm(el, b.Ctx.ToFeet(1.0) * 304.8);
+            string materialName = JsonCodec.GetString(el, "material");
+            var topoType = ResolveToposolidType(b, JsonCodec.GetString(el, "type_name"), thicknessMm, materialName, syncKey);
+            double offsetFt = b.Ctx.ToFeet(GetDouble(el, "offset", 0.0));
 
             var outerLoop = GeometryConverter.ToRevitCurveLoop(GeometryConverter.GetList(el, "boundary"), b.Ctx, b.ShortCurveTol);
             var loops = new List<CurveLoop> { outerLoop };
+            foreach (var opLoopRaw in ExtractToposolidOpeningLoopsRaw(el))
+                loops.Add(GeometryConverter.ToRevitCurveLoop(opLoopRaw, b.Ctx, b.ShortCurveTol));
 
-            var points = new List<XYZ>();
+            var rawPointsFt = new List<(double X, double Y, double Z)>();
             if (el.TryGetValue("points", out var ptsObj) && ptsObj is IList<object> rawPts)
             {
                 foreach (var p in rawPts)
                 {
                     if (p is IList<object> pArr && pArr.Count == 3)
-                        points.Add(b.Ctx.ToRevitXyz(pArr));
+                    {
+                        var xyz = b.Ctx.ToRevitXyz(pArr);
+                        rawPointsFt.Add((xyz.X, xyz.Y, xyz.Z));
+                    }
                 }
             }
+            var points = DeduplicatePointsXy(rawPointsFt, ToposolidVertexSnapTolFt)
+                .Select(p => new XYZ(p.X, p.Y, p.Z))
+                .ToList();
+
+            var splitLines = ExtractToposolidSplitLinesRaw(el)
+                .Select(pair => (
+                    b.Ctx.ToRevitXyz(pair.Start.X, pair.Start.Y, 0.0),
+                    b.Ctx.ToRevitXyz(pair.End.X, pair.End.Y, 0.0)))
+                .ToList();
 
             IList<object> subDivs = (el.TryGetValue("sub_divisions", out var sdObj) && sdObj is IList<object> sdList && sdList.Count > 0)
                 ? sdList
@@ -1206,21 +1711,7 @@ namespace Bimmux.RevitDaemon
                                 if (lvlParam != null && !lvlParam.IsReadOnly && updatedTopo.LevelId != levelId)
                                     lvlParam.Set(levelId);
 
-                                var sse = updatedTopo.GetSlabShapeEditor();
-                                if (sse != null)
-                                {
-                                    if (points.Count > 0)
-                                    {
-                                        sse.Enable();
-                                        sse.ResetSlabShape();
-                                        sse.AddPoints(points);
-                                    }
-                                    else if (sse.IsEnabled)
-                                    {
-                                        sse.ResetSlabShape();
-                                    }
-                                }
-
+                                ApplyToposolidOffsetAndShape(b, updatedTopo, level, offsetFt, points, splitLines, syncKey);
                                 return new BimApplyItemResult { Element = updatedTopo, Action = "updated_in_place" };
                             }
                             catch (Exception ex)
@@ -1241,9 +1732,8 @@ namespace Bimmux.RevitDaemon
                 recreated = true;
             }
 
-            Toposolid created = points.Count > 0
-                ? Toposolid.Create(b.Doc, loops, points, topoTypeId, levelId)
-                : Toposolid.Create(b.Doc, loops, topoTypeId, levelId);
+            Toposolid created = Toposolid.Create(b.Doc, loops, topoTypeId, levelId);
+            ApplyToposolidOffsetAndShape(b, created, level, offsetFt, points, splitLines, syncKey);
 
             if (subDivs != null)
             {
@@ -1258,13 +1748,7 @@ namespace Bimmux.RevitDaemon
                     }
                     catch (Exception ex)
                     {
-                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
-                        {
-                            ["source"] = "toposolid",
-                            ["severity"] = "warning",
-                            ["sync_key"] = syncKey,
-                            ["message"] = $"Toposolid Sub-Division failed: {ex.Message}"
-                        });
+                        AddToposolidWarning(b, syncKey, $"Toposolid Sub-Division failed: {ex.Message}");
                     }
                 }
             }
@@ -2101,6 +2585,584 @@ namespace Bimmux.RevitDaemon
             return spec;
         }
 
+        internal sealed class PulledRampGeometry
+        {
+            public (double X, double Y, double Z) StartFt { get; set; }
+            public (double X, double Y, double Z) EndFt { get; set; }
+            public double RunLengthFt { get; set; }
+            public double WidthFt { get; set; }
+            public double HeightFt { get; set; }
+            public double SlopeTan { get; set; }
+            public double EffectiveBaseOffsetFt { get; set; }
+            public bool IsRectangle { get; set; }
+        }
+
+        /// <summary>
+        /// Resolves a Revit floor slope arrow's tail elevation (feet) and signed tangent slope
+        /// (<c>rise / run</c> along Tail -> Head) from <c>SPECIFY_SLOPE_OR_OFFSET</c>, <c>ROOF_SLOPE</c>,
+        /// and head/tail elevation offsets.
+        /// </summary>
+        internal static (double TailZFt, double SlopeTan) ResolveSlopeArrowSlopeAndTailZ(
+            int? specifySlopeOrOffset,
+            double? arrowRoofSlope,
+            double? floorRoofSlope,
+            double tailBaseZFt,
+            double headBaseZFt,
+            double tailHeightOffsetFt,
+            double headHeightOffsetFt,
+            double arrowLenXyFt)
+        {
+            double tailZFt = tailBaseZFt + tailHeightOffsetFt;
+            double headZFt = headBaseZFt + headHeightOffsetFt;
+
+            // SPECIFY_SLOPE_OR_OFFSET == 0 -> "Height at Tail" (head/tail offsets drive the slope)
+            if (specifySlopeOrOffset == 0)
+            {
+                double offsetSlope = arrowLenXyFt > 1e-6 ? (headZFt - tailZFt) / arrowLenXyFt : 0.0;
+                if (Math.Abs(offsetSlope) > 1e-9)
+                    return (tailZFt, offsetSlope);
+            }
+
+            // SPECIFY_SLOPE_OR_OFFSET == 1 -> "Slope" (ROOF_SLOPE drives the slope)
+            if (arrowRoofSlope.HasValue && Math.Abs(arrowRoofSlope.Value) > 1e-9)
+                return (tailZFt, arrowRoofSlope.Value);
+
+            if (arrowLenXyFt > 1e-6)
+            {
+                double offsetSlope = (headZFt - tailZFt) / arrowLenXyFt;
+                if (Math.Abs(offsetSlope) > 1e-9)
+                    return (tailZFt, offsetSlope);
+            }
+
+            if (floorRoofSlope.HasValue && Math.Abs(floorRoofSlope.Value) > 1e-9)
+                return (tailZFt, floorRoofSlope.Value);
+
+            return (tailZFt, 0.0);
+        }
+
+        /// <summary>
+        /// Pure-managed extraction of ramp <c>start</c>, <c>end</c>, <c>width</c>, <c>height</c>,
+        /// <c>slope</c>, effective <c>base_offset</c>, and rectangle classification from a sloped
+        /// floor's boundary polygon and slope arrow.
+        /// Always orients <c>StartFt -> EndFt</c> uphill (<c>SlopeTan &gt; 0</c>, <c>HeightFt &gt; 0</c>).
+        /// </summary>
+        internal static PulledRampGeometry ExtractPulledRampGeometry(
+            IReadOnlyList<(double X, double Y)> boundaryVerticesFt,
+            bool allEdgesStraight,
+            (double X, double Y) arrowTailFt,
+            (double X, double Y) arrowHeadFt,
+            double tailZFt,
+            double signedSlopeTan,
+            double levelElevFt)
+        {
+            if (boundaryVerticesFt == null || boundaryVerticesFt.Count < 3)
+                return null;
+
+            double vx = arrowHeadFt.X - arrowTailFt.X;
+            double vy = arrowHeadFt.Y - arrowTailFt.Y;
+            double arrowLen = Math.Sqrt(vx * vx + vy * vy);
+            if (arrowLen < 1e-6 || Math.Abs(signedSlopeTan) < 1e-9)
+                return null;
+
+            double ux = vx / arrowLen;
+            double uy = vy / arrowLen;
+            double dx = signedSlopeTan >= 0.0 ? ux : -ux;
+            double dy = signedSlopeTan >= 0.0 ? uy : -uy;
+            double absSlope = Math.Abs(signedSlopeTan);
+
+            // Right-hand perpendicular in XY: (dy, -dx)
+            double rx = dy;
+            double ry = -dx;
+
+            double sMin = double.PositiveInfinity, sMax = double.NegativeInfinity;
+            double tMin = double.PositiveInfinity, tMax = double.NegativeInfinity;
+            var projected = new List<(double S, double T)>(boundaryVerticesFt.Count);
+            foreach (var v in boundaryVerticesFt)
+            {
+                double px = v.X - arrowTailFt.X;
+                double py = v.Y - arrowTailFt.Y;
+                double s = px * dx + py * dy;
+                double t = px * rx + py * ry;
+                projected.Add((s, t));
+                if (s < sMin) sMin = s;
+                if (s > sMax) sMax = s;
+                if (t < tMin) tMin = t;
+                if (t > tMax) tMax = t;
+            }
+
+            double runLen = sMax - sMin;
+            double width = tMax - tMin;
+            if (runLen < 1e-5 || width < 1e-5)
+                return null;
+
+            double tMid = (tMin + tMax) * 0.5;
+            double startX = arrowTailFt.X + sMin * dx + tMid * rx;
+            double startY = arrowTailFt.Y + sMin * dy + tMid * ry;
+            double endX = arrowTailFt.X + sMax * dx + tMid * rx;
+            double endY = arrowTailFt.Y + sMax * dy + tMid * ry;
+
+            // Top surface elevation at any point p is tailZFt + absSlope * ((p - tail) . d).
+            double zStart = tailZFt + absSlope * sMin;
+            double zEnd = tailZFt + absSlope * sMax;
+            double height = zEnd - zStart;
+
+            bool isRect = allEdgesStraight && IsAlignedRampRectangle(projected, sMin, sMax, tMin, tMax);
+
+            return new PulledRampGeometry
+            {
+                StartFt = (startX, startY, zStart),
+                EndFt = (endX, endY, zEnd),
+                RunLengthFt = runLen,
+                WidthFt = width,
+                HeightFt = height,
+                SlopeTan = absSlope,
+                EffectiveBaseOffsetFt = zStart - levelElevFt,
+                IsRectangle = isRect
+            };
+        }
+
+        private static bool IsAlignedRampRectangle(
+            List<(double S, double T)> projected,
+            double sMin,
+            double sMax,
+            double tMin,
+            double tMax)
+        {
+            const double dupTol = 1e-5;
+            const double colTol = 0.5 / 304.8; // 0.5 mm
+            const double cornerTol = 1.0 / 304.8; // 1.0 mm
+
+            // 1. Remove consecutive duplicates (including closing duplicate)
+            var clean = new List<(double S, double T)>(projected.Count);
+            foreach (var p in projected)
+            {
+                if (clean.Count == 0 ||
+                    Math.Sqrt(Math.Pow(p.S - clean[clean.Count - 1].S, 2) + Math.Pow(p.T - clean[clean.Count - 1].T, 2)) > dupTol)
+                {
+                    clean.Add(p);
+                }
+            }
+            while (clean.Count > 1 &&
+                   Math.Sqrt(Math.Pow(clean[0].S - clean[clean.Count - 1].S, 2) + Math.Pow(clean[0].T - clean[clean.Count - 1].T, 2)) <= dupTol)
+            {
+                clean.RemoveAt(clean.Count - 1);
+            }
+            if (clean.Count < 4)
+                return false;
+
+            // 2. Simplify collinear consecutive vertices
+            var corners = new List<(double S, double T)>(clean.Count);
+            int n = clean.Count;
+            for (int i = 0; i < n; i++)
+            {
+                var prev = clean[(i - 1 + n) % n];
+                var curr = clean[i];
+                var next = clean[(i + 1) % n];
+                double chordS = next.S - prev.S;
+                double chordT = next.T - prev.T;
+                double chordLen = Math.Sqrt(chordS * chordS + chordT * chordT);
+                if (chordLen > dupTol)
+                {
+                    double perpDist = Math.Abs((curr.S - prev.S) * chordT - (curr.T - prev.T) * chordS) / chordLen;
+                    double dot = (curr.S - prev.S) * chordS + (curr.T - prev.T) * chordT;
+                    if (perpDist <= colTol && dot >= -colTol * chordLen && dot <= chordLen * chordLen + colTol * chordLen)
+                        continue;
+                }
+                corners.Add(curr);
+            }
+
+            if (corners.Count != 4)
+                return false;
+
+            // 3. Every corner must land on one of the 4 distinct (sMin/sMax, tMin/tMax) corners
+            int mask = 0;
+            foreach (var c in corners)
+            {
+                bool atSMin = Math.Abs(c.S - sMin) <= cornerTol;
+                bool atSMax = Math.Abs(c.S - sMax) <= cornerTol;
+                bool atTMin = Math.Abs(c.T - tMin) <= cornerTol;
+                bool atTMax = Math.Abs(c.T - tMax) <= cornerTol;
+                if ((!atSMin && !atSMax) || (!atTMin && !atTMax))
+                    return false;
+                int bit = (atSMax ? 1 : 0) | (atTMax ? 2 : 0);
+                mask |= (1 << bit);
+            }
+            return mask == 0b1111;
+        }
+
+        /// <summary>
+        /// Checks whether a DirectShape ramp's current bounding box still matches the size recorded when
+        /// bimmux built it (rejecting rotations or geometry replacements) and outputs any pure translation delta.
+        /// </summary>
+        internal static bool TryComputeRampSpecTranslationDelta(
+            (double X, double Y, double Z) storedMinFt,
+            (double X, double Y, double Z) storedMaxFt,
+            (double X, double Y, double Z) currentMinFt,
+            (double X, double Y, double Z) currentMaxFt,
+            out (double X, double Y, double Z) deltaFt)
+        {
+            const double sizeTolFt = 3.0 / 304.8; // 3 mm tolerance for triangulation/bbox rounding
+            double sx0 = storedMaxFt.X - storedMinFt.X;
+            double sy0 = storedMaxFt.Y - storedMinFt.Y;
+            double sz0 = storedMaxFt.Z - storedMinFt.Z;
+            double sx1 = currentMaxFt.X - currentMinFt.X;
+            double sy1 = currentMaxFt.Y - currentMinFt.Y;
+            double sz1 = currentMaxFt.Z - currentMinFt.Z;
+
+            if (Math.Abs(sx1 - sx0) > sizeTolFt || Math.Abs(sy1 - sy0) > sizeTolFt || Math.Abs(sz1 - sz0) > sizeTolFt)
+            {
+                deltaFt = (0.0, 0.0, 0.0);
+                return false;
+            }
+
+            double cx0 = (storedMinFt.X + storedMaxFt.X) * 0.5;
+            double cy0 = (storedMinFt.Y + storedMaxFt.Y) * 0.5;
+            double cz0 = (storedMinFt.Z + storedMaxFt.Z) * 0.5;
+            double cx1 = (currentMinFt.X + currentMaxFt.X) * 0.5;
+            double cy1 = (currentMinFt.Y + currentMaxFt.Y) * 0.5;
+            double cz1 = (currentMinFt.Z + currentMaxFt.Z) * 0.5;
+
+            deltaFt = (cx1 - cx0, cy1 - cy0, cz1 - cz0);
+            return true;
+        }
+
+        private static List<object> PointFtToList(double x, double y, double z) =>
+            new List<object> { x, y, z };
+
+        private static bool TryReadStoredPointFt(object obj, out (double X, double Y, double Z) pt)
+        {
+            if (obj is IList<object> list && list.Count == 3)
+            {
+                try
+                {
+                    pt = (Convert.ToDouble(list[0]), Convert.ToDouble(list[1]), Convert.ToDouble(list[2]));
+                    return true;
+                }
+                catch { }
+            }
+            pt = (0.0, 0.0, 0.0);
+            return false;
+        }
+
+        private static Dictionary<string, object> SerializeRevitCurveFt(Curve c, double? startZOverride = null, double? endZOverride = null)
+        {
+            if (c == null) return null;
+            var p0 = c.GetEndPoint(0);
+            var p1 = c.GetEndPoint(1);
+            double z0 = startZOverride ?? p0.Z;
+            double z1 = endZOverride ?? p1.Z;
+
+            if (c is Line)
+            {
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["type"] = "line",
+                    ["start"] = PointFtToList(p0.X, p0.Y, z0),
+                    ["end"] = PointFtToList(p1.X, p1.Y, z1)
+                };
+            }
+            if (c is Arc arc)
+            {
+                var pm = arc.Evaluate(0.5, true);
+                double zm = (startZOverride.HasValue && endZOverride.HasValue) ? (z0 + z1) * 0.5 : pm.Z;
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["type"] = "arc",
+                    ["start"] = PointFtToList(p0.X, p0.Y, z0),
+                    ["mid"] = PointFtToList(pm.X, pm.Y, zm),
+                    ["end"] = PointFtToList(p1.X, p1.Y, z1)
+                };
+            }
+            var tess = c.Tessellate();
+            var pts = new List<object>(tess.Count);
+            int last = Math.Max(1, tess.Count - 1);
+            for (int i = 0; i < tess.Count; i++)
+            {
+                double zi = (startZOverride.HasValue && endZOverride.HasValue)
+                    ? z0 + (z1 - z0) * ((double)i / last)
+                    : tess[i].Z;
+                pts.Add(PointFtToList(tess[i].X, tess[i].Y, zi));
+            }
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["type"] = "nurbs",
+                ["points"] = pts
+            };
+        }
+
+        private static Dictionary<string, object> DecodeStoredCurveFt(
+            Dictionary<string, object> stored,
+            (double X, double Y, double Z) deltaFt,
+            Func<(double X, double Y, double Z), List<object>> toDocXyz)
+        {
+            if (stored == null) return null;
+            string cType = (JsonCodec.GetString(stored, "type", "line") ?? "line").Trim().ToLowerInvariant();
+            List<object> Xf((double X, double Y, double Z) p) =>
+                toDocXyz((p.X + deltaFt.X, p.Y + deltaFt.Y, p.Z + deltaFt.Z));
+
+            if (cType == "arc" &&
+                TryReadStoredPointFt(stored.TryGetValue("start", out var asObj) ? asObj : null, out var aStart) &&
+                TryReadStoredPointFt(stored.TryGetValue("mid", out var amObj) ? amObj : null, out var aMid) &&
+                TryReadStoredPointFt(stored.TryGetValue("end", out var aeObj) ? aeObj : null, out var aEnd))
+            {
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["type"] = "arc",
+                    ["start"] = Xf(aStart),
+                    ["mid"] = Xf(aMid),
+                    ["end"] = Xf(aEnd)
+                };
+            }
+
+            if (cType == "nurbs" && stored.TryGetValue("points", out var ptsObj) && ptsObj is IList<object> rawPts)
+            {
+                var outPts = new List<object>(rawPts.Count);
+                foreach (var item in rawPts)
+                {
+                    if (TryReadStoredPointFt(item, out var p))
+                        outPts.Add(Xf(p));
+                }
+                if (outPts.Count >= 2)
+                {
+                    return new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["type"] = "nurbs",
+                        ["points"] = outPts
+                    };
+                }
+            }
+
+            if (TryReadStoredPointFt(stored.TryGetValue("start", out var lsObj) ? lsObj : null, out var lStart) &&
+                TryReadStoredPointFt(stored.TryGetValue("end", out var leObj) ? leObj : null, out var lEnd))
+            {
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["type"] = "line",
+                    ["start"] = Xf(lStart),
+                    ["end"] = Xf(lEnd)
+                };
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Pure decoder converting a stored DirectShape ramp specification (Revit internal feet) into Scene IR fields
+        /// in document units. Returns false when the stored spec is invalid or empty.
+        /// </summary>
+        internal static bool DecodeDirectShapeRampSpecToFields(
+            Dictionary<string, object> spec,
+            (double X, double Y, double Z) deltaFt,
+            Func<(double X, double Y, double Z), List<object>> toDocXyz,
+            Func<double, double> fromFeet,
+            Dictionary<string, object> fields)
+        {
+            if (spec == null || fields == null || toDocXyz == null || fromFeet == null)
+                return false;
+
+            List<object> Xf((double X, double Y, double Z) p) =>
+                toDocXyz((p.X + deltaFt.X, p.Y + deltaFt.Y, p.Z + deltaFt.Z));
+
+            object ElevDoc(double zFt) => toDocXyz((0.0, 0.0, zFt + deltaFt.Z))[2];
+
+            bool hasAnyGeometry = false;
+
+            string lvl = JsonCodec.GetString(spec, "level");
+            if (!string.IsNullOrEmpty(lvl))
+                fields["level"] = lvl;
+
+            string topLvl = JsonCodec.GetString(spec, "top_level");
+            if (!string.IsNullOrEmpty(topLvl))
+                fields["top_level"] = topLvl;
+
+            string typeName = JsonCodec.GetString(spec, "type_name");
+            if (!string.IsNullOrEmpty(typeName))
+                fields["type_name"] = typeName;
+
+            string mat = JsonCodec.GetString(spec, "material");
+            if (!string.IsNullOrEmpty(mat))
+                fields["material"] = mat;
+
+            if (TryGetOptionalDouble(spec, "base_offset_ft") is double boFt)
+                fields["base_offset"] = fromFeet(boFt + deltaFt.Z);
+            if (TryGetOptionalDouble(spec, "top_offset_ft") is double toFt)
+                fields["top_offset"] = fromFeet(toFt);
+            if (TryGetOptionalDouble(spec, "width_ft") is double wFt && wFt > 1e-6)
+                fields["width"] = fromFeet(wFt);
+            if (TryGetOptionalDouble(spec, "thickness_ft") is double tFt && tFt > 1e-6)
+                fields["thickness"] = fromFeet(tFt);
+            if (TryGetOptionalDouble(spec, "height_ft") is double hFt && hFt > 1e-6)
+                fields["height"] = fromFeet(hFt);
+            if (TryGetOptionalDouble(spec, "slope") is double slope && slope > 1e-6)
+                fields["slope"] = Math.Round(slope, 6);
+            if (JsonCodec.GetBool(spec, "solid", false))
+                fields["solid"] = true;
+
+            if (spec.TryGetValue("runs", out var runsObj) && runsObj is IList<object> rawRuns && rawRuns.Count > 0)
+            {
+                var outRuns = new List<object>(rawRuns.Count);
+                foreach (var rDict in rawRuns.OfType<Dictionary<string, object>>())
+                {
+                    var outRun = new Dictionary<string, object>(StringComparer.Ordinal);
+                    string rType = JsonCodec.GetString(rDict, "type");
+                    if (!string.IsNullOrEmpty(rType))
+                        outRun["type"] = rType;
+                    if (TryGetOptionalDouble(rDict, "width_ft") is double rwFt && rwFt > 1e-6)
+                        outRun["width"] = fromFeet(rwFt);
+                    if (TryGetOptionalDouble(rDict, "thickness_ft") is double rtFt && rtFt > 1e-6)
+                        outRun["thickness"] = fromFeet(rtFt);
+                    if (TryGetOptionalDouble(rDict, "base_elevation_ft") is double rBaseFt)
+                        outRun["base_elevation"] = ElevDoc(rBaseFt);
+                    if (TryGetOptionalDouble(rDict, "height_ft") is double rhFt && rhFt > 1e-6)
+                        outRun["height"] = fromFeet(rhFt);
+                    if (TryGetOptionalDouble(rDict, "slope") is double rSlope && rSlope > 1e-6)
+                        outRun["slope"] = Math.Round(rSlope, 6);
+                    if (rDict.TryGetValue("curve", out var rcObj) && rcObj is Dictionary<string, object> rcDict)
+                    {
+                        var decodedCurve = DecodeStoredCurveFt(rcDict, deltaFt, toDocXyz);
+                        if (decodedCurve != null)
+                            outRun["curve"] = decodedCurve;
+                    }
+                    if (TryReadStoredPointFt(rDict.TryGetValue("start_ft", out var rsObj) ? rsObj : null, out var rStart))
+                        outRun["start"] = Xf(rStart);
+                    if (TryReadStoredPointFt(rDict.TryGetValue("end_ft", out var reObj) ? reObj : null, out var rEnd))
+                        outRun["end"] = Xf(rEnd);
+
+                    if (outRun.ContainsKey("curve") || (outRun.ContainsKey("start") && outRun.ContainsKey("end")))
+                        outRuns.Add(outRun);
+                }
+                if (outRuns.Count > 0)
+                {
+                    fields["runs"] = outRuns;
+                    hasAnyGeometry = true;
+                }
+            }
+
+            if (spec.TryGetValue("landings", out var landObj) && landObj is IList<object> rawLandings && rawLandings.Count > 0)
+            {
+                var outLandings = new List<object>(rawLandings.Count);
+                foreach (var lDict in rawLandings.OfType<Dictionary<string, object>>())
+                {
+                    if (!lDict.TryGetValue("boundary", out var lbObj) || !(lbObj is IList<object> rawLb) || rawLb.Count < 3)
+                        continue;
+                    var outLoop = new List<object>(rawLb.Count);
+                    foreach (var cDict in rawLb.OfType<Dictionary<string, object>>())
+                    {
+                        var decoded = DecodeStoredCurveFt(cDict, deltaFt, toDocXyz);
+                        if (decoded != null)
+                            outLoop.Add(decoded);
+                    }
+                    if (outLoop.Count < 3) continue;
+
+                    var outLanding = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["boundary"] = outLoop
+                    };
+                    if (TryGetOptionalDouble(lDict, "elevation_ft") is double leFt)
+                        outLanding["elevation"] = ElevDoc(leFt);
+                    if (TryGetOptionalDouble(lDict, "thickness_ft") is double ltFt && ltFt > 1e-6)
+                        outLanding["thickness"] = fromFeet(ltFt);
+                    outLandings.Add(outLanding);
+                }
+                if (outLandings.Count > 0)
+                    fields["landings"] = outLandings;
+            }
+
+            if (spec.TryGetValue("curve", out var topCurveObj) && topCurveObj is Dictionary<string, object> topCurveDict)
+            {
+                var decoded = DecodeStoredCurveFt(topCurveDict, deltaFt, toDocXyz);
+                if (decoded != null)
+                {
+                    fields["curve"] = decoded;
+                    hasAnyGeometry = true;
+                }
+            }
+            if (TryReadStoredPointFt(spec.TryGetValue("start_ft", out var sObj) ? sObj : null, out var startPt))
+            {
+                fields["start"] = Xf(startPt);
+                hasAnyGeometry = true;
+            }
+            if (TryReadStoredPointFt(spec.TryGetValue("end_ft", out var eObj) ? eObj : null, out var endPt))
+                fields["end"] = Xf(endPt);
+
+            if (spec.TryGetValue("boundary", out var bndObj) && bndObj is IList<object> rawBnd && rawBnd.Count >= 3)
+            {
+                var outBnd = new List<object>(rawBnd.Count);
+                foreach (var cDict in rawBnd.OfType<Dictionary<string, object>>())
+                {
+                    var decoded = DecodeStoredCurveFt(cDict, deltaFt, toDocXyz);
+                    if (decoded != null)
+                        outBnd.Add(decoded);
+                }
+                if (outBnd.Count >= 3)
+                {
+                    fields["boundary"] = outBnd;
+                    hasAnyGeometry = true;
+                }
+            }
+
+            return hasAnyGeometry;
+        }
+
+        private static bool TryComputeGeometryBoundsFt(
+            DirectShape ds,
+            IList<GeometryObject> geoms,
+            out (double X, double Y, double Z) minFt,
+            out (double X, double Y, double Z) maxFt)
+        {
+            try
+            {
+                var bb = ds?.get_BoundingBox(null);
+                if (bb != null)
+                {
+                    minFt = (bb.Min.X, bb.Min.Y, bb.Min.Z);
+                    maxFt = (bb.Max.X, bb.Max.Y, bb.Max.Z);
+                    return true;
+                }
+            }
+            catch { }
+
+            double x0 = double.PositiveInfinity, y0 = double.PositiveInfinity, z0 = double.PositiveInfinity;
+            double x1 = double.NegativeInfinity, y1 = double.NegativeInfinity, z1 = double.NegativeInfinity;
+            bool any = false;
+            if (geoms != null)
+            {
+                foreach (var g in geoms)
+                {
+                    BoundingBoxXYZ gbb = null;
+                    try
+                    {
+                        if (g is Solid s) gbb = s.GetBoundingBox();
+                    }
+                    catch { }
+                    if (gbb == null) continue;
+                    var t = gbb.Transform ?? Transform.Identity;
+                    var corners = new[]
+                    {
+                        new XYZ(gbb.Min.X, gbb.Min.Y, gbb.Min.Z),
+                        new XYZ(gbb.Max.X, gbb.Min.Y, gbb.Min.Z),
+                        new XYZ(gbb.Min.X, gbb.Max.Y, gbb.Min.Z),
+                        new XYZ(gbb.Max.X, gbb.Max.Y, gbb.Min.Z),
+                        new XYZ(gbb.Min.X, gbb.Min.Y, gbb.Max.Z),
+                        new XYZ(gbb.Max.X, gbb.Min.Y, gbb.Max.Z),
+                        new XYZ(gbb.Min.X, gbb.Max.Y, gbb.Max.Z),
+                        new XYZ(gbb.Max.X, gbb.Max.Y, gbb.Max.Z)
+                    };
+                    foreach (var c in corners)
+                    {
+                        var p = t.OfPoint(c);
+                        if (p.X < x0) x0 = p.X; if (p.X > x1) x1 = p.X;
+                        if (p.Y < y0) y0 = p.Y; if (p.Y > y1) y1 = p.Y;
+                        if (p.Z < z0) z0 = p.Z; if (p.Z > z1) z1 = p.Z;
+                        any = true;
+                    }
+                }
+            }
+            minFt = any ? (x0, y0, z0) : (0.0, 0.0, 0.0);
+            maxFt = any ? (x1, y1, z1) : (0.0, 0.0, 0.0);
+            return any;
+        }
+
         /// <summary>
         /// Pure-managed 2D cross-product side classifier for stair-hosted railings.
         /// Moving along <paramref name="stairDirXy"/> from <paramref name="stairOriginXy"/>:
@@ -2887,6 +3949,22 @@ namespace Bimmux.RevitDaemon
                 TrySetBuiltInStringParam(b, elem, BuiltInParameter.IFC_EXPORT_PREDEFINEDTYPE, "default ramp ifc predefined_type", "STRAIGHT_RUN_RAMP", syncKey);
         }
 
+        /// <summary>
+        /// Vertical cut height (along Z) of a ramp slab whose perpendicular thickness is
+        /// <paramref name="thicknessFt"/> over horizontal length <paramref name="horizLenFt"/> and
+        /// vertical rise <paramref name="riseFt"/>. Matches <c>build_straight_ramp_run_mesh</c> in
+        /// <c>crates/bimmux-geom</c> (<c>thickness / cos(pitch)</c>, clamped for steep pitches).
+        /// </summary>
+        internal static double ComputeVerticalRampThicknessFt(double thicknessFt, double horizLenFt, double riseFt)
+        {
+            double thick = Math.Max(0.0, thicknessFt);
+            if (thick <= 0.0 || horizLenFt <= 1e-6)
+                return thick;
+            double slopeLen = Math.Sqrt(horizLenFt * horizLenFt + riseFt * riseFt);
+            double cosPitch = slopeLen > 1e-9 ? horizLenFt / slopeLen : 1.0;
+            return Math.Min(thick / Math.Max(cosPitch, 0.35), thick * 2.5);
+        }
+
         private static Solid BuildSlopedPrismSolid(
             XYZ startTop,
             XYZ endTop,
@@ -2902,7 +3980,7 @@ namespace Bimmux.RevitDaemon
             var dirXy = new XYZ(dx / horizLen, dy / horizLen, 0.0);
             var right = new XYZ(dirXy.Y, -dirXy.X, 0.0);
             double halfW = Math.Max(0.05, widthFt) * 0.5;
-            double thick = Math.Max(0.05, thicknessFt);
+            double thick = Math.Max(0.05, ComputeVerticalRampThicknessFt(thicknessFt, horizLen, endTop.Z - startTop.Z));
 
             var offsetLeft = right.Multiply(-halfW);
             var a = startTop + offsetLeft;
@@ -2951,7 +4029,7 @@ namespace Bimmux.RevitDaemon
                 throw new ArgumentException("Curved ramp centerline has zero length.");
 
             double halfW = Math.Max(0.05, widthFt) * 0.5;
-            double thick = Math.Max(0.05, thicknessFt);
+            double thick = Math.Max(0.05, ComputeVerticalRampThicknessFt(thicknessFt, totalLen, endZFt - startZFt));
             var matId = materialId ?? ElementId.InvalidElementId;
 
             var topL = new List<XYZ>(flatPts.Count);
@@ -3029,6 +4107,15 @@ namespace Bimmux.RevitDaemon
 
             var geoms = new List<GeometryObject>();
             var matId = ResolveMaterialId(b, JsonCodec.GetString(el, "material"), syncKey);
+            var storedRuns = new List<object>();
+            var storedLandings = new List<object>();
+            Dictionary<string, object> storedTopCurve = null;
+            List<object> storedTopStart = null;
+            List<object> storedTopEnd = null;
+            List<object> storedTopBoundary = null;
+            double minBuiltZ = double.PositiveInfinity;
+            double maxBuiltZ = double.NegativeInfinity;
+            bool usedWidth = TryGetOptionalDouble(el, "width").HasValue;
 
             if (el.TryGetValue("runs", out var runsObj) && runsObj is IList<object> runsList && runsList.Count > 0)
             {
@@ -3039,11 +4126,17 @@ namespace Bimmux.RevitDaemon
                     double rWidth = TryGetOptionalDouble(rDict, "width") is double rw && rw > 1e-4
                         ? b.Ctx.ToFeet(rw)
                         : defaultWidthFt;
-                    double rThick = TryGetOptionalDouble(rDict, "thickness") is double rt && rt > 1e-4
-                        ? b.Ctx.ToFeet(rt)
-                        : thicknessFt;
+                    double? explicitRunThickFt = TryGetOptionalDouble(rDict, "thickness") is double rt && rt > 1e-4
+                        ? (double?)b.Ctx.ToFeet(rt)
+                        : null;
+                    double rThick = explicitRunThickFt ?? thicknessFt;
                     double? rBaseElev = TryGetOptionalDouble(rDict, "base_elevation");
-                    double runStartZ = rBaseElev.HasValue ? (baseZFt + b.Ctx.ToFeet(rBaseElev.Value)) : curZ;
+                    double runStartZ = rBaseElev.HasValue
+                        ? baseZFt + RelativeStairElevationFt(
+                            b, rBaseElev.Value, rDict,
+                            rDict.ContainsKey("curve") ? "curve" : "start",
+                            baseZFt, totalHeightFt)
+                        : curZ;
                     double? rHeight = TryGetOptionalDouble(rDict, "height") is double rh ? (double?)b.Ctx.ToFeet(rh) : null;
                     double? rSlope = TryGetOptionalDouble(rDict, "slope");
 
@@ -3066,6 +4159,23 @@ namespace Bimmux.RevitDaemon
                             foreach (var g in BuildCurvedRampSolids(c, runStartZ, runEndZ, rWidth, rThick, matId))
                                 geoms.Add(g);
                         }
+
+                        var sr = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["type"] = JsonCodec.GetString(rDict, "type") ?? (c is Line ? "straight" : "arc"),
+                            ["width_ft"] = rWidth,
+                            ["base_elevation_ft"] = runStartZ,
+                            ["curve"] = SerializeRevitCurveFt(c, runStartZ, runEndZ),
+                            ["start_ft"] = PointFtToList(c.GetEndPoint(0).X, c.GetEndPoint(0).Y, runStartZ),
+                            ["end_ft"] = PointFtToList(c.GetEndPoint(1).X, c.GetEndPoint(1).Y, runEndZ)
+                        };
+                        if (explicitRunThickFt.HasValue) sr["thickness_ft"] = explicitRunThickFt.Value;
+                        if (Math.Abs(rise) > 1e-6) sr["height_ft"] = rise;
+                        if (rSlope.HasValue && rSlope.Value > 1e-6) sr["slope"] = rSlope.Value;
+                        storedRuns.Add(sr);
+                        usedWidth = true;
+                        minBuiltZ = Math.Min(minBuiltZ, Math.Min(runStartZ, runEndZ));
+                        maxBuiltZ = Math.Max(maxBuiltZ, Math.Max(runStartZ, runEndZ));
                         curZ = runEndZ;
                     }
                     else if (TryReadPointFt(b.Ctx, rDict.TryGetValue("start", out var sObj) ? sObj : null, runStartZ, out var sPt) &&
@@ -3080,6 +4190,22 @@ namespace Bimmux.RevitDaemon
                             new XYZ(ePt.X, ePt.Y, runEndZ),
                             rWidth,
                             rThick));
+
+                        var sr = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["type"] = JsonCodec.GetString(rDict, "type") ?? "straight",
+                            ["width_ft"] = rWidth,
+                            ["base_elevation_ft"] = runStartZ,
+                            ["start_ft"] = PointFtToList(sPt.X, sPt.Y, runStartZ),
+                            ["end_ft"] = PointFtToList(ePt.X, ePt.Y, runEndZ)
+                        };
+                        if (explicitRunThickFt.HasValue) sr["thickness_ft"] = explicitRunThickFt.Value;
+                        if (Math.Abs(rise) > 1e-6) sr["height_ft"] = rise;
+                        if (rSlope.HasValue && rSlope.Value > 1e-6) sr["slope"] = rSlope.Value;
+                        storedRuns.Add(sr);
+                        usedWidth = true;
+                        minBuiltZ = Math.Min(minBuiltZ, Math.Min(runStartZ, runEndZ));
+                        maxBuiltZ = Math.Max(maxBuiltZ, Math.Max(runStartZ, runEndZ));
                         curZ = runEndZ;
                     }
                     remainingRuns--;
@@ -3106,6 +4232,13 @@ namespace Bimmux.RevitDaemon
                     foreach (var g in BuildCurvedRampSolids(c, baseZFt, endZ, defaultWidthFt, thicknessFt, matId))
                         geoms.Add(g);
                 }
+
+                storedTopCurve = SerializeRevitCurveFt(c, baseZFt, endZ);
+                storedTopStart = PointFtToList(c.GetEndPoint(0).X, c.GetEndPoint(0).Y, baseZFt);
+                storedTopEnd = PointFtToList(c.GetEndPoint(1).X, c.GetEndPoint(1).Y, endZ);
+                usedWidth = true;
+                minBuiltZ = Math.Min(minBuiltZ, Math.Min(baseZFt, endZ));
+                maxBuiltZ = Math.Max(maxBuiltZ, Math.Max(baseZFt, endZ));
             }
             else if (el.TryGetValue("boundary", out var bndObj) && bndObj is IList<object> rawBnd && rawBnd.Count >= 3)
             {
@@ -3113,6 +4246,9 @@ namespace Bimmux.RevitDaemon
                 var solid = GeometryCreationUtilities.CreateExtrusionGeometry(new List<CurveLoop> { loop }, XYZ.BasisZ, Math.Max(0.05, thicknessFt));
                 if (solid != null && solid.Volume > 1e-9)
                     geoms.Add(solid);
+                storedTopBoundary = new List<object>();
+                foreach (Curve bc in loop)
+                    storedTopBoundary.Add(SerializeRevitCurveFt(bc, baseZFt, baseZFt));
             }
 
             if (el.TryGetValue("landings", out var landObj) && landObj is IList<object> landingsList)
@@ -3122,7 +4258,7 @@ namespace Bimmux.RevitDaemon
                     if (!lDict.TryGetValue("boundary", out var lBndObj) || !(lBndObj is IList<object> rawLBnd) || rawLBnd.Count < 3)
                         continue;
                     double lElev = TryGetOptionalDouble(lDict, "elevation") is double le
-                        ? baseZFt + b.Ctx.ToFeet(le)
+                        ? baseZFt + RelativeStairElevationFt(b, le, lDict, "boundary", baseZFt, totalHeightFt)
                         : baseZFt + (totalHeightFt > 1e-4 ? totalHeightFt * 0.5 : 0.0);
                     double lThick = TryGetOptionalDouble(lDict, "thickness") is double lt && lt > 1e-4
                         ? b.Ctx.ToFeet(lt)
@@ -3131,6 +4267,16 @@ namespace Bimmux.RevitDaemon
                     var solid = GeometryCreationUtilities.CreateExtrusionGeometry(new List<CurveLoop> { loop }, XYZ.BasisZ, Math.Max(0.05, lThick));
                     if (solid != null && solid.Volume > 1e-9)
                         geoms.Add(solid);
+
+                    var lCurves = new List<object>();
+                    foreach (Curve lc in loop)
+                        lCurves.Add(SerializeRevitCurveFt(lc, lElev, lElev));
+                    storedLandings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["elevation_ft"] = lElev,
+                        ["thickness_ft"] = lThick,
+                        ["boundary"] = lCurves
+                    });
                 }
             }
 
@@ -3166,6 +4312,59 @@ namespace Bimmux.RevitDaemon
             }
 
             ApplyRampDefaultIfcExport(b, ds, el, syncKey);
+
+            // Persist DirectShape ramp geometry metadata in its own ExtensibleStorage schema so pull returns
+            // runs, landings, width, thickness and height without breaking old models.
+            var rampSpec = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["v"] = 1,
+                ["level"] = baseLevel.Name ?? string.Empty,
+                ["base_offset_ft"] = baseOffsetFt,
+                ["thickness_ft"] = thicknessFt
+            };
+            string topLvlName = JsonCodec.GetString(el, "top_level");
+            if (!string.IsNullOrWhiteSpace(topLvlName))
+            {
+                rampSpec["top_level"] = topLvlName;
+                if (TryGetOptionalDouble(el, "top_offset") is double rawTo)
+                    rampSpec["top_offset_ft"] = b.Ctx.ToFeet(rawTo);
+            }
+            string reqTypeName = JsonCodec.GetString(el, "type_name");
+            if (!string.IsNullOrWhiteSpace(reqTypeName))
+                rampSpec["type_name"] = reqTypeName;
+            string reqMatName = JsonCodec.GetString(el, "material");
+            if (!string.IsNullOrWhiteSpace(reqMatName))
+                rampSpec["material"] = reqMatName;
+            if (usedWidth && defaultWidthFt > 1e-6)
+                rampSpec["width_ft"] = defaultWidthFt;
+            double effectiveHeightFt = totalHeightFt > 1e-6
+                ? totalHeightFt
+                : (maxBuiltZ > minBuiltZ + 1e-6 ? maxBuiltZ - minBuiltZ : 0.0);
+            if (effectiveHeightFt > 1e-6)
+                rampSpec["height_ft"] = effectiveHeightFt;
+            if (explicitSlopeTan.HasValue && explicitSlopeTan.Value > 1e-6)
+                rampSpec["slope"] = explicitSlopeTan.Value;
+            if (JsonCodec.GetBool(el, "solid", false))
+                rampSpec["solid"] = true;
+            if (storedRuns.Count > 0)
+                rampSpec["runs"] = storedRuns;
+            if (storedLandings.Count > 0)
+                rampSpec["landings"] = storedLandings;
+            if (storedTopCurve != null)
+                rampSpec["curve"] = storedTopCurve;
+            if (storedTopStart != null)
+                rampSpec["start_ft"] = storedTopStart;
+            if (storedTopEnd != null)
+                rampSpec["end_ft"] = storedTopEnd;
+            if (storedTopBoundary != null && storedTopBoundary.Count >= 3)
+                rampSpec["boundary"] = storedTopBoundary;
+            if (TryComputeGeometryBoundsFt(ds, geoms, out var bMinFt, out var bMaxFt))
+            {
+                rampSpec["bbox_min_ft"] = PointFtToList(bMinFt.X, bMinFt.Y, bMinFt.Z);
+                rampSpec["bbox_max_ft"] = PointFtToList(bMaxFt.X, bMaxFt.Y, bMaxFt.Z);
+            }
+            ElementTracker.WriteRampSpec(ds, JsonCodec.Serialize(rampSpec));
+
             return new BimApplyItemResult { Element = ds, Action = action };
         }
 
@@ -3179,7 +4378,11 @@ namespace Bimmux.RevitDaemon
             double? topElevFt = topLevel?.ProjectElevation + b.Ctx.ToFeet(GetDouble(el, "top_offset", 0.0));
             double baseOffsetFt = b.Ctx.ToFeet(GetDouble(el, "base_offset", 0.0));
             double defaultWidthFt = b.Ctx.ToFeet(GetDouble(el, "width", b.Ctx.Units == "m" ? 1.5 : 1500.0));
-            double thicknessFt = b.Ctx.ToFeet(GetDouble(el, "thickness", b.Ctx.Units == "m" ? 0.2 : 200.0));
+            double? rawThickness = TryGetOptionalDouble(el, "thickness");
+            bool thicknessIsKnown = rawThickness.HasValue && rawThickness.Value > 1e-6;
+            double thicknessFt = thicknessIsKnown
+                ? b.Ctx.ToFeet(rawThickness.Value)
+                : b.Ctx.ToFeet(b.Ctx.Units == "m" ? 0.2 : 200.0);
             double? explicitHeightFt = TryGetOptionalDouble(el, "height") is double hv ? (double?)b.Ctx.ToFeet(hv) : null;
             double? explicitSlopeTan = TryGetOptionalDouble(el, "slope");
 
@@ -3192,8 +4395,6 @@ namespace Bimmux.RevitDaemon
             }
 
             // Single-flight straight sloped_floor representation using Revit Floor.Create(..., slopeArrow, slopeTan)
-            var floorType = ResolveFloorType(b, JsonCodec.GetString(el, "type_name"), syncKey);
-
             // Extract optional single run fallback if 'curve' and 'boundary' are omitted but 'runs' has 1 item
             Dictionary<string, object> geomSource = el;
             if (!el.ContainsKey("curve") && !el.ContainsKey("boundary") &&
@@ -3203,11 +4404,20 @@ namespace Bimmux.RevitDaemon
                 geomSource = firstRun;
                 if (TryGetOptionalDouble(firstRun, "width") is double rw && rw > 1e-4)
                     defaultWidthFt = b.Ctx.ToFeet(rw);
+                if (!thicknessIsKnown && TryGetOptionalDouble(firstRun, "thickness") is double rth && rth > 1e-6)
+                {
+                    thicknessFt = b.Ctx.ToFeet(rth);
+                    thicknessIsKnown = true;
+                }
                 if (!explicitHeightFt.HasValue && TryGetOptionalDouble(firstRun, "height") is double rh)
                     explicitHeightFt = b.Ctx.ToFeet(rh);
                 if (!explicitSlopeTan.HasValue && TryGetOptionalDouble(firstRun, "slope") is double rs)
                     explicitSlopeTan = rs;
             }
+
+            // FloorType CompoundStructure thickness is measured perpendicular to the sloped surface,
+            // matching build_ramp_mesh in bimmux-geom (vertical cut = thickness / cos(pitch)).
+            var floorType = ResolveRampFloorType(b, el, JsonCodec.GetString(el, "type_name"), thicknessFt, thicknessIsKnown, syncKey);
 
             (double X, double Y, double Z)? curveStartFt = null;
             (double X, double Y, double Z)? curveEndFt = null;
@@ -3385,8 +4595,9 @@ namespace Bimmux.RevitDaemon
         private static BimApplyItemResult UpsertRailing(BimBuildContext b, Dictionary<string, object> el, TrackRecord existing)
         {
             var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
-            var railingType = ResolveRailingType(b, JsonCodec.GetString(el, "type_name"), syncKey);
+            var railingType = ResolveRailingTypeForElement(b, el, syncKey);
             double baseOffsetFt = b.Ctx.ToFeet(GetDouble(el, "base_offset", 0.0));
+            WarnRailingPartEditsIfPresent(b, el, syncKey);
 
             Element hostElem = null;
             var hostKey = JsonCodec.GetString(el, "host_sync_key");
@@ -3422,6 +4633,8 @@ namespace Bimmux.RevitDaemon
                     if (existingStairRail.GetTypeId() != railingType.Id)
                         existingStairRail.ChangeTypeId(railingType.Id);
                     TrySetRailingHeightOffset(existingStairRail, baseOffsetFt);
+                    ApplyStairRailingInset(b, existingStairRail, el);
+                    ApplyRailingFlip(existingStairRail, el);
                     return new BimApplyItemResult { Element = existingStairRail, Action = "updated_in_place" };
                 }
 
@@ -3455,6 +4668,8 @@ namespace Bimmux.RevitDaemon
                             if (claimedRailing.GetTypeId() != railingType.Id)
                                 claimedRailing.ChangeTypeId(railingType.Id);
                             TrySetRailingHeightOffset(claimedRailing, baseOffsetFt);
+                            ApplyStairRailingInset(b, claimedRailing, el);
+                            ApplyRailingFlip(claimedRailing, el);
                             return new BimApplyItemResult { Element = claimedRailing, Action = recreated ? "recreated" : "created" };
                         }
                     }
@@ -3512,6 +4727,8 @@ namespace Bimmux.RevitDaemon
                 if (chosenRailing.GetTypeId() != railingType.Id)
                     chosenRailing.ChangeTypeId(railingType.Id);
                 TrySetRailingHeightOffset(chosenRailing, baseOffsetFt);
+                ApplyStairRailingInset(b, chosenRailing, el);
+                ApplyRailingFlip(chosenRailing, el);
 
                 if (remainingToStash.Count > 0)
                 {
@@ -3534,6 +4751,7 @@ namespace Bimmux.RevitDaemon
                             if (otherR.GetTypeId() != railingType.Id)
                                 otherR.ChangeTypeId(railingType.Id);
                             TrySetRailingHeightOffset(otherR, baseOffsetFt);
+                            ApplyStairRailingInset(b, otherR, el);
                         }
                     }
                 }
@@ -3567,6 +4785,7 @@ namespace Bimmux.RevitDaemon
                         if (existingRailing.RailingCanBeHostedByElement(hostElem.Id))
                             existingRailing.HostId = hostElem.Id;
                     }
+                    ApplyRailingFlip(existingRailing, el);
                     return new BimApplyItemResult { Element = existingRailing, Action = "updated_in_place" };
                 }
                 catch (Exception ex)
@@ -3592,6 +4811,7 @@ namespace Bimmux.RevitDaemon
 
             var createdRailing = Railing.Create(b.Doc, curveLoop, railingType.Id, level.Id);
             TrySetRailingHeightOffset(createdRailing, baseOffsetFt);
+            ApplyRailingFlip(createdRailing, el);
 
             if (hostElem is Floor || hostElem is RoofBase)
             {

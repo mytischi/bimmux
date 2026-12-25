@@ -8,9 +8,11 @@ use crate::cli_args::{Cli, VerifyArgs};
 use crate::cmd_sync::{check_rpc_ok, pipe_err};
 use crate::errors::{CliError, EXIT_INTERNAL, EXIT_OK, EXIT_VALIDATION_OR_DIFF};
 use crate::{family_map, ir, pipe};
+use bimmux_geom::railings::{build_railing_mesh_v03, resolve_railing_spec};
 use bimmux_geom::{
     box_prism_along_segment, build_family_instance_v03_parts, build_plain_wall_meshes,
-    build_railing_mesh, build_ramp_mesh, build_stair_mesh, classify_family_tier, column_prism, curtain_parts,
+    build_ramp_mesh, build_stair_mesh, build_toposolid_mesh,
+    classify_family_tier, column_prism, curtain_parts,
     extract_curve_loop_xy, extruded_polygon_prism_with_holes, is_round_column, mesh_is_closed, mesh_signed_volume,
     oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, resolve_beam_dims_mm,
     resolve_column_dims_mm, resolve_constrained_height_mm, resolve_element_mesh,
@@ -1041,12 +1043,17 @@ fn build_expected_element(
                 } else {
                     first_z.unwrap_or(0.0) + off
                 };
-                let (z0, z1) = if kind == "roof" || kind == "ceiling" {
-                    (z_top, z_top + resolved_t.mm)
+                let mesh_opt = if kind == "toposolid" {
+                    build_toposolid_mesh(&pts_xy, &holes_xy, el, scale, z_top, resolved_t.mm)
                 } else {
-                    (z_top - resolved_t.mm, z_top)
+                    let (z0, z1) = if kind == "roof" || kind == "ceiling" {
+                        (z_top, z_top + resolved_t.mm)
+                    } else {
+                        (z_top - resolved_t.mm, z_top)
+                    };
+                    extruded_polygon_prism_with_holes(&pts_xy, &holes_xy, z0, z1)
                 };
-                if let Some(m) = extruded_polygon_prism_with_holes(&pts_xy, &holes_xy, z0, z1) {
+                if let Some(m) = mesh_opt {
                     parts.push(m);
                 }
             }
@@ -1140,18 +1147,13 @@ fn build_expected_element(
             }
         }
         "railing" => {
-            let host_flights = el
-                .get("host_sync_key")
-                .and_then(Value::as_str)
-                .and_then(|hk| v03_ctx.host_flights.get(&hk.trim().to_lowercase()))
-                .map(Vec::as_slice);
-            let parts = build_railing_mesh(el, scale, level_z, host_flights)
+            let parts = build_railing_mesh_v03(el, scale, level_z, v03_ctx)
                 .into_iter()
                 .collect();
             ExpectedGeom::Comparable {
                 parts,
                 override_volume_mm3: None,
-                expected_materials: collect_direct_material(el),
+                expected_materials: collect_railing_materials(el, v03_ctx),
             }
         }
         "family_instance" | "door" | "window" | "mep_equipment" => {
@@ -1367,6 +1369,17 @@ fn collect_direct_material(el: &Value) -> Vec<String> {
         .filter(|s| !s.is_empty())
     {
         out.insert(m.to_string());
+    }
+    out.into_iter().collect()
+}
+
+fn collect_railing_materials(el: &Value, v03_ctx: &IrV03Context) -> Vec<String> {
+    let mut out: BTreeSet<String> = collect_direct_material(el).into_iter().collect();
+    if let Some(spec) = resolve_railing_spec(el, &v03_ctx.railings) {
+        let names = (spec.rails.iter().map(|r| r.material.as_str()))
+            .chain(spec.posts.iter().map(|p| p.material.as_str()))
+            .chain(spec.panel.iter().map(|p| p.material.as_str()));
+        out.extend(names.map(str::trim).filter(|m| !m.is_empty()).map(str::to_string));
     }
     out.into_iter().collect()
 }
@@ -3281,5 +3294,150 @@ mod tests {
         assert!(loose_rep.passed, "loose_rep={:?}", loose_rep);
         assert_eq!(loose_rep.summary.matched_ok, 1);
         assert_eq!(loose_rep.summary.skipped, 1);
+    }
+
+    #[test]
+    fn sloped_toposolid_with_hole_verifies_exact_bbox_and_volume() {
+        let ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "system_types": [
+                {
+                    "kind": "toposolid",
+                    "name": "Lawn",
+                    "thickness_mm": 200.0,
+                    "layers": [
+                        { "function": "structure", "material": "Grass", "thickness_mm": 200.0 }
+                    ]
+                }
+            ],
+            "elements": [
+                { "kind": "level", "sync_key": "lvl/1", "name": "Level 1", "elevation": 0.0 },
+                {
+                    "kind": "toposolid",
+                    "sync_key": "site/terrain",
+                    "level": "Level 1",
+                    "type_name": "Lawn",
+                    "boundary": [
+                        { "type": "line", "start": [0.0, 0.0, 0.0], "end": [10000.0, 0.0, 0.0] },
+                        { "type": "line", "start": [10000.0, 0.0, 0.0], "end": [10000.0, 8000.0, 0.0] },
+                        { "type": "line", "start": [10000.0, 8000.0, 0.0], "end": [0.0, 8000.0, 0.0] },
+                        { "type": "line", "start": [0.0, 8000.0, 0.0], "end": [0.0, 0.0, 0.0] }
+                    ],
+                    "openings": [
+                        {
+                            "boundary": [
+                                { "type": "line", "start": [4000.0, 3000.0, 0.0], "end": [6000.0, 3000.0, 0.0] },
+                                { "type": "line", "start": [6000.0, 3000.0, 0.0], "end": [6000.0, 5000.0, 0.0] },
+                                { "type": "line", "start": [6000.0, 5000.0, 0.0], "end": [4000.0, 5000.0, 0.0] },
+                                { "type": "line", "start": [4000.0, 5000.0, 0.0], "end": [4000.0, 3000.0, 0.0] }
+                            ]
+                        }
+                    ],
+                    "points": [
+                        [0.0, 0.0, -1000.0],
+                        [0.0, 8000.0, -1000.0],
+                        [10000.0, 0.0, 0.0],
+                        [10000.0, 8000.0, 0.0],
+                        [4000.0, 3000.0, -600.0],
+                        [6000.0, 3000.0, -400.0],
+                        [6000.0, 5000.0, -400.0],
+                        [4000.0, 5000.0, -600.0]
+                    ]
+                }
+            ]
+        });
+
+        let outer = vec![[0.0, 0.0], [10000.0, 0.0], [10000.0, 8000.0], [0.0, 8000.0]];
+        let hole = vec![[4000.0, 3000.0], [6000.0, 3000.0], [6000.0, 5000.0], [4000.0, 5000.0]];
+        let sloped_mesh = build_toposolid_mesh(
+            &outer,
+            std::slice::from_ref(&hole),
+            &ir["elements"][1],
+            1.0,
+            0.0,
+            200.0,
+        )
+        .expect("sloped toposolid mesh");
+        let lvl_snap = RevitElementSnapshot {
+            sync_key: "lvl/1".to_string(),
+            element_id: 800,
+            kind: "level".to_string(),
+            ..Default::default()
+        };
+        let sloped_snap = RevitVerifySnapshot {
+            document: "TerrainDoc".to_string(),
+            elements: vec![
+                lvl_snap.clone(),
+                raw_mesh_to_revit_element(
+                    "site/terrain",
+                    801,
+                    "toposolid",
+                    &sloped_mesh,
+                    [0.0; 3],
+                    &["Grass"],
+                ),
+            ],
+            ..Default::default()
+        };
+
+        let rep = verify_ir_against_revit(&ir, &sloped_snap, &VerifyOptions::default());
+        assert!(rep.passed, "sloped terrain verify should pass: {:?}", rep);
+        assert_eq!(rep.summary.matched_ok, 1);
+        assert_eq!(rep.summary.volume_compared, 1);
+        assert_eq!(rep.summary.materials_compared, 1);
+        assert_eq!(rep.summary.materials_mismatch, 0);
+
+        // Verify that a flat prism snapshot at -200..0 fails bbox verification against the sloped IR.
+        let flat_mesh =
+            extruded_polygon_prism_with_holes(&outer, std::slice::from_ref(&hole), -200.0, 0.0)
+                .unwrap();
+        let flat_snap = RevitVerifySnapshot {
+            document: "TerrainDoc".to_string(),
+            elements: vec![
+                lvl_snap,
+                raw_mesh_to_revit_element(
+                    "site/terrain",
+                    801,
+                    "toposolid",
+                    &flat_mesh,
+                    [0.0; 3],
+                    &["Grass"],
+                ),
+            ],
+            ..Default::default()
+        };
+        let flat_rep = verify_ir_against_revit(&ir, &flat_snap, &VerifyOptions::default());
+        assert!(!flat_rep.passed, "flat prism must not match sloped terrain");
+        assert_eq!(flat_rep.summary.differing, 1);
+    }
+
+    #[test]
+    fn railing_is_compared_with_the_geometry_and_materials_of_its_type() {
+        let ir = json!({
+            "schema_version": "0.3", "units": "mm", "source": { "id": "sample" },
+            "system_types": [{ "kind": "railing", "name": "Picket 900", "railing": {
+                "height_mm": 900.0,
+                "rails": [{ "name": "Top Rail", "width_mm": 60.0, "depth_mm": 40.0, "height_mm": 900.0, "material": "Steel" }],
+                "posts": [{ "name": "Post", "kind": "post", "width_mm": 50.0, "depth_mm": 50.0, "spacing_mm": 1000.0,
+                            "top_rail": "Top Rail", "material": "Oak" }]
+            }}],
+            "elements": [{ "sync_key": "rail/1", "kind": "railing", "type_name": "Picket 900",
+                "path": [{ "type": "line", "start": [0.0, 0.0, 0.0], "end": [3000.0, 0.0, 0.0] }] }]
+        });
+        let ctx = IrV03Context::from_doc(&ir, 1.0, &HashMap::new());
+        let el = &ir["elements"][0];
+        let geom =
+            build_expected_element(el, "rail/1", "railing", 1.0, &HashMap::new(), &ctx, &HashMap::new());
+        let ExpectedGeom::Comparable { parts, expected_materials, .. } = geom else {
+            panic!("a typed railing must be compared");
+        };
+        let zs = || parts.iter().flat_map(|m| m.0.iter().map(|v| v[2]));
+        assert!((zs().fold(f64::MIN, f64::max) - 900.0).abs() < 1e-6);
+        assert!(zs().fold(f64::MAX, f64::min).abs() < 1e-6);
+        // Rail 60x40x3000 and four posts 50x50 up to the bottom of the rail.
+        let volume: f64 = parts.iter().map(|m| mesh_signed_volume(m).abs()).sum();
+        assert!((volume - (7_200_000.0 + 4.0 * 50.0 * 50.0 * 860.0)).abs() < 1_000.0, "{volume}");
+        assert_eq!(expected_materials, ["Oak", "Steel"]);
     }
 }

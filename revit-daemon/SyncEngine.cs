@@ -318,9 +318,14 @@ namespace Bimmux.RevitDaemon
             }
 
             var wallTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(WallType)).Cast<WallType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
-            var floorTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(FloorType)).Cast<FloorType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
+            var floorTypeObjs = new FilteredElementCollector(doc).OfClass(typeof(FloorType)).Cast<FloorType>().ToList();
+            var floorTypes = new HashSet<string>(floorTypeObjs.Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
+            bool hasCompoundFloorSeed = floorTypeObjs.Any(t => t.GetCompoundStructure() != null);
             var ceilingTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(CeilingType)).Cast<CeilingType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
             var roofTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(RoofType)).Cast<RoofType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
+            var toposolidTypeObjs = new FilteredElementCollector(doc).OfClass(typeof(ToposolidType)).Cast<ToposolidType>().ToList();
+            var toposolidTypes = new HashSet<string>(toposolidTypeObjs.Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
+            bool hasToposolidSeed = toposolidTypeObjs.Any(t => t.GetCompoundStructure() != null);
             var stairsTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(StairsType)).Cast<StairsType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
             var railingTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(RailingType)).Cast<RailingType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
             var pipeTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(PipeType)).Cast<PipeType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
@@ -341,6 +346,8 @@ namespace Bimmux.RevitDaemon
                     else if (stKind == "floor") floorTypes.Add(stName);
                     else if (stKind == "ceiling") ceilingTypes.Add(stName);
                     else if (stKind == "roof") roofTypes.Add(stName);
+                    else if (stKind == "toposolid") toposolidTypes.Add(stName);
+                    else if (stKind == "railing" && BimBuilder.TryParseRailingSystemTypeSpec(st, out _)) railingTypes.Add(stName);
                 }
             }
 
@@ -463,11 +470,17 @@ namespace Bimmux.RevitDaemon
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "ceiling_type", ["requested"] = reqType });
                 else if (kind == "roof" && !string.IsNullOrEmpty(reqType) && !roofTypes.Contains(reqType))
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "roof_type", ["requested"] = reqType });
+                else if (kind == "toposolid" && !string.IsNullOrEmpty(reqType) && !toposolidTypes.Contains(reqType) &&
+                         !BimBuilder.WillCreateOwnToposolidType(
+                             fallbackTypes, reqType, BimBuilder.ResolveToposolidThicknessMm(el, planDocUnitsToFeet * 304.8), hasToposolidSeed))
+                    missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "toposolid_type", ["requested"] = reqType });
                 else if (kind == "stair" && !string.IsNullOrEmpty(reqType) && !stairsTypes.Contains(reqType))
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "stairs_type", ["requested"] = reqType });
-                else if (kind == "ramp" && !string.IsNullOrEmpty(reqType) && !floorTypes.Contains(reqType) && BimBuilder.SelectRampRepresentation(el) != "direct_shape")
+                else if (kind == "ramp" && !string.IsNullOrEmpty(reqType) && !floorTypes.Contains(reqType) &&
+                         BimBuilder.SelectRampRepresentation(el) != "direct_shape" &&
+                         !BimBuilder.WillCreateOwnRampFloorType(fallbackTypes, reqType, hasCompoundFloorSeed))
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "floor_type", ["requested"] = reqType });
-                else if (kind == "railing" && !string.IsNullOrEmpty(reqType) && !railingTypes.Contains(reqType))
+                else if (kind == "railing" && !string.IsNullOrEmpty(reqType) && !railingTypes.Contains(reqType) && !BimBuilder.HasInlineRailingTypeSpec(el))
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "railing_type", ["requested"] = reqType });
                 else if (kind == "pipe" && !string.IsNullOrEmpty(reqType) && !pipeTypes.Contains(reqType))
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "pipe_type", ["requested"] = reqType });
@@ -581,6 +594,17 @@ namespace Bimmux.RevitDaemon
                             action = "update";
                             updateCount++;
                         }
+                    }
+
+                    // apply builds an incomplete railing type again and replaces a type of another thickness,
+                    // even when the element itself has not changed.
+                    if (action == "noop" &&
+                        (BimBuilder.HasIncompleteOwnRailingType(doc, rec.Element) ||
+                         BimBuilder.NeedsThicknessTypeRebind(doc, rec.Element, kind, el, fallbackTypes, planDocUnitsToFeet * 304.8)))
+                    {
+                        action = "update";
+                        noopCount--;
+                        updateCount++;
                     }
 
                     if (action == "noop" &&
@@ -868,6 +892,15 @@ namespace Bimmux.RevitDaemon
                         applyAnnotations: applyAnnotations,
                         hasWriteParams: hasWriteParams,
                         colorsRequested: colorsRequested);
+
+                    if (plannedAction == "noop" &&
+                        existing?.Element != null &&
+                        (BimBuilder.NeedsRailingTypeRebind(buildCtx, existing.Element, el) ||
+                         BimBuilder.NeedsThicknessTypeRebind(
+                             doc, existing.Element, kind, el, buildCtx.FallbackTypes, applyDocUnitsToFeet * 304.8)))
+                    {
+                        plannedAction = "update";
+                    }
 
                     // extensions.ifc is excluded from canonical content_hash, so detect changes against
                     // live Revit IFC_EXPORT_ELEMENT_AS / IFC_EXPORT_ELEMENT_TYPE_AS on otherwise-noop updates.
@@ -1261,9 +1294,11 @@ namespace Bimmux.RevitDaemon
             var ctx = new CoordContext(doc, headerIr);
             var outElements = new List<object>();
             var outDiagnostics = new List<object>();
+            var outSystemTypes = new List<object>();
+            var seenSystemTypeNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             bool pulledAnyMep = false;
 
-            PullFromDocument(doc, ctx, null, null, cats, trackedOnly, includeInserts, insertsAsInstances, includeQuantities, extraParams, outElements, outDiagnostics, ref pulledAnyMep);
+            PullFromDocument(doc, ctx, null, null, cats, trackedOnly, includeInserts, insertsAsInstances, includeQuantities, extraParams, outElements, outDiagnostics, outSystemTypes, seenSystemTypeNames, ref pulledAnyMep);
 
             int linksIncluded = 0;
             if (includeLinks)
@@ -1280,14 +1315,14 @@ namespace Bimmux.RevitDaemon
                         ["link_instance_id"] = linkInst.Id.Value
                     };
                     // Linked elements are usually untracked in host ES, so always pull all requested categories from links
-                    PullFromDocument(linkDoc, ctx, xf, linkMeta, cats, trackedOnly: false, includeInserts: includeInserts, insertsAsInstances: insertsAsInstances, includeQuantities: includeQuantities, extraParams: extraParams, outElements: outElements, outDiagnostics: outDiagnostics, ref pulledAnyMep);
+                    PullFromDocument(linkDoc, ctx, xf, linkMeta, cats, trackedOnly: false, includeInserts: includeInserts, insertsAsInstances: insertsAsInstances, includeQuantities: includeQuantities, extraParams: extraParams, outElements: outElements, outDiagnostics: outDiagnostics, outSystemTypes: outSystemTypes, seenSystemTypeNames: seenSystemTypeNames, ref pulledAnyMep);
                     linksIncluded++;
                 }
             }
 
             var resultDoc = new Dictionary<string, object>(StringComparer.Ordinal)
             {
-                ["schema_version"] = pulledAnyMep ? "0.2" : "0.1",
+                ["schema_version"] = outSystemTypes.Count > 0 ? "0.3" : (pulledAnyMep ? "0.2" : "0.1"),
                 ["units"] = units,
                 ["coord_system"] = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
@@ -1309,6 +1344,8 @@ namespace Bimmux.RevitDaemon
                 },
                 ["elements"] = outElements
             };
+            if (outSystemTypes.Count > 0)
+                resultDoc["system_types"] = outSystemTypes;
             var pulledProjectInfo = ExtractPulledProjectInfo(doc, extraParams);
             if (pulledProjectInfo != null)
                 resultDoc["project_info"] = pulledProjectInfo;
@@ -1391,6 +1428,8 @@ namespace Bimmux.RevitDaemon
             IList<string> extraParams,
             List<object> outElements,
             List<object> outDiagnostics,
+            List<object> outSystemTypes,
+            HashSet<string> seenSystemTypeNames,
             ref bool pulledAnyMep)
         {
             bool Want(string name) => cats.Contains("all") || cats.Contains(name);
@@ -1653,15 +1692,109 @@ namespace Bimmux.RevitDaemon
                     var track = ElementTracker.TryRead(ts);
                     if (trackedOnly && track == null) continue;
                     var lvl = targetDoc.GetElement(ts.LevelId) as Level;
-                    var (outerLoop, _) = ExtractSketchLoops(targetDoc, ts.SketchId, ctx, linkXf);
+                    var (outerLoop, openingLoops) = ExtractSketchLoops(targetDoc, ts.SketchId, ctx, linkXf);
                     if (outerLoop.Count == 0) continue;
                     var typeEl = targetDoc.GetElement(ts.GetTypeId());
+                    double offsetFt = ts.get_Parameter(BuiltInParameter.TOPOSOLID_HEIGHTABOVELEVEL_PARAM)?.AsDouble() ?? 0.0;
                     var fields = new Dictionary<string, object>(StringComparer.Ordinal)
                     {
                         ["level"] = lvl?.Name ?? string.Empty,
                         ["type_name"] = typeEl?.Name ?? string.Empty,
+                        ["offset"] = ctx.FromFeet(offsetFt),
                         ["boundary"] = outerLoop
                     };
+                    if (openingLoops.Count > 0)
+                        fields["openings"] = openingLoops;
+                    if (typeEl is ToposolidType tt)
+                        BimBuilder.AddOwnToposolidThickness(tt, fields);
+
+                    try
+                    {
+                        var sse = ts.GetSlabShapeEditor();
+                        if (sse != null && sse.IsEnabled)
+                        {
+                            var rawVertsFt = new List<(double X, double Y, double Z)>();
+                            var transformedVerts = new List<XYZ>();
+                            bool hasNonCorner = false;
+                            foreach (SlabShapeVertex v in sse.SlabShapeVertices)
+                            {
+                                if (v == null || !v.IsValidObject || v.VertexType == SlabShapeVertexType.Invalid)
+                                    continue;
+                                var p = v.Position;
+                                rawVertsFt.Add((p.X, p.Y, p.Z));
+                                transformedVerts.Add(XfPt(p));
+                                if (v.VertexType == SlabShapeVertexType.Interior || v.VertexType == SlabShapeVertexType.Edge)
+                                    hasNonCorner = true;
+                            }
+
+                            var rawSplitLinesDoc = new List<((double X, double Y) Start, (double X, double Y) End)>();
+                            foreach (SlabShapeCrease crease in sse.SlabShapeCreases)
+                            {
+                                if (crease == null || crease.CreaseType != SlabShapeCreaseType.UserDrawn)
+                                    continue;
+                                XYZ p0 = null, p1 = null;
+                                if (crease.EndPoints != null && crease.EndPoints.Size >= 2)
+                                {
+                                    p0 = crease.EndPoints.get_Item(0)?.Position;
+                                    p1 = crease.EndPoints.get_Item(1)?.Position;
+                                }
+                                if ((p0 == null || p1 == null) && crease.Curve != null && crease.Curve.IsBound)
+                                {
+                                    p0 = crease.Curve.GetEndPoint(0);
+                                    p1 = crease.Curve.GetEndPoint(1);
+                                }
+                                if (p0 == null || p1 == null)
+                                    continue;
+                                var q0 = ctx.FromRevitXyz(XfPt(p0));
+                                var q1 = ctx.FromRevitXyz(XfPt(p1));
+                                rawSplitLinesDoc.Add((
+                                    (Convert.ToDouble(q0[0]), Convert.ToDouble(q0[1])),
+                                    (Convert.ToDouble(q1[0]), Convert.ToDouble(q1[1]))));
+                            }
+
+                            var canonicalSplitLines = BimBuilder.CanonicalizePulledSplitLines(rawSplitLinesDoc);
+                            if (canonicalSplitLines.Count > 0)
+                            {
+                                var slOut = new List<object>(canonicalSplitLines.Count);
+                                foreach (var sl in canonicalSplitLines)
+                                {
+                                    slOut.Add(new List<object>
+                                    {
+                                        new List<object> { sl.Start.X, sl.Start.Y },
+                                        new List<object> { sl.End.X, sl.End.Y }
+                                    });
+                                }
+                                fields["split_lines"] = slOut;
+                            }
+
+                            double flatZFt = (lvl?.ProjectElevation ?? 0.0) + offsetFt;
+                            if (BimBuilder.ShouldEmitPulledToposolidPoints(
+                                rawVertsFt, flatZFt, hasNonCorner, canonicalSplitLines.Count > 0))
+                            {
+                                var pulledPts = new List<(double X, double Y, double Z, List<object> Json)>(transformedVerts.Count);
+                                foreach (var pt in transformedVerts)
+                                {
+                                    var docPt = ctx.FromRevitXyz(pt);
+                                    pulledPts.Add((
+                                        Convert.ToDouble(docPt[0]),
+                                        Convert.ToDouble(docPt[1]),
+                                        Convert.ToDouble(docPt[2]),
+                                        docPt));
+                                }
+                                pulledPts.Sort((a, b) =>
+                                {
+                                    int cmp = a.X.CompareTo(b.X);
+                                    if (cmp != 0) return cmp;
+                                    cmp = a.Y.CompareTo(b.Y);
+                                    if (cmp != 0) return cmp;
+                                    return a.Z.CompareTo(b.Z);
+                                });
+                                fields["points"] = pulledPts.Select(p => (object)p.Json).ToList();
+                            }
+                        }
+                    }
+                    catch { }
+
                     outElements.Add(Wrap(ts, "toposolid", track, fields));
                 }
             }
@@ -1884,20 +2017,84 @@ namespace Bimmux.RevitDaemon
                     if (trackedOnly && track == null) continue;
 
                     var lvl = targetDoc.GetElement(f.LevelId) as Level;
-                    var (outerLoop, _) = ExtractSketchLoops(targetDoc, f.SketchId, ctx, linkXf);
+                    double levelElevFt = lvl?.ProjectElevation ?? 0.0;
                     double offsetFt = f.get_Parameter(BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM)?.AsDouble() ?? 0.0;
+                    double floorBaseZFt = levelElevFt + offsetFt;
+                    var (outerLoop, _) = ExtractSketchLoops(targetDoc, f.SketchId, ctx, linkXf);
 
                     var fields = new Dictionary<string, object>(StringComparer.Ordinal)
                     {
                         ["level"] = lvl?.Name ?? string.Empty,
                         ["type_name"] = f.FloorType?.Name ?? string.Empty,
-                        ["base_offset"] = ctx.FromFeet(offsetFt),
-                        ["representation"] = "sloped_floor",
-                        ["boundary"] = outerLoop
+                        ["representation"] = "sloped_floor"
                     };
-                    var slopeP = f.get_Parameter(BuiltInParameter.ROOF_SLOPE);
-                    if (slopeP != null && slopeP.HasValue && Math.Abs(slopeP.AsDouble()) > 1e-6)
-                        fields["slope"] = Math.Round(slopeP.AsDouble(), 6);
+
+                    var thicknessFt = BimBuilder.GetFloorTypeThicknessFt(f.FloorType);
+                    if (thicknessFt.HasValue && thicknessFt.Value > 1e-6)
+                        fields["thickness"] = ctx.FromFeet(thicknessFt.Value);
+
+                    BimBuilder.PulledRampGeometry pulledGeom = null;
+                    if (targetDoc.GetElement(f.SketchId) is Sketch rampSketch)
+                    {
+                        var boundaryVertsFt = ExtractSketchOuterBoundaryVerticesFt(rampSketch, out bool allEdgesStraight);
+                        if (boundaryVertsFt.Count >= 3 &&
+                            TryExtractFloorSlopeArrow(
+                                targetDoc,
+                                f,
+                                rampSketch,
+                                floorBaseZFt,
+                                boundaryVertsFt,
+                                out var arrowTailFt,
+                                out var arrowHeadFt,
+                                out double tailZFt,
+                                out double signedSlopeTan))
+                        {
+                            pulledGeom = BimBuilder.ExtractPulledRampGeometry(
+                                boundaryVertsFt,
+                                allEdgesStraight,
+                                arrowTailFt,
+                                arrowHeadFt,
+                                tailZFt,
+                                signedSlopeTan,
+                                levelElevFt);
+                        }
+                    }
+
+                    if (pulledGeom != null)
+                    {
+                        var startPt = XfPt(new XYZ(pulledGeom.StartFt.X, pulledGeom.StartFt.Y, pulledGeom.StartFt.Z));
+                        var endPt = XfPt(new XYZ(pulledGeom.EndFt.X, pulledGeom.EndFt.Y, pulledGeom.EndFt.Z));
+                        fields["base_offset"] = ctx.FromFeet(pulledGeom.EffectiveBaseOffsetFt);
+                        fields["width"] = ctx.FromFeet(pulledGeom.WidthFt);
+                        fields["height"] = ctx.FromFeet(pulledGeom.HeightFt);
+                        fields["slope"] = Math.Round(pulledGeom.SlopeTan, 6);
+                        fields["start"] = ctx.FromRevitXyz(startPt);
+                        fields["end"] = ctx.FromRevitXyz(endPt);
+                        fields["curve"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["type"] = "line",
+                            ["start"] = ctx.FromRevitXyz(startPt),
+                            ["end"] = ctx.FromRevitXyz(endPt)
+                        };
+                        if (!pulledGeom.IsRectangle)
+                        {
+                            fields["boundary"] = outerLoop;
+                            fields["slope_arrow"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["type"] = "line",
+                                ["start"] = ctx.FromRevitXyz(startPt),
+                                ["end"] = ctx.FromRevitXyz(endPt)
+                            };
+                        }
+                    }
+                    else
+                    {
+                        fields["base_offset"] = ctx.FromFeet(offsetFt);
+                        fields["boundary"] = outerLoop;
+                        var slopeP = f.get_Parameter(BuiltInParameter.ROOF_SLOPE);
+                        if (slopeP != null && slopeP.HasValue && Math.Abs(slopeP.AsDouble()) > 1e-6)
+                            fields["slope"] = Math.Round(slopeP.AsDouble(), 6);
+                    }
 
                     emittedRampIds.Add(f.Id.Value);
                     outElements.Add(Wrap(f, "ramp", track, fields));
@@ -1918,9 +2115,49 @@ namespace Bimmux.RevitDaemon
                         ["type_name"] = typeEl?.Name ?? string.Empty,
                         ["representation"] = "direct_shape"
                     };
-                    var meshDict = ExtractElementMesh(rEl, ctx, linkXf);
-                    if (meshDict != null)
-                        fields["mesh"] = meshDict;
+
+                    bool decodedSpec = false;
+                    var rampSpecJson = ElementTracker.TryReadRampSpec(rEl);
+                    if (!string.IsNullOrEmpty(rampSpecJson))
+                    {
+                        try
+                        {
+                            var specDict = JsonCodec.DeserializeObject(rampSpecJson);
+                            var deltaFt = (0.0, 0.0, 0.0);
+                            bool boundsOk = true;
+                            if (specDict.TryGetValue("bbox_min_ft", out var bMinObj) && bMinObj is IList<object> bMinList && bMinList.Count == 3 &&
+                                specDict.TryGetValue("bbox_max_ft", out var bMaxObj) && bMaxObj is IList<object> bMaxList && bMaxList.Count == 3)
+                            {
+                                var curBb = rEl.get_BoundingBox(null);
+                                if (curBb != null)
+                                {
+                                    boundsOk = BimBuilder.TryComputeRampSpecTranslationDelta(
+                                        (Convert.ToDouble(bMinList[0]), Convert.ToDouble(bMinList[1]), Convert.ToDouble(bMinList[2])),
+                                        (Convert.ToDouble(bMaxList[0]), Convert.ToDouble(bMaxList[1]), Convert.ToDouble(bMaxList[2])),
+                                        (curBb.Min.X, curBb.Min.Y, curBb.Min.Z),
+                                        (curBb.Max.X, curBb.Max.Y, curBb.Max.Z),
+                                        out deltaFt);
+                                }
+                            }
+                            if (boundsOk)
+                            {
+                                decodedSpec = BimBuilder.DecodeDirectShapeRampSpecToFields(
+                                    specDict,
+                                    deltaFt,
+                                    pt => ctx.FromRevitXyz(XfPt(new XYZ(pt.X, pt.Y, pt.Z))),
+                                    ctx.FromFeet,
+                                    fields);
+                            }
+                        }
+                        catch { }
+                    }
+
+                    if (!decodedSpec)
+                    {
+                        var meshDict = ExtractElementMesh(rEl, ctx, linkXf);
+                        if (meshDict != null)
+                            fields["mesh"] = meshDict;
+                    }
 
                     emittedRampIds.Add(rEl.Id.Value);
                     outElements.Add(Wrap(rEl, "ramp", track, fields));
@@ -1944,6 +2181,17 @@ namespace Bimmux.RevitDaemon
                         ["type_name"] = typeEl?.Name ?? string.Empty,
                         ["base_offset"] = ctx.FromFeet(baseOffsetFt)
                     };
+                    if (rl.Flipped)
+                        fields["flip"] = true;
+
+                    if (typeEl is RailingType railingTypeEl &&
+                        !string.IsNullOrEmpty(railingTypeEl.Name) &&
+                        !seenSystemTypeNames.Contains("railing:" + railingTypeEl.Name) &&
+                        BimBuilder.TryBuildPulledRailingSystemType(targetDoc, railingTypeEl, out var pulledSysType))
+                    {
+                        seenSystemTypeNames.Add("railing:" + railingTypeEl.Name);
+                        outSystemTypes.Add(pulledSysType);
+                    }
 
                     try
                     {
@@ -2967,6 +3215,144 @@ namespace Bimmux.RevitDaemon
                 }
             }
             return null;
+        }
+
+        private static List<(double X, double Y)> ExtractSketchOuterBoundaryVerticesFt(Sketch sketch, out bool allEdgesStraight)
+        {
+            allEdgesStraight = true;
+            var verts = new List<(double X, double Y)>();
+            if (sketch?.Profile == null || sketch.Profile.Size == 0)
+                return verts;
+
+            foreach (Curve c in sketch.Profile.get_Item(0))
+            {
+                if (c is Line)
+                {
+                    var p0 = c.GetEndPoint(0);
+                    verts.Add((p0.X, p0.Y));
+                }
+                else
+                {
+                    allEdgesStraight = false;
+                    var tess = c.Tessellate();
+                    for (int i = 0; i < tess.Count - 1; i++)
+                        verts.Add((tess[i].X, tess[i].Y));
+                }
+            }
+            return verts;
+        }
+
+        private static bool TryExtractFloorSlopeArrow(
+            Document doc,
+            Floor floor,
+            Sketch sketch,
+            double floorBaseZFt,
+            IReadOnlyList<(double X, double Y)> boundaryVertsFt,
+            out (double X, double Y) arrowTailFt,
+            out (double X, double Y) arrowHeadFt,
+            out double tailZFt,
+            out double signedSlopeTan)
+        {
+            arrowTailFt = (0.0, 0.0);
+            arrowHeadFt = (0.0, 0.0);
+            tailZFt = floorBaseZFt;
+            signedSlopeTan = 0.0;
+            if (doc == null || floor == null || sketch == null)
+                return false;
+
+            var sketchElemIds = sketch.GetAllElements();
+            var floorSlopeP = floor.get_Parameter(BuiltInParameter.ROOF_SLOPE);
+            double? floorSlopeVal = floorSlopeP != null && floorSlopeP.HasValue ? (double?)floorSlopeP.AsDouble() : null;
+
+            // Pass 1: explicit slope arrow in the floor sketch (has SPECIFY_SLOPE_OR_OFFSET)
+            foreach (var eid in sketchElemIds)
+            {
+                if (!(doc.GetElement(eid) is ModelCurve mc) || !(mc.GeometryCurve is Line arrowLine))
+                    continue;
+                var specParam = mc.get_Parameter(BuiltInParameter.SPECIFY_SLOPE_OR_OFFSET);
+                if (specParam == null)
+                    continue;
+
+                var p0 = arrowLine.GetEndPoint(0);
+                var p1 = arrowLine.GetEndPoint(1);
+                double arrowLenXy = Math.Sqrt(Math.Pow(p1.X - p0.X, 2) + Math.Pow(p1.Y - p0.Y, 2));
+                if (arrowLenXy < 1e-6)
+                    continue;
+
+                var tailLvlId = mc.get_Parameter(BuiltInParameter.SLOPE_ARROW_LEVEL_START)?.AsElementId();
+                var headLvlId = mc.get_Parameter(BuiltInParameter.SLOPE_ARROW_LEVEL_END)?.AsElementId();
+                double tailBaseZ = (tailLvlId != null && tailLvlId != ElementId.InvalidElementId && doc.GetElement(tailLvlId) is Level tl)
+                    ? tl.ProjectElevation
+                    : floorBaseZFt;
+                double headBaseZ = (headLvlId != null && headLvlId != ElementId.InvalidElementId && doc.GetElement(headLvlId) is Level hl)
+                    ? hl.ProjectElevation
+                    : floorBaseZFt;
+                double tailOff = mc.get_Parameter(BuiltInParameter.SLOPE_START_HEIGHT)?.AsDouble() ?? 0.0;
+                double headOff = mc.get_Parameter(BuiltInParameter.SLOPE_END_HEIGHT)?.AsDouble() ?? 0.0;
+                var arrowSlopeP = mc.get_Parameter(BuiltInParameter.ROOF_SLOPE);
+
+                var (resolvedTailZ, resolvedSlope) = BimBuilder.ResolveSlopeArrowSlopeAndTailZ(
+                    specParam.HasValue ? (int?)specParam.AsInteger() : null,
+                    arrowSlopeP != null && arrowSlopeP.HasValue ? (double?)arrowSlopeP.AsDouble() : null,
+                    floorSlopeVal,
+                    tailBaseZ,
+                    headBaseZ,
+                    tailOff,
+                    headOff,
+                    arrowLenXy);
+
+                if (Math.Abs(resolvedSlope) > 1e-9)
+                {
+                    arrowTailFt = (p0.X, p0.Y);
+                    arrowHeadFt = (p1.X, p1.Y);
+                    tailZFt = resolvedTailZ;
+                    signedSlopeTan = resolvedSlope;
+                    return true;
+                }
+            }
+
+            // Pass 2: fallback for a slope-defining boundary edge (CURVE_IS_SLOPE_DEFINING)
+            foreach (var eid in sketchElemIds)
+            {
+                if (!(doc.GetElement(eid) is ModelCurve mc) || !(mc.GeometryCurve is Line edgeLine))
+                    continue;
+                var defSlope = mc.get_Parameter(BuiltInParameter.CURVE_IS_SLOPE_DEFINING);
+                if (defSlope == null || !defSlope.HasValue || defSlope.AsInteger() == 0)
+                    continue;
+                var slopeP = mc.get_Parameter(BuiltInParameter.ROOF_SLOPE) ?? floorSlopeP;
+                if (slopeP == null || !slopeP.HasValue || Math.Abs(slopeP.AsDouble()) <= 1e-9)
+                    continue;
+
+                var e0 = edgeLine.GetEndPoint(0);
+                var e1 = edgeLine.GetEndPoint(1);
+                double ex = e1.X - e0.X;
+                double ey = e1.Y - e0.Y;
+                double elen = Math.Sqrt(ex * ex + ey * ey);
+                if (elen < 1e-6)
+                    continue;
+
+                var mid = ((e0.X + e1.X) * 0.5, (e0.Y + e1.Y) * 0.5);
+                double nx = -ey / elen;
+                double ny = ex / elen;
+                if (boundaryVertsFt != null && boundaryVertsFt.Count > 0)
+                {
+                    double cx = boundaryVertsFt.Average(v => v.X);
+                    double cy = boundaryVertsFt.Average(v => v.Y);
+                    if ((cx - mid.Item1) * nx + (cy - mid.Item2) * ny < 0.0)
+                    {
+                        nx = -nx;
+                        ny = -ny;
+                    }
+                }
+
+                arrowTailFt = mid;
+                arrowHeadFt = (mid.Item1 + nx, mid.Item2 + ny);
+                tailZFt = floorBaseZFt;
+                signedSlopeTan = slopeP.AsDouble();
+                return true;
+            }
+
+            return false;
         }
 
         private static void ExtractSpatialBoundaries(

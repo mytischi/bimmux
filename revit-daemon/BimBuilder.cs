@@ -343,6 +343,16 @@ namespace Bimmux.RevitDaemon
         public List<ToposolidType> ToposolidTypes { get; }
         public List<StairsType> StairsTypes { get; }
         public List<RailingType> RailingTypes { get; }
+        public Dictionary<string, BimBuilder.RailingTypeSpecModel> RailingSpecsByName { get; } =
+            new Dictionary<string, BimBuilder.RailingTypeSpecModel>(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, string> ResolvedRailingTypeNames { get; } =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> AppliedOwnRailingTypes { get; } =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        /// <summary>What every railing and railing type of the whole IR must look like, also for unchanged ones.</summary>
+        public BimBuilder.WantedRailingPlans WantedRailings { get; }
+        public HashSet<string> WarnedRailingTypes { get; } =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public List<FamilySymbol> FamilySymbols { get; }
         public Dictionary<long, List<(ElementId Id, string Side)>> PendingStairSideRailings { get; } =
             new Dictionary<long, List<(ElementId Id, string Side)>>();
@@ -363,6 +373,10 @@ namespace Bimmux.RevitDaemon
             ToposolidTypes.RemoveAll(Dead);
             StairsTypes.RemoveAll(Dead);
             RailingTypes.RemoveAll(Dead);
+            var liveRailingNames = new HashSet<string>(RailingTypes.Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
+            AppliedOwnRailingTypes.RemoveWhere(n => !liveRailingNames.Contains(n));
+            foreach (var key in ResolvedRailingTypeNames.Where(kv => !liveRailingNames.Contains(kv.Value)).Select(kv => kv.Key).ToList())
+                ResolvedRailingTypeNames.Remove(key);
             FamilySymbols.RemoveAll(Dead);
             DropDead(LevelsByName);
             DropDead(LevelsBySyncKey);
@@ -441,6 +455,7 @@ namespace Bimmux.RevitDaemon
             TxContext = txContext;
             ShortCurveTol = doc.Application.ShortCurveTolerance;
             SourceId = sourceId ?? (JsonCodec.GetString(JsonCodec.GetObject(ir, "source"), "id", string.Empty) ?? string.Empty);
+            WantedRailings = BimBuilder.CollectWantedRailingPlans(ir);
             CurtainInsertCellsByWall = BimBuilder.CollectCurtainInsertCellsByWall(
                 ir != null && ir.TryGetValue("elements", out var irElsObj) && irElsObj is IList<object> irElsList
                     ? irElsList.OfType<Dictionary<string, object>>()
@@ -1777,18 +1792,53 @@ namespace Bimmux.RevitDaemon
             throw MissingTypeEx("WallType", typeName, syncKey, b.WallTypes.Select(t => t.Name));
         }
 
-        private static ToposolidType ResolveToposolidType(BimBuildContext b, string typeName, string syncKey)
+        private static ToposolidType ResolveToposolidType(
+            BimBuildContext b,
+            string typeName,
+            double? thicknessMm,
+            string materialName,
+            string syncKey)
         {
-            if (!string.IsNullOrEmpty(typeName))
+            var exact = string.IsNullOrEmpty(typeName)
+                ? null
+                : b.ToposolidTypes.FirstOrDefault(t => string.Equals(t.Name, typeName, StringComparison.OrdinalIgnoreCase));
+            if (!thicknessMm.HasValue)
             {
-                var exact = b.ToposolidTypes.FirstOrDefault(t => string.Equals(t.Name, typeName, StringComparison.OrdinalIgnoreCase));
-                if (exact != null) return exact;
+                if (exact != null)
+                    return exact;
             }
+            else
+            {
+                bool create = b.FallbackTypes || string.IsNullOrEmpty(typeName);
+                bool hasSeed = b.ToposolidTypes.Any(t => t.GetCompoundStructure() != null);
+                var decision = DecideTypeByThickness(
+                    typeName, thicknessMm, thicknessMm.Value, create, hasSeed,
+                    ReadToposolidTypeThicknesses(b, materialName), "bimmux Toposolid ");
+                if (decision.Kind == ThicknessTypeDecisionKind.UseExisting)
+                    return b.ToposolidTypes.First(t => string.Equals(t.Name, decision.TargetTypeName, StringComparison.OrdinalIgnoreCase));
+                if (decision.Kind == ThicknessTypeDecisionKind.CreateOwn)
+                {
+                    var own = CreateOwnToposolidType(b, decision.TargetTypeName, thicknessMm.Value, materialName, syncKey);
+                    if (own != null)
+                        return own;
+                }
+                if (exact != null)
+                {
+                    AddOwnTypeWarning(b, syncKey,
+                        $"Toposolid type '{exact.Name}' does not match thickness {FormatSizeMm(thicknessMm.Value)} mm of the toposolid" +
+                        (create ? ", and the exact type could not be built." : ". Pass --fallback-types to build the exact type."));
+                    return exact;
+                }
+            }
+
             var fb = b.ToposolidTypes.FirstOrDefault();
             if ((b.FallbackTypes || string.IsNullOrEmpty(typeName)) && fb != null)
             {
                 if (!string.IsNullOrEmpty(typeName))
                     AddFallbackWarning(b, syncKey, "ToposolidType", typeName, fb.Name);
+                else if (thicknessMm.HasValue)
+                    AddOwnTypeWarning(b, syncKey,
+                        $"Toposolid needs thickness {FormatSizeMm(thicknessMm.Value)} mm, but got type '{fb.Name}'.");
                 return fb;
             }
             throw MissingTypeEx("ToposolidType", typeName, syncKey, b.ToposolidTypes.Select(t => t.Name));
