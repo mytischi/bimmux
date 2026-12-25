@@ -852,15 +852,36 @@ fn offset_wall_line(start: [f64; 2], end: [f64; 2], arc_deg: f64, shift: f64) ->
     (moved(start, t), moved(end, t))
 }
 
-fn wall_height(el: &Value, base_z: f64, levels: &HashMap<String, LevelInfo>) -> f64 {
+/// Resolve an element's vertical height (mm) from `top_level` + `top_offset` or explicit `height`.
+/// Returns `(height_mm, non_positive_raw)`:
+/// - Any finite positive height passes through unchanged (no silent 100 mm floor).
+/// - Omitted height falls back to `default_mm` without warning.
+/// - Explicit zero/negative (or inverted `top_level`) height returns `Some(raw)` so callers warn.
+fn resolve_bimc_height(
+    el: &Value,
+    base_z: f64,
+    levels: &HashMap<String, LevelInfo>,
+    default_mm: f64,
+) -> (f64, Option<f64>) {
     let top_offset = el.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0);
-    el.get("top_level")
+    if let Some(tl) = el
+        .get("top_level")
         .and_then(Value::as_str)
         .and_then(|g| levels.get(g))
-        .map(|tl| (tl.elevation + top_offset) - base_z)
-        .filter(|h| *h > 10.0)
-        .or_else(|| el.get("height").and_then(Value::as_f64).filter(|h| *h > 10.0))
-        .unwrap_or(3000.0)
+    {
+        let dh = (tl.elevation + top_offset) - base_z;
+        if dh.is_finite() && dh > 0.0 {
+            return (dh, None);
+        }
+        return (dh, Some(dh));
+    }
+    if let Some(h) = el.get("height").and_then(Value::as_f64) {
+        if h.is_finite() && h > 0.0 {
+            return (h, None);
+        }
+        return (h, Some(h));
+    }
+    (default_mm, None)
 }
 
 fn short_guid_slug(guid: &str, fallback_id: &str) -> String {
@@ -3277,11 +3298,13 @@ pub fn convert_bimc_project(
                 loc_to_mid_ratio = ratio;
                 let base_z = levels_by_guid.get(lvl_guid).map_or(default_level_elev, |l| l.elevation)
                     + el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0);
-                let height = wall_height(el, base_z, &levels_by_guid).max(100.0);
-                if let Some(plan) =
-                    curtain_types.as_ref().and_then(|c| c.plan(wall_type, el, length, height, ratio))
-                {
-                    curtain_plans.insert(guid.to_string(), plan);
+                let (height, _) = resolve_bimc_height(el, base_z, &levels_by_guid, 3000.0);
+                if height > 0.0 {
+                    if let Some(plan) =
+                        curtain_types.as_ref().and_then(|c| c.plan(wall_type, el, length, height, ratio))
+                    {
+                        curtain_plans.insert(guid.to_string(), plan);
+                    }
                 }
                 wall_type_thick_mm.entry(wall_type.to_string()).or_insert(ct.thickness);
             } else {
@@ -3528,7 +3551,25 @@ pub fn convert_bimc_project(
                     let base_offset = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0);
                     let top_offset = el.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0);
                     let base_z = winfo.level_elev + base_offset;
-                    let height = wall_height(el, base_z, &levels_by_guid);
+                    let (height, bad_height) = resolve_bimc_height(el, base_z, &levels_by_guid, 3000.0);
+                    if let Some(raw_h) = bad_height {
+                        diagnostics_out.push(json!({
+                            "filter": "bimmux-bimcraft",
+                            "level": "warn",
+                            "code": "BIMCRAFT_NON_POSITIVE_HEIGHT",
+                            "message": format!(
+                                "Wall {} ({}) has non-positive height ({:.3} mm); skipped.",
+                                id_str, winfo.sync_key, raw_h
+                            ),
+                            "metrics": {
+                                "kind": "wall",
+                                "sync_key": winfo.sync_key,
+                                "bimcraft_id": id_str,
+                                "height_mm": raw_h,
+                            }
+                        }));
+                        continue;
+                    }
                     let z = base_z - origin_shift[2];
 
                     let mut obj = Map::new();
@@ -3540,7 +3581,7 @@ pub fn convert_bimc_project(
                         obj.insert("top_level".to_string(), json!(tl.name));
                     }
                     obj.insert("top_offset".to_string(), json!(top_offset));
-                    obj.insert("height".to_string(), json!(height.max(100.0)));
+                    obj.insert("height".to_string(), json!(height));
                     obj.insert("base_offset".to_string(), json!(base_offset));
                     obj.insert("top_offset".to_string(), json!(top_offset));
                     obj.insert("type_name".to_string(), json!(type_name));
@@ -3949,11 +3990,26 @@ pub fn convert_bimc_project(
                     let base_offset = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0);
                     let top_offset = el.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0);
                     let base_z = lvl_elev + base_offset;
-                    let height = top_level_info
-                        .map(|tl| (tl.elevation + top_offset) - base_z)
-                        .filter(|h| *h > 10.0)
-                        .or_else(|| el.get("height").and_then(Value::as_f64).filter(|h| *h > 10.0))
-                        .unwrap_or(3000.0);
+                    let sk = rt_sync_key.unwrap_or_else(|| format!("bimcraft/col/{}", slug));
+                    let (height, bad_height) = resolve_bimc_height(el, base_z, &levels_by_guid, 3000.0);
+                    if let Some(raw_h) = bad_height {
+                        diagnostics_out.push(json!({
+                            "filter": "bimmux-bimcraft",
+                            "level": "warn",
+                            "code": "BIMCRAFT_NON_POSITIVE_HEIGHT",
+                            "message": format!(
+                                "Column {} ({}) has non-positive height ({:.3} mm); skipped.",
+                                id_str, sk, raw_h
+                            ),
+                            "metrics": {
+                                "kind": "column",
+                                "sync_key": sk,
+                                "bimcraft_id": id_str,
+                                "height_mm": raw_h,
+                            }
+                        }));
+                        continue;
+                    }
                     let angle = el.get("angle").and_then(Value::as_f64).unwrap_or(0.0);
                     let type_guid = el.get("type").and_then(Value::as_str).unwrap_or("");
                     let type_name = guid_to_name
@@ -3961,7 +4017,6 @@ pub fn convert_bimc_project(
                         .cloned()
                         .unwrap_or_else(|| "Rectangular 400 x 400".to_string());
 
-                    let sk = rt_sync_key.unwrap_or_else(|| format!("bimcraft/col/{}", slug));
                     let mut obj = Map::new();
                     obj.insert("sync_key".to_string(), json!(sk));
                     obj.insert("kind".to_string(), json!("column"));
@@ -3971,7 +4026,7 @@ pub fn convert_bimc_project(
                         obj.insert("top_level".to_string(), json!(tl.name));
                     }
                     obj.insert("top_offset".to_string(), json!(top_offset));
-                    obj.insert("height".to_string(), json!(height.max(100.0)));
+                    obj.insert("height".to_string(), json!(height));
                     obj.insert("rotation_deg".to_string(), json!(angle));
                     obj.insert("type_name".to_string(), json!(type_name));
                     if let Some(&(cw, cd)) = column_type_dims_mm
@@ -4913,11 +4968,26 @@ pub fn convert_bimc_project(
                         .get("top_level")
                         .and_then(Value::as_str)
                         .and_then(|tg| levels_by_guid.get(tg));
-                    let height_mm = if let Some(tl) = top_lvl_info {
-                        (tl.elevation - z_base).max(100.0)
-                    } else {
-                        el.get("height").and_then(Value::as_f64).unwrap_or(3000.0).max(100.0)
-                    };
+                    let sk = rt_sync_key.unwrap_or_else(|| format!("bimcraft/mass/{}", slug));
+                    let (height_mm, bad_height) = resolve_bimc_height(el, z_base, &levels_by_guid, 3000.0);
+                    if let Some(raw_h) = bad_height {
+                        diagnostics_out.push(json!({
+                            "filter": "bimmux-bimcraft",
+                            "level": "warn",
+                            "code": "BIMCRAFT_NON_POSITIVE_HEIGHT",
+                            "message": format!(
+                                "Mass {} ({}) has non-positive height ({:.3} mm); skipped.",
+                                id_str, sk, raw_h
+                            ),
+                            "metrics": {
+                                "kind": "mass",
+                                "sync_key": sk,
+                                "bimcraft_id": id_str,
+                                "height_mm": raw_h,
+                            }
+                        }));
+                        continue;
+                    }
                     let z_top = z_base + height_mm;
                     let top_xy = extract_points2_mm(el.get("top"));
                     let a_base_m2 = polygon_area_xy_mm2(&bnd_xy) * 1e-6;
@@ -4962,7 +5032,6 @@ pub fn convert_bimc_project(
                         }
                     }
 
-                    let sk = rt_sync_key.unwrap_or_else(|| format!("bimcraft/mass/{}", slug));
                     let mut obj = Map::new();
                     obj.insert("sync_key".to_string(), json!(sk));
                     obj.insert("kind".to_string(), json!("mass"));
@@ -11034,5 +11103,63 @@ mod tests {
         let st_top2 = els2.iter().find(|e| e["sync_key"] == st_top["sync_key"]).unwrap();
         assert!((st_top2["base_offset"].as_f64().unwrap() - (-300.0)).abs() < 1e-6);
         assert!((st_top2["top_offset"].as_f64().unwrap() - (-300.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn arc162_low_positive_heights_pass_unchanged_and_non_positive_warns() {
+        let project = json!({
+            "uid": 16201,
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "L1", "elevation": 0.0 },
+                "2": { "guid": "lvl-2", "category": "level", "name": "L2", "elevation": 3000.0 },
+                // Positive heights < 100 mm (including < 10 mm) must pass through unchanged
+                "3": { "guid": "w-5", "category": "wall", "level": "lvl-1", "start": [0.0, 0.0], "end": [3000.0, 0.0], "height": 5.0 },
+                "4": { "guid": "w-14", "category": "wall", "level": "lvl-1", "start": [0.0, 1000.0], "end": [3000.0, 1000.0], "height": 14.2, "base_offset": 3000.0 },
+                "5": { "guid": "w-99", "category": "wall", "level": "lvl-1", "start": [0.0, 2000.0], "end": [3000.0, 2000.0], "height": 99.0 },
+                "6": { "guid": "c-40", "category": "column", "level": "lvl-1", "at": [1000.0, 3000.0], "height": 40.0 },
+                "7": { "guid": "m-35", "category": "mass", "level": "lvl-1", "boundary": [[0.0, 4000.0], [1000.0, 4000.0], [1000.0, 5000.0], [0.0, 5000.0]], "height": 35.0 },
+                // Zero and negative heights must emit warnings naming each element
+                "8": { "guid": "w-zero", "category": "wall", "level": "lvl-1", "start": [0.0, 6000.0], "end": [3000.0, 6000.0], "height": 0.0 },
+                "9": { "guid": "w-neg", "category": "wall", "level": "lvl-1", "start": [0.0, 7000.0], "end": [3000.0, 7000.0], "height": -25.0 },
+                "10": { "guid": "c-inv", "category": "column", "level": "lvl-2", "top_level": "lvl-1", "at": [2000.0, 3000.0], "height": 3000.0 },
+                "11": { "guid": "m-zero", "category": "mass", "level": "lvl-1", "boundary": [[0.0, 8000.0], [1000.0, 8000.0], [1000.0, 9000.0], [0.0, 9000.0]], "height": 0.0 }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+        let els = ir["elements"].as_array().unwrap();
+
+        let by_id = |id: &str| els.iter().find(|e| e["extensions"]["bimcraft_id"] == id);
+        assert!((by_id("3").unwrap()["height"].as_f64().unwrap() - 5.0).abs() < 1e-6);
+        assert!((by_id("4").unwrap()["height"].as_f64().unwrap() - 14.2).abs() < 1e-6);
+        assert!((by_id("5").unwrap()["height"].as_f64().unwrap() - 99.0).abs() < 1e-6);
+        assert!((by_id("6").unwrap()["height"].as_f64().unwrap() - 40.0).abs() < 1e-6);
+        assert!((by_id("7").unwrap()["height"].as_f64().unwrap() - 35.0).abs() < 1e-6);
+
+        // Zero/negative elements must not be silently clamped into positive elements
+        assert!(by_id("8").is_none());
+        assert!(by_id("9").is_none());
+        assert!(by_id("10").is_none());
+        assert!(by_id("11").is_none());
+
+        // Each zero/negative element produces a warn diagnostic naming its bimcraft_id and sync_key
+        let warns: Vec<&Value> = ir["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .filter(|d| d["code"] == "BIMCRAFT_NON_POSITIVE_HEIGHT" && d["level"] == "warn")
+            .collect();
+        assert_eq!(warns.len(), 4, "expected 4 non-positive height warnings, got {:?}", warns);
+        for id in ["8", "9", "10", "11"] {
+            assert!(
+                warns.iter().any(|w| {
+                    w["metrics"]["bimcraft_id"] == id
+                        && w["message"].as_str().is_some_and(|m| m.contains(id))
+                }),
+                "missing warning naming element id {}",
+                id
+            );
+        }
     }
 }

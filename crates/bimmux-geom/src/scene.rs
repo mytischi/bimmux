@@ -557,6 +557,7 @@ fn compile_scene_element(
         }
         "room" | "area" => {
             let default_h_mm = if kind == "room" { 2800.0 } else { 150.0 };
+            // Viewport visualization bounds for non-solid spatial volumes (keeps rooms/areas pickable).
             let h_mm = positive_f64(el.get("height"))
                 .map(|h| (h * scale).clamp(50.0, 20000.0))
                 .unwrap_or(default_h_mm);

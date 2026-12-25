@@ -2283,7 +2283,8 @@ pub fn arc_wall_subsegment_prism(
     if sub_sweep.abs() * arc.radius < 1.0 {
         return None;
     }
-    let half_t = (thickness.max(10.0)) * 0.5;
+    // Degeneracy guard only: preserve thin positive wall thicknesses, keep inner radius positive.
+    let half_t = (thickness.max(1e-3)) * 0.5;
     let r_out = arc.radius + half_t;
     let r_in = (arc.radius - half_t).max(1.0);
     let n = ((sub_sweep.abs().to_degrees() / 5.0).ceil() as usize).clamp(6, 64);
@@ -2357,8 +2358,8 @@ pub fn wall_curve_length_mm(curve: &Value, scale: f64) -> Option<f64> {
 }
 
 /// Resolve vertical element height (mm) with uniform priority:
-/// 1) `top_level` (+ optional `top_offset`) minus `base_z_mm` when > 10 mm
-/// 2) explicit `height` (preserving negative sign for downward columns when |h| > 10 mm)
+/// 1) `top_level` (+ optional `top_offset`) minus `base_z_mm` when > 1e-3 mm
+/// 2) explicit `height` (preserving negative sign for downward columns when |h| > 1e-3 mm)
 /// 3) `default_height_mm`
 pub fn resolve_constrained_height_mm(
     el: &Value,
@@ -2375,7 +2376,7 @@ pub fn resolve_constrained_height_mm(
                 .unwrap_or(0.0)
                 * scale;
             let dh = (tz + top_off) - base_z_mm;
-            if dh > 10.0 {
+            if dh.is_finite() && dh > 1e-3 {
                 return dh;
             }
         }
@@ -2383,7 +2384,7 @@ pub fn resolve_constrained_height_mm(
     el.get("height")
         .and_then(Value::as_f64)
         .map(|v| v * scale)
-        .filter(|v| v.abs() > 10.0)
+        .filter(|v| v.is_finite() && v.abs() > 1e-3)
         .unwrap_or(default_height_mm)
 }
 
@@ -2840,7 +2841,9 @@ fn build_straight_stair_run_mesh(
     let z_body_top = z_start + body_rise;
     let dt = len / n_treads as f64;
     let cos_pitch = len / len.hypot(body_rise);
-    let waist_vert = (waist_mm.max(40.0) / cos_pitch.max(0.35)).min(waist_mm.max(40.0) * 2.8);
+    // Numerical guard only: keep waist > 0 and bound vertical projection on steep pitches (cos >= 0.35).
+    let waist_eff = waist_mm.max(1.0);
+    let waist_vert = (waist_eff / cos_pitch.max(0.35)).min(waist_eff * 2.8);
 
     let mut profile: Vec<[f64; 2]> = Vec::with_capacity(n_treads * 2 + 4);
     if rise > 0.0 {
@@ -2950,8 +2953,7 @@ fn resolve_stair_parts(
         scale,
         defs.wall_default_height_mm,
     )
-    .abs()
-    .max(100.0);
+    .abs();
 
     let total_risers_opt = el
         .get("riser_count")
@@ -2974,7 +2976,8 @@ fn resolve_stair_parts(
                     let (s, _) = parse_pt2_or_pt3_xy(run.get("start")?, scale)?;
                     let (e, _) = parse_pt2_or_pt3_xy(run.get("end")?, scale)?;
                     let l = (e[0] - s[0]).hypot(e[1] - s[1]);
-                    (l > 1.0).then_some(l / default_tread.max(50.0))
+                    // Non-zero denominator for proportional run weighting when riser_count is omitted.
+                    (l > 1.0).then_some(l / default_tread.max(1.0))
                 })
                 .unwrap_or(1.0);
             weights.push(w);
@@ -2996,7 +2999,8 @@ fn resolve_stair_parts(
                 .map(|z| z * scale)
                 .unwrap_or(cur_z);
             let run_z1 = if ri + 1 == runs.len() {
-                (base_z + total_height).max(run_z0 + 50.0)
+                // Degeneracy guard if an earlier run's explicit base_elevation overshoots total_height.
+                (base_z + total_height).max(run_z0 + 1.0)
             } else {
                 run_z0 + run_rise
             };
@@ -3373,7 +3377,8 @@ fn resolve_ramp_parts(
                     .unwrap_or(0.0);
                 let len = positive_f64(el.get("length"))
                     .map(|v| v * scale)
-                    .unwrap_or_else(|| (rise / slope.max(0.01)).max(500.0));
+                    // Non-zero slope/length guard only; do not inflate short threshold ramps to 500 mm.
+                    .unwrap_or_else(|| (rise / slope.max(1e-4)).max(1.0));
                 let (sa, ca) = ang_deg.to_radians().sin_cos();
                 [s[0] + len * ca, s[1] + len * sa]
             });
@@ -3439,8 +3444,8 @@ pub fn build_railing_mesh(
     let rail_h = positive_f64(el.get("height"))
         .map(|v| v * scale)
         .or_else(|| positive_f64(el.get("height_mm")))
-        .unwrap_or(defs.railing_height_mm)
-        .max(100.0);
+        .unwrap_or(defs.railing_height_mm);
+    // Degeneracy guard for procedural handrail/post/panel cross-section width.
     let rail_t = positive_f64(el.get("thickness_mm"))
         .or_else(|| positive_f64(el.get("thickness")).map(|v| v * scale))
         .unwrap_or(defs.railing_thickness_mm)
@@ -3553,7 +3558,8 @@ pub fn build_railing_mesh(
         return None;
     }
 
-    let handrail_h = rail_t.clamp(35.0, 75.0);
+    // Cap handrail profile height to total rail_h so low railings stay within [0, rail_h].
+    let handrail_h = rail_t.clamp(35.0, 75.0).min(rail_h);
     let post_w = (rail_t * 0.75).clamp(24.0, 60.0);
     let panel_t = (rail_t * 0.36).clamp(12.0, 24.0);
     let mut parts: Vec<RawMesh> = Vec::new();
@@ -3606,23 +3612,25 @@ pub fn build_railing_mesh(
             }
         }
 
-        // 3. Vertical posts at endpoints and <= 1200 mm intervals
+        // 3. Vertical posts at endpoints and <= 1200 mm intervals (only when space exists under handrail)
         let n_spans = (len_xy / 1200.0).ceil().max(1.0) as usize;
         let hp = post_w * 0.5;
-        let post_h = (rail_h - handrail_h).max(20.0);
-        for k in 0..=n_spans {
-            let t = k as f64 / n_spans as f64;
-            let cx = a[0] + t * dx;
-            let cy = a[1] + t * dy;
-            let cz = a[2] + t * (b[2] - a[2]);
-            let footprint = [
-                [cx - hp * dir[0] - hp * left_n[0], cy - hp * dir[1] - hp * left_n[1]],
-                [cx + hp * dir[0] - hp * left_n[0], cy + hp * dir[1] - hp * left_n[1]],
-                [cx + hp * dir[0] + hp * left_n[0], cy + hp * dir[1] + hp * left_n[1]],
-                [cx - hp * dir[0] + hp * left_n[0], cy - hp * dir[1] + hp * left_n[1]],
-            ];
-            if let Some(m) = extruded_polygon_prism_with_holes(&footprint, &[], cz, cz + post_h) {
-                parts.push(m);
+        let post_h = rail_h - handrail_h;
+        if post_h > 1.0 {
+            for k in 0..=n_spans {
+                let t = k as f64 / n_spans as f64;
+                let cx = a[0] + t * dx;
+                let cy = a[1] + t * dy;
+                let cz = a[2] + t * (b[2] - a[2]);
+                let footprint = [
+                    [cx - hp * dir[0] - hp * left_n[0], cy - hp * dir[1] - hp * left_n[1]],
+                    [cx + hp * dir[0] - hp * left_n[0], cy + hp * dir[1] - hp * left_n[1]],
+                    [cx + hp * dir[0] + hp * left_n[0], cy + hp * dir[1] + hp * left_n[1]],
+                    [cx - hp * dir[0] + hp * left_n[0], cy - hp * dir[1] + hp * left_n[1]],
+                ];
+                if let Some(m) = extruded_polygon_prism_with_holes(&footprint, &[], cz, cz + post_h) {
+                    parts.push(m);
+                }
             }
         }
     }
@@ -3832,6 +3840,55 @@ mod stair_ramp_railing_tests {
         assert_eq!(flights.len(), 1);
         assert!((flights[0].p0[2] - 1650.0).abs() < 1e-6);
         assert!((flights[0].p1[2] - 3300.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn arc162_low_heights_are_not_silently_clamped_to_100mm() {
+        let mut lvl_z = HashMap::new();
+        lvl_z.insert("l1".to_string(), 0.0);
+
+        // Walls below 10 mm and below 100 mm resolve to exact height
+        let wall_5 = json!({ "kind": "wall", "level": "L1", "height": 5.0 });
+        assert!(
+            (resolve_constrained_height_mm(&wall_5, 0.0, &lvl_z, 1.0, 3000.0) - 5.0).abs() < 1e-6
+        );
+        let wall_14 = json!({ "kind": "wall", "level": "L1", "height": 14.2 });
+        assert!(
+            (resolve_constrained_height_mm(&wall_14, 3000.0, &lvl_z, 1.0, 3000.0) - 14.2).abs()
+                < 1e-6
+        );
+
+        // Low single-step stair (< 100 mm) keeps its exact height
+        let low_stair = json!({
+            "sync_key": "stair/low",
+            "kind": "stair",
+            "level": "L1",
+            "height": 60.0,
+            "width": 1000.0,
+            "riser_count": 1,
+            "start": [0.0, 0.0, 0.0],
+            "end": [300.0, 0.0, 0.0],
+            "waist_thickness": 20.0
+        });
+        let sm = build_stair_mesh(&low_stair, 1.0, &lvl_z).expect("low stair mesh");
+        let sm_max_z = sm.0.iter().map(|v| v[2]).fold(f64::NEG_INFINITY, f64::max);
+        assert!((sm_max_z - 60.0).abs() < 1e-6, "sm_max_z={sm_max_z}");
+
+        // Low railing (< 100 mm) keeps its exact height and stays watertight
+        let low_rail = json!({
+            "sync_key": "rail/low",
+            "kind": "railing",
+            "level": "L1",
+            "height": 60.0,
+            "thickness_mm": 40.0,
+            "path": [{ "type": "line", "start": [0.0, 0.0, 0.0], "end": [2000.0, 0.0, 0.0] }]
+        });
+        let rm = build_railing_mesh(&low_rail, 1.0, &lvl_z, None).expect("low rail mesh");
+        assert!(mesh_is_closed(&rm), "low railing mesh must be watertight");
+        let rm_min_z = rm.0.iter().map(|v| v[2]).fold(f64::INFINITY, f64::min);
+        let rm_max_z = rm.0.iter().map(|v| v[2]).fold(f64::NEG_INFINITY, f64::max);
+        assert!((rm_min_z - 0.0).abs() < 1e-6, "rm_min_z={rm_min_z}");
+        assert!((rm_max_z - 60.0).abs() < 1e-6, "rm_max_z={rm_max_z}");
     }
 }
 
