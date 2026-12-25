@@ -116,7 +116,7 @@ bimmux-rhino read concept.3dm --map mapping.yaml `
   | bimmux --target 2026 --doc MyModel apply - --fallback-types --colors --prune --timeout-ms 300000 --json
 ```
 Large models are applied in parts:
-- `--batch-seconds <s>` (default `30`) commits about every `<s>` seconds. If an apply is interrupted, repeat the same command: it continues from the last committed part without duplicates. `0` applies everything in one transaction.
+- `--batch-seconds <s>` (default `30`) commits about every `<s>` seconds. If an apply is interrupted, repeat the same command: it continues from the last committed part without duplicates. `0` applies everything in one transaction. Progress of every part (families prepared and loaded, elements in the model) goes to stderr, also with `--json`. If parts stop adding anything, the command ends with `APPLY_STALLED`: report it, do not repeat the command blindly.
 - `--timeout-ms <ms>` (default `120000`) is the wait for one part, not for the whole apply.
 
 Partial transfer (`--only`):

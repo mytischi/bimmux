@@ -511,11 +511,7 @@ pub fn run_apply(
         base_params,
         effective_timeout_ms,
         batch_seconds,
-        |done, total| {
-            if !json_mode {
-                eprintln!("Applied part: {}/{} elements are in the model...", done, total);
-            }
-        },
+        |batch| eprintln!("{}", apply_batches::progress_line(batch)),
     )?;
     if let Some(ref outcome) = only_outcome {
         if let Some(res_obj) = resp.get_mut("result").and_then(Value::as_object_mut) {

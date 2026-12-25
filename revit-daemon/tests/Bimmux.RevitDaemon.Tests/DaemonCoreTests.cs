@@ -1387,6 +1387,7 @@ namespace Bimmux.RevitDaemon.Tests
                     ["failed_families"] = new List<object> { "fam/a" }
                 }
             });
+            Assert.True(batch.Resumed);
             Assert.True(batch.Complete);
             Assert.Equal(7, batch.NextIndex);
             Assert.True(batch.MepMutated);
@@ -1400,6 +1401,7 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(9, ((Dictionary<string, object>)res["resume"])["next_index"]);
 
             var whole = ApplyBatch.FromParams(new Dictionary<string, object>());
+            Assert.False(whole.Resumed);
             Assert.False(whole.Enabled);
             Assert.False(whole.ToResult(20).ContainsKey("resume"));
         }

@@ -13,15 +13,40 @@ use crate::pipe;
 
 pub(crate) const DEFAULT_BATCH_SECONDS: u64 = 30;
 
+/// Parts in a row without any progress after which the apply stops with an error instead of looping forever.
+const MAX_IDLE_PARTS: u32 = 3;
+
+/// One line about a finished part. It goes to stderr, so `--json` output on stdout stays clean.
+pub(crate) fn progress_line(batch: &Value) -> String {
+    let n = |k: &str| batch[k].as_u64().unwrap_or(0);
+    let elements = format!("{}/{} elements are in the model", n("elements_done"), n("elements_total"));
+    if n("families_done") < n("families_total") {
+        return format!(
+            "Applied part: families prepared {0}/{2}, loaded {1}/{2}; {3}...",
+            n("families_prepared"), n("families_done"), n("families_total"), elements
+        );
+    }
+    format!("Applied part: {elements}...")
+}
+
+/// Progress of a part, or `None` for an older daemon that does not report families.
+fn progress_of(batch: &Value) -> Option<(u64, u64, u64)> {
+    Some((
+        batch["elements_done"].as_u64()?,
+        batch["families_prepared"].as_u64()?,
+        batch["families_done"].as_u64()?,
+    ))
+}
+
 /// Sends `apply` until the daemon reports the model as complete and returns one merged response.
-/// `batch_seconds == 0` applies everything in one transaction. `on_progress` gets (done, total) elements.
+/// `batch_seconds == 0` applies everything in one transaction. `on_progress` gets the state of every unfinished part.
 pub(crate) fn call_apply(
     pipe_name: &str,
     ir_doc: &Value,
     mut base_params: Map<String, Value>,
     timeout_ms: u64,
     batch_seconds: u64,
-    mut on_progress: impl FnMut(u64, u64),
+    mut on_progress: impl FnMut(&Value),
 ) -> Result<Value, CliError> {
     base_params.insert("timeout_ms".into(), json!(timeout_ms));
     if batch_seconds > 0 {
@@ -45,10 +70,12 @@ pub(crate) fn call_apply(
 
 fn run_batches(
     params: &mut Value,
-    on_progress: &mut impl FnMut(u64, u64),
+    on_progress: &mut impl FnMut(&Value),
     mut call: impl FnMut(&Value) -> Result<Value, CliError>,
 ) -> Result<Value, CliError> {
     let mut merged: Option<Value> = None;
+    let mut last_progress = None;
+    let mut idle_parts = 0;
     loop {
         let resp = match call(params).and_then(|r| check_rpc_ok(&r).map(|_| r)) {
             Ok(r) => r,
@@ -62,10 +89,18 @@ fn run_batches(
         if batch["complete"].as_bool() != Some(false) {
             break;
         }
-        on_progress(
-            batch["elements_done"].as_u64().unwrap_or(0),
-            batch["elements_total"].as_u64().unwrap_or(0),
-        );
+        on_progress(&batch);
+        let progress = progress_of(&batch);
+        idle_parts = if progress.is_some() && progress == last_progress { idle_parts + 1 } else { 0 };
+        last_progress = progress;
+        if idle_parts >= MAX_IDLE_PARTS {
+            let err = CliError::new(
+                5,
+                "APPLY_STALLED",
+                format!("{MAX_IDLE_PARTS} parts in a row added nothing to the model. {}", progress_line(&batch)),
+            );
+            return Err(with_applied_parts(err, merged.as_ref()));
+        }
         params["resume"] = batch["resume"].clone();
         // Later parts must land in the document the first part went to, even if another one becomes active.
         if let Some(title) = merged.as_ref().and_then(|m| m["result"]["document"].as_str()) {
@@ -195,7 +230,7 @@ mod tests {
         ];
         let mut seen = Vec::new();
         let mut progress = Vec::new();
-        let out = run_batches(&mut params, &mut |d, t| progress.push((d, t)), |p| {
+        let out = run_batches(&mut params, &mut |b| progress.push((b["elements_done"].as_u64().unwrap(), b["elements_total"].as_u64().unwrap())), |p| {
             seen.push(p.clone());
             Ok(parts.pop().unwrap())
         })
@@ -218,10 +253,27 @@ mod tests {
     }
 
     #[test]
+    fn stops_when_parts_make_no_progress() {
+        let stuck = json!({ "ok": true, "result": { "summary": {}, "batch": {
+            "complete": false, "elements_done": 0, "elements_total": 9,
+            "families_prepared": 4, "families_done": 1, "families_total": 8, "resume": { "next_index": 0 }
+        } } });
+        let mut calls = 0;
+        let err = run_batches(&mut json!({}), &mut |_| {}, |_| {
+            calls += 1;
+            Ok(stuck.clone())
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "APPLY_STALLED");
+        assert_eq!(calls, 1 + MAX_IDLE_PARTS);
+        assert!(progress_line(&stuck["result"]["batch"]).contains("families prepared 4/8, loaded 1/8"));
+    }
+
+    #[test]
     fn an_older_daemon_without_batches_is_called_once() {
         let mut params = json!({});
         let mut calls = 0;
-        run_batches(&mut params, &mut |_, _| {}, |_| {
+        run_batches(&mut params, &mut |_| {}, |_| {
             calls += 1;
             Ok(json!({ "ok": true, "result": { "summary": {} } }))
         })
@@ -233,7 +285,7 @@ mod tests {
     fn an_error_in_a_later_part_tells_what_is_already_applied() {
         let mut params = json!({});
         let mut first = true;
-        let err = run_batches(&mut params, &mut |_, _| {}, |_| {
+        let err = run_batches(&mut params, &mut |_| {}, |_| {
             if std::mem::take(&mut first) {
                 Ok(part(2, false, 2, json!([])))
             } else {
@@ -264,7 +316,7 @@ mod tests {
             part(2, false, 2, json!([])),
         ];
         let mut seen = Vec::new();
-        run_batches(&mut params, &mut |_, _| {}, |p| {
+        run_batches(&mut params, &mut |_| {}, |p| {
             seen.push(p.clone());
             Ok(parts.pop().unwrap())
         })

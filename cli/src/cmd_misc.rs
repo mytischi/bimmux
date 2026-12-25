@@ -468,7 +468,7 @@ pub fn run_watch(
                                 base_params,
                                 120_000,
                                 apply_batches::DEFAULT_BATCH_SECONDS,
-                                |done, total| eprintln!("[watch] Applied part: {}/{} elements", done, total),
+                                |batch| eprintln!("[watch] {}", apply_batches::progress_line(batch)),
                             )
                         } else {
                             call_plan(&target.meta.pipe_name, &loaded.doc, base_params, 125_000)

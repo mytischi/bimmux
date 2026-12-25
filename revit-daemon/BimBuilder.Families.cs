@@ -273,9 +273,27 @@ namespace Bimmux.RevitDaemon
             public Dictionary<string, object> Tier2Report { get; set; }
         }
 
-        /// <summary>Families compiled by a batched apply that are not loaded yet, by cache path. UI thread only.</summary>
+        /// <summary>
+        /// Families a batched apply has already tried to compile and not loaded yet, by cache path. An entry without
+        /// a file is a failed attempt: later calls of the same apply report it and do not try again. UI thread only.
+        /// </summary>
         private static readonly Dictionary<string, PrecompiledFamilyInfo> CompiledInEarlierCall =
             new Dictionary<string, PrecompiledFamilyInfo>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>The failure reason of a family build report with the first Revit error or failed form behind it.</summary>
+        internal static string DescribeFamilyFailure(Dictionary<string, object> report)
+        {
+            string reason = JsonCodec.GetString(report, "reason", "unknown");
+            string detail = null;
+            if (report != null && report.TryGetValue("errors", out var errs) && errs is IEnumerable<Dictionary<string, object>> errList)
+                detail = errList.Select(e => JsonCodec.GetString(e, "message")).FirstOrDefault(m => !string.IsNullOrWhiteSpace(m));
+            if (detail == null && report != null && report.TryGetValue("failed_forms", out var forms) && forms is System.Collections.IEnumerable formList && !(forms is string))
+            {
+                var first = formList.Cast<object>().FirstOrDefault();
+                detail = first is Dictionary<string, object> fm ? JsonCodec.GetString(fm, "message") ?? JsonCodec.GetString(fm, "error") : first?.ToString();
+            }
+            return string.IsNullOrWhiteSpace(detail) ? reason : $"{reason}: {detail}";
+        }
 
         /// <summary>
         /// Compiles any missing Tier-2 / Tier-3 `.rfa` files into `%LOCALAPPDATA%\bimmux\rfa-cache`
@@ -298,9 +316,20 @@ namespace Bimmux.RevitDaemon
             string revitVer = b.Doc.Application?.VersionNumber ?? "2024";
             var compiledRfaPathsByKey = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-            int cachedInThisCall = 0;
+            // A new apply tries failed families again: the add-in or the templates may have changed.
+            if (batch?.Resumed != true)
+            {
+                foreach (var failed in CompiledInEarlierCall.Keys.Where(p => !File.Exists(p)).ToList())
+                    CompiledInEarlierCall.Remove(failed);
+            }
+            if (batch != null)
+                batch.FamiliesTotal = batch.FamiliesPrepared = famDefs.Count;
+
+            int triedInThisCall = 0;
+            int famIndex = -1;
             foreach (var def in SortFamilyDefinitionsTopologically(famDefs))
             {
+                famIndex++;
                 string key = JsonCodec.GetString(def, "key", string.Empty) ?? string.Empty;
                 if (batch?.FailedFamilies.Contains(key) == true)
                     continue;
@@ -344,9 +373,16 @@ namespace Bimmux.RevitDaemon
                 if (existingGenerated != null && DoesTrackedFamilyHashMatch(existingHash, defHash) && hasCache)
                     continue;
 
-                if (batch?.ShouldStop(cachedInThisCall) == true)
+                if (batch?.Enabled == true && !hasCache && CompiledInEarlierCall.TryGetValue(cachePath, out var failedEarlier))
+                {
+                    precompiled[key] = failedEarlier;
+                    continue;
+                }
+
+                if (batch?.ShouldStop(triedInThisCall) == true)
                 {
                     batch.StopAt("families");
+                    batch.FamiliesPrepared = famIndex;
                     break;
                 }
 
@@ -403,7 +439,7 @@ namespace Bimmux.RevitDaemon
                         }
                         else
                         {
-                            string failReason = JsonCodec.GetString(tier2Report, "reason", "unknown");
+                            string failReason = DescribeFamilyFailure(tier2Report);
                             b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                             {
                                 ["source"] = "tier2_flex_gate",
@@ -443,14 +479,18 @@ namespace Bimmux.RevitDaemon
                         ["sync_key"] = key,
                         ["message"] = $"Failed precompiling family_definition '{key}': {ex.Message}"
                     });
+                    precompiled[key] = new PrecompiledFamilyInfo
+                    {
+                        ResolvedTier = "failed",
+                        Action = "failed",
+                        Tier2Report = new Dictionary<string, object>(StringComparer.Ordinal) { ["reason"] = ex.Message }
+                    };
                 }
 
-                if (File.Exists(cachePath))
-                {
-                    cachedInThisCall++;
-                    if (batch?.Enabled == true && precompiled.TryGetValue(key, out var info))
-                        CompiledInEarlierCall[cachePath] = info;
-                }
+                // A failed attempt is work too: otherwise a call full of failures never spends its budget.
+                triedInThisCall++;
+                if (batch?.Enabled == true && precompiled.TryGetValue(key, out var info))
+                    CompiledInEarlierCall[cachePath] = info;
             }
 
             return precompiled;
@@ -506,12 +546,17 @@ namespace Bimmux.RevitDaemon
                 {
                     string key = JsonCodec.GetString(famDef, "key", string.Empty) ?? string.Empty;
                     if (batch?.FailedFamilies.Contains(key) == true)
+                    {
+                        batch.FamiliesDone++;
                         continue;
+                    }
                     if (batch?.ShouldStop(loadedInThisCall) == true)
                     {
                         batch.StopAt("definitions");
                         break;
                     }
+                    if (batch != null)
+                        batch.FamiliesDone++;
                     var res = ApplyFamilyDefinition(b, famDef, sourceId, precompiled);
                     familyResults.Add(res);
                     string action = JsonCodec.GetString(res, "action", string.Empty);
@@ -896,6 +941,11 @@ namespace Bimmux.RevitDaemon
                     action = "loaded_cache";
                     resolvedTier = HasParametricForms(def) ? "tier2_cached_disk" : "tier3_cached_disk";
                 }
+                else if (precompiled != null && precompiled.TryGetValue(key, out var failedInfo))
+                {
+                    // Already tried outside the transaction and failed: report it, do not compile the same family twice.
+                    tier2Report = failedInfo.Tier2Report;
+                }
                 else
                 {
                     // Fallback safety: if called directly without precompilation, pause active host transaction before NewFamilyDocument
@@ -911,7 +961,7 @@ namespace Bimmux.RevitDaemon
                             }
                             else
                             {
-                                string failReason = JsonCodec.GetString(tier2Report, "reason", "unknown");
+                                string failReason = DescribeFamilyFailure(tier2Report);
                                 b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                                 {
                                     ["source"] = "tier2_flex_gate",
