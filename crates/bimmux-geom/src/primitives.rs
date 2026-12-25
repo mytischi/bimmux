@@ -1432,10 +1432,18 @@ const WALL_THICK_BOUNDS: (f64, f64) = (30.0, 1500.0);
 const SLAB_THICK_BOUNDS: (f64, f64) = (40.0, 2000.0);
 const EXPLICIT_THICK_BOUNDS: (f64, f64) = (f64::MIN_POSITIVE, 5000.0);
 const SECTION_DIM_BOUNDS: (f64, f64) = (20.0, 2500.0);
+const EXPLICIT_SECTION_DIM_BOUNDS: (f64, f64) = (f64::MIN_POSITIVE, f64::MAX);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ResolvedThickness {
     pub mm: f64,
+    pub used_default: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedSectionDims {
+    pub width_mm: f64,
+    pub depth_mm: f64,
     pub used_default: bool,
 }
 
@@ -1877,7 +1885,7 @@ pub fn parse_catalog_dimensions(doc: &Value) -> DimensionHints {
             let w = first_bounded_f64(
                 item,
                 &["width_mm", "b_mm", "diameter_mm", "width"],
-                SECTION_DIM_BOUNDS,
+                EXPLICIT_SECTION_DIM_BOUNDS,
             );
             let d = first_bounded_f64(
                 item,
@@ -1890,7 +1898,7 @@ pub fn parse_catalog_dimensions(doc: &Value) -> DimensionHints {
                     "depth",
                     "height",
                 ],
-                SECTION_DIM_BOUNDS,
+                EXPLICIT_SECTION_DIM_BOUNDS,
             );
             let dims = match (w, d) {
                 (Some(wv), Some(dv)) => Some((wv, dv)),
@@ -2115,18 +2123,18 @@ pub fn resolve_slab_thickness_mm(
     resolve_slab_thickness_with_source(el, kind, scale, None, hints).mm
 }
 
-pub fn resolve_column_dims_mm(
+pub fn resolve_column_dims_with_source(
     el: &Value,
     scale: f64,
     hints: Option<&DimensionHints>,
-) -> (f64, f64) {
+) -> ResolvedSectionDims {
     let explicit_w = lookup_element_dim_mm(
         el,
         &["width_mm", "diameter_mm"],
         &["width", "diameter"],
         &["width_mm", "width", "diameter", "b", "ширина", "диаметр"],
         scale,
-        SECTION_DIM_BOUNDS,
+        EXPLICIT_SECTION_DIM_BOUNDS,
     );
     let explicit_d = lookup_element_dim_mm(
         el,
@@ -2134,10 +2142,14 @@ pub fn resolve_column_dims_mm(
         &["depth", "thickness", "diameter"],
         &["depth_mm", "depth", "thickness", "h", "толщина", "глубина"],
         scale,
-        SECTION_DIM_BOUNDS,
+        EXPLICIT_SECTION_DIM_BOUNDS,
     );
     if let (Some(w), Some(d)) = (explicit_w, explicit_d) {
-        return (w, d);
+        return ResolvedSectionDims {
+            width_mm: w,
+            depth_mm: d,
+            used_default: false,
+        };
     }
 
     let fam = el.get("family_name").and_then(Value::as_str).unwrap_or("");
@@ -2148,13 +2160,46 @@ pub fn resolve_column_dims_mm(
 
     let defs = geometry_defaults();
     match (explicit_w, explicit_d, fallback) {
-        (Some(w), None, Some((_, d))) => (w, d),
-        (Some(w), None, None) => (w, w),
-        (None, Some(d), Some((w, _))) => (w, d),
-        (None, Some(d), None) => (d, d),
-        (None, None, Some(pair)) => pair,
-        _ => (defs.column_width_mm, defs.column_depth_mm),
+        (Some(w), None, Some((_, d))) => ResolvedSectionDims {
+            width_mm: w,
+            depth_mm: d,
+            used_default: false,
+        },
+        (Some(w), None, None) => ResolvedSectionDims {
+            width_mm: w,
+            depth_mm: w,
+            used_default: false,
+        },
+        (None, Some(d), Some((w, _))) => ResolvedSectionDims {
+            width_mm: w,
+            depth_mm: d,
+            used_default: false,
+        },
+        (None, Some(d), None) => ResolvedSectionDims {
+            width_mm: d,
+            depth_mm: d,
+            used_default: false,
+        },
+        (None, None, Some((w, d))) => ResolvedSectionDims {
+            width_mm: w,
+            depth_mm: d,
+            used_default: false,
+        },
+        _ => ResolvedSectionDims {
+            width_mm: defs.column_width_mm,
+            depth_mm: defs.column_depth_mm,
+            used_default: true,
+        },
     }
+}
+
+pub fn resolve_column_dims_mm(
+    el: &Value,
+    scale: f64,
+    hints: Option<&DimensionHints>,
+) -> (f64, f64) {
+    let r = resolve_column_dims_with_source(el, scale, hints);
+    (r.width_mm, r.depth_mm)
 }
 
 pub fn resolve_beam_dims_mm(el: &Value, scale: f64, hints: Option<&DimensionHints>) -> (f64, f64) {
@@ -2164,7 +2209,7 @@ pub fn resolve_beam_dims_mm(el: &Value, scale: f64, hints: Option<&DimensionHint
         &["width", "thickness"],
         &["width_mm", "width", "b", "ширина"],
         scale,
-        SECTION_DIM_BOUNDS,
+        EXPLICIT_SECTION_DIM_BOUNDS,
     );
     let explicit_d = lookup_element_dim_mm(
         el,
@@ -2172,7 +2217,7 @@ pub fn resolve_beam_dims_mm(el: &Value, scale: f64, hints: Option<&DimensionHint
         &["depth"],
         &["depth_mm", "depth", "height", "h", "высота", "толщина"],
         scale,
-        SECTION_DIM_BOUNDS,
+        EXPLICIT_SECTION_DIM_BOUNDS,
     );
     if let (Some(w), Some(d)) = (explicit_w, explicit_d) {
         return (w, d);
@@ -3774,6 +3819,36 @@ mod stair_ramp_railing_tests {
             "hosted railing should climb to 3000 + 1100 = 4100 mm, got {}",
             max_z
         );
+    }
+
+    #[test]
+    fn arc159_explicit_column_dims_exceeding_2500mm_ignore_type_name() {
+        let pylon = json!({
+            "kind": "column",
+            "type_name": "Pylon_400x400",
+            "width_mm": 250.0,
+            "depth_mm": 5000.0
+        });
+        let res = resolve_column_dims_with_source(&pylon, 1.0, None);
+        assert_eq!(res.width_mm, 250.0);
+        assert_eq!(res.depth_mm, 5000.0);
+        assert!(!res.used_default);
+
+        let very_long = json!({
+            "kind": "column",
+            "type_name": "UnrelatedName",
+            "width_mm": 300.0,
+            "depth_mm": 12000.0
+        });
+        assert_eq!(resolve_column_dims_mm(&very_long, 1.0, None), (300.0, 12000.0));
+
+        let unknown = json!({
+            "kind": "column",
+            "type_name": "Pylon_0"
+        });
+        let res_u = resolve_column_dims_with_source(&unknown, 1.0, None);
+        assert!(res_u.used_default);
+        assert_eq!((res_u.width_mm, res_u.depth_mm), (400.0, 400.0));
     }
 }
 

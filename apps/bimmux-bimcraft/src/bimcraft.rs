@@ -2910,19 +2910,40 @@ pub fn convert_bimc_project(
     let mut wall_type_thick_mm: HashMap<String, f64> = HashMap::new();
     let mut wall_type_geom: HashMap<String, WallTypeGeom> = HashMap::new();
     let mut column_type_dims_mm: HashMap<String, (f64, f64)> = HashMap::new();
+    let mut structural_column_type_dims_mm: HashMap<String, (f64, f64)> = HashMap::new();
     if let Some(types_obj) = root.get("types").and_then(Value::as_object) {
-        if let Some(col_types) = types_obj.get("column").and_then(Value::as_object) {
-            for (t_name, t_val) in col_types {
-                let w = t_val.get("width").and_then(Value::as_f64).filter(|v| *v > 0.0);
-                let d = t_val.get("depth").and_then(Value::as_f64).filter(|v| *v > 0.0);
-                if let (Some(wv), Some(dv)) = (w, d) {
-                    column_type_dims_mm.insert(t_name.clone(), (wv, dv));
-                    if let Some(g) = t_val.get("guid").and_then(Value::as_str) {
-                        column_type_dims_mm.insert(g.to_string(), (wv, dv));
+        let read_col_types = |bucket: &str, out: &mut HashMap<String, (f64, f64)>| {
+            if let Some(col_types) = types_obj.get(bucket).and_then(Value::as_object) {
+                for (t_name, t_val) in col_types {
+                    let w = t_val
+                        .get("width")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite() && *v > 0.0);
+                    let d = t_val
+                        .get("depth")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite() && *v > 0.0);
+                    let dims = match (w, d) {
+                        (Some(wv), Some(dv)) => Some((wv, dv)),
+                        (Some(wv), None)
+                            if t_val.get("round").and_then(Value::as_bool).unwrap_or(false) =>
+                        {
+                            Some((wv, wv))
+                        }
+                        _ => None,
+                    };
+                    if let Some((wv, dv)) = dims {
+                        out.insert(t_name.clone(), (wv, dv));
+                        if let Some(g) = t_val.get("guid").and_then(Value::as_str) {
+                            out.insert(g.to_string(), (wv, dv));
+                        }
                     }
                 }
             }
-        }
+        };
+        read_col_types("column", &mut column_type_dims_mm);
+        read_col_types("structural_column", &mut structural_column_type_dims_mm);
+        read_col_types("structuralcolumn", &mut structural_column_type_dims_mm);
         for sys_kind in ["wall", "floor", "roof", "ceiling"] {
             if let Some(kind_map) = types_obj.get(sys_kind).and_then(Value::as_object) {
                 for (t_name, t_val) in kind_map {
@@ -3925,6 +3946,12 @@ pub fn convert_bimc_project(
                     let type_name = guid_to_name
                         .get(type_guid)
                         .cloned()
+                        .or_else(|| {
+                            (!type_guid.is_empty()
+                                && (structural_column_type_dims_mm.contains_key(type_guid)
+                                    || column_type_dims_mm.contains_key(type_guid)))
+                            .then(|| type_guid.to_string())
+                        })
                         .unwrap_or_else(|| "Rectangular 400 x 400".to_string());
 
                     let sk = rt_sync_key.unwrap_or_else(|| format!("bimcraft/col/{}", slug));
@@ -3940,12 +3967,38 @@ pub fn convert_bimc_project(
                     obj.insert("height".to_string(), json!(height.max(100.0)));
                     obj.insert("rotation_deg".to_string(), json!(angle));
                     obj.insert("type_name".to_string(), json!(type_name));
-                    if let Some(&(cw, cd)) = column_type_dims_mm
-                        .get(type_guid)
-                        .or_else(|| column_type_dims_mm.get(&type_name))
-                    {
+                    let col_dims = if cat == "structuralcolumn" {
+                        structural_column_type_dims_mm
+                            .get(type_guid)
+                            .or_else(|| structural_column_type_dims_mm.get(&type_name))
+                            .or_else(|| column_type_dims_mm.get(type_guid))
+                            .or_else(|| column_type_dims_mm.get(&type_name))
+                    } else {
+                        column_type_dims_mm
+                            .get(type_guid)
+                            .or_else(|| column_type_dims_mm.get(&type_name))
+                            .or_else(|| structural_column_type_dims_mm.get(type_guid))
+                            .or_else(|| structural_column_type_dims_mm.get(&type_name))
+                    };
+                    if let Some(&(cw, cd)) = col_dims {
                         obj.insert("width_mm".to_string(), json!(cw));
                         obj.insert("depth_mm".to_string(), json!(cd));
+                    } else {
+                        diagnostics_out.push(json!({
+                            "filter": "bimmux-bimcraft",
+                            "level": "warn",
+                            "code": "BIMCRAFT_COLUMN_SIZE_UNKNOWN",
+                            "message": format!(
+                                "Column '{}' (bimcraft_id: {}, type: '{}') has no section width/depth in project types.",
+                                sk, id_str, type_name
+                            ),
+                            "metrics": {
+                                "sync_key": sk,
+                                "bimcraft_id": id_str,
+                                "category": cat,
+                                "type_name": type_name,
+                            }
+                        }));
                     }
                     obj.insert("structural".to_string(), json!(cat == "structuralcolumn"));
                     obj.insert(
@@ -7812,6 +7865,41 @@ pub fn convert_ir_to_bimc_project(
                     .as_object_mut()
                     .unwrap();
                 let type_guid = ensure_library_entry(lib, &mut next_id, &format!("type:{}", cat_s), type_name);
+                let col_w_mm = el
+                    .get("width_mm")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .or_else(|| {
+                        el.get("width")
+                            .and_then(Value::as_f64)
+                            .map(|v| v * unit_scale)
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                    });
+                let col_d_mm = el
+                    .get("depth_mm")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .or_else(|| {
+                        el.get("depth")
+                            .and_then(Value::as_f64)
+                            .map(|v| v * unit_scale)
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                    });
+                if let (Some(cw), Some(cd)) = (col_w_mm, col_d_mm) {
+                    let types_bucket = if is_struct { "structural_column" } else { "column" };
+                    let types_map = project
+                        .entry("types".to_string())
+                        .or_insert_with(|| Value::Object(Map::new()))
+                        .as_object_mut()
+                        .unwrap()
+                        .entry(types_bucket.to_string())
+                        .or_insert_with(|| Value::Object(Map::new()))
+                        .as_object_mut()
+                        .unwrap();
+                    types_map
+                        .entry(type_name.to_string())
+                        .or_insert_with(|| json!({ "width": cw, "depth": cd, "round": false }));
+                }
                 let (id_str, guid, is_upd) = resolve_or_alloc_bimc_slot(
                     &mut project,
                     &mut next_id,
@@ -10832,6 +10920,134 @@ mod tests {
                 .filter(|f| f.get("structural").and_then(Value::as_bool) == Some(true))
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn arc159_structural_column_reads_types_structural_column_and_roundtrips() {
+        let project = json!({
+            "uid": 15901,
+            "library": {
+                "100": { "kind": "type:structuralcolumn", "name": "Pylon_Long", "guid": "sc-type-1" },
+                "101": { "kind": "type:structuralcolumn", "name": "Pylon_400x400", "guid": "sc-type-2" }
+            },
+            "types": {
+                "column": {
+                    "Rectangular 400 x 400": { "width": 400.0, "depth": 400.0, "round": false }
+                },
+                "structural_column": {
+                    "Pylon_Long": { "width": 300.0, "depth": 5000.0, "round": false },
+                    "Pylon_400x400": { "width": 250.0, "depth": 3600.0, "round": false }
+                }
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "L1", "elevation": 0.0 },
+                "2": {
+                    "guid": "col-long",
+                    "category": "structuralcolumn",
+                    "type": "sc-type-1",
+                    "level": "lvl-1",
+                    "at": [0.0, 0.0],
+                    "angle": 0.0,
+                    "height": 3400.0,
+                    "base_offset": 0.0
+                },
+                "3": {
+                    "guid": "col-named",
+                    "category": "structuralcolumn",
+                    "type": "sc-type-2",
+                    "level": "lvl-1",
+                    "at": [5000.0, 0.0],
+                    "angle": 90.0,
+                    "height": 3400.0,
+                    "base_offset": -150.0
+                }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+
+        let warn_count = ir
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter(|d| d["level"] == "warn").count())
+            .unwrap_or(0);
+        assert_eq!(warn_count, 0, "known structural column types must not emit warnings");
+
+        let els = ir["elements"].as_array().unwrap();
+        let c1 = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "2").unwrap();
+        let c2 = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "3").unwrap();
+        assert_eq!(c1["width_mm"].as_f64(), Some(300.0));
+        assert_eq!(c1["depth_mm"].as_f64(), Some(5000.0));
+        assert_eq!(c2["width_mm"].as_f64(), Some(250.0));
+        assert_eq!(c2["depth_mm"].as_f64(), Some(3600.0));
+
+        // Geometry crate must honor explicit dims > 2500mm and ignore misleading type name
+        assert_eq!(bimmux_geom::resolve_column_dims_mm(c1, 1.0, None), (300.0, 5000.0));
+        assert_eq!(bimmux_geom::resolve_column_dims_mm(c2, 1.0, None), (250.0, 3600.0));
+
+        // Reverse direction (bimcraft write -> bimcraft read) round-trips width_mm and depth_mm
+        let (bimc_rt, _, _) = convert_ir_to_bimc_project(&ir, None, None).unwrap();
+        let mut ir2 = convert_bimc_project(&bimc_rt, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir2).unwrap();
+        let els2 = ir2["elements"].as_array().unwrap();
+        let c1_rt = els2.iter().find(|e| e["type_name"] == "Pylon_Long").unwrap();
+        let c2_rt = els2.iter().find(|e| e["type_name"] == "Pylon_400x400").unwrap();
+        assert_eq!(c1_rt["width_mm"].as_f64(), Some(300.0));
+        assert_eq!(c1_rt["depth_mm"].as_f64(), Some(5000.0));
+        assert_eq!(c2_rt["width_mm"].as_f64(), Some(250.0));
+        assert_eq!(c2_rt["depth_mm"].as_f64(), Some(3600.0));
+    }
+
+    #[test]
+    fn arc159_column_unknown_size_emits_warning_naming_element() {
+        let project = json!({
+            "uid": 15902,
+            "library": {
+                "100": { "kind": "type:structuralcolumn", "name": "MysteryPylon", "guid": "sc-missing" }
+            },
+            "types": {
+                "structural_column": {}
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "L1", "elevation": 0.0 },
+                "42": {
+                    "guid": "col-unknown-guid",
+                    "category": "structuralcolumn",
+                    "type": "sc-missing",
+                    "level": "lvl-1",
+                    "at": [1000.0, 2000.0],
+                    "height": 3400.0
+                }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+
+        let col = ir["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "column")
+            .unwrap();
+        let sk = col["sync_key"].as_str().unwrap();
+        assert!(col.get("width_mm").is_none());
+        assert!(col.get("depth_mm").is_none());
+
+        let diags = ir["diagnostics"].as_array().expect("expected diagnostics");
+        let warn = diags
+            .iter()
+            .find(|d| d["level"] == "warn" && d["code"] == "BIMCRAFT_COLUMN_SIZE_UNKNOWN")
+            .expect("expected BIMCRAFT_COLUMN_SIZE_UNKNOWN warning");
+        let msg = warn["message"].as_str().unwrap();
+        assert!(msg.contains(sk), "warning must name sync_key '{}', got: {}", sk, msg);
+        assert!(msg.contains("42"), "warning must name bimcraft_id '42', got: {}", msg);
+        assert!(
+            msg.contains("MysteryPylon"),
+            "warning must name type 'MysteryPylon', got: {}",
+            msg
         );
     }
 }
