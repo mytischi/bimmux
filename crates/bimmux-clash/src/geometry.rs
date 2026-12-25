@@ -450,12 +450,18 @@ pub fn bodies_from_ir_with_diagnostics(
                         ));
                     }
                     let thick = thick_res.mm;
-                    let (z0, z1) = if kind == "roof" {
-                        (z_top, z_top + thick)
+                    if kind == "toposolid" {
+                        bimmux_geom::build_toposolid_mesh(
+                            &pts_xy, &holes_xy, el, scale, z_top, thick,
+                        )
                     } else {
-                        (z_top - thick, z_top)
-                    };
-                    extruded_polygon_prism_with_holes(&pts_xy, &holes_xy, z0, z1)
+                        let (z0, z1) = if kind == "roof" {
+                            (z_top, z_top + thick)
+                        } else {
+                            (z_top - thick, z_top)
+                        };
+                        extruded_polygon_prism_with_holes(&pts_xy, &holes_xy, z0, z1)
+                    }
                 } else {
                     None
                 }
@@ -1070,5 +1076,112 @@ mod tests {
         assert_eq!(rm.category, "OST_Ramps");
         assert_eq!(rl.category, "OST_StairsRailing");
         assert!(rl.aabb_max[2] > 4000.0);
+    }
+
+    #[test]
+    fn sloped_toposolid_with_hole_has_exact_bbox_volume_and_no_false_clash_above_low_corner() {
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "system_types": [
+                {
+                    "kind": "toposolid",
+                    "name": "Lawn",
+                    "thickness_mm": 200.0,
+                    "layers": [
+                        { "function": "structure", "material": "Grass", "thickness_mm": 200.0 }
+                    ]
+                }
+            ],
+            "elements": [
+                { "kind": "level", "sync_key": "lvl/1", "name": "Level 1", "elevation": 0.0 },
+                {
+                    "kind": "toposolid",
+                    "sync_key": "site/terrain",
+                    "level": "Level 1",
+                    "type_name": "Lawn",
+                    "boundary": [
+                        { "type": "line", "start": [0.0, 0.0, 0.0], "end": [10000.0, 0.0, 0.0] },
+                        { "type": "line", "start": [10000.0, 0.0, 0.0], "end": [10000.0, 8000.0, 0.0] },
+                        { "type": "line", "start": [10000.0, 8000.0, 0.0], "end": [0.0, 8000.0, 0.0] },
+                        { "type": "line", "start": [0.0, 8000.0, 0.0], "end": [0.0, 0.0, 0.0] }
+                    ],
+                    "openings": [
+                        {
+                            "boundary": [
+                                { "type": "line", "start": [4000.0, 3000.0, 0.0], "end": [6000.0, 3000.0, 0.0] },
+                                { "type": "line", "start": [6000.0, 3000.0, 0.0], "end": [6000.0, 5000.0, 0.0] },
+                                { "type": "line", "start": [6000.0, 5000.0, 0.0], "end": [4000.0, 5000.0, 0.0] },
+                                { "type": "line", "start": [4000.0, 5000.0, 0.0], "end": [4000.0, 3000.0, 0.0] }
+                            ]
+                        }
+                    ],
+                    "points": [
+                        [0.0, 0.0, -1000.0],
+                        [0.0, 8000.0, -1000.0],
+                        [10000.0, 0.0, 0.0],
+                        [10000.0, 8000.0, 0.0],
+                        [4000.0, 3000.0, -600.0],
+                        [6000.0, 3000.0, -400.0],
+                        [6000.0, 5000.0, -400.0],
+                        [4000.0, 5000.0, -600.0]
+                    ]
+                },
+                // Body hovering above the low corner (where terrain top is -950..-850 mm)
+                // but still below the high corner (0 mm): would falsely clash with a flat prism at -200..0.
+                {
+                    "kind": "column",
+                    "sync_key": "col/above_low",
+                    "level": "Level 1",
+                    "base_point": [1000.0, 1000.0, -500.0],
+                    "height": 400.0,
+                    "width_mm": 400.0,
+                    "depth_mm": 400.0
+                },
+                // Body genuinely penetrating the high end of the slope (where terrain top is -150..-50 mm).
+                {
+                    "kind": "column",
+                    "sync_key": "col/hit_high",
+                    "level": "Level 1",
+                    "base_point": [9000.0, 1000.0, -300.0],
+                    "height": 400.0,
+                    "width_mm": 400.0,
+                    "depth_mm": 400.0
+                }
+            ]
+        });
+
+        let bodies = bodies_from_ir(&doc, "test");
+        let topo = bodies.iter().find(|b| b.sync_key == "site/terrain").unwrap();
+        assert!((topo.aabb_min[0] - 0.0).abs() < 1e-3);
+        assert!((topo.aabb_min[1] - 0.0).abs() < 1e-3);
+        assert!((topo.aabb_min[2] - (-1200.0)).abs() < 1e-3, "min_z={}", topo.aabb_min[2]);
+        assert!((topo.aabb_max[0] - 10000.0).abs() < 1e-3);
+        assert!((topo.aabb_max[1] - 8000.0).abs() < 1e-3);
+        assert!((topo.aabb_max[2] - 0.0).abs() < 1e-3, "max_z={}", topo.aabb_max[2]);
+
+        let verts: Vec<[f64; 3]> = topo.mesh.vertices().iter().map(|v| [v.x, v.y, v.z]).collect();
+        let tris: Vec<[u32; 3]> = topo.mesh.indices().to_vec();
+        let vol = bimmux_geom::mesh_signed_volume(&(verts, tris));
+        let expected_vol = (10000.0 * 8000.0 - 2000.0 * 2000.0) * 200.0;
+        assert!(
+            (vol - expected_vol).abs() / expected_vol < 1e-5,
+            "volume={vol} expected={expected_vol}"
+        );
+
+        let report = crate::engine::run_clash_detection(&bodies, &crate::types::ClashMatrixConfig::default());
+        assert_eq!(
+            report.clashes.len(),
+            1,
+            "only col/hit_high should clash with sloped terrain: {:?}",
+            report.clashes
+        );
+        let pair = [
+            report.clashes[0].element_a.sync_key.as_str(),
+            report.clashes[0].element_b.sync_key.as_str(),
+        ];
+        assert!(pair.contains(&"site/terrain"));
+        assert!(pair.contains(&"col/hit_high"));
+        assert!(!pair.contains(&"col/above_low"));
     }
 }

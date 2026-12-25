@@ -10,7 +10,8 @@ use crate::errors::{CliError, EXIT_INTERNAL, EXIT_OK, EXIT_VALIDATION_OR_DIFF};
 use crate::{family_map, ir, pipe};
 use bimmux_geom::{
     box_prism_along_segment, build_family_instance_v03_parts, build_plain_wall_meshes,
-    build_railing_mesh, build_ramp_mesh, build_stair_mesh, classify_family_tier, column_prism, curtain_parts,
+    build_railing_mesh, build_ramp_mesh, build_stair_mesh, build_toposolid_mesh,
+    classify_family_tier, column_prism, curtain_parts,
     extract_curve_loop_xy, extruded_polygon_prism_with_holes, is_round_column, mesh_is_closed, mesh_signed_volume,
     oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, resolve_beam_dims_mm,
     resolve_column_dims_mm, resolve_constrained_height_mm, resolve_element_mesh,
@@ -1041,12 +1042,17 @@ fn build_expected_element(
                 } else {
                     first_z.unwrap_or(0.0) + off
                 };
-                let (z0, z1) = if kind == "roof" || kind == "ceiling" {
-                    (z_top, z_top + resolved_t.mm)
+                let mesh_opt = if kind == "toposolid" {
+                    build_toposolid_mesh(&pts_xy, &holes_xy, el, scale, z_top, resolved_t.mm)
                 } else {
-                    (z_top - resolved_t.mm, z_top)
+                    let (z0, z1) = if kind == "roof" || kind == "ceiling" {
+                        (z_top, z_top + resolved_t.mm)
+                    } else {
+                        (z_top - resolved_t.mm, z_top)
+                    };
+                    extruded_polygon_prism_with_holes(&pts_xy, &holes_xy, z0, z1)
                 };
-                if let Some(m) = extruded_polygon_prism_with_holes(&pts_xy, &holes_xy, z0, z1) {
+                if let Some(m) = mesh_opt {
                     parts.push(m);
                 }
             }
@@ -3281,5 +3287,121 @@ mod tests {
         assert!(loose_rep.passed, "loose_rep={:?}", loose_rep);
         assert_eq!(loose_rep.summary.matched_ok, 1);
         assert_eq!(loose_rep.summary.skipped, 1);
+    }
+
+    #[test]
+    fn sloped_toposolid_with_hole_verifies_exact_bbox_and_volume() {
+        let ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "system_types": [
+                {
+                    "kind": "toposolid",
+                    "name": "Lawn",
+                    "thickness_mm": 200.0,
+                    "layers": [
+                        { "function": "structure", "material": "Grass", "thickness_mm": 200.0 }
+                    ]
+                }
+            ],
+            "elements": [
+                { "kind": "level", "sync_key": "lvl/1", "name": "Level 1", "elevation": 0.0 },
+                {
+                    "kind": "toposolid",
+                    "sync_key": "site/terrain",
+                    "level": "Level 1",
+                    "type_name": "Lawn",
+                    "boundary": [
+                        { "type": "line", "start": [0.0, 0.0, 0.0], "end": [10000.0, 0.0, 0.0] },
+                        { "type": "line", "start": [10000.0, 0.0, 0.0], "end": [10000.0, 8000.0, 0.0] },
+                        { "type": "line", "start": [10000.0, 8000.0, 0.0], "end": [0.0, 8000.0, 0.0] },
+                        { "type": "line", "start": [0.0, 8000.0, 0.0], "end": [0.0, 0.0, 0.0] }
+                    ],
+                    "openings": [
+                        {
+                            "boundary": [
+                                { "type": "line", "start": [4000.0, 3000.0, 0.0], "end": [6000.0, 3000.0, 0.0] },
+                                { "type": "line", "start": [6000.0, 3000.0, 0.0], "end": [6000.0, 5000.0, 0.0] },
+                                { "type": "line", "start": [6000.0, 5000.0, 0.0], "end": [4000.0, 5000.0, 0.0] },
+                                { "type": "line", "start": [4000.0, 5000.0, 0.0], "end": [4000.0, 3000.0, 0.0] }
+                            ]
+                        }
+                    ],
+                    "points": [
+                        [0.0, 0.0, -1000.0],
+                        [0.0, 8000.0, -1000.0],
+                        [10000.0, 0.0, 0.0],
+                        [10000.0, 8000.0, 0.0],
+                        [4000.0, 3000.0, -600.0],
+                        [6000.0, 3000.0, -400.0],
+                        [6000.0, 5000.0, -400.0],
+                        [4000.0, 5000.0, -600.0]
+                    ]
+                }
+            ]
+        });
+
+        let outer = vec![[0.0, 0.0], [10000.0, 0.0], [10000.0, 8000.0], [0.0, 8000.0]];
+        let hole = vec![[4000.0, 3000.0], [6000.0, 3000.0], [6000.0, 5000.0], [4000.0, 5000.0]];
+        let sloped_mesh = build_toposolid_mesh(
+            &outer,
+            std::slice::from_ref(&hole),
+            &ir["elements"][1],
+            1.0,
+            0.0,
+            200.0,
+        )
+        .expect("sloped toposolid mesh");
+        let lvl_snap = RevitElementSnapshot {
+            sync_key: "lvl/1".to_string(),
+            element_id: 800,
+            kind: "level".to_string(),
+            ..Default::default()
+        };
+        let sloped_snap = RevitVerifySnapshot {
+            document: "TerrainDoc".to_string(),
+            elements: vec![
+                lvl_snap.clone(),
+                raw_mesh_to_revit_element(
+                    "site/terrain",
+                    801,
+                    "toposolid",
+                    &sloped_mesh,
+                    [0.0; 3],
+                    &["Grass"],
+                ),
+            ],
+            ..Default::default()
+        };
+
+        let rep = verify_ir_against_revit(&ir, &sloped_snap, &VerifyOptions::default());
+        assert!(rep.passed, "sloped terrain verify should pass: {:?}", rep);
+        assert_eq!(rep.summary.matched_ok, 1);
+        assert_eq!(rep.summary.volume_compared, 1);
+        assert_eq!(rep.summary.materials_compared, 1);
+        assert_eq!(rep.summary.materials_mismatch, 0);
+
+        // Verify that a flat prism snapshot at -200..0 fails bbox verification against the sloped IR.
+        let flat_mesh =
+            extruded_polygon_prism_with_holes(&outer, std::slice::from_ref(&hole), -200.0, 0.0)
+                .unwrap();
+        let flat_snap = RevitVerifySnapshot {
+            document: "TerrainDoc".to_string(),
+            elements: vec![
+                lvl_snap,
+                raw_mesh_to_revit_element(
+                    "site/terrain",
+                    801,
+                    "toposolid",
+                    &flat_mesh,
+                    [0.0; 3],
+                    &["Grass"],
+                ),
+            ],
+            ..Default::default()
+        };
+        let flat_rep = verify_ir_against_revit(&ir, &flat_snap, &VerifyOptions::default());
+        assert!(!flat_rep.passed, "flat prism must not match sloped terrain");
+        assert_eq!(flat_rep.summary.differing, 1);
     }
 }
