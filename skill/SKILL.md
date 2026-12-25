@@ -148,7 +148,7 @@ Levels, grids, and Project Base Point:
 
 **Storefronts with doors.** Model a storefront as a curtain wall and put each door in a cell of its grid, not as one big family:
 - Python: `scene.add_storefront(sync_key, start, end, level, columns, rows, doors=[{"column": 1, "row": 0, "hinge": "start", "swing": "left"}], mullion_parameters={...}, panel_parameters={...}, panel_parameters_by_type={...})`. `columns` and `rows` are cell sizes between mullion axes.
-- BIMCraft: draw a curtain wall and place the door or window in it; `bimmux-bimcraft` writes the grid and cells to IR v0.3. Wall user parameters starting with `mullion:`, `panel:`, or `panel[<type>]:` map to `curtain.mullion_parameters`, `curtain.panel_parameters`, and `curtain.panel_parameters_by_type` without the prefix (and round-trip back on `bimcraft write`).
+- BIMCraft: draw a curtain wall and place the door or window in it; `bimmux-bimcraft` writes the grid and cells to IR v0.3. Wall user parameters starting with `mullion__`, `panel__`, or `panel__<type>__` map to `curtain.mullion_parameters`, `curtain.panel_parameters`, and `curtain.panel_parameters_by_type` without the prefix (and round-trip back on `bimcraft write`); in `<type>` write `plus` for `+`, `minus` for `-`, and `_` for any other character except letters, digits, and spaces.
 - IR: wall `curtain` (with optional `mullion_parameters`, `panel_parameters`, and per-type `panel_parameters_by_type` overlaying `panel_parameters` on non-insert panels; `--shared-params` binds them automatically), door/window instance `cell`, family `hosting: "curtain_panel"`. The cell sets the door size.
 
 ### Step E — Post-Apply Geometry Verification (`bimmux verify`) & Revit Screenshot
