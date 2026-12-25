@@ -14,6 +14,7 @@ bimmux-geom = { workspace = true }
 bimmux-ir = { workspace = true }
 bimmux-workspace = { workspace = true }
 clap = { workspace = true }
+i_overlay = "9.4"
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml_ng = { workspace = true }

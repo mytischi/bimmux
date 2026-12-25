@@ -881,6 +881,12 @@
             "boundary": {
               "$ref": "#/$defs/curve_loop"
             },
+            "openings": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/curve_loop"
+              }
+            },
             "points": {
               "type": "array",
               "items": {
@@ -896,7 +902,14 @@
             "level": {
               "type": "string"
             },
+            "offset": {
+              "type": "number",
+              "default": 0
+            },
             "type_name": {
+              "type": "string"
+            },
+            "material": {
               "type": "string"
             }
           }

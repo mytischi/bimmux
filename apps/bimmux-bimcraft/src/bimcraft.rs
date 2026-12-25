@@ -3190,7 +3190,7 @@ pub fn convert_bimc_project(
         read_col_types("column", &mut column_type_dims_mm);
         read_col_types("structural_column", &mut structural_column_type_dims_mm);
         read_col_types("structuralcolumn", &mut structural_column_type_dims_mm);
-        for sys_kind in ["wall", "floor", "roof", "ceiling"] {
+        for sys_kind in ["wall", "floor", "roof", "ceiling", "toposolid"] {
             if let Some(kind_map) = types_obj.get(sys_kind).and_then(Value::as_object) {
                 for (t_name, t_val) in kind_map {
                     if sys_kind == "wall" {
@@ -3604,7 +3604,7 @@ pub fn convert_bimc_project(
                     base_offset,
                 },
             );
-        } else if matches!(cat, "floor" | "roof" | "ceiling") {
+        } else if matches!(cat, "floor" | "roof" | "ceiling" | "toposolid") {
             let sk = rt_sk.unwrap_or_else(|| format!("bimcraft/{}/{}", cat, short_guid_slug(guid, id_str)));
             host_sync_keys_by_guid.insert(guid.to_string(), sk);
         } else if cat == "stair" {
@@ -3676,6 +3676,17 @@ pub fn convert_bimc_project(
     let project_window_fam_name = pick_project_opening_family_name("window", families_in);
     let mut diagnostics_out: Vec<Value> =
         curtain_types.as_ref().map(|c| c.warnings.clone()).unwrap_or_default();
+    let slab_type_thick_mm = crate::shafts::build_slab_thickness_map(root);
+    let level_elev_by_guid: HashMap<String, f64> = levels_by_guid
+        .iter()
+        .map(|(g, l)| (g.clone(), l.elevation))
+        .collect();
+    let model_shafts = crate::shafts::collect_shafts(
+        &sorted_entries,
+        &level_elev_by_guid,
+        default_level_elev,
+        [origin_shift[0], origin_shift[1]],
+    );
     if !unsupported_location_lines.is_empty() {
         diagnostics_out.push(json!({
             "filter": "bimmux-bimcraft",
@@ -3875,65 +3886,162 @@ pub fn convert_bimc_project(
                     .unwrap_or_else(|| (default_level_name.clone(), default_level_elev));
                 let offset = el.get("offset").and_then(Value::as_f64).unwrap_or(0.0);
                 let z = lvl_elev + offset - origin_shift[2];
-
-                if let Some(loop_curves) = polygon_to_curve_loop(&pts, z) {
-                    let type_guid = el.get("type").and_then(Value::as_str).unwrap_or("");
-                    let type_name = guid_to_name
-                        .get(type_guid)
-                        .cloned()
-                        .unwrap_or_else(|| format!("Generic - {}", cat));
-                    let sk = rt_sync_key.unwrap_or_else(|| format!("bimcraft/{}/{}", cat, slug));
-
-                    let mut obj = Map::new();
-                    obj.insert("sync_key".to_string(), json!(sk));
-                    obj.insert("kind".to_string(), json!(cat));
-                    obj.insert("name".to_string(), json!(format!("{} {}", cat, id_str)));
-                    obj.insert("level".to_string(), json!(lvl_name));
-                    obj.insert("offset".to_string(), json!(offset));
-                    obj.insert("type_name".to_string(), json!(type_name));
-                    obj.insert("boundary".to_string(), Value::Array(loop_curves));
-                    if cat == "floor" {
-                        let is_structural = el
-                            .get("structural")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        obj.insert("structural".to_string(), json!(is_structural));
-                    }
-                    if cat == "roof" {
-                        if let Some(slope) = el.get("slope").and_then(Value::as_f64) {
-                            if (0.0..90.0).contains(&slope) {
-                                obj.insert("slope_deg".to_string(), json!(slope));
+                let existing_openings: Vec<Vec<[f64; 2]>> = el
+                    .get("openings")
+                    .and_then(Value::as_array)
+                    .map(|openings| {
+                        openings
+                            .iter()
+                            .filter_map(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|p| get_point2(Some(p)))
+                                    .map(|p| [p[0] - origin_shift[0], p[1] - origin_shift[1]])
+                                    .collect::<Vec<[f64; 2]>>()
+                            })
+                            .filter(|r| r.len() >= 3)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let type_guid = el.get("type").and_then(Value::as_str).unwrap_or("");
+                let type_name = guid_to_name
+                    .get(type_guid)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        if !type_guid.is_empty() {
+                            type_guid.to_string()
+                        } else {
+                            format!("Generic - {}", cat)
+                        }
+                    });
+                let sk = rt_sync_key.unwrap_or_else(|| format!("bimcraft/{}/{}", cat, slug));
+                let slab_thick = crate::shafts::resolve_bimc_slab_thickness(
+                    &slab_type_thick_mm,
+                    &guid_to_name,
+                    &cat,
+                    type_guid,
+                );
+                let slab_z = crate::shafts::slab_z_spec_from_bimc(
+                    &cat,
+                    el,
+                    lvl_elev,
+                    offset,
+                    slab_thick,
+                    &pts,
+                    [origin_shift[0], origin_shift[1]],
+                );
+                let cut_result =
+                    crate::shafts::cut_slab_by_shafts(&pts, &existing_openings, slab_z, &model_shafts);
+                let (parts_to_emit, shaft_guids): (Vec<crate::shafts::CutSlabPart>, Vec<String>) =
+                    match cut_result {
+                        crate::shafts::SlabCutResult::Unchanged => (
+                            vec![crate::shafts::CutSlabPart {
+                                boundary: pts,
+                                openings: existing_openings,
+                            }],
+                            Vec::new(),
+                        ),
+                        crate::shafts::SlabCutResult::Cut {
+                            parts,
+                            shaft_guids,
+                            had_touching_loops,
+                        } => {
+                            crate::shafts::push_shaft_cut_diagnostics(
+                                &mut diagnostics_out,
+                                &cat,
+                                id_str,
+                                &sk,
+                                parts.len(),
+                                had_touching_loops,
+                                &shaft_guids,
+                            );
+                            (parts, shaft_guids)
+                        }
+                    };
+                let split_count = parts_to_emit.len();
+                for (part_idx, part) in parts_to_emit.into_iter().enumerate() {
+                    if let Some(loop_curves) = polygon_to_curve_loop(&part.boundary, z) {
+                        let part_sk = if part_idx == 0 {
+                            sk.clone()
+                        } else {
+                            format!("{}/part_{}", sk, part_idx + 1)
+                        };
+                        let mut obj = Map::new();
+                        obj.insert("sync_key".to_string(), json!(part_sk));
+                        obj.insert("kind".to_string(), json!(cat));
+                        obj.insert("name".to_string(), json!(format!("{} {}", cat, id_str)));
+                        obj.insert("level".to_string(), json!(lvl_name));
+                        obj.insert("offset".to_string(), json!(offset));
+                        obj.insert("type_name".to_string(), json!(type_name));
+                        obj.insert("boundary".to_string(), Value::Array(loop_curves));
+                        if cat == "floor" {
+                            let is_structural = el
+                                .get("structural")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            obj.insert("structural".to_string(), json!(is_structural));
+                        }
+                        if cat == "roof" {
+                            if let Some(slope) = el.get("slope").and_then(Value::as_f64) {
+                                if (0.0..90.0).contains(&slope) {
+                                    obj.insert("slope_deg".to_string(), json!(slope));
+                                }
                             }
                         }
-                    }
-                    if let Some(openings) = el.get("openings").and_then(Value::as_array) {
                         let mut out_ops = Vec::new();
-                        for op in openings {
-                            let opts: Vec<[f64; 2]> = op
-                                .as_array()
-                                .map(|a| {
-                                    a.iter()
-                                        .filter_map(|p| get_point2(Some(p)))
-                                        .map(|p| [p[0] - origin_shift[0], p[1] - origin_shift[1]])
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            if let Some(op_loop) = polygon_to_curve_loop(&opts, z) {
+                        for opts in &part.openings {
+                            if let Some(op_loop) = polygon_to_curve_loop(opts, z) {
                                 out_ops.push(Value::Array(op_loop));
                             }
                         }
                         if !out_ops.is_empty() {
                             obj.insert("openings".to_string(), Value::Array(out_ops));
                         }
+                        attach_bimcraft_params(&mut obj, el, &guid_to_name);
+                        if part_idx == 0 {
+                            attach_revit_adoption_hint(&mut obj, rt_unique_id.as_deref());
+                        }
+                        let mut ext = json!({ "bimcraft_id": id_str, "bimcraft_guid": guid });
+                        if !shaft_guids.is_empty() {
+                            ext["bimcraft_shaft_cuts"] = json!(shaft_guids);
+                        }
+                        if split_count > 1 {
+                            ext["bimcraft_split_part"] = json!(part_idx);
+                            ext["bimcraft_split_count"] = json!(split_count);
+                        }
+                        obj.insert("extensions".to_string(), ext);
+                        elements_out.push(Value::Object(obj));
                     }
-                    attach_bimcraft_params(&mut obj, el, &guid_to_name);
-                    attach_revit_adoption_hint(&mut obj, rt_unique_id.as_deref());
-                    obj.insert(
-                        "extensions".to_string(),
-                        json!({ "bimcraft_id": id_str, "bimcraft_guid": guid }),
-                    );
-                    elements_out.push(Value::Object(obj));
                 }
+            }
+            "toposolid" => {
+                let lvl_guid = el.get("level").and_then(Value::as_str).unwrap_or("");
+                let (lvl_name, lvl_elev) = levels_by_guid
+                    .get(lvl_guid)
+                    .map(|l| (l.name.clone(), l.elevation))
+                    .unwrap_or_else(|| (default_level_name.clone(), default_level_elev));
+                crate::toposolid::read_toposolid(
+                    crate::toposolid::ReadToposolidCtx {
+                        root,
+                        id_str,
+                        guid,
+                        slug: &slug,
+                        el,
+                        lvl_name: &lvl_name,
+                        lvl_elev,
+                        origin_shift,
+                        rt_sync_key,
+                        rt_unique_id,
+                        guid_to_name: &guid_to_name,
+                        slab_type_thick_mm: &slab_type_thick_mm,
+                        model_shafts: &model_shafts,
+                        polygon_to_curve_loop,
+                        attach_params: attach_bimcraft_params,
+                        attach_adoption_hint: attach_revit_adoption_hint,
+                    },
+                    &mut elements_out,
+                    &mut diagnostics_out,
+                );
             }
             "door" | "window" => {
                 let host_guid = el.get("host").and_then(Value::as_str).unwrap_or("");
@@ -5404,6 +5512,8 @@ pub fn convert_bimc_project(
                     elements_out.push(Value::Object(obj));
                 }
             }
+            // Shafts are applied directly as boolean cuts to crossed floors/ceilings/roofs/toposolids.
+            "shaft" => {}
             // Deliberately skip Element::Nested (avoid 2x schedule double-counting in Revit)
             // and 2D view/sheet/annotation objects (authored natively in Revit/bimplot).
             "nested" => {
@@ -7376,7 +7486,7 @@ pub fn convert_ir_to_bimc_project(
             m.insert("next_id".to_string(), json!(100000));
             m.insert("units".to_string(), json!("mm"));
             m.insert("materials".to_string(), Value::Object(Map::new()));
-            m.insert("types".to_string(), json!({ "wall": {}, "floor": {}, "roof": {}, "ceiling": {} }));
+            m.insert("types".to_string(), json!({ "wall": {}, "floor": {}, "roof": {}, "ceiling": {}, "toposolid": {} }));
             m.insert("families".to_string(), Value::Object(Map::new()));
             m.insert("library".to_string(), Value::Object(Map::new()));
             m.insert("parameters".to_string(), Value::Object(Map::new()));
@@ -7458,12 +7568,25 @@ pub fn convert_ir_to_bimc_project(
             });
         }
     }
+    crate::toposolid::sync_toposolid_system_types_to_bimc(
+        ir_obj,
+        &mut project,
+        &mut next_id,
+        ensure_library_entry,
+    );
 
     let ir_elements = ir_obj
         .get("elements")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+
+    let write_shaft_ctx = crate::shafts::WriteBaseShaftContext::from_project(
+        &project,
+        ir_elements,
+        unit_scale,
+        curve_loop_to_pts2,
+    );
 
     let mut written_count = 0usize;
     let mut updated_count = 0usize;
@@ -7686,12 +7809,49 @@ pub fn convert_ir_to_bimc_project(
                 if pts.len() < 3 {
                     continue;
                 }
-                let (lvl_guid, _) =
+                let ir_openings =
+                    crate::shafts::extract_ir_openings(el, unit_scale, curve_loop_to_pts2);
+                let (lvl_guid, lvl_elev) =
                     resolve_level(&level_guid_by_name, el.get("level").and_then(Value::as_str));
                 let type_name = el
                     .get("type_name")
                     .and_then(Value::as_str)
                     .unwrap_or("Generic");
+                let offset_mm = el
+                    .get("offset")
+                    .and_then(Value::as_f64)
+                    .map(|v| v * unit_scale)
+                    .unwrap_or(0.0);
+                let existing_id_opt = existing_id_by_sync_key
+                    .get(crate::shafts::strip_split_part_suffix(sk))
+                    .or_else(|| {
+                        el.get("extensions")
+                            .and_then(|x| x.get("bimcraft_guid"))
+                            .and_then(Value::as_str)
+                            .and_then(|g| existing_id_by_guid.get(g))
+                    })
+                    .cloned();
+                let existing_rec_opt = existing_id_opt.as_ref().and_then(|eid| {
+                    project
+                        .get("elements")
+                        .and_then(Value::as_object)
+                        .and_then(|m| m.get(eid))
+                        .and_then(Value::as_object)
+                });
+                let write_action = write_shaft_ctx.resolve_slab_write(
+                    kind,
+                    el,
+                    existing_rec_opt,
+                    sk,
+                    pts,
+                    ir_openings,
+                    lvl_elev,
+                    offset_mm,
+                );
+                if matches!(write_action, crate::shafts::SlabWriteAction::SkipSecondarySplitPart) {
+                    continue;
+                }
+
                 let lib = project
                     .entry("library".to_string())
                     .or_insert_with(|| Value::Object(Map::new()))
@@ -7720,7 +7880,16 @@ pub fn convert_ir_to_bimc_project(
                 rec.insert("category".to_string(), json!(kind));
                 rec.insert("type".to_string(), json!(type_guid));
                 rec.insert("level".to_string(), json!(lvl_guid));
-                rec.insert("boundary".to_string(), json!(pts));
+                if let crate::shafts::SlabWriteAction::WriteGeometry { boundary, openings } =
+                    write_action
+                {
+                    rec.insert("boundary".to_string(), json!(boundary));
+                    if openings.is_empty() {
+                        rec.remove("openings");
+                    } else {
+                        rec.insert("openings".to_string(), json!(openings));
+                    }
+                }
                 if let Some(off) = el.get("offset").and_then(Value::as_f64) {
                     rec.insert("offset".to_string(), json!(off * unit_scale));
                 }
@@ -7747,6 +7916,29 @@ pub fn convert_ir_to_bimc_project(
                 if is_upd {
                     updated_count += 1;
                 }
+            }
+            "toposolid" => {
+                let (lvl_guid, lvl_elev) =
+                    resolve_level(&level_guid_by_name, el.get("level").and_then(Value::as_str));
+                crate::toposolid::write_toposolid_to_bimc(
+                    el,
+                    sk,
+                    revit_uid,
+                    unit_scale,
+                    lvl_guid,
+                    lvl_elev,
+                    &mut project,
+                    &mut next_id,
+                    &existing_id_by_sync_key,
+                    &existing_id_by_guid,
+                    &write_shaft_ctx,
+                    curve_loop_to_pts2,
+                    resolve_or_alloc_bimc_slot,
+                    stamp_bimc_roundtrip_params,
+                    &mut host_guid_by_sync_key,
+                    &mut written_count,
+                    &mut updated_count,
+                );
             }
             "stair" => {
                 let (lvl_guid, _) =
@@ -12015,4 +12207,6 @@ mod tests {
             expected_vol
         );
     }
+
+
 }

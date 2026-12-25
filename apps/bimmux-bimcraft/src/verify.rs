@@ -340,12 +340,11 @@ pub fn verify_ir_against_glb_bytes(
             });
             continue;
         }
-        counts_by_kind
-            .entry(item.kind.clone())
-            .or_insert(KindCount { ir: 0, glb: 0 })
-            .ir += 1;
-
         let Some(ref guid) = item.guid else {
+            counts_by_kind
+                .entry(item.kind.clone())
+                .or_insert(KindCount { ir: 0, glb: 0 })
+                .ir += 1;
             skipped.push(SkippedElement {
                 sync_key: Some(item.sync_key),
                 guid: None,
@@ -354,6 +353,16 @@ pub fn verify_ir_against_glb_bytes(
             });
             continue;
         };
+        if item.is_split_part {
+            if let Some(existing) = ir_by_guid.get_mut(guid) {
+                existing.stats = merge_mesh_stats(existing.stats.take(), item.stats);
+                continue;
+            }
+        }
+        counts_by_kind
+            .entry(item.kind.clone())
+            .or_insert(KindCount { ir: 0, glb: 0 })
+            .ir += 1;
         ir_by_guid.insert(guid.clone(), item);
     }
 
@@ -795,6 +804,34 @@ fn compute_parts_stats(parts: &[RawMesh]) -> Option<MeshStats> {
         }
     }
     Some(merged)
+}
+
+fn merge_mesh_stats(a: Option<MeshStats>, b: Option<MeshStats>) -> Option<MeshStats> {
+    match (a, b) {
+        (Some(sa), Some(sb)) => {
+            let bbox = [
+                sa.bbox[0].min(sb.bbox[0]),
+                sa.bbox[1].min(sb.bbox[1]),
+                sa.bbox[2].min(sb.bbox[2]),
+                sa.bbox[3].max(sb.bbox[3]),
+                sa.bbox[4].max(sb.bbox[4]),
+                sa.bbox[5].max(sb.bbox[5]),
+            ];
+            let is_closed = sa.is_closed && sb.is_closed;
+            let volume_mm3 = match (sa.volume_mm3, sb.volume_mm3) {
+                (Some(va), Some(vb)) if is_closed => Some(va + vb),
+                _ => None,
+            };
+            Some(MeshStats {
+                bbox,
+                volume_mm3,
+                is_closed,
+            })
+        }
+        (Some(sa), None) => Some(sa),
+        (None, Some(sb)) => Some(sb),
+        (None, None) => None,
+    }
 }
 
 fn max_bbox_diff_mm(a: [f64; 6], b: [f64; 6]) -> f64 {
@@ -1248,6 +1285,7 @@ struct IrElementGeom {
     kind: String,
     guid: Option<String>,
     non_solid_kind: bool,
+    is_split_part: bool,
     stats: Option<MeshStats>,
 }
 
@@ -1322,6 +1360,11 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
+        let is_split_part = el
+            .get("extensions")
+            .and_then(|x| x.get("bimcraft_split_part"))
+            .is_some();
+
         if matches!(
             kind.as_str(),
             "level" | "grid" | "room" | "area" | "opening" | "property_line"
@@ -1331,6 +1374,7 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
                 kind,
                 guid,
                 non_solid_kind: true,
+                is_split_part: false,
                 stats: None,
             });
             continue;
@@ -1415,12 +1459,17 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
                         None,
                     )
                     .mm;
-                    let (z0, z1) = if kind == "roof" || kind == "ceiling" {
-                        (z_top, z_top + thick)
+                    let mesh_opt = if kind == "toposolid" {
+                        bimmux_geom::build_toposolid_mesh(&pts_xy, &holes_xy, el, scale, z_top, thick)
                     } else {
-                        (z_top - thick, z_top)
+                        let (z0, z1) = if kind == "roof" || kind == "ceiling" {
+                            (z_top, z_top + thick)
+                        } else {
+                            (z_top - thick, z_top)
+                        };
+                        extruded_polygon_prism_with_holes(&pts_xy, &holes_xy, z0, z1)
                     };
-                    if let Some(m) = extruded_polygon_prism_with_holes(&pts_xy, &holes_xy, z0, z1) {
+                    if let Some(m) = mesh_opt {
                         parts.push(m);
                     }
                 }
@@ -1560,6 +1609,7 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
             kind,
             guid,
             non_solid_kind: false,
+            is_split_part,
             stats,
         });
     }
