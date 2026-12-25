@@ -1,4 +1,4 @@
-use crate::curtain::{middle_offset, CellFamilies, CurtainPlan, CurtainTypes};
+use crate::curtain::{grid_plane_offset, middle_offset, CellFamilies, CurtainPlan, CurtainTypes};
 use crate::verify::{verify_ir_against_bimcraft, VerifyOptions};
 use crate::{BimcraftAction, BimcraftArgs};
 use bimmux_ir::errors::{CliError, EXIT_INTERNAL, EXIT_OK, EXIT_VALIDATION_OR_DIFF};
@@ -3289,10 +3289,13 @@ pub fn convert_bimc_project(
                 .map(String::as_str)
                 .unwrap_or(raw_wall_type);
             let mut loc_to_mid_ratio = 1.0f64;
+            let (room_start, room_end);
             if let Some(ct) = curtain_types.as_ref().and_then(|c| c.get(wall_type)) {
-                // The grid is laid along the BIMCraft location line; the IR curve is the wall's middle.
-                let shift = middle_offset(el, ct.thickness);
+                // The grid is laid along the BIMCraft location line; the IR curve is BIMCraft's grid plane
+                // (where curtain doors/windows and Revit's curtain grid stand), while room bounds use the wall middle.
                 let length = wall_length(start, end, arc_deg);
+                (room_start, room_end) = offset_wall_line(start, end, arc_deg, middle_offset(el, ct.thickness));
+                let shift = grid_plane_offset(el, ct.thickness, ct.front);
                 (start, end) = offset_wall_line(start, end, arc_deg, shift);
                 let ratio = wall_length(start, end, arc_deg) / length.max(1e-6);
                 loc_to_mid_ratio = ratio;
@@ -3332,6 +3335,7 @@ pub fn convert_bimc_project(
                         unsupported_location_lines.push(id_str.to_string());
                     }
                 }
+                (room_start, room_end) = (start, end);
             }
             let is_room_bounding = el
                 .get("room_bounding")
@@ -3348,7 +3352,7 @@ pub fn convert_bimc_project(
                 let entry = room_bounds_by_level
                     .entry(lvl_guid.to_string())
                     .or_default();
-                if let Some(arc) = Arc2d::from_start_end_turn(start, end, arc_deg) {
+                if let Some(arc) = Arc2d::from_start_end_turn(room_start, room_end, arc_deg) {
                     let arcs_entry = room_arcs_by_level
                         .entry(lvl_guid.to_string())
                         .or_default();
@@ -3363,7 +3367,7 @@ pub fn convert_bimc_project(
                         entry.push((a, b, thick));
                     }
                 } else {
-                    entry.push((start, end, thick));
+                    entry.push((room_start, room_end, thick));
                 }
             }
             let (lvl_name, lvl_elev) = levels_by_guid
@@ -11161,5 +11165,190 @@ mod tests {
                 id
             );
         }
+    }
+
+    #[test]
+    fn arc163_curtain_cell_leaves_stand_on_grid_plane_across_directions_flips_and_mullions() {
+        // Vertical mullion depth=220 offset_y=+90 (front=200, back=20),
+        // horizontal mullion depth=100 offset_y=-30 (front=20, back=80),
+        // panel thickness=24 offset=+15 (front=27, back=-3).
+        // Envelope: front=200, back=80, thickness=280.
+        // Grid plane from wall location line:
+        //   exterior-finish -> -200, interior-finish -> +80, centre -> -60.
+        // Leaf family has asymmetric Y profile [-22.5, +47.5] so flip_facing shifts the bbox.
+        let leaf_forms = json!([
+            {
+                "from": 0.0, "to": 2400.0, "material": "Metal",
+                "sketch": [
+                    { "start": [-500.0, -22.5], "end": [-440.0, -22.5] },
+                    { "start": [-440.0, -22.5], "end": [-440.0, 47.5] },
+                    { "start": [-440.0, 47.5], "end": [-500.0, 47.5] },
+                    { "start": [-500.0, 47.5], "end": [-500.0, -22.5] }
+                ]
+            },
+            {
+                "from": 0.0, "to": 2400.0, "material": "Metal",
+                "sketch": [
+                    { "start": [440.0, -22.5], "end": [500.0, -22.5] },
+                    { "start": [500.0, -22.5], "end": [500.0, 47.5] },
+                    { "start": [500.0, 47.5], "end": [440.0, 47.5] },
+                    { "start": [440.0, 47.5], "end": [440.0, -22.5] }
+                ]
+            }
+        ]);
+        let cos30 = 30.0_f64.to_radians().cos();
+        let sin30 = 30.0_f64.to_radians().sin();
+        let project = json!({
+            "uid": 16301,
+            "library": {
+                "1": { "kind": "type:wall", "name": "CW_Two", "guid": "wt-cw" },
+                "2": { "kind": "type:wall", "name": "Solid_200", "guid": "wt-solid" },
+                "3": { "kind": "type:mullion", "name": "V_Deep", "guid": "m-v" },
+                "4": { "kind": "type:mullion", "name": "H_Shallow", "guid": "m-h" },
+                "5": { "kind": "type:curtainpanel", "name": "Glazed_Off", "guid": "p-g" },
+                "6": { "kind": "family", "name": "CW door", "guid": "fam-door" },
+                "7": { "kind": "family", "name": "CW window", "guid": "fam-win" }
+            },
+            "types": {
+                "mullion": {
+                    "V_Deep": { "profile": { "kind": "rectangular", "width": 60.0, "depth": 220.0 }, "offset_y": 90.0 },
+                    "H_Shallow": { "profile": { "kind": "rectangular", "width": 40.0, "depth": 100.0 }, "offset_y": -30.0 }
+                },
+                "curtain_panel": {
+                    "Glazed_Off": { "thickness": 24.0, "offset": 15.0 }
+                },
+                "wall": {
+                    "Solid_200": { "thickness": 200.0 },
+                    "CW_Two": {
+                        "thickness": 280.0,
+                        "curtain": {
+                            "columns": { "segments": [1000.0, 1000.0, 1000.0], "fit": "flexible", "justify": "start" },
+                            "rows": { "segments": [2400.0], "fit": "flexible", "justify": "start" },
+                            "panels": [["p-g", "p-g", "p-g"]],
+                            "vertical": [[{"type": "m-v"}, {"type": "m-v"}, {"type": "m-v"}]],
+                            "horizontal": [[{"type": "m-h"}, {"type": "m-h"}, {"type": "m-h"}]],
+                            "borders": {
+                                "left": {"type": "m-v"}, "right": {"type": "m-v"},
+                                "bottom": {"type": "m-h"}, "top": {"type": "m-h"}
+                            }
+                        }
+                    }
+                }
+            },
+            "families": {
+                "CW door": {
+                    "category": "door",
+                    "parameters": [{ "name": "Width", "kind": "length" }, { "name": "Height", "kind": "length" }],
+                    "types": { "T": { "Width": 1000.0, "Height": 2400.0 } },
+                    "forms": leaf_forms
+                },
+                "CW window": {
+                    "category": "window",
+                    "parameters": [{ "name": "Width", "kind": "length" }, { "name": "Height", "kind": "length" }],
+                    "types": { "T": { "Width": 1000.0, "Height": 2400.0 } },
+                    "forms": leaf_forms
+                }
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+                // Curtain wall along +X, exterior-finish -> grid plane at y = -200
+                "2": {
+                    "guid": "cw-x", "category": "wall", "type": "wt-cw", "level": "lvl-1",
+                    "start": [0.0, 0.0], "end": [3000.0, 0.0], "height": 2400.0, "location": "exterior-finish",
+                    "curtain": { "openings": [[0, 0], [2, 0]] }
+                },
+                "3": {
+                    "guid": "win-x", "category": "window", "family": "fam-win", "type": "T",
+                    "host": "cw-x", "cell": { "column": 0, "row": 0 }, "flip_facing": false, "flip_hand": false
+                },
+                "4": {
+                    "guid": "door-x-flip", "category": "door", "family": "fam-door", "type": "T",
+                    "host": "cw-x", "cell": { "column": 2, "row": 0 }, "flip_facing": true, "flip_hand": false
+                },
+                // Curtain wall at 30 deg, interior-finish -> grid plane shifted +80 along left normal (-sin30, cos30)
+                "5": {
+                    "guid": "cw-30", "category": "wall", "type": "wt-cw", "level": "lvl-1",
+                    "start": [0.0, 4000.0], "end": [3000.0 * cos30, 4000.0 + 3000.0 * sin30], "height": 2400.0,
+                    "location": "interior-finish",
+                    "curtain": { "openings": [[1, 0]] }
+                },
+                "6": {
+                    "guid": "door-30-flip", "category": "door", "family": "fam-door", "type": "T",
+                    "host": "cw-30", "cell": { "column": 1, "row": 0 }, "flip_facing": true, "flip_hand": false
+                },
+                // Ordinary solid wall, exterior-finish -> wall middle at y = 8000 - 100 = 7900
+                "7": {
+                    "guid": "w-solid", "category": "wall", "type": "wt-solid", "level": "lvl-1",
+                    "start": [0.0, 8000.0], "end": [3000.0, 8000.0], "height": 3000.0, "location": "exterior-finish"
+                },
+                "8": {
+                    "guid": "door-solid", "category": "door", "family": "fam-door", "type": "T",
+                    "host": "w-solid", "offset": 1500.0, "sill": 0.0, "flip_facing": false, "flip_hand": false
+                }
+            }
+        });
+
+        let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        let level_z = HashMap::from([("level 1".to_string(), 0.0)]);
+        let ctx = bimmux_geom::v03::IrV03Context::from_doc(&ir, 1.0, &level_z);
+        let els = ir["elements"].as_array().unwrap();
+        let by_id = |id: &str| els.iter().find(|e| e["extensions"]["bimcraft_id"] == id).unwrap();
+
+        let mesh_bbox = |el: &Value| -> ([f64; 3], [f64; 3]) {
+            let parts = bimmux_geom::v03::build_family_instance_v03_parts(el, &ctx, 1.0, 0.0, [1.0; 4]);
+            assert!(!parts.is_empty());
+            let mut mn = [f64::INFINITY; 3];
+            let mut mx = [f64::NEG_INFINITY; 3];
+            for ((verts, _), _, _) in parts {
+                for v in verts {
+                    for k in 0..3 {
+                        mn[k] = mn[k].min(v[k]);
+                        mx[k] = mx[k].max(v[k]);
+                    }
+                }
+            }
+            (mn, mx)
+        };
+
+        // 1. Curtain wall along +X (exterior-finish): IR curve at y=-200; mullions & panels keep exact world Y.
+        assert!((by_id("2")["curve"]["start"][1].as_f64().unwrap() - (-200.0)).abs() < 1e-3);
+        let cw_parts = bimmux_geom::curtain::curtain_parts(by_id("2"), &ctx.curtain, 1.0).unwrap();
+        let (mut cw_y_min, mut cw_y_max) = (f64::INFINITY, f64::NEG_INFINITY);
+        let hw = ctx.host_walls.get(&by_id("2")["sync_key"].as_str().unwrap().to_lowercase()).unwrap();
+        for p in cw_parts {
+            let (verts, _) = p.mesh(hw.p0, hw.dir_xy);
+            for v in verts {
+                cw_y_min = cw_y_min.min(v[1]);
+                cw_y_max = cw_y_max.max(v[1]);
+            }
+        }
+        // Envelope spans [-280, 0] in world Y (exterior face at 0, interior face at -280).
+        assert!((cw_y_min - (-280.0)).abs() < 1e-3 && (cw_y_max - 0.0).abs() < 1e-3, "got [{cw_y_min}, {cw_y_max}]");
+
+        // 2. Unflipped curtain window on cw-x: y in [-200 - 22.5, -200 + 47.5] = [-222.5, -152.5].
+        let (mn, mx) = mesh_bbox(by_id("3"));
+        assert!((mn[1] - (-222.5)).abs() < 1e-3 && (mx[1] - (-152.5)).abs() < 1e-3, "got [{}, {}]", mn[1], mx[1]);
+
+        // 3. Flipped curtain door on cw-x: flips around grid plane y=-200 -> [-200 - 47.5, -200 + 22.5] = [-247.5, -177.5].
+        let (mn, mx) = mesh_bbox(by_id("4"));
+        assert!((mn[1] - (-247.5)).abs() < 1e-3 && (mx[1] - (-177.5)).abs() < 1e-3, "got [{}, {}]", mn[1], mx[1]);
+
+        // 4. 30-degree curtain wall (interior-finish, grid_plane = +80) with flip_facing=true:
+        // Across-wall projection (p - start_loc) . left_n must span [80 - 47.5, 80 + 22.5] = [32.5, 102.5].
+        let left_30 = [-sin30, cos30];
+        let parts30 = bimmux_geom::v03::build_family_instance_v03_parts(by_id("6"), &ctx, 1.0, 0.0, [1.0; 4]);
+        let (mut n_min, mut n_max) = (f64::INFINITY, f64::NEG_INFINITY);
+        for ((verts, _), _, _) in parts30 {
+            for v in verts {
+                let proj = (v[0] - 0.0) * left_30[0] + (v[1] - 4000.0) * left_30[1];
+                n_min = n_min.min(proj);
+                n_max = n_max.max(proj);
+            }
+        }
+        assert!((n_min - 32.5).abs() < 1e-3 && (n_max - 102.5).abs() < 1e-3, "30deg flipped got [{n_min}, {n_max}]");
+
+        // 5. Ordinary door in solid wall (exterior-finish, thickness 200) is unchanged: middle at y=7900.
+        let (mn, mx) = mesh_bbox(by_id("8"));
+        assert!((mn[1] - (7900.0 - 22.5)).abs() < 1e-3 && (mx[1] - (7900.0 + 47.5)).abs() < 1e-3, "solid got [{}, {}]", mn[1], mx[1]);
     }
 }
