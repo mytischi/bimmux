@@ -3156,8 +3156,12 @@ class ThreeWebGLViewer {
     this.raycaster = new THREE.Raycaster();
     this.pointerDown = null;
     this.anim = null;
+    this._dirty = true;
     this.lastBBox = { min: [0, 0, 0], max: [10, 10, 3], center: [5, 5, 1.5], size: [10, 10, 3] };
 
+    this.controls.addEventListener("change", () => {
+      this._dirty = true;
+    });
     this._bindEvents();
     this.applyTheme();
     this.resize();
@@ -3487,6 +3491,7 @@ class ThreeWebGLViewer {
   }
 
   _markShadowsDirty() {
+    this._dirty = true;
     if (this.renderer && this.renderer.shadowMap) {
       this.renderer.shadowMap.needsUpdate = true;
     }
@@ -3593,6 +3598,7 @@ class ThreeWebGLViewer {
     sp.receiveShadow = true;
     this.scene.add(sp);
     this.shadowPlane = sp;
+    this._dirty = true;
   }
 
   _disposeBeacons() {
@@ -3661,6 +3667,7 @@ class ThreeWebGLViewer {
       rec.halo.material.opacity = isSel ? 0.82 : 0.36;
       if (!isSel) rec.group.scale.set(1, 1, 1);
     }
+    this._dirty = true;
   }
 
   _updateClipBoxVisual() {
@@ -3670,6 +3677,7 @@ class ThreeWebGLViewer {
       this.clipBoxHelper.material.dispose();
       this.clipBoxHelper = null;
     }
+    this._dirty = true;
   }
 
   _disposeScene() {
@@ -3903,6 +3911,7 @@ class ThreeWebGLViewer {
     if (!preserveCamera) {
       this.setPreset("iso", false);
     }
+    this._dirty = true;
   }
 
   refreshVisibility() {
@@ -4075,6 +4084,7 @@ class ThreeWebGLViewer {
     this.camera.position.copy(this.controls.target).add(offset);
     this.camera.lookAt(this.controls.target);
     this.controls.update();
+    this._dirty = true;
   }
 
   setDirection(dirZup, animate = true) {
@@ -4107,6 +4117,7 @@ class ThreeWebGLViewer {
     this.orthoCamera.zoom = 1;
     this._syncOrthoFrustum();
     this.controls.update();
+    this._dirty = true;
   }
 
   _syncOrthoFrustum() {
@@ -4136,8 +4147,10 @@ class ThreeWebGLViewer {
       this.camera.zoom = zoom;
       this._syncOrthoFrustum();
       this.controls.update();
+      this._dirty = true;
       return;
     }
+    this._dirty = true;
     this.anim = {
       t0: performance.now(),
       dur: durationMs,
@@ -4292,6 +4305,7 @@ class ThreeWebGLViewer {
     this.perspCamera.updateProjectionMatrix();
     this._syncOrthoFrustum();
     this.renderer.setSize(w, h, false);
+    this._dirty = true;
   }
 
   destroy() {
@@ -4306,7 +4320,9 @@ class ThreeWebGLViewer {
     if (this.destroyed) return;
     requestAnimationFrame(() => this._loop());
     const now = performance.now();
+    let needRender = this._dirty;
     if (this.anim) {
+      needRender = true;
       const t = Math.min(1, (now - this.anim.t0) / this.anim.dur);
       const e = 1 - Math.pow(1 - t, 3);
       this.camera.position.lerpVectors(this.anim.startPos, this.anim.endPos, e);
@@ -4317,12 +4333,16 @@ class ThreeWebGLViewer {
     }
 
     if (STATE.selectedClashId && this.beaconRecords.has(STATE.selectedClashId)) {
+      needRender = true;
       const rec = this.beaconRecords.get(STATE.selectedClashId);
       const pulse = 1.24 + 0.16 * Math.sin(now * 0.0055);
       rec.group.scale.set(pulse, pulse, pulse);
     }
 
-    this.controls.update();
+    if (this.controls.update()) needRender = true;
+    if (!needRender) return;
+    this._dirty = false;
+
     this.camera.updateMatrixWorld();
     const me = this.camera.matrixWorld.elements;
     updateViewCubeFromBasis(me[0], me[1], me[2], me[4], me[5], me[6], me[8], me[9], me[10]);

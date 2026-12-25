@@ -341,7 +341,7 @@ pub fn bodies_from_ir_with_diagnostics(
                             None => {
                                 if let Some(hw) = v03_ctx.host_walls.get(&sk_lower) {
                                     for peer in
-                                        bimmux_geom::wall_joined_peers(&sk_lower, &v03_ctx.host_walls)
+                                        bimmux_geom::wall_joined_peers_indexed(&sk_lower, &v03_ctx)
                                     {
                                         let orig = wall_orig_keys
                                             .get(&peer)
