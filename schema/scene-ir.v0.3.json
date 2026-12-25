@@ -922,13 +922,46 @@
             "openings": {
               "type": "array",
               "items": {
-                "$ref": "#/$defs/curve_loop"
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/curve_loop"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "boundary"
+                    ],
+                    "properties": {
+                      "boundary": {
+                        "$ref": "#/$defs/curve_loop"
+                      }
+                    },
+                    "additionalProperties": true
+                  }
+                ]
               }
             },
             "points": {
               "type": "array",
               "items": {
                 "$ref": "#/$defs/point3"
+              }
+            },
+            "split_lines": {
+              "type": "array",
+              "description": "Pairs of XY points defining slab-shape split lines in document units.",
+              "items": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 3,
+                  "items": {
+                    "type": "number"
+                  }
+                }
               }
             },
             "sub_divisions": {
@@ -943,6 +976,14 @@
             "offset": {
               "type": "number",
               "default": 0
+            },
+            "thickness": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "thickness_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
             },
             "type_name": {
               "type": "string"
