@@ -5,6 +5,7 @@
 
 mod bimcraft;
 mod curtain;
+mod railings;
 mod ramps;
 mod shafts;
 mod toposolid;

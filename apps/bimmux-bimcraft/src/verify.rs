@@ -7,7 +7,7 @@
 
 use bimmux_geom::{
     axis_box, box_prism_along_segment, build_family_instance_v03_parts, build_plain_wall_meshes,
-    build_railing_mesh, build_ramp_mesh, build_stair_mesh, curtain_parts, extract_curve_loop_xy,
+    build_railing_mesh_v03, build_ramp_mesh, build_stair_mesh, curtain_parts, extract_curve_loop_xy,
     extruded_polygon_prism_with_holes, oriented_prism_along_segment_3d, parse_curve_endpoints,
     parse_pt3, resolve_beam_dims_mm, resolve_column_dims_mm, resolve_constrained_height_mm,
     resolve_element_mesh, resolve_slab_thickness_with_source, resolve_wall_thickness_with_source,
@@ -1533,12 +1533,7 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
                 }
             }
             "railing" => {
-                let host_flights = el
-                    .get("host_sync_key")
-                    .and_then(Value::as_str)
-                    .and_then(|hk| v03_ctx.host_flights.get(&hk.trim().to_lowercase()))
-                    .map(Vec::as_slice);
-                if let Some(m) = build_railing_mesh(el, scale, &level_z, host_flights) {
+                if let Some(m) = build_railing_mesh_v03(el, scale, &level_z, &v03_ctx) {
                     parts.push(m);
                 }
             }

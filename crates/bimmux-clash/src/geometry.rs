@@ -2,7 +2,7 @@
 
 use crate::types::ClashBody;
 use bimmux_geom::primitives::{
-    axis_box, box_prism_along_segment, build_railing_mesh, build_ramp_mesh, build_stair_mesh,
+    axis_box, box_prism_along_segment, build_ramp_mesh, build_stair_mesh,
     default_category_for_kind, extract_connected_keys, extract_curve_loop_xy,
     extruded_polygon_prism_with_holes, non_neg_f64, oriented_prism_along_segment_3d,
     parse_arc_mid, parse_curve_endpoints, parse_pt3, positive_f64, resolve_beam_dims_mm,
@@ -10,6 +10,7 @@ use bimmux_geom::primitives::{
     resolve_slab_thickness_with_source, resolve_wall_thickness_with_source, wall_curve_mesh,
     DimensionHints, RawMesh,
 };
+use bimmux_geom::railings::build_railing_mesh_v03;
 use bimmux_ir::defaults::geometry_defaults;
 use bimmux_ir::errors::{CliError, EXIT_INTERNAL};
 use parry3d_f64::math::Vector;
@@ -528,11 +529,7 @@ pub fn bodies_from_ir_with_diagnostics(
             "railing" => {
                 thickness_mm = positive_f64(el.get("thickness_mm"))
                     .unwrap_or(defs.railing_thickness_mm);
-                let host_flights = host_sync_key
-                    .as_deref()
-                    .and_then(|hk| v03_ctx.host_flights.get(&hk.trim().to_lowercase()))
-                    .map(Vec::as_slice);
-                build_railing_mesh(el, scale, &level_z, host_flights)
+                build_railing_mesh_v03(el, scale, &level_z, &v03_ctx)
             }
             "pipe" => {
                 if let Some(curve) = el.get("curve") {
