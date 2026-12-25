@@ -19,6 +19,7 @@ use crate::primitives::{
 use crate::v03::{compile_family_instance_v03_details, IrV03Context, ROLE_CONNECTOR};
 use bimmux_ir::defaults::geometry_defaults;
 use bimmux_ir::ir::compute_split_hashes;
+use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 
@@ -1528,29 +1529,35 @@ pub fn ir_to_viewer_scene_with_prebuilt(
     let mut compiled_elements: Vec<Value> = Vec::new();
     let mut elem_has_geom: Vec<bool> = Vec::new();
     if let Some(els) = ir_doc.get("elements").and_then(Value::as_array) {
-        compiled_elements.reserve(els.len());
-        elem_has_geom.reserve(els.len());
-        for (idx, el) in els.iter().enumerate() {
-            if !el.is_object() {
-                continue;
-            }
-            let sk = el.get("sync_key").and_then(Value::as_str).unwrap_or("");
-            let st = diff_statuses
-                .and_then(|m| m.get(sk))
-                .and_then(Value::as_str)
-                .unwrap_or("unchanged");
-            let (cel, hg) = compile_scene_element(
-                idx,
-                el,
-                scale,
-                &level_z,
-                level_min_z_m,
-                &hosted_openings,
-                &v03_ctx,
-                prebuilt,
-                st,
-                opts,
-            );
+        let pairs: Vec<(Value, bool)> = els
+            .par_iter()
+            .enumerate()
+            .filter_map(|(idx, el)| {
+                if !el.is_object() {
+                    return None;
+                }
+                let sk = el.get("sync_key").and_then(Value::as_str).unwrap_or("");
+                let st = diff_statuses
+                    .and_then(|m| m.get(sk))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unchanged");
+                Some(compile_scene_element(
+                    idx,
+                    el,
+                    scale,
+                    &level_z,
+                    level_min_z_m,
+                    &hosted_openings,
+                    &v03_ctx,
+                    prebuilt,
+                    st,
+                    opts,
+                ))
+            })
+            .collect();
+        compiled_elements.reserve(pairs.len());
+        elem_has_geom.reserve(pairs.len());
+        for (cel, hg) in pairs {
             compiled_elements.push(cel);
             elem_has_geom.push(hg);
         }

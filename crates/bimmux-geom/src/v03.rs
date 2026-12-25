@@ -124,6 +124,7 @@ pub struct IrV03Context<'a> {
     pub family_defs: HashMap<String, &'a Value>,
     pub family_defs_list: Vec<&'a Value>,
     pub host_walls: HashMap<String, HostWallInfo>,
+    pub wall_join_index: crate::wall_joins::WallJoinIndex,
     pub host_flights: HashMap<String, Vec<HostFlightSegment>>,
     pub wall_openings: HashMap<String, Vec<WallOpeningBox>>,
     pub level_z: HashMap<String, f64>,
@@ -582,6 +583,8 @@ impl<'a> IrV03Context<'a> {
             }
         }
 
+        let wall_join_index = crate::wall_joins::WallJoinIndex::build(&host_walls);
+
         Self {
             schema_version,
             materials,
@@ -591,6 +594,7 @@ impl<'a> IrV03Context<'a> {
             family_defs,
             family_defs_list,
             host_walls,
+            wall_join_index,
             host_flights,
             wall_openings,
             level_z: level_z.clone(),

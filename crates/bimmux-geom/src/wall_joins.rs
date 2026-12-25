@@ -10,6 +10,135 @@ use crate::v03::{build_wall_with_openings_meshes, HostWallInfo, IrV03Context, Wa
 use std::collections::{HashMap, HashSet};
 
 const TOL: f64 = 1.0; // mm, matching BIMCraft walls::TOL
+const BVH_LEAF_SIZE: usize = 8;
+
+/// Conservative 2D AABB `[min_x, min_y, max_x, max_y]` expanded by half wall thickness + join tolerance.
+fn wall_expanded_aabb(hw: &HostWallInfo) -> [f64; 4] {
+    let pad = hw.thickness_mm * 0.5 + TOL + 1.0;
+    if let Some(arc) = hw.arc {
+        let r_pad = arc.radius + pad;
+        [
+            arc.center[0] - r_pad,
+            arc.center[1] - r_pad,
+            arc.center[0] + r_pad,
+            arc.center[1] + r_pad,
+        ]
+    } else {
+        [
+            hw.p0[0].min(hw.p1[0]) - pad,
+            hw.p0[1].min(hw.p1[1]) - pad,
+            hw.p0[0].max(hw.p1[0]) + pad,
+            hw.p0[1].max(hw.p1[1]) + pad,
+        ]
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BvhNode {
+    aabb: [f64; 4],
+    left: u32,
+    right: u32,
+    start: u32,
+    count: u32,
+}
+
+/// Pure-Rust 2D BVH over joinable walls for O(log N) wall-join neighbourhood queries.
+#[derive(Clone, Debug, Default)]
+pub struct WallJoinIndex {
+    entries: Vec<(String, [f64; 4])>,
+    nodes: Vec<BvhNode>,
+}
+
+impl WallJoinIndex {
+    pub fn build(walls: &HashMap<String, HostWallInfo>) -> Self {
+        let mut entries: Vec<(String, [f64; 4])> = walls
+            .iter()
+            .filter(|(_, hw)| hw.join_ends && !hw.is_curtain)
+            .map(|(k, hw)| (k.clone(), wall_expanded_aabb(hw)))
+            .collect();
+        if entries.is_empty() {
+            return Self::default();
+        }
+        let len = entries.len();
+        let mut nodes = Vec::with_capacity(len / 2 + 2);
+        Self::build_node(&mut entries, &mut nodes, 0, len);
+        Self { entries, nodes }
+    }
+
+    fn build_node(
+        entries: &mut [(String, [f64; 4])],
+        nodes: &mut Vec<BvhNode>,
+        start: usize,
+        end: usize,
+    ) -> u32 {
+        let mut aabb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for (_, b) in &entries[start..end] {
+            aabb[0] = aabb[0].min(b[0]);
+            aabb[1] = aabb[1].min(b[1]);
+            aabb[2] = aabb[2].max(b[2]);
+            aabb[3] = aabb[3].max(b[3]);
+        }
+        let node_idx = nodes.len() as u32;
+        let count = end - start;
+        if count <= BVH_LEAF_SIZE {
+            nodes.push(BvhNode {
+                aabb,
+                left: 0,
+                right: 0,
+                start: start as u32,
+                count: count as u32,
+            });
+            return node_idx;
+        }
+        let dx = aabb[2] - aabb[0];
+        let dy = aabb[3] - aabb[1];
+        let axis = usize::from(dy > dx);
+        let mid = count / 2;
+        entries[start..end].select_nth_unstable_by(mid, |a, b| {
+            let ca = a.1[axis] + a.1[axis + 2];
+            let cb = b.1[axis] + b.1[axis + 2];
+            ca.total_cmp(&cb)
+        });
+        nodes.push(BvhNode {
+            aabb,
+            left: 0,
+            right: 0,
+            start: 0,
+            count: 0,
+        });
+        let left = Self::build_node(entries, nodes, start, start + mid);
+        let right = Self::build_node(entries, nodes, start + mid, end);
+        nodes[node_idx as usize].left = left;
+        nodes[node_idx as usize].right = right;
+        node_idx
+    }
+
+    fn query_aabb<'a>(&'a self, q: [f64; 4], out: &mut Vec<&'a str>) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack: Vec<u32> = Vec::with_capacity(32);
+        stack.push(0);
+        while let Some(idx) = stack.pop() {
+            let n = &self.nodes[idx as usize];
+            if n.aabb[2] < q[0] || n.aabb[0] > q[2] || n.aabb[3] < q[1] || n.aabb[1] > q[3] {
+                continue;
+            }
+            if n.count > 0 {
+                let s = n.start as usize;
+                let e = s + n.count as usize;
+                for (k, b) in &self.entries[s..e] {
+                    if b[2] >= q[0] && b[0] <= q[2] && b[3] >= q[1] && b[1] <= q[3] {
+                        out.push(k.as_str());
+                    }
+                }
+            } else {
+                stack.push(n.left);
+                stack.push(n.right);
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct P2(f64, f64);
@@ -248,6 +377,7 @@ fn collect_arms<'a>(
     hw: &HostWallInfo,
     at_end: bool,
     walls: &'a HashMap<String, HostWallInfo>,
+    index: Option<&'a WallJoinIndex>,
     keep: &impl Fn(&HostWallInfo) -> bool,
 ) -> (Vec<Arm<'a>>, bool) {
     let mut arms = vec![arm_at(wall_key, hw, at_end, true)];
@@ -261,17 +391,17 @@ fn collect_arms<'a>(
     };
     let mut through = false;
 
-    for (other_key, o) in walls {
+    let mut check_other = |other_key: &'a str, o: &'a HostWallInfo| {
         if other_key == wall_key {
-            continue;
+            return;
         }
         if !o.join_ends || o.is_curtain || !keep(o) || !stacked(hw, o) {
-            continue;
+            return;
         }
         if ends_meet(hw, at_end, o, false) {
-            arms.push(arm_at(other_key.as_str(), o, false, false));
+            arms.push(arm_at(other_key, o, false, false));
         } else if ends_meet(hw, at_end, o, true) {
-            arms.push(arm_at(other_key.as_str(), o, true, false));
+            arms.push(arm_at(other_key, o, true, false));
         } else {
             let ax = WallAxis::of(o);
             let (s, across) = ax.project(node);
@@ -287,7 +417,7 @@ fn collect_arms<'a>(
                 let i = ax.at(s, -half);
                 let c = ax.at(s, 0.0);
                 arms.push(Arm {
-                    key: other_key.as_str(),
+                    key: other_key,
                     at_end: false,
                     mine: false,
                     way: t,
@@ -297,7 +427,7 @@ fn collect_arms<'a>(
                     thick: o.thickness_mm,
                 });
                 arms.push(Arm {
-                    key: other_key.as_str(),
+                    key: other_key,
                     at_end: false,
                     mine: false,
                     way: t.scale(-1.0),
@@ -308,6 +438,27 @@ fn collect_arms<'a>(
                 });
                 through = true;
             }
+        }
+    };
+
+    if let Some(idx) = index {
+        let q_pad = hw.thickness_mm * 0.5 + TOL + 1.0;
+        let q = [
+            node.0 - q_pad,
+            node.1 - q_pad,
+            node.0 + q_pad,
+            node.1 + q_pad,
+        ];
+        let mut cands: Vec<&'a str> = Vec::new();
+        idx.query_aabb(q, &mut cands);
+        for other_key in cands {
+            if let Some(o) = walls.get(other_key) {
+                check_other(other_key, o);
+            }
+        }
+    } else {
+        for (other_key, o) in walls {
+            check_other(other_key.as_str(), o);
         }
     }
 
@@ -326,9 +477,10 @@ fn end_cap(
     hw: &HostWallInfo,
     at_end: bool,
     walls: &HashMap<String, HostWallInfo>,
+    index: Option<&WallJoinIndex>,
     keep: &impl Fn(&HostWallInfo) -> bool,
 ) -> Vec<P2> {
-    let (arms, through) = collect_arms(wall_key, hw, at_end, walls, keep);
+    let (arms, through) = collect_arms(wall_key, hw, at_end, walls, index, keep);
     let n = arms.len();
     let Some(i) = arms.iter().position(|a| a.mine) else {
         return Vec::new();
@@ -421,18 +573,19 @@ fn cap_at_z(
     hw: &HostWallInfo,
     at_end: bool,
     walls: &HashMap<String, HostWallInfo>,
+    index: Option<&WallJoinIndex>,
     standing_z: f64,
 ) -> Vec<P2> {
     let stands = |o: &HostWallInfo| {
         let (b, t) = wall_z_range(o);
         b <= standing_z + 1e-6 && standing_z < t - 1e-6
     };
-    let (all_arms, _) = collect_arms(wall_key, hw, at_end, walls, &|_| true);
+    let (all_arms, _) = collect_arms(wall_key, hw, at_end, walls, index, &|_| true);
     let missing = all_arms
         .iter()
         .filter(|a| !a.mine && !walls.get(a.key).is_some_and(stands))
         .count();
-    let full = end_cap(wall_key, hw, at_end, walls, &|_| true);
+    let full = end_cap(wall_key, hw, at_end, walls, index, &|_| true);
     if missing == 0 {
         return full;
     }
@@ -441,7 +594,7 @@ fn cap_at_z(
         .filter(|a| a.mine || walls.get(a.key).is_some_and(stands))
         .count();
     if here >= 2 {
-        return end_cap(wall_key, hw, at_end, walls, &stands);
+        return end_cap(wall_key, hw, at_end, walls, index, &stands);
     }
     // Free above/below a shorter joined neighbour: close square out to the farthest the full corner reached.
     let me = arm_at(wall_key, hw, at_end, true);
@@ -457,6 +610,7 @@ fn cap_heights(
     wall_key: &str,
     hw: &HostWallInfo,
     walls: &HashMap<String, HostWallInfo>,
+    index: Option<&WallJoinIndex>,
 ) -> Vec<f64> {
     if !hw.join_ends || hw.is_curtain {
         return Vec::new();
@@ -464,7 +618,7 @@ fn cap_heights(
     let (lo, hi) = wall_z_range(hw);
     let mut zs = Vec::new();
     for at_end in [false, true] {
-        let (arms, _) = collect_arms(wall_key, hw, at_end, walls, &|_| true);
+        let (arms, _) = collect_arms(wall_key, hw, at_end, walls, index, &|_| true);
         for a in arms.iter().filter(|a| !a.mine) {
             let Some(o) = walls.get(a.key) else {
                 continue;
@@ -486,6 +640,7 @@ fn outline_at_z(
     wall_key: &str,
     hw: &HostWallInfo,
     walls: &HashMap<String, HostWallInfo>,
+    index: Option<&WallJoinIndex>,
     standing_z: f64,
 ) -> Vec<[f64; 2]> {
     let axis = WallAxis::of(hw);
@@ -494,9 +649,9 @@ fn outline_at_z(
         let n = pts.len();
         pts.into_iter().skip(1).take(n.saturating_sub(2))
     };
-    let mut ring = cap_at_z(wall_key, hw, false, walls, standing_z);
+    let mut ring = cap_at_z(wall_key, hw, false, walls, index, standing_z);
     ring.extend(between(axis.points(0.0, axis.len, half)));
-    ring.extend(cap_at_z(wall_key, hw, true, walls, standing_z));
+    ring.extend(cap_at_z(wall_key, hw, true, walls, index, standing_z));
     ring.extend(between(axis.points(axis.len, 0.0, -half)));
     ring.dedup_by(|a, b| a.dist(*b) < 1e-6);
     if ring.len() >= 2 && ring.first().unwrap().dist(*ring.last().unwrap()) < 1e-6 {
@@ -505,11 +660,10 @@ fn outline_at_z(
     ring.into_iter().map(P2::arr).collect()
 }
 
-/// Return the lowercase `sync_key`s of all walls physically joined to `wall_key` at either end,
-/// plus walls whose end terminates on `wall_key` (T-junction stems).
-pub fn wall_joined_peers(
+fn wall_joined_peers_impl(
     wall_key: &str,
     walls: &HashMap<String, HostWallInfo>,
+    index: Option<&WallJoinIndex>,
 ) -> Vec<String> {
     let key_low = wall_key.trim().to_lowercase();
     let Some(hw) = walls.get(&key_low) else {
@@ -520,7 +674,7 @@ pub fn wall_joined_peers(
     }
     let mut peers: HashSet<String> = HashSet::new();
     for at_end in [false, true] {
-        let (arms, _) = collect_arms(&key_low, hw, at_end, walls, &|_| true);
+        let (arms, _) = collect_arms(&key_low, hw, at_end, walls, index, &|_| true);
         for a in arms {
             if !a.mine {
                 peers.insert(a.key.to_string());
@@ -528,24 +682,52 @@ pub fn wall_joined_peers(
         }
     }
     // Also detect stem walls ending on this wall (symmetry for clash/gap exclusions)
-    for (other_key, o) in walls {
-        if other_key == &key_low || !o.join_ends || o.is_curtain || !stacked(hw, o) {
-            continue;
+    let mut check_stem = |other_key: &str, o: &HostWallInfo| {
+        if other_key == key_low || !o.join_ends || o.is_curtain || !stacked(hw, o) {
+            return;
         }
         if peers.contains(other_key) {
-            continue;
+            return;
         }
         for at_end in [false, true] {
-            let (arms, _) = collect_arms(other_key, o, at_end, walls, &|_| true);
+            let (arms, _) = collect_arms(other_key, o, at_end, walls, index, &|_| true);
             if arms.iter().any(|a| !a.mine && a.key == key_low) {
-                peers.insert(other_key.clone());
+                peers.insert(other_key.to_string());
                 break;
             }
+        }
+    };
+    if let Some(idx) = index {
+        let q = wall_expanded_aabb(hw);
+        let mut cands: Vec<&str> = Vec::new();
+        idx.query_aabb(q, &mut cands);
+        for other_key in cands {
+            if let Some(o) = walls.get(other_key) {
+                check_stem(other_key, o);
+            }
+        }
+    } else {
+        for (other_key, o) in walls {
+            check_stem(other_key.as_str(), o);
         }
     }
     let mut out: Vec<String> = peers.into_iter().collect();
     out.sort();
     out
+}
+
+/// Return the lowercase `sync_key`s of all walls physically joined to `wall_key` at either end,
+/// plus walls whose end terminates on `wall_key` (T-junction stems).
+pub fn wall_joined_peers(
+    wall_key: &str,
+    walls: &HashMap<String, HostWallInfo>,
+) -> Vec<String> {
+    wall_joined_peers_impl(wall_key, walls, None)
+}
+
+/// O(log N) version of `wall_joined_peers` backed by `IrV03Context::wall_join_index`.
+pub fn wall_joined_peers_indexed(wall_key: &str, ctx: &IrV03Context) -> Vec<String> {
+    wall_joined_peers_impl(wall_key, &ctx.host_walls, Some(&ctx.wall_join_index))
 }
 
 fn build_opening_void_mesh(hw: &HostWallInfo, op: &WallOpeningBox) -> Option<RawMesh> {
@@ -577,23 +759,22 @@ fn build_opening_void_mesh(hw: &HostWallInfo, op: &WallOpeningBox) -> Option<Raw
     box_prism_along_segment(p0, p1, pad_t, 0.0, z1 - z0)
 }
 
-/// Build joined wall meshes when `hw.join_ends` is true and at least one end joins a neighbour.
-/// Returns `None` if the wall is unjoined (so callers preserve exact legacy unjoined geometry).
-pub fn build_joined_wall_meshes(
+fn build_joined_wall_meshes_impl(
     wall_key: &str,
     hw: &HostWallInfo,
     walls: &HashMap<String, HostWallInfo>,
+    index: Option<&WallJoinIndex>,
     openings: &[WallOpeningBox],
 ) -> Option<Vec<RawMesh>> {
     if !hw.join_ends || hw.is_curtain {
         return None;
     }
     let key_low = wall_key.trim().to_lowercase();
-    let has_start_join = collect_arms(&key_low, hw, false, walls, &|_| true)
+    let has_start_join = collect_arms(&key_low, hw, false, walls, index, &|_| true)
         .0
         .iter()
         .any(|a| !a.mine);
-    let has_end_join = collect_arms(&key_low, hw, true, walls, &|_| true)
+    let has_end_join = collect_arms(&key_low, hw, true, walls, index, &|_| true)
         .0
         .iter()
         .any(|a| !a.mine);
@@ -606,7 +787,7 @@ pub fn build_joined_wall_meshes(
         return None;
     }
 
-    let splits = cap_heights(&key_low, hw, walls);
+    let splits = cap_heights(&key_low, hw, walls, index);
     let mut z_stops = Vec::with_capacity(splits.len() + 2);
     z_stops.push(z_base);
     z_stops.extend(splits);
@@ -619,7 +800,7 @@ pub fn build_joined_wall_meshes(
             continue;
         }
         let mid_z = 0.5 * (zb + zt);
-        let ring = outline_at_z(&key_low, hw, walls, mid_z);
+        let ring = outline_at_z(&key_low, hw, walls, index, mid_z);
         if ring.len() < 3 {
             continue;
         }
@@ -650,6 +831,17 @@ pub fn build_joined_wall_meshes(
     Some(meshes)
 }
 
+/// Build joined wall meshes when `hw.join_ends` is true and at least one end joins a neighbour.
+/// Returns `None` if the wall is unjoined (so callers preserve exact legacy unjoined geometry).
+pub fn build_joined_wall_meshes(
+    wall_key: &str,
+    hw: &HostWallInfo,
+    walls: &HashMap<String, HostWallInfo>,
+    openings: &[WallOpeningBox],
+) -> Option<Vec<RawMesh>> {
+    build_joined_wall_meshes_impl(wall_key, hw, walls, None, openings)
+}
+
 /// Shared plain-wall geometry builder used by viewer (`bpv1`), `bimmux-clash`, and `bimmux-bimcraft --verify`.
 /// Handles joined ends (`join_ends: true`), hosted openings (doors/windows/`kind: "opening"`), and straight or arc walls.
 pub fn build_plain_wall_meshes(
@@ -664,7 +856,9 @@ pub fn build_plain_wall_meshes(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
-    if let Some(joined) = build_joined_wall_meshes(&sk_lower, hw, &ctx.host_walls, ops) {
+    if let Some(joined) =
+        build_joined_wall_meshes_impl(&sk_lower, hw, &ctx.host_walls, Some(&ctx.wall_join_index), ops)
+    {
         return joined;
     }
     if !ops.is_empty() {
@@ -820,5 +1014,29 @@ mod tests {
         let ma = build_plain_wall_meshes("a", &ctx_no.host_walls["a"], &ctx_no);
         let bba = mesh_bbox(&ma);
         assert!((bba[0] - 0.0).abs() < 1e-3, "unjoined neighbour must keep min_x=0, got {}", bba[0]);
+    }
+
+    #[test]
+    fn arc166_wall_join_index_matches_full_scan_for_l_t_x_and_arc_walls() {
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "through", "kind": "wall", "thickness_mm": 300.0, "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [6000.0, 0.0, 0.0] } },
+                { "sync_key": "stem", "kind": "wall", "thickness_mm": 200.0, "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [3000.0, 0.0, 0.0], "end": [3000.0, 3000.0, 0.0] } },
+                { "sync_key": "east", "kind": "wall", "thickness_mm": 250.0, "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [6000.0, 0.0, 0.0], "end": [6000.0, 4000.0, 0.0] } },
+                { "sync_key": "far", "kind": "wall", "thickness_mm": 200.0, "height": 3000.0, "join_ends": true, "curve": { "type": "line", "start": [50000.0, 50000.0, 0.0], "end": [53000.0, 50000.0, 0.0] } },
+                { "sync_key": "arc_w", "kind": "wall", "thickness_mm": 200.0, "height": 3000.0, "join_ends": true, "curve": { "type": "arc", "start": [6000.0, 4000.0, 0.0], "mid": [4500.0, 5500.0, 0.0], "end": [3000.0, 4000.0, 0.0] } }
+            ]
+        });
+        let ctx = IrV03Context::from_doc(&doc, 1.0, &HashMap::new());
+        for key in ["through", "stem", "east", "far", "arc_w"] {
+            let full_peers = wall_joined_peers(key, &ctx.host_walls);
+            let idx_peers = wall_joined_peers_indexed(key, &ctx);
+            assert_eq!(idx_peers, full_peers, "peers mismatch for {key}");
+        }
+        assert_eq!(wall_joined_peers_indexed("through", &ctx), vec!["east", "stem"]);
+        assert_eq!(wall_joined_peers_indexed("stem", &ctx), vec!["through"]);
+        assert!(wall_joined_peers_indexed("far", &ctx).is_empty());
     }
 }
