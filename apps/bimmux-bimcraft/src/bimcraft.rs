@@ -1034,6 +1034,156 @@ fn sanitize_key_token(raw: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ProjectOpeningType {
+    width_mm: f64,
+    height_mm: f64,
+    sill_mm: Option<f64>,
+}
+
+fn pick_project_opening_family_name(
+    cat: &str,
+    families_in: Option<&Map<String, Value>>,
+) -> String {
+    let base = if cat == "door" {
+        "Project Door"
+    } else {
+        "Project Window"
+    };
+    let mut candidate = base.to_string();
+    let mut idx = 2usize;
+    while families_in.is_some_and(|f| {
+        let cand_tok = sanitize_key_token(&candidate);
+        f.keys()
+            .any(|k| k == &candidate || sanitize_key_token(k) == cand_tok)
+    }) {
+        candidate = format!("{} {}", base, idx);
+        idx += 1;
+    }
+    candidate
+}
+
+fn build_project_opening_family_definition(
+    cat: &str,
+    fam_name: &str,
+    def_key: &str,
+    selected_types: &[(&String, &ProjectOpeningType)],
+) -> Value {
+    let (revit_cat, hosting) = map_bimcraft_category_to_revit(cat);
+    let is_window = cat == "window";
+    let first = selected_types[0].1;
+    let default_w = first.width_mm;
+    let default_h = first.height_mm;
+    let default_sill = first.sill_mm.unwrap_or(if is_window { 900.0 } else { 0.0 });
+    // BIMCraft renders project-type doors/windows (no separate family) as a 50 mm panel on wall center.
+    const PANEL_DEPTH_MM: f64 = 50.0;
+    let half_d = PANEL_DEPTH_MM * 0.5;
+
+    let mut params_out = vec![
+        json!({
+            "key": "Width",
+            "name": "Width",
+            "spec": "length",
+            "scope": "type",
+            "default": { "value": default_w, "unit": "mm" }
+        }),
+        json!({
+            "key": "Height",
+            "name": "Height",
+            "spec": "length",
+            "scope": "type",
+            "default": { "value": default_h, "unit": "mm" }
+        }),
+    ];
+    if is_window {
+        params_out.push(json!({
+            "key": "Sill_Height",
+            "name": "Sill Height",
+            "spec": "length",
+            "scope": "type",
+            "default": { "value": default_sill, "unit": "mm" }
+        }));
+    }
+
+    let mut types_out = Vec::with_capacity(selected_types.len());
+    let mut baked_map = Map::new();
+    for (t_name, spec) in selected_types {
+        let mut vals = Map::new();
+        vals.insert(
+            "Width".to_string(),
+            json!({ "value": spec.width_mm, "unit": "mm" }),
+        );
+        vals.insert(
+            "Height".to_string(),
+            json!({ "value": spec.height_mm, "unit": "mm" }),
+        );
+        if is_window {
+            if let Some(s) = spec.sill_mm {
+                vals.insert("Sill Height".to_string(), json!({ "value": s, "unit": "mm" }));
+            }
+        }
+        types_out.push(json!({
+            "key": t_name,
+            "name": t_name,
+            "values": Value::Object(vals),
+        }));
+        let mesh = build_box_mesh_bounds(
+            -spec.width_mm * 0.5,
+            spec.width_mm * 0.5,
+            -half_d,
+            half_d,
+            0.0,
+            spec.height_mm,
+        );
+        baked_map.insert((*t_name).clone(), json!({ "mesh": mesh }));
+    }
+
+    let fallback_mesh = build_box_mesh_bounds(
+        -default_w * 0.5,
+        default_w * 0.5,
+        -half_d,
+        half_d,
+        0.0,
+        default_h,
+    );
+    let subcat = if is_window { "Glass" } else { "Panel" };
+    let parametric = json!({
+        "forms": [
+            {
+                "id": "panel",
+                "kind": "box_extrusion",
+                "is_void": false,
+                "subcategory": subcat,
+                "x0": "-Width / 2",
+                "x1": "Width / 2",
+                "y0": format!("-{}", half_d),
+                "y1": format!("{}", half_d),
+                "z0": "0",
+                "z1": "Height",
+                "fallback_mesh": fallback_mesh,
+            }
+        ]
+    });
+
+    json!({
+        "key": def_key,
+        "name": fam_name,
+        "category": revit_cat,
+        "hosting": hosting,
+        "provenance": {
+            "source_format": "bimcraft",
+            "has_mesh_only": false,
+        },
+        "resolve": {
+            "policy": ["library", "parametric", "baked"]
+        },
+        "parameters": params_out,
+        "types": types_out,
+        "parametric": parametric,
+        "baked": Value::Object(baked_map),
+    })
+}
+
 /// Returns true when a BIMCraft door/window family has no 3D forms, nested instances,
 /// adaptive geometry, or 2D plan symbols, meaning it represents a plain wall opening (ARC-135).
 fn is_plain_opening_family(fam_val: &Value) -> bool {
@@ -2911,7 +3061,50 @@ pub fn convert_bimc_project(
     let mut wall_type_geom: HashMap<String, WallTypeGeom> = HashMap::new();
     let mut column_type_dims_mm: HashMap<String, (f64, f64)> = HashMap::new();
     let mut structural_column_type_dims_mm: HashMap<String, (f64, f64)> = HashMap::new();
+    let mut project_door_types: BTreeMap<String, ProjectOpeningType> = BTreeMap::new();
+    let mut project_door_type_by_guid: HashMap<String, String> = HashMap::new();
+    let mut project_window_types: BTreeMap<String, ProjectOpeningType> = BTreeMap::new();
+    let mut project_window_type_by_guid: HashMap<String, String> = HashMap::new();
     if let Some(types_obj) = root.get("types").and_then(Value::as_object) {
+        let read_opening_types = |bucket: &str,
+                                  out: &mut BTreeMap<String, ProjectOpeningType>,
+                                  by_guid: &mut HashMap<String, String>| {
+            if let Some(op_types) = types_obj.get(bucket).and_then(Value::as_object) {
+                for (t_name, t_val) in op_types {
+                    let w = t_val
+                        .get("width")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite() && *v > 0.0);
+                    let h = t_val
+                        .get("height")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite() && *v > 0.0);
+                    let sill = t_val
+                        .get("sill")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite());
+                    if let (Some(width_mm), Some(height_mm)) = (w, h) {
+                        out.insert(
+                            t_name.clone(),
+                            ProjectOpeningType {
+                                width_mm,
+                                height_mm,
+                                sill_mm: sill,
+                            },
+                        );
+                        if let Some(g) = t_val.get("guid").and_then(Value::as_str) {
+                            by_guid.insert(g.to_string(), t_name.clone());
+                        }
+                    }
+                }
+            }
+        };
+        read_opening_types("door", &mut project_door_types, &mut project_door_type_by_guid);
+        read_opening_types(
+            "window",
+            &mut project_window_types,
+            &mut project_window_type_by_guid,
+        );
         let read_col_types = |bucket: &str, out: &mut HashMap<String, (f64, f64)>| {
             if let Some(col_types) = types_obj.get(bucket).and_then(Value::as_object) {
                 for (t_name, t_val) in col_types {
@@ -3413,9 +3606,13 @@ pub fn convert_bimc_project(
 
     let mut elements_out: Vec<Value> = Vec::new();
     let mut referenced_families: BTreeSet<String> = BTreeSet::new();
+    let mut referenced_project_door_types: BTreeSet<String> = BTreeSet::new();
+    let mut referenced_project_window_types: BTreeSet<String> = BTreeSet::new();
     let mut face_hosted_families: BTreeSet<String> = BTreeSet::new();
     let mut cell_families = CellFamilies::default();
     let families_in = root.get("families").and_then(Value::as_object);
+    let project_door_fam_name = pick_project_opening_family_name("door", families_in);
+    let project_window_fam_name = pick_project_opening_family_name("window", families_in);
     let mut diagnostics_out: Vec<Value> =
         curtain_types.as_ref().map(|c| c.warnings.clone()).unwrap_or_default();
     if !unsupported_location_lines.is_empty() {
@@ -3710,38 +3907,73 @@ pub fn convert_bimc_project(
                                 uy,
                             )
                         };
+                    let fam_guid = el.get("family").and_then(Value::as_str).unwrap_or("");
+                    let type_guid = el.get("type").and_then(Value::as_str).unwrap_or("");
+                    let explicit_fam_name = if !fam_guid.is_empty() {
+                        guid_to_name.get(fam_guid).cloned().or_else(|| {
+                            families_in
+                                .and_then(|f| f.contains_key(fam_guid).then(|| fam_guid.to_string()))
+                        })
+                    } else {
+                        None
+                    };
+                    let raw_type = guid_to_name
+                        .get(type_guid)
+                        .cloned()
+                        .or_else(|| {
+                            if cat == "door" {
+                                project_door_type_by_guid.get(type_guid).cloned()
+                            } else {
+                                project_window_type_by_guid.get(type_guid).cloned()
+                            }
+                        })
+                        .or_else(|| (!type_guid.is_empty()).then(|| type_guid.to_string()))
+                        .unwrap_or_else(|| "Default".to_string());
+
+                    let proj_opening = if explicit_fam_name.is_none() && cell.is_none() {
+                        let map = if cat == "door" {
+                            &project_door_types
+                        } else {
+                            &project_window_types
+                        };
+                        map.get(&raw_type).map(|spec| (raw_type.clone(), spec))
+                    } else {
+                        None
+                    };
+
                     let sill = cell
                         .map(|c| c.bottom)
                         .or_else(|| el.get("sill").and_then(Value::as_f64))
+                        .or_else(|| proj_opening.as_ref().and_then(|(_, spec)| spec.sill_mm))
                         .unwrap_or(0.0);
                     let sill_above_level = wall.base_offset + sill;
                     let pz = wall.level_elev + sill_above_level - origin_shift[2];
 
-                    let fam_guid = el.get("family").and_then(Value::as_str).unwrap_or("");
-                    let type_guid = el.get("type").and_then(Value::as_str).unwrap_or("");
-                    let fam_name = guid_to_name
-                        .get(fam_guid)
-                        .cloned()
-                        .or_else(|| {
-                            families_in
-                                .and_then(|f| f.contains_key(fam_guid).then(|| fam_guid.to_string()))
-                        })
-                        .unwrap_or_else(|| {
-                            if cat == "door" {
-                                "Single Door".to_string()
+                    let (fam_name, type_name, is_project_opening) =
+                        if let Some((pt_name, _)) = proj_opening {
+                            let synth_fam = if cat == "door" {
+                                referenced_project_door_types.insert(pt_name.clone());
+                                project_door_fam_name.clone()
                             } else {
-                                "Fixed Window".to_string()
-                            }
-                        });
-                    let raw_type = guid_to_name
-                        .get(type_guid)
-                        .cloned()
-                        .or_else(|| (!type_guid.is_empty()).then(|| type_guid.to_string()))
-                        .unwrap_or_else(|| "Default".to_string());
-                    let type_name = strip_family_prefix(&fam_name, &raw_type).to_string();
+                                referenced_project_window_types.insert(pt_name.clone());
+                                project_window_fam_name.clone()
+                            };
+                            (synth_fam, pt_name, true)
+                        } else {
+                            let fname = explicit_fam_name.unwrap_or_else(|| {
+                                if cat == "door" {
+                                    "Single Door".to_string()
+                                } else {
+                                    "Fixed Window".to_string()
+                                }
+                            });
+                            let tname = strip_family_prefix(&fname, &raw_type).to_string();
+                            (fname, tname, false)
+                        };
 
                     // ARC-135: a door/window family without forms in a plain straight wall is a plain opening.
-                    let is_plain_straight_wall = cell.is_none()
+                    let is_plain_straight_wall = !is_project_opening
+                        && cell.is_none()
                         && !curtain_plans.contains_key(host_guid)
                         && Arc2d::from_start_end_turn(wall.start, wall.end, wall.arc_deg).is_none();
                     if is_plain_straight_wall {
@@ -3800,7 +4032,9 @@ pub fn convert_bimc_project(
                             cell_families.add(&fam_name, fam_val, &type_name, &c, plan.thickness)
                         }
                         _ => {
-                            referenced_families.insert(fam_name.clone());
+                            if !is_project_opening {
+                                referenced_families.insert(fam_name.clone());
+                            }
                             (fam_name, type_name)
                         }
                     };
@@ -5150,6 +5384,41 @@ pub fn convert_bimc_project(
             if let Some(def) = family_defs_out.last_mut().filter(|d| d["key"] == json!(def_key)) {
                 def["hosting"] = json!("curtain_panel");
             }
+        }
+    }
+
+    // Synthesize parametric family definitions for project-defined door/window types (`types.door` / `types.window`)
+    // that have no separate entry in `families`.
+    for (cat, synth_fam_name, all_types, ref_types) in [
+        (
+            "door",
+            &project_door_fam_name,
+            &project_door_types,
+            &referenced_project_door_types,
+        ),
+        (
+            "window",
+            &project_window_fam_name,
+            &project_window_types,
+            &referenced_project_window_types,
+        ),
+    ] {
+        let selected: Vec<(&String, &ProjectOpeningType)> = all_types
+            .iter()
+            .filter(|(t_name, _)| include_unused_families || ref_types.contains(*t_name))
+            .collect();
+        if selected.is_empty() {
+            continue;
+        }
+        let def_key = format!("{}/{}", source_id, sanitize_key_token(synth_fam_name));
+        if !emitted_fam_keys.contains_key(&def_key) {
+            emitted_fam_keys.insert(def_key.clone(), synth_fam_name.clone());
+            family_defs_out.push(build_project_opening_family_definition(
+                cat,
+                synth_fam_name,
+                &def_key,
+                &selected,
+            ));
         }
     }
 
@@ -11048,6 +11317,186 @@ mod tests {
             msg.contains("MysteryPylon"),
             "warning must name type 'MysteryPylon', got: {}",
             msg
+        );
+    }
+
+    #[test]
+    fn arc160_project_door_and_window_types_preserve_sizes_openings_and_builtin_single_door() {
+        let project = json!({
+            "uid": 16001,
+            "library": {
+                "1": { "kind": "type:wall", "name": "Wall_200", "guid": "wt-200" },
+                "2": { "kind": "type:door", "name": "Door_700x2100", "guid": "dt-700" },
+                "3": { "kind": "type:door", "name": "Door_1000x1400", "guid": "dt-1000" },
+                "4": { "kind": "type:window", "name": "Win_1500x1200", "guid": "wnt-1500" },
+                "5": { "kind": "family", "name": "Single Door", "guid": "fam-single" },
+                "6": { "kind": "family-type", "name": "Single Door: 800 x 2100", "guid": "ft-single-800" }
+            },
+            "types": {
+                "wall": {
+                    "Wall_200": { "thickness": 200.0 }
+                },
+                "door": {
+                    "Door_700x2100": { "width": 700.0, "height": 2100.0, "sill": 0.0, "operation": "swing" },
+                    "Door_1000x1400": { "width": 1000.0, "height": 1400.0, "sill": 0.0, "operation": "swing" }
+                },
+                "window": {
+                    "Win_1500x1200": { "width": 1500.0, "height": 1200.0, "sill": 800.0 }
+                }
+            },
+            "families": {
+                "Single Door": {
+                    "category": "door",
+                    "parameters": [
+                        { "name": "Width", "kind": "length", "value": 900.0 },
+                        { "name": "Height", "kind": "length", "value": 2100.0 }
+                    ],
+                    "types": {
+                        "800 x 2100": { "Width": 800.0, "Height": 2100.0 },
+                        "1000 x 2100": { "Width": 1000.0, "Height": 2100.0 }
+                    },
+                    "forms": [
+                        {
+                            "sketch": [
+                                { "start": ["-Width / 2", -100.0], "end": ["Width / 2", -100.0] },
+                                { "start": ["Width / 2", -100.0], "end": ["Width / 2", 100.0] },
+                                { "start": ["Width / 2", 100.0], "end": ["-Width / 2", 100.0] },
+                                { "start": ["-Width / 2", 100.0], "end": ["-Width / 2", -100.0] }
+                            ],
+                            "from": "0",
+                            "to": "Height"
+                        }
+                    ]
+                }
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "L1", "elevation": 0.0 },
+                "2": {
+                    "guid": "wall-1",
+                    "category": "wall",
+                    "type": "wt-200",
+                    "level": "lvl-1",
+                    "start": [0.0, 0.0],
+                    "end": [12000.0, 0.0],
+                    "height": 3400.0,
+                    "base_offset": 0.0
+                },
+                "3": {
+                    "guid": "door-700",
+                    "category": "door",
+                    "type": "dt-700",
+                    "host": "wall-1",
+                    "offset": 1500.0,
+                    "sill": 0.0
+                },
+                "4": {
+                    "guid": "door-1000",
+                    "category": "door",
+                    "type": "dt-1000",
+                    "host": "wall-1",
+                    "offset": 4000.0,
+                    "sill": 0.0
+                },
+                "5": {
+                    "guid": "win-1500",
+                    "category": "window",
+                    "type": "wnt-1500",
+                    "host": "wall-1",
+                    "offset": 7000.0
+                },
+                "6": {
+                    "guid": "door-builtin",
+                    "category": "door",
+                    "family": "fam-single",
+                    "type": "ft-single-800",
+                    "host": "wall-1",
+                    "offset": 10000.0,
+                    "sill": 0.0
+                }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+
+        let els = ir["elements"].as_array().unwrap();
+        let d700 = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "3").unwrap();
+        let d1000 = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "4").unwrap();
+        let w1500 = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "5").unwrap();
+        let d_bi = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "6").unwrap();
+
+        // Separate type names preserved; project types do NOT fall back to "Single Door"
+        assert_eq!(d700["type_name"].as_str(), Some("Door_700x2100"));
+        assert_eq!(d1000["type_name"].as_str(), Some("Door_1000x1400"));
+        assert_eq!(w1500["type_name"].as_str(), Some("Win_1500x1200"));
+        assert_eq!(w1500["sill_height"].as_f64(), Some(800.0));
+        assert_ne!(d700["family_name"].as_str(), Some("Single Door"));
+        assert_ne!(w1500["family_name"].as_str(), Some("Fixed Window"));
+
+        // Built-in "Single Door" behaves as before
+        assert_eq!(d_bi["family_name"].as_str(), Some("Single Door"));
+        assert_eq!(d_bi["type_name"].as_str(), Some("800 x 2100"));
+
+        // Evaluate 3D geometry & host wall cutouts via bimmux-geom
+        let mut lvl_z = HashMap::new();
+        lvl_z.insert("l1".to_string(), 0.0);
+        let ctx = bimmux_geom::IrV03Context::from_doc(&ir, 1.0, &lvl_z);
+
+        let bbox_of = |el: &Value| -> [f64; 6] {
+            let parts = bimmux_geom::build_family_instance_v03_parts(el, &ctx, 1.0, 0.0, [1.0; 4]);
+            assert!(!parts.is_empty(), "expected geometry for {}", el["sync_key"]);
+            let (mut mn, mut mx) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+            for (m, _, _) in &parts {
+                for v in &m.0 {
+                    for k in 0..3 {
+                        mn[k] = mn[k].min(v[k]);
+                        mx[k] = mx[k].max(v[k]);
+                    }
+                }
+            }
+            [mn[0], mn[1], mn[2], mx[0], mx[1], mx[2]]
+        };
+
+        let bb_d700 = bbox_of(d700);
+        assert!((bb_d700[3] - bb_d700[0] - 700.0).abs() < 1e-3);
+        assert!((bb_d700[4] - bb_d700[1] - 50.0).abs() < 1e-3);
+        assert!((bb_d700[5] - bb_d700[2] - 2100.0).abs() < 1e-3);
+
+        let bb_d1000 = bbox_of(d1000);
+        assert!((bb_d1000[3] - bb_d1000[0] - 1000.0).abs() < 1e-3);
+        assert!((bb_d1000[4] - bb_d1000[1] - 50.0).abs() < 1e-3);
+        assert!((bb_d1000[5] - bb_d1000[2] - 1400.0).abs() < 1e-3);
+
+        let bb_w1500 = bbox_of(w1500);
+        assert!((bb_w1500[3] - bb_w1500[0] - 1500.0).abs() < 1e-3);
+        assert!((bb_w1500[4] - bb_w1500[1] - 50.0).abs() < 1e-3);
+        assert!((bb_w1500[2] - 800.0).abs() < 1e-3);
+        assert!((bb_w1500[5] - 2000.0).abs() < 1e-3);
+
+        let bb_bi = bbox_of(d_bi);
+        assert!((bb_bi[3] - bb_bi[0] - 800.0).abs() < 1e-3);
+        assert!((bb_bi[4] - bb_bi[1] - 200.0).abs() < 1e-3);
+        assert!((bb_bi[5] - bb_bi[2] - 2100.0).abs() < 1e-3);
+
+        // Host wall openings must equal exact sizes of all 4 inserts
+        let wall_el = els.iter().find(|e| e["kind"] == "wall").unwrap();
+        let wall_sk = wall_el["sync_key"].as_str().unwrap().to_lowercase();
+        let hw = ctx.host_walls.get(&wall_sk).unwrap();
+        let ops = ctx.wall_openings.get(&wall_sk).unwrap();
+        assert_eq!(ops.len(), 4);
+        let wall_meshes = bimmux_geom::build_wall_with_openings_meshes(hw, ops);
+        let wall_vol: f64 = wall_meshes.iter().map(bimmux_geom::mesh_signed_volume).sum();
+        let expected_vol = (12000.0 * 3400.0
+            - 700.0 * 2100.0
+            - 1000.0 * 1400.0
+            - 1500.0 * 1200.0
+            - 800.0 * 2100.0)
+            * 200.0;
+        assert!(
+            (wall_vol - expected_vol).abs() / expected_vol < 1e-4,
+            "wall volume {} != expected {}",
+            wall_vol,
+            expected_vol
         );
     }
 }
