@@ -299,6 +299,17 @@ namespace Bimmux.RevitDaemon
     {
         public const string ProjectInformationCategory = "OST_ProjectInformation";
 
+        /// <summary>True when the document binds a parameter with this name, but it is not the shared parameter from the file.</summary>
+        public static bool IsBoundWithOtherGuid(
+            IReadOnlyDictionary<string, ExistingDocParamBinding> existingByName,
+            string name,
+            Guid fileGuid) =>
+            existingByName != null
+            && name != null
+            && existingByName.TryGetValue(name, out var existing)
+            && existing != null
+            && existing.SharedGuid != fileGuid;
+
         public static BindingPlanResult Plan(
             IReadOnlyDictionary<string, ExistingDocParamBinding> existingByName,
             IReadOnlyList<RequestedParamBinding> requests)
@@ -1285,7 +1296,8 @@ namespace Bimmux.RevitDaemon
                 {
                     if (kv.Value == null) continue;
                     if (!session.File.TryResolve(kv.Key, kv.Value, out var spDef)) continue;
-                    if (ResolveElementParameter(projInfo, kv.Key, kv.Value, session) != null)
+                    if (ResolveElementParameter(projInfo, kv.Key, kv.Value, session) != null
+                        && !SharedParamBindingPlanner.IsBoundWithOtherGuid(session.ExistingBindings, spDef.Name, spDef.Guid))
                         continue;
                     AddReq(spDef, isInstance: true, SharedParamBindingPlanner.ProjectInformationCategory);
                 }
@@ -1328,7 +1340,10 @@ namespace Bimmux.RevitDaemon
                                 }
                                 target = liveType;
                             }
-                            if (target != null && ResolveElementParameter(target, pName, pVal, session) != null)
+                            // A binding with another GUID still goes to the planner, which warns about it once.
+                            if (target != null
+                                && ResolveElementParameter(target, pName, pVal, session) != null
+                                && !SharedParamBindingPlanner.IsBoundWithOtherGuid(session.ExistingBindings, spDef.Name, spDef.Guid))
                                 continue;
                         }
                         else if (!string.IsNullOrEmpty(ResolveEnglishFallbackBuiltInName(pName)))

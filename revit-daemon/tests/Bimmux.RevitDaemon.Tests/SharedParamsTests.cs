@@ -226,6 +226,9 @@ namespace Bimmux.RevitDaemon.Tests
             var plan = SharedParamBindingPlanner.Plan(existing, requests);
             Assert.Single(plan.Warnings);
             Assert.Equal("SHARED_PARAM_GUID_MISMATCH", plan.Warnings[0]["code"]);
+            Assert.True(SharedParamBindingPlanner.IsBoundWithOtherGuid(existing, "test_code", fileGuid));
+            Assert.False(SharedParamBindingPlanner.IsBoundWithOtherGuid(existing, "Test_Code", docGuid));
+            Assert.False(SharedParamBindingPlanner.IsBoundWithOtherGuid(existing, "Other", fileGuid));
             Assert.Single(plan.Actions);
             var act = plan.Actions[0];
             Assert.True(act.ReuseExistingDocDefinition);
