@@ -14,10 +14,12 @@ use bimmux_geom::section::{SectionAxis, SectionCutPlane};
 use bimmux_ir::errors::{now_ms, CliError, EXIT_INTERNAL};
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
+#[cfg(test)]
+use std::process::Output;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -409,6 +411,13 @@ pub struct ScreenshotOptions<'a> {
     pub timeout: Option<Duration>,
 }
 
+#[derive(Debug, Clone)]
+struct ReadyInfo {
+    engine: String,
+    frames: u64,
+    draw_calls: u64,
+}
+
 struct OneShotAssets {
     html: Vec<u8>,
     scene_json: Vec<u8>,
@@ -416,13 +425,414 @@ struct OneShotAssets {
     bpv1_zup: Option<Vec<u8>>,
     webgpu_js: Option<Vec<u8>>,
     three_js: Option<Vec<u8>>,
-    /// Rendering engine reported by the page once the model is on screen (`/api/ready?engine=<name>`).
-    ready_engine: Mutex<Option<String>>,
+    /// Rendering engine and frame stats reported by the page once the model is drawn (`/api/ready`).
+    ready_info: Mutex<Option<ReadyInfo>>,
 }
 
-/// Virtual time budget (ms) and engine override per screenshot attempt. Headless SwiftShader uses WebGL2,
-/// so going straight to `engine=webgl` skips a doomed WebGPU probe; a second attempt covers slow machines.
-const RENDER_ATTEMPTS: [(u32, &str); 2] = [(6_000, "&engine=webgl"), (20_000, "&engine=webgl")];
+/// Build headless Chromium/Edge arguments for CDP-driven one-shot capture (no `--virtual-time-budget`).
+fn build_headless_browser_args(prof_dir: &Path, width: u32, height: u32) -> Vec<String> {
+    vec![
+        "--headless=new".into(),
+        format!("--user-data-dir={}", prof_dir.display()),
+        "--remote-debugging-port=0".into(),
+        "--no-first-run".into(),
+        "--no-default-browser-check".into(),
+        "--disable-gpu-sandbox".into(),
+        "--enable-webgl".into(),
+        "--use-gl=angle".into(),
+        "--use-angle=swiftshader".into(),
+        "--enable-unsafe-swiftshader".into(),
+        format!("--window-size={},{}", width, height),
+        "about:blank".into(),
+    ]
+}
+
+fn parse_devtools_port_from_line(line: &str) -> Option<u16> {
+    let rest = line.split("DevTools listening on ").nth(1)?.trim();
+    let after_scheme = rest.strip_prefix("ws://").or_else(|| rest.strip_prefix("wss://"))?;
+    let authority = after_scheme.split('/').next()?;
+    let port_str = authority.rsplit(':').next()?;
+    port_str.parse::<u16>().ok()
+}
+
+fn discover_cdp_port(prof_dir: &Path, stderr_port: &Mutex<Option<u16>>) -> Option<u16> {
+    if let Some(p) = *stderr_port.lock().unwrap() {
+        return Some(p);
+    }
+    let active = prof_dir.join("DevToolsActivePort");
+    if let Ok(text) = fs::read_to_string(&active) {
+        if let Some(first) = text.lines().next() {
+            if let Ok(p) = first.trim().parse::<u16>() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        let Some(rel_end) = raw[i..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = String::from_utf8_lossy(&raw[i..i + rel_end]);
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
+            break;
+        };
+        i += rel_end + 2;
+        if chunk_len == 0 || i + chunk_len > raw.len() {
+            break;
+        }
+        out.extend_from_slice(&raw[i..i + chunk_len]);
+        i += chunk_len;
+        if i + 2 <= raw.len() && &raw[i..i + 2] == b"\r\n" {
+            i += 2;
+        }
+    }
+    out
+}
+
+fn cdp_http_get(port: u16, path: &str, timeout: Duration) -> Result<String, String> {
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let mut stream = TcpStream::connect_timeout(&addr, timeout.min(Duration::from_secs(3)))
+        .map_err(|e| format!("CDP HTTP connect failed: {}", e))?;
+    let rw_timeout = timeout.min(Duration::from_secs(5)).max(Duration::from_millis(200));
+    let _ = stream.set_read_timeout(Some(rw_timeout));
+    let _ = stream.set_write_timeout(Some(rw_timeout));
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        path, port
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("CDP HTTP write failed: {}", e))?;
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let split = loop {
+        let n = stream
+            .read(&mut tmp)
+            .map_err(|e| format!("CDP HTTP header read failed: {}", e))?;
+        if n == 0 {
+            return Err("Malformed CDP HTTP response (EOF before headers)".to_string());
+        }
+        raw.extend_from_slice(&tmp[..n]);
+        if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p;
+        }
+        if raw.len() > 65_536 {
+            return Err("CDP HTTP headers too large".to_string());
+        }
+    };
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    if !head.lines().next().unwrap_or("").contains(" 200 ") {
+        return Err(format!(
+            "CDP HTTP {} returned {}",
+            path,
+            head.lines().next().unwrap_or("(empty)")
+        ));
+    }
+    let body_start = split + 4;
+    let content_len: Option<usize> = head.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| v.trim().parse::<usize>().ok())
+            .flatten()
+    });
+    let is_chunked = head.lines().any(|l| {
+        l.to_ascii_lowercase().starts_with("transfer-encoding:")
+            && l.to_ascii_lowercase().contains("chunked")
+    });
+
+    if let Some(cl) = content_len {
+        while raw.len() - body_start < cl {
+            let n = stream
+                .read(&mut tmp)
+                .map_err(|e| format!("CDP HTTP body read failed: {}", e))?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        }
+        let end = (body_start + cl).min(raw.len());
+        return String::from_utf8(raw[body_start..end].to_vec())
+            .map_err(|e| format!("CDP HTTP UTF-8 error: {}", e));
+    }
+
+    loop {
+        if is_chunked && raw[body_start..].windows(5).any(|w| w == b"0\r\n\r\n") {
+            break;
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&tmp[..n]),
+            Err(e) => return Err(format!("CDP HTTP read failed: {}", e)),
+        }
+    }
+    let body_raw = &raw[body_start..];
+    let body_bytes = if is_chunked {
+        decode_chunked_body(body_raw)
+    } else {
+        body_raw.to_vec()
+    };
+    String::from_utf8(body_bytes).map_err(|e| format!("CDP HTTP UTF-8 error: {}", e))
+}
+
+fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if !bytes.len().is_multiple_of(4) {
+        return Err("Invalid base64 length in CDP screenshot response".to_string());
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let a = val(chunk[0]).ok_or_else(|| "Invalid base64 byte".to_string())?;
+        let b = val(chunk[1]).ok_or_else(|| "Invalid base64 byte".to_string())?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2]).ok_or_else(|| "Invalid base64 byte".to_string())?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3]).ok_or_else(|| "Invalid base64 byte".to_string())?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug)]
+enum CdpError {
+    TimedOut,
+    Failed(String),
+}
+
+struct CdpWsClient {
+    stream: TcpStream,
+    buf: Vec<u8>,
+    pos: usize,
+    next_id: u64,
+    mask_ctr: u32,
+}
+
+impl CdpWsClient {
+    fn connect(port: u16, ws_path: &str, deadline: Instant) -> Result<Self, CdpError> {
+        let rem = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(CdpError::TimedOut)?;
+        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        let mut stream = TcpStream::connect_timeout(&addr, rem.min(Duration::from_secs(5)))
+            .map_err(|e| CdpError::Failed(format!("CDP WebSocket connect failed: {}", e)))?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_write_timeout(Some(rem.min(Duration::from_secs(5))));
+        let _ = stream.set_read_timeout(Some(rem.min(Duration::from_secs(5))));
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            ws_path, port
+        );
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| CdpError::Failed(format!("CDP WS handshake write failed: {}", e)))?;
+        let mut raw = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            if Instant::now() >= deadline {
+                return Err(CdpError::TimedOut);
+            }
+            let n = stream
+                .read(&mut tmp)
+                .map_err(|e| CdpError::Failed(format!("CDP WS handshake read failed: {}", e)))?;
+            if n == 0 {
+                return Err(CdpError::Failed("CDP WS closed during handshake".into()));
+            }
+            raw.extend_from_slice(&tmp[..n]);
+            if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break p;
+            }
+            if raw.len() > 32_768 {
+                return Err(CdpError::Failed("CDP WS handshake header too large".into()));
+            }
+        };
+        let status_line = String::from_utf8_lossy(&raw[..header_end])
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if !status_line.contains(" 101 ") {
+            return Err(CdpError::Failed(format!(
+                "CDP WS upgrade rejected: {}",
+                status_line
+            )));
+        }
+        let leftover = raw[header_end + 4..].to_vec();
+        Ok(Self {
+            stream,
+            buf: leftover,
+            pos: 0,
+            next_id: 1,
+            mask_ctr: 0x1357_9BDF,
+        })
+    }
+
+    fn encode_client_frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
+        let len = payload.len();
+        let mut frame = Vec::with_capacity(len + 14);
+        frame.push(0x80 | (opcode & 0x0F));
+        if len < 126 {
+            frame.push(0x80 | (len as u8));
+        } else if len <= u16::MAX as usize {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i & 3]);
+        }
+        frame
+    }
+
+    fn send_frame(&mut self, opcode: u8, payload: &[u8], deadline: Instant) -> Result<(), CdpError> {
+        let rem = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(CdpError::TimedOut)?;
+        let _ = self.stream.set_write_timeout(Some(rem));
+        self.mask_ctr = self.mask_ctr.wrapping_mul(1664525).wrapping_add(1013904223);
+        let frame = Self::encode_client_frame(opcode, payload, self.mask_ctr.to_be_bytes());
+        self.stream.write_all(&frame).map_err(|e| {
+            if Instant::now() >= deadline {
+                CdpError::TimedOut
+            } else {
+                CdpError::Failed(format!("CDP WS write failed: {}", e))
+            }
+        })
+    }
+
+    fn read_exact_deadline(&mut self, n: usize, deadline: Instant) -> Result<Vec<u8>, CdpError> {
+        while self.buf.len() - self.pos < n {
+            if self.pos >= 65_536 {
+                self.buf.drain(..self.pos);
+                self.pos = 0;
+            }
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(CdpError::TimedOut)?;
+            let _ = self
+                .stream
+                .set_read_timeout(Some(rem.min(Duration::from_millis(250))));
+            let mut tmp = [0u8; 65_536];
+            match self.stream.read(&mut tmp) {
+                Ok(0) => return Err(CdpError::Failed("CDP WebSocket closed unexpectedly".into())),
+                Ok(k) => self.buf.extend_from_slice(&tmp[..k]),
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(CdpError::Failed(format!("CDP WS read error: {}", e))),
+            }
+        }
+        let out = self.buf[self.pos..self.pos + n].to_vec();
+        self.pos += n;
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        }
+        Ok(out)
+    }
+
+    fn recv_text(&mut self, deadline: Instant) -> Result<String, CdpError> {
+        let mut message = Vec::new();
+        loop {
+            let h = self.read_exact_deadline(2, deadline)?;
+            let fin = (h[0] & 0x80) != 0;
+            let opcode = h[0] & 0x0F;
+            let masked = (h[1] & 0x80) != 0;
+            let len7 = (h[1] & 0x7F) as u64;
+            let payload_len = match len7 {
+                126 => {
+                    let b = self.read_exact_deadline(2, deadline)?;
+                    u16::from_be_bytes([b[0], b[1]]) as usize
+                }
+                127 => {
+                    let b = self.read_exact_deadline(8, deadline)?;
+                    u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as usize
+                }
+                _ => len7 as usize,
+            };
+            let mask_key = if masked {
+                let m = self.read_exact_deadline(4, deadline)?;
+                Some([m[0], m[1], m[2], m[3]])
+            } else {
+                None
+            };
+            let mut payload = self.read_exact_deadline(payload_len, deadline)?;
+            if let Some(m) = mask_key {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= m[i & 3];
+                }
+            }
+            match opcode {
+                0x8 => return Err(CdpError::Failed("CDP WebSocket closed by browser".into())),
+                0x9 => {
+                    let _ = self.send_frame(0xA, &payload, deadline);
+                }
+                0xA => {}
+                0x0..=0x2 => {
+                    message.extend_from_slice(&payload);
+                    if fin {
+                        return String::from_utf8(message)
+                            .map_err(|e| CdpError::Failed(format!("CDP UTF-8 error: {}", e)));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn call(&mut self, method: &str, params: Value, deadline: Instant) -> Result<Value, CdpError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let req = json!({ "id": id, "method": method, "params": params }).to_string();
+        self.send_frame(0x1, req.as_bytes(), deadline)?;
+        loop {
+            let text = self.recv_text(deadline)?;
+            let Ok(msg) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            if msg.get("id").and_then(Value::as_u64) == Some(id) {
+                if let Some(err) = msg.get("error") {
+                    return Err(CdpError::Failed(format!(
+                        "CDP {} failed: {}",
+                        method,
+                        err.get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&err.to_string())
+                    )));
+                }
+                return Ok(msg.get("result").cloned().unwrap_or_else(|| json!({})));
+            }
+        }
+    }
+}
 
 /// RAII guard for a temporary browser profile directory; retries removal briefly so Windows file locks clear.
 struct TempProfileDir(PathBuf);
@@ -590,17 +1000,18 @@ mod unix_pgroup {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 enum CommandRunOutcome {
     Exited(Output),
     TimedOut {
         elapsed: Duration,
-        stderr: Vec<u8>,
     },
 }
 
 /// Run a child command with a strict wall-clock time limit, draining stdout and stderr concurrently
 /// so pipes cannot fill up, and killing the entire spawned process tree on timeout.
+#[cfg(test)]
 fn run_command_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
@@ -676,10 +1087,8 @@ fn run_command_with_timeout(
         let _ = child.kill();
         let _ = child.wait();
         let _ = stdout_reader.and_then(|h| h.join().ok());
-        let stderr = stderr_reader
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        Ok(CommandRunOutcome::TimedOut { elapsed, stderr })
+        let _ = stderr_reader.and_then(|h| h.join().ok());
+        Ok(CommandRunOutcome::TimedOut { elapsed })
     }
 }
 
@@ -710,7 +1119,7 @@ fn write_http_response(
 
 fn handle_one_shot_connection(mut stream: TcpStream, assets: Arc<OneShotAssets>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let mut buf = [0u8; 4096];
     let n = match stream.read(&mut buf) {
         Ok(n) if n > 0 => n,
@@ -784,8 +1193,23 @@ fn handle_one_shot_connection(mut stream: TcpStream, assets: Arc<OneShotAssets>)
             }
         }
         "/api/ready" => {
-            let engine = query.split('&').find_map(|kv| kv.strip_prefix("engine=")).unwrap_or("unknown");
-            *assets.ready_engine.lock().unwrap() = Some(engine.to_string());
+            let mut engine = "unknown".to_string();
+            let mut frames: u64 = 0;
+            let mut draw_calls: u64 = 0;
+            for kv in query.split('&') {
+                if let Some(v) = kv.strip_prefix("engine=") {
+                    engine = v.to_string();
+                } else if let Some(v) = kv.strip_prefix("frames=") {
+                    frames = v.parse().unwrap_or(0);
+                } else if let Some(v) = kv.strip_prefix("draw_calls=") {
+                    draw_calls = v.parse().unwrap_or(0);
+                }
+            }
+            *assets.ready_info.lock().unwrap() = Some(ReadyInfo {
+                engine,
+                frames,
+                draw_calls,
+            });
             write_http_response(&mut stream, "200 OK", "application/json", &[], b"{\"ok\":true}");
         }
         "/bimmux-webgpu.js" => {
@@ -948,16 +1372,20 @@ fn capture_viewer_screenshot_with_profile_root(
         inline_three_js: None,
         hint_root: opts.hint_root,
     });
-    // Once the model is shown, set the camera (again after late layout changes) and report that the picture is complete.
+    // In one-shot CDP mode, apply any camera override, render one explicit frame (+ gl.finish),
+    // wait two animation frames for compositor commit, then signal `/api/ready` for CDP screenshot.
     let cam_raw = camera_override
         .map(|cam| escape_json_for_script_tag(&cam.to_string()))
         .unwrap_or_else(|| "null".to_string());
     let hook = format!(
         "<script>(function(){{const st={cam_raw};const root=document.documentElement;\
-         const apply=()=>{{if(st)window.postMessage({{type:\"bimmux:setCameraState\",state:st,animate:false}},\"*\");}};\
-         const wait=()=>{{const engine=root.dataset.bimmuxReady;if(!engine){{setTimeout(wait,50);return;}}\
-         apply();setTimeout(apply,350);setTimeout(apply,1000);setTimeout(()=>fetch(\"/api/ready?engine=\"+engine),1300);}};\
-         wait();}})();</script></body>"
+         const finish=()=>{{const engine=root.dataset.bimmuxReady;if(!engine){{setTimeout(finish,15);return;}}\
+         if(st&&window.BIMMUX_VIEWPORT){{window.BIMMUX_VIEWPORT.send({{type:\"bimmux:setCameraState\",state:st,animate:false}});}}\
+         if(window.BIMMUX_VIEWPORT&&typeof window.BIMMUX_VIEWPORT.renderOnce===\"function\"){{window.BIMMUX_VIEWPORT.renderOnce();}}\
+         const stats=(window.BIMMUX_VIEWPORT&&typeof window.BIMMUX_VIEWPORT.getRenderStats===\"function\")\
+           ?window.BIMMUX_VIEWPORT.getRenderStats():{{frames:0,drawCalls:0}};\
+         requestAnimationFrame(()=>requestAnimationFrame(()=>fetch(\"/api/ready?engine=\"+encodeURIComponent(engine)+\"&frames=\"+(stats.frames||0)+\"&draw_calls=\"+(stats.drawCalls||0))));}};\
+         finish();}})();</script></body>"
     );
     if html_str.contains("</body>") {
         html_str = html_str.replacen("</body>", &hook, 1);
@@ -973,13 +1401,17 @@ fn capture_viewer_screenshot_with_profile_root(
         bpv1_zup: None,
         webgpu_js: None,
         three_js,
-        ready_engine: Mutex::new(None),
+        ready_info: Mutex::new(None),
     });
 
     let (port, stop, srv_handle) = spawn_one_shot_server(assets.clone())
         .map_err(|m| CliError::new(EXIT_INTERNAL, "RENDER_FAILED", m))?;
 
-    let mut q_parts = vec![format!("view={}", effective_view)];
+    let mut q_parts = vec![
+        format!("view={}", effective_view),
+        "engine=webgl".into(),
+        "oneshot=1".into(),
+    ];
     if effective_view == "plan" && opts.section.is_none() {
         q_parts.push("plan=1".into());
         q_parts.push("ortho=1".into());
@@ -1000,84 +1432,249 @@ fn capture_viewer_screenshot_with_profile_root(
 
     let total_timeout = opts.timeout.unwrap_or(DEFAULT_RENDER_TIMEOUT);
     let render_started = Instant::now();
-    let mut last_outcome: Option<Result<CommandRunOutcome, std::io::Error>> = None;
-    let mut ready_engine: Option<String> = None;
-    let mut attempts_run: usize = 0;
+    let deadline = render_started + total_timeout;
+    let _ = fs::remove_file(&out_abs);
 
-    for (budget_ms, engine_query) in RENDER_ATTEMPTS {
-        let Some(remaining) = total_timeout.checked_sub(render_started.elapsed()) else {
-            last_outcome = Some(Ok(CommandRunOutcome::TimedOut {
-                elapsed: render_started.elapsed(),
-                stderr: Vec::new(),
-            }));
-            break;
-        };
-        if remaining.is_zero() {
-            last_outcome = Some(Ok(CommandRunOutcome::TimedOut {
-                elapsed: render_started.elapsed(),
-                stderr: Vec::new(),
-            }));
-            break;
+    let seq = PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let prof_guard = TempProfileDir::new(profile_root.join(format!(
+        "bimmux_render_{}_{}_{}",
+        std::process::id(),
+        now_ms(),
+        seq
+    )));
+
+    let mut cmd = Command::new(&browser);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    unix_pgroup::configure_process_group(&mut cmd);
+    cmd.args(build_headless_browser_args(
+        prof_guard.path(),
+        opts.width,
+        opts.height,
+    ))
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            stop.store(true, Ordering::Relaxed);
+            let _ = srv_handle.join();
+            drop(prof_guard);
+            return Err(CliError::new(
+                EXIT_INTERNAL,
+                "RENDER_FAILED",
+                format!("Failed launching browser '{}': {}", browser.display(), e),
+            ));
         }
-        attempts_run += 1;
-        let _ = fs::remove_file(&out_abs);
-        let seq = PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let prof_guard = TempProfileDir::new(profile_root.join(format!(
-            "bimmux_render_{}_{}_{}_{}",
-            std::process::id(),
-            now_ms(),
-            seq,
-            attempts_run
-        )));
+    };
 
-        let mut cmd = Command::new(&browser);
-        #[cfg(windows)]
-        {
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        cmd.args([
-            "--headless=new",
-            &format!("--user-data-dir={}", prof_guard.path().display()),
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-gpu-sandbox",
-            "--enable-webgl",
-            "--use-gl=angle",
-            "--use-angle=swiftshader",
-            "--enable-unsafe-swiftshader",
-            &format!("--window-size={},{}", opts.width, opts.height),
-            &format!("--virtual-time-budget={budget_ms}"),
-            &format!("--screenshot={}", out_abs.display()),
-            &format!("{target_url}{engine_query}"),
-        ]);
-        let outcome = run_command_with_timeout(&mut cmd, remaining);
-        drop(prof_guard);
+    #[cfg(windows)]
+    let job = win_job::ProcessTreeJob::attach(child.as_raw_handle());
 
-        let timed_out = matches!(outcome, Ok(CommandRunOutcome::TimedOut { .. }));
-        let failed_spawn_or_exit = match &outcome {
-            Err(_) => true,
-            Ok(CommandRunOutcome::Exited(out)) => !out.status.success(),
-            Ok(CommandRunOutcome::TimedOut { .. }) => true,
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_port: Arc<Mutex<Option<u16>>> = Arc::new(Mutex::new(None));
+    let stderr_port_c = stderr_port.clone();
+    let stderr_reader = child.stderr.take().map(|pipe| {
+        thread::spawn(move || {
+            let mut reader = BufReader::new(pipe);
+            let mut buf = Vec::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if let Some(p) = parse_devtools_port_from_line(&line) {
+                            *stderr_port_c.lock().unwrap() = Some(p);
+                        }
+                        if buf.len() < 65_536 {
+                            buf.extend_from_slice(line.as_bytes());
+                        }
+                    }
+                }
+            }
+            buf
+        })
+    });
+
+    enum CaptureStep {
+        Ok { bytes: Vec<u8>, ready: ReadyInfo },
+        ExitedEarly(std::process::ExitStatus),
+        TimedOut,
+        Failed(String),
+    }
+
+    let step = (|| -> CaptureStep {
+        // 1. Wait for DevTools port while monitoring early child exit and wall-clock deadline.
+        let cdp_port = loop {
+            if let Ok(Some(st)) = child.try_wait() {
+                return CaptureStep::ExitedEarly(st);
+            }
+            if let Some(p) = discover_cdp_port(prof_guard.path(), &stderr_port) {
+                break p;
+            }
+            if Instant::now() >= deadline {
+                return CaptureStep::TimedOut;
+            }
+            thread::sleep(Duration::from_millis(15));
         };
-        last_outcome = Some(outcome);
-        ready_engine = assets.ready_engine.lock().unwrap().take();
-        if ready_engine.is_some() || timed_out || failed_spawn_or_exit {
-            break;
+
+        // 2. Discover page target WebSocket path via `/json/list`.
+        let ws_path = loop {
+            if let Ok(Some(st)) = child.try_wait() {
+                return CaptureStep::ExitedEarly(st);
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return CaptureStep::TimedOut;
+            };
+            if let Ok(body) = cdp_http_get(cdp_port, "/json/list", rem) {
+                if let Ok(Value::Array(targets)) = serde_json::from_str::<Value>(&body) {
+                    if let Some(url) = targets.iter().find_map(|t| {
+                        (t.get("type").and_then(Value::as_str) == Some("page"))
+                            .then(|| t.get("webSocketDebuggerUrl").and_then(Value::as_str))
+                            .flatten()
+                    }) {
+                        if let Some(idx) = url.find("/devtools/") {
+                            break url[idx..].to_string();
+                        }
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return CaptureStep::TimedOut;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+
+        // 3. Connect CDP WebSocket, force exact WxH viewport at DPR=1, and navigate to our one-shot stage.
+        let mut ws = match CdpWsClient::connect(cdp_port, &ws_path, deadline) {
+            Ok(w) => w,
+            Err(CdpError::TimedOut) => return CaptureStep::TimedOut,
+            Err(CdpError::Failed(m)) => return CaptureStep::Failed(m),
+        };
+        if let Err(e) = ws.call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": opts.width,
+                "height": opts.height,
+                "deviceScaleFactor": 1,
+                "mobile": false,
+            }),
+            deadline,
+        ) {
+            return match e {
+                CdpError::TimedOut => CaptureStep::TimedOut,
+                CdpError::Failed(m) => CaptureStep::Failed(m),
+            };
+        }
+        if let Err(e) = ws.call("Page.navigate", json!({ "url": target_url }), deadline) {
+            return match e {
+                CdpError::TimedOut => CaptureStep::TimedOut,
+                CdpError::Failed(m) => CaptureStep::Failed(m),
+            };
+        }
+
+        // 4. Wait for the page to finish building geometry, rendering the frame, and posting `/api/ready`.
+        let ready = loop {
+            if let Some(info) = assets.ready_info.lock().unwrap().take() {
+                break info;
+            }
+            if let Ok(Some(st)) = child.try_wait() {
+                return CaptureStep::ExitedEarly(st);
+            }
+            if Instant::now() >= deadline {
+                return CaptureStep::TimedOut;
+            }
+            thread::sleep(Duration::from_millis(15));
+        };
+
+        if ready.engine == "canvas" && opts.section.is_some() {
+            return CaptureStep::Failed(
+                "Sections need the viewer bundle (`ui/webgpu/dist`), which is missing. Reinstall bimmux or build `ui/webgpu`.".to_string(),
+            );
+        }
+
+        // 5. Capture the composited PNG directly via DevTools Protocol (no `--virtual-time-budget`).
+        let shot_res = match ws.call(
+            "Page.captureScreenshot",
+            json!({ "format": "png" }),
+            deadline,
+        ) {
+            Ok(v) => v,
+            Err(CdpError::TimedOut) => return CaptureStep::TimedOut,
+            Err(CdpError::Failed(m)) => return CaptureStep::Failed(m),
+        };
+        let Some(b64) = shot_res.get("data").and_then(Value::as_str) else {
+            return CaptureStep::Failed("CDP Page.captureScreenshot returned no image data".into());
+        };
+        let bytes = match base64_decode(b64) {
+            Ok(b) => b,
+            Err(m) => return CaptureStep::Failed(m),
+        };
+        if bytes.len() < 8 || &bytes[..8] != PNG_SIGNATURE {
+            return CaptureStep::Failed("CDP screenshot payload is not a valid PNG image".into());
+        }
+        let _ = ws.call("Browser.close", json!({}), Instant::now() + Duration::from_millis(300));
+        CaptureStep::Ok { bytes, ready }
+    })();
+
+    // Always shut down the spawned browser process tree cleanly and remove temp profile.
+    if matches!(step, CaptureStep::Ok { .. }) {
+        let close_deadline = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < close_deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
         }
     }
+    #[cfg(windows)]
+    if let Some(ref j) = job {
+        j.terminate();
+    }
+    #[cfg(unix)]
+    unix_pgroup::kill_process_group(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+    let stdout_bytes = stdout_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    drop(prof_guard);
 
     stop.store(true, Ordering::Relaxed);
     let _ = srv_handle.join();
 
-    let proc_out = match last_outcome {
-        Some(Ok(CommandRunOutcome::Exited(out))) => out,
-        Some(Ok(CommandRunOutcome::TimedOut { elapsed, stderr })) => {
+    let (bytes, ready) = match step {
+        CaptureStep::Ok { bytes, ready } => {
+            if let Err(e) = fs::write(&out_abs, &bytes) {
+                return Err(CliError::new(
+                    EXIT_INTERNAL,
+                    "RENDER_FAILED",
+                    format!("Failed writing {}: {}", out_abs.display(), e),
+                ));
+            }
+            (bytes, ready)
+        }
+        CaptureStep::TimedOut => {
             let _ = fs::remove_file(&out_abs);
-            let err_tail = String::from_utf8_lossy(&stderr);
+            let err_tail = String::from_utf8_lossy(&stderr_bytes);
             let mut ctx = json!({
                 "timeout_ms": total_timeout.as_millis() as u64,
-                "elapsed_ms": elapsed.as_millis() as u64,
-                "attempts": attempts_run,
+                "elapsed_ms": render_started.elapsed().as_millis() as u64,
                 "elements": element_count,
                 "browser": browser.to_string_lossy(),
             });
@@ -1099,81 +1696,35 @@ fn capture_viewer_screenshot_with_profile_root(
             .with_hint("Close other heavy programs or try a smaller --size, then retry.")
             .with_context(ctx));
         }
-        Some(Err(e)) => {
+        CaptureStep::ExitedEarly(status) => {
             let _ = fs::remove_file(&out_abs);
+            let err_tail = String::from_utf8_lossy(&stderr_bytes);
+            let out_tail = String::from_utf8_lossy(&stdout_bytes);
+            let msg = if !err_tail.trim().is_empty() {
+                err_tail.trim()
+            } else {
+                out_tail.trim()
+            };
             return Err(CliError::new(
                 EXIT_INTERNAL,
                 "RENDER_FAILED",
-                format!("Failed launching browser '{}': {}", browser.display(), e),
+                format!(
+                    "Headless browser render failed (rc={:?}): {}",
+                    status.code(),
+                    if msg.is_empty() {
+                        "browser exited before screenshot"
+                    } else {
+                        msg
+                    }
+                ),
             ));
         }
-        None => {
+        CaptureStep::Failed(msg) => {
             let _ = fs::remove_file(&out_abs);
-            return Err(CliError::new(
-                EXIT_INTERNAL,
-                "RENDER_FAILED",
-                "Headless browser render did not start.",
-            ));
+            return Err(CliError::new(EXIT_INTERNAL, "RENDER_FAILED", msg));
         }
     };
-
-    if !proc_out.status.success() || !out_abs.is_file() {
-        let _ = fs::remove_file(&out_abs);
-        let err_tail = String::from_utf8_lossy(&proc_out.stderr);
-        let out_tail = String::from_utf8_lossy(&proc_out.stdout);
-        let msg = if !err_tail.trim().is_empty() {
-            err_tail.trim()
-        } else {
-            out_tail.trim()
-        };
-        return Err(CliError::new(
-            EXIT_INTERNAL,
-            "RENDER_FAILED",
-            format!(
-                "Headless browser render failed (rc={:?}): {}",
-                proc_out.status.code(),
-                if msg.is_empty() {
-                    "output PNG not created"
-                } else {
-                    msg
-                }
-            ),
-        ));
-    }
-    let bytes = fs::read(&out_abs)
-        .map_err(|e| CliError::new(EXIT_INTERNAL, "RENDER_FAILED", e.to_string()))?;
-    if bytes.len() < 8 || &bytes[..8] != PNG_SIGNATURE {
-        let _ = fs::remove_file(&out_abs);
-        return Err(CliError::new(
-            EXIT_INTERNAL,
-            "RENDER_FAILED",
-            format!("Rendered file {} is not a valid PNG image.", out_abs.display()),
-        ));
-    }
-
-    let Some(engine) = ready_engine else {
-        let _ = fs::remove_file(&out_abs);
-        return Err(CliError::new(
-            EXIT_INTERNAL,
-            "RENDER_TIMEOUT",
-            "The model was not drawn in time, so no picture was saved.",
-        )
-        .with_retryable(true)
-        .with_hint("Close other heavy programs or try a smaller --size, then retry.")
-        .with_context(json!({
-            "attempts": attempts_run,
-            "elapsed_ms": render_started.elapsed().as_millis() as u64,
-            "elements": element_count,
-        })));
-    };
-    if engine == "canvas" && opts.section.is_some() {
-        let _ = fs::remove_file(&out_abs);
-        return Err(CliError::new(
-            EXIT_INTERNAL,
-            "RENDER_FAILED",
-            "Sections need the viewer bundle (`ui/webgpu/dist`), which is missing. Reinstall bimmux or build `ui/webgpu`.",
-        ));
-    }
+    let engine = ready.engine;
 
     let section_summary = opts.section.map(|s| {
         json!({
@@ -1202,6 +1753,8 @@ fn capture_viewer_screenshot_with_profile_root(
         "bytes": bytes.len(),
         "browser": browser.to_string_lossy(),
         "engine": engine,
+        "frames": ready.frames,
+        "draw_calls": ready.draw_calls,
         "elements": payload.get("elements").and_then(Value::as_array).map_or(0, Vec::len),
         "issues": payload.get("summary").and_then(|s| s.get("issues")).and_then(|i| i.get("total")).and_then(Value::as_u64).unwrap_or(0),
         "clashes": payload.get("clash_status").and_then(|c| c.get("total")).and_then(Value::as_u64).unwrap_or(0),
@@ -1442,7 +1995,7 @@ mod tests {
             bpv1_zup: None,
             webgpu_js: Some(b"console.log(1);".to_vec()),
             three_js: None,
-            ready_engine: Mutex::new(None),
+            ready_info: Mutex::new(None),
         });
         let (port, stop, handle) = spawn_one_shot_server(assets).unwrap();
 
@@ -1904,9 +2457,166 @@ mod tests {
                     out.stdout.len()
                 );
             }
-            CommandRunOutcome::TimedOut { elapsed, .. } => {
+            CommandRunOutcome::TimedOut { elapsed } => {
                 panic!("noisy child deadlocked/timed out after {:?}", elapsed);
             }
         }
+    }
+
+    #[test]
+    fn arc166_cdp_args_avoid_virtual_time_budget_and_helpers_decode() {
+        let args = build_headless_browser_args(Path::new("C:/tmp/prof"), 1400, 1100);
+        assert!(args.iter().any(|a| a == "--headless=new"));
+        assert!(args.iter().any(|a| a == "--remote-debugging-port=0"));
+        assert!(
+            !args.iter().any(|a| a.starts_with("--virtual-time-budget")),
+            "virtual-time-budget deadlocks on heavy models and must not be used: {:?}",
+            args
+        );
+        assert!(
+            !args.iter().any(|a| a.starts_with("--screenshot")),
+            "CDP Page.captureScreenshot replaces --screenshot: {:?}",
+            args
+        );
+
+        assert_eq!(
+            parse_devtools_port_from_line("DevTools listening on ws://127.0.0.1:54321/devtools/browser/abc"),
+            Some(54321)
+        );
+        assert_eq!(
+            parse_devtools_port_from_line("DevTools listening on ws://[::1]:61234/devtools/browser/abc"),
+            Some(61234)
+        );
+        assert_eq!(base64_decode("iVBORw0KGgo=").unwrap(), PNG_SIGNATURE);
+        assert_eq!(base64_decode("SGVsbG8=").unwrap(), b"Hello");
+        assert!(base64_decode("bad!").is_err());
+
+        // Verify RFC 6455 client masking for 7-bit and 16-bit payload lengths
+        let f_small = CdpWsClient::encode_client_frame(0x1, b"hi", [1, 2, 3, 4]);
+        assert_eq!(f_small[0], 0x81);
+        assert_eq!(f_small[1], 0x80 | 2);
+        assert_eq!(f_small.len(), 2 + 4 + 2);
+        let big = vec![b'a'; 300];
+        let f_med = CdpWsClient::encode_client_frame(0x1, &big, [5, 6, 7, 8]);
+        assert_eq!(f_med[1], 0x80 | 126);
+        assert_eq!(u16::from_be_bytes([f_med[2], f_med[3]]), 300);
+        assert_eq!(f_med.len(), 4 + 4 + 300);
+    }
+
+    #[test]
+    fn arc166_oneshot_batches_many_meshes_into_constant_draw_calls_and_single_frame() {
+        if find_headless_browser(None).is_none() {
+            return;
+        }
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        assert!(
+            find_viewer_asset("bimmux-three.js", Some(&repo_root)).is_some(),
+            "viewer bundle is missing"
+        );
+        let tmp = std::env::temp_dir().join(format!(
+            "bimmux_arc166_batch_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+
+        // Build 1,200 fluted columns across 4 storeys (1,200 solid meshes, ~67k triangles)
+        let mut elements = Vec::with_capacity(1204);
+        for lv in 0..4 {
+            elements.push(json!({
+                "kind": "level",
+                "sync_key": format!("lvl/{lv}"),
+                "name": format!("L{}", lv + 1),
+                "elevation": (lv as f64) * 3200.0
+            }));
+        }
+        let n_seg = 14usize;
+        for lv in 0..4 {
+            let z = (lv as f64) * 3200.0;
+            for r in 0..15 {
+                for c in 0..20 {
+                    let cx = (c as f64) * 1400.0;
+                    let cy = (r as f64) * 1400.0;
+                    let pts: Vec<[f64; 2]> = (0..n_seg)
+                        .map(|k| {
+                            let ang = std::f64::consts::TAU * (k as f64) / (n_seg as f64);
+                            let rad = if k % 2 == 0 { 420.0 } else { 360.0 };
+                            [cx + rad * ang.cos(), cy + rad * ang.sin()]
+                        })
+                        .collect();
+                    let boundary: Vec<Value> = (0..n_seg)
+                        .map(|k| {
+                            let a = pts[k];
+                            let b = pts[(k + 1) % n_seg];
+                            json!({ "type": "line", "start": [a[0], a[1], z + 2800.0], "end": [b[0], b[1], z + 2800.0] })
+                        })
+                        .collect();
+                    elements.push(json!({
+                        "kind": "floor",
+                        "sync_key": format!("b/{lv}/{r}/{c}"),
+                        "level": format!("L{}", lv + 1),
+                        "thickness_mm": 2700.0,
+                        "boundary": boundary,
+                    }));
+                }
+            }
+        }
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": elements,
+        });
+        let out_png = tmp.join("batched_1200.png");
+        let summary = capture_viewer_screenshot(
+            &RenderSceneInput {
+                ir_doc: &doc,
+                compare_doc: None,
+                base_doc: None,
+                run_clash: false,
+                no_joint_exclusions: false,
+                title: None,
+                default_mode: None,
+            },
+            &ScreenshotOptions {
+                out_path: &out_png,
+                view: "iso",
+                width: 640,
+                height: 480,
+                ortho: false,
+                hide_ui: true,
+                theme: "dark",
+                browser_bin: None,
+                hint_root: Some(&repo_root),
+                section: None,
+                crop: None,
+                show_zones: false,
+                timeout: Some(Duration::from_secs(30)),
+            },
+        )
+        .expect("batched 1200-body render must succeed");
+
+        assert_eq!(summary["engine"], "webgl2");
+        assert_eq!(
+            summary["frames"], 1,
+            "one-shot render must draw exactly 1 frame, got {}",
+            summary["frames"]
+        );
+        let draw_calls = summary["draw_calls"].as_u64().unwrap_or(u64::MAX);
+        assert!(
+            draw_calls > 0 && draw_calls <= 20,
+            "1,200 bodies must merge into O(materials) draw calls (<=20), got {draw_calls}"
+        );
+        let (w, h, px) = decode_png_rgb(&out_png);
+        assert_eq!((w, h), (640, 480));
+        // Verify non-blank model pixels (dark background is ~13,13,13)
+        let model_px = px.iter().filter(|p| p[0] > 40 || p[1] > 40 || p[2] > 40).count();
+        assert!(
+            model_px > 20_000,
+            "expected visible shaded model pixels, got {model_px}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
