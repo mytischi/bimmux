@@ -275,44 +275,204 @@ namespace Bimmux.RevitDaemon
             }
         }
 
-        private static void ExportIfc(Document doc, View filterView, string versionStr, string destPath)
+        private static bool IsExportableIfcView(View v)
+        {
+            if (v == null || v.IsTemplate || v is ViewSheet || v is ViewSchedule)
+                return false;
+            switch (v.ViewType)
+            {
+                case ViewType.DrawingSheet:
+                case ViewType.Schedule:
+                case ViewType.ColumnSchedule:
+                case ViewType.PanelSchedule:
+                case ViewType.ProjectBrowser:
+                case ViewType.SystemBrowser:
+                case ViewType.Internal:
+                case ViewType.Undefined:
+                case ViewType.Legend:
+                case ViewType.DraftingView:
+                case ViewType.Rendering:
+                    return false;
+                default:
+                    return true;
+            }
+        }
+
+        private static IFCVersion ResolveRevitIfcVersion(ResolvedIfcExportPlan plan)
+        {
+            if (plan == null)
+                return IFCVersion.IFC4RV;
+
+            if (!plan.VersionFromPreset && plan.VersionEnumInt.HasValue)
+            {
+                int raw = plan.VersionEnumInt.Value;
+                if (Enum.IsDefined(typeof(IFCVersion), raw))
+                    return (IFCVersion)raw;
+            }
+
+            string token = (plan.VersionToken ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(token))
+                return IFCVersion.IFC4RV;
+
+            if (plan.VersionFromPreset)
+            {
+                switch (token.ToUpperInvariant())
+                {
+                    case "IFC2X3":
+                    case "IFC2X3CV2":
+                        return IFCVersion.IFC2x3CV2;
+                    case "IFC4DTV":
+                        return IFCVersion.IFC4DTV;
+                    case "IFC4":
+                    case "IFC4RV":
+                        return IFCVersion.IFC4RV;
+                    case "IFC4_GENERAL":
+                        return IFCVersion.IFC4;
+                }
+            }
+
+            if (Enum.TryParse(token, ignoreCase: true, out IFCVersion parsed) && Enum.IsDefined(typeof(IFCVersion), parsed))
+                return parsed;
+
+            switch (token.ToUpperInvariant())
+            {
+                case "IFC2X3":
+                case "IFC2X3CV2":
+                    return IFCVersion.IFC2x3CV2;
+                case "IFC4DTV":
+                    return IFCVersion.IFC4DTV;
+                default:
+                    return IFCVersion.IFC4RV;
+            }
+        }
+
+        private static IFCExportOptions BuildIfcExportOptions(
+            Document doc,
+            View explicitFilterView,
+            ResolvedIfcExportPlan plan,
+            List<Dictionary<string, object>> warnings)
+        {
+            var opts = new IFCExportOptions
+            {
+                FileVersion = ResolveRevitIfcVersion(plan),
+                SpaceBoundaryLevel = plan.SpaceBoundaryLevel,
+                WallAndColumnSplitting = plan.SplitWallsAndColumns,
+                ExportBaseQuantities = plan.ExportBaseQuantities
+            };
+
+            if (explicitFilterView != null)
+            {
+                opts.FilterViewId = explicitFilterView.Id;
+            }
+            else if (plan.VisibleElementsOfCurrentView)
+            {
+                if (IsExportableIfcView(doc.ActiveView))
+                {
+                    opts.FilterViewId = doc.ActiveView.Id;
+                }
+                else
+                {
+                    opts.FilterViewId = ElementId.InvalidElementId;
+                    if (doc.ActiveView != null)
+                    {
+                        AddWarn(
+                            warnings,
+                            "ifc_view",
+                            $"IFC configuration enables VisibleElementsOfCurrentView, but active view '{doc.ActiveView.Name}' ({doc.ActiveView.ViewType}) cannot filter IFC export; exporting entire model.");
+                    }
+                }
+            }
+            else
+            {
+                opts.FilterViewId = ElementId.InvalidElementId;
+            }
+
+            foreach (var kv in plan.Options)
+                opts.AddOption(kv.Key, kv.Value ?? string.Empty);
+
+            // Document-bound IDs/names: apply only when valid in this document.
+            if (opts.FilterViewId == ElementId.InvalidElementId && plan.ActivePhaseId.HasValue && plan.ActivePhaseId.Value > 0)
+            {
+                if (doc.GetElement(new ElementId(plan.ActivePhaseId.Value)) is Phase)
+                    opts.AddOption("ActivePhaseId", plan.ActivePhaseId.Value.ToString(CultureInfo.InvariantCulture));
+            }
+
+            if (plan.ActiveViewId.HasValue && plan.ActiveViewId.Value > 0)
+            {
+                if (doc.GetElement(new ElementId(plan.ActiveViewId.Value)) is View cfgView && IsExportableIfcView(cfgView))
+                    opts.AddOption("ActiveViewId", plan.ActiveViewId.Value.ToString(CultureInfo.InvariantCulture));
+            }
+            else if (plan.UseActiveViewGeometry)
+            {
+                View geoView = explicitFilterView ?? (IsExportableIfcView(doc.ActiveView) ? doc.ActiveView : null);
+                if (geoView != null)
+                    opts.AddOption("ActiveViewId", geoView.Id.Value.ToString(CultureInfo.InvariantCulture));
+            }
+
+            if (!string.IsNullOrWhiteSpace(plan.SelectedSite) && doc.ProjectLocations != null)
+            {
+                bool siteExists = doc.ProjectLocations
+                    .Cast<ProjectLocation>()
+                    .Any(pl => string.Equals(pl.Name, plan.SelectedSite, StringComparison.Ordinal));
+                if (siteExists)
+                    opts.AddOption("SelectedSite", plan.SelectedSite);
+            }
+
+            return opts;
+        }
+
+        private static (bool Verified, string MatchedSetName) ExportIfc(
+            Document doc,
+            View filterView,
+            ResolvedIfcExportPlan plan,
+            string destPath,
+            List<Dictionary<string, object>> warnings)
         {
             string tempDir = CreateTempDir("ifc");
             try
             {
-                var opts = new IFCExportOptions
-                {
-                    SpaceBoundaryLevel = 1
-                };
-                if (filterView != null)
-                    opts.FilterViewId = filterView.Id;
-
-                switch ((versionStr ?? "IFC4").Trim().ToUpperInvariant())
-                {
-                    case "IFC2X3":
-                    case "IFC2X3CV2":
-                        opts.FileVersion = IFCVersion.IFC2x3CV2;
-                        break;
-                    case "IFC4DTV":
-                        opts.FileVersion = IFCVersion.IFC4DTV;
-                        break;
-                    default:
-                        opts.FileVersion = IFCVersion.IFC4RV;
-                        break;
-                }
+                var opts = BuildIfcExportOptions(doc, filterView, plan, warnings);
 
                 // IFC export requires an active transaction in Revit API; rollback afterwards keeps .rvt 100% unmodified
                 using (var tx = new Transaction(doc, "bimmux: export IFC (read-only rollback)"))
                 {
                     tx.Start();
-                    doc.Export(tempDir, "out.ifc", opts);
-                    tx.RollBack();
+                    try
+                    {
+                        doc.Export(tempDir, "out.ifc", opts);
+                    }
+                    finally
+                    {
+                        if (tx.HasStarted())
+                            tx.RollBack();
+                    }
                 }
 
                 string produced = Path.Combine(tempDir, "out.ifc");
                 if (!File.Exists(produced))
                     throw new InvalidOperationException("Revit IFC export did not produce out.ifc.");
                 CopyToDest(produced, destPath);
+
+                if (plan != null && plan.PropertySetNames.Count > 0)
+                {
+                    bool found = IfcExportConfig.IfcFileContainsAnyPropertySet(
+                        destPath,
+                        plan.PropertySetNames,
+                        out string matched);
+                    if (!found)
+                    {
+                        string sample = string.Join(", ", plan.PropertySetNames.Take(5));
+                        if (plan.PropertySetNames.Count > 5)
+                            sample += ", ...";
+                        AddWarn(
+                            warnings,
+                            "ifc_psets",
+                            $"Exported IFC '{Path.GetFileName(destPath)}' does not contain any of the {plan.PropertySetNames.Count} requested property set(s) ({sample}). Usually the mapped parameters are missing or empty in the model.");
+                    }
+                    return (found, matched);
+                }
+
+                return (true, null);
             }
             finally
             {

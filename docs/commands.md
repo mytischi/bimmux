@@ -96,6 +96,25 @@ bimmux --target 2026 --doc TowerA export --profile export-preset.v1.yaml --zip
 ```
 Shares `schema/export-preset.v0.1.json` with [`bimplot`](https://github.com/mytischi/bimplot).
 
+Optional `formats.ifc` keys in an export preset:
+- `configuration`: path to a JSON setup saved from Revit's IFC export dialog. Relative paths resolve from the preset folder.
+- `property_sets`: path to a Revit user-defined property sets text file. Wins over the path inside `configuration`.
+- `options`: map of `name: value` pairs passed to `IFCExportOptions.AddOption`. Wins over both `configuration` and `property_sets`.
+- `version`: IFC schema version (default `IFC4`). Wins over `configuration` when set.
+
+```yaml
+out_dir: "./out"
+formats:
+  ifc:
+    configuration: "./ifc-setup.json"
+    property_sets: "./user-psets.txt"
+    version: IFC4
+    options:
+      ExportBaseQuantities: true
+```
+
+Missing or unreadable files, or a property sets file with no `PropertySet:` line, fail with exit code 2 before export starts. After export, `bimmux` warns if none of the requested property set names appear in the IFC file. `--plan` prints the resolved configuration and property sets paths.
+
 ### 6. Multi-3D Adapters & Logs
 ```powershell
 python adapters/py/examples/parametric_pavilion.py | bimmux --target 2026 apply - --fallback-types

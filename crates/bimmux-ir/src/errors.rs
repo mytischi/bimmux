@@ -129,9 +129,17 @@ impl CliError {
 
         let exit_code = match code.as_str() {
             "DAEMON_NOT_READY" | "REVIT_UI_TIMEOUT" | "REVIT_EVENT_REJECTED" => EXIT_UNREACHABLE,
-            "INVALID_PARAMS" | "INVALID_REQUEST" | "SHORT_CURVE" | "UNCLOSED_LOOP" => {
-                EXIT_VALIDATION_OR_DIFF
-            }
+            "INVALID_PARAMS"
+            | "INVALID_REQUEST"
+            | "INVALID_EXPORT_CONFIG"
+            | "IFC_CONFIG_NOT_FOUND"
+            | "IFC_CONFIG_UNREADABLE"
+            | "IFC_CONFIG_INVALID"
+            | "IFC_PSETS_NOT_FOUND"
+            | "IFC_PSETS_UNREADABLE"
+            | "IFC_PSETS_INVALID"
+            | "SHORT_CURVE"
+            | "UNCLOSED_LOOP" => EXIT_VALIDATION_OR_DIFF,
             _ => EXIT_REVIT_API,
         };
 

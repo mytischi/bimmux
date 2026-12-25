@@ -188,6 +188,24 @@ bimmux --target 2026 --doc MyModel export --profile export.yaml --json
 ```
 Supports `pdf` (separate + `--combine` / `--combine-by`), `dwg` (auto `.pcp` cleanup), `png`/`jpg`/`tiff`, `csv` schedules, `ifc` (`IFC4`/`IFC2x3`), `nwc`, SHA-256 `release_manifest.json`, and `--zip`. Works under `bimmux guard lock` and shares `schema/export-preset.v0.1.json` with `bimplot`.
 
+Optional `formats.ifc` preset keys let IFC export include custom parameters:
+- `configuration`: path to a Revit IFC export setup JSON file (relative to the preset folder).
+- `property_sets`: path to a user-defined property sets `.txt` file. Wins over `configuration`.
+- `options`: map of `name: value` pairs passed to `AddOption`. Wins over both.
+- `version`: IFC schema version (default `IFC4`). Wins over `configuration`.
+
+```yaml
+out_dir: "./out"
+formats:
+  ifc:
+    configuration: "./ifc-setup.json"
+    property_sets: "./user-psets.txt"
+    options:
+      ExportBaseQuantities: true
+```
+
+Missing files or a property sets file without `PropertySet:` lines fail with exit code 2 before export starts. `--plan` shows which configuration and property sets files will be used. After export, `bimmux` warns if none of the requested set names appear in the IFC file.
+
 ---
 
 ## 5. Interactive 3D Cockpit (`bimmux cockpit`) & Headless Render (`bimmux render`)

@@ -56,9 +56,13 @@ formats:
 
   ifc:
     enabled: false
-    # view: "IFC_AGR"
+    # view: "IFC_Export"
     version: IFC4                   # IFC4 | IFC4DTV | IFC2x3
     file_name: "{Document}_{YYYY-MM-DD}"
+    # configuration: "./ifc-setup.json"
+    # property_sets: "./user-psets.txt"
+    # options:
+    #   ExportBaseQuantities: true
 
   nwc:
     enabled: false

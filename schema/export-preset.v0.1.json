@@ -68,7 +68,42 @@
       "properties": {
         "pdf": { "type": "object" },
         "dwg": { "type": "object" },
-        "ifc": { "type": "object" },
+        "ifc": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "view": {
+              "type": "string",
+              "description": "Optional 3D view name for IFC export filtering."
+            },
+            "version": {
+              "type": "string",
+              "description": "IFC schema version (default IFC4 -> IFC4RV; also IFC4DTV, IFC2x3, IFC2x3CV2, IFC4x3). Wins over configuration when given."
+            },
+            "file_name": {
+              "type": "string",
+              "description": "Output file stem template without the .ifc extension."
+            },
+            "configuration": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Path to a Revit IFC export configuration JSON file (absolute or relative to the preset file)."
+            },
+            "property_sets": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Path to a Revit user-defined IFC property sets text file (absolute or relative to the preset file). Wins over configuration."
+            },
+            "options": {
+              "type": "object",
+              "description": "Explicit IFCExportOptions.AddOption name/value overrides. Wins over configuration and property_sets.",
+              "additionalProperties": {
+                "type": ["string", "number", "boolean"]
+              }
+            }
+          }
+        },
         "nwc": { "type": "object" },
         "dwf": { "type": "object" }
       }
