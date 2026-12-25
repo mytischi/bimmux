@@ -1526,6 +1526,10 @@ fn raw_mesh_bounds(mesh: &bimmux_geom::RawMesh) -> Option<[f64; 6]> {
     Some([mn[0], mx[0], mn[1], mx[1], mn[2], mx[2]])
 }
 
+const BIMC_PLANE_REF_LEVEL: &str = "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1";
+const BIMC_PLANE_FRONT_BACK: &str = "9e3c0a10-1f0b-4d8c-8a5e-0000000000a2";
+const BIMC_PLANE_LEFT_RIGHT: &str = "9e3c0a10-1f0b-4d8c-8a5e-0000000000a3";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlaneAxis {
     Xy,
@@ -1541,12 +1545,315 @@ impl PlaneAxis {
             PlaneAxis::Yz => "yz",
         }
     }
+}
 
-    fn map_uvw(self, u: f64, v: f64, w: f64) -> [f64; 3] {
-        match self {
-            PlaneAxis::Xy => [u, v, w],
-            PlaneAxis::Xz => [u, -w, v],
-            PlaneAxis::Yz => [w, u, v],
+#[derive(Debug, Clone)]
+struct RefPlaneFrame {
+    origin: [f64; 3],
+    x: [f64; 3],
+    y: [f64; 3],
+    z: [f64; 3],
+    axis: PlaneAxis,
+    is_datum: bool,
+    raw_plane: Option<Value>,
+}
+
+impl RefPlaneFrame {
+    fn from_datum(axis: PlaneAxis) -> Self {
+        match axis {
+            PlaneAxis::Xy => Self {
+                origin: [0.0, 0.0, 0.0],
+                x: [1.0, 0.0, 0.0],
+                y: [0.0, 1.0, 0.0],
+                z: [0.0, 0.0, 1.0],
+                axis,
+                is_datum: true,
+                raw_plane: None,
+            },
+            PlaneAxis::Xz => Self {
+                origin: [0.0, 0.0, 0.0],
+                x: [1.0, 0.0, 0.0],
+                y: [0.0, 0.0, 1.0],
+                z: [0.0, -1.0, 0.0],
+                axis,
+                is_datum: true,
+                raw_plane: None,
+            },
+            PlaneAxis::Yz => Self {
+                origin: [0.0, 0.0, 0.0],
+                x: [0.0, 1.0, 0.0],
+                y: [0.0, 0.0, 1.0],
+                z: [1.0, 0.0, 0.0],
+                axis,
+                is_datum: true,
+                raw_plane: None,
+            },
+        }
+    }
+
+    fn point(&self, u: f64, v: f64, w: f64) -> [f64; 3] {
+        [
+            self.origin[0] + self.x[0] * u + self.y[0] * v + self.z[0] * w,
+            self.origin[1] + self.x[1] * u + self.y[1] * v + self.z[1] * w,
+            self.origin[2] + self.x[2] * u + self.y[2] * v + self.z[2] * w,
+        ]
+    }
+}
+
+fn is_bimc_datum_guid(guid: &str) -> bool {
+    let low = guid.to_ascii_lowercase();
+    low == BIMC_PLANE_REF_LEVEL || low == BIMC_PLANE_FRONT_BACK || low == BIMC_PLANE_LEFT_RIGHT
+}
+
+fn extract_plane_frames(fam_val: &Value) -> HashMap<String, RefPlaneFrame> {
+    let mut map = HashMap::new();
+    map.insert(
+        BIMC_PLANE_REF_LEVEL.to_string(),
+        RefPlaneFrame::from_datum(PlaneAxis::Xy),
+    );
+    map.insert(
+        BIMC_PLANE_FRONT_BACK.to_string(),
+        RefPlaneFrame::from_datum(PlaneAxis::Xz),
+    );
+    map.insert(
+        BIMC_PLANE_LEFT_RIGHT.to_string(),
+        RefPlaneFrame::from_datum(PlaneAxis::Yz),
+    );
+    let Some(planes) = fam_val.get("planes").and_then(Value::as_array) else {
+        return map;
+    };
+    let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross3 = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let unit3 = |a: [f64; 3]| {
+        let l = dot3(a, a).sqrt();
+        if l > 1e-12 {
+            [a[0] / l, a[1] / l, a[2] / l]
+        } else {
+            [0.0; 3]
+        }
+    };
+    let read_p3 = |v: Option<&Value>| -> Option<[f64; 3]> {
+        let a = v?.as_array()?;
+        if a.len() < 3 {
+            return None;
+        }
+        Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?])
+    };
+    for p in planes {
+        let Some(guid) = p.get("guid").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let low = guid.to_ascii_lowercase();
+        if low == BIMC_PLANE_REF_LEVEL {
+            map.insert(guid.to_string(), RefPlaneFrame::from_datum(PlaneAxis::Xy));
+            continue;
+        }
+        if low == BIMC_PLANE_FRONT_BACK {
+            map.insert(guid.to_string(), RefPlaneFrame::from_datum(PlaneAxis::Xz));
+            continue;
+        }
+        if low == BIMC_PLANE_LEFT_RIGHT {
+            map.insert(guid.to_string(), RefPlaneFrame::from_datum(PlaneAxis::Yz));
+            continue;
+        }
+        if let (Some(s), Some(e), Some(u)) = (
+            read_p3(p.get("start")),
+            read_p3(p.get("end")),
+            read_p3(p.get("up")),
+        ) {
+            let x = unit3([e[0] - s[0], e[1] - s[1], e[2] - s[2]]);
+            let ux = dot3(u, x);
+            let y = unit3([u[0] - x[0] * ux, u[1] - x[1] * ux, u[2] - x[2] * ux]);
+            let z = cross3(x, y);
+            if dot3(z, z) > 0.5 {
+                let d = dot3(s, z);
+                let origin = [z[0] * d, z[1] * d, z[2] * d];
+                let axis = if z[2].abs() >= z[0].abs() && z[2].abs() >= z[1].abs() {
+                    PlaneAxis::Xy
+                } else if z[1].abs() >= z[0].abs() {
+                    PlaneAxis::Xz
+                } else {
+                    PlaneAxis::Yz
+                };
+                // Check if this custom plane is geometrically identical to one of the 3 datums.
+                let matches_datum = |df: &RefPlaneFrame| {
+                    (origin[0] - df.origin[0]).abs() < 1e-4
+                        && (origin[1] - df.origin[1]).abs() < 1e-4
+                        && (origin[2] - df.origin[2]).abs() < 1e-4
+                        && dot3(x, df.x) > 1.0 - 1e-6
+                        && dot3(y, df.y) > 1.0 - 1e-6
+                        && dot3(z, df.z) > 1.0 - 1e-6
+                };
+                let d_xy = RefPlaneFrame::from_datum(PlaneAxis::Xy);
+                let d_xz = RefPlaneFrame::from_datum(PlaneAxis::Xz);
+                let d_yz = RefPlaneFrame::from_datum(PlaneAxis::Yz);
+                let is_datum = matches_datum(&d_xy) || matches_datum(&d_xz) || matches_datum(&d_yz);
+                let mut raw = Map::new();
+                raw.insert("guid".to_string(), json!(guid));
+                if let Some(n) = p.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    raw.insert("name".to_string(), json!(n));
+                }
+                raw.insert("start".to_string(), json!(s));
+                raw.insert("end".to_string(), json!(e));
+                raw.insert("up".to_string(), json!(u));
+                if let Some(r) = p.get("reference").and_then(Value::as_str) {
+                    raw.insert("reference".to_string(), json!(r));
+                }
+                if p.get("defines_origin").and_then(Value::as_bool) == Some(true) {
+                    raw.insert("defines_origin".to_string(), json!(true));
+                }
+                map.insert(
+                    guid.to_string(),
+                    RefPlaneFrame {
+                        origin,
+                        x,
+                        y,
+                        z,
+                        axis,
+                        is_datum,
+                        raw_plane: if is_datum { None } else { Some(Value::Object(raw)) },
+                    },
+                );
+                continue;
+            }
+        }
+        // Fallback for minimal test planes that omit start/end/up and only set `reference`/`level`.
+        let ax = match p.get("reference").and_then(Value::as_str).unwrap_or("") {
+            "bottom" | "top" => PlaneAxis::Xy,
+            "center_front_back" | "front" | "back" => PlaneAxis::Xz,
+            "center_left_right" | "left" | "right" => PlaneAxis::Yz,
+            _ => PlaneAxis::Xy,
+        };
+        map.insert(guid.to_string(), RefPlaneFrame::from_datum(ax));
+    }
+    map
+}
+
+fn resolve_form_plane_frame(
+    form: &Value,
+    plane_frames: &HashMap<String, RefPlaneFrame>,
+) -> Option<(RefPlaneFrame, Option<String>)> {
+    if let Some(host) = form.get("host").and_then(Value::as_object) {
+        if host.get("line").is_some() {
+            return None;
+        }
+        if let Some(guid) = host.get("plane").and_then(Value::as_str) {
+            if let Some(frame) = plane_frames.get(guid) {
+                let custom_guid = (!frame.is_datum).then(|| guid.to_string());
+                return Some((frame.clone(), custom_guid));
+            }
+            let low = guid.to_ascii_lowercase();
+            if low.ends_with("0000000000a2") {
+                return Some((RefPlaneFrame::from_datum(PlaneAxis::Xz), None));
+            }
+            if low.ends_with("0000000000a3") {
+                return Some((RefPlaneFrame::from_datum(PlaneAxis::Yz), None));
+            }
+            return Some((RefPlaneFrame::from_datum(PlaneAxis::Xy), None));
+        }
+    }
+    if let Some(plane_s) = form.get("plane").and_then(Value::as_str) {
+        let ax = match plane_s.to_ascii_lowercase().as_str() {
+            "xz" => PlaneAxis::Xz,
+            "yz" => PlaneAxis::Yz,
+            _ => PlaneAxis::Xy,
+        };
+        return Some((RefPlaneFrame::from_datum(ax), None));
+    }
+    Some((RefPlaneFrame::from_datum(PlaneAxis::Xy), None))
+}
+
+/// Normalize BIMCraft `Form` sketch + `from`/`to` (supporting `sketch`, legacy `profile`/`circle`
+/// shorthands, `#[serde(default)]` `from`/`to`, and legacy `plane: "xz"` negation).
+fn normalize_bimc_form_sketch_and_bounds(form: &Value) -> (Option<Vec<Value>>, Value, Value) {
+    let sketch = if let Some(arr) = form.get("sketch").and_then(Value::as_array) {
+        if !arr.is_empty() {
+            Some(arr.clone())
+        } else {
+            None
+        }
+    } else if let Some(prof) = form.get("profile").and_then(Value::as_array) {
+        if prof.len() >= 3 {
+            let mut lines = Vec::with_capacity(prof.len());
+            for i in 0..prof.len() {
+                lines.push(json!({
+                    "start": prof[i],
+                    "end": prof[(i + 1) % prof.len()]
+                }));
+            }
+            Some(lines)
+        } else {
+            None
+        }
+    } else if let Some(circ) = form.get("circle").and_then(Value::as_object) {
+        if let (Some(c), Some(r)) = (circ.get("centre"), circ.get("radius")) {
+            Some(vec![json!({ "centre": c, "radius": r })])
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let raw_from = form.get("from").cloned().unwrap_or_else(|| json!(0.0));
+    let raw_to = form.get("to").cloned().unwrap_or_else(|| json!(0.0));
+    let uses_legacy_xz = form.get("host").is_none()
+        && form
+            .get("plane")
+            .and_then(Value::as_str)
+            .is_some_and(|p| p.eq_ignore_ascii_case("xz"));
+    if uses_legacy_xz {
+        let neg_val = |v: &Value| -> Value {
+            if let Some(n) = v.as_f64() {
+                json!(if n == 0.0 { 0.0 } else { -n })
+            } else if let Some(s) = v.as_str() {
+                json!(negate_expr(s))
+            } else {
+                v.clone()
+            }
+        };
+        (sketch, neg_val(&raw_to), neg_val(&raw_from))
+    } else {
+        (sketch, raw_from, raw_to)
+    }
+}
+
+fn eval_formula_params_into_vars(fam_val: &Value, vars: &mut HashMap<String, f64>) {
+    let Some(p_arr) = fam_val.get("parameters").and_then(Value::as_array) else {
+        return;
+    };
+    let formula_params: Vec<(&str, &str)> = p_arr
+        .iter()
+        .filter_map(|p| {
+            let name = p.get("name").and_then(Value::as_str)?;
+            let formula = p.get("formula").and_then(Value::as_str)?.trim();
+            (!formula.is_empty()).then_some((name, formula))
+        })
+        .collect();
+    if formula_params.is_empty() {
+        return;
+    }
+    for _ in 0..8 {
+        let mut changed = false;
+        for &(name, formula) in &formula_params {
+            if let Some(v) = eval_simple_expr(&Value::String(formula.to_string()), vars) {
+                if v.is_finite() {
+                    let prev = vars.get(name).copied();
+                    if prev.is_none_or(|p| (p - v).abs() > 1e-9) {
+                        vars.insert(name.to_string(), v);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
         }
     }
 }
@@ -1569,6 +1876,13 @@ fn resolve_form_plane_axis(form: &Value, plane_axes: &HashMap<String, PlaneAxis>
             }
             return Some(PlaneAxis::Xy);
         }
+    }
+    if let Some(plane_s) = form.get("plane").and_then(Value::as_str) {
+        return Some(match plane_s.to_ascii_lowercase().as_str() {
+            "xz" => PlaneAxis::Xz,
+            "yz" => PlaneAxis::Yz,
+            _ => PlaneAxis::Xy,
+        });
     }
     Some(PlaneAxis::Xy)
 }
@@ -2085,9 +2399,9 @@ fn extract_sketch_polygon_loops(
     }
 }
 
-fn build_polygon_extrusion_raw_mesh(
+fn build_polygon_extrusion_raw_mesh_in_frame(
     solid: &PolygonSolid2d,
-    axis: PlaneAxis,
+    frame: &RefPlaneFrame,
     from_v: f64,
     to_v: f64,
 ) -> Option<bimmux_geom::RawMesh> {
@@ -2096,28 +2410,29 @@ fn build_polygon_extrusion_raw_mesh(
         bimmux_geom::extruded_polygon_prism_with_holes(&solid.outer.pts, &holes, from_v, to_v)?;
     let verts_xyz: Vec<[f64; 3]> = verts_uvw
         .into_iter()
-        .map(|[u, v, w]| axis.map_uvw(u, v, w))
+        .map(|[u, v, w]| frame.point(u, v, w))
         .collect();
     Some((verts_xyz, idx))
 }
 
 fn eval_form_meshes_for_vars(
     form: &Value,
-    plane_axes: &HashMap<String, PlaneAxis>,
+    plane_frames: &HashMap<String, RefPlaneFrame>,
     vars: &HashMap<String, f64>,
 ) -> Vec<bimmux_geom::RawMesh> {
     if detect_unsupported_form_reason(form).is_some() {
         return Vec::new();
     }
-    let Some(sketch) = form.get("sketch").and_then(Value::as_array) else {
+    let (sketch_opt, from_val, to_val) = normalize_bimc_form_sketch_and_bounds(form);
+    let Some(sketch) = sketch_opt else {
         return Vec::new();
     };
-    let Some(axis) = resolve_form_plane_axis(form, plane_axes) else {
+    let Some((frame, _)) = resolve_form_plane_frame(form, plane_frames) else {
         return Vec::new();
     };
     let (Some(from_v), Some(to_v)) = (
-        form.get("from").and_then(|v| eval_simple_expr(v, vars)),
-        form.get("to").and_then(|v| eval_simple_expr(v, vars)),
+        eval_simple_expr(&from_val, vars),
+        eval_simple_expr(&to_val, vars),
     ) else {
         return Vec::new();
     };
@@ -2131,26 +2446,40 @@ fn eval_form_meshes_for_vars(
         .filter(|a| !a.is_empty())
     {
         if let (Some((_, bot_eval)), Some((_, top_eval))) = (
-            extract_bimc_sketch_curves(sketch, vars),
+            extract_bimc_sketch_curves(&sketch, vars),
             extract_bimc_sketch_curves(top_arr, vars),
         ) {
-            if let Some(m) = bimmux_geom::build_blend_prism_mesh(
+            if frame.is_datum {
+                if let Some(m) = bimmux_geom::build_blend_prism_mesh(
+                    &bot_eval,
+                    &top_eval,
+                    frame.axis.as_str(),
+                    from_v,
+                    to_v,
+                ) {
+                    return vec![m];
+                }
+            } else if let Some((verts_xy, idx)) = bimmux_geom::build_blend_prism_mesh(
                 &bot_eval,
                 &top_eval,
-                axis.as_str(),
+                "xy",
                 from_v,
                 to_v,
             ) {
-                return vec![m];
+                let verts = verts_xy
+                    .into_iter()
+                    .map(|[u, v, w]| frame.point(u, v, w))
+                    .collect();
+                return vec![(verts, idx)];
             }
         }
         return Vec::new();
     }
 
-    let extracted = extract_sketch_polygon_loops(sketch, vars);
+    let extracted = extract_sketch_polygon_loops(&sketch, vars);
     let mut out = Vec::with_capacity(extracted.solids.len());
     for solid in &extracted.solids {
-        if let Some(m) = build_polygon_extrusion_raw_mesh(solid, axis, from_v, to_v) {
+        if let Some(m) = build_polygon_extrusion_raw_mesh_in_frame(solid, &frame, from_v, to_v) {
             out.push(m);
         }
     }
@@ -2399,12 +2728,21 @@ fn extract_parametric_family_spec(
     }
 
     let plane_axes = extract_plane_axes(fam_val);
+    let plane_frames = extract_plane_frames(fam_val);
+    let mut used_custom_planes: BTreeMap<String, Value> = BTreeMap::new();
     let mut forms_out: Vec<Value> = Vec::with_capacity(forms_arr.len());
     let mut prior_solids: Vec<(String, [f64; 6])> = Vec::new();
 
     for (idx, form) in forms_arr.iter().enumerate() {
         let form_id = format!("form_{}", idx);
         let is_void = form.get("void").and_then(Value::as_bool).unwrap_or(false);
+        let void_cuts = if is_void {
+            form.get("cuts")
+                .and_then(Value::as_str)
+                .filter(|s| matches!(*s, "both" | "host" | "forms"))
+        } else {
+            None
+        };
 
         if let Some(reason) = detect_unsupported_form_reason(form) {
             diagnostics_out.push(json!({
@@ -2421,19 +2759,17 @@ fn extract_parametric_family_spec(
         }
 
         // Mesh-only imported forms have no sketch and are handled by `extract_form_triangle_meshes`.
+        let (sketch_owned, from_val, to_val) = normalize_bimc_form_sketch_and_bounds(form);
         let has_mesh_only = form
             .get("mesh")
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty())
-            && form
-                .get("sketch")
-                .and_then(Value::as_array)
-                .is_none_or(|a| a.is_empty());
+            && sketch_owned.is_none();
         if has_mesh_only {
             continue;
         }
 
-        let Some(axis) = resolve_form_plane_axis(form, &plane_axes) else {
+        let Some((frame, custom_plane_guid)) = resolve_form_plane_frame(form, &plane_frames) else {
             diagnostics_out.push(json!({
                 "filter": "bimmux-bimcraft",
                 "level": "warn",
@@ -2446,6 +2782,10 @@ fn extract_parametric_family_spec(
             }));
             continue;
         };
+        let axis = frame.axis;
+        if let (Some(cpg), Some(rp)) = (&custom_plane_guid, &frame.raw_plane) {
+            used_custom_planes.entry(cpg.clone()).or_insert_with(|| rp.clone());
+        }
 
         let raw_mat = form
             .get("material")
@@ -2467,13 +2807,13 @@ fn extract_parametric_family_spec(
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let sketch = form.get("sketch").and_then(Value::as_array);
+        let sketch = sketch_owned.as_deref();
         let top_sketch = form
             .get("top")
             .and_then(Value::as_array)
             .filter(|a| !a.is_empty());
-        let from_str = form.get("from").and_then(value_to_expr_string);
-        let to_str = form.get("to").and_then(value_to_expr_string);
+        let from_str = value_to_expr_string(&from_val);
+        let to_str = value_to_expr_string(&to_val);
 
         // Blend form (`sketch` at `from` lofted to `top` at `to`)
         if let Some(top_sk) = top_sketch {
@@ -2481,20 +2821,37 @@ fn extract_parametric_family_spec(
                 sketch,
                 from_str,
                 to_str,
-                form.get("from").and_then(|v| eval_simple_expr(v, default_vars)),
-                form.get("to").and_then(|v| eval_simple_expr(v, default_vars)),
+                eval_simple_expr(&from_val, default_vars),
+                eval_simple_expr(&to_val, default_vars),
             ) {
                 if let (Some((bot_json, bot_eval)), Some((top_json, top_eval))) = (
                     extract_bimc_sketch_curves(bot_sk, default_vars),
                     extract_bimc_sketch_curves(top_sk, default_vars),
                 ) {
-                    if let Some(raw_mesh) = bimmux_geom::build_blend_prism_mesh(
-                        &bot_eval,
-                        &top_eval,
-                        axis.as_str(),
-                        from_v,
-                        to_v,
-                    ) {
+                    let raw_mesh_opt = if frame.is_datum {
+                        bimmux_geom::build_blend_prism_mesh(
+                            &bot_eval,
+                            &top_eval,
+                            axis.as_str(),
+                            from_v,
+                            to_v,
+                        )
+                    } else {
+                        bimmux_geom::build_blend_prism_mesh(
+                            &bot_eval,
+                            &top_eval,
+                            "xy",
+                            from_v,
+                            to_v,
+                        )
+                        .map(|(vs, idx)| {
+                            (
+                                vs.into_iter().map(|[u, v, w]| frame.point(u, v, w)).collect(),
+                                idx,
+                            )
+                        })
+                    };
+                    if let Some(raw_mesh) = raw_mesh_opt {
                         let mut cuts_ids: Vec<String> = Vec::new();
                         if let Some(m_bb) = raw_mesh_bounds(&raw_mesh) {
                             if is_void {
@@ -2512,10 +2869,16 @@ fn extract_parametric_family_spec(
                         fo.insert("id".to_string(), json!(form_id));
                         fo.insert("kind".to_string(), json!("blend"));
                         fo.insert("is_void".to_string(), json!(is_void));
+                        if let Some(vc) = void_cuts {
+                            fo.insert("cuts".to_string(), json!(vc));
+                        }
                         if !cuts_ids.is_empty() {
                             fo.insert("cuts_form_ids".to_string(), json!(cuts_ids));
                         }
                         fo.insert("plane".to_string(), json!(axis.as_str()));
+                        if let Some(ref cpg) = custom_plane_guid {
+                            fo.insert("host_plane".to_string(), json!(cpg));
+                        }
                         fo.insert("bottom_curves".to_string(), Value::Array(bot_json));
                         fo.insert("top_curves".to_string(), Value::Array(top_json));
                         fo.insert("from".to_string(), json!(f_expr));
@@ -2551,7 +2914,11 @@ fn extract_parametric_family_spec(
             continue;
         }
 
-        let rect_uv = sketch.and_then(|sk| extract_rect_uv_exprs(sk, default_vars));
+        let rect_uv = if frame.is_datum {
+            sketch.and_then(|sk| extract_rect_uv_exprs(sk, default_vars))
+        } else {
+            None
+        };
         let eval_bbox = eval_form_box_for_vars(form, &plane_axes, default_vars);
 
         if let (Some((u0, u1, v0, v1)), Some(f_expr), Some(t_expr)) =
@@ -2606,6 +2973,9 @@ fn extract_parametric_family_spec(
             fo.insert("id".to_string(), json!(form_id));
             fo.insert("kind".to_string(), json!("box_extrusion"));
             fo.insert("is_void".to_string(), json!(is_void));
+            if let Some(vc) = void_cuts {
+                fo.insert("cuts".to_string(), json!(vc));
+            }
             if !cuts_ids.is_empty() {
                 fo.insert("cuts_form_ids".to_string(), json!(cuts_ids));
             }
@@ -2638,10 +3008,11 @@ fn extract_parametric_family_spec(
             sketch,
             from_str,
             to_str,
-            form.get("from").and_then(|v| eval_simple_expr(v, default_vars)),
-            form.get("to").and_then(|v| eval_simple_expr(v, default_vars)),
+            eval_simple_expr(&from_val, default_vars),
+            eval_simple_expr(&to_val, default_vars),
         ) {
             let extracted = extract_sketch_polygon_loops(sk, default_vars);
+            let exact_curves = extract_bimc_sketch_curves(sk, default_vars).map(|(jc, _)| jc);
             if extracted.used_arc_or_circle {
                 diagnostics_out.push(json!({
                     "filter": "bimmux-bimcraft",
@@ -2682,7 +3053,9 @@ fn extract_parametric_family_spec(
 
             let multi = extracted.solids.len() > 1;
             for (s_idx, solid) in extracted.solids.iter().enumerate() {
-                let Some(raw_mesh) = build_polygon_extrusion_raw_mesh(solid, axis, from_v, to_v) else {
+                let Some(raw_mesh) =
+                    build_polygon_extrusion_raw_mesh_in_frame(solid, &frame, from_v, to_v)
+                else {
                     continue;
                 };
                 let sub_id = if multi {
@@ -2714,10 +3087,16 @@ fn extract_parametric_family_spec(
                 fo.insert("id".to_string(), json!(sub_id));
                 fo.insert("kind".to_string(), json!("polygon_extrusion"));
                 fo.insert("is_void".to_string(), json!(is_void));
+                if let Some(vc) = void_cuts {
+                    fo.insert("cuts".to_string(), json!(vc));
+                }
                 if !cuts_ids.is_empty() {
                     fo.insert("cuts_form_ids".to_string(), json!(cuts_ids));
                 }
                 fo.insert("plane".to_string(), json!(axis.as_str()));
+                if let Some(ref cpg) = custom_plane_guid {
+                    fo.insert("host_plane".to_string(), json!(cpg));
+                }
                 fo.insert("profile".to_string(), Value::Array(profile_json));
                 if !solid.holes.is_empty() {
                     let holes_json: Vec<Value> = solid
@@ -2730,6 +3109,18 @@ fn extract_parametric_family_spec(
                         })
                         .collect();
                     fo.insert("holes".to_string(), Value::Array(holes_json));
+                }
+                if let Some(ref curves_arr) = exact_curves {
+                    if s_idx == 0 {
+                        if extracted.used_arc_or_circle || multi || custom_plane_guid.is_some() {
+                            fo.insert("curves".to_string(), Value::Array(curves_arr.clone()));
+                        }
+                    } else {
+                        fo.insert(
+                            "curves_merged_into".to_string(),
+                            json!(format!("{}_0", form_id)),
+                        );
+                    }
                 }
                 fo.insert("from".to_string(), json!(f_expr));
                 fo.insert("to".to_string(), json!(t_expr));
@@ -2839,6 +3230,12 @@ fn extract_parametric_family_spec(
 
     let mut spec = Map::new();
     spec.insert("forms".to_string(), Value::Array(forms_out));
+    if !used_custom_planes.is_empty() {
+        spec.insert(
+            "planes".to_string(),
+            Value::Array(used_custom_planes.into_values().collect()),
+        );
+    }
     if !param_syms.is_empty() {
         spec.insert("symbols_2d".to_string(), Value::Array(param_syms));
     }
@@ -3316,6 +3713,7 @@ pub fn convert_bimc_project(
         .get("types")
         .and_then(Value::as_object)
         .map(|t| CurtainTypes::read(t, &guid_to_name, &used_wall_types, &mut system_types_out));
+    crate::curtain_source::attach_layouts(root, &mut system_types_out);
     let used_railing_types: BTreeSet<String> = sorted_entries
         .iter()
         .filter(|(_, el)| el.get("category").and_then(Value::as_str) == Some("railing"))
@@ -3784,6 +4182,12 @@ pub fn convert_bimc_project(
                     if !bimc_join {
                         wall_ext["bimcraft_join"] = json!(false);
                     }
+                    if let Some(edits) = obj
+                        .get("curtain")
+                        .and_then(|spec| crate::curtain_source::wall_edits(root, el, spec))
+                    {
+                        wall_ext[crate::curtain_source::WALL_KEY] = edits;
+                    }
                     obj.insert("extensions".to_string(), wall_ext);
                     elements_out.push(Value::Object(obj));
                 }
@@ -4170,14 +4574,24 @@ pub fn convert_bimc_project(
                                     obj.insert("boundary".to_string(), boundary);
                                     attach_bimcraft_params(&mut obj, el, &guid_to_name);
                                     attach_revit_adoption_hint(&mut obj, rt_unique_id.as_deref());
-                                    obj.insert(
-                                        "extensions".to_string(),
-                                        json!({
-                                            "bimcraft_id": id_str,
-                                            "bimcraft_guid": guid,
-                                            "bimcraft_category": cat
-                                        }),
-                                    );
+                                    let mut open_ext = json!({
+                                        "bimcraft_id": id_str,
+                                        "bimcraft_guid": guid,
+                                        "bimcraft_category": cat,
+                                        "bimcraft_family": fam_name,
+                                        "bimcraft_type": type_name
+                                    });
+                                    if el.get("flip_facing").and_then(Value::as_bool) == Some(true)
+                                    {
+                                        open_ext["bimcraft_flip_facing"] = json!(true);
+                                    }
+                                    if el.get("flip_hand").and_then(Value::as_bool) == Some(true) {
+                                        open_ext["bimcraft_flip_hand"] = json!(true);
+                                    }
+                                    if el.get("slanted").and_then(Value::as_bool) == Some(true) {
+                                        open_ext["bimcraft_slanted"] = json!(true);
+                                    }
+                                    obj.insert("extensions".to_string(), open_ext);
                                     elements_out.push(Value::Object(obj));
                                     continue;
                                 }
@@ -6665,17 +7079,37 @@ fn emit_family_definition_recursive(
         }
     }
 
+    // Fill missing/zero parameter defaults from the first defined type, then evaluate formula parameters
+    // so parametric extraction and baked fallback succeed even when defaults live only in `types`.
+    let mut param_eval_vars = default_vars.clone();
+    if let Some(t_map) = fam_val.get("types").and_then(Value::as_object) {
+        if let Some((_, first_tv)) = t_map.iter().next() {
+            if let Some(tv_obj) = first_tv.as_object() {
+                for (k, v) in tv_obj {
+                    if let Some(n) = v.as_f64().filter(|x| x.is_finite()) {
+                        let cur = param_eval_vars.get(k).copied();
+                        if cur.is_none() || (cur == Some(0.0) && n.abs() > 1e-6) {
+                            param_eval_vars.insert(k.clone(), n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eval_formula_params_into_vars(fam_val, &mut default_vars);
+    eval_formula_params_into_vars(fam_val, &mut param_eval_vars);
+
     // 5. Extract Tier-2 parametric geometry spec (forms + flexing 2D symbols)
     let parametric_val = extract_parametric_family_spec(
         fam_name,
         fam_val,
         bc_cat,
-        &default_vars,
+        &param_eval_vars,
         &material_param_names,
         guid_to_name,
         diagnostics_out,
     );
-    let plane_axes_for_baked = extract_plane_axes(fam_val);
+    let plane_frames_for_baked = extract_plane_frames(fam_val);
     let form_triangle_mesh = extract_form_triangle_meshes(fam_val);
 
     // 6. Collect types + per-type baked multi-form fallback geometry (Tier 3)
@@ -6698,6 +7132,7 @@ fn emit_family_definition_recursive(
                     }
                 }
             }
+            eval_formula_params_into_vars(fam_val, &mut type_vars);
             let mut baked_solids: Vec<(bimmux_geom::RawMesh, Option<String>)> = Vec::new();
             let mut has_any_solid_form = false;
             let mut fallback_baked_mat: Option<String> = None;
@@ -6744,7 +7179,7 @@ fn emit_family_definition_recursive(
                     };
                     let form_meshes = eval_form_meshes_for_vars(
                         form,
-                        &plane_axes_for_baked,
+                        &plane_frames_for_baked,
                         &type_vars,
                     );
                     if form_meshes.is_empty() {
@@ -6994,6 +7429,23 @@ fn emit_family_definition_recursive(
     if !baked_map.is_empty() {
         fd.insert("baked".to_string(), Value::Object(baked_map));
     }
+    let mut src_meta = Map::new();
+    src_meta.insert("bimcraft_category".to_string(), json!(bc_cat));
+    if let Some(k) = fam_val
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        src_meta.insert("bimcraft_kind".to_string(), json!(k));
+    }
+    if let Some(op) = fam_val
+        .get("operation")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        src_meta.insert("bimcraft_operation".to_string(), json!(op));
+    }
+    fd.insert("source_meta".to_string(), Value::Object(src_meta));
     family_defs_out.push(Value::Object(fd));
     Ok(())
 }
@@ -8034,6 +8486,28 @@ fn sync_ir_system_types_to_bimc(
         }
 
         if kind == "wall" {
+            if let Some(restored) = crate::curtain_source::restore_type(
+                project,
+                next_id,
+                st,
+                ensure_bimc_material,
+                ensure_library_entry,
+            ) {
+                if let Some(lib) = project.get_mut("library").and_then(Value::as_object_mut) {
+                    let _ = ensure_library_entry(lib, next_id, "type:wall", name);
+                }
+                project
+                    .entry("types".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()))
+                    .as_object_mut()
+                    .unwrap()
+                    .entry("wall".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()))
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(name.to_string(), restored);
+                continue;
+            }
             if let Some(curtain) = st.get("curtain").and_then(Value::as_object) {
                 // Find column/row segments from the first IR wall element using this curtain wall type.
                 let mut col_segs: Vec<f64> = Vec::new();
@@ -8430,12 +8904,480 @@ fn expr_json_from_ir(v: &Value) -> Option<Value> {
     None
 }
 
+const BIMC_MAX_TRIANGLES_PER_FORM: usize = 100_000;
+const BIMC_MAX_SKETCH_LINES: usize = 1000;
+
+fn map_revit_category_to_bimcraft(revit_cat: &str) -> &'static str {
+    match revit_cat.trim() {
+        "OST_Doors" => "door",
+        "OST_Windows" => "window",
+        "OST_Furniture" | "OST_FurnitureSystems" => "furniture",
+        "OST_Casework" => "casework",
+        "OST_PlumbingFixtures" => "plumbing",
+        "OST_PipeFitting" => "pipefitting",
+        "OST_PipeAccessory" => "pipeaccessory",
+        "OST_LightingFixtures" => "lighting",
+        "OST_MechanicalEquipment" | "OST_ElectricalEquipment" => "equipment",
+        "OST_ElectricalFixtures" => "outlet",
+        "OST_DuctTerminal" => "airterminal",
+        "OST_ProfileFamilies" => "profile",
+        _ => "generic",
+    }
+}
+
+fn is_valid_bimc_family_category(cat: &str) -> bool {
+    matches!(
+        cat,
+        "furniture"
+            | "casework"
+            | "plumbing"
+            | "drain"
+            | "pipefitting"
+            | "pipeaccessory"
+            | "equipment"
+            | "outlet"
+            | "switch"
+            | "airterminal"
+            | "earthing"
+            | "inspectionbox"
+            | "lighting"
+            | "generic"
+            | "dataoutlet"
+            | "voiceoutlet"
+            | "patchpanel"
+            | "rack"
+            | "door"
+            | "window"
+    )
+}
+
+fn resolve_bimc_component_category(fdef: Option<&Value>) -> &'static str {
+    if let Some(fd) = fdef {
+        if let Some(bc) = fd
+            .get("source_meta")
+            .and_then(|m| m.get("bimcraft_category"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+        {
+            // Never return door/window/annotation/title_block/profile for a placed Component.
+            if is_valid_bimc_family_category(bc) && !matches!(bc, "door" | "window") {
+                return match bc {
+                    "furniture" => "furniture",
+                    "casework" => "casework",
+                    "plumbing" => "plumbing",
+                    "drain" => "drain",
+                    "pipefitting" => "pipefitting",
+                    "pipeaccessory" => "pipeaccessory",
+                    "equipment" => "equipment",
+                    "outlet" => "outlet",
+                    "switch" => "switch",
+                    "airterminal" => "airterminal",
+                    "earthing" => "earthing",
+                    "inspectionbox" => "inspectionbox",
+                    "lighting" => "lighting",
+                    "dataoutlet" => "dataoutlet",
+                    "voiceoutlet" => "voiceoutlet",
+                    "patchpanel" => "patchpanel",
+                    "rack" => "rack",
+                    _ => "generic",
+                };
+            }
+        }
+        if let Some(rc) = fd.get("category").and_then(Value::as_str) {
+            let mapped = map_revit_category_to_bimcraft(rc);
+            if !matches!(mapped, "door" | "window" | "profile") {
+                return mapped;
+            }
+        }
+    }
+    "generic"
+}
+
+fn bimc_host_for_ir_form(pf: &Value, valid_plane_guids: &HashSet<String>) -> Value {
+    if let Some(hp) = pf
+        .get("host_plane")
+        .and_then(Value::as_str)
+        .filter(|g| valid_plane_guids.contains(*g))
+    {
+        return json!({ "plane": hp });
+    }
+    let plane_guid = match pf
+        .get("plane")
+        .and_then(Value::as_str)
+        .unwrap_or("xy")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "xz" => BIMC_PLANE_FRONT_BACK,
+        "yz" => BIMC_PLANE_LEFT_RIGHT,
+        _ => BIMC_PLANE_REF_LEVEL,
+    };
+    json!({ "plane": plane_guid })
+}
+
+fn resolve_bimc_form_material(
+    pf: &Value,
+    material_param_names: &HashSet<String>,
+    project: &mut Map<String, Value>,
+    next_id: &mut u64,
+) -> Option<String> {
+    if let Some(mp) = pf
+        .get("material_param")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && material_param_names.contains(*s))
+    {
+        return Some(mp.to_string());
+    }
+    pf.get("material")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|mname| ensure_bimc_material(project, next_id, mname))
+}
+
+fn ir_curves_to_bimc_sketch(curves: &[Value]) -> Vec<Value> {
+    let mut out = Vec::new();
+    let read_pt2_expr = |v: Option<&Value>| -> Option<[Value; 2]> {
+        let a = v?.as_array()?;
+        if a.len() < 2 {
+            return None;
+        }
+        Some([expr_json_from_ir(&a[0])?, expr_json_from_ir(&a[1])?])
+    };
+    for c in curves {
+        let ctype = c.get("type").and_then(Value::as_str).unwrap_or("line");
+        match ctype {
+            "circle" => {
+                let Some(center) = read_pt2_expr(c.get("center").or_else(|| c.get("centre"))) else {
+                    continue;
+                };
+                let Some(radius) = c.get("radius").and_then(expr_json_from_ir) else {
+                    continue;
+                };
+                if radius.as_f64().is_some_and(|r| r <= 1e-4) {
+                    continue;
+                }
+                out.push(json!({ "centre": center, "radius": radius }));
+            }
+            "arc" => {
+                let (Some(s), Some(e)) = (read_pt2_expr(c.get("start")), read_pt2_expr(c.get("end")))
+                else {
+                    continue;
+                };
+                let turn = c
+                    .get("turn_deg")
+                    .or_else(|| c.get("turn"))
+                    .and_then(expr_json_from_ir)
+                    .or_else(|| {
+                        let (Some(sx), Some(sy), Some(ex), Some(ey)) =
+                            (s[0].as_f64(), s[1].as_f64(), e[0].as_f64(), e[1].as_f64())
+                        else {
+                            return None;
+                        };
+                        let m = c.get("mid").and_then(Value::as_array)?;
+                        if m.len() < 2 {
+                            return None;
+                        }
+                        let (mx, my) = (m[0].as_f64()?, m[1].as_f64()?);
+                        let arc_p = bimmux_geom::fit_arc_2d([sx, sy], [mx, my], [ex, ey])?;
+                        let deg = arc_p.sweep.to_degrees();
+                        (deg.is_finite() && deg.abs() > 1e-4 && deg.abs() < 359.999)
+                            .then(|| json!(deg))
+                    });
+                let mut line = Map::new();
+                line.insert("start".to_string(), json!(s));
+                line.insert("end".to_string(), json!(e));
+                if let Some(t) = turn {
+                    if !t.as_f64().is_some_and(|d| d.abs() <= 1e-4) {
+                        line.insert("turn".to_string(), t);
+                    }
+                }
+                out.push(Value::Object(line));
+            }
+            "elliptical_arc" => {
+                // Tessellate elliptical arcs to straight chords (BIMCraft FormLine supports lines/arcs/circles).
+                let Some(ca) = c
+                    .get("center")
+                    .or_else(|| c.get("centre"))
+                    .and_then(Value::as_array)
+                else {
+                    continue;
+                };
+                if ca.len() < 2 {
+                    continue;
+                }
+                let (Some(cx), Some(cy), Some(rx), Some(ry)) = (
+                    ca[0].as_f64().or_else(|| ca[0].as_str().and_then(|s| s.parse().ok())),
+                    ca[1].as_f64().or_else(|| ca[1].as_str().and_then(|s| s.parse().ok())),
+                    c.get("rx").and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))),
+                    c.get("ry").and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))),
+                ) else {
+                    continue;
+                };
+                let rot = c
+                    .get("rotation_deg")
+                    .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .unwrap_or(0.0)
+                    .to_radians();
+                let a0 = c
+                    .get("start_deg")
+                    .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .unwrap_or(0.0);
+                let a1 = c
+                    .get("end_deg")
+                    .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .unwrap_or(360.0);
+                let n = (((a1 - a0).abs() / 15.0).ceil() as usize).clamp(8, 48);
+                let (sr, cr) = rot.sin_cos();
+                let pt_at = |deg: f64| -> [f64; 2] {
+                    let r = deg.to_radians();
+                    let lx = rx * r.cos();
+                    let ly = ry * r.sin();
+                    [cx + lx * cr - ly * sr, cy + lx * sr + ly * cr]
+                };
+                for k in 0..n {
+                    let p0 = pt_at(a0 + (a1 - a0) * (k as f64) / (n as f64));
+                    let p1 = pt_at(a0 + (a1 - a0) * ((k + 1) as f64) / (n as f64));
+                    if (p1[0] - p0[0]).hypot(p1[1] - p0[1]) > 1e-4 {
+                        out.push(json!({ "start": p0, "end": p1 }));
+                    }
+                }
+            }
+            _ => {
+                let (Some(s), Some(e)) = (read_pt2_expr(c.get("start")), read_pt2_expr(c.get("end")))
+                else {
+                    continue;
+                };
+                if let (Some(sx), Some(sy), Some(ex), Some(ey)) =
+                    (s[0].as_f64(), s[1].as_f64(), e[0].as_f64(), e[1].as_f64())
+                {
+                    if (ex - sx).hypot(ey - sy) <= 1e-4 {
+                        continue;
+                    }
+                }
+                out.push(json!({ "start": s, "end": e }));
+            }
+        }
+    }
+    out
+}
+
+fn ir_profile_to_bimc_sketch(profile: &[Value], holes: Option<&[Value]>) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut push_ring = |ring: &[Value]| {
+        let mut pts: Vec<[Value; 2]> = Vec::with_capacity(ring.len());
+        for p in ring {
+            let Some(a) = p.as_array() else {
+                continue;
+            };
+            if a.len() < 2 {
+                continue;
+            }
+            let (Some(u), Some(v)) = (expr_json_from_ir(&a[0]), expr_json_from_ir(&a[1])) else {
+                continue;
+            };
+            if let Some(prev) = pts.last() {
+                if let (Some(pu), Some(pv), Some(cu), Some(cv)) =
+                    (prev[0].as_f64(), prev[1].as_f64(), u.as_f64(), v.as_f64())
+                {
+                    if (cu - pu).hypot(cv - pv) <= 1e-4 {
+                        continue;
+                    }
+                }
+            }
+            pts.push([u, v]);
+        }
+        if pts.len() >= 2 {
+            let first = &pts[0];
+            let last = pts.last().unwrap();
+            if let (Some(fu), Some(fv), Some(lu), Some(lv)) = (
+                first[0].as_f64(),
+                first[1].as_f64(),
+                last[0].as_f64(),
+                last[1].as_f64(),
+            ) {
+                if (lu - fu).hypot(lv - fv) <= 1e-4 {
+                    pts.pop();
+                }
+            }
+        }
+        if pts.len() < 3 {
+            return;
+        }
+        for i in 0..pts.len() {
+            let a = &pts[i];
+            let b = &pts[(i + 1) % pts.len()];
+            out.push(json!({ "start": [a[0], a[1]], "end": [b[0], b[1]] }));
+        }
+    };
+    push_ring(profile);
+    if let Some(h_arr) = holes {
+        for h in h_arr {
+            if let Some(ha) = h.as_array() {
+                push_ring(ha);
+            }
+        }
+    }
+    out
+}
+
+fn ir_mesh_to_bimc_tris(mesh: &Value) -> Vec<Value> {
+    let Some(verts) = mesh.get("vertices").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let pts: Vec<[f64; 3]> = verts
+        .iter()
+        .filter_map(|v| {
+            let a = v.as_array()?;
+            if a.len() < 3 {
+                return None;
+            }
+            let (x, y, z) = (a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?);
+            if x.is_finite()
+                && y.is_finite()
+                && z.is_finite()
+                && x.abs() <= 1e9
+                && y.abs() <= 1e9
+                && z.abs() <= 1e9
+            {
+                Some([x, y, z])
+            } else {
+                None
+            }
+        })
+        .collect();
+    if pts.len() < 3 {
+        return Vec::new();
+    }
+    let mut tris = Vec::new();
+    // Standard IR v0.3 inline_mesh uses `faces: [[i, j, k], ...]` (triangles or quads).
+    if let Some(faces) = mesh.get("faces").and_then(Value::as_array) {
+        for f in faces {
+            let Some(fa) = f.as_array() else {
+                continue;
+            };
+            if fa.len() == 3 {
+                if let (Some(i0), Some(i1), Some(i2)) =
+                    (fa[0].as_u64(), fa[1].as_u64(), fa[2].as_u64())
+                {
+                    if let (Some(&a), Some(&b), Some(&c)) =
+                        (pts.get(i0 as usize), pts.get(i1 as usize), pts.get(i2 as usize))
+                    {
+                        tris.push(json!([a, b, c]));
+                    }
+                }
+            } else if fa.len() >= 4 {
+                let idxs: Vec<usize> = fa
+                    .iter()
+                    .filter_map(Value::as_u64)
+                    .map(|i| i as usize)
+                    .collect();
+                if idxs.len() >= 4 {
+                    for k in 1..idxs.len() - 1 {
+                        if let (Some(&a), Some(&b), Some(&c)) =
+                            (pts.get(idxs[0]), pts.get(idxs[k]), pts.get(idxs[k + 1]))
+                        {
+                            tris.push(json!([a, b, c]));
+                        }
+                    }
+                }
+            }
+        }
+    } else if let Some(indices) = mesh.get("indices").and_then(Value::as_array) {
+        let idxs: Vec<usize> = indices
+            .iter()
+            .filter_map(Value::as_u64)
+            .map(|i| i as usize)
+            .collect();
+        for tri in idxs.as_chunks::<3>().0 {
+            if let (Some(&a), Some(&b), Some(&c)) =
+                (pts.get(tri[0]), pts.get(tri[1]), pts.get(tri[2]))
+            {
+                tris.push(json!([a, b, c]));
+            }
+        }
+    }
+    tris
+}
+
+fn push_bimc_mesh_forms(
+    tris: Vec<Value>,
+    mat_guid: Option<&str>,
+    visible_expr: Option<&str>,
+    is_void: bool,
+    forms_out: &mut Vec<Value>,
+) {
+    if tris.is_empty() {
+        return;
+    }
+    for chunk in tris.chunks(BIMC_MAX_TRIANGLES_PER_FORM) {
+        let mut fo = Map::new();
+        fo.insert("mesh".to_string(), Value::Array(chunk.to_vec()));
+        if is_void {
+            fo.insert("void".to_string(), json!(true));
+        }
+        if let Some(m) = mat_guid.filter(|s| !s.is_empty()) {
+            fo.insert("material".to_string(), json!(m));
+        }
+        if let Some(v) = visible_expr.filter(|s| !s.is_empty()) {
+            fo.insert("visible".to_string(), json!(v));
+        }
+        forms_out.push(Value::Object(fo));
+    }
+}
+
+type BakedMeshGroup = (Vec<Value>, Option<String>);
+
+fn extract_baked_mesh_groups(
+    entry: &Value,
+    project: &mut Map<String, Value>,
+    next_id: &mut u64,
+) -> Vec<BakedMeshGroup> {
+    let mut groups = Vec::new();
+    let mut handle_one = |obj: &Value, proj: &mut Map<String, Value>, nid: &mut u64| {
+        let Some(mesh) = obj.get("mesh") else {
+            return;
+        };
+        let tris = ir_mesh_to_bimc_tris(mesh);
+        if tris.is_empty() {
+            return;
+        }
+        let mat_guid = obj
+            .get("material")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|m| ensure_bimc_material(proj, nid, m));
+        groups.push((tris, mat_guid));
+    };
+    if let Some(arr) = entry.as_array() {
+        for item in arr {
+            handle_one(item, project, next_id);
+        }
+    } else if entry.is_object() {
+        handle_one(entry, project, next_id);
+    }
+    groups
+}
+
+struct BuiltBimcForms {
+    forms: Vec<Value>,
+    /// Optional synthetic integer type parameter `(param_name, type_name -> index)` when
+    /// baked-only families have distinct meshes across multiple types.
+    type_variant_selector: Option<(String, BTreeMap<String, i64>)>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_bimc_forms_from_ir_def(
     fdef: &Value,
     type_name: &str,
+    material_param_names: &HashSet<String>,
+    valid_plane_guids: &HashSet<String>,
+    existing_param_names: &HashSet<String>,
     project: &mut Map<String, Value>,
     next_id: &mut u64,
-) -> Vec<Value> {
+) -> BuiltBimcForms {
     let mut forms_out = Vec::new();
     if let Some(pforms) = fdef
         .get("parametric")
@@ -8443,104 +9385,322 @@ fn build_bimc_forms_from_ir_def(
         .and_then(Value::as_array)
     {
         for pf in pforms {
+            // Skip secondary loop pieces whose parent multi-loop sketch was already emitted via `curves`.
+            if pf
+                .get("curves_merged_into")
+                .and_then(Value::as_str)
+                .is_some()
+            {
+                continue;
+            }
             let kind = pf.get("kind").and_then(Value::as_str).unwrap_or("");
-            if kind == "box_extrusion" {
-                let (Some(x0), Some(x1), Some(y0), Some(y1), Some(z0), Some(z1)) = (
-                    pf.get("x0").and_then(expr_json_from_ir),
-                    pf.get("x1").and_then(expr_json_from_ir),
-                    pf.get("y0").and_then(expr_json_from_ir),
-                    pf.get("y1").and_then(expr_json_from_ir),
-                    pf.get("z0").and_then(expr_json_from_ir),
-                    pf.get("z1").and_then(expr_json_from_ir),
-                ) else {
-                    continue;
-                };
-                if let (Some(nx0), Some(nx1), Some(ny0), Some(ny1), Some(nz0), Some(nz1)) = (
-                    x0.as_f64(),
-                    x1.as_f64(),
-                    y0.as_f64(),
-                    y1.as_f64(),
-                    z0.as_f64(),
-                    z1.as_f64(),
-                ) {
-                    if (nx1 - nx0).abs() <= 1e-3
-                        || (ny1 - ny0).abs() <= 1e-3
-                        || (nz1 - nz0).abs() <= 1e-3
-                    {
+            let is_void = pf.get("is_void").and_then(Value::as_bool).unwrap_or(false);
+            let void_cuts = if is_void {
+                pf.get("cuts")
+                    .and_then(Value::as_str)
+                    .filter(|s| matches!(*s, "both" | "host" | "forms"))
+            } else {
+                None
+            };
+            let visible_expr = pf
+                .get("visible")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mat_ref = resolve_bimc_form_material(pf, material_param_names, project, next_id);
+
+            match kind {
+                "box_extrusion" => {
+                    let (Some(x0), Some(x1), Some(y0), Some(y1), Some(z0), Some(z1)) = (
+                        pf.get("x0").and_then(expr_json_from_ir),
+                        pf.get("x1").and_then(expr_json_from_ir),
+                        pf.get("y0").and_then(expr_json_from_ir),
+                        pf.get("y1").and_then(expr_json_from_ir),
+                        pf.get("z0").and_then(expr_json_from_ir),
+                        pf.get("z1").and_then(expr_json_from_ir),
+                    ) else {
+                        if let Some(fm) = pf.get("fallback_mesh") {
+                            let tris = ir_mesh_to_bimc_tris(fm);
+                            push_bimc_mesh_forms(
+                                tris,
+                                mat_ref.as_deref(),
+                                visible_expr,
+                                is_void,
+                                &mut forms_out,
+                            );
+                        }
                         continue;
+                    };
+                    if let (Some(nx0), Some(nx1), Some(ny0), Some(ny1), Some(nz0), Some(nz1)) = (
+                        x0.as_f64(),
+                        x1.as_f64(),
+                        y0.as_f64(),
+                        y1.as_f64(),
+                        z0.as_f64(),
+                        z1.as_f64(),
+                    ) {
+                        if (nx1 - nx0).abs() <= 1e-3
+                            || (ny1 - ny0).abs() <= 1e-3
+                            || (nz1 - nz0).abs() <= 1e-3
+                        {
+                            continue;
+                        }
+                    }
+                    let mut fo = Map::new();
+                    fo.insert("host".to_string(), json!({ "plane": BIMC_PLANE_REF_LEVEL }));
+                    fo.insert(
+                        "sketch".to_string(),
+                        json!([
+                            { "start": [x0.clone(), y0.clone()], "end": [x1.clone(), y0.clone()] },
+                            { "start": [x1.clone(), y0.clone()], "end": [x1.clone(), y1.clone()] },
+                            { "start": [x1.clone(), y1.clone()], "end": [x0.clone(), y1.clone()] },
+                            { "start": [x0.clone(), y1.clone()], "end": [x0, y0] }
+                        ]),
+                    );
+                    fo.insert("from".to_string(), z0);
+                    fo.insert("to".to_string(), z1);
+                    if is_void {
+                        fo.insert("void".to_string(), json!(true));
+                        if let Some(vc) = void_cuts {
+                            fo.insert("cuts".to_string(), json!(vc));
+                        }
+                    }
+                    if let Some(vis) = visible_expr {
+                        fo.insert("visible".to_string(), json!(vis));
+                    }
+                    if let Some(m) = mat_ref {
+                        fo.insert("material".to_string(), json!(m));
+                    }
+                    forms_out.push(Value::Object(fo));
+                }
+                "polygon_extrusion" => {
+                    let from_v = pf
+                        .get("from")
+                        .and_then(expr_json_from_ir)
+                        .unwrap_or_else(|| json!(0.0));
+                    let to_v = pf
+                        .get("to")
+                        .and_then(expr_json_from_ir)
+                        .unwrap_or_else(|| json!(0.0));
+                    let sketch = if let Some(curves) = pf.get("curves").and_then(Value::as_array) {
+                        ir_curves_to_bimc_sketch(curves)
+                    } else if let Some(prof) = pf.get("profile").and_then(Value::as_array) {
+                        ir_profile_to_bimc_sketch(
+                            prof,
+                            pf.get("holes").and_then(Value::as_array).map(Vec::as_slice),
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    let degenerate_span = from_v
+                        .as_f64()
+                        .zip(to_v.as_f64())
+                        .is_some_and(|(a, b)| (b - a).abs() <= 1e-3);
+                    if !sketch.is_empty()
+                        && sketch.len() <= BIMC_MAX_SKETCH_LINES
+                        && !degenerate_span
+                    {
+                        let mut fo = Map::new();
+                        fo.insert(
+                            "host".to_string(),
+                            bimc_host_for_ir_form(pf, valid_plane_guids),
+                        );
+                        fo.insert("sketch".to_string(), Value::Array(sketch));
+                        fo.insert("from".to_string(), from_v);
+                        fo.insert("to".to_string(), to_v);
+                        if is_void {
+                            fo.insert("void".to_string(), json!(true));
+                            if let Some(vc) = void_cuts {
+                                fo.insert("cuts".to_string(), json!(vc));
+                            }
+                        }
+                        if let Some(vis) = visible_expr {
+                            fo.insert("visible".to_string(), json!(vis));
+                        }
+                        if let Some(m) = mat_ref {
+                            fo.insert("material".to_string(), json!(m));
+                        }
+                        forms_out.push(Value::Object(fo));
+                    } else if let Some(fm) = pf.get("fallback_mesh") {
+                        let tris = ir_mesh_to_bimc_tris(fm);
+                        push_bimc_mesh_forms(
+                            tris,
+                            mat_ref.as_deref(),
+                            visible_expr,
+                            is_void,
+                            &mut forms_out,
+                        );
                     }
                 }
-                let mut fo = Map::new();
-                fo.insert("plane".to_string(), json!("xy"));
-                fo.insert(
-                    "sketch".to_string(),
-                    json!([
-                        { "start": [x0.clone(), y0.clone()], "end": [x1.clone(), y0.clone()] },
-                        { "start": [x1.clone(), y0.clone()], "end": [x1.clone(), y1.clone()] },
-                        { "start": [x1.clone(), y1.clone()], "end": [x0.clone(), y1.clone()] },
-                        { "start": [x0.clone(), y1.clone()], "end": [x0, y0] }
-                    ]),
-                );
-                fo.insert("from".to_string(), z0);
-                fo.insert("to".to_string(), z1);
-                if pf.get("is_void").and_then(Value::as_bool).unwrap_or(false) {
-                    fo.insert("void".to_string(), json!(true));
+                "blend" => {
+                    let from_v = pf
+                        .get("from")
+                        .and_then(expr_json_from_ir)
+                        .unwrap_or_else(|| json!(0.0));
+                    let to_v = pf
+                        .get("to")
+                        .and_then(expr_json_from_ir)
+                        .unwrap_or_else(|| json!(0.0));
+                    let bot_sketch = if let Some(bc) =
+                        pf.get("bottom_curves").and_then(Value::as_array)
+                    {
+                        ir_curves_to_bimc_sketch(bc)
+                    } else if let Some(bp) = pf.get("bottom_profile").and_then(Value::as_array) {
+                        ir_profile_to_bimc_sketch(bp, None)
+                    } else {
+                        Vec::new()
+                    };
+                    let top_sketch = if let Some(tc) =
+                        pf.get("top_curves").and_then(Value::as_array)
+                    {
+                        ir_curves_to_bimc_sketch(tc)
+                    } else if let Some(tp) = pf.get("top_profile").and_then(Value::as_array) {
+                        ir_profile_to_bimc_sketch(tp, None)
+                    } else {
+                        Vec::new()
+                    };
+                    let degenerate_span = from_v
+                        .as_f64()
+                        .zip(to_v.as_f64())
+                        .is_some_and(|(a, b)| (b - a).abs() <= 1e-3);
+                    if !bot_sketch.is_empty()
+                        && !top_sketch.is_empty()
+                        && bot_sketch.len() <= BIMC_MAX_SKETCH_LINES
+                        && top_sketch.len() <= BIMC_MAX_SKETCH_LINES
+                        && !degenerate_span
+                    {
+                        let mut fo = Map::new();
+                        fo.insert(
+                            "host".to_string(),
+                            bimc_host_for_ir_form(pf, valid_plane_guids),
+                        );
+                        fo.insert("sketch".to_string(), Value::Array(bot_sketch));
+                        fo.insert("top".to_string(), Value::Array(top_sketch));
+                        fo.insert("from".to_string(), from_v);
+                        fo.insert("to".to_string(), to_v);
+                        if is_void {
+                            fo.insert("void".to_string(), json!(true));
+                            if let Some(vc) = void_cuts {
+                                fo.insert("cuts".to_string(), json!(vc));
+                            }
+                        }
+                        if let Some(vis) = visible_expr {
+                            fo.insert("visible".to_string(), json!(vis));
+                        }
+                        if let Some(m) = mat_ref {
+                            fo.insert("material".to_string(), json!(m));
+                        }
+                        forms_out.push(Value::Object(fo));
+                    } else if let Some(fm) = pf.get("fallback_mesh") {
+                        let tris = ir_mesh_to_bimc_tris(fm);
+                        push_bimc_mesh_forms(
+                            tris,
+                            mat_ref.as_deref(),
+                            visible_expr,
+                            is_void,
+                            &mut forms_out,
+                        );
+                    }
                 }
-                if let Some(mname) = pf
-                    .get("material")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    let mat_guid = ensure_bimc_material(project, next_id, mname);
-                    fo.insert("material".to_string(), json!(mat_guid));
+                _ => {
+                    if let Some(fm) = pf.get("fallback_mesh") {
+                        let tris = ir_mesh_to_bimc_tris(fm);
+                        push_bimc_mesh_forms(
+                            tris,
+                            mat_ref.as_deref(),
+                            visible_expr,
+                            is_void,
+                            &mut forms_out,
+                        );
+                    }
                 }
-                forms_out.push(Value::Object(fo));
             }
         }
     }
     if !forms_out.is_empty() {
-        return forms_out;
+        return BuiltBimcForms {
+            forms: forms_out,
+            type_variant_selector: None,
+        };
     }
 
-    // Fallback: baked triangle mesh from IR family_definitions.
-    let baked_entry = fdef
-        .get("baked")
-        .and_then(Value::as_object)
-        .and_then(|b| b.get(type_name).or_else(|| b.values().next()));
-    if let Some(mesh) = baked_entry.and_then(|e| e.get("mesh")) {
-        if let (Some(verts), Some(indices)) = (
-            mesh.get("vertices").and_then(Value::as_array),
-            mesh.get("indices").and_then(Value::as_array),
-        ) {
-            let pts: Vec<[f64; 3]> = verts
-                .iter()
-                .filter_map(|v| {
-                    let a = v.as_array()?;
-                    if a.len() < 3 {
-                        return None;
-                    }
-                    Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?])
-                })
-                .collect();
-            let idxs: Vec<usize> = indices
-                .iter()
-                .filter_map(Value::as_u64)
-                .map(|i| i as usize)
-                .collect();
-            let mut tris = Vec::new();
-            for tri in idxs.as_chunks::<3>().0 {
-                if let (Some(&a), Some(&b), Some(&c)) =
-                    (pts.get(tri[0]), pts.get(tri[1]), pts.get(tri[2]))
-                {
-                    tris.push(json!([a, b, c]));
-                }
-            }
-            if !tris.is_empty() {
-                forms_out.push(json!({ "mesh": tris }));
-            }
+    // Fallback: baked triangle mesh(es) from IR family_definitions (supports both single object
+    // and multi-material array entries, `faces` and `indices`, and distinct per-type baked meshes).
+    let Some(baked_map) = fdef.get("baked").and_then(Value::as_object) else {
+        return BuiltBimcForms {
+            forms: forms_out,
+            type_variant_selector: None,
+        };
+    };
+
+    let mut per_type_groups: Vec<(String, Vec<BakedMeshGroup>)> = Vec::new();
+    for (tn, entry) in baked_map {
+        let groups = extract_baked_mesh_groups(entry, project, next_id);
+        if !groups.is_empty() {
+            per_type_groups.push((tn.clone(), groups));
         }
     }
-    forms_out
+    if per_type_groups.is_empty() {
+        return BuiltBimcForms {
+            forms: forms_out,
+            type_variant_selector: None,
+        };
+    }
+
+    // Check if all baked types share identical geometry/materials; if so, emit once without selector.
+    let all_same = per_type_groups
+        .iter()
+        .skip(1)
+        .all(|(_, g)| *g == per_type_groups[0].1);
+
+    if all_same || per_type_groups.len() == 1 {
+        let chosen = per_type_groups
+            .iter()
+            .find(|(tn, _)| tn == type_name)
+            .unwrap_or(&per_type_groups[0]);
+        for (tris, mat_guid) in &chosen.1 {
+            push_bimc_mesh_forms(tris.clone(), mat_guid.as_deref(), None, false, &mut forms_out);
+        }
+        return BuiltBimcForms {
+            forms: forms_out,
+            type_variant_selector: None,
+        };
+    }
+
+    // Multiple types with distinct baked meshes: gate each type's mesh forms with an integer selector.
+    let mut sel_name = "BimmuxTypeIndex".to_string();
+    let mut suffix = 1usize;
+    while existing_param_names.contains(&sel_name) {
+        suffix += 1;
+        sel_name = format!("BimmuxTypeIndex_{}", suffix);
+    }
+    let mut map_out: BTreeMap<String, i64> = BTreeMap::new();
+    let mut unique_groups: Vec<(i64, Vec<BakedMeshGroup>)> = Vec::new();
+    for (tn, groups) in per_type_groups {
+        if let Some((idx, _)) = unique_groups.iter().find(|(_, g)| *g == groups) {
+            map_out.insert(tn, *idx);
+        } else {
+            let idx = (unique_groups.len() + 1) as i64;
+            map_out.insert(tn, idx);
+            unique_groups.push((idx, groups));
+        }
+    }
+    for (idx, groups) in unique_groups {
+        let vis = format!("{} = {}", sel_name, idx);
+        for (tris, mat_guid) in groups {
+            push_bimc_mesh_forms(
+                tris,
+                mat_guid.as_deref(),
+                Some(&vis),
+                false,
+                &mut forms_out,
+            );
+        }
+    }
+    BuiltBimcForms {
+        forms: forms_out,
+        type_variant_selector: Some((sel_name, map_out)),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8563,7 +9723,8 @@ fn ensure_bimc_family_and_type(
     if !already_exists {
         let mut params_out: Vec<Value> = Vec::new();
         let mut param_names: HashSet<String> = HashSet::new();
-        let mut type_param_names: HashSet<String> = HashSet::new();
+        let mut type_param_kinds: HashMap<String, &'static str> = HashMap::new();
+        let mut material_param_names: HashSet<String> = HashSet::new();
 
         if let Some(fd) = fdef {
             if let Some(params) = fd.get("parameters").and_then(Value::as_array) {
@@ -8589,28 +9750,81 @@ fn ensure_bimc_family_and_type(
                         "area" => "area",
                         "volume" => "volume",
                         "angle" => "angle",
-                        "yes_no" | "boolean" => "yesno",
+                        "yes_no" | "boolean" | "yesno" => "yesno",
                         "material" => "material",
+                        "url" => "url",
+                        "family_type" | "familytype" => "familytype",
                         _ => "text",
                     };
+                    if kind == "material" {
+                        material_param_names.insert(pname.to_string());
+                    }
                     let is_instance = p.get("scope").and_then(Value::as_str) == Some("instance");
+                    let formula_opt = p
+                        .get("formula")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|f| {
+                            !f.is_empty()
+                                && !matches!(kind, "material" | "text" | "url" | "familytype")
+                        });
                     let mut po = Map::new();
                     po.insert("name".to_string(), json!(pname));
                     po.insert("kind".to_string(), json!(kind));
+                    if kind == "familytype" {
+                        let of_cat = p
+                            .get("family_type_category")
+                            .and_then(Value::as_str)
+                            .map(map_revit_category_to_bimcraft)
+                            .unwrap_or("generic");
+                        po.insert("of".to_string(), json!(of_cat));
+                    }
                     if is_instance {
                         po.insert("instance".to_string(), json!(true));
-                    } else {
-                        type_param_names.insert(pname.to_string());
+                    } else if formula_opt.is_none() {
+                        type_param_kinds.insert(pname.to_string(), kind);
+                    }
+                    if let Some(f) = formula_opt {
+                        po.insert("formula".to_string(), json!(f));
                     }
                     if let Some(dv) = p.get("default") {
-                        if kind == "length" {
-                            if let Some(mm) = ir_value_as_mm(dv, 1.0) {
-                                po.insert("value".to_string(), json!(mm));
+                        match kind {
+                            "length" | "number" | "area" | "volume" | "angle" => {
+                                if let Some(mm) = ir_value_as_mm(dv, 1.0) {
+                                    po.insert("value".to_string(), json!(mm));
+                                }
                             }
-                        } else if let Some(raw_v) = dv.get("value") {
-                            po.insert("value".to_string(), raw_v.clone());
-                        } else if !dv.is_object() {
-                            po.insert("value".to_string(), dv.clone());
+                            "integer" => {
+                                if let Some(mm) = ir_value_as_mm(dv, 1.0) {
+                                    po.insert("value".to_string(), json!(mm.round() as i64));
+                                }
+                            }
+                            "yesno" => {
+                                if let Some(b) = dv
+                                    .as_bool()
+                                    .or_else(|| dv.get("value").and_then(Value::as_bool))
+                                {
+                                    po.insert("value".to_string(), json!(b));
+                                }
+                            }
+                            "material" => {
+                                if let Some(ms) = dv
+                                    .as_str()
+                                    .or_else(|| dv.get("value").and_then(Value::as_str))
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    let mg = ensure_bimc_material(project, next_id, ms);
+                                    po.insert("value".to_string(), json!(mg));
+                                }
+                            }
+                            _ => {
+                                if let Some(raw_v) = dv.get("value") {
+                                    po.insert("value".to_string(), raw_v.clone());
+                                } else if !dv.is_object() {
+                                    po.insert("value".to_string(), dv.clone());
+                                }
+                            }
                         }
                     }
                     params_out.push(Value::Object(po));
@@ -8628,9 +9842,91 @@ fn ensure_bimc_family_and_type(
                         "value": def_v
                     }));
                     param_names.insert(req.to_string());
-                    type_param_names.insert(req.to_string());
+                    type_param_kinds.insert(req.to_string(), "length");
                 }
             }
+        }
+
+        // Collect custom non-datum reference planes from IR parametric spec if present.
+        let mut custom_planes_out: Vec<Value> = Vec::new();
+        let mut valid_plane_guids: HashSet<String> = HashSet::from([
+            BIMC_PLANE_REF_LEVEL.to_string(),
+            BIMC_PLANE_FRONT_BACK.to_string(),
+            BIMC_PLANE_LEFT_RIGHT.to_string(),
+        ]);
+        if let Some(planes_arr) = fdef
+            .and_then(|fd| fd.get("parametric"))
+            .and_then(|p| p.get("planes"))
+            .and_then(Value::as_array)
+        {
+            let mut seen_names: HashSet<String> = HashSet::from([
+                "Ref. Level".to_string(),
+                "Center (Front/Back)".to_string(),
+                "Center (Left/Right)".to_string(),
+            ]);
+            for p in planes_arr {
+                let Some(pg) = p.get("guid").and_then(Value::as_str).filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if is_bimc_datum_guid(pg) || valid_plane_guids.contains(pg) {
+                    continue;
+                }
+                let (Some(s), Some(e), Some(u)) = (
+                    p.get("start").and_then(Value::as_array),
+                    p.get("end").and_then(Value::as_array),
+                    p.get("up").and_then(Value::as_array),
+                ) else {
+                    continue;
+                };
+                if s.len() < 3 || e.len() < 3 || u.len() < 3 {
+                    continue;
+                }
+                let mut po = Map::new();
+                po.insert("guid".to_string(), json!(pg));
+                if let Some(n) = p
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !seen_names.contains(*s))
+                {
+                    seen_names.insert(n.to_string());
+                    po.insert("name".to_string(), json!(n));
+                }
+                po.insert("start".to_string(), json!([s[0], s[1], s[2]]));
+                po.insert("end".to_string(), json!([e[0], e[1], e[2]]));
+                po.insert("up".to_string(), json!([u[0], u[1], u[2]]));
+                po.insert("reference".to_string(), json!("weak"));
+                valid_plane_guids.insert(pg.to_string());
+                custom_planes_out.push(Value::Object(po));
+            }
+        }
+
+        let built = fdef
+            .map(|fd| {
+                build_bimc_forms_from_ir_def(
+                    fd,
+                    type_name,
+                    &material_param_names,
+                    &valid_plane_guids,
+                    &param_names,
+                    project,
+                    next_id,
+                )
+            })
+            .unwrap_or(BuiltBimcForms {
+                forms: Vec::new(),
+                type_variant_selector: None,
+            });
+
+        if let Some((ref sel_name, _)) = built.type_variant_selector {
+            params_out.push(json!({
+                "name": sel_name,
+                "kind": "integer",
+                "value": 1
+            }));
+            param_names.insert(sel_name.clone());
+            type_param_kinds.insert(sel_name.clone(), "integer");
         }
 
         let mut types_map = Map::new();
@@ -8648,20 +9944,61 @@ fn ensure_bimc_family_and_type(
                     let mut tv = Map::new();
                     if let Some(vals) = t.get("values").and_then(Value::as_object) {
                         for (k, v) in vals {
-                            if !type_param_names.contains(k) {
+                            let Some(&pkind) = type_param_kinds.get(k) else {
                                 continue;
-                            }
-                            if let Some(mm) = ir_value_as_mm(v, 1.0) {
-                                tv.insert(k.clone(), json!(mm));
-                            } else if v.is_string() || v.is_boolean() || v.is_number() {
-                                tv.insert(k.clone(), v.clone());
+                            };
+                            match pkind {
+                                "length" | "number" | "area" | "volume" | "angle" => {
+                                    if let Some(mm) = ir_value_as_mm(v, 1.0) {
+                                        tv.insert(k.clone(), json!(mm));
+                                    }
+                                }
+                                "integer" => {
+                                    if let Some(mm) = ir_value_as_mm(v, 1.0) {
+                                        tv.insert(k.clone(), json!(mm.round() as i64));
+                                    }
+                                }
+                                "yesno" => {
+                                    if let Some(b) = v
+                                        .as_bool()
+                                        .or_else(|| v.get("value").and_then(Value::as_bool))
+                                    {
+                                        tv.insert(k.clone(), json!(b));
+                                    }
+                                }
+                                "material" => {
+                                    if let Some(ms) = v
+                                        .as_str()
+                                        .or_else(|| v.get("value").and_then(Value::as_str))
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        let mg = ensure_bimc_material(project, next_id, ms);
+                                        tv.insert(k.clone(), json!(mg));
+                                    }
+                                }
+                                "familytype" => {}
+                                _ => {
+                                    if let Some(s) = v.as_str() {
+                                        tv.insert(k.clone(), json!(s));
+                                    }
+                                }
                             }
                         }
                     }
                     if is_hosted {
                         let (dw, dh, _) = opening_dims.unwrap_or((900.0, 2100.0, 0.0));
-                        tv.entry("Width".to_string()).or_insert_with(|| json!(dw));
-                        tv.entry("Height".to_string()).or_insert_with(|| json!(dh));
+                        if type_param_kinds.contains_key("Width") {
+                            tv.entry("Width".to_string()).or_insert_with(|| json!(dw));
+                        }
+                        if type_param_kinds.contains_key("Height") {
+                            tv.entry("Height".to_string()).or_insert_with(|| json!(dh));
+                        }
+                    }
+                    if let Some((ref sel_name, ref sel_map)) = built.type_variant_selector {
+                        if let Some(&idx) = sel_map.get(tn) {
+                            tv.insert(sel_name.clone(), json!(idx));
+                        }
                     }
                     types_map.insert(tn.to_string(), Value::Object(tv));
                 }
@@ -8672,27 +10009,51 @@ fn ensure_bimc_family_and_type(
             let mut tv = Map::new();
             if let Some((w, h, _)) = opening_dims {
                 if is_hosted {
-                    tv.insert("Width".to_string(), json!(w));
-                    tv.insert("Height".to_string(), json!(h));
+                    if type_param_kinds.contains_key("Width") {
+                        tv.insert("Width".to_string(), json!(w));
+                    }
+                    if type_param_kinds.contains_key("Height") {
+                        tv.insert("Height".to_string(), json!(h));
+                    }
                 }
+            }
+            if let Some((ref sel_name, ref sel_map)) = built.type_variant_selector {
+                let idx = sel_map.get(type_name).copied().unwrap_or(1);
+                tv.insert(sel_name.clone(), json!(idx));
             }
             types_map.insert(type_name.to_string(), Value::Object(tv));
         }
 
-        let forms = fdef
-            .map(|fd| build_bimc_forms_from_ir_def(fd, type_name, project, next_id))
-            .unwrap_or_default();
-
         let mut fam_obj = Map::new();
         fam_obj.insert("category".to_string(), json!(cat_s));
+        if let Some(fd) = fdef {
+            if let Some(op) = fd
+                .get("source_meta")
+                .and_then(|m| m.get("bimcraft_operation"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                if is_hosted && !(cat_s == "window" && matches!(op, "sectional" | "roller")) {
+                    fam_obj.insert("operation".to_string(), json!(op));
+                }
+            }
+        }
         if !params_out.is_empty() {
             fam_obj.insert("parameters".to_string(), Value::Array(params_out));
         }
         fam_obj.insert("types".to_string(), Value::Object(types_map));
-        if !forms.is_empty() {
-            fam_obj.insert("forms".to_string(), Value::Array(forms));
+        if !custom_planes_out.is_empty() {
+            fam_obj.insert("planes".to_string(), Value::Array(custom_planes_out));
         }
-        if work_plane_based {
+        if !built.forms.is_empty() {
+            fam_obj.insert("forms".to_string(), Value::Array(built.forms));
+        }
+        if work_plane_based
+            || fdef
+                .and_then(|fd| fd.get("work_plane_based"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
             fam_obj.insert("work_plane_based".to_string(), json!(true));
         }
         project
@@ -8905,6 +10266,8 @@ pub struct BimcWriteResult {
     pub project: Value,
     pub written: usize,
     pub updated: usize,
+    pub skipped: usize,
+    pub empty_body: usize,
     pub diagnostics: Vec<Value>,
 }
 
@@ -9137,9 +10500,10 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
 
     let mut written_count = 0usize;
     let mut updated_count = 0usize;
+    let mut written_elem_id_by_ir_idx: HashMap<usize, String> = HashMap::new();
 
     // Pass 1: Levels (so hosts & elements can reference level GUIDs)
-    for el in ir_elements {
+    for (ir_idx, el) in ir_elements.iter().enumerate() {
         if el.get("kind").and_then(Value::as_str) != Some("level") {
             continue;
         }
@@ -9184,6 +10548,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
 
         existing_level_id_by_name.insert(name.to_string(), id_str.clone());
         level_guid_by_name.insert(name.to_string(), (guid, elev));
+        written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
         project
             .get_mut("elements")
             .and_then(Value::as_object_mut)
@@ -9240,8 +10605,8 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
             .unwrap_or_else(|| (deterministic_guid("level", "Level 1"), 0.0))
     };
 
-    // Pass 2: Grids, Walls, Floors, Roofs, Ceilings, Toposolids, Stairs, Ramps
-    for el in ir_elements {
+    // Pass 2: Grids, Walls, Floors, Roofs, Ceilings, Toposolids, Stairs, Ramps, Property Lines
+    for (ir_idx, el) in ir_elements.iter().enumerate() {
         let kind = el.get("kind").and_then(Value::as_str).unwrap_or("");
         let sk = el.get("sync_key").and_then(Value::as_str).unwrap_or("");
         let revit_uid = el
@@ -9307,6 +10672,82 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                 // BIMCraft Grid has deny_unknown_fields and no `params` field.
                 rec.remove("params");
                 existing_grid_id_by_name.insert(gname.to_string(), id_str.clone());
+                written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
+                project
+                    .get_mut("elements")
+                    .and_then(Value::as_object_mut)
+                    .unwrap()
+                    .insert(id_str, Value::Object(rec));
+                written_count += 1;
+                if is_upd {
+                    updated_count += 1;
+                }
+            }
+            "property_line" => {
+                let mut pts: Vec<[f64; 2]> = Vec::new();
+                if let Some(bnd_arr) = el.get("boundary").and_then(Value::as_array) {
+                    for item in bnd_arr {
+                        let p2 = if let Some(p3) = read_point3_mm(Some(item), unit_scale) {
+                            Some([p3[0], p3[1]])
+                        } else if let Some(p3) = read_point3_mm(item.get("start"), unit_scale) {
+                            Some([p3[0], p3[1]])
+                        } else if let Some(a) = item.as_array().filter(|a| a.len() == 2) {
+                            a[0].as_f64()
+                                .zip(a[1].as_f64())
+                                .map(|(x, y)| [x * unit_scale, y * unit_scale])
+                        } else {
+                            None
+                        };
+                        if let Some(p) = p2 {
+                            if p[0].is_finite()
+                                && p[1].is_finite()
+                                && pts
+                                    .last()
+                                    .is_none_or(|prev| (prev[0] - p[0]).hypot(prev[1] - p[1]) > 1e-3)
+                            {
+                                pts.push(p);
+                            }
+                        }
+                    }
+                }
+                if pts.len() >= 2 {
+                    let first = pts[0];
+                    let last = *pts.last().unwrap();
+                    if (last[0] - first[0]).hypot(last[1] - first[1]) <= 1e-3 {
+                        pts.pop();
+                    }
+                }
+                if pts.len() < 3 || polygon_area_xy_mm2(&pts) <= 1.0 {
+                    continue;
+                }
+                if signed_area_xy(&pts) < 0.0 {
+                    pts.reverse();
+                }
+                let (lvl_guid, _) =
+                    resolve_level(&level_guid_by_name, el.get("level").and_then(Value::as_str));
+                let (id_str, guid, is_upd) = resolve_or_alloc_bimc_slot(
+                    &mut project,
+                    &mut next_id,
+                    sk,
+                    el,
+                    &existing_id_by_sync_key,
+                    &existing_id_by_guid,
+                    "propertyline",
+                );
+                let pl_name = el
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Property Line");
+                // BIMCraft PropertyLine has deny_unknown_fields and no `params` field.
+                let mut rec = Map::new();
+                rec.insert("guid".to_string(), json!(guid));
+                rec.insert("category".to_string(), json!("propertyline"));
+                rec.insert("name".to_string(), json!(pl_name));
+                rec.insert("level".to_string(), json!(lvl_guid));
+                rec.insert("points".to_string(), json!(pts));
+                written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
                 project
                     .get_mut("elements")
                     .and_then(Value::as_object_mut)
@@ -9392,6 +10833,31 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                 } else {
                     0.0
                 };
+
+                if rec.get("curtain").is_none() {
+                    match crate::curtain_source::restore_edits(
+                        &mut project,
+                        &mut next_id,
+                        el,
+                        ensure_bimc_material,
+                        ensure_library_entry,
+                    ) {
+                        Ok(Some(edits)) => {
+                            rec.insert("curtain".to_string(), edits);
+                        }
+                        Ok(None) => {}
+                        Err(()) => diagnostics.push(json!({
+                            "filter": "bimmux-bimcraft",
+                            "level": "warn",
+                            "code": "BIMCRAFT_CURTAIN_EDITS_DROPPED",
+                            "message": format!(
+                                "Curtain wall {} has a changed grid; its removed segments and replaced panels were not written.",
+                                sk
+                            ),
+                            "metrics": { "sync_key": sk }
+                        })),
+                    }
+                }
 
                 // Reverse the read-side wall-line shift so BIMCraft places the wall at the exact same location.
                 let curtain_env = resolve_curtain_wall_envelope(&project, type_name);
@@ -9490,6 +10956,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                     ),
                 );
                 host_guid_by_sync_key.insert(sk.to_string(), guid);
+                written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
                 project
                     .get_mut("elements")
                     .and_then(Value::as_object_mut)
@@ -9655,6 +11122,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                 }
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
                 host_guid_by_sync_key.insert(sk.to_string(), guid);
+                written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
                 project
                     .get_mut("elements")
                     .and_then(Value::as_object_mut)
@@ -9668,6 +11136,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
             "toposolid" => {
                 let (lvl_guid, lvl_elev) =
                     resolve_level(&level_guid_by_name, el.get("level").and_then(Value::as_str));
+                let before_written = written_count;
                 crate::toposolid::write_toposolid_to_bimc(
                     el,
                     sk,
@@ -9687,6 +11156,9 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                     &mut written_count,
                     &mut updated_count,
                 );
+                if written_count > before_written {
+                    written_elem_id_by_ir_idx.insert(ir_idx, String::new());
+                }
             }
             "stair" => {
                 let (lvl_guid, lvl_elev) =
@@ -9947,6 +11419,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
 
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
                 host_guid_by_sync_key.insert(sk.to_string(), guid);
+                written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
                 project
                     .get_mut("elements")
                     .and_then(Value::as_object_mut)
@@ -9988,6 +11461,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                 );
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
                 host_guid_by_sync_key.insert(sk.to_string(), guid);
+                written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
                 project
                     .get_mut("elements")
                     .and_then(Value::as_object_mut)
@@ -10002,8 +11476,8 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
         }
     }
 
-    // Pass 3: Hosted Doors/Windows, Components (including Face-hosted & Adaptive), Columns, Beams, MEP, Rooms
-    for el in ir_elements {
+    // Pass 3: Hosted Doors/Windows, Leafless Openings, Components, Columns, Beams, MEP, Rooms, Railings
+    for (ir_idx, el) in ir_elements.iter().enumerate() {
         let kind = el.get("kind").and_then(Value::as_str).unwrap_or("");
         let sk = el.get("sync_key").and_then(Value::as_str).unwrap_or("");
         let revit_uid = el
@@ -10292,6 +11766,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                                 }
                             }
                             stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
+                            written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
                             project
                                 .get_mut("elements")
                                 .and_then(Value::as_object_mut)
@@ -10307,7 +11782,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                 }
 
                 // General / Face-hosted / Adaptive component
-                let comp_cat = "generic";
+                let comp_cat = resolve_bimc_component_category(fdef);
                 let (fam_guid, ft_guid) = ensure_bimc_family_and_type(
                     &mut project,
                     &mut next_id,
@@ -10389,6 +11864,199 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                     rec.insert("mirrored".to_string(), json!(true));
                 }
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
+                written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
+                project
+                    .get_mut("elements")
+                    .and_then(Value::as_object_mut)
+                    .unwrap()
+                    .insert(id_str, Value::Object(rec));
+                written_count += 1;
+                if is_upd {
+                    updated_count += 1;
+                }
+            }
+            "opening" => {
+                // Leafless wall opening (e.g. BIMCraft door/window family with empty forms).
+                let Some(hsk) = el.get("host_sync_key").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some((
+                    _w_id,
+                    w_guid,
+                    ws,
+                    we,
+                    w_arc_deg,
+                    w_loc_to_mid,
+                    w_base_z,
+                    _w_base_offset,
+                    _w_is_curtain,
+                )) = wall_info_by_sync_key.get(hsk).cloned()
+                else {
+                    continue;
+                };
+                let mut pts3: Vec<[f64; 3]> = Vec::new();
+                if let Some(bnd_arr) = el.get("boundary").and_then(Value::as_array) {
+                    for item in bnd_arr {
+                        if let Some(p) = read_point3_mm(Some(item), unit_scale) {
+                            pts3.push(p);
+                        } else {
+                            if let Some(p) = read_point3_mm(item.get("start"), unit_scale) {
+                                pts3.push(p);
+                            }
+                            if let Some(p) = read_point3_mm(item.get("end"), unit_scale) {
+                                pts3.push(p);
+                            }
+                        }
+                    }
+                }
+                if pts3.len() < 3 {
+                    continue;
+                }
+                let mut min_z = f64::INFINITY;
+                let mut max_z = f64::NEG_INFINITY;
+                for p in &pts3 {
+                    min_z = min_z.min(p[2]);
+                    max_z = max_z.max(p[2]);
+                }
+                let height = max_z - min_z;
+                if !height.is_finite() || height <= 1.0 {
+                    continue;
+                }
+
+                let dx = we[0] - ws[0];
+                let dy = we[1] - ws[1];
+                let wlen = dx.hypot(dy).max(1e-6);
+                let (ux, uy) = (dx / wlen, dy / wlen);
+                let (width, along) =
+                    if let Some(arc) = Arc2d::from_start_end_turn(ws, we, w_arc_deg) {
+                        let mut min_t = f64::INFINITY;
+                        let mut max_t = f64::NEG_INFINITY;
+                        for p in &pts3 {
+                            let ang = (p[1] - arc.center[1]).atan2(p[0] - arc.center[0]);
+                            let mut d_ang = ang - arc.start_ang;
+                            while d_ang > std::f64::consts::PI {
+                                d_ang -= 2.0 * std::f64::consts::PI;
+                            }
+                            while d_ang < -std::f64::consts::PI {
+                                d_ang += 2.0 * std::f64::consts::PI;
+                            }
+                            let frac = if arc.sweep.abs() > 1e-6 {
+                                (d_ang / arc.sweep).clamp(0.0, 1.0)
+                            } else {
+                                0.5
+                            };
+                            let t = frac * arc.arc_length();
+                            min_t = min_t.min(t);
+                            max_t = max_t.max(t);
+                        }
+                        (max_t - min_t, 0.5 * (min_t + max_t))
+                    } else {
+                        let mut min_t = f64::INFINITY;
+                        let mut max_t = f64::NEG_INFINITY;
+                        for p in &pts3 {
+                            let t = ((p[0] - ws[0]) * ux + (p[1] - ws[1]) * uy)
+                                / w_loc_to_mid.max(1e-6);
+                            min_t = min_t.min(t);
+                            max_t = max_t.max(t);
+                        }
+                        (max_t - min_t, 0.5 * (min_t + max_t))
+                    };
+                if !width.is_finite() || width <= 1.0 {
+                    continue;
+                }
+                let sill = (min_z - w_base_z).max(0.0);
+
+                let ext_bc_cat = el
+                    .get("extensions")
+                    .and_then(|x| x.get("bimcraft_category"))
+                    .and_then(Value::as_str);
+                let cat_s = match ext_bc_cat {
+                    Some("window") => "window",
+                    Some("door") => "door",
+                    _ if sill > 10.0 => "window",
+                    _ => "door",
+                };
+
+                let (id_str, guid, is_upd) = resolve_or_alloc_bimc_slot(
+                    &mut project,
+                    &mut next_id,
+                    sk,
+                    el,
+                    &existing_id_by_sync_key,
+                    &existing_id_by_guid,
+                    cat_s,
+                );
+                let mut rec = project
+                    .get("elements")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get(&id_str))
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                rec.insert("guid".to_string(), json!(guid));
+                rec.insert("category".to_string(), json!(cat_s));
+
+                // If updating an existing --base opening record that already binds family/type, keep it.
+                let keep_base_binding = is_upd
+                    && rec.get("family").and_then(Value::as_str).is_some()
+                    && rec.get("type").and_then(Value::as_str).is_some();
+                if !keep_base_binding {
+                    let default_fam = if cat_s == "window" {
+                        "Window Opening"
+                    } else {
+                        "Door Opening"
+                    };
+                    let fam_name = el
+                        .get("extensions")
+                        .and_then(|x| x.get("bimcraft_family"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(default_fam);
+                    let default_type = format!("{} x {}", width.round() as i64, height.round() as i64);
+                    let type_name = el
+                        .get("extensions")
+                        .and_then(|x| x.get("bimcraft_type"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(default_type.as_str());
+                    let (fam_guid, ft_guid) = ensure_bimc_family_and_type(
+                        &mut project,
+                        &mut next_id,
+                        fam_name,
+                        type_name,
+                        cat_s,
+                        None,
+                        Some((width, height, sill)),
+                        false,
+                    );
+                    rec.insert("family".to_string(), json!(fam_guid));
+                    rec.insert("type".to_string(), json!(ft_guid));
+                }
+                rec.insert("host".to_string(), json!(w_guid));
+                rec.insert("offset".to_string(), json!(along));
+                rec.insert("sill".to_string(), json!(sill));
+                let flip_facing = el
+                    .get("extensions")
+                    .and_then(|x| x.get("bimcraft_flip_facing"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let flip_hand = el
+                    .get("extensions")
+                    .and_then(|x| x.get("bimcraft_flip_hand"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                rec.insert("flip_facing".to_string(), json!(flip_facing));
+                rec.insert("flip_hand".to_string(), json!(flip_hand));
+                if el
+                    .get("extensions")
+                    .and_then(|x| x.get("bimcraft_slanted"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    rec.insert("slanted".to_string(), json!(true));
+                }
+                stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
+                written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
                 project
                     .get_mut("elements")
                     .and_then(Value::as_object_mut)
@@ -10537,6 +12205,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                     rec.insert("angle".to_string(), json!(rot));
                 }
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
+                written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
                 project
                     .get_mut("elements")
                     .and_then(Value::as_object_mut)
@@ -10639,6 +12308,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                     rec.insert("system".to_string(), json!(sys));
                 }
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
+                written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
                 project
                     .get_mut("elements")
                     .and_then(Value::as_object_mut)
@@ -10684,6 +12354,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                 rec.insert("level".to_string(), json!(lvl_guid));
                 rec.insert("point".to_string(), json!([loc[0], loc[1]]));
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
+                written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
                 project
                     .get_mut("elements")
                     .and_then(Value::as_object_mut)
@@ -10761,6 +12432,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                     }
                 }
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
+                written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
                 project
                     .get_mut("elements")
                     .and_then(Value::as_object_mut)
@@ -10790,6 +12462,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                     stamp_bimc_roundtrip_params,
                     ensure_library_entry,
                 );
+                written_elem_id_by_ir_idx.insert(ir_idx, String::new());
                 written_count += 1;
                 if is_upd {
                     updated_count += 1;
@@ -10829,14 +12502,235 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
     // and ensure custom instance parameters stamped onto elements are registered with valid categories/kinds.
     sanitize_and_register_bimc_parameters(&mut project, &mut next_id, &mut diagnostics);
 
+    // Post-pass 3 (safety net): audit every IR element for silent drops or empty-body writes.
+    let (skipped_count, empty_body_count) = audit_bimc_write_completeness(
+        ir_elements,
+        &written_elem_id_by_ir_idx,
+        &family_def_by_key,
+        &family_def_by_name,
+        &project,
+        &mut diagnostics,
+    );
+
     let _ = has_base;
     project.insert("next_id".to_string(), json!(next_id));
     Ok(BimcWriteResult {
         project: Value::Object(project),
         written: written_count,
         updated: updated_count,
+        skipped: skipped_count,
+        empty_body: empty_body_count,
         diagnostics,
     })
+}
+
+fn ir_family_def_has_geometry(fdef: &Value) -> bool {
+    if fdef
+        .get("parametric")
+        .and_then(|p| p.get("forms"))
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        return true;
+    }
+    if fdef
+        .get("nested_instances")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        return true;
+    }
+    if fdef.get("adaptive").is_some_and(|v| !v.is_null()) {
+        return true;
+    }
+    if let Some(baked) = fdef.get("baked").and_then(Value::as_object) {
+        for v in baked.values() {
+            let check_mesh = |m: &Value| {
+                m.get("vertices")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| a.len() >= 3)
+                    && (m
+                        .get("faces")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty())
+                        || m.get("indices")
+                            .and_then(Value::as_array)
+                            .is_some_and(|a| a.len() >= 3))
+            };
+            if let Some(arr) = v.as_array() {
+                if arr
+                    .iter()
+                    .any(|it| it.get("mesh").is_some_and(check_mesh))
+                {
+                    return true;
+                }
+            } else if v.get("mesh").is_some_and(check_mesh) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn bimc_family_has_body(fam_obj: &Value) -> bool {
+    if fam_obj
+        .get("forms")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        return true;
+    }
+    if fam_obj
+        .get("nested_instances")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        return true;
+    }
+    if fam_obj.get("adaptive").is_some_and(|v| !v.is_null()) {
+        return true;
+    }
+    false
+}
+
+fn audit_bimc_write_completeness(
+    ir_elements: &[Value],
+    written_elem_id_by_ir_idx: &HashMap<usize, String>,
+    family_def_by_key: &HashMap<String, &Value>,
+    family_def_by_name: &HashMap<String, &Value>,
+    project: &Map<String, Value>,
+    diagnostics: &mut Vec<Value>,
+) -> (usize, usize) {
+    let mut dropped_by_kind: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut empty_body_by_kind: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let guid_to_name = build_guid_to_name_from_project(project);
+    let written_elems = project.get("elements").and_then(Value::as_object);
+    let written_fams = project.get("families").and_then(Value::as_object);
+
+    for (ir_idx, el) in ir_elements.iter().enumerate() {
+        let kind = el
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+        let sk = el
+            .get("sync_key")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("#{}", ir_idx));
+
+        let Some(elem_id) = written_elem_id_by_ir_idx.get(&ir_idx) else {
+            dropped_by_kind
+                .entry(kind.to_string())
+                .or_default()
+                .push(sk);
+            continue;
+        };
+
+        // Check if a written family-based element lost its 3D body despite having geometry in IR.
+        if elem_id.is_empty() || kind == "opening" {
+            continue;
+        }
+        let Some(w_el) = written_elems.and_then(|m| m.get(elem_id)) else {
+            continue;
+        };
+        let w_cat = w_el.get("category").and_then(Value::as_str).unwrap_or("");
+        if !matches!(w_cat, "component" | "door" | "window") {
+            continue;
+        }
+        let Some(fam_ref_guid) = w_el.get("family").and_then(Value::as_str) else {
+            // Project door/window types (`types.door`/`types.window`) synthesize built-in geometry.
+            continue;
+        };
+        let fam_name = guid_to_name
+            .get(fam_ref_guid)
+            .map(String::as_str)
+            .unwrap_or(fam_ref_guid);
+        let written_has_body = written_fams
+            .and_then(|m| m.get(fam_name))
+            .is_some_and(bimc_family_has_body);
+        if written_has_body {
+            continue;
+        }
+        let fdef = el
+            .get("family_ref")
+            .and_then(Value::as_str)
+            .and_then(|k| family_def_by_key.get(k).copied())
+            .or_else(|| {
+                el.get("family_name")
+                    .and_then(Value::as_str)
+                    .and_then(|n| family_def_by_name.get(n).copied())
+            });
+        let ir_has_geom = fdef.is_some_and(ir_family_def_has_geometry)
+            || el.get("geometry").is_some_and(|g| !g.is_null())
+            || el.get("mesh").is_some_and(|m| !m.is_null())
+            || el
+                .get("adaptive_points")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+        if ir_has_geom {
+            empty_body_by_kind
+                .entry(kind.to_string())
+                .or_default()
+                .push(sk);
+        }
+    }
+
+    let fmt_sample = |keys: &[String]| -> (Vec<String>, String) {
+        let sample: Vec<String> = keys.iter().take(5).cloned().collect();
+        let tail = if keys.len() > sample.len() {
+            format!(" (+{} more)", keys.len() - sample.len())
+        } else {
+            String::new()
+        };
+        let joined = format!("{}{}", sample.join(", "), tail);
+        (sample, joined)
+    };
+
+    let mut total_dropped = 0usize;
+    for (kind, keys) in dropped_by_kind {
+        let count = keys.len();
+        total_dropped += count;
+        let (sample, joined) = fmt_sample(&keys);
+        diagnostics.push(json!({
+            "filter": "bimmux-bimcraft",
+            "level": "warn",
+            "code": "BIMCRAFT_WRITE_ELEMENTS_DROPPED",
+            "message": format!(
+                "Skipped {} '{}' IR element(s) not written to BIMCraft: {}",
+                count, kind, joined
+            ),
+            "metrics": {
+                "kind": kind,
+                "count": count,
+                "sample_sync_keys": sample
+            }
+        }));
+    }
+
+    let mut total_empty_body = 0usize;
+    for (kind, keys) in empty_body_by_kind {
+        let count = keys.len();
+        total_empty_body += count;
+        let (sample, joined) = fmt_sample(&keys);
+        diagnostics.push(json!({
+            "filter": "bimmux-bimcraft",
+            "level": "warn",
+            "code": "BIMCRAFT_WRITE_ELEMENTS_EMPTY_BODY",
+            "message": format!(
+                "Wrote {} '{}' element(s) without 3D body geometry (family has no forms) despite IR geometry: {}",
+                count, kind, joined
+            ),
+            "metrics": {
+                "kind": kind,
+                "count": count,
+                "sample_sync_keys": sample
+            }
+        }));
+    }
+
+    (total_dropped, total_empty_body)
 }
 
 fn sanitize_and_register_bimc_parameters(
@@ -10926,6 +12820,12 @@ fn sanitize_and_register_bimc_parameters(
         }
     };
 
+    let all_family_param_names: HashSet<String> = family_params_by_name
+        .values()
+        .flatten()
+        .cloned()
+        .collect();
+
     if let Some(elems) = project.get_mut("elements").and_then(Value::as_object_mut) {
         for el in elems.values_mut() {
             let Some(eo) = el.as_object_mut() else {
@@ -10968,6 +12868,20 @@ fn sanitize_and_register_bimc_parameters(
                     {
                         continue;
                     }
+                }
+                if cat == "component" && all_family_param_names.contains(pname) {
+                    to_remove.push(raw_k.clone());
+                    diagnostics.push(json!({
+                        "filter": "bimmux-bimcraft",
+                        "level": "warn",
+                        "code": "BIMCRAFT_PARAM_FAMILY_CLASH",
+                        "message": format!(
+                            "Dropped parameter '{}' on 'component' element because another family defines a parameter of that name.",
+                            pname
+                        ),
+                        "metrics": { "parameter": pname, "category": cat }
+                    }));
+                    continue;
                 }
                 if !is_bimcraft_nameable(pname) || is_bimcraft_own_field(&cat, pname) {
                     to_remove.push(raw_k.clone());
@@ -11028,6 +12942,9 @@ fn sanitize_and_register_bimc_parameters(
 
     for (pname, cat, inferred_kind) in needed_bindings {
         if !is_bimcraft_param_category(&cat) {
+            continue;
+        }
+        if cat == "component" && all_family_param_names.contains(&pname) {
             continue;
         }
         let lib = project
@@ -11248,6 +13165,12 @@ fn run_bimcraft_write(
             "container": if plain_json { "json" } else { "zip" },
             "roundtrip_params": ["bimmux_sync_key", "revit_unique_id"]
         });
+        if res.skipped > 0 {
+            out_obj["elements_skipped"] = json!(res.skipped);
+        }
+        if res.empty_body > 0 {
+            out_obj["elements_empty_body"] = json!(res.empty_body);
+        }
         if !res.diagnostics.is_empty() {
             out_obj["diagnostics"] = Value::Array(res.diagnostics);
         }
@@ -11258,12 +13181,23 @@ fn run_bimcraft_write(
                 eprintln!("warning: {}", msg);
             }
         }
-        println!(
-            "Wrote BIMCraft project -> {} ({} elements written, {} merged into base, read-only bimmux_sync_key & revit_unique_id registered)",
-            out_path.display(),
-            res.written,
-            res.updated
-        );
+        if res.skipped > 0 || res.empty_body > 0 {
+            println!(
+                "Wrote BIMCraft project -> {} ({} elements written, {} merged into base, {} skipped, {} empty body; read-only bimmux_sync_key & revit_unique_id registered)",
+                out_path.display(),
+                res.written,
+                res.updated,
+                res.skipped,
+                res.empty_body
+            );
+        } else {
+            println!(
+                "Wrote BIMCraft project -> {} ({} elements written, {} merged into base, read-only bimmux_sync_key & revit_unique_id registered)",
+                out_path.display(),
+                res.written,
+                res.updated
+            );
+        }
     }
     Ok(EXIT_OK)
 }
@@ -15649,5 +17583,467 @@ mod tests {
             d["code"] == "BIMCRAFT_RAILING_SURFACE_HOST_UNSUPPORTED"
                 && d["message"].as_str().unwrap_or("").contains("FloorEdgeGuard")
         }));
+    }
+
+    #[test]
+    fn arc183_component_families_all_planes_void_arcs_type_params_and_zero_default_roundtrip() {
+        let project = json!({
+            "uid": 18310,
+            "library": {
+                "1": { "kind": "family", "name": "BenchMultiPlane", "guid": "f-bench" },
+                "2": { "kind": "family-type", "name": "BenchMultiPlane: Small", "guid": "ft-bench-s" },
+                "3": { "kind": "family-type", "name": "BenchMultiPlane: Large", "guid": "ft-bench-l" },
+                "4": { "kind": "family", "name": "CurvedBollard", "guid": "f-bollard" },
+                "5": { "kind": "family-type", "name": "CurvedBollard: Std", "guid": "ft-bollard-s" }
+            },
+            "families": {
+                "BenchMultiPlane": {
+                    "category": "furniture",
+                    "parameters": [
+                        { "name": "Length", "kind": "length", "value": 1200.0 },
+                        { "name": "Depth", "kind": "length", "value": 500.0 },
+                        { "name": "Height", "kind": "length", "value": 450.0 },
+                        { "name": "HalfLen", "kind": "length", "formula": "Length / 2" }
+                    ],
+                    "types": {
+                        "Small": { "Length": 1000.0, "Depth": 450.0, "Height": 450.0 },
+                        "Large": { "Length": 1800.0, "Depth": 600.0, "Height": 500.0 }
+                    },
+                    "forms": [
+                        {
+                            "host": { "plane": BIMC_PLANE_REF_LEVEL },
+                            "sketch": [
+                                { "start": ["-HalfLen", 0.0], "end": ["HalfLen", 0.0] },
+                                { "start": ["HalfLen", 0.0], "end": ["HalfLen", "Depth"] },
+                                { "start": ["HalfLen", "Depth"], "end": ["-HalfLen", "Depth"] },
+                                { "start": ["-HalfLen", "Depth"], "end": ["-HalfLen", 0.0] }
+                            ],
+                            "from": 0.0,
+                            "to": "Height"
+                        },
+                        {
+                            "host": { "plane": BIMC_PLANE_REF_LEVEL },
+                            "void": true,
+                            "sketch": [
+                                { "start": [-150.0, 100.0], "end": [150.0, 100.0] },
+                                { "start": [150.0, 100.0], "end": [150.0, 350.0] },
+                                { "start": [150.0, 350.0], "end": [-150.0, 350.0] },
+                                { "start": [-150.0, 350.0], "end": [-150.0, 100.0] }
+                            ],
+                            "from": 100.0,
+                            "to": "Height + 10"
+                        },
+                        {
+                            "host": { "plane": BIMC_PLANE_FRONT_BACK },
+                            "visible": "Length > 1200",
+                            "sketch": [
+                                { "start": ["-HalfLen", "Height"], "end": ["HalfLen", "Height"] },
+                                { "start": ["HalfLen", "Height"], "end": ["HalfLen", "Height + 350"] },
+                                { "start": ["HalfLen", "Height + 350"], "end": ["-HalfLen", "Height + 350"] },
+                                { "start": ["-HalfLen", "Height + 350"], "end": ["-HalfLen", "Height"] }
+                            ],
+                            "from": -80.0,
+                            "to": 0.0
+                        },
+                        {
+                            "host": { "plane": BIMC_PLANE_LEFT_RIGHT },
+                            "sketch": [
+                                { "start": [0.0, 0.0], "end": [400.0, 0.0] },
+                                { "start": [400.0, 0.0], "end": [400.0, 120.0] },
+                                { "start": [400.0, 120.0], "end": [120.0, 120.0] },
+                                { "start": [120.0, 120.0], "end": [120.0, 500.0] },
+                                { "start": [120.0, 500.0], "end": [0.0, 500.0] },
+                                { "start": [0.0, 500.0], "end": [0.0, 0.0] }
+                            ],
+                            "from": -40.0,
+                            "to": 40.0
+                        }
+                    ]
+                },
+                "CurvedBollard": {
+                    "category": "generic",
+                    "parameters": [
+                        { "name": "Span", "kind": "length", "value": 0.0 },
+                        { "name": "Rise", "kind": "length", "value": 0.0 }
+                    ],
+                    "types": {
+                        "Std": { "Span": 600.0, "Rise": 900.0 }
+                    },
+                    "planes": [
+                        {
+                            "guid": "11111111-2222-4333-8444-555555555501",
+                            "name": "CapPlane",
+                            "start": [-500.0, 0.0, 900.0],
+                            "end": [500.0, 0.0, 900.0],
+                            "up": [0.0, 500.0, 0.0]
+                        }
+                    ],
+                    "forms": [
+                        {
+                            "host": { "plane": BIMC_PLANE_REF_LEVEL },
+                            "sketch": [
+                                { "start": [0.0, -150.0], "end": ["Span", -150.0] },
+                                { "start": ["Span", -150.0], "end": ["Span", 150.0], "turn": 180.0 },
+                                { "start": ["Span", 150.0], "end": [0.0, 150.0] },
+                                { "start": [0.0, 150.0], "end": [0.0, -150.0], "turn": 180.0 }
+                            ],
+                            "from": 0.0,
+                            "to": "Rise"
+                        },
+                        {
+                            "host": { "plane": "11111111-2222-4333-8444-555555555501" },
+                            "sketch": [{ "centre": [200.0, 0.0], "radius": 120.0 }],
+                            "from": 0.0,
+                            "to": 80.0
+                        }
+                    ]
+                }
+            },
+            "elements": {
+                "100001": { "guid": "lvl-1", "category": "level", "name": "L1", "elevation": 0.0 },
+                "100002": { "guid": "c-s", "category": "component", "family": "f-bench", "type": "ft-bench-s", "level": "lvl-1", "at": [0.0, 0.0] },
+                "100003": { "guid": "c-l", "category": "component", "family": "f-bench", "type": "ft-bench-l", "level": "lvl-1", "at": [3000.0, 0.0] },
+                "100004": { "guid": "c-b", "category": "component", "family": "f-bollard", "type": "ft-bollard-s", "level": "lvl-1", "at": [6000.0, 0.0] }
+            }
+        });
+
+        let ir1 = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        let fresh = convert_ir_to_bimc_project_with_diagnostics(&ir1, None, None).unwrap();
+        assert_eq!(fresh.skipped, 0);
+        assert_eq!(fresh.empty_body, 0);
+
+        let bench = &fresh.project["families"]["BenchMultiPlane"];
+        assert_eq!(bench["category"], "furniture");
+        let bforms = bench["forms"].as_array().unwrap();
+        assert_eq!(bforms.len(), 4, "all 4 forms (XY, void, XZ visible, YZ polygon) must survive");
+        assert_eq!(bforms[1]["void"], true);
+        assert_eq!(bforms[2]["visible"], "Length > 1200");
+        assert_eq!(bforms[3]["host"]["plane"], BIMC_PLANE_LEFT_RIGHT);
+        assert_eq!(bforms[3]["sketch"].as_array().unwrap().len(), 6);
+        assert_eq!(bench["types"]["Small"]["Length"], 1000.0);
+        assert_eq!(bench["types"]["Large"]["Length"], 1800.0);
+        assert!(bench["types"]["Small"].get("HalfLen").is_none(), "formula param must not be set in types");
+
+        let bollard = &fresh.project["families"]["CurvedBollard"];
+        let cforms = bollard["forms"].as_array().unwrap();
+        assert_eq!(cforms.len(), 2, "zero-default type-driven curved family must keep both forms");
+        assert!(cforms[0]["sketch"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|seg| seg.get("turn").and_then(Value::as_f64) == Some(180.0)));
+        assert_eq!(
+            cforms[1]["host"]["plane"],
+            "11111111-2222-4333-8444-555555555501"
+        );
+        assert_eq!(bollard["planes"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn arc183_component_baked_only_multi_type_and_multi_material_write() {
+        let ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "materials": [
+                { "name": "Oak", "color_rgb": [165, 115, 65] },
+                { "name": "Steel", "color_rgb": [140, 145, 150] }
+            ],
+            "family_definitions": [{
+                "key": "test/baked_only",
+                "name": "BakedFixture",
+                "category": "OST_Furniture",
+                "parameters": [],
+                "types": [
+                    { "key": "Small", "name": "Small", "values": {} },
+                    { "key": "Big", "name": "Big", "values": {} }
+                ],
+                "baked": {
+                    "Small": {
+                        "mesh": {
+                            "vertices": [[0.0,0.0,0.0],[400.0,0.0,0.0],[400.0,400.0,0.0],[0.0,400.0,0.0],[0.0,0.0,500.0]],
+                            "faces": [[0,1,2,3], [0,1,4], [1,2,4], [2,3,4], [3,0,4]]
+                        },
+                        "material": "Oak"
+                    },
+                    "Big": [
+                        {
+                            "mesh": {
+                                "vertices": [[0.0,0.0,0.0],[900.0,0.0,0.0],[0.0,600.0,0.0],[0.0,0.0,700.0]],
+                                "faces": [[0,2,1], [0,1,3], [1,2,3], [2,0,3]]
+                            },
+                            "material": "Oak"
+                        },
+                        {
+                            "mesh": {
+                                "vertices": [[0.0,0.0,700.0],[300.0,0.0,700.0],[0.0,300.0,700.0],[0.0,0.0,900.0]],
+                                "faces": [[0,2,1], [0,1,3], [1,2,3], [2,0,3]]
+                            },
+                            "material": "Steel"
+                        }
+                    ]
+                }
+            }],
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                { "sync_key": "c/s", "kind": "family_instance", "family_ref": "test/baked_only", "family_name": "BakedFixture", "type_name": "Small", "level": "L1", "location": [0.0, 0.0, 0.0] },
+                { "sync_key": "c/b", "kind": "family_instance", "family_ref": "test/baked_only", "family_name": "BakedFixture", "type_name": "Big", "level": "L1", "location": [2000.0, 0.0, 0.0] }
+            ]
+        });
+
+        let fresh = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+        assert_eq!(fresh.skipped, 0);
+        assert_eq!(fresh.empty_body, 0);
+        let fam = &fresh.project["families"]["BakedFixture"];
+        assert_eq!(fam["category"], "furniture");
+        let forms = fam["forms"].as_array().unwrap();
+        assert_eq!(forms.len(), 3, "1 mesh form for Small + 2 material-split mesh forms for Big");
+        assert!(forms.iter().all(|f| !f["mesh"].as_array().unwrap().is_empty()));
+        assert!(forms.iter().all(|f| f["visible"].as_str().unwrap().starts_with("BimmuxTypeIndex = ")));
+        // Quad face [0,1,2,3] must fan-triangulate into 2 triangles (2 + 4 = 6 triangles total for Small).
+        assert!(forms.iter().any(|f| f["mesh"].as_array().unwrap().len() == 6));
+        assert!(fresh.project["materials"].get("Oak").is_some());
+        assert!(fresh.project["materials"].get("Steel").is_some());
+    }
+
+    #[test]
+    fn arc183_leafless_openings_and_property_line_roundtrip() {
+        let project = json!({
+            "uid": 18311,
+            "library": {
+                "1": { "kind": "type:wall", "name": "W200", "guid": "tw-200" },
+                "2": { "kind": "family", "name": "DoorOpening", "guid": "f-do" },
+                "3": { "kind": "family-type", "name": "DoorOpening: 1100 x 2200", "guid": "ft-do" },
+                "4": { "kind": "family", "name": "WinOpening", "guid": "f-wo" },
+                "5": { "kind": "family-type", "name": "WinOpening: 1500 x 1200", "guid": "ft-wo" }
+            },
+            "types": {
+                "wall": { "W200": { "thickness": 200.0 } },
+                "floor": {},
+                "door": {},
+                "window": {}
+            },
+            "families": {
+                "DoorOpening": {
+                    "category": "door",
+                    "parameters": [
+                        { "name": "Width", "kind": "length", "value": 1100.0 },
+                        { "name": "Height", "kind": "length", "value": 2200.0 }
+                    ],
+                    "types": { "1100 x 2200": { "Width": 1100.0, "Height": 2200.0 } },
+                    "forms": []
+                },
+                "WinOpening": {
+                    "category": "window",
+                    "parameters": [
+                        { "name": "Width", "kind": "length", "value": 1500.0 },
+                        { "name": "Height", "kind": "length", "value": 1200.0 }
+                    ],
+                    "types": { "1500 x 1200": { "Width": 1500.0, "Height": 1200.0 } },
+                    "forms": []
+                }
+            },
+            "elements": {
+                "100001": { "guid": "lvl-1", "category": "level", "name": "L1", "elevation": 0.0 },
+                "100002": { "guid": "w-1", "category": "wall", "type": "tw-200", "level": "lvl-1", "start": [0.0, 0.0], "end": [8000.0, 0.0], "height": 3000.0 },
+                "100003": { "guid": "op-d", "category": "door", "family": "f-do", "type": "ft-do", "host": "w-1", "offset": 2000.0, "sill": 0.0, "mark": "OP-D1" },
+                "100004": { "guid": "op-w", "category": "window", "family": "f-wo", "type": "ft-wo", "host": "w-1", "offset": 5500.0, "sill": 900.0, "mark": "OP-W1" },
+                "100005": { "guid": "pl-1", "category": "propertyline", "name": "Lot Alpha", "level": "lvl-1", "points": [[0.0, 0.0], [10000.0, 0.0], [10000.0, 5000.0], [0.0, 5000.0]] }
+            }
+        });
+
+        let ir1 = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        let fresh = convert_ir_to_bimc_project_with_diagnostics(&ir1, None, None).unwrap();
+        assert_eq!(fresh.skipped, 0);
+        assert_eq!(fresh.empty_body, 0, "leafless openings are intentionally form-less and must not trigger empty_body");
+
+        let elems = fresh.project["elements"].as_object().unwrap();
+        let door_op = elems.values().find(|e| e["category"] == "door").unwrap();
+        assert!((door_op["offset"].as_f64().unwrap() - 2000.0).abs() < 1e-3);
+        assert!((door_op["sill"].as_f64().unwrap() - 0.0).abs() < 1e-3);
+        assert_eq!(door_op["mark"], "OP-D1");
+        let win_op = elems.values().find(|e| e["category"] == "window").unwrap();
+        assert!((win_op["offset"].as_f64().unwrap() - 5500.0).abs() < 1e-3);
+        assert!((win_op["sill"].as_f64().unwrap() - 900.0).abs() < 1e-3);
+        assert_eq!(win_op["mark"], "OP-W1");
+
+        let pl = elems.values().find(|e| e["category"] == "propertyline").unwrap();
+        assert_eq!(pl["name"], "Lot Alpha");
+        assert_eq!(pl["points"].as_array().unwrap().len(), 4);
+        assert!(pl.get("params").is_none(), "PropertyLine has deny_unknown_fields and no params");
+
+        // Re-read preserves both leafless openings and the property line
+        let ir2 = convert_bimc_project(&fresh.project, None, None, "internal", None, false).unwrap();
+        let els2 = ir2["elements"].as_array().unwrap();
+        assert_eq!(els2.iter().filter(|e| e["kind"] == "opening").count(), 2);
+        let pl2 = els2.iter().find(|e| e["kind"] == "property_line").unwrap();
+        assert_eq!(pl2["name"], "Lot Alpha");
+        assert!((pl2["area_m2"].as_f64().unwrap() - 50.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn arc183_write_safety_net_reports_dropped_and_empty_body_elements() {
+        let ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "family_definitions": [{
+                "key": "test/unbuilt",
+                "name": "UnbuiltFam",
+                "category": "OST_GenericModel",
+                "parametric": {
+                    "forms": [{ "id": "f0", "kind": "unsupported_custom_form" }]
+                }
+            }],
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                { "sync_key": "wid/1", "kind": "custom_widget", "location": [0.0, 0.0, 0.0] },
+                { "sync_key": "wid/2", "kind": "custom_widget", "location": [500.0, 0.0, 0.0] },
+                {
+                    "sync_key": "op/orphan",
+                    "kind": "opening",
+                    "host_sync_key": "wall/does_not_exist",
+                    "boundary": [
+                        { "type": "line", "start": [0.0, 0.0, 0.0], "end": [1000.0, 0.0, 0.0] },
+                        { "type": "line", "start": [1000.0, 0.0, 0.0], "end": [1000.0, 0.0, 2000.0] },
+                        { "type": "line", "start": [1000.0, 0.0, 2000.0], "end": [0.0, 0.0, 2000.0] },
+                        { "type": "line", "start": [0.0, 0.0, 2000.0], "end": [0.0, 0.0, 0.0] }
+                    ]
+                },
+                {
+                    "sync_key": "comp/empty",
+                    "kind": "family_instance",
+                    "family_ref": "test/unbuilt",
+                    "family_name": "UnbuiltFam",
+                    "type_name": "Default",
+                    "level": "L1",
+                    "location": [0.0, 0.0, 0.0]
+                }
+            ]
+        });
+
+        let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+        assert_eq!(res.skipped, 3);
+        assert_eq!(res.empty_body, 1);
+
+        let dropped_widget = res
+            .diagnostics
+            .iter()
+            .find(|d| {
+                d["code"] == "BIMCRAFT_WRITE_ELEMENTS_DROPPED"
+                    && d["metrics"]["kind"] == "custom_widget"
+            })
+            .expect("must report dropped custom_widget elements");
+        assert_eq!(dropped_widget["metrics"]["count"], 2);
+        assert_eq!(
+            dropped_widget["metrics"]["sample_sync_keys"],
+            json!(["wid/1", "wid/2"])
+        );
+
+        let dropped_op = res
+            .diagnostics
+            .iter()
+            .find(|d| {
+                d["code"] == "BIMCRAFT_WRITE_ELEMENTS_DROPPED" && d["metrics"]["kind"] == "opening"
+            })
+            .expect("must report dropped orphan opening");
+        assert_eq!(dropped_op["metrics"]["count"], 1);
+        assert_eq!(
+            dropped_op["metrics"]["sample_sync_keys"],
+            json!(["op/orphan"])
+        );
+
+        let empty_comp = res
+            .diagnostics
+            .iter()
+            .find(|d| {
+                d["code"] == "BIMCRAFT_WRITE_ELEMENTS_EMPTY_BODY"
+                    && d["metrics"]["kind"] == "family_instance"
+            })
+            .expect("must report bodyless family_instance");
+        assert_eq!(empty_comp["metrics"]["count"], 1);
+        assert_eq!(
+            empty_comp["metrics"]["sample_sync_keys"],
+            json!(["comp/empty"])
+        );
+    }
+    #[test]
+    fn arc183_curtain_patterns_and_wall_edits_roundtrip_without_base() {
+        let project = json!({
+            "uid": 18310,
+            "library": {
+                "1": { "kind": "type:wall", "name": "CW", "guid": "cw-g" },
+                "2": { "kind": "type:mullion", "name": "Thin", "guid": "m-thin" },
+                "3": { "kind": "type:mullion", "name": "Wide", "guid": "m-wide" },
+                "4": { "kind": "type:cornermullion", "name": "Corner", "guid": "m-corner" },
+                "5": { "kind": "type:curtainpanel", "name": "Glazed", "guid": "p-g" },
+                "6": { "kind": "type:curtainpanel", "name": "Solid", "guid": "p-s" },
+                "7": { "kind": "material", "name": "Steel", "guid": "mat-s" }
+            },
+            "materials": { "Steel": { "color": [120, 120, 120] } },
+            "types": {
+                "mullion": {
+                    "Thin": { "profile": { "kind": "rectangular", "width": 50.0, "depth": 150.0 }, "offset_x": 0.0, "offset_y": 0.0, "material": "mat-s" },
+                    "Wide": { "profile": { "kind": "rectangular", "width": 90.0, "depth": 150.0 }, "offset_x": 12.0, "offset_y": 0.0, "material": "mat-s" }
+                },
+                "corner_mullion": {
+                    "Corner": { "profile": { "kind": "rectangular", "width": 150.0, "depth": 150.0 }, "offset_x": 50.0, "offset_y": 50.0, "rotation": 45.0, "material": "mat-s" }
+                },
+                "curtain_panel": {
+                    "Glazed": { "thickness": 24.0, "offset": 0.0, "material": "" },
+                    "Solid": { "thickness": 24.0, "offset": 0.0, "material": "mat-s" }
+                },
+                "wall": { "CW": { "thickness": 150.0, "curtain": {
+                    "columns": { "segments": [1000.0, 2000.0], "fit": "flexible", "justify": "start" },
+                    "rows": { "segments": [3000.0], "fit": "flexible", "justify": "start" },
+                    "panels": [["p-g", "p-s"]],
+                    "vertical": [[{ "type": "m-thin" }, { "type": "m-wide" }]],
+                    "horizontal": [[{ "type": "m-thin" }, null]],
+                    "borders": { "left": { "type": "m-thin" }, "right": { "type": "m-wide" }, "bottom": null, "top": null },
+                    "continuous": "vertical", "min_panel": 5.0, "corner": "m-corner"
+                } } }
+            },
+            "elements": {
+                "10": { "guid": "l1", "category": "level", "name": "L1", "elevation": 0.0 },
+                "11": {
+                    "guid": "w-edited", "category": "wall", "type": "cw-g", "level": "l1",
+                    "start": [0.0, 0.0], "end": [6000.0, 0.0], "height": 3000.0, "location": "exterior-finish",
+                    "curtain": {
+                        "removed": [{ "part": "vertical", "column": 1, "row": 0 }],
+                        "parts": [{ "id": 77, "guid": "part-1", "at": { "part": "panel", "column": 2, "row": 0 }, "type": "p-s" }]
+                    }
+                }
+            }
+        });
+        let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        // Through text, as between two processes.
+        let mut ir: Value = serde_json::from_str(&serde_json::to_string(&ir).unwrap()).unwrap();
+        let out = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap().project;
+        let guid = |kind: &str, name: &str| {
+            let lib = out["library"].as_object().unwrap();
+            lib.values().find(|e| e["kind"] == kind && e["name"] == name).unwrap()["guid"].clone()
+        };
+        let layout = &out["types"]["wall"]["CW"]["curtain"];
+        assert_eq!(layout["vertical"][0][1]["type"], guid("type:mullion", "Wide"));
+        assert_eq!(layout["panels"][0][1], guid("type:curtainpanel", "Solid"));
+        assert_eq!(layout["corner"], guid("type:cornermullion", "Corner"));
+        assert!(layout["horizontal"][0][1].is_null());
+        assert_eq!(layout["min_panel"], 5.0);
+        assert_eq!(out["types"]["mullion"]["Wide"]["offset_x"], 12.0);
+        assert_eq!(out["types"]["corner_mullion"]["Corner"]["rotation"], 45.0);
+        assert_eq!(out["types"]["corner_mullion"]["Corner"]["material"], guid("material", "Steel"));
+
+        let edits = |p: &Value| {
+            p["elements"].as_object().unwrap().values().find(|e| e["category"] == "wall").unwrap()["curtain"].clone()
+        };
+        let got = edits(&out);
+        assert_eq!(got["removed"], json!([{ "part": "vertical", "column": 1, "row": 0 }]));
+        assert_eq!(got["parts"][0]["type"], guid("type:curtainpanel", "Solid"));
+        assert!(got["parts"][0].get("id").is_none());
+
+        // A grid changed in the IR no longer fits the edits: they are left out, and the writer says so.
+        let wall = ir["elements"].as_array_mut().unwrap().iter_mut().find(|e| e["kind"] == "wall").unwrap();
+        wall["curtain"]["columns"] = json!([3000.0, 3000.0]);
+        let changed = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+        assert!(edits(&changed.project).is_null());
+        assert!(changed.diagnostics.iter().any(|d| d["code"] == "BIMCRAFT_CURTAIN_EDITS_DROPPED"));
     }
 }

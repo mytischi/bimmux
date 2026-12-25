@@ -1,0 +1,222 @@
+//! Carries BIMCraft curtain wall patterns and per-wall edits through the IR.
+//!
+//! The IR keeps one mullion type per direction and one panel type per wall type, which is what Revit gets.
+//! BIMCraft walls hold more: a type per cell, removed grid segments, replaced panels, lines added by hand.
+//! Reading stores that source next to the simplified spec; writing puts it back while the spec is unchanged.
+
+use serde_json::{json, Map, Value};
+
+pub const TYPE_KEY: &str = "bimcraft_curtain_layout";
+pub const WALL_KEY: &str = "bimcraft_curtain_edits";
+
+/// Kept by the writer itself: the cells of doors, windows, and walls standing in the grid.
+const DERIVED: [&str; 2] = ["openings", "walled"];
+
+/// The `types` table of a library kind a curtain wall refers to.
+fn table_of(kind: &str) -> Option<&'static str> {
+    match kind {
+        "type:mullion" => Some("mullion"),
+        "type:cornermullion" => Some("corner_mullion"),
+        "type:curtainpanel" => Some("curtain_panel"),
+        "type:wall" => Some("wall"),
+        _ => None,
+    }
+}
+
+fn each_string(v: &Value, f: &mut dyn FnMut(&str)) {
+    match v {
+        Value::String(s) => f(s),
+        Value::Array(a) => a.iter().for_each(|x| each_string(x, f)),
+        Value::Object(m) => m.values().for_each(|x| each_string(x, f)),
+        _ => {}
+    }
+}
+
+fn map_strings(v: &mut Value, f: &dyn Fn(&str) -> Option<String>) {
+    match v {
+        Value::String(s) => {
+            if let Some(n) = f(s) {
+                *s = n;
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| map_strings(x, f)),
+        Value::Object(m) => m.values_mut().for_each(|x| map_strings(x, f)),
+        _ => {}
+    }
+}
+
+/// Element ids belong to the source project; parts keep their GUIDs and BIMCraft numbers them again.
+fn drop_ids(v: &mut Value) {
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(drop_ids),
+        Value::Object(m) => {
+            m.remove("id");
+            m.values_mut().for_each(drop_ids);
+        }
+        _ => {}
+    }
+}
+
+/// Equal up to the last digits a number loses in JSON.
+fn same(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => {
+            (x.as_f64().unwrap_or(f64::NAN) - y.as_f64().unwrap_or(f64::NAN)).abs() < 1e-6
+        }
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q)),
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, p)| y.get(k).is_some_and(|q| same(p, q)))
+        }
+        _ => a == b,
+    }
+}
+
+/// The library types `v` names by GUID, each with its definition: GUIDs differ in the written project.
+fn refs(project: &Map<String, Value>, v: &Value) -> Value {
+    let mut out = Map::new();
+    let Some(library) = project.get("library").and_then(Value::as_object) else { return Value::Object(out) };
+    let text = |e: &Value, k: &str| e.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    each_string(v, &mut |s| {
+        if out.contains_key(s) {
+            return;
+        }
+        let entry = library.values().find(|e| e.get("guid").and_then(Value::as_str) == Some(s));
+        let named = |table: &str| project.get("types").and_then(|t| t.get(table)).is_some_and(|t| t.get(s).is_some());
+        let (kind, name) = match entry {
+            Some(e) => (text(e, "kind"), text(e, "name")),
+            // Older projects name the type itself.
+            None if named("mullion") => ("type:mullion".to_string(), s.to_string()),
+            None if named("curtain_panel") => ("type:curtainpanel".to_string(), s.to_string()),
+            None => return,
+        };
+        let Some(table) = table_of(&kind) else { return };
+        let mut item = json!({ "kind": kind, "name": name });
+        // Wall types travel as IR system types of their own.
+        if table != "wall" {
+            if let Some(def) = project.get("types").and_then(|t| t.get(table)).and_then(|t| t.get(&name)) {
+                let mut def = def.clone();
+                let mat = def.get("material").and_then(Value::as_str).and_then(|m| {
+                    library.values().find(|e| e.get("guid").and_then(Value::as_str) == Some(m)).map(|e| text(e, "name"))
+                });
+                if let Some(m) = mat {
+                    def["material"] = json!(m);
+                }
+                item["def"] = def;
+            }
+        }
+        out.insert(s.to_string(), item);
+    });
+    Value::Object(out)
+}
+
+/// Adds the full pattern of each curtain wall type to its IR system type.
+pub fn attach_layouts(project: &Map<String, Value>, system_types: &mut [Value]) {
+    for st in system_types {
+        let Some(spec) = st.get("curtain").cloned() else { continue };
+        let Some(source) = st
+            .get("name")
+            .and_then(Value::as_str)
+            .and_then(|n| project.get("types")?.get("wall")?.get(n))
+            .filter(|t| t.get("curtain").is_some_and(Value::is_object))
+        else {
+            continue;
+        };
+        let layout = &source["curtain"];
+        st["extensions"][TYPE_KEY] = json!({
+            "spec": spec,
+            "thickness": source.get("thickness").cloned().unwrap_or(json!(0.0)),
+            "layout": layout,
+            "refs": refs(project, layout),
+        });
+    }
+}
+
+/// What this wall does apart from its type, if anything.
+pub fn wall_edits(project: &Map<String, Value>, wall: &Value, spec: &Value) -> Option<Value> {
+    let mut edits = wall.get("curtain")?.as_object()?.clone();
+    edits.retain(|k, _| !DERIVED.contains(&k.as_str()));
+    if edits.is_empty() {
+        return None;
+    }
+    let mut edits = Value::Object(edits);
+    drop_ids(&mut edits);
+    let refs = refs(project, &edits);
+    Some(json!({ "spec": spec, "edits": edits, "refs": refs }))
+}
+
+/// `part` of a stored source with the GUIDs of the project being written; adds the types it needs.
+fn restore(
+    project: &mut Map<String, Value>,
+    next_id: &mut u64,
+    source: &Value,
+    part: &str,
+    material: fn(&mut Map<String, Value>, &mut u64, &str) -> String,
+    library_entry: fn(&mut Map<String, Value>, &mut u64, &str, &str) -> String,
+) -> Option<Value> {
+    fn child<'a>(m: &'a mut Map<String, Value>, k: &str) -> Option<&'a mut Map<String, Value>> {
+        m.entry(k.to_string()).or_insert_with(|| json!({})).as_object_mut()
+    }
+    let mut out = source.get(part)?.clone();
+    let mut guids: Map<String, Value> = Map::new();
+    for (old, item) in source.get("refs").and_then(Value::as_object).into_iter().flatten() {
+        let (kind, name) = (item.get("kind")?.as_str()?, item.get("name")?.as_str()?);
+        let table = table_of(kind)?;
+        if let Some(mut def) = item.get("def").cloned() {
+            let has = project.get("types").and_then(|t| t.get(table)).and_then(|t| t.get(name)).cloned();
+            match has {
+                // The IR type doesn't carry the shift along the face.
+                Some(mut have) if table == "mullion" => {
+                    if have.get("offset_x").is_none_or(|v| v.as_f64() == Some(0.0)) {
+                        have["offset_x"] = def.get("offset_x").cloned().unwrap_or(json!(0.0));
+                        child(child(project, "types")?, table)?.insert(name.to_string(), have);
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    if let Some(m) = def.get("material").and_then(Value::as_str).filter(|m| !m.is_empty()) {
+                        let m = m.to_string();
+                        def["material"] = json!(material(project, next_id, &m));
+                    }
+                    child(child(project, "types")?, table)?.insert(name.to_string(), def);
+                }
+            }
+        }
+        let guid = library_entry(child(project, "library")?, next_id, kind, name);
+        guids.insert(old.clone(), json!(guid));
+    }
+    map_strings(&mut out, &|s| guids.get(s).and_then(Value::as_str).map(str::to_string));
+    Some(out)
+}
+
+/// The BIMCraft wall type of an IR curtain type as it was read; `None` when the spec was changed or came from elsewhere.
+pub fn restore_type(
+    project: &mut Map<String, Value>,
+    next_id: &mut u64,
+    system_type: &Value,
+    material: fn(&mut Map<String, Value>, &mut u64, &str) -> String,
+    library_entry: fn(&mut Map<String, Value>, &mut u64, &str, &str) -> String,
+) -> Option<Value> {
+    let source = system_type.get("extensions")?.get(TYPE_KEY)?;
+    if !same(source.get("spec")?, system_type.get("curtain")?) {
+        return None;
+    }
+    let layout = restore(project, next_id, source, "layout", material, library_entry)?;
+    Some(json!({ "thickness": source.get("thickness")?, "curtain": layout }))
+}
+
+/// The edits of one wall. `Err` when it has them, but its grid was changed since and they no longer fit.
+pub fn restore_edits(
+    project: &mut Map<String, Value>,
+    next_id: &mut u64,
+    wall: &Value,
+    material: fn(&mut Map<String, Value>, &mut u64, &str) -> String,
+    library_entry: fn(&mut Map<String, Value>, &mut u64, &str, &str) -> String,
+) -> Result<Option<Value>, ()> {
+    let Some(source) = wall.get("extensions").and_then(|x| x.get(WALL_KEY)) else { return Ok(None) };
+    match (source.get("spec"), wall.get("curtain")) {
+        (Some(a), Some(b)) if same(a, b) => {
+            restore(project, next_id, source, "edits", material, library_entry).map(Some).ok_or(())
+        }
+        _ => Err(()),
+    }
+}

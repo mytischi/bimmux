@@ -5,6 +5,7 @@
 
 mod bimcraft;
 mod curtain;
+mod curtain_source;
 mod railings;
 mod ramps;
 mod shafts;
