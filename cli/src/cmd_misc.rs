@@ -148,9 +148,8 @@ pub fn run_doc(cli: &Cli, action: &DocAction, json_mode: bool) -> Result<u8, Cli
 }
 
 pub fn run_export(cli: &Cli, e: &ExportArgs, json_mode: bool) -> Result<u8, CliError> {
-    let target = pipe::resolve_target(cli.target.as_deref())?;
-
     if e.list {
+        let target = pipe::resolve_target(cli.target.as_deref())?;
         let resp = pipe::call_pipe(
             &target.meta.pipe_name,
             "export_catalog",
@@ -197,15 +196,9 @@ pub fn run_export(cli: &Cli, e: &ExportArgs, json_mode: bool) -> Result<u8, CliE
         nwc_view: e.nwc_view.as_deref(),
         expected_doc: cli.doc.as_deref(),
     };
-    let params = export::build_export_params(&opts).map_err(|err| {
-        CliError::validation(
-            "INVALID_EXPORT_CONFIG",
-            err,
-            "Check --out, --formats, and --profile YAML/JSON syntax (see schema/export-preset.v0.1.json).",
-            None,
-        )
-    })?;
+    let params = export::build_export_params(&opts)?;
 
+    let target = pipe::resolve_target(cli.target.as_deref())?;
     let timeout_ms = if e.plan { 30000 } else { 610000 };
     let resp = pipe::call_pipe(&target.meta.pipe_name, "batch_export", params, timeout_ms)
         .map_err(pipe_err)?;
