@@ -184,3 +184,10 @@ def test_curtain_part_parameters_isolate_from_geometry_hash() -> None:
     assert g2 == g0
     assert m2 != m1
     assert f2 != f1
+
+    with_by_type = copy.deepcopy(updated)
+    with_by_type["curtain"]["panel_parameters_by_type"] = {"Solid": {"RUS_Name": "Spandrel"}}
+    f3, g3, m3 = vs.compute_split_hashes(with_by_type)
+    assert g3 == g0
+    assert m3 != m2
+    assert f3 != f2

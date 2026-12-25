@@ -1094,15 +1094,39 @@ def _build_project_info_records(
     return records, bool(records)
 
 
+def _effective_curtain_panel_params(
+    cw: dict[str, Any],
+    panel_type: str | None,
+) -> dict[str, Any]:
+    effective: dict[str, Any] = {}
+    common = cw.get("panel_parameters")
+    if isinstance(common, dict):
+        effective.update(common)
+    by_type = cw.get("panel_parameters_by_type")
+    if isinstance(by_type, dict) and panel_type:
+        trimmed = panel_type.strip()
+        overlay = by_type.get(trimmed)
+        if not isinstance(overlay, dict):
+            low = trimmed.lower()
+            for k, v in by_type.items():
+                if isinstance(k, str) and k.strip().lower() == low and isinstance(v, dict):
+                    overlay = v
+                    break
+        if isinstance(overlay, dict):
+            effective.update(overlay)
+    return effective
+
+
 def _curtain_wall_part_presence(
     cw: dict[str, Any],
     st_cw: dict[str, Any] | None,
     occupied_cells: set[tuple[int, int]],
-) -> tuple[bool | None, bool | None]:
-    """Determine (has_mullions, has_panels) for a curtain wall.
+) -> tuple[bool | None, bool | None, list[str] | None]:
+    """Determine (has_mullions, has_panels, known_panel_types) for a curtain wall.
 
     Returns True when the IR indicates at least one part, False when it proves zero parts,
     and None when the IR does not contain enough information to tell.
+    When panel types occurring in the wall are known from the IR, ``known_panel_types`` lists them.
     """
     cols_raw = cw.get("columns")
     rows_raw = cw.get("rows")
@@ -1152,31 +1176,61 @@ def _curtain_wall_part_presence(
     valid_occupied = {(c, r) for (c, r) in occupied_cells if 0 <= c < cols and 0 <= r < rows}
     free_cells = cols * rows - len(valid_occupied)
 
-    has_panels: bool | None
-    if isinstance(cw.get("panel_parameters"), dict):
-        has_panels = True
-    else:
-        has_explicit_panel = False
-        for p in cw.get("panels") or []:
-            if not isinstance(p, dict) or not _str_or_none(p.get("type")):
-                continue
-            try:
-                pc, pr = int(p["column"]), int(p["row"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            if 0 <= pc < cols and 0 <= pr < rows and (pc, pr) not in valid_occupied:
-                has_explicit_panel = True
-                break
-        if has_explicit_panel:
-            has_panels = True
-        elif isinstance(st_cw, dict):
-            has_panels = bool(_str_or_none(st_cw.get("panel"))) and free_cells > 0
-        elif free_cells <= 0:
-            has_panels = False
-        else:
-            has_panels = None
+    override_by_cell: dict[tuple[int, int], str] = {}
+    for p in cw.get("panels") or []:
+        if not isinstance(p, dict):
+            continue
+        ptype = _str_or_none(p.get("type"))
+        if not ptype:
+            continue
+        try:
+            pc, pr = int(p["column"]), int(p["row"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if 0 <= pc < cols and 0 <= pr < rows and (pc, pr) not in valid_occupied:
+            override_by_cell[(pc, pr)] = ptype
 
-    return has_mullions, has_panels
+    pbt_raw = cw.get("panel_parameters_by_type")
+    pbt_types = (
+        [k.strip() for k in pbt_raw.keys() if isinstance(k, str) and k.strip()]
+        if isinstance(pbt_raw, dict)
+        else []
+    )
+    has_panel_params_obj = isinstance(cw.get("panel_parameters"), dict)
+
+    has_panels: bool | None
+    known_panel_types: list[str] | None = None
+
+    if isinstance(st_cw, dict):
+        types_set: set[str] = set(override_by_cell.values())
+        default_cells = free_cells - len(override_by_cell)
+        default_panel = _str_or_none(st_cw.get("panel"))
+        if default_cells > 0 and default_panel:
+            types_set.add(default_panel)
+        if types_set:
+            has_panels = True
+            known_panel_types = sorted(types_set)
+        elif pbt_types:
+            has_panels = True
+            known_panel_types = sorted(set(pbt_types))
+        elif has_panel_params_obj:
+            has_panels = True
+        else:
+            has_panels = False
+    elif free_cells > 0 and len(override_by_cell) == free_cells:
+        has_panels = True
+        known_panel_types = sorted(set(override_by_cell.values()))
+    elif pbt_types:
+        has_panels = True
+        known_panel_types = sorted(set(override_by_cell.values()) | set(pbt_types))
+    elif has_panel_params_obj or len(override_by_cell) > 0:
+        has_panels = True
+    elif free_cells <= 0:
+        has_panels = False
+    else:
+        has_panels = None
+
+    return has_mullions, has_panels, known_panel_types
 
 
 def _build_virtual_curtain_part_record(
@@ -1185,13 +1239,15 @@ def _build_virtual_curtain_part_record(
     part_suffix: str,
     ifc_class: str,
     part_params: dict[str, Any] | None,
+    *,
+    object_type: str | None = None,
 ) -> ElementRecord:
     prefixed, unprefixed, by_base = _build_prop_maps(part_params)
     attrs: dict[str, Any] = {
         "Name": None,
         "LongName": None,
         "Description": None,
-        "ObjectType": None,
+        "ObjectType": object_type,
         "Tag": None,
         "GlobalId": None,
         "PredefinedType": None,
@@ -1200,11 +1256,11 @@ def _build_virtual_curtain_part_record(
     return ElementRecord(
         sync_key=f"{wall_sync_key}#{part_suffix}",
         raw=wall_el,
-        kind=f"curtain_{part_suffix}",
+        kind=f"curtain_{part_suffix.split('/', 1)[0]}",
         ifc_class=ifc_class,
         ifc_class_upper=ifc_class.upper(),
         predefined_type=None,
-        object_type=None,
+        object_type=object_type,
         attrs=attrs,
         material=None,
         prefixed_props=prefixed,
@@ -1274,7 +1330,7 @@ def build_model_index(doc: dict[str, Any]) -> ModelIndex:
             type_name = _str_or_none(el.get("type_name"))
             st_cw = curtain_wall_types.get(type_name.lower()) if type_name else None
             occupied = insert_cells_by_wall.get(wall_sk, set())
-            has_mullions, has_panels = _curtain_wall_part_presence(cw, st_cw, occupied)
+            has_mullions, has_panels, known_panel_types = _curtain_wall_part_presence(cw, st_cw, occupied)
 
             if has_mullions is True:
                 mp = cw.get("mullion_parameters") if isinstance(cw.get("mullion_parameters"), dict) else {}
@@ -1285,10 +1341,19 @@ def build_model_index(doc: dict[str, Any]) -> ModelIndex:
                 unchecked_curtain_mullion_walls += 1
 
             if has_panels is True:
-                pp = cw.get("panel_parameters") if isinstance(cw.get("panel_parameters"), dict) else {}
-                prec = _build_virtual_curtain_part_record(el, wall_sk, "panels", "IfcPlate", pp)
-                records.append(prec)
-                by_class_upper.setdefault(prec.ifc_class_upper, []).append(prec)
+                if known_panel_types:
+                    for ptype in known_panel_types:
+                        eff = _effective_curtain_panel_params(cw, ptype)
+                        prec = _build_virtual_curtain_part_record(
+                            el, wall_sk, f"panels/{ptype}", "IfcPlate", eff, object_type=ptype
+                        )
+                        records.append(prec)
+                        by_class_upper.setdefault(prec.ifc_class_upper, []).append(prec)
+                else:
+                    pp = cw.get("panel_parameters") if isinstance(cw.get("panel_parameters"), dict) else {}
+                    prec = _build_virtual_curtain_part_record(el, wall_sk, "panels", "IfcPlate", pp)
+                    records.append(prec)
+                    by_class_upper.setdefault(prec.ifc_class_upper, []).append(prec)
             elif has_panels is None:
                 unchecked_curtain_panel_walls += 1
 
@@ -1806,12 +1871,27 @@ def apply_constant_sets(doc: dict[str, Any], assignments: list[tuple[str, Any]])
 
         curtain = el.get("curtain")
         if kind == "wall" and isinstance(curtain, dict):
-            for part_key in ("mullion_parameters", "panel_parameters"):
-                part_params = curtain.get(part_key)
-                if isinstance(part_params, dict):
+            m_params = curtain.get("mullion_parameters")
+            if isinstance(m_params, dict):
+                for key, val in assignments:
+                    if not _has_existing_param(key, m_params):
+                        m_params[key] = val
+                        filled += 1
+            p_params = curtain.get("panel_parameters")
+            if isinstance(p_params, dict):
+                for key, val in assignments:
+                    if not _has_existing_param(key, p_params):
+                        p_params[key] = val
+                        filled += 1
+            p_by_type = curtain.get("panel_parameters_by_type")
+            if isinstance(p_by_type, dict):
+                common_p = p_params if isinstance(p_params, dict) else {}
+                for type_params in p_by_type.values():
+                    if not isinstance(type_params, dict):
+                        continue
                     for key, val in assignments:
-                        if not _has_existing_param(key, part_params):
-                            part_params[key] = val
+                        if not _has_existing_param(key, common_p) and not _has_existing_param(key, type_params):
+                            type_params[key] = val
                             filled += 1
 
     pinfo = doc.get("project_info")

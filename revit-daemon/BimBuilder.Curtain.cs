@@ -14,6 +14,72 @@ namespace Bimmux.RevitDaemon
     ///   family_instance.cell = { column, row }  (0-based, with host_sync_key = the curtain wall)
     ///   system_types: kind "mullion", kind "curtain_panel", and kind "wall" with a "curtain" object.
     /// </summary>
+    /// <summary>
+    /// Aggregates unmatched <c>curtain.panel_parameters_by_type</c> keys to one warning per type name.
+    /// </summary>
+    internal sealed class CurtainPanelTypeWarningAggregator
+    {
+        private sealed class Bucket
+        {
+            public string PanelTypeName;
+            public readonly HashSet<string> WallSyncKeys = new HashSet<string>(StringComparer.Ordinal);
+            public readonly List<string> SampleSyncKeys = new List<string>(5);
+        }
+
+        private readonly Dictionary<string, Bucket> _buckets = new Dictionary<string, Bucket>(StringComparer.OrdinalIgnoreCase);
+
+        public void Record(string panelTypeName, string wallSyncKey)
+        {
+            if (string.IsNullOrWhiteSpace(panelTypeName))
+                return;
+            string key = panelTypeName.Trim();
+            if (!_buckets.TryGetValue(key, out var b))
+            {
+                b = new Bucket { PanelTypeName = key };
+                _buckets[key] = b;
+            }
+            string sk = string.IsNullOrWhiteSpace(wallSyncKey) ? "(unnamed)" : wallSyncKey.Trim();
+            if (b.WallSyncKeys.Add(sk) && b.SampleSyncKeys.Count < 5)
+                b.SampleSyncKeys.Add(sk);
+        }
+
+        public int Count => _buckets.Count;
+
+        public void FlushTo(List<Dictionary<string, object>> warnings)
+        {
+            if (warnings == null || _buckets.Count == 0)
+                return;
+
+            foreach (var key in _buckets.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase))
+            {
+                var b = _buckets[key];
+                int n = b.WallSyncKeys.Count;
+                string wallWord = n == 1 ? "wall" : "walls";
+                string samplePart = b.SampleSyncKeys.Count == 0
+                    ? string.Empty
+                    : (n > b.SampleSyncKeys.Count
+                        ? $" (e.g. {string.Join(", ", b.SampleSyncKeys)}, ...)"
+                        : $" ({string.Join(", ", b.SampleSyncKeys)})");
+
+                var w = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "curtain_wall",
+                    ["severity"] = "warning",
+                    ["code"] = "CURTAIN_PANEL_TYPE_NOT_FOUND",
+                    ["panel_type"] = b.PanelTypeName,
+                    ["count"] = n,
+                    ["sync_keys"] = b.SampleSyncKeys.Cast<object>().ToList(),
+                    ["message"] = $"Panel type '{b.PanelTypeName}' in 'curtain.panel_parameters_by_type' matched no panel on {n} {wallWord}{samplePart}."
+                };
+                if (b.SampleSyncKeys.Count > 0)
+                    w["sync_key"] = b.SampleSyncKeys[0];
+                warnings.Add(w);
+            }
+
+            _buckets.Clear();
+        }
+    }
+
     internal static partial class BimBuilder
     {
         internal const double CurtainGridTolMm = 1.0;
@@ -474,6 +540,104 @@ namespace Bimmux.RevitDaemon
             return JsonCodec.FindObject(spec, "panel_parameters");
         }
 
+        internal static Dictionary<string, Dictionary<string, object>> GetCurtainPanelParametersByType(Dictionary<string, object> el)
+        {
+            var spec = JsonCodec.FindObject(el, "curtain");
+            var raw = JsonCodec.FindObject(spec, "panel_parameters_by_type");
+            if (raw == null || raw.Count == 0)
+                return null;
+
+            var result = new Dictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
+            foreach (var kv in raw)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value is Dictionary<string, object> map)
+                    result[kv.Key] = map;
+            }
+            return result.Count > 0 ? result : null;
+        }
+
+        internal static bool HasAnyCurtainPanelParameters(Dictionary<string, object> el)
+        {
+            var common = GetCurtainPanelParameters(el);
+            if (common != null && common.Count > 0)
+                return true;
+            var byType = GetCurtainPanelParametersByType(el);
+            return byType != null && byType.Values.Any(m => m != null && m.Count > 0);
+        }
+
+        /// <summary>
+        /// Pure-managed overlay computing effective instance parameters for one curtain panel:
+        /// <c>curtain.panel_parameters</c> overlaid per parameter name by the matching entry of
+        /// <c>curtain.panel_parameters_by_type</c> (matched exact, then case-insensitively on trimmed type name).
+        /// </summary>
+        internal static Dictionary<string, object> GetEffectiveCurtainPanelParameters(
+            Dictionary<string, object> el,
+            string panelTypeName)
+        {
+            var effective = new Dictionary<string, object>(StringComparer.Ordinal);
+            var common = GetCurtainPanelParameters(el);
+            if (common != null)
+            {
+                foreach (var kv in common)
+                    effective[kv.Key] = kv.Value;
+            }
+
+            var byType = GetCurtainPanelParametersByType(el);
+            if (byType != null && !string.IsNullOrWhiteSpace(panelTypeName))
+            {
+                string trimmed = panelTypeName.Trim();
+                if (!byType.TryGetValue(trimmed, out var overlay))
+                {
+                    foreach (var kv in byType)
+                    {
+                        if (string.Equals(kv.Key.Trim(), trimmed, StringComparison.OrdinalIgnoreCase))
+                        {
+                            overlay = kv.Value;
+                            break;
+                        }
+                    }
+                }
+                if (overlay != null)
+                {
+                    foreach (var kv in overlay)
+                        effective[kv.Key] = kv.Value;
+                }
+            }
+
+            return effective;
+        }
+
+        /// <summary>
+        /// Pure-managed check returning any keys in <c>curtain.panel_parameters_by_type</c>
+        /// that match no panel type present on the wall.
+        /// </summary>
+        internal static List<string> FindUnmatchedCurtainPanelParameterTypes(
+            Dictionary<string, object> el,
+            IEnumerable<string> presentPanelTypeNames)
+        {
+            var unmatched = new List<string>();
+            var byType = GetCurtainPanelParametersByType(el);
+            if (byType == null || byType.Count == 0)
+                return unmatched;
+
+            var present = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (presentPanelTypeNames != null)
+            {
+                foreach (var name in presentPanelTypeNames)
+                {
+                    if (!string.IsNullOrWhiteSpace(name))
+                        present.Add(name.Trim());
+                }
+            }
+
+            foreach (var key in byType.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase))
+            {
+                if (!present.Contains(key.Trim()))
+                    unmatched.Add(key);
+            }
+            return unmatched;
+        }
+
         /// <summary>
         /// Pure-managed collector mapping each curtain wall sync_key to the set of (column, row) cells
         /// claimed by own IR elements (doors, windows, or custom panels with host_sync_key + cell).
@@ -517,11 +681,22 @@ namespace Bimmux.RevitDaemon
 
         /// <summary>
         /// Pure-managed enumerator of shared parameter binding requests implied by
-        /// <c>curtain.mullion_parameters</c> and <c>curtain.panel_parameters</c> before a wall exists in Revit.
+        /// <c>curtain.mullion_parameters</c>, <c>curtain.panel_parameters</c>, and
+        /// <c>curtain.panel_parameters_by_type</c> before a wall exists in Revit.
         /// </summary>
         internal static IEnumerable<(string Name, object Value, string CategoryKey)> EnumerateCurtainPartSharedParamRequests(
             Dictionary<string, object> el,
             bool hasBasicWallPanel = false)
+        {
+            var basicSet = hasBasicWallPanel ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "__any_basic__" } : null;
+            return EnumerateCurtainPartSharedParamRequests(el, basicSet, defaultPanelTypeName: null, forceBasicForCommon: hasBasicWallPanel);
+        }
+
+        internal static IEnumerable<(string Name, object Value, string CategoryKey)> EnumerateCurtainPartSharedParamRequests(
+            Dictionary<string, object> el,
+            ISet<string> basicWallTypeNames,
+            string defaultPanelTypeName = null,
+            bool forceBasicForCommon = false)
         {
             var mullionParams = GetCurtainMullionParameters(el);
             if (mullionParams != null)
@@ -533,15 +708,63 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
-            var panelParams = GetCurtainPanelParameters(el);
-            if (panelParams != null)
+            if (!HasAnyCurtainPanelParameters(el))
+                yield break;
+
+            var candidateTypes = new List<string>();
+            var seenTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void AddType(string name)
             {
-                foreach (var kv in panelParams)
+                if (!string.IsNullOrWhiteSpace(name) && seenTypes.Add(name.Trim()))
+                    candidateTypes.Add(name.Trim());
+            }
+
+            AddType(defaultPanelTypeName);
+            var curtainSpec = JsonCodec.FindObject(el, "curtain");
+            if (curtainSpec != null && curtainSpec.TryGetValue("panels", out var panelsRaw) && panelsRaw is IList<object> panelsList)
+            {
+                foreach (var item in panelsList.OfType<Dictionary<string, object>>())
+                    AddType(JsonCodec.GetString(item, "type"));
+            }
+            var byType = GetCurtainPanelParametersByType(el);
+            if (byType != null)
+            {
+                foreach (var key in byType.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase))
+                    AddType(key);
+            }
+
+            bool yieldedNonBasicCommon = false;
+            foreach (var pType in candidateTypes)
+            {
+                bool isBasic = basicWallTypeNames != null && basicWallTypeNames.Contains(pType);
+                string catKey = isBasic ? "OST_Walls" : "OST_CurtainWallPanels";
+                if (!isBasic)
+                    yieldedNonBasicCommon = true;
+                foreach (var kv in GetEffectiveCurtainPanelParameters(el, pType))
                 {
-                    if (kv.Value == null) continue;
-                    yield return (kv.Key, kv.Value, "OST_CurtainWallPanels");
-                    if (hasBasicWallPanel)
-                        yield return (kv.Key, kv.Value, "OST_Walls");
+                    if (kv.Value != null)
+                        yield return (kv.Key, kv.Value, catKey);
+                }
+            }
+
+            var commonParams = GetCurtainPanelParameters(el);
+            if (commonParams != null && commonParams.Count > 0)
+            {
+                if (!yieldedNonBasicCommon)
+                {
+                    foreach (var kv in commonParams)
+                    {
+                        if (kv.Value != null)
+                            yield return (kv.Key, kv.Value, "OST_CurtainWallPanels");
+                    }
+                }
+                if (forceBasicForCommon)
+                {
+                    foreach (var kv in commonParams)
+                    {
+                        if (kv.Value != null)
+                            yield return (kv.Key, kv.Value, "OST_Walls");
+                    }
                 }
             }
         }
@@ -622,6 +845,61 @@ namespace Bimmux.RevitDaemon
             }
 
             return uniform.Count > 0 ? uniform : null;
+        }
+
+        /// <summary>
+        /// Pure-managed pull splitter for curtain panels:
+        /// parameters uniform over all panels go to <c>Common</c> (<c>panel_parameters</c>);
+        /// parameters uniform only within a single panel type go to <c>ByType</c> (<c>panel_parameters_by_type</c>).
+        /// </summary>
+        internal static (Dictionary<string, object> Common, Dictionary<string, Dictionary<string, object>> ByType)
+            SplitUniformCurtainPanelParameters(
+                IReadOnlyList<(string TypeName, Dictionary<string, object> Parameters)> panels)
+        {
+            if (panels == null || panels.Count == 0)
+                return (null, null);
+
+            var common = IntersectUniformParameters(panels.Select(p => p.Parameters).ToList());
+
+            var groups = new Dictionary<string, List<Dictionary<string, object>>>(StringComparer.Ordinal);
+            foreach (var (typeName, paramMap) in panels)
+            {
+                if (string.IsNullOrWhiteSpace(typeName))
+                    continue;
+                string key = typeName.Trim();
+                if (!groups.TryGetValue(key, out var list))
+                {
+                    list = new List<Dictionary<string, object>>();
+                    groups[key] = list;
+                }
+                list.Add(paramMap);
+            }
+
+            Dictionary<string, Dictionary<string, object>> byType = null;
+            if (groups.Count > 0)
+            {
+                foreach (var typeName in groups.Keys.OrderBy(k => k, StringComparer.Ordinal))
+                {
+                    var uniform = IntersectUniformParameters(groups[typeName]);
+                    if (uniform == null || uniform.Count == 0)
+                        continue;
+
+                    var specific = new Dictionary<string, object>(StringComparer.Ordinal);
+                    foreach (var kv in uniform)
+                    {
+                        if (common != null && common.TryGetValue(kv.Key, out var commonVal) && PulledParamValuesEqual(commonVal, kv.Value))
+                            continue;
+                        specific[kv.Key] = kv.Value;
+                    }
+                    if (specific.Count > 0)
+                    {
+                        byType ??= new Dictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
+                        byType[typeName] = specific;
+                    }
+                }
+            }
+
+            return (common, byType);
         }
 
         internal static bool HasCurtainSpec(Dictionary<string, object> el)
@@ -772,16 +1050,30 @@ namespace Bimmux.RevitDaemon
             return result;
         }
 
+        internal static string GetCurtainPanelTypeName(Element panel)
+        {
+            if (panel == null || !panel.IsValidObject)
+                return null;
+            if (panel is Wall wall)
+                return wall.WallType?.Name;
+            if (panel is FamilyInstance fi && fi.Symbol != null)
+                return fi.Symbol.Name;
+            var tid = panel.GetTypeId();
+            if (tid != null && tid != ElementId.InvalidElementId)
+                return (panel.Document?.GetElement(tid) as ElementType)?.Name;
+            return null;
+        }
+
         internal static void ApplyCurtainPartParameters(BimBuildContext b, Wall wall, Dictionary<string, object> el, string syncKey)
         {
             if (b == null || wall?.CurtainGrid == null || el == null)
                 return;
 
             var mullionParams = GetCurtainMullionParameters(el);
-            var panelParams = GetCurtainPanelParameters(el);
             bool hasMullionParams = mullionParams != null && mullionParams.Count > 0;
-            bool hasPanelParams = panelParams != null && panelParams.Count > 0;
-            if (!hasMullionParams && !hasPanelParams)
+            bool hasPanelParams = HasAnyCurtainPanelParameters(el);
+            bool hasByTypeKeys = GetCurtainPanelParametersByType(el) != null;
+            if (!hasMullionParams && !hasPanelParams && !hasByTypeKeys)
                 return;
 
             if (hasMullionParams)
@@ -794,18 +1086,27 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
-            if (hasPanelParams)
+            if (hasPanelParams || hasByTypeKeys)
             {
                 string panelKey = string.IsNullOrEmpty(syncKey) ? "#panels" : syncKey + "#panels";
                 HashSet<(int Column, int Row)> claimedCells = null;
                 if (!string.IsNullOrEmpty(syncKey))
                     b.CurtainInsertCellsByWall.TryGetValue(syncKey, out claimedCells);
 
-                foreach (var panel in GetCurtainWallPanelsExcludingOwn(wall, syncKey, claimedCells))
+                var panels = GetCurtainWallPanelsExcludingOwn(wall, syncKey, claimedCells);
+                var presentTypeNames = new List<string>(panels.Count);
+                foreach (var panel in panels)
                 {
-                    foreach (var kv in panelParams)
+                    string pTypeName = GetCurtainPanelTypeName(panel);
+                    if (!string.IsNullOrWhiteSpace(pTypeName))
+                        presentTypeNames.Add(pTypeName);
+                    var effective = GetEffectiveCurtainPanelParameters(el, pTypeName);
+                    foreach (var kv in effective)
                         TrySetParameter(b, panel, kv.Key, kv.Value, panelKey, isInstance: true);
                 }
+
+                foreach (var unmatched in FindUnmatchedCurtainPanelParameterTypes(el, presentTypeNames))
+                    b.UnmatchedCurtainPanelTypes.Record(unmatched, syncKey);
             }
         }
 
@@ -1213,12 +1514,19 @@ namespace Bimmux.RevitDaemon
             if (uniformMullions != null && uniformMullions.Count > 0)
                 res["mullion_parameters"] = uniformMullions;
 
-            var panelParamSets = GetCurtainWallPanelsExcludingOwn(wall, wallSyncKey, claimedCells: null)
-                .Select(p => SyncEngine.ReadPulledElementParameters(p, extraParams))
+            var panelEntries = GetCurtainWallPanelsExcludingOwn(wall, wallSyncKey, claimedCells: null)
+                .Select(p => (GetCurtainPanelTypeName(p), SyncEngine.ReadPulledElementParameters(p, extraParams)))
                 .ToList();
-            var uniformPanels = IntersectUniformParameters(panelParamSets);
+            var (uniformPanels, byTypePanels) = SplitUniformCurtainPanelParameters(panelEntries);
             if (uniformPanels != null && uniformPanels.Count > 0)
                 res["panel_parameters"] = uniformPanels;
+            if (byTypePanels != null && byTypePanels.Count > 0)
+            {
+                res["panel_parameters_by_type"] = byTypePanels.ToDictionary(
+                    kv => kv.Key,
+                    kv => (object)kv.Value,
+                    StringComparer.Ordinal);
+            }
 
             return res;
         }

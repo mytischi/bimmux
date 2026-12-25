@@ -743,6 +743,24 @@ fn validate_curtain(base_path: &str, sync_key: &str, el: &Map<String, Value>, cw
             }
         }
     }
+    if let Some(raw) = cw.get("panel_parameters_by_type").filter(|v| !v.is_null()) {
+        let Some(by_type) = raw.as_object() else {
+            return fail(
+                ".panel_parameters_by_type",
+                "'panel_parameters_by_type' must be a JSON object keyed by panel type name.".to_string(),
+                "Provide {\"<panel type>\": {\"<param>\": <value>}} using the same value forms as element 'parameters'.",
+            );
+        };
+        for (ptype, pmap) in by_type {
+            if !pmap.is_null() && !pmap.is_object() {
+                return fail(
+                    &format!(".panel_parameters_by_type.{ptype}"),
+                    format!("'panel_parameters_by_type.{ptype}' must be a JSON object."),
+                    "Provide a map of parameter names to values for each panel type.",
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -998,6 +1016,16 @@ pub fn compute_split_hashes(element: &Map<String, Value>) -> SplitHashes {
                 Value::Object(pp.clone()),
             );
         }
+        if let Some(pbt) = cw
+            .get("panel_parameters_by_type")
+            .and_then(Value::as_object)
+            .filter(|m| !m.is_empty())
+        {
+            meta_map.insert(
+                "curtain_panel_parameters_by_type".to_string(),
+                Value::Object(pbt.clone()),
+            );
+        }
     }
 
     let mut meta_out = String::with_capacity(256);
@@ -1013,7 +1041,11 @@ pub fn compute_split_hashes(element: &Map<String, Value>) -> SplitHashes {
     }
 }
 
-const EXCLUDED_CURTAIN_GEOM_KEYS: &[&str] = &["mullion_parameters", "panel_parameters"];
+const EXCLUDED_CURTAIN_GEOM_KEYS: &[&str] = &[
+    "mullion_parameters",
+    "panel_parameters",
+    "panel_parameters_by_type",
+];
 
 fn write_canonical_geom_map(map: &Map<String, Value>, out: &mut String, excluded_keys: &[&str]) {
     out.push('{');
@@ -1168,7 +1200,8 @@ mod tests {
         let good = json!({ "columns": [800, 1000, 1200], "rows": [2150, 650],
             "remove_mullions": [{ "column": 1, "row": 0, "side": "bottom" }],
             "mullion_parameters": { "RUS_Name": "Mullion", "Test_Len": { "value": 50, "unit": "mm" } },
-            "panel_parameters": { "RUS_Name": "Glazing", "bip:ALL_MODEL_MARK": "P-1" } });
+            "panel_parameters": { "RUS_Name": "Glazing", "bip:ALL_MODEL_MARK": "P-1" },
+            "panel_parameters_by_type": { "Solid": { "RUS_Name": "Spandrel" } } });
         let cell = json!({ "column": 1, "row": 0 });
         assert!(check(good.clone(), cell.clone()).is_ok());
         assert_eq!(check(good, json!({ "column": -1, "row": 0 })).unwrap_err(), "INVALID_CURTAIN_CELL");
@@ -1180,6 +1213,8 @@ mod tests {
             json!({ "remove_mullions": [{ "column": 0, "row": 0, "side": "sill" }] }),
             json!({ "columns": [3000], "rows": [2800], "mullion_parameters": ["bad"] }),
             json!({ "columns": [3000], "rows": [2800], "panel_parameters": "bad" }),
+            json!({ "columns": [3000], "rows": [2800], "panel_parameters_by_type": "bad" }),
+            json!({ "columns": [3000], "rows": [2800], "panel_parameters_by_type": { "Solid": "bad" } }),
         ] {
             assert_eq!(check(bad.clone(), cell.clone()).unwrap_err(), "INVALID_CURTAIN_GRID", "{bad}");
         }
@@ -1212,6 +1247,14 @@ mod tests {
         assert_eq!(h2.geometry_hash, h0.geometry_hash);
         assert_ne!(h2.meta_hash, h1.meta_hash);
         assert_ne!(h2.full_hash, h1.full_hash);
+
+        let mut with_by_type = changed_parts.clone();
+        with_by_type["curtain"]["panel_parameters_by_type"] =
+            json!({ "Solid": { "RUS_Name": "Spandrel" } });
+        let h3 = compute_split_hashes(with_by_type.as_object().unwrap());
+        assert_eq!(h3.geometry_hash, h0.geometry_hash);
+        assert_ne!(h3.meta_hash, h2.meta_hash);
+        assert_ne!(h3.full_hash, h2.full_hash);
     }
 
     #[test]

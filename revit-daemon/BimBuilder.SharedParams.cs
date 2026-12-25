@@ -1310,16 +1310,26 @@ namespace Bimmux.RevitDaemon
                     .Where(t => t.Kind == WallKind.Basic && !string.IsNullOrWhiteSpace(t.Name))
                     .Select(t => t.Name.Trim()),
                 StringComparer.OrdinalIgnoreCase);
+            var wallTypeDefaultPanelByName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (ir != null && ir.TryGetValue("system_types", out var stObj) && stObj is IList<object> stList)
             {
                 foreach (var st in stList.OfType<Dictionary<string, object>>())
                 {
-                    if (string.Equals(JsonCodec.GetString(st, "kind")?.Trim(), "wall", StringComparison.OrdinalIgnoreCase) &&
-                        JsonCodec.FindObject(st, "curtain") == null)
+                    if (!string.Equals(JsonCodec.GetString(st, "kind")?.Trim(), "wall", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    string wn = JsonCodec.GetString(st, "name")?.Trim();
+                    if (string.IsNullOrEmpty(wn))
+                        continue;
+                    var stCw = JsonCodec.FindObject(st, "curtain");
+                    if (stCw == null)
                     {
-                        string wn = JsonCodec.GetString(st, "name")?.Trim();
-                        if (!string.IsNullOrEmpty(wn))
-                            basicWallTypeNames.Add(wn);
+                        basicWallTypeNames.Add(wn);
+                    }
+                    else
+                    {
+                        string defPanel = JsonCodec.GetString(stCw, "panel")?.Trim();
+                        if (!string.IsNullOrEmpty(defPanel))
+                            wallTypeDefaultPanelByName[wn] = defPanel;
                     }
                 }
             }
@@ -1378,11 +1388,16 @@ namespace Bimmux.RevitDaemon
                     }
 
                     var mullionParams = GetCurtainMullionParameters(el);
-                    var panelParams = GetCurtainPanelParameters(el);
                     bool hasMullionParams = mullionParams != null && mullionParams.Count > 0;
-                    bool hasPanelParams = panelParams != null && panelParams.Count > 0;
+                    bool hasPanelParams = HasAnyCurtainPanelParameters(el);
                     if (!hasMullionParams && !hasPanelParams)
                         continue;
+
+                    string reqWallType = JsonCodec.GetString(el, "type_name")?.Trim();
+                    string defaultPanelName = (!string.IsNullOrEmpty(reqWallType) &&
+                        wallTypeDefaultPanelByName.TryGetValue(reqWallType, out var dp))
+                        ? dp
+                        : null;
 
                     if (liveElem is Wall liveCurtainWall && liveCurtainWall.CurtainGrid != null)
                     {
@@ -1399,9 +1414,10 @@ namespace Bimmux.RevitDaemon
                                         AddReq(spDef, isInstance: true, "OST_CurtainWallMullions");
                                     continue;
                                 }
+                                bool guidMismatch = SharedParamBindingPlanner.IsBoundWithOtherGuid(session.ExistingBindings, spDef.Name, spDef.Guid);
                                 foreach (var m in liveMullions)
                                 {
-                                    if (ResolveElementParameter(m, kv.Key, kv.Value, session) == null)
+                                    if (guidMismatch || ResolveElementParameter(m, kv.Key, kv.Value, session) == null)
                                     {
                                         string mCat = SharedParamSession.CategoryToKey(m.Category) ?? "OST_CurtainWallMullions";
                                         AddReq(spDef, isInstance: true, mCat);
@@ -1414,22 +1430,35 @@ namespace Bimmux.RevitDaemon
                         {
                             claimedCellsByWall.TryGetValue(syncKey, out var claimedCells);
                             var livePanels = GetCurtainWallPanelsExcludingOwn(liveCurtainWall, syncKey, claimedCells);
-                            foreach (var kv in panelParams)
+                            if (livePanels.Count == 0)
                             {
-                                if (kv.Value == null || !session.File.TryResolve(kv.Key, kv.Value, out var spDef))
-                                    continue;
-                                if (livePanels.Count == 0)
+                                foreach (var (pName, pVal, partCatKey) in EnumerateCurtainPartSharedParamRequests(el, basicWallTypeNames, defaultPanelName))
                                 {
-                                    if (string.IsNullOrEmpty(ResolveEnglishFallbackBuiltInName(kv.Key)))
-                                        AddReq(spDef, isInstance: true, "OST_CurtainWallPanels");
-                                    continue;
+                                    if (partCatKey == "OST_CurtainWallMullions")
+                                        continue;
+                                    if (!session.File.TryResolve(pName, pVal, out var spDef))
+                                        continue;
+                                    if (!string.IsNullOrEmpty(ResolveEnglishFallbackBuiltInName(pName)))
+                                        continue;
+                                    AddReq(spDef, isInstance: true, partCatKey);
                                 }
+                            }
+                            else
+                            {
                                 foreach (var p in livePanels)
                                 {
-                                    if (ResolveElementParameter(p, kv.Key, kv.Value, session) == null)
+                                    string pTypeName = GetCurtainPanelTypeName(p);
+                                    var effective = GetEffectiveCurtainPanelParameters(el, pTypeName);
+                                    string pCat = SharedParamSession.CategoryToKey(p.Category) ?? "OST_CurtainWallPanels";
+                                    foreach (var kv in effective)
                                     {
-                                        string pCat = SharedParamSession.CategoryToKey(p.Category) ?? "OST_CurtainWallPanels";
-                                        AddReq(spDef, isInstance: true, pCat);
+                                        if (kv.Value == null || !session.File.TryResolve(kv.Key, kv.Value, out var spDef))
+                                            continue;
+                                        if (SharedParamBindingPlanner.IsBoundWithOtherGuid(session.ExistingBindings, spDef.Name, spDef.Guid) ||
+                                            ResolveElementParameter(p, kv.Key, kv.Value, session) == null)
+                                        {
+                                            AddReq(spDef, isInstance: true, pCat);
+                                        }
                                     }
                                 }
                             }
@@ -1437,24 +1466,7 @@ namespace Bimmux.RevitDaemon
                     }
                     else
                     {
-                        bool hasBasicWallPanel = false;
-                        var curtainSpec = JsonCodec.FindObject(el, "curtain");
-                        if (curtainSpec != null &&
-                            curtainSpec.TryGetValue("panels", out var panelsRaw) &&
-                            panelsRaw is IList<object> panelsList)
-                        {
-                            foreach (var item in panelsList.OfType<Dictionary<string, object>>())
-                            {
-                                string pType = JsonCodec.GetString(item, "type")?.Trim();
-                                if (!string.IsNullOrEmpty(pType) && basicWallTypeNames.Contains(pType))
-                                {
-                                    hasBasicWallPanel = true;
-                                    break;
-                                }
-                            }
-                        }
-
-                        foreach (var (pName, pVal, partCatKey) in EnumerateCurtainPartSharedParamRequests(el, hasBasicWallPanel))
+                        foreach (var (pName, pVal, partCatKey) in EnumerateCurtainPartSharedParamRequests(el, basicWallTypeNames, defaultPanelName))
                         {
                             if (!session.File.TryResolve(pName, pVal, out var spDef))
                                 continue;
@@ -1813,8 +1825,7 @@ namespace Bimmux.RevitDaemon
                     }
                 }
 
-                var panelParams = GetCurtainPanelParameters(el);
-                if (panelParams != null && panelParams.Count > 0)
+                if (HasAnyCurtainPanelParameters(el))
                 {
                     string syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
                     HashSet<(int Column, int Row)> claimedCells = null;
@@ -1824,7 +1835,8 @@ namespace Bimmux.RevitDaemon
                     foreach (var p in GetCurtainWallPanelsExcludingOwn(curtainWall, syncKey, claimedCells))
                     {
                         string pCat = SharedParamSession.CategoryToKey(p.Category);
-                        foreach (var kv in panelParams)
+                        var effective = GetEffectiveCurtainPanelParameters(el, GetCurtainPanelTypeName(p));
+                        foreach (var kv in effective)
                         {
                             if (TargetNeedsSharedParamUpdate(p, pCat, kv.Key, kv.Value, isInstance: true, session, plan, docUnitsToFeet))
                                 return true;

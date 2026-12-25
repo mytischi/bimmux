@@ -328,6 +328,7 @@ namespace Bimmux.RevitDaemon
         public double ShortCurveTol { get; }
         public SharedParamSession SharedParams { get; set; }
         public ParameterWarningAggregator ParamWarnings { get; } = new ParameterWarningAggregator();
+        public CurtainPanelTypeWarningAggregator UnmatchedCurtainPanelTypes { get; } = new CurtainPanelTypeWarningAggregator();
         public bool SharedParamsProvided => SharedParams?.File != null;
 
         public Dictionary<string, Level> LevelsByName { get; } = new Dictionary<string, Level>(StringComparer.OrdinalIgnoreCase);

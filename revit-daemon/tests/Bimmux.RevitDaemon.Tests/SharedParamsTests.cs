@@ -696,5 +696,137 @@ namespace Bimmux.RevitDaemon.Tests
             var samples = Assert.IsType<List<object>>(warnings[0]["sync_keys"]);
             Assert.Equal(new object[] { "wall/cw1#mullions", "wall/cw1#panels" }, samples);
         }
+
+        [Fact]
+        public void CurtainPanelParametersByType_OverlayBindingWarningHashAndPullSplit()
+        {
+            var spf = SharedParameterFile.Parse(SampleSpfContent);
+            var wallEl = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["sync_key"] = "wall/cw_mixed",
+                ["kind"] = "wall",
+                ["height"] = 2800.0,
+                ["curtain"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["columns"] = new List<object> { 1000.0, 1000.0 },
+                    ["rows"] = new List<object> { 2800.0 },
+                    ["panels"] = new List<object>
+                    {
+                        new Dictionary<string, object>(StringComparer.Ordinal) { ["column"] = 1L, ["row"] = 0L, ["type"] = "BrickInfill" }
+                    },
+                    ["panel_parameters"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["Test_Stage"] = 1,
+                        ["Test_Code"] = "DEFAULT"
+                    },
+                    ["panel_parameters_by_type"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["Glazed"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["Test_Code"] = "GLASS",
+                            ["Test_Flag"] = true
+                        },
+                        ["BrickInfill"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["Test_Code"] = "SOLID",
+                            ["Test_Area"] = 2.8
+                        },
+                        ["GhostPanel"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["Test_Code"] = "UNUSED"
+                        }
+                    }
+                }
+            };
+
+            // 1. Overlay helper: base + type overlay (case-insensitive match), fallback to base for other types.
+            var effGlazed = BimBuilder.GetEffectiveCurtainPanelParameters(wallEl, "glazed");
+            Assert.Equal(1, effGlazed["Test_Stage"]);
+            Assert.Equal("GLASS", effGlazed["Test_Code"]);
+            Assert.Equal(true, effGlazed["Test_Flag"]);
+            Assert.False(effGlazed.ContainsKey("Test_Area"));
+
+            var effOther = BimBuilder.GetEffectiveCurtainPanelParameters(wallEl, "OtherType");
+            Assert.Equal(1, effOther["Test_Stage"]);
+            Assert.Equal("DEFAULT", effOther["Test_Code"]);
+            Assert.False(effOther.ContainsKey("Test_Flag"));
+
+            // 2. Shared param binding requests bind Glazed -> OST_CurtainWallPanels and BrickInfill -> OST_Walls.
+            var basicWalls = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "BrickInfill" };
+            var reqs = new List<RequestedParamBinding>();
+            foreach (var (name, val, catKey) in BimBuilder.EnumerateCurtainPartSharedParamRequests(wallEl, basicWalls, defaultPanelTypeName: "Glazed"))
+            {
+                Assert.True(spf.TryResolve(name, val, out var def));
+                reqs.Add(new RequestedParamBinding
+                {
+                    ParameterName = def.Name,
+                    Guid = def.Guid,
+                    DataType = def.DataType,
+                    IsInstance = true,
+                    CategoryKey = catKey
+                });
+            }
+            var plan = SharedParamBindingPlanner.Plan(new Dictionary<string, ExistingDocParamBinding>(), reqs);
+            Assert.Equal(new[] { "OST_CurtainWallPanels", "OST_Walls" }, plan.Actions.Single(a => a.Name == "Test_Code").CategoriesToAdd);
+            Assert.Equal(new[] { "OST_CurtainWallPanels" }, plan.Actions.Single(a => a.Name == "Test_Flag").CategoriesToAdd);
+            Assert.Equal(new[] { "OST_Walls" }, plan.Actions.Single(a => a.Name == "Test_Area").CategoriesToAdd);
+
+            // 3. Unmatched panel type warning is aggregated per key, deduplicated per wall.
+            var unmatched = BimBuilder.FindUnmatchedCurtainPanelParameterTypes(wallEl, new[] { "Glazed", "BrickInfill" });
+            Assert.Equal(new[] { "GhostPanel" }, unmatched);
+            var typeWarnAgg = new CurtainPanelTypeWarningAggregator();
+            typeWarnAgg.Record("GhostPanel", "wall/cw_mixed");
+            typeWarnAgg.Record("GhostPanel", "wall/cw_mixed");
+            typeWarnAgg.Record("GhostPanel", "wall/cw_other");
+            var warnings = new List<Dictionary<string, object>>();
+            typeWarnAgg.FlushTo(warnings);
+            Assert.Single(warnings);
+            Assert.Equal("CURTAIN_PANEL_TYPE_NOT_FOUND", warnings[0]["code"]);
+            Assert.Equal("GhostPanel", warnings[0]["panel_type"]);
+            Assert.Equal(2, warnings[0]["count"]);
+
+            // 4. Hash isolation: changing only panel_parameters_by_type keeps GeometryHash stable -> updated_params_only.
+            var h1 = ElementTracker.ComputeHashes(wallEl);
+            ((Dictionary<string, object>)((Dictionary<string, object>)((Dictionary<string, object>)wallEl["curtain"])["panel_parameters_by_type"])["Glazed"])["Test_Code"] = "GLASS-2";
+            var h2 = ElementTracker.ComputeHashes(wallEl);
+            Assert.Equal(h1.GeometryHash, h2.GeometryHash);
+            Assert.NotEqual(h1.MetaHash, h2.MetaHash);
+            Assert.Equal("updated_params_only", SyncEngine.ClassifyTrackedAction(
+                hasLiveElement: true,
+                storedHashEncoded: h1.Encoded,
+                currentHashes: h2,
+                applyAnnotations: true,
+                hasWriteParams: false,
+                colorsRequested: false));
+
+            // 5. Pull split: uniform across all panels stays in panel_parameters; per-type uniform goes to panel_parameters_by_type.
+            var (common, byType) = BimBuilder.SplitUniformCurtainPanelParameters(new (string, Dictionary<string, object>)[]
+            {
+                ("Glazed", new Dictionary<string, object>(StringComparer.Ordinal) { ["RUS_Stage"] = 1, ["RUS_Name"] = "Glass", ["Mark"] = "G1" }),
+                ("Glazed", new Dictionary<string, object>(StringComparer.Ordinal) { ["RUS_Stage"] = 1, ["RUS_Name"] = "Glass", ["Mark"] = "G2" }),
+                ("Solid", new Dictionary<string, object>(StringComparer.Ordinal) { ["RUS_Stage"] = 1, ["RUS_Name"] = "Spandrel", ["RUS_Fire"] = true }),
+                ("Solid", new Dictionary<string, object>(StringComparer.Ordinal) { ["RUS_Stage"] = 1, ["RUS_Name"] = "Spandrel", ["RUS_Fire"] = true })
+            });
+            Assert.NotNull(common);
+            Assert.Single(common);
+            Assert.Equal(1, common["RUS_Stage"]);
+            Assert.NotNull(byType);
+            Assert.Equal(2, byType.Count);
+            Assert.Equal("Glass", byType["Glazed"]["RUS_Name"]);
+            Assert.False(byType["Glazed"].ContainsKey("RUS_Stage"));
+            Assert.False(byType["Glazed"].ContainsKey("Mark"));
+            Assert.Equal("Spandrel", byType["Solid"]["RUS_Name"]);
+            Assert.Equal(true, byType["Solid"]["RUS_Fire"]);
+            Assert.False(byType["Solid"].ContainsKey("RUS_Stage"));
+
+            // Single-type wall: everything uniform goes to common; byType is null.
+            var (singleCommon, singleByType) = BimBuilder.SplitUniformCurtainPanelParameters(new (string, Dictionary<string, object>)[]
+            {
+                ("Glazed", new Dictionary<string, object>(StringComparer.Ordinal) { ["RUS_Name"] = "Glass" }),
+                ("Glazed", new Dictionary<string, object>(StringComparer.Ordinal) { ["RUS_Name"] = "Glass" })
+            });
+            Assert.Equal("Glass", singleCommon["RUS_Name"]);
+            Assert.Null(singleByType);
+        }
     }
 }

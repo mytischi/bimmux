@@ -136,12 +136,16 @@ fn strip_part_params(v: &Value) -> Value {
     let Some(m) = v.as_object() else {
         return v.clone();
     };
-    if !m.contains_key("mullion_parameters") && !m.contains_key("panel_parameters") {
+    if !m.contains_key("mullion_parameters")
+        && !m.contains_key("panel_parameters")
+        && !m.contains_key("panel_parameters_by_type")
+    {
         return v.clone();
     }
     let mut out = m.clone();
     out.remove("mullion_parameters");
     out.remove("panel_parameters");
+    out.remove("panel_parameters_by_type");
     Value::Object(out)
 }
 

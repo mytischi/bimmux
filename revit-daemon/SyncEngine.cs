@@ -1135,6 +1135,7 @@ namespace Bimmux.RevitDaemon
                 }
 
                 buildCtx.ParamWarnings.FlushTo(warnings, buildCtx.SharedParamsProvided);
+                buildCtx.UnmatchedCurtainPanelTypes.FlushTo(warnings);
 
                 if (buildCtx.SharedParams != null && buildCtx.SharedParams.ExecutedBindings.Count > 0)
                 {

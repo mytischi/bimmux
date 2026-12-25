@@ -64,7 +64,8 @@ namespace Bimmux.RevitDaemon
         private static readonly HashSet<string> ExcludedCurtainGeomKeys = new HashSet<string>(StringComparer.Ordinal)
         {
             "mullion_parameters",
-            "panel_parameters"
+            "panel_parameters",
+            "panel_parameters_by_type"
         };
 
         public static Schema EnsureSchema()
@@ -389,6 +390,12 @@ namespace Bimmux.RevitDaemon
                     ppMap.Count > 0)
                 {
                     metaObj["curtain_panel_parameters"] = ppMap;
+                }
+                if (cwDict.TryGetValue("panel_parameters_by_type", out var pbtObj) &&
+                    pbtObj is Dictionary<string, object> pbtMap &&
+                    pbtMap.Count > 0)
+                {
+                    metaObj["curtain_panel_parameters_by_type"] = pbtMap;
                 }
             }
 

@@ -100,7 +100,11 @@ def compute_split_hashes(element: dict) -> tuple[str, str, str]:
         if k in EXCLUDED_GEOM_HASH_KEYS:
             continue
         if k == "curtain" and isinstance(v, dict):
-            cw_geom = {ck: cv for ck, cv in v.items() if ck not in ("mullion_parameters", "panel_parameters")}
+            cw_geom = {
+                ck: cv
+                for ck, cv in v.items()
+                if ck not in ("mullion_parameters", "panel_parameters", "panel_parameters_by_type")
+            }
             if cw_geom:
                 geom_filtered[k] = cw_geom
             continue
@@ -127,6 +131,9 @@ def compute_split_hashes(element: dict) -> tuple[str, str, str]:
         pp = cw.get("panel_parameters")
         if isinstance(pp, dict) and len(pp) > 0:
             meta_obj["curtain_panel_parameters"] = pp
+        pbt = cw.get("panel_parameters_by_type")
+        if isinstance(pbt, dict) and len(pbt) > 0:
+            meta_obj["curtain_panel_parameters_by_type"] = pbt
     meta_hash = _canonical_sha256(meta_obj)[:32]
     return full_hash, geom_hash, meta_hash
 

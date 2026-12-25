@@ -31,6 +31,7 @@ def test_storefront_is_a_curtain_wall_with_doors_in_cells(validate_ir: Callable[
         doors=[{"column": 1, "row": 0, "hinge": "end", "swing": "right"}, {"column": 2, "row": 0, "sill": True}],
         mullion_parameters={"RUS_Name": "Mullion", "Test_Len": {"value": 50.0, "unit": "mm"}},
         panel_parameters={"RUS_Name": "Glazing", "bip:ALL_MODEL_MARK": "P-1"},
+        panel_parameters_by_type={"Solid 24": {"RUS_Name": "Spandrel"}},
         **args,
     )
     sc.add_wall(
@@ -38,6 +39,7 @@ def test_storefront_is_a_curtain_wall_with_doors_in_cells(validate_ir: Callable[
         curtain={"columns": [1000, 1000], "rows": [2800]},
         mullion_parameters={"RUS_Name": "DirectMullion"},
         panel_parameters={"RUS_Name": "DirectPanel"},
+        panel_parameters_by_type={"Glazed": {"RUS_Name": "DirectGlass"}},
     )
     doc = sc.to_dict()
     validate_ir(doc)
@@ -47,9 +49,11 @@ def test_storefront_is_a_curtain_wall_with_doors_in_cells(validate_ir: Callable[
     assert wall["curtain"]["remove_mullions"] == [{"column": 1, "row": 0, "side": "bottom"}]
     assert wall["curtain"]["mullion_parameters"] == {"RUS_Name": "Mullion", "Test_Len": {"value": 50.0, "unit": "mm"}}
     assert wall["curtain"]["panel_parameters"] == {"RUS_Name": "Glazing", "bip:ALL_MODEL_MARK": "P-1"}
+    assert wall["curtain"]["panel_parameters_by_type"] == {"Solid 24": {"RUS_Name": "Spandrel"}}
     direct = next(e for e in doc["elements"] if e["sync_key"] == "cw/direct")
     assert direct["curtain"]["mullion_parameters"] == {"RUS_Name": "DirectMullion"}
     assert direct["curtain"]["panel_parameters"] == {"RUS_Name": "DirectPanel"}
+    assert direct["curtain"]["panel_parameters_by_type"] == {"Glazed": {"RUS_Name": "DirectGlass"}}
 
     a, b = [e for e in doc["elements"] if e["kind"] == "family_instance"]
     assert (a["cell"], a["host_sync_key"]) == ({"column": 1, "row": 0}, "sf")

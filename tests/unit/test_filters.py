@@ -890,10 +890,102 @@ def test_agr_curtain_part_parameters_virtual_elements_and_set(repo_root: Path, t
     assert p_spec["passed"] == 1
     assert p_spec["failed"] == 1
     assert p_spec["not_checked"] == 1
-    assert p_spec["failures"][0]["sync_key"] == "wall/cw_missing#panels"
+    assert p_spec["failures"][0]["sync_key"] == "wall/cw_missing#panels/Glass24"
     assert any("missing RusSet_Common.RUS_Name" in r for r in p_spec["failures"][0]["reasons"])
 
-    # 2. When all curtain walls have valid part params (with --set), both specs PASS cleanly.
+    # 2. Mixed panel types on the same wall (Glass24 + Solid24):
+    #    one virtual IfcPlate per occurring panel type (<sync_key>#panels/<type>),
+    #    common panel_parameters overlaid by panel_parameters_by_type,
+    #    and --set fills by-type maps ONLY when common panel_parameters does not already give the value.
+    mixed_doc = {
+        "schema_version": "0.3",
+        "units": "mm",
+        "system_types": [
+            {
+                "kind": "wall",
+                "name": "SF_Mixed",
+                "curtain": {
+                    "mullions": {"left": "M50", "right": "M50", "bottom": "M50", "top": "M50"},
+                    "panel": "Glass24",
+                },
+            }
+        ],
+        "elements": [
+            {
+                "sync_key": "wall/cw_mixed_partial",
+                "kind": "wall",
+                "type_name": "SF_Mixed",
+                "curtain": {
+                    "columns": [1000, 1000],
+                    "rows": [2500],
+                    "panels": [{"column": 1, "row": 0, "type": "Solid24"}],
+                    "mullion_parameters": {"RUS_Name": "Mullion"},
+                    "panel_parameters": {"RUS_Stage": 1},
+                    "panel_parameters_by_type": {
+                        "Glass24": {"RUS_Name": "Glazing"},
+                    },
+                },
+                "curve": {"type": "line", "start": [0, 0, 0], "end": [2000, 0, 0]},
+            },
+            {
+                "sync_key": "wall/cw_by_type_only",
+                "kind": "wall",
+                "type_name": "SF_Mixed",
+                "curtain": {
+                    "columns": [1000, 1000],
+                    "rows": [2500],
+                    "panels": [{"column": 1, "row": 0, "type": "Solid24"}],
+                    "mullion_parameters": {"RUS_Name": "Mullion"},
+                    "panel_parameters_by_type": {
+                        "Glass24": {"RUS_Name": "Glazing"},
+                        "Solid24": {"RUS_Name": "Spandrel"},
+                    },
+                },
+                "curve": {"type": "line", "start": [0, 2000, 0], "end": [2000, 2000, 0]},
+            },
+        ],
+    }
+    mixed_rep = tmp_path / "curtain_mixed_rep.json"
+    mixed_out = tmp_path / "curtain_mixed_out.ir.json"
+    proc_mixed = _run_script(
+        sys.executable,
+        script,
+        [
+            "-",
+            "--ids",
+            str(ids_path),
+            "--set",
+            "RUS_Stage=3",
+            "--report",
+            str(mixed_rep),
+            "-o",
+            str(mixed_out),
+            "--fail-on",
+            "fail",
+        ],
+        stdin_doc=mixed_doc,
+    )
+    assert proc_mixed.returncode == 2
+    mixed_data = json.loads(mixed_rep.read_text(encoding="utf-8"))
+    mixed_specs = {s["name"]: s for s in mixed_data["ids_files"][0]["specifications"]}
+    assert mixed_specs["Mullions RUS_Name and Stage"]["status"] == "pass"
+    mp_spec = mixed_specs["Panels RUS_Name and Stage"]
+    assert mp_spec["status"] == "fail"
+    assert mp_spec["applicable"] == 4
+    assert mp_spec["passed"] == 3
+    assert mp_spec["failed"] == 1
+    assert mp_spec["failures"][0]["sync_key"] == "wall/cw_mixed_partial#panels/Solid24"
+    assert any("missing RusSet_Common.RUS_Name" in r for r in mp_spec["failures"][0]["reasons"])
+
+    # Verify --set behavior: did NOT duplicate RUS_Stage into cw_mixed_partial's by-type entry
+    # (already given by common panel_parameters), DID fill RUS_Stage into cw_by_type_only's by-type entries.
+    mixed_out_by_key = {e["sync_key"]: e for e in json.loads(mixed_out.read_text(encoding="utf-8"))["elements"]}
+    assert "RUS_Stage" not in mixed_out_by_key["wall/cw_mixed_partial"]["curtain"]["panel_parameters_by_type"]["Glass24"]
+    assert mixed_out_by_key["wall/cw_mixed_partial"]["curtain"]["panel_parameters"]["RUS_Stage"] == 1
+    assert mixed_out_by_key["wall/cw_by_type_only"]["curtain"]["panel_parameters_by_type"]["Glass24"]["RUS_Stage"] == 3
+    assert mixed_out_by_key["wall/cw_by_type_only"]["curtain"]["panel_parameters_by_type"]["Solid24"]["RUS_Stage"] == 3
+
+    # 3. When all curtain walls have valid part params (unknown types -> #panels fallback), both specs PASS cleanly.
     ok_doc = {
         "schema_version": "0.3",
         "units": "mm",
