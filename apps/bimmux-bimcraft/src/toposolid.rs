@@ -376,42 +376,7 @@ pub fn read_toposolid(
         } else if !was_cut {
             points_3d_out.clone()
         } else {
-            // Keep original points that lie inside/on this cut part, AND sample interpolated
-            // surface Z at every new boundary/opening corner introduced by the shaft cut.
-            let mut kept: Vec<[f64; 3]> = points_3d_out
-                .iter()
-                .copied()
-                .filter(|p| {
-                    let q = [p[0], p[1]];
-                    let in_outer = point_in_ring(q, &part.boundary)
-                        || near_ring(q, &part.boundary, 1.0);
-                    let in_hole = part
-                        .openings
-                        .iter()
-                        .any(|h| point_in_ring(q, h) && !near_ring(q, h, 1.0));
-                    in_outer && !in_hole
-                })
-                .collect();
-            for corner in part
-                .boundary
-                .iter()
-                .chain(part.openings.iter().flat_map(|h| h.iter()))
-            {
-                let exists = kept
-                    .iter()
-                    .any(|p| (p[0] - corner[0]).hypot(p[1] - corner[1]) <= 1.0);
-                if !exists {
-                    let z = bimmux_geom::sample_toposolid_surface_z(
-                        &pts,
-                        &points_3d_out,
-                        &split_lines,
-                        z_flat_out,
-                        *corner,
-                    );
-                    kept.push([corner[0], corner[1], z]);
-                }
-            }
-            kept
+            cut_part_points(&part, &pts, &points_3d_out, &split_lines, z_flat_out)
         };
         if !part_points.is_empty() {
             obj.insert("points".to_string(), json!(part_points));
@@ -540,6 +505,62 @@ pub fn sync_toposolid_system_types_to_bimc(
             Value::Object(to)
         });
     }
+}
+
+/// Elevation points of a part cut out of a terrain: the original points on the part, plus the surface height at every
+/// new outline and opening corner.
+fn cut_part_points(
+    part: &CutSlabPart,
+    outline: &[[f64; 2]],
+    points: &[[f64; 3]],
+    split_lines: &[([f64; 2], [f64; 2])],
+    z_flat: f64,
+) -> Vec<[f64; 3]> {
+    let mut kept: Vec<[f64; 3]> = points
+        .iter()
+        .copied()
+        .filter(|p| {
+            let q = [p[0], p[1]];
+            let in_outer = point_in_ring(q, &part.boundary) || near_ring(q, &part.boundary, 1.0);
+            let in_hole = part.openings.iter().any(|h| point_in_ring(q, h) && !near_ring(q, h, 1.0));
+            in_outer && !in_hole
+        })
+        .collect();
+    for corner in part.boundary.iter().chain(part.openings.iter().flatten()) {
+        if !kept.iter().any(|p| (p[0] - corner[0]).hypot(p[1] - corner[1]) <= 1.0) {
+            let z = bimmux_geom::sample_toposolid_surface_z(outline, points, split_lines, z_flat, *corner);
+            kept.push([corner[0], corner[1], z]);
+        }
+    }
+    kept
+}
+
+/// Whether the IR terrain has other heights than the same part of the record `base`, whose flat top is at `z_flat`.
+pub fn heights_differ(el: &Value, part: &CutSlabPart, unit_scale: f64, base: &Map<String, Value>, z_flat: f64) -> bool {
+    let list = |v: Option<&Value>| v.and_then(Value::as_array).cloned().unwrap_or_default();
+    let shape = base.get("shape");
+    let points: Vec<[f64; 3]> = list(shape.and_then(|s| s.get("points")))
+        .iter()
+        .filter_map(|p| {
+            let at = parse_pt2(p.get("at"))?;
+            Some([at[0], at[1], z_flat + p.get("z")?.as_f64()?])
+        })
+        .collect();
+    let ir_points: Vec<[f64; 3]> =
+        list(el.get("points")).iter().filter_map(|p| parse_pt3(Some(p), unit_scale)).collect();
+    if points.is_empty() || ir_points.is_empty() {
+        return points.is_empty() != ir_points.is_empty();
+    }
+    let split_lines: Vec<_> = list(shape.and_then(|s| s.get("lines")))
+        .iter()
+        .filter_map(|l| Some((parse_pt2(l.get("a"))?, parse_pt2(l.get("b"))?)))
+        .collect();
+    let outline: Vec<[f64; 2]> = list(base.get("boundary")).iter().filter_map(|p| parse_pt2(Some(p))).collect();
+    let expected = cut_part_points(part, &outline, &points, &split_lines, z_flat);
+    let covers = |a: &[[f64; 3]], b: &[[f64; 3]]| {
+        b.iter().all(|q| a.iter().any(|p| (0..3).all(|k| (p[k] - q[k]).abs() <= 1.0)))
+    };
+    !(covers(&expected, &ir_points) && covers(&ir_points, &expected))
 }
 
 /// Write an IR `toposolid` element into a BIMCraft `.bimc` project object.

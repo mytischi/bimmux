@@ -891,6 +891,23 @@ pub fn seed_split_part_record(base: &Map<String, Value>) -> Map<String, Value> {
     rec
 }
 
+/// Terrain records of the base file with the elevation of their flat top, by GUID.
+fn base_terrains_by_guid(project: &Map<String, Value>) -> HashMap<&str, (&Map<String, Value>, f64)> {
+    let records = || project.get("elements").and_then(Value::as_object).into_iter().flat_map(|m| m.values());
+    let of = |rec: &Value, cat: &str| rec.get("category").and_then(Value::as_str) == Some(cat);
+    let num = |rec: &Value, key: &str| rec.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+    records()
+        .filter(|r| of(r, "toposolid"))
+        .filter_map(|r| {
+            let level = r.get("level").and_then(Value::as_str);
+            let elevation = records()
+                .find(|l| of(l, "level") && l.get("guid").and_then(Value::as_str) == level)
+                .map_or(0.0, |l| num(l, "elevation"));
+            Some((r.get("guid")?.as_str()?, (r.as_object()?, elevation + num(r, "offset"))))
+        })
+        .collect()
+}
+
 /// Properties that must agree in all parts before they can share one slab record.
 fn shared_slab_props(el: &Value) -> Vec<Value> {
     ["type_name", "level", "offset", "structural", "slope_deg", "material", "parameters"]
@@ -971,8 +988,9 @@ pub struct WriteBaseShaftContext {
     pub slab_thick_mm: HashMap<(String, String), f64>,
     pub guid_to_name: HashMap<String, String>,
     pub ir_parts_by_group: HashMap<String, Vec<CutSlabPart>>,
-    /// Groups whose parts got different types, levels or parameters: they no longer fit one slab record.
-    mixed_groups: HashSet<String>,
+    /// Groups that no longer fit the base record although their outlines do: parts got different types, levels or
+    /// parameters, or the terrain got other heights.
+    edited_groups: HashSet<String>,
 }
 
 impl WriteBaseShaftContext {
@@ -997,7 +1015,8 @@ impl WriteBaseShaftContext {
         }
         let mut ir_parts_by_group: HashMap<String, Vec<CutSlabPart>> = HashMap::new();
         let mut group_props: HashMap<String, Vec<Value>> = HashMap::new();
-        let mut mixed_groups: HashSet<String> = HashSet::new();
+        let mut edited_groups: HashSet<String> = HashSet::new();
+        let base_terrains = base_terrains_by_guid(project);
         if !base_shafts.is_empty() {
             for el in ir_elements {
                 let kind = el.get("kind").and_then(Value::as_str).unwrap_or("");
@@ -1020,9 +1039,16 @@ impl WriteBaseShaftContext {
                         .map(|sk| format!("sk:{}", strip_split_part_suffix(sk))),
                 ];
                 let props = shared_slab_props(el);
+                let new_heights = kind == "toposolid"
+                    && bimcraft_guid(el).and_then(|g| base_terrains.get(g)).is_some_and(|(rec, z_flat)| {
+                        crate::toposolid::heights_differ(el, &part, unit_scale, rec, *z_flat)
+                    });
                 for key in group_keys.into_iter().flatten() {
+                    if new_heights {
+                        edited_groups.insert(key.clone());
+                    }
                     if group_props.entry(key.clone()).or_insert_with(|| props.clone()) != &props {
-                        mixed_groups.insert(key.clone());
+                        edited_groups.insert(key.clone());
                     }
                     ir_parts_by_group.entry(key).or_default().push(part.clone());
                 }
@@ -1033,7 +1059,7 @@ impl WriteBaseShaftContext {
             slab_thick_mm,
             guid_to_name,
             ir_parts_by_group,
-            mixed_groups,
+            edited_groups,
         }
     }
 
@@ -1111,7 +1137,7 @@ impl WriteBaseShaftContext {
                 .unwrap_or(group_key_sk);
 
             if let Some(parts) = self.ir_parts_by_group.get(&group_key) {
-                if !self.mixed_groups.contains(&group_key)
+                if !self.edited_groups.contains(&group_key)
                     && symmetric_diff_area_mm2(parts, &expected_parts) < MIN_AREA_MM2
                 {
                     if !own_record && Self::is_secondary_split_part(el, sk) {
@@ -1675,6 +1701,20 @@ mod tests {
             assert!(topo.iter().all(|t| !t["shape"]["points"].as_array().unwrap().is_empty()));
             assert!(!has_code(&diags, "BIMCRAFT_WRITE_ELEMENTS_DROPPED"), "{:?}", diags);
         }
+
+        // New heights inside the old outline are saved for every part.
+        let mut raised = read_ir(&project);
+        for p in ir_slab_mut(&mut raised, "toposolid", true)["points"].as_array_mut().unwrap() {
+            p[2] = json!(p[2].as_f64().unwrap() + 500.0);
+        }
+        let (saved, _) = save(&raised, Some(project.clone()), None);
+        let back = read_ir(&saved);
+        let tops: HashSet<i64> = ir_slabs(&back, "toposolid")
+            .iter()
+            .map(|t| t["points"].as_array().unwrap().iter().map(|p| p[2].as_f64().unwrap() as i64).max().unwrap())
+            .collect();
+        assert!(tops.contains(&700), "{:?}", tops);
+        assert_eq!(x_spans(ir_slabs(&back, "toposolid").into_iter()), [(0, 3500), (4500, 8000)]);
 
         let (kept, diags) = save(&read_ir(&project), Some(project), None);
         assert_eq!(x_spans(records(&kept, "toposolid").into_iter()), [(0, 8000)]);
