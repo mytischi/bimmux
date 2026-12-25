@@ -740,6 +740,193 @@ def test_agr_xsd_patterns_attributes_bounds_and_not_checked(repo_root: Path, tmp
     assert specs["Prohibited beams"]["failed"] == 1
 
 
+def test_agr_curtain_part_parameters_virtual_elements_and_set(repo_root: Path, tmp_path: Path) -> None:
+    script = repo_root / "extras" / "agr" / "bimmux_agr.py"
+    ids_xml = """\
+<?xml version="1.0" encoding="UTF-8"?>
+<ids xmlns="http://standards.buildingsmart.org/IDS"
+     xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <info><title>Curtain Parts</title></info>
+  <specifications>
+    <specification name="Mullions RUS_Name and Stage" ifcVersion="IFC4">
+      <applicability minOccurs="0" maxOccurs="unbounded">
+        <entity><name><simpleValue>IFCMEMBER</simpleValue></name></entity>
+      </applicability>
+      <requirements>
+        <property dataType="IFCTEXT" cardinality="required">
+          <propertySet><simpleValue>RusSet_Common</simpleValue></propertySet>
+          <baseName><simpleValue>RUS_Name</simpleValue></baseName>
+        </property>
+        <property dataType="IFCINTEGER" cardinality="required">
+          <propertySet><simpleValue>RusSet_Common</simpleValue></propertySet>
+          <baseName><simpleValue>RUS_Stage</simpleValue></baseName>
+        </property>
+      </requirements>
+    </specification>
+    <specification name="Panels RUS_Name and Stage" ifcVersion="IFC4">
+      <applicability minOccurs="0" maxOccurs="unbounded">
+        <entity><name><simpleValue>IFCPLATE</simpleValue></name></entity>
+      </applicability>
+      <requirements>
+        <property dataType="IFCTEXT" cardinality="required">
+          <propertySet><simpleValue>RusSet_Common</simpleValue></propertySet>
+          <baseName><simpleValue>RUS_Name</simpleValue></baseName>
+        </property>
+        <property dataType="IFCINTEGER" cardinality="required">
+          <propertySet><simpleValue>RusSet_Common</simpleValue></propertySet>
+          <baseName><simpleValue>RUS_Stage</simpleValue></baseName>
+        </property>
+      </requirements>
+    </specification>
+  </specifications>
+</ids>
+"""
+    ids_path = tmp_path / "curtain_parts.ids"
+    ids_path.write_text(ids_xml, encoding="utf-8")
+
+    # 1. Mixed walls: cw/ok has part params (missing RUS_Stage until --set),
+    #    cw/missing has system_types with mullions & panel but no part params (must fail),
+    #    cw/unknown has no system_types and no part params (stays not_checked),
+    #    cw/all_doors has 1 cell filled by a door and no mullions in its wall type (0 parts, no fail/unchecked).
+    doc: dict[str, Any] = {
+        "schema_version": "0.3",
+        "units": "mm",
+        "system_types": [
+            {
+                "kind": "wall",
+                "name": "SF_Full",
+                "curtain": {
+                    "mullions": {"left": "M50", "right": "M50", "bottom": "M50", "top": "M50"},
+                    "panel": "Glass24",
+                },
+            },
+            {
+                "kind": "wall",
+                "name": "SF_NoMullions",
+                "curtain": {
+                    "mullions": {},
+                    "panel": "Glass24",
+                },
+            },
+        ],
+        "elements": [
+            {
+                "sync_key": "wall/cw_ok",
+                "kind": "wall",
+                "type_name": "SF_Full",
+                "curtain": {
+                    "columns": [1000, 1000],
+                    "rows": [2500],
+                    "mullion_parameters": {"RUS_Name": "Mullion"},
+                    "panel_parameters": {"RUS_Name": "Glazing"},
+                },
+                "curve": {"type": "line", "start": [0, 0, 0], "end": [2000, 0, 0]},
+            },
+            {
+                "sync_key": "wall/cw_missing",
+                "kind": "wall",
+                "type_name": "SF_Full",
+                "curtain": {"columns": [1000], "rows": [2500]},
+                "curve": {"type": "line", "start": [0, 2000, 0], "end": [1000, 2000, 0]},
+            },
+            {
+                "sync_key": "wall/cw_unknown",
+                "kind": "wall",
+                "curtain": {"columns": [1000], "rows": [2500]},
+                "curve": {"type": "line", "start": [0, 4000, 0], "end": [1000, 4000, 0]},
+            },
+            {
+                "sync_key": "wall/cw_all_doors",
+                "kind": "wall",
+                "type_name": "SF_NoMullions",
+                "curtain": {"columns": [1000], "rows": [2500]},
+                "curve": {"type": "line", "start": [0, 6000, 0], "end": [1000, 6000, 0]},
+            },
+            {
+                "sync_key": "door/fills_only_cell",
+                "kind": "family_instance",
+                "host_sync_key": "wall/cw_all_doors",
+                "cell": {"column": 0, "row": 0},
+                "location": [500, 6000, 0],
+            },
+        ],
+    }
+
+    rep_path = tmp_path / "curtain_rep.json"
+    out_path = tmp_path / "curtain_out.ir.json"
+    proc = _run_script(
+        sys.executable,
+        script,
+        ["-", "--ids", str(ids_path), "--set", "RUS_Stage=2", "--report", str(rep_path), "-o", str(out_path), "--fail-on", "fail"],
+        stdin_doc=doc,
+    )
+    assert proc.returncode == 2
+    rep = json.loads(rep_path.read_text(encoding="utf-8"))
+    specs = {s["name"]: s for s in rep["ids_files"][0]["specifications"]}
+
+    # --set filled RUS_Stage on cw_ok's existing mullion_parameters & panel_parameters,
+    # and did NOT invent those dicts on cw_missing or cw_unknown.
+    out_doc = json.loads(out_path.read_text(encoding="utf-8"))
+    out_by_key = {e["sync_key"]: e for e in out_doc["elements"]}
+    assert out_by_key["wall/cw_ok"]["curtain"]["mullion_parameters"] == {"RUS_Name": "Mullion", "RUS_Stage": 2}
+    assert out_by_key["wall/cw_ok"]["curtain"]["panel_parameters"] == {"RUS_Name": "Glazing", "RUS_Stage": 2}
+    assert "mullion_parameters" not in out_by_key["wall/cw_missing"]["curtain"]
+    assert "panel_parameters" not in out_by_key["wall/cw_unknown"]["curtain"]
+
+    # cw_ok passed (with --set), cw_missing failed with ordinary missing message and #mullions/#panels ids,
+    # cw_unknown stayed not_checked, cw_all_doors produced 0 virtual parts.
+    m_spec = specs["Mullions RUS_Name and Stage"]
+    assert m_spec["status"] == "fail"
+    assert m_spec["applicable"] == 2
+    assert m_spec["passed"] == 1
+    assert m_spec["failed"] == 1
+    assert m_spec["not_checked"] == 1
+    assert m_spec["failures"][0]["sync_key"] == "wall/cw_missing#mullions"
+    assert any("missing RusSet_Common.RUS_Name" in r for r in m_spec["failures"][0]["reasons"])
+
+    p_spec = specs["Panels RUS_Name and Stage"]
+    assert p_spec["status"] == "fail"
+    assert p_spec["applicable"] == 2
+    assert p_spec["passed"] == 1
+    assert p_spec["failed"] == 1
+    assert p_spec["not_checked"] == 1
+    assert p_spec["failures"][0]["sync_key"] == "wall/cw_missing#panels"
+    assert any("missing RusSet_Common.RUS_Name" in r for r in p_spec["failures"][0]["reasons"])
+
+    # 2. When all curtain walls have valid part params (with --set), both specs PASS cleanly.
+    ok_doc = {
+        "schema_version": "0.3",
+        "units": "mm",
+        "elements": [
+            {
+                "sync_key": "wall/cw_pass",
+                "kind": "wall",
+                "curtain": {
+                    "columns": [1000],
+                    "rows": [2500],
+                    "mullion_parameters": {"RUS_Name": "Mullion"},
+                    "panel_parameters": {"RUS_Name": "Panel"},
+                },
+                "curve": {"type": "line", "start": [0, 0, 0], "end": [1000, 0, 0]},
+            }
+        ],
+    }
+    ok_rep = tmp_path / "curtain_ok_rep.json"
+    proc_ok = _run_script(
+        sys.executable,
+        script,
+        ["-", "--ids", str(ids_path), "--set", "RUS_Stage=1", "--report", str(ok_rep), "--fail-on", "warn"],
+        stdin_doc=ok_doc,
+    )
+    assert proc_ok.returncode == 0
+    ok_data = json.loads(ok_rep.read_text(encoding="utf-8"))
+    for sp in ok_data["ids_files"][0]["specifications"]:
+        assert sp["status"] == "pass"
+        assert sp["applicable"] == 1
+        assert sp["passed"] == 1
+        assert sp["not_checked"] == 0
+
+
 def test_agr_repeatable_ids_and_10k_performance(repo_root: Path, tmp_path: Path) -> None:
     import time
 

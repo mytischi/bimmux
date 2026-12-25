@@ -431,6 +431,7 @@ namespace Bimmux.RevitDaemon
                 planWarnings.Add(spWarn);
 
             double planDocUnitsToFeet = planCtx.ToFeet(1.0);
+            var claimedCellsByWallPlan = BimBuilder.CollectCurtainInsertCellsByWall(sortedElements);
             int createCount = 0, updateCount = 0, adoptCount = 0, noopCount = 0, deleteCount = 0;
             var trackedUniqueIdsPlan = new HashSet<string>(
                 tracked.Values.Where(v => !string.IsNullOrEmpty(v.UniqueId)).Select(v => v.UniqueId),
@@ -585,7 +586,7 @@ namespace Bimmux.RevitDaemon
                     if (action == "noop" &&
                         rec.Element != null &&
                         (BimBuilder.NeedsIfcExportUpdate(doc, rec.Element, el) ||
-                         BimBuilder.NeedsSharedParamMetadataUpdate(doc, rec.Element, el, applyAnnotations: true, sharedParamSession, sharedParamPlan, planDocUnitsToFeet)))
+                         BimBuilder.NeedsSharedParamMetadataUpdate(doc, rec.Element, el, applyAnnotations: true, sharedParamSession, sharedParamPlan, planDocUnitsToFeet, claimedCellsByWallPlan)))
                     {
                         action = "update_params";
                         noopCount--;
@@ -874,7 +875,7 @@ namespace Bimmux.RevitDaemon
                     if (plannedAction == "noop" &&
                         existing?.Element != null &&
                         (BimBuilder.NeedsIfcExportUpdate(doc, existing.Element, el) ||
-                         BimBuilder.NeedsSharedParamMetadataUpdate(doc, existing.Element, el, applyAnnotations, buildCtx.SharedParams, buildCtx.SharedParams?.LastPlan, applyDocUnitsToFeet)))
+                         BimBuilder.NeedsSharedParamMetadataUpdate(doc, existing.Element, el, applyAnnotations, buildCtx.SharedParams, buildCtx.SharedParams?.LastPlan, applyDocUnitsToFeet, buildCtx.CurtainInsertCellsByWall)))
                     {
                         plannedAction = "updated_params_only";
                     }
@@ -1030,7 +1031,13 @@ namespace Bimmux.RevitDaemon
                             {
                                 if (doomed is Area)
                                     BimBuilder.DeleteOwnedAreaBoundaryLines(doc, rec.SyncKey);
-                                BimBuilder.RemoveCurtainInsertOrDelete(doc, doomed);
+                                var prunedHostWall = (doomed as FamilyInstance)?.Host as Wall;
+                                if (BimBuilder.RemoveCurtainInsertOrDelete(doc, doomed) &&
+                                    prunedHostWall != null &&
+                                    prunedHostWall.IsValidObject)
+                                {
+                                    buildCtx.CurtainWallsNeedingPartParamRefresh.Add(prunedHostWall.Id.Value);
+                                }
                                 deleted++;
                                 results.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                                 {
@@ -1051,6 +1058,28 @@ namespace Bimmux.RevitDaemon
                             });
                         }
                     }
+                }
+
+                // Refresh curtain panel parameters on any wall whose cell insert moved or was pruned.
+                if (batch.Complete && buildCtx.CurtainWallsNeedingPartParamRefresh.Count > 0)
+                {
+                    doc.Regenerate();
+                    foreach (var el in elements)
+                    {
+                        if (!string.Equals(JsonCodec.GetString(el, "kind"), "wall", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        string sk = JsonCodec.GetString(el, "sync_key", string.Empty);
+                        if (string.IsNullOrEmpty(sk))
+                            continue;
+                        if (buildCtx.ElementsBySyncKey.TryGetValue(sk, out var wElem) &&
+                            wElem is Wall cw &&
+                            cw.IsValidObject &&
+                            buildCtx.CurtainWallsNeedingPartParamRefresh.Contains(cw.Id.Value))
+                        {
+                            BimBuilder.ApplyCurtainPartParameters(buildCtx, cw, el, sk);
+                        }
+                    }
+                    buildCtx.CurtainWallsNeedingPartParamRefresh.Clear();
                 }
 
                 // Clean up any unclaimed auto-created stair side railings left over from single-side stair railing creation
@@ -1450,7 +1479,7 @@ namespace Bimmux.RevitDaemon
                         ["curve"] = GeometryConverter.FromRevitCurve(lc.Curve, ctx, linkXf)
                     };
 
-                    var curtain = BimBuilder.ReadCurtainForPull(w, ctx);
+                    var curtain = BimBuilder.ReadCurtainForPull(w, ctx, extraParams, track?.SyncKey);
                     if (curtain != null)
                         fields["curtain"] = curtain;
 
@@ -2508,65 +2537,8 @@ namespace Bimmux.RevitDaemon
                     obj["quantities"] = qty;
             }
 
-            var parameters = new Dictionary<string, object>(StringComparer.Ordinal);
-            var mark = el.get_Parameter(BuiltInParameter.ALL_MODEL_MARK)?.AsString();
-            if (!string.IsNullOrEmpty(mark)) parameters["Mark"] = mark;
-            var comments = el.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)?.AsString();
-            if (!string.IsNullOrEmpty(comments)) parameters["Comments"] = comments;
-
             bool isSpatialTep = kind == "room" || kind == "area";
-            if (isSpatialTep)
-            {
-                if (fields.TryGetValue("area_scheme", out var schemeObj) && schemeObj is string schemeStr && !string.IsNullOrEmpty(schemeStr))
-                    parameters["AreaScheme"] = schemeStr;
-                var dept = el.get_Parameter(BuiltInParameter.ROOM_DEPARTMENT)?.AsString();
-                if (!string.IsNullOrEmpty(dept)) parameters["Department"] = dept;
-                var occ = el.get_Parameter(BuiltInParameter.ROOM_OCCUPANCY)?.AsString();
-                if (!string.IsNullOrEmpty(occ)) parameters["Occupancy"] = occ;
-                var areaType = el.get_Parameter(BuiltInParameter.AREA_TYPE)?.AsValueString();
-                if (!string.IsNullOrEmpty(areaType)) parameters["AreaType"] = areaType;
-            }
-
-            bool hasExtra = extraParams != null && extraParams.Count > 0;
-
-            // Include RUS_* / МССК parameters, all non-empty Shared/Project parameters on Rooms & Areas
-            // (for apartment mix / TEP schedules), plus any explicitly requested extra_params
-            foreach (Parameter p in el.Parameters)
-            {
-                var pName = p?.Definition?.Name;
-                if (string.IsNullOrEmpty(pName)) continue;
-
-                bool isAgr = pName.StartsWith("RUS_", StringComparison.OrdinalIgnoreCase) ||
-                    pName.IndexOf("МССК", StringComparison.OrdinalIgnoreCase) >= 0;
-
-                if (isAgr)
-                {
-                    var val = ReadPulledParameterValue(p);
-                    if (val != null)
-                        parameters[pName] = val;
-                    continue;
-                }
-
-                if (isSpatialTep && !parameters.ContainsKey(pName) && p.HasValue)
-                {
-                    bool isCustomSharedOrProject = p.IsShared ||
-                        (p.Definition is InternalDefinition idef && idef.BuiltInParameter == BuiltInParameter.INVALID);
-                    if (isCustomSharedOrProject)
-                    {
-                        var val = ReadPulledParameterValue(p);
-                        if (val != null)
-                            parameters[pName] = val;
-                        continue;
-                    }
-                }
-
-                if (hasExtra && !parameters.ContainsKey(pName) && MatchesExtraParam(pName, extraParams))
-                {
-                    var val = ReadPulledParameterValue(p);
-                    if (val != null)
-                        parameters[pName] = val;
-                }
-            }
+            var parameters = ReadPulledElementParameters(el, extraParams, isSpatialTep, fields);
             if (parameters.Count > 0)
                 obj["parameters"] = parameters;
 
@@ -2621,6 +2593,77 @@ namespace Bimmux.RevitDaemon
 
             obj["revit"] = revitMeta;
             return obj;
+        }
+
+        internal static Dictionary<string, object> ReadPulledElementParameters(
+            Element el,
+            IList<string> extraParams = null,
+            bool isSpatialTep = false,
+            Dictionary<string, object> fields = null)
+        {
+            var parameters = new Dictionary<string, object>(StringComparer.Ordinal);
+            if (el == null)
+                return parameters;
+
+            var mark = el.get_Parameter(BuiltInParameter.ALL_MODEL_MARK)?.AsString();
+            if (!string.IsNullOrEmpty(mark)) parameters["Mark"] = mark;
+            var comments = el.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)?.AsString();
+            if (!string.IsNullOrEmpty(comments)) parameters["Comments"] = comments;
+
+            if (isSpatialTep)
+            {
+                if (fields != null && fields.TryGetValue("area_scheme", out var schemeObj) && schemeObj is string schemeStr && !string.IsNullOrEmpty(schemeStr))
+                    parameters["AreaScheme"] = schemeStr;
+                var dept = el.get_Parameter(BuiltInParameter.ROOM_DEPARTMENT)?.AsString();
+                if (!string.IsNullOrEmpty(dept)) parameters["Department"] = dept;
+                var occ = el.get_Parameter(BuiltInParameter.ROOM_OCCUPANCY)?.AsString();
+                if (!string.IsNullOrEmpty(occ)) parameters["Occupancy"] = occ;
+                var areaType = el.get_Parameter(BuiltInParameter.AREA_TYPE)?.AsValueString();
+                if (!string.IsNullOrEmpty(areaType)) parameters["AreaType"] = areaType;
+            }
+
+            bool hasExtra = extraParams != null && extraParams.Count > 0;
+
+            // Include RUS_* / МССК parameters, all non-empty Shared/Project parameters on Rooms & Areas
+            // (for apartment mix / TEP schedules), plus any explicitly requested extra_params
+            foreach (Parameter p in el.Parameters)
+            {
+                var pName = p?.Definition?.Name;
+                if (string.IsNullOrEmpty(pName)) continue;
+
+                bool isAgr = pName.StartsWith("RUS_", StringComparison.OrdinalIgnoreCase) ||
+                    pName.IndexOf("МССК", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                if (isAgr)
+                {
+                    var val = ReadPulledParameterValue(p);
+                    if (val != null)
+                        parameters[pName] = val;
+                    continue;
+                }
+
+                if (isSpatialTep && !parameters.ContainsKey(pName) && p.HasValue)
+                {
+                    bool isCustomSharedOrProject = p.IsShared ||
+                        (p.Definition is InternalDefinition idef && idef.BuiltInParameter == BuiltInParameter.INVALID);
+                    if (isCustomSharedOrProject)
+                    {
+                        var val = ReadPulledParameterValue(p);
+                        if (val != null)
+                            parameters[pName] = val;
+                        continue;
+                    }
+                }
+
+                if (hasExtra && !parameters.ContainsKey(pName) && MatchesExtraParam(pName, extraParams))
+                {
+                    var val = ReadPulledParameterValue(p);
+                    if (val != null)
+                        parameters[pName] = val;
+                }
+            }
+
+            return parameters;
         }
 
         private static bool MatchesExtraParam(string paramName, IList<string> extraParams)

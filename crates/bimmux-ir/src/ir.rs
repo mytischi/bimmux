@@ -732,6 +732,17 @@ fn validate_curtain(base_path: &str, sync_key: &str, el: &Map<String, Value>, cw
             }
         }
     }
+    for key in ["mullion_parameters", "panel_parameters"] {
+        if let Some(raw) = cw.get(key).filter(|v| !v.is_null()) {
+            if !raw.is_object() {
+                return fail(
+                    &format!(".{key}"),
+                    format!("'{key}' must be a JSON object."),
+                    "Provide a map of parameter names to values, using the same value forms as element 'parameters'.",
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -909,7 +920,11 @@ pub fn compute_document_geom_etag(ir_doc: &Value) -> String {
                 } else {
                     EXCLUDED_GEOM_HASH_KEYS
                 };
-                write_canonical_map(obj, &mut canon, excluded);
+                if is_parametric_family {
+                    write_canonical_map(obj, &mut canon, excluded);
+                } else {
+                    write_canonical_geom_map(obj, &mut canon, excluded);
+                }
             } else {
                 write_canonical_value(el, &mut canon);
             }
@@ -936,7 +951,7 @@ pub fn compute_split_hashes(element: &Map<String, Value>) -> SplitHashes {
     let full_hash = compute_canonical_hash(element);
 
     let mut geom_out = String::with_capacity(512);
-    write_canonical_map(element, &mut geom_out, EXCLUDED_GEOM_HASH_KEYS);
+    write_canonical_geom_map(element, &mut geom_out, EXCLUDED_GEOM_HASH_KEYS);
     let geometry_hash = sha256_hex(&geom_out)[..32].to_string();
 
     let params = element
@@ -962,6 +977,28 @@ pub fn compute_split_hashes(element: &Map<String, Value>) -> SplitHashes {
     let mut meta_map = Map::new();
     meta_map.insert("parameters".to_string(), Value::Object(params));
     meta_map.insert("write_parameters".to_string(), Value::Array(write_params));
+    if let Some(cw) = element.get("curtain").and_then(Value::as_object) {
+        if let Some(mp) = cw
+            .get("mullion_parameters")
+            .and_then(Value::as_object)
+            .filter(|m| !m.is_empty())
+        {
+            meta_map.insert(
+                "curtain_mullion_parameters".to_string(),
+                Value::Object(mp.clone()),
+            );
+        }
+        if let Some(pp) = cw
+            .get("panel_parameters")
+            .and_then(Value::as_object)
+            .filter(|m| !m.is_empty())
+        {
+            meta_map.insert(
+                "curtain_panel_parameters".to_string(),
+                Value::Object(pp.clone()),
+            );
+        }
+    }
 
     let mut meta_out = String::with_capacity(256);
     write_canonical_map(&meta_map, &mut meta_out, &[]);
@@ -974,6 +1011,43 @@ pub fn compute_split_hashes(element: &Map<String, Value>) -> SplitHashes {
         meta_hash,
         encoded,
     }
+}
+
+const EXCLUDED_CURTAIN_GEOM_KEYS: &[&str] = &["mullion_parameters", "panel_parameters"];
+
+fn write_canonical_geom_map(map: &Map<String, Value>, out: &mut String, excluded_keys: &[&str]) {
+    out.push('{');
+    let mut keys: Vec<&String> = map
+        .keys()
+        .filter(|k| !excluded_keys.contains(&k.as_str()))
+        .filter(|k| {
+            if k.as_str() == "curtain" {
+                if let Some(cw) = map[*k].as_object() {
+                    return cw
+                        .keys()
+                        .any(|ck| !EXCLUDED_CURTAIN_GEOM_KEYS.contains(&ck.as_str()));
+                }
+            }
+            true
+        })
+        .collect();
+    keys.sort();
+
+    for (i, k) in keys.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_json_str(k, out);
+        out.push(':');
+        if k.as_str() == "curtain" {
+            if let Some(cw) = map[*k].as_object() {
+                write_canonical_map(cw, out, EXCLUDED_CURTAIN_GEOM_KEYS);
+                continue;
+            }
+        }
+        write_canonical_value(&map[*k], out);
+    }
+    out.push('}');
 }
 
 fn write_canonical_map(map: &Map<String, Value>, out: &mut String, excluded_keys: &[&str]) {
@@ -1092,7 +1166,9 @@ mod tests {
             validate_and_enrich_ir(&mut ir).map(|_| ()).map_err(|e| e.code.clone())
         };
         let good = json!({ "columns": [800, 1000, 1200], "rows": [2150, 650],
-            "remove_mullions": [{ "column": 1, "row": 0, "side": "bottom" }] });
+            "remove_mullions": [{ "column": 1, "row": 0, "side": "bottom" }],
+            "mullion_parameters": { "RUS_Name": "Mullion", "Test_Len": { "value": 50, "unit": "mm" } },
+            "panel_parameters": { "RUS_Name": "Glazing", "bip:ALL_MODEL_MARK": "P-1" } });
         let cell = json!({ "column": 1, "row": 0 });
         assert!(check(good.clone(), cell.clone()).is_ok());
         assert_eq!(check(good, json!({ "column": -1, "row": 0 })).unwrap_err(), "INVALID_CURTAIN_CELL");
@@ -1102,9 +1178,40 @@ mod tests {
             json!({ "columns": [3000, 0] }),
             json!({ "columns": [1500, 1500], "panels": [{ "column": 2, "row": 0, "type": "x" }] }),
             json!({ "remove_mullions": [{ "column": 0, "row": 0, "side": "sill" }] }),
+            json!({ "columns": [3000], "rows": [2800], "mullion_parameters": ["bad"] }),
+            json!({ "columns": [3000], "rows": [2800], "panel_parameters": "bad" }),
         ] {
             assert_eq!(check(bad.clone(), cell.clone()).unwrap_err(), "INVALID_CURTAIN_GRID", "{bad}");
         }
+    }
+
+    #[test]
+    fn split_hashes_isolate_curtain_part_parameters_from_geometry() {
+        let base = json!({
+            "sync_key": "wall/cw_01",
+            "kind": "wall",
+            "level": "L1",
+            "height": 2800,
+            "curve": { "type": "line", "start": [0, 0, 0], "end": [3000, 0, 0] },
+            "curtain": { "columns": [1500, 1500], "rows": [2800] },
+            "parameters": { "Mark": "CW-1" }
+        });
+        let h0 = compute_split_hashes(base.as_object().unwrap());
+
+        let mut with_parts = base.clone();
+        with_parts["curtain"]["mullion_parameters"] = json!({ "RUS_Name": "Mullion" });
+        with_parts["curtain"]["panel_parameters"] = json!({ "RUS_Name": "Panel" });
+        let h1 = compute_split_hashes(with_parts.as_object().unwrap());
+        assert_eq!(h1.geometry_hash, h0.geometry_hash);
+        assert_ne!(h1.meta_hash, h0.meta_hash);
+        assert_ne!(h1.full_hash, h0.full_hash);
+
+        let mut changed_parts = with_parts.clone();
+        changed_parts["curtain"]["mullion_parameters"]["RUS_Name"] = json!("Mullion-2");
+        let h2 = compute_split_hashes(changed_parts.as_object().unwrap());
+        assert_eq!(h2.geometry_hash, h0.geometry_hash);
+        assert_ne!(h2.meta_hash, h1.meta_hash);
+        assert_ne!(h2.full_hash, h1.full_hash);
     }
 
     #[test]

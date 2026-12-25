@@ -131,6 +131,20 @@ pub fn attach_layouts(project: &Map<String, Value>, system_types: &mut [Value]) 
     }
 }
 
+/// Part parameters live on `curtain` without changing the grid or cell edits.
+fn strip_part_params(v: &Value) -> Value {
+    let Some(m) = v.as_object() else {
+        return v.clone();
+    };
+    if !m.contains_key("mullion_parameters") && !m.contains_key("panel_parameters") {
+        return v.clone();
+    }
+    let mut out = m.clone();
+    out.remove("mullion_parameters");
+    out.remove("panel_parameters");
+    Value::Object(out)
+}
+
 /// What this wall does apart from its type, if anything.
 pub fn wall_edits(project: &Map<String, Value>, wall: &Value, spec: &Value) -> Option<Value> {
     let mut edits = wall.get("curtain")?.as_object()?.clone();
@@ -141,7 +155,7 @@ pub fn wall_edits(project: &Map<String, Value>, wall: &Value, spec: &Value) -> O
     let mut edits = Value::Object(edits);
     drop_ids(&mut edits);
     let refs = refs(project, &edits);
-    Some(json!({ "spec": spec, "edits": edits, "refs": refs }))
+    Some(json!({ "spec": strip_part_params(spec), "edits": edits, "refs": refs }))
 }
 
 /// `part` of a stored source with the GUIDs of the project being written; adds the types it needs.
@@ -214,7 +228,7 @@ pub fn restore_edits(
 ) -> Result<Option<Value>, ()> {
     let Some(source) = wall.get("extensions").and_then(|x| x.get(WALL_KEY)) else { return Ok(None) };
     match (source.get("spec"), wall.get("curtain")) {
-        (Some(a), Some(b)) if same(a, b) => {
+        (Some(a), Some(b)) if same(&strip_part_params(a), &strip_part_params(b)) => {
             restore(project, next_id, source, "edits", material, library_entry).map(Some).ok_or(())
         }
         _ => Err(()),

@@ -949,6 +949,8 @@ class ModelIndex:
     by_class_upper: dict[str, list[ElementRecord]]
     has_project_info: bool
     curtain_wall_count: int
+    unchecked_curtain_mullion_walls: int
+    unchecked_curtain_panel_walls: int
     is_ifc_import: bool
     has_storey_refs: bool
 
@@ -1092,6 +1094,125 @@ def _build_project_info_records(
     return records, bool(records)
 
 
+def _curtain_wall_part_presence(
+    cw: dict[str, Any],
+    st_cw: dict[str, Any] | None,
+    occupied_cells: set[tuple[int, int]],
+) -> tuple[bool | None, bool | None]:
+    """Determine (has_mullions, has_panels) for a curtain wall.
+
+    Returns True when the IR indicates at least one part, False when it proves zero parts,
+    and None when the IR does not contain enough information to tell.
+    """
+    cols_raw = cw.get("columns")
+    rows_raw = cw.get("rows")
+    cols = len(cols_raw) if isinstance(cols_raw, list) and len(cols_raw) > 0 else 1
+    rows = len(rows_raw) if isinstance(rows_raw, list) and len(rows_raw) > 0 else 1
+
+    has_mullions: bool | None
+    if isinstance(cw.get("mullion_parameters"), dict):
+        has_mullions = True
+    elif isinstance(st_cw, dict):
+        st_mullions = st_cw.get("mullions")
+        if not isinstance(st_mullions, dict):
+            has_mullions = False
+        else:
+            edges: set[tuple[str, int, int]] = set()
+            for i in range(cols + 1):
+                slot = "left" if i == 0 else ("right" if i == cols else "vertical")
+                if _str_or_none(st_mullions.get(slot)):
+                    for r in range(rows):
+                        edges.add(("v", i, r))
+            for j in range(rows + 1):
+                slot = "bottom" if j == 0 else ("top" if j == rows else "horizontal")
+                if _str_or_none(st_mullions.get(slot)):
+                    for c in range(cols):
+                        edges.add(("h", j, c))
+            for rem in cw.get("remove_mullions") or []:
+                if not isinstance(rem, dict):
+                    continue
+                try:
+                    c = int(rem["column"])
+                    r = int(rem["row"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                side = str(rem.get("side") or "").strip().lower()
+                if side == "left":
+                    edges.discard(("v", c, r))
+                elif side == "right":
+                    edges.discard(("v", c + 1, r))
+                elif side == "bottom":
+                    edges.discard(("h", r, c))
+                elif side == "top":
+                    edges.discard(("h", r + 1, c))
+            has_mullions = len(edges) > 0
+    else:
+        has_mullions = None
+
+    valid_occupied = {(c, r) for (c, r) in occupied_cells if 0 <= c < cols and 0 <= r < rows}
+    free_cells = cols * rows - len(valid_occupied)
+
+    has_panels: bool | None
+    if isinstance(cw.get("panel_parameters"), dict):
+        has_panels = True
+    else:
+        has_explicit_panel = False
+        for p in cw.get("panels") or []:
+            if not isinstance(p, dict) or not _str_or_none(p.get("type")):
+                continue
+            try:
+                pc, pr = int(p["column"]), int(p["row"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if 0 <= pc < cols and 0 <= pr < rows and (pc, pr) not in valid_occupied:
+                has_explicit_panel = True
+                break
+        if has_explicit_panel:
+            has_panels = True
+        elif isinstance(st_cw, dict):
+            has_panels = bool(_str_or_none(st_cw.get("panel"))) and free_cells > 0
+        elif free_cells <= 0:
+            has_panels = False
+        else:
+            has_panels = None
+
+    return has_mullions, has_panels
+
+
+def _build_virtual_curtain_part_record(
+    wall_el: dict[str, Any],
+    wall_sync_key: str,
+    part_suffix: str,
+    ifc_class: str,
+    part_params: dict[str, Any] | None,
+) -> ElementRecord:
+    prefixed, unprefixed, by_base = _build_prop_maps(part_params)
+    attrs: dict[str, Any] = {
+        "Name": None,
+        "LongName": None,
+        "Description": None,
+        "ObjectType": None,
+        "Tag": None,
+        "GlobalId": None,
+        "PredefinedType": None,
+        "Elevation": None,
+    }
+    return ElementRecord(
+        sync_key=f"{wall_sync_key}#{part_suffix}",
+        raw=wall_el,
+        kind=f"curtain_{part_suffix}",
+        ifc_class=ifc_class,
+        ifc_class_upper=ifc_class.upper(),
+        predefined_type=None,
+        object_type=None,
+        attrs=attrs,
+        material=None,
+        prefixed_props=prefixed,
+        unprefixed_props=unprefixed,
+        by_base=by_base,
+    )
+
+
 def build_model_index(doc: dict[str, Any]) -> ModelIndex:
     family_defs: dict[str, dict[str, Any]] = {}
     for fd in doc.get("family_definitions") or []:
@@ -1101,16 +1222,41 @@ def build_model_index(doc: dict[str, Any]) -> ModelIndex:
         if fkey:
             family_defs[str(fkey)] = fd
 
+    curtain_wall_types: dict[str, dict[str, Any]] = {}
+    for st in doc.get("system_types") or []:
+        if not isinstance(st, dict):
+            continue
+        if str(st.get("kind") or "").strip().lower() != "wall":
+            continue
+        st_name = _str_or_none(st.get("name"))
+        st_cw = st.get("curtain")
+        if st_name and isinstance(st_cw, dict):
+            curtain_wall_types[st_name.lower()] = st_cw
+
+    insert_cells_by_wall: dict[str, set[tuple[int, int]]] = {}
+    for el in doc.get("elements") or []:
+        if not isinstance(el, dict):
+            continue
+        host_key = _str_or_none(el.get("host_sync_key"))
+        cell = el.get("cell")
+        if host_key and isinstance(cell, dict):
+            try:
+                c, r = int(cell["column"]), int(cell["row"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if c >= 0 and r >= 0:
+                insert_cells_by_wall.setdefault(host_key, set()).add((c, r))
+
     records: list[ElementRecord] = []
     by_class_upper: dict[str, list[ElementRecord]] = {}
     curtain_wall_count = 0
+    unchecked_curtain_mullion_walls = 0
+    unchecked_curtain_panel_walls = 0
     has_storey_refs = False
 
     for el in doc.get("elements") or []:
         if not isinstance(el, dict):
             continue
-        if str(el.get("kind") or "").lower() == "wall" and el.get("curtain"):
-            curtain_wall_count += 1
         if el.get("level") or (
             isinstance(el.get("extensions"), dict)
             and isinstance(el["extensions"].get("ifc"), dict)
@@ -1120,6 +1266,31 @@ def build_model_index(doc: dict[str, Any]) -> ModelIndex:
         rec = _build_element_record(el, family_defs)
         records.append(rec)
         by_class_upper.setdefault(rec.ifc_class_upper, []).append(rec)
+
+        cw = el.get("curtain")
+        if str(el.get("kind") or "").lower() == "wall" and isinstance(cw, dict):
+            curtain_wall_count += 1
+            wall_sk = str(el.get("sync_key") or "")
+            type_name = _str_or_none(el.get("type_name"))
+            st_cw = curtain_wall_types.get(type_name.lower()) if type_name else None
+            occupied = insert_cells_by_wall.get(wall_sk, set())
+            has_mullions, has_panels = _curtain_wall_part_presence(cw, st_cw, occupied)
+
+            if has_mullions is True:
+                mp = cw.get("mullion_parameters") if isinstance(cw.get("mullion_parameters"), dict) else {}
+                mrec = _build_virtual_curtain_part_record(el, wall_sk, "mullions", "IfcMember", mp)
+                records.append(mrec)
+                by_class_upper.setdefault(mrec.ifc_class_upper, []).append(mrec)
+            elif has_mullions is None:
+                unchecked_curtain_mullion_walls += 1
+
+            if has_panels is True:
+                pp = cw.get("panel_parameters") if isinstance(cw.get("panel_parameters"), dict) else {}
+                prec = _build_virtual_curtain_part_record(el, wall_sk, "panels", "IfcPlate", pp)
+                records.append(prec)
+                by_class_upper.setdefault(prec.ifc_class_upper, []).append(prec)
+            elif has_panels is None:
+                unchecked_curtain_panel_walls += 1
 
     pinfo_records, has_pinfo = _build_project_info_records(doc, set(by_class_upper.keys()))
     for rec in pinfo_records:
@@ -1135,6 +1306,8 @@ def build_model_index(doc: dict[str, Any]) -> ModelIndex:
         by_class_upper=by_class_upper,
         has_project_info=has_pinfo,
         curtain_wall_count=curtain_wall_count,
+        unchecked_curtain_mullion_walls=unchecked_curtain_mullion_walls,
+        unchecked_curtain_panel_walls=unchecked_curtain_panel_walls,
         is_ifc_import=is_ifc_import,
         has_storey_refs=has_storey_refs,
     )
@@ -1346,13 +1519,19 @@ def _uncheckable_entity_reason(spec: Specification, index: ModelIndex) -> str | 
         label = "/".join(targets)
         return f"IR has no project_info.parameters for {label}"
 
-    # Curtain wall parts (IfcPlate / IfcMember) in IR before IFC export
+    # Curtain wall parts (IfcPlate / IfcMember) when IR cannot tell whether curtain walls have them
     if all(t in CURTAIN_PART_ENTITIES for t in targets):
+        unchecked_m = index.unchecked_curtain_mullion_walls if "IFCMEMBER" in targets else 0
+        unchecked_p = index.unchecked_curtain_panel_walls if "IFCPLATE" in targets else 0
+        if unchecked_m > 0 or unchecked_p > 0:
+            bits: list[str] = []
+            if unchecked_m > 0:
+                bits.append(f"mullions on {unchecked_m} curtain wall(s)")
+            if unchecked_p > 0:
+                bits.append(f"panels on {unchecked_p} curtain wall(s)")
+            return "cannot tell from IR whether there are " + " or ".join(bits)
         if index.curtain_wall_count > 0:
-            return (
-                f"curtain wall parts become IfcPlate/IfcMember only in IFC; "
-                f"not checked in IR ({index.curtain_wall_count} curtain wall(s))"
-            )
+            return None
         if not index.is_ifc_import:
             return f"{'/'.join(targets)} is only present when imported from IFC or tagged with extensions.ifc.class"
 
@@ -1473,6 +1652,25 @@ def evaluate_specification(
     req_unchecked_reasons: set[str] = set()
     if app_material_unchecked > 0:
         req_unchecked_reasons.add("applicability material not present on some IR elements")
+
+    entity_facets = [f for f in spec.applicability if f.kind == "entity" and f.entity_name is not None]
+    if entity_facets:
+        if (
+            index.unchecked_curtain_mullion_walls > 0
+            and all(ef.entity_name.matches("IFCMEMBER", case_insensitive=True) for ef in entity_facets if ef.entity_name)
+        ):
+            not_checked_c += index.unchecked_curtain_mullion_walls
+            req_unchecked_reasons.add(
+                f"cannot tell from IR whether {index.unchecked_curtain_mullion_walls} curtain wall(s) have mullions"
+            )
+        if (
+            index.unchecked_curtain_panel_walls > 0
+            and all(ef.entity_name.matches("IFCPLATE", case_insensitive=True) for ef in entity_facets if ef.entity_name)
+        ):
+            not_checked_c += index.unchecked_curtain_panel_walls
+            req_unchecked_reasons.add(
+                f"cannot tell from IR whether {index.unchecked_curtain_panel_walls} curtain wall(s) have panels"
+            )
 
     for rec in applicable:
         if prohibited_spec:
@@ -1605,6 +1803,16 @@ def apply_constant_sets(doc: dict[str, Any], assignments: list[tuple[str, Any]])
             if not _has_existing_param(key, params, psets):
                 params[key] = val
                 filled += 1
+
+        curtain = el.get("curtain")
+        if kind == "wall" and isinstance(curtain, dict):
+            for part_key in ("mullion_parameters", "panel_parameters"):
+                part_params = curtain.get(part_key)
+                if isinstance(part_params, dict):
+                    for key, val in assignments:
+                        if not _has_existing_param(key, part_params):
+                            part_params[key] = val
+                            filled += 1
 
     pinfo = doc.get("project_info")
     if isinstance(pinfo, dict) and isinstance(pinfo.get("parameters"), dict):

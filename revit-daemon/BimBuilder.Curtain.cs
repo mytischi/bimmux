@@ -462,6 +462,168 @@ namespace Bimmux.RevitDaemon
             }
         }
 
+        internal static Dictionary<string, object> GetCurtainMullionParameters(Dictionary<string, object> el)
+        {
+            var spec = JsonCodec.FindObject(el, "curtain");
+            return JsonCodec.FindObject(spec, "mullion_parameters");
+        }
+
+        internal static Dictionary<string, object> GetCurtainPanelParameters(Dictionary<string, object> el)
+        {
+            var spec = JsonCodec.FindObject(el, "curtain");
+            return JsonCodec.FindObject(spec, "panel_parameters");
+        }
+
+        /// <summary>
+        /// Pure-managed collector mapping each curtain wall sync_key to the set of (column, row) cells
+        /// claimed by own IR elements (doors, windows, or custom panels with host_sync_key + cell).
+        /// </summary>
+        internal static Dictionary<string, HashSet<(int Column, int Row)>> CollectCurtainInsertCellsByWall(
+            IEnumerable<Dictionary<string, object>> elements)
+        {
+            var map = new Dictionary<string, HashSet<(int Column, int Row)>>(StringComparer.Ordinal);
+            if (elements == null)
+                return map;
+
+            foreach (var el in elements)
+            {
+                if (el == null) continue;
+                string hostKey = JsonCodec.GetString(el, "host_sync_key")?.Trim();
+                if (string.IsNullOrEmpty(hostKey)) continue;
+                var cellObj = JsonCodec.FindObject(el, "cell");
+                if (!TryReadCell(cellObj, out int col, out int row)) continue;
+                if (!map.TryGetValue(hostKey, out var set))
+                {
+                    set = new HashSet<(int Column, int Row)>();
+                    map[hostKey] = set;
+                }
+                set.Add((col, row));
+            }
+            return map;
+        }
+
+        /// <summary>
+        /// Pure-managed guard deciding whether a curtain panel must be skipped when applying
+        /// wall-level <c>curtain.panel_parameters</c> or aggregating them on pull.
+        /// Doors, windows, own tracked IR elements, and cells claimed by an IR insert keep their own parameters.
+        /// </summary>
+        internal static bool ShouldExcludeCurtainPanelFromWallParams(
+            bool isDoorOrWindowCategory,
+            bool isOwnTrackedIrElement,
+            bool isCellClaimedByIrInsert)
+        {
+            return isDoorOrWindowCategory || isOwnTrackedIrElement || isCellClaimedByIrInsert;
+        }
+
+        /// <summary>
+        /// Pure-managed enumerator of shared parameter binding requests implied by
+        /// <c>curtain.mullion_parameters</c> and <c>curtain.panel_parameters</c> before a wall exists in Revit.
+        /// </summary>
+        internal static IEnumerable<(string Name, object Value, string CategoryKey)> EnumerateCurtainPartSharedParamRequests(
+            Dictionary<string, object> el,
+            bool hasBasicWallPanel = false)
+        {
+            var mullionParams = GetCurtainMullionParameters(el);
+            if (mullionParams != null)
+            {
+                foreach (var kv in mullionParams)
+                {
+                    if (kv.Value != null)
+                        yield return (kv.Key, kv.Value, "OST_CurtainWallMullions");
+                }
+            }
+
+            var panelParams = GetCurtainPanelParameters(el);
+            if (panelParams != null)
+            {
+                foreach (var kv in panelParams)
+                {
+                    if (kv.Value == null) continue;
+                    yield return (kv.Key, kv.Value, "OST_CurtainWallPanels");
+                    if (hasBasicWallPanel)
+                        yield return (kv.Key, kv.Value, "OST_Walls");
+                }
+            }
+        }
+
+        /// <summary>
+        /// Pure-managed equality check for pulled parameter values (strings, bools, numbers, and unit objects).
+        /// </summary>
+        internal static bool PulledParamValuesEqual(object a, object b)
+        {
+            if (ReferenceEquals(a, b))
+                return true;
+            if (a == null || b == null)
+                return false;
+
+            if (a is string sa && b is string sb)
+                return string.Equals(sa, sb, StringComparison.Ordinal);
+
+            if (a is bool ba && b is bool bb)
+                return ba == bb;
+
+            if (IsNumericValue(a) && IsNumericValue(b))
+            {
+                double da = Convert.ToDouble(a, System.Globalization.CultureInfo.InvariantCulture);
+                double db = Convert.ToDouble(b, System.Globalization.CultureInfo.InvariantCulture);
+                return Math.Abs(da - db) <= 1e-6;
+            }
+
+            if (a is Dictionary<string, object> dictA && b is Dictionary<string, object> dictB)
+            {
+                if (dictA.Count != dictB.Count)
+                    return false;
+                foreach (var kv in dictA)
+                {
+                    if (!dictB.TryGetValue(kv.Key, out var bv) || !PulledParamValuesEqual(kv.Value, bv))
+                        return false;
+                }
+                return true;
+            }
+
+            return Equals(a, b);
+        }
+
+        private static bool IsNumericValue(object v) =>
+            v is int || v is long || v is short || v is byte || v is sbyte ||
+            v is uint || v is ulong || v is ushort || v is double || v is float || v is decimal;
+
+        /// <summary>
+        /// Pure-managed intersection returning only parameters present with equal values across every part.
+        /// Returns null when <paramref name="perPartParams"/> is empty or no parameter is uniform.
+        /// </summary>
+        internal static Dictionary<string, object> IntersectUniformParameters(
+            IReadOnlyList<Dictionary<string, object>> perPartParams)
+        {
+            if (perPartParams == null || perPartParams.Count == 0)
+                return null;
+
+            var first = perPartParams[0];
+            if (first == null || first.Count == 0)
+                return null;
+
+            var uniform = new Dictionary<string, object>(StringComparer.Ordinal);
+            foreach (var kv in first)
+            {
+                if (kv.Value == null)
+                    continue;
+                bool allEqual = true;
+                for (int i = 1; i < perPartParams.Count; i++)
+                {
+                    var other = perPartParams[i];
+                    if (other == null || !other.TryGetValue(kv.Key, out var otherVal) || !PulledParamValuesEqual(kv.Value, otherVal))
+                    {
+                        allEqual = false;
+                        break;
+                    }
+                }
+                if (allEqual)
+                    uniform[kv.Key] = kv.Value;
+            }
+
+            return uniform.Count > 0 ? uniform : null;
+        }
+
         internal static bool HasCurtainSpec(Dictionary<string, object> el)
         {
             return JsonCodec.FindObject(el, "curtain") != null
@@ -490,16 +652,161 @@ namespace Bimmux.RevitDaemon
                 return;
             }
 
+            bool hasColumns = spec.TryGetValue("columns", out var colRaw) && colRaw != null;
+            bool hasRows = spec.TryGetValue("rows", out var rowRaw) && rowRaw != null;
+            bool hasPanels = spec.TryGetValue("panels", out var panRaw) && panRaw != null;
+            bool hasRemoved = spec.TryGetValue("remove_mullions", out var remRaw) && remRaw != null;
+
             List<double> Lines(string axis, double totalFt) =>
                 CurtainLinePositionsMm(ReadNumberList(spec, axis).Select(x => b.Ctx.ToFeet(x) * 304.8).ToList(), totalFt * 304.8, axis, syncKey)
                     .Select(mm => mm / 304.8).ToList();
-            var columns = Lines("columns", f.Length);
-            var rows = Lines("rows", f.Height);
-            SyncGridLines(b, f, false, columns, true, syncKey);
-            SyncGridLines(b, f, true, rows, true, syncKey);
+            if (hasColumns)
+                SyncGridLines(b, f, false, Lines("columns", f.Length), true, syncKey);
+            if (hasRows)
+                SyncGridLines(b, f, true, Lines("rows", f.Height), true, syncKey);
 
-            SyncCellPanels(b, f, spec, syncKey);
-            SyncRemovedMullions(b, f, spec, syncKey);
+            if (hasColumns || hasRows || hasPanels)
+                SyncCellPanels(b, f, spec, syncKey);
+            if (hasColumns || hasRows || hasRemoved)
+                SyncRemovedMullions(b, f, spec, syncKey);
+        }
+
+        // ------------------------------------------------------------------
+        // Curtain mullions & panels parameter application
+        // ------------------------------------------------------------------
+
+        internal static List<Element> GetCurtainWallMullionElements(Wall wall)
+        {
+            var result = new List<Element>();
+            if (wall?.CurtainGrid == null)
+                return result;
+            var doc = wall.Document;
+            var seen = new HashSet<long>();
+            foreach (var id in wall.CurtainGrid.GetMullionIds())
+            {
+                var elem = doc.GetElement(id);
+                if (elem != null && elem.IsValidObject && seen.Add(elem.Id.Value))
+                    result.Add(elem);
+            }
+            return result;
+        }
+
+        private static Element ResolveCurtainPanelElement(Document doc, Element rawElem)
+        {
+            if (rawElem == null || !rawElem.IsValidObject)
+                return null;
+            if (rawElem is Panel panel)
+            {
+                try
+                {
+                    var hostPanelId = panel.FindHostPanel();
+                    if (hostPanelId != null && hostPanelId != ElementId.InvalidElementId)
+                    {
+                        var hostPanel = doc.GetElement(hostPanelId);
+                        if (hostPanel != null && hostPanel.IsValidObject)
+                            return hostPanel;
+                    }
+                }
+                catch { }
+            }
+            return rawElem;
+        }
+
+        private static bool IsOwnTrackedCurtainPart(Element elem, string wallSyncKey)
+        {
+            var tr = ElementTracker.TryRead(elem);
+            if (tr == null || string.IsNullOrEmpty(tr.SyncKey))
+                return false;
+            return string.IsNullOrEmpty(wallSyncKey) || !string.Equals(tr.SyncKey, wallSyncKey, StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// Returns all panel elements of a curtain wall (including basic walls embedded in cells)
+        /// excluding doors, windows, own tracked IR elements, and cells claimed by IR inserts.
+        /// </summary>
+        internal static List<Element> GetCurtainWallPanelsExcludingOwn(
+            Wall wall,
+            string wallSyncKey,
+            HashSet<(int Column, int Row)> claimedCells = null)
+        {
+            var result = new List<Element>();
+            if (wall?.CurtainGrid == null)
+                return result;
+
+            var doc = wall.Document;
+            HashSet<long> claimedPanelIds = null;
+            if (claimedCells != null && claimedCells.Count > 0)
+            {
+                var f = ReadCurtainFrame(wall);
+                if (f != null)
+                {
+                    claimedPanelIds = new HashSet<long>();
+                    foreach (var cell in ReadCells(f))
+                    {
+                        if (cell.Filling != null && claimedCells.Contains((cell.Column, cell.Row)))
+                            claimedPanelIds.Add(cell.Filling.Id.Value);
+                    }
+                }
+            }
+
+            var seen = new HashSet<long>();
+            foreach (var id in wall.CurtainGrid.GetPanelIds())
+            {
+                var rawElem = doc.GetElement(id);
+                var elem = ResolveCurtainPanelElement(doc, rawElem);
+                if (elem == null || !elem.IsValidObject)
+                    continue;
+
+                bool isDoorOrWindow = IsCurtainInsert(elem) || (rawElem != elem && IsCurtainInsert(rawElem));
+                bool isOwnTracked = IsOwnTrackedCurtainPart(elem, wallSyncKey)
+                    || (rawElem != elem && IsOwnTrackedCurtainPart(rawElem, wallSyncKey));
+                bool isClaimedCell = claimedPanelIds != null
+                    && (claimedPanelIds.Contains(id.Value) || claimedPanelIds.Contains(elem.Id.Value));
+
+                if (ShouldExcludeCurtainPanelFromWallParams(isDoorOrWindow, isOwnTracked, isClaimedCell))
+                    continue;
+
+                if (seen.Add(elem.Id.Value))
+                    result.Add(elem);
+            }
+            return result;
+        }
+
+        internal static void ApplyCurtainPartParameters(BimBuildContext b, Wall wall, Dictionary<string, object> el, string syncKey)
+        {
+            if (b == null || wall?.CurtainGrid == null || el == null)
+                return;
+
+            var mullionParams = GetCurtainMullionParameters(el);
+            var panelParams = GetCurtainPanelParameters(el);
+            bool hasMullionParams = mullionParams != null && mullionParams.Count > 0;
+            bool hasPanelParams = panelParams != null && panelParams.Count > 0;
+            if (!hasMullionParams && !hasPanelParams)
+                return;
+
+            if (hasMullionParams)
+            {
+                string mullionKey = string.IsNullOrEmpty(syncKey) ? "#mullions" : syncKey + "#mullions";
+                foreach (var mullion in GetCurtainWallMullionElements(wall))
+                {
+                    foreach (var kv in mullionParams)
+                        TrySetParameter(b, mullion, kv.Key, kv.Value, mullionKey, isInstance: true);
+                }
+            }
+
+            if (hasPanelParams)
+            {
+                string panelKey = string.IsNullOrEmpty(syncKey) ? "#panels" : syncKey + "#panels";
+                HashSet<(int Column, int Row)> claimedCells = null;
+                if (!string.IsNullOrEmpty(syncKey))
+                    b.CurtainInsertCellsByWall.TryGetValue(syncKey, out claimedCells);
+
+                foreach (var panel in GetCurtainWallPanelsExcludingOwn(wall, syncKey, claimedCells))
+                {
+                    foreach (var kv in panelParams)
+                        TrySetParameter(b, panel, kv.Key, kv.Value, panelKey, isInstance: true);
+                }
+            }
         }
 
         // ------------------------------------------------------------------
@@ -802,7 +1109,11 @@ namespace Bimmux.RevitDaemon
                 tracked = null;
             bool sameElement = tracked != null && tracked.Id == cell.Filling.Id;
             if (tracked != null && !sameElement)
-                RemoveCurtainInsertOrDelete(b.Doc, tracked);
+            {
+                var oldHost = (tracked as FamilyInstance)?.Host as Wall;
+                if (RemoveCurtainInsertOrDelete(b.Doc, tracked) && oldHost != null && oldHost.IsValidObject)
+                    b.CurtainWallsNeedingPartParamRefresh.Add(oldHost.Id.Value);
+            }
 
             var placed = SetCellFilling(b.Doc, f, cell.Filling, symbol.Id) as FamilyInstance;
             b.Doc.Regenerate();
@@ -872,8 +1183,12 @@ namespace Bimmux.RevitDaemon
         // Pull
         // ------------------------------------------------------------------
 
-        /// <summary>Grid of a pulled curtain wall as IR cell sizes; null for other walls and for grids Revit does not lay out in full lines.</summary>
-        internal static Dictionary<string, object> ReadCurtainForPull(Wall wall, CoordContext ctx)
+        /// <summary>Grid of a pulled curtain wall as IR cell sizes, plus uniform mullion/panel parameters; null for other walls.</summary>
+        internal static Dictionary<string, object> ReadCurtainForPull(
+            Wall wall,
+            CoordContext ctx,
+            IList<string> extraParams = null,
+            string wallSyncKey = null)
         {
             var f = ReadCurtainFrame(wall);
             if (f == null || f.Height <= 0)
@@ -885,11 +1200,27 @@ namespace Bimmux.RevitDaemon
                 at.Add(total);
                 return at.Zip(at.Skip(1), (p, q) => (object)Math.Round(ctx.FromFeet(q - p), 4)).ToList();
             }
-            return new Dictionary<string, object>(StringComparer.Ordinal)
+            var res = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 ["columns"] = Sizes(false, f.Length),
                 ["rows"] = Sizes(true, f.Height)
             };
+
+            var mullionParamSets = GetCurtainWallMullionElements(wall)
+                .Select(m => SyncEngine.ReadPulledElementParameters(m, extraParams))
+                .ToList();
+            var uniformMullions = IntersectUniformParameters(mullionParamSets);
+            if (uniformMullions != null && uniformMullions.Count > 0)
+                res["mullion_parameters"] = uniformMullions;
+
+            var panelParamSets = GetCurtainWallPanelsExcludingOwn(wall, wallSyncKey, claimedCells: null)
+                .Select(p => SyncEngine.ReadPulledElementParameters(p, extraParams))
+                .ToList();
+            var uniformPanels = IntersectUniformParameters(panelParamSets);
+            if (uniformPanels != null && uniformPanels.Count > 0)
+                res["panel_parameters"] = uniformPanels;
+
+            return res;
         }
 
         /// <summary>Cell of a pulled curtain wall door or window; null when it is not in a curtain wall.</summary>

@@ -840,6 +840,20 @@
                       }
                     }
                   }
+                },
+                "mullion_parameters": {
+                  "type": "object",
+                  "description": "Instance parameters written to every mullion of this curtain wall (same value forms as element parameters).",
+                  "additionalProperties": {
+                    "$ref": "#/$defs/parameter_value"
+                  }
+                },
+                "panel_parameters": {
+                  "type": "object",
+                  "description": "Instance parameters written to every curtain panel (including basic wall panels) except cells filled by own IR elements (doors/windows).",
+                  "additionalProperties": {
+                    "$ref": "#/$defs/parameter_value"
+                  }
                 }
               }
             },

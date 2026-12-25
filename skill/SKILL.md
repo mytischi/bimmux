@@ -147,9 +147,9 @@ Levels, grids, and Project Base Point:
 `--prune` never deletes loaded families. Without `--only`, it deletes every tracked element of the same `source.id` that is missing from the file: **never use `--prune` without `--only` on a partial IR** (one floor, a few changed elements).
 
 **Storefronts with doors.** Model a storefront as a curtain wall and put each door in a cell of its grid, not as one big family:
-- Python: `scene.add_storefront(sync_key, start, end, level, columns, rows, doors=[{"column": 1, "row": 0, "hinge": "start", "swing": "left"}])`. `columns` and `rows` are cell sizes between mullion axes.
-- BIMCraft: draw a curtain wall and place the door or window in it; `bimmux-bimcraft` writes the grid and cells to IR v0.3.
-- IR: wall `curtain`, door/window instance `cell`, family `hosting: "curtain_panel"`. The cell sets the door size.
+- Python: `scene.add_storefront(sync_key, start, end, level, columns, rows, doors=[{"column": 1, "row": 0, "hinge": "start", "swing": "left"}], mullion_parameters={...}, panel_parameters={...})`. `columns` and `rows` are cell sizes between mullion axes.
+- BIMCraft: draw a curtain wall and place the door or window in it; `bimmux-bimcraft` writes the grid and cells to IR v0.3. Wall user parameters starting with `mullion:` or `panel:` map to `curtain.mullion_parameters` / `curtain.panel_parameters` without the prefix (and round-trip back on `bimcraft write`).
+- IR: wall `curtain` (with optional `mullion_parameters` and `panel_parameters` written to all mullions and non-insert panels; `--shared-params` binds them to mullions/panels automatically), door/window instance `cell`, family `hosting: "curtain_panel"`. The cell sets the door size.
 
 ### Step E — Post-Apply Geometry Verification (`bimmux verify`) & Revit Screenshot
 ```powershell

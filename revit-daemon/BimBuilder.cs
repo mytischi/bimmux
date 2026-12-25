@@ -345,6 +345,8 @@ namespace Bimmux.RevitDaemon
         public List<FamilySymbol> FamilySymbols { get; }
         public Dictionary<long, List<(ElementId Id, string Side)>> PendingStairSideRailings { get; } =
             new Dictionary<long, List<(ElementId Id, string Side)>>();
+        public Dictionary<string, HashSet<(int Column, int Row)>> CurtainInsertCellsByWall { get; }
+        public HashSet<long> CurtainWallsNeedingPartParamRefresh { get; } = new HashSet<long>();
         public Dictionary<string, Material> MaterialsByName { get; }
         public Dictionary<string, Workset> WorksetsByName { get; }
         public Dictionary<string, Phase> PhasesByName { get; }
@@ -438,6 +440,10 @@ namespace Bimmux.RevitDaemon
             TxContext = txContext;
             ShortCurveTol = doc.Application.ShortCurveTolerance;
             SourceId = sourceId ?? (JsonCodec.GetString(JsonCodec.GetObject(ir, "source"), "id", string.Empty) ?? string.Empty);
+            CurtainInsertCellsByWall = BimBuilder.CollectCurtainInsertCellsByWall(
+                ir != null && ir.TryGetValue("elements", out var irElsObj) && irElsObj is IList<object> irElsList
+                    ? irElsList.OfType<Dictionary<string, object>>()
+                    : null);
 
             if (ir != null && ir.TryGetValue("materials", out var mObj) && mObj is IList<object> mList)
             {
@@ -1125,6 +1131,9 @@ namespace Bimmux.RevitDaemon
                     }
                 }
             }
+
+            if (elem is Wall curtainWall && curtainWall.CurtainGrid != null)
+                ApplyCurtainPartParameters(b, curtainWall, el, syncKey);
 
             WarnIfGenericModelMissingIfcClass(b, elem, syncKey);
         }

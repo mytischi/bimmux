@@ -448,5 +448,253 @@ namespace Bimmux.RevitDaemon.Tests
                 new Dictionary<string, object> { ["kind"] = "family_instance", ["family_ref"] = "fam/win" },
                 famCats));
         }
+
+        // ------------------------------------------------------------------
+        // Curtain mullion_parameters & panel_parameters (planning, exclusion, hashing, pull)
+        // ------------------------------------------------------------------
+
+        [Fact]
+        public void CurtainPartParameters_SharedParamBinding_BatchesMullionsPanelsAndBasicWallPanels()
+        {
+            var spf = SharedParameterFile.Parse(SampleSpfContent);
+            var wallEl = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["sync_key"] = "wall/cw1",
+                ["kind"] = "wall",
+                ["curtain"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["columns"] = new List<object> { 1000.0, 1000.0 },
+                    ["rows"] = new List<object> { 2500.0 },
+                    ["mullion_parameters"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["Test_Code"] = "M-01",
+                        ["Test_Stage"] = 2
+                    },
+                    ["panel_parameters"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["Test_Code"] = "P-01",
+                        ["Test_Flag"] = true
+                    }
+                }
+            };
+
+            var requests = new List<RequestedParamBinding>
+            {
+                new RequestedParamBinding
+                {
+                    ParameterName = "Test_Code",
+                    Guid = spf.ByName["Test_Code"].Guid,
+                    DataType = "TEXT",
+                    IsInstance = true,
+                    CategoryKey = "OST_Doors"
+                }
+            };
+
+            foreach (var (name, val, catKey) in BimBuilder.EnumerateCurtainPartSharedParamRequests(wallEl, hasBasicWallPanel: true))
+            {
+                Assert.True(spf.TryResolve(name, val, out var def));
+                requests.Add(new RequestedParamBinding
+                {
+                    ParameterName = def.Name,
+                    Guid = def.Guid,
+                    DataType = def.DataType,
+                    IsInstance = true,
+                    CategoryKey = catKey
+                });
+            }
+
+            var plan = SharedParamBindingPlanner.Plan(new Dictionary<string, ExistingDocParamBinding>(), requests);
+            Assert.Empty(plan.Warnings);
+            Assert.Equal(3, plan.Actions.Count);
+
+            var codeAct = plan.Actions.Single(a => a.Name == "Test_Code");
+            Assert.Equal(
+                new[] { "OST_CurtainWallMullions", "OST_CurtainWallPanels", "OST_Doors", "OST_Walls" },
+                codeAct.CategoriesToAdd);
+
+            var stageAct = plan.Actions.Single(a => a.Name == "Test_Stage");
+            Assert.Equal(new[] { "OST_CurtainWallMullions" }, stageAct.CategoriesToAdd);
+
+            var flagAct = plan.Actions.Single(a => a.Name == "Test_Flag");
+            Assert.Equal(new[] { "OST_CurtainWallPanels", "OST_Walls" }, flagAct.CategoriesToAdd);
+        }
+
+        [Fact]
+        public void CurtainPartParameters_ExclusionAndClaimedCellCollection()
+        {
+            Assert.False(BimBuilder.ShouldExcludeCurtainPanelFromWallParams(
+                isDoorOrWindowCategory: false,
+                isOwnTrackedIrElement: false,
+                isCellClaimedByIrInsert: false));
+            Assert.True(BimBuilder.ShouldExcludeCurtainPanelFromWallParams(
+                isDoorOrWindowCategory: true,
+                isOwnTrackedIrElement: false,
+                isCellClaimedByIrInsert: false));
+            Assert.True(BimBuilder.ShouldExcludeCurtainPanelFromWallParams(
+                isDoorOrWindowCategory: false,
+                isOwnTrackedIrElement: true,
+                isCellClaimedByIrInsert: false));
+            Assert.True(BimBuilder.ShouldExcludeCurtainPanelFromWallParams(
+                isDoorOrWindowCategory: false,
+                isOwnTrackedIrElement: false,
+                isCellClaimedByIrInsert: true));
+
+            var elements = new List<Dictionary<string, object>>
+            {
+                new Dictionary<string, object>(StringComparer.Ordinal) { ["sync_key"] = "wall/cw", ["kind"] = "wall" },
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["sync_key"] = "door/1",
+                    ["kind"] = "family_instance",
+                    ["host_sync_key"] = "wall/cw",
+                    ["cell"] = new Dictionary<string, object>(StringComparer.Ordinal) { ["column"] = 1L, ["row"] = 0L }
+                },
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["sync_key"] = "panel/custom",
+                    ["kind"] = "family_instance",
+                    ["host_sync_key"] = "wall/cw",
+                    ["cell"] = new Dictionary<string, object>(StringComparer.Ordinal) { ["column"] = 2L, ["row"] = 1L }
+                },
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["sync_key"] = "door/plain",
+                    ["kind"] = "family_instance",
+                    ["host_sync_key"] = "wall/plain"
+                }
+            };
+
+            var claimed = BimBuilder.CollectCurtainInsertCellsByWall(elements);
+            Assert.Single(claimed);
+            Assert.True(claimed.TryGetValue("wall/cw", out var cells));
+            Assert.Contains((1, 0), cells);
+            Assert.Contains((2, 1), cells);
+            Assert.Equal(2, cells.Count);
+        }
+
+        [Fact]
+        public void CurtainPartParameters_ChangeOnlyPartParams_IsParamsOnlyUpdateWithoutWallRebuild()
+        {
+            Dictionary<string, object> MakeWall(
+                Dictionary<string, object> mullionParams = null,
+                Dictionary<string, object> panelParams = null)
+            {
+                var cw = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["columns"] = new List<object> { 1000.0, 1000.0 },
+                    ["rows"] = new List<object> { 2500.0 }
+                };
+                if (mullionParams != null) cw["mullion_parameters"] = mullionParams;
+                if (panelParams != null) cw["panel_parameters"] = panelParams;
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["sync_key"] = "wall/cw",
+                    ["kind"] = "wall",
+                    ["height"] = 2500.0,
+                    ["curtain"] = cw,
+                    ["parameters"] = new Dictionary<string, object>(StringComparer.Ordinal) { ["Mark"] = "CW-1" }
+                };
+            }
+
+            var baseHashes = ElementTracker.ComputeHashes(MakeWall());
+            var withParts = ElementTracker.ComputeHashes(MakeWall(
+                mullionParams: new Dictionary<string, object>(StringComparer.Ordinal) { ["Test_Code"] = "M-1" },
+                panelParams: new Dictionary<string, object>(StringComparer.Ordinal) { ["Test_Code"] = "P-1" }));
+            var updatedParts = ElementTracker.ComputeHashes(MakeWall(
+                mullionParams: new Dictionary<string, object>(StringComparer.Ordinal) { ["Test_Code"] = "M-2" },
+                panelParams: new Dictionary<string, object>(StringComparer.Ordinal) { ["Test_Code"] = "P-1" }));
+
+            // GeometryHash stays identical across adding and modifying mullion/panel parameters!
+            Assert.Equal(baseHashes.GeometryHash, withParts.GeometryHash);
+            Assert.Equal(withParts.GeometryHash, updatedParts.GeometryHash);
+            Assert.NotEqual(baseHashes.MetaHash, withParts.MetaHash);
+            Assert.NotEqual(withParts.MetaHash, updatedParts.MetaHash);
+
+            Assert.Equal("updated_params_only", SyncEngine.ClassifyTrackedAction(
+                hasLiveElement: true,
+                storedHashEncoded: baseHashes.Encoded,
+                currentHashes: withParts,
+                applyAnnotations: true,
+                hasWriteParams: false,
+                colorsRequested: false));
+
+            Assert.Equal("updated_params_only", SyncEngine.ClassifyTrackedAction(
+                hasLiveElement: true,
+                storedHashEncoded: withParts.Encoded,
+                currentHashes: updatedParts,
+                applyAnnotations: true,
+                hasWriteParams: false,
+                colorsRequested: false));
+
+            Assert.Equal("noop", SyncEngine.ClassifyTrackedAction(
+                hasLiveElement: true,
+                storedHashEncoded: updatedParts.Encoded,
+                currentHashes: updatedParts,
+                applyAnnotations: true,
+                hasWriteParams: false,
+                colorsRequested: false));
+        }
+
+        [Fact]
+        public void CurtainPartParameters_PullUniformIntersection_KeepsOnlyEqualValuesAcrossAllParts()
+        {
+            Assert.Null(BimBuilder.IntersectUniformParameters(new List<Dictionary<string, object>>()));
+
+            var p1 = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["RUS_Name"] = "Стойка",
+                ["RUS_Stage"] = 1,
+                ["RUS_Area"] = new Dictionary<string, object>(StringComparer.Ordinal) { ["value"] = 2.5, ["unit"] = "m2" },
+                ["Mark"] = "M-01",
+                ["OnlyOnFirst"] = "yes"
+            };
+            var p2 = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["RUS_Name"] = "Стойка",
+                ["RUS_Stage"] = 1L,
+                ["RUS_Area"] = new Dictionary<string, object>(StringComparer.Ordinal) { ["value"] = 2.5000001, ["unit"] = "m2" },
+                ["Mark"] = "M-02"
+            };
+
+            var uniform = BimBuilder.IntersectUniformParameters(new[] { p1, p2 });
+            Assert.NotNull(uniform);
+            Assert.Equal(3, uniform.Count);
+            Assert.Equal("Стойка", uniform["RUS_Name"]);
+            Assert.Equal(1, uniform["RUS_Stage"]);
+            Assert.True(uniform.ContainsKey("RUS_Area"));
+            Assert.False(uniform.ContainsKey("Mark"));
+            Assert.False(uniform.ContainsKey("OnlyOnFirst"));
+
+            // Differing unit dict value is excluded.
+            var p3 = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["RUS_Name"] = "Стойка",
+                ["RUS_Stage"] = 1,
+                ["RUS_Area"] = new Dictionary<string, object>(StringComparer.Ordinal) { ["value"] = 3.0, ["unit"] = "m2" }
+            };
+            var uniform3 = BimBuilder.IntersectUniformParameters(new[] { p1, p2, p3 });
+            Assert.NotNull(uniform3);
+            Assert.Equal(2, uniform3.Count);
+            Assert.False(uniform3.ContainsKey("RUS_Area"));
+        }
+
+        [Fact]
+        public void CurtainPartParameters_WarningAggregator_CollapsesAllMullionsToOnePerParam()
+        {
+            var agg = new ParameterWarningAggregator();
+            for (int i = 0; i < 258; i++)
+                agg.Record("RUS_Name", "wall/cw1#mullions", isReadOnly: false);
+            for (int i = 0; i < 107; i++)
+                agg.Record("RUS_Name", "wall/cw1#panels", isReadOnly: false);
+
+            var warnings = new List<Dictionary<string, object>>();
+            agg.FlushTo(warnings, sharedParamsProvided: false);
+
+            Assert.Single(warnings);
+            Assert.Equal("RUS_Name", warnings[0]["parameter"]);
+            Assert.Equal(365, warnings[0]["count"]);
+            var samples = Assert.IsType<List<object>>(warnings[0]["sync_keys"]);
+            Assert.Equal(new object[] { "wall/cw1#mullions", "wall/cw1#panels" }, samples);
+        }
     }
 }
