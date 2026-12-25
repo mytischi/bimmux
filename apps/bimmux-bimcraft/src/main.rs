@@ -6,6 +6,7 @@
 mod bimcraft;
 mod curtain;
 mod shafts;
+mod toposolid;
 mod verify;
 
 use bimmux_ir::errors;

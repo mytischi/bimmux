@@ -2923,7 +2923,7 @@ pub fn convert_bimc_project(
                 }
             }
         }
-        for sys_kind in ["wall", "floor", "roof", "ceiling"] {
+        for sys_kind in ["wall", "floor", "roof", "ceiling", "toposolid"] {
             if let Some(kind_map) = types_obj.get(sys_kind).and_then(Value::as_object) {
                 for (t_name, t_val) in kind_map {
                     if sys_kind == "wall" {
@@ -3331,7 +3331,7 @@ pub fn convert_bimc_project(
                     base_offset,
                 },
             );
-        } else if matches!(cat, "floor" | "roof" | "ceiling") {
+        } else if matches!(cat, "floor" | "roof" | "ceiling" | "toposolid") {
             let sk = rt_sk.unwrap_or_else(|| format!("bimcraft/{}/{}", cat, short_guid_slug(guid, id_str)));
             host_sync_keys_by_guid.insert(guid.to_string(), sk);
         } else if cat == "stair" {
@@ -3716,6 +3716,35 @@ pub fn convert_bimc_project(
                         elements_out.push(Value::Object(obj));
                     }
                 }
+            }
+            "toposolid" => {
+                let lvl_guid = el.get("level").and_then(Value::as_str).unwrap_or("");
+                let (lvl_name, lvl_elev) = levels_by_guid
+                    .get(lvl_guid)
+                    .map(|l| (l.name.clone(), l.elevation))
+                    .unwrap_or_else(|| (default_level_name.clone(), default_level_elev));
+                crate::toposolid::read_toposolid(
+                    crate::toposolid::ReadToposolidCtx {
+                        root,
+                        id_str,
+                        guid,
+                        slug: &slug,
+                        el,
+                        lvl_name: &lvl_name,
+                        lvl_elev,
+                        origin_shift,
+                        rt_sync_key,
+                        rt_unique_id,
+                        guid_to_name: &guid_to_name,
+                        slab_type_thick_mm: &slab_type_thick_mm,
+                        model_shafts: &model_shafts,
+                        polygon_to_curve_loop,
+                        attach_params: attach_bimcraft_params,
+                        attach_adoption_hint: attach_revit_adoption_hint,
+                    },
+                    &mut elements_out,
+                    &mut diagnostics_out,
+                );
             }
             "door" | "window" => {
                 let host_guid = el.get("host").and_then(Value::as_str).unwrap_or("");
@@ -7025,7 +7054,7 @@ pub fn convert_ir_to_bimc_project(
             m.insert("next_id".to_string(), json!(100000));
             m.insert("units".to_string(), json!("mm"));
             m.insert("materials".to_string(), Value::Object(Map::new()));
-            m.insert("types".to_string(), json!({ "wall": {}, "floor": {}, "roof": {}, "ceiling": {} }));
+            m.insert("types".to_string(), json!({ "wall": {}, "floor": {}, "roof": {}, "ceiling": {}, "toposolid": {} }));
             m.insert("families".to_string(), Value::Object(Map::new()));
             m.insert("library".to_string(), Value::Object(Map::new()));
             m.insert("parameters".to_string(), Value::Object(Map::new()));
@@ -7107,6 +7136,12 @@ pub fn convert_ir_to_bimc_project(
             });
         }
     }
+    crate::toposolid::sync_toposolid_system_types_to_bimc(
+        ir_obj,
+        &mut project,
+        &mut next_id,
+        ensure_library_entry,
+    );
 
     let ir_elements = ir_obj
         .get("elements")
@@ -7449,6 +7484,29 @@ pub fn convert_ir_to_bimc_project(
                 if is_upd {
                     updated_count += 1;
                 }
+            }
+            "toposolid" => {
+                let (lvl_guid, lvl_elev) =
+                    resolve_level(&level_guid_by_name, el.get("level").and_then(Value::as_str));
+                crate::toposolid::write_toposolid_to_bimc(
+                    el,
+                    sk,
+                    revit_uid,
+                    unit_scale,
+                    lvl_guid,
+                    lvl_elev,
+                    &mut project,
+                    &mut next_id,
+                    &existing_id_by_sync_key,
+                    &existing_id_by_guid,
+                    &write_shaft_ctx,
+                    curve_loop_to_pts2,
+                    resolve_or_alloc_bimc_slot,
+                    stamp_bimc_roundtrip_params,
+                    &mut host_guid_by_sync_key,
+                    &mut written_count,
+                    &mut updated_count,
+                );
             }
             "stair" => {
                 let (lvl_guid, _) =

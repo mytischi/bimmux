@@ -9,6 +9,7 @@ pub mod prebuilt;
 pub mod primitives;
 pub mod scene;
 pub mod section;
+pub mod toposolid;
 pub mod v03;
 pub mod wall_joins;
 
@@ -42,6 +43,10 @@ pub use scene::{
 };
 pub use section::{
     clip_and_cap_mesh, section_cap_rgba, ClippedMeshResult, SectionAxis, SectionCutPlane,
+};
+pub use toposolid::{
+    build_toposolid_mesh, extruded_toposolid_prism_with_holes, parse_toposolid_points,
+    parse_toposolid_split_lines, sample_toposolid_surface_z,
 };
 pub use v03::{
     build_family_instance_v03_parts, build_family_instance_v03_solid_mesh,

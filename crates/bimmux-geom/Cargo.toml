@@ -10,3 +10,4 @@ bimmux-ir = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+spade = "2.15"

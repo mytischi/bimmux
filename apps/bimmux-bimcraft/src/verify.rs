@@ -1459,12 +1459,17 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
                         None,
                     )
                     .mm;
-                    let (z0, z1) = if kind == "roof" || kind == "ceiling" {
-                        (z_top, z_top + thick)
+                    let mesh_opt = if kind == "toposolid" {
+                        bimmux_geom::build_toposolid_mesh(&pts_xy, &holes_xy, el, scale, z_top, thick)
                     } else {
-                        (z_top - thick, z_top)
+                        let (z0, z1) = if kind == "roof" || kind == "ceiling" {
+                            (z_top, z_top + thick)
+                        } else {
+                            (z_top - thick, z_top)
+                        };
+                        extruded_polygon_prism_with_holes(&pts_xy, &holes_xy, z0, z1)
                     };
-                    if let Some(m) = extruded_polygon_prism_with_holes(&pts_xy, &holes_xy, z0, z1) {
+                    if let Some(m) = mesh_opt {
                         parts.push(m);
                     }
                 }
