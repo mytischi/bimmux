@@ -2934,6 +2934,8 @@ class Scene:
         curtain_u_offsets: Sequence[float] | None = None,
         curtain_v_offsets: Sequence[float] | None = None,
         curtain: dict[str, Any] | None = None,
+        mullion_parameters: dict[str, Any] | None = None,
+        panel_parameters: dict[str, Any] | None = None,
         **common: Any,
     ) -> Scene:
         el: dict[str, Any] = {
@@ -2956,8 +2958,13 @@ class Scene:
             el["curtain_u_offsets"] = [_num(u) for u in curtain_u_offsets]
         if curtain_v_offsets is not None:
             el["curtain_v_offsets"] = [_num(v) for v in curtain_v_offsets]
-        if curtain is not None:
-            el["curtain"] = dict(curtain)
+        if curtain is not None or mullion_parameters or panel_parameters:
+            cw = dict(curtain) if curtain is not None else {}
+            if mullion_parameters:
+                cw["mullion_parameters"] = dict(mullion_parameters)
+            if panel_parameters:
+                cw["panel_parameters"] = dict(panel_parameters)
+            el["curtain"] = cw
         self._attach_common(el, **common)
         return self
 
@@ -2989,6 +2996,8 @@ class Scene:
         frame_material: str | None = None,
         glass_material: str | None = None,
         base_offset: float = 0.0,
+        mullion_parameters: dict[str, Any] | None = None,
+        panel_parameters: dict[str, Any] | None = None,
         **common: Any,
     ) -> Scene:
         """Storefront as a curtain wall with separate doors in its cells.
@@ -3029,6 +3038,10 @@ class Scene:
         ]
         if no_sill:
             curtain["remove_mullions"] = no_sill
+        if mullion_parameters:
+            curtain["mullion_parameters"] = dict(mullion_parameters)
+        if panel_parameters:
+            curtain["panel_parameters"] = dict(panel_parameters)
         self.add_wall(
             sync_key, s, e, level, height=sum(rows), type_name=type_name, base_offset=base_offset, curtain=curtain, **common
         )

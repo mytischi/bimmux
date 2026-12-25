@@ -7459,7 +7459,10 @@ fn attach_bimcraft_params(
     src_el: &Value,
     guid_to_name: &HashMap<String, String>,
 ) {
+    let is_curtain_wall = out_el.get("curtain").is_some_and(Value::is_object);
     let mut params = Map::new();
+    let mut mullion_params = Map::new();
+    let mut panel_params = Map::new();
     if let Some(mark) = src_el.get("mark").and_then(Value::as_str) {
         if !mark.is_empty() {
             params.insert("Mark".to_string(), json!(mark));
@@ -7471,13 +7474,37 @@ fn attach_bimcraft_params(
             if is_roundtrip_meta_param(&p_name) {
                 continue;
             }
-            if v.is_string() || v.is_number() || v.is_boolean() {
-                params.insert(p_name, v.clone());
+            if !(v.is_string() || v.is_number() || v.is_boolean()) {
+                continue;
             }
+            if is_curtain_wall {
+                if let Some(sub) = p_name.strip_prefix("mullion:").filter(|s| !s.is_empty()) {
+                    mullion_params.insert(sub.to_string(), v.clone());
+                    continue;
+                }
+                if let Some(sub) = p_name.strip_prefix("panel:").filter(|s| !s.is_empty()) {
+                    panel_params.insert(sub.to_string(), v.clone());
+                    continue;
+                }
+            }
+            params.insert(p_name, v.clone());
         }
     }
     if !params.is_empty() {
         out_el.insert("parameters".to_string(), Value::Object(params));
+    }
+    if (!mullion_params.is_empty() || !panel_params.is_empty()) && is_curtain_wall {
+        if let Some(cw) = out_el.get_mut("curtain").and_then(Value::as_object_mut) {
+            if !mullion_params.is_empty() {
+                cw.insert(
+                    "mullion_parameters".to_string(),
+                    Value::Object(mullion_params),
+                );
+            }
+            if !panel_params.is_empty() {
+                cw.insert("panel_parameters".to_string(), Value::Object(panel_params));
+            }
+        }
     }
 }
 
@@ -10947,6 +10974,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                     rec.insert("join".to_string(), json!(false));
                 }
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
+                stamp_bimc_curtain_part_params(&mut rec, el.get("curtain"));
 
                 wall_info_by_sync_key.insert(
                     sk.to_string(),
@@ -12895,7 +12923,16 @@ fn sanitize_and_register_bimc_parameters(
                     }));
                     continue;
                 }
-                if !is_bimcraft_nameable(pname) || is_bimcraft_own_field(&cat, pname) {
+                let check_name = if cat == "wall" {
+                    pname
+                        .strip_prefix("mullion:")
+                        .or_else(|| pname.strip_prefix("panel:"))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(pname)
+                } else {
+                    pname
+                };
+                if !is_bimcraft_nameable(check_name) || is_bimcraft_own_field(&cat, pname) {
                     to_remove.push(raw_k.clone());
                     diagnostics.push(json!({
                         "filter": "bimmux-bimcraft",
@@ -13078,6 +13115,37 @@ fn stamp_bimc_roundtrip_params(
         p_map.insert("revit_unique_id".to_string(), json!(uid));
     }
     if !p_map.is_empty() {
+        rec.insert("params".to_string(), Value::Object(p_map));
+    }
+}
+
+fn stamp_bimc_curtain_part_params(rec: &mut Map<String, Value>, curtain: Option<&Value>) {
+    let Some(cw) = curtain.and_then(Value::as_object) else {
+        return;
+    };
+    let mut p_map = rec
+        .get("params")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut changed = false;
+    for (field, prefix) in [
+        ("mullion_parameters", "mullion:"),
+        ("panel_parameters", "panel:"),
+    ] {
+        if let Some(part_params) = cw.get(field).and_then(Value::as_object) {
+            for (k, v) in part_params {
+                if !k.is_empty()
+                    && !is_roundtrip_meta_param(k)
+                    && (v.is_string() || v.is_number() || v.is_boolean())
+                {
+                    p_map.insert(format!("{prefix}{k}"), v.clone());
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed {
         rec.insert("params".to_string(), Value::Object(p_map));
     }
 }
@@ -18058,5 +18126,160 @@ mod tests {
         let changed = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
         assert!(edits(&changed.project).is_null());
         assert!(changed.diagnostics.iter().any(|d| d["code"] == "BIMCRAFT_CURTAIN_EDITS_DROPPED"));
+    }
+
+    #[test]
+    fn curtain_part_parameters_prefix_roundtrip() {
+        let project = json!({
+            "uid": 18311,
+            "library": {
+                "1": { "kind": "type:wall", "name": "CW", "guid": "cw-g" },
+                "2": { "kind": "type:wall", "name": "Basic", "guid": "basic-g" },
+                "3": { "kind": "type:mullion", "name": "M50", "guid": "m-50" },
+                "4": { "kind": "type:curtainpanel", "name": "Glazed", "guid": "p-g" },
+                "5": { "kind": "parameter", "name": "RUS_Wall", "guid": "par-wall" },
+                "6": { "kind": "parameter", "name": "mullion:RUS_Name", "guid": "par-m-name" },
+                "7": { "kind": "parameter", "name": "mullion:RUS_Stage", "guid": "par-m-stage" },
+                "8": { "kind": "parameter", "name": "panel:RUS_Name", "guid": "par-p-name" },
+                "9": { "kind": "parameter", "name": "panel:RUS_Exterior", "guid": "par-p-ext" }
+            },
+            "parameters": {
+                "RUS_Wall": { "kind": "text", "scope": "instance", "categories": ["wall"] },
+                "mullion:RUS_Name": { "kind": "text", "scope": "instance", "categories": ["wall"] },
+                "mullion:RUS_Stage": { "kind": "number", "scope": "instance", "categories": ["wall"] },
+                "panel:RUS_Name": { "kind": "text", "scope": "instance", "categories": ["wall"] },
+                "panel:RUS_Exterior": { "kind": "yesno", "scope": "instance", "categories": ["wall"] }
+            },
+            "types": {
+                "mullion": { "M50": { "profile": { "kind": "rectangular", "width": 50.0, "depth": 100.0 }, "offset_x": 0.0, "offset_y": 0.0 } },
+                "curtain_panel": { "Glazed": { "thickness": 24.0, "offset": 0.0 } },
+                "wall": {
+                    "Basic": { "thickness": 200.0 },
+                    "CW": { "thickness": 100.0, "curtain": {
+                        "columns": { "segments": [1500.0], "fit": "flexible", "justify": "start" },
+                        "rows": { "segments": [3000.0], "fit": "flexible", "justify": "start" },
+                        "panels": [["p-g"]],
+                        "vertical": [[{"type": "m-50"}]],
+                        "horizontal": [[{"type": "m-50"}]],
+                        "borders": { "left": {"type": "m-50"}, "right": {"type": "m-50"}, "bottom": {"type": "m-50"}, "top": {"type": "m-50"} }
+                    }}
+                }
+            },
+            "elements": {
+                "10": { "guid": "l1", "category": "level", "name": "L1", "elevation": 0.0 },
+                "11": {
+                    "guid": "w-cw", "category": "wall", "type": "cw-g", "level": "l1",
+                    "start": [0.0, 0.0], "end": [3000.0, 0.0], "height": 3000.0, "location": "exterior-finish",
+                    "curtain": { "removed": [{ "part": "horizontal", "column": 0, "row": 0 }] },
+                    "params": {
+                        "par-wall": "Storefront A",
+                        "par-m-name": "Mullion Al",
+                        "par-m-stage": 2,
+                        "par-p-name": "Double Glazing",
+                        "par-p-ext": true
+                    }
+                },
+                "12": {
+                    "guid": "w-plain", "category": "wall", "type": "basic-g", "level": "l1",
+                    "start": [0.0, 5000.0], "end": [3000.0, 5000.0], "height": 3000.0,
+                    "params": {
+                        "par-wall": "Plain Wall",
+                        "par-m-name": "KeptOnPlainWall"
+                    }
+                }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        let walls: Vec<&Value> = ir["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "wall")
+            .collect();
+        let cw = walls.iter().find(|w| w["type_name"] == "CW").unwrap();
+        let plain = walls.iter().find(|w| w["type_name"] == "Basic").unwrap();
+
+        // Prefixed params go into curtain.mullion_parameters / panel_parameters without prefix, NOT wall parameters.
+        assert_eq!(cw["parameters"]["RUS_Wall"], "Storefront A");
+        assert!(cw["parameters"].get("mullion:RUS_Name").is_none());
+        assert!(cw["parameters"].get("panel:RUS_Name").is_none());
+        assert_eq!(
+            cw["curtain"]["mullion_parameters"]["RUS_Name"],
+            "Mullion Al"
+        );
+        assert_eq!(cw["curtain"]["mullion_parameters"]["RUS_Stage"], 2);
+        assert_eq!(
+            cw["curtain"]["panel_parameters"]["RUS_Name"],
+            "Double Glazing"
+        );
+        assert_eq!(cw["curtain"]["panel_parameters"]["RUS_Exterior"], true);
+
+        // Non-curtain wall does not split mullion: prefix.
+        assert_eq!(plain["parameters"]["mullion:RUS_Name"], "KeptOnPlainWall");
+
+        // Edit a curtain part parameter in IR, then bimcraft write -> keeps prefixes, registers params, keeps curtain edits!
+        let cw_mut = ir["elements"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|e| e["kind"] == "wall" && e["type_name"] == "CW")
+            .unwrap();
+        cw_mut["curtain"]["mullion_parameters"]["RUS_Name"] = json!("Mullion Al Rev2");
+
+        let written = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+        assert!(
+            !written
+                .diagnostics
+                .iter()
+                .any(|d| d["code"] == "BIMCRAFT_PARAM_UNSUPPORTED"),
+            "unexpected unsupported param warning: {:?}",
+            written.diagnostics
+        );
+        assert!(
+            !written
+                .diagnostics
+                .iter()
+                .any(|d| d["code"] == "BIMCRAFT_CURTAIN_EDITS_DROPPED"),
+            "editing part params must not drop curtain edits: {:?}",
+            written.diagnostics
+        );
+
+        let proj_params = written.project["parameters"].as_object().unwrap();
+        assert!(proj_params.contains_key("mullion:RUS_Name"));
+        assert!(proj_params.contains_key("mullion:RUS_Stage"));
+        assert!(proj_params.contains_key("panel:RUS_Name"));
+        assert!(proj_params.contains_key("panel:RUS_Exterior"));
+
+        let out_cw = written.project["elements"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|e| e["category"] == "wall" && e.get("curtain").is_some())
+            .unwrap();
+        assert_eq!(out_cw["params"]["mullion:RUS_Name"], "Mullion Al Rev2");
+        assert_eq!(out_cw["params"]["panel:RUS_Name"], "Double Glazing");
+        assert_eq!(out_cw["params"]["panel:RUS_Exterior"], true);
+
+        // Read back again -> identical IR curtain part parameters!
+        let ir2 = convert_bimc_project(&written.project, None, None, "internal", None, false)
+            .unwrap();
+        let cw2 = ir2["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "wall" && e["type_name"] == "CW")
+            .unwrap();
+        assert_eq!(
+            cw2["curtain"]["mullion_parameters"]["RUS_Name"],
+            "Mullion Al Rev2"
+        );
+        assert_eq!(cw2["curtain"]["mullion_parameters"]["RUS_Stage"], 2);
+        assert_eq!(
+            cw2["curtain"]["panel_parameters"]["RUS_Name"],
+            "Double Glazing"
+        );
+        assert_eq!(cw2["curtain"]["panel_parameters"]["RUS_Exterior"], true);
+        assert_eq!(cw2["parameters"]["RUS_Wall"], "Storefront A");
     }
 }

@@ -95,7 +95,16 @@ def canonical_element_hash(element: dict) -> str:
 def compute_split_hashes(element: dict) -> tuple[str, str, str]:
     """Compute (full64, geom32, meta32) matching Rust compute_split_hashes and C# ElementTracker.ComputeHashes."""
     full_hash = canonical_element_hash(element)
-    geom_filtered = {k: v for k, v in element.items() if k not in EXCLUDED_GEOM_HASH_KEYS}
+    geom_filtered = {}
+    for k, v in element.items():
+        if k in EXCLUDED_GEOM_HASH_KEYS:
+            continue
+        if k == "curtain" and isinstance(v, dict):
+            cw_geom = {ck: cv for ck, cv in v.items() if ck not in ("mullion_parameters", "panel_parameters")}
+            if cw_geom:
+                geom_filtered[k] = cw_geom
+            continue
+        geom_filtered[k] = v
     geom_hash = _canonical_sha256(geom_filtered)[:32]
 
     params = element.get("parameters")
@@ -109,7 +118,16 @@ def compute_split_hashes(element: dict) -> tuple[str, str, str]:
                 wp = ann.get("write_parameters")
                 if isinstance(wp, dict) and len(wp) > 0:
                     write_params.append(wp)
-    meta_hash = _canonical_sha256({"parameters": params, "write_parameters": write_params})[:32]
+    meta_obj: dict = {"parameters": params, "write_parameters": write_params}
+    cw = element.get("curtain")
+    if isinstance(cw, dict):
+        mp = cw.get("mullion_parameters")
+        if isinstance(mp, dict) and len(mp) > 0:
+            meta_obj["curtain_mullion_parameters"] = mp
+        pp = cw.get("panel_parameters")
+        if isinstance(pp, dict) and len(pp) > 0:
+            meta_obj["curtain_panel_parameters"] = pp
+    meta_hash = _canonical_sha256(meta_obj)[:32]
     return full_hash, geom_hash, meta_hash
 
 

@@ -42,7 +42,7 @@ bimmux --target 2026 --doc MyModel plan model.ir.json --fallback-types
 bimmux --target 2026 --doc MyModel apply model.ir.json --fallback-types --prune
 bimmux --target 2026 --doc MyModel apply model.ir.json --shared-params shared_params.txt
 ```
-`plan`, `apply`, and `watch` accept `--shared-params <file.txt>` (or `shared_params` in `.bimmux/project.yaml`) to bind missing parameters from a Revit shared parameter file.
+`plan`, `apply`, and `watch` accept `--shared-params <file.txt>` (or `shared_params` in `.bimmux/project.yaml`) to bind missing parameters from a Revit shared parameter file. On curtain walls, `curtain.mullion_parameters` and `curtain.panel_parameters` write instance parameters to every mullion and every panel (including basic wall panels, skipping doors/windows and own IR inserts), and `--shared-params` binds them to curtain wall mullions and panels as well.
 
 ### 2. BIMCraft ↔ Revit Parametric Families, Studio Mapping & Live Watch
 ```powershell
@@ -64,7 +64,7 @@ bimmux watch house.bimc --apply --target 2026 --emit-ir live.ir.json --fallback-
 bimmux --target 2026 --doc MyModel pull --origin internal -o pulled.ir.json
 bimmux bimcraft write updated.bimc pulled.ir.json --base house.bimc
 ```
-When running `bimmux bimcraft read --verify` without `--verify-glb`, `bimmux-bimcraft` looks for `bimcraft-cli` in `--bimcraft-cli`, then in the `BIMCRAFT_CLI` environment variable, then on `PATH`.
+When running `bimmux bimcraft read --verify` without `--verify-glb`, `bimmux-bimcraft` looks for `bimcraft-cli` in `--bimcraft-cli`, then in the `BIMCRAFT_CLI` environment variable, then on `PATH`. Curtain wall user parameters whose names start with `mullion:` or `panel:` are mapped to `curtain.mullion_parameters` and `curtain.panel_parameters` without the prefix, and restored with those prefixes on `bimmux bimcraft write`.
 
 ### 3. Interactive 3D Cockpit (`bimmux cockpit`) & Headless Agent Render (`bimmux render`)
 ```powershell

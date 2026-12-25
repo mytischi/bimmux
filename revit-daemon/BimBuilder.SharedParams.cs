@@ -1291,6 +1291,29 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
+            var basicWallTypeNames = new HashSet<string>(
+                new FilteredElementCollector(doc)
+                    .OfClass(typeof(WallType))
+                    .Cast<WallType>()
+                    .Where(t => t.Kind == WallKind.Basic && !string.IsNullOrWhiteSpace(t.Name))
+                    .Select(t => t.Name.Trim()),
+                StringComparer.OrdinalIgnoreCase);
+            if (ir != null && ir.TryGetValue("system_types", out var stObj) && stObj is IList<object> stList)
+            {
+                foreach (var st in stList.OfType<Dictionary<string, object>>())
+                {
+                    if (string.Equals(JsonCodec.GetString(st, "kind")?.Trim(), "wall", StringComparison.OrdinalIgnoreCase) &&
+                        JsonCodec.FindObject(st, "curtain") == null)
+                    {
+                        string wn = JsonCodec.GetString(st, "name")?.Trim();
+                        if (!string.IsNullOrEmpty(wn))
+                            basicWallTypeNames.Add(wn);
+                    }
+                }
+            }
+
+            var claimedCellsByWall = CollectCurtainInsertCellsByWall(elements);
+
             if (elements != null)
             {
                 foreach (var el in elements)
@@ -1337,6 +1360,93 @@ namespace Bimmux.RevitDaemon
                         }
 
                         AddReq(spDef, isInstance, catKey);
+                    }
+
+                    var mullionParams = GetCurtainMullionParameters(el);
+                    var panelParams = GetCurtainPanelParameters(el);
+                    bool hasMullionParams = mullionParams != null && mullionParams.Count > 0;
+                    bool hasPanelParams = panelParams != null && panelParams.Count > 0;
+                    if (!hasMullionParams && !hasPanelParams)
+                        continue;
+
+                    if (liveElem is Wall liveCurtainWall && liveCurtainWall.CurtainGrid != null)
+                    {
+                        if (hasMullionParams)
+                        {
+                            var liveMullions = GetCurtainWallMullionElements(liveCurtainWall);
+                            foreach (var kv in mullionParams)
+                            {
+                                if (kv.Value == null || !session.File.TryResolve(kv.Key, kv.Value, out var spDef))
+                                    continue;
+                                if (liveMullions.Count == 0)
+                                {
+                                    if (string.IsNullOrEmpty(ResolveEnglishFallbackBuiltInName(kv.Key)))
+                                        AddReq(spDef, isInstance: true, "OST_CurtainWallMullions");
+                                    continue;
+                                }
+                                foreach (var m in liveMullions)
+                                {
+                                    if (ResolveElementParameter(m, kv.Key, kv.Value, session) == null)
+                                    {
+                                        string mCat = SharedParamSession.CategoryToKey(m.Category) ?? "OST_CurtainWallMullions";
+                                        AddReq(spDef, isInstance: true, mCat);
+                                    }
+                                }
+                            }
+                        }
+
+                        if (hasPanelParams)
+                        {
+                            claimedCellsByWall.TryGetValue(syncKey, out var claimedCells);
+                            var livePanels = GetCurtainWallPanelsExcludingOwn(liveCurtainWall, syncKey, claimedCells);
+                            foreach (var kv in panelParams)
+                            {
+                                if (kv.Value == null || !session.File.TryResolve(kv.Key, kv.Value, out var spDef))
+                                    continue;
+                                if (livePanels.Count == 0)
+                                {
+                                    if (string.IsNullOrEmpty(ResolveEnglishFallbackBuiltInName(kv.Key)))
+                                        AddReq(spDef, isInstance: true, "OST_CurtainWallPanels");
+                                    continue;
+                                }
+                                foreach (var p in livePanels)
+                                {
+                                    if (ResolveElementParameter(p, kv.Key, kv.Value, session) == null)
+                                    {
+                                        string pCat = SharedParamSession.CategoryToKey(p.Category) ?? "OST_CurtainWallPanels";
+                                        AddReq(spDef, isInstance: true, pCat);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        bool hasBasicWallPanel = false;
+                        var curtainSpec = JsonCodec.FindObject(el, "curtain");
+                        if (curtainSpec != null &&
+                            curtainSpec.TryGetValue("panels", out var panelsRaw) &&
+                            panelsRaw is IList<object> panelsList)
+                        {
+                            foreach (var item in panelsList.OfType<Dictionary<string, object>>())
+                            {
+                                string pType = JsonCodec.GetString(item, "type")?.Trim();
+                                if (!string.IsNullOrEmpty(pType) && basicWallTypeNames.Contains(pType))
+                                {
+                                    hasBasicWallPanel = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        foreach (var (pName, pVal, partCatKey) in EnumerateCurtainPartSharedParamRequests(el, hasBasicWallPanel))
+                        {
+                            if (!session.File.TryResolve(pName, pVal, out var spDef))
+                                continue;
+                            if (!string.IsNullOrEmpty(ResolveEnglishFallbackBuiltInName(pName)))
+                                continue;
+                            AddReq(spDef, isInstance: true, partCatKey);
+                        }
                     }
                 }
             }
@@ -1572,6 +1682,72 @@ namespace Bimmux.RevitDaemon
             ExecuteSharedParameterBindings(b.Doc, b.SharedParams, plan, b.Warnings);
         }
 
+        private static bool TargetNeedsSharedParamUpdate(
+            Element target,
+            string catKey,
+            string pName,
+            object pVal,
+            bool isInstance,
+            SharedParamSession session,
+            BindingPlanResult plan,
+            double docUnitsToFeet)
+        {
+            if (target == null || pVal == null || session?.File == null)
+                return false;
+            if (!session.File.TryResolve(pName, pVal, out var spDef))
+                return false;
+
+            var param = ResolveElementParameter(target, pName, pVal, session);
+            bool willBeBound = false;
+            if (param == null && !string.IsNullOrEmpty(catKey))
+            {
+                if (plan != null &&
+                    plan.EffectiveIsInstanceByName.TryGetValue(spDef.Name, out bool effInst) &&
+                    effInst == isInstance &&
+                    plan.EffectiveCategoriesByName.TryGetValue(spDef.Name, out var effCats) &&
+                    effCats.Contains(catKey))
+                {
+                    willBeBound = true;
+                }
+            }
+            else if (param != null && !param.IsReadOnly)
+            {
+                // Guard against endless updates when value is invalid for a numeric/yesno param.
+                ParameterValueConverter.UnwrapValueAndUnit(pVal, out var effVal, out var unit);
+                if (effVal == null)
+                    return false;
+                if (param.StorageType == StorageType.Double &&
+                    !ParameterValueConverter.TryConvertDoubleToRevitInternal(effVal, unit, ClassifyDoubleParameterKind(param), docUnitsToFeet, out _, out _))
+                    return false;
+                if (param.StorageType == StorageType.Integer)
+                {
+                    if (IsYesNoParameter(param) && !ParameterValueConverter.TryConvertYesNo(effVal, out _, out _))
+                        return false;
+                    if (!IsYesNoParameter(param) && !ParameterValueConverter.TryConvertInteger(effVal, out _, out _))
+                        return false;
+                }
+            }
+
+            // In Apply, upfront pre-binding may have just bound the parameter on this element before the loop.
+            bool justBoundThisRun = !string.IsNullOrEmpty(catKey) &&
+                session.NewlyBoundByParam.TryGetValue(spDef.Name, out var newlyCats) &&
+                newlyCats.Contains(catKey) &&
+                session.ExistingBindings.TryGetValue(spDef.Name, out var curBind) &&
+                curBind.IsInstance == isInstance;
+
+            bool isStr = param != null && param.StorageType == StorageType.String;
+            string curStr = isStr ? param.AsString() : null;
+
+            return ParameterValueConverter.IsEmptyOrMissingNeedsUpdate(
+                paramExists: param != null && !justBoundThisRun,
+                paramIsReadOnly: param != null && param.IsReadOnly,
+                paramHasValue: param != null && param.HasValue,
+                isStringParam: isStr,
+                currentStringValue: curStr,
+                requestedRawValue: pVal,
+                willBeBoundToTarget: willBeBound || justBoundThisRun);
+        }
+
         internal static bool NeedsSharedParamMetadataUpdate(
             Document doc,
             Element elem,
@@ -1579,7 +1755,8 @@ namespace Bimmux.RevitDaemon
             bool applyAnnotations,
             SharedParamSession session,
             BindingPlanResult plan,
-            double docUnitsToFeet)
+            double docUnitsToFeet,
+            Dictionary<string, HashSet<(int Column, int Row)>> claimedCellsByWall = null)
         {
             if (session?.File == null || elem == null || elem.Category == null)
                 return false;
@@ -1590,9 +1767,6 @@ namespace Bimmux.RevitDaemon
 
             foreach (var (pName, pVal, isInstance) in EnumerateRequestedElementParameters(el, applyAnnotations))
             {
-                if (!session.File.TryResolve(pName, pVal, out var spDef))
-                    continue;
-
                 Element target = elem;
                 if (!isInstance)
                 {
@@ -1604,60 +1778,43 @@ namespace Bimmux.RevitDaemon
                     }
                     target = typeElem;
                 }
-                if (target == null)
-                    continue;
-
-                var param = ResolveElementParameter(target, pName, pVal, session);
-                bool willBeBound = false;
-                if (param == null && !string.IsNullOrEmpty(catKey))
-                {
-                    if (plan != null &&
-                        plan.EffectiveIsInstanceByName.TryGetValue(spDef.Name, out bool effInst) &&
-                        effInst == isInstance &&
-                        plan.EffectiveCategoriesByName.TryGetValue(spDef.Name, out var effCats) &&
-                        effCats.Contains(catKey))
-                    {
-                        willBeBound = true;
-                    }
-                }
-                else if (param != null && !param.IsReadOnly)
-                {
-                    // Guard against endless updates when value is invalid for a numeric/yesno param.
-                    ParameterValueConverter.UnwrapValueAndUnit(pVal, out var effVal, out var unit);
-                    if (effVal == null)
-                        continue;
-                    if (param.StorageType == StorageType.Double &&
-                        !ParameterValueConverter.TryConvertDoubleToRevitInternal(effVal, unit, ClassifyDoubleParameterKind(param), docUnitsToFeet, out _, out _))
-                        continue;
-                    if (param.StorageType == StorageType.Integer)
-                    {
-                        if (IsYesNoParameter(param) && !ParameterValueConverter.TryConvertYesNo(effVal, out _, out _))
-                            continue;
-                        if (!IsYesNoParameter(param) && !ParameterValueConverter.TryConvertInteger(effVal, out _, out _))
-                            continue;
-                    }
-                }
-
-                // In Apply, upfront pre-binding may have just bound the parameter on this element before the loop.
-                bool justBoundThisRun = !string.IsNullOrEmpty(catKey) &&
-                    session.NewlyBoundByParam.TryGetValue(spDef.Name, out var newlyCats) &&
-                    newlyCats.Contains(catKey) &&
-                    session.ExistingBindings.TryGetValue(spDef.Name, out var curBind) &&
-                    curBind.IsInstance == isInstance;
-
-                bool isStr = param != null && param.StorageType == StorageType.String;
-                string curStr = isStr ? param.AsString() : null;
-
-                if (ParameterValueConverter.IsEmptyOrMissingNeedsUpdate(
-                        paramExists: param != null && !justBoundThisRun,
-                        paramIsReadOnly: param != null && param.IsReadOnly,
-                        paramHasValue: param != null && param.HasValue,
-                        isStringParam: isStr,
-                        currentStringValue: curStr,
-                        requestedRawValue: pVal,
-                        willBeBoundToTarget: willBeBound || justBoundThisRun))
-                {
+                if (TargetNeedsSharedParamUpdate(target, catKey, pName, pVal, isInstance, session, plan, docUnitsToFeet))
                     return true;
+            }
+
+            if (elem is Wall curtainWall && curtainWall.CurtainGrid != null)
+            {
+                var mullionParams = GetCurtainMullionParameters(el);
+                if (mullionParams != null && mullionParams.Count > 0)
+                {
+                    foreach (var m in GetCurtainWallMullionElements(curtainWall))
+                    {
+                        string mCat = SharedParamSession.CategoryToKey(m.Category);
+                        foreach (var kv in mullionParams)
+                        {
+                            if (TargetNeedsSharedParamUpdate(m, mCat, kv.Key, kv.Value, isInstance: true, session, plan, docUnitsToFeet))
+                                return true;
+                        }
+                    }
+                }
+
+                var panelParams = GetCurtainPanelParameters(el);
+                if (panelParams != null && panelParams.Count > 0)
+                {
+                    string syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
+                    HashSet<(int Column, int Row)> claimedCells = null;
+                    if (claimedCellsByWall != null && !string.IsNullOrEmpty(syncKey))
+                        claimedCellsByWall.TryGetValue(syncKey, out claimedCells);
+
+                    foreach (var p in GetCurtainWallPanelsExcludingOwn(curtainWall, syncKey, claimedCells))
+                    {
+                        string pCat = SharedParamSession.CategoryToKey(p.Category);
+                        foreach (var kv in panelParams)
+                        {
+                            if (TargetNeedsSharedParamUpdate(p, pCat, kv.Key, kv.Value, isInstance: true, session, plan, docUnitsToFeet))
+                                return true;
+                        }
+                    }
                 }
             }
 

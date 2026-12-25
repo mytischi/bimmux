@@ -156,3 +156,31 @@ def test_non_finite_floats_normalize_to_null() -> None:
     el_nan = {"sync_key": "el/nan", "kind": "level", "a": math.nan, "b": math.inf, "c": -math.inf}
     el_null = {"sync_key": "el/nan", "kind": "level", "a": None, "b": None, "c": None}
     assert vs.compute_split_hashes(el_nan) == vs.compute_split_hashes(el_null)
+
+
+def test_curtain_part_parameters_isolate_from_geometry_hash() -> None:
+    base = {
+        "sync_key": "wall/cw_01",
+        "kind": "wall",
+        "level": "L1",
+        "height": 2800,
+        "curve": {"type": "line", "start": [0, 0, 0], "end": [3000, 0, 0]},
+        "curtain": {"columns": [1500, 1500], "rows": [2800]},
+        "parameters": {"Mark": "CW-1"},
+    }
+    f0, g0, m0 = vs.compute_split_hashes(base)
+
+    with_parts = copy.deepcopy(base)
+    with_parts["curtain"]["mullion_parameters"] = {"RUS_Name": "Mullion"}
+    with_parts["curtain"]["panel_parameters"] = {"RUS_Name": "Panel"}
+    f1, g1, m1 = vs.compute_split_hashes(with_parts)
+    assert g1 == g0
+    assert m1 != m0
+    assert f1 != f0
+
+    updated = copy.deepcopy(with_parts)
+    updated["curtain"]["mullion_parameters"]["RUS_Name"] = "Mullion-2"
+    f2, g2, m2 = vs.compute_split_hashes(updated)
+    assert g2 == g0
+    assert m2 != m1
+    assert f2 != f1
