@@ -53,7 +53,13 @@ bimmux --target 2026 --doc MyModel pull --categories MEP --out mep.ir.json
 ```
 Always use real level and type names from `catalog.json` (or pass `--fallback-types` during concept massing).
 
-With `--fallback-types`, a rectangular column (`width_mm` + `depth_mm`) or a stair whose type is missing gets its own Revit type with the exact section or waist and the name from `type_name`. Other kinds still borrow the first type of the document: read the `type_resolver` warnings.
+A column with known sizes (`width_mm` + `depth_mm`, or a BIMCraft round column with `width_mm` as the diameter) or a stair whose type is missing gets its own Revit type with the exact section or waist:
+- with `--fallback-types`, under the name from `type_name`;
+- without `type_name`, always, under a name made from the size.
+
+Without `--fallback-types` a named type must exist in the document. Own types from earlier runs count; if such a type has another section or waist, `apply` warns with the source `own_types`.
+
+With `--fallback-types`, other kinds still borrow the first type of the document: read the `type_resolver` warnings.
 
 ### Step B — Produce Scene/BIM IR v0.1–v0.3 from Any 3D/BIM Source
 **Read before modeling a building or changing an existing Revit file:** [`docs/building-modeling-workflow.md`](../docs/building-modeling-workflow.md) (sources and datum, questions to ask once, checks after every conversion, partial transfer, existing Revit files).

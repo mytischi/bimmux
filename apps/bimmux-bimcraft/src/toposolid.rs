@@ -543,6 +543,7 @@ pub fn sync_toposolid_system_types_to_bimc(
 }
 
 /// Write an IR `toposolid` element into a BIMCraft `.bimc` project object.
+/// Returns whether the file now holds the element, as a record of its own or as a part of an uncut base terrain.
 #[allow(clippy::too_many_arguments)]
 pub fn write_toposolid_to_bimc(
     el: &Value,
@@ -562,10 +563,10 @@ pub fn write_toposolid_to_bimc(
     host_guid_by_sync_key: &mut HashMap<String, String>,
     written_count: &mut usize,
     updated_count: &mut usize,
-) {
+) -> bool {
     let pts = curve_loop_to_pts2(el.get("boundary"), unit_scale);
     if pts.len() < 3 {
-        return;
+        return false;
     }
     let ir_openings = extract_ir_openings(el, unit_scale, curve_loop_to_pts2);
     let offset_mm = el
@@ -574,20 +575,13 @@ pub fn write_toposolid_to_bimc(
         .map(|v| v * unit_scale)
         .unwrap_or(0.0);
 
-    let existing_id_opt = existing_id_by_sync_key
-        .get(crate::shafts::strip_split_part_suffix(sk))
-        .or_else(|| {
-            el.get("extensions")
-                .and_then(|x| x.get("bimcraft_guid"))
-                .and_then(Value::as_str)
-                .and_then(|g| existing_id_by_guid.get(g))
-        })
-        .cloned();
-    let existing_rec_opt = existing_id_opt.as_ref().and_then(|eid| {
+    let base_ref =
+        crate::shafts::find_slab_record(el, sk, existing_id_by_sync_key, existing_id_by_guid);
+    let existing_rec_opt = base_ref.as_ref().and_then(|r| {
         project
             .get("elements")
             .and_then(Value::as_object)
-            .and_then(|m| m.get(eid))
+            .and_then(|m| m.get(&r.id))
             .and_then(Value::as_object)
     });
 
@@ -595,6 +589,7 @@ pub fn write_toposolid_to_bimc(
         "toposolid",
         el,
         existing_rec_opt,
+        base_ref.as_ref().is_some_and(|r| r.own),
         sk,
         pts,
         ir_openings,
@@ -602,8 +597,9 @@ pub fn write_toposolid_to_bimc(
         offset_mm,
     );
     if matches!(write_action, SlabWriteAction::SkipSecondarySplitPart) {
-        return;
+        return true;
     }
+    let split_seed = existing_rec_opt.map(crate::shafts::seed_split_part_record);
 
     let type_name = el
         .get("type_name")
@@ -647,6 +643,7 @@ pub fn write_toposolid_to_bimc(
         .and_then(|m| m.get(&id_str))
         .and_then(Value::as_object)
         .cloned()
+        .or(split_seed)
         .unwrap_or_default();
 
     rec.insert("guid".to_string(), json!(guid));
@@ -728,6 +725,7 @@ pub fn write_toposolid_to_bimc(
     if is_upd {
         *updated_count += 1;
     }
+    true
 }
 
 #[cfg(test)]

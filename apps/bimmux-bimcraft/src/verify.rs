@@ -6,8 +6,8 @@
 //! BIMCraft/IR Z-up millimetres (`[x*1000, -z*1000, y*1000]`).
 
 use bimmux_geom::{
-    axis_box, box_prism_along_segment, build_family_instance_v03_parts, build_plain_wall_meshes,
-    build_railing_mesh_v03, build_ramp_mesh, build_stair_mesh, curtain_parts, extract_curve_loop_xy,
+    box_prism_along_segment, build_family_instance_v03_parts, build_plain_wall_meshes,
+    build_railing_mesh_v03, build_ramp_mesh, build_stair_mesh, column_prism, curtain_parts, extract_curve_loop_xy,
     extruded_polygon_prism_with_holes, oriented_prism_along_segment_3d, parse_curve_endpoints,
     parse_pt3, resolve_beam_dims_mm, resolve_column_dims_mm, resolve_constrained_height_mm,
     resolve_element_mesh, resolve_slab_thickness_with_source, resolve_wall_thickness_with_source,
@@ -1489,26 +1489,8 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
                         defs.column_default_height_mm,
                     );
                     let (col_w, col_d) = resolve_column_dims_mm(el, scale, None);
-                    let hw = col_w * 0.5;
-                    let hd = col_d * 0.5;
-                    let rot_deg = el.get("rotation_deg").and_then(Value::as_f64).unwrap_or(0.0);
-                    if rot_deg.abs() > 1e-4 {
-                        let (sr, cr) = rot_deg.to_radians().sin_cos();
-                        let corners = [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]];
-                        let pts_xy: Vec<[f64; 2]> = corners
-                            .iter()
-                            .map(|&[lx, ly]| [bp[0] + lx * cr - ly * sr, bp[1] + lx * sr + ly * cr])
-                            .collect();
-                        if let Some(m) =
-                            extruded_polygon_prism_with_holes(&pts_xy, &[], z0, z0 + h)
-                        {
-                            parts.push(m);
-                        }
-                    } else {
-                        parts.push(axis_box(
-                            [bp[0] - hw, bp[1] - hd, z0.min(z0 + h)],
-                            [bp[0] + hw, bp[1] + hd, z0.max(z0 + h)],
-                        ));
+                    if let Some(m) = column_prism(el, bp, col_w, col_d, z0, h) {
+                        parts.push(m);
                     }
                 }
             }
@@ -1717,6 +1699,7 @@ pub fn build_test_glb(entries: &[(&str, &str, u64, &RawMesh)]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bimmux_geom::axis_box;
     use crate::bimcraft::convert_bimc_project;
     use bimmux_ir::ir::validate_and_enrich_ir;
 

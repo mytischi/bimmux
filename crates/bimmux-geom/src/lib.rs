@@ -26,10 +26,10 @@ pub use prebuilt::{
 };
 pub use primitives::{
     arc_wall_prism, arc_wall_subsegment_prism, axis_box, box_prism_along_segment,
-    build_blend_prism_mesh, build_railing_mesh, build_ramp_mesh, build_stair_mesh,
+    build_blend_prism_mesh, build_railing_mesh, build_ramp_mesh, build_stair_mesh, column_prism,
     default_category_for_kind, extract_connected_keys, extract_curve_loop_xy,
     extract_stair_or_ramp_flights, extract_system_type_thicknesses_mm,
-    extruded_polygon_prism_with_holes, fit_arc_2d, load_catalog_dimensions, merge_raw_meshes,
+    extruded_polygon_prism_with_holes, fit_arc_2d, is_round_column, load_catalog_dimensions, merge_raw_meshes,
     non_neg_f64, oriented_prism_along_segment_3d, parse_arc_mid, parse_catalog_dimensions,
     parse_curve_endpoints, parse_inline_mesh, parse_obj_file_to_raw_mesh, parse_pt3, positive_f64,
     resolve_beam_dims_mm, resolve_column_dims_mm, resolve_column_dims_with_source,

@@ -2202,6 +2202,43 @@ pub fn resolve_column_dims_mm(
     (r.width_mm, r.depth_mm)
 }
 
+/// BIMCraft marks a round column with `extensions.bimcraft_round`; its `width_mm` is the diameter.
+pub fn is_round_column(el: &Value) -> bool {
+    el.get("extensions")
+        .and_then(|x| x.get("bimcraft_round"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Body of a vertical column with the section `col_w` x `col_d` (mm) between `z0` and `z0 + h`.
+pub fn column_prism(el: &Value, base: [f64; 3], col_w: f64, col_d: f64, z0: f64, h: f64) -> Option<RawMesh> {
+    if is_round_column(el) {
+        // The vertices on the axes keep the bounding box exact; the area is 0.16 % below the circle.
+        const SEGMENTS: usize = 64;
+        let r = col_w * 0.5;
+        let ring: Vec<[f64; 2]> = (0..SEGMENTS)
+            .map(|i| {
+                let (sn, cs) = (std::f64::consts::TAU * i as f64 / SEGMENTS as f64).sin_cos();
+                [base[0] + r * cs, base[1] + r * sn]
+            })
+            .collect();
+        return extruded_polygon_prism_with_holes(&ring, &[], z0, z0 + h);
+    }
+    let (hw, hd) = (col_w * 0.5, col_d * 0.5);
+    let rot_deg = el.get("rotation_deg").and_then(Value::as_f64).unwrap_or(0.0);
+    if rot_deg.abs() > 1e-4 {
+        let (sr, cr) = rot_deg.to_radians().sin_cos();
+        let ring = [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]]
+            .map(|[lx, ly]| [base[0] + lx * cr - ly * sr, base[1] + lx * sr + ly * cr]);
+        return extruded_polygon_prism_with_holes(&ring, &[], z0, z0 + h);
+    }
+    // min/max: a column authored downward (h < 0) must not turn inside-out
+    Some(axis_box(
+        [base[0] - hw, base[1] - hd, z0.min(z0 + h)],
+        [base[0] + hw, base[1] + hd, z0.max(z0 + h)],
+    ))
+}
+
 pub fn resolve_beam_dims_mm(el: &Value, scale: f64, hints: Option<&DimensionHints>) -> (f64, f64) {
     let explicit_w = lookup_element_dim_mm(
         el,

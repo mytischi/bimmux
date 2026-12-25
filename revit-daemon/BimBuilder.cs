@@ -1767,19 +1767,26 @@ namespace Bimmux.RevitDaemon
             string typeName,
             string syncKey,
             double waistFt,
+            bool waistIsKnown,
             double riserFt,
             double treadFt,
             double widthFt)
         {
-            if (!string.IsNullOrEmpty(typeName))
+            var exact = string.IsNullOrEmpty(typeName)
+                ? null
+                : b.StairsTypes.FirstOrDefault(t => string.Equals(t.Name, typeName, StringComparison.OrdinalIgnoreCase));
+            if (exact != null && !IsOwnType(exact)) return exact;
+
+            bool create = b.FallbackTypes || string.IsNullOrEmpty(typeName);
+            var own = EnsureOwnStairsType(b, typeName, waistFt, riserFt, treadFt, widthFt, create);
+            if (own != null) return own;
+            if (exact != null)
             {
-                var exact = b.StairsTypes.FirstOrDefault(t => string.Equals(t.Name, typeName, StringComparison.OrdinalIgnoreCase));
-                if (exact != null && !IsOwnType(exact)) return exact;
-            }
-            if (b.FallbackTypes || string.IsNullOrEmpty(typeName))
-            {
-                var own = EnsureOwnStairsType(b, typeName, waistFt, riserFt, treadFt, widthFt);
-                if (own != null) return own;
+                if (waistIsKnown)
+                    AddOwnTypeWarning(b, syncKey,
+                        $"Stairs type '{exact.Name}' has another waist than {FormatSizeMm(waistFt * 304.8)} mm of the stair. " +
+                        "Pass --fallback-types to build the exact type.");
+                return exact;
             }
             var fb = b.StairsTypes.FirstOrDefault();
             if ((b.FallbackTypes || string.IsNullOrEmpty(typeName)) && fb != null)

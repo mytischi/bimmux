@@ -6,7 +6,7 @@
 
 use crate::prebuilt::{parse_inline_mesh_parts, PrebuiltMeshMap};
 use crate::primitives::{
-    axis_box, box_prism_along_segment, build_ramp_mesh, build_stair_mesh,
+    axis_box, box_prism_along_segment, build_ramp_mesh, build_stair_mesh, column_prism,
     extract_curve_loop_xy, extruded_polygon_prism_with_holes, non_neg_f64,
     oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, positive_f64,
     resolve_beam_dims_mm, resolve_column_dims_mm, resolve_constrained_height_mm,
@@ -831,32 +831,8 @@ pub(crate) fn build_element_meshes(
                     defs.column_default_height_mm,
                 );
                 let (col_w, col_d) = resolve_column_dims_mm(el, scale, None);
-                let hw = col_w * 0.5;
-                let hd = col_d * 0.5;
-                let rot_deg = el
-                    .get("rotation_deg")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0);
-                if rot_deg.abs() > 1e-4 {
-                    let (sr, cr) = rot_deg.to_radians().sin_cos();
-                    let corners = [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]];
-                    let pts_xy: Vec<[f64; 2]> = corners
-                        .iter()
-                        .map(|&[lx, ly]| [bp[0] + lx * cr - ly * sr, bp[1] + lx * sr + ly * cr])
-                        .collect();
-                    if let Some(m) = extruded_polygon_prism_with_holes(&pts_xy, &[], z0, z0 + h) {
-                        parts.push((m, ROLE_SOLID, solid_rgba));
-                    }
-                } else {
-                    parts.push((
-                        // min/max: a column authored downward (h < 0) must not turn inside-out
-                        axis_box(
-                            [bp[0] - hw, bp[1] - hd, z0.min(z0 + h)],
-                            [bp[0] + hw, bp[1] + hd, z0.max(z0 + h)],
-                        ),
-                        ROLE_SOLID,
-                        solid_rgba,
-                    ));
+                if let Some(m) = column_prism(el, bp, col_w, col_d, z0, h) {
+                    parts.push((m, ROLE_SOLID, solid_rgba));
                 }
             }
         }

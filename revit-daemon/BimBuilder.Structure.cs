@@ -15,13 +15,14 @@ namespace Bimmux.RevitDaemon
     {
         /// <summary>
         /// Column type of the document when it has the requested one; otherwise an own type with the section of the IR
-        /// column. A foreign type is the last resort.
+        /// column. A foreign type is the last resort. Without <c>--fallback-types</c> a named type is only looked up.
         /// </summary>
         private static FamilySymbol ResolveColumnSymbol(
             BimBuildContext b,
             Dictionary<string, object> el,
             bool structural,
             (double WidthMm, double DepthMm)? sectionMm,
+            bool round,
             string syncKey)
         {
             var familyName = JsonCodec.GetString(el, "family_name");
@@ -30,24 +31,39 @@ namespace Bimmux.RevitDaemon
             var category = structural ? BuiltInCategory.OST_StructuralColumns : BuiltInCategory.OST_Columns;
             var altCategory = structural ? BuiltInCategory.OST_Columns : BuiltInCategory.OST_StructuralColumns;
 
-            if (sectionMm.HasValue && (b.FallbackTypes || unnamed))
+            if (sectionMm.HasValue)
             {
                 var pairs = b.FamilySymbols
                     .Where(s => s != null && s.IsValidObject && s.Category != null &&
                         (s.Category.Id.Value == (long)category || s.Category.Id.Value == (long)altCategory) &&
-                        s.FamilyName != OwnStructuralColumnFamily && s.FamilyName != OwnColumnFamily)
+                        !IsOwnColumnFamily(s.FamilyName))
                     .Select(s => (s.FamilyName, s.Name))
                     .ToList();
                 if (unnamed || ResolveSymbolMatchIndex(pairs, familyName, typeName, false, out _) < 0)
                 {
                     var own = EnsureOwnColumnSymbol(
-                        b, typeName, structural, sectionMm.Value.WidthMm, sectionMm.Value.DepthMm, syncKey);
+                        b, typeName, structural, round, sectionMm.Value.WidthMm, sectionMm.Value.DepthMm, syncKey,
+                        create: b.FallbackTypes || unnamed);
                     if (own != null)
                         return own;
                 }
             }
 
-            return ResolveFamilySymbol(b, familyName, typeName, category, syncKey, altCategory);
+            var symbol = ResolveFamilySymbol(b, familyName, typeName, category, syncKey, altCategory);
+            bool ownFamily = IsOwnColumnFamily(symbol.FamilyName);
+            if (sectionMm.HasValue && (ownFamily || round))
+            {
+                bool otherShape = ownFamily && IsOwnRoundColumnFamily(symbol.FamilyName) != round;
+                bool otherSize = ownFamily && !OwnColumnHasSection(symbol, sectionMm.Value.WidthMm, sectionMm.Value.DepthMm);
+                bool borrowed = !ownFamily && !string.Equals(symbol.Name, typeName, StringComparison.OrdinalIgnoreCase);
+                if (otherShape || otherSize || borrowed)
+                    AddOwnTypeWarning(b, syncKey,
+                        $"Column needs a {(round ? "round" : "rectangular")} section " +
+                        $"{FormatSizeMm(sectionMm.Value.WidthMm)}x{FormatSizeMm(sectionMm.Value.DepthMm)} mm, but got type " +
+                        $"'{symbol.FamilyName}: {symbol.Name}'." +
+                        (b.FallbackTypes ? string.Empty : " Pass --fallback-types to build the exact type."));
+            }
+            return symbol;
         }
 
         private static BimApplyItemResult UpsertColumn(BimBuildContext b, Dictionary<string, object> el, TrackRecord existing)
@@ -89,7 +105,10 @@ namespace Bimmux.RevitDaemon
             }
 
             var expectedSectionMm = ResolveColumnExpectedSectionMm(el, b.Ctx.ToFeet(1.0) * 304.8);
-            var symbol = ResolveColumnSymbol(b, el, structural || isSlanted, expectedSectionMm, syncKey);
+            bool round = IsRoundColumn(el);
+            if (round && expectedSectionMm.HasValue)
+                expectedSectionMm = (expectedSectionMm.Value.WidthMm, expectedSectionMm.Value.WidthMm);
+            var symbol = ResolveColumnSymbol(b, el, structural || isSlanted, expectedSectionMm, round, syncKey);
 
             if (!symbol.IsActive)
             {

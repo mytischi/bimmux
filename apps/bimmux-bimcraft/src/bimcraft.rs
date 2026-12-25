@@ -6294,6 +6294,7 @@ pub fn convert_bimc_project(
     if !family_defs_out.is_empty() {
         ir.insert("family_definitions".to_string(), Value::Array(family_defs_out));
     }
+    crate::shafts::dedupe_split_part_keys(&mut elements_out);
     ir.insert("elements".to_string(), Value::Array(elements_out));
     if !diagnostics_out.is_empty() {
         ir.insert("diagnostics".to_string(), Value::Array(diagnostics_out));
@@ -10468,6 +10469,9 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    let ir_elements =
+        crate::shafts::promote_split_parts(ir_elements, &existing_id_by_guid, &mut diagnostics);
+    let ir_elements: &[Value] = &ir_elements;
 
     // Index IR family_definitions by key and by name for door/window/component reconstruction.
     let mut family_def_by_key: HashMap<String, &Value> = HashMap::new();
@@ -10991,26 +10995,24 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                     .and_then(Value::as_f64)
                     .map(|v| v * unit_scale)
                     .unwrap_or(0.0);
-                let existing_id_opt = existing_id_by_sync_key
-                    .get(crate::shafts::strip_split_part_suffix(sk))
-                    .or_else(|| {
-                        el.get("extensions")
-                            .and_then(|x| x.get("bimcraft_guid"))
-                            .and_then(Value::as_str)
-                            .and_then(|g| existing_id_by_guid.get(g))
-                    })
-                    .cloned();
-                let existing_rec_opt = existing_id_opt.as_ref().and_then(|eid| {
+                let base_ref = crate::shafts::find_slab_record(
+                    el,
+                    sk,
+                    &existing_id_by_sync_key,
+                    &existing_id_by_guid,
+                );
+                let existing_rec_opt = base_ref.as_ref().and_then(|r| {
                     project
                         .get("elements")
                         .and_then(Value::as_object)
-                        .and_then(|m| m.get(eid))
+                        .and_then(|m| m.get(&r.id))
                         .and_then(Value::as_object)
                 });
                 let write_action = write_shaft_ctx.resolve_slab_write(
                     kind,
                     el,
                     existing_rec_opt,
+                    base_ref.as_ref().is_some_and(|r| r.own),
                     sk,
                     pts,
                     ir_openings,
@@ -11018,8 +11020,13 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                     offset_mm,
                 );
                 if matches!(write_action, crate::shafts::SlabWriteAction::SkipSecondarySplitPart) {
+                    // The uncut slab and its live shaft already hold this part.
+                    if let Some(r) = base_ref {
+                        written_elem_id_by_ir_idx.insert(ir_idx, r.id);
+                    }
                     continue;
                 }
+                let split_seed = existing_rec_opt.map(crate::shafts::seed_split_part_record);
 
                 // Ensure slab type exists in project.types[kind] (never overwrite existing --base type).
                 let fallback_thick = match kind {
@@ -11062,6 +11069,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                     .and_then(|m| m.get(&id_str))
                     .and_then(Value::as_object)
                     .cloned()
+                    .or(split_seed)
                     .unwrap_or_default();
                 rec.insert("guid".to_string(), json!(guid));
                 rec.insert("category".to_string(), json!(kind));
@@ -11136,8 +11144,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
             "toposolid" => {
                 let (lvl_guid, lvl_elev) =
                     resolve_level(&level_guid_by_name, el.get("level").and_then(Value::as_str));
-                let before_written = written_count;
-                crate::toposolid::write_toposolid_to_bimc(
+                let in_file = crate::toposolid::write_toposolid_to_bimc(
                     el,
                     sk,
                     revit_uid,
@@ -11156,7 +11163,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                     &mut written_count,
                     &mut updated_count,
                 );
-                if written_count > before_written {
+                if in_file {
                     written_elem_id_by_ir_idx.insert(ir_idx, String::new());
                 }
             }
@@ -12979,6 +12986,9 @@ fn sanitize_and_register_bimc_parameters(
     }
 }
 
+/// Record id, GUID and "already exists" flag for an IR element: by `sync_key`, then by the BIMCraft GUID it was read
+/// with, else a new record. Further parts of a slab split by a shaft carry the GUID of the whole slab, which belongs
+/// to the first part, so they get records of their own.
 fn resolve_or_alloc_bimc_slot(
     project: &mut Map<String, Value>,
     next_id: &mut u64,
@@ -12999,11 +13009,12 @@ fn resolve_or_alloc_bimc_slot(
             .unwrap_or_else(|| deterministic_guid(cat, sync_key));
         return (existing_id.clone(), g, true);
     }
-    if let Some(bc_guid) = ir_el
+    let source_guid = ir_el
         .get("extensions")
         .and_then(|x| x.get("bimcraft_guid"))
         .and_then(Value::as_str)
-    {
+        .filter(|_| crate::shafts::split_part_index(ir_el).is_none_or(|i| i == 0));
+    if let Some(bc_guid) = source_guid {
         if let Some(existing_id) = by_guid.get(bc_guid) {
             return (existing_id.clone(), bc_guid.to_string(), true);
         }
@@ -13021,10 +13032,7 @@ fn resolve_or_alloc_bimc_slot(
     }
     let id_str = next_id.to_string();
     *next_id += 1;
-    let guid = ir_el
-        .get("extensions")
-        .and_then(|x| x.get("bimcraft_guid"))
-        .and_then(Value::as_str)
+    let guid = source_guid
         .map(str::to_string)
         .unwrap_or_else(|| deterministic_guid(cat, if sync_key.is_empty() { &id_str } else { sync_key }));
     (id_str, guid, false)

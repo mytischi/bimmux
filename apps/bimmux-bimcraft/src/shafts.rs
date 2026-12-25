@@ -11,7 +11,8 @@ use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::core::solver::Solver;
 use i_overlay::float::overlay::{FloatOverlay, OverlayOptions};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Matches BIMCraft `crate::model::TOL` (1.0 mm).
 pub const BIMCRAFT_TOL_MM: f64 = 1.0;
@@ -771,6 +772,133 @@ pub fn strip_split_part_suffix(sync_key: &str) -> &str {
     sync_key
 }
 
+/// Index of a slab part emitted by the reader when a shaft split the slab (`0` = the part that keeps the slab record).
+pub fn split_part_index(el: &Value) -> Option<u64> {
+    el.get("extensions")?.get("bimcraft_split_part")?.as_u64()
+}
+
+fn bimcraft_guid(el: &Value) -> Option<&str> {
+    el.get("extensions")
+        .and_then(|x| x.get("bimcraft_guid"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// After a split slab was saved as separate records, a new shaft may split one of them again. Move the keys of the
+/// new parts past the keys that are already taken.
+pub fn dedupe_split_part_keys(elements: &mut [Value]) {
+    fn key(el: &Value) -> Option<String> {
+        el.get("sync_key").and_then(Value::as_str).map(str::to_string)
+    }
+    let is_new_part = |el: &Value| split_part_index(el).is_some_and(|i| i > 0);
+    if !elements.iter().any(is_new_part) {
+        return;
+    }
+    let mut taken: HashSet<String> = elements.iter().filter(|e| !is_new_part(e)).filter_map(key).collect();
+    for el in elements.iter_mut().filter(|e| is_new_part(e)) {
+        let Some(sk) = key(el) else { continue };
+        let base = strip_split_part_suffix(&sk);
+        let mut free = sk.clone();
+        let mut n = split_part_index(el).unwrap_or(1) + 1;
+        while !taken.insert(free.clone()) {
+            n += 1;
+            free = format!("{}/part_{}", base, n);
+        }
+        if free != sk {
+            el["sync_key"] = Value::String(free);
+        }
+    }
+}
+
+/// The first part of a split slab keeps the record of the slab. When the IR no longer has that part, the first
+/// remaining one takes its place: otherwise the uncut slab would stay in the file under the remaining parts.
+/// Parts of a base slab that are absent from the IR are reported.
+pub fn promote_split_parts<'a>(
+    ir_elements: &'a [Value],
+    base_id_by_guid: &HashMap<String, String>,
+    diagnostics: &mut Vec<Value>,
+) -> Cow<'a, [Value]> {
+    let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, el) in ir_elements.iter().enumerate() {
+        if let (Some(g), Some(_)) = (bimcraft_guid(el), split_part_index(el)) {
+            groups.entry(g).or_default().push(i);
+        }
+    }
+    let mut promoted: Vec<usize> = Vec::new();
+    for (guid, idxs) in &groups {
+        if idxs.iter().all(|&i| split_part_index(&ir_elements[i]) != Some(0)) {
+            promoted.push(idxs[0]);
+        }
+        let first = &ir_elements[idxs[0]];
+        let total = first
+            .get("extensions")
+            .and_then(|x| x.get("bimcraft_split_count"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        if idxs.len() < total && base_id_by_guid.contains_key(*guid) {
+            let sk = first.get("sync_key").and_then(Value::as_str).unwrap_or("");
+            diagnostics.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "BIMCRAFT_WRITE_SPLIT_PARTS_MISSING",
+                "message": format!(
+                    "Slab '{}' is split by a shaft into {} parts, but the input has {}: the absent parts are removed from the slab.",
+                    strip_split_part_suffix(sk), total, idxs.len()
+                ),
+                "metrics": { "sync_key": sk, "bimcraft_guid": guid, "parts": idxs.len(), "expected_parts": total }
+            }));
+        }
+    }
+    if promoted.is_empty() {
+        return Cow::Borrowed(ir_elements);
+    }
+    let mut owned = ir_elements.to_vec();
+    for i in promoted {
+        owned[i]["extensions"]["bimcraft_split_part"] = json!(0);
+    }
+    Cow::Owned(owned)
+}
+
+/// Record of the base file an IR slab belongs to: its own one, or the slab it was cut from.
+pub struct SlabRecordRef {
+    pub id: String,
+    /// The record carries the `sync_key` of the element itself, so the element is not a part of another slab.
+    pub own: bool,
+}
+
+pub fn find_slab_record(
+    el: &Value,
+    sk: &str,
+    by_sync_key: &HashMap<String, String>,
+    by_guid: &HashMap<String, String>,
+) -> Option<SlabRecordRef> {
+    if let Some(id) = by_sync_key.get(sk) {
+        return Some(SlabRecordRef { id: id.clone(), own: true });
+    }
+    bimcraft_guid(el)
+        .and_then(|g| by_guid.get(g))
+        .or_else(|| by_sync_key.get(strip_split_part_suffix(sk)))
+        .map(|id| SlabRecordRef { id: id.clone(), own: false })
+}
+
+/// Start of a new record for a part cut off from `base`: everything the IR does not carry, without the identity,
+/// the outline and the parameters of the base slab.
+pub fn seed_split_part_record(base: &Map<String, Value>) -> Map<String, Value> {
+    let mut rec = base.clone();
+    for key in ["guid", "boundary", "openings", "shape", "params"] {
+        rec.remove(key);
+    }
+    rec
+}
+
+/// Properties that must agree in all parts before they can share one slab record.
+fn shared_slab_props(el: &Value) -> Vec<Value> {
+    ["type_name", "level", "offset", "structural", "slope_deg", "material", "parameters"]
+        .iter()
+        .map(|k| el.get(*k).cloned().unwrap_or(Value::Null))
+        .collect()
+}
+
 /// Build `ShaftInfo` list from a `.bimc` project object (used in `bimcraft write --base`).
 pub fn collect_base_shafts_from_project(project: &Map<String, Value>) -> Vec<ShaftInfo> {
     let Some(elems) = project.get("elements").and_then(Value::as_object) else {
@@ -843,6 +971,8 @@ pub struct WriteBaseShaftContext {
     pub slab_thick_mm: HashMap<(String, String), f64>,
     pub guid_to_name: HashMap<String, String>,
     pub ir_parts_by_group: HashMap<String, Vec<CutSlabPart>>,
+    /// Groups whose parts got different types, levels or parameters: they no longer fit one slab record.
+    mixed_groups: HashSet<String>,
 }
 
 impl WriteBaseShaftContext {
@@ -866,6 +996,8 @@ impl WriteBaseShaftContext {
             }
         }
         let mut ir_parts_by_group: HashMap<String, Vec<CutSlabPart>> = HashMap::new();
+        let mut group_props: HashMap<String, Vec<Value>> = HashMap::new();
+        let mut mixed_groups: HashSet<String> = HashSet::new();
         if !base_shafts.is_empty() {
             for el in ir_elements {
                 let kind = el.get("kind").and_then(Value::as_str).unwrap_or("");
@@ -881,23 +1013,18 @@ impl WriteBaseShaftContext {
                     boundary: bnd,
                     openings: ops,
                 };
-                if let Some(g) = el
-                    .get("extensions")
-                    .and_then(|x| x.get("bimcraft_guid"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    ir_parts_by_group
-                        .entry(format!("guid:{}", g))
-                        .or_default()
-                        .push(part.clone());
-                }
-                if let Some(sk) = el.get("sync_key").and_then(Value::as_str) {
-                    let base_sk = strip_split_part_suffix(sk);
-                    ir_parts_by_group
-                        .entry(format!("sk:{}", base_sk))
-                        .or_default()
-                        .push(part);
+                let group_keys = [
+                    bimcraft_guid(el).map(|g| format!("guid:{}", g)),
+                    el.get("sync_key")
+                        .and_then(Value::as_str)
+                        .map(|sk| format!("sk:{}", strip_split_part_suffix(sk))),
+                ];
+                let props = shared_slab_props(el);
+                for key in group_keys.into_iter().flatten() {
+                    if group_props.entry(key.clone()).or_insert_with(|| props.clone()) != &props {
+                        mixed_groups.insert(key.clone());
+                    }
+                    ir_parts_by_group.entry(key).or_default().push(part.clone());
                 }
             }
         }
@@ -906,18 +1033,12 @@ impl WriteBaseShaftContext {
             slab_thick_mm,
             guid_to_name,
             ir_parts_by_group,
+            mixed_groups,
         }
     }
 
     pub fn is_secondary_split_part(el: &Value, sk: &str) -> bool {
-        if let Some(idx) = el
-            .get("extensions")
-            .and_then(|x| x.get("bimcraft_split_part"))
-            .and_then(Value::as_u64)
-        {
-            return idx > 0;
-        }
-        strip_split_part_suffix(sk) != sk
+        split_part_index(el).map_or(strip_split_part_suffix(sk) != sk, |idx| idx > 0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -926,6 +1047,7 @@ impl WriteBaseShaftContext {
         kind: &str,
         el: &Value,
         existing_rec: Option<&Map<String, Value>>,
+        own_record: bool,
         sk: &str,
         pts: Vec<[f64; 2]>,
         ir_openings: Vec<Vec<[f64; 2]>>,
@@ -984,14 +1106,15 @@ impl WriteBaseShaftContext {
                 .and_then(Value::as_str)
                 .map(|g| format!("guid:{}", g));
             let group_key_sk = format!("sk:{}", strip_split_part_suffix(sk));
-            let ir_parts = group_key_guid
-                .as_ref()
-                .and_then(|k| self.ir_parts_by_group.get(k))
-                .or_else(|| self.ir_parts_by_group.get(&group_key_sk));
+            let group_key = group_key_guid
+                .filter(|k| self.ir_parts_by_group.contains_key(k))
+                .unwrap_or(group_key_sk);
 
-            if let Some(parts) = ir_parts {
-                if symmetric_diff_area_mm2(parts, &expected_parts) < MIN_AREA_MM2 {
-                    if Self::is_secondary_split_part(el, sk) {
+            if let Some(parts) = self.ir_parts_by_group.get(&group_key) {
+                if !self.mixed_groups.contains(&group_key)
+                    && symmetric_diff_area_mm2(parts, &expected_parts) < MIN_AREA_MM2
+                {
+                    if !own_record && Self::is_secondary_split_part(el, sk) {
                         return SlabWriteAction::SkipSecondarySplitPart;
                     }
                     return SlabWriteAction::PreserveBaseGeometry;
@@ -1354,5 +1477,207 @@ mod tests {
             .filter(|e| e["category"] == "floor")
             .count();
         assert_eq!(floor_count, 1);
+    }
+
+    fn split_floor_project() -> Value {
+        json!({
+            "uid": 16403,
+            "types": { "floor": { "Slab_200": { "thickness": 200.0 }, "Slab_300": { "thickness": 300.0 } } },
+            "library": {
+                "1": { "kind": "type:floor", "name": "Slab_200", "guid": "tf-200" },
+                "2": { "kind": "type:floor", "name": "Slab_300", "guid": "tf-300" }
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "L1", "elevation": 0.0 },
+                "10": {
+                    "guid": "fl-split", "category": "floor", "type": "tf-200", "level": "lvl-1",
+                    "boundary": [[0.0, 0.0], [8000.0, 0.0], [8000.0, 6000.0], [0.0, 6000.0]]
+                },
+                "20": {
+                    "guid": "sh-split", "category": "shaft", "level": "lvl-1",
+                    "base_offset": -500.0, "height": 1000.0,
+                    "boundary": [[3500.0, -500.0], [4500.0, -500.0], [4500.0, 6500.0], [3500.0, 6500.0]]
+                }
+            }
+        })
+    }
+
+    fn read_ir(project: &Value) -> Value {
+        let mut ir =
+            crate::bimcraft::convert_bimc_project(project, None, None, "internal", None, false).unwrap();
+        bimmux_ir::ir::validate_and_enrich_ir(&mut ir).unwrap();
+        ir
+    }
+
+    fn save(ir: &Value, base: Option<Value>, name: Option<&str>) -> (Value, Vec<Value>) {
+        let r = crate::bimcraft::convert_ir_to_bimc_project_with_diagnostics(ir, base, name).unwrap();
+        (r.project, r.diagnostics)
+    }
+
+    /// `(min x, max x)` of every slab outline of `kind`, sorted.
+    fn x_spans<'a>(slabs: impl Iterator<Item = &'a Value>) -> Vec<(i64, i64)> {
+        fn xs(v: &Value, out: &mut Vec<f64>) {
+            match v {
+                Value::Object(o) => ["start", "end"].iter().filter_map(|k| o.get(*k)).for_each(|p| xs(p, out)),
+                Value::Array(a) if a.first().is_some_and(Value::is_number) => out.push(a[0].as_f64().unwrap()),
+                Value::Array(a) => a.iter().for_each(|p| xs(p, out)),
+                _ => {}
+            }
+        }
+        let mut spans: Vec<(i64, i64)> = slabs
+            .map(|s| {
+                let mut v = Vec::new();
+                xs(&s["boundary"], &mut v);
+                let min = v.iter().copied().fold(f64::INFINITY, f64::min);
+                (min as i64, v.into_iter().fold(f64::NEG_INFINITY, f64::max) as i64)
+            })
+            .collect();
+        spans.sort_unstable();
+        spans
+    }
+
+    fn records<'a>(project: &'a Value, category: &str) -> Vec<&'a Value> {
+        project["elements"].as_object().unwrap().values().filter(|e| e["category"] == category).collect()
+    }
+
+    fn ir_slabs<'a>(ir: &'a Value, kind: &str) -> Vec<&'a Value> {
+        ir["elements"].as_array().unwrap().iter().filter(|e| e["kind"] == kind).collect()
+    }
+
+    fn ir_slab_mut<'a>(ir: &'a mut Value, kind: &str, part2: bool) -> &'a mut Value {
+        ir["elements"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|e| e["kind"] == kind && e["sync_key"].as_str().unwrap().ends_with("/part_2") == part2)
+            .unwrap()
+    }
+
+    /// Move every outline vertex at `from` to `to`.
+    fn move_edge_x(slab: &mut Value, from: f64, to: f64) {
+        for curve in slab["boundary"].as_array_mut().unwrap() {
+            for end in ["start", "end"] {
+                if curve[end][0].as_f64() == Some(from) {
+                    curve[end][0] = json!(to);
+                }
+            }
+        }
+    }
+
+    fn assert_unique(items: &[&Value], key: &str) {
+        let set: HashSet<&str> = items.iter().map(|e| e[key].as_str().unwrap()).collect();
+        assert_eq!(set.len(), items.len(), "duplicate {} in {:?}", key, items);
+    }
+
+    fn has_code(diags: &[Value], code: &str) -> bool {
+        diags.iter().any(|d| d["code"] == code)
+    }
+
+    #[test]
+    fn changed_split_slab_keeps_both_parts_with_and_without_base() {
+        let project = split_floor_project();
+
+        for base in [Some(project.clone()), None] {
+            let with_base = base.is_some();
+            let mut ir = read_ir(&project);
+            move_edge_x(ir_slab_mut(&mut ir, "floor", false), 0.0, 500.0);
+            let (saved, diags) = save(&ir, base, Some("t"));
+            let floors = records(&saved, "floor");
+            assert_eq!(x_spans(floors.iter().copied()), [(500, 3500), (4500, 8000)], "base: {}", with_base);
+            assert_unique(&floors, "guid");
+            assert!(floors.iter().any(|f| f["guid"] == "fl-split"));
+            assert!(!has_code(&diags, "BIMCRAFT_WRITE_ELEMENTS_DROPPED"), "{:?}", diags);
+
+            // The saved file reads back as the same two parts, and each of them stays editable.
+            let mut again = read_ir(&saved);
+            let parts = ir_slabs(&again, "floor");
+            assert_eq!(x_spans(parts.iter().copied()), [(500, 3500), (4500, 8000)]);
+            assert_unique(&parts, "sync_key");
+            move_edge_x(ir_slab_mut(&mut again, "floor", true), 8000.0, 7000.0);
+            let (saved2, _) = save(&again, Some(saved.clone()), None);
+            let floors2 = records(&saved2, "floor");
+            assert_eq!(x_spans(floors2.iter().copied()), [(500, 3500), (4500, 7000)], "base: {}", with_base);
+            assert_unique(&floors2, "guid");
+        }
+    }
+
+    #[test]
+    fn unchanged_split_slab_is_not_reported_as_dropped() {
+        let project = split_floor_project();
+        let (saved, diags) = save(&read_ir(&project), Some(project), None);
+        assert_eq!(x_spans(records(&saved, "floor").into_iter()), [(0, 8000)]);
+        assert!(!has_code(&diags, "BIMCRAFT_WRITE_ELEMENTS_DROPPED"), "{:?}", diags);
+        assert!(!has_code(&diags, "BIMCRAFT_WRITE_SPLIT_PARTS_MISSING"), "{:?}", diags);
+    }
+
+    #[test]
+    fn split_part_with_another_type_gets_its_own_record() {
+        let project = split_floor_project();
+        let mut ir = read_ir(&project);
+        ir_slab_mut(&mut ir, "floor", true)["type_name"] = json!("Slab_300");
+        let (saved, _) = save(&ir, Some(project), None);
+        let floors = records(&saved, "floor");
+        assert_eq!(x_spans(floors.iter().copied()), [(0, 3500), (4500, 8000)]);
+        let of = |t: &str| x_spans(floors.iter().copied().filter(|f| f["type"] == t));
+        assert_eq!((of("tf-200"), of("tf-300")), (vec![(0, 3500)], vec![(4500, 8000)]));
+    }
+
+    #[test]
+    fn removed_split_part_leaves_the_other_one_and_is_reported() {
+        for keep_part2 in [true, false] {
+            let project = split_floor_project();
+            let mut ir = read_ir(&project);
+            ir["elements"].as_array_mut().unwrap().retain(|e| {
+                e["kind"] != "floor" || e["sync_key"].as_str().unwrap().ends_with("/part_2") == keep_part2
+            });
+            let (saved, diags) = save(&ir, Some(project), None);
+            let left = if keep_part2 { (4500, 8000) } else { (0, 3500) };
+            assert_eq!(x_spans(records(&saved, "floor").into_iter()), [left]);
+            assert!(has_code(&diags, "BIMCRAFT_WRITE_SPLIT_PARTS_MISSING"), "{:?}", diags);
+        }
+    }
+
+    #[test]
+    fn second_split_of_a_saved_part_gets_a_free_key() {
+        let project = split_floor_project();
+        let mut ir = read_ir(&project);
+        move_edge_x(ir_slab_mut(&mut ir, "floor", false), 0.0, 500.0);
+        let (mut saved, _) = save(&ir, Some(project), None);
+        saved["elements"]["21"] = json!({
+            "guid": "sh-2", "category": "shaft", "level": "lvl-1", "base_offset": -500.0, "height": 1000.0,
+            "boundary": [[1500.0, -500.0], [2000.0, -500.0], [2000.0, 6500.0], [1500.0, 6500.0]]
+        });
+        let again = read_ir(&saved);
+        let parts = ir_slabs(&again, "floor");
+        assert_eq!(x_spans(parts.iter().copied()), [(500, 1500), (2000, 3500), (4500, 8000)]);
+        assert_unique(&parts, "sync_key");
+    }
+
+    #[test]
+    fn changed_split_terrain_keeps_both_parts_with_and_without_base() {
+        let mut project = split_floor_project();
+        project["types"]["toposolid"] = json!({ "Soil": { "thickness": 300.0 } });
+        project["elements"]["10"] = json!({
+            "guid": "topo-split", "category": "toposolid", "type": "Soil", "level": "lvl-1", "offset": 0.0,
+            "boundary": [[0.0, 0.0], [8000.0, 0.0], [8000.0, 6000.0], [0.0, 6000.0]],
+            "shape": { "points": [{ "at": [0.0, 0.0], "z": 0.0 }, { "at": [8000.0, 6000.0], "z": 200.0 }] }
+        });
+        project["elements"]["20"]["height"] = json!(2000.0);
+
+        for base in [Some(project.clone()), None] {
+            let mut ir = read_ir(&project);
+            assert_eq!(ir_slabs(&ir, "toposolid").len(), 2);
+            move_edge_x(ir_slab_mut(&mut ir, "toposolid", false), 0.0, 500.0);
+            let (saved, diags) = save(&ir, base, Some("t"));
+            let topo = records(&saved, "toposolid");
+            assert_eq!(x_spans(topo.iter().copied()), [(500, 3500), (4500, 8000)]);
+            assert_unique(&topo, "guid");
+            assert!(topo.iter().all(|t| !t["shape"]["points"].as_array().unwrap().is_empty()));
+            assert!(!has_code(&diags, "BIMCRAFT_WRITE_ELEMENTS_DROPPED"), "{:?}", diags);
+        }
+
+        let (kept, diags) = save(&read_ir(&project), Some(project), None);
+        assert_eq!(x_spans(records(&kept, "toposolid").into_iter()), [(0, 8000)]);
+        assert!(!has_code(&diags, "BIMCRAFT_WRITE_ELEMENTS_DROPPED"), "{:?}", diags);
     }
 }

@@ -2513,6 +2513,7 @@ namespace Bimmux.RevitDaemon
                 JsonCodec.GetString(el, "type_name"),
                 syncKey,
                 waistThicknessFt,
+                TryGetOptionalDouble(el, "waist_thickness").HasValue,
                 effectiveHeightFt / desiredRisers,
                 treadDepthFt,
                 NarrowestStairRunFt(b, el, defaultWidthFt));

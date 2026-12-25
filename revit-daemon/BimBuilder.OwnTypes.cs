@@ -64,7 +64,8 @@ namespace Bimmux.RevitDaemon
 
         /// <summary>
         /// Monolithic stairs type with the waist of the IR stair, duplicated from the cast-in-place type of the
-        /// document. Returns null when the document has no such type.
+        /// document. Returns null when the document has no such type, or when the type is missing and
+        /// <paramref name="create"/> is false.
         /// </summary>
         private static StairsType EnsureOwnStairsType(
             BimBuildContext b,
@@ -72,7 +73,8 @@ namespace Bimmux.RevitDaemon
             double waistFt,
             double riserFt,
             double treadFt,
-            double widthFt)
+            double widthFt,
+            bool create)
         {
             StairsRunType RunOf(StairsType t) => b.Doc.GetElement(t.RunType) as StairsRunType;
 
@@ -88,6 +90,8 @@ namespace Bimmux.RevitDaemon
 
             string name = PickOwnTypeName(baseName, size, n => Find(n) != null, Fits);
             var type = Find(name);
+            if (type == null && !create)
+                return null;
             if (type == null)
             {
                 var seed = b.StairsTypes.FirstOrDefault(t =>
@@ -132,27 +136,47 @@ namespace Bimmux.RevitDaemon
 
         internal const string OwnStructuralColumnFamily = "bimmux Structural Column";
         internal const string OwnColumnFamily = "bimmux Column";
+        internal const string OwnRoundStructuralColumnFamily = "bimmux Round Structural Column";
+        internal const string OwnRoundColumnFamily = "bimmux Round Column";
 
-        private static readonly Dictionary<string, string[]> OwnColumnTemplates =
-            new Dictionary<string, string[]>(StringComparer.Ordinal)
-            {
-                [OwnStructuralColumnFamily] = CategoryTemplateBaseNames["OST_StructuralColumns"],
-                [OwnColumnFamily] = CategoryTemplateBaseNames["OST_Columns"]
-            };
+        internal static string OwnColumnFamilyName(bool structural, bool round) => round
+            ? (structural ? OwnRoundStructuralColumnFamily : OwnRoundColumnFamily)
+            : (structural ? OwnStructuralColumnFamily : OwnColumnFamily);
+
+        internal static bool IsOwnColumnFamily(string familyName) =>
+            string.Equals(familyName, OwnStructuralColumnFamily, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(familyName, OwnColumnFamily, StringComparison.OrdinalIgnoreCase) ||
+            IsOwnRoundColumnFamily(familyName);
+
+        private static bool IsOwnRoundColumnFamily(string familyName) =>
+            string.Equals(familyName, OwnRoundStructuralColumnFamily, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(familyName, OwnRoundColumnFamily, StringComparison.OrdinalIgnoreCase);
 
         /// <summary>
-        /// Type of the generated rectangular column family with the section of the IR column. Returns null when the
-        /// family cannot be built, e.g. Revit is installed without family templates.
+        /// A BIMCraft round column carries its diameter in <c>width_mm</c> and the shape in
+        /// <c>extensions.bimcraft_round</c>. A column pulled from Revit names the round family instead.
+        /// </summary>
+        internal static bool IsRoundColumn(Dictionary<string, object> el) =>
+            (el != null && el.TryGetValue("extensions", out var ext) && ext is Dictionary<string, object> map &&
+                JsonCodec.GetBool(map, "bimcraft_round", false)) ||
+            IsOwnRoundColumnFamily(JsonCodec.GetString(el, "family_name"));
+
+        /// <summary>
+        /// Type of the generated column family with the section of the IR column: a rectangle, or a circle with the
+        /// diameter <paramref name="widthMm"/>. Returns null when the family cannot be built, e.g. Revit is installed
+        /// without family templates, or when the type is missing and <paramref name="create"/> is false.
         /// </summary>
         private static FamilySymbol EnsureOwnColumnSymbol(
             BimBuildContext b,
             string typeName,
             bool structural,
+            bool round,
             double widthMm,
             double depthMm,
-            string syncKey)
+            string syncKey,
+            bool create)
         {
-            string famName = structural ? OwnStructuralColumnFamily : OwnColumnFamily;
+            string famName = OwnColumnFamilyName(structural, round);
             List<FamilySymbol> Symbols() => b.FamilySymbols
                 .Where(s => s != null && s.IsValidObject && string.Equals(s.FamilyName, famName, StringComparison.OrdinalIgnoreCase))
                 .ToList();
@@ -160,11 +184,11 @@ namespace Bimmux.RevitDaemon
             var symbols = Symbols();
             if (symbols.Count == 0)
             {
-                if (b.FailedOwnFamilies.Contains(famName))
+                if (!create || b.FailedOwnFamilies.Contains(famName))
                     return null;
                 try
                 {
-                    LoadOwnColumnFamily(b, famName, structural);
+                    LoadOwnColumnFamily(b, famName, structural, round);
                     symbols = Symbols();
                 }
                 catch (Exception ex)
@@ -182,34 +206,34 @@ namespace Bimmux.RevitDaemon
             double depthFt = depthMm / 304.8;
             FamilySymbol Find(string n) =>
                 symbols.FirstOrDefault(s => string.Equals(s.Name, n, StringComparison.OrdinalIgnoreCase));
-            bool Fits(string n)
-            {
-                var s = Find(n);
-                return s != null
-                    && Math.Abs((s.LookupParameter("b")?.AsDouble() ?? 0.0) - widthFt) < OwnTypeTolFt
-                    && Math.Abs((s.LookupParameter("h")?.AsDouble() ?? 0.0) - depthFt) < OwnTypeTolFt;
-            }
+            bool Fits(string n) => Find(n) is FamilySymbol s && OwnColumnHasSection(s, widthMm, depthMm);
 
-            string size = FormatSizeMm(widthMm) + "x" + FormatSizeMm(depthMm);
+            string size = round ? "D" + FormatSizeMm(widthMm) : FormatSizeMm(widthMm) + "x" + FormatSizeMm(depthMm);
             string name = PickOwnTypeName(OwnTypeName(typeName, size), size, n => Find(n) != null, Fits);
             var symbol = Find(name);
-            if (symbol == null)
+            if (symbol == null && create)
             {
                 symbol = (FamilySymbol)symbols[0].Duplicate(name);
                 symbol.LookupParameter("b").Set(widthFt);
-                symbol.LookupParameter("h").Set(depthFt);
+                // In the round family "h" follows "b" by a formula.
+                if (!round)
+                    symbol.LookupParameter("h").Set(depthFt);
                 b.FamilySymbols.Add(symbol);
             }
             return symbol;
         }
 
-        private static void LoadOwnColumnFamily(BimBuildContext b, string famName, bool structural)
+        private static bool OwnColumnHasSection(FamilySymbol symbol, double widthMm, double depthMm) =>
+            Math.Abs((symbol.LookupParameter("b")?.AsDouble() ?? 0.0) - widthMm / 304.8) < OwnTypeTolFt &&
+            Math.Abs((symbol.LookupParameter("h")?.AsDouble() ?? 0.0) - depthMm / 304.8) < OwnTypeTolFt;
+
+        private static void LoadOwnColumnFamily(BimBuildContext b, string famName, bool structural, bool round)
         {
             string category = structural ? "OST_StructuralColumns" : "OST_Columns";
             string rftPath = ResolveFamilyTemplatePathForDef(b, new Dictionary<string, object>(), category, string.Empty);
             // The resolver falls back to Generic Model, which has no column levels.
             if (string.IsNullOrEmpty(rftPath) ||
-                !OwnColumnTemplates[famName].Contains(Path.GetFileName(rftPath), StringComparer.OrdinalIgnoreCase))
+                !CategoryTemplateBaseNames[category].Contains(Path.GetFileName(rftPath), StringComparer.OrdinalIgnoreCase))
                 throw new InvalidOperationException($"No metric family template for {category} was found.");
 
             string tempDir = Path.Combine(Path.GetTempPath(), "bimmux_rfa_" + Guid.NewGuid().ToString("N"));
@@ -231,7 +255,7 @@ namespace Bimmux.RevitDaemon
                             opts.SetClearAfterRollback(true);
                             tx.SetFailureHandlingOptions(opts);
                             tx.Start();
-                            BuildRectangularColumn(famDoc);
+                            BuildColumn(famDoc, round);
                             if (tx.Commit() != TransactionStatus.Committed)
                                 throw new InvalidOperationException("Revit did not accept the column body.");
                         }
@@ -260,10 +284,11 @@ namespace Bimmux.RevitDaemon
         }
 
         /// <summary>
-        /// Fills the column template with a box locked to its reference planes and levels. The width along X becomes
-        /// parameter "b" and the depth along Y becomes "h" in every Revit language.
+        /// Fills the column template with a body locked to its levels: a box locked to the reference planes, or a
+        /// cylinder with the diameter "b". The width along X becomes parameter "b" and the depth along Y becomes "h"
+        /// in every Revit language.
         /// </summary>
-        private static void BuildRectangularColumn(Document famDoc)
+        private static void BuildColumn(Document famDoc, bool round)
         {
             var fm = famDoc.FamilyManager;
             var planes = new FilteredElementCollector(famDoc).OfClass(typeof(ReferencePlane)).Cast<ReferencePlane>().ToList();
@@ -290,15 +315,31 @@ namespace Bimmux.RevitDaemon
             if (renamed != 2)
                 throw new InvalidOperationException("The column template has no width and depth dimensions.");
 
+            if (round)
+            {
+                fm.SetFormula(fm.get_Parameter("h"), "b");
+                famDoc.Regenerate();
+            }
+
             var levels = new FilteredElementCollector(famDoc).OfClass(typeof(Level)).Cast<Level>().OrderBy(l => l.Elevation).ToList();
             if (levels.Count < 2)
                 throw new InvalidOperationException("The column template has no upper reference level.");
             Level bottom = levels[0], top = levels[levels.Count - 1];
 
-            var corners = new[] { new XYZ(x0, y0, 0), new XYZ(x1, y0, 0), new XYZ(x1, y1, 0), new XYZ(x0, y1, 0) };
             var loop = new CurveArray();
-            for (int i = 0; i < 4; i++)
-                loop.Append(Line.CreateBound(corners[i], corners[(i + 1) % 4]));
+            if (round)
+            {
+                var centre = new XYZ((x0 + x1) / 2.0, (y0 + y1) / 2.0, 0);
+                double radius = (x1 - x0) / 2.0;
+                loop.Append(Arc.Create(centre, radius, 0, Math.PI, XYZ.BasisX, XYZ.BasisY));
+                loop.Append(Arc.Create(centre, radius, Math.PI, 2.0 * Math.PI, XYZ.BasisX, XYZ.BasisY));
+            }
+            else
+            {
+                var corners = new[] { new XYZ(x0, y0, 0), new XYZ(x1, y0, 0), new XYZ(x1, y1, 0), new XYZ(x0, y1, 0) };
+                for (int i = 0; i < 4; i++)
+                    loop.Append(Line.CreateBound(corners[i], corners[(i + 1) % 4]));
+            }
             var profile = new CurveArrArray();
             profile.Append(loop);
             var body = famDoc.FamilyCreate.NewExtrusion(true, profile, SketchPlane.Create(famDoc, bottom.Id), top.Elevation - bottom.Elevation);
@@ -315,8 +356,17 @@ namespace Bimmux.RevitDaemon
             var views = new FilteredElementCollector(famDoc).OfClass(typeof(View)).Cast<View>().Where(v => !v.IsTemplate).ToList();
             var plan = views.First(v => v.ViewType == ViewType.FloorPlan);
             var elevation = views.First(v => v.ViewType == ViewType.Elevation);
-            for (int i = 0; i < 4; i++)
-                famDoc.FamilyCreate.NewAlignment(plan, sidePlanes[i].GetReference(), FaceOf(sides[i])).IsLocked = true;
+            if (round)
+            {
+                // One dimension drives both arcs; a second one would overconstrain the sketch.
+                var arc = body.Sketch.Profile.get_Item(0).get_Item(0);
+                famDoc.FamilyCreate.NewDiameterDimension(plan, arc.Reference, arc.Evaluate(0.3, true)).FamilyLabel = fm.get_Parameter("b");
+            }
+            else
+            {
+                for (int i = 0; i < 4; i++)
+                    famDoc.FamilyCreate.NewAlignment(plan, sidePlanes[i].GetReference(), FaceOf(sides[i])).IsLocked = true;
+            }
             famDoc.FamilyCreate.NewAlignment(elevation, top.GetPlaneReference(), FaceOf(XYZ.BasisZ)).IsLocked = true;
             famDoc.FamilyCreate.NewAlignment(elevation, bottom.GetPlaneReference(), FaceOf(XYZ.BasisZ.Negate())).IsLocked = true;
 

@@ -1836,6 +1836,30 @@ namespace Bimmux.RevitDaemon.Tests
         }
 
         [Fact]
+        public void RoundColumn_NeverSharesTheFamilyOfRectangularColumns()
+        {
+            Dictionary<string, object> Column(object round, string family = null) => new Dictionary<string, object>
+            {
+                ["family_name"] = family,
+                ["extensions"] = new Dictionary<string, object> { ["bimcraft_round"] = round }
+            };
+            Assert.True(BimBuilder.IsRoundColumn(Column(true)));
+            Assert.True(BimBuilder.IsRoundColumn(Column(false, BimBuilder.OwnRoundColumnFamily)));
+            Assert.False(BimBuilder.IsRoundColumn(Column(false, BimBuilder.OwnColumnFamily)));
+            Assert.False(BimBuilder.IsRoundColumn(new Dictionary<string, object>()));
+
+            var names = new HashSet<string>();
+            foreach (bool structural in new[] { true, false })
+                foreach (bool round in new[] { true, false })
+                {
+                    string name = BimBuilder.OwnColumnFamilyName(structural, round);
+                    Assert.True(names.Add(name));
+                    Assert.True(BimBuilder.IsOwnColumnFamily(name));
+                }
+            Assert.False(BimBuilder.IsOwnColumnFamily("Concrete-Round-Column"));
+        }
+
+        [Fact]
         public void RampBoundaryAndSlopeCalculation_UsesTangentRiseOverRunAndSelectsRepresentation()
         {
             // 1. Centerline straight ramp (10 ft run, 5 ft rise -> tan = 0.5, NOT radians 0.4636!)
