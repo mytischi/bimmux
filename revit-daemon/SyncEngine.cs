@@ -323,7 +323,9 @@ namespace Bimmux.RevitDaemon
             bool hasCompoundFloorSeed = floorTypeObjs.Any(t => t.GetCompoundStructure() != null);
             var ceilingTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(CeilingType)).Cast<CeilingType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
             var roofTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(RoofType)).Cast<RoofType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
-            var toposolidTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(ToposolidType)).Cast<ToposolidType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
+            var toposolidTypeObjs = new FilteredElementCollector(doc).OfClass(typeof(ToposolidType)).Cast<ToposolidType>().ToList();
+            var toposolidTypes = new HashSet<string>(toposolidTypeObjs.Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
+            bool hasToposolidSeed = toposolidTypeObjs.Any(t => t.GetCompoundStructure() != null);
             var stairsTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(StairsType)).Cast<StairsType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
             var railingTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(RailingType)).Cast<RailingType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
             var pipeTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(PipeType)).Cast<PipeType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
@@ -468,7 +470,9 @@ namespace Bimmux.RevitDaemon
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "ceiling_type", ["requested"] = reqType });
                 else if (kind == "roof" && !string.IsNullOrEmpty(reqType) && !roofTypes.Contains(reqType))
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "roof_type", ["requested"] = reqType });
-                else if (kind == "toposolid" && !string.IsNullOrEmpty(reqType) && !toposolidTypes.Contains(reqType))
+                else if (kind == "toposolid" && !string.IsNullOrEmpty(reqType) && !toposolidTypes.Contains(reqType) &&
+                         !BimBuilder.WillCreateOwnToposolidType(
+                             fallbackTypes, reqType, BimBuilder.ResolveToposolidThicknessMm(el, planDocUnitsToFeet * 304.8), hasToposolidSeed))
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "toposolid_type", ["requested"] = reqType });
                 else if (kind == "stair" && !string.IsNullOrEmpty(reqType) && !stairsTypes.Contains(reqType))
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "stairs_type", ["requested"] = reqType });
@@ -590,6 +594,17 @@ namespace Bimmux.RevitDaemon
                             action = "update";
                             updateCount++;
                         }
+                    }
+
+                    // apply builds an incomplete railing type again and replaces a type of another thickness,
+                    // even when the element itself has not changed.
+                    if (action == "noop" &&
+                        (BimBuilder.HasIncompleteOwnRailingType(doc, rec.Element) ||
+                         BimBuilder.NeedsThicknessTypeRebind(doc, rec.Element, kind, el, fallbackTypes, planDocUnitsToFeet * 304.8)))
+                    {
+                        action = "update";
+                        noopCount--;
+                        updateCount++;
                     }
 
                     if (action == "noop" &&
@@ -880,7 +895,9 @@ namespace Bimmux.RevitDaemon
 
                     if (plannedAction == "noop" &&
                         existing?.Element != null &&
-                        BimBuilder.NeedsRailingTypeRebind(buildCtx, existing.Element, el))
+                        (BimBuilder.NeedsRailingTypeRebind(buildCtx, existing.Element, el) ||
+                         BimBuilder.NeedsThicknessTypeRebind(
+                             doc, existing.Element, kind, el, buildCtx.FallbackTypes, applyDocUnitsToFeet * 304.8)))
                     {
                         plannedAction = "update";
                     }

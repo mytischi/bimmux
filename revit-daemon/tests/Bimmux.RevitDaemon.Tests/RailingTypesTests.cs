@@ -478,5 +478,101 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(atEnds, plan.CornerPost != null);
             Assert.Equal(atEnds, plan.EndPost != null);
         }
+
+        private static Dictionary<string, object> InlineRailing(string syncKey, double spacingMm, string side = null)
+        {
+            var el = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["sync_key"] = syncKey,
+                ["kind"] = "railing",
+                ["railing_type"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["height_mm"] = 900.0,
+                    ["spacing_mm"] = spacingMm
+                }
+            };
+            if (side != null)
+                el["side"] = side;
+            return el;
+        }
+
+        [Fact]
+        public void OwnRailingType_IsNotRewritten_WhileAnUnchangedRailingUsesIt()
+        {
+            // Both railings are 900 mm high and have no type name, so both start from the name "bimmux Railing 900".
+            var before = BimBuilder.CollectWantedRailingPlans(new Dictionary<string, object>
+            {
+                ["elements"] = new List<object> { InlineRailing("rail/1", 150.0), InlineRailing("rail/2", 150.0) }
+            });
+            string stored = before.HashBySyncKey["rail/1"];
+            Assert.Equal(stored, before.HashBySyncKey["rail/2"]);
+
+            // Only the second one changes.
+            var after = BimBuilder.CollectWantedRailingPlans(new Dictionary<string, object>
+            {
+                ["elements"] = new List<object> { InlineRailing("rail/1", 150.0), InlineRailing("rail/2", 100.0) }
+            });
+            string changed = after.HashBySyncKey["rail/2"];
+            Assert.NotEqual(stored, changed);
+
+            Assert.False(BimBuilder.CanRewriteOwnRailingType(
+                stored, changed, new[] { after.HashBySyncKey["rail/1"], changed }, after.Hashes));
+            // In a batched apply the railing that wants the present plan may not use the type yet.
+            Assert.False(BimBuilder.CanRewriteOwnRailingType(stored, changed, new[] { changed }, after.Hashes));
+        }
+
+        [Fact]
+        public void OwnRailingType_IsRewritten_OnlyWhenAllItsRailingsWantTheNewPlan()
+        {
+            var wanted = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "new" };
+
+            Assert.True(BimBuilder.CanRewriteOwnRailingType("old", "new", new[] { "new", "new" }, wanted));
+            Assert.True(BimBuilder.CanRewriteOwnRailingType("old", "new", new string[0], wanted));
+            Assert.True(BimBuilder.CanRewriteOwnRailingType("!old", "new", new[] { "new" }, wanted));
+            // A railing that the IR does not describe keeps its look.
+            Assert.False(BimBuilder.CanRewriteOwnRailingType("old", "new", new[] { "new", null }, wanted));
+        }
+
+        [Fact]
+        public void CollectWantedRailingPlans_ReadsNamedAndInlineTypes()
+        {
+            var inline = InlineRailing("rail/inline", 100.0, side: "both");
+            inline["type_name"] = "Picket";
+            var wanted = BimBuilder.CollectWantedRailingPlans(new Dictionary<string, object>
+            {
+                ["system_types"] = new List<object>
+                {
+                    new Dictionary<string, object>
+                    {
+                        ["kind"] = "railing",
+                        ["name"] = "Picket",
+                        ["railing"] = new Dictionary<string, object> { ["height_mm"] = 1100.0, ["spacing_mm"] = 120.0 }
+                    }
+                },
+                ["elements"] = new List<object>
+                {
+                    new Dictionary<string, object> { ["sync_key"] = "rail/named", ["kind"] = "railing", ["type_name"] = "picket" },
+                    new Dictionary<string, object> { ["sync_key"] = "rail/library", ["kind"] = "railing", ["type_name"] = "Other" },
+                    inline
+                }
+            });
+
+            Assert.Equal(2, wanted.Hashes.Count);
+            Assert.NotEqual(wanted.HashBySyncKey["rail/named"], wanted.HashBySyncKey["rail/inline"]);
+            Assert.False(wanted.HashBySyncKey.ContainsKey("rail/library"));
+            Assert.Equal(new[] { "rail/inline" }, wanted.BothSidesSyncKeys);
+            Assert.Empty(BimBuilder.CollectWantedRailingPlans(null).Hashes);
+        }
+
+        [Fact]
+        public void IncompleteRailingTypeMark_NeverEqualsTheFinishedOne()
+        {
+            Assert.True(BimBuilder.TryParseOwnRailingTypeMark(BimBuilder.FormatOwnRailingTypeMark("abc", incomplete: true), out var broken));
+            Assert.True(BimBuilder.TryParseOwnRailingTypeMark(BimBuilder.FormatOwnRailingTypeMark("abc"), out var finished));
+
+            Assert.True(BimBuilder.IsIncompleteRailingHash(broken));
+            Assert.False(BimBuilder.IsIncompleteRailingHash(finished));
+            Assert.NotEqual(finished, broken);
+        }
     }
 }

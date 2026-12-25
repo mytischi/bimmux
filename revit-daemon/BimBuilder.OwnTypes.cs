@@ -433,53 +433,75 @@ namespace Bimmux.RevitDaemon
         }
 
         /// <summary>
-        /// Toposolid type with the thickness (and optional material) of the IR toposolid, duplicated from a compound
-        /// toposolid type of the document and marked as own type (<see cref="OwnTypeMark"/>). Returns null when the
-        /// document has no compound toposolid type, when the type is missing and <paramref name="create"/> is false,
-        /// or when Revit rejects the compound structure.
+        /// Whether an unchanged terrain or ramp has to be applied again because its type still has another thickness.
+        /// It happens when the first apply ran without <c>--fallback-types</c> and kept the type of the document.
         /// </summary>
-        private static ToposolidType EnsureOwnToposolidType(
-            BimBuildContext b,
-            string typeName,
-            double thicknessMm,
-            string materialName,
-            string syncKey,
-            bool create)
+        internal static bool IsTypeThicknessOutdated(bool fallbackTypes, double? wantedMm, double? currentMm) =>
+            fallbackTypes && wantedMm.HasValue && currentMm.HasValue && Math.Abs(wantedMm.Value - currentMm.Value) >= 0.05;
+
+        /// <summary>Thickness that the IR asks for a terrain or a ramp. A ramp can keep it in its only run.</summary>
+        internal static double? WantedTypeThicknessMm(string kind, Dictionary<string, object> el, double docUnitsToMm)
         {
-            double thicknessFt = thicknessMm / 304.8;
-            string size = FormatSizeMm(thicknessMm);
-            string baseName = OwnTypeName(typeName, "bimmux Toposolid " + size);
+            if (el == null)
+                return null;
+            if (kind == "toposolid")
+                return ResolveToposolidThicknessMm(el, docUnitsToMm);
+            if (kind != "ramp")
+                return null;
+
+            double? raw = TryGetOptionalDouble(el, "thickness");
+            if (!(raw > 1e-6) && !el.ContainsKey("curve") && !el.ContainsKey("boundary") &&
+                el.TryGetValue("runs", out var runsObj) && runsObj is IList<object> runs && runs.Count == 1 &&
+                runs[0] is Dictionary<string, object> run)
+                raw = TryGetOptionalDouble(run, "thickness");
+            return raw > 1e-6 ? raw * docUnitsToMm : null;
+        }
+
+        internal static bool NeedsThicknessTypeRebind(
+            Document doc, Element element, string kind, Dictionary<string, object> el, bool fallbackTypes, double docUnitsToMm)
+        {
+            if (!fallbackTypes || element == null || !element.IsValidObject)
+                return false;
+            if (!(kind == "toposolid" && element is Toposolid) && !(kind == "ramp" && element is Floor))
+                return false;
+            double? currentMm = (doc.GetElement(element.GetTypeId()) as HostObjAttributes)?.GetCompoundStructure()?.GetWidth() * 304.8;
+            return IsTypeThicknessOutdated(fallbackTypes, WantedTypeThicknessMm(kind, el, docUnitsToMm), currentMm);
+        }
+
+        /// <summary>
+        /// Whether <c>apply</c> will create an own toposolid type when the requested name is absent from the document.
+        /// Used by <c>plan</c> so types that will be built are not reported as missing.
+        /// </summary>
+        internal static bool WillCreateOwnToposolidType(bool fallbackTypes, string requestedType, double? thicknessMm, bool hasSeed) =>
+            (fallbackTypes || string.IsNullOrWhiteSpace(requestedType)) && thicknessMm.HasValue && hasSeed;
+
+        /// <summary>Compares the toposolid types of the document with the thickness and material of the IR toposolid.</summary>
+        private static List<(string Name, double? ThicknessMm, bool IsOwn, bool MaterialMatches)> ReadToposolidTypeThicknesses(
+            BimBuildContext b,
+            string materialName)
+        {
             ElementId desiredMatId = ElementId.InvalidElementId;
             if (!string.IsNullOrWhiteSpace(materialName) && b.MaterialsByName.TryGetValue(materialName.Trim(), out var foundMat))
                 desiredMatId = foundMat.Id;
 
-            ToposolidType Find(string n) =>
-                b.ToposolidTypes.FirstOrDefault(t => string.Equals(t.Name, n, StringComparison.OrdinalIgnoreCase));
-
-            bool Fits(string n)
+            return b.ToposolidTypes.Select(t =>
             {
-                var t = Find(n);
-                if (!IsOwnType(t))
-                    return false;
                 var cs = t.GetCompoundStructure();
-                if (cs == null || Math.Abs(cs.GetWidth() - thicknessFt) >= OwnTypeTolFt)
-                    return false;
-                if (desiredMatId != ElementId.InvalidElementId)
-                {
-                    var layers = cs.GetLayers();
-                    if (layers == null || layers.Count != 1 || layers[0].MaterialId != desiredMatId)
-                        return false;
-                }
-                return true;
-            }
+                var layers = cs?.GetLayers();
+                bool materialMatches = desiredMatId == ElementId.InvalidElementId ||
+                    (layers != null && layers.Count == 1 && layers[0].MaterialId == desiredMatId);
+                return (t.Name, cs != null ? (double?)(cs.GetWidth() * 304.8) : null, IsOwnType(t), materialMatches);
+            }).ToList();
+        }
 
-            string name = PickOwnTypeName(baseName, size, n => Find(n) != null, Fits);
-            var type = Find(name);
-            if (type != null)
-                return Fits(name) ? type : null;
-            if (!create)
-                return null;
-
+        /// <summary>Toposolid type with one layer of the given thickness. Returns null when it cannot be built.</summary>
+        private static ToposolidType CreateOwnToposolidType(
+            BimBuildContext b,
+            string name,
+            double thicknessMm,
+            string materialName,
+            string syncKey)
+        {
             var seed = b.ToposolidTypes.FirstOrDefault(t => t.GetCompoundStructure() != null);
             if (seed == null)
                 return null;
@@ -526,7 +548,7 @@ namespace Bimmux.RevitDaemon
 
         // ---------------------------------------------------------------- ramps
 
-        internal enum RampFloorTypeDecisionKind
+        internal enum ThicknessTypeDecisionKind
         {
             UseExisting,
             CreateOwn,
@@ -534,9 +556,9 @@ namespace Bimmux.RevitDaemon
             FallbackOrMissing
         }
 
-        internal sealed class RampFloorTypeDecision
+        internal sealed class ThicknessTypeDecision
         {
-            public RampFloorTypeDecisionKind Kind { get; set; }
+            public ThicknessTypeDecisionKind Kind { get; set; }
             public string TargetTypeName { get; set; }
             public double? ExistingThicknessMm { get; set; }
         }
@@ -549,18 +571,19 @@ namespace Bimmux.RevitDaemon
             (fallbackTypes || string.IsNullOrWhiteSpace(requestedType)) && hasCompoundFloorSeed;
 
         /// <summary>
-        /// Pure decision for selecting or creating a ramp <see cref="FloorType"/> with the IR perpendicular thickness.
+        /// Pure decision for selecting or creating a ramp floor type or a toposolid type with the IR thickness.
         /// An existing type with the requested name and matching thickness is always used as-is; a type that bimmux did
         /// not create is never modified. When the name is taken by another thickness, <see cref="PickOwnTypeName"/>
         /// appends the thickness in mm.
         /// </summary>
-        internal static RampFloorTypeDecision DecideRampFloorType(
+        internal static ThicknessTypeDecision DecideTypeByThickness(
             string requestedName,
             double? requestedThicknessMm,
             double defaultThicknessMm,
             bool allowCreate,
             bool hasSeed,
-            IReadOnlyList<(string Name, double? ThicknessMm, bool IsOwn, bool MaterialMatches)> existingTypes)
+            IReadOnlyList<(string Name, double? ThicknessMm, bool IsOwn, bool MaterialMatches)> existingTypes,
+            string unnamedPrefix = "bimmux Ramp ")
         {
             const double tolMm = 0.05;
             var list = existingTypes ?? Array.Empty<(string Name, double? ThicknessMm, bool IsOwn, bool MaterialMatches)>();
@@ -583,15 +606,15 @@ namespace Bimmux.RevitDaemon
             {
                 if (exactIdx >= 0)
                 {
-                    return new RampFloorTypeDecision
+                    return new ThicknessTypeDecision
                     {
-                        Kind = RampFloorTypeDecisionKind.UseExisting,
+                        Kind = ThicknessTypeDecisionKind.UseExisting,
                         TargetTypeName = list[exactIdx].Name
                     };
                 }
 
                 string defSize = FormatSizeMm(defaultThicknessMm);
-                string defBase = OwnTypeName(trimmedReq, "bimmux Ramp " + defSize);
+                string defBase = OwnTypeName(trimmedReq, unnamedPrefix + defSize);
                 bool DefFits(string n)
                 {
                     int idx = FindIndex(n);
@@ -604,21 +627,21 @@ namespace Bimmux.RevitDaemon
                 int defPickedIdx = FindIndex(defPicked);
                 if (defPickedIdx >= 0)
                 {
-                    return new RampFloorTypeDecision
+                    return new ThicknessTypeDecision
                     {
-                        Kind = RampFloorTypeDecisionKind.UseExisting,
+                        Kind = ThicknessTypeDecisionKind.UseExisting,
                         TargetTypeName = list[defPickedIdx].Name
                     };
                 }
                 if (allowCreate && hasSeed)
                 {
-                    return new RampFloorTypeDecision
+                    return new ThicknessTypeDecision
                     {
-                        Kind = RampFloorTypeDecisionKind.CreateOwn,
+                        Kind = ThicknessTypeDecisionKind.CreateOwn,
                         TargetTypeName = defPicked
                     };
                 }
-                return new RampFloorTypeDecision { Kind = RampFloorTypeDecisionKind.FallbackOrMissing };
+                return new ThicknessTypeDecision { Kind = ThicknessTypeDecisionKind.FallbackOrMissing };
             }
 
             double reqMm = requestedThicknessMm.Value;
@@ -627,15 +650,15 @@ namespace Bimmux.RevitDaemon
             if (exactIdx >= 0 && ThicknessFits(list[exactIdx].ThicknessMm) &&
                 (!list[exactIdx].IsOwn || list[exactIdx].MaterialMatches))
             {
-                return new RampFloorTypeDecision
+                return new ThicknessTypeDecision
                 {
-                    Kind = RampFloorTypeDecisionKind.UseExisting,
+                    Kind = ThicknessTypeDecisionKind.UseExisting,
                     TargetTypeName = list[exactIdx].Name
                 };
             }
 
             string size = FormatSizeMm(reqMm);
-            string baseName = OwnTypeName(trimmedReq, "bimmux Ramp " + size);
+            string baseName = OwnTypeName(trimmedReq, unnamedPrefix + size);
             bool Fits(string n)
             {
                 int idx = FindIndex(n);
@@ -646,33 +669,33 @@ namespace Bimmux.RevitDaemon
             int pickedIdx = FindIndex(picked);
             if (pickedIdx >= 0)
             {
-                return new RampFloorTypeDecision
+                return new ThicknessTypeDecision
                 {
-                    Kind = RampFloorTypeDecisionKind.UseExisting,
+                    Kind = ThicknessTypeDecisionKind.UseExisting,
                     TargetTypeName = list[pickedIdx].Name
                 };
             }
 
             if (allowCreate && hasSeed)
             {
-                return new RampFloorTypeDecision
+                return new ThicknessTypeDecision
                 {
-                    Kind = RampFloorTypeDecisionKind.CreateOwn,
+                    Kind = ThicknessTypeDecisionKind.CreateOwn,
                     TargetTypeName = picked
                 };
             }
 
             if (exactIdx >= 0)
             {
-                return new RampFloorTypeDecision
+                return new ThicknessTypeDecision
                 {
-                    Kind = RampFloorTypeDecisionKind.WarnAndUseExisting,
+                    Kind = ThicknessTypeDecisionKind.WarnAndUseExisting,
                     TargetTypeName = list[exactIdx].Name,
                     ExistingThicknessMm = list[exactIdx].ThicknessMm
                 };
             }
 
-            return new RampFloorTypeDecision { Kind = RampFloorTypeDecisionKind.FallbackOrMissing };
+            return new ThicknessTypeDecision { Kind = ThicknessTypeDecisionKind.FallbackOrMissing };
         }
 
         internal static double? GetFloorTypeThicknessFt(FloorType ft)
@@ -815,13 +838,13 @@ namespace Bimmux.RevitDaemon
                 })
                 .ToList();
 
-            var decision = DecideRampFloorType(typeName, reqMm, defaultMm, allowCreate, hasSeed, existing);
+            var decision = DecideTypeByThickness(typeName, reqMm, defaultMm, allowCreate, hasSeed, existing);
             switch (decision.Kind)
             {
-                case RampFloorTypeDecisionKind.UseExisting:
+                case ThicknessTypeDecisionKind.UseExisting:
                     return b.FloorTypes.First(t => string.Equals(t.Name, decision.TargetTypeName, StringComparison.OrdinalIgnoreCase));
 
-                case RampFloorTypeDecisionKind.CreateOwn:
+                case ThicknessTypeDecisionKind.CreateOwn:
                 {
                     var created = CreateOwnRampFloorType(b, decision.TargetTypeName, thicknessFt, targetMatId, exact, syncKey);
                     if (created != null)
@@ -829,7 +852,7 @@ namespace Bimmux.RevitDaemon
                     break;
                 }
 
-                case RampFloorTypeDecisionKind.WarnAndUseExisting:
+                case ThicknessTypeDecisionKind.WarnAndUseExisting:
                 {
                     var existingType = b.FloorTypes.First(t => string.Equals(t.Name, decision.TargetTypeName, StringComparison.OrdinalIgnoreCase));
                     string gotStr = decision.ExistingThicknessMm.HasValue

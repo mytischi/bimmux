@@ -233,8 +233,114 @@ namespace Bimmux.RevitDaemon
             }
         }
 
-        internal static string FormatOwnRailingTypeMark(string planHash) =>
-            OwnRailingTypeMarkPrefix + (planHash ?? string.Empty);
+        /// <summary>Mark of a type whose profile, post or panel could not be built, so the next apply builds it again.</summary>
+        private const string IncompleteRailingHashPrefix = "!";
+
+        internal static string FormatOwnRailingTypeMark(string planHash, bool incomplete = false) =>
+            OwnRailingTypeMarkPrefix + (incomplete ? IncompleteRailingHashPrefix : string.Empty) + (planHash ?? string.Empty);
+
+        internal static bool IsIncompleteRailingHash(string storedHash) =>
+            storedHash != null && storedHash.StartsWith(IncompleteRailingHashPrefix, StringComparison.Ordinal);
+
+        private static string BareRailingHash(string storedHash) =>
+            IsIncompleteRailingHash(storedHash) ? storedHash.Substring(IncompleteRailingHashPrefix.Length) : storedHash ?? string.Empty;
+
+        /// <summary>Hashes of the railing plans that the IR asks for.</summary>
+        internal sealed class WantedRailingPlans
+        {
+            /// <summary>By the sync key of a railing. Railings without a described type are absent.</summary>
+            public Dictionary<string, string> HashBySyncKey { get; } = new Dictionary<string, string>(StringComparer.Ordinal);
+            /// <summary>Railings on a stair with side "both": one IR element, two railings in Revit.</summary>
+            public HashSet<string> BothSidesSyncKeys { get; } = new HashSet<string>(StringComparer.Ordinal);
+            /// <summary>Of all described types and railings.</summary>
+            public HashSet<string> Hashes { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        internal static WantedRailingPlans CollectWantedRailingPlans(Dictionary<string, object> ir)
+        {
+            var wanted = new WantedRailingPlans();
+            IEnumerable<Dictionary<string, object>> Items(string key) =>
+                ir != null && ir.TryGetValue(key, out var raw) && raw is IList<object> list
+                    ? list.OfType<Dictionary<string, object>>()
+                    : Enumerable.Empty<Dictionary<string, object>>();
+
+            var hashByTypeName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var sysDef in Items("system_types"))
+            {
+                string name = JsonCodec.GetString(sysDef, "name")?.Trim();
+                if (string.IsNullOrEmpty(name) || !TryParseRailingSystemTypeSpec(sysDef, out var spec))
+                    continue;
+                hashByTypeName[name] = ComputeRailingPlanHash(BuildRailingRevitPlan(spec));
+                wanted.Hashes.Add(hashByTypeName[name]);
+            }
+
+            foreach (var el in Items("elements"))
+            {
+                if (!string.Equals(JsonCodec.GetString(el, "kind"), "railing", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                string syncKey = JsonCodec.GetString(el, "sync_key");
+                if (string.IsNullOrEmpty(syncKey))
+                    continue;
+                string hash;
+                if (el.TryGetValue("railing_type", out var inlineObj) &&
+                    inlineObj is Dictionary<string, object> inlineDict &&
+                    TryParseRailingSpec(inlineDict, out var inlineSpec))
+                    hash = ComputeRailingPlanHash(BuildRailingRevitPlan(inlineSpec));
+                else if (!hashByTypeName.TryGetValue(JsonCodec.GetString(el, "type_name")?.Trim() ?? string.Empty, out hash))
+                    continue;
+                wanted.HashBySyncKey[syncKey] = hash;
+                wanted.Hashes.Add(hash);
+                if (string.Equals(JsonCodec.GetString(el, "side")?.Trim(), "both", StringComparison.OrdinalIgnoreCase))
+                    wanted.BothSidesSyncKeys.Add(syncKey);
+            }
+            return wanted;
+        }
+
+        /// <summary>
+        /// Whether an own railing type may be rewritten to another plan. Every railing that uses it must want the new
+        /// plan (null: the IR does not describe the railing), and nothing else in the IR may want the present one.
+        /// </summary>
+        internal static bool CanRewriteOwnRailingType(
+            string storedHash,
+            string newHash,
+            IEnumerable<string> wantedByUsers,
+            ISet<string> wantedByIr)
+        {
+            string current = BareRailingHash(storedHash);
+            if (string.Equals(current, newHash, StringComparison.OrdinalIgnoreCase))
+                return true;
+            return !wantedByIr.Contains(current) &&
+                wantedByUsers.All(h => string.Equals(h, newHash, StringComparison.OrdinalIgnoreCase));
+        }
+
+        /// <summary>The plan hash the IR wants for each railing that uses the type, null when it is not known.</summary>
+        private static List<string> WantedHashesOfRailingTypeUsers(BimBuildContext b, RailingType type)
+        {
+            string TrackedKey(Railing r)
+            {
+                var track = ElementTracker.TryRead(r);
+                return track != null && string.Equals(track.SourceId, b.SourceId, StringComparison.Ordinal) ? track.SyncKey : null;
+            }
+            string Wanted(string key) =>
+                key != null && b.WantedRailings.HashBySyncKey.TryGetValue(key, out var h) ? h : null;
+
+            var users = new FilteredElementCollector(b.Doc)
+                .OfClass(typeof(Railing))
+                .Cast<Railing>()
+                .Where(r => r.GetTypeId() == type.Id)
+                .Select(r => (Railing: r, Key: TrackedKey(r)))
+                .ToList();
+            return users.Select(u =>
+            {
+                if (u.Key != null || !u.Railing.HasHost || ElementTracker.TryRead(u.Railing) != null)
+                    return Wanted(u.Key);
+                // The second railing of a stair with side "both" has no mark of its own.
+                return Wanted(users
+                    .Where(o => o.Key != null && o.Railing.HostId == u.Railing.HostId && b.WantedRailings.BothSidesSyncKeys.Contains(o.Key))
+                    .Select(o => o.Key)
+                    .FirstOrDefault());
+            }).ToList();
+        }
 
         internal static bool TryParseOwnRailingTypeMark(string typeComments, out string planHash)
         {
@@ -1069,10 +1175,11 @@ namespace Bimmux.RevitDaemon
                     return false;
                 if (IsOwnRailingType(t, out var storedHash))
                 {
-                    if (string.Equals(storedHash, planHash, StringComparison.OrdinalIgnoreCase))
+                    if (string.Equals(BareRailingHash(storedHash), planHash, StringComparison.OrdinalIgnoreCase))
                         return true;
-                    // Reuse and update our own type in place if it has not already been claimed by another spec in this apply.
-                    return !b.AppliedOwnRailingTypes.Contains(t.Name);
+                    // Rewrite our own type only when no railing with another description uses it.
+                    return !b.AppliedOwnRailingTypes.Contains(t.Name) &&
+                        CanRewriteOwnRailingType(storedHash, planHash, WantedHashesOfRailingTypeUsers(b, t), b.WantedRailings.Hashes);
                 }
                 // Never modify a foreign type, but reuse it untouched if its exact geometry already matches the spec.
                 if (TryReadRailingTypeSpec(b.Doc, t, isOwn: false, out var foreignSpec) &&
@@ -1093,12 +1200,14 @@ namespace Bimmux.RevitDaemon
                     // Exact match to an untouched foreign type.
                     return existing;
                 }
-                if (string.Equals(existingHash, planHash, StringComparison.OrdinalIgnoreCase))
+                bool samePlan = string.Equals(BareRailingHash(existingHash), planHash, StringComparison.OrdinalIgnoreCase);
+                // An incomplete type is built again once per apply.
+                if (samePlan && (!IsIncompleteRailingHash(existingHash) || b.AppliedOwnRailingTypes.Contains(existing.Name)))
                 {
                     b.AppliedOwnRailingTypes.Add(existing.Name);
                     return existing;
                 }
-                // Update our own type in place to match the edited spec.
+                // Update our own type in place to match the edited spec, or finish an incomplete one.
                 ApplyRailingPlanToType(b, existing, plan, planHash, syncKey);
                 b.AppliedOwnRailingTypes.Add(existing.Name);
                 createdOrUpdated = true;
@@ -1282,6 +1391,10 @@ namespace Bimmux.RevitDaemon
                     {
                         typeIssues.Add($"rail '{r.Name}' uses default profile because custom profile family could not be built");
                     }
+                    else
+                    {
+                        typeIssues.Add($"rail '{r.Name}' uses default profile because Revit did not accept '{profileSym.Name}'");
+                    }
 
                     if (!string.IsNullOrWhiteSpace(r.Material))
                     {
@@ -1318,8 +1431,9 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
-            // 6. Stamp Type Comments with own mark + spec hash.
-            rt.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_COMMENTS)?.Set(FormatOwnRailingTypeMark(planHash));
+            // 6. Stamp Type Comments with own mark + spec hash. Everything beyond the expected simplifications is a failure.
+            bool incomplete = typeIssues.Count > plan.Simplifications.Count;
+            rt.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_COMMENTS)?.Set(FormatOwnRailingTypeMark(planHash, incomplete));
 
             if (typeIssues.Count > 0)
             {
@@ -1327,7 +1441,8 @@ namespace Bimmux.RevitDaemon
                     b,
                     rt.Name,
                     syncKey,
-                    $"Railing type '{rt.Name}' simplified for Revit: {string.Join("; ", typeIssues.Distinct(StringComparer.Ordinal))}.");
+                    $"Railing type '{rt.Name}' {(incomplete ? "is incomplete and will be built again by the next apply" : "simplified for Revit")}: " +
+                    $"{string.Join("; ", typeIssues.Distinct(StringComparer.Ordinal))}.");
             }
         }
 
@@ -2880,9 +2995,18 @@ namespace Bimmux.RevitDaemon
             }
         }
 
+        internal static bool HasIncompleteOwnRailingType(Document doc, Element element) =>
+            element is Railing rl && rl.IsValidObject &&
+            IsOwnRailingType(doc.GetElement(rl.GetTypeId()), out var hash) && IsIncompleteRailingHash(hash);
+
         internal static bool NeedsRailingTypeRebind(BimBuildContext b, Element existingElement, Dictionary<string, object> el)
         {
             if (b == null || !(existingElement is Railing rl) || !rl.IsValidObject || el == null)
+                return false;
+            if (HasIncompleteOwnRailingType(b.Doc, rl) && !b.AppliedOwnRailingTypes.Contains(b.Doc.GetElement(rl.GetTypeId()).Name))
+                return true;
+            // An inline description takes precedence over the type name, so the named type does not apply.
+            if (HasInlineRailingTypeSpec(el))
                 return false;
             string reqType = JsonCodec.GetString(el, "type_name")?.Trim();
             if (string.IsNullOrEmpty(reqType))

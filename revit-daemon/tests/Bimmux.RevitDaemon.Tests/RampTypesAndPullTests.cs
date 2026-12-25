@@ -15,7 +15,7 @@ namespace Bimmux.RevitDaemon.Tests
         // ------------------------------------------------------------------
 
         [Fact]
-        public void DecideRampFloorType_CreatesOwnWhenMissingAndReusesOnSecondRun()
+        public void DecideTypeByThickness_CreatesOwnWhenMissingAndReusesOnSecondRun()
         {
             var projectTypes = new List<(string Name, double? ThicknessMm, bool IsOwn, bool MaterialMatches)>
             {
@@ -23,7 +23,7 @@ namespace Bimmux.RevitDaemon.Tests
             };
 
             // First run with --fallback-types: missing type is created under the requested name.
-            var first = BimBuilder.DecideRampFloorType(
+            var first = BimBuilder.DecideTypeByThickness(
                 requestedName: "Ramp - 200mm",
                 requestedThicknessMm: 200.0,
                 defaultThicknessMm: 200.0,
@@ -31,11 +31,11 @@ namespace Bimmux.RevitDaemon.Tests
                 hasSeed: true,
                 existingTypes: projectTypes);
 
-            Assert.Equal(BimBuilder.RampFloorTypeDecisionKind.CreateOwn, first.Kind);
+            Assert.Equal(BimBuilder.ThicknessTypeDecisionKind.CreateOwn, first.Kind);
             Assert.Equal("Ramp - 200mm", first.TargetTypeName);
 
             // Without --fallback-types, missing named type is not invented.
-            var strictMissing = BimBuilder.DecideRampFloorType(
+            var strictMissing = BimBuilder.DecideTypeByThickness(
                 requestedName: "Ramp - 200mm",
                 requestedThicknessMm: 200.0,
                 defaultThicknessMm: 200.0,
@@ -43,11 +43,11 @@ namespace Bimmux.RevitDaemon.Tests
                 hasSeed: true,
                 existingTypes: projectTypes);
 
-            Assert.Equal(BimBuilder.RampFloorTypeDecisionKind.FallbackOrMissing, strictMissing.Kind);
+            Assert.Equal(BimBuilder.ThicknessTypeDecisionKind.FallbackOrMissing, strictMissing.Kind);
 
             // After creation, a second run reuses the own type even without --fallback-types.
             projectTypes.Add(("Ramp - 200mm", 200.0, true, true));
-            var second = BimBuilder.DecideRampFloorType(
+            var second = BimBuilder.DecideTypeByThickness(
                 requestedName: "Ramp - 200mm",
                 requestedThicknessMm: 200.0,
                 defaultThicknessMm: 200.0,
@@ -55,12 +55,12 @@ namespace Bimmux.RevitDaemon.Tests
                 hasSeed: true,
                 existingTypes: projectTypes);
 
-            Assert.Equal(BimBuilder.RampFloorTypeDecisionKind.UseExisting, second.Kind);
+            Assert.Equal(BimBuilder.ThicknessTypeDecisionKind.UseExisting, second.Kind);
             Assert.Equal("Ramp - 200mm", second.TargetTypeName);
         }
 
         [Fact]
-        public void DecideRampFloorType_UsesExistingMatchingTypeAsIsAndNeverMutatesForeignType()
+        public void DecideTypeByThickness_UsesExistingMatchingTypeAsIsAndNeverMutatesForeignType()
         {
             var projectTypes = new List<(string Name, double? ThicknessMm, bool IsOwn, bool MaterialMatches)>
             {
@@ -69,7 +69,7 @@ namespace Bimmux.RevitDaemon.Tests
             };
 
             // Exact project type with matching thickness is used as-is (even if not created by bimmux).
-            var exactMatch = BimBuilder.DecideRampFloorType(
+            var exactMatch = BimBuilder.DecideTypeByThickness(
                 requestedName: "Ramp - 200mm",
                 requestedThicknessMm: 200.0,
                 defaultThicknessMm: 200.0,
@@ -77,11 +77,11 @@ namespace Bimmux.RevitDaemon.Tests
                 hasSeed: true,
                 existingTypes: projectTypes);
 
-            Assert.Equal(BimBuilder.RampFloorTypeDecisionKind.UseExisting, exactMatch.Kind);
+            Assert.Equal(BimBuilder.ThicknessTypeDecisionKind.UseExisting, exactMatch.Kind);
             Assert.Equal("Ramp - 200mm", exactMatch.TargetTypeName);
 
             // Project type with another thickness: with --fallback-types creates a size-suffixed own type.
-            var conflictCreate = BimBuilder.DecideRampFloorType(
+            var conflictCreate = BimBuilder.DecideTypeByThickness(
                 requestedName: "Generic - 150mm",
                 requestedThicknessMm: 200.0,
                 defaultThicknessMm: 200.0,
@@ -89,11 +89,11 @@ namespace Bimmux.RevitDaemon.Tests
                 hasSeed: true,
                 existingTypes: projectTypes);
 
-            Assert.Equal(BimBuilder.RampFloorTypeDecisionKind.CreateOwn, conflictCreate.Kind);
+            Assert.Equal(BimBuilder.ThicknessTypeDecisionKind.CreateOwn, conflictCreate.Kind);
             Assert.Equal("Generic - 150mm (200)", conflictCreate.TargetTypeName);
 
             // Without --fallback-types before the sized own type exists: warns and keeps existing type.
-            var conflictWarn = BimBuilder.DecideRampFloorType(
+            var conflictWarn = BimBuilder.DecideTypeByThickness(
                 requestedName: "Generic - 150mm",
                 requestedThicknessMm: 200.0,
                 defaultThicknessMm: 200.0,
@@ -101,13 +101,13 @@ namespace Bimmux.RevitDaemon.Tests
                 hasSeed: true,
                 existingTypes: projectTypes);
 
-            Assert.Equal(BimBuilder.RampFloorTypeDecisionKind.WarnAndUseExisting, conflictWarn.Kind);
+            Assert.Equal(BimBuilder.ThicknessTypeDecisionKind.WarnAndUseExisting, conflictWarn.Kind);
             Assert.Equal("Generic - 150mm", conflictWarn.TargetTypeName);
             Assert.Equal(150.0, conflictWarn.ExistingThicknessMm);
 
             // Once the sized own type exists from an earlier run, it is found without --fallback-types.
             projectTypes.Add(("Generic - 150mm (200)", 200.0, true, true));
-            var conflictReuse = BimBuilder.DecideRampFloorType(
+            var conflictReuse = BimBuilder.DecideTypeByThickness(
                 requestedName: "Generic - 150mm",
                 requestedThicknessMm: 200.0,
                 defaultThicknessMm: 200.0,
@@ -115,12 +115,12 @@ namespace Bimmux.RevitDaemon.Tests
                 hasSeed: true,
                 existingTypes: projectTypes);
 
-            Assert.Equal(BimBuilder.RampFloorTypeDecisionKind.UseExisting, conflictReuse.Kind);
+            Assert.Equal(BimBuilder.ThicknessTypeDecisionKind.UseExisting, conflictReuse.Kind);
             Assert.Equal("Generic - 150mm (200)", conflictReuse.TargetTypeName);
         }
 
         [Fact]
-        public void DecideRampFloorType_HandlesUnnamedMaterialConflictAndOmittedThickness()
+        public void DecideTypeByThickness_HandlesUnnamedMaterialConflictAndOmittedThickness()
         {
             var types = new List<(string Name, double? ThicknessMm, bool IsOwn, bool MaterialMatches)>
             {
@@ -129,7 +129,7 @@ namespace Bimmux.RevitDaemon.Tests
             };
 
             // Unnamed ramp gets a size-based name.
-            var unnamed = BimBuilder.DecideRampFloorType(
+            var unnamed = BimBuilder.DecideTypeByThickness(
                 requestedName: null,
                 requestedThicknessMm: 250.0,
                 defaultThicknessMm: 200.0,
@@ -137,11 +137,11 @@ namespace Bimmux.RevitDaemon.Tests
                 hasSeed: true,
                 existingTypes: types);
 
-            Assert.Equal(BimBuilder.RampFloorTypeDecisionKind.CreateOwn, unnamed.Kind);
+            Assert.Equal(BimBuilder.ThicknessTypeDecisionKind.CreateOwn, unnamed.Kind);
             Assert.Equal("bimmux Ramp 250", unnamed.TargetTypeName);
 
             // Own type with right thickness but different explicit material gets a separate suffixed type.
-            var matConflict = BimBuilder.DecideRampFloorType(
+            var matConflict = BimBuilder.DecideTypeByThickness(
                 requestedName: "Ramp - 200mm",
                 requestedThicknessMm: 200.0,
                 defaultThicknessMm: 200.0,
@@ -149,11 +149,11 @@ namespace Bimmux.RevitDaemon.Tests
                 hasSeed: true,
                 existingTypes: types);
 
-            Assert.Equal(BimBuilder.RampFloorTypeDecisionKind.CreateOwn, matConflict.Kind);
+            Assert.Equal(BimBuilder.ThicknessTypeDecisionKind.CreateOwn, matConflict.Kind);
             Assert.Equal("Ramp - 200mm (200)", matConflict.TargetTypeName);
 
             // When IR omits thickness, existing exact type is used as-is.
-            var noThickness = BimBuilder.DecideRampFloorType(
+            var noThickness = BimBuilder.DecideTypeByThickness(
                 requestedName: "Generic - 150mm",
                 requestedThicknessMm: null,
                 defaultThicknessMm: 200.0,
@@ -161,7 +161,7 @@ namespace Bimmux.RevitDaemon.Tests
                 hasSeed: true,
                 existingTypes: types);
 
-            Assert.Equal(BimBuilder.RampFloorTypeDecisionKind.UseExisting, noThickness.Kind);
+            Assert.Equal(BimBuilder.ThicknessTypeDecisionKind.UseExisting, noThickness.Kind);
             Assert.Equal("Generic - 150mm", noThickness.TargetTypeName);
         }
 

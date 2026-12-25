@@ -349,6 +349,8 @@ namespace Bimmux.RevitDaemon
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> AppliedOwnRailingTypes { get; } =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        /// <summary>What every railing and railing type of the whole IR must look like, also for unchanged ones.</summary>
+        public BimBuilder.WantedRailingPlans WantedRailings { get; }
         public HashSet<string> WarnedRailingTypes { get; } =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public List<FamilySymbol> FamilySymbols { get; }
@@ -453,6 +455,7 @@ namespace Bimmux.RevitDaemon
             TxContext = txContext;
             ShortCurveTol = doc.Application.ShortCurveTolerance;
             SourceId = sourceId ?? (JsonCodec.GetString(JsonCodec.GetObject(ir, "source"), "id", string.Empty) ?? string.Empty);
+            WantedRailings = BimBuilder.CollectWantedRailingPlans(ir);
             CurtainInsertCellsByWall = BimBuilder.CollectCurtainInsertCellsByWall(
                 ir != null && ir.TryGetValue("elements", out var irElsObj) && irElsObj is IList<object> irElsList
                     ? irElsList.OfType<Dictionary<string, object>>()
@@ -1799,26 +1802,33 @@ namespace Bimmux.RevitDaemon
             var exact = string.IsNullOrEmpty(typeName)
                 ? null
                 : b.ToposolidTypes.FirstOrDefault(t => string.Equals(t.Name, typeName, StringComparison.OrdinalIgnoreCase));
-            if (exact != null && !IsOwnType(exact))
-                return exact;
-
-            if (thicknessMm.HasValue)
+            if (!thicknessMm.HasValue)
+            {
+                if (exact != null)
+                    return exact;
+            }
+            else
             {
                 bool create = b.FallbackTypes || string.IsNullOrEmpty(typeName);
-                var own = EnsureOwnToposolidType(b, typeName, thicknessMm.Value, materialName, syncKey, create);
-                if (own != null)
-                    return own;
+                bool hasSeed = b.ToposolidTypes.Any(t => t.GetCompoundStructure() != null);
+                var decision = DecideTypeByThickness(
+                    typeName, thicknessMm, thicknessMm.Value, create, hasSeed,
+                    ReadToposolidTypeThicknesses(b, materialName), "bimmux Toposolid ");
+                if (decision.Kind == ThicknessTypeDecisionKind.UseExisting)
+                    return b.ToposolidTypes.First(t => string.Equals(t.Name, decision.TargetTypeName, StringComparison.OrdinalIgnoreCase));
+                if (decision.Kind == ThicknessTypeDecisionKind.CreateOwn)
+                {
+                    var own = CreateOwnToposolidType(b, decision.TargetTypeName, thicknessMm.Value, materialName, syncKey);
+                    if (own != null)
+                        return own;
+                }
                 if (exact != null)
                 {
                     AddOwnTypeWarning(b, syncKey,
-                        $"Toposolid type '{exact.Name}' does not match thickness {FormatSizeMm(thicknessMm.Value)} mm of the toposolid. " +
-                        "Pass --fallback-types to build the exact type.");
+                        $"Toposolid type '{exact.Name}' does not match thickness {FormatSizeMm(thicknessMm.Value)} mm of the toposolid" +
+                        (create ? ", and the exact type could not be built." : ". Pass --fallback-types to build the exact type."));
                     return exact;
                 }
-            }
-            else if (exact != null)
-            {
-                return exact;
             }
 
             var fb = b.ToposolidTypes.FirstOrDefault();

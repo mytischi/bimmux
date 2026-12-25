@@ -185,5 +185,66 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(((0.0, 0.0), (5000.0, 0.0)), canonical[0]);
             Assert.Equal(((0.0, 4000.0), (10000.0, 4000.0)), canonical[1]);
         }
+
+        [Theory]
+        [InlineData(1000.0, true, "CreateOwn", "Grass (200)")]
+        [InlineData(1000.0, false, "WarnAndUseExisting", "Grass")]
+        [InlineData(200.0, true, "UseExisting", "Grass")]
+        public void ToposolidType_OfAnotherAuthor_IsUsedOnlyWithTheSameThickness(
+            double existingMm, bool allowCreate, string expectedKind, string expectedName)
+        {
+            var existing = new List<(string Name, double? ThicknessMm, bool IsOwn, bool MaterialMatches)>
+            {
+                ("Grass", existingMm, false, true)
+            };
+
+            var decision = BimBuilder.DecideTypeByThickness(
+                "Grass", 200.0, 200.0, allowCreate, hasSeed: true, existing, "bimmux Toposolid ");
+
+            Assert.Equal(expectedKind, decision.Kind.ToString());
+            Assert.Equal(expectedName, decision.TargetTypeName);
+        }
+
+        [Fact]
+        public void ToposolidType_WithoutName_GetsItsNameFromTheThickness()
+        {
+            var decision = BimBuilder.DecideTypeByThickness(
+                null, 200.0, 200.0, allowCreate: true, hasSeed: true,
+                new List<(string Name, double? ThicknessMm, bool IsOwn, bool MaterialMatches)>(), "bimmux Toposolid ");
+
+            Assert.Equal("bimmux Toposolid 200", decision.TargetTypeName);
+        }
+
+        [Theory]
+        [InlineData(true, 200.0, true, true)]
+        [InlineData(false, 200.0, true, false)]
+        [InlineData(true, null, true, false)]
+        [InlineData(true, 200.0, false, false)]
+        public void WillCreateOwnToposolidType_MatchesApply(bool fallback, double? thicknessMm, bool hasSeed, bool expected) =>
+            Assert.Equal(expected, BimBuilder.WillCreateOwnToposolidType(fallback, "Grass", thicknessMm, hasSeed));
+
+        [Theory]
+        [InlineData(true, 200.0, 100.0, true)]
+        [InlineData(false, 200.0, 100.0, false)]
+        [InlineData(true, 200.0, 200.01, false)]
+        [InlineData(true, null, 100.0, false)]
+        [InlineData(true, 200.0, null, false)]
+        public void IsTypeThicknessOutdated_ReappliesOnlyWhenTheExactTypeCanBeBuilt(
+            bool fallback, double? wanted, double? current, bool expected)
+        {
+            Assert.Equal(expected, BimBuilder.IsTypeThicknessOutdated(fallback, wanted, current));
+        }
+
+        [Fact]
+        public void WantedTypeThicknessMm_ReadsTerrainAndRampThickness()
+        {
+            var run = new Dictionary<string, object> { ["thickness"] = 0.15 };
+            var ramp = new Dictionary<string, object> { ["runs"] = new List<object> { run } };
+
+            Assert.Equal(200.0, BimBuilder.WantedTypeThicknessMm("toposolid", new Dictionary<string, object> { ["thickness_mm"] = 200.0 }, 1000.0));
+            Assert.Equal(150.0, BimBuilder.WantedTypeThicknessMm("ramp", ramp, 1000.0).Value, 6);
+            Assert.Null(BimBuilder.WantedTypeThicknessMm("ramp", new Dictionary<string, object>(), 1000.0));
+            Assert.Null(BimBuilder.WantedTypeThicknessMm("floor", run, 1000.0));
+        }
     }
 }
