@@ -194,7 +194,7 @@ sources:
 - Copied and monitored levels belong to coordination. Do not move them; the user decides. Until then use offsets.
 - `apply` replaces the content of a family with the same name. Give your families their own prefix.
 - Load structural column families into the target file before `apply`.
-- Do not press "load" on an unsigned add-in prompt for the user. That is their decision.
+- Do not press "load" on an unsigned add-in prompt for the user. That is their decision, unless their own rules (for example `AGENTS.md`) already allow it.
 - Before closing Revit, check for unsaved changes. Close it normally, never by killing the process.
 - Remove temporary views, or roll them back after the pictures are taken.
 

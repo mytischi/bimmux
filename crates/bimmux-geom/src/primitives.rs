@@ -1432,10 +1432,18 @@ const WALL_THICK_BOUNDS: (f64, f64) = (30.0, 1500.0);
 const SLAB_THICK_BOUNDS: (f64, f64) = (40.0, 2000.0);
 const EXPLICIT_THICK_BOUNDS: (f64, f64) = (f64::MIN_POSITIVE, 5000.0);
 const SECTION_DIM_BOUNDS: (f64, f64) = (20.0, 2500.0);
+const EXPLICIT_SECTION_DIM_BOUNDS: (f64, f64) = (f64::MIN_POSITIVE, f64::MAX);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ResolvedThickness {
     pub mm: f64,
+    pub used_default: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedSectionDims {
+    pub width_mm: f64,
+    pub depth_mm: f64,
     pub used_default: bool,
 }
 
@@ -1877,7 +1885,7 @@ pub fn parse_catalog_dimensions(doc: &Value) -> DimensionHints {
             let w = first_bounded_f64(
                 item,
                 &["width_mm", "b_mm", "diameter_mm", "width"],
-                SECTION_DIM_BOUNDS,
+                EXPLICIT_SECTION_DIM_BOUNDS,
             );
             let d = first_bounded_f64(
                 item,
@@ -1890,7 +1898,7 @@ pub fn parse_catalog_dimensions(doc: &Value) -> DimensionHints {
                     "depth",
                     "height",
                 ],
-                SECTION_DIM_BOUNDS,
+                EXPLICIT_SECTION_DIM_BOUNDS,
             );
             let dims = match (w, d) {
                 (Some(wv), Some(dv)) => Some((wv, dv)),
@@ -2115,18 +2123,18 @@ pub fn resolve_slab_thickness_mm(
     resolve_slab_thickness_with_source(el, kind, scale, None, hints).mm
 }
 
-pub fn resolve_column_dims_mm(
+pub fn resolve_column_dims_with_source(
     el: &Value,
     scale: f64,
     hints: Option<&DimensionHints>,
-) -> (f64, f64) {
+) -> ResolvedSectionDims {
     let explicit_w = lookup_element_dim_mm(
         el,
         &["width_mm", "diameter_mm"],
         &["width", "diameter"],
         &["width_mm", "width", "diameter", "b", "ширина", "диаметр"],
         scale,
-        SECTION_DIM_BOUNDS,
+        EXPLICIT_SECTION_DIM_BOUNDS,
     );
     let explicit_d = lookup_element_dim_mm(
         el,
@@ -2134,10 +2142,14 @@ pub fn resolve_column_dims_mm(
         &["depth", "thickness", "diameter"],
         &["depth_mm", "depth", "thickness", "h", "толщина", "глубина"],
         scale,
-        SECTION_DIM_BOUNDS,
+        EXPLICIT_SECTION_DIM_BOUNDS,
     );
     if let (Some(w), Some(d)) = (explicit_w, explicit_d) {
-        return (w, d);
+        return ResolvedSectionDims {
+            width_mm: w,
+            depth_mm: d,
+            used_default: false,
+        };
     }
 
     let fam = el.get("family_name").and_then(Value::as_str).unwrap_or("");
@@ -2148,13 +2160,83 @@ pub fn resolve_column_dims_mm(
 
     let defs = geometry_defaults();
     match (explicit_w, explicit_d, fallback) {
-        (Some(w), None, Some((_, d))) => (w, d),
-        (Some(w), None, None) => (w, w),
-        (None, Some(d), Some((w, _))) => (w, d),
-        (None, Some(d), None) => (d, d),
-        (None, None, Some(pair)) => pair,
-        _ => (defs.column_width_mm, defs.column_depth_mm),
+        (Some(w), None, Some((_, d))) => ResolvedSectionDims {
+            width_mm: w,
+            depth_mm: d,
+            used_default: false,
+        },
+        (Some(w), None, None) => ResolvedSectionDims {
+            width_mm: w,
+            depth_mm: w,
+            used_default: false,
+        },
+        (None, Some(d), Some((w, _))) => ResolvedSectionDims {
+            width_mm: w,
+            depth_mm: d,
+            used_default: false,
+        },
+        (None, Some(d), None) => ResolvedSectionDims {
+            width_mm: d,
+            depth_mm: d,
+            used_default: false,
+        },
+        (None, None, Some((w, d))) => ResolvedSectionDims {
+            width_mm: w,
+            depth_mm: d,
+            used_default: false,
+        },
+        _ => ResolvedSectionDims {
+            width_mm: defs.column_width_mm,
+            depth_mm: defs.column_depth_mm,
+            used_default: true,
+        },
     }
+}
+
+pub fn resolve_column_dims_mm(
+    el: &Value,
+    scale: f64,
+    hints: Option<&DimensionHints>,
+) -> (f64, f64) {
+    let r = resolve_column_dims_with_source(el, scale, hints);
+    (r.width_mm, r.depth_mm)
+}
+
+/// BIMCraft marks a round column with `extensions.bimcraft_round`; its `width_mm` is the diameter.
+pub fn is_round_column(el: &Value) -> bool {
+    el.get("extensions")
+        .and_then(|x| x.get("bimcraft_round"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Body of a vertical column with the section `col_w` x `col_d` (mm) between `z0` and `z0 + h`.
+pub fn column_prism(el: &Value, base: [f64; 3], col_w: f64, col_d: f64, z0: f64, h: f64) -> Option<RawMesh> {
+    if is_round_column(el) {
+        // The vertices on the axes keep the bounding box exact; the area is 0.16 % below the circle.
+        const SEGMENTS: usize = 64;
+        let r = col_w * 0.5;
+        let ring: Vec<[f64; 2]> = (0..SEGMENTS)
+            .map(|i| {
+                let (sn, cs) = (std::f64::consts::TAU * i as f64 / SEGMENTS as f64).sin_cos();
+                [base[0] + r * cs, base[1] + r * sn]
+            })
+            .collect();
+        return extruded_polygon_prism_with_holes(&ring, &[], z0, z0 + h);
+    }
+    let (hw, hd) = (col_w * 0.5, col_d * 0.5);
+    let rot_deg = el.get("rotation_deg").and_then(Value::as_f64).unwrap_or(0.0);
+    if rot_deg.abs() > 1e-4 {
+        let (sr, cr) = rot_deg.to_radians().sin_cos();
+        let ring = [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]]
+            .map(|[lx, ly]| [base[0] + lx * cr - ly * sr, base[1] + lx * sr + ly * cr]);
+        return extruded_polygon_prism_with_holes(&ring, &[], z0, z0 + h);
+    }
+    // min/max: a column authored downward (h < 0) must not turn inside-out
+    Some(axis_box(
+        [base[0] - hw, base[1] - hd, z0.min(z0 + h)],
+        [base[0] + hw, base[1] + hd, z0.max(z0 + h)],
+    ))
 }
 
 pub fn resolve_beam_dims_mm(el: &Value, scale: f64, hints: Option<&DimensionHints>) -> (f64, f64) {
@@ -2164,7 +2246,7 @@ pub fn resolve_beam_dims_mm(el: &Value, scale: f64, hints: Option<&DimensionHint
         &["width", "thickness"],
         &["width_mm", "width", "b", "ширина"],
         scale,
-        SECTION_DIM_BOUNDS,
+        EXPLICIT_SECTION_DIM_BOUNDS,
     );
     let explicit_d = lookup_element_dim_mm(
         el,
@@ -2172,7 +2254,7 @@ pub fn resolve_beam_dims_mm(el: &Value, scale: f64, hints: Option<&DimensionHint
         &["depth"],
         &["depth_mm", "depth", "height", "h", "высота", "толщина"],
         scale,
-        SECTION_DIM_BOUNDS,
+        EXPLICIT_SECTION_DIM_BOUNDS,
     );
     if let (Some(w), Some(d)) = (explicit_w, explicit_d) {
         return (w, d);
@@ -2283,7 +2365,8 @@ pub fn arc_wall_subsegment_prism(
     if sub_sweep.abs() * arc.radius < 1.0 {
         return None;
     }
-    let half_t = (thickness.max(10.0)) * 0.5;
+    // Degeneracy guard only: preserve thin positive wall thicknesses, keep inner radius positive.
+    let half_t = (thickness.max(1e-3)) * 0.5;
     let r_out = arc.radius + half_t;
     let r_in = (arc.radius - half_t).max(1.0);
     let n = ((sub_sweep.abs().to_degrees() / 5.0).ceil() as usize).clamp(6, 64);
@@ -2357,8 +2440,8 @@ pub fn wall_curve_length_mm(curve: &Value, scale: f64) -> Option<f64> {
 }
 
 /// Resolve vertical element height (mm) with uniform priority:
-/// 1) `top_level` (+ optional `top_offset`) minus `base_z_mm` when > 10 mm
-/// 2) explicit `height` (preserving negative sign for downward columns when |h| > 10 mm)
+/// 1) `top_level` (+ optional `top_offset`) minus `base_z_mm` when > 1e-3 mm
+/// 2) explicit `height` (preserving negative sign for downward columns when |h| > 1e-3 mm)
 /// 3) `default_height_mm`
 pub fn resolve_constrained_height_mm(
     el: &Value,
@@ -2375,7 +2458,7 @@ pub fn resolve_constrained_height_mm(
                 .unwrap_or(0.0)
                 * scale;
             let dh = (tz + top_off) - base_z_mm;
-            if dh > 10.0 {
+            if dh.is_finite() && dh > 1e-3 {
                 return dh;
             }
         }
@@ -2383,7 +2466,7 @@ pub fn resolve_constrained_height_mm(
     el.get("height")
         .and_then(Value::as_f64)
         .map(|v| v * scale)
-        .filter(|v| v.abs() > 10.0)
+        .filter(|v| v.is_finite() && v.abs() > 1e-3)
         .unwrap_or(default_height_mm)
 }
 
@@ -2716,19 +2799,68 @@ fn extrude_sz_profile_along_run(
 }
 
 /// Build a watertight sloped slab prism over a 2D footprint where the top face elevation
-/// is given by `z_top(xy)` and the soffit lies `thickness_mm` below it.
-fn sloped_extruded_polygon(
+/// is given by `z_top(xy)` and the soffit either lies `thickness_mm` below it (`solid_base_z = None`)
+/// or rests flat on `base_z` (`solid_base_z = Some(base_z)`).
+fn sloped_extruded_polygon_with_base(
     outer_xy: &[[f64; 2]],
     z_top: impl Fn([f64; 2]) -> f64,
     thickness_mm: f64,
+    solid_base_z: Option<f64>,
 ) -> Option<RawMesh> {
-    if thickness_mm < 1e-3 {
+    if solid_base_z.is_none() && thickness_mm < 1e-3 {
         return None;
     }
     let (pts, tris_2d) = triangulate_polygon_2d_with_holes(outer_xy, &[])?;
     let n = pts.len();
     if n < 3 || tris_2d.is_empty() {
         return None;
+    }
+    if let Some(base_z) = solid_base_z {
+        let mut verts = Vec::with_capacity(n * 2);
+        let mut bot_idx = Vec::with_capacity(n);
+        let mut top_idx = Vec::with_capacity(n);
+        let mut max_h = 0.0_f64;
+        for &p in &pts {
+            let zt = z_top(p).max(base_z);
+            let h = zt - base_z;
+            max_h = max_h.max(h);
+            let bi = verts.len() as u32;
+            verts.push([p[0], p[1], base_z]);
+            bot_idx.push(bi);
+            if h < 1e-4 {
+                top_idx.push(bi);
+            } else {
+                let ti = verts.len() as u32;
+                verts.push([p[0], p[1], zt]);
+                top_idx.push(ti);
+            }
+        }
+        if max_h < 1e-3 {
+            return None;
+        }
+        let mut tris = Vec::with_capacity(tris_2d.len() * 2 + n * 2);
+        for &[a, b, c] in &tris_2d {
+            let (ba, bb, bc) = (bot_idx[a as usize], bot_idx[b as usize], bot_idx[c as usize]);
+            tris.push([ba, bc, bb]);
+        }
+        for &[a, b, c] in &tris_2d {
+            let (ta, tb, tc) = (top_idx[a as usize], top_idx[b as usize], top_idx[c as usize]);
+            tris.push([ta, tb, tc]);
+        }
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let (b0, b1) = (bot_idx[i], bot_idx[j]);
+            let (t0, t1) = (top_idx[i], top_idx[j]);
+            if b0 != t0 && b1 != t1 {
+                tris.push([b0, b1, t1]);
+                tris.push([b0, t1, t0]);
+            } else if b0 == t0 && b1 != t1 {
+                tris.push([b0, b1, t1]);
+            } else if b0 != t0 && b1 == t1 {
+                tris.push([b0, b1, t0]);
+            }
+        }
+        return Some((verts, tris));
     }
     let mut verts = Vec::with_capacity(n * 2);
     for &p in &pts {
@@ -2757,6 +2889,16 @@ fn sloped_extruded_polygon(
         tris.push([b0, t1, t0]);
     }
     Some((verts, tris))
+}
+
+/// Build a watertight sloped slab prism over a 2D footprint where the top face elevation
+/// is given by `z_top(xy)` and the soffit lies `thickness_mm` below it.
+fn sloped_extruded_polygon(
+    outer_xy: &[[f64; 2]],
+    z_top: impl Fn([f64; 2]) -> f64,
+    thickness_mm: f64,
+) -> Option<RawMesh> {
+    sloped_extruded_polygon_with_base(outer_xy, z_top, thickness_mm, None)
 }
 
 fn parse_pt2_or_pt3_xy(v: &Value, scale: f64) -> Option<([f64; 2], Option<f64>)> {
@@ -2832,23 +2974,31 @@ fn build_straight_stair_run_mesh(
 
     let n = riser_count.clamp(1, 200);
     let dr = rise / n as f64;
-    let dt = len / n as f64;
-    let cos_pitch = len / len.hypot(rise);
-    let waist_vert = (waist_mm.max(40.0) / cos_pitch.max(0.35)).min(waist_mm.max(40.0) * 2.8);
+    // A flight of N risers has N-1 treads: the top (N-th) riser meets the landing or upper floor
+    // with no solid tread drawn at z_end (both BIMCraft and Revit end-with-riser default).
+    // For a degenerate 1-riser run, fall back to 1 tread spanning z_start..z_end.
+    let n_treads = if n > 1 { n - 1 } else { 1 };
+    let body_rise = dr * n_treads as f64;
+    let z_body_top = z_start + body_rise;
+    let dt = len / n_treads as f64;
+    let cos_pitch = len / len.hypot(body_rise);
+    // Numerical guard only: keep waist > 0 and bound vertical projection on steep pitches (cos >= 0.35).
+    let waist_eff = waist_mm.max(1.0);
+    let waist_vert = (waist_eff / cos_pitch.max(0.35)).min(waist_eff * 2.8);
 
-    let mut profile: Vec<[f64; 2]> = Vec::with_capacity(n * 2 + 4);
+    let mut profile: Vec<[f64; 2]> = Vec::with_capacity(n_treads * 2 + 4);
     if rise > 0.0 {
         profile.push([0.0, z_start]);
-        for k in 0..n {
+        for k in 0..n_treads {
             let s0 = k as f64 * dt;
             let s1 = (k + 1) as f64 * dt;
             let z_tread = z_start + (k + 1) as f64 * dr;
             profile.push([s0, z_tread]);
             profile.push([s1, z_tread]);
         }
-        let s_foot = waist_vert * (len / rise);
+        let s_foot = waist_vert * (len / body_rise);
         if s_foot < len - 1.0 {
-            let z_top_soffit = (z_end - waist_vert).max(z_start + 1.0);
+            let z_top_soffit = (z_body_top - waist_vert).max(z_start + 1.0);
             profile.push([len, z_top_soffit]);
             profile.push([s_foot, z_start]);
         } else {
@@ -2872,8 +3022,8 @@ fn build_straight_stair_run_mesh(
     Some((mesh, flight))
 }
 
-/// Build a single watertight sloped ramp slab prism along `[start_xy -> end_xy]` with top
-/// walking surface sloping from `z_start` to `z_end` and slab thickness extending downward.
+/// Build a single watertight sloped ramp slab (or solid-to-base) prism along `[start_xy -> end_xy]`
+/// with top walking surface sloping from `z_start` to `z_end`.
 fn build_straight_ramp_run_mesh(
     start_xy: [f64; 2],
     end_xy: [f64; 2],
@@ -2881,23 +3031,39 @@ fn build_straight_ramp_run_mesh(
     z_end: f64,
     width_mm: f64,
     thickness_mm: f64,
+    solid_base_z: Option<f64>,
 ) -> Option<(RawMesh, HostFlightSegment)> {
     let dx = end_xy[0] - start_xy[0];
     let dy = end_xy[1] - start_xy[1];
     let len = dx.hypot(dy);
-    if len < 1.0 || width_mm < 1.0 || thickness_mm < 1.0 {
+    if len < 1.0 || width_mm < 1.0 || (solid_base_z.is_none() && thickness_mm < 1.0) {
         return None;
     }
     let dir = [dx / len, dy / len];
     let rise = z_end - z_start;
-    let cos_pitch = len / len.hypot(rise);
-    let thick_vert = (thickness_mm / cos_pitch.max(0.35)).min(thickness_mm * 2.5);
-    let profile = [
-        [0.0, z_start - thick_vert],
-        [len, z_end - thick_vert],
-        [len, z_end],
-        [0.0, z_start],
-    ];
+    let profile: Vec<[f64; 2]> = if let Some(bz) = solid_base_z {
+        let h0 = (z_start - bz).max(0.0);
+        let h1 = (z_end - bz).max(0.0);
+        if h0.max(h1) < 1e-3 {
+            return None;
+        }
+        if h0 < 1e-3 {
+            vec![[0.0, bz], [len, bz], [len, z_end]]
+        } else if h1 < 1e-3 {
+            vec![[0.0, bz], [len, bz], [0.0, z_start]]
+        } else {
+            vec![[0.0, bz], [len, bz], [len, z_end], [0.0, z_start]]
+        }
+    } else {
+        let cos_pitch = len / len.hypot(rise);
+        let thick_vert = (thickness_mm / cos_pitch.max(0.35)).min(thickness_mm * 2.5);
+        vec![
+            [0.0, z_start - thick_vert],
+            [len, z_end - thick_vert],
+            [len, z_end],
+            [0.0, z_start],
+        ]
+    };
     let hw = width_mm * 0.5;
     let mesh = extrude_sz_profile_along_run(&profile, start_xy, dir, -hw, hw)?;
     let flight = HostFlightSegment {
@@ -2906,6 +3072,148 @@ fn build_straight_ramp_run_mesh(
         width_mm,
     };
     Some((mesh, flight))
+}
+
+/// Build a watertight curved ramp slab (or solid-to-base) swept along a 3-point circular arc.
+#[allow(clippy::too_many_arguments)]
+fn build_curved_ramp_run_mesh(
+    start_xy: [f64; 2],
+    mid_xy: [f64; 2],
+    end_xy: [f64; 2],
+    z_start: f64,
+    z_end: f64,
+    width_mm: f64,
+    thickness_mm: f64,
+    solid_base_z: Option<f64>,
+) -> Option<(RawMesh, Vec<HostFlightSegment>)> {
+    let Some(arc) = fit_arc_2d(start_xy, mid_xy, end_xy) else {
+        return build_straight_ramp_run_mesh(
+            start_xy,
+            end_xy,
+            z_start,
+            z_end,
+            width_mm,
+            thickness_mm,
+            solid_base_z,
+        )
+        .map(|(m, f)| (m, vec![f]));
+    };
+    if width_mm < 1.0 || (solid_base_z.is_none() && thickness_mm < 1.0) {
+        return None;
+    }
+    let hw = width_mm * 0.5;
+    let sgn = arc.sweep.signum();
+    let steps = (((arc.sweep.to_degrees().abs() / 5.0) - 1e-6).ceil() as usize).clamp(2, 72);
+    let mut mid_pts = Vec::with_capacity(steps + 1);
+    let mut left_pts = Vec::with_capacity(steps + 1);
+    let mut right_pts = Vec::with_capacity(steps + 1);
+    for k in 0..=steps {
+        let t = k as f64 / steps as f64;
+        let ang = arc.start_ang + arc.sweep * t;
+        let (sa, ca) = ang.sin_cos();
+        let r_left = (arc.radius - sgn * hw).max(1.0);
+        let r_right = (arc.radius + sgn * hw).max(1.0);
+        mid_pts.push([arc.center[0] + arc.radius * ca, arc.center[1] + arc.radius * sa]);
+        left_pts.push([arc.center[0] + r_left * ca, arc.center[1] + r_left * sa]);
+        right_pts.push([arc.center[0] + r_right * ca, arc.center[1] + r_right * sa]);
+    }
+    let arc_len: f64 = mid_pts
+        .windows(2)
+        .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+        .sum();
+    if arc_len < 1.0 {
+        return None;
+    }
+    let rise = z_end - z_start;
+    let cos_pitch = arc_len / arc_len.hypot(rise);
+    let thick_vert = (thickness_mm / cos_pitch.max(0.35)).min(thickness_mm * 2.5);
+
+    let mut verts: Vec<[f64; 3]> = Vec::with_capacity((steps + 1) * 4);
+    let mut bl = Vec::with_capacity(steps + 1);
+    let mut br = Vec::with_capacity(steps + 1);
+    let mut tl = Vec::with_capacity(steps + 1);
+    let mut tr = Vec::with_capacity(steps + 1);
+    let mut zs = Vec::with_capacity(steps + 1);
+    let mut max_h = 0.0_f64;
+    for k in 0..=steps {
+        let t = k as f64 / steps as f64;
+        let zt = z_start + rise * t;
+        zs.push(zt);
+        let zb = match solid_base_z {
+            Some(bz) => bz.min(zt),
+            None => zt - thick_vert,
+        };
+        let h = zt - zb;
+        max_h = max_h.max(h);
+        let bli = verts.len() as u32;
+        verts.push([left_pts[k][0], left_pts[k][1], zb]);
+        let bri = verts.len() as u32;
+        verts.push([right_pts[k][0], right_pts[k][1], zb]);
+        bl.push(bli);
+        br.push(bri);
+        if h < 1e-4 {
+            tl.push(bli);
+            tr.push(bri);
+        } else {
+            let tli = verts.len() as u32;
+            verts.push([left_pts[k][0], left_pts[k][1], zt]);
+            let tri = verts.len() as u32;
+            verts.push([right_pts[k][0], right_pts[k][1], zt]);
+            tl.push(tli);
+            tr.push(tri);
+        }
+    }
+    if max_h < 1e-3 {
+        return None;
+    }
+
+    let mut tris: Vec<[u32; 3]> = Vec::with_capacity(steps * 8 + 4);
+    for k in 0..steps {
+        // Top (+Z)
+        tris.push([tl[k], tr[k], tr[k + 1]]);
+        tris.push([tl[k], tr[k + 1], tl[k + 1]]);
+        // Bottom (-Z)
+        tris.push([br[k], bl[k], bl[k + 1]]);
+        tris.push([br[k], bl[k + 1], br[k + 1]]);
+        // Left side
+        if bl[k] != tl[k] && bl[k + 1] != tl[k + 1] {
+            tris.push([bl[k], tl[k], tl[k + 1]]);
+            tris.push([bl[k], tl[k + 1], bl[k + 1]]);
+        } else if bl[k] == tl[k] && bl[k + 1] != tl[k + 1] {
+            tris.push([bl[k], tl[k + 1], bl[k + 1]]);
+        } else if bl[k] != tl[k] && bl[k + 1] == tl[k + 1] {
+            tris.push([bl[k], tl[k], bl[k + 1]]);
+        }
+        // Right side
+        if br[k] != tr[k] && br[k + 1] != tr[k + 1] {
+            tris.push([tr[k], br[k], br[k + 1]]);
+            tris.push([tr[k], br[k + 1], tr[k + 1]]);
+        } else if br[k] == tr[k] && br[k + 1] != tr[k + 1] {
+            tris.push([br[k], br[k + 1], tr[k + 1]]);
+        } else if br[k] != tr[k] && br[k + 1] == tr[k + 1] {
+            tris.push([tr[k], br[k], br[k + 1]]);
+        }
+    }
+    // Start cap (outward normal -dir)
+    if bl[0] != tl[0] {
+        tris.push([bl[0], br[0], tr[0]]);
+        tris.push([bl[0], tr[0], tl[0]]);
+    }
+    // End cap (outward normal +dir)
+    if bl[steps] != tl[steps] {
+        tris.push([br[steps], bl[steps], tl[steps]]);
+        tris.push([br[steps], tl[steps], tr[steps]]);
+    }
+
+    let mut flights = Vec::with_capacity(steps);
+    for k in 0..steps {
+        flights.push(HostFlightSegment {
+            p0: [mid_pts[k][0], mid_pts[k][1], zs[k]],
+            p1: [mid_pts[k + 1][0], mid_pts[k + 1][1], zs[k + 1]],
+            width_mm,
+        });
+    }
+    Some(((verts, tris), flights))
 }
 
 fn resolve_stair_parts(
@@ -2944,8 +3252,7 @@ fn resolve_stair_parts(
         scale,
         defs.wall_default_height_mm,
     )
-    .abs()
-    .max(100.0);
+    .abs();
 
     let total_risers_opt = el
         .get("riser_count")
@@ -2968,7 +3275,8 @@ fn resolve_stair_parts(
                     let (s, _) = parse_pt2_or_pt3_xy(run.get("start")?, scale)?;
                     let (e, _) = parse_pt2_or_pt3_xy(run.get("end")?, scale)?;
                     let l = (e[0] - s[0]).hypot(e[1] - s[1]);
-                    (l > 1.0).then_some(l / default_tread.max(50.0))
+                    // Non-zero denominator for proportional run weighting when riser_count is omitted.
+                    (l > 1.0).then_some(l / default_tread.max(1.0))
                 })
                 .unwrap_or(1.0);
             weights.push(w);
@@ -2990,7 +3298,8 @@ fn resolve_stair_parts(
                 .map(|z| z * scale)
                 .unwrap_or(cur_z);
             let run_z1 = if ri + 1 == runs.len() {
-                (base_z + total_height).max(run_z0 + 50.0)
+                // Degeneracy guard if an earlier run's explicit base_elevation overshoots total_height.
+                (base_z + total_height).max(run_z0 + 1.0)
             } else {
                 run_z0 + run_rise
             };
@@ -3120,7 +3429,7 @@ fn resolve_stair_parts(
                     .unwrap_or(0.0);
                 let len = positive_f64(el.get("length"))
                     .map(|v| v * scale)
-                    .unwrap_or(riser_count as f64 * default_tread);
+                    .unwrap_or_else(|| riser_count.saturating_sub(1).max(1) as f64 * default_tread);
                 let (sa, ca) = ang_deg.to_radians().sin_cos();
                 [s[0] + len * ca, s[1] + len * sa]
             });
@@ -3158,6 +3467,7 @@ fn resolve_ramp_parts(
     let thick_mm = positive_f64(el.get("thickness"))
         .map(|v| v * scale)
         .unwrap_or(defs.ramp_thickness_mm);
+    let solid = el.get("solid").and_then(Value::as_bool).unwrap_or(false);
     let slope = positive_f64(el.get("slope")).unwrap_or(defs.ramp_default_slope);
 
     let fallback_z = el
@@ -3170,6 +3480,7 @@ fn resolve_ramp_parts(
     } else {
         resolve_element_base_z_mm(el, scale, level_z, fallback_z)
     };
+    let solid_base_z = solid.then_some(base_z);
 
     let explicit_height = || -> Option<f64> {
         if let Some(top_lvl) = el.get("top_level").and_then(Value::as_str) {
@@ -3188,6 +3499,20 @@ fn resolve_ramp_parts(
         positive_f64(el.get("height")).map(|h| h * scale)
     };
 
+    let parse_arc_curve = |curve_val: &Value| -> Option<([f64; 3], [f64; 3], [f64; 3])> {
+        let ct = curve_val
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("line");
+        if !ct.eq_ignore_ascii_case("arc") {
+            return None;
+        }
+        let p0 = parse_pt3(curve_val.get("start")?, scale)?;
+        let pm = parse_pt3(curve_val.get("mid")?, scale)?;
+        let p1 = parse_pt3(curve_val.get("end")?, scale)?;
+        Some((p0, pm, p1))
+    };
+
     let mut meshes = Vec::new();
     let mut flights = Vec::new();
 
@@ -3197,8 +3522,16 @@ fn resolve_ramp_parts(
         for run in runs {
             let l = run
                 .get("curve")
-                .and_then(|c| parse_curve_endpoints(c, scale))
-                .map(|(p0, p1)| (p1[0] - p0[0]).hypot(p1[1] - p0[1]))
+                .and_then(parse_arc_curve)
+                .and_then(|(p0, pm, p1)| {
+                    fit_arc_2d([p0[0], p0[1]], [pm[0], pm[1]], [p1[0], p1[1]])
+                        .map(|a| a.radius * a.sweep.abs())
+                })
+                .or_else(|| {
+                    run.get("curve")
+                        .and_then(|c| parse_curve_endpoints(c, scale))
+                        .map(|(p0, p1)| (p1[0] - p0[0]).hypot(p1[1] - p0[1]))
+                })
                 .or_else(|| {
                     let (s, _) = parse_pt2_or_pt3_xy(run.get("start")?, scale)?;
                     let (e, _) = parse_pt2_or_pt3_xy(run.get("end")?, scale)?;
@@ -3213,44 +3546,136 @@ fn resolve_ramp_parts(
         let mut run_top_zs = Vec::with_capacity(runs.len());
 
         for (ri, run) in runs.iter().enumerate() {
-            let dh = if total_len > 1.0 {
+            let default_dh = if total_len > 1.0 {
                 total_h * (run_lens[ri] / total_len)
             } else {
                 total_h / runs.len() as f64
             };
+            let run_start_pt = run
+                .get("curve")
+                .and_then(|c| parse_curve_endpoints(c, scale))
+                .map(|(p0, _)| p0)
+                .or_else(|| {
+                    let (s, sz) = parse_pt2_or_pt3_xy(run.get("start")?, scale)?;
+                    Some([s[0], s[1], sz.unwrap_or(cur_z)])
+                });
+            let run_end_pt = run
+                .get("curve")
+                .and_then(|c| parse_curve_endpoints(c, scale))
+                .map(|(_, p1)| p1)
+                .or_else(|| {
+                    let (e, ez) = parse_pt2_or_pt3_xy(run.get("end")?, scale)?;
+                    Some([e[0], e[1], ez.unwrap_or(cur_z)])
+                });
             let z0 = run
                 .get("base_elevation")
                 .and_then(Value::as_f64)
                 .map(|v| v * scale)
+                .or_else(|| {
+                    run.get("start")
+                        .and_then(|v| parse_pt2_or_pt3_xy(v, scale))
+                        .and_then(|(_, sz)| sz)
+                })
                 .unwrap_or(cur_z);
-            let z1 = z0 + dh;
+            let explicit_run_dh = run
+                .get("height")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && v.abs() > 1e-6)
+                .map(|v| v * scale)
+                .or_else(|| {
+                    positive_f64(run.get("slope")).map(|rs| run_lens[ri] * rs)
+                })
+                .or_else(|| {
+                    let (p0, p1) = (run_start_pt?, run_end_pt?);
+                    let dz = p1[2] - p0[2];
+                    (dz.abs() > 1e-3).then_some(dz)
+                });
+            let z1 = z0 + explicit_run_dh.unwrap_or(default_dh);
             cur_z = z1;
             run_top_zs.push(z1);
 
             let rw = positive_f64(run.get("width"))
                 .map(|v| v * scale)
                 .unwrap_or(width_mm);
-            if let Some((p0, p1)) = run
-                .get("curve")
-                .and_then(|c| parse_curve_endpoints(c, scale))
-                .or_else(|| {
-                    let (s, _) = parse_pt2_or_pt3_xy(run.get("start")?, scale)?;
-                    let (e, _) = parse_pt2_or_pt3_xy(run.get("end")?, scale)?;
-                    Some(([s[0], s[1], z0], [e[0], e[1], z1]))
-                })
+            let rtype = run
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("straight");
+
+            if rtype.eq_ignore_ascii_case("sketched")
+                || run.get("boundary").and_then(Value::as_array).is_some()
             {
-                let eff_z1 = if (p1[2] - p0[2]).abs() > 1.0 && explicit_height().is_none() {
-                    p1[2]
-                } else {
-                    z1
-                };
+                if let Some(bnd) = run.get("boundary").and_then(Value::as_array) {
+                    let (pts_xy, _) = extract_curve_loop_xy(bnd, scale);
+                    if pts_xy.len() >= 3 {
+                        let (a0, a1) = match (run_start_pt, run_end_pt) {
+                            (Some(s), Some(e)) => ([s[0], s[1]], [e[0], e[1]]),
+                            _ => {
+                                let mut mn = [f64::INFINITY; 2];
+                                let mut mx = [f64::NEG_INFINITY; 2];
+                                for p in &pts_xy {
+                                    mn[0] = mn[0].min(p[0]);
+                                    mn[1] = mn[1].min(p[1]);
+                                    mx[0] = mx[0].max(p[0]);
+                                    mx[1] = mx[1].max(p[1]);
+                                }
+                                if (mx[0] - mn[0]) >= (mx[1] - mn[1]) {
+                                    ([mn[0], 0.5 * (mn[1] + mx[1])], [mx[0], 0.5 * (mn[1] + mx[1])])
+                                } else {
+                                    ([0.5 * (mn[0] + mx[0]), mn[1]], [0.5 * (mn[0] + mx[0]), mx[1]])
+                                }
+                            }
+                        };
+                        let dx = a1[0] - a0[0];
+                        let dy = a1[1] - a0[1];
+                        let len = dx.hypot(dy).max(1.0);
+                        let len2 = (dx * dx + dy * dy).max(1.0);
+                        let rise = z1 - z0;
+                        let cos_pitch = len / len.hypot(rise);
+                        let thick_vert =
+                            (thick_mm / cos_pitch.max(0.35)).min(thick_mm * 2.5);
+                        if let Some(m) = sloped_extruded_polygon_with_base(
+                            &pts_xy,
+                            |p| {
+                                let t = (((p[0] - a0[0]) * dx + (p[1] - a0[1]) * dy) / len2)
+                                    .clamp(0.0, 1.0);
+                                z0 + t * rise
+                            },
+                            thick_vert,
+                            solid_base_z,
+                        ) {
+                            meshes.push(m);
+                            flights.push(HostFlightSegment {
+                                p0: [a0[0], a0[1], z0],
+                                p1: [a1[0], a1[1], z1],
+                                width_mm: rw,
+                            });
+                        }
+                    }
+                }
+            } else if let Some((p0, pm, p1)) = run.get("curve").and_then(parse_arc_curve) {
+                if let Some((m, segs)) = build_curved_ramp_run_mesh(
+                    [p0[0], p0[1]],
+                    [pm[0], pm[1]],
+                    [p1[0], p1[1]],
+                    z0,
+                    z1,
+                    rw,
+                    thick_mm,
+                    solid_base_z,
+                ) {
+                    meshes.push(m);
+                    flights.extend(segs);
+                }
+            } else if let (Some(p0), Some(p1)) = (run_start_pt, run_end_pt) {
                 if let Some((m, f)) = build_straight_ramp_run_mesh(
                     [p0[0], p0[1]],
                     [p1[0], p1[1]],
                     z0,
-                    eff_z1,
+                    z1,
                     rw,
                     thick_mm,
+                    solid_base_z,
                 ) {
                     meshes.push(m);
                     flights.push(f);
@@ -3273,10 +3698,17 @@ fn resolve_ramp_parts(
                         let lt = positive_f64(landing.get("thickness"))
                             .map(|v| v * scale)
                             .unwrap_or(thick_mm);
-                        if let Some(m) =
-                            extruded_polygon_prism_with_holes(&pts_xy, &[], elev - lt, elev)
-                        {
-                            meshes.push(m);
+                        let z_bot = if solid {
+                            base_z
+                        } else {
+                            elev - lt
+                        };
+                        if elev - z_bot > 1e-3 {
+                            if let Some(m) =
+                                extruded_polygon_prism_with_holes(&pts_xy, &[], z_bot, elev)
+                            {
+                                meshes.push(m);
+                            }
                         }
                     }
                 }
@@ -3317,14 +3749,18 @@ fn resolve_ramp_parts(
             };
             let dx = a1[0] - a0[0];
             let dy = a1[1] - a0[1];
+            let len = dx.hypot(dy).max(1.0);
             let len2 = (dx * dx + dy * dy).max(1.0);
-            if let Some(m) = sloped_extruded_polygon(
+            let cos_pitch = len / len.hypot(rise);
+            let thick_vert = (thick_mm / cos_pitch.max(0.35)).min(thick_mm * 2.5);
+            if let Some(m) = sloped_extruded_polygon_with_base(
                 &pts_xy,
                 |p| {
                     let t = (((p[0] - a0[0]) * dx + (p[1] - a0[1]) * dy) / len2).clamp(0.0, 1.0);
                     z0 + t * rise
                 },
-                thick_mm,
+                thick_vert,
+                solid_base_z,
             ) {
                 meshes.push(m);
                 flights.push(HostFlightSegment {
@@ -3333,6 +3769,29 @@ fn resolve_ramp_parts(
                     width_mm,
                 });
             }
+        }
+    } else if let Some((p0, pm, p1)) = el.get("curve").and_then(parse_arc_curve) {
+        let arc_len = fit_arc_2d([p0[0], p0[1]], [pm[0], pm[1]], [p1[0], p1[1]])
+            .map(|a| a.radius * a.sweep.abs())
+            .unwrap_or_else(|| (p1[0] - p0[0]).hypot(p1[1] - p0[1]).max(1.0));
+        let z0 = base_z;
+        let rise = if (p1[2] - p0[2]).abs() > 1.0 {
+            p1[2] - p0[2]
+        } else {
+            explicit_height().unwrap_or(arc_len * slope)
+        };
+        if let Some((m, segs)) = build_curved_ramp_run_mesh(
+            [p0[0], p0[1]],
+            [pm[0], pm[1]],
+            [p1[0], p1[1]],
+            z0,
+            z0 + rise,
+            width_mm,
+            thick_mm,
+            solid_base_z,
+        ) {
+            meshes.push(m);
+            flights.extend(segs);
         }
     } else if let Some((p0, p1)) = el.get("curve").and_then(|c| parse_curve_endpoints(c, scale)) {
         let len = (p1[0] - p0[0]).hypot(p1[1] - p0[1]).max(1.0);
@@ -3349,6 +3808,7 @@ fn resolve_ramp_parts(
             z0 + rise,
             width_mm,
             thick_mm,
+            solid_base_z,
         ) {
             meshes.push(m);
             flights.push(f);
@@ -3367,13 +3827,20 @@ fn resolve_ramp_parts(
                     .unwrap_or(0.0);
                 let len = positive_f64(el.get("length"))
                     .map(|v| v * scale)
-                    .unwrap_or_else(|| (rise / slope.max(0.01)).max(500.0));
+                    // Non-zero slope/length guard only; do not inflate short threshold ramps to 500 mm.
+                    .unwrap_or_else(|| (rise / slope.max(1e-4)).max(1.0));
                 let (sa, ca) = ang_deg.to_radians().sin_cos();
                 [s[0] + len * ca, s[1] + len * sa]
             });
-        if let Some((m, f)) =
-            build_straight_ramp_run_mesh(s, end_xy, base_z, base_z + rise, width_mm, thick_mm)
-        {
+        if let Some((m, f)) = build_straight_ramp_run_mesh(
+            s,
+            end_xy,
+            base_z,
+            base_z + rise,
+            width_mm,
+            thick_mm,
+            solid_base_z,
+        ) {
             meshes.push(m);
             flights.push(f);
         }
@@ -3433,8 +3900,8 @@ pub fn build_railing_mesh(
     let rail_h = positive_f64(el.get("height"))
         .map(|v| v * scale)
         .or_else(|| positive_f64(el.get("height_mm")))
-        .unwrap_or(defs.railing_height_mm)
-        .max(100.0);
+        .unwrap_or(defs.railing_height_mm);
+    // Degeneracy guard for procedural handrail/post/panel cross-section width.
     let rail_t = positive_f64(el.get("thickness_mm"))
         .or_else(|| positive_f64(el.get("thickness")).map(|v| v * scale))
         .unwrap_or(defs.railing_thickness_mm)
@@ -3547,7 +4014,8 @@ pub fn build_railing_mesh(
         return None;
     }
 
-    let handrail_h = rail_t.clamp(35.0, 75.0);
+    // Cap handrail profile height to total rail_h so low railings stay within [0, rail_h].
+    let handrail_h = rail_t.clamp(35.0, 75.0).min(rail_h);
     let post_w = (rail_t * 0.75).clamp(24.0, 60.0);
     let panel_t = (rail_t * 0.36).clamp(12.0, 24.0);
     let mut parts: Vec<RawMesh> = Vec::new();
@@ -3600,23 +4068,25 @@ pub fn build_railing_mesh(
             }
         }
 
-        // 3. Vertical posts at endpoints and <= 1200 mm intervals
+        // 3. Vertical posts at endpoints and <= 1200 mm intervals (only when space exists under handrail)
         let n_spans = (len_xy / 1200.0).ceil().max(1.0) as usize;
         let hp = post_w * 0.5;
-        let post_h = (rail_h - handrail_h).max(20.0);
-        for k in 0..=n_spans {
-            let t = k as f64 / n_spans as f64;
-            let cx = a[0] + t * dx;
-            let cy = a[1] + t * dy;
-            let cz = a[2] + t * (b[2] - a[2]);
-            let footprint = [
-                [cx - hp * dir[0] - hp * left_n[0], cy - hp * dir[1] - hp * left_n[1]],
-                [cx + hp * dir[0] - hp * left_n[0], cy + hp * dir[1] - hp * left_n[1]],
-                [cx + hp * dir[0] + hp * left_n[0], cy + hp * dir[1] + hp * left_n[1]],
-                [cx - hp * dir[0] + hp * left_n[0], cy - hp * dir[1] + hp * left_n[1]],
-            ];
-            if let Some(m) = extruded_polygon_prism_with_holes(&footprint, &[], cz, cz + post_h) {
-                parts.push(m);
+        let post_h = rail_h - handrail_h;
+        if post_h > 1.0 {
+            for k in 0..=n_spans {
+                let t = k as f64 / n_spans as f64;
+                let cx = a[0] + t * dx;
+                let cy = a[1] + t * dy;
+                let cz = a[2] + t * (b[2] - a[2]);
+                let footprint = [
+                    [cx - hp * dir[0] - hp * left_n[0], cy - hp * dir[1] - hp * left_n[1]],
+                    [cx + hp * dir[0] - hp * left_n[0], cy + hp * dir[1] - hp * left_n[1]],
+                    [cx + hp * dir[0] + hp * left_n[0], cy + hp * dir[1] + hp * left_n[1]],
+                    [cx - hp * dir[0] + hp * left_n[0], cy - hp * dir[1] + hp * left_n[1]],
+                ];
+                if let Some(m) = extruded_polygon_prism_with_holes(&footprint, &[], cz, cz + post_h) {
+                    parts.push(m);
+                }
             }
         }
     }
@@ -3775,5 +4245,258 @@ mod stair_ramp_railing_tests {
             max_z
         );
     }
-}
 
+    #[test]
+    fn arc161_stair_flight_body_omits_top_riser_and_matches_waist_volume() {
+        let mut lvl_z = HashMap::new();
+        lvl_z.insert("l1".to_string(), 0.0);
+
+        // 11 risers @ 150 mm = 1650 mm full rise, 10 treads @ 300 mm = 3000 mm run length, waist 180 mm
+        let stair = json!({
+            "sync_key": "stair/s0",
+            "kind": "stair",
+            "level": "L1",
+            "base_offset": 1650.0,
+            "height": 1650.0,
+            "width": 1150.0,
+            "riser_count": 11,
+            "tread_depth": 300.0,
+            "waist_thickness": 180.0,
+            "runs": [{
+                "type": "straight",
+                "start": [0.0, 2000.0, 1650.0],
+                "end": [3000.0, 2000.0, 1650.0],
+                "width": 1150.0,
+                "riser_count": 11,
+                "base_elevation": 1650.0
+            }]
+        });
+
+        let m = build_stair_mesh(&stair, 1.0, &lvl_z).expect("stair mesh");
+        assert!(mesh_is_closed(&m), "stair mesh must be watertight");
+        let min_z = m.0.iter().map(|v| v[2]).fold(f64::INFINITY, f64::min);
+        let max_z = m.0.iter().map(|v| v[2]).fold(f64::NEG_INFINITY, f64::max);
+        assert!((min_z - 1650.0).abs() < 1e-6, "min_z={min_z}");
+        // Top tread sits one riser (150 mm) below full rise (1650 + 1650 - 150 = 3150)
+        assert!((max_z - 3150.0).abs() < 1e-6, "max_z={max_z}");
+
+        // Exact analytical volume for 10 treads (300x150) over 180 mm waist, width 1150 mm
+        let down = 180.0 * (1.0_f64 + 0.5 * 0.5).sqrt();
+        let s_cross = down / 0.5;
+        let expected_area = 300.0 * 150.0 * 55.0 - 0.5 * (3000.0 - s_cross) * (1500.0 - down);
+        let expected_vol = expected_area * 1150.0;
+        let got_vol = mesh_signed_volume(&m);
+        assert!(
+            (got_vol - expected_vol).abs() / expected_vol < 1e-4,
+            "volume mismatch: got {got_vol} vs expected {expected_vol}"
+        );
+
+        // Hosted flight walk line still climbs the full rise (1650 -> 3300) for railings
+        let flights = extract_stair_or_ramp_flights(&stair, 1.0, &lvl_z);
+        assert_eq!(flights.len(), 1);
+        assert!((flights[0].p0[2] - 1650.0).abs() < 1e-6);
+        assert!((flights[0].p1[2] - 3300.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn arc162_low_heights_are_not_silently_clamped_to_100mm() {
+        let mut lvl_z = HashMap::new();
+        lvl_z.insert("l1".to_string(), 0.0);
+
+        // Walls below 10 mm and below 100 mm resolve to exact height
+        let wall_5 = json!({ "kind": "wall", "level": "L1", "height": 5.0 });
+        assert!(
+            (resolve_constrained_height_mm(&wall_5, 0.0, &lvl_z, 1.0, 3000.0) - 5.0).abs() < 1e-6
+        );
+        let wall_14 = json!({ "kind": "wall", "level": "L1", "height": 14.2 });
+        assert!(
+            (resolve_constrained_height_mm(&wall_14, 3000.0, &lvl_z, 1.0, 3000.0) - 14.2).abs()
+                < 1e-6
+        );
+
+        // Low single-step stair (< 100 mm) keeps its exact height
+        let low_stair = json!({
+            "sync_key": "stair/low",
+            "kind": "stair",
+            "level": "L1",
+            "height": 60.0,
+            "width": 1000.0,
+            "riser_count": 1,
+            "start": [0.0, 0.0, 0.0],
+            "end": [300.0, 0.0, 0.0],
+            "waist_thickness": 20.0
+        });
+        let sm = build_stair_mesh(&low_stair, 1.0, &lvl_z).expect("low stair mesh");
+        let sm_max_z = sm.0.iter().map(|v| v[2]).fold(f64::NEG_INFINITY, f64::max);
+        assert!((sm_max_z - 60.0).abs() < 1e-6, "sm_max_z={sm_max_z}");
+
+        // Low railing (< 100 mm) keeps its exact height and stays watertight
+        let low_rail = json!({
+            "sync_key": "rail/low",
+            "kind": "railing",
+            "level": "L1",
+            "height": 60.0,
+            "thickness_mm": 40.0,
+            "path": [{ "type": "line", "start": [0.0, 0.0, 0.0], "end": [2000.0, 0.0, 0.0] }]
+        });
+        let rm = build_railing_mesh(&low_rail, 1.0, &lvl_z, None).expect("low rail mesh");
+        assert!(mesh_is_closed(&rm), "low railing mesh must be watertight");
+        let rm_min_z = rm.0.iter().map(|v| v[2]).fold(f64::INFINITY, f64::min);
+        let rm_max_z = rm.0.iter().map(|v| v[2]).fold(f64::NEG_INFINITY, f64::max);
+        assert!((rm_min_z - 0.0).abs() < 1e-6, "rm_min_z={rm_min_z}");
+        assert!((rm_max_z - 60.0).abs() < 1e-6, "rm_max_z={rm_max_z}");
+    }
+
+    #[test]
+    fn arc159_explicit_column_dims_exceeding_2500mm_ignore_type_name() {
+        let pylon = json!({
+            "kind": "column",
+            "type_name": "Pylon_400x400",
+            "width_mm": 250.0,
+            "depth_mm": 5000.0
+        });
+        let res = resolve_column_dims_with_source(&pylon, 1.0, None);
+        assert_eq!(res.width_mm, 250.0);
+        assert_eq!(res.depth_mm, 5000.0);
+        assert!(!res.used_default);
+
+        let very_long = json!({
+            "kind": "column",
+            "type_name": "UnrelatedName",
+            "width_mm": 300.0,
+            "depth_mm": 12000.0
+        });
+        assert_eq!(resolve_column_dims_mm(&very_long, 1.0, None), (300.0, 12000.0));
+
+        let unknown = json!({
+            "kind": "column",
+            "type_name": "Pylon_0"
+        });
+        let res_u = resolve_column_dims_with_source(&unknown, 1.0, None);
+        assert!(res_u.used_default);
+        assert_eq!((res_u.width_mm, res_u.depth_mm), (400.0, 400.0));
+    }
+
+    #[test]
+    fn arc184_ramp_solid_per_run_slope_arc_and_sketched_runs() {
+        let mut lvl_z = HashMap::new();
+        lvl_z.insert("l1".to_string(), 0.0);
+        lvl_z.insert("l2".to_string(), 3600.0);
+
+        // 1. Solid-to-base wedge ramp: base_z = 0, top = 500, length = 5000, width = 1200
+        let solid_ramp = json!({
+            "sync_key": "ramp/solid",
+            "kind": "ramp",
+            "level": "L1",
+            "width": 1200.0,
+            "thickness": 200.0,
+            "solid": true,
+            "height": 500.0,
+            "slope": 0.1,
+            "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [5000.0, 0.0, 500.0] }
+        });
+        let sm = build_ramp_mesh(&solid_ramp, 1.0, &lvl_z).expect("solid ramp mesh");
+        assert!(mesh_is_closed(&sm), "solid ramp must be watertight");
+        let min_z = sm.0.iter().map(|v| v[2]).fold(f64::INFINITY, f64::min);
+        let max_z = sm.0.iter().map(|v| v[2]).fold(f64::NEG_INFINITY, f64::max);
+        assert!((min_z - 0.0).abs() < 1e-6, "min_z={min_z}");
+        assert!((max_z - 500.0).abs() < 1e-6, "max_z={max_z}");
+        let expected_wedge_vol = 0.5 * 5000.0 * 500.0 * 1200.0;
+        let got_wedge_vol = mesh_signed_volume(&sm);
+        assert!(
+            (got_wedge_vol - expected_wedge_vol).abs() / expected_wedge_vol < 1e-4,
+            "wedge volume {got_wedge_vol} vs {expected_wedge_vol}"
+        );
+
+        // 2. Multi-run ramp with different per-run slopes must NOT override run Z with proportional split
+        let multi_slope = json!({
+            "sync_key": "ramp/multi",
+            "kind": "ramp",
+            "level": "L2",
+            "width": 1500.0,
+            "thickness": 200.0,
+            "height": 780.0,
+            "slope": 0.05,
+            "runs": [
+                {
+                    "type": "straight",
+                    "start": [0.0, 0.0, 3600.0],
+                    "end": [6000.0, 0.0, 3900.0],
+                    "width": 1500.0,
+                    "base_elevation": 3600.0,
+                    "height": 300.0,
+                    "slope": 0.05
+                },
+                {
+                    "type": "straight",
+                    "start": [7500.0, 0.0, 3900.0],
+                    "end": [13500.0, 0.0, 4380.0],
+                    "width": 1500.0,
+                    "base_elevation": 3900.0,
+                    "height": 480.0,
+                    "slope": 0.08
+                }
+            ]
+        });
+        let mm = build_ramp_mesh(&multi_slope, 1.0, &lvl_z).expect("multi-slope ramp");
+        assert!(mesh_is_closed(&mm));
+        let mm_max_z = mm.0.iter().map(|v| v[2]).fold(f64::NEG_INFINITY, f64::max);
+        assert!((mm_max_z - 4380.0).abs() < 1e-3, "mm_max_z={mm_max_z}");
+
+        // 3. Curved 90 deg arc ramp (both slab and solid-to-base)
+        let r = 3000.0_f64;
+        let mid_pt = [r * (1.0 - std::f64::consts::FRAC_1_SQRT_2), r * std::f64::consts::FRAC_1_SQRT_2, 117.8];
+        let arc_slab = json!({
+            "sync_key": "ramp/arc_slab",
+            "kind": "ramp",
+            "level": "L1",
+            "width": 1200.0,
+            "thickness": 200.0,
+            "height": 235.6,
+            "slope": 0.05,
+            "curve": { "type": "arc", "start": [0.0, 0.0, 0.0], "mid": mid_pt, "end": [r, r, 235.6] }
+        });
+        let am = build_ramp_mesh(&arc_slab, 1.0, &lvl_z).expect("arc slab ramp");
+        assert!(mesh_is_closed(&am), "curved slab ramp must be watertight");
+        let expected_arc_vol = (std::f64::consts::FRAC_PI_2 * r) * 1200.0 * 200.0;
+        let got_arc_vol = mesh_signed_volume(&am);
+        assert!(
+            (got_arc_vol - expected_arc_vol).abs() / expected_arc_vol < 0.01,
+            "arc slab volume {got_arc_vol} vs {expected_arc_vol}"
+        );
+
+        let mut arc_solid = arc_slab.clone();
+        arc_solid["solid"] = json!(true);
+        let asm = build_ramp_mesh(&arc_solid, 1.0, &lvl_z).expect("arc solid ramp");
+        assert!(mesh_is_closed(&asm), "curved solid ramp must be watertight");
+        let asm_min_z = asm.0.iter().map(|v| v[2]).fold(f64::INFINITY, f64::min);
+        assert!((asm_min_z - 0.0).abs() < 1e-6);
+
+        // 4. Sketched run boundary (trapezoidal mitred flight)
+        let sketched_run = json!({
+            "sync_key": "ramp/sketched",
+            "kind": "ramp",
+            "level": "L1",
+            "width": 1200.0,
+            "thickness": 200.0,
+            "height": 250.0,
+            "runs": [{
+                "type": "sketched",
+                "start": [0.0, 0.0, 0.0],
+                "end": [5000.0, 0.0, 250.0],
+                "width": 1200.0,
+                "base_elevation": 0.0,
+                "height": 250.0,
+                "boundary": [
+                    { "type": "line", "start": [0.0, -600.0, 0.0], "end": [5600.0, -600.0, 0.0] },
+                    { "type": "line", "start": [5600.0, -600.0, 0.0], "end": [4400.0, 600.0, 0.0] },
+                    { "type": "line", "start": [4400.0, 600.0, 0.0], "end": [0.0, 600.0, 0.0] },
+                    { "type": "line", "start": [0.0, 600.0, 0.0], "end": [0.0, -600.0, 0.0] }
+                ]
+            }]
+        });
+        let skm = build_ramp_mesh(&sketched_run, 1.0, &lvl_z).expect("sketched run ramp");
+        assert!(mesh_is_closed(&skm), "sketched run ramp must be watertight");
+        assert!(mesh_signed_volume(&skm) > 1e9);
+    }
+}

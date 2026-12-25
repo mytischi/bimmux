@@ -2117,7 +2117,12 @@ fn build_fact_table_inner(
                 if volume_m3.is_none() {
                     let w = el.get("width_mm").and_then(Value::as_f64).unwrap_or(300.0) * 0.001;
                     let d = el.get("depth_mm").and_then(Value::as_f64).unwrap_or(300.0) * 0.001;
-                    volume_m3 = Some((w * d * h_m, "derived"));
+                    let area = if bimmux_geom::is_round_column(el) {
+                        std::f64::consts::FRAC_PI_4 * w * w
+                    } else {
+                        w * d
+                    };
+                    volume_m3 = Some((area * h_m, "derived"));
                 }
             }
             "beam" | "pipe" | "duct" | "conduit" | "cable_tray" => {

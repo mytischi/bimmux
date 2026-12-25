@@ -1,7 +1,7 @@
 //! BIMCraft curtain walls -> IR `wall.curtain` + `system_types`: the grid laid out as BIMCraft lays it, one mullion per side
 //! and direction on the wall type, exceptions on the wall, and doors and windows that fill a cell.
 //!
-//! The IR wall curve is the middle of the BIMCraft wall, where its doors stand; mullion and panel offsets are given from there.
+//! The IR wall curve is BIMCraft's grid plane, where its doors and windows stand; mullion and panel offsets are given from there.
 
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -183,6 +183,8 @@ struct Bar {
 pub struct CurtainType {
     layout: Value,
     pub thickness: f64,
+    /// Reach from BIMCraft's grid plane toward the exterior (`envelope.0`), mm.
+    pub front: f64,
     vertical: Option<Bar>,
     horizontal: Option<Bar>,
     /// left, right, bottom, top
@@ -321,7 +323,8 @@ impl CurtainTypes {
                 }
             }
 
-            // How far the pattern's parts reach either side of the grid plane: the wall's middle, which the IR curve follows.
+            // How far the pattern's parts reach either side of BIMCraft's grid plane (its `envelope`).
+            // The IR wall curve follows the grid plane, where curtain doors/windows and Revit's curtain grid stand.
             let mut reach: Option<(f64, f64)> = None;
             let mut add = |offset: f64, size: f64| {
                 let (front, back) = (offset + size / 2.0, size / 2.0 - offset);
@@ -338,7 +341,6 @@ impl CurtainTypes {
                 }
             }
             let (front, back) = reach.unwrap_or((0.0, 0.0));
-            let middle = (front - back) / 2.0;
 
             let mut bar = |name: Option<String>, out: &mut Vec<Value>| -> Option<Bar> {
                 let name = name?;
@@ -347,7 +349,7 @@ impl CurtainTypes {
                 if num(m.get("offset_x")).abs() > SAME {
                     shifted.insert(name.clone());
                 }
-                let offset = round(num(m.get("offset_y")) - middle);
+                let offset = round(num(m.get("offset_y")));
                 let width = num(profile.get("width"));
                 let (ir_name, new) = name_for("mullion", &name, offset);
                 if new {
@@ -376,7 +378,7 @@ impl CurtainTypes {
                 if panel_names.contains_key(&n) {
                     continue;
                 }
-                let offset = round(num(p.get("offset")) - middle);
+                let offset = round(num(p.get("offset")));
                 let (ir_name, new) = name_for("panel", &n, offset);
                 if new {
                     let mut def = json!({
@@ -418,6 +420,7 @@ impl CurtainTypes {
                 CurtainType {
                     layout: layout.clone(),
                     thickness,
+                    front,
                     vertical,
                     horizontal,
                     borders,
@@ -638,6 +641,16 @@ pub fn middle_offset(wall: &Value, thickness: f64) -> f64 {
     }
 }
 
+/// How far to the left of its location line BIMCraft's curtain grid plane lies (`walls::faces.0 - envelope.0`).
+pub fn grid_plane_offset(wall: &Value, thickness: f64, front: f64) -> f64 {
+    let ext = match wall.get("location").and_then(Value::as_str).unwrap_or("centre") {
+        "exterior-finish" | "exterior-core" => 0.0,
+        "interior-finish" | "interior-core" => thickness,
+        _ => thickness / 2.0,
+    };
+    ext - front
+}
+
 // ----------------------------------------------------------------------------------------------------------------------
 // Families that fill cells
 // ----------------------------------------------------------------------------------------------------------------------
@@ -748,8 +761,8 @@ mod tests {
         let out = CurtainTypes::read(types.as_object().unwrap(), &names, &used, &mut system);
         assert_eq!(system.len(), 4, "a mullion, two panels and the wall type: {system:?}");
         assert_eq!(system[0]["material"], "Metal");
-        assert_eq!(system[0]["offset_mm"], 0.0, "the wall's middle is where its deepest part is");
-        assert_eq!(system[1]["offset_mm"], -50.0);
+        assert_eq!(system[0]["offset_mm"], 50.0, "mullion offset is from BIMCraft's grid plane");
+        assert_eq!(system[1]["offset_mm"], 0.0);
         assert_eq!(system[3]["curtain"]["mullions"]["vertical"], "50 x 150");
         out
     }
@@ -808,5 +821,66 @@ mod tests {
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0].1["types"], json!({ "900 950x2175": { "Width": 950.0, "Height": 2175.0, "Frame": 40.0 } }));
         assert_eq!(defs[0].1["forms"][0]["sketch"][0]["start"][1], "-150 / 2");
+    }
+
+    #[test]
+    fn grid_plane_offset_matches_bimcraft_envelope_for_all_locations_and_mullions() {
+        let v_bar = json!({ "type": "V_220" });
+        let h_bar = json!({ "type": "H_100" });
+        let types = json!({
+            "mullion": {
+                "V_220": { "profile": { "kind": "rectangular", "width": 60.0, "depth": 220.0 }, "offset_y": 90.0 },
+                "H_100": { "profile": { "kind": "rectangular", "width": 40.0, "depth": 100.0 }, "offset_y": -30.0 }
+            },
+            "curtain_panel": {
+                "Glazed_Off": { "thickness": 24.0, "offset": 15.0 }
+            },
+            "wall": {
+                "TwoThick": {
+                    "thickness": 280.0,
+                    "curtain": {
+                        "columns": { "segments": [1000.0] }, "rows": { "segments": [2400.0] },
+                        "panels": [["Glazed_Off"]],
+                        "vertical": [[v_bar]], "horizontal": [[h_bar]],
+                        "borders": { "left": v_bar, "right": v_bar, "bottom": h_bar, "top": h_bar }
+                    }
+                },
+                "NoMull": {
+                    "thickness": 24.0,
+                    "curtain": {
+                        "columns": { "segments": [1000.0] }, "rows": { "segments": [2400.0] },
+                        "panels": [["Glazed_Off"]],
+                        "vertical": [[null]], "horizontal": [[null]],
+                        "borders": { "left": null, "right": null, "bottom": null, "top": null }
+                    }
+                }
+            }
+        });
+        let used = HashSet::from(["TwoThick".to_string(), "NoMull".to_string()]);
+        let mut system = Vec::new();
+        let ct = CurtainTypes::read(types.as_object().unwrap(), &HashMap::new(), &used, &mut system);
+
+        let two = ct.get("TwoThick").unwrap();
+        assert_eq!((two.thickness, two.front), (280.0, 200.0));
+        assert_eq!(grid_plane_offset(&json!({ "location": "exterior-finish" }), two.thickness, two.front), -200.0);
+        assert_eq!(grid_plane_offset(&json!({ "location": "interior-finish" }), two.thickness, two.front), 80.0);
+        assert_eq!(grid_plane_offset(&json!({ "location": "centre" }), two.thickness, two.front), -60.0);
+        assert_eq!(grid_plane_offset(&json!({}), two.thickness, two.front), -60.0);
+
+        let nm = ct.get("NoMull").unwrap();
+        assert_eq!((nm.thickness, nm.front), (24.0, 27.0));
+        assert_eq!(grid_plane_offset(&json!({ "location": "exterior-finish" }), nm.thickness, nm.front), -27.0);
+        assert_eq!(grid_plane_offset(&json!({ "location": "interior-finish" }), nm.thickness, nm.front), -3.0);
+        assert_eq!(grid_plane_offset(&json!({ "location": "centre" }), nm.thickness, nm.front), -15.0);
+
+        // Mullion and panel offsets stay relative to the grid plane, so shared types are not duplicated.
+        let offsets: HashMap<String, f64> = system
+            .iter()
+            .filter(|s| matches!(s["kind"].as_str(), Some("mullion" | "curtain_panel")))
+            .map(|s| (s["name"].as_str().unwrap().to_string(), s["offset_mm"].as_f64().unwrap()))
+            .collect();
+        assert_eq!(offsets.get("V_220"), Some(&90.0));
+        assert_eq!(offsets.get("H_100"), Some(&-30.0));
+        assert_eq!(offsets.get("Glazed_Off"), Some(&15.0));
     }
 }

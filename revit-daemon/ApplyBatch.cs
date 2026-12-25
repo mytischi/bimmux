@@ -17,6 +17,16 @@ namespace Bimmux.RevitDaemon
 
         public int NextIndex { get; private set; }
         public bool MepMutated { get; set; }
+
+        /// <summary>True when this call continues an apply started by an earlier call.</summary>
+        public bool Resumed { get; }
+
+        /// <summary>Family definitions that need no more compiling (compiled, cached, in the model or failed).</summary>
+        public int FamiliesPrepared { get; set; }
+
+        /// <summary>Family definitions this call has finished with (loaded, already present or failed) and their total.</summary>
+        public int FamiliesDone { get; set; }
+        public int FamiliesTotal { get; set; }
         public HashSet<string> FailedFamilies { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public HashSet<long> ProtectedElementIds { get; } = new HashSet<long>();
 
@@ -29,6 +39,7 @@ namespace Bimmux.RevitDaemon
         public ApplyBatch(int budgetMs, Dictionary<string, object> resume)
         {
             _budgetMs = Math.Max(0, budgetMs);
+            Resumed = resume?.Count > 0;
             NextIndex = Math.Max(0, JsonCodec.GetInt(resume, "next_index", 0));
             MepMutated = JsonCodec.GetBool(resume, "mep_mutated", false);
             if (resume != null && resume.TryGetValue("failed_families", out var ffObj) && ffObj is IList<object> ff)
@@ -77,7 +88,10 @@ namespace Bimmux.RevitDaemon
             {
                 ["complete"] = Complete,
                 ["elements_done"] = Math.Min(NextIndex, elementsTotal),
-                ["elements_total"] = elementsTotal
+                ["elements_total"] = elementsTotal,
+                ["families_prepared"] = FamiliesPrepared,
+                ["families_done"] = FamiliesDone,
+                ["families_total"] = FamiliesTotal
             };
             if (!Complete)
             {

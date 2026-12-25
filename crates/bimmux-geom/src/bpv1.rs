@@ -6,13 +6,14 @@
 
 use crate::prebuilt::{parse_inline_mesh_parts, PrebuiltMeshMap};
 use crate::primitives::{
-    axis_box, box_prism_along_segment, build_railing_mesh, build_ramp_mesh, build_stair_mesh,
+    axis_box, box_prism_along_segment, build_ramp_mesh, build_stair_mesh, column_prism,
     extract_curve_loop_xy, extruded_polygon_prism_with_holes, non_neg_f64,
     oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, positive_f64,
     resolve_beam_dims_mm, resolve_column_dims_mm, resolve_constrained_height_mm,
     resolve_element_mesh, resolve_slab_thickness_with_source, resolve_wall_thickness_with_source,
     wall_curve_mesh, RawMesh,
 };
+use crate::railings::build_railing_mesh_v03;
 use crate::v03::{build_family_instance_v03_parts, IrV03Context};
 use crate::wall_joins::build_plain_wall_meshes;
 use bimmux_ir::defaults::geometry_defaults;
@@ -800,12 +801,17 @@ pub(crate) fn build_element_meshes(
                     None,
                 )
                 .mm;
-                let (z0, z1) = if kind == "roof" {
-                    (z_top, z_top + thick)
+                let mesh_opt = if kind == "toposolid" {
+                    crate::toposolid::build_toposolid_mesh(&pts_xy, &holes_xy, el, scale, z_top, thick)
                 } else {
-                    (z_top - thick, z_top)
+                    let (z0, z1) = if kind == "roof" {
+                        (z_top, z_top + thick)
+                    } else {
+                        (z_top - thick, z_top)
+                    };
+                    extruded_polygon_prism_with_holes(&pts_xy, &holes_xy, z0, z1)
                 };
-                if let Some(m) = extruded_polygon_prism_with_holes(&pts_xy, &holes_xy, z0, z1) {
+                if let Some(m) = mesh_opt {
                     parts.push((m, ROLE_SOLID, solid_rgba));
                 }
             }
@@ -825,32 +831,8 @@ pub(crate) fn build_element_meshes(
                     defs.column_default_height_mm,
                 );
                 let (col_w, col_d) = resolve_column_dims_mm(el, scale, None);
-                let hw = col_w * 0.5;
-                let hd = col_d * 0.5;
-                let rot_deg = el
-                    .get("rotation_deg")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0);
-                if rot_deg.abs() > 1e-4 {
-                    let (sr, cr) = rot_deg.to_radians().sin_cos();
-                    let corners = [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]];
-                    let pts_xy: Vec<[f64; 2]> = corners
-                        .iter()
-                        .map(|&[lx, ly]| [bp[0] + lx * cr - ly * sr, bp[1] + lx * sr + ly * cr])
-                        .collect();
-                    if let Some(m) = extruded_polygon_prism_with_holes(&pts_xy, &[], z0, z0 + h) {
-                        parts.push((m, ROLE_SOLID, solid_rgba));
-                    }
-                } else {
-                    parts.push((
-                        // min/max: a column authored downward (h < 0) must not turn inside-out
-                        axis_box(
-                            [bp[0] - hw, bp[1] - hd, z0.min(z0 + h)],
-                            [bp[0] + hw, bp[1] + hd, z0.max(z0 + h)],
-                        ),
-                        ROLE_SOLID,
-                        solid_rgba,
-                    ));
+                if let Some(m) = column_prism(el, bp, col_w, col_d, z0, h) {
+                    parts.push((m, ROLE_SOLID, solid_rgba));
                 }
             }
         }
@@ -875,12 +857,7 @@ pub(crate) fn build_element_meshes(
             }
         }
         "railing" => {
-            let host_flights = el
-                .get("host_sync_key")
-                .and_then(Value::as_str)
-                .and_then(|hk| v03_ctx.host_flights.get(&hk.trim().to_lowercase()))
-                .map(Vec::as_slice);
-            if let Some(m) = build_railing_mesh(el, scale, level_z, host_flights) {
+            if let Some(m) = build_railing_mesh_v03(el, scale, level_z, v03_ctx) {
                 parts.push((m, ROLE_SOLID, solid_rgba));
             }
         }
@@ -1052,6 +1029,7 @@ pub(crate) fn build_element_meshes(
         }
         "room" | "area" => {
             let default_h_mm = if kind == "room" { 2800.0 } else { 2400.0 };
+            // Viewport visualization bounds for non-solid spatial volumes (keeps rooms/areas pickable).
             let h_mm = positive_f64(el.get("height"))
                 .map(|h| (h * scale).clamp(50.0, 20000.0))
                 .unwrap_or(default_h_mm);

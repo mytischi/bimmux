@@ -29,7 +29,11 @@ namespace Bimmux.RevitDaemon
 
             foreach (var fma in messages)
             {
+                // Read everything first: a message is no longer valid after DeleteWarning or ResolveFailure, reading it
+                // then throws, and Revit rolls the whole transaction back because of one harmless warning.
                 var severity = fma.GetSeverity();
+                string failureId = fma.GetFailureDefinitionId()?.Guid.ToString() ?? string.Empty;
+                string message = fma.GetDescriptionText() ?? string.Empty;
                 var failingIds = new List<long>();
                 foreach (var id in fma.GetFailingElementIds())
                 {
@@ -61,8 +65,8 @@ namespace Bimmux.RevitDaemon
                 {
                     ["source"] = "revit_failure_preprocessor",
                     ["severity"] = severity.ToString().ToLowerInvariant(),
-                    ["failure_id"] = fma.GetFailureDefinitionId()?.Guid.ToString() ?? string.Empty,
-                    ["message"] = fma.GetDescriptionText() ?? string.Empty,
+                    ["failure_id"] = failureId,
+                    ["message"] = message,
                     ["element_ids"] = failingIds,
                     ["action"] = actionTaken
                 };

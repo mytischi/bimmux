@@ -5,6 +5,11 @@
 
 mod bimcraft;
 mod curtain;
+mod curtain_source;
+mod railings;
+mod ramps;
+mod shafts;
+mod toposolid;
 mod verify;
 
 use bimmux_ir::errors;

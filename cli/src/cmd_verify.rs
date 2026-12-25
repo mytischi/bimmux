@@ -9,9 +9,9 @@ use crate::cmd_sync::{check_rpc_ok, pipe_err};
 use crate::errors::{CliError, EXIT_INTERNAL, EXIT_OK, EXIT_VALIDATION_OR_DIFF};
 use crate::{family_map, ir, pipe};
 use bimmux_geom::{
-    axis_box, box_prism_along_segment, build_family_instance_v03_parts, build_plain_wall_meshes,
-    build_railing_mesh, build_ramp_mesh, build_stair_mesh, classify_family_tier, curtain_parts,
-    extract_curve_loop_xy, extruded_polygon_prism_with_holes, mesh_is_closed, mesh_signed_volume,
+    box_prism_along_segment, build_family_instance_v03_parts, build_plain_wall_meshes,
+    build_railing_mesh, build_ramp_mesh, build_stair_mesh, classify_family_tier, column_prism, curtain_parts,
+    extract_curve_loop_xy, extruded_polygon_prism_with_holes, is_round_column, mesh_is_closed, mesh_signed_volume,
     oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, resolve_beam_dims_mm,
     resolve_column_dims_mm, resolve_constrained_height_mm, resolve_element_mesh,
     resolve_slab_thickness_with_source, resolve_wall_thickness_with_source, subtract_mesh,
@@ -745,7 +745,10 @@ pub fn verify_ir_against_revit(
                 let mut reasons: Vec<String> = Vec::new();
 
                 // 1. Bounding box comparison in project coordinates
-                let bbox_diff = max_bbox_diff_mm(ir_bbox, revit_bbox);
+                let mut bbox_diff = max_bbox_diff_mm(ir_bbox, revit_bbox);
+                if is_round_column(el) {
+                    bbox_diff = round_bbox_diff_mm(ir_bbox, revit_bbox);
+                }
                 if bbox_diff > opts.bbox_tol_mm {
                     reasons.push("bbox".to_string());
                 }
@@ -1081,27 +1084,8 @@ fn build_expected_element(
                     defs.column_default_height_mm,
                 );
                 let (col_w, col_d) = resolve_column_dims_mm(el, scale, None);
-                let hw = col_w * 0.5;
-                let hd = col_d * 0.5;
-                let rot_deg = el
-                    .get("rotation_deg")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0);
-                if rot_deg.abs() > 1e-4 {
-                    let (sr, cr) = rot_deg.to_radians().sin_cos();
-                    let corners = [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]];
-                    let pts_xy: Vec<[f64; 2]> = corners
-                        .iter()
-                        .map(|&[lx, ly]| [bp[0] + lx * cr - ly * sr, bp[1] + lx * sr + ly * cr])
-                        .collect();
-                    if let Some(m) = extruded_polygon_prism_with_holes(&pts_xy, &[], z0, z0 + h) {
-                        parts.push(m);
-                    }
-                } else {
-                    parts.push(axis_box(
-                        [bp[0] - hw, bp[1] - hd, z0.min(z0 + h)],
-                        [bp[0] + hw, bp[1] + hd, z0.max(z0 + h)],
-                    ));
+                if let Some(m) = column_prism(el, bp, col_w, col_d, z0, h) {
+                    parts.push(m);
                 }
             }
             let expected_materials = collect_direct_material(el);
@@ -2345,6 +2329,18 @@ fn max_bbox_diff_mm(a: [f64; 6], b: [f64; 6]) -> f64 {
         .fold(0.0f64, f64::max)
 }
 
+/// Revit measures a cylinder by its facets, whose chords stay inside the circle, by up to 1 % of the radius.
+/// Only that inward difference in plan is forgiven: a shifted or a larger column still sticks out on one side.
+fn round_bbox_diff_mm(ir: [f64; 6], revit: [f64; 6]) -> f64 {
+    let mut seen = revit;
+    for k in 0..2 {
+        let sag = (ir[k + 3] - ir[k]) * 0.5 * 0.01;
+        seen[k] = if (0.0..=sag).contains(&(revit[k] - ir[k])) { ir[k] } else { revit[k] };
+        seen[k + 3] = if (0.0..=sag).contains(&(ir[k + 3] - revit[k + 3])) { ir[k + 3] } else { revit[k + 3] };
+    }
+    max_bbox_diff_mm(ir, seen)
+}
+
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
@@ -2367,6 +2363,7 @@ fn round_bbox(b: [f64; 6]) -> [f64; 6] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bimmux_geom::axis_box;
 
     fn raw_mesh_to_revit_element(
         sync_key: &str,
@@ -2400,6 +2397,16 @@ mod tests {
             indices,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn round_column_bbox_forgives_facets_but_not_a_shift_or_another_size() {
+        let ir = [-200.0, -200.0, 0.0, 200.0, 200.0, 3600.0];
+        let diff = |b| round_bbox_diff_mm(ir, b);
+        assert_eq!(diff([-200.0, -198.54, 0.0, 200.0, 198.54, 3600.0]), 0.0);
+        assert!((diff([-198.5, -200.0, 0.0, 201.5, 200.0, 3600.0]) - 1.5).abs() < 1e-9);
+        assert!((diff([-190.0, -190.0, 0.0, 190.0, 190.0, 3600.0]) - 10.0).abs() < 1e-9);
+        assert!((diff([-200.0, -200.0, 0.0, 200.0, 200.0, 3598.0]) - 2.0).abs() < 1e-9);
     }
 
     #[test]

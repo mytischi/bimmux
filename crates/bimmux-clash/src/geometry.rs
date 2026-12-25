@@ -2,7 +2,7 @@
 
 use crate::types::ClashBody;
 use bimmux_geom::primitives::{
-    axis_box, box_prism_along_segment, build_railing_mesh, build_ramp_mesh, build_stair_mesh,
+    axis_box, box_prism_along_segment, build_ramp_mesh, build_stair_mesh, column_prism,
     default_category_for_kind, extract_connected_keys, extract_curve_loop_xy,
     extruded_polygon_prism_with_holes, non_neg_f64, oriented_prism_along_segment_3d,
     parse_arc_mid, parse_curve_endpoints, parse_pt3, positive_f64, resolve_beam_dims_mm,
@@ -10,6 +10,7 @@ use bimmux_geom::primitives::{
     resolve_slab_thickness_with_source, resolve_wall_thickness_with_source, wall_curve_mesh,
     DimensionHints, RawMesh,
 };
+use bimmux_geom::railings::build_railing_mesh_v03;
 use bimmux_ir::defaults::geometry_defaults;
 use bimmux_ir::errors::{CliError, EXIT_INTERNAL};
 use parry3d_f64::math::Vector;
@@ -341,7 +342,7 @@ pub fn bodies_from_ir_with_diagnostics(
                             None => {
                                 if let Some(hw) = v03_ctx.host_walls.get(&sk_lower) {
                                     for peer in
-                                        bimmux_geom::wall_joined_peers(&sk_lower, &v03_ctx.host_walls)
+                                        bimmux_geom::wall_joined_peers_indexed(&sk_lower, &v03_ctx)
                                     {
                                         let orig = wall_orig_keys
                                             .get(&peer)
@@ -475,26 +476,7 @@ pub fn bodies_from_ir_with_diagnostics(
                     );
                     let (col_w, col_d) = resolve_column_dims_mm(el, scale, hints);
                     thickness_mm = col_w.max(col_d);
-                    let hw = col_w * 0.5;
-                    let hd = col_d * 0.5;
-                    let rot_deg = el
-                        .get("rotation_deg")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0);
-                    if rot_deg.abs() > 1e-4 {
-                        let (sr, cr) = rot_deg.to_radians().sin_cos();
-                        let corners = [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]];
-                        let pts_xy: Vec<[f64; 2]> = corners
-                            .iter()
-                            .map(|&[lx, ly]| [bp[0] + lx * cr - ly * sr, bp[1] + lx * sr + ly * cr])
-                            .collect();
-                        extruded_polygon_prism_with_holes(&pts_xy, &[], z0, z0 + h)
-                    } else {
-                        Some(axis_box(
-                            [bp[0] - hw, bp[1] - hd, z0],
-                            [bp[0] + hw, bp[1] + hd, z0 + h],
-                        ))
-                    }
+                    column_prism(el, bp, col_w, col_d, z0, h)
                 } else {
                     None
                 }
@@ -528,11 +510,7 @@ pub fn bodies_from_ir_with_diagnostics(
             "railing" => {
                 thickness_mm = positive_f64(el.get("thickness_mm"))
                     .unwrap_or(defs.railing_thickness_mm);
-                let host_flights = host_sync_key
-                    .as_deref()
-                    .and_then(|hk| v03_ctx.host_flights.get(&hk.trim().to_lowercase()))
-                    .map(Vec::as_slice);
-                build_railing_mesh(el, scale, &level_z, host_flights)
+                build_railing_mesh_v03(el, scale, &level_z, &v03_ctx)
             }
             "pipe" => {
                 if let Some(curve) = el.get("curve") {
@@ -925,6 +903,29 @@ mod tests {
         assert!(((c1.aabb_max[1] - c1.aabb_min[1]) - 40.0).abs() < 1e-3);
         assert!(((c2.aabb_max[0] - c2.aabb_min[0]) - 50.0).abs() < 1e-3);
         assert!(((c2.aabb_max[1] - c2.aabb_min[1]) - 50.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn round_column_is_a_cylinder_whatever_its_rotation() {
+        for rot in [0.0, 30.0] {
+            let doc = json!({
+                "schema_version": "0.3", "units": "mm",
+                "elements": [
+                    { "kind": "level", "sync_key": "lvl/GL", "name": "GL", "elevation": 0.0 },
+                    { "kind": "column", "sync_key": "col/round", "level": "GL", "base_point": [1000.0, 2000.0, 0.0],
+                      "height": 3000.0, "width_mm": 400.0, "depth_mm": 400.0, "rotation_deg": rot,
+                      "extensions": { "bimcraft_round": true } }
+                ]
+            });
+            let bodies = bodies_from_ir(&doc, "test");
+            let c = bodies.iter().find(|b| b.sync_key == "col/round").unwrap();
+            for i in 0..2 {
+                assert!(((c.aabb_max[i] - c.aabb_min[i]) - 400.0).abs() < 1e-3);
+            }
+            let volume = parry3d_f64::shape::Shape::mass_properties(&c.mesh, 1.0).mass();
+            let exact = std::f64::consts::PI * 200.0 * 200.0 * 3000.0;
+            assert!((volume / exact - 1.0).abs() < 0.002, "volume {} vs {}", volume, exact);
+        }
     }
 
     #[test]

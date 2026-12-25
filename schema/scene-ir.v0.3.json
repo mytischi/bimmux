@@ -881,6 +881,12 @@
             "boundary": {
               "$ref": "#/$defs/curve_loop"
             },
+            "openings": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/curve_loop"
+              }
+            },
             "points": {
               "type": "array",
               "items": {
@@ -896,7 +902,14 @@
             "level": {
               "type": "string"
             },
+            "offset": {
+              "type": "number",
+              "default": 0
+            },
             "type_name": {
+              "type": "string"
+            },
+            "material": {
               "type": "string"
             }
           }
@@ -1676,7 +1689,8 @@
           "exclusiveMinimum": 0
         },
         "base_elevation": {
-          "type": "number"
+          "type": "number",
+          "description": "Absolute elevation of the flight start, like the Z of its points; not the height above the stair base."
         },
         "boundary": {
           "$ref": "#/$defs/curve_loop"
@@ -1716,7 +1730,8 @@
       "additionalProperties": true,
       "properties": {
         "elevation": {
-          "type": "number"
+          "type": "number",
+          "description": "Absolute elevation of the landing top."
         },
         "thickness": {
           "type": "number",
@@ -1903,6 +1918,10 @@
               "type": "number",
               "exclusiveMinimum": 0
             },
+            "solid": {
+              "type": "boolean",
+              "default": false
+            },
             "slope": {
               "type": "number",
               "exclusiveMinimum": 0
@@ -2033,6 +2052,27 @@
                 "$ref": "#/$defs/curve"
               },
               "minItems": 1
+            },
+            "flip": {
+              "type": "boolean",
+              "default": false,
+              "description": "Mirrors lateral offsets of rails, posts, balusters, and panel across the railing line."
+            },
+            "edge_inset_mm": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Lateral inset from the hosted stair or ramp edge to the railing centerline in mm (e.g. 50 mm in BIMCraft)."
+            },
+            "railing_type": {
+              "$ref": "#/$defs/railing_type_spec",
+              "description": "Optional inline railing type specification when not referenced via system_types[kind=railing]."
+            },
+            "part_edits": {
+              "type": "array",
+              "description": "Optional per-part overrides (excluded parts, height, rail end extensions, material).",
+              "items": {
+                "$ref": "#/$defs/railing_part_edit"
+              }
             }
           }
         }
@@ -2171,6 +2211,309 @@
         }
       }
     },
+    "railing_type_spec": {
+      "type": "object",
+      "description": "Structured railing type profile (rails, posts, balusters, infill panel, transitions, and edge inset) in mm.",
+      "additionalProperties": true,
+      "properties": {
+        "height_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "spacing_mm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "edge_inset_mm": {
+          "type": "number",
+          "minimum": 0,
+          "default": 50
+        },
+        "transition": {
+          "type": "string",
+          "enum": [
+            "continuous",
+            "gooseneck",
+            "separate"
+          ],
+          "default": "continuous"
+        },
+        "extra_mm": {
+          "type": "number",
+          "minimum": 0,
+          "default": 200
+        },
+        "extension_mm": {
+          "type": "number",
+          "minimum": 0,
+          "default": 50
+        },
+        "rails": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "width_mm",
+              "height_mm"
+            ],
+            "additionalProperties": true,
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "shape": {
+                "type": "string",
+                "enum": [
+                  "rectangle",
+                  "circle"
+                ],
+                "default": "rectangle"
+              },
+              "width_mm": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "depth_mm": {
+                "type": "number",
+                "minimum": 0
+              },
+              "height_mm": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "offset_mm": {
+                "type": "number",
+                "default": 0
+              },
+              "bend_mm": {
+                "type": "number",
+                "minimum": 0,
+                "default": 0
+              },
+              "corner_mm": {
+                "type": "number",
+                "minimum": 0,
+                "default": 0
+              },
+              "extend_start_mm": {
+                "type": "number",
+                "minimum": 0,
+                "default": 0
+              },
+              "extend_end_mm": {
+                "type": "number",
+                "minimum": 0,
+                "default": 0
+              },
+              "material": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "posts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "width_mm"
+            ],
+            "additionalProperties": true,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "post",
+                  "baluster"
+                ],
+                "default": "post"
+              },
+              "shape": {
+                "type": "string",
+                "enum": [
+                  "rectangle",
+                  "circle"
+                ],
+                "default": "rectangle"
+              },
+              "width_mm": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "depth_mm": {
+                "type": "number",
+                "minimum": 0
+              },
+              "spacing_mm": {
+                "type": "number",
+                "minimum": 0,
+                "default": 0
+              },
+              "steps": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 0
+              },
+              "skip_ends": {
+                "type": "boolean",
+                "default": false
+              },
+              "skip_landings": {
+                "type": "boolean",
+                "default": false
+              },
+              "flight_ends": {
+                "type": "boolean",
+                "default": false
+              },
+              "justify": {
+                "type": "string",
+                "enum": [
+                  "spread",
+                  "start",
+                  "centre",
+                  "end"
+                ],
+                "default": "spread"
+              },
+              "shift_mm": {
+                "type": "number",
+                "default": 0
+              },
+              "single": {
+                "type": "boolean",
+                "default": false
+              },
+              "bottom_rail": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "bottom_offset_mm": {
+                "type": "number",
+                "default": 0
+              },
+              "top_rail": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "top_offset_mm": {
+                "type": "number",
+                "default": 0
+              },
+              "offset_mm": {
+                "type": "number",
+                "default": 0
+              },
+              "material": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "panel": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true,
+          "required": [
+            "thickness_mm"
+          ],
+          "properties": {
+            "thickness_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "offset_mm": {
+              "type": "number",
+              "default": 0
+            },
+            "bottom_mm": {
+              "type": "number",
+              "default": 0
+            },
+            "top_rail": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "top_gap_mm": {
+              "type": "number",
+              "default": 0
+            },
+            "side_gap_mm": {
+              "type": "number",
+              "default": 0
+            },
+            "material": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "railing_part_edit": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "rail",
+            "post",
+            "baluster",
+            "panel"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "default": ""
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        },
+        "excluded": {
+          "type": "boolean",
+          "default": false
+        },
+        "height_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
+        "extend_start_mm": {
+          "type": "number",
+          "default": 0
+        },
+        "extend_end_mm": {
+          "type": "number",
+          "default": 0
+        },
+        "material": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
     "system_type_definition": {
       "type": "object",
       "required": [
@@ -2188,7 +2531,8 @@
             "ceiling",
             "toposolid",
             "mullion",
-            "curtain_panel"
+            "curtain_panel",
+            "railing"
           ]
         },
         "name": {
@@ -2197,6 +2541,14 @@
         },
         "base_type": {
           "type": "string"
+        },
+        "height_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Overall height of a railing system type in mm."
+        },
+        "railing": {
+          "$ref": "#/$defs/railing_type_spec"
         },
         "curtain": {
           "type": "object",

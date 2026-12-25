@@ -32,6 +32,7 @@ namespace Bimmux.RevitDaemon
         private readonly Func<long, string> _resolveSyncKeyByElementId;
         private TransactionGroup _group;
         private Transaction _tx;
+        private SubTransaction _elementTx;
         private BimmuxFailuresPreprocessor _preprocessor;
         private int _txIndex;
         private bool _completed;
@@ -55,6 +56,41 @@ namespace Bimmux.RevitDaemon
             _group = new TransactionGroup(_doc, _groupName);
             _group.Start();
             EnsureTransactionStarted();
+        }
+
+        /// <summary>
+        /// Starts the nested transaction of one element, so an element Revit cannot build is undone alone and the
+        /// rest of the part stays valid.
+        /// </summary>
+        public void BeginElement()
+        {
+            EndElement(keep: true);
+            if (_tx == null || !_tx.HasStarted() || _tx.HasEnded())
+                return;
+            _elementTx = new SubTransaction(_doc);
+            _elementTx.Start();
+        }
+
+        /// <summary>
+        /// Ends the nested transaction of the element. Returns false when there was nothing left to undo: the element
+        /// was built in its own transactions.
+        /// </summary>
+        public bool EndElement(bool keep)
+        {
+            if (_elementTx == null)
+                return false;
+            var stx = _elementTx;
+            _elementTx = null;
+            using (stx)
+            {
+                if (!stx.HasStarted() || stx.HasEnded())
+                    return false;
+                if (keep)
+                    stx.Commit();
+                else
+                    stx.RollBack();
+                return true;
+            }
         }
 
         public bool RunOutsideTransaction(Func<bool> scopeAction)
@@ -201,6 +237,7 @@ namespace Bimmux.RevitDaemon
 
         private void CommitActiveTransaction()
         {
+            EndElement(keep: true);
             if (_tx == null) return;
 
             TransactionStatus status = TransactionStatus.Uninitialized;
@@ -238,6 +275,7 @@ namespace Bimmux.RevitDaemon
         {
             if (!_completed)
             {
+                try { EndElement(keep: false); } catch { }
                 if (_tx != null)
                 {
                     try
@@ -282,6 +320,8 @@ namespace Bimmux.RevitDaemon
         public Document Doc { get; }
         public CoordContext Ctx { get; }
         public bool FallbackTypes { get; }
+        /// <summary>Generated families that could not be built: not tried again for every element.</summary>
+        public HashSet<string> FailedOwnFamilies { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public string BaseDir { get; }
         public List<Dictionary<string, object>> Warnings { get; }
         public BatchTransactionContext TxContext { get; }
@@ -305,6 +345,40 @@ namespace Bimmux.RevitDaemon
         public Dictionary<string, Material> MaterialsByName { get; }
         public Dictionary<string, Workset> WorksetsByName { get; }
         public Dictionary<string, Phase> PhasesByName { get; }
+
+        /// <summary>Drops cached elements that no longer exist after the changes of one element were undone.</summary>
+        public void ForgetUndoneElements()
+        {
+            bool Dead(Element e) => e == null || !e.IsValidObject;
+            WallTypes.RemoveAll(Dead);
+            FloorTypes.RemoveAll(Dead);
+            CeilingTypes.RemoveAll(Dead);
+            RoofTypes.RemoveAll(Dead);
+            ToposolidTypes.RemoveAll(Dead);
+            StairsTypes.RemoveAll(Dead);
+            RailingTypes.RemoveAll(Dead);
+            FamilySymbols.RemoveAll(Dead);
+            DropDead(LevelsByName);
+            DropDead(LevelsBySyncKey);
+            DropDead(ElementsBySyncKey);
+            DropDead(ResolvedFamilySymbols);
+            DropDead(MaterialsByName);
+            // Read again on the next use.
+            _pipingSystemTypes = null;
+            _pipeTypes = null;
+            _pipeInsulationTypes = null;
+            _mechanicalSystemTypes = null;
+            _ductTypes = null;
+            _ductInsulationTypes = null;
+            _cableTrayTypes = null;
+            _conduitTypes = null;
+        }
+
+        private static void DropDead<T>(Dictionary<string, T> map) where T : Element
+        {
+            foreach (var key in map.Where(kv => kv.Value == null || !kv.Value.IsValidObject).Select(kv => kv.Key).ToList())
+                map.Remove(key);
+        }
 
         private List<PipingSystemType> _pipingSystemTypes;
         private List<PipeType> _pipeTypes;
@@ -490,6 +564,7 @@ namespace Bimmux.RevitDaemon
                 ["OST_ElectricalEquipment"] = new[] { "Metric Electrical Equipment.rft", "Метрическая система, электрооборудование.rft" },
                 ["OST_ElectricalFixtures"] = new[] { "Metric Electrical Fixture.rft", "Метрическая система, электрический прибор.rft" },
                 ["OST_MechanicalEquipment"] = new[] { "Metric Mechanical Equipment.rft", "Метрическая система, оборудование.rft" },
+                ["OST_Columns"] = new[] { "Metric Column.rft", "Метрическая система, колонна.rft" },
                 ["OST_StructuralColumns"] = new[] { "Metric Structural Column.rft", "Метрическая система, несущая колонна.rft" },
                 ["OST_StructuralFraming"] = new[] { "Metric Structural Framing - Beams and Braces.rft", "Метрическая система, каркас несущий - балки и раскосы.rft" },
                 ["OST_GenericModel"] = new[] { "Metric Generic Model.rft", "Метрическая система, типовая модель.rft" }
@@ -1687,12 +1762,31 @@ namespace Bimmux.RevitDaemon
             throw MissingTypeEx("RoofType", typeName, syncKey, b.RoofTypes.Select(t => t.Name));
         }
 
-        private static StairsType ResolveStairsType(BimBuildContext b, string typeName, string syncKey)
+        private static StairsType ResolveStairsType(
+            BimBuildContext b,
+            string typeName,
+            string syncKey,
+            double waistFt,
+            bool waistIsKnown,
+            double riserFt,
+            double treadFt,
+            double widthFt)
         {
-            if (!string.IsNullOrEmpty(typeName))
+            var exact = string.IsNullOrEmpty(typeName)
+                ? null
+                : b.StairsTypes.FirstOrDefault(t => string.Equals(t.Name, typeName, StringComparison.OrdinalIgnoreCase));
+            if (exact != null && !IsOwnType(exact)) return exact;
+
+            bool create = b.FallbackTypes || string.IsNullOrEmpty(typeName);
+            var own = EnsureOwnStairsType(b, typeName, waistFt, riserFt, treadFt, widthFt, create);
+            if (own != null) return own;
+            if (exact != null)
             {
-                var exact = b.StairsTypes.FirstOrDefault(t => string.Equals(t.Name, typeName, StringComparison.OrdinalIgnoreCase));
-                if (exact != null) return exact;
+                if (waistIsKnown)
+                    AddOwnTypeWarning(b, syncKey,
+                        $"Stairs type '{exact.Name}' has another waist than {FormatSizeMm(waistFt * 304.8)} mm of the stair. " +
+                        "Pass --fallback-types to build the exact type.");
+                return exact;
             }
             var fb = b.StairsTypes.FirstOrDefault();
             if ((b.FallbackTypes || string.IsNullOrEmpty(typeName)) && fb != null)

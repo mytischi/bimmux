@@ -53,6 +53,14 @@ bimmux --target 2026 --doc MyModel pull --categories MEP --out mep.ir.json
 ```
 Always use real level and type names from `catalog.json` (or pass `--fallback-types` during concept massing).
 
+A column with known sizes (`width_mm` + `depth_mm`, or a BIMCraft round column with `width_mm` as the diameter) or a stair whose type is missing gets its own Revit type with the exact section or waist:
+- with `--fallback-types`, under the name from `type_name`;
+- without `type_name`, always, under a name made from the size.
+
+Without `--fallback-types` a named type must exist in the document. Own types from earlier runs count; if such a type has another section or waist, `apply` warns with the source `own_types`.
+
+With `--fallback-types`, other kinds still borrow the first type of the document: read the `type_resolver` warnings.
+
 ### Step B — Produce Scene/BIM IR v0.1–v0.3 from Any 3D/BIM Source
 **Read before modeling a building or changing an existing Revit file:** [`docs/building-modeling-workflow.md`](../docs/building-modeling-workflow.md) (sources and datum, questions to ask once, checks after every conversion, partial transfer, existing Revit files).
 
@@ -62,7 +70,7 @@ Installed copies bundle both files under `docs/` next to `SKILL.md` (canonical c
 
 | Source | Command | Notes |
 | --- | --- | --- |
-| **BIMCraft `.bimc` (read, write & watch)** | `bimmux bimcraft read house.bimc -o house.ir.json [--verify]` | Emits IR v0.3 with native `stair`, `ramp`, and hosted/path `railing` elements, parametric families, nested/shared DAG, face/adaptive/MEP connectors & provenance (auto-applies `.bimmux/family-map.yaml` / `%BIMMUX_FAMILY_MAP%`). Verify conversion geometry against BIMCraft's own GLB export via `--verify` (`--verify-glb ref.glb`, or auto-runs `bimcraft-cli` in a temp folder; checks counts by kind, per-element bbox within `--verify-bbox-tol-mm 1.0`, and closed-body volume within `--verify-vol-tol-pct 0.5`; supports `--json` and exits `2` on mismatch or missing reference geometry). Live sync on save: `bimmux watch house.bimc --apply --target 2026 --emit-ir live.ir.json`. Reverse round-trip: `bimmux bimcraft write out.bimc pulled.ir.json [--base house.bimc]` preserves `stair`/`ramp`/`railing`, `bimmux_sync_key`, and `revit_unique_id`. |
+| **BIMCraft `.bimc` (read, write & watch)** | `bimmux bimcraft read house.bimc -o house.ir.json [--verify]` | Emits IR v0.3 with native `stair` (incl. landings), `ramp`, typed hosted/path `railing` (`system_types[kind=railing]` with rails, posts, balusters, panels, transitions & 50 mm edge inset), `toposolid`, and `shaft`-cut `floor`/`ceiling`/`roof`/`toposolid` elements, parametric families, nested/shared DAG, face/adaptive/MEP connectors & provenance (auto-applies `.bimmux/family-map.yaml` / `%BIMMUX_FAMILY_MAP%`). Verify conversion geometry against BIMCraft's own GLB export via `--verify` (`--verify-glb ref.glb`, or auto-runs `bimcraft-cli` in a temp folder; checks counts by kind, per-element bbox within `--verify-bbox-tol-mm 1.0`, and closed-body volume within `--verify-vol-tol-pct 0.5`; supports `--json` and exits `2` on mismatch or missing reference geometry). Live sync on save: `bimmux watch house.bimc --apply --target 2026 --emit-ir live.ir.json`. Reverse round-trip: `bimmux bimcraft write out.bimc pulled.ir.json [--base house.bimc]` preserves `stair`/`ramp`/`railing` (incl. railing types & host/side links)/`toposolid`, live `shaft` openings without doubling, `bimmux_sync_key`, and `revit_unique_id`. |
 | **Studio Family Map (`bimmux map`)** | `bimmux map init --target 2026 -o .bimmux/family-map.yaml` | Company-agnostic `family-map.v1.yaml` engine (init from live Revit, `--catalog`, `--dir` of `.rfa`/`.gsm`, or `--csv`). Supports `extends:` cascade, glob/range matchers, `param_map` (incl. `guid:<UUID>`), `computed_params`, `value_map`, `type_name_template`, `type_policy` (`match_only \| duplicate_missing \| sync_params`). Audit via `bimmux map check model.bimc --target 2026 --strict`. |
 | **Python / `build123d` / `CadQuery`** | `python gen.py \| bimmux ...` | `from bimmux_py import Scene, rect_loop`; use `Scene.add_cad()` for OCCT/trimesh solids and `Scene.add_pipe()` / `add_duct()` / `add_cable_tray()` / `add_conduit()` / `add_mep_equipment()` / `route_mep_path()` for IR v0.2 MEP. |
 | **Rhino `.3dm` (headless)** | `bimmux-rhino read model.3dm --map mapping.yaml` | No Rhino GUI required (`rhino3dm`). Auto-generate mapping via `bimmux-rhino init-map`. |
@@ -116,7 +124,7 @@ bimmux-rhino read concept.3dm --map mapping.yaml `
   | bimmux --target 2026 --doc MyModel apply - --fallback-types --colors --prune --timeout-ms 300000 --json
 ```
 Large models are applied in parts:
-- `--batch-seconds <s>` (default `30`) commits about every `<s>` seconds. If an apply is interrupted, repeat the same command: it continues from the last committed part without duplicates. `0` applies everything in one transaction.
+- `--batch-seconds <s>` (default `30`) commits about every `<s>` seconds. If an apply is interrupted, repeat the same command: it continues from the last committed part without duplicates. `0` applies everything in one transaction. Progress of every part (families prepared and loaded, elements in the model) goes to stderr, also with `--json`. If parts stop adding anything, the command ends with `APPLY_STALLED`: report it, do not repeat the command blindly.
 - `--timeout-ms <ms>` (default `120000`) is the wait for one part, not for the whole apply.
 
 Partial transfer (`--only`):

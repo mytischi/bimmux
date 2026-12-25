@@ -6,8 +6,8 @@
 //! BIMCraft/IR Z-up millimetres (`[x*1000, -z*1000, y*1000]`).
 
 use bimmux_geom::{
-    axis_box, box_prism_along_segment, build_family_instance_v03_parts, build_plain_wall_meshes,
-    build_railing_mesh, build_ramp_mesh, build_stair_mesh, curtain_parts, extract_curve_loop_xy,
+    box_prism_along_segment, build_family_instance_v03_parts, build_plain_wall_meshes,
+    build_railing_mesh_v03, build_ramp_mesh, build_stair_mesh, column_prism, curtain_parts, extract_curve_loop_xy,
     extruded_polygon_prism_with_holes, oriented_prism_along_segment_3d, parse_curve_endpoints,
     parse_pt3, resolve_beam_dims_mm, resolve_column_dims_mm, resolve_constrained_height_mm,
     resolve_element_mesh, resolve_slab_thickness_with_source, resolve_wall_thickness_with_source,
@@ -340,12 +340,11 @@ pub fn verify_ir_against_glb_bytes(
             });
             continue;
         }
-        counts_by_kind
-            .entry(item.kind.clone())
-            .or_insert(KindCount { ir: 0, glb: 0 })
-            .ir += 1;
-
         let Some(ref guid) = item.guid else {
+            counts_by_kind
+                .entry(item.kind.clone())
+                .or_insert(KindCount { ir: 0, glb: 0 })
+                .ir += 1;
             skipped.push(SkippedElement {
                 sync_key: Some(item.sync_key),
                 guid: None,
@@ -354,6 +353,16 @@ pub fn verify_ir_against_glb_bytes(
             });
             continue;
         };
+        if item.is_split_part {
+            if let Some(existing) = ir_by_guid.get_mut(guid) {
+                existing.stats = merge_mesh_stats(existing.stats.take(), item.stats);
+                continue;
+            }
+        }
+        counts_by_kind
+            .entry(item.kind.clone())
+            .or_insert(KindCount { ir: 0, glb: 0 })
+            .ir += 1;
         ir_by_guid.insert(guid.clone(), item);
     }
 
@@ -795,6 +804,34 @@ fn compute_parts_stats(parts: &[RawMesh]) -> Option<MeshStats> {
         }
     }
     Some(merged)
+}
+
+fn merge_mesh_stats(a: Option<MeshStats>, b: Option<MeshStats>) -> Option<MeshStats> {
+    match (a, b) {
+        (Some(sa), Some(sb)) => {
+            let bbox = [
+                sa.bbox[0].min(sb.bbox[0]),
+                sa.bbox[1].min(sb.bbox[1]),
+                sa.bbox[2].min(sb.bbox[2]),
+                sa.bbox[3].max(sb.bbox[3]),
+                sa.bbox[4].max(sb.bbox[4]),
+                sa.bbox[5].max(sb.bbox[5]),
+            ];
+            let is_closed = sa.is_closed && sb.is_closed;
+            let volume_mm3 = match (sa.volume_mm3, sb.volume_mm3) {
+                (Some(va), Some(vb)) if is_closed => Some(va + vb),
+                _ => None,
+            };
+            Some(MeshStats {
+                bbox,
+                volume_mm3,
+                is_closed,
+            })
+        }
+        (Some(sa), None) => Some(sa),
+        (None, Some(sb)) => Some(sb),
+        (None, None) => None,
+    }
 }
 
 fn max_bbox_diff_mm(a: [f64; 6], b: [f64; 6]) -> f64 {
@@ -1248,6 +1285,7 @@ struct IrElementGeom {
     kind: String,
     guid: Option<String>,
     non_solid_kind: bool,
+    is_split_part: bool,
     stats: Option<MeshStats>,
 }
 
@@ -1322,6 +1360,11 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
+        let is_split_part = el
+            .get("extensions")
+            .and_then(|x| x.get("bimcraft_split_part"))
+            .is_some();
+
         if matches!(
             kind.as_str(),
             "level" | "grid" | "room" | "area" | "opening" | "property_line"
@@ -1331,6 +1374,7 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
                 kind,
                 guid,
                 non_solid_kind: true,
+                is_split_part: false,
                 stats: None,
             });
             continue;
@@ -1415,12 +1459,17 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
                         None,
                     )
                     .mm;
-                    let (z0, z1) = if kind == "roof" || kind == "ceiling" {
-                        (z_top, z_top + thick)
+                    let mesh_opt = if kind == "toposolid" {
+                        bimmux_geom::build_toposolid_mesh(&pts_xy, &holes_xy, el, scale, z_top, thick)
                     } else {
-                        (z_top - thick, z_top)
+                        let (z0, z1) = if kind == "roof" || kind == "ceiling" {
+                            (z_top, z_top + thick)
+                        } else {
+                            (z_top - thick, z_top)
+                        };
+                        extruded_polygon_prism_with_holes(&pts_xy, &holes_xy, z0, z1)
                     };
-                    if let Some(m) = extruded_polygon_prism_with_holes(&pts_xy, &holes_xy, z0, z1) {
+                    if let Some(m) = mesh_opt {
                         parts.push(m);
                     }
                 }
@@ -1440,26 +1489,8 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
                         defs.column_default_height_mm,
                     );
                     let (col_w, col_d) = resolve_column_dims_mm(el, scale, None);
-                    let hw = col_w * 0.5;
-                    let hd = col_d * 0.5;
-                    let rot_deg = el.get("rotation_deg").and_then(Value::as_f64).unwrap_or(0.0);
-                    if rot_deg.abs() > 1e-4 {
-                        let (sr, cr) = rot_deg.to_radians().sin_cos();
-                        let corners = [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]];
-                        let pts_xy: Vec<[f64; 2]> = corners
-                            .iter()
-                            .map(|&[lx, ly]| [bp[0] + lx * cr - ly * sr, bp[1] + lx * sr + ly * cr])
-                            .collect();
-                        if let Some(m) =
-                            extruded_polygon_prism_with_holes(&pts_xy, &[], z0, z0 + h)
-                        {
-                            parts.push(m);
-                        }
-                    } else {
-                        parts.push(axis_box(
-                            [bp[0] - hw, bp[1] - hd, z0.min(z0 + h)],
-                            [bp[0] + hw, bp[1] + hd, z0.max(z0 + h)],
-                        ));
+                    if let Some(m) = column_prism(el, bp, col_w, col_d, z0, h) {
+                        parts.push(m);
                     }
                 }
             }
@@ -1484,12 +1515,7 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
                 }
             }
             "railing" => {
-                let host_flights = el
-                    .get("host_sync_key")
-                    .and_then(Value::as_str)
-                    .and_then(|hk| v03_ctx.host_flights.get(&hk.trim().to_lowercase()))
-                    .map(Vec::as_slice);
-                if let Some(m) = build_railing_mesh(el, scale, &level_z, host_flights) {
+                if let Some(m) = build_railing_mesh_v03(el, scale, &level_z, &v03_ctx) {
                     parts.push(m);
                 }
             }
@@ -1560,6 +1586,7 @@ fn build_all_ir_element_geoms(ir: &Value) -> Vec<IrElementGeom> {
             kind,
             guid,
             non_solid_kind: false,
+            is_split_part,
             stats,
         });
     }
@@ -1672,6 +1699,7 @@ pub fn build_test_glb(entries: &[(&str, &str, u64, &RawMesh)]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bimmux_geom::axis_box;
     use crate::bimcraft::convert_bimc_project;
     use bimmux_ir::ir::validate_and_enrich_ir;
 

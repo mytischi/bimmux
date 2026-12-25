@@ -1824,13 +1824,100 @@ namespace Bimmux.RevitDaemon
             };
         }
 
+        private static double NarrowestStairRunFt(BimBuildContext b, Dictionary<string, object> el, double defaultWidthFt)
+        {
+            double width = defaultWidthFt;
+            if (el.TryGetValue("runs", out var runsObj) && runsObj is IList<object> runs)
+            {
+                foreach (var run in runs.OfType<Dictionary<string, object>>())
+                {
+                    if (TryGetOptionalDouble(run, "width") is double w && w > 0.0)
+                        width = Math.Min(width, b.Ctx.ToFeet(w));
+                }
+            }
+            return width;
+        }
+
+        /// <summary>
+        /// Height of a run or a landing above the stairs base. The IR elevation is absolute, like the Z of its points;
+        /// files that carry a height above the base instead are recognised by the numbers.
+        /// </summary>
+        private static double RelativeStairElevationFt(
+            BimBuildContext b,
+            double rawElev,
+            Dictionary<string, object> part,
+            string pointsKey,
+            double stairsBaseZFt,
+            double stairsHeightFt)
+        {
+            const double tolFt = 1.0 / 304.8;
+            double absoluteFt = b.Ctx.ToRevitXyz(new List<object> { 0.0, 0.0, rawElev }).Z;
+            if (absoluteFt >= stairsBaseZFt - tolFt &&
+                part.TryGetValue(pointsKey, out var points) &&
+                FirstPointZ(points) is double pointZ &&
+                Math.Abs(b.Ctx.ToFeet(pointZ - rawElev)) < tolFt)
+                return Math.Max(0.0, absoluteFt - stairsBaseZFt);
+            return ComputeRelativeStairElevationFt(b.Ctx.ToFeet(rawElev), stairsBaseZFt, stairsHeightFt);
+        }
+
+        /// <summary>Z of the first point of a point, a list of points or a list of curves.</summary>
+        internal static double? FirstPointZ(object value)
+        {
+            if (value is Dictionary<string, object> curve)
+                return curve.TryGetValue("start", out var start) ? FirstPointZ(start) : null;
+            if (!(value is IList<object> list) || list.Count == 0)
+                return null;
+            if (list[0] is IList<object> || list[0] is Dictionary<string, object>)
+                return FirstPointZ(list[0]);
+            if (list.Count != 3)
+                return null;
+            try { return Convert.ToDouble(list[2]); }
+            catch { return null; }
+        }
+
+        /// <summary>
+        /// Side profile of a monolithic flight: distance along the run and height above its base. The last riser
+        /// belongs to the landing or the floor above, so a flight of N risers has N-1 treads (same body as bimmux-geom).
+        /// </summary>
+        internal static List<(double S, double Z)> ComputeStairFlightProfileFt(
+            double lengthFt,
+            int riserCount,
+            double riserFt,
+            double waistFt)
+        {
+            int treads = Math.Max(1, riserCount - 1);
+            double treadFt = lengthFt / treads;
+            double topFt = riserFt * treads;
+            double cosPitch = lengthFt / Math.Sqrt(lengthFt * lengthFt + topFt * topFt);
+            double waistVerticalFt = Math.Min(waistFt / Math.Max(cosPitch, 0.35), waistFt * 2.8);
+
+            var profile = new List<(double S, double Z)> { (0.0, 0.0) };
+            for (int i = 0; i < treads; i++)
+            {
+                profile.Add((i * treadFt, (i + 1) * riserFt));
+                profile.Add(((i + 1) * treadFt, (i + 1) * riserFt));
+            }
+            double footFt = waistVerticalFt * lengthFt / topFt;
+            if (footFt < lengthFt - 1.0 / 304.8)
+            {
+                profile.Add((lengthFt, Math.Max(topFt - waistVerticalFt, 1.0 / 304.8)));
+                profile.Add((footFt, 0.0));
+            }
+            else
+            {
+                profile.Add((lengthFt, 0.0));
+            }
+            return profile;
+        }
+
         internal static double ComputeRelativeStairElevationFt(
             double rawElevFt,
             double stairsBaseZFt,
             double stairsHeightFt)
         {
-            if (stairsBaseZFt > 1e-4 && rawElevFt > stairsHeightFt + 1e-4 && rawElevFt >= stairsBaseZFt)
-                return rawElevFt - stairsBaseZFt;
+            // The base read back from Revit differs from the IR value by rounding.
+            if (stairsBaseZFt > 1e-4 && rawElevFt > stairsHeightFt + 1e-4 && rawElevFt >= stairsBaseZFt - 1e-3)
+                return Math.Max(0.0, rawElevFt - stairsBaseZFt);
             return Math.Max(0.0, rawElevFt);
         }
 
@@ -2241,43 +2328,16 @@ namespace Bimmux.RevitDaemon
 
             void AddStraightSteps(StairRunGeometryResult geom, int runRisers, double runBaseZ)
             {
-                int n = Math.Max(1, runRisers);
-                double stepDepth = geom.RunLengthFt / Math.Max(1, n);
-                double rx = geom.DirY;
-                double ry = -geom.DirX;
-                double halfW = geom.WidthFt * 0.5;
-
-                for (int i = 0; i < n; i++)
-                {
-                    double d0 = i * stepDepth;
-                    double d1 = (i + 1) * stepDepth;
-                    double zTop = runBaseZ + (i + 1) * riserHeightFt;
-                    double zBot = Math.Max(runBaseZ, zTop - riserHeightFt - waistThicknessFt);
-                    double extrudeH = Math.Max(0.05, zTop - zBot);
-
-                    double x0 = geom.StartFt.X + geom.DirX * d0;
-                    double y0 = geom.StartFt.Y + geom.DirY * d0;
-                    double x1 = geom.StartFt.X + geom.DirX * d1;
-                    double y1 = geom.StartFt.Y + geom.DirY * d1;
-
-                    var p0 = new XYZ(x0 + rx * halfW, y0 + ry * halfW, zBot);
-                    var p1 = new XYZ(x1 + rx * halfW, y1 + ry * halfW, zBot);
-                    var p2 = new XYZ(x1 - rx * halfW, y1 - ry * halfW, zBot);
-                    var p3 = new XYZ(x0 - rx * halfW, y0 - ry * halfW, zBot);
-
-                    var loop = new CurveLoop();
-                    loop.Append(Line.CreateBound(p0, p1));
-                    loop.Append(Line.CreateBound(p1, p2));
-                    loop.Append(Line.CreateBound(p2, p3));
-                    loop.Append(Line.CreateBound(p3, p0));
-
-                    var solid = GeometryCreationUtilities.CreateExtrusionGeometry(
-                        new List<CurveLoop> { loop },
-                        XYZ.BasisZ,
-                        extrudeH);
-                    if (solid != null && solid.Volume > 1e-9)
-                        solids.Add(solid);
-                }
+                var right = new XYZ(geom.DirY, -geom.DirX, 0.0);
+                var origin = new XYZ(geom.StartFt.X, geom.StartFt.Y, runBaseZ) - right.Multiply(geom.WidthFt * 0.5);
+                var points = ComputeStairFlightProfileFt(geom.RunLengthFt, runRisers, riserHeightFt, waistThicknessFt)
+                    .Select(p => new XYZ(origin.X + geom.DirX * p.S, origin.Y + geom.DirY * p.S, origin.Z + p.Z))
+                    .ToList();
+                var loop = new CurveLoop();
+                for (int i = 0; i < points.Count; i++)
+                    loop.Append(Line.CreateBound(points[i], points[(i + 1) % points.Count]));
+                solids.Add(GeometryCreationUtilities.CreateExtrusionGeometry(
+                    new List<CurveLoop> { loop }, right, geom.WidthFt));
             }
 
             if (el.TryGetValue("runs", out var runsObj) && runsObj is IList<object> runsList && runsList.Count > 0)
@@ -2295,7 +2355,7 @@ namespace Bimmux.RevitDaemon
 
                     double? rawBaseElev = TryGetOptionalDouble(rItem, "base_elevation");
                     double runBaseZ = rawBaseElev.HasValue
-                        ? baseZFt + ComputeRelativeStairElevationFt(b.Ctx.ToFeet(rawBaseElev.Value), baseZFt, heightFt)
+                        ? baseZFt + RelativeStairElevationFt(b, rawBaseElev.Value, rItem, "start", baseZFt, heightFt)
                         : curZ;
 
                     if (TryReadPointFt(b.Ctx, rItem.TryGetValue("start", out var sObj) ? sObj : null, runBaseZ, out var sPt))
@@ -2351,7 +2411,7 @@ namespace Bimmux.RevitDaemon
                     if (!lDict.TryGetValue("boundary", out var bndObj) || !(bndObj is IList<object> rawBnd) || rawBnd.Count < 3)
                         continue;
                     double lElevRel = TryGetOptionalDouble(lDict, "elevation") is double le
-                        ? ComputeRelativeStairElevationFt(b.Ctx.ToFeet(le), baseZFt, heightFt)
+                        ? RelativeStairElevationFt(b, le, lDict, "boundary", baseZFt, heightFt)
                         : heightFt * 0.5;
                     double lThick = TryGetOptionalDouble(lDict, "thickness") is double lt && lt > 1e-4
                         ? b.Ctx.ToFeet(lt)
@@ -2437,7 +2497,6 @@ namespace Bimmux.RevitDaemon
                     defaultWidthFt, treadDepthFt, fallbackRisers, waistThicknessFt, syncKey);
             }
 
-            var stairsType = ResolveStairsType(b, JsonCodec.GetString(el, "type_name"), syncKey);
             var (topOffsetFt, effectiveHeightFt) = ComputeStairTopOffsetFt(
                 baseLevel.ProjectElevation,
                 baseOffsetFt,
@@ -2449,6 +2508,15 @@ namespace Bimmux.RevitDaemon
                 throw new ArgumentException($"Stair '{syncKey}' has non-positive effective height between '{baseLevel.Name}' and '{topLevel.Name}'.");
 
             int desiredRisers = ComputeDesiredRisers(effectiveHeightFt, explicitRiserCount);
+            var stairsType = ResolveStairsType(
+                b,
+                JsonCodec.GetString(el, "type_name"),
+                syncKey,
+                waistThicknessFt,
+                TryGetOptionalDouble(el, "waist_thickness").HasValue,
+                effectiveHeightFt / desiredRisers,
+                treadDepthFt,
+                NarrowestStairRunFt(b, el, defaultWidthFt));
             // Respect StairsType calculation rules (MaxRiserHeight / MinTreadDepth) so Revit does not roll back the run transaction.
             try
             {
@@ -2574,7 +2642,7 @@ namespace Bimmux.RevitDaemon
 
                                     double? rawBaseElev = TryGetOptionalDouble(rDict, "base_elevation");
                                     double runBaseAbsZ = rawBaseElev.HasValue
-                                        ? actualStairsBaseZ + ComputeRelativeStairElevationFt(b.Ctx.ToFeet(rawBaseElev.Value), actualStairsBaseZ, effectiveHeightFt)
+                                        ? actualStairsBaseZ + RelativeStairElevationFt(b, rawBaseElev.Value, rDict, runType == "sketched" ? "boundary" : "start", actualStairsBaseZ, effectiveHeightFt)
                                         : nextRunBaseZ;
                                     if (runBaseAbsZ < actualStairsBaseZ)
                                         runBaseAbsZ = actualStairsBaseZ;
@@ -2595,7 +2663,7 @@ namespace Bimmux.RevitDaemon
                                         var sketchedRun = StairsRun.CreateSketchedRun(
                                             b.Doc, createdStairsId, relElev, bndCurves, riserCurves, pathCurves);
                                         createdRuns.Add(sketchedRun);
-                                        nextRunBaseZ = Math.Max(actualStairsBaseZ, sketchedRun.TopElevation);
+                                        nextRunBaseZ = actualStairsBaseZ + sketchedRun.TopElevation;
                                     }
                                     else
                                     {
@@ -2629,7 +2697,7 @@ namespace Bimmux.RevitDaemon
                                         var straightRun = StairsRun.CreateStraightRun(b.Doc, createdStairsId, runLine, just);
                                         try { straightRun.ActualRunWidth = geom.WidthFt; } catch { }
                                         createdRuns.Add(straightRun);
-                                        nextRunBaseZ = Math.Max(actualStairsBaseZ, straightRun.TopElevation);
+                                        nextRunBaseZ = actualStairsBaseZ + straightRun.TopElevation;
                                     }
                                 }
                             }
@@ -2677,8 +2745,8 @@ namespace Bimmux.RevitDaemon
                                         continue;
 
                                     double relElev = TryGetOptionalDouble(lDict, "elevation") is double le
-                                        ? ComputeRelativeStairElevationFt(b.Ctx.ToFeet(le), actualStairsBaseZ, effectiveHeightFt)
-                                        : (createdRuns.Count > 0 ? Math.Max(actualRiserH, createdRuns[0].TopElevation - actualStairsBaseZ) : effectiveHeightFt * 0.5);
+                                        ? RelativeStairElevationFt(b, le, lDict, "boundary", actualStairsBaseZ, effectiveHeightFt)
+                                        : (createdRuns.Count > 0 ? Math.Max(actualRiserH, createdRuns[0].TopElevation) : effectiveHeightFt * 0.5);
                                     double minLandingElev = Math.Max(0.05, actualRiserH * 0.5 + 1e-4);
                                     if (relElev < minLandingElev)
                                         relElev = minLandingElev;
@@ -2947,7 +3015,7 @@ namespace Bimmux.RevitDaemon
             Dictionary<string, object> el,
             TrackRecord existing,
             Level baseLevel,
-            Level topLevel,
+            double? topElevFt,
             double baseOffsetFt,
             double defaultWidthFt,
             double thicknessFt,
@@ -2957,7 +3025,7 @@ namespace Bimmux.RevitDaemon
         {
             double baseZFt = baseLevel.ProjectElevation + baseOffsetFt;
             double totalHeightFt = explicitHeightFt
-                ?? (topLevel != null ? (topLevel.ProjectElevation - baseZFt) : 0.0);
+                ?? (topElevFt.HasValue ? (topElevFt.Value - baseZFt) : 0.0);
 
             var geoms = new List<GeometryObject>();
             var matId = ResolveMaterialId(b, JsonCodec.GetString(el, "material"), syncKey);
@@ -3022,7 +3090,7 @@ namespace Bimmux.RevitDaemon
                 var c = GeometryConverter.ToRevitCurve(curveDict, b.Ctx, b.ShortCurveTol);
                 double runLen = c.Length;
                 double rise = explicitHeightFt
-                    ?? (topLevel != null ? (topLevel.ProjectElevation - baseZFt) : (explicitSlopeTan.HasValue ? explicitSlopeTan.Value * runLen : (Math.Abs(c.GetEndPoint(1).Z - c.GetEndPoint(0).Z) > 1e-4 ? (c.GetEndPoint(1).Z - c.GetEndPoint(0).Z) : runLen / 12.0)));
+                    ?? (topElevFt.HasValue ? (topElevFt.Value - baseZFt) : (explicitSlopeTan.HasValue ? explicitSlopeTan.Value * runLen : (Math.Abs(c.GetEndPoint(1).Z - c.GetEndPoint(0).Z) > 1e-4 ? (c.GetEndPoint(1).Z - c.GetEndPoint(0).Z) : runLen / 12.0)));
                 double endZ = baseZFt + rise;
 
                 if (c is Line ln)
@@ -3108,6 +3176,7 @@ namespace Bimmux.RevitDaemon
             var topLevelName = JsonCodec.GetString(el, "top_level");
             Level topLevel = !string.IsNullOrWhiteSpace(topLevelName) ? ResolveLevel(b, topLevelName, syncKey) : null;
 
+            double? topElevFt = topLevel?.ProjectElevation + b.Ctx.ToFeet(GetDouble(el, "top_offset", 0.0));
             double baseOffsetFt = b.Ctx.ToFeet(GetDouble(el, "base_offset", 0.0));
             double defaultWidthFt = b.Ctx.ToFeet(GetDouble(el, "width", b.Ctx.Units == "m" ? 1.5 : 1500.0));
             double thicknessFt = b.Ctx.ToFeet(GetDouble(el, "thickness", b.Ctx.Units == "m" ? 0.2 : 200.0));
@@ -3118,7 +3187,7 @@ namespace Bimmux.RevitDaemon
             if (rep == "direct_shape")
             {
                 return UpsertRampDirectShape(
-                    b, el, existing, level, topLevel, baseOffsetFt, defaultWidthFt, thicknessFt,
+                    b, el, existing, level, topElevFt, baseOffsetFt, defaultWidthFt, thicknessFt,
                     explicitHeightFt, explicitSlopeTan, syncKey);
             }
 
@@ -3190,7 +3259,7 @@ namespace Bimmux.RevitDaemon
                 defaultWidthFt,
                 level.ProjectElevation,
                 baseOffsetFt,
-                topLevel?.ProjectElevation,
+                topElevFt,
                 explicitHeightFt,
                 explicitSlopeTan,
                 explicitVerts,
