@@ -582,8 +582,19 @@ namespace Bimmux.RevitDaemon
                 string stem = SanitizeFileName(ExpandGlobalTokens(ifcFileStem, doc, now), translit, sanitize);
                 string dest = Path.Combine(string.IsNullOrEmpty(sub) ? outDir : Path.Combine(outDir, sub), stem + ".ifc");
 
+                bool activeViewOnly = ifcView == null
+                    && ifcPlan.VisibleElementsOfCurrentView
+                    && IsExportableIfcView(doc.ActiveView);
+                if (activeViewOnly)
+                {
+                    AddWarn(
+                        warnings,
+                        "ifc_view",
+                        $"The IFC configuration exports only elements visible in the active view '{doc.ActiveView.Name}' ({doc.ActiveView.ViewType}). Set formats.ifc.view to a 3D view, or formats.ifc.options.VisibleElementsOfCurrentView to false to export the entire model.");
+                }
+
                 string plannedViewLabel = ifcView?.Name
-                    ?? (ifcPlan.VisibleElementsOfCurrentView && IsExportableIfcView(doc.ActiveView)
+                    ?? (activeViewOnly
                         ? $"{doc.ActiveView.Name} (active view)"
                         : "(entire model)");
 
