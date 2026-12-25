@@ -30,10 +30,11 @@ pub use primitives::{
     extruded_polygon_prism_with_holes, fit_arc_2d, load_catalog_dimensions, merge_raw_meshes,
     non_neg_f64, oriented_prism_along_segment_3d, parse_arc_mid, parse_catalog_dimensions,
     parse_curve_endpoints, parse_inline_mesh, parse_obj_file_to_raw_mesh, parse_pt3, positive_f64,
-    resolve_beam_dims_mm, resolve_column_dims_mm, resolve_constrained_height_mm,
-    resolve_element_mesh, resolve_slab_thickness_mm, resolve_slab_thickness_with_source,
-    resolve_wall_thickness_mm, resolve_wall_thickness_with_source, wall_curve_length_mm,
-    wall_curve_mesh, ArcParams2d, CatalogDimHints, DimensionHints, HostFlightSegment, RawMesh,
+    resolve_beam_dims_mm, resolve_column_dims_mm, resolve_column_dims_with_source,
+    resolve_constrained_height_mm, resolve_element_mesh, resolve_slab_thickness_mm,
+    resolve_slab_thickness_with_source, resolve_wall_thickness_mm,
+    resolve_wall_thickness_with_source, wall_curve_length_mm, wall_curve_mesh, ArcParams2d,
+    CatalogDimHints, DimensionHints, HostFlightSegment, RawMesh, ResolvedSectionDims,
     ResolvedThickness, SketchCurve2dEval,
 };
 pub use scene::{
