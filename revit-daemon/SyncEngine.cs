@@ -869,7 +869,11 @@ namespace Bimmux.RevitDaemon
                         }
 
                         // Case C — Create or Full Upsert (including SketchEditScope in-place updates & UniqueId adoption)
+                        txContext.BeginElement();
                         var itemRes = BimBuilder.Upsert(buildCtx, el, existing, applyAnnotations, applyColors);
+                        // Revit reports an impossible wall or slab only when it regenerates: do it here, while the
+                        // failure can still be tied to this element and undone alone.
+                        doc.Regenerate();
                         if (itemRes?.Element != null)
                         {
                             long eid = itemRes.Element.Id.Value;
@@ -883,6 +887,7 @@ namespace Bimmux.RevitDaemon
                             batch.ProtectElementId(existing.ElementId);
                         }
                         ElementTracker.Write(itemRes.Element, syncKey, sourceId, hashes.Encoded);
+                        txContext.EndElement(keep: true);
 
                         if (IsMepKind(kind))
                         {
@@ -917,6 +922,8 @@ namespace Bimmux.RevitDaemon
                     catch (Exception ex)
                     {
                         failed++;
+                        if (txContext.EndElement(keep: false))
+                            buildCtx.ForgetUndoneElements();
                         var be = BimmuxException.Classify(ex, syncKey);
                         var warnRec = new Dictionary<string, object>(StringComparer.Ordinal)
                         {

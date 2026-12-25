@@ -32,6 +32,7 @@ namespace Bimmux.RevitDaemon
         private readonly Func<long, string> _resolveSyncKeyByElementId;
         private TransactionGroup _group;
         private Transaction _tx;
+        private SubTransaction _elementTx;
         private BimmuxFailuresPreprocessor _preprocessor;
         private int _txIndex;
         private bool _completed;
@@ -55,6 +56,41 @@ namespace Bimmux.RevitDaemon
             _group = new TransactionGroup(_doc, _groupName);
             _group.Start();
             EnsureTransactionStarted();
+        }
+
+        /// <summary>
+        /// Starts the nested transaction of one element, so an element Revit cannot build is undone alone and the
+        /// rest of the part stays valid.
+        /// </summary>
+        public void BeginElement()
+        {
+            EndElement(keep: true);
+            if (_tx == null || !_tx.HasStarted() || _tx.HasEnded())
+                return;
+            _elementTx = new SubTransaction(_doc);
+            _elementTx.Start();
+        }
+
+        /// <summary>
+        /// Ends the nested transaction of the element. Returns false when there was nothing left to undo: the element
+        /// was built in its own transactions.
+        /// </summary>
+        public bool EndElement(bool keep)
+        {
+            if (_elementTx == null)
+                return false;
+            var stx = _elementTx;
+            _elementTx = null;
+            using (stx)
+            {
+                if (!stx.HasStarted() || stx.HasEnded())
+                    return false;
+                if (keep)
+                    stx.Commit();
+                else
+                    stx.RollBack();
+                return true;
+            }
         }
 
         public bool RunOutsideTransaction(Func<bool> scopeAction)
@@ -201,6 +237,7 @@ namespace Bimmux.RevitDaemon
 
         private void CommitActiveTransaction()
         {
+            EndElement(keep: true);
             if (_tx == null) return;
 
             TransactionStatus status = TransactionStatus.Uninitialized;
@@ -238,6 +275,7 @@ namespace Bimmux.RevitDaemon
         {
             if (!_completed)
             {
+                try { EndElement(keep: false); } catch { }
                 if (_tx != null)
                 {
                     try
@@ -305,6 +343,40 @@ namespace Bimmux.RevitDaemon
         public Dictionary<string, Material> MaterialsByName { get; }
         public Dictionary<string, Workset> WorksetsByName { get; }
         public Dictionary<string, Phase> PhasesByName { get; }
+
+        /// <summary>Drops cached elements that no longer exist after the changes of one element were undone.</summary>
+        public void ForgetUndoneElements()
+        {
+            bool Dead(Element e) => e == null || !e.IsValidObject;
+            WallTypes.RemoveAll(Dead);
+            FloorTypes.RemoveAll(Dead);
+            CeilingTypes.RemoveAll(Dead);
+            RoofTypes.RemoveAll(Dead);
+            ToposolidTypes.RemoveAll(Dead);
+            StairsTypes.RemoveAll(Dead);
+            RailingTypes.RemoveAll(Dead);
+            FamilySymbols.RemoveAll(Dead);
+            DropDead(LevelsByName);
+            DropDead(LevelsBySyncKey);
+            DropDead(ElementsBySyncKey);
+            DropDead(ResolvedFamilySymbols);
+            DropDead(MaterialsByName);
+            // Read again on the next use.
+            _pipingSystemTypes = null;
+            _pipeTypes = null;
+            _pipeInsulationTypes = null;
+            _mechanicalSystemTypes = null;
+            _ductTypes = null;
+            _ductInsulationTypes = null;
+            _cableTrayTypes = null;
+            _conduitTypes = null;
+        }
+
+        private static void DropDead<T>(Dictionary<string, T> map) where T : Element
+        {
+            foreach (var key in map.Where(kv => kv.Value == null || !kv.Value.IsValidObject).Select(kv => kv.Key).ToList())
+                map.Remove(key);
+        }
 
         private List<PipingSystemType> _pipingSystemTypes;
         private List<PipeType> _pipeTypes;
