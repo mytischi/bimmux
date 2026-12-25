@@ -64,6 +64,7 @@ bimmux watch house.bimc --apply --target 2026 --emit-ir live.ir.json --fallback-
 bimmux --target 2026 --doc MyModel pull --origin internal -o pulled.ir.json
 bimmux bimcraft write updated.bimc pulled.ir.json --base house.bimc
 ```
+When running `bimmux bimcraft read --verify` without `--verify-glb`, `bimmux-bimcraft` looks for `bimcraft-cli` in `--bimcraft-cli`, then in the `BIMCRAFT_CLI` environment variable, then on `PATH`.
 
 ### 3. Interactive 3D Cockpit (`bimmux cockpit`) & Headless Agent Render (`bimmux render`)
 ```powershell

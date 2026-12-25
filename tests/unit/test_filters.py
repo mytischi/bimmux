@@ -283,102 +283,532 @@ def test_audit_cli_fail_on_exit_codes(
 
 
 # ---------------------------------------------------------------------------
-# 2. Optional regional plugin `extras/agr/bimmux_agr.py` (opt-in, not in core CLI)
+# 2. Optional regional plugin `extras/agr/bimmux_agr.py` (buildingSMART IDS 1.0)
 # ---------------------------------------------------------------------------
 
 
-def test_agr_missing_params_warns_and_exits_2(clean_box_ir: dict[str, Any], repo_root: Path) -> None:
+_SYNTHETIC_WALL_IDS = """\
+<?xml version="1.0" encoding="UTF-8"?>
+<ids xmlns="http://standards.buildingsmart.org/IDS"
+     xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <info>
+    <title>Synthetic Wall Spec</title>
+    <version>1.0</version>
+    <date>2026-12-01</date>
+  </info>
+  <specifications>
+    <specification name="Walls required properties" ifcVersion="IFC4">
+      <applicability minOccurs="1" maxOccurs="unbounded">
+        <entity>
+          <name><simpleValue>IFCWALL</simpleValue></name>
+        </entity>
+      </applicability>
+      <requirements>
+        <property dataType="IFCTEXT" cardinality="required">
+          <propertySet><simpleValue>RusSet_Common</simpleValue></propertySet>
+          <baseName><simpleValue>RUS_MSSK_Element_Code</simpleValue></baseName>
+          <value>
+            <xs:restriction base="xs:string">
+              <xs:enumeration value="ЭЛ 03 01 09"/>
+              <xs:enumeration value="ЭЛ 03 01 06"/>
+            </xs:restriction>
+          </value>
+        </property>
+        <property dataType="IFCTEXT" cardinality="required">
+          <propertySet><simpleValue>RusSet_Common</simpleValue></propertySet>
+          <baseName><simpleValue>RUS_Name</simpleValue></baseName>
+        </property>
+        <property dataType="IFCREAL" cardinality="required">
+          <propertySet><simpleValue>RusSet_Location</simpleValue></propertySet>
+          <baseName><simpleValue>RUS_Stage</simpleValue></baseName>
+          <value>
+            <xs:restriction base="xs:double">
+              <xs:minInclusive value="1"/>
+              <xs:maxInclusive value="10"/>
+            </xs:restriction>
+          </value>
+        </property>
+        <property dataType="IFCBOOLEAN" cardinality="optional">
+          <propertySet><simpleValue>RusSet_Common</simpleValue></propertySet>
+          <baseName><simpleValue>RUS_IsExternal</simpleValue></baseName>
+        </property>
+        <property dataType="IFCTEXT" cardinality="prohibited">
+          <propertySet><simpleValue>RusSet_Common</simpleValue></propertySet>
+          <baseName><simpleValue>RUS_Deprecated</simpleValue></baseName>
+        </property>
+      </requirements>
+    </specification>
+  </specifications>
+</ids>
+"""
+
+
+def test_agr_requires_ids_flag(clean_box_ir: dict[str, Any], repo_root: Path) -> None:
     script = repo_root / "extras" / "agr" / "bimmux_agr.py"
-    proc = _run_script(sys.executable, script, ["-", "--fail-on", "warn"], stdin_doc=clean_box_ir)
+    proc = _run_script(sys.executable, script, ["-"], stdin_doc=clean_box_ir)
     assert proc.returncode == 2
-
-    out_doc = json.loads(proc.stdout)
-    wall = next(el for el in out_doc["elements"] if el["sync_key"] == "wall/south")
-    agr_ann = next(a for a in wall["annotations"] if a["filter"] == "bimmux-agr")
-    assert agr_ann["status"] == "warn"
-    assert "RUS_Stage" in agr_ann["metrics"]["missing"]
-    assert "RUS_MSSK_Code" in agr_ann["metrics"]["missing"]
+    assert "--ids" in proc.stderr
 
 
-def test_agr_enrich_populates_params_and_passes(
-    clean_box_ir: dict[str, Any],
+def test_agr_ids_pass_fail_report_and_set(
     repo_root: Path,
+    tmp_path: Path,
     validate_ir: Callable[[dict[str, Any]], None],
 ) -> None:
     script = repo_root / "extras" / "agr" / "bimmux_agr.py"
-    proc = _run_script(sys.executable, script, ["-", "--enrich", "--fail-on", "warn"], stdin_doc=clean_box_ir)
-    assert proc.returncode == 0, proc.stderr
+    ids_path = tmp_path / "walls.ids"
+    ids_path.write_text(_SYNTHETIC_WALL_IDS, encoding="utf-8")
 
-    out_doc = json.loads(proc.stdout)
-    validate_ir(out_doc)
-
-    by_key = {el["sync_key"]: el for el in out_doc["elements"]}
-    assert by_key["wall/south"]["parameters"]["RUS_Stage"] == "АГР"
-    assert by_key["wall/south"]["parameters"]["RUS_MSSK_Code"] == "02.01.00.00"
-    assert by_key["slab/L02"]["parameters"]["RUS_MSSK_Code"] == "02.02.00.00"
-    assert by_key["col/C1"]["parameters"]["RUS_MSSK_Code"] == "02.04.00.00"
-    assert by_key["beam/B1"]["parameters"]["RUS_MSSK_Code"] == "02.05.00.00"
-
-    for sk in ("wall/south", "slab/L02", "col/C1", "beam/B1"):
-        ann = next(a for a in by_key[sk]["annotations"] if a["filter"] == "bimmux-agr")
-        assert ann["status"] == "ok"
-
-
-def test_agr_invalid_mssk_format_flagged(repo_root: Path) -> None:
-    script = repo_root / "extras" / "agr" / "bimmux_agr.py"
-    doc = {
+    base_doc: dict[str, Any] = {
         "schema_version": "0.1",
         "units": "mm",
         "elements": [
             {"sync_key": "level/L01", "kind": "level", "name": "L01", "elevation": 0},
             {
-                "sync_key": "wall/bad_mssk",
+                "sync_key": "wall/good",
                 "kind": "wall",
+                "name": "Wall Good",
                 "level": "L01",
-                "type_name": "Generic - 200mm",
                 "curve": {"type": "line", "start": [0, 0, 0], "end": [4000, 0, 0]},
-                "parameters": {"RUS_Stage": "АГР", "RUS_MSSK_Code": "BAD-CODE"},
+                "parameters": {
+                    "RUS_MSSK_Element_Code": "ЭЛ 03 01 09",
+                    "RUS_Name": "Wall 200",
+                    "RUS_Stage": 1,
+                    "RUS_IsExternal": True,
+                },
+            },
+            {
+                "sync_key": "wall/bad",
+                "kind": "wall",
+                "name": "Wall Bad",
+                "level": "L01",
+                "curve": {"type": "line", "start": [4000, 0, 0], "end": [8000, 0, 0]},
+                "parameters": {
+                    "RUS_MSSK_Element_Code": "BAD",
+                    "RUS_Stage": "not-a-number",
+                    "RUS_Deprecated": "forbidden",
+                },
             },
         ],
     }
 
-    proc = _run_script(sys.executable, script, ["-", "--fail-on", "warn"], stdin_doc=doc)
-    assert proc.returncode == 2
-    out_doc = json.loads(proc.stdout)
-    wall = next(el for el in out_doc["elements"] if el["sync_key"] == "wall/bad_mssk")
-    ann = next(a for a in wall["annotations"] if a["filter"] == "bimmux-agr")
-    assert ann["status"] == "warn"
-    assert "RUS_MSSK_Code(invalid:BAD-CODE)" in ann["metrics"]["missing"]
-
-
-def test_agr_custom_rules_json_override(clean_box_ir: dict[str, Any], repo_root: Path, tmp_path: Path) -> None:
-    script = repo_root / "extras" / "agr" / "bimmux_agr.py"
-    custom_rules = tmp_path / "custom_agr_rules.json"
-    custom_rules.write_text(
-        json.dumps(
-            {
-                "default_stage": "П",
-                "mssk_segment_min": 3,
-                "mssk_segment_max": 5,
-                "default_mssk_hints": {"wall": "09.01.00.00"},
-                "type_name_required_kinds": ["wall"],
-                "skip_kinds": ["level", "grid", "floor", "column", "beam"],
-            },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
+    rep_path = tmp_path / "agr_report.json"
+    proc_fail = _run_script(
+        sys.executable,
+        script,
+        ["-", "--ids", str(ids_path), "--report", str(rep_path), "--fail-on", "fail"],
+        stdin_doc=base_doc,
     )
+    assert proc_fail.returncode == 2
+    assert "walls.ids" in proc_fail.stderr
+    assert "Synthetic Wall Spec" in proc_fail.stderr
+    assert "version=1.0" in proc_fail.stderr
+    assert "date=2026-12-01" in proc_fail.stderr
+
+    out_doc = json.loads(proc_fail.stdout)
+    validate_ir(out_doc)
+
+    by_key = {el["sync_key"]: el for el in out_doc["elements"]}
+    assert not [a for a in by_key["wall/good"].get("annotations", []) if a.get("filter") == "bimmux-agr"]
+    bad_ann = next(a for a in by_key["wall/bad"]["annotations"] if a["filter"] == "bimmux-agr")
+    assert bad_ann["status"] == "fail"
+    assert "RUS_MSSK_Element_Code" in bad_ann["metrics"]["issues"]
+    assert "RUS_Name" in bad_ann["metrics"]["issues"]
+    assert "RUS_Stage" in bad_ann["metrics"]["issues"]
+    assert "RUS_Deprecated" in bad_ann["metrics"]["issues"]
+
+    diag = next(d for d in out_doc["diagnostics"] if d.get("code") == "AGR_IDS_SUMMARY")
+    assert diag["level"] == "error"
+    assert diag["metrics"]["elements_passed"] == 1
+    assert diag["metrics"]["elements_failed"] == 1
+
+    rep = json.loads(rep_path.read_text(encoding="utf-8"))
+    assert rep["ok"] is False
+    sp = rep["ids_files"][0]["specifications"][0]
+    assert (sp["applicable"], sp["passed"], sp["failed"], sp["not_checked"]) == (2, 1, 1, 0)
+
+    # Test --set fills only empty values with typed scalars (number/boolean/text) and passes
+    pass_doc: dict[str, Any] = {
+        "schema_version": "0.1",
+        "units": "mm",
+        "elements": [
+            {"sync_key": "level/L01", "kind": "level", "name": "L01", "elevation": 0},
+            {
+                "sync_key": "wall/filled",
+                "kind": "wall",
+                "name": "Wall Filled",
+                "level": "L01",
+                "curve": {"type": "line", "start": [0, 0, 0], "end": [4000, 0, 0]},
+                "parameters": {
+                    "RUS_MSSK_Element_Code": "ЭЛ 03 01 06",
+                    "RUS_Name": "Existing Name",
+                    "RUS_Stage": "",
+                },
+            },
+        ],
+    }
+    proc_ok = _run_script(
+        sys.executable,
+        script,
+        [
+            "-",
+            "--ids",
+            str(ids_path),
+            "--set",
+            "RUS_Stage=2",
+            "--set",
+            "RUS_IsExternal=false",
+            "--set",
+            "RUS_Name=ShouldNotOverwrite",
+            "--fail-on",
+            "warn",
+        ],
+        stdin_doc=pass_doc,
+    )
+    assert proc_ok.returncode == 0, proc_ok.stderr
+    ok_doc = json.loads(proc_ok.stdout)
+    validate_ir(ok_doc)
+    w = next(el for el in ok_doc["elements"] if el["sync_key"] == "wall/filled")
+    assert w["parameters"]["RUS_Stage"] == 2
+    assert w["parameters"]["RUS_IsExternal"] is False
+    assert w["parameters"]["RUS_Name"] == "Existing Name"
+
+
+def test_agr_pset_matching_exact_entity_and_project_info(repo_root: Path, tmp_path: Path) -> None:
+    script = repo_root / "extras" / "agr" / "bimmux_agr.py"
+    ids_xml = """\
+<?xml version="1.0" encoding="UTF-8"?>
+<ids xmlns="http://standards.buildingsmart.org/IDS">
+  <info><title>Set &amp; Project Info</title></info>
+  <specifications>
+    <specification name="Site params" ifcVersion="IFC4">
+      <applicability minOccurs="1" maxOccurs="unbounded">
+        <entity><name><simpleValue>IFCSITE</simpleValue></name></entity>
+      </applicability>
+      <requirements>
+        <property dataType="IFCTEXT" cardinality="required">
+          <propertySet><simpleValue>RusSet_Project</simpleValue></propertySet>
+          <baseName><simpleValue>RUS_LifeCyclePhase</simpleValue></baseName>
+          <value><simpleValue>АГР</simpleValue></value>
+        </property>
+      </requirements>
+    </specification>
+    <specification name="WallStandardCase exact only" ifcVersion="IFC4">
+      <applicability minOccurs="0" maxOccurs="unbounded">
+        <entity><name><simpleValue>IFCWALLSTANDARDCASE</simpleValue></name></entity>
+      </applicability>
+      <requirements>
+        <property dataType="IFCTEXT" cardinality="required">
+          <propertySet><simpleValue>RusSet_Common</simpleValue></propertySet>
+          <baseName><simpleValue>RUS_Name</simpleValue></baseName>
+        </property>
+      </requirements>
+    </specification>
+    <specification name="Wall pset prefix" ifcVersion="IFC4">
+      <applicability minOccurs="0" maxOccurs="unbounded">
+        <entity><name><simpleValue>IFCWALL</simpleValue></name></entity>
+      </applicability>
+      <requirements>
+        <property dataType="IFCTEXT" cardinality="required">
+          <propertySet><simpleValue>RusSet_Common</simpleValue></propertySet>
+          <baseName><simpleValue>RUS_Name</simpleValue></baseName>
+        </property>
+      </requirements>
+    </specification>
+  </specifications>
+</ids>
+"""
+    ids_path = tmp_path / "pset_proj.ids"
+    ids_path.write_text(ids_xml, encoding="utf-8")
+
+    # 1) Without project_info -> IFCSITE is not_checked (never fails); prefixed wrong set fails; exact IFCWALLSTANDARDCASE does not match IfcWall
+    doc_no_pi: dict[str, Any] = {
+        "schema_version": "0.1",
+        "units": "mm",
+        "elements": [
+            {
+                "sync_key": "wall/wrong_set",
+                "kind": "wall",
+                "level": "L01",
+                "curve": {"type": "line", "start": [0, 0, 0], "end": [1000, 0, 0]},
+                "parameters": {"WrongSet.RUS_Name": "X"},
+            },
+            {
+                "sync_key": "wall/ext_pset",
+                "kind": "direct_shape",
+                "extensions": {
+                    "ifc": {
+                        "class": "IfcWall",
+                        "psets": {"RusSet_Common.RUS_Name": "Imported Wall"},
+                    }
+                },
+            },
+            {
+                "sync_key": "wall/std_case",
+                "kind": "direct_shape",
+                "ifc_class": "IfcWallStandardCase",
+                "parameters": {"RUS_Name": "StandardCase Wall"},
+            },
+        ],
+    }
+    rep1_path = tmp_path / "rep1.json"
+    p1 = _run_script(
+        sys.executable,
+        script,
+        ["-", "--ids", str(ids_path), "--report", str(rep1_path), "--fail-on", "fail"],
+        stdin_doc=doc_no_pi,
+    )
+    assert p1.returncode == 2
+    r1 = json.loads(rep1_path.read_text(encoding="utf-8"))
+    by_spec = {s["name"]: s for s in r1["ids_files"][0]["specifications"]}
+    assert by_spec["Site params"]["status"] == "not_checked"
+    assert by_spec["WallStandardCase exact only"]["applicable"] == 1
+    assert by_spec["WallStandardCase exact only"]["passed"] == 1
+    assert by_spec["Wall pset prefix"]["applicable"] == 2
+    assert by_spec["Wall pset prefix"]["passed"] == 1
+    assert by_spec["Wall pset prefix"]["failed"] == 1
+    assert "WrongSet" in by_spec["Wall pset prefix"]["failures"][0]["reasons"][0]
+
+    # 2) With project_info.parameters -> IFCSITE is checked and passes (IFCWALLSTANDARDCASE remains not_checked when absent)
+    doc_with_pi = {
+        "schema_version": "0.1",
+        "units": "mm",
+        "project_info": {"parameters": {"RUS_LifeCyclePhase": "АГР"}},
+        "elements": [],
+    }
+    rep2_path = tmp_path / "rep2.json"
+    p2 = _run_script(
+        sys.executable,
+        script,
+        ["-", "--ids", str(ids_path), "--report", str(rep2_path), "--fail-on", "fail"],
+        stdin_doc=doc_with_pi,
+    )
+    assert p2.returncode == 0, p2.stderr
+    r2 = json.loads(rep2_path.read_text(encoding="utf-8"))
+    by_spec2 = {s["name"]: s for s in r2["ids_files"][0]["specifications"]}
+    assert by_spec2["Site params"]["status"] == "pass"
+    assert by_spec2["Site params"]["applicable"] == 1
+    assert by_spec2["WallStandardCase exact only"]["status"] == "not_checked"
+
+
+def test_agr_xsd_patterns_attributes_bounds_and_not_checked(repo_root: Path, tmp_path: Path) -> None:
+    script = repo_root / "extras" / "agr" / "bimmux_agr.py"
+    ids_xml = """\
+<?xml version="1.0" encoding="UTF-8"?>
+<ids xmlns="http://standards.buildingsmart.org/IDS"
+     xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <info><title>Patterns &amp; Unchecked</title></info>
+  <specifications>
+    <specification name="Attr and XSD pattern" ifcVersion="IFC4">
+      <applicability minOccurs="1" maxOccurs="2">
+        <entity>
+          <name><simpleValue>IFCDOOR</simpleValue></name>
+          <predefinedType><simpleValue>DOOR</simpleValue></predefinedType>
+        </entity>
+      </applicability>
+      <requirements>
+        <attribute cardinality="required">
+          <name><simpleValue>Name</simpleValue></name>
+          <value>
+            <xs:restriction base="xs:string">
+              <xs:pattern value="Дверь-\\d{2}"/>
+              <xs:minLength value="7"/>
+              <xs:maxLength value="10"/>
+            </xs:restriction>
+          </value>
+        </attribute>
+        <attribute cardinality="required">
+          <name><simpleValue>Tag</simpleValue></name>
+          <value>
+            <xs:restriction base="xs:string">
+              <xs:pattern value="\\w+"/>
+              <xs:length value="4"/>
+            </xs:restriction>
+          </value>
+        </attribute>
+        <property dataType="IFCREAL" cardinality="required">
+          <propertySet><simpleValue>RusSet_Quantities</simpleValue></propertySet>
+          <baseName><simpleValue>RUS_Width</simpleValue></baseName>
+          <value>
+            <xs:restriction base="xs:double">
+              <xs:minExclusive value="500"/>
+              <xs:maxExclusive value="2000"/>
+            </xs:restriction>
+          </value>
+        </property>
+      </requirements>
+    </specification>
+    <specification name="Curtain plates not checked in IR" ifcVersion="IFC4">
+      <applicability minOccurs="0" maxOccurs="unbounded">
+        <entity><name><simpleValue>IFCPLATE</simpleValue></name></entity>
+      </applicability>
+      <requirements>
+        <property dataType="IFCTEXT" cardinality="required">
+          <propertySet><simpleValue>RusSet_Common</simpleValue></propertySet>
+          <baseName><simpleValue>RUS_Name</simpleValue></baseName>
+        </property>
+      </requirements>
+    </specification>
+    <specification name="PartOf and classification not checked" ifcVersion="IFC4">
+      <applicability minOccurs="0" maxOccurs="unbounded">
+        <entity><name><simpleValue>IFCWALL</simpleValue></name></entity>
+      </applicability>
+      <requirements>
+        <partOf relation="IFCRELCONTAINEDINSPATIALSTRUCTURE" cardinality="required">
+          <entity><name><simpleValue>IFCBUILDINGSTOREY</simpleValue></name></entity>
+        </partOf>
+        <classification cardinality="required">
+          <value><simpleValue>21-01</simpleValue></value>
+        </classification>
+        <material cardinality="required">
+          <value><simpleValue>Concrete</simpleValue></value>
+        </material>
+      </requirements>
+    </specification>
+    <specification name="Prohibited beams" ifcVersion="IFC4">
+      <applicability minOccurs="0" maxOccurs="0">
+        <entity><name><simpleValue>IFCBEAM</simpleValue></name></entity>
+      </applicability>
+      <requirements/>
+    </specification>
+  </specifications>
+</ids>
+"""
+    ids_path = tmp_path / "facets.ids"
+    ids_path.write_text(ids_xml, encoding="utf-8")
+
+    doc: dict[str, Any] = {
+        "schema_version": "0.3",
+        "units": "mm",
+        "family_definitions": [{"key": "fam/door", "name": "Door", "category": "OST_Doors"}],
+        "elements": [
+            {
+                "sync_key": "door/ok",
+                "kind": "family_instance",
+                "family_ref": "fam/door",
+                "name": "Дверь-01",
+                "extensions": {"ifc": {"predefined_type": "DOOR", "tag": "Д001"}},
+                "parameters": {"RUS_Width": 900.0},
+            },
+            {
+                "sync_key": "door/bad_anchor",
+                "kind": "family_instance",
+                "family_ref": "fam/door",
+                "name": "Дверь-019",  # must fail whole-string XSD pattern Дверь-\d{2}
+                "extensions": {"ifc": {"predefined_type": "DOOR", "tag": "Д002"}},
+                "parameters": {"RUS_Width": 2000.0},  # must fail maxExclusive 2000
+            },
+            {
+                "sync_key": "wall/curtain_1",
+                "kind": "wall",
+                "curtain": {"columns": [1000], "rows": [2500]},
+                "curve": {"type": "line", "start": [0, 0, 0], "end": [3000, 0, 0]},
+            },
+            {
+                "sync_key": "wall/plain_no_mat",
+                "kind": "wall",
+                "curve": {"type": "line", "start": [0, 0, 0], "end": [2000, 0, 0]},
+            },
+            {
+                "sync_key": "beam/prohibited",
+                "kind": "beam",
+                "curve": {"type": "line", "start": [0, 0, 3000], "end": [4000, 0, 3000]},
+            },
+        ],
+    }
+
+    rep_path = tmp_path / "facets_rep.json"
     proc = _run_script(
         sys.executable,
         script,
-        ["-", "--enrich", "--rules", str(custom_rules), "--fail-on", "warn"],
-        stdin_doc=clean_box_ir,
+        ["-", "--ids", str(ids_path), "--report", str(rep_path), "--fail-on", "fail"],
+        stdin_doc=doc,
     )
-    assert proc.returncode == 0, proc.stderr
-    out_doc = json.loads(proc.stdout)
-    wall = next(el for el in out_doc["elements"] if el["sync_key"] == "wall/south")
-    assert wall["parameters"]["RUS_Stage"] == "П"
-    assert wall["parameters"]["RUS_MSSK_Code"] == "09.01.00.00"
+    assert proc.returncode == 2
+    rep = json.loads(rep_path.read_text(encoding="utf-8"))
+    specs = {s["name"]: s for s in rep["ids_files"][0]["specifications"]}
+
+    assert specs["Attr and XSD pattern"]["applicable"] == 2
+    assert specs["Attr and XSD pattern"]["passed"] == 1
+    assert specs["Attr and XSD pattern"]["failed"] == 1
+    assert specs["Curtain plates not checked in IR"]["status"] == "not_checked"
+    assert "curtain wall" in specs["Curtain plates not checked in IR"]["not_checked_reason"].lower()
+    assert specs["PartOf and classification not checked"]["status"] == "not_checked"
+    assert specs["PartOf and classification not checked"]["passed"] == 0
+    assert specs["PartOf and classification not checked"]["not_checked"] == 1
+    assert specs["Prohibited beams"]["status"] == "fail"
+    assert specs["Prohibited beams"]["failed"] == 1
+
+
+def test_agr_repeatable_ids_and_10k_performance(repo_root: Path, tmp_path: Path) -> None:
+    import time
+
+    script = repo_root / "extras" / "agr" / "bimmux_agr.py"
+    ids1 = tmp_path / "a.ids"
+    ids2 = tmp_path / "b.ids"
+    ids1.write_text(_SYNTHETIC_WALL_IDS, encoding="utf-8")
+    ids2.write_text(
+        """\
+<?xml version="1.0" encoding="UTF-8"?>
+<ids xmlns="http://standards.buildingsmart.org/IDS"
+     xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <info><title>Pattern Perf</title></info>
+  <specifications>
+    <specification name="Wall code pattern" ifcVersion="IFC4">
+      <applicability minOccurs="0" maxOccurs="unbounded">
+        <entity><name><simpleValue>IFCWALL</simpleValue></name></entity>
+      </applicability>
+      <requirements>
+        <property dataType="IFCTEXT" cardinality="required">
+          <propertySet><simpleValue>RusSet_Common</simpleValue></propertySet>
+          <baseName><simpleValue>RUS_MSSK_Element_Code</simpleValue></baseName>
+          <value>
+            <xs:restriction base="xs:string">
+              <xs:pattern value="ЭЛ \\d{2} \\d{2} \\d{2}"/>
+            </xs:restriction>
+          </value>
+        </property>
+      </requirements>
+    </specification>
+  </specifications>
+</ids>
+""",
+        encoding="utf-8",
+    )
+
+    # Import directly to benchmark core engine on 10,000 elements without subprocess JSON overhead
+    import importlib.util
+
+    spec_mod = importlib.util.spec_from_file_location("bimmux_agr_perf", script)
+    assert spec_mod and spec_mod.loader
+    mod = importlib.util.module_from_spec(spec_mod)
+    sys.modules["bimmux_agr_perf"] = mod
+    spec_mod.loader.exec_module(mod)
+
+    doc = {
+        "schema_version": "0.1",
+        "units": "mm",
+        "elements": [
+            {
+                "sync_key": f"wall/{i}",
+                "kind": "wall",
+                "parameters": {
+                    "RUS_MSSK_Element_Code": "ЭЛ 03 01 09",
+                    "RUS_Name": f"Wall {i}",
+                    "RUS_Stage": 1,
+                },
+            }
+            for i in range(10_000)
+        ],
+    }
+    ids_docs = [mod.parse_ids_file(ids1), mod.parse_ids_file(ids2)]
+    t0 = time.perf_counter()
+    rep = mod.check_ids(doc, ids_docs)
+    elapsed = time.perf_counter() - t0
+    assert rep["ok"] is True
+    assert rep["summary"]["ids_files"] == 2
+    assert rep["summary"]["elements_passed"] == 20_000
+    assert elapsed < 3.0, f"10k check took too long: {elapsed:.2f}s"
 
 
 # ---------------------------------------------------------------------------

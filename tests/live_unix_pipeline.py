@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Full 5-stage live UNIX pipeline test:
-Rhino .3dm -> bimmux-rhino read | bimmux-struct | bimmux-insolation | bimmux-agr --enrich | bimmux apply --colors -> Revit 2024.
+Rhino .3dm -> bimmux-rhino read | bimmux-struct | bimmux-insolation | bimmux-agr --ids ... | bimmux apply --colors -> Revit 2024.
 """
 
 from __future__ import annotations
@@ -117,9 +117,33 @@ def main() -> int:
     )
     print(f"[3/5] bimmux-insolation (3D trimesh rays, rc=2 on shaded/north fail): {s3.stderr.decode('utf-8', errors='replace').strip()}")
 
-    # Stage 4: AGR parameter pre-check & enrichment
-    s4 = run_stage(["bimmux-agr.cmd", "-", "--enrich"], stdin_bytes=s3.stdout)
-    print(f"[4/5] bimmux-agr --enrich OK: {s4.stderr.decode('utf-8', errors='replace').strip()}")
+    # Stage 4: AGR IDS check with constant --set defaults
+    ids_path = work_dir / "stage4.ids"
+    ids_path.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<ids xmlns="http://standards.buildingsmart.org/IDS">\n'
+        '  <info><title>Pipeline Smoke IDS</title></info>\n'
+        '  <specifications>\n'
+        '    <specification name="Walls stage" ifcVersion="IFC4">\n'
+        '      <applicability minOccurs="1" maxOccurs="unbounded">\n'
+        '        <entity><name><simpleValue>IFCWALL</simpleValue></name></entity>\n'
+        '      </applicability>\n'
+        '      <requirements>\n'
+        '        <property dataType="IFCREAL" cardinality="required">\n'
+        '          <propertySet><simpleValue>RusSet_Location</simpleValue></propertySet>\n'
+        '          <baseName><simpleValue>RUS_Stage</simpleValue></baseName>\n'
+        '        </property>\n'
+        '      </requirements>\n'
+        '    </specification>\n'
+        '  </specifications>\n'
+        '</ids>\n',
+        encoding="utf-8",
+    )
+    s4 = run_stage(
+        ["bimmux-agr.cmd", "-", "--ids", str(ids_path), "--set", "RUS_Stage=1", "--fail-on", "fail"],
+        stdin_bytes=s3.stdout,
+    )
+    print(f"[4/5] bimmux-agr --ids OK: {s4.stderr.decode('utf-8', errors='replace').strip()}")
 
     # Validate full enriched IR against Scene/BIM IR v0.1 JSON Schema
     ir_doc = json.loads(s4.stdout.decode("utf-8"))
