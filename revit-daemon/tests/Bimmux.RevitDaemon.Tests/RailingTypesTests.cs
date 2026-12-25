@@ -455,5 +455,28 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Contains(panelCandidates, p => p.EndsWith("Metric Baluster-Panel.rft", StringComparison.OrdinalIgnoreCase));
             Assert.Contains(panelCandidates, p => p.EndsWith("Метрическая система, балясина-Панель.rft", StringComparison.OrdinalIgnoreCase));
         }
+
+        [Theory]
+        [InlineData("spread", true)]
+        [InlineData("start", false)]
+        public void BuildRailingRevitPlan_WithoutPosts_SpreadBalustersStandAtEnds(string justify, bool atEnds)
+        {
+            var spec = new BimBuilder.RailingTypeSpecModel { HeightMm = 950.0 };
+            spec.Posts.Add(new BimBuilder.RailingPostSpec
+            {
+                Name = "Baluster",
+                IsBaluster = true,
+                WidthMm = 20.0,
+                SpacingMm = 150.0,
+                Justify = justify
+            });
+
+            var plan = BimBuilder.BuildRailingRevitPlan(spec);
+
+            Assert.Single(plan.Pattern);
+            Assert.Equal(atEnds, plan.StartPost != null);
+            Assert.Equal(atEnds, plan.CornerPost != null);
+            Assert.Equal(atEnds, plan.EndPost != null);
+        }
     }
 }

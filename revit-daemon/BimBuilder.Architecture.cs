@@ -4633,6 +4633,7 @@ namespace Bimmux.RevitDaemon
                     if (existingStairRail.GetTypeId() != railingType.Id)
                         existingStairRail.ChangeTypeId(railingType.Id);
                     TrySetRailingHeightOffset(existingStairRail, baseOffsetFt);
+                    ApplyStairRailingInset(b, existingStairRail, el);
                     ApplyRailingFlip(existingStairRail, el);
                     return new BimApplyItemResult { Element = existingStairRail, Action = "updated_in_place" };
                 }
@@ -4667,6 +4668,7 @@ namespace Bimmux.RevitDaemon
                             if (claimedRailing.GetTypeId() != railingType.Id)
                                 claimedRailing.ChangeTypeId(railingType.Id);
                             TrySetRailingHeightOffset(claimedRailing, baseOffsetFt);
+                            ApplyStairRailingInset(b, claimedRailing, el);
                             ApplyRailingFlip(claimedRailing, el);
                             return new BimApplyItemResult { Element = claimedRailing, Action = recreated ? "recreated" : "created" };
                         }
@@ -4725,6 +4727,7 @@ namespace Bimmux.RevitDaemon
                 if (chosenRailing.GetTypeId() != railingType.Id)
                     chosenRailing.ChangeTypeId(railingType.Id);
                 TrySetRailingHeightOffset(chosenRailing, baseOffsetFt);
+                ApplyStairRailingInset(b, chosenRailing, el);
                 ApplyRailingFlip(chosenRailing, el);
 
                 if (remainingToStash.Count > 0)
@@ -4748,6 +4751,7 @@ namespace Bimmux.RevitDaemon
                             if (otherR.GetTypeId() != railingType.Id)
                                 otherR.ChangeTypeId(railingType.Id);
                             TrySetRailingHeightOffset(otherR, baseOffsetFt);
+                            ApplyStairRailingInset(b, otherR, el);
                         }
                     }
                 }

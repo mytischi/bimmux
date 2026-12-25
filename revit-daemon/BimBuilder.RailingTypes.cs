@@ -23,6 +23,8 @@ namespace Bimmux.RevitDaemon
         internal const string OwnRoundBalusterFamily = "bimmux Round Baluster";
         internal const string OwnBalusterPanelFamily = "bimmux Baluster Panel";
 
+        private const string OwnPanelWidthParameter = "Panel Width";
+
         private const int MaxBalusterPatternSubdivisions = 40;
 
         internal enum RailingTemplateKind
@@ -612,6 +614,17 @@ namespace Bimmux.RevitDaemon
                 plan.EndPost = postEntry;
             }
 
+            else if (primaryPost == null && primaryBaluster != null && !primaryBaluster.Single &&
+                     string.Equals(NormalizeRailingJustify(primaryBaluster.Justify), "spread", StringComparison.Ordinal))
+            {
+                // Without posts, evenly spread balusters also stand at the ends and corners.
+                var endEntry = MakePostOrBalusterEntry(primaryBaluster, 0.0, "Baluster");
+                endEntry.IsPost = true;
+                plan.StartPost = endEntry;
+                plan.CornerPost = endEntry;
+                plan.EndPost = endEntry;
+            }
+
             // Stair baluster per tread (steps == 1)
             var perTreadSpec = (primaryBaluster != null && primaryBaluster.Steps == 1)
                 ? primaryBaluster
@@ -1005,6 +1018,33 @@ namespace Bimmux.RevitDaemon
             return ResolveRailingType(b, requestedName, syncKey);
         }
 
+        /// <summary>
+        /// Distance from the edge of the stair to the railing axis: the element's own value, else the one of its type.
+        /// Null when the IR does not describe the type, so the Revit value stays.
+        /// </summary>
+        private static double? ResolveRailingEdgeInsetMm(BimBuildContext b, Dictionary<string, object> el)
+        {
+            double own = ReadOptionalDouble(el, -1.0, "edge_inset_mm");
+            if (own >= 0.0)
+                return own;
+            if (el.TryGetValue("railing_type", out var inlineObj) &&
+                inlineObj is Dictionary<string, object> inlineDict &&
+                TryParseRailingSpec(inlineDict, out var inlineSpec))
+                return inlineSpec.EdgeInsetMm;
+            string typeName = JsonCodec.GetString(el, "type_name")?.Trim();
+            return !string.IsNullOrEmpty(typeName) && b.RailingSpecsByName.TryGetValue(typeName, out var spec)
+                ? spec.EdgeInsetMm
+                : (double?)null;
+        }
+
+        private static void ApplyStairRailingInset(BimBuildContext b, Railing railing, Dictionary<string, object> el)
+        {
+            var inset = ResolveRailingEdgeInsetMm(b, el);
+            var p = railing?.get_Parameter(BuiltInParameter.STAIRS_RAILING_PLACEMENT_OFFSET);
+            if (inset.HasValue && p != null && !p.IsReadOnly)
+                p.Set(inset.Value / 304.8);
+        }
+
         private static RailingType EnsureOwnRailingType(
             BimBuildContext b,
             string requestedName,
@@ -1144,14 +1184,6 @@ namespace Bimmux.RevitDaemon
             }
 
             // 2. Set height and switch off continuous Top Rail so there is no double rail.
-            try
-            {
-                var topHParam = rt.get_Parameter(BuiltInParameter.RAILING_SYSTEM_TOP_RAIL_HEIGHT_PARAM);
-                if (topHParam == null || !topHParam.IsReadOnly)
-                    rt.TopRailHeight = heightFt;
-            }
-            catch { }
-
             var hasTopRailParam = rt.get_Parameter(BuiltInParameter.RAILING_SYSTEM_HAS_TOP_RAIL);
             if (hasTopRailParam != null && !hasTopRailParam.IsReadOnly)
             {
@@ -1166,13 +1198,17 @@ namespace Bimmux.RevitDaemon
             if (railHeightParam != null && !railHeightParam.IsReadOnly)
                 railHeightParam.Set(heightFt);
 
+            // Without a top rail Revit reports the height parameters as read-only, but the property still sets the height.
+            // Rails above this height are rejected, so set it before the rails.
             try
             {
-                var topHParamAfter = rt.get_Parameter(BuiltInParameter.RAILING_SYSTEM_TOP_RAIL_HEIGHT_PARAM);
-                if (topHParamAfter != null && !topHParamAfter.IsReadOnly)
+                if (Math.Abs(rt.TopRailHeight - heightFt) > 1e-9)
                     rt.TopRailHeight = heightFt;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                typeIssues.Add($"could not set the height {FormatSizeMm(plan.HeightMm)} mm ({ex.Message})");
+            }
 
             // 3. Reset baluster/post rail references to Host before clearing existing non-continuous rails.
             string hostRef = BalusterInfo.GetReferenceNameForHost();
@@ -1423,27 +1459,27 @@ namespace Bimmux.RevitDaemon
                 return;
             }
 
-            while (count < resolvedEntries.Count)
-            {
-                pat.DuplicateBaluster(0);
-                count++;
-            }
-            while (count > resolvedEntries.Count)
+            while (count > 1)
             {
                 pat.RemoveBaluster(count - 1);
                 count--;
             }
 
-            for (int i = 0; i < resolvedEntries.Count; i++)
+            // Revit takes a family type created in the same transaction, and references to rails, only in the first row:
+            // in the other rows the API reads and writes the reference as "Host". A copy of the first row goes right
+            // after it and keeps everything, so fill the rows from last to first.
+            for (int i = resolvedEntries.Count - 1; i >= 0; i--)
             {
                 ApplyResolvedBalusterInfo(
-                    pat.GetBaluster(i),
+                    pat.GetBaluster(0),
                     resolvedEntries[i].Entry,
                     resolvedEntries[i].Symbol,
                     isPost: false,
                     actualRailNames,
                     hostRef,
                     typeIssues);
+                if (i > 0)
+                    pat.DuplicateBaluster(0);
             }
         }
 
@@ -1488,7 +1524,8 @@ namespace Bimmux.RevitDaemon
         {
             try
             {
-                target.BalusterFamilyId = sym.Id;
+                if (target.BalusterFamilyId != sym.Id)
+                    target.BalusterFamilyId = sym.Id;
                 target.BaseReferenceName = ResolveActualRailReference(entry.BaseRef, actualRailNames, hostRef);
                 target.BaseOffset = entry.BaseOffsetMm / 304.8;
                 target.TopReferenceName = ResolveActualRailReference(entry.TopRef, actualRailNames, hostRef);
@@ -1685,9 +1722,9 @@ namespace Bimmux.RevitDaemon
             {
                 var dup = (FamilySymbol)symbols[0].Duplicate(symName);
                 dup.LookupParameter("Thickness")?.Set(thicknessMm / 304.8);
-                var pwParam = dup.get_Parameter(BuiltInParameter.STAIRS_RAILING_BALUSTER_WIDTH);
-                if (pwParam != null && !pwParam.IsReadOnly)
-                    pwParam.Set(panelWidthMm / 304.8);
+                var pwParam = dup.LookupParameter(OwnPanelWidthParameter);
+                if (pwParam == null || pwParam.IsReadOnly || !pwParam.Set(panelWidthMm / 304.8))
+                    typeIssues.Add($"could not set the width of panel '{symName}'");
                 ApplyRailingSymbolMaterial(b, dup, material, ownerTypeName);
                 b.FamilySymbols.Add(dup);
                 return dup;
@@ -1910,14 +1947,22 @@ namespace Bimmux.RevitDaemon
                 if (cat != BuiltInCategory.OST_StairsRailingBaluster)
                     return 0;
 
-                var fm = famDoc.FamilyManager;
-                bool hasPanelWidth = fm.get_Parameter(BuiltInParameter.STAIRS_RAILING_BALUSTER_WIDTH) != null;
-                bool hasSlope = fm.get_Parameter(BuiltInParameter.STAIRS_RAILING_BALUSTER_SLOPE_ANGLE) != null;
+                var planes = new FilteredElementCollector(famDoc).OfClass(typeof(ReferencePlane)).Cast<ReferencePlane>().ToList();
+                var sides = FindPanelSidePlanes(planes);
+                bool hasPanelWidth;
+                using (var tx = new Transaction(famDoc, "bimmux: check template"))
+                {
+                    tx.Start();
+                    EnsureFamilyCurrentType(famDoc.FamilyManager);
+                    hasPanelWidth = FindPanelWidthParameter(famDoc, sides) != null;
+                    tx.RollBack();
+                }
+                bool hasSlope = planes.Any(p => Math.Abs(p.Normal.Y) > 0.01 && Math.Abs(p.Normal.Z) > 0.1);
 
                 if (kind == RailingTemplateKind.BalusterPanel)
                     return hasPanelWidth ? 2 : 0;
 
-                // BalusterPost: prefer horizontal-top Baluster-Post template (no Panel Width, no Slope Angle).
+                // BalusterPost: prefer horizontal-top Baluster-Post template (no panel width, no sloped planes).
                 if (!hasPanelWidth && !hasSlope)
                     return 2;
                 return 0;
@@ -2047,10 +2092,7 @@ namespace Bimmux.RevitDaemon
             var planes = new FilteredElementCollector(famDoc).OfClass(typeof(ReferencePlane)).Cast<ReferencePlane>().ToList();
             var centerV = planes.FirstOrDefault(p => Math.Abs(p.Normal.X) > 0.99 && Math.Abs(p.GetPlane().Origin.X) < 1e-4);
             var centerH = planes.FirstOrDefault(p => Math.Abs(p.Normal.Y) > 0.99 && Math.Abs(p.GetPlane().Origin.Y) < 1e-4);
-            var topPlane = planes
-                .Where(p => Math.Abs(p.Normal.Z) > 0.99 && p.GetPlane().Origin.Z > baseLevel.Elevation + 1e-4)
-                .OrderByDescending(p => p.GetPlane().Origin.Z)
-                .FirstOrDefault();
+            var topPlane = FindBalusterTopPlane(famDoc, planes, baseLevel.Elevation);
 
             Reference topRef;
             double topZ;
@@ -2154,9 +2196,6 @@ namespace Bimmux.RevitDaemon
             var fm = famDoc.FamilyManager;
             EnsureFamilyCurrentType(fm);
 
-            if (fm.get_Parameter(BuiltInParameter.STAIRS_RAILING_BALUSTER_WIDTH) == null)
-                throw new InvalidOperationException("Baluster panel template is missing Panel Width parameter.");
-
             var views = new FilteredElementCollector(famDoc).OfClass(typeof(View)).Cast<View>().Where(v => !v.IsTemplate).ToList();
             var plan = views.FirstOrDefault(v => v.ViewType == ViewType.FloorPlan)
                 ?? throw new InvalidOperationException("Baluster panel template has no FloorPlan view.");
@@ -2168,14 +2207,17 @@ namespace Bimmux.RevitDaemon
                 ?? throw new InvalidOperationException("Baluster panel template is missing Center (Left/Right) plane.");
 
             // Side vertical planes perpendicular to Y (driven by Panel Width)
-            var yPlanes = planes
-                .Where(p => Math.Abs(p.Normal.X) < 0.01 && Math.Abs(p.Normal.Y) > 0.99 && Math.Abs(p.GetPlane().Origin.Y) > 1e-4)
-                .OrderBy(p => p.GetPlane().Origin.Y)
-                .ToList();
+            var yPlanes = FindPanelSidePlanes(planes);
             if (yPlanes.Count < 2)
                 throw new InvalidOperationException("Baluster panel template is missing vertical side reference planes.");
             var leftYPlane = yPlanes[0];
             var rightYPlane = yPlanes[yPlanes.Count - 1];
+
+            // The parameter name depends on the template language, so give it one name of our own.
+            var pwParam = FindPanelWidthParameter(famDoc, yPlanes)
+                ?? throw new InvalidOperationException("Baluster panel template has no width parameter between its side planes.");
+            if (!string.Equals(pwParam.Definition.Name, OwnPanelWidthParameter, StringComparison.Ordinal))
+                fm.RenameParameter(pwParam, OwnPanelWidthParameter);
 
             // Top & bottom planes perpendicular to sideView (prefer sloped planes driven by Slope Angle, else horizontal).
             var zCandidates = planes
@@ -2253,16 +2295,74 @@ namespace Bimmux.RevitDaemon
             LinkRailingTypeMaterial(famDoc, body, "bimmux Panel");
 
             // Flex check both Thickness and Panel Width
-            var pwParam = fm.get_Parameter(BuiltInParameter.STAIRS_RAILING_BALUSTER_WIDTH);
-            double? origPw = pwParam != null ? fm.CurrentType?.AsDouble(pwParam) : null;
             fm.Set(pThick, 20.0 / 304.8);
-            if (pwParam != null && origPw.HasValue)
-                fm.Set(pwParam, 1000.0 / 304.8);
+            fm.Set(pwParam, 1000.0 / 304.8);
             famDoc.Regenerate();
             fm.Set(pThick, defThickFt);
-            if (pwParam != null && origPw.HasValue)
-                fm.Set(pwParam, origPw.Value);
+            fm.Set(pwParam, y1 - y0);
             famDoc.Regenerate();
+        }
+
+        private static List<ReferencePlane> FindPanelSidePlanes(IEnumerable<ReferencePlane> planes) => planes
+            .Where(p => Math.Abs(p.Normal.X) < 0.01 && Math.Abs(p.Normal.Y) > 0.99 && Math.Abs(p.GetPlane().Origin.Y) > 1e-4)
+            .OrderBy(p => p.GetPlane().Origin.Y)
+            .ToList();
+
+        /// <summary>
+        /// Finds the template's own type parameter that drives the two side planes. Its name depends on the template
+        /// language, so change every candidate and look which one moves the planes. Needs an open transaction.
+        /// </summary>
+        private static FamilyParameter FindPanelWidthParameter(Document famDoc, List<ReferencePlane> sidePlanes)
+        {
+            if (sidePlanes.Count < 2)
+                return null;
+            var fm = famDoc.FamilyManager;
+            double Span() => sidePlanes[sidePlanes.Count - 1].GetPlane().Origin.Y - sidePlanes[0].GetPlane().Origin.Y;
+            double span = Span();
+            foreach (var p in fm.Parameters.Cast<FamilyParameter>().ToList())
+            {
+                if (p.IsInstance || p.StorageType != StorageType.Double || p.IsDeterminedByFormula)
+                    continue;
+                double? value = fm.CurrentType?.AsDouble(p);
+                if (!value.HasValue || Math.Abs(value.Value - span) > 1e-4)
+                    continue;
+                fm.Set(p, span * 1.2);
+                famDoc.Regenerate();
+                bool drives = Math.Abs(Span() - span * 1.2) < 1e-4;
+                fm.Set(p, span);
+                famDoc.Regenerate();
+                if (drives)
+                    return p;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Finds the horizontal plane that follows the height Revit gives to a placed baluster. The post template also
+        /// has a higher plane with a fixed height; a body tied to it would always stay 900 mm high.
+        /// </summary>
+        private static ReferencePlane FindBalusterTopPlane(Document famDoc, IEnumerable<ReferencePlane> planes, double baseZ)
+        {
+            var horizontal = planes
+                .Where(p => Math.Abs(p.Normal.Z) > 0.99 && p.GetPlane().Origin.Z > baseZ + 1e-4)
+                .OrderBy(p => p.GetPlane().Origin.Z)
+                .ToList();
+            var fm = famDoc.FamilyManager;
+            var height = fm.get_Parameter(BuiltInParameter.STAIRS_RAILING_BALUSTER_HEIGHT);
+            double value = height != null ? fm.CurrentType?.AsDouble(height) ?? 0.0 : 0.0;
+            if (horizontal.Count < 2 || value <= 0.0)
+                return horizontal.FirstOrDefault();
+
+            var before = horizontal.Select(p => p.GetPlane().Origin.Z).ToList();
+            fm.Set(height, value * 1.2);
+            famDoc.Regenerate();
+            int driven = Enumerable.Range(0, horizontal.Count)
+                .Where(i => Math.Abs(horizontal[i].GetPlane().Origin.Z - before[i] - value * 0.2) < 1e-4)
+                .DefaultIfEmpty(0)
+                .First();
+            fm.Set(height, value);
+            famDoc.Regenerate();
+            return horizontal[driven];
         }
 
         private static void AddSymmetricDimension(
@@ -2415,7 +2515,8 @@ namespace Bimmux.RevitDaemon
                     bool skipEnds,
                     out RailingPostSpec postSpec,
                     out bool isPanel,
-                    out double panelWidthMm)
+                    out double panelWidthMm,
+                    BalusterInfo firstRow = null)
                 {
                     postSpec = null;
                     isPanel = false;
@@ -2429,10 +2530,13 @@ namespace Bimmux.RevitDaemon
                     if (isPanel)
                         panelWidthMm = dMm;
 
+                    var refs = firstRow == null
+                        ? (Base: info.BaseReferenceName, Top: info.TopReferenceName)
+                        : RestoreRowReferences(info, firstRow, pp?.StartPost, hostRef);
                     ResolvePulledVerticalRefs(
-                        info.BaseReferenceName,
+                        refs.Base,
                         info.BaseOffset * 304.8,
-                        info.TopReferenceName,
+                        refs.Top,
                         info.TopOffset * 304.8,
                         hostRef,
                         heightMm,
@@ -2502,7 +2606,7 @@ namespace Bimmux.RevitDaemon
                     var panelRow = activeRows[0];
                     var postRow = activeRows[1];
                     double bayMm = (panelRow.Info.DistanceFromPreviousOrSpace + postRow.Info.DistanceFromPreviousOrSpace) * 304.8;
-                    if (TryReadBalusterInfoSpec(postRow.Info, asBaluster: false, spacingMm: bayMm, skipEnds: !hasStartPost, out var midPost, out _, out _))
+                    if (TryReadBalusterInfoSpec(postRow.Info, asBaluster: false, spacingMm: bayMm, skipEnds: !hasStartPost, out var midPost, out _, out _, panelRow.Info))
                         finalPost = midPost;
 
                     ResolvePulledVerticalRefs(
@@ -2540,7 +2644,7 @@ namespace Bimmux.RevitDaemon
                     // (N-1) balusters + 1 intermediate post pattern
                     double stepMm = activeRows[0].Info.DistanceFromPreviousOrSpace * 304.8;
                     double bayMm = activeRows.Sum(r => r.Info.DistanceFromPreviousOrSpace) * 304.8;
-                    if (TryReadBalusterInfoSpec(activeRows[activeRows.Count - 1].Info, asBaluster: false, spacingMm: bayMm, skipEnds: !hasStartPost, out var midPost, out _, out _))
+                    if (TryReadBalusterInfoSpec(activeRows[activeRows.Count - 1].Info, asBaluster: false, spacingMm: bayMm, skipEnds: !hasStartPost, out var midPost, out _, out _, activeRows[0].Info))
                         finalPost = midPost;
                     if (TryReadBalusterInfoSpec(activeRows[0].Info, asBaluster: true, spacingMm: stepMm, skipEnds: false, out var bal, out _, out _))
                         finalBaluster = bal;
@@ -2595,6 +2699,27 @@ namespace Bimmux.RevitDaemon
 
             spec = parsed;
             return true;
+        }
+
+        /// <summary>
+        /// The API reports "Host" as the reference of every pattern row after the first one, even when the row is tied to
+        /// a rail. Take the references from the same post at the start of the railing. Without it, a top that is not
+        /// above the base cannot belong to the host, so use the rail of the first row.
+        /// </summary>
+        private static (string Base, string Top) RestoreRowReferences(
+            BalusterInfo row,
+            BalusterInfo firstRow,
+            BalusterInfo startPost,
+            string hostRef)
+        {
+            if (startPost != null &&
+                startPost.BalusterFamilyId == row.BalusterFamilyId &&
+                Math.Abs(startPost.BaseOffset - row.BaseOffset) < 1e-6 &&
+                Math.Abs(startPost.TopOffset - row.TopOffset) < 1e-6)
+                return (startPost.BaseReferenceName, startPost.TopReferenceName);
+
+            bool topIsHost = string.Equals(row.TopReferenceName, hostRef, StringComparison.OrdinalIgnoreCase);
+            return (row.BaseReferenceName, topIsHost && row.TopOffset <= row.BaseOffset ? firstRow.TopReferenceName : row.TopReferenceName);
         }
 
         private static void ResolvePulledVerticalRefs(
@@ -2731,7 +2856,7 @@ namespace Bimmux.RevitDaemon
             if (string.Equals(sym.FamilyName, OwnBalusterPanelFamily, StringComparison.OrdinalIgnoreCase))
             {
                 double? t = sym.LookupParameter("Thickness")?.AsDouble();
-                double? pw = sym.get_Parameter(BuiltInParameter.STAIRS_RAILING_BALUSTER_WIDTH)?.AsDouble();
+                double? pw = sym.LookupParameter(OwnPanelWidthParameter)?.AsDouble();
                 if (!t.HasValue || t.Value <= 0.0 || !pw.HasValue || pw.Value <= 0.0) return false;
                 isPanel = true;
                 widthMm = t.Value * 304.8;
