@@ -7,6 +7,7 @@ pub mod csg;
 pub mod curtain;
 pub mod prebuilt;
 pub mod primitives;
+pub mod railings;
 pub mod scene;
 pub mod section;
 pub mod toposolid;
@@ -37,6 +38,13 @@ pub use primitives::{
     resolve_wall_thickness_with_source, wall_curve_length_mm, wall_curve_mesh, ArcParams2d,
     CatalogDimHints, DimensionHints, HostFlightSegment, RawMesh, ResolvedSectionDims,
     ResolvedThickness, SketchCurve2dEval,
+};
+pub use railings::{
+    build_railing_mesh_v03, build_typed_railing_mesh, follow_stair_ground, offset_polyline_2d_z,
+    resolve_railing_spec, HostStairGround, PanelSpec, PartShape, Placing, PostKind, PostSpec,
+    RailSpec, RailingCatalog, RailingPartEdit, RailingPartKind, RailingTransition,
+    RailingTypeSpec, StairPadGround, StairRunGround, DEFAULT_RAILING_EDGE_INSET_MM,
+    DEFAULT_TOP_RAIL_NAME,
 };
 pub use scene::{
     compare_ir_scenes, ir_to_viewer_scene, ir_to_viewer_scene_with_prebuilt, SceneOptions,

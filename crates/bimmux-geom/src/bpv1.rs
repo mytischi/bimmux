@@ -6,13 +6,14 @@
 
 use crate::prebuilt::{parse_inline_mesh_parts, PrebuiltMeshMap};
 use crate::primitives::{
-    axis_box, box_prism_along_segment, build_railing_mesh, build_ramp_mesh, build_stair_mesh,
+    axis_box, box_prism_along_segment, build_ramp_mesh, build_stair_mesh,
     extract_curve_loop_xy, extruded_polygon_prism_with_holes, non_neg_f64,
     oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, positive_f64,
     resolve_beam_dims_mm, resolve_column_dims_mm, resolve_constrained_height_mm,
     resolve_element_mesh, resolve_slab_thickness_with_source, resolve_wall_thickness_with_source,
     wall_curve_mesh, RawMesh,
 };
+use crate::railings::build_railing_mesh_v03;
 use crate::v03::{build_family_instance_v03_parts, IrV03Context};
 use crate::wall_joins::build_plain_wall_meshes;
 use bimmux_ir::defaults::geometry_defaults;
@@ -880,12 +881,7 @@ pub(crate) fn build_element_meshes(
             }
         }
         "railing" => {
-            let host_flights = el
-                .get("host_sync_key")
-                .and_then(Value::as_str)
-                .and_then(|hk| v03_ctx.host_flights.get(&hk.trim().to_lowercase()))
-                .map(Vec::as_slice);
-            if let Some(m) = build_railing_mesh(el, scale, level_z, host_flights) {
+            if let Some(m) = build_railing_mesh_v03(el, scale, level_z, v03_ctx) {
                 parts.push((m, ROLE_SOLID, solid_rgba));
             }
         }

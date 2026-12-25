@@ -126,9 +126,11 @@ pub struct IrV03Context<'a> {
     pub host_walls: HashMap<String, HostWallInfo>,
     pub wall_join_index: crate::wall_joins::WallJoinIndex,
     pub host_flights: HashMap<String, Vec<HostFlightSegment>>,
+    pub host_stairs: HashMap<String, crate::railings::HostStairGround>,
     pub wall_openings: HashMap<String, Vec<WallOpeningBox>>,
     pub level_z: HashMap<String, f64>,
     pub curtain: crate::curtain::CurtainCatalog,
+    pub railings: crate::railings::RailingCatalog,
 }
 
 #[derive(Debug, Clone)]
@@ -342,6 +344,7 @@ impl<'a> IrV03Context<'a> {
         }
 
         let curtain = crate::curtain::CurtainCatalog::from_doc(doc);
+        let railings = crate::railings::RailingCatalog::from_doc(doc);
         for (name, ct) in &curtain.types {
             let thick = ct.thickness_mm();
             if thick > 0.0 {
@@ -569,6 +572,7 @@ impl<'a> IrV03Context<'a> {
         }
 
         let mut host_flights: HashMap<String, Vec<HostFlightSegment>> = HashMap::new();
+        let mut host_stairs: HashMap<String, crate::railings::HostStairGround> = HashMap::new();
         for el in elements {
             let kind = el.get("kind").and_then(Value::as_str).unwrap_or("");
             if !kind.eq_ignore_ascii_case("stair") && !kind.eq_ignore_ascii_case("ramp") {
@@ -577,9 +581,17 @@ impl<'a> IrV03Context<'a> {
             let Some(sk) = el.get("sync_key").and_then(Value::as_str) else {
                 continue;
             };
+            let sk_lc = sk.trim().to_lowercase();
             let flights = extract_stair_or_ramp_flights(el, scale, level_z);
             if !flights.is_empty() {
-                host_flights.insert(sk.trim().to_lowercase(), flights);
+                host_flights.insert(sk_lc.clone(), flights);
+            }
+            if kind.eq_ignore_ascii_case("stair") {
+                if let Some(st_ground) =
+                    crate::railings::HostStairGround::from_ir_stair(el, scale, level_z)
+                {
+                    host_stairs.insert(sk_lc, st_ground);
+                }
             }
         }
 
@@ -596,9 +608,11 @@ impl<'a> IrV03Context<'a> {
             host_walls,
             wall_join_index,
             host_flights,
+            host_stairs,
             wall_openings,
             level_z: level_z.clone(),
             curtain,
+            railings,
         }
     }
 
