@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using Xunit;
 
 namespace Bimmux.RevitDaemon.Tests
@@ -1784,6 +1785,54 @@ namespace Bimmux.RevitDaemon.Tests
             // 5. Relative vs absolute landing elevation resolution
             Assert.Equal(5.0, BimBuilder.ComputeRelativeStairElevationFt(5.0, 10.0, 10.0), 6);
             Assert.Equal(5.0, BimBuilder.ComputeRelativeStairElevationFt(15.0, 10.0, 10.0), 6);
+            // An absolute elevation that rounding puts just below the base is still absolute, not base + base
+            Assert.Equal(0.0, BimBuilder.ComputeRelativeStairElevationFt(55.1181102362, 55.1181102363, 5.9), 6);
+        }
+
+        [Fact]
+        public void StairFlightProfile_LeavesTheLastRiserToTheFloorAbove()
+        {
+            // 11 risers @ 150 mm, 10 treads @ 300 mm, waist 180 mm: the same body as in bimmux-geom
+            var p = BimBuilder.ComputeStairFlightProfileFt(3000.0, 11, 150.0, 180.0);
+            Assert.Equal(1500.0, p.Max(q => q.Z), 6);
+            Assert.Equal(3000.0, p.Max(q => q.S), 6);
+            double area = 0.0;
+            for (int i = 0; i < p.Count; i++)
+            {
+                var (a, c) = (p[i], p[(i + 1) % p.Count]);
+                area += (a.S * c.Z - c.S * a.Z) / 2.0;
+            }
+            double down = 180.0 * Math.Sqrt(1.25);
+            double expected = 300.0 * 150.0 * 55.0 - 0.5 * (3000.0 - down / 0.5) * (1500.0 - down);
+            Assert.Equal(expected, Math.Abs(area), 3);
+        }
+
+        [Fact]
+        public void FirstPointZ_ReadsPointsAndCurves()
+        {
+            var pt = new List<object> { 1.0, 2.0, 1650.0 };
+            Assert.Equal(1650.0, BimBuilder.FirstPointZ(pt));
+            Assert.Equal(1650.0, BimBuilder.FirstPointZ(new List<object> { pt, pt }));
+            Assert.Equal(1650.0, BimBuilder.FirstPointZ(new List<object> { new Dictionary<string, object> { ["start"] = pt } }));
+            Assert.Null(BimBuilder.FirstPointZ(new List<object> { 1.0, 2.0 }));
+            Assert.Null(BimBuilder.FirstPointZ(null));
+        }
+
+        [Fact]
+        public void OwnTypeNames_KeepTheRequestedNameAndAddTheSizeOnlyOnConflict()
+        {
+            Assert.Equal("Pylon 250x900", BimBuilder.OwnTypeName(" Pylon 250x900 ", "x"));
+            Assert.Equal("A_B", BimBuilder.OwnTypeName("A:B", "x"));
+            Assert.Equal("250x900", BimBuilder.OwnTypeName(null, "250x900"));
+            Assert.Equal("250.5", BimBuilder.FormatSizeMm(250.5));
+
+            var sizes = new Dictionary<string, string> { ["Pylon"] = "250x900" };
+            string Pick(string size) => BimBuilder.PickOwnTypeName(
+                "Pylon", size, sizes.ContainsKey, n => sizes[n] == size);
+            Assert.Equal("Pylon", Pick("250x900"));
+            Assert.Equal("Pylon (300x900)", Pick("300x900"));
+            sizes["Pylon (300x900)"] = "other";
+            Assert.Equal("Pylon (300x900) 2", Pick("300x900"));
         }
 
         [Fact]

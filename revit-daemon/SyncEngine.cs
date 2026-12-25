@@ -1575,6 +1575,20 @@ namespace Bimmux.RevitDaemon
                     };
                     if (topLvl != null && !string.IsNullOrEmpty(topLvl.Name))
                         fields["top_level"] = topLvl.Name;
+                    if (typeEl is StairsType stairsType &&
+                        targetDoc.GetElement(stairsType.RunType) is StairsRunType runType && runType.IsMonolithic)
+                        fields["waist_thickness"] = ctx.FromFeet(runType.StructuralDepth);
+
+                    // Revit counts run and landing elevations from the stairs base and may draw their curves there.
+                    // In the IR both the elevation and the points are absolute.
+                    double PartZ(double relativeFt) => st.BaseElevation + relativeFt;
+                    object PartElevation(double relativeFt) =>
+                        ((IList<object>)ctx.FromRevitXyz(XfPt(new XYZ(0.0, 0.0, PartZ(relativeFt)))))[2];
+                    Transform PartXf(Curve c, double relativeFt)
+                    {
+                        var lift = Transform.CreateTranslation(new XYZ(0.0, 0.0, PartZ(relativeFt) - c.GetEndPoint(0).Z));
+                        return linkXf == null ? lift : linkXf.Multiply(lift);
+                    }
 
                     var pulledRuns = new List<object>();
                     double? firstRunWidth = null;
@@ -1595,7 +1609,7 @@ namespace Bimmux.RevitDaemon
                                     ["type"] = run.StairsRunStyle == StairsRunStyle.Sketched ? "sketched" : "straight",
                                     ["width"] = runW,
                                     ["riser_count"] = run.ActualRisersNumber,
-                                    ["base_elevation"] = ctx.FromFeet(run.BaseElevation - st.BaseElevation)
+                                    ["base_elevation"] = PartElevation(run.BaseElevation)
                                 };
 
                                 var runPath = run.GetStairsPath();
@@ -1604,12 +1618,13 @@ namespace Bimmux.RevitDaemon
                                     var pathCurves = runPath.ToList();
                                     if (run.StairsRunStyle == StairsRunStyle.Straight && pathCurves.Count > 0)
                                     {
-                                        runDict["start"] = ctx.FromRevitXyz(XfPt(pathCurves[0].GetEndPoint(0)));
-                                        runDict["end"] = ctx.FromRevitXyz(XfPt(pathCurves[pathCurves.Count - 1].GetEndPoint(1)));
+                                        var pathXf = PartXf(pathCurves[0], run.BaseElevation);
+                                        runDict["start"] = ctx.FromRevitXyz(pathXf.OfPoint(pathCurves[0].GetEndPoint(0)));
+                                        runDict["end"] = ctx.FromRevitXyz(pathXf.OfPoint(pathCurves[pathCurves.Count - 1].GetEndPoint(1)));
                                     }
                                     else if (pathCurves.Count > 0)
                                     {
-                                        runDict["path"] = pathCurves.Select(c => (object)GeometryConverter.FromRevitCurve(c, ctx, linkXf)).ToList();
+                                        runDict["path"] = pathCurves.Select(c => (object)GeometryConverter.FromRevitCurve(c, ctx, PartXf(c, run.BaseElevation))).ToList();
                                     }
                                 }
 
@@ -1617,7 +1632,7 @@ namespace Bimmux.RevitDaemon
                                 {
                                     var runBnd = run.GetFootprintBoundary();
                                     if (runBnd != null)
-                                        runDict["boundary"] = runBnd.Select(c => (object)GeometryConverter.FromRevitCurve(c, ctx, linkXf)).ToList();
+                                        runDict["boundary"] = runBnd.Select(c => (object)GeometryConverter.FromRevitCurve(c, ctx, PartXf(c, run.BaseElevation))).ToList();
                                 }
 
                                 pulledRuns.Add(runDict);
@@ -1642,12 +1657,12 @@ namespace Bimmux.RevitDaemon
                                 if (!(targetDoc.GetElement(lid) is StairsLanding landing)) continue;
                                 var bndLoop = landing.GetFootprintBoundary();
                                 if (bndLoop == null) continue;
-                                var bndCurves = bndLoop.Select(c => (object)GeometryConverter.FromRevitCurve(c, ctx, linkXf)).ToList();
+                                var bndCurves = bndLoop.Select(c => (object)GeometryConverter.FromRevitCurve(c, ctx, PartXf(c, landing.BaseElevation))).ToList();
                                 if (bndCurves.Count == 0) continue;
 
                                 pulledLandings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                                 {
-                                    ["elevation"] = ctx.FromFeet(landing.BaseElevation - st.BaseElevation),
+                                    ["elevation"] = PartElevation(landing.BaseElevation),
                                     ["thickness"] = ctx.FromFeet(landing.Thickness),
                                     ["boundary"] = bndCurves
                                 });

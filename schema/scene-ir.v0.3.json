@@ -1689,7 +1689,8 @@
           "exclusiveMinimum": 0
         },
         "base_elevation": {
-          "type": "number"
+          "type": "number",
+          "description": "Absolute elevation of the flight start, like the Z of its points; not the height above the stair base."
         },
         "boundary": {
           "$ref": "#/$defs/curve_loop"
@@ -1729,7 +1730,8 @@
       "additionalProperties": true,
       "properties": {
         "elevation": {
-          "type": "number"
+          "type": "number",
+          "description": "Absolute elevation of the landing top."
         },
         "thickness": {
           "type": "number",

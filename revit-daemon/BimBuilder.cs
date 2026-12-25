@@ -320,6 +320,8 @@ namespace Bimmux.RevitDaemon
         public Document Doc { get; }
         public CoordContext Ctx { get; }
         public bool FallbackTypes { get; }
+        /// <summary>Generated families that could not be built: not tried again for every element.</summary>
+        public HashSet<string> FailedOwnFamilies { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public string BaseDir { get; }
         public List<Dictionary<string, object>> Warnings { get; }
         public BatchTransactionContext TxContext { get; }
@@ -562,6 +564,7 @@ namespace Bimmux.RevitDaemon
                 ["OST_ElectricalEquipment"] = new[] { "Metric Electrical Equipment.rft", "Метрическая система, электрооборудование.rft" },
                 ["OST_ElectricalFixtures"] = new[] { "Metric Electrical Fixture.rft", "Метрическая система, электрический прибор.rft" },
                 ["OST_MechanicalEquipment"] = new[] { "Metric Mechanical Equipment.rft", "Метрическая система, оборудование.rft" },
+                ["OST_Columns"] = new[] { "Metric Column.rft", "Метрическая система, колонна.rft" },
                 ["OST_StructuralColumns"] = new[] { "Metric Structural Column.rft", "Метрическая система, несущая колонна.rft" },
                 ["OST_StructuralFraming"] = new[] { "Metric Structural Framing - Beams and Braces.rft", "Метрическая система, каркас несущий - балки и раскосы.rft" },
                 ["OST_GenericModel"] = new[] { "Metric Generic Model.rft", "Метрическая система, типовая модель.rft" }
@@ -1759,12 +1762,24 @@ namespace Bimmux.RevitDaemon
             throw MissingTypeEx("RoofType", typeName, syncKey, b.RoofTypes.Select(t => t.Name));
         }
 
-        private static StairsType ResolveStairsType(BimBuildContext b, string typeName, string syncKey)
+        private static StairsType ResolveStairsType(
+            BimBuildContext b,
+            string typeName,
+            string syncKey,
+            double waistFt,
+            double riserFt,
+            double treadFt,
+            double widthFt)
         {
             if (!string.IsNullOrEmpty(typeName))
             {
                 var exact = b.StairsTypes.FirstOrDefault(t => string.Equals(t.Name, typeName, StringComparison.OrdinalIgnoreCase));
-                if (exact != null) return exact;
+                if (exact != null && !IsOwnType(exact)) return exact;
+            }
+            if (b.FallbackTypes || string.IsNullOrEmpty(typeName))
+            {
+                var own = EnsureOwnStairsType(b, typeName, waistFt, riserFt, treadFt, widthFt);
+                if (own != null) return own;
             }
             var fb = b.StairsTypes.FirstOrDefault();
             if ((b.FallbackTypes || string.IsNullOrEmpty(typeName)) && fb != null)
