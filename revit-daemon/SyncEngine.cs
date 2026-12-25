@@ -345,6 +345,7 @@ namespace Bimmux.RevitDaemon
                     else if (stKind == "ceiling") ceilingTypes.Add(stName);
                     else if (stKind == "roof") roofTypes.Add(stName);
                     else if (stKind == "toposolid") toposolidTypes.Add(stName);
+                    else if (stKind == "railing" && BimBuilder.TryParseRailingSystemTypeSpec(st, out _)) railingTypes.Add(stName);
                 }
             }
 
@@ -475,7 +476,7 @@ namespace Bimmux.RevitDaemon
                          BimBuilder.SelectRampRepresentation(el) != "direct_shape" &&
                          !BimBuilder.WillCreateOwnRampFloorType(fallbackTypes, reqType, hasCompoundFloorSeed))
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "floor_type", ["requested"] = reqType });
-                else if (kind == "railing" && !string.IsNullOrEmpty(reqType) && !railingTypes.Contains(reqType))
+                else if (kind == "railing" && !string.IsNullOrEmpty(reqType) && !railingTypes.Contains(reqType) && !BimBuilder.HasInlineRailingTypeSpec(el))
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "railing_type", ["requested"] = reqType });
                 else if (kind == "pipe" && !string.IsNullOrEmpty(reqType) && !pipeTypes.Contains(reqType))
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "pipe_type", ["requested"] = reqType });
@@ -877,6 +878,13 @@ namespace Bimmux.RevitDaemon
                         hasWriteParams: hasWriteParams,
                         colorsRequested: colorsRequested);
 
+                    if (plannedAction == "noop" &&
+                        existing?.Element != null &&
+                        BimBuilder.NeedsRailingTypeRebind(buildCtx, existing.Element, el))
+                    {
+                        plannedAction = "update";
+                    }
+
                     // extensions.ifc is excluded from canonical content_hash, so detect changes against
                     // live Revit IFC_EXPORT_ELEMENT_AS / IFC_EXPORT_ELEMENT_TYPE_AS on otherwise-noop updates.
                     // Also trigger metadata-only update when --shared-params supplies missing/empty parameters.
@@ -1269,9 +1277,11 @@ namespace Bimmux.RevitDaemon
             var ctx = new CoordContext(doc, headerIr);
             var outElements = new List<object>();
             var outDiagnostics = new List<object>();
+            var outSystemTypes = new List<object>();
+            var seenSystemTypeNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             bool pulledAnyMep = false;
 
-            PullFromDocument(doc, ctx, null, null, cats, trackedOnly, includeInserts, insertsAsInstances, includeQuantities, extraParams, outElements, outDiagnostics, ref pulledAnyMep);
+            PullFromDocument(doc, ctx, null, null, cats, trackedOnly, includeInserts, insertsAsInstances, includeQuantities, extraParams, outElements, outDiagnostics, outSystemTypes, seenSystemTypeNames, ref pulledAnyMep);
 
             int linksIncluded = 0;
             if (includeLinks)
@@ -1288,14 +1298,14 @@ namespace Bimmux.RevitDaemon
                         ["link_instance_id"] = linkInst.Id.Value
                     };
                     // Linked elements are usually untracked in host ES, so always pull all requested categories from links
-                    PullFromDocument(linkDoc, ctx, xf, linkMeta, cats, trackedOnly: false, includeInserts: includeInserts, insertsAsInstances: insertsAsInstances, includeQuantities: includeQuantities, extraParams: extraParams, outElements: outElements, outDiagnostics: outDiagnostics, ref pulledAnyMep);
+                    PullFromDocument(linkDoc, ctx, xf, linkMeta, cats, trackedOnly: false, includeInserts: includeInserts, insertsAsInstances: insertsAsInstances, includeQuantities: includeQuantities, extraParams: extraParams, outElements: outElements, outDiagnostics: outDiagnostics, outSystemTypes: outSystemTypes, seenSystemTypeNames: seenSystemTypeNames, ref pulledAnyMep);
                     linksIncluded++;
                 }
             }
 
             var resultDoc = new Dictionary<string, object>(StringComparer.Ordinal)
             {
-                ["schema_version"] = pulledAnyMep ? "0.2" : "0.1",
+                ["schema_version"] = outSystemTypes.Count > 0 ? "0.3" : (pulledAnyMep ? "0.2" : "0.1"),
                 ["units"] = units,
                 ["coord_system"] = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
@@ -1317,6 +1327,8 @@ namespace Bimmux.RevitDaemon
                 },
                 ["elements"] = outElements
             };
+            if (outSystemTypes.Count > 0)
+                resultDoc["system_types"] = outSystemTypes;
             var pulledProjectInfo = ExtractPulledProjectInfo(doc, extraParams);
             if (pulledProjectInfo != null)
                 resultDoc["project_info"] = pulledProjectInfo;
@@ -1399,6 +1411,8 @@ namespace Bimmux.RevitDaemon
             IList<string> extraParams,
             List<object> outElements,
             List<object> outDiagnostics,
+            List<object> outSystemTypes,
+            HashSet<string> seenSystemTypeNames,
             ref bool pulledAnyMep)
         {
             bool Want(string name) => cats.Contains("all") || cats.Contains(name);
@@ -2150,6 +2164,17 @@ namespace Bimmux.RevitDaemon
                         ["type_name"] = typeEl?.Name ?? string.Empty,
                         ["base_offset"] = ctx.FromFeet(baseOffsetFt)
                     };
+                    if (rl.Flipped)
+                        fields["flip"] = true;
+
+                    if (typeEl is RailingType railingTypeEl &&
+                        !string.IsNullOrEmpty(railingTypeEl.Name) &&
+                        !seenSystemTypeNames.Contains("railing:" + railingTypeEl.Name) &&
+                        BimBuilder.TryBuildPulledRailingSystemType(targetDoc, railingTypeEl, out var pulledSysType))
+                    {
+                        seenSystemTypeNames.Add("railing:" + railingTypeEl.Name);
+                        outSystemTypes.Add(pulledSysType);
+                    }
 
                     try
                     {

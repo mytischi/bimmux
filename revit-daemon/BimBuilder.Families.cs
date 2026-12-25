@@ -643,6 +643,8 @@ namespace Bimmux.RevitDaemon
                 return EnsureMullionType(b, sysDef, name);
             if (kind == "curtain_panel")
                 return EnsureCurtainPanelType(b, sysDef, name);
+            if (kind == "railing")
+                return EnsureRailingSystemType(b, sysDef, name);
             if (kind == "wall" && JsonCodec.FindObject(sysDef, "curtain") is Dictionary<string, object> curtainDef)
                 return EnsureCurtainWallType(b, curtainDef, name);
 
