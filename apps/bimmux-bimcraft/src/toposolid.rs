@@ -487,6 +487,14 @@ pub fn sync_toposolid_system_types_to_bimc(
                         .as_object_mut()
                         .unwrap();
                     let mat_guid = ensure_library_entry(lib, next_id, "material", mname);
+                    let mats_map = project
+                        .entry("materials".to_string())
+                        .or_insert_with(|| Value::Object(Map::new()))
+                        .as_object_mut()
+                        .unwrap();
+                    mats_map
+                        .entry(mname.to_string())
+                        .or_insert_with(|| json!({ "color": [180, 180, 180] }));
                     lo.insert("material".to_string(), json!(mat_guid));
                 }
                 if l.get("variable").and_then(Value::as_bool).unwrap_or(false) {
@@ -503,7 +511,17 @@ pub fn sync_toposolid_system_types_to_bimc(
 
         let types_obj = project
             .entry("types".to_string())
-            .or_insert_with(|| json!({ "wall": {}, "floor": {}, "roof": {}, "ceiling": {}, "toposolid": {} }))
+            .or_insert_with(|| {
+                json!({
+                    "wall": {},
+                    "floor": {},
+                    "door": {},
+                    "window": {},
+                    "roof": {},
+                    "ceiling": {},
+                    "toposolid": {}
+                })
+            })
             .as_object_mut()
             .unwrap();
         let topo_map = types_obj
@@ -592,6 +610,27 @@ pub fn write_toposolid_to_bimc(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("Generic - 300mm");
+    project
+        .entry("types".to_string())
+        .or_insert_with(|| {
+            json!({
+                "wall": {},
+                "floor": {},
+                "door": {},
+                "window": {},
+                "roof": {},
+                "ceiling": {},
+                "toposolid": {}
+            })
+        })
+        .as_object_mut()
+        .unwrap()
+        .entry("toposolid".to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .unwrap()
+        .entry(type_name.to_string())
+        .or_insert_with(|| json!({ "thickness": 300.0 }));
 
     let (id_str, guid, is_upd) = resolve_or_alloc(
         project,
