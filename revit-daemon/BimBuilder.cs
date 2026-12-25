@@ -343,6 +343,14 @@ namespace Bimmux.RevitDaemon
         public List<ToposolidType> ToposolidTypes { get; }
         public List<StairsType> StairsTypes { get; }
         public List<RailingType> RailingTypes { get; }
+        public Dictionary<string, BimBuilder.RailingTypeSpecModel> RailingSpecsByName { get; } =
+            new Dictionary<string, BimBuilder.RailingTypeSpecModel>(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, string> ResolvedRailingTypeNames { get; } =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> AppliedOwnRailingTypes { get; } =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> WarnedRailingTypes { get; } =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public List<FamilySymbol> FamilySymbols { get; }
         public Dictionary<long, List<(ElementId Id, string Side)>> PendingStairSideRailings { get; } =
             new Dictionary<long, List<(ElementId Id, string Side)>>();
@@ -363,6 +371,10 @@ namespace Bimmux.RevitDaemon
             ToposolidTypes.RemoveAll(Dead);
             StairsTypes.RemoveAll(Dead);
             RailingTypes.RemoveAll(Dead);
+            var liveRailingNames = new HashSet<string>(RailingTypes.Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
+            AppliedOwnRailingTypes.RemoveWhere(n => !liveRailingNames.Contains(n));
+            foreach (var key in ResolvedRailingTypeNames.Where(kv => !liveRailingNames.Contains(kv.Value)).Select(kv => kv.Key).ToList())
+                ResolvedRailingTypeNames.Remove(key);
             FamilySymbols.RemoveAll(Dead);
             DropDead(LevelsByName);
             DropDead(LevelsBySyncKey);

@@ -3385,8 +3385,9 @@ namespace Bimmux.RevitDaemon
         private static BimApplyItemResult UpsertRailing(BimBuildContext b, Dictionary<string, object> el, TrackRecord existing)
         {
             var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
-            var railingType = ResolveRailingType(b, JsonCodec.GetString(el, "type_name"), syncKey);
+            var railingType = ResolveRailingTypeForElement(b, el, syncKey);
             double baseOffsetFt = b.Ctx.ToFeet(GetDouble(el, "base_offset", 0.0));
+            WarnRailingPartEditsIfPresent(b, el, syncKey);
 
             Element hostElem = null;
             var hostKey = JsonCodec.GetString(el, "host_sync_key");
@@ -3422,6 +3423,7 @@ namespace Bimmux.RevitDaemon
                     if (existingStairRail.GetTypeId() != railingType.Id)
                         existingStairRail.ChangeTypeId(railingType.Id);
                     TrySetRailingHeightOffset(existingStairRail, baseOffsetFt);
+                    ApplyRailingFlip(existingStairRail, el);
                     return new BimApplyItemResult { Element = existingStairRail, Action = "updated_in_place" };
                 }
 
@@ -3455,6 +3457,7 @@ namespace Bimmux.RevitDaemon
                             if (claimedRailing.GetTypeId() != railingType.Id)
                                 claimedRailing.ChangeTypeId(railingType.Id);
                             TrySetRailingHeightOffset(claimedRailing, baseOffsetFt);
+                            ApplyRailingFlip(claimedRailing, el);
                             return new BimApplyItemResult { Element = claimedRailing, Action = recreated ? "recreated" : "created" };
                         }
                     }
@@ -3512,6 +3515,7 @@ namespace Bimmux.RevitDaemon
                 if (chosenRailing.GetTypeId() != railingType.Id)
                     chosenRailing.ChangeTypeId(railingType.Id);
                 TrySetRailingHeightOffset(chosenRailing, baseOffsetFt);
+                ApplyRailingFlip(chosenRailing, el);
 
                 if (remainingToStash.Count > 0)
                 {
@@ -3567,6 +3571,7 @@ namespace Bimmux.RevitDaemon
                         if (existingRailing.RailingCanBeHostedByElement(hostElem.Id))
                             existingRailing.HostId = hostElem.Id;
                     }
+                    ApplyRailingFlip(existingRailing, el);
                     return new BimApplyItemResult { Element = existingRailing, Action = "updated_in_place" };
                 }
                 catch (Exception ex)
@@ -3592,6 +3597,7 @@ namespace Bimmux.RevitDaemon
 
             var createdRailing = Railing.Create(b.Doc, curveLoop, railingType.Id, level.Id);
             TrySetRailingHeightOffset(createdRailing, baseOffsetFt);
+            ApplyRailingFlip(createdRailing, el);
 
             if (hostElem is Floor || hostElem is RoofBase)
             {
