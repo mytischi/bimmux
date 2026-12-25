@@ -1888,20 +1888,84 @@ namespace Bimmux.RevitDaemon
                     if (trackedOnly && track == null) continue;
 
                     var lvl = targetDoc.GetElement(f.LevelId) as Level;
-                    var (outerLoop, _) = ExtractSketchLoops(targetDoc, f.SketchId, ctx, linkXf);
+                    double levelElevFt = lvl?.ProjectElevation ?? 0.0;
                     double offsetFt = f.get_Parameter(BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM)?.AsDouble() ?? 0.0;
+                    double floorBaseZFt = levelElevFt + offsetFt;
+                    var (outerLoop, _) = ExtractSketchLoops(targetDoc, f.SketchId, ctx, linkXf);
 
                     var fields = new Dictionary<string, object>(StringComparer.Ordinal)
                     {
                         ["level"] = lvl?.Name ?? string.Empty,
                         ["type_name"] = f.FloorType?.Name ?? string.Empty,
-                        ["base_offset"] = ctx.FromFeet(offsetFt),
-                        ["representation"] = "sloped_floor",
-                        ["boundary"] = outerLoop
+                        ["representation"] = "sloped_floor"
                     };
-                    var slopeP = f.get_Parameter(BuiltInParameter.ROOF_SLOPE);
-                    if (slopeP != null && slopeP.HasValue && Math.Abs(slopeP.AsDouble()) > 1e-6)
-                        fields["slope"] = Math.Round(slopeP.AsDouble(), 6);
+
+                    var thicknessFt = BimBuilder.GetFloorTypeThicknessFt(f.FloorType);
+                    if (thicknessFt.HasValue && thicknessFt.Value > 1e-6)
+                        fields["thickness"] = ctx.FromFeet(thicknessFt.Value);
+
+                    BimBuilder.PulledRampGeometry pulledGeom = null;
+                    if (targetDoc.GetElement(f.SketchId) is Sketch rampSketch)
+                    {
+                        var boundaryVertsFt = ExtractSketchOuterBoundaryVerticesFt(rampSketch, out bool allEdgesStraight);
+                        if (boundaryVertsFt.Count >= 3 &&
+                            TryExtractFloorSlopeArrow(
+                                targetDoc,
+                                f,
+                                rampSketch,
+                                floorBaseZFt,
+                                boundaryVertsFt,
+                                out var arrowTailFt,
+                                out var arrowHeadFt,
+                                out double tailZFt,
+                                out double signedSlopeTan))
+                        {
+                            pulledGeom = BimBuilder.ExtractPulledRampGeometry(
+                                boundaryVertsFt,
+                                allEdgesStraight,
+                                arrowTailFt,
+                                arrowHeadFt,
+                                tailZFt,
+                                signedSlopeTan,
+                                levelElevFt);
+                        }
+                    }
+
+                    if (pulledGeom != null)
+                    {
+                        var startPt = XfPt(new XYZ(pulledGeom.StartFt.X, pulledGeom.StartFt.Y, pulledGeom.StartFt.Z));
+                        var endPt = XfPt(new XYZ(pulledGeom.EndFt.X, pulledGeom.EndFt.Y, pulledGeom.EndFt.Z));
+                        fields["base_offset"] = ctx.FromFeet(pulledGeom.EffectiveBaseOffsetFt);
+                        fields["width"] = ctx.FromFeet(pulledGeom.WidthFt);
+                        fields["height"] = ctx.FromFeet(pulledGeom.HeightFt);
+                        fields["slope"] = Math.Round(pulledGeom.SlopeTan, 6);
+                        fields["start"] = ctx.FromRevitXyz(startPt);
+                        fields["end"] = ctx.FromRevitXyz(endPt);
+                        fields["curve"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["type"] = "line",
+                            ["start"] = ctx.FromRevitXyz(startPt),
+                            ["end"] = ctx.FromRevitXyz(endPt)
+                        };
+                        if (!pulledGeom.IsRectangle)
+                        {
+                            fields["boundary"] = outerLoop;
+                            fields["slope_arrow"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["type"] = "line",
+                                ["start"] = ctx.FromRevitXyz(startPt),
+                                ["end"] = ctx.FromRevitXyz(endPt)
+                            };
+                        }
+                    }
+                    else
+                    {
+                        fields["base_offset"] = ctx.FromFeet(offsetFt);
+                        fields["boundary"] = outerLoop;
+                        var slopeP = f.get_Parameter(BuiltInParameter.ROOF_SLOPE);
+                        if (slopeP != null && slopeP.HasValue && Math.Abs(slopeP.AsDouble()) > 1e-6)
+                            fields["slope"] = Math.Round(slopeP.AsDouble(), 6);
+                    }
 
                     emittedRampIds.Add(f.Id.Value);
                     outElements.Add(Wrap(f, "ramp", track, fields));
@@ -1922,9 +1986,49 @@ namespace Bimmux.RevitDaemon
                         ["type_name"] = typeEl?.Name ?? string.Empty,
                         ["representation"] = "direct_shape"
                     };
-                    var meshDict = ExtractElementMesh(rEl, ctx, linkXf);
-                    if (meshDict != null)
-                        fields["mesh"] = meshDict;
+
+                    bool decodedSpec = false;
+                    var rampSpecJson = ElementTracker.TryReadRampSpec(rEl);
+                    if (!string.IsNullOrEmpty(rampSpecJson))
+                    {
+                        try
+                        {
+                            var specDict = JsonCodec.DeserializeObject(rampSpecJson);
+                            var deltaFt = (0.0, 0.0, 0.0);
+                            bool boundsOk = true;
+                            if (specDict.TryGetValue("bbox_min_ft", out var bMinObj) && bMinObj is IList<object> bMinList && bMinList.Count == 3 &&
+                                specDict.TryGetValue("bbox_max_ft", out var bMaxObj) && bMaxObj is IList<object> bMaxList && bMaxList.Count == 3)
+                            {
+                                var curBb = rEl.get_BoundingBox(null);
+                                if (curBb != null)
+                                {
+                                    boundsOk = BimBuilder.TryComputeRampSpecTranslationDelta(
+                                        (Convert.ToDouble(bMinList[0]), Convert.ToDouble(bMinList[1]), Convert.ToDouble(bMinList[2])),
+                                        (Convert.ToDouble(bMaxList[0]), Convert.ToDouble(bMaxList[1]), Convert.ToDouble(bMaxList[2])),
+                                        (curBb.Min.X, curBb.Min.Y, curBb.Min.Z),
+                                        (curBb.Max.X, curBb.Max.Y, curBb.Max.Z),
+                                        out deltaFt);
+                                }
+                            }
+                            if (boundsOk)
+                            {
+                                decodedSpec = BimBuilder.DecodeDirectShapeRampSpecToFields(
+                                    specDict,
+                                    deltaFt,
+                                    pt => ctx.FromRevitXyz(XfPt(new XYZ(pt.X, pt.Y, pt.Z))),
+                                    ctx.FromFeet,
+                                    fields);
+                            }
+                        }
+                        catch { }
+                    }
+
+                    if (!decodedSpec)
+                    {
+                        var meshDict = ExtractElementMesh(rEl, ctx, linkXf);
+                        if (meshDict != null)
+                            fields["mesh"] = meshDict;
+                    }
 
                     emittedRampIds.Add(rEl.Id.Value);
                     outElements.Add(Wrap(rEl, "ramp", track, fields));
@@ -2971,6 +3075,144 @@ namespace Bimmux.RevitDaemon
                 }
             }
             return null;
+        }
+
+        private static List<(double X, double Y)> ExtractSketchOuterBoundaryVerticesFt(Sketch sketch, out bool allEdgesStraight)
+        {
+            allEdgesStraight = true;
+            var verts = new List<(double X, double Y)>();
+            if (sketch?.Profile == null || sketch.Profile.Size == 0)
+                return verts;
+
+            foreach (Curve c in sketch.Profile.get_Item(0))
+            {
+                if (c is Line)
+                {
+                    var p0 = c.GetEndPoint(0);
+                    verts.Add((p0.X, p0.Y));
+                }
+                else
+                {
+                    allEdgesStraight = false;
+                    var tess = c.Tessellate();
+                    for (int i = 0; i < tess.Count - 1; i++)
+                        verts.Add((tess[i].X, tess[i].Y));
+                }
+            }
+            return verts;
+        }
+
+        private static bool TryExtractFloorSlopeArrow(
+            Document doc,
+            Floor floor,
+            Sketch sketch,
+            double floorBaseZFt,
+            IReadOnlyList<(double X, double Y)> boundaryVertsFt,
+            out (double X, double Y) arrowTailFt,
+            out (double X, double Y) arrowHeadFt,
+            out double tailZFt,
+            out double signedSlopeTan)
+        {
+            arrowTailFt = (0.0, 0.0);
+            arrowHeadFt = (0.0, 0.0);
+            tailZFt = floorBaseZFt;
+            signedSlopeTan = 0.0;
+            if (doc == null || floor == null || sketch == null)
+                return false;
+
+            var sketchElemIds = sketch.GetAllElements();
+            var floorSlopeP = floor.get_Parameter(BuiltInParameter.ROOF_SLOPE);
+            double? floorSlopeVal = floorSlopeP != null && floorSlopeP.HasValue ? (double?)floorSlopeP.AsDouble() : null;
+
+            // Pass 1: explicit slope arrow in the floor sketch (has SPECIFY_SLOPE_OR_OFFSET)
+            foreach (var eid in sketchElemIds)
+            {
+                if (!(doc.GetElement(eid) is ModelCurve mc) || !(mc.GeometryCurve is Line arrowLine))
+                    continue;
+                var specParam = mc.get_Parameter(BuiltInParameter.SPECIFY_SLOPE_OR_OFFSET);
+                if (specParam == null)
+                    continue;
+
+                var p0 = arrowLine.GetEndPoint(0);
+                var p1 = arrowLine.GetEndPoint(1);
+                double arrowLenXy = Math.Sqrt(Math.Pow(p1.X - p0.X, 2) + Math.Pow(p1.Y - p0.Y, 2));
+                if (arrowLenXy < 1e-6)
+                    continue;
+
+                var tailLvlId = mc.get_Parameter(BuiltInParameter.SLOPE_ARROW_LEVEL_START)?.AsElementId();
+                var headLvlId = mc.get_Parameter(BuiltInParameter.SLOPE_ARROW_LEVEL_END)?.AsElementId();
+                double tailBaseZ = (tailLvlId != null && tailLvlId != ElementId.InvalidElementId && doc.GetElement(tailLvlId) is Level tl)
+                    ? tl.ProjectElevation
+                    : floorBaseZFt;
+                double headBaseZ = (headLvlId != null && headLvlId != ElementId.InvalidElementId && doc.GetElement(headLvlId) is Level hl)
+                    ? hl.ProjectElevation
+                    : floorBaseZFt;
+                double tailOff = mc.get_Parameter(BuiltInParameter.SLOPE_START_HEIGHT)?.AsDouble() ?? 0.0;
+                double headOff = mc.get_Parameter(BuiltInParameter.SLOPE_END_HEIGHT)?.AsDouble() ?? 0.0;
+                var arrowSlopeP = mc.get_Parameter(BuiltInParameter.ROOF_SLOPE);
+
+                var (resolvedTailZ, resolvedSlope) = BimBuilder.ResolveSlopeArrowSlopeAndTailZ(
+                    specParam.HasValue ? (int?)specParam.AsInteger() : null,
+                    arrowSlopeP != null && arrowSlopeP.HasValue ? (double?)arrowSlopeP.AsDouble() : null,
+                    floorSlopeVal,
+                    tailBaseZ,
+                    headBaseZ,
+                    tailOff,
+                    headOff,
+                    arrowLenXy);
+
+                if (Math.Abs(resolvedSlope) > 1e-9)
+                {
+                    arrowTailFt = (p0.X, p0.Y);
+                    arrowHeadFt = (p1.X, p1.Y);
+                    tailZFt = resolvedTailZ;
+                    signedSlopeTan = resolvedSlope;
+                    return true;
+                }
+            }
+
+            // Pass 2: fallback for a slope-defining boundary edge (CURVE_IS_SLOPE_DEFINING)
+            foreach (var eid in sketchElemIds)
+            {
+                if (!(doc.GetElement(eid) is ModelCurve mc) || !(mc.GeometryCurve is Line edgeLine))
+                    continue;
+                var defSlope = mc.get_Parameter(BuiltInParameter.CURVE_IS_SLOPE_DEFINING);
+                if (defSlope == null || !defSlope.HasValue || defSlope.AsInteger() == 0)
+                    continue;
+                var slopeP = mc.get_Parameter(BuiltInParameter.ROOF_SLOPE) ?? floorSlopeP;
+                if (slopeP == null || !slopeP.HasValue || Math.Abs(slopeP.AsDouble()) <= 1e-9)
+                    continue;
+
+                var e0 = edgeLine.GetEndPoint(0);
+                var e1 = edgeLine.GetEndPoint(1);
+                double ex = e1.X - e0.X;
+                double ey = e1.Y - e0.Y;
+                double elen = Math.Sqrt(ex * ex + ey * ey);
+                if (elen < 1e-6)
+                    continue;
+
+                var mid = ((e0.X + e1.X) * 0.5, (e0.Y + e1.Y) * 0.5);
+                double nx = -ey / elen;
+                double ny = ex / elen;
+                if (boundaryVertsFt != null && boundaryVertsFt.Count > 0)
+                {
+                    double cx = boundaryVertsFt.Average(v => v.X);
+                    double cy = boundaryVertsFt.Average(v => v.Y);
+                    if ((cx - mid.Item1) * nx + (cy - mid.Item2) * ny < 0.0)
+                    {
+                        nx = -nx;
+                        ny = -ny;
+                    }
+                }
+
+                arrowTailFt = mid;
+                arrowHeadFt = (mid.Item1 + nx, mid.Item2 + ny);
+                tailZFt = floorBaseZFt;
+                signedSlopeTan = slopeP.AsDouble();
+                return true;
+            }
+
+            return false;
         }
 
         private static void ExtractSpatialBoundaries(

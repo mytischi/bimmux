@@ -42,6 +42,15 @@ namespace Bimmux.RevitDaemon
         private const string FieldContentHash = "content_hash";
         private const string FieldUpdatedAt = "updated_at";
 
+        /// <summary>
+        /// Separate ExtensibleStorage schema for DirectShape ramp geometry metadata (runs, landings, width,
+        /// thickness, height). Kept distinct from <see cref="SchemaGuid"/> because Revit schemas are immutable once
+        /// saved in a project; old models without this schema continue to pull DirectShape ramps as meshes.
+        /// </summary>
+        public static readonly Guid RampSpecSchemaGuid = new Guid("B4C28E91-7F3A-4D52-9B10-6E2A8C1D0003");
+        private const string RampSpecSchemaName = "BimmuxRampSpecSchema";
+        private const string FieldRampSpecJson = "ramp_spec_json";
+
         private static readonly HashSet<string> ExcludedHashKeys = new HashSet<string>(StringComparer.Ordinal)
         {
             "revit",
@@ -124,12 +133,55 @@ namespace Bimmux.RevitDaemon
             el.SetEntity(entity);
         }
 
+        public static Schema EnsureRampSpecSchema()
+        {
+            var existing = Schema.Lookup(RampSpecSchemaGuid);
+            if (existing != null)
+                return existing;
+
+            var builder = new SchemaBuilder(RampSpecSchemaGuid);
+            builder.SetSchemaName(RampSpecSchemaName);
+            builder.SetReadAccessLevel(AccessLevel.Public);
+            builder.SetWriteAccessLevel(AccessLevel.Public);
+            builder.SetDocumentation("Bimmux DirectShape ramp specification in Revit internal feet for lossless pull.");
+            builder.AddSimpleField(FieldRampSpecJson, typeof(string));
+            return builder.Finish();
+        }
+
+        public static string TryReadRampSpec(Element el)
+        {
+            if (el == null) return null;
+            var schema = Schema.Lookup(RampSpecSchemaGuid);
+            if (schema == null) return null;
+
+            var entity = el.GetEntity(schema);
+            if (entity == null || !entity.IsValid())
+                return null;
+
+            var json = entity.Get<string>(FieldRampSpecJson);
+            return string.IsNullOrWhiteSpace(json) ? null : json;
+        }
+
+        public static void WriteRampSpec(Element el, string rampSpecJson)
+        {
+            if (el == null || string.IsNullOrWhiteSpace(rampSpecJson))
+                return;
+            var schema = EnsureRampSpecSchema();
+            var entity = new Entity(schema);
+            entity.Set(FieldRampSpecJson, rampSpecJson);
+            el.SetEntity(entity);
+        }
+
         /// <summary>Forgets an element that bimmux no longer owns but that stays in the model.</summary>
         public static void Clear(Element el)
         {
+            if (el == null) return;
             var schema = Schema.Lookup(SchemaGuid);
-            if (el != null && schema != null)
+            if (schema != null)
                 el.DeleteEntity(schema);
+            var rampSchema = Schema.Lookup(RampSpecSchemaGuid);
+            if (rampSchema != null)
+                el.DeleteEntity(rampSchema);
         }
 
         public static Dictionary<string, TrackRecord> ScanTrackedElements(Document doc)
