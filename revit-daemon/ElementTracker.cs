@@ -61,6 +61,13 @@ namespace Bimmux.RevitDaemon
             "parameters"
         };
 
+        private static readonly HashSet<string> ExcludedCurtainGeomKeys = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "mullion_parameters",
+            "panel_parameters",
+            "panel_parameters_by_type"
+        };
+
         public static Schema EnsureSchema()
         {
             var existing = Schema.Lookup(SchemaGuid);
@@ -224,7 +231,7 @@ namespace Bimmux.RevitDaemon
             bool includeAnnotationWriteParams = true)
         {
             var fullHash = ComputeCanonicalHash(element, ExcludedHashKeys);
-            var geomHash = ComputeCanonicalHash(element, ExcludedGeomHashKeys).Substring(0, 32);
+            var geomHash = ComputeCanonicalGeomHash(element, ExcludedGeomHashKeys).Substring(0, 32);
             var metaHash = ComputeMetaHash(element, includeAnnotationWriteParams).Substring(0, 32);
             return new ElementHashes
             {
@@ -329,6 +336,13 @@ namespace Bimmux.RevitDaemon
             return Sha256Hex(sb.ToString());
         }
 
+        private static string ComputeCanonicalGeomHash(Dictionary<string, object> dict, HashSet<string> excludedTopLevel)
+        {
+            var sb = new StringBuilder(512);
+            WriteCanonicalGeomDict(dict, sb, excludedTopLevel);
+            return Sha256Hex(sb.ToString());
+        }
+
         private static string ComputeMetaHash(Dictionary<string, object> element, bool includeAnnotationWriteParams)
         {
             Dictionary<string, object> paramMap = null;
@@ -360,6 +374,30 @@ namespace Bimmux.RevitDaemon
                 ["parameters"] = paramMap,
                 ["write_parameters"] = writeParamsList
             };
+
+            if (element != null &&
+                element.TryGetValue("curtain", out var cwObj) &&
+                cwObj is Dictionary<string, object> cwDict)
+            {
+                if (cwDict.TryGetValue("mullion_parameters", out var mpObj) &&
+                    mpObj is Dictionary<string, object> mpMap &&
+                    mpMap.Count > 0)
+                {
+                    metaObj["curtain_mullion_parameters"] = mpMap;
+                }
+                if (cwDict.TryGetValue("panel_parameters", out var ppObj) &&
+                    ppObj is Dictionary<string, object> ppMap &&
+                    ppMap.Count > 0)
+                {
+                    metaObj["curtain_panel_parameters"] = ppMap;
+                }
+                if (cwDict.TryGetValue("panel_parameters_by_type", out var pbtObj) &&
+                    pbtObj is Dictionary<string, object> pbtMap &&
+                    pbtMap.Count > 0)
+                {
+                    metaObj["curtain_panel_parameters_by_type"] = pbtMap;
+                }
+            }
 
             var sb = new StringBuilder(256);
             WriteCanonicalDict(metaObj, sb, excludedTopLevel: null);
@@ -458,6 +496,45 @@ namespace Bimmux.RevitDaemon
             }
 
             WriteJsonString(Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty, sb);
+        }
+
+        private static void WriteCanonicalGeomDict(Dictionary<string, object> dict, StringBuilder sb, HashSet<string> excludedTopLevel)
+        {
+            if (dict == null)
+            {
+                sb.Append("{}");
+                return;
+            }
+
+            sb.Append('{');
+            var keys = dict.Keys
+                .Where(k => excludedTopLevel == null || !excludedTopLevel.Contains(k))
+                .Where(k =>
+                {
+                    if (string.Equals(k, "curtain", StringComparison.Ordinal) &&
+                        dict[k] is Dictionary<string, object> cwDict)
+                    {
+                        return cwDict.Keys.Any(ck => !ExcludedCurtainGeomKeys.Contains(ck));
+                    }
+                    return true;
+                })
+                .OrderBy(k => k, StringComparer.Ordinal)
+                .ToList();
+
+            for (int i = 0; i < keys.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                WriteJsonString(keys[i], sb);
+                sb.Append(':');
+                if (string.Equals(keys[i], "curtain", StringComparison.Ordinal) &&
+                    dict[keys[i]] is Dictionary<string, object> cwDict)
+                {
+                    WriteCanonicalDict(cwDict, sb, ExcludedCurtainGeomKeys);
+                    continue;
+                }
+                WriteCanonicalValue(dict[keys[i]], sb);
+            }
+            sb.Append('}');
         }
 
         private static void WriteCanonicalDict(Dictionary<string, object> dict, StringBuilder sb, HashSet<string> excludedTopLevel)

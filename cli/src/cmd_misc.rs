@@ -4,6 +4,7 @@ use crate::apply_batches;
 use crate::cli_args::{Cli, DocAction, ExportArgs, GuardAction};
 use crate::cmd_sync::{
     call_plan, check_rpc_ok, output_rpc, pipe_err, print_apply_human, print_plan_human,
+    resolve_and_validate_shared_params,
 };
 use crate::errors::{CliError, EXIT_INTERNAL, EXIT_OK};
 use crate::{export, family_map, ir, launch, logs, paths, pipe, plugin, update};
@@ -147,9 +148,8 @@ pub fn run_doc(cli: &Cli, action: &DocAction, json_mode: bool) -> Result<u8, Cli
 }
 
 pub fn run_export(cli: &Cli, e: &ExportArgs, json_mode: bool) -> Result<u8, CliError> {
-    let target = pipe::resolve_target(cli.target.as_deref())?;
-
     if e.list {
+        let target = pipe::resolve_target(cli.target.as_deref())?;
         let resp = pipe::call_pipe(
             &target.meta.pipe_name,
             "export_catalog",
@@ -196,15 +196,9 @@ pub fn run_export(cli: &Cli, e: &ExportArgs, json_mode: bool) -> Result<u8, CliE
         nwc_view: e.nwc_view.as_deref(),
         expected_doc: cli.doc.as_deref(),
     };
-    let params = export::build_export_params(&opts).map_err(|err| {
-        CliError::validation(
-            "INVALID_EXPORT_CONFIG",
-            err,
-            "Check --out, --formats, and --profile YAML/JSON syntax (see schema/export-preset.v0.1.json).",
-            None,
-        )
-    })?;
+    let params = export::build_export_params(&opts)?;
 
+    let target = pipe::resolve_target(cli.target.as_deref())?;
     let timeout_ms = if e.plan { 30000 } else { 610000 };
     let resp = pipe::call_pipe(&target.meta.pipe_name, "batch_export", params, timeout_ms)
         .map_err(pipe_err)?;
@@ -272,6 +266,7 @@ pub fn run_watch(
     emit_only: bool,
     also: &[PathBuf],
     once: bool,
+    shared_params: Option<&Path>,
 ) -> Result<u8, CliError> {
     if !path.exists() {
         return Err(CliError::validation(
@@ -281,6 +276,11 @@ pub fn run_watch(
             Some(json!({ "path": path.to_string_lossy() })),
         ));
     }
+    let resolved_shared_params = if emit_only && shared_params.is_none() {
+        None
+    } else {
+        resolve_and_validate_shared_params(shared_params, path.parent())?
+    };
     let is_bimc = cmd.is_none() && is_bimc_file(path);
     eprintln!(
         "Watching '{}' (input={}, mode={}, interval={}ms{}, +{} extra).{}",
@@ -461,6 +461,9 @@ pub fn run_watch(
                             "expected_doc".into(),
                             Value::String(cli.doc.as_deref().unwrap_or("").to_string()),
                         );
+                        if let Some(ref sp) = resolved_shared_params {
+                            base_params.insert("shared_params".into(), Value::String(sp.clone()));
+                        }
                         let sync_res = if apply {
                             apply_batches::call_apply(
                                 &target.meta.pipe_name,

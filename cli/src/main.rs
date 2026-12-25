@@ -79,6 +79,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             maps,
             no_auto_map,
             only,
+            shared_params,
         } => cmd_sync::run_plan(
             cli,
             input.as_deref(),
@@ -88,6 +89,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             maps,
             *no_auto_map,
             only,
+            shared_params.as_deref(),
             json_mode,
         ),
         Commands::Apply {
@@ -102,6 +104,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             timeout_ms,
             batch_seconds,
             only,
+            shared_params,
         } => cmd_sync::run_apply(
             cli,
             input.as_deref(),
@@ -115,6 +118,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             *timeout_ms,
             *batch_seconds,
             only,
+            shared_params.as_deref(),
             json_mode,
         ),
         Commands::Verify(v) => cmd_verify::run_verify(cli, v, json_mode),
@@ -156,6 +160,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             emit_only,
             also,
             once,
+            shared_params,
         } => cmd_misc::run_watch(
             cli,
             path,
@@ -170,6 +175,7 @@ fn run(cli: &Cli, json_mode: bool) -> Result<u8, CliError> {
             *emit_only,
             also,
             *once,
+            shared_params.as_deref(),
         ),
         Commands::Update(update_args) => cmd_misc::run_update(update_args, json_mode),
         Commands::Mcp => cmd_mcp::run_mcp(),

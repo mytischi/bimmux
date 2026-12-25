@@ -99,6 +99,20 @@
       "type": "object",
       "description": "Reserved bag for tool-specific metadata preserved verbatim by pass-through filters."
     },
+    "project_info": {
+      "type": "object",
+      "description": "Optional project-level parameters written to Revit ProjectInformation (skipped when --only is active).",
+      "additionalProperties": false,
+      "properties": {
+        "parameters": {
+          "type": "object",
+          "description": "Arbitrary Revit ProjectInformation parameters (e.g. Project Name, Project Number, RUS_*).",
+          "additionalProperties": {
+            "$ref": "#/$defs/parameter_value"
+          }
+        }
+      }
+    },
     "materials": {
       "type": "array",
       "description": "Reusable material definitions synced in Pass 0 before system_types and family_definitions.",
@@ -824,6 +838,30 @@
                           "right"
                         ]
                       }
+                    }
+                  }
+                },
+                "mullion_parameters": {
+                  "type": "object",
+                  "description": "Instance parameters written to every mullion of this curtain wall (same value forms as element parameters).",
+                  "additionalProperties": {
+                    "$ref": "#/$defs/parameter_value"
+                  }
+                },
+                "panel_parameters": {
+                  "type": "object",
+                  "description": "Instance parameters written to every curtain panel (including basic wall panels) except cells filled by own IR elements (doors/windows).",
+                  "additionalProperties": {
+                    "$ref": "#/$defs/parameter_value"
+                  }
+                },
+                "panel_parameters_by_type": {
+                  "type": "object",
+                  "description": "Instance parameters per curtain panel type name (key = panel or basic wall type name), overlaying panel_parameters per parameter name.",
+                  "additionalProperties": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "$ref": "#/$defs/parameter_value"
                     }
                   }
                 }

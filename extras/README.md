@@ -6,7 +6,7 @@ The domain-specific analysis, rendering, and regional compliance filters in this
 
 | Extra | Command | Purpose | Install Dependencies |
 |---|---|---|---|
-| [`agr/`](agr/) | `bimmux-agr` / `bimmux agr` *(opt-in)* | Regional Moscow AGR / MSSK parameter readiness filter (not installed by default) | Stdlib only (see `extras/agr/README.md`) |
+| [`agr/`](agr/) | `bimmux-agr` / `bimmux agr` *(opt-in)* | buildingSMART IDS 1.0 parameter checker over Scene/BIM IR (not installed by default) | Stdlib only (see `extras/agr/README.md`) |
 | [`struct/`](struct/) | `bimmux-struct` / `bimmux struct` | 3D OpenSeesPy conceptual FEA filter | `pip install -r extras/struct/requirements.txt` |
 | [`insolation/`](insolation/) | `bimmux-insolation` / `bimmux insolation` | SanPiN 3D solar shadow raycasting filter | `pip install -r extras/insolation/requirements.txt` |
 | [`report/`](report/) | `bimmux-report` / `bimmux report` | 300 DPI PNG / SVG / HTML analysis slide generator | `pip install -r extras/report/requirements.txt` |

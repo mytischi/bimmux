@@ -300,6 +300,23 @@ namespace Bimmux.RevitDaemon
             bool ifcOn = JsonCodec.GetBool(ifcCfg, "enabled", false);
             bool nwcOn = JsonCodec.GetBool(nwcCfg, "enabled", false);
 
+            // Pre-flight validate IFC configuration and user-defined property sets before any export starts.
+            ResolvedIfcExportPlan ifcPlan = null;
+            if (ifcOn)
+            {
+                string presetDir = JsonCodec.GetString(paramObj, "_preset_dir", string.Empty);
+                ifcPlan = IfcExportConfig.ResolveIfcExportPlan(
+                    ifcCfg,
+                    string.IsNullOrWhiteSpace(presetDir) ? null : presetDir);
+                if (ifcPlan.UnknownConfigKeys.Count > 0)
+                {
+                    AddWarn(
+                        warnings,
+                        "ifc_config",
+                        $"Ignored unknown IFC configuration key(s): {string.Join(", ", ifcPlan.UnknownConfigKeys)}");
+                }
+            }
+
             var plannedFiles = new List<Dictionary<string, object>>();
             var exportedFiles = new List<Dictionary<string, object>>();
             var pathCollisions = new List<string>();
@@ -552,24 +569,54 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
-            // 8. Model-level IFC export (optional 3D view filter)
+            // 8. Model-level IFC export (optional 3D view filter, Revit JSON config, user-defined property sets)
             if (ifcOn)
             {
                 string ifcViewName = JsonCodec.GetString(ifcCfg, "view", string.Empty);
-                string ifcVerStr = JsonCodec.GetString(ifcCfg, "version", "IFC4");
                 string ifcFileStem = JsonCodec.GetString(ifcCfg, "file_name", "{Document}_{YYYY-MM-DD}");
                 View ifcView = FindViewForModelExport(doc, ifcViewName);
+                if (!string.IsNullOrWhiteSpace(ifcViewName) && ifcView == null)
+                    AddWarn(warnings, "ifc_view", $"IFC filter view '{ifcViewName}' was not found; exporting entire model.");
+
                 string sub = ExpandGlobalFolder(folderBy, doc, "IFC", now, translit, sanitize);
                 string stem = SanitizeFileName(ExpandGlobalTokens(ifcFileStem, doc, now), translit, sanitize);
                 string dest = Path.Combine(string.IsNullOrEmpty(sub) ? outDir : Path.Combine(outDir, sub), stem + ".ifc");
 
-                plannedFiles.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                bool activeViewOnly = ifcView == null
+                    && ifcPlan.VisibleElementsOfCurrentView
+                    && IsExportableIfcView(doc.ActiveView);
+                if (activeViewOnly)
+                {
+                    AddWarn(
+                        warnings,
+                        "ifc_view",
+                        $"The IFC configuration exports only elements visible in the active view '{doc.ActiveView.Name}' ({doc.ActiveView.ViewType}). Set formats.ifc.view to a 3D view, or formats.ifc.options.VisibleElementsOfCurrentView to false to export the entire model.");
+                }
+
+                string plannedViewLabel = ifcView?.Name
+                    ?? (activeViewOnly
+                        ? $"{doc.ActiveView.Name} (active view)"
+                        : "(entire model)");
+
+                var ifcPlanEntry = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["format"] = "ifc",
                     ["path"] = dest,
-                    ["view"] = ifcView?.Name ?? "(entire model)",
-                    ["version"] = ifcVerStr
-                });
+                    ["view"] = plannedViewLabel,
+                    ["version"] = ifcPlan.VersionDisplayName
+                };
+                if (!string.IsNullOrEmpty(ifcPlan.ConfigurationPath))
+                    ifcPlanEntry["configuration"] = ifcPlan.ConfigurationPath;
+                if (!string.IsNullOrEmpty(ifcPlan.PropertySetsPath))
+                {
+                    ifcPlanEntry["property_sets"] = ifcPlan.PropertySetsPath;
+                    ifcPlanEntry["property_sets_source"] = ifcPlan.PropertySetsSource;
+                    ifcPlanEntry["property_sets_count"] = ifcPlan.PropertySetNames.Count;
+                    ifcPlanEntry["property_set_names"] = new List<object>(ifcPlan.PropertySetNames.Cast<object>());
+                }
+                if (ifcPlan.ExplicitOptionsCount > 0)
+                    ifcPlanEntry["options_count"] = ifcPlan.ExplicitOptionsCount;
+                plannedFiles.Add(ifcPlanEntry);
 
                 if (!dryRun)
                 {
@@ -581,8 +628,18 @@ namespace Bimmux.RevitDaemon
                     {
                         try
                         {
-                            ExportIfc(doc, ifcView, ifcVerStr, dest);
-                            exportedFiles.Add(MakeModelExportEntry("ifc", dest, ifcView?.Name ?? "model"));
+                            var ifcCheck = ExportIfc(doc, ifcView, ifcPlan, dest, warnings);
+                            var entry = MakeModelExportEntry("ifc", dest, ifcView?.Name ?? "model");
+                            if (!string.IsNullOrEmpty(ifcPlan.ConfigurationPath))
+                                entry["configuration"] = ifcPlan.ConfigurationPath;
+                            if (!string.IsNullOrEmpty(ifcPlan.PropertySetsPath))
+                            {
+                                entry["property_sets"] = ifcPlan.PropertySetsPath;
+                                entry["property_sets_verified"] = ifcCheck.Verified;
+                                if (!string.IsNullOrEmpty(ifcCheck.MatchedSetName))
+                                    entry["matched_property_set"] = ifcCheck.MatchedSetName;
+                            }
+                            exportedFiles.Add(entry);
                         }
                         catch (Exception ex)
                         {

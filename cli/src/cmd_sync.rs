@@ -353,6 +353,159 @@ pub(crate) fn call_plan(
     Ok(resp)
 }
 
+pub(crate) fn decode_shared_params_bytes(bytes: &[u8]) -> Option<String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        if !rest.len().is_multiple_of(2) {
+            return None;
+        }
+        let (chunks, _) = rest.as_chunks::<2>();
+        let units: Vec<u16> = chunks
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        return String::from_utf16(&units).ok();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        if !rest.len().is_multiple_of(2) {
+            return None;
+        }
+        let (chunks, _) = rest.as_chunks::<2>();
+        let units: Vec<u16> = chunks
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        return String::from_utf16(&units).ok();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return std::str::from_utf8(rest).ok().map(String::from);
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        if !s.contains('\0') {
+            return Some(s.to_string());
+        }
+    }
+    // Fallback for BOM-less UTF-16 LE
+    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) {
+        let odd_nulls = bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+        if odd_nulls > bytes.len() / 6 {
+            let (chunks, _) = bytes.as_chunks::<2>();
+            let units: Vec<u16> = chunks
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            return String::from_utf16(&units).ok();
+        }
+    }
+    None
+}
+
+pub(crate) fn is_valid_shared_params_text(text: &str) -> bool {
+    let mut has_meta = false;
+    let mut has_param = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim_start_matches('\u{feff}').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut cols = line.split('\t');
+        let first = cols.next().unwrap_or("").trim();
+        if first.eq_ignore_ascii_case("*META") {
+            has_meta = true;
+        } else if first.eq_ignore_ascii_case("*PARAM") {
+            let rest: Vec<&str> = cols.map(str::trim).collect();
+            let has_guid = rest.iter().any(|c| c.eq_ignore_ascii_case("GUID"));
+            let has_name = rest.iter().any(|c| c.eq_ignore_ascii_case("NAME"));
+            let has_type = rest.iter().any(|c| c.eq_ignore_ascii_case("DATATYPE"));
+            if has_guid && has_name && has_type {
+                has_param = true;
+            }
+        }
+        if has_meta && has_param {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn validate_shared_params_file(path: &Path) -> Result<String, CliError> {
+    let abs_path = fs::canonicalize(path)
+        .map(|p| paths::clean_windows_path(&p))
+        .unwrap_or_else(|_| paths::clean_windows_path(Path::new(&paths::abs_path_string(path))));
+    let abs_str = abs_path.to_string_lossy().to_string();
+
+    if !abs_path.is_file() {
+        return Err(CliError::validation(
+            "SHARED_PARAMS_NOT_FOUND",
+            format!("Shared parameter file not found: '{}'.", abs_str),
+            "Pass an existing Revit shared parameter .txt file to --shared-params or fix shared_params in .bimmux/project.yaml.",
+            Some(json!({ "path": abs_str })),
+        ));
+    }
+
+    let bytes = fs::read(&abs_path).map_err(|e| {
+        CliError::validation(
+            "SHARED_PARAMS_READ_ERROR",
+            format!("Failed reading shared parameter file '{}': {}", abs_str, e),
+            "Check file read permissions for the --shared-params path.",
+            Some(json!({ "path": abs_str })),
+        )
+    })?;
+
+    let text = decode_shared_params_bytes(&bytes).ok_or_else(|| {
+        CliError::validation(
+            "INVALID_SHARED_PARAMS_FILE",
+            format!("'{}' is not a readable UTF-16 or UTF-8 Revit shared parameter file.", abs_str),
+            "Save the shared parameter file from Revit as UTF-16 LE (with BOM) or UTF-8 text.",
+            Some(json!({ "path": abs_str })),
+        )
+    })?;
+
+    if !is_valid_shared_params_text(&text) {
+        return Err(CliError::validation(
+            "INVALID_SHARED_PARAMS_FILE",
+            format!("'{}' is not a Revit shared parameter file (missing *META / *PARAM headers).", abs_str),
+            "Pass a tab-separated Revit shared parameter .txt file containing *META, *GROUP, and *PARAM sections.",
+            Some(json!({ "path": abs_str })),
+        ));
+    }
+
+    Ok(abs_str)
+}
+
+pub(crate) fn resolve_and_validate_shared_params(
+    cli_override: Option<&Path>,
+    hint_dir: Option<&Path>,
+) -> Result<Option<String>, CliError> {
+    if let Some(p) = cli_override {
+        return validate_shared_params_file(p).map(Some);
+    }
+
+    let start = hint_dir
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok());
+    if let Some(start_path) = start {
+        if let Some(ws) = bimmux_workspace::config::discover_workspace(&start_path)? {
+            if let Some(raw) = ws
+                .project
+                .shared_params
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let cand = Path::new(raw);
+                let resolved = if cand.is_absolute() {
+                    cand.to_path_buf()
+                } else {
+                    ws.root.join(cand)
+                };
+                return validate_shared_params_file(&resolved).map(Some);
+            }
+        }
+    }
+
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_plan(
     cli: &Cli,
@@ -363,6 +516,7 @@ pub fn run_plan(
     maps: &[PathBuf],
     no_auto_map: bool,
     only: &[String],
+    shared_params: Option<&Path>,
     json_mode: bool,
 ) -> Result<u8, CliError> {
     let mut loaded = ir::load_ir(input)?;
@@ -371,6 +525,8 @@ pub fn run_plan(
     } else {
         Some(PathBuf::from(&loaded.base_dir))
     };
+    let resolved_shared_params =
+        resolve_and_validate_shared_params(shared_params, hint_dir.as_deref())?;
     let resolved_map =
         family_map::resolve_family_map_cascade(maps, hint_dir.as_deref(), no_auto_map)?;
     if !resolved_map.is_empty() && loaded.doc.get("family_definitions").is_some() {
@@ -399,6 +555,9 @@ pub fn run_plan(
         "expected_doc".into(),
         Value::String(cli.doc.as_deref().unwrap_or("").to_string()),
     );
+    if let Some(ref sp) = resolved_shared_params {
+        base_params.insert("shared_params".into(), Value::String(sp.clone()));
+    }
     if let Some(ref outcome) = only_outcome {
         base_params.insert("only_patterns".into(), json!(outcome.patterns));
         if !outcome.unmatched_patterns.is_empty() {
@@ -456,6 +615,7 @@ pub fn run_apply(
     timeout_ms: u64,
     batch_seconds: u64,
     only: &[String],
+    shared_params: Option<&Path>,
     json_mode: bool,
 ) -> Result<u8, CliError> {
     let effective_timeout_ms = timeout_ms.max(1000);
@@ -465,6 +625,8 @@ pub fn run_apply(
     } else {
         Some(PathBuf::from(&loaded.base_dir))
     };
+    let resolved_shared_params =
+        resolve_and_validate_shared_params(shared_params, hint_dir.as_deref())?;
     let resolved_map =
         family_map::resolve_family_map_cascade(maps, hint_dir.as_deref(), no_auto_map)?;
     if !resolved_map.is_empty() && loaded.doc.get("family_definitions").is_some() {
@@ -496,6 +658,9 @@ pub fn run_apply(
         "expected_doc".into(),
         Value::String(cli.doc.as_deref().unwrap_or("").to_string()),
     );
+    if let Some(ref sp) = resolved_shared_params {
+        base_params.insert("shared_params".into(), Value::String(sp.clone()));
+    }
     if let Some(ref outcome) = only_outcome {
         base_params.insert("only_patterns".into(), json!(outcome.patterns));
         if !outcome.unmatched_patterns.is_empty() {
@@ -646,6 +811,39 @@ pub(crate) fn print_plan_human(res: &Value, latency_ms: f64) {
     for line in format_plan_warnings_lines(&res["warnings"]) {
         println!("{}", line);
     }
+    if let Some(sp) = res["shared_params_to_create"].as_array() {
+        if !sp.is_empty() {
+            println!("  Shared parameters to bind ({}):", sp.len());
+            for item in sp {
+                let name = item["name"].as_str().unwrap_or("");
+                let binding = item["binding"].as_str().unwrap_or("instance");
+                let act = item["action"].as_str().unwrap_or("create");
+                let cats: Vec<&str> = item["categories"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let sym = if act == "add_categories" { "~" } else { "+" };
+                println!("    {} {} ({}): {}", sym, name, binding, cats.join(", "));
+            }
+        }
+    }
+    if let Some(pi) = res.get("project_info") {
+        if pi["action"].as_str() == Some("update") {
+            let changed: Vec<&str> = pi["changed_parameters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            println!(
+                "  ~ project_info ({} parameter(s): {})",
+                changed.len(),
+                changed.join(", ")
+            );
+        }
+    }
     if let Some(ml) = res["missing_levels"].as_array() {
         if !ml.is_empty() {
             println!("  ! Missing levels: {:?}", ml);
@@ -721,6 +919,28 @@ pub(crate) fn print_apply_human(res: &Value, warnings: &Value, latency_ms: f64) 
         s["skipped"].as_u64().unwrap_or(0),
         s["failed"].as_u64().unwrap_or(0),
     );
+    if let Some(sp) = res["shared_params_created"].as_array() {
+        if !sp.is_empty() {
+            let names: Vec<&str> = sp
+                .iter()
+                .filter_map(|item| item["name"].as_str())
+                .take(5)
+                .collect();
+            let suffix = if sp.len() > 5 { ", ..." } else { "" };
+            println!(
+                "  Shared params: bound {} parameter(s) ({}{})",
+                sp.len(),
+                names.join(", "),
+                suffix
+            );
+        }
+    }
+    if let Some(pi) = res.get("project_info") {
+        let upd = pi["updated"].as_u64().unwrap_or(0);
+        if upd > 0 {
+            println!("  Project info: updated {} parameter(s)", upd);
+        }
+    }
     if let Some(arr) = warnings.as_array() {
         if !arr.is_empty() {
             println!("  Warnings ({}):", arr.len());
@@ -1368,9 +1588,10 @@ pub(crate) fn filter_ir_by_only(
         }
     }
 
-    // 6. Assemble filtered IR preserving all top-level metadata
+    // 6. Assemble filtered IR preserving all top-level metadata (skipping project_info when --only is active)
     let mut filtered = ir_doc.clone();
     if let Some(obj) = filtered.as_object_mut() {
+        obj.remove("project_info");
         obj.insert("elements".into(), Value::Array(kept_elements));
         if obj.contains_key("system_types") {
             obj.insert("system_types".into(), Value::Array(kept_system_types));
@@ -1774,5 +1995,104 @@ mod tests {
         let wlines = format_plan_warnings_lines(&warns);
         assert!(wlines.iter().any(|l| l.contains("PROJECT_BASE_POINT_SHIFTED") && l.contains("origin='internal'")));
         assert!(wlines.iter().any(|l| l.contains("LEVEL_ELEVATION_CONSTANT_SHIFT") && l.contains("-500.0 mm")));
+    }
+
+    #[test]
+    fn arc198_shared_params_validation_project_yaml_and_cli_override() {
+        use crate::cli_args::Commands;
+        use clap::Parser;
+
+        let spf_text = "# test\r\n*META\tVERSION\tMINVERSION\r\nMETA\t2\t1\r\n*GROUP\tID\tNAME\r\nGROUP\t1\tCommon\r\n*PARAM\tGUID\tNAME\tDATATYPE\tDATACATEGORY\tGROUP\tVISIBLE\r\nPARAM\t11111111-1111-1111-1111-111111111111\tTest_Code\tTEXT\t\t1\t1\r\n";
+
+        let dir = std::env::temp_dir().join(format!("bimmux_arc198_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".bimmux")).unwrap();
+        fs::create_dir_all(dir.join("params")).unwrap();
+
+        // UTF-16 LE with BOM
+        let utf16_path = dir.join("params").join("utf16.txt");
+        let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
+        for u in spf_text.encode_utf16() {
+            utf16_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        fs::write(&utf16_path, &utf16_bytes).unwrap();
+
+        // UTF-8 without BOM
+        let utf8_path = dir.join("params").join("utf8.txt");
+        fs::write(&utf8_path, spf_text.as_bytes()).unwrap();
+
+        // Invalid text file
+        let bad_path = dir.join("params").join("not_spf.txt");
+        fs::write(&bad_path, b"just some plain notes\nno headers here\n").unwrap();
+
+        // Project config referencing params/utf16.txt relative to project folder
+        fs::write(
+            dir.join(".bimmux").join("project.yaml"),
+            "schema: bimmux.project/1\nname: test\nshared_params: params/utf16.txt\n",
+        )
+        .unwrap();
+
+        // Validate UTF-16 LE and UTF-8 files
+        let ok16 = validate_shared_params_file(&utf16_path).expect("UTF-16 LE valid");
+        assert!(Path::new(&ok16).is_absolute());
+        let ok8 = validate_shared_params_file(&utf8_path).expect("UTF-8 valid");
+        assert!(Path::new(&ok8).is_absolute());
+
+        // Missing file -> exit 2, SHARED_PARAMS_NOT_FOUND
+        let err_missing = validate_shared_params_file(&dir.join("missing.txt")).unwrap_err();
+        assert_eq!(err_missing.exit_code, EXIT_VALIDATION_OR_DIFF);
+        assert_eq!(err_missing.code, "SHARED_PARAMS_NOT_FOUND");
+        assert!(err_missing.hint.is_some());
+
+        // Non-SPF file -> exit 2, INVALID_SHARED_PARAMS_FILE
+        let err_bad = validate_shared_params_file(&bad_path).unwrap_err();
+        assert_eq!(err_bad.exit_code, EXIT_VALIDATION_OR_DIFF);
+        assert_eq!(err_bad.code, "INVALID_SHARED_PARAMS_FILE");
+        assert!(err_bad.hint.is_some());
+
+        // project.yaml discovery picks params/utf16.txt relative to project root
+        let from_yaml = resolve_and_validate_shared_params(None, Some(&dir.join("params")))
+            .expect("from project.yaml")
+            .expect("some path");
+        assert!(from_yaml.ends_with("utf16.txt"));
+
+        // CLI --shared-params wins over project.yaml
+        let from_cli =
+            resolve_and_validate_shared_params(Some(&utf8_path), Some(&dir.join("params")))
+                .expect("cli override")
+                .expect("some path");
+        assert!(from_cli.ends_with("utf8.txt"));
+
+        // CLI argument parsing for plan, apply, watch
+        let p_plan = Cli::try_parse_from(["bimmux", "plan", "a.ir.json", "--shared-params", "p.txt"]).unwrap();
+        match p_plan.command {
+            Commands::Plan { shared_params, .. } => assert_eq!(shared_params, Some(PathBuf::from("p.txt"))),
+            _ => panic!("expected Plan"),
+        }
+        let p_apply = Cli::try_parse_from(["bimmux", "apply", "a.ir.json", "--shared-params", "p.txt"]).unwrap();
+        match p_apply.command {
+            Commands::Apply { shared_params, .. } => assert_eq!(shared_params, Some(PathBuf::from("p.txt"))),
+            _ => panic!("expected Apply"),
+        }
+        let p_watch = Cli::try_parse_from(["bimmux", "watch", "a.ir.json", "--shared-params", "p.txt"]).unwrap();
+        match p_watch.command {
+            Commands::Watch { shared_params, .. } => assert_eq!(shared_params, Some(PathBuf::from("p.txt"))),
+            _ => panic!("expected Watch"),
+        }
+
+        // --only strips project_info so ProjectInformation is skipped
+        let ir_with_pi = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "project_info": { "parameters": { "Project Name": "Alpha" } },
+            "elements": [
+                { "sync_key": "level/L1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                { "sync_key": "wall/W1", "kind": "wall", "level": "L1", "curve": { "type": "line", "start": [0,0,0], "end": [3000,0,0] } }
+            ]
+        });
+        let filtered = filter_ir_by_only(&ir_with_pi, &["wall/W1".into()], false).unwrap();
+        assert!(filtered.filtered_ir.get("project_info").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

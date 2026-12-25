@@ -70,7 +70,7 @@ Installed copies bundle both files under `docs/` next to `SKILL.md` (canonical c
 
 | Source | Command | Notes |
 | --- | --- | --- |
-| **BIMCraft `.bimc` (read, write & watch)** | `bimmux bimcraft read house.bimc -o house.ir.json [--verify]` | Emits IR v0.3 with native `stair` (incl. landings), `ramp`, typed hosted/path `railing` (`system_types[kind=railing]` with rails, posts, balusters, panels, transitions & 50 mm edge inset), `toposolid`, and `shaft`-cut `floor`/`ceiling`/`roof`/`toposolid` elements, parametric families, nested/shared DAG, face/adaptive/MEP connectors & provenance (auto-applies `.bimmux/family-map.yaml` / `%BIMMUX_FAMILY_MAP%`). Verify conversion geometry against BIMCraft's own GLB export via `--verify` (`--verify-glb ref.glb`, or auto-runs `bimcraft-cli` in a temp folder; checks counts by kind, per-element bbox within `--verify-bbox-tol-mm 1.0`, and closed-body volume within `--verify-vol-tol-pct 0.5`; supports `--json` and exits `2` on mismatch or missing reference geometry). Live sync on save: `bimmux watch house.bimc --apply --target 2026 --emit-ir live.ir.json`. Reverse round-trip: `bimmux bimcraft write out.bimc pulled.ir.json [--base house.bimc]` preserves `stair`/`ramp`/`railing` (incl. railing types & host/side links)/`toposolid`, live `shaft` openings without doubling, `bimmux_sync_key`, and `revit_unique_id`. |
+| **BIMCraft `.bimc` (read, write & watch)** | `bimmux bimcraft read house.bimc -o house.ir.json [--verify]` | Emits IR v0.3 with native `stair` (incl. landings), `ramp`, typed hosted/path `railing` (`system_types[kind=railing]` with rails, posts, balusters, panels, transitions & 50 mm edge inset), `toposolid`, and `shaft`-cut `floor`/`ceiling`/`roof`/`toposolid` elements, parametric families, nested/shared DAG, face/adaptive/MEP connectors & provenance (auto-applies `.bimmux/family-map.yaml` / `%BIMMUX_FAMILY_MAP%`). Verify conversion geometry against BIMCraft's own GLB export via `--verify` (`--verify-glb ref.glb`, or auto-runs `bimcraft-cli` in a temp folder — set `BIMCRAFT_CLI` or pass `--bimcraft-cli <path>` when `bimcraft-cli` is not on `PATH`; checks counts by kind, per-element bbox within `--verify-bbox-tol-mm 1.0`, and closed-body volume within `--verify-vol-tol-pct 0.5`; supports `--json` and exits `2` on mismatch or missing reference geometry). Live sync on save: `bimmux watch house.bimc --apply --target 2026 --emit-ir live.ir.json`. Reverse round-trip: `bimmux bimcraft write out.bimc pulled.ir.json [--base house.bimc]` preserves `stair`/`ramp`/`railing` (incl. railing types & host/side links)/`toposolid`, live `shaft` openings without doubling, `bimmux_sync_key`, and `revit_unique_id`. |
 | **Studio Family Map (`bimmux map`)** | `bimmux map init --target 2026 -o .bimmux/family-map.yaml` | Company-agnostic `family-map.v1.yaml` engine (init from live Revit, `--catalog`, `--dir` of `.rfa`/`.gsm`, or `--csv`). Supports `extends:` cascade, glob/range matchers, `param_map` (incl. `guid:<UUID>`), `computed_params`, `value_map`, `type_name_template`, `type_policy` (`match_only \| duplicate_missing \| sync_params`). Audit via `bimmux map check model.bimc --target 2026 --strict`. |
 | **Python / `build123d` / `CadQuery`** | `python gen.py \| bimmux ...` | `from bimmux_py import Scene, rect_loop`; use `Scene.add_cad()` for OCCT/trimesh solids and `Scene.add_pipe()` / `add_duct()` / `add_cable_tray()` / `add_conduit()` / `add_mep_equipment()` / `route_mep_path()` for IR v0.2 MEP. |
 | **Rhino `.3dm` (headless)** | `bimmux-rhino read model.3dm --map mapping.yaml` | No Rhino GUI required (`rhino3dm`). Auto-generate mapping via `bimmux-rhino init-map`. |
@@ -117,12 +117,13 @@ bimmux clash out.ir.json --catalog catalog.json --fail-on-clash --json
 ### Step D — Optional Opt-In Extras (`extras/*`, not installed in core by default)
 ```powershell
 bimmux-rhino read concept.3dm --map mapping.yaml `
-  | python extras/struct/bimmux_struct.py - --live-load 2.0 `
-  | python extras/insolation/bimmux_insolation.py - --lat 55.75 --date 2026-04-22 `
-  | python extras/agr/bimmux_agr.py - --strict `
+  | python extras/struct/bimmux_struct.py - --load-kn-m2 8.0 `
+  | python extras/insolation/bimmux_insolation.py - --lat 55.75 --date 04-22 `
+  | python extras/agr/bimmux_agr.py - --ids requirements.ids --fail-on fail `
   | python extras/report/bimmux_report.py - --png board.png --svg board.svg --passthrough `
   | bimmux --target 2026 --doc MyModel apply - --fallback-types --colors --prune --timeout-ms 300000 --json
 ```
+`extras/agr/bimmux_agr.py` checks IR elements against one or more official buildingSMART IDS 1.0 files (`--ids`, repeatable). Pass `--set KEY=VALUE` to fill empty constant parameters and `--report out.json` to save a JSON report. Facets or entities that IR cannot answer are reported as not checked.
 Large models are applied in parts:
 - `--batch-seconds <s>` (default `30`) commits about every `<s>` seconds. If an apply is interrupted, repeat the same command: it continues from the last committed part without duplicates. `0` applies everything in one transaction. Progress of every part (families prepared and loaded, elements in the model) goes to stderr, also with `--json`. If parts stop adding anything, the command ends with `APPLY_STALLED`: report it, do not repeat the command blindly.
 - `--timeout-ms <ms>` (default `120000`) is the wait for one part, not for the whole apply.
@@ -133,6 +134,13 @@ Partial transfer (`--only`):
 - `plan --only` shows the exact actions `apply --only` will run and lists added dependencies separately.
 - With `--prune`, `--only` deletes only orphaned tracked elements whose `sync_key` matches a mask, never other elements. An `--only` mask with no matches returns `ONLY_NO_MATCHES` (exit `2`). Works with `--batch-seconds` and resume.
 
+Shared parameters (`--shared-params`) and project information (`project_info`):
+- `plan`, `apply`, and `watch` accept `--shared-params <file.txt>` (or `shared_params` in `.bimmux/project.yaml`; the flag wins) to bind missing shared parameters from a Revit shared parameter file.
+- `plan --shared-params` lists the parameters and categories that `apply` will bind without changing the model.
+- Existing bindings keep their kind and categories. Only parameters present in the file are created.
+- Top-level `project_info.parameters` writes project-level parameters to Revit `ProjectInformation` (skipped with `--only`). `pull` always writes `project_info`: before you apply a pulled IR to another document, remove `project_info` from it, or it overwrites the project name, number, client, and address there.
+- Bare numbers: lengths use the document `units`, areas are m2, volumes are m3, angles are degrees. IR files pulled by version 0.8.7 or older hold angle parameters as bare radians: pull them again before you apply them.
+
 Levels, grids, and Project Base Point:
 - An untracked level or grid with the same name is adopted. A level tracked under another `sync_key` of the same `source.id` with the same name and elevation is adopted and re-keyed cleanly (`LEVEL_NAME_CONFLICT` stays for other sources or different elevations). `--prune` never deletes an element adopted or updated under a new key in the same run (including across batched apply parts and resume).
 - When the document's Project Base Point has a non-zero shift or rotation, `plan` and `apply` warn with `PROJECT_BASE_POINT_SHIFTED` and name the input IR's `origin` (`internal` vs `project_base`). `plan` also warns with `LEVEL_ELEVATION_CONSTANT_SHIFT` when IR levels differ from same-named Revit levels by a constant value. Zero shift produces no extra messages.
@@ -140,9 +148,9 @@ Levels, grids, and Project Base Point:
 `--prune` never deletes loaded families. Without `--only`, it deletes every tracked element of the same `source.id` that is missing from the file: **never use `--prune` without `--only` on a partial IR** (one floor, a few changed elements).
 
 **Storefronts with doors.** Model a storefront as a curtain wall and put each door in a cell of its grid, not as one big family:
-- Python: `scene.add_storefront(sync_key, start, end, level, columns, rows, doors=[{"column": 1, "row": 0, "hinge": "start", "swing": "left"}])`. `columns` and `rows` are cell sizes between mullion axes.
-- BIMCraft: draw a curtain wall and place the door or window in it; `bimmux-bimcraft` writes the grid and cells to IR v0.3.
-- IR: wall `curtain`, door/window instance `cell`, family `hosting: "curtain_panel"`. The cell sets the door size.
+- Python: `scene.add_storefront(sync_key, start, end, level, columns, rows, doors=[{"column": 1, "row": 0, "hinge": "start", "swing": "left"}], mullion_parameters={...}, panel_parameters={...}, panel_parameters_by_type={...})`. `columns` and `rows` are cell sizes between mullion axes.
+- BIMCraft: draw a curtain wall and place the door or window in it; `bimmux-bimcraft` writes the grid and cells to IR v0.3. Wall user parameters starting with `mullion__`, `panel__`, or `panel__<type>__` map to `curtain.mullion_parameters`, `curtain.panel_parameters`, and `curtain.panel_parameters_by_type` without the prefix (and round-trip back on `bimcraft write`); in `<type>` write `plus` for `+`, `minus` for `-`, and `_` for any other character except letters, digits, and spaces.
+- IR: wall `curtain` (with optional `mullion_parameters`, `panel_parameters`, and per-type `panel_parameters_by_type` overlaying `panel_parameters` on non-insert panels; `--shared-params` binds them automatically), door/window instance `cell`, family `hosting: "curtain_panel"`. The cell sets the door size.
 
 ### Step E — Post-Apply Geometry Verification (`bimmux verify`) & Revit Screenshot
 ```powershell
@@ -187,6 +195,24 @@ bimmux --target 2026 --doc MyModel export --profile export.yaml --plan --json
 bimmux --target 2026 --doc MyModel export --profile export.yaml --json
 ```
 Supports `pdf` (separate + `--combine` / `--combine-by`), `dwg` (auto `.pcp` cleanup), `png`/`jpg`/`tiff`, `csv` schedules, `ifc` (`IFC4`/`IFC2x3`), `nwc`, SHA-256 `release_manifest.json`, and `--zip`. Works under `bimmux guard lock` and shares `schema/export-preset.v0.1.json` with `bimplot`.
+
+Optional `formats.ifc` preset keys let IFC export include custom parameters:
+- `configuration`: path to a Revit IFC export setup JSON file (relative to the preset folder).
+- `property_sets`: path to a user-defined property sets `.txt` file. Wins over `configuration`.
+- `options`: map of `name: value` pairs passed to `AddOption`. Wins over both.
+- `version`: IFC schema version (default `IFC4`). Wins over `configuration`.
+
+```yaml
+out_dir: "./out"
+formats:
+  ifc:
+    configuration: "./ifc-setup.json"
+    property_sets: "./user-psets.txt"
+    options:
+      ExportBaseQuantities: true
+```
+
+Missing files or a property sets file without `PropertySet:` lines fail with exit code 2 before export starts. `--plan` shows which configuration and property sets files will be used. After export, `bimmux` warns if none of the requested set names appear in the IFC file.
 
 ---
 

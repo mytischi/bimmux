@@ -40,7 +40,13 @@ bimmux guard lock --doc-pattern "PROD_*"
 bimmux --target 2026 --doc MyModel pull --catalog --out catalog.json
 bimmux --target 2026 --doc MyModel plan model.ir.json --fallback-types
 bimmux --target 2026 --doc MyModel apply model.ir.json --fallback-types --prune
+bimmux --target 2026 --doc MyModel apply model.ir.json --shared-params shared_params.txt
 ```
+`plan`, `apply`, and `watch` accept `--shared-params <file.txt>` (or `shared_params` in `.bimmux/project.yaml`) to bind missing parameters from a Revit shared parameter file. On curtain walls, `curtain.mullion_parameters`, `curtain.panel_parameters`, and `curtain.panel_parameters_by_type` (per panel or basic wall type name, overlaying `panel_parameters`) write instance parameters to every mullion and every panel (skipping doors/windows and own IR inserts), and `--shared-params` binds them to curtain wall mullions and panels as well.
+
+Parameter values: a bare number uses the document `units` for lengths, m2 for areas, m3 for volumes, and degrees for angles. To be explicit, write `{"value": 50, "unit": "mm"}`. A plain number written as text (`"12.5"`) is accepted. IR files pulled by version 0.8.7 or older hold angle parameters as bare radians, so pull them again before applying.
+
+`pull` always writes `project_info`. Remove it before you apply a pulled IR to another document: it overwrites the project name, number, client, and address there.
 
 ### 2. BIMCraft ↔ Revit Parametric Families, Studio Mapping & Live Watch
 ```powershell
@@ -62,6 +68,7 @@ bimmux watch house.bimc --apply --target 2026 --emit-ir live.ir.json --fallback-
 bimmux --target 2026 --doc MyModel pull --origin internal -o pulled.ir.json
 bimmux bimcraft write updated.bimc pulled.ir.json --base house.bimc
 ```
+When running `bimmux bimcraft read --verify` without `--verify-glb`, `bimmux-bimcraft` looks for `bimcraft-cli` in `--bimcraft-cli`, then in the `BIMCRAFT_CLI` environment variable, then on `PATH`. Curtain wall user parameters whose names start with `mullion__`, `panel__`, or `panel__<type>__` are mapped to `curtain.mullion_parameters`, `curtain.panel_parameters`, and `curtain.panel_parameters_by_type` without the prefix, and restored with those prefixes on `bimmux bimcraft write`. BIMCraft allows only letters, digits, `_`, and spaces in a parameter name, so in `<type>` write `plus` for `+`, `minus` for `-`, and `_` for any other character.
 
 ### 3. Interactive 3D Cockpit (`bimmux cockpit`) & Headless Agent Render (`bimmux render`)
 ```powershell
@@ -95,6 +102,25 @@ bimmux --target 2026 --doc TowerA export --profile export-preset.v1.yaml --plan
 bimmux --target 2026 --doc TowerA export --profile export-preset.v1.yaml --zip
 ```
 Shares `schema/export-preset.v0.1.json` with [`bimplot`](https://github.com/mytischi/bimplot).
+
+Optional `formats.ifc` keys in an export preset:
+- `configuration`: path to a JSON setup saved from Revit's IFC export dialog. Relative paths resolve from the preset folder.
+- `property_sets`: path to a Revit user-defined property sets text file. Wins over the path inside `configuration`.
+- `options`: map of `name: value` pairs passed to `IFCExportOptions.AddOption`. Wins over both `configuration` and `property_sets`.
+- `version`: IFC schema version (default `IFC4`). Wins over `configuration` when set.
+
+```yaml
+out_dir: "./out"
+formats:
+  ifc:
+    configuration: "./ifc-setup.json"
+    property_sets: "./user-psets.txt"
+    version: IFC4
+    options:
+      ExportBaseQuantities: true
+```
+
+Missing or unreadable files, or a property sets file with no `PropertySet:` line, fail with exit code 2 before export starts. After export, `bimmux` warns if none of the requested property set names appear in the IFC file. `--plan` prints the resolved configuration and property sets paths.
 
 ### 6. Multi-3D Adapters & Logs
 ```powershell
