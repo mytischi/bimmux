@@ -2832,23 +2832,29 @@ fn build_straight_stair_run_mesh(
 
     let n = riser_count.clamp(1, 200);
     let dr = rise / n as f64;
-    let dt = len / n as f64;
-    let cos_pitch = len / len.hypot(rise);
+    // A flight of N risers has N-1 treads: the top (N-th) riser meets the landing or upper floor
+    // with no solid tread drawn at z_end (both BIMCraft and Revit end-with-riser default).
+    // For a degenerate 1-riser run, fall back to 1 tread spanning z_start..z_end.
+    let n_treads = if n > 1 { n - 1 } else { 1 };
+    let body_rise = dr * n_treads as f64;
+    let z_body_top = z_start + body_rise;
+    let dt = len / n_treads as f64;
+    let cos_pitch = len / len.hypot(body_rise);
     let waist_vert = (waist_mm.max(40.0) / cos_pitch.max(0.35)).min(waist_mm.max(40.0) * 2.8);
 
-    let mut profile: Vec<[f64; 2]> = Vec::with_capacity(n * 2 + 4);
+    let mut profile: Vec<[f64; 2]> = Vec::with_capacity(n_treads * 2 + 4);
     if rise > 0.0 {
         profile.push([0.0, z_start]);
-        for k in 0..n {
+        for k in 0..n_treads {
             let s0 = k as f64 * dt;
             let s1 = (k + 1) as f64 * dt;
             let z_tread = z_start + (k + 1) as f64 * dr;
             profile.push([s0, z_tread]);
             profile.push([s1, z_tread]);
         }
-        let s_foot = waist_vert * (len / rise);
+        let s_foot = waist_vert * (len / body_rise);
         if s_foot < len - 1.0 {
-            let z_top_soffit = (z_end - waist_vert).max(z_start + 1.0);
+            let z_top_soffit = (z_body_top - waist_vert).max(z_start + 1.0);
             profile.push([len, z_top_soffit]);
             profile.push([s_foot, z_start]);
         } else {
@@ -3120,7 +3126,7 @@ fn resolve_stair_parts(
                     .unwrap_or(0.0);
                 let len = positive_f64(el.get("length"))
                     .map(|v| v * scale)
-                    .unwrap_or(riser_count as f64 * default_tread);
+                    .unwrap_or_else(|| riser_count.saturating_sub(1).max(1) as f64 * default_tread);
                 let (sa, ca) = ang_deg.to_radians().sin_cos();
                 [s[0] + len * ca, s[1] + len * sa]
             });
@@ -3774,6 +3780,58 @@ mod stair_ramp_railing_tests {
             "hosted railing should climb to 3000 + 1100 = 4100 mm, got {}",
             max_z
         );
+    }
+
+    #[test]
+    fn arc161_stair_flight_body_omits_top_riser_and_matches_waist_volume() {
+        let mut lvl_z = HashMap::new();
+        lvl_z.insert("l1".to_string(), 0.0);
+
+        // 11 risers @ 150 mm = 1650 mm full rise, 10 treads @ 300 mm = 3000 mm run length, waist 180 mm
+        let stair = json!({
+            "sync_key": "stair/s0",
+            "kind": "stair",
+            "level": "L1",
+            "base_offset": 1650.0,
+            "height": 1650.0,
+            "width": 1150.0,
+            "riser_count": 11,
+            "tread_depth": 300.0,
+            "waist_thickness": 180.0,
+            "runs": [{
+                "type": "straight",
+                "start": [0.0, 2000.0, 1650.0],
+                "end": [3000.0, 2000.0, 1650.0],
+                "width": 1150.0,
+                "riser_count": 11,
+                "base_elevation": 1650.0
+            }]
+        });
+
+        let m = build_stair_mesh(&stair, 1.0, &lvl_z).expect("stair mesh");
+        assert!(mesh_is_closed(&m), "stair mesh must be watertight");
+        let min_z = m.0.iter().map(|v| v[2]).fold(f64::INFINITY, f64::min);
+        let max_z = m.0.iter().map(|v| v[2]).fold(f64::NEG_INFINITY, f64::max);
+        assert!((min_z - 1650.0).abs() < 1e-6, "min_z={min_z}");
+        // Top tread sits one riser (150 mm) below full rise (1650 + 1650 - 150 = 3150)
+        assert!((max_z - 3150.0).abs() < 1e-6, "max_z={max_z}");
+
+        // Exact analytical volume for 10 treads (300x150) over 180 mm waist, width 1150 mm
+        let down = 180.0 * (1.0_f64 + 0.5 * 0.5).sqrt();
+        let s_cross = down / 0.5;
+        let expected_area = 300.0 * 150.0 * 55.0 - 0.5 * (3000.0 - s_cross) * (1500.0 - down);
+        let expected_vol = expected_area * 1150.0;
+        let got_vol = mesh_signed_volume(&m);
+        assert!(
+            (got_vol - expected_vol).abs() / expected_vol < 1e-4,
+            "volume mismatch: got {got_vol} vs expected {expected_vol}"
+        );
+
+        // Hosted flight walk line still climbs the full rise (1650 -> 3300) for railings
+        let flights = extract_stair_or_ramp_flights(&stair, 1.0, &lvl_z);
+        assert_eq!(flights.len(), 1);
+        assert!((flights[0].p0[2] - 1650.0).abs() < 1e-6);
+        assert!((flights[0].p1[2] - 3300.0).abs() < 1e-6);
     }
 }
 

@@ -410,10 +410,13 @@ fn bimc_pts2_to_curve_loop(
 fn extract_bimc_stair_flights(
     el: &Value,
     levels_by_guid: &HashMap<String, LevelInfo>,
+    guid_to_name: &HashMap<String, String>,
+    stair_type_waist_mm: &HashMap<String, f64>,
     default_level_name: &str,
     default_level_elev: f64,
 ) -> (
     String,
+    f64,
     f64,
     f64,
     Option<String>,
@@ -430,8 +433,12 @@ fn extract_bimc_stair_flights(
         .get(lvl_guid)
         .map(|l| (l.name.clone(), l.elevation))
         .unwrap_or_else(|| (default_level_name.to_string(), default_level_elev));
-    let base_offset = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0);
-    let top_offset = el.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0);
+    // BIMCraft stair offsets measure DOWN from their level (model.rs: stair_span = elev - offset);
+    // IR and Revit offsets measure UP from their level (z = elev + offset).
+    let raw_base_offset = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0);
+    let raw_top_offset = el.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0);
+    let base_offset = if raw_base_offset == 0.0 { 0.0 } else { -raw_base_offset };
+    let top_offset = if raw_top_offset == 0.0 { 0.0 } else { -raw_top_offset };
     let z_base = lvl_elev + base_offset;
     let top_lvl_info = el
         .get("top_level")
@@ -458,12 +465,25 @@ fn extract_bimc_stair_flights(
         .or_else(|| el.get("risers").filter(|v| v.is_u64() || v.is_f64()))
         .and_then(Value::as_u64)
         .filter(|&n| n >= 1)
+        .or_else(|| {
+            el.get("riser")
+                .and_then(Value::as_f64)
+                .filter(|&r| r > 1.0)
+                .map(|r| ((height / r) - 1e-9).ceil().clamp(1.0, 1e6) as u64)
+        })
         .unwrap_or_else(|| (height / defs.stair_riser_height_mm).round().max(1.0) as u64);
+    let type_waist_mm = el.get("type").and_then(Value::as_str).and_then(|tg| {
+        stair_type_waist_mm
+            .get(tg)
+            .or_else(|| guid_to_name.get(tg).and_then(|tn| stair_type_waist_mm.get(tn)))
+            .copied()
+    });
     let waist = el
         .get("waist_thickness")
         .or_else(|| el.get("thickness"))
         .and_then(Value::as_f64)
         .filter(|t| *t > 10.0)
+        .or(type_waist_mm)
         .unwrap_or(defs.stair_waist_mm);
 
     let mut flights = Vec::new();
@@ -516,7 +536,7 @@ fn extract_bimc_stair_flights(
                 .get("length")
                 .and_then(Value::as_f64)
                 .filter(|l| *l > 10.0)
-                .unwrap_or(riser_count as f64 * tread_depth);
+                .unwrap_or_else(|| riser_count.saturating_sub(1).max(1) as f64 * tread_depth);
             let (sa, ca) = ang_deg.to_radians().sin_cos();
             [s[0] + len * ca, s[1] + len * sa]
         });
@@ -527,6 +547,7 @@ fn extract_bimc_stair_flights(
         lvl_name,
         lvl_elev,
         base_offset,
+        top_offset,
         top_lvl_info.map(|tl| tl.name.clone()),
         height,
         width,
@@ -2910,7 +2931,18 @@ pub fn convert_bimc_project(
     let mut wall_type_thick_mm: HashMap<String, f64> = HashMap::new();
     let mut wall_type_geom: HashMap<String, WallTypeGeom> = HashMap::new();
     let mut column_type_dims_mm: HashMap<String, (f64, f64)> = HashMap::new();
+    let mut stair_type_waist_mm: HashMap<String, f64> = HashMap::new();
     if let Some(types_obj) = root.get("types").and_then(Value::as_object) {
+        if let Some(stair_types) = types_obj.get("stair").and_then(Value::as_object) {
+            for (t_name, t_val) in stair_types {
+                if let Some(w) = t_val.get("waist").and_then(Value::as_f64).filter(|v| *v > 0.0) {
+                    stair_type_waist_mm.insert(t_name.clone(), w);
+                    if let Some(g) = t_val.get("guid").and_then(Value::as_str) {
+                        stair_type_waist_mm.insert(g.to_string(), w);
+                    }
+                }
+            }
+        }
         if let Some(col_types) = types_obj.get("column").and_then(Value::as_object) {
             for (t_name, t_val) in col_types {
                 let w = t_val.get("width").and_then(Value::as_f64).filter(|v| *v > 0.0);
@@ -3335,9 +3367,11 @@ pub fn convert_bimc_project(
             let sk = rt_sk.unwrap_or_else(|| format!("bimcraft/{}/{}", cat, short_guid_slug(guid, id_str)));
             host_sync_keys_by_guid.insert(guid.to_string(), sk);
         } else if cat == "stair" {
-            let (lvl_name, lvl_elev, _, _, _, _, _, _, _, flights) = extract_bimc_stair_flights(
+            let (lvl_name, lvl_elev, _, _, _, _, _, _, _, _, flights) = extract_bimc_stair_flights(
                 el,
                 &levels_by_guid,
+                &guid_to_name,
+                &stair_type_waist_mm,
                 &default_level_name,
                 default_level_elev,
             );
@@ -4329,6 +4363,7 @@ pub fn convert_bimc_project(
                     lvl_name,
                     lvl_elev,
                     base_offset,
+                    top_offset,
                     top_lvl_name,
                     height,
                     width,
@@ -4339,6 +4374,8 @@ pub fn convert_bimc_project(
                 ) = extract_bimc_stair_flights(
                     el,
                     &levels_by_guid,
+                    &guid_to_name,
+                    &stair_type_waist_mm,
                     &default_level_name,
                     default_level_elev,
                 );
@@ -4362,10 +4399,8 @@ pub fn convert_bimc_project(
                 if base_offset.abs() > 1e-6 {
                     obj.insert("base_offset".to_string(), json!(base_offset));
                 }
-                if let Some(to) = el.get("top_offset").and_then(Value::as_f64) {
-                    if to.abs() > 1e-6 {
-                        obj.insert("top_offset".to_string(), json!(to));
-                    }
+                if top_offset.abs() > 1e-6 {
+                    obj.insert("top_offset".to_string(), json!(top_offset));
                 }
                 obj.insert("height".to_string(), json!(height));
                 obj.insert("width".to_string(), json!(width));
@@ -4697,8 +4732,10 @@ pub fn convert_bimc_project(
                     .map(|l| (l.name.clone(), l.elevation))
                     .or_else(|| flight_host.map(|fh| (fh.level_name.clone(), fh.level_elev)))
                     .unwrap_or_else(|| (default_level_name.clone(), default_level_elev));
+                // Railing `base_offset` in BIMCraft is mm ABOVE its level/host (same sign as IR/Revit).
+                // Keep path Z on the level/host datum so downstream consumers (bimmux-geom, Revit)
+                // apply `base_offset` once rather than double-adding it.
                 let base_offset = el.get("base_offset").and_then(Value::as_f64).unwrap_or(0.0);
-                let z_base = lvl_elev + base_offset;
                 let height = el
                     .get("height")
                     .and_then(Value::as_f64)
@@ -4725,7 +4762,7 @@ pub fn convert_bimc_project(
                                                 .as_array()
                                                 .and_then(|a| a.get(2))
                                                 .and_then(Value::as_f64)
-                                                .unwrap_or(z_base);
+                                                .unwrap_or(lvl_elev);
                                             so.insert(
                                                 k.to_string(),
                                                 json!([
@@ -4749,7 +4786,7 @@ pub fn convert_bimc_project(
                                     .as_array()
                                     .and_then(|a| a.get(2))
                                     .and_then(Value::as_f64)
-                                    .unwrap_or(z_base);
+                                    .unwrap_or(lvl_elev);
                                 Some([
                                     p2[0] - origin_shift[0],
                                     p2[1] - origin_shift[1],
@@ -4790,12 +4827,12 @@ pub fn convert_bimc_project(
                                 "start": [
                                     p0[0] + lat * left_n[0] - origin_shift[0],
                                     p0[1] + lat * left_n[1] - origin_shift[1],
-                                    p0[2] + base_offset - origin_shift[2]
+                                    p0[2] - origin_shift[2]
                                 ],
                                 "end": [
                                     p1[0] + lat * left_n[0] - origin_shift[0],
                                     p1[1] + lat * left_n[1] - origin_shift[1],
-                                    p1[2] + base_offset - origin_shift[2]
+                                    p1[2] - origin_shift[2]
                                 ]
                             }));
                         }
@@ -4805,12 +4842,12 @@ pub fn convert_bimc_project(
                                 "start": [
                                     p0[0] - lat * left_n[0] - origin_shift[0],
                                     p0[1] - lat * left_n[1] - origin_shift[1],
-                                    p0[2] + base_offset - origin_shift[2]
+                                    p0[2] - origin_shift[2]
                                 ],
                                 "end": [
                                     p1[0] - lat * left_n[0] - origin_shift[0],
                                     p1[1] - lat * left_n[1] - origin_shift[1],
-                                    p1[2] + base_offset - origin_shift[2]
+                                    p1[2] - origin_shift[2]
                                 ]
                             }));
                         }
@@ -7346,11 +7383,14 @@ pub fn convert_ir_to_bimc_project(
                         rec.insert("top_level".to_string(), json!(tlg));
                     }
                 }
+                // Convert IR upward offsets back to BIMCraft's downward stair offset convention.
                 if let Some(bo) = el.get("base_offset").and_then(Value::as_f64) {
-                    rec.insert("base_offset".to_string(), json!(bo * unit_scale));
+                    let v = -(bo * unit_scale);
+                    rec.insert("base_offset".to_string(), json!(if v == 0.0 { 0.0 } else { v }));
                 }
                 if let Some(to) = el.get("top_offset").and_then(Value::as_f64) {
-                    rec.insert("top_offset".to_string(), json!(to * unit_scale));
+                    let v = -(to * unit_scale);
+                    rec.insert("top_offset".to_string(), json!(if v == 0.0 { 0.0 } else { v }));
                 }
                 if let Some(h) = el.get("height").and_then(Value::as_f64) {
                     rec.insert("height".to_string(), json!(h * unit_scale));
@@ -10833,5 +10873,166 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn arc161_stair_offset_sign_waist_risers_hosted_railing_and_roundtrip() {
+        let project = json!({
+            "uid": 16101,
+            "library": {
+                "1": { "kind": "type:stair", "name": "Flight", "guid": "st-type-1" }
+            },
+            "types": {
+                "stair": {
+                    "Flight": { "waist": 180.0 }
+                }
+            },
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "L1", "elevation": 0.0 },
+                "2": { "guid": "lvl-2", "category": "level", "name": "L2", "elevation": 3600.0 },
+                // BIMCraft base_offset = -1650 -> 1650 mm ABOVE L1 (IR base_offset = +1650, z_base = 1650)
+                "3": {
+                    "guid": "st-up",
+                    "category": "stair",
+                    "type": "st-type-1",
+                    "level": "lvl-1",
+                    "height": 1650.0,
+                    "base_offset": -1650.0,
+                    "riser": 150.0,
+                    "tread": 300.0,
+                    "width": 1150.0,
+                    "start": [0.0, 2000.0],
+                    "angle": 0.0
+                },
+                // BIMCraft base_offset = 600 -> 600 mm BELOW L2 (IR base_offset = -600, z_base = 3000)
+                // BIMCraft top_offset = 300 -> 300 mm BELOW L2? Wait: use L1->L2 with top_offset=300
+                "4": {
+                    "guid": "st-down",
+                    "category": "stair",
+                    "type": "st-type-1",
+                    "level": "lvl-2",
+                    "height": 1800.0,
+                    "base_offset": 600.0,
+                    "riser": 150.0,
+                    "tread": 300.0,
+                    "width": 1150.0,
+                    "start": [0.0, 4000.0],
+                    "angle": 0.0
+                },
+                // Stair spanning L1..L2 with BIMCraft base_offset=300 (down 300 -> -300) and top_offset=300 (down 300 -> 3300) => rise = 3600
+                "5": {
+                    "guid": "st-top",
+                    "category": "stair",
+                    "type": "st-type-1",
+                    "level": "lvl-1",
+                    "top_level": "lvl-2",
+                    "base_offset": 300.0,
+                    "top_offset": 300.0,
+                    "riser": 150.0,
+                    "tread": 300.0,
+                    "width": 1150.0,
+                    "start": [0.0, 6000.0],
+                    "angle": 0.0
+                },
+                // Railing hosted on st-up (must start at Z=1650 and climb to Z=3300)
+                "6": {
+                    "guid": "rl-hosted",
+                    "category": "railing",
+                    "level": "lvl-1",
+                    "host": "st-up",
+                    "side": "left",
+                    "height": 1000.0
+                },
+                // Freestanding railing with BIMCraft base_offset=+500 (positive = UP, must NOT be inverted or double-added)
+                "7": {
+                    "guid": "rl-free",
+                    "category": "railing",
+                    "level": "lvl-1",
+                    "path": [[0.0, 8000.0], [3000.0, 8000.0]],
+                    "base_offset": 500.0,
+                    "height": 1000.0
+                },
+                // Ramp with positive base_offset (keeps positive = UP convention)
+                "8": {
+                    "guid": "rmp-1",
+                    "category": "ramp",
+                    "level": "lvl-1",
+                    "base_offset": 250.0,
+                    "height": 600.0,
+                    "width": 1200.0,
+                    "start": [0.0, 10000.0],
+                    "angle": 0.0
+                }
+            }
+        });
+
+        let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir).unwrap();
+        let els = ir["elements"].as_array().unwrap();
+
+        let st_up = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "3").unwrap();
+        assert!((st_up["base_offset"].as_f64().unwrap() - 1650.0).abs() < 1e-6);
+        assert!((st_up["runs"][0]["base_elevation"].as_f64().unwrap() - 1650.0).abs() < 1e-6);
+        assert!((st_up["height"].as_f64().unwrap() - 1650.0).abs() < 1e-6);
+        assert_eq!(st_up["riser_count"].as_u64(), Some(11));
+        assert!((st_up["waist_thickness"].as_f64().unwrap() - 180.0).abs() < 1e-6);
+        assert!((st_up["length"].as_f64().unwrap() - 3000.0).abs() < 1e-6);
+
+        let st_down = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "4").unwrap();
+        assert!((st_down["base_offset"].as_f64().unwrap() - (-600.0)).abs() < 1e-6);
+        assert!((st_down["runs"][0]["base_elevation"].as_f64().unwrap() - 3000.0).abs() < 1e-6);
+        assert_eq!(st_down["riser_count"].as_u64(), Some(12));
+        assert!((st_down["length"].as_f64().unwrap() - 3300.0).abs() < 1e-6);
+
+        let st_top = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "5").unwrap();
+        assert!((st_top["base_offset"].as_f64().unwrap() - (-300.0)).abs() < 1e-6);
+        assert!((st_top["top_offset"].as_f64().unwrap() - (-300.0)).abs() < 1e-6);
+        assert!((st_top["height"].as_f64().unwrap() - 3600.0).abs() < 1e-6);
+
+        let rl_hosted = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "6").unwrap();
+        assert!((rl_hosted["path"][0]["start"][2].as_f64().unwrap() - 1650.0).abs() < 1e-6);
+        assert!((rl_hosted["path"][0]["end"][2].as_f64().unwrap() - 3300.0).abs() < 1e-6);
+
+        let rl_free = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "7").unwrap();
+        assert!((rl_free["base_offset"].as_f64().unwrap() - 500.0).abs() < 1e-6);
+        // Path stays on level datum (0.0) so base_offset (+500) is not double-applied in geom/Revit
+        assert!((rl_free["path"][0]["start"][2].as_f64().unwrap() - 0.0).abs() < 1e-6);
+
+        let rmp = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "8").unwrap();
+        assert!((rmp["base_offset"].as_f64().unwrap() - 250.0).abs() < 1e-6);
+        assert!((rmp["start"][2].as_f64().unwrap() - 250.0).abs() < 1e-6);
+
+        // Round-trip IR -> .bimc -> IR must restore BIMCraft downward stair offsets and preserve railing/ramp sign
+        let (bimc_rt, _, _) = convert_ir_to_bimc_project(&ir, None, Some("arc161")).unwrap();
+        let rt_els = bimc_rt["elements"].as_object().unwrap();
+        let find_rt = |sk: &str| {
+            rt_els
+                .values()
+                .find(|v| v["params"]["bimmux_sync_key"].as_str() == Some(sk))
+                .expect("roundtrip element")
+        };
+        let rt_st_up = find_rt(st_up["sync_key"].as_str().unwrap());
+        assert!((rt_st_up["base_offset"].as_f64().unwrap() - (-1650.0)).abs() < 1e-6);
+        let rt_st_down = find_rt(st_down["sync_key"].as_str().unwrap());
+        assert!((rt_st_down["base_offset"].as_f64().unwrap() - 600.0).abs() < 1e-6);
+        let rt_st_top = find_rt(st_top["sync_key"].as_str().unwrap());
+        assert!((rt_st_top["base_offset"].as_f64().unwrap() - 300.0).abs() < 1e-6);
+        assert!((rt_st_top["top_offset"].as_f64().unwrap() - 300.0).abs() < 1e-6);
+        let rt_rl_free = find_rt(rl_free["sync_key"].as_str().unwrap());
+        assert!((rt_rl_free["base_offset"].as_f64().unwrap() - 500.0).abs() < 1e-6);
+        let rt_rmp = find_rt(rmp["sync_key"].as_str().unwrap());
+        assert!((rt_rmp["base_offset"].as_f64().unwrap() - 250.0).abs() < 1e-6);
+
+        let mut ir2 = convert_bimc_project(&bimc_rt, None, None, "internal", None, false).unwrap();
+        validate_and_enrich_ir(&mut ir2).unwrap();
+        let els2 = ir2["elements"].as_array().unwrap();
+        let st_up2 = els2.iter().find(|e| e["sync_key"] == st_up["sync_key"]).unwrap();
+        assert!((st_up2["base_offset"].as_f64().unwrap() - 1650.0).abs() < 1e-6);
+        assert!((st_up2["runs"][0]["base_elevation"].as_f64().unwrap() - 1650.0).abs() < 1e-6);
+        let st_down2 = els2.iter().find(|e| e["sync_key"] == st_down["sync_key"]).unwrap();
+        assert!((st_down2["base_offset"].as_f64().unwrap() - (-600.0)).abs() < 1e-6);
+        let st_top2 = els2.iter().find(|e| e["sync_key"] == st_top["sync_key"]).unwrap();
+        assert!((st_top2["base_offset"].as_f64().unwrap() - (-300.0)).abs() < 1e-6);
+        assert!((st_top2["top_offset"].as_f64().unwrap() - (-300.0)).abs() < 1e-6);
     }
 }
