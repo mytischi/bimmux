@@ -1149,3 +1149,217 @@ pub fn command_name(cmd: &Commands) -> &'static str {
         Commands::External(_) => "plugin",
     }
 }
+
+#[cfg(test)]
+mod skill_command_tests {
+    use super::Cli;
+    use clap::CommandFactory;
+    use std::collections::HashSet;
+    use std::path::Path;
+
+    fn strip_shell_comment(line: &str) -> &str {
+        let mut in_single = false;
+        let mut in_double = false;
+        let bytes = line.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            match b {
+                b'\'' if !in_double => in_single = !in_single,
+                b'"' if !in_single => in_double = !in_double,
+                b'#' if !in_single
+                    && !in_double
+                    && (i == 0 || bytes[i - 1].is_ascii_whitespace()) =>
+                {
+                    return &line[..i];
+                }
+                _ => {}
+            }
+        }
+        line
+    }
+
+    fn split_pipeline(line: &str) -> Vec<String> {
+        let mut parts = Vec::new();
+        let mut cur = String::new();
+        let mut in_single = false;
+        let mut in_double = false;
+        for ch in line.chars() {
+            match ch {
+                '\'' if !in_double => {
+                    in_single = !in_single;
+                    cur.push(ch);
+                }
+                '"' if !in_single => {
+                    in_double = !in_double;
+                    cur.push(ch);
+                }
+                '|' if !in_single && !in_double => {
+                    let trimmed = cur.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_string());
+                    }
+                    cur.clear();
+                }
+                _ => cur.push(ch),
+            }
+        }
+        let trimmed = cur.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_string());
+        }
+        parts
+    }
+
+    fn tokenize_shell(cmd: &str) -> Vec<String> {
+        let mut tokens = Vec::new();
+        let mut cur = String::new();
+        let mut in_single = false;
+        let mut in_double = false;
+        for ch in cmd.chars() {
+            match ch {
+                '\'' if !in_double => in_single = !in_single,
+                '"' if !in_single => in_double = !in_double,
+                c if c.is_whitespace() && !in_single && !in_double => {
+                    if !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                }
+                _ => cur.push(ch),
+            }
+        }
+        if !cur.is_empty() {
+            tokens.push(cur);
+        }
+        tokens
+    }
+
+    fn extract_bimmux_commands_from_code_blocks(md: &str) -> Vec<(usize, String)> {
+        const SHELL_LANGS: &[&str] = &["", "powershell", "ps1", "pwsh", "bash", "sh", "shell", "cmd"];
+        let mut out = Vec::new();
+        let mut in_fence = false;
+        let mut fence_lang = String::new();
+        let mut block_lines: Vec<(usize, &str)> = Vec::new();
+
+        for (idx, line) in md.lines().enumerate() {
+            let lineno = idx + 1;
+            let trimmed = line.trim();
+            if !in_fence {
+                if let Some(rest) = trimmed.strip_prefix("```") {
+                    in_fence = true;
+                    fence_lang = rest.trim().to_ascii_lowercase();
+                    block_lines.clear();
+                }
+                continue;
+            }
+            if trimmed.starts_with("```") {
+                if SHELL_LANGS.contains(&fence_lang.as_str()) {
+                    let mut cur_no = 0usize;
+                    let mut cur_text = String::new();
+                    let flush = |cur_no: usize, cur_text: &mut String, out: &mut Vec<(usize, String)>| {
+                        if !cur_text.is_empty() {
+                            for stage in split_pipeline(cur_text) {
+                                out.push((cur_no, stage));
+                            }
+                            cur_text.clear();
+                        }
+                    };
+                    for &(ln, raw) in &block_lines {
+                        let cleaned = strip_shell_comment(raw).trim_end();
+                        if cleaned.trim().is_empty() {
+                            flush(cur_no, &mut cur_text, &mut out);
+                            continue;
+                        }
+                        if cur_text.is_empty() {
+                            cur_no = ln;
+                        }
+                        if let Some(prefix) = cleaned.strip_suffix('`').or_else(|| cleaned.strip_suffix('\\')) {
+                            cur_text.push_str(prefix);
+                            cur_text.push(' ');
+                        } else {
+                            cur_text.push_str(cleaned);
+                            flush(cur_no, &mut cur_text, &mut out);
+                        }
+                    }
+                    flush(cur_no, &mut cur_text, &mut out);
+                }
+                in_fence = false;
+                fence_lang.clear();
+                block_lines.clear();
+            } else {
+                block_lines.push((lineno, line));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn skill_md_bimmux_commands_match_clap_cli() {
+        let skill_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../skill/SKILL.md");
+        let md = std::fs::read_to_string(&skill_path)
+            .unwrap_or_else(|e| panic!("failed reading {}: {}", skill_path.display(), e));
+
+        let cmd = Cli::command();
+        let builtin_subs: HashSet<String> = cmd
+            .get_subcommands()
+            .map(|s| s.get_name().to_string())
+            .collect();
+        let known_plugins: HashSet<&str> = HashSet::from([
+            "bimcraft",
+            "import",
+            "agr",
+            "rhino",
+            "blender",
+            "sketchup",
+            "struct",
+            "insolation",
+            "report",
+            "inspect",
+        ]);
+
+        let mut checked = 0usize;
+        let mut errors = Vec::new();
+
+        for (lineno, stage) in extract_bimmux_commands_from_code_blocks(&md) {
+            let tokens = tokenize_shell(&stage);
+            if tokens.first().map(String::as_str) != Some("bimmux") {
+                continue;
+            }
+            checked += 1;
+
+            // Find the subcommand token (skipping global flags before it).
+            let mut i = 1usize;
+            while i < tokens.len() {
+                let t = tokens[i].as_str();
+                if t == "--json" {
+                    i += 1;
+                } else if t == "--target" || t == "--doc" {
+                    i += 2;
+                } else if t.starts_with("--target=") || t.starts_with("--doc=") {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let Some(sub) = tokens.get(i).map(String::as_str) else {
+                errors.push(format!("SKILL.md:{lineno}: bare `bimmux` without subcommand: {stage}"));
+                continue;
+            };
+
+            if builtin_subs.contains(sub) {
+                if let Err(err) = Cli::command().try_get_matches_from(&tokens) {
+                    errors.push(format!("SKILL.md:{lineno}: clap rejected `{stage}`:\n{err}"));
+                }
+            } else if !known_plugins.contains(sub) {
+                errors.push(format!(
+                    "SKILL.md:{lineno}: unknown bimmux subcommand `{sub}` in `{stage}`"
+                ));
+            }
+        }
+
+        assert!(checked >= 10, "expected >= 10 `bimmux ...` commands in skill/SKILL.md, found {checked}");
+        assert!(
+            errors.is_empty(),
+            "Invalid `bimmux` commands in skill/SKILL.md:\n{}",
+            errors.join("\n")
+        );
+    }
+}
