@@ -31,6 +31,8 @@ pub struct ProjectConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family_map: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_params: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<TargetDef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controls: Option<ControlsDef>,

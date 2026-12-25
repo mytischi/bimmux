@@ -133,6 +133,12 @@ Partial transfer (`--only`):
 - `plan --only` shows the exact actions `apply --only` will run and lists added dependencies separately.
 - With `--prune`, `--only` deletes only orphaned tracked elements whose `sync_key` matches a mask, never other elements. An `--only` mask with no matches returns `ONLY_NO_MATCHES` (exit `2`). Works with `--batch-seconds` and resume.
 
+Shared parameters (`--shared-params`) and project information (`project_info`):
+- `plan`, `apply`, and `watch` accept `--shared-params <file.txt>` (or `shared_params` in `.bimmux/project.yaml`; the flag wins) to bind missing shared parameters from a Revit shared parameter file.
+- `plan --shared-params` lists the parameters and categories that `apply` will bind without changing the model.
+- Existing bindings keep their kind and categories. Only parameters present in the file are created.
+- Top-level `project_info.parameters` writes project-level parameters to Revit `ProjectInformation` (skipped with `--only`).
+
 Levels, grids, and Project Base Point:
 - An untracked level or grid with the same name is adopted. A level tracked under another `sync_key` of the same `source.id` with the same name and elevation is adopted and re-keyed cleanly (`LEVEL_NAME_CONFLICT` stays for other sources or different elevations). `--prune` never deletes an element adopted or updated under a new key in the same run (including across batched apply parts and resume).
 - When the document's Project Base Point has a non-zero shift or rotation, `plan` and `apply` warn with `PROJECT_BASE_POINT_SHIFTED` and name the input IR's `origin` (`internal` vs `project_base`). `plan` also warns with `LEVEL_ELEVATION_CONSTANT_SHIFT` when IR levels differ from same-named Revit levels by a constant value. Zero shift produces no extra messages.

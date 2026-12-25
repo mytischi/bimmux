@@ -40,7 +40,9 @@ bimmux guard lock --doc-pattern "PROD_*"
 bimmux --target 2026 --doc MyModel pull --catalog --out catalog.json
 bimmux --target 2026 --doc MyModel plan model.ir.json --fallback-types
 bimmux --target 2026 --doc MyModel apply model.ir.json --fallback-types --prune
+bimmux --target 2026 --doc MyModel apply model.ir.json --shared-params shared_params.txt
 ```
+`plan`, `apply`, and `watch` accept `--shared-params <file.txt>` (or `shared_params` in `.bimmux/project.yaml`) to bind missing parameters from a Revit shared parameter file.
 
 ### 2. BIMCraft ↔ Revit Parametric Families, Studio Mapping & Live Watch
 ```powershell

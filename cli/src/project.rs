@@ -51,6 +51,9 @@ pub fn run_project(args: &ProjectArgs, json_mode: bool) -> Result<u8, CliError> 
                 if let Some(p) = out["dashboard_path"].as_str() {
                     println!("  dashboard.yaml : {}", p);
                 }
+                if let Some(sp) = out["project"]["shared_params"].as_str() {
+                    println!("  shared_params  : {}", sp);
+                }
                 println!("  issues         : {}", out["issues_count"]);
             } else {
                 println!(

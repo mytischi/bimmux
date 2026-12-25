@@ -850,6 +850,7 @@ namespace Bimmux.RevitDaemon
             bool prune = JsonCodec.GetBool(paramObj, "prune", false);
             bool fallbackTypes = JsonCodec.GetBool(paramObj, "fallback_types", false);
             string expectedDoc = JsonCodec.GetString(paramObj, "expected_doc", string.Empty);
+            string sharedParamsPath = JsonCodec.GetString(paramObj, "shared_params", string.Empty);
             var onlyPatterns = ExtractStringListParam(paramObj, "only_patterns");
             var unmatchedIrOnlyPatterns = ExtractStringListParam(paramObj, "unmatched_ir_only_patterns");
 
@@ -878,7 +879,7 @@ namespace Bimmux.RevitDaemon
                     if (doc == null)
                         throw new InvalidOperationException("No active Revit document is open.");
                     GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
-                    return SyncEngine.Plan(doc, ir, prune, fallbackTypes, onlyPatterns, unmatchedIrOnlyPatterns);
+                    return SyncEngine.Plan(doc, ir, prune, fallbackTypes, onlyPatterns, unmatchedIrOnlyPatterns, sharedParamsPath);
                 }, timeoutMs: timeoutMs, suppressDialogs: false).ConfigureAwait(false);
 
                 return outcome.Ok
@@ -903,6 +904,7 @@ namespace Bimmux.RevitDaemon
             bool applyColors = JsonCodec.GetBool(paramObj, "apply_colors", false);
             string baseDir = JsonCodec.GetString(paramObj, "base_dir", string.Empty);
             string expectedDoc = JsonCodec.GetString(paramObj, "expected_doc", string.Empty);
+            string sharedParamsPath = JsonCodec.GetString(paramObj, "shared_params", string.Empty);
             var onlyPatterns = ExtractStringListParam(paramObj, "only_patterns");
             var unmatchedIrOnlyPatterns = ExtractStringListParam(paramObj, "unmatched_ir_only_patterns");
 
@@ -934,7 +936,7 @@ namespace Bimmux.RevitDaemon
                         throw new InvalidOperationException("No active Revit document is open.");
                     GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
                     GuardPolicy.AssertWritable(doc, Process.GetCurrentProcess().Id, uiapp.Application.VersionNumber);
-                    return SyncEngine.Apply(doc, ir, prune, fallbackTypes, applyAnnotations, applyColors, baseDir, warnings, progress, ApplyBatch.FromParams(paramObj), onlyPatterns, unmatchedIrOnlyPatterns);
+                    return SyncEngine.Apply(doc, ir, prune, fallbackTypes, applyAnnotations, applyColors, baseDir, warnings, progress, ApplyBatch.FromParams(paramObj), onlyPatterns, unmatchedIrOnlyPatterns, sharedParamsPath);
                 }, timeoutMs: clampedTimeoutMs, suppressDialogs: true, progress: progress).ConfigureAwait(false);
 
                 return outcome.Ok

@@ -159,8 +159,56 @@ fn merge_response(acc: &mut Value, next: Value) {
     if let (Some(a), Some(n)) = (res["results"].as_array_mut(), next_res["results"].as_array()) {
         a.extend(n.iter().cloned());
     }
+    merge_shared_params_created(res, &next_res["shared_params_created"]);
+    merge_project_info(res, &next_res["project_info"]);
     merge_definitions(res, &next_res["pass0"]);
     res["batch"] = next_res["batch"].clone();
+}
+
+fn merge_shared_params_created(res: &mut Value, next: &Value) {
+    let Some(next_arr) = next.as_array() else { return };
+    if next_arr.is_empty() {
+        return;
+    }
+    if !res["shared_params_created"].is_array() {
+        res["shared_params_created"] = json!([]);
+    }
+    let acc = res["shared_params_created"].as_array_mut().unwrap();
+    for item in next_arr {
+        let name = item["name"].as_str().unwrap_or("");
+        if let Some(existing) = acc.iter_mut().find(|e| {
+            e["name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        }) {
+            if let (Some(ecats), Some(ncats)) = (
+                existing["categories"].as_array_mut(),
+                item["categories"].as_array(),
+            ) {
+                for c in ncats {
+                    if !ecats.contains(c) {
+                        ecats.push(c.clone());
+                    }
+                }
+            }
+            if existing["action"].as_str() != Some("created")
+                && item["action"].as_str() == Some("created")
+            {
+                existing["action"] = json!("created");
+            }
+        } else {
+            acc.push(item.clone());
+        }
+    }
+}
+
+fn merge_project_info(res: &mut Value, next: &Value) {
+    if next.is_null() {
+        return;
+    }
+    if res["project_info"].is_null() || next["action"].as_str() == Some("updated") {
+        res["project_info"] = next.clone();
+    }
 }
 
 /// A family loaded in an earlier part is reported as "noop" later: the first real action wins.
@@ -194,6 +242,53 @@ fn append_unique(acc: &mut Value, next: &Value) {
     }
     let a = acc.as_array_mut().unwrap();
     for w in n {
+        if w["source"].as_str() == Some("parameter_applier")
+            && w["code"].as_str() == Some("PARAMETER_NOT_FOUND_OR_READ_ONLY")
+        {
+            let param_name = w["parameter"].as_str().unwrap_or("");
+            if let Some(existing) = a.iter_mut().find(|e| {
+                e["source"].as_str() == Some("parameter_applier")
+                    && e["code"].as_str() == Some("PARAMETER_NOT_FOUND_OR_READ_ONLY")
+                    && e["parameter"]
+                        .as_str()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(param_name))
+            }) {
+                let total = existing["count"].as_u64().unwrap_or(0)
+                    + w["count"].as_u64().unwrap_or(0);
+                existing["count"] = json!(total);
+                let mut keys: Vec<String> = existing["sync_keys"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
+                for k in w["sync_keys"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    if keys.len() >= 5 {
+                        break;
+                    }
+                    if !keys.iter().any(|x| x == k) {
+                        keys.push(k.to_string());
+                    }
+                }
+                let sample = if total > keys.len() as u64 {
+                    format!("e.g. {}, ...", keys.join(", "))
+                } else {
+                    keys.join(", ")
+                };
+                let elem_word = if total == 1 { "element" } else { "elements" };
+                existing["sync_keys"] = json!(keys);
+                existing["message"] = json!(format!(
+                    "Parameter '{}' not found or read-only on {} {} ({}).",
+                    param_name, total, elem_word, sample
+                ));
+                continue;
+            }
+        }
         if !a.contains(w) {
             a.push(w.clone());
         }
@@ -325,5 +420,81 @@ mod tests {
         assert_eq!(seen[0]["only_patterns"], json!(["door/*", "wall/W1"]));
         assert_eq!(seen[1]["only_patterns"], json!(["door/*", "wall/W1"]));
         assert_eq!(seen[1]["resume"]["next_index"], 2);
+    }
+
+    #[test]
+    fn arc198_batches_preserve_shared_params_and_merge_created_project_info_and_warnings() {
+        let mut params = json!({
+            "expected_doc": "",
+            "shared_params": "C:\\params\\sp.txt"
+        });
+        let part1 = json!({
+            "ok": true, "latency_ms": 10.0,
+            "warnings": [{
+                "source": "parameter_applier",
+                "severity": "warning",
+                "code": "PARAMETER_NOT_FOUND_OR_READ_ONLY",
+                "parameter": "MissingA",
+                "count": 3,
+                "sync_keys": ["w/1", "w/2", "w/3"],
+                "message": "Parameter 'MissingA' not found or read-only on 3 elements (w/1, w/2, w/3)."
+            }],
+            "result": {
+                "document": "Model A",
+                "summary": { "created": 2, "failed": 0, "total": 5 },
+                "results": [],
+                "shared_params_created": [
+                    { "name": "Test_Code", "binding": "instance", "action": "created", "categories": ["OST_Walls"] }
+                ],
+                "project_info": { "action": "updated", "updated": 2, "unchanged": 0, "total": 2 },
+                "batch": {
+                    "complete": false, "elements_done": 2, "elements_total": 5,
+                    "resume": { "next_index": 2, "project_info_done": true }
+                }
+            }
+        });
+        let part2 = json!({
+            "ok": true, "latency_ms": 12.0,
+            "warnings": [{
+                "source": "parameter_applier",
+                "severity": "warning",
+                "code": "PARAMETER_NOT_FOUND_OR_READ_ONLY",
+                "parameter": "MissingA",
+                "count": 4,
+                "sync_keys": ["w/4", "w/5", "w/6", "w/7"],
+                "message": "Parameter 'MissingA' not found or read-only on 4 elements (w/4, w/5, w/6, w/7)."
+            }],
+            "result": {
+                "document": "Model A",
+                "summary": { "created": 3, "failed": 0, "total": 5 },
+                "results": [],
+                "shared_params_created": [
+                    { "name": "Test_Code", "binding": "instance", "action": "categories_added", "categories": ["OST_Floors"] }
+                ],
+                "batch": { "complete": true, "elements_done": 5, "elements_total": 5 }
+            }
+        });
+        let mut parts = vec![part2, part1];
+        let mut seen = Vec::new();
+        let out = run_batches(&mut params, &mut |_| {}, |p| {
+            seen.push(p.clone());
+            Ok(parts.pop().unwrap())
+        })
+        .unwrap();
+
+        assert_eq!(seen[0]["shared_params"], "C:\\params\\sp.txt");
+        assert_eq!(seen[1]["shared_params"], "C:\\params\\sp.txt");
+        assert_eq!(seen[1]["resume"]["project_info_done"], true);
+
+        let sp = out["result"]["shared_params_created"].as_array().unwrap();
+        assert_eq!(sp.len(), 1);
+        assert_eq!(sp[0]["action"], "created");
+        assert_eq!(sp[0]["categories"], json!(["OST_Walls", "OST_Floors"]));
+        assert_eq!(out["result"]["project_info"]["updated"], 2);
+
+        let warns = out["warnings"].as_array().unwrap();
+        assert_eq!(warns.len(), 1);
+        assert_eq!(warns[0]["count"], 7);
+        assert_eq!(warns[0]["sync_keys"].as_array().unwrap().len(), 5);
     }
 }

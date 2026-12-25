@@ -220,6 +220,27 @@ pub fn validate_and_enrich_ir(doc: &mut Value) -> Result<(), CliError> {
     }
     let to_mm = if units == "m" { 1000.0 } else { 1.0 };
 
+    if let Some(pi_val) = obj.get("project_info").filter(|v| !v.is_null()) {
+        let Some(pi_obj) = pi_val.as_object() else {
+            return Err(CliError::validation(
+                "INVALID_IR",
+                "Top-level 'project_info' must be a JSON object.",
+                "Use {\"parameters\": {\"Project Name\": \"...\"}} for top-level 'project_info'.",
+                Some(json!({ "path": "$.project_info" })),
+            ));
+        };
+        if let Some(params_val) = pi_obj.get("parameters").filter(|v| !v.is_null()) {
+            if !params_val.is_object() {
+                return Err(CliError::validation(
+                    "INVALID_IR",
+                    "'project_info.parameters' must be a JSON object.",
+                    "Provide a map of parameter names to values under 'project_info.parameters'.",
+                    Some(json!({ "path": "$.project_info.parameters" })),
+                ));
+            }
+        }
+    }
+
     let elements = obj.get_mut("elements").and_then(Value::as_array_mut).ok_or_else(|| {
         CliError::validation(
             "INVALID_IR",
@@ -1496,5 +1517,44 @@ mod tests {
             validate_and_enrich_ir(&mut bad_rail).unwrap_err().code,
             "INVALID_GEOMETRY"
         );
+    }
+
+    #[test]
+    fn validates_and_roundtrips_top_level_project_info() {
+        let mut doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "project_info": {
+                "parameters": {
+                    "Project Name": "Block A",
+                    "Test_Flag": true,
+                    "Test_Stage": 2
+                }
+            },
+            "elements": [
+                { "sync_key": "level/L1", "kind": "level", "name": "L1", "elevation": 0, "parameters": { "Test_Flag": false } }
+            ]
+        });
+        validate_and_enrich_ir(&mut doc).expect("valid project_info should pass");
+
+        let nd = serialize_ndjson(&doc).expect("serialize ndjson");
+        let parsed = parse_ir_or_ndjson(&nd).expect("parse ndjson");
+        assert_eq!(parsed["project_info"]["parameters"]["Project Name"], "Block A");
+
+        let mut bad_pi = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "project_info": "not-an-object",
+            "elements": []
+        });
+        assert_eq!(validate_and_enrich_ir(&mut bad_pi).unwrap_err().code, "INVALID_IR");
+
+        let mut bad_pi_params = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "project_info": { "parameters": [1, 2, 3] },
+            "elements": []
+        });
+        assert_eq!(validate_and_enrich_ir(&mut bad_pi_params).unwrap_err().code, "INVALID_IR");
     }
 }

@@ -326,6 +326,9 @@ namespace Bimmux.RevitDaemon
         public List<Dictionary<string, object>> Warnings { get; }
         public BatchTransactionContext TxContext { get; }
         public double ShortCurveTol { get; }
+        public SharedParamSession SharedParams { get; set; }
+        public ParameterWarningAggregator ParamWarnings { get; } = new ParameterWarningAggregator();
+        public bool SharedParamsProvided => SharedParams?.File != null;
 
         public Dictionary<string, Level> LevelsByName { get; } = new Dictionary<string, Level>(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, Level> LevelsBySyncKey { get; } = new Dictionary<string, Level>(StringComparer.Ordinal);
@@ -1070,7 +1073,7 @@ namespace Bimmux.RevitDaemon
                 if (typeElem != null)
                 {
                     foreach (var kv in typeParamMap)
-                        TrySetParameter(b, typeElem, kv.Key, kv.Value, syncKey);
+                        TrySetParameter(b, typeElem, kv.Key, kv.Value, syncKey, isInstance: false);
                 }
                 else
                 {
@@ -1087,7 +1090,7 @@ namespace Bimmux.RevitDaemon
             if (el.TryGetValue("parameters", out var pObj) && pObj is Dictionary<string, object> paramMap)
             {
                 foreach (var kv in paramMap)
-                    TrySetParameter(b, elem, kv.Key, kv.Value, syncKey);
+                    TrySetParameter(b, elem, kv.Key, kv.Value, syncKey, isInstance: true);
             }
 
             if ((applyAnnotations || applyColors) && el.TryGetValue("annotations", out var aObj) && aObj is IList<object> annList)
@@ -1099,7 +1102,7 @@ namespace Bimmux.RevitDaemon
                     if (applyAnnotations && ann.TryGetValue("write_parameters", out var wpObj) && wpObj is Dictionary<string, object> wpMap)
                     {
                         foreach (var kv in wpMap)
-                            TrySetParameter(b, elem, kv.Key, kv.Value, syncKey);
+                            TrySetParameter(b, elem, kv.Key, kv.Value, syncKey, isInstance: true);
                     }
 
                     if (applyColors && b.Doc.ActiveView != null && ann.TryGetValue("color_rgb", out var cObj) && cObj is IList<object> rgb && rgb.Count == 3)
@@ -1541,97 +1544,166 @@ namespace Bimmux.RevitDaemon
             return elem.get_Parameter(bip);
         }
 
-        private static Parameter ResolveElementParameter(Element elem, string name, object value)
+        internal static Parameter ResolveElementParameter(Element elem, string name, object value, SharedParamSession session = null)
         {
-            return ResolveParameterWithStrategies(
+            Parameter LookupDisplayName(string displayName)
+            {
+                var matches = elem.GetParameters(displayName);
+                if (matches == null || matches.Count == 0)
+                    return null;
+                Parameter bestShared = null;
+                Parameter bestAny = null;
+                foreach (var p in matches)
+                {
+                    if (p == null) continue;
+                    if (p.IsShared && !p.IsReadOnly)
+                        return p;
+                    if (p.IsShared && bestShared == null)
+                        bestShared = p;
+                    if (!p.IsReadOnly && bestAny == null)
+                        bestAny = p;
+                }
+                return bestShared ?? bestAny ?? matches[0];
+            }
+
+            var resolved = ResolveParameterWithStrategies(
                 name,
                 value,
                 lookupByBuiltInName: bipName => TryGetBuiltInParameter(elem, bipName),
                 lookupByGuid: guid => elem.get_Parameter(guid),
-                lookupByDisplayName: displayName =>
-                {
-                    var matches = elem.GetParameters(displayName);
-                    if (matches == null || matches.Count == 0)
-                        return null;
-                    Parameter bestShared = null;
-                    Parameter bestAny = null;
-                    foreach (var p in matches)
-                    {
-                        if (p == null) continue;
-                        if (p.IsShared && !p.IsReadOnly)
-                            return p;
-                        if (p.IsShared && bestShared == null)
-                            bestShared = p;
-                        if (!p.IsReadOnly && bestAny == null)
-                            bestAny = p;
-                    }
-                    return bestShared ?? bestAny ?? matches[0];
-                });
+                lookupByDisplayName: LookupDisplayName);
+
+            if (resolved == null &&
+                session != null &&
+                session.TryResolveNameForGuidLookup(name, value, out string spDisplayName) &&
+                !string.IsNullOrEmpty(spDisplayName) &&
+                !string.Equals(spDisplayName, name, StringComparison.OrdinalIgnoreCase))
+            {
+                resolved = LookupDisplayName(spDisplayName);
+            }
+
+            return resolved;
         }
 
-        private static void TrySetParameter(BimBuildContext b, Element elem, string name, object value, string syncKey)
+        internal static bool TrySetParameter(BimBuildContext b, Element elem, string name, object value, string syncKey, bool isInstance = true)
         {
-            if (value == null) return;
-            var param = ResolveElementParameter(elem, name, value);
+            if (value == null) return false;
+            var param = ResolveElementParameter(elem, name, value, b.SharedParams);
+
+            if (param == null && b.SharedParamsProvided)
+            {
+                EnsureSharedParameterBoundForLiveElement(b, elem, isInstance, name, value);
+                param = ResolveElementParameter(elem, name, value, b.SharedParams);
+            }
 
             if (param == null || param.IsReadOnly)
             {
-                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
-                {
-                    ["source"] = "parameter_applier",
-                    ["severity"] = "warning",
-                    ["sync_key"] = syncKey,
-                    ["message"] = $"Parameter '{name}' not found or read-only on element {elem.Id.Value}."
-                });
-                return;
+                b.ParamWarnings.Record(name, syncKey, isReadOnly: param != null && param.IsReadOnly);
+                return false;
             }
 
-            object effectiveValue = value;
-            string explicitUnit = null;
-            if (value is Dictionary<string, object> valDict && valDict.TryGetValue("value", out var innerVal))
-            {
-                effectiveValue = innerVal;
-                explicitUnit = JsonCodec.GetString(valDict, "unit", string.Empty);
-            }
-
-            if (effectiveValue == null) return;
+            ParameterValueConverter.UnwrapValueAndUnit(value, out var effectiveValue, out var explicitUnit);
+            if (effectiveValue == null) return false;
 
             try
             {
                 switch (param.StorageType)
                 {
                     case StorageType.String:
-                        param.Set(Convert.ToString(effectiveValue) ?? string.Empty);
-                        break;
-                    case StorageType.Integer:
-                        param.Set(effectiveValue is bool bv ? (bv ? 1 : 0) : Convert.ToInt32(effectiveValue));
-                        break;
-                    case StorageType.Double:
-                        double num = Convert.ToDouble(effectiveValue);
-                        if (!string.IsNullOrWhiteSpace(explicitUnit))
+                    {
+                        if (!ParameterValueConverter.TryFormatForStringParameter(effectiveValue, out string strVal, out string strErr))
                         {
-                            TryConvertUnitToRevitInternal(num, explicitUnit, out num);
-                        }
-                        else
-                        {
-                            // Bare numbers on Length parameters use the IR document unit (mm/m)
-                            // instead of silently treating them as decimal feet.
-                            ForgeTypeId dataType = null;
-                            try { dataType = param.Definition?.GetDataType(); } catch { }
-                            if (dataType != null &&
-                                (dataType == SpecTypeId.Length ||
-                                 dataType == SpecTypeId.SectionDimension ||
-                                 dataType == SpecTypeId.PipeSize ||
-                                 dataType == SpecTypeId.DuctSize))
+                            b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                             {
-                                num = b.Ctx.ToFeet(num);
-                            }
+                                ["source"] = "parameter_applier",
+                                ["severity"] = "warning",
+                                ["sync_key"] = syncKey,
+                                ["message"] = $"Parameter '{name}': {strErr}"
+                            });
+                            return false;
+                        }
+                        param.Set(strVal);
+                        return true;
+                    }
+                    case StorageType.Integer:
+                    {
+                        int intVal;
+                        string intErr;
+                        bool ok = IsYesNoParameter(param)
+                            ? ParameterValueConverter.TryConvertYesNo(effectiveValue, out intVal, out intErr)
+                            : ParameterValueConverter.TryConvertInteger(effectiveValue, out intVal, out intErr);
+                        if (!ok)
+                        {
+                            b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["source"] = "parameter_applier",
+                                ["severity"] = "warning",
+                                ["sync_key"] = syncKey,
+                                ["message"] = $"Parameter '{name}': {intErr}"
+                            });
+                            return false;
+                        }
+                        param.Set(intVal);
+                        return true;
+                    }
+                    case StorageType.Double:
+                    {
+                        var kind = ClassifyDoubleParameterKind(param);
+                        if (!ParameterValueConverter.TryConvertDoubleToRevitInternal(
+                                effectiveValue,
+                                explicitUnit,
+                                kind,
+                                b.Ctx.ToFeet(1.0),
+                                out double num,
+                                out string dblErr))
+                        {
+                            b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["source"] = "parameter_applier",
+                                ["severity"] = "warning",
+                                ["sync_key"] = syncKey,
+                                ["message"] = $"Parameter '{name}': {dblErr}"
+                            });
+                            return false;
                         }
                         param.Set(num);
-                        break;
+                        return true;
+                    }
                     case StorageType.ElementId:
-                        param.Set(new ElementId(Convert.ToInt64(effectiveValue)));
-                        break;
+                    {
+                        if (effectiveValue is string matName)
+                        {
+                            if (!string.IsNullOrWhiteSpace(matName) && b.MaterialsByName.TryGetValue(matName.Trim(), out var mat))
+                            {
+                                param.Set(mat.Id);
+                                return true;
+                            }
+                            b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["source"] = "parameter_applier",
+                                ["severity"] = "warning",
+                                ["sync_key"] = syncKey,
+                                ["message"] = $"Parameter '{name}': text value '{matName}' could not be resolved to an ElementId or Material."
+                            });
+                            return false;
+                        }
+                        if (effectiveValue is bool)
+                        {
+                            b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["source"] = "parameter_applier",
+                                ["severity"] = "warning",
+                                ["sync_key"] = syncKey,
+                                ["message"] = $"Parameter '{name}': boolean value cannot be written to an ElementId parameter."
+                            });
+                            return false;
+                        }
+                        long elemIdVal = Convert.ToInt64(effectiveValue, System.Globalization.CultureInfo.InvariantCulture);
+                        param.Set(new ElementId(elemIdVal));
+                        return true;
+                    }
+                    default:
+                        return false;
                 }
             }
             catch (Exception ex)
@@ -1643,6 +1715,7 @@ namespace Bimmux.RevitDaemon
                     ["sync_key"] = syncKey,
                     ["message"] = $"Failed setting parameter '{name}': {ex.Message}"
                 });
+                return false;
             }
         }
 

@@ -278,16 +278,20 @@ namespace Bimmux.RevitDaemon
             bool prune,
             bool fallbackTypes,
             IList<string> onlyPatterns = null,
-            IList<string> unmatchedIrOnlyPatterns = null)
+            IList<string> unmatchedIrOnlyPatterns = null,
+            string sharedParamsPath = null)
         {
             ValidateSchemaVersion(ir);
             var elements = ExtractElements(ir);
+            var sortedElements = SortElementsTopologically(elements);
             var sourceObj = JsonCodec.GetObject(ir, "source");
             var sourceId = JsonCodec.GetString(sourceObj, "id", string.Empty) ?? string.Empty;
 
             var planWarnings = new List<Dictionary<string, object>>();
             var tracked = ElementTracker.ScanTrackedElements(doc, planWarnings);
             ValidateOnlyPatternsAgainstTracked(unmatchedIrOnlyPatterns, tracked, sourceId);
+            var sharedParamFile = SharedParameterFile.LoadFromPath(sharedParamsPath);
+            var sharedParamSession = sharedParamFile != null ? new SharedParamSession(sharedParamFile, doc) : null;
             var existingLevels = new HashSet<string>(
                 new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>().Select(l => l.Name),
                 StringComparer.OrdinalIgnoreCase);
@@ -420,12 +424,19 @@ namespace Bimmux.RevitDaemon
             var seenKeys = new HashSet<string>(StringComparer.Ordinal);
             var seenElementIds = new HashSet<long>();
 
+            var sharedParamPlan = sharedParamSession != null
+                ? BimBuilder.PlanSharedParametersForIr(doc, ir, sortedElements, sharedParamSession, tracked, applyAnnotations: true, onlyPatterns, famSymbols)
+                : new BindingPlanResult();
+            foreach (var spWarn in sharedParamPlan.Warnings)
+                planWarnings.Add(spWarn);
+
+            double planDocUnitsToFeet = planCtx.ToFeet(1.0);
             int createCount = 0, updateCount = 0, adoptCount = 0, noopCount = 0, deleteCount = 0;
             var trackedUniqueIdsPlan = new HashSet<string>(
                 tracked.Values.Where(v => !string.IsNullOrEmpty(v.UniqueId)).Select(v => v.UniqueId),
                 StringComparer.Ordinal);
 
-            foreach (var el in SortElementsTopologically(elements))
+            foreach (var el in sortedElements)
             {
                 var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
                 var kind = (JsonCodec.GetString(el, "kind", string.Empty) ?? string.Empty).ToLowerInvariant();
@@ -570,6 +581,16 @@ namespace Bimmux.RevitDaemon
                             updateCount++;
                         }
                     }
+
+                    if (action == "noop" &&
+                        rec.Element != null &&
+                        (BimBuilder.NeedsIfcExportUpdate(doc, rec.Element, el) ||
+                         BimBuilder.NeedsSharedParamMetadataUpdate(doc, rec.Element, el, applyAnnotations: true, sharedParamSession, sharedParamPlan, planDocUnitsToFeet)))
+                    {
+                        action = "update_params";
+                        noopCount--;
+                        updateCount++;
+                    }
                 }
 
                 if (existingId.HasValue && existingId.Value > 0)
@@ -606,6 +627,10 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
+            var projInfoPlan = BimBuilder.PlanProjectInfo(doc, planCtx, ir, onlyPatterns, sharedParamSession, sharedParamPlan);
+            bool projInfoHasChanges = projInfoPlan != null &&
+                string.Equals(JsonCodec.GetString(projInfoPlan, "action"), "update", StringComparison.OrdinalIgnoreCase);
+
             var planRes = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 ["document"] = doc.Title ?? string.Empty,
@@ -613,7 +638,7 @@ namespace Bimmux.RevitDaemon
                 ["origin"] = planCtx.OriginMode,
                 ["prune"] = prune,
                 ["fallback_types"] = fallbackTypes,
-                ["has_changes"] = (createCount + updateCount + adoptCount + deleteCount + conflicts.Count) > 0,
+                ["has_changes"] = (createCount + updateCount + adoptCount + deleteCount + conflicts.Count + sharedParamPlan.Actions.Count) > 0 || projInfoHasChanges,
                 ["summary"] = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["create"] = createCount,
@@ -630,6 +655,10 @@ namespace Bimmux.RevitDaemon
                 ["warnings"] = planWarnings,
                 ["changes"] = changes
             };
+            if (sharedParamPlan.Actions.Count > 0)
+                planRes["shared_params_to_create"] = sharedParamPlan.Actions.Select(a => (object)a.ToResultDict(forApply: false)).ToList();
+            if (projInfoPlan != null)
+                planRes["project_info"] = projInfoPlan;
             if (basePointInfoPlan != null)
                 planRes["project_base_point"] = basePointInfoPlan;
             if (familyPlan.Count > 0)
@@ -649,10 +678,12 @@ namespace Bimmux.RevitDaemon
             ApplyProgressTracker progress = null,
             ApplyBatch batch = null,
             IList<string> onlyPatterns = null,
-            IList<string> unmatchedIrOnlyPatterns = null)
+            IList<string> unmatchedIrOnlyPatterns = null,
+            string sharedParamsPath = null)
         {
             batch ??= new ApplyBatch(0, null);
             ValidateSchemaVersion(ir);
+            var sharedParamFile = SharedParameterFile.LoadFromPath(sharedParamsPath);
             var elements = SortElementsTopologically(ExtractElements(ir));
             int famTotal = (ir.TryGetValue("family_definitions", out var fdRaw) && fdRaw is IList<object> fdList) ? fdList.Count : 0;
             progress?.SetTotals(famTotal, elements.Count);
@@ -684,6 +715,8 @@ namespace Bimmux.RevitDaemon
                 StringComparer.Ordinal);
 
             var pass0Summary = new Dictionary<string, object>(StringComparer.Ordinal);
+            Dictionary<string, object> projectInfoResult = null;
+            List<object> sharedParamsCreatedList = null;
             var elementIdToSyncKey = new Dictionary<long, string>();
             foreach (var kv in tracked)
                 elementIdToSyncKey[kv.Value.ElementId] = kv.Key;
@@ -699,6 +732,8 @@ namespace Bimmux.RevitDaemon
                 resolveSyncKeyByElementId: id => elementIdToSyncKey.TryGetValue(id, out var sk) ? sk : null))
             {
                 var buildCtx = new BimBuildContext(doc, ctx, fallbackTypes, baseDir, tracked, warnings, txContext, ir, sourceId);
+                if (sharedParamFile != null)
+                    buildCtx.SharedParams = new SharedParamSession(sharedParamFile, doc);
 
                 // Pre-Pass 0: Compile any missing Tier-2 / Tier-3 .rfa families OUTSIDE any Transaction / TransactionGroup on doc.
                 // Revit's Application.NewFamilyDocument triggers internal PostLoadDocument.cpp upgrade transactions that collide
@@ -733,6 +768,27 @@ namespace Bimmux.RevitDaemon
                         throw new OperationCanceledException("Apply cancelled due to RPC timeout during Pass 0 definitions.");
                 }
 
+                if (batch.Complete && buildCtx.SharedParams != null)
+                {
+                    var sharedPlan = BimBuilder.PlanSharedParametersForIr(
+                        doc,
+                        ir,
+                        elements,
+                        buildCtx.SharedParams,
+                        tracked,
+                        applyAnnotations,
+                        onlyPatterns,
+                        buildCtx.FamilySymbols);
+                    BimBuilder.ExecuteSharedParameterBindings(doc, buildCtx.SharedParams, sharedPlan, warnings);
+                }
+
+                if (batch.Complete && !batch.ProjectInfoDone)
+                {
+                    projectInfoResult = BimBuilder.ApplyProjectInfo(buildCtx, ir, onlyPatterns);
+                    batch.ProjectInfoDone = true;
+                }
+
+                double applyDocUnitsToFeet = ctx.ToFeet(1.0);
                 progress?.SetPhase("elements");
                 int processedIdx = 0;
                 int resumeIndex = batch.NextIndex;
@@ -814,9 +870,11 @@ namespace Bimmux.RevitDaemon
 
                     // extensions.ifc is excluded from canonical content_hash, so detect changes against
                     // live Revit IFC_EXPORT_ELEMENT_AS / IFC_EXPORT_ELEMENT_TYPE_AS on otherwise-noop updates.
+                    // Also trigger metadata-only update when --shared-params supplies missing/empty parameters.
                     if (plannedAction == "noop" &&
                         existing?.Element != null &&
-                        BimBuilder.NeedsIfcExportUpdate(doc, existing.Element, el))
+                        (BimBuilder.NeedsIfcExportUpdate(doc, existing.Element, el) ||
+                         BimBuilder.NeedsSharedParamMetadataUpdate(doc, existing.Element, el, applyAnnotations, buildCtx.SharedParams, buildCtx.SharedParams?.LastPlan, applyDocUnitsToFeet)))
                     {
                         plannedAction = "updated_params_only";
                     }
@@ -1047,6 +1105,43 @@ namespace Bimmux.RevitDaemon
                     }
                 }
 
+                buildCtx.ParamWarnings.FlushTo(warnings, buildCtx.SharedParamsProvided);
+
+                if (buildCtx.SharedParams != null && buildCtx.SharedParams.ExecutedBindings.Count > 0)
+                {
+                    var mergedByName = new Dictionary<string, PlannedParamBinding>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var exec in buildCtx.SharedParams.ExecutedBindings)
+                    {
+                        if (!mergedByName.TryGetValue(exec.Name, out var acc))
+                        {
+                            acc = new PlannedParamBinding
+                            {
+                                Name = exec.Name,
+                                Guid = exec.Guid,
+                                DataType = exec.DataType,
+                                IsInstance = exec.IsInstance,
+                                AlreadyBoundInDoc = exec.AlreadyBoundInDoc,
+                                ReuseExistingDocDefinition = exec.ReuseExistingDocDefinition
+                            };
+                            acc.CategoriesToAdd.AddRange(exec.CategoriesToAdd);
+                            mergedByName[exec.Name] = acc;
+                        }
+                        else
+                        {
+                            foreach (var c in exec.CategoriesToAdd)
+                            {
+                                if (!acc.CategoriesToAdd.Contains(c, StringComparer.OrdinalIgnoreCase))
+                                    acc.CategoriesToAdd.Add(c);
+                            }
+                            acc.CategoriesToAdd.Sort(StringComparer.OrdinalIgnoreCase);
+                        }
+                    }
+                    sharedParamsCreatedList = mergedByName.Values
+                        .OrderBy(a => a.Name, StringComparer.OrdinalIgnoreCase)
+                        .Select(a => (object)a.ToResultDict(forApply: true))
+                        .ToList();
+                }
+
                 progress?.SetPhase("committing");
                 txContext.Complete();
                 progress?.MarkCommitted(created + updated + adopted + recreated);
@@ -1081,6 +1176,10 @@ namespace Bimmux.RevitDaemon
                 },
                 ["results"] = results
             };
+            if (sharedParamsCreatedList != null && sharedParamsCreatedList.Count > 0)
+                applyRes["shared_params_created"] = sharedParamsCreatedList;
+            if (projectInfoResult != null)
+                applyRes["project_info"] = projectInfoResult;
             if (basePointInfoApply != null)
                 applyRes["project_base_point"] = basePointInfoApply;
             if (pass0Summary.Count > 0)
@@ -1179,9 +1278,73 @@ namespace Bimmux.RevitDaemon
                 },
                 ["elements"] = outElements
             };
+            var pulledProjectInfo = ExtractPulledProjectInfo(doc, extraParams);
+            if (pulledProjectInfo != null)
+                resultDoc["project_info"] = pulledProjectInfo;
             if (outDiagnostics.Count > 0)
                 resultDoc["diagnostics"] = outDiagnostics;
             return resultDoc;
+        }
+
+        private static Dictionary<string, object> ExtractPulledProjectInfo(Document doc, IList<string> extraParams)
+        {
+            var projInfo = doc?.ProjectInformation;
+            if (projInfo == null)
+                return null;
+
+            var projParams = new Dictionary<string, object>(StringComparer.Ordinal);
+            var standardBips = new[]
+            {
+                BuiltInParameter.PROJECT_NAME,
+                BuiltInParameter.PROJECT_NUMBER,
+                BuiltInParameter.PROJECT_ADDRESS,
+                BuiltInParameter.PROJECT_STATUS,
+                BuiltInParameter.CLIENT_NAME,
+                BuiltInParameter.PROJECT_ISSUE_DATE,
+                BuiltInParameter.PROJECT_BUILDING_NAME,
+                BuiltInParameter.PROJECT_ORGANIZATION_NAME,
+                BuiltInParameter.PROJECT_ORGANIZATION_DESCRIPTION,
+                BuiltInParameter.PROJECT_AUTHOR
+            };
+
+            foreach (var bip in standardBips)
+            {
+                var p = projInfo.get_Parameter(bip);
+                if (p == null || p.IsReadOnly || !p.HasValue) continue;
+                var pName = p.Definition?.Name;
+                if (string.IsNullOrEmpty(pName) || projParams.ContainsKey(pName)) continue;
+                var val = ReadPulledParameterValue(p);
+                if (val != null)
+                    projParams[pName] = val;
+            }
+
+            bool hasExtra = extraParams != null && extraParams.Count > 0;
+            foreach (Parameter p in projInfo.Parameters)
+            {
+                if (p == null || p.IsReadOnly || !p.HasValue) continue;
+                var pName = p.Definition?.Name;
+                if (string.IsNullOrEmpty(pName) || projParams.ContainsKey(pName)) continue;
+
+                bool isCustom = p.IsShared ||
+                    (p.Definition is InternalDefinition idef && idef.BuiltInParameter == BuiltInParameter.INVALID);
+                bool isAgr = pName.StartsWith("RUS_", StringComparison.OrdinalIgnoreCase) ||
+                    pName.IndexOf("МССК", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                if (isCustom || isAgr || (hasExtra && MatchesExtraParam(pName, extraParams)))
+                {
+                    var val = ReadPulledParameterValue(p);
+                    if (val != null)
+                        projParams[pName] = val;
+                }
+            }
+
+            if (projParams.Count == 0)
+                return null;
+
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["parameters"] = projParams
+            };
         }
 
         private static void PullFromDocument(
@@ -2378,8 +2541,8 @@ namespace Bimmux.RevitDaemon
 
                 if (isAgr)
                 {
-                    var val = p.StorageType == StorageType.String ? p.AsString() : p.AsValueString();
-                    if (!string.IsNullOrEmpty(val))
+                    var val = ReadPulledParameterValue(p);
+                    if (val != null)
                         parameters[pName] = val;
                     continue;
                 }
@@ -2561,33 +2724,8 @@ namespace Bimmux.RevitDaemon
                 case StorageType.Double:
                 {
                     double raw = p.AsDouble();
-                    try
-                    {
-                        var dt = p.Definition?.GetDataType();
-                        if (dt != null)
-                        {
-                            if (dt.Equals(SpecTypeId.Area))
-                                return new Dictionary<string, object>(StringComparer.Ordinal)
-                                {
-                                    ["value"] = Math.Round(UnitUtils.ConvertFromInternalUnits(raw, UnitTypeId.SquareMeters), 4),
-                                    ["unit"] = "m2"
-                                };
-                            if (dt.Equals(SpecTypeId.Volume))
-                                return new Dictionary<string, object>(StringComparer.Ordinal)
-                                {
-                                    ["value"] = Math.Round(UnitUtils.ConvertFromInternalUnits(raw, UnitTypeId.CubicMeters), 4),
-                                    ["unit"] = "m3"
-                                };
-                            if (dt.Equals(SpecTypeId.Length))
-                                return new Dictionary<string, object>(StringComparer.Ordinal)
-                                {
-                                    ["value"] = Math.Round(UnitUtils.ConvertFromInternalUnits(raw, UnitTypeId.Millimeters), 2),
-                                    ["unit"] = "mm"
-                                };
-                        }
-                    }
-                    catch { }
-                    return Math.Round(raw, 6);
+                    var kind = BimBuilder.ClassifyDoubleParameterKind(p);
+                    return ParameterValueConverter.ConvertRevitInternalDoubleForPull(raw, kind);
                 }
                 case StorageType.ElementId:
                 {

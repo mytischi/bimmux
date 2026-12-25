@@ -108,6 +108,10 @@ pub enum Commands {
         /// Filter to elements matching one or more sync_key glob masks (repeatable); automatically includes required dependencies
         #[arg(long = "only")]
         only: Vec<String>,
+
+        /// Revit shared parameter file (.txt) used to bind missing parameters automatically
+        #[arg(long)]
+        shared_params: Option<PathBuf>,
     },
 
     /// Idempotently apply Scene/BIM IR to the active Revit document
@@ -155,6 +159,10 @@ pub enum Commands {
         /// Filter to elements matching one or more sync_key glob masks (repeatable); automatically includes required dependencies
         #[arg(long = "only")]
         only: Vec<String>,
+
+        /// Revit shared parameter file (.txt) used to bind missing parameters automatically
+        #[arg(long)]
+        shared_params: Option<PathBuf>,
     },
 
     /// Verify live Revit geometry, volumes, materials, and presence against a Scene/BIM IR file (read-only)
@@ -247,6 +255,10 @@ pub enum Commands {
         /// Run a single sync pass immediately and exit (useful for scripts and automated checks)
         #[arg(long)]
         once: bool,
+
+        /// Revit shared parameter file (.txt) used to bind missing parameters automatically
+        #[arg(long)]
+        shared_params: Option<PathBuf>,
     },
 
     /// Compute honest 3-tier architectural & BIM quantities/metrics (ISO 9836 / IPMS default preset or .bimmux/dashboard.yaml)

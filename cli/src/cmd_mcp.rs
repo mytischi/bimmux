@@ -62,7 +62,8 @@ fn tools_schema() -> Value {
                     "doc": { "type": "string", "description": "Required active Revit document substring/wildcard (--doc safety guard)." },
                     "prune": { "type": "boolean", "default": false },
                     "fallback_types": { "type": "boolean", "default": false },
-                    "colors": { "type": "boolean", "default": false }
+                    "colors": { "type": "boolean", "default": false },
+                    "shared_params": { "type": "string", "description": "Path to a Revit shared parameter file (.txt) used to bind missing parameters." }
                 }
             }
         },
@@ -459,6 +460,15 @@ pub fn handle_tool(name: &str, args: &Value) -> Value {
             }
             if mode == "apply" && args.get("colors").and_then(Value::as_bool) == Some(true) {
                 cmd.push("--colors".into());
+            }
+            if let Some(sp) = args
+                .get("shared_params")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cmd.push("--shared-params".into());
+                cmd.push(sp.into());
             }
 
             match run_cli(&cmd, stdin_ir.as_deref()) {
@@ -871,6 +881,15 @@ mod tests {
             names,
             vec!["bimmux_status", "bimmux_sync", "bimmux_inspect", "bimmux_export"]
         );
+        let sync_tool = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "bimmux_sync")
+            .unwrap();
+        assert!(sync_tool["inputSchema"]["properties"]
+            .get("shared_params")
+            .is_some());
 
         let unk = dispatch(&json!({ "jsonrpc": "2.0", "id": 4, "method": "foo/bar" })).unwrap();
         assert_eq!(unk["error"]["code"], -32601);

@@ -17,6 +17,7 @@ namespace Bimmux.RevitDaemon
 
         public int NextIndex { get; private set; }
         public bool MepMutated { get; set; }
+        public bool ProjectInfoDone { get; set; }
 
         /// <summary>True when this call continues an apply started by an earlier call.</summary>
         public bool Resumed { get; }
@@ -42,6 +43,7 @@ namespace Bimmux.RevitDaemon
             Resumed = resume?.Count > 0;
             NextIndex = Math.Max(0, JsonCodec.GetInt(resume, "next_index", 0));
             MepMutated = JsonCodec.GetBool(resume, "mep_mutated", false);
+            ProjectInfoDone = JsonCodec.GetBool(resume, "project_info_done", false);
             if (resume != null && resume.TryGetValue("failed_families", out var ffObj) && ffObj is IList<object> ff)
             {
                 foreach (var k in ff.Select(Convert.ToString).Where(k => !string.IsNullOrEmpty(k)))
@@ -100,6 +102,7 @@ namespace Bimmux.RevitDaemon
                 {
                     ["next_index"] = NextIndex,
                     ["mep_mutated"] = MepMutated,
+                    ["project_info_done"] = ProjectInfoDone,
                     ["failed_families"] = FailedFamilies.OrderBy(k => k, StringComparer.Ordinal).Cast<object>().ToList(),
                     ["protected_element_ids"] = ProtectedElementIds.OrderBy(id => id).Cast<object>().ToList()
                 };

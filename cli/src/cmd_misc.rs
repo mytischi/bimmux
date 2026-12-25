@@ -4,6 +4,7 @@ use crate::apply_batches;
 use crate::cli_args::{Cli, DocAction, ExportArgs, GuardAction};
 use crate::cmd_sync::{
     call_plan, check_rpc_ok, output_rpc, pipe_err, print_apply_human, print_plan_human,
+    resolve_and_validate_shared_params,
 };
 use crate::errors::{CliError, EXIT_INTERNAL, EXIT_OK};
 use crate::{export, family_map, ir, launch, logs, paths, pipe, plugin, update};
@@ -272,6 +273,7 @@ pub fn run_watch(
     emit_only: bool,
     also: &[PathBuf],
     once: bool,
+    shared_params: Option<&Path>,
 ) -> Result<u8, CliError> {
     if !path.exists() {
         return Err(CliError::validation(
@@ -281,6 +283,11 @@ pub fn run_watch(
             Some(json!({ "path": path.to_string_lossy() })),
         ));
     }
+    let resolved_shared_params = if emit_only && shared_params.is_none() {
+        None
+    } else {
+        resolve_and_validate_shared_params(shared_params, path.parent())?
+    };
     let is_bimc = cmd.is_none() && is_bimc_file(path);
     eprintln!(
         "Watching '{}' (input={}, mode={}, interval={}ms{}, +{} extra).{}",
@@ -461,6 +468,9 @@ pub fn run_watch(
                             "expected_doc".into(),
                             Value::String(cli.doc.as_deref().unwrap_or("").to_string()),
                         );
+                        if let Some(ref sp) = resolved_shared_params {
+                            base_params.insert("shared_params".into(), Value::String(sp.clone()));
+                        }
                         let sync_res = if apply {
                             apply_batches::call_apply(
                                 &target.meta.pipe_name,
