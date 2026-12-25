@@ -671,6 +671,12 @@ namespace Bimmux.RevitDaemon
                     return false;
                 baseType = b.CeilingTypes.FirstOrDefault(t => t.GetCompoundStructure() != null);
             }
+            else if (kind == "toposolid")
+            {
+                if (b.ToposolidTypes.Any(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase)))
+                    return false;
+                baseType = b.ToposolidTypes.FirstOrDefault(t => t.GetCompoundStructure() != null);
+            }
             else
             {
                 return false;
@@ -712,15 +718,16 @@ namespace Bimmux.RevitDaemon
                     double thMm = Convert.ToDouble(thObj);
                     if (thMm > 0.1)
                     {
-                        ApplyCompoundStructureLayers(b, dupElem, new List<Dictionary<string, object>>
+                        var singleLayer = new Dictionary<string, object>(StringComparer.Ordinal)
                         {
-                            new Dictionary<string, object>(StringComparer.Ordinal)
-                            {
-                                ["function"] = "structure",
-                                ["thickness_mm"] = thMm,
-                                ["is_core"] = true
-                            }
-                        }, name);
+                            ["function"] = "structure",
+                            ["thickness_mm"] = thMm,
+                            ["is_core"] = true
+                        };
+                        string matName = JsonCodec.GetString(sysDef, "material");
+                        if (!string.IsNullOrWhiteSpace(matName))
+                            singleLayer["material"] = matName.Trim();
+                        ApplyCompoundStructureLayers(b, dupElem, new List<Dictionary<string, object>> { singleLayer }, name);
                     }
                 }
 
@@ -728,6 +735,7 @@ namespace Bimmux.RevitDaemon
                 else if (dupElem is FloorType ft) b.FloorTypes.Add(ft);
                 else if (dupElem is RoofType rt) b.RoofTypes.Add(rt);
                 else if (dupElem is CeilingType ct) b.CeilingTypes.Add(ct);
+                else if (dupElem is ToposolidType tt) b.ToposolidTypes.Add(tt);
 
                 return true;
             }
@@ -743,15 +751,51 @@ namespace Bimmux.RevitDaemon
             }
         }
 
-        private static void ApplyCompoundStructureLayers(
+        /// <summary>
+        /// Pure-managed fallback picker for a variable layer index when a toposolid compound structure
+        /// needs a variable layer and none was explicitly marked. Prefers the last non-membrane core layer,
+        /// falling back to the last non-membrane layer.
+        /// </summary>
+        internal static int PickFallbackVariableLayerIndex(IReadOnlyList<Dictionary<string, object>> layers)
+        {
+            if (layers == null || layers.Count == 0)
+                return -1;
+
+            ComputeCompoundShellCounts(layers, out int extShell, out int intShell);
+            int firstCore = extShell;
+            int lastCore = layers.Count - 1 - intShell;
+
+            bool IsNonMembrane(int idx)
+            {
+                string fn = MapLayerFunctionName(JsonCodec.GetString(layers[idx], "function", "structure"), idx < extShell);
+                return !string.Equals(fn, "Membrane", StringComparison.Ordinal);
+            }
+
+            for (int i = Math.Min(lastCore, layers.Count - 1); i >= Math.Max(0, firstCore); i--)
+            {
+                if (IsNonMembrane(i))
+                    return i;
+            }
+
+            for (int i = layers.Count - 1; i >= 0; i--)
+            {
+                if (IsNonMembrane(i))
+                    return i;
+            }
+
+            return -1;
+        }
+
+        private static bool ApplyCompoundStructureLayers(
             BimBuildContext b,
             HostObjAttributes hostType,
             List<Dictionary<string, object>> layersList,
-            string typeName)
+            string typeName,
+            string syncKey = null)
         {
             var cs = hostType.GetCompoundStructure();
             if (cs == null)
-                return;
+                return false;
 
             ComputeCompoundShellCounts(layersList, out int extShell, out int intShell);
 
@@ -787,28 +831,68 @@ namespace Bimmux.RevitDaemon
             }
 
             cs.SetLayers(revitLayers);
-            if (extShell > 0)
-                cs.SetNumberOfShellLayers(ShellLayerType.Exterior, extShell);
-            if (intShell > 0)
-                cs.SetNumberOfShellLayers(ShellLayerType.Interior, intShell);
-            if (variableIdx >= 0 && !(hostType is WallType))
+            if (extShell + intShell < revitLayers.Count)
+            {
+                if (extShell > 0)
+                    cs.SetNumberOfShellLayers(ShellLayerType.Exterior, extShell);
+                if (intShell > 0)
+                    cs.SetNumberOfShellLayers(ShellLayerType.Interior, intShell);
+            }
+            if (variableIdx >= 0 && !(hostType is WallType) && cs.CanLayerBeVariable(variableIdx))
             {
                 try { cs.VariableLayerIndex = variableIdx; } catch { }
             }
 
-            if (cs.IsValid(b.Doc, out var errMap, out _))
+            bool valid = cs.IsValid(b.Doc, out var errMap, out _);
+            if (!valid && hostType is ToposolidType && variableIdx < 0)
             {
-                hostType.SetCompoundStructure(cs);
-            }
-            else
-            {
-                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                int fallbackVar = PickFallbackVariableLayerIndex(layersList);
+                if (fallbackVar >= 0 && cs.CanLayerBeVariable(fallbackVar))
                 {
-                    ["source"] = "pass0_system_types",
-                    ["severity"] = "warning",
-                    ["message"] = $"CompoundStructure validation failed for '{typeName}' ({errMap?.Count ?? 0} issues); keeping base layers."
-                });
+                    try
+                    {
+                        cs.VariableLayerIndex = fallbackVar;
+                        valid = cs.IsValid(b.Doc, out errMap, out _);
+                    }
+                    catch { }
+                }
             }
+
+            if (valid)
+            {
+                try
+                {
+                    hostType.SetCompoundStructure(cs);
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    var warn = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["source"] = string.IsNullOrEmpty(syncKey) ? "pass0_system_types" : "own_types",
+                        ["severity"] = "warning",
+                        ["message"] = $"Revit rejected CompoundStructure for '{typeName}' ({ex.Message}); keeping base layers."
+                    };
+                    if (!string.IsNullOrEmpty(syncKey))
+                        warn["sync_key"] = syncKey;
+                    b.Warnings.Add(warn);
+                    return false;
+                }
+            }
+
+            string errDetail = (errMap != null && errMap.Count > 0)
+                ? string.Join(", ", errMap.Select(kv => $"layer {kv.Key}: {kv.Value}"))
+                : "0 issues";
+            var valWarn = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["source"] = string.IsNullOrEmpty(syncKey) ? "pass0_system_types" : "own_types",
+                ["severity"] = "warning",
+                ["message"] = $"CompoundStructure validation failed for '{typeName}' ({errDetail}); keeping base layers."
+            };
+            if (!string.IsNullOrEmpty(syncKey))
+                valWarn["sync_key"] = syncKey;
+            b.Warnings.Add(valWarn);
+            return false;
         }
 
         // ------------------------------------------------------------------

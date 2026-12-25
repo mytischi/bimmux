@@ -404,5 +404,124 @@ namespace Bimmux.RevitDaemon
             }
             fm.AssociateElementParameterToFamilyParameter(body.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM), param);
         }
+
+        // ---------------------------------------------------------------- toposolids
+
+        /// <summary>
+        /// Pure-managed thickness reader for a toposolid element in mm:
+        /// checks <c>thickness_mm</c>/<c>depth_mm</c>, then <c>thickness</c>/<c>depth</c> in document units.
+        /// Returns null when no positive thickness (&gt; 0.1 mm) is given on the element.
+        /// </summary>
+        internal static double? ResolveToposolidThicknessMm(Dictionary<string, object> el, double docUnitsToMm)
+        {
+            if (el == null)
+                return null;
+
+            double? rawMm = TryGetOptionalDouble(el, "thickness_mm") ?? TryGetOptionalDouble(el, "depth_mm");
+            if (rawMm.HasValue && !double.IsNaN(rawMm.Value) && !double.IsInfinity(rawMm.Value) && rawMm.Value > 0.1)
+                return rawMm.Value;
+
+            double? rawDoc = TryGetOptionalDouble(el, "thickness") ?? TryGetOptionalDouble(el, "depth");
+            if (rawDoc.HasValue && !double.IsNaN(rawDoc.Value) && !double.IsInfinity(rawDoc.Value) && docUnitsToMm > 0.0)
+            {
+                double mm = rawDoc.Value * docUnitsToMm;
+                if (mm > 0.1)
+                    return mm;
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Toposolid type with the thickness (and optional material) of the IR toposolid, duplicated from a compound
+        /// toposolid type of the document and marked as own type (<see cref="OwnTypeMark"/>). Returns null when the
+        /// document has no compound toposolid type, when the type is missing and <paramref name="create"/> is false,
+        /// or when Revit rejects the compound structure.
+        /// </summary>
+        private static ToposolidType EnsureOwnToposolidType(
+            BimBuildContext b,
+            string typeName,
+            double thicknessMm,
+            string materialName,
+            string syncKey,
+            bool create)
+        {
+            double thicknessFt = thicknessMm / 304.8;
+            string size = FormatSizeMm(thicknessMm);
+            string baseName = OwnTypeName(typeName, "bimmux Toposolid " + size);
+            ElementId desiredMatId = ElementId.InvalidElementId;
+            if (!string.IsNullOrWhiteSpace(materialName) && b.MaterialsByName.TryGetValue(materialName.Trim(), out var foundMat))
+                desiredMatId = foundMat.Id;
+
+            ToposolidType Find(string n) =>
+                b.ToposolidTypes.FirstOrDefault(t => string.Equals(t.Name, n, StringComparison.OrdinalIgnoreCase));
+
+            bool Fits(string n)
+            {
+                var t = Find(n);
+                if (!IsOwnType(t))
+                    return false;
+                var cs = t.GetCompoundStructure();
+                if (cs == null || Math.Abs(cs.GetWidth() - thicknessFt) >= OwnTypeTolFt)
+                    return false;
+                if (desiredMatId != ElementId.InvalidElementId)
+                {
+                    var layers = cs.GetLayers();
+                    if (layers == null || layers.Count != 1 || layers[0].MaterialId != desiredMatId)
+                        return false;
+                }
+                return true;
+            }
+
+            string name = PickOwnTypeName(baseName, size, n => Find(n) != null, Fits);
+            var type = Find(name);
+            if (type != null)
+                return Fits(name) ? type : null;
+            if (!create)
+                return null;
+
+            var seed = b.ToposolidTypes.FirstOrDefault(t => t.GetCompoundStructure() != null);
+            if (seed == null)
+                return null;
+
+            var dup = seed.Duplicate(name) as ToposolidType;
+            if (dup == null)
+                return null;
+
+            var layer = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["function"] = "structure",
+                ["thickness_mm"] = thicknessMm,
+                ["is_core"] = true
+            };
+            if (!string.IsNullOrWhiteSpace(materialName))
+                layer["material"] = materialName.Trim();
+
+            if (!ApplyCompoundStructureLayers(b, dup, new List<Dictionary<string, object>> { layer }, name, syncKey))
+            {
+                try { b.Doc.Delete(dup.Id); } catch { }
+                return null;
+            }
+
+            dup.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_COMMENTS)?.Set(OwnTypeMark);
+            b.ToposolidTypes.Add(dup);
+            return dup;
+        }
+
+        /// <summary>
+        /// Thickness of an own toposolid type built by bimmux, emitted on pull so re-applying to a fresh
+        /// document without <c>system_types</c> recreates the same thickness.
+        /// </summary>
+        internal static void AddOwnToposolidThickness(ToposolidType type, Dictionary<string, object> fields)
+        {
+            if (type == null || !IsOwnType(type))
+                return;
+            var cs = type.GetCompoundStructure();
+            if (cs == null)
+                return;
+            double widthMm = cs.GetWidth() * 304.8;
+            if (widthMm > 0.1)
+                fields["thickness_mm"] = Math.Round(widthMm, 3);
+        }
     }
 }

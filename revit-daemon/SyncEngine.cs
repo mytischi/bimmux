@@ -321,6 +321,7 @@ namespace Bimmux.RevitDaemon
             var floorTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(FloorType)).Cast<FloorType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
             var ceilingTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(CeilingType)).Cast<CeilingType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
             var roofTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(RoofType)).Cast<RoofType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
+            var toposolidTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(ToposolidType)).Cast<ToposolidType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
             var stairsTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(StairsType)).Cast<StairsType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
             var railingTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(RailingType)).Cast<RailingType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
             var pipeTypes = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(PipeType)).Cast<PipeType>().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
@@ -341,6 +342,7 @@ namespace Bimmux.RevitDaemon
                     else if (stKind == "floor") floorTypes.Add(stName);
                     else if (stKind == "ceiling") ceilingTypes.Add(stName);
                     else if (stKind == "roof") roofTypes.Add(stName);
+                    else if (stKind == "toposolid") toposolidTypes.Add(stName);
                 }
             }
 
@@ -463,6 +465,8 @@ namespace Bimmux.RevitDaemon
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "ceiling_type", ["requested"] = reqType });
                 else if (kind == "roof" && !string.IsNullOrEmpty(reqType) && !roofTypes.Contains(reqType))
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "roof_type", ["requested"] = reqType });
+                else if (kind == "toposolid" && !string.IsNullOrEmpty(reqType) && !toposolidTypes.Contains(reqType))
+                    missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "toposolid_type", ["requested"] = reqType });
                 else if (kind == "stair" && !string.IsNullOrEmpty(reqType) && !stairsTypes.Contains(reqType))
                     missingTypes.Add(new Dictionary<string, object> { ["sync_key"] = syncKey, ["kind"] = "stairs_type", ["requested"] = reqType });
                 else if (kind == "ramp" && !string.IsNullOrEmpty(reqType) && !floorTypes.Contains(reqType) && BimBuilder.SelectRampRepresentation(el) != "direct_shape")
@@ -1653,15 +1657,109 @@ namespace Bimmux.RevitDaemon
                     var track = ElementTracker.TryRead(ts);
                     if (trackedOnly && track == null) continue;
                     var lvl = targetDoc.GetElement(ts.LevelId) as Level;
-                    var (outerLoop, _) = ExtractSketchLoops(targetDoc, ts.SketchId, ctx, linkXf);
+                    var (outerLoop, openingLoops) = ExtractSketchLoops(targetDoc, ts.SketchId, ctx, linkXf);
                     if (outerLoop.Count == 0) continue;
                     var typeEl = targetDoc.GetElement(ts.GetTypeId());
+                    double offsetFt = ts.get_Parameter(BuiltInParameter.TOPOSOLID_HEIGHTABOVELEVEL_PARAM)?.AsDouble() ?? 0.0;
                     var fields = new Dictionary<string, object>(StringComparer.Ordinal)
                     {
                         ["level"] = lvl?.Name ?? string.Empty,
                         ["type_name"] = typeEl?.Name ?? string.Empty,
+                        ["offset"] = ctx.FromFeet(offsetFt),
                         ["boundary"] = outerLoop
                     };
+                    if (openingLoops.Count > 0)
+                        fields["openings"] = openingLoops;
+                    if (typeEl is ToposolidType tt)
+                        BimBuilder.AddOwnToposolidThickness(tt, fields);
+
+                    try
+                    {
+                        var sse = ts.GetSlabShapeEditor();
+                        if (sse != null && sse.IsEnabled)
+                        {
+                            var rawVertsFt = new List<(double X, double Y, double Z)>();
+                            var transformedVerts = new List<XYZ>();
+                            bool hasNonCorner = false;
+                            foreach (SlabShapeVertex v in sse.SlabShapeVertices)
+                            {
+                                if (v == null || !v.IsValidObject || v.VertexType == SlabShapeVertexType.Invalid)
+                                    continue;
+                                var p = v.Position;
+                                rawVertsFt.Add((p.X, p.Y, p.Z));
+                                transformedVerts.Add(XfPt(p));
+                                if (v.VertexType == SlabShapeVertexType.Interior || v.VertexType == SlabShapeVertexType.Edge)
+                                    hasNonCorner = true;
+                            }
+
+                            var rawSplitLinesDoc = new List<((double X, double Y) Start, (double X, double Y) End)>();
+                            foreach (SlabShapeCrease crease in sse.SlabShapeCreases)
+                            {
+                                if (crease == null || crease.CreaseType != SlabShapeCreaseType.UserDrawn)
+                                    continue;
+                                XYZ p0 = null, p1 = null;
+                                if (crease.EndPoints != null && crease.EndPoints.Size >= 2)
+                                {
+                                    p0 = crease.EndPoints.get_Item(0)?.Position;
+                                    p1 = crease.EndPoints.get_Item(1)?.Position;
+                                }
+                                if ((p0 == null || p1 == null) && crease.Curve != null && crease.Curve.IsBound)
+                                {
+                                    p0 = crease.Curve.GetEndPoint(0);
+                                    p1 = crease.Curve.GetEndPoint(1);
+                                }
+                                if (p0 == null || p1 == null)
+                                    continue;
+                                var q0 = ctx.FromRevitXyz(XfPt(p0));
+                                var q1 = ctx.FromRevitXyz(XfPt(p1));
+                                rawSplitLinesDoc.Add((
+                                    (Convert.ToDouble(q0[0]), Convert.ToDouble(q0[1])),
+                                    (Convert.ToDouble(q1[0]), Convert.ToDouble(q1[1]))));
+                            }
+
+                            var canonicalSplitLines = BimBuilder.CanonicalizePulledSplitLines(rawSplitLinesDoc);
+                            if (canonicalSplitLines.Count > 0)
+                            {
+                                var slOut = new List<object>(canonicalSplitLines.Count);
+                                foreach (var sl in canonicalSplitLines)
+                                {
+                                    slOut.Add(new List<object>
+                                    {
+                                        new List<object> { sl.Start.X, sl.Start.Y },
+                                        new List<object> { sl.End.X, sl.End.Y }
+                                    });
+                                }
+                                fields["split_lines"] = slOut;
+                            }
+
+                            double flatZFt = (lvl?.ProjectElevation ?? 0.0) + offsetFt;
+                            if (BimBuilder.ShouldEmitPulledToposolidPoints(
+                                rawVertsFt, flatZFt, hasNonCorner, canonicalSplitLines.Count > 0))
+                            {
+                                var pulledPts = new List<(double X, double Y, double Z, List<object> Json)>(transformedVerts.Count);
+                                foreach (var pt in transformedVerts)
+                                {
+                                    var docPt = ctx.FromRevitXyz(pt);
+                                    pulledPts.Add((
+                                        Convert.ToDouble(docPt[0]),
+                                        Convert.ToDouble(docPt[1]),
+                                        Convert.ToDouble(docPt[2]),
+                                        docPt));
+                                }
+                                pulledPts.Sort((a, b) =>
+                                {
+                                    int cmp = a.X.CompareTo(b.X);
+                                    if (cmp != 0) return cmp;
+                                    cmp = a.Y.CompareTo(b.Y);
+                                    if (cmp != 0) return cmp;
+                                    return a.Z.CompareTo(b.Z);
+                                });
+                                fields["points"] = pulledPts.Select(p => (object)p.Json).ToList();
+                            }
+                        }
+                    }
+                    catch { }
+
                     outElements.Add(Wrap(ts, "toposolid", track, fields));
                 }
             }

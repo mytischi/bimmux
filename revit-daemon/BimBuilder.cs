@@ -1777,18 +1777,46 @@ namespace Bimmux.RevitDaemon
             throw MissingTypeEx("WallType", typeName, syncKey, b.WallTypes.Select(t => t.Name));
         }
 
-        private static ToposolidType ResolveToposolidType(BimBuildContext b, string typeName, string syncKey)
+        private static ToposolidType ResolveToposolidType(
+            BimBuildContext b,
+            string typeName,
+            double? thicknessMm,
+            string materialName,
+            string syncKey)
         {
-            if (!string.IsNullOrEmpty(typeName))
+            var exact = string.IsNullOrEmpty(typeName)
+                ? null
+                : b.ToposolidTypes.FirstOrDefault(t => string.Equals(t.Name, typeName, StringComparison.OrdinalIgnoreCase));
+            if (exact != null && !IsOwnType(exact))
+                return exact;
+
+            if (thicknessMm.HasValue)
             {
-                var exact = b.ToposolidTypes.FirstOrDefault(t => string.Equals(t.Name, typeName, StringComparison.OrdinalIgnoreCase));
-                if (exact != null) return exact;
+                bool create = b.FallbackTypes || string.IsNullOrEmpty(typeName);
+                var own = EnsureOwnToposolidType(b, typeName, thicknessMm.Value, materialName, syncKey, create);
+                if (own != null)
+                    return own;
+                if (exact != null)
+                {
+                    AddOwnTypeWarning(b, syncKey,
+                        $"Toposolid type '{exact.Name}' does not match thickness {FormatSizeMm(thicknessMm.Value)} mm of the toposolid. " +
+                        "Pass --fallback-types to build the exact type.");
+                    return exact;
+                }
             }
+            else if (exact != null)
+            {
+                return exact;
+            }
+
             var fb = b.ToposolidTypes.FirstOrDefault();
             if ((b.FallbackTypes || string.IsNullOrEmpty(typeName)) && fb != null)
             {
                 if (!string.IsNullOrEmpty(typeName))
                     AddFallbackWarning(b, syncKey, "ToposolidType", typeName, fb.Name);
+                else if (thicknessMm.HasValue)
+                    AddOwnTypeWarning(b, syncKey,
+                        $"Toposolid needs thickness {FormatSizeMm(thicknessMm.Value)} mm, but got type '{fb.Name}'.");
                 return fb;
             }
             throw MissingTypeEx("ToposolidType", typeName, syncKey, b.ToposolidTypes.Select(t => t.Name));
