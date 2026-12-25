@@ -3015,7 +3015,7 @@ namespace Bimmux.RevitDaemon
             Dictionary<string, object> el,
             TrackRecord existing,
             Level baseLevel,
-            Level topLevel,
+            double? topElevFt,
             double baseOffsetFt,
             double defaultWidthFt,
             double thicknessFt,
@@ -3025,7 +3025,7 @@ namespace Bimmux.RevitDaemon
         {
             double baseZFt = baseLevel.ProjectElevation + baseOffsetFt;
             double totalHeightFt = explicitHeightFt
-                ?? (topLevel != null ? (topLevel.ProjectElevation - baseZFt) : 0.0);
+                ?? (topElevFt.HasValue ? (topElevFt.Value - baseZFt) : 0.0);
 
             var geoms = new List<GeometryObject>();
             var matId = ResolveMaterialId(b, JsonCodec.GetString(el, "material"), syncKey);
@@ -3090,7 +3090,7 @@ namespace Bimmux.RevitDaemon
                 var c = GeometryConverter.ToRevitCurve(curveDict, b.Ctx, b.ShortCurveTol);
                 double runLen = c.Length;
                 double rise = explicitHeightFt
-                    ?? (topLevel != null ? (topLevel.ProjectElevation - baseZFt) : (explicitSlopeTan.HasValue ? explicitSlopeTan.Value * runLen : (Math.Abs(c.GetEndPoint(1).Z - c.GetEndPoint(0).Z) > 1e-4 ? (c.GetEndPoint(1).Z - c.GetEndPoint(0).Z) : runLen / 12.0)));
+                    ?? (topElevFt.HasValue ? (topElevFt.Value - baseZFt) : (explicitSlopeTan.HasValue ? explicitSlopeTan.Value * runLen : (Math.Abs(c.GetEndPoint(1).Z - c.GetEndPoint(0).Z) > 1e-4 ? (c.GetEndPoint(1).Z - c.GetEndPoint(0).Z) : runLen / 12.0)));
                 double endZ = baseZFt + rise;
 
                 if (c is Line ln)
@@ -3176,6 +3176,7 @@ namespace Bimmux.RevitDaemon
             var topLevelName = JsonCodec.GetString(el, "top_level");
             Level topLevel = !string.IsNullOrWhiteSpace(topLevelName) ? ResolveLevel(b, topLevelName, syncKey) : null;
 
+            double? topElevFt = topLevel?.ProjectElevation + b.Ctx.ToFeet(GetDouble(el, "top_offset", 0.0));
             double baseOffsetFt = b.Ctx.ToFeet(GetDouble(el, "base_offset", 0.0));
             double defaultWidthFt = b.Ctx.ToFeet(GetDouble(el, "width", b.Ctx.Units == "m" ? 1.5 : 1500.0));
             double thicknessFt = b.Ctx.ToFeet(GetDouble(el, "thickness", b.Ctx.Units == "m" ? 0.2 : 200.0));
@@ -3186,7 +3187,7 @@ namespace Bimmux.RevitDaemon
             if (rep == "direct_shape")
             {
                 return UpsertRampDirectShape(
-                    b, el, existing, level, topLevel, baseOffsetFt, defaultWidthFt, thicknessFt,
+                    b, el, existing, level, topElevFt, baseOffsetFt, defaultWidthFt, thicknessFt,
                     explicitHeightFt, explicitSlopeTan, syncKey);
             }
 
@@ -3258,7 +3259,7 @@ namespace Bimmux.RevitDaemon
                 defaultWidthFt,
                 level.ProjectElevation,
                 baseOffsetFt,
-                topLevel?.ProjectElevation,
+                topElevFt,
                 explicitHeightFt,
                 explicitSlopeTan,
                 explicitVerts,

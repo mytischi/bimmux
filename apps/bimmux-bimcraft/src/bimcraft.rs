@@ -5538,6 +5538,9 @@ pub fn convert_bimc_project(
                 if extracted.base_offset.abs() > 1e-6 {
                     obj.insert("base_offset".to_string(), json!(extracted.base_offset));
                 }
+                if extracted.top_level_name.is_some() && extracted.top_offset.abs() > 1e-6 {
+                    obj.insert("top_offset".to_string(), json!(extracted.top_offset));
+                }
                 obj.insert("height".to_string(), json!(extracted.height));
                 obj.insert("width".to_string(), json!(extracted.width));
                 obj.insert("thickness".to_string(), json!(extracted.thickness));
@@ -11162,6 +11165,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                     &mut host_guid_by_sync_key,
                     &mut written_count,
                     &mut updated_count,
+                    &mut diagnostics,
                 );
                 if in_file {
                     written_elem_id_by_ir_idx.insert(ir_idx, String::new());
@@ -11465,6 +11469,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                     &lvl_guid,
                     lvl_elev,
                     unit_scale,
+                    &mut diagnostics,
                 );
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
                 host_guid_by_sync_key.insert(sk.to_string(), guid);

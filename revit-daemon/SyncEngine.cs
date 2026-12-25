@@ -1503,6 +1503,7 @@ namespace Bimmux.RevitDaemon
                             else
                                 RecordPullRotationWarning(outDiagnostics, fi, "column");
                             ApplyPulledColumnTopFields(fields, topLvl?.Name, topOffsetDoc);
+                            BimBuilder.AddOwnColumnSection(fi.Symbol, fields);
                             outElements.Add(Wrap(fi, "column", track, fields));
                         }
                         catch (Exception ex)
@@ -1524,6 +1525,7 @@ namespace Bimmux.RevitDaemon
                             ["type_name"] = fi.Symbol?.Name ?? string.Empty
                         };
                         ApplyPulledColumnTopFields(fields, topLvl?.Name, topOffsetDoc);
+                        BimBuilder.AddOwnColumnSection(fi.Symbol, fields);
                         outElements.Add(Wrap(fi, "column", track, fields));
                     }
                 }

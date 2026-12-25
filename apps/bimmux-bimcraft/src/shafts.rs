@@ -1720,4 +1720,42 @@ mod tests {
         assert_eq!(x_spans(records(&kept, "toposolid").into_iter()), [(0, 8000)]);
         assert!(!has_code(&diags, "BIMCRAFT_WRITE_ELEMENTS_DROPPED"), "{:?}", diags);
     }
+
+    #[test]
+    fn terrain_openings_survive_and_are_reported() {
+        let rect = |x0: f64, x1: f64| json!([[x0, 2000.0], [x1, 2000.0], [x1, 3000.0], [x0, 3000.0]]);
+        let mut project = split_floor_project();
+        project["types"]["toposolid"] = json!({ "Soil": { "thickness": 300.0 } });
+        project["elements"]["10"] = json!({
+            "guid": "topo", "category": "toposolid", "type": "Soil", "level": "lvl-1", "offset": 0.0,
+            "boundary": [[0.0, 0.0], [8000.0, 0.0], [8000.0, 6000.0], [0.0, 6000.0]]
+        });
+        project["elements"]["20"]["boundary"] = rect(3000.0, 4000.0);
+        const CODE: &str = "BIMCRAFT_TERRAIN_OPENINGS_UNSUPPORTED";
+        let openings = |p: &Value| ir_slabs(&read_ir(p), "toposolid")[0]["openings"].as_array().map_or(0, Vec::len);
+
+        // The hole of a shaft: the shaft itself stays in the base file, without one the opening must stay.
+        let ir = read_ir(&project);
+        let (saved, diags) = save(&ir, Some(project.clone()), None);
+        assert_eq!(openings(&saved), 1);
+        assert!(!has_code(&diags, CODE), "{:?}", diags);
+        let (saved, diags) = save(&ir, None, Some("t"));
+        assert_eq!(openings(&saved), 1);
+        assert!(has_code(&diags, CODE), "{:?}", diags);
+
+        // An opening added to the IR.
+        let mut ir = read_ir(&project);
+        let z = |p: [f64; 2]| json!([p[0], p[1], 0.0]);
+        let (a, b, c, d) = ([6000.0, 2000.0], [7000.0, 2000.0], [7000.0, 3000.0], [6000.0, 3000.0]);
+        let ring: Vec<Value> = [(a, b), (b, c), (c, d), (d, a)]
+            .into_iter()
+            .map(|(s, e)| json!({ "type": "line", "start": z(s), "end": z(e) }))
+            .collect();
+        ir_slab_mut(&mut ir, "toposolid", false)["openings"].as_array_mut().unwrap().push(json!(ring));
+        for base in [Some(project.clone()), None] {
+            let (saved, diags) = save(&ir, base, Some("t"));
+            assert_eq!(openings(&saved), 2);
+            assert!(has_code(&diags, CODE), "{:?}", diags);
+        }
+    }
 }

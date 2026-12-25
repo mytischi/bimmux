@@ -1029,6 +1029,7 @@ pub struct ExtractedRamp {
     pub level_name: String,
     pub level_elev: f64,
     pub base_offset: f64,
+    pub top_offset: f64,
     pub top_level_name: Option<String>,
     pub type_name: Option<String>,
     pub height: f64,
@@ -1752,6 +1753,7 @@ pub fn extract_bimc_ramp(
         level_name: lvl_name,
         level_elev: lvl_elev,
         base_offset,
+        top_offset,
         top_level_name: top_lvl_info.map(|(n, _)| n.clone()),
         type_name: resolved_type_name,
         height: derived_height,
@@ -2169,6 +2171,10 @@ fn try_reconstruct_chained_landings(
 
 /// Write a Scene IR v0.3 `ramp` element into a BIMCraft `.bimc` element record (`rec`) and
 /// register its ramp type in `project["types"]["ramp"]` when needed.
+///
+/// A BIMCraft ramp rises from its level to `top_level`, or by `height`. It has no offsets and ignores such fields, so a
+/// ramp that ends between levels is written by its height, and a base offset is kept for bimmux only and reported.
+#[allow(clippy::too_many_arguments)]
 pub fn write_ir_ramp_to_bimc(
     rec: &mut Map<String, Value>,
     el: &Value,
@@ -2177,7 +2183,19 @@ pub fn write_ir_ramp_to_bimc(
     lvl_guid: &str,
     lvl_elev: f64,
     unit_scale: f64,
+    diagnostics: &mut Vec<Value>,
 ) {
+    let sync_key = el.get("sync_key").and_then(Value::as_str).unwrap_or("");
+    let ramp_name = el.get("name").and_then(Value::as_str).unwrap_or("Ramp");
+    let mut warn = |code: &str, detail: String| {
+        diagnostics.push(json!({
+            "filter": "bimmux-bimcraft",
+            "level": "warn",
+            "code": code,
+            "message": format!("Ramp '{}' (sync_key: {}): {}", ramp_name, sync_key, detail),
+            "metrics": { "kind": "ramp", "sync_key": sync_key }
+        }));
+    };
     // Clear legacy/conflicting geometry keys so updates never leave stale fields.
     for stale in [
         "end",
@@ -2192,6 +2210,7 @@ pub fn write_ir_ramp_to_bimc(
         "sketch",
         "flipped",
         "line",
+        "top_offset",
     ] {
         rec.remove(stale);
     }
@@ -2201,13 +2220,6 @@ pub fn write_ir_ramp_to_bimc(
     if let Some(name) = el.get("name").and_then(Value::as_str) {
         rec.insert("name".to_string(), json!(name));
     }
-    if let Some(tl) = el.get("top_level").and_then(Value::as_str) {
-        if let Some((tlg, _)) = level_guid_by_name.get(tl) {
-            rec.insert("top_level".to_string(), json!(tlg));
-        }
-    } else {
-        rec.insert("top_level".to_string(), Value::Null);
-    }
     let base_offset = el
         .get("base_offset")
         .and_then(Value::as_f64)
@@ -2215,6 +2227,14 @@ pub fn write_ir_ramp_to_bimc(
         .unwrap_or(0.0);
     if base_offset.abs() > 1e-6 {
         rec.insert("base_offset".to_string(), json!(base_offset));
+        warn(
+            "BIMCRAFT_RAMP_BASE_OFFSET_UNSUPPORTED",
+            format!(
+                "BIMCraft has no base offset for ramps and shows it on its level, {:.0} mm {} than it is.",
+                base_offset.abs(),
+                if base_offset > 0.0 { "lower" } else { "higher" }
+            ),
+        );
     } else {
         rec.remove("base_offset");
     }
@@ -2224,14 +2244,14 @@ pub fn write_ir_ramp_to_bimc(
     let width = el
         .get("width")
         .and_then(Value::as_f64)
-        .filter(|w| w.is_finite() && *w > 1.0)
         .map(|w| w * unit_scale)
+        .filter(|w| w.is_finite() && *w > 1.0)
         .unwrap_or(defs.ramp_width_mm);
     let thickness = el
         .get("thickness")
         .and_then(Value::as_f64)
-        .filter(|t| t.is_finite() && *t > 1.0)
         .map(|t| t * unit_scale)
+        .filter(|t| t.is_finite() && *t > 1.0)
         .unwrap_or(200.0);
     let solid = el.get("solid").and_then(Value::as_bool).unwrap_or(false);
     let ir_slope_ratio = el
@@ -2299,8 +2319,8 @@ pub fn write_ir_ramp_to_bimc(
             let rw = run
                 .get("width")
                 .and_then(Value::as_f64)
-                .filter(|w| w.is_finite() && *w > 1.0)
                 .map(|w| w * unit_scale)
+                .filter(|w| w.is_finite() && *w > 1.0)
                 .unwrap_or(width);
             let curve = run.get("curve");
             let is_arc = curve
@@ -2391,11 +2411,32 @@ pub fn write_ir_ramp_to_bimc(
         })
         .unwrap_or_default();
 
-    let total_height = el
+    let top_level = el
+        .get("top_level")
+        .and_then(Value::as_str)
+        .and_then(|name| level_guid_by_name.get(name));
+    let top_offset = el.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0) * unit_scale;
+    let rise_to_level = top_level
+        .map(|(_, elev)| elev + top_offset - base_z)
+        .filter(|h| h.is_finite() && *h > 1.0);
+    let own_height = el
         .get("height")
         .and_then(Value::as_f64)
-        .filter(|h| h.is_finite() && *h > 1e-3)
         .map(|h| h * unit_scale)
+        .filter(|h| h.is_finite() && *h > 1.0);
+    if let (Some(h), Some(to_level)) = (own_height, rise_to_level) {
+        if (h - to_level).abs() > 1.0 {
+            warn(
+                "BIMCRAFT_RAMP_HEIGHT_CONFLICT",
+                format!(
+                    "its height is {:.0} mm, but its top level gives {:.0} mm; the height was written.",
+                    h, to_level
+                ),
+            );
+        }
+    }
+    let total_height = own_height
+        .or(rise_to_level)
         .unwrap_or_else(|| {
             flights
                 .iter()
@@ -2404,6 +2445,12 @@ pub fn write_ir_ramp_to_bimc(
                 .max(600.0)
         });
 
+    // The width of a flight wins over the ramp's; BIMCraft keeps the first one as the ramp's own.
+    let width = flights.first().map_or(width, |f| f.width);
+    let ends_on_level = top_level
+        .filter(|(_, elev)| base_offset.abs() < 1e-6 && (elev - lvl_elev - total_height).abs() <= 0.5)
+        .map(|(guid, _)| guid);
+    rec.insert("top_level".to_string(), json!(ends_on_level));
     rec.insert("height".to_string(), json!(total_height));
     rec.insert("width".to_string(), json!(width));
     rec.insert("slope".to_string(), json!(base_slope_pct));
@@ -2422,6 +2469,11 @@ pub fn write_ir_ramp_to_bimc(
             .to_degrees();
         rec.insert("start".to_string(), json!([f.start[0], f.start[1]]));
         rec.insert("angle".to_string(), json!(ang));
+        // BIMCraft gets the length from the height and the slope.
+        let run = (f.end[0] - f.start[0]).hypot(f.end[1] - f.start[1]);
+        if run > 1.0 && (total_height / (base_slope_pct * 0.01) - run).abs() > 1.0 {
+            rec.insert("slope".to_string(), json!(total_height / run * 100.0));
+        }
         return;
     }
 
@@ -2441,6 +2493,15 @@ pub fn write_ir_ramp_to_bimc(
     }
 
     // 3. General path ramp (per-flight slopes, corner landings, arcs) -> BIMCraft `path`.
+    if let Some(f) = flights.iter().find(|f| (f.width - width).abs() > 1.0) {
+        warn(
+            "BIMCRAFT_RAMP_FLIGHT_WIDTHS_UNSUPPORTED",
+            format!(
+                "BIMCraft gives this ramp one width: {:.0} mm was written, and its {:.0} mm flight got it too.",
+                width, f.width
+            ),
+        );
+    }
     let f0 = &flights[0];
     let ang0 = (f0.end[1] - f0.start[1])
         .atan2(f0.end[0] - f0.start[0])
@@ -2534,5 +2595,163 @@ pub fn write_ir_ramp_to_bimc(
     }
     if !path_segs.is_empty() {
         rec.insert("path".to_string(), Value::Array(path_segs));
+    }
+}
+
+#[cfg(test)]
+mod write_tests {
+    use crate::bimcraft::{convert_bimc_project, convert_ir_to_bimc_project_with_diagnostics};
+    use serde_json::{json, Value};
+
+    fn project(ramp: Value) -> Value {
+        json!({
+            "uid": 1,
+            "types": { "ramp": { "Slab": { "thickness": 150.0 } } },
+            "library": { "3": { "kind": "type:ramp", "name": "Slab", "guid": "tr" } },
+            "elements": {
+                "1": { "guid": "l1", "category": "level", "name": "L1", "elevation": 0.0 },
+                "2": { "guid": "l2", "category": "level", "name": "L2", "elevation": 1000.0 },
+                "10": ramp
+            }
+        })
+    }
+
+    fn native(top_level: Value, height: f64) -> Value {
+        json!({ "guid": "r", "category": "ramp", "type": "tr", "level": "l1", "top_level": top_level, "height": height,
+                "start": [0.0, 0.0], "angle": 0.0, "width": 1500.0, "slope": 10.0 })
+    }
+
+    fn read(p: &Value) -> Value {
+        convert_bimc_project(p, None, None, "internal", None, false).unwrap()
+    }
+
+    fn ramp_mut(ir: &mut Value) -> &mut Value {
+        ir["elements"].as_array_mut().unwrap().iter_mut().find(|e| e["kind"] == "ramp").unwrap()
+    }
+
+    /// Written BIMCraft record, warning codes, and `(height, length)` after reading it again.
+    fn save(ir: &Value, base: Option<Value>) -> (Value, Vec<String>, (i64, i64)) {
+        let r = convert_ir_to_bimc_project_with_diagnostics(ir, base, Some("t")).unwrap();
+        let rec = r.project["elements"].as_object().unwrap().values().find(|e| e["category"] == "ramp").unwrap().clone();
+        let codes = r.diagnostics.iter().filter_map(|d| d["code"].as_str().map(str::to_string)).collect();
+        let mut again = read(&r.project);
+        (rec, codes, size(ramp_mut(&mut again)))
+    }
+
+    fn size(ramp: &Value) -> (i64, i64) {
+        let run = ramp.get("curve").unwrap_or(&ramp["runs"][0]);
+        let run = run.get("curve").unwrap_or(run);
+        let at = |end: &str, i: usize| run[end][i].as_f64().unwrap();
+        let len = (at("end", 0) - at("start", 0)).hypot(at("end", 1) - at("start", 1));
+        (ramp["height"].as_f64().unwrap().round() as i64, len.round() as i64)
+    }
+
+    #[test]
+    fn ramp_ending_between_levels_keeps_its_height_and_length() {
+        let mut rec = native(json!("l2"), 0.0);
+        rec["top_offset"] = json!(-400.0);
+        let p = project(rec);
+        let mut ir = read(&p);
+        assert_eq!(size(ramp_mut(&mut ir)), (600, 6000));
+        assert_eq!(ramp_mut(&mut ir)["top_offset"], -400.0);
+        for base in [None, Some(p)] {
+            let (rec, codes, again) = save(&ir, base);
+            assert_eq!(again, (600, 6000));
+            // BIMCraft knows no top offset, so the level must not define the height.
+            assert_eq!((&rec["top_level"], &rec["height"]), (&Value::Null, &json!(600.0)));
+            assert!(rec.get("top_offset").is_none());
+            assert!(codes.is_empty(), "{:?}", codes);
+        }
+    }
+
+    #[test]
+    fn ramp_ending_on_a_level_stays_bound_to_it() {
+        let p = project(native(json!("l2"), 0.0));
+        for base in [None, Some(p.clone())] {
+            let (rec, codes, again) = save(&read(&p), base);
+            assert!(rec["top_level"].is_string());
+            assert_eq!(again, (1000, 10000));
+            assert!(codes.is_empty(), "{:?}", codes);
+        }
+    }
+
+    #[test]
+    fn edited_ramp_height_and_length_are_written() {
+        let p = project(native(json!("l2"), 0.0));
+        let mut ir = read(&p);
+        ramp_mut(&mut ir)["height"] = json!(800.0);
+        let (_, codes, again) = save(&ir, Some(p));
+        assert_eq!(again, (800, 10000));
+        assert_eq!(codes, ["BIMCRAFT_RAMP_HEIGHT_CONFLICT"]);
+    }
+
+    #[test]
+    fn ramp_base_offset_is_reported() {
+        let mut rec = native(json!("l2"), 0.0);
+        rec["base_offset"] = json!(300.0);
+        let (rec, codes, again) = save(&read(&project(rec)), None);
+        assert_eq!(again, (700, 7000));
+        assert_eq!((&rec["top_level"], &rec["height"]), (&Value::Null, &json!(700.0)));
+        assert_eq!(codes, ["BIMCRAFT_RAMP_BASE_OFFSET_UNSUPPORTED"]);
+    }
+
+    #[test]
+    fn ramp_in_metres_keeps_its_sizes() {
+        let run = |x0: f64, x1: f64, z0: f64, z1: f64| {
+            json!({ "type": "straight", "width": 0.9, "start": [x0, 0.0, z0], "end": [x1, 0.0, z1], "slope": 0.1 })
+        };
+        for geometry in [
+            json!({ "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [6.0, 0.0, 0.6] } }),
+            json!({ "runs": [run(0.0, 3.0, 0.0, 0.3), run(4.5, 7.5, 0.3, 0.6)],
+                    "landings": [{ "elevation": 0.3, "boundary": [
+                        { "type": "line", "start": [3.0, -0.45, 0.3], "end": [4.5, -0.45, 0.3] },
+                        { "type": "line", "start": [4.5, -0.45, 0.3], "end": [4.5, 0.45, 0.3] },
+                        { "type": "line", "start": [4.5, 0.45, 0.3], "end": [3.0, 0.45, 0.3] },
+                        { "type": "line", "start": [3.0, 0.45, 0.3], "end": [3.0, -0.45, 0.3] }] }] }),
+        ] {
+            let mut ramp = json!({ "kind": "ramp", "sync_key": "r", "level": "L1", "height": 0.6, "slope": 0.1, "thickness": 0.15 });
+            ramp.as_object_mut().unwrap().extend(geometry.as_object().unwrap().clone());
+            if ramp.get("curve").is_some() {
+                ramp["width"] = json!(0.9);
+            }
+            let ir = json!({ "schema_version": "0.3", "units": "m", "elements": [
+                { "kind": "level", "sync_key": "l", "name": "L1", "elevation": 0.0 }, ramp] });
+            let r = convert_ir_to_bimc_project_with_diagnostics(&ir, None, Some("t")).unwrap();
+            assert_eq!(r.project["types"]["ramp"]["Ramp - 150mm"]["thickness"], 150.0);
+            let back = read(&r.project);
+            let back = back["elements"].as_array().unwrap().iter().find(|e| e["kind"] == "ramp").unwrap().clone();
+            assert_eq!((back["height"].as_f64(), back["thickness"].as_f64()), (Some(600.0), Some(150.0)));
+            let widths: Vec<f64> = match back["runs"].as_array() {
+                Some(runs) if !runs.is_empty() => runs.iter().map(|r| r["width"].as_f64().unwrap()).collect(),
+                _ => vec![back["width"].as_f64().unwrap()],
+            };
+            assert!(widths.iter().all(|w| (w - 900.0).abs() < 1.0), "{:?} in {}", widths, back);
+        }
+    }
+    #[test]
+    fn flight_widths_are_kept_or_reported() {
+        // One slope gives a chain, where a landing can change the width; two slopes give a path, which has one width.
+        for (z, widths, codes) in [
+            (600.0, [1000.0, 1300.0], vec![]),
+            (450.0, [1000.0, 1000.0], vec!["BIMCRAFT_RAMP_FLIGHT_WIDTHS_UNSUPPORTED"]),
+        ] {
+            let ir = json!({ "schema_version": "0.3", "units": "mm", "elements": [
+                { "kind": "level", "sync_key": "l", "name": "L1", "elevation": 0.0 },
+                { "kind": "ramp", "sync_key": "r", "level": "L1", "height": z, "slope": 0.1, "runs": [
+                    { "type": "straight", "width": 1000.0, "start": [0.0, 0.0, 0.0], "end": [3000.0, 0.0, 300.0], "slope": 0.1 },
+                    { "type": "straight", "width": 1300.0, "start": [4500.0, 0.0, 300.0], "end": [7500.0, 0.0, z],
+                      "slope": (z - 300.0) / 3000.0 }],
+                  "landings": [{ "elevation": 300.0, "boundary": [
+                    { "type": "line", "start": [3000.0, -650.0, 300.0], "end": [4500.0, -650.0, 300.0] },
+                    { "type": "line", "start": [4500.0, -650.0, 300.0], "end": [4500.0, 650.0, 300.0] },
+                    { "type": "line", "start": [4500.0, 650.0, 300.0], "end": [3000.0, 650.0, 300.0] },
+                    { "type": "line", "start": [3000.0, 650.0, 300.0], "end": [3000.0, -650.0, 300.0] }] }] }] });
+            let r = convert_ir_to_bimc_project_with_diagnostics(&ir, None, Some("t")).unwrap();
+            let got: Vec<&str> = r.diagnostics.iter().filter_map(|d| d["code"].as_str()).collect();
+            assert_eq!(got, codes);
+            let mut back = read(&r.project);
+            let runs = ramp_mut(&mut back)["runs"].as_array().unwrap().clone();
+            assert_eq!(runs.iter().map(|r| r["width"].as_f64().unwrap()).collect::<Vec<_>>(), widths);
+        }
     }
 }

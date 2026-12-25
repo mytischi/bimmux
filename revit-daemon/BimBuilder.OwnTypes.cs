@@ -223,6 +223,21 @@ namespace Bimmux.RevitDaemon
             return symbol;
         }
 
+        /// <summary>
+        /// Section of a column built by bimmux in the terms <see cref="IsRoundColumn"/> reads: sizes in mm, and the
+        /// round flag next to them.
+        /// </summary>
+        internal static void AddOwnColumnSection(FamilySymbol symbol, Dictionary<string, object> fields)
+        {
+            if (symbol == null || !IsOwnColumnFamily(symbol.FamilyName) ||
+                !(symbol.LookupParameter("b")?.AsDouble() is double b) || !(symbol.LookupParameter("h")?.AsDouble() is double h))
+                return;
+            fields["width_mm"] = Math.Round(b * 304.8, 3);
+            fields["depth_mm"] = Math.Round(h * 304.8, 3);
+            if (IsOwnRoundColumnFamily(symbol.FamilyName))
+                fields["extensions"] = new Dictionary<string, object>(StringComparer.Ordinal) { ["bimcraft_round"] = true };
+        }
+
         private static bool OwnColumnHasSection(FamilySymbol symbol, double widthMm, double depthMm) =>
             Math.Abs((symbol.LookupParameter("b")?.AsDouble() ?? 0.0) - widthMm / 304.8) < OwnTypeTolFt &&
             Math.Abs((symbol.LookupParameter("h")?.AsDouble() ?? 0.0) - depthMm / 304.8) < OwnTypeTolFt;

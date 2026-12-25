@@ -584,6 +584,7 @@ pub fn write_toposolid_to_bimc(
     host_guid_by_sync_key: &mut HashMap<String, String>,
     written_count: &mut usize,
     updated_count: &mut usize,
+    diagnostics: &mut Vec<Value>,
 ) -> bool {
     let pts = curve_loop_to_pts2(el.get("boundary"), unit_scale);
     if pts.len() < 3 {
@@ -682,8 +683,24 @@ pub fn write_toposolid_to_bimc(
         .unwrap_or(1000.0);
     rec.insert("interval".to_string(), json!(interval));
 
-    if let SlabWriteAction::WriteGeometry { boundary, .. } = write_action {
+    if let SlabWriteAction::WriteGeometry { boundary, openings } = write_action {
         rec.insert("boundary".to_string(), json!(boundary));
+        // BIMCraft cuts terrain only with shafts and ignores this field; bimmux reads it back.
+        if openings.is_empty() {
+            rec.remove("openings");
+        } else {
+            diagnostics.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "BIMCRAFT_TERRAIN_OPENINGS_UNSUPPORTED",
+                "message": format!(
+                    "Terrain '{}' has {} opening(s). BIMCraft cannot keep openings in terrain and shows it without them; draw a shaft there, or write with --base when the shaft is in the source file.",
+                    sk, openings.len()
+                ),
+                "metrics": { "sync_key": sk, "count": openings.len() }
+            }));
+            rec.insert("openings".to_string(), json!(openings));
+        }
         let z_base = lvl_elev + offset_mm;
         let shape_pts: Vec<Value> = el
             .get("points")
