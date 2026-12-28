@@ -1683,8 +1683,10 @@ namespace Bimmux.RevitDaemon
                 measured["east"] = Math.Round(atU, 4);
                 measured["north"] = Math.Round(atV, 4);
             }
-            if (!string.IsNullOrWhiteSpace(spot.ValueString))
-                measured["value_string"] = spot.ValueString.Trim();
+
+            string spotValStr = ReadSpotDisplayValueString(spot, spotKind);
+            if (!string.IsNullOrWhiteSpace(spotValStr))
+                measured["value_string"] = spotValStr;
 
             string spotKey = !string.IsNullOrEmpty(eTrack?.SyncKey)
                 ? eTrack.SyncKey
@@ -1709,6 +1711,55 @@ namespace Bimmux.RevitDaemon
                     ["element_id"] = spot.Id.Value
                 }
             };
+        }
+
+        private static string ReadSpotDisplayValueString(SpotDimension spot, string spotKind)
+        {
+            if (spot == null)
+                return null;
+
+            string ReadParam(BuiltInParameter bip)
+            {
+                try
+                {
+                    var p = spot.get_Parameter(bip);
+                    if (p == null || !p.HasValue)
+                        return null;
+                    string s = p.AsValueString();
+                    if (string.IsNullOrWhiteSpace(s))
+                        s = p.AsString();
+                    return string.IsNullOrWhiteSpace(s) ? null : s.Trim();
+                }
+                catch (Autodesk.Revit.Exceptions.ApplicationException)
+                {
+                    return null;
+                }
+            }
+
+            string upper = ReadParam(BuiltInParameter.SPOT_ELEV_SINGLE_OR_UPPER_VALUE)
+                ?? ReadParam(BuiltInParameter.SPOT_ELEV_TOP_VALUE);
+            string lower = ReadParam(BuiltInParameter.SPOT_ELEV_LOWER_VALUE)
+                ?? ReadParam(BuiltInParameter.SPOT_ELEV_BOT_VALUE);
+
+            if (!string.IsNullOrEmpty(upper) && !string.IsNullOrEmpty(lower) &&
+                !string.Equals(upper, lower, StringComparison.Ordinal))
+            {
+                return $"{upper} / {lower}";
+            }
+
+            if (!string.IsNullOrEmpty(upper))
+                return upper;
+            if (!string.IsNullOrEmpty(lower))
+                return lower;
+
+            try
+            {
+                return string.IsNullOrWhiteSpace(spot.ValueString) ? null : spot.ValueString.Trim();
+            }
+            catch (Autodesk.Revit.Exceptions.ApplicationException)
+            {
+                return null;
+            }
         }
 
         private static Dictionary<string, object> PullDrawingDimension(
@@ -1786,7 +1837,12 @@ namespace Bimmux.RevitDaemon
             if (refsOut.Count < 2)
                 return null;
 
-            XYZ originPt = dim.Origin ?? dimLine.Origin;
+            // Never access dim.Origin on multi-segment dimensions (NumberOfSegments > 0 throws InvalidOperationException)
+            XYZ originPt = AssociativeAnnotationHelpers.ResolveDimensionOrigin(
+                dim.NumberOfSegments,
+                getSingleOrigin: () => dim.Origin,
+                getFirstSegmentOrigin: () => dim.Segments?.get_Item(0)?.Origin,
+                getCurveOrigin: () => dimLine.Origin);
             var (laU, laV) = frame.UnprojectPoint(originPt, ctx);
 
             string prefix = string.Empty;
@@ -1809,7 +1865,17 @@ namespace Bimmux.RevitDaemon
             }
             else
             {
-                equality = dim.AreSegmentsEqual;
+                if (AssociativeAnnotationHelpers.ShouldReadAreSegmentsEqual(dim.NumberOfSegments))
+                {
+                    try
+                    {
+                        equality = dim.AreSegmentsEqual;
+                    }
+                    catch (Autodesk.Revit.Exceptions.InvalidOperationException)
+                    {
+                        equality = false;
+                    }
+                }
                 bool readFirst = false;
                 foreach (DimensionSegment seg in dim.Segments)
                 {

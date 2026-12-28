@@ -50,6 +50,98 @@ namespace Bimmux.RevitDaemon
     }
 
     /// <summary>
+    /// Pure-managed 3D affine transform used to test nested GeometryInstance symbol-to-world
+    /// coordinate and ray-cast transformations without RevitAPI.dll.
+    /// </summary>
+    internal readonly struct AffineTransform3D
+    {
+        public Vec3 BasisX { get; }
+        public Vec3 BasisY { get; }
+        public Vec3 BasisZ { get; }
+        public Vec3 Origin { get; }
+
+        public AffineTransform3D(Vec3 basisX, Vec3 basisY, Vec3 basisZ, Vec3 origin)
+        {
+            BasisX = basisX;
+            BasisY = basisY;
+            BasisZ = basisZ;
+            Origin = origin;
+        }
+
+        public static readonly AffineTransform3D Identity = new AffineTransform3D(
+            Vec3.BasisX, Vec3.BasisY, Vec3.BasisZ, Vec3.Zero);
+
+        public Vec3 OfVector(Vec3 v) => new Vec3(
+            BasisX.X * v.X + BasisY.X * v.Y + BasisZ.X * v.Z,
+            BasisX.Y * v.X + BasisY.Y * v.Y + BasisZ.Y * v.Z,
+            BasisX.Z * v.X + BasisY.Z * v.Y + BasisZ.Z * v.Z);
+
+        public Vec3 OfPoint(Vec3 p) => OfVector(p).Add(Origin);
+
+        public AffineTransform3D Multiply(AffineTransform3D inner) => new AffineTransform3D(
+            OfVector(inner.BasisX),
+            OfVector(inner.BasisY),
+            OfVector(inner.BasisZ),
+            OfPoint(inner.Origin));
+
+        public double Determinant() => BasisX.Dot(BasisY.Cross(BasisZ));
+
+        public AffineTransform3D Inverse()
+        {
+            double det = Determinant();
+            if (Math.Abs(det) <= 1e-12)
+                throw new InvalidOperationException("Cannot invert singular AffineTransform3D.");
+
+            double invDet = 1.0 / det;
+            Vec3 r0 = BasisY.Cross(BasisZ).Scale(invDet);
+            Vec3 r1 = BasisZ.Cross(BasisX).Scale(invDet);
+            Vec3 r2 = BasisX.Cross(BasisY).Scale(invDet);
+
+            var invBx = new Vec3(r0.X, r1.X, r2.X);
+            var invBy = new Vec3(r0.Y, r1.Y, r2.Y);
+            var invBz = new Vec3(r0.Z, r1.Z, r2.Z);
+
+            var invOrigin = new Vec3(
+                -r0.Dot(Origin),
+                -r1.Dot(Origin),
+                -r2.Dot(Origin));
+
+            return new AffineTransform3D(invBx, invBy, invBz, invOrigin);
+        }
+
+        public (Vec3 LocalStart, Vec3 LocalEnd, Vec3 LocalCenter) TransformRayToLocal(
+            Vec3 worldStart,
+            Vec3 worldEnd,
+            Vec3 worldCenter)
+        {
+            var inv = Inverse();
+            return (inv.OfPoint(worldStart), inv.OfPoint(worldEnd), inv.OfPoint(worldCenter));
+        }
+
+        public (Vec3 WorldPoint, Vec3 WorldNormal) TransformHitToWorld(Vec3 localPoint, Vec3 localNormal)
+        {
+            return (OfPoint(localPoint), OfVector(localNormal).Normalize());
+        }
+    }
+
+    /// <summary>
+    /// Pure-managed mirror of Revit's <c>FamilyInstanceReferenceType</c> used for headless
+    /// priority ordering tests without loading RevitAPI.dll.
+    /// </summary>
+    internal enum SemanticFamilyRefKind
+    {
+        CenterLeftRight,
+        CenterFrontBack,
+        CenterElevation,
+        Left,
+        Right,
+        Front,
+        Back,
+        Top,
+        Bottom
+    }
+
+    /// <summary>
     /// Pure-managed description of a candidate planar face or edge extracted from a Revit element.
     /// </summary>
     internal readonly struct RefCandidate
@@ -432,6 +524,103 @@ namespace Bimmux.RevitDaemon
             }
 
             return (1.0, 0.0);
+        }
+
+        /// <summary>
+        /// Determines the ordered list of <see cref="SemanticFamilyRefKind"/> reference planes to query
+        /// on a <c>FamilyInstance</c> for a given IR <paramref name="semanticFace"/> and dimension direction.
+        /// Matches <c>BuildPulledDimRef</c> (<c>Front</c> -&gt; <c>"start"</c>, <c>Back</c> -&gt; <c>"end"</c>,
+        /// <c>Left</c> -&gt; <c>"left"</c>, <c>Right</c> -&gt; <c>"right"</c>), falling back to
+        /// <c>Left</c>/<c>Right</c> first for <c>"start"</c>/<c>"end"</c> only when <paramref name="dimLineDir"/>
+        /// aligns primarily with <paramref name="basisX"/> (e.g. along a host wall).
+        /// </summary>
+        public static List<SemanticFamilyRefKind> GetFamilyInstanceRefPriority(
+            string semanticFace,
+            Vec3 basisX,
+            Vec3 basisY,
+            Vec3 basisZ,
+            Vec3 dimLineDir)
+        {
+            var result = new List<SemanticFamilyRefKind>();
+            string face = (semanticFace ?? string.Empty).Trim().ToLowerInvariant();
+            Vec3 bx = basisX.Normalize();
+            Vec3 by = basisY.Normalize();
+            Vec3 bz = basisZ.Normalize();
+            Vec3 dimDir = dimLineDir.Length > 1e-9 ? dimLineDir.Normalize() : Vec3.Zero;
+
+            double dX = dimDir.Length > 0.5 ? Math.Abs(bx.Dot(dimDir)) : 0.0;
+            double dY = dimDir.Length > 0.5 ? Math.Abs(by.Dot(dimDir)) : 0.0;
+            double dZ = dimDir.Length > 0.5 ? Math.Abs(bz.Dot(dimDir)) : 0.0;
+
+            switch (face)
+            {
+                case "centre":
+                {
+                    var ranked = new[]
+                    {
+                        (Score: dX, Kind: SemanticFamilyRefKind.CenterLeftRight),
+                        (Score: dY, Kind: SemanticFamilyRefKind.CenterFrontBack),
+                        (Score: dZ, Kind: SemanticFamilyRefKind.CenterElevation)
+                    }.OrderByDescending(x => x.Score);
+                    foreach (var item in ranked)
+                        result.Add(item.Kind);
+                    break;
+                }
+                case "across":
+                {
+                    if (dY >= dX)
+                    {
+                        result.Add(SemanticFamilyRefKind.CenterFrontBack);
+                        result.Add(SemanticFamilyRefKind.CenterLeftRight);
+                    }
+                    else
+                    {
+                        result.Add(SemanticFamilyRefKind.CenterLeftRight);
+                        result.Add(SemanticFamilyRefKind.CenterFrontBack);
+                    }
+                    break;
+                }
+                case "left":
+                    result.Add(SemanticFamilyRefKind.Left);
+                    break;
+                case "right":
+                    result.Add(SemanticFamilyRefKind.Right);
+                    break;
+                case "start":
+                    // Prefer Front (matching BuildPulledDimRef) unless dimLineDir aligns strongly with BasisX
+                    if (dX > dY + 1e-3)
+                    {
+                        result.Add(SemanticFamilyRefKind.Left);
+                        result.Add(SemanticFamilyRefKind.Front);
+                    }
+                    else
+                    {
+                        result.Add(SemanticFamilyRefKind.Front);
+                        result.Add(SemanticFamilyRefKind.Left);
+                    }
+                    break;
+                case "end":
+                    // Prefer Back (matching BuildPulledDimRef) unless dimLineDir aligns strongly with BasisX
+                    if (dX > dY + 1e-3)
+                    {
+                        result.Add(SemanticFamilyRefKind.Right);
+                        result.Add(SemanticFamilyRefKind.Back);
+                    }
+                    else
+                    {
+                        result.Add(SemanticFamilyRefKind.Back);
+                        result.Add(SemanticFamilyRefKind.Right);
+                    }
+                    break;
+                case "top":
+                    result.Add(SemanticFamilyRefKind.Top);
+                    break;
+                case "bottom":
+                    result.Add(SemanticFamilyRefKind.Bottom);
+                    break;
+            }
+
+            return result;
         }
     }
 
@@ -832,66 +1021,36 @@ namespace Bimmux.RevitDaemon
                 ? ToVec3(dimLineDir.Normalize())
                 : ToVec3(frame.GetPlaneRight(ctx));
 
-            var refTypesToTry = new List<FamilyInstanceReferenceType>();
-            switch (face)
+            var priority = DimensionReferenceScoring.GetFamilyInstanceRefPriority(face, bx, by, bz, dimDirV);
+            foreach (var kind in priority)
             {
-                case "centre":
-                {
-                    // Choose CenterLeftRight / CenterFrontBack / CenterElevation best aligned with dimLineDir
-                    double dX = Math.Abs(bx.Dot(dimDirV));
-                    double dY = Math.Abs(by.Dot(dimDirV));
-                    double dZ = Math.Abs(bz.Dot(dimDirV));
-                    var ranked = new[]
-                    {
-                        (Score: dX, Type: FamilyInstanceReferenceType.CenterLeftRight),
-                        (Score: dY, Type: FamilyInstanceReferenceType.CenterFrontBack),
-                        (Score: dZ, Type: FamilyInstanceReferenceType.CenterElevation)
-                    }.OrderByDescending(x => x.Score);
-                    foreach (var item in ranked)
-                        refTypesToTry.Add(item.Type);
-                    break;
-                }
-                case "across":
-                {
-                    double dX = Math.Abs(bx.Dot(dimDirV));
-                    double dY = Math.Abs(by.Dot(dimDirV));
-                    refTypesToTry.Add(dY >= dX ? FamilyInstanceReferenceType.CenterFrontBack : FamilyInstanceReferenceType.CenterLeftRight);
-                    refTypesToTry.Add(dY >= dX ? FamilyInstanceReferenceType.CenterLeftRight : FamilyInstanceReferenceType.CenterFrontBack);
-                    break;
-                }
-                case "left":
-                    refTypesToTry.Add(FamilyInstanceReferenceType.Left);
-                    break;
-                case "right":
-                    refTypesToTry.Add(FamilyInstanceReferenceType.Right);
-                    break;
-                case "start":
-                    refTypesToTry.Add(FamilyInstanceReferenceType.Left);
-                    refTypesToTry.Add(FamilyInstanceReferenceType.Front);
-                    break;
-                case "end":
-                    refTypesToTry.Add(FamilyInstanceReferenceType.Right);
-                    refTypesToTry.Add(FamilyInstanceReferenceType.Back);
-                    break;
-                case "top":
-                    refTypesToTry.Add(FamilyInstanceReferenceType.Top);
-                    break;
-                case "bottom":
-                    refTypesToTry.Add(FamilyInstanceReferenceType.Bottom);
-                    break;
-            }
-
-            foreach (var rt in refTypesToTry)
-            {
+                var rt = ToRevitFamilyRefType(kind);
                 var refs = fi.GetReferences(rt);
                 if (refs != null && refs.Count > 0 && refs[0] != null)
                     return refs[0];
             }
 
-            // 3. Fallback: PlanarFace normal/extent matching on instance geometry
+            // 3. Fallback: PlanarFace normal/extent matching on symbol geometry (accumulated transforms)
             var basis = BuildViewBasis(frame, ctx, bx, by, ToVec3(xf.Origin), elementFlipped: fi.FacingFlipped || fi.HandFlipped);
             return ResolveGeometryCandidates(
                 fi, frame, ctx, face, anchorIndex, hintPt2d, basis, includeVerticalEdgesFallback: true);
+        }
+
+        private static FamilyInstanceReferenceType ToRevitFamilyRefType(SemanticFamilyRefKind kind)
+        {
+            switch (kind)
+            {
+                case SemanticFamilyRefKind.CenterLeftRight: return FamilyInstanceReferenceType.CenterLeftRight;
+                case SemanticFamilyRefKind.CenterFrontBack: return FamilyInstanceReferenceType.CenterFrontBack;
+                case SemanticFamilyRefKind.CenterElevation: return FamilyInstanceReferenceType.CenterElevation;
+                case SemanticFamilyRefKind.Left: return FamilyInstanceReferenceType.Left;
+                case SemanticFamilyRefKind.Right: return FamilyInstanceReferenceType.Right;
+                case SemanticFamilyRefKind.Front: return FamilyInstanceReferenceType.Front;
+                case SemanticFamilyRefKind.Back: return FamilyInstanceReferenceType.Back;
+                case SemanticFamilyRefKind.Top: return FamilyInstanceReferenceType.Top;
+                case SemanticFamilyRefKind.Bottom: return FamilyInstanceReferenceType.Bottom;
+                default: return FamilyInstanceReferenceType.CenterLeftRight;
+            }
         }
 
         private static Reference ResolveGenericGeometryReference(
@@ -931,12 +1090,12 @@ namespace Bimmux.RevitDaemon
 
             // Query view-specific geometry first (never set DetailLevel when View is set!)
             var geom = elem.get_Geometry(new Options { ComputeReferences = true, IncludeNonVisibleObjects = true, View = frame.View });
-            CollectGeometryCandidates(geom, candidates, refs, includeVerticalEdgesFallback);
+            CollectGeometryCandidates(geom, Transform.Identity, candidates, refs, includeVerticalEdgesFallback);
 
             if (refs.Count == 0)
             {
                 var fallbackGeom = elem.get_Geometry(new Options { ComputeReferences = true, IncludeNonVisibleObjects = true, DetailLevel = ViewDetailLevel.Fine });
-                CollectGeometryCandidates(fallbackGeom, candidates, refs, includeVerticalEdgesFallback);
+                CollectGeometryCandidates(fallbackGeom, Transform.Identity, candidates, refs, includeVerticalEdgesFallback);
             }
 
             if (refs.Count == 0)
@@ -954,12 +1113,15 @@ namespace Bimmux.RevitDaemon
 
         private static void CollectGeometryCandidates(
             GeometryElement geom,
+            Transform accumXf,
             List<RefCandidate> candidates,
             List<Reference> refs,
             bool includeEdges)
         {
             if (geom == null)
                 return;
+
+            bool isIdentity = accumXf == null || accumXf.IsIdentity;
 
             foreach (GeometryObject obj in geom)
             {
@@ -971,7 +1133,11 @@ namespace Bimmux.RevitDaemon
                         {
                             var bb = pf.GetBoundingBox();
                             var uvMid = new UV(0.5 * (bb.Min.U + bb.Max.U), 0.5 * (bb.Min.V + bb.Max.V));
-                            candidates.Add(new RefCandidate(ToVec3(pf.FaceNormal), ToVec3(pf.Evaluate(uvMid)), isFace: true, isEdge: false));
+                            XYZ localOrigin = pf.Evaluate(uvMid);
+                            XYZ worldOrigin = isIdentity ? localOrigin : accumXf.OfPoint(localOrigin);
+                            XYZ worldNormal = isIdentity ? pf.FaceNormal : accumXf.OfVector(pf.FaceNormal).Normalize();
+                            candidates.Add(new RefCandidate(ToVec3(worldNormal), ToVec3(worldOrigin), isFace: true, isEdge: false));
+                            // Preserve symbol-space Reference directly (GetInstanceGeometry() copies yield invalid dim references)
                             refs.Add(pf.Reference);
                         }
                     }
@@ -990,15 +1156,18 @@ namespace Bimmux.RevitDaemon
                             XYZ d = p1 - p0;
                             if (d.GetLength() <= 1e-6)
                                 continue;
-                            XYZ mid = ec.Evaluate(0.5, true);
-                            candidates.Add(new RefCandidate(Vec3.Zero, ToVec3(mid), isFace: false, isEdge: true));
+                            XYZ localMid = ec.Evaluate(0.5, true);
+                            XYZ worldMid = isIdentity ? localMid : accumXf.OfPoint(localMid);
+                            candidates.Add(new RefCandidate(Vec3.Zero, ToVec3(worldMid), isFace: false, isEdge: true));
                             refs.Add(edge.Reference);
                         }
                     }
                 }
                 else if (obj is GeometryInstance gi)
                 {
-                    CollectGeometryCandidates(gi.GetInstanceGeometry(), candidates, refs, includeEdges);
+                    // Per Revit API docs, only GetSymbolGeometry() (no args) returns valid Reference objects for dimensions
+                    Transform nextXf = isIdentity ? gi.Transform : accumXf.Multiply(gi.Transform);
+                    CollectGeometryCandidates(gi.GetSymbolGeometry(), nextXf, candidates, refs, includeEdges);
                 }
             }
         }
@@ -1093,9 +1262,19 @@ namespace Bimmux.RevitDaemon
             XYZ bestProjPt = rayCenter;
             double bestProjDist = double.PositiveInfinity;
 
-            void Walk(GeometryElement geom)
+            XYZ rayStartWorld = ray.GetEndPoint(0);
+            XYZ rayEndWorld = ray.GetEndPoint(1);
+
+            void Walk(GeometryElement geom, Transform accumXf)
             {
                 if (geom == null) return;
+                bool isIdentity = accumXf == null || accumXf.IsIdentity;
+                Transform invXf = isIdentity ? Transform.Identity : accumXf.Inverse;
+                Line localRay = isIdentity
+                    ? ray
+                    : Line.CreateBound(invXf.OfPoint(rayStartWorld), invXf.OfPoint(rayEndWorld));
+                XYZ localRayCenter = isIdentity ? rayCenter : invXf.OfPoint(rayCenter);
+
                 foreach (GeometryObject obj in geom)
                 {
                     if (obj is Solid solid && solid.Faces.Size > 0)
@@ -1105,36 +1284,41 @@ namespace Bimmux.RevitDaemon
                             if (face.Reference == null)
                                 continue;
 
-                            if (face.Intersect(ray, out IntersectionResultArray results) == SetComparisonResult.Overlap && results != null)
+                            if (face.Intersect(localRay, out IntersectionResultArray results) == SetComparisonResult.Overlap && results != null)
                             {
                                 for (int i = 0; i < results.Size; i++)
                                 {
-                                    var pt = results.get_Item(i)?.XYZPoint;
-                                    if (pt == null) continue;
-                                    double depth = (pt - rayCenter).DotProduct(rayDir);
+                                    var ptLocal = results.get_Item(i)?.XYZPoint;
+                                    if (ptLocal == null) continue;
+                                    XYZ worldPt = isIdentity ? ptLocal : accumXf.OfPoint(ptLocal);
+                                    double depth = (worldPt - rayCenter).DotProduct(rayDir);
                                     double facingBonus = 0.0;
                                     if (face is PlanarFace pf)
-                                        facingBonus = pf.FaceNormal.DotProduct(rayDir) > 0.0 ? 1000.0 : 0.0;
+                                    {
+                                        XYZ worldNormal = isIdentity ? pf.FaceNormal : accumXf.OfVector(pf.FaceNormal).Normalize();
+                                        facingBonus = worldNormal.DotProduct(rayDir) > 0.0 ? 1000.0 : 0.0;
+                                    }
                                     double score = facingBonus + depth;
                                     if (score > bestRayScore)
                                     {
                                         bestRayScore = score;
                                         bestRayRef = face.Reference;
-                                        bestRayPt = pt;
+                                        bestRayPt = worldPt;
                                     }
                                 }
                             }
                             else
                             {
-                                var proj = face.Project(rayCenter);
+                                var proj = face.Project(localRayCenter);
                                 if (proj != null && proj.XYZPoint != null)
                                 {
-                                    double dist = proj.Distance;
+                                    XYZ worldPt = isIdentity ? proj.XYZPoint : accumXf.OfPoint(proj.XYZPoint);
+                                    double dist = worldPt.DistanceTo(rayCenter);
                                     if (dist < bestProjDist)
                                     {
                                         bestProjDist = dist;
                                         bestProjRef = face.Reference;
-                                        bestProjPt = proj.XYZPoint;
+                                        bestProjPt = worldPt;
                                     }
                                 }
                             }
@@ -1142,14 +1326,16 @@ namespace Bimmux.RevitDaemon
                     }
                     else if (obj is GeometryInstance gi)
                     {
-                        Walk(gi.GetInstanceGeometry());
+                        // Per Revit API docs, only GetSymbolGeometry() (no args) returns valid Reference objects for spots
+                        Transform nextXf = isIdentity ? gi.Transform : accumXf.Multiply(gi.Transform);
+                        Walk(gi.GetSymbolGeometry(), nextXf);
                     }
                 }
             }
 
-            Walk(elem.get_Geometry(new Options { ComputeReferences = true, View = view }));
+            Walk(elem.get_Geometry(new Options { ComputeReferences = true, View = view }), Transform.Identity);
             if (bestRayRef == null && bestProjRef == null)
-                Walk(elem.get_Geometry(new Options { ComputeReferences = true, DetailLevel = ViewDetailLevel.Fine }));
+                Walk(elem.get_Geometry(new Options { ComputeReferences = true, DetailLevel = ViewDetailLevel.Fine }), Transform.Identity);
 
             if (bestRayRef != null)
             {

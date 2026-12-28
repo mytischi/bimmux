@@ -104,6 +104,36 @@ namespace Bimmux.RevitDaemon
             return numberOfSegments >= 2;
         }
 
+        public static bool ShouldReadAreSegmentsEqual(int numberOfSegments)
+        {
+            return numberOfSegments >= 2;
+        }
+
+        /// <summary>
+        /// Safely resolves a <c>Dimension</c>'s origin point without ever accessing <c>Dimension.Origin</c>
+        /// on multi-segment dimensions (<paramref name="numberOfSegments"/> &gt; 0), where Revit's
+        /// <c>Dimension.Origin</c> throws <c>InvalidOperationException</c>.
+        /// </summary>
+        public static T ResolveDimensionOrigin<T>(
+            int numberOfSegments,
+            Func<T> getSingleOrigin,
+            Func<T> getFirstSegmentOrigin,
+            Func<T> getCurveOrigin) where T : class
+        {
+            if (numberOfSegments > 0)
+            {
+                T segOrigin = getFirstSegmentOrigin != null ? getFirstSegmentOrigin() : null;
+                if (segOrigin != null)
+                    return segOrigin;
+                return getCurveOrigin != null ? getCurveOrigin() : null;
+            }
+
+            T singleOrigin = getSingleOrigin != null ? getSingleOrigin() : null;
+            if (singleOrigin != null)
+                return singleOrigin;
+            return getCurveOrigin != null ? getCurveOrigin() : null;
+        }
+
         /// <summary>
         /// Pure-managed dispatcher invoking either <paramref name="writeSingleDimension"/> (when
         /// <paramref name="numberOfSegments"/> == 0) or <paramref name="writeSegment"/> for each segment
@@ -249,10 +279,20 @@ namespace Bimmux.RevitDaemon
                 return (false, synthBend, synthEnd);
             }
 
-            // Ensure distinct bend and end points when leader is enabled
-            Vec3 finalEnd = endFt.HasValue && rawEnd.DistanceTo(originFt) > minStepFt
-                ? rawEnd
-                : rawBend.Add(r.Scale(step));
+            // Ensure distinct bend and end points when leader is enabled (and guarantee origin != end even if bend == origin - r*step)
+            Vec3 finalEnd;
+            if (endFt.HasValue && rawEnd.DistanceTo(originFt) > minStepFt)
+            {
+                finalEnd = rawEnd;
+            }
+            else
+            {
+                finalEnd = rawBend.Add(r.Scale(step));
+                if (finalEnd.DistanceTo(originFt) <= minStepFt)
+                    finalEnd = rawBend.Sub(r.Scale(step));
+                if (finalEnd.DistanceTo(originFt) <= minStepFt || finalEnd.DistanceTo(rawBend) <= minStepFt)
+                    finalEnd = rawBend.Add(u.Scale(step));
+            }
 
             Vec3 finalBend;
             if (bendFt.HasValue && rawBend.DistanceTo(originFt) > minStepFt && rawBend.DistanceTo(finalEnd) > minStepFt)
@@ -266,7 +306,7 @@ namespace Bimmux.RevitDaemon
                 if (finalBend.DistanceTo(originFt) <= minStepFt || finalBend.DistanceTo(finalEnd) <= minStepFt)
                 {
                     finalBend = originFt.Add(r.Scale(step)).Add(u.Scale(step));
-                    if (finalEnd.DistanceTo(finalBend) <= minStepFt)
+                    if (finalEnd.DistanceTo(finalBend) <= minStepFt || finalEnd.DistanceTo(originFt) <= minStepFt)
                         finalEnd = finalBend.Add(r.Scale(step));
                 }
             }
@@ -550,13 +590,29 @@ namespace Bimmux.RevitDaemon
             if (hasLeader && hostCenterXyz != null)
             {
                 doc.Regenerate();
-                tag.LeaderEnd = hostCenterXyz;
-                if (headXyz.DistanceTo(hostCenterXyz) > 1e-4)
+                bool canAssignEnd = true;
+                if (tag is RoomTag rt && rt.Room != null)
+                    canAssignEnd = rt.Room.IsPointInRoom(hostCenterXyz);
+
+                if (canAssignEnd)
+                {
+                    try
+                    {
+                        tag.LeaderEnd = hostCenterXyz;
+                    }
+                    catch (Autodesk.Revit.Exceptions.ArgumentException)
+                    {
+                        // Point fell outside room/area boundary (e.g. L-shaped room or base offset); keep Revit's default in-boundary leader end
+                    }
+                }
+
+                XYZ effectiveEnd = tag.LeaderEnd ?? hostCenterXyz;
+                if (headXyz.DistanceTo(effectiveEnd) > 1e-4)
                 {
                     tag.LeaderElbow = new XYZ(
-                        0.5 * (headXyz.X + hostCenterXyz.X),
-                        0.5 * (headXyz.Y + hostCenterXyz.Y),
-                        0.5 * (headXyz.Z + hostCenterXyz.Z));
+                        0.5 * (headXyz.X + effectiveEnd.X),
+                        0.5 * (headXyz.Y + effectiveEnd.Y),
+                        0.5 * (headXyz.Z + effectiveEnd.Z));
                 }
             }
         }
@@ -964,9 +1020,14 @@ namespace Bimmux.RevitDaemon
                     dim.ChangeTypeId(dimType.Id);
 
                 // Move dimension witness line in-place when only line_at shifted
+                // Never read dim.Origin on multi-segment dimensions (NumberOfSegments > 0 throws InvalidOperationException)
                 if (dim.Curve is Line existingLine)
                 {
-                    XYZ curOrigin = dim.Origin ?? existingLine.Origin;
+                    XYZ curOrigin = AssociativeAnnotationHelpers.ResolveDimensionOrigin(
+                        dim.NumberOfSegments,
+                        getSingleOrigin: () => dim.Origin,
+                        getFirstSegmentOrigin: () => dim.Segments?.get_Item(0)?.Origin,
+                        getCurveOrigin: () => existingLine.Origin);
                     XYZ dir = existingLine.Direction.Normalize();
                     XYZ delta = lineAtXyz - curOrigin;
                     // Remove component along the dimension line and along view normal

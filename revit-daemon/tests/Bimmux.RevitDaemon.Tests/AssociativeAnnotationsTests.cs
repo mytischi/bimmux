@@ -403,5 +403,157 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(sig1, sig2);
             Assert.NotEqual(sig1, sig3);
         }
+
+        // ------------------------------------------------------------------
+        // 6. PR #41 review regression tests
+        //    (multi-segment origin, symbol transform math, FamilyInstance start/end priority, spot bend coincidence)
+        // ------------------------------------------------------------------
+
+        [Fact]
+        public void ResolveDimensionOrigin_SingleVsMultiSegment_NeverCallsSingleOriginOnMultiSegment()
+        {
+            // Multi-segment (NumberOfSegments >= 2): MUST NOT invoke getSingleOrigin (which throws in Revit)
+            string seg0Origin = AssociativeAnnotationHelpers.ResolveDimensionOrigin(
+                numberOfSegments: 3,
+                getSingleOrigin: () => throw new InvalidOperationException("Dimension.Origin must not be accessed on multi-segment dimensions"),
+                getFirstSegmentOrigin: () => "seg0_origin",
+                getCurveOrigin: () => "curve_origin");
+            Assert.Equal("seg0_origin", seg0Origin);
+
+            // Multi-segment when segment 0 origin is null -> falls back to curve origin without touching getSingleOrigin
+            string fallbackCurve = AssociativeAnnotationHelpers.ResolveDimensionOrigin(
+                numberOfSegments: 2,
+                getSingleOrigin: () => throw new InvalidOperationException("Dimension.Origin must not be accessed on multi-segment dimensions"),
+                getFirstSegmentOrigin: () => null,
+                getCurveOrigin: () => "curve_origin");
+            Assert.Equal("curve_origin", fallbackCurve);
+
+            // Single-segment (NumberOfSegments == 0): reads single origin, falls back to curve origin if null
+            string single = AssociativeAnnotationHelpers.ResolveDimensionOrigin(
+                numberOfSegments: 0,
+                getSingleOrigin: () => "single_origin",
+                getFirstSegmentOrigin: () => throw new InvalidOperationException("Should not read Segments on single-segment dim"),
+                getCurveOrigin: () => "curve_origin");
+            Assert.Equal("single_origin", single);
+
+            string singleFallback = AssociativeAnnotationHelpers.ResolveDimensionOrigin(
+                numberOfSegments: 0,
+                getSingleOrigin: () => null,
+                getFirstSegmentOrigin: () => null,
+                getCurveOrigin: () => "curve_origin");
+            Assert.Equal("curve_origin", singleFallback);
+
+            Assert.False(AssociativeAnnotationHelpers.ShouldReadAreSegmentsEqual(0));
+            Assert.False(AssociativeAnnotationHelpers.ShouldReadAreSegmentsEqual(1));
+            Assert.True(AssociativeAnnotationHelpers.ShouldReadAreSegmentsEqual(2));
+            Assert.True(AssociativeAnnotationHelpers.ShouldReadAreSegmentsEqual(4));
+        }
+
+        [Fact]
+        public void AffineTransform3D_NestedMultiplyInverseAndRayTransform_RoundTripsRotatedAndMirrored()
+        {
+            // Outer: 90 deg CCW rotation around Z + translation (10, 20, 3)
+            var outer = new AffineTransform3D(
+                basisX: new Vec3(0, 1, 0),
+                basisY: new Vec3(-1, 0, 0),
+                basisZ: new Vec3(0, 0, 1),
+                origin: new Vec3(10, 20, 3));
+
+            // Inner: mirrored across local X (BasisX = -X) + translation (2, 0, 1)
+            var inner = new AffineTransform3D(
+                basisX: new Vec3(-1, 0, 0),
+                basisY: new Vec3(0, 1, 0),
+                basisZ: new Vec3(0, 0, 1),
+                origin: new Vec3(2, 0, 1));
+
+            var accum = outer.Multiply(inner);
+            Assert.Equal(-1.0, accum.Determinant(), 9);
+
+            // Local symbol point (1, 4, 2) with local outward normal (0, 0, 1)
+            var localPt = new Vec3(1, 4, 2);
+            var localNormal = new Vec3(0, 0, 1);
+            var (worldPt, worldNormal) = accum.TransformHitToWorld(localPt, localNormal);
+
+            // Inner maps (1, 4, 2) -> (1, 4, 3); outer maps (1, 4, 3) -> (10 - 4, 20 + 1, 3 + 3) = (6, 21, 6)
+            Assert.Equal(6.0, worldPt.X, 9);
+            Assert.Equal(21.0, worldPt.Y, 9);
+            Assert.Equal(6.0, worldPt.Z, 9);
+            Assert.Equal(0.0, worldNormal.X, 9);
+            Assert.Equal(0.0, worldNormal.Y, 9);
+            Assert.Equal(1.0, worldNormal.Z, 9);
+
+            // World ray passing vertically through worldPt (6, 21, z) transformed into symbol space must pass through localPt
+            var worldRayStart = new Vec3(6, 21, -100);
+            var worldRayEnd = new Vec3(6, 21, 100);
+            var (localStart, localEnd, localCenter) = accum.TransformRayToLocal(worldRayStart, worldRayEnd, worldPt);
+
+            Assert.Equal(localPt.X, localCenter.X, 9);
+            Assert.Equal(localPt.Y, localCenter.Y, 9);
+            Assert.Equal(localPt.Z, localCenter.Z, 9);
+            Assert.Equal(localPt.X, localStart.X, 9);
+            Assert.Equal(localPt.Y, localStart.Y, 9);
+            Assert.Equal(localPt.X, localEnd.X, 9);
+            Assert.Equal(localPt.Y, localEnd.Y, 9);
+        }
+
+        [Fact]
+        public void GetFamilyInstanceRefPriority_MatchesBuildPulledDimRefAndDimLineDir()
+        {
+            // Axis-aligned family: BasisX = +X, BasisY = +Y, BasisZ = +Z
+            // Round-trip of BuildPulledDimRef (Front -> start, Back -> end) has dimLineDir along BasisY (+Y)
+            var startAlongY = DimensionReferenceScoring.GetFamilyInstanceRefPriority(
+                "start", Vec3.BasisX, Vec3.BasisY, Vec3.BasisZ, Vec3.BasisY);
+            Assert.Equal(new[] { SemanticFamilyRefKind.Front, SemanticFamilyRefKind.Left }, startAlongY);
+
+            var endAlongY = DimensionReferenceScoring.GetFamilyInstanceRefPriority(
+                "end", Vec3.BasisX, Vec3.BasisY, Vec3.BasisZ, Vec3.BasisY);
+            Assert.Equal(new[] { SemanticFamilyRefKind.Back, SemanticFamilyRefKind.Right }, endAlongY);
+
+            // Unspecified/45-degree dimLineDir still prefers Front/Back matching BuildPulledDimRef
+            var startDiag = DimensionReferenceScoring.GetFamilyInstanceRefPriority(
+                "start", Vec3.BasisX, Vec3.BasisY, Vec3.BasisZ, new Vec3(1, 1, 0));
+            Assert.Equal(SemanticFamilyRefKind.Front, startDiag[0]);
+
+            // When dimLineDir runs along BasisX (e.g. door jambs along a wall), falls back to Left/Right first
+            var startAlongX = DimensionReferenceScoring.GetFamilyInstanceRefPriority(
+                "start", Vec3.BasisX, Vec3.BasisY, Vec3.BasisZ, Vec3.BasisX);
+            Assert.Equal(new[] { SemanticFamilyRefKind.Left, SemanticFamilyRefKind.Front }, startAlongX);
+
+            var endAlongX = DimensionReferenceScoring.GetFamilyInstanceRefPriority(
+                "end", Vec3.BasisX, Vec3.BasisY, Vec3.BasisZ, Vec3.BasisX);
+            Assert.Equal(new[] { SemanticFamilyRefKind.Right, SemanticFamilyRefKind.Back }, endAlongX);
+
+            // Rotated 90 deg family (BasisX = +Y, BasisY = -X): dimLineDir along +X aligns with BasisY -> Front/Back first
+            var rotStart = DimensionReferenceScoring.GetFamilyInstanceRefPriority(
+                "start", new Vec3(0, 1, 0), new Vec3(-1, 0, 0), Vec3.BasisZ, Vec3.BasisX);
+            Assert.Equal(new[] { SemanticFamilyRefKind.Front, SemanticFamilyRefKind.Left }, rotStart);
+
+            // Left / Right always stay Left / Right regardless of rotation
+            Assert.Equal(new[] { SemanticFamilyRefKind.Left }, DimensionReferenceScoring.GetFamilyInstanceRefPriority(
+                "left", new Vec3(0, 1, 0), new Vec3(-1, 0, 0), Vec3.BasisZ, Vec3.BasisX));
+            Assert.Equal(new[] { SemanticFamilyRefKind.Right }, DimensionReferenceScoring.GetFamilyInstanceRefPriority(
+                "right", new Vec3(0, 1, 0), new Vec3(-1, 0, 0), Vec3.BasisZ, Vec3.BasisX));
+        }
+
+        [Fact]
+        public void ComputeSpotLeaderGeometry_BendAtMinusRightStepWithNullEnd_GuaranteesNonCoincidence()
+        {
+            var origin = new Vec3(10.0, 20.0, 5.0);
+            double minStep = 0.05;
+            double defaultStep = 0.25; // matches ComputeSpotLeaderGeometry step = Math.Max(minStep, 0.25)
+
+            // Exact edge case: bend = origin - right * step, end = null
+            // Without coincidence guard, rawBend + right * step would land right back on origin!
+            var bend = new Vec3(origin.X - defaultStep, origin.Y, origin.Z);
+            var (hasLeader, finalBend, finalEnd) = AssociativeAnnotationHelpers.ComputeSpotLeaderGeometry(
+                origin, bend, endFt: null, Vec3.BasisX, Vec3.BasisY, Vec3.BasisZ, minStep);
+
+            Assert.True(hasLeader);
+            Assert.Equal(origin.Z, finalBend.Z, 9);
+            Assert.Equal(origin.Z, finalEnd.Z, 9);
+            Assert.True(origin.DistanceTo(finalBend) > minStep, "origin and bend must not coincide");
+            Assert.True(finalBend.DistanceTo(finalEnd) > minStep, "bend and end must not coincide");
+            Assert.True(origin.DistanceTo(finalEnd) > minStep, "origin and end must not coincide");
+        }
     }
 }
