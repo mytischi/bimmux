@@ -8,7 +8,7 @@
 //!
 //! Protocol: MCP stdio JSON-RPC 2.0 (newline-delimited JSON per MCP 2024-11-05).
 
-use crate::cmd_sync::enforce_project_write_mode;
+use crate::cmd_sync::{enforce_guards_preflight, enforce_project_write_mode};
 use crate::errors::{now_ms, CliError};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -386,17 +386,18 @@ fn sync_preflight(args: &Value) -> Result<SyncRequest<'_>, Value> {
     };
 
     if mode == "apply" {
-        if non_empty_str(args, "doc").is_none() {
-            return Err(invalid_params(
+        let doc = non_empty_str(args, "doc").ok_or_else(|| {
+            invalid_params(
                 "'doc' is required when mode is 'apply': pass the active Revit document name or a wildcard.",
-            ));
-        }
+            )
+        })?;
         // A producer command streams IR over stdin, so only the current directory applies to it.
         let ir_dir = match args.get("producer_cmd").filter(|v| !v.is_null()) {
             Some(_) => None,
             None => non_empty_str(args, "ir_path").and_then(|p| Path::new(p).parent()),
         };
         enforce_project_write_mode(ir_dir, "bimmux_sync apply").map_err(|e| e.to_json_envelope())?;
+        enforce_guards_preflight(Some(doc), "bimmux_sync apply").map_err(|e| e.to_json_envelope())?;
     }
 
     Ok(SyncRequest { mode, only })
