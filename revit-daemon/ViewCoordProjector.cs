@@ -665,6 +665,116 @@ namespace Bimmux.RevitDaemon
         }
 
         /// <summary>
+        /// Extracts an IR <c>annotation_symbol</c> <c>angle_deg</c> from its Revit <c>FamilyInstance</c>
+        /// <c>BasisX</c> projected onto <c>(planeRight, planeUp)</c>, accounting for <paramref name="mirrored"/>.
+        /// Mirrors the apply pipeline (<c>Rotate(θ)</c> around view normal followed by <c>Mirror(normal = planeRight)</c>),
+        /// which reflects <c>BasisX = (cos θ, sin θ)</c> to <c>(-cos θ, sin θ)</c>.
+        /// </summary>
+        public static double ExtractAnnotationSymbolAngleDeg(
+            double basisXDotPlaneRight,
+            double basisXDotPlaneUp,
+            bool mirrored)
+        {
+            double x = mirrored ? -basisXDotPlaneRight : basisXDotPlaneRight;
+            double y = basisXDotPlaneUp;
+            if (Math.Abs(x) <= 1e-12 && Math.Abs(y) <= 1e-12)
+                return 0.0;
+            double deg = NormalizeAngleDeg(Math.Atan2(y, x) * (180.0 / Math.PI));
+            return Math.Abs(deg) < 1e-6 ? 0.0 : Math.Round(deg, 4);
+        }
+
+        /// <summary>
+        /// Pure-managed decision helper determining whether an existing tracked elevation view must be
+        /// recreated instead of updated in place.
+        /// Compares live orientation against <paramref name="expectedViewDir"/> / <paramref name="expectedRightDir"/>
+        /// and compares persisted IR cut-plane / marker coordinates from <c>frameJson</c> against the new IR frame
+        /// (never comparing against Revit's scale-dependent live <c>View.Origin</c> head offset).
+        /// </summary>
+        public static bool ShouldRecreateElevationView(
+            (double X, double Y, double Z) liveViewDir,
+            (double X, double Y, double Z) liveRightDir,
+            (double X, double Y, double Z) expectedViewDir,
+            (double X, double Y, double Z) expectedRightDir,
+            (double X, double Y, double Z)? priorCutOriginFt,
+            (double X, double Y, double Z) newCutOriginFt,
+            (double X, double Y)? priorMarkFt,
+            (double X, double Y)? newMarkFt,
+            double toleranceFt = 2.0 * FeetPerMm)
+        {
+            double dirDot = liveViewDir.X * expectedViewDir.X +
+                            liveViewDir.Y * expectedViewDir.Y +
+                            liveViewDir.Z * expectedViewDir.Z;
+            double rightDot = liveRightDir.X * expectedRightDir.X +
+                              liveRightDir.Y * expectedRightDir.Y +
+                              liveRightDir.Z * expectedRightDir.Z;
+            if (dirDot < 0.999 || rightDot < 0.999)
+                return true;
+
+            if (priorMarkFt.HasValue && newMarkFt.HasValue)
+            {
+                double dm = Math.Sqrt(
+                    Math.Pow(newMarkFt.Value.X - priorMarkFt.Value.X, 2) +
+                    Math.Pow(newMarkFt.Value.Y - priorMarkFt.Value.Y, 2));
+                if (dm > toleranceFt)
+                    return true;
+            }
+            else if (priorMarkFt.HasValue != newMarkFt.HasValue && priorCutOriginFt.HasValue)
+            {
+                var priorRef = priorMarkFt ?? (priorCutOriginFt.Value.X, priorCutOriginFt.Value.Y);
+                var newRef = newMarkFt ?? (newCutOriginFt.X, newCutOriginFt.Y);
+                double dm = Math.Sqrt(
+                    Math.Pow(newRef.Item1 - priorRef.Item1, 2) +
+                    Math.Pow(newRef.Item2 - priorRef.Item2, 2));
+                if (dm > toleranceFt)
+                    return true;
+            }
+
+            if (priorCutOriginFt.HasValue)
+            {
+                double cutShiftFt = Math.Abs(
+                    (newCutOriginFt.X - priorCutOriginFt.Value.X) * expectedViewDir.X +
+                    (newCutOriginFt.Y - priorCutOriginFt.Value.Y) * expectedViewDir.Y);
+                if (cutShiftFt > toleranceFt)
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Pure-managed decision helper determining whether an existing tracked detail callout view must be
+        /// recreated because its parent view changed (including between parallel views) or its view direction
+        /// no longer matches the parent (including 180° flips where <c>dot == -1.0</c>).
+        /// </summary>
+        public static bool ShouldRecreateDetailView(
+            (double X, double Y, double Z) liveDetailViewDir,
+            (double X, double Y, double Z) targetParentViewDir,
+            long? liveCalloutParentId,
+            long targetParentId,
+            string priorParentViewKey,
+            string targetParentViewKey)
+        {
+            double dirDot = liveDetailViewDir.X * targetParentViewDir.X +
+                            liveDetailViewDir.Y * targetParentViewDir.Y +
+                            liveDetailViewDir.Z * targetParentViewDir.Z;
+            if (dirDot < 0.999)
+                return true;
+
+            if (liveCalloutParentId.HasValue && liveCalloutParentId.Value > 0)
+            {
+                if (liveCalloutParentId.Value != targetParentId)
+                    return true;
+            }
+            else if (!string.IsNullOrWhiteSpace(priorParentViewKey) &&
+                     !string.Equals(priorParentViewKey.Trim(), (targetParentViewKey ?? string.Empty).Trim(), StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
         /// Selects the best-matching loaded titleblock candidate by paper dimensions (<paramref name="targetWidthMm"/>
         /// × <paramref name="targetHeightMm"/>) within <paramref name="toleranceMm"/> (default 15 mm).
         /// Returns <c>-1</c> if no candidate matches within tolerance.

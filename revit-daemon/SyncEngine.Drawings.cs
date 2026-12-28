@@ -2142,9 +2142,10 @@ namespace Bimmux.RevitDaemon
                     XYZ bx = xf.BasisX.Normalize();
                     XYZ planeRight = frame.GetPlaneRight(ctx);
                     XYZ planeUp = frame.GetPlaneUp(ctx);
-                    double rad = Math.Atan2(bx.DotProduct(planeUp), bx.DotProduct(planeRight));
-                    angleDeg = Math.Round(rad * (180.0 / Math.PI), 4);
-                    if (Math.Abs(angleDeg) < 1e-6) angleDeg = 0.0;
+                    angleDeg = ViewCoordProjector.ExtractAnnotationSymbolAngleDeg(
+                        bx.DotProduct(planeRight),
+                        bx.DotProduct(planeUp),
+                        symInst.Mirrored);
                 }
             }
             catch

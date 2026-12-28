@@ -177,7 +177,8 @@ namespace Bimmux.RevitDaemon
             SectionBoxMath box,
             double nearIr,
             string kind = "section",
-            long? markerId = null)
+            long? markerId = null,
+            (double X, double Y)? markWorldFt = null)
         {
             var dict = new Dictionary<string, object>(StringComparer.Ordinal)
             {
@@ -185,10 +186,13 @@ namespace Bimmux.RevitDaemon
                 ["start_w_ft"] = new List<object> { box.StartWorldFeet.X, box.StartWorldFeet.Y, box.StartWorldFeet.Z },
                 ["end_w_ft"] = new List<object> { box.EndWorldFeet.X, box.EndWorldFeet.Y, box.EndWorldFeet.Z },
                 ["right"] = new List<object> { box.BasisX.X, box.BasisX.Y, box.BasisX.Z },
-                ["near_ir"] = nearIr
+                ["near_ir"] = nearIr,
+                ["cut_origin_ft"] = new List<object> { box.CutPlaneOriginFeet.X, box.CutPlaneOriginFeet.Y, box.CutPlaneOriginFeet.Z }
             };
             if (markerId.HasValue && markerId.Value > 0)
                 dict["marker_id"] = markerId.Value;
+            if (markWorldFt.HasValue)
+                dict["mark_ft"] = new List<object> { markWorldFt.Value.X, markWorldFt.Value.Y };
             return JsonCodec.Serialize(dict);
         }
 
@@ -327,6 +331,22 @@ namespace Bimmux.RevitDaemon
             }
             catch { }
             return false;
+        }
+
+        private static bool TryReadFrameJsonDouble3(string frameJson, string key, out (double X, double Y, double Z) value)
+        {
+            value = default;
+            if (string.IsNullOrWhiteSpace(frameJson) || string.IsNullOrWhiteSpace(key))
+                return false;
+            try
+            {
+                var obj = JsonCodec.DeserializeObject(frameJson);
+                return TryReadDouble3(obj, key, out value);
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private static bool TryReadDouble3(Dictionary<string, object> obj, string key, out (double X, double Y, double Z) val)
@@ -1260,17 +1280,16 @@ namespace Bimmux.RevitDaemon
 
             var expectedDir = new XYZ(box.BasisZ.X, box.BasisZ.Y, box.BasisZ.Z);
             var expectedRight = new XYZ(box.BasisX.X, box.BasisX.Y, box.BasisX.Z);
-            var expectedCut = new XYZ(box.CutPlaneOriginFeet.X, box.CutPlaneOriginFeet.Y, box.CutPlaneOriginFeet.Z);
 
             double markX = 0.0, markY = 0.0;
             bool hasExplicitMark = viewObj.TryGetValue("mark", out var markRaw) && markRaw != null &&
                                    TryReadPoint2(markRaw, out markX, out markY);
-            XYZ expectedOriginForCheck = expectedCut;
+            (double X, double Y)? newMarkWorldFt = null;
             if (hasExplicitMark)
             {
                 var mp = ViewCoordProjector.PlanToWorldFeet(
                     markX, markY, b.Ctx.ToFeetFactor, b.Ctx.OriginFeet.X, b.Ctx.OriginFeet.Y, b.Ctx.RotationRad, b.Ctx.OriginFeet.Z);
-                expectedOriginForCheck = new XYZ(mp.X, mp.Y, mp.Z);
+                newMarkWorldFt = (mp.X, mp.Y);
             }
 
             string action = "updated_in_place";
@@ -1282,10 +1301,37 @@ namespace Bimmux.RevitDaemon
             bool needsRecreate = false;
             if (targetElev != null)
             {
-                double dirDot = targetElev.ViewDirection.DotProduct(expectedDir);
-                double rightDot = targetElev.RightDirection.DotProduct(expectedRight);
-                double planeShiftFt = Math.Abs((targetElev.Origin - expectedOriginForCheck).DotProduct(expectedDir));
-                if (dirDot < 0.999 || rightDot < 0.999 || planeShiftFt > 2.0 * ViewCoordProjector.FeetPerMm)
+                (double X, double Y, double Z)? priorCutOriginFt = null;
+                if (TryReadFrameJsonDouble3(priorFrameJson, "cut_origin_ft", out var parsedCut))
+                {
+                    priorCutOriginFt = parsedCut;
+                }
+                else if (TryParseSectionFrameJson(priorFrameJson, out var priorStart, out var priorEnd, out var priorRight, out double priorNearIr))
+                {
+                    double priorNearFt = priorNearIr * b.Ctx.ToFeetFactor;
+                    double priorLookX = -priorRight.Y;
+                    double priorLookY = priorRight.X;
+                    priorCutOriginFt = (
+                        0.5 * (priorStart.X + priorEnd.X) + priorNearFt * priorLookX,
+                        0.5 * (priorStart.Y + priorEnd.Y) + priorNearFt * priorLookY,
+                        priorStart.Z);
+                }
+
+                (double X, double Y)? priorMarkWorldFt = TryReadFrameJsonPoint2(priorFrameJson, "mark_ft", out double pmx, out double pmy)
+                    ? ((double X, double Y)?)(pmx, pmy)
+                    : null;
+
+                var liveDir = targetElev.ViewDirection;
+                var liveRight = targetElev.RightDirection;
+                if (ViewCoordProjector.ShouldRecreateElevationView(
+                    (liveDir.X, liveDir.Y, liveDir.Z),
+                    (liveRight.X, liveRight.Y, liveRight.Z),
+                    box.BasisZ,
+                    box.BasisX,
+                    priorCutOriginFt,
+                    box.CutPlaneOriginFeet,
+                    priorMarkWorldFt,
+                    newMarkWorldFt))
                 {
                     if (adopted)
                     {
@@ -1447,7 +1493,7 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
-            string newFrameJson = SerializeSectionFrameJson(box, nearIr, kind: "elevation", markerId: markerId);
+            string newFrameJson = SerializeSectionFrameJson(box, nearIr, kind: "elevation", markerId: markerId, markWorldFt: newMarkWorldFt);
             string storedFrameJson = adopted && !string.IsNullOrWhiteSpace(priorFrameJson) ? priorFrameJson : newFrameJson;
             string originOwner = adopted ? ElementTracker.OriginOwnerAdoptedNative : ElementTracker.OriginOwnerBimmuxCreated;
             ElementTracker.Write(targetElev, syncKey, drawingsSourceId, contentHash, originOwner);
@@ -1543,8 +1589,26 @@ namespace Bimmux.RevitDaemon
 
             if (targetDetail != null)
             {
-                double dirDot = Math.Abs(targetDetail.ViewDirection.DotProduct(parentView.ViewDirection));
-                if (dirDot < 0.999)
+                long? liveParentId = null;
+                try
+                {
+                    var pid = targetDetail.GetCalloutParentId();
+                    if (pid != null && pid != ElementId.InvalidElementId)
+                        liveParentId = pid.Value;
+                }
+                catch { }
+
+                string priorParentKey = TryReadFrameJsonString(priorFrameJson, "parent_view_key");
+                var detDir = targetDetail.ViewDirection;
+                var parDir = parentView.ViewDirection;
+
+                if (ViewCoordProjector.ShouldRecreateDetailView(
+                    (detDir.X, detDir.Y, detDir.Z),
+                    (parDir.X, parDir.Y, parDir.Z),
+                    liveParentId,
+                    parentView.Id.Value,
+                    priorParentKey,
+                    parentViewKey))
                 {
                     if (adopted)
                     {
@@ -1554,7 +1618,7 @@ namespace Bimmux.RevitDaemon
                             ["severity"] = "warning",
                             ["code"] = "DRAWING_VIEW_KEPT",
                             ["sync_key"] = syncKey,
-                            ["message"] = $"Adopted detail view '{targetDetail.Name}' orientation differs from parent; keeping adopted view in place."
+                            ["message"] = $"Adopted detail view '{targetDetail.Name}' parent or orientation differs from IR; keeping adopted view in place."
                         });
                     }
                     else
@@ -1806,7 +1870,11 @@ namespace Bimmux.RevitDaemon
 
                 if (exact.Symbol != null)
                 {
-                    if (!exact.Symbol.IsActive) exact.Symbol.Activate();
+                    if (!exact.Symbol.IsActive)
+                    {
+                        exact.Symbol.Activate();
+                        b.Doc.Regenerate();
+                    }
                     return exact.Symbol.Id;
                 }
 
@@ -1827,7 +1895,11 @@ namespace Bimmux.RevitDaemon
                 if (bestIdx >= 0 && bestIdx < loaded.Count)
                 {
                     var matchedSym = loaded[bestIdx].Symbol;
-                    if (!matchedSym.IsActive) matchedSym.Activate();
+                    if (!matchedSym.IsActive)
+                    {
+                        matchedSym.Activate();
+                        b.Doc.Regenerate();
+                    }
                     return matchedSym.Id;
                 }
             }

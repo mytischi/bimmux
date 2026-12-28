@@ -143,7 +143,10 @@ namespace Bimmux.RevitDaemon
             {
                 vp = existingVp;
                 if (vp.Rotation != revitRot)
+                {
                     vp.Rotation = revitRot;
+                    doc.Regenerate();
+                }
                 vp.SetBoxCenter(centerXyz);
                 action = "updated_in_place";
             }

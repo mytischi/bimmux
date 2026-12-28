@@ -464,5 +464,169 @@ namespace Bimmux.RevitDaemon.Tests
             string sheetJson = BimBuilder.SerializeSheetFrameJson(0.5, -0.25);
             Assert.Equal("sheet", BimBuilder.TryReadFrameJsonString(sheetJson, "kind"));
         }
+
+        // ------------------------------------------------------------------
+        // 10. Mirrored annotation_symbol angle extraction round-trip
+        // ------------------------------------------------------------------
+
+        [Theory]
+        [InlineData(0.0, false)]
+        [InlineData(30.0, false)]
+        [InlineData(-45.0, false)]
+        [InlineData(90.0, false)]
+        [InlineData(180.0, false)]
+        [InlineData(0.0, true)]
+        [InlineData(30.0, true)]
+        [InlineData(-45.0, true)]
+        [InlineData(90.0, true)]
+        [InlineData(180.0, true)]
+        public void ExtractAnnotationSymbolAngleDeg_RoundTripsRotatedAndMirroredSymbols(double angleDeg, bool mirrored)
+        {
+            // Simulate UpsertAnnotationSymbolItem:
+            // 1. Rotate BasisX = (1, 0) in (planeRight, planeUp) by angleDeg CCW -> (cos θ, sin θ)
+            double rad = angleDeg * (Math.PI / 180.0);
+            double bxRight = Math.Cos(rad);
+            double bxUp = Math.Sin(rad);
+
+            // 2. When mirrored, reflect across vertical plane with normal = planeRight -> (-cos θ, sin θ)
+            if (mirrored)
+                bxRight = -bxRight;
+
+            double extracted = ViewCoordProjector.ExtractAnnotationSymbolAngleDeg(bxRight, bxUp, mirrored);
+            Assert.Equal(angleDeg, extracted, 4);
+        }
+
+        // ------------------------------------------------------------------
+        // 11. Elevation in-place update vs recreate decision
+        // ------------------------------------------------------------------
+
+        [Fact]
+        public void ShouldRecreateElevationView_UpdatesInPlaceForPropertyChangesAndRecreatesOnMoveOrRotate()
+        {
+            double toFt = ViewCoordProjector.FeetPerMm;
+            var origBox = ViewCoordProjector.ComputeSectionBox(
+                0.0, 0.0, 10000.0, 0.0,
+                nearIr: 0.0, farIr: 5000.0, zMinIr: -500.0, zMaxIr: 8000.0,
+                toFeetFactor: toFt,
+                originXFt: 0.0, originYFt: 0.0, originZFt: 0.0,
+                rotationRad: 0.0);
+
+            var origMarkFt = (5000.0 * toFt, -1500.0 * toFt);
+
+            // 1. Non-positional change (far clip, z_range, scale, name) or lateral slide along same cut line:
+            //    must NOT recreate (independent of Revit's scale-dependent live View.Origin head offset).
+            var resizedBox = ViewCoordProjector.ComputeSectionBox(
+                -1000.0, 0.0, 12000.0, 0.0,
+                nearIr: 0.0, farIr: 12000.0, zMinIr: -1000.0, zMaxIr: 12000.0,
+                toFeetFactor: toFt,
+                originXFt: 0.0, originYFt: 0.0, originZFt: 0.0,
+                rotationRad: 0.0);
+
+            Assert.False(ViewCoordProjector.ShouldRecreateElevationView(
+                liveViewDir: origBox.BasisZ,
+                liveRightDir: origBox.BasisX,
+                expectedViewDir: resizedBox.BasisZ,
+                expectedRightDir: resizedBox.BasisX,
+                priorCutOriginFt: origBox.CutPlaneOriginFeet,
+                newCutOriginFt: resizedBox.CutPlaneOriginFeet,
+                priorMarkFt: origMarkFt,
+                newMarkFt: origMarkFt));
+
+            // 2. Moving the cut line perpendicular to itself (Y shifted by 500 mm) MUST trigger recreate
+            var shiftedCutBox = ViewCoordProjector.ComputeSectionBox(
+                0.0, 500.0, 10000.0, 500.0,
+                nearIr: 0.0, farIr: 5000.0, zMinIr: -500.0, zMaxIr: 8000.0,
+                toFeetFactor: toFt,
+                originXFt: 0.0, originYFt: 0.0, originZFt: 0.0,
+                rotationRad: 0.0);
+
+            Assert.True(ViewCoordProjector.ShouldRecreateElevationView(
+                liveViewDir: origBox.BasisZ,
+                liveRightDir: origBox.BasisX,
+                expectedViewDir: shiftedCutBox.BasisZ,
+                expectedRightDir: shiftedCutBox.BasisX,
+                priorCutOriginFt: origBox.CutPlaneOriginFeet,
+                newCutOriginFt: shiftedCutBox.CutPlaneOriginFeet,
+                priorMarkFt: origMarkFt,
+                newMarkFt: origMarkFt));
+
+            // 3. Moving the explicit marker position (> 2 mm) MUST trigger recreate
+            var movedMarkFt = (5200.0 * toFt, -1500.0 * toFt);
+            Assert.True(ViewCoordProjector.ShouldRecreateElevationView(
+                liveViewDir: origBox.BasisZ,
+                liveRightDir: origBox.BasisX,
+                expectedViewDir: origBox.BasisZ,
+                expectedRightDir: origBox.BasisX,
+                priorCutOriginFt: origBox.CutPlaneOriginFeet,
+                newCutOriginFt: origBox.CutPlaneOriginFeet,
+                priorMarkFt: origMarkFt,
+                newMarkFt: movedMarkFt));
+
+            // 4. Rotating or flipping the elevation direction MUST trigger recreate
+            var flippedBox = ViewCoordProjector.ComputeSectionBox(
+                10000.0, 0.0, 0.0, 0.0,
+                nearIr: 0.0, farIr: 5000.0, zMinIr: -500.0, zMaxIr: 8000.0,
+                toFeetFactor: toFt,
+                originXFt: 0.0, originYFt: 0.0, originZFt: 0.0,
+                rotationRad: 0.0);
+
+            Assert.True(ViewCoordProjector.ShouldRecreateElevationView(
+                liveViewDir: origBox.BasisZ,
+                liveRightDir: origBox.BasisX,
+                expectedViewDir: flippedBox.BasisZ,
+                expectedRightDir: flippedBox.BasisX,
+                priorCutOriginFt: origBox.CutPlaneOriginFeet,
+                newCutOriginFt: flippedBox.CutPlaneOriginFeet,
+                priorMarkFt: origMarkFt,
+                newMarkFt: origMarkFt));
+        }
+
+        // ------------------------------------------------------------------
+        // 12. Detail callout parent-view change & 180-degree flip detection
+        // ------------------------------------------------------------------
+
+        [Fact]
+        public void ShouldRecreateDetailView_Detects180FlipAndParallelParentChange()
+        {
+            var planDir = (0.0, 0.0, 1.0);
+            var secDirNorth = (0.0, -1.0, 0.0);
+            var secDirSouth = (0.0, 1.0, 0.0);
+
+            // 1. Same parent ID and aligned direction -> update in place
+            Assert.False(ViewCoordProjector.ShouldRecreateDetailView(
+                liveDetailViewDir: planDir,
+                targetParentViewDir: planDir,
+                liveCalloutParentId: 1001,
+                targetParentId: 1001,
+                priorParentViewKey: "plan/L1",
+                targetParentViewKey: "plan/L1"));
+
+            // 2. 180-degree flipped parent section (dot == -1.0) -> MUST recreate
+            Assert.True(ViewCoordProjector.ShouldRecreateDetailView(
+                liveDetailViewDir: secDirNorth,
+                targetParentViewDir: secDirSouth,
+                liveCalloutParentId: 2001,
+                targetParentId: 2001,
+                priorParentViewKey: "sec/A-A",
+                targetParentViewKey: "sec/A-A"));
+
+            // 3. Parallel parent view changed (plan/L1 id=1001 -> plan/L2 id=1002, dot == +1.0) -> MUST recreate
+            Assert.True(ViewCoordProjector.ShouldRecreateDetailView(
+                liveDetailViewDir: planDir,
+                targetParentViewDir: planDir,
+                liveCalloutParentId: 1001,
+                targetParentId: 1002,
+                priorParentViewKey: "plan/L1",
+                targetParentViewKey: "plan/L2"));
+
+            // 4. Fallback to priorParentViewKey when liveCalloutParentId is unavailable -> MUST recreate
+            Assert.True(ViewCoordProjector.ShouldRecreateDetailView(
+                liveDetailViewDir: planDir,
+                targetParentViewDir: planDir,
+                liveCalloutParentId: null,
+                targetParentId: 1002,
+                priorParentViewKey: "plan/L1",
+                targetParentViewKey: "plan/L2"));
+        }
     }
 }
