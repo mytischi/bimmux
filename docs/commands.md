@@ -50,7 +50,7 @@ Parameter values: a bare number uses the document `units` for lengths, m2 for ar
 
 `pull` always writes `project_info`. Remove it before you apply a pulled IR to another document: it overwrites the project name, number, client, and address there.
 
-Own Revit types & verification: when a requested type is missing in the document, `bimmux` builds its own Revit type for columns, stairs, toposolids, ramps, and railings (posts, balusters, and glass panels) instead of borrowing an unrelated shape. `bimmux verify` compares the live Revit model against the source IR, including triangulated `toposolid` meshes and typed railing geometry.
+Own Revit types & verification: without `--fallback-types`, a named type must exist in the document (otherwise `apply` fails with `MISSING_TYPE`; own types from earlier runs count). With `--fallback-types`, `bimmux` builds an own Revit type instead of borrowing an unrelated shape for columns with known sizes, stairs, toposolids (`thickness_mm` or `system_types[kind=toposolid]` with layers), and straight ramps (`thickness`; ramps with landings stay a shape). Railings build an own Revit type (rails, posts, balusters, and glass panels) when the IR defines `system_types[kind=railing]` or an inline `railing_type`. `bimmux verify` compares the live Revit model against the source IR, including triangulated `toposolid` meshes and typed railing geometry.
 
 ### 2. BIMCraft ↔ Revit Parametric Families, Studio Mapping & Live Watch
 ```powershell
@@ -61,9 +61,13 @@ bimmux map init --dir D:\Studio\RevitFamilies --out .bimmux/family-map.yaml
 # Audit coverage against live Revit (checks loaded families, parameters & type_policy)
 bimmux map check house.bimc --target 2026 --strict
 
-# Convert .bimc -> Scene/BIM IR v0.3 (auto-applies .bimmux/family-map.yaml cascade) and verify geometry
-bimmux bimcraft read house.bimc -o house.ir.json --verify
+# Convert .bimc -> Scene/BIM IR v0.3 (auto-applies .bimmux/family-map.yaml cascade) and apply to Revit
+bimmux bimcraft read house.bimc -o house.ir.json
 bimmux --target 2026 --doc MyModel apply house.ir.json --fallback-types
+
+# Optional: verify conversion geometry against BIMCraft's GLB (requires bimcraft-cli or --verify-glb;
+# without a reference GLB the IR file is still written, but the command exits with code 2)
+bimmux bimcraft read house.bimc -o house.ir.json --verify
 
 # Live watch: save in BIMCraft -> auto-sync Revit + update live IR for Cockpit
 bimmux watch house.bimc --apply --target 2026 --emit-ir live.ir.json --fallback-types
