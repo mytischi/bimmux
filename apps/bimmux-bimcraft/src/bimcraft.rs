@@ -1,4 +1,5 @@
 use crate::curtain::{grid_plane_offset, middle_offset, CellFamilies, CurtainPlan, CurtainTypes};
+use crate::json_mut::{array_mut, object_mut};
 use crate::verify::{verify_ir_against_bimcraft, VerifyOptions};
 use crate::{BimcraftAction, BimcraftArgs};
 use bimmux_ir::errors::{CliError, EXIT_INTERNAL, EXIT_OK, EXIT_VALIDATION_OR_DIFF};
@@ -169,7 +170,7 @@ pub fn run_bimcraft(args: &BimcraftArgs, json_mode: bool) -> Result<u8, CliError
                             serde_json::to_value(rep).unwrap_or(Value::Null),
                         );
                     }
-                    println!("{}", serde_json::to_string(&Value::Object(summary)).unwrap());
+                    println!("{}", Value::Object(summary));
                 } else {
                     println!(
                         "Wrote IR v0.3 -> {} ({} elements, {} family definitions, {} system types, {} warnings)",
@@ -192,11 +193,10 @@ pub fn run_bimcraft(args: &BimcraftArgs, json_mode: bool) -> Result<u8, CliError
                 if json_mode {
                     println!(
                         "{}",
-                        serde_json::to_string(&json!({
+                        json!({
                             "ok": rep.passed,
                             "verify": rep,
-                        }))
-                        .unwrap()
+                        })
                     );
                 } else {
                     rep.print_human();
@@ -1269,9 +1269,7 @@ fn room_polygon_to_curve_loop(
         }
         clean.push(p);
     }
-    if clean.len() >= 2 {
-        let first = clean[0];
-        let last = *clean.last().unwrap();
+    if let [first, .., last] = clean[..] {
         if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-3 {
             clean.pop();
         }
@@ -1422,9 +1420,7 @@ fn polygon_to_curve_loop(pts: &[[f64; 2]], z: f64) -> Option<Vec<Value>> {
         }
         clean.push(p);
     }
-    if clean.len() >= 2 {
-        let first = clean[0];
-        let last = *clean.last().unwrap();
+    if let [first, .., last] = clean[..] {
         if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-4 {
             clean.pop();
         }
@@ -2282,7 +2278,7 @@ fn extract_sketch_polygon_loops(
         let mut closed = false;
 
         loop {
-            let tail = *pts.last().unwrap();
+            let tail = pts[pts.len() - 1];
             let head = pts[0];
             if pts.len() >= 3 && (tail[0] - head[0]).hypot(tail[1] - head[1]) <= SNAP_TOL {
                 pts.pop();
@@ -7236,10 +7232,9 @@ fn emit_family_definition_recursive(
                         mat_groups.push((mat, vec![m]));
                     }
                 }
-                if mat_groups.len() == 1 {
-                    let (mat, meshes) = mat_groups.into_iter().next().unwrap();
+                if let [(mat, meshes)] = &mat_groups[..] {
                     let mut baked_entry = Map::new();
-                    baked_entry.insert("mesh".to_string(), merge_raw_meshes(&meshes));
+                    baked_entry.insert("mesh".to_string(), merge_raw_meshes(meshes));
                     if let Some(bm) = mat {
                         baked_entry.insert("material".to_string(), json!(bm));
                     }
@@ -7969,14 +7964,13 @@ fn run_init_map(
     if json_mode {
         println!(
             "{}",
-            serde_json::to_string(&json!({
+            json!({
                 "ok": true,
                 "out": out_path.display().to_string(),
                 "revit_ver": revit_ver,
                 "categories_mapped": map.categories.len(),
                 "matching_rows_scanned": matched_rows,
-            }))
-            .unwrap()
+            })
         );
     } else {
         println!(
@@ -8217,12 +8211,39 @@ fn deterministic_project_uid(ir_obj: &Map<String, Value>, pname: &str) -> u64 {
     if n == 0 { 1 } else { n }
 }
 
+/// The writer adds entries to these sections. One of a wrong type means a damaged file: an error is better than
+/// starting the section anew and losing what it holds.
+fn check_base_sections(project: &Map<String, Value>) -> Result<(), CliError> {
+    let check = |parent: &Map<String, Value>, prefix: &str, keys: &[&str]| {
+        let wrong = keys
+            .iter()
+            .find(|k| parent.get(**k).is_some_and(|v| !v.is_object() && !v.is_null()));
+        match wrong {
+            Some(key) => Err(CliError::validation(
+                "INVALID_BIMC",
+                format!("'{prefix}{key}' of the base project must be a JSON object."),
+                "Pass a valid .bimc project file to --base.",
+                None,
+            )),
+            None => Ok(()),
+        }
+    };
+    check(project, "", &["elements", "families", "library", "materials", "parameters", "types"])?;
+    match project.get("types").and_then(Value::as_object) {
+        Some(types) => check(
+            types,
+            "types.",
+            &[
+                "ceiling", "column", "curtain_panel", "door", "floor", "mullion", "railing", "roof", "runs", "stair",
+                "structural_column", "toposolid", "wall", "window",
+            ],
+        ),
+        None => Ok(()),
+    }
+}
+
 fn ensure_required_types_buckets(project: &mut Map<String, Value>) {
-    let types = project
-        .entry("types".to_string())
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .unwrap();
+    let types = object_mut(project, "types");
     for req in [
         "wall",
         "floor",
@@ -8274,17 +8295,9 @@ fn ensure_bimc_material(
     next_id: &mut u64,
     mat_name: &str,
 ) -> String {
-    let lib = project
-        .entry("library".to_string())
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .unwrap();
+    let lib = object_mut(project, "library");
     let mat_guid = ensure_library_entry(lib, next_id, "material", mat_name);
-    let mats = project
-        .entry("materials".to_string())
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .unwrap();
+    let mats = object_mut(project, "materials");
     mats.entry(mat_name.to_string())
         .or_insert_with(|| json!({ "color": [180, 180, 180] }));
     mat_guid
@@ -8497,21 +8510,9 @@ fn sync_ir_system_types_to_bimc(
                     .filter(|s| !s.is_empty())
                     .map(|m| ensure_bimc_material(project, next_id, m))
                     .unwrap_or_default();
-                let lib = project
-                    .entry("library".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap();
+                let lib = object_mut(project, "library");
                 let _ = ensure_library_entry(lib, next_id, "type:mullion", name);
-                let m_map = project
-                    .entry("types".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap()
-                    .entry("mullion".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap();
+                let m_map = object_mut(object_mut(project, "types"), "mullion");
                 m_map.insert(
                     name.to_string(),
                     json!({
@@ -8547,21 +8548,9 @@ fn sync_ir_system_types_to_bimc(
                     .filter(|s| !s.is_empty())
                     .map(|m| ensure_bimc_material(project, next_id, m))
                     .unwrap_or_default();
-                let lib = project
-                    .entry("library".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap();
+                let lib = object_mut(project, "library");
                 let _ = ensure_library_entry(lib, next_id, "type:curtainpanel", name);
-                let p_map = project
-                    .entry("types".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap()
-                    .entry("curtain_panel".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap();
+                let p_map = object_mut(object_mut(project, "types"), "curtain_panel");
                 p_map.insert(
                     name.to_string(),
                     json!({
@@ -8604,15 +8593,7 @@ fn sync_ir_system_types_to_bimc(
                 if let Some(lib) = project.get_mut("library").and_then(Value::as_object_mut) {
                     let _ = ensure_library_entry(lib, next_id, "type:wall", name);
                 }
-                project
-                    .entry("types".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap()
-                    .entry("wall".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap()
+                object_mut(object_mut(project, "types"), "wall")
                     .insert(name.to_string(), restored);
                 continue;
             }
@@ -8670,24 +8651,13 @@ fn sync_ir_system_types_to_bimc(
                             .and_then(Value::as_object)
                             .is_some_and(|m| m.contains_key(pname));
                         if !exists {
-                            proj.entry("types".to_string())
-                                .or_insert_with(|| Value::Object(Map::new()))
-                                .as_object_mut()
-                                .unwrap()
-                                .entry("curtain_panel".to_string())
-                                .or_insert_with(|| Value::Object(Map::new()))
-                                .as_object_mut()
-                                .unwrap()
+                            object_mut(object_mut(proj, "types"), "curtain_panel")
                                 .insert(
                                     pname.to_string(),
                                     json!({ "thickness": 24.0, "offset": 0.0, "material": "" }),
                                 );
                         }
-                        let lib = proj
-                            .entry("library".to_string())
-                            .or_insert_with(|| Value::Object(Map::new()))
-                            .as_object_mut()
-                            .unwrap();
+                        let lib = object_mut(proj, "library");
                         ensure_library_entry(lib, nid, "type:curtainpanel", pname)
                     };
                 let ensure_mullion_ref =
@@ -8698,14 +8668,7 @@ fn sync_ir_system_types_to_bimc(
                             .and_then(Value::as_object)
                             .is_some_and(|m| m.contains_key(mname));
                         if !exists {
-                            proj.entry("types".to_string())
-                                .or_insert_with(|| Value::Object(Map::new()))
-                                .as_object_mut()
-                                .unwrap()
-                                .entry("mullion".to_string())
-                                .or_insert_with(|| Value::Object(Map::new()))
-                                .as_object_mut()
-                                .unwrap()
+                            object_mut(object_mut(proj, "types"), "mullion")
                                 .insert(
                                     mname.to_string(),
                                     json!({
@@ -8716,11 +8679,7 @@ fn sync_ir_system_types_to_bimc(
                                     }),
                                 );
                         }
-                        let lib = proj
-                            .entry("library".to_string())
-                            .or_insert_with(|| Value::Object(Map::new()))
-                            .as_object_mut()
-                            .unwrap();
+                        let lib = object_mut(proj, "library");
                         ensure_library_entry(lib, nid, "type:mullion", mname)
                     };
 
@@ -8776,21 +8735,9 @@ fn sync_ir_system_types_to_bimc(
                     layout_obj["default_panel"] = json!(pn);
                 }
 
-                let lib = project
-                    .entry("library".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap();
+                let lib = object_mut(project, "library");
                 let _ = ensure_library_entry(lib, next_id, "type:wall", name);
-                project
-                    .entry("types".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap()
-                    .entry("wall".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap()
+                object_mut(object_mut(project, "types"), "wall")
                     .insert(
                         name.to_string(),
                         json!({ "thickness": 0.0, "curtain": layout_obj }),
@@ -8867,26 +8814,14 @@ fn sync_ir_system_types_to_bimc(
                 .unwrap_or(default_thick)
         };
 
-        let lib = project
-            .entry("library".to_string())
-            .or_insert_with(|| Value::Object(Map::new()))
-            .as_object_mut()
-            .unwrap();
+        let lib = object_mut(project, "library");
         let _ = ensure_library_entry(lib, next_id, &format!("type:{}", kind), name);
         let mut to = Map::new();
         to.insert("thickness".to_string(), json!(thick));
         if !out_layers.is_empty() {
             to.insert("layers".to_string(), Value::Array(out_layers));
         }
-        project
-            .entry("types".to_string())
-            .or_insert_with(|| Value::Object(Map::new()))
-            .as_object_mut()
-            .unwrap()
-            .entry(kind.to_string())
-            .or_insert_with(|| Value::Object(Map::new()))
-            .as_object_mut()
-            .unwrap()
+        object_mut(object_mut(project, "types"), kind)
             .insert(name.to_string(), Value::Object(to));
     }
 }
@@ -9296,9 +9231,7 @@ fn ir_profile_to_bimc_sketch(profile: &[Value], holes: Option<&[Value]>) -> Vec<
             }
             pts.push([u, v]);
         }
-        if pts.len() >= 2 {
-            let first = &pts[0];
-            let last = pts.last().unwrap();
+        if let [first, .., last] = &pts[..] {
             if let (Some(fu), Some(fv), Some(lu), Some(lv)) = (
                 first[0].as_f64(),
                 first[1].as_f64(),
@@ -10164,11 +10097,7 @@ fn ensure_bimc_family_and_type(
         {
             fam_obj.insert("work_plane_based".to_string(), json!(true));
         }
-        project
-            .entry("families".to_string())
-            .or_insert_with(|| Value::Object(Map::new()))
-            .as_object_mut()
-            .unwrap()
+        object_mut(project, "families")
             .insert(fam_name.to_string(), Value::Object(fam_obj));
     } else if let Some(fam_obj) = project
         .get_mut("families")
@@ -10192,11 +10121,7 @@ fn ensure_bimc_family_and_type(
                     .collect()
             })
             .unwrap_or_default();
-        let types_map = fam_obj
-            .entry("types".to_string())
-            .or_insert_with(|| Value::Object(Map::new()))
-            .as_object_mut()
-            .unwrap();
+        let types_map = object_mut(fam_obj, "types");
         if !types_map.contains_key(type_name) {
             let mut tv = Map::new();
             if let Some((w, h, _)) = opening_dims {
@@ -10213,11 +10138,7 @@ fn ensure_bimc_family_and_type(
         }
     }
 
-    let lib = project
-        .entry("library".to_string())
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .unwrap();
+    let lib = object_mut(project, "library");
     let fam_guid = ensure_library_entry(lib, next_id, "family", fam_name);
     let ft_guid = ensure_library_entry(
         lib,
@@ -10282,11 +10203,7 @@ fn ensure_readonly_roundtrip_parameters(
     next_id: &mut u64,
     diagnostics: &mut Vec<Value>,
 ) {
-    let lib = project
-        .entry("library".to_string())
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .unwrap();
+    let lib = object_mut(project, "library");
     let _g_sync = ensure_library_entry(lib, next_id, "parameter", "bimmux_sync_key");
     let _g_uid = ensure_library_entry(lib, next_id, "parameter", "revit_unique_id");
 
@@ -10297,11 +10214,7 @@ fn ensure_readonly_roundtrip_parameters(
     let valid_rt_cats =
         filter_bimcraft_param_categories("bimmux_sync_key", &valid_rt_cats, diagnostics);
 
-    let params = project
-        .entry("parameters".to_string())
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .unwrap();
+    let params = object_mut(project, "parameters");
 
     for (pname, desc) in [
         (
@@ -10420,8 +10333,13 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
         })
         .unwrap_or_else(|| "Bimmux Roundtrip".to_string());
 
+    let reader_ids = base_project
+        .as_ref()
+        .map(base_ids_by_reader_sync_key)
+        .unwrap_or_default();
     let mut project = match base_project {
         Some(Value::Object(mut m)) => {
+            check_base_sections(&m)?;
             if !m.get("uid").is_some_and(Value::is_u64) {
                 m.insert(
                     "uid".to_string(),
@@ -10488,7 +10406,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
         }
     }
 
-    // Index existing elements by bimmux_sync_key, guid, and level/grid name (when merging onto --base)
+    // Index existing elements by stored or reader-made sync_key, guid, and level/grid name (when merging onto --base)
     let mut existing_id_by_sync_key: HashMap<String, String> = HashMap::new();
     let mut existing_id_by_guid = crate::guids::GuidIndex::default();
     let mut existing_level_id_by_name: HashMap<String, String> = HashMap::new();
@@ -10545,6 +10463,11 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                 }
             }
         }
+        for (sk, id_s) in reader_ids {
+            if elems.contains_key(&id_s) {
+                existing_id_by_sync_key.entry(sk).or_insert(id_s);
+            }
+        }
     }
 
     ensure_readonly_roundtrip_parameters(&mut project, &mut next_id, &mut diagnostics);
@@ -10555,17 +10478,9 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
             let Some(name) = m.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
                 continue;
             };
-            let lib = project
-                .entry("library".to_string())
-                .or_insert_with(|| Value::Object(Map::new()))
-                .as_object_mut()
-                .unwrap();
+            let lib = object_mut(&mut project, "library");
             let _ = ensure_library_entry(lib, &mut next_id, "material", name);
-            let mats_map = project
-                .entry("materials".to_string())
-                .or_insert_with(|| Value::Object(Map::new()))
-                .as_object_mut()
-                .unwrap();
+            let mats_map = object_mut(&mut project, "materials");
             mats_map.entry(name.to_string()).or_insert_with(|| {
                 let mut mo = Map::new();
                 mo.insert(
@@ -10594,6 +10509,11 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    for sk in ir_elements.iter().filter_map(|el| el.get("sync_key")?.as_str()) {
+        if let Some(id) = existing_id_by_sync_key.get(sk) {
+            existing_id_by_guid.reserve_id(id, sk);
+        }
+    }
     let ir_elements =
         crate::shafts::promote_split_parts(ir_elements, &existing_id_by_guid, &mut diagnostics);
     let ir_elements: &[Value] = &ir_elements;
@@ -10640,27 +10560,17 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
         let name = el.get("name").and_then(Value::as_str).unwrap_or("Level 1");
         let elev = el.get("elevation").and_then(Value::as_f64).unwrap_or(0.0) * unit_scale;
 
-        let (id_str, guid, is_upd) = if let Some(eid) = existing_level_id_by_name.get(name) {
-            let g = project
-                .get("elements")
-                .and_then(Value::as_object)
-                .and_then(|m| m.get(eid))
-                .and_then(|e| e.get("guid"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| deterministic_guid("level", name));
-            (eid.clone(), g, true)
-        } else {
-            resolve_or_alloc_bimc_slot(
-                &mut project,
-                &mut next_id,
-                sk,
-                el,
-                &existing_id_by_sync_key,
-                &existing_id_by_guid,
-                "level",
-            )
-        };
+        let (id_str, guid, is_upd) = resolve_or_alloc_datum_slot(
+            &mut project,
+            &mut next_id,
+            name,
+            sk,
+            el,
+            &existing_level_id_by_name,
+            &existing_id_by_sync_key,
+            &existing_id_by_guid,
+            "level",
+        );
         let mut rec = project
             .get("elements")
             .and_then(Value::as_object)
@@ -10678,11 +10588,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
         existing_level_id_by_name.insert(name.to_string(), id_str.clone());
         level_guid_by_name.insert(name.to_string(), (guid, elev));
         written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
-        project
-            .get_mut("elements")
-            .and_then(Value::as_object_mut)
-            .unwrap()
-            .insert(id_str, Value::Object(rec));
+        object_mut(&mut project, "elements").insert(id_str, Value::Object(rec));
         written_count += 1;
         if is_upd {
             updated_count += 1;
@@ -10705,10 +10611,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
         }
         let id_s = next_id.to_string();
         next_id += 1;
-        project
-            .get_mut("elements")
-            .and_then(Value::as_object_mut)
-            .unwrap()
+        object_mut(&mut project, "elements")
             .insert(
                 id_s,
                 json!({
@@ -10752,27 +10655,17 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                     continue;
                 };
                 let gname = el.get("name").and_then(Value::as_str).unwrap_or("1");
-                let (id_str, guid, is_upd) = if let Some(eid) = existing_grid_id_by_name.get(gname) {
-                    let g = project
-                        .get("elements")
-                        .and_then(Value::as_object)
-                        .and_then(|m| m.get(eid))
-                        .and_then(|e| e.get("guid"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| deterministic_guid("grid", gname));
-                    (eid.clone(), g, true)
-                } else {
-                    resolve_or_alloc_bimc_slot(
-                        &mut project,
-                        &mut next_id,
-                        sk,
-                        el,
-                        &existing_id_by_sync_key,
-                        &existing_id_by_guid,
-                        "grid",
-                    )
-                };
+                let (id_str, guid, is_upd) = resolve_or_alloc_datum_slot(
+                    &mut project,
+                    &mut next_id,
+                    gname,
+                    sk,
+                    el,
+                    &existing_grid_id_by_name,
+                    &existing_id_by_sync_key,
+                    &existing_id_by_guid,
+                    "grid",
+                );
                 let mut rec = project
                     .get("elements")
                     .and_then(Value::as_object)
@@ -10802,11 +10695,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                 rec.remove("params");
                 existing_grid_id_by_name.insert(gname.to_string(), id_str.clone());
                 written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
-                project
-                    .get_mut("elements")
-                    .and_then(Value::as_object_mut)
-                    .unwrap()
-                    .insert(id_str, Value::Object(rec));
+                object_mut(&mut project, "elements").insert(id_str, Value::Object(rec));
                 written_count += 1;
                 if is_upd {
                     updated_count += 1;
@@ -10863,11 +10752,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                 rec.insert("level".to_string(), json!(lvl_guid));
                 rec.insert("points".to_string(), json!(pts));
                 written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
-                project
-                    .get_mut("elements")
-                    .and_then(Value::as_object_mut)
-                    .unwrap()
-                    .insert(id_str, Value::Object(rec));
+                object_mut(&mut project, "elements").insert(id_str, Value::Object(rec));
                 written_count += 1;
                 if is_upd {
                     updated_count += 1;
@@ -10888,22 +10773,10 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                     .filter(|s| !s.is_empty())
                     .unwrap_or("Generic - 200mm");
                 // Ensure wall type exists in project.types.wall (never overwrite existing --base type).
-                project
-                    .entry("types".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap()
-                    .entry("wall".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap()
+                object_mut(object_mut(&mut project, "types"), "wall")
                     .entry(type_name.to_string())
                     .or_insert_with(|| json!({ "thickness": 200.0 }));
-                let lib = project
-                    .entry("library".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap();
+                let lib = object_mut(&mut project, "library");
                 let type_guid = ensure_library_entry(lib, &mut next_id, "type:wall", type_name);
 
                 let (id_str, guid, is_upd) = resolve_or_alloc_bimc_slot(
@@ -11073,11 +10946,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                 );
                 host_guid_by_sync_key.insert(sk.to_string(), guid);
                 written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
-                project
-                    .get_mut("elements")
-                    .and_then(Value::as_object_mut)
-                    .unwrap()
-                    .insert(id_str, Value::Object(rec));
+                object_mut(&mut project, "elements").insert(id_str, Value::Object(rec));
                 written_count += 1;
                 if is_upd {
                     updated_count += 1;
@@ -11146,23 +11015,11 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                     "roof" => 300.0,
                     _ => 200.0,
                 };
-                project
-                    .entry("types".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap()
-                    .entry(kind.to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap()
+                object_mut(object_mut(&mut project, "types"), kind)
                     .entry(type_name.to_string())
                     .or_insert_with(|| json!({ "thickness": fallback_thick }));
 
-                let lib = project
-                    .entry("library".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap();
+                let lib = object_mut(&mut project, "library");
                 let type_guid =
                     ensure_library_entry(lib, &mut next_id, &format!("type:{}", kind), type_name);
 
@@ -11243,11 +11100,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
                 host_guid_by_sync_key.insert(sk.to_string(), guid);
                 written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
-                project
-                    .get_mut("elements")
-                    .and_then(Value::as_object_mut)
-                    .unwrap()
-                    .insert(id_str, Value::Object(rec));
+                object_mut(&mut project, "elements").insert(id_str, Value::Object(rec));
                 written_count += 1;
                 if is_upd {
                     updated_count += 1;
@@ -11327,15 +11180,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    let st_types = project
-                        .entry("types".to_string())
-                        .or_insert_with(|| Value::Object(Map::new()))
-                        .as_object_mut()
-                        .unwrap()
-                        .entry("stair".to_string())
-                        .or_insert_with(|| Value::Object(Map::new()))
-                        .as_object_mut()
-                        .unwrap();
+                    let st_types = object_mut(object_mut(&mut project, "types"), "stair");
                     st_types.entry(tn.to_string()).or_insert_with(|| {
                         json!({
                             "waist": waist_mm.unwrap_or(150.0),
@@ -11346,11 +11191,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                             "stringer_depth": 0.0
                         })
                     });
-                    let lib = project
-                        .entry("library".to_string())
-                        .or_insert_with(|| Value::Object(Map::new()))
-                        .as_object_mut()
-                        .unwrap();
+                    let lib = object_mut(&mut project, "library");
                     let st_guid = ensure_library_entry(lib, &mut next_id, "type:stair", tn);
                     rec.insert("type".to_string(), json!(st_guid));
                 }
@@ -11540,11 +11381,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
                 host_guid_by_sync_key.insert(sk.to_string(), guid);
                 written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
-                project
-                    .get_mut("elements")
-                    .and_then(Value::as_object_mut)
-                    .unwrap()
-                    .insert(id_str, Value::Object(rec));
+                object_mut(&mut project, "elements").insert(id_str, Value::Object(rec));
                 written_count += 1;
                 if is_upd {
                     updated_count += 1;
@@ -11583,11 +11420,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
                 host_guid_by_sync_key.insert(sk.to_string(), guid);
                 written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
-                project
-                    .get_mut("elements")
-                    .and_then(Value::as_object_mut)
-                    .unwrap()
-                    .insert(id_str, Value::Object(rec));
+                object_mut(&mut project, "elements").insert(id_str, Value::Object(rec));
                 written_count += 1;
                 if is_upd {
                     updated_count += 1;
@@ -11628,10 +11461,17 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                     .and_then(|x| x.get("bimcraft_category"))
                     .and_then(Value::as_str);
 
+                // Revit names categories in its own language; the record of the base project knows better.
+                let base_cat =
+                    find_base_record_id(sk, el, &existing_id_by_sync_key, &existing_id_by_guid)
+                        .and_then(|id| bimc_element(&project, id)?.get("category")?.as_str());
+
                 let is_door = ext_bc_cat == Some("door")
+                    || base_cat == Some("door")
                     || revit_cat_str.to_ascii_lowercase().contains("door")
                     || revit_cat_str.to_ascii_lowercase().contains("двер");
                 let is_window = ext_bc_cat == Some("window")
+                    || base_cat == Some("window")
                     || revit_cat_str.to_ascii_lowercase().contains("window")
                     || revit_cat_str.to_ascii_lowercase().contains("окн");
 
@@ -11826,15 +11666,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                                         .get("extensions")
                                         .and_then(|x| x.get("bimcraft_operation"))
                                         .and_then(Value::as_str);
-                                    let types_map = project
-                                        .entry("types".to_string())
-                                        .or_insert_with(|| Value::Object(Map::new()))
-                                        .as_object_mut()
-                                        .unwrap()
-                                        .entry(cat_s.to_string())
-                                        .or_insert_with(|| Value::Object(Map::new()))
-                                        .as_object_mut()
-                                        .unwrap();
+                                    let types_map = object_mut(object_mut(&mut project, "types"), cat_s);
                                     types_map.entry(type_name.to_string()).or_insert_with(|| {
                                         let mut to = Map::new();
                                         to.insert("width".to_string(), json!(dims.0));
@@ -11845,11 +11677,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                                         }
                                         Value::Object(to)
                                     });
-                                    let lib = project
-                                        .entry("library".to_string())
-                                        .or_insert_with(|| Value::Object(Map::new()))
-                                        .as_object_mut()
-                                        .unwrap();
+                                    let lib = object_mut(&mut project, "library");
                                     let type_guid = ensure_library_entry(
                                         lib,
                                         &mut next_id,
@@ -11888,11 +11716,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                             }
                             stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
                             written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
-                            project
-                                .get_mut("elements")
-                                .and_then(Value::as_object_mut)
-                                .unwrap()
-                                .insert(id_str, Value::Object(rec));
+                            object_mut(&mut project, "elements").insert(id_str, Value::Object(rec));
                             written_count += 1;
                             if is_upd {
                                 updated_count += 1;
@@ -11900,6 +11724,12 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                             continue;
                         }
                     }
+                }
+
+                if matches!(base_cat, Some("door" | "window")) {
+                    // The input has no wall to place it in, for example after a pull of some categories only. The
+                    // record of the base project stays as it is; the audit below reports the element.
+                    continue;
                 }
 
                 // General / Face-hosted / Adaptive component
@@ -11986,11 +11816,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                 }
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
                 written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
-                project
-                    .get_mut("elements")
-                    .and_then(Value::as_object_mut)
-                    .unwrap()
-                    .insert(id_str, Value::Object(rec));
+                object_mut(&mut project, "elements").insert(id_str, Value::Object(rec));
                 written_count += 1;
                 if is_upd {
                     updated_count += 1;
@@ -12091,7 +11917,10 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                     .get("extensions")
                     .and_then(|x| x.get("bimcraft_category"))
                     .and_then(Value::as_str);
-                let cat_s = match ext_bc_cat {
+                let base_cat =
+                    find_base_record_id(sk, el, &existing_id_by_sync_key, &existing_id_by_guid)
+                        .and_then(|id| bimc_element(&project, id)?.get("category")?.as_str());
+                let cat_s = match ext_bc_cat.or(base_cat) {
                     Some("window") => "window",
                     Some("door") => "door",
                     _ if sill > 10.0 => "window",
@@ -12178,11 +12007,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                 }
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
                 written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
-                project
-                    .get_mut("elements")
-                    .and_then(Value::as_object_mut)
-                    .unwrap()
-                    .insert(id_str, Value::Object(rec));
+                object_mut(&mut project, "elements").insert(id_str, Value::Object(rec));
                 written_count += 1;
                 if is_upd {
                     updated_count += 1;
@@ -12258,24 +12083,12 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                         (400.0, 400.0)
                     }
                 };
-                let types_map = project
-                    .entry("types".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap()
-                    .entry(types_bucket.to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap();
+                let types_map = object_mut(object_mut(&mut project, "types"), types_bucket);
                 types_map
                     .entry(type_name.to_string())
                     .or_insert_with(|| json!({ "width": cw, "depth": cd, "round": is_round }));
 
-                let lib = project
-                    .entry("library".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap();
+                let lib = object_mut(&mut project, "library");
                 let type_guid =
                     ensure_library_entry(lib, &mut next_id, &format!("type:{}", cat_s), type_name);
 
@@ -12327,11 +12140,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                 }
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
                 written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
-                project
-                    .get_mut("elements")
-                    .and_then(Value::as_object_mut)
-                    .unwrap()
-                    .insert(id_str, Value::Object(rec));
+                object_mut(&mut project, "elements").insert(id_str, Value::Object(rec));
                 written_count += 1;
                 if is_upd {
                     updated_count += 1;
@@ -12373,19 +12182,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                     .unwrap_or(rw);
                 let is_round = diam_opt.is_some()
                     || matches!(cat_s, "pipe" | "conduit");
-                let runs_cat = project
-                    .entry("types".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap()
-                    .entry("runs".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap()
-                    .entry(cat_s.to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap();
+                let runs_cat = object_mut(object_mut(object_mut(&mut project, "types"), "runs"), cat_s);
                 runs_cat.entry(type_name.to_string()).or_insert_with(|| {
                     json!({
                         "width": rw,
@@ -12393,11 +12190,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                         "round": is_round
                     })
                 });
-                let lib = project
-                    .entry("library".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap();
+                let lib = object_mut(&mut project, "library");
                 let type_guid =
                     ensure_library_entry(lib, &mut next_id, &format!("type:{}", cat_s), type_name);
                 let (id_str, guid, is_upd) = resolve_or_alloc_bimc_slot(
@@ -12430,11 +12223,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                 }
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
                 written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
-                project
-                    .get_mut("elements")
-                    .and_then(Value::as_object_mut)
-                    .unwrap()
-                    .insert(id_str, Value::Object(rec));
+                object_mut(&mut project, "elements").insert(id_str, Value::Object(rec));
                 written_count += 1;
                 if is_upd {
                     updated_count += 1;
@@ -12476,11 +12265,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                 rec.insert("point".to_string(), json!([loc[0], loc[1]]));
                 stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
                 written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
-                project
-                    .get_mut("elements")
-                    .and_then(Value::as_object_mut)
-                    .unwrap()
-                    .insert(id_str, Value::Object(rec));
+                object_mut(&mut project, "elements").insert(id_str, Value::Object(rec));
                 written_count += 1;
                 if is_upd {
                     updated_count += 1;
@@ -12522,16 +12307,8 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
         if let Some(elems) = project.get_mut("elements").and_then(Value::as_object_mut) {
             for (wall_id, cells) in curtain_openings_by_wall_id {
                 if let Some(w_obj) = elems.get_mut(&wall_id).and_then(Value::as_object_mut) {
-                    let curtain_obj = w_obj
-                        .entry("curtain".to_string())
-                        .or_insert_with(|| Value::Object(Map::new()))
-                        .as_object_mut()
-                        .unwrap();
-                    let openings_arr = curtain_obj
-                        .entry("openings".to_string())
-                        .or_insert_with(|| Value::Array(Vec::new()))
-                        .as_array_mut()
-                        .unwrap();
+                    let curtain_obj = object_mut(w_obj, "curtain");
+                    let openings_arr = array_mut(curtain_obj, "openings");
                     for [c, r] in cells {
                         let entry = json!([c, r]);
                         if !openings_arr.contains(&entry) {
@@ -12995,17 +12772,9 @@ fn sanitize_and_register_bimc_parameters(
         if cat == "component" && all_family_param_names.contains(&pname) {
             continue;
         }
-        let lib = project
-            .entry("library".to_string())
-            .or_insert_with(|| Value::Object(Map::new()))
-            .as_object_mut()
-            .unwrap();
+        let lib = object_mut(project, "library");
         let _ = ensure_library_entry(lib, next_id, "parameter", &pname);
-        let params_obj = project
-            .entry("parameters".to_string())
-            .or_insert_with(|| Value::Object(Map::new()))
-            .as_object_mut()
-            .unwrap();
+        let params_obj = object_mut(project, "parameters");
         let entry = params_obj.entry(pname).or_insert_with(|| {
             json!({
                 "kind": inferred_kind,
@@ -13014,11 +12783,7 @@ fn sanitize_and_register_bimc_parameters(
             })
         });
         if let Some(po) = entry.as_object_mut() {
-            let cats = po
-                .entry("categories".to_string())
-                .or_insert_with(|| Value::Array(Vec::new()))
-                .as_array_mut()
-                .unwrap();
+            let cats = array_mut(po, "categories");
             let cv = json!(cat);
             if !cats.contains(&cv) {
                 cats.push(cv);
@@ -13027,9 +12792,105 @@ fn sanitize_and_register_bimc_parameters(
     }
 }
 
-/// Record id, GUID and "already exists" flag for an IR element: by `sync_key`, then by the BIMCraft GUID it was read
-/// with, else a new record. Further parts of a slab split by a shaft carry the GUID of the whole slab, which belongs
-/// to the first part, so they get records of their own.
+/// Record ids of a `--base` project by the `sync_key` that `bimcraft read` gives its elements. An element drawn in
+/// BIMCraft has no stored key, so the reader makes one up, and Revit returns only that key. Running the reader itself
+/// keeps the keys equal on both sides, with the numbering of levels and grids that share a name.
+fn base_ids_by_reader_sync_key(base: &Value) -> HashMap<String, String> {
+    let Ok(ir) = convert_bimc_project(base, None, None, "internal", None, false) else {
+        return HashMap::new();
+    };
+    ir.get("elements")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        // Further parts of a slab split by a shaft have no record of their own.
+        .filter(|el| crate::shafts::split_part_index(el).is_none_or(|i| i == 0))
+        .filter_map(|el| {
+            let sync_key = el.get("sync_key")?.as_str()?;
+            let id = el.get("extensions")?.get("bimcraft_id")?.as_str()?;
+            Some((sync_key.to_string(), id.to_string()))
+        })
+        .collect()
+}
+
+fn bimc_element<'a>(project: &'a Map<String, Value>, id: &str) -> Option<&'a Value> {
+    project.get("elements").and_then(|m| m.get(id))
+}
+
+/// GUID the IR element was read with. Further parts of a slab split by a shaft carry the GUID of the whole slab, which
+/// belongs to the first part.
+fn source_bimcraft_guid(ir_el: &Value) -> Option<&str> {
+    ir_el
+        .get("extensions")
+        .and_then(|x| x.get("bimcraft_guid"))
+        .and_then(Value::as_str)
+        .filter(|_| crate::shafts::split_part_index(ir_el).is_none_or(|i| i == 0))
+}
+
+/// Record of the base project for an IR element: by `sync_key`, then by the BIMCraft GUID it was read with. A record
+/// that belongs to another IR element is not returned.
+fn find_base_record_id<'a>(
+    sync_key: &str,
+    ir_el: &Value,
+    by_sk: &'a HashMap<String, String>,
+    by_guid: &'a crate::guids::GuidIndex,
+) -> Option<&'a String> {
+    let free = |id: &&String| by_guid.is_id_free(id, sync_key);
+    by_sk
+        .get(sync_key)
+        .filter(free)
+        .or_else(|| by_guid.get(source_bimcraft_guid(ir_el)?).filter(free))
+}
+
+/// Takes an existing record: its id, its GUID and the "already exists" flag.
+fn take_base_record(
+    project: &Map<String, Value>,
+    id: &str,
+    guid_seed: &str,
+    by_guid: &crate::guids::GuidIndex,
+    cat: &str,
+) -> (String, String, bool) {
+    by_guid.take_id(id);
+    let guid = bimc_element(project, id)
+        .and_then(|e| e.get("guid"))
+        .and_then(Value::as_str)
+        .filter(|g| !g.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| by_guid.claim_generated(cat, guid_seed));
+    (id.to_string(), guid, true)
+}
+
+/// Same as `resolve_or_alloc_bimc_slot` for a level or a grid. These are matched by name first, because other elements
+/// refer to them by name; a renamed one is found by its `sync_key`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_or_alloc_datum_slot(
+    project: &mut Map<String, Value>,
+    next_id: &mut u64,
+    name: &str,
+    sync_key: &str,
+    ir_el: &Value,
+    by_name: &HashMap<String, String>,
+    by_sk: &HashMap<String, String>,
+    by_guid: &crate::guids::GuidIndex,
+    cat: &str,
+) -> (String, String, bool) {
+    // The record may have been renamed earlier in this write.
+    let same_name = |id: &&String| {
+        bimc_element(project, id).and_then(|e| e.get("name")).and_then(Value::as_str) == Some(name)
+    };
+    let existing = by_sk
+        .get(sync_key)
+        .filter(same_name)
+        .filter(|id| by_guid.is_id_free(id, sync_key))
+        .or_else(|| by_name.get(name).filter(same_name));
+    match existing {
+        Some(id) => take_base_record(project, id, name, by_guid, cat),
+        None => resolve_or_alloc_bimc_slot(project, next_id, sync_key, ir_el, by_sk, by_guid, cat),
+    }
+}
+
+/// Record id, GUID and "already exists" flag for an IR element: the record of the base project it belongs to, else a
+/// new record.
 ///
 /// A new GUID never repeats one of the project. BIMCraft property lines have no `params` to keep a `sync_key`, so an
 /// earlier write of the same element is found by its generated GUID.
@@ -13042,40 +12903,16 @@ fn resolve_or_alloc_bimc_slot(
     by_guid: &crate::guids::GuidIndex,
     cat: &str,
 ) -> (String, String, bool) {
-    if let Some(existing_id) = by_sk.get(sync_key) {
-        let g = project
-            .get("elements")
-            .and_then(Value::as_object)
-            .and_then(|m| m.get(existing_id))
-            .and_then(|e| e.get("guid"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| by_guid.claim_generated(cat, sync_key));
-        by_guid.mark_used(&g);
-        return (existing_id.clone(), g, true);
+    let existing = find_base_record_id(sync_key, ir_el, by_sk, by_guid).or_else(|| {
+        (cat == "propertyline" && !sync_key.is_empty())
+            .then(|| by_guid.get(&deterministic_guid(cat, sync_key)))
+            .flatten()
+            .filter(|id| by_guid.is_id_free(id, sync_key))
+    });
+    if let Some(id) = existing {
+        return take_base_record(project, id, sync_key, by_guid, cat);
     }
-    let source_guid = ir_el
-        .get("extensions")
-        .and_then(|x| x.get("bimcraft_guid"))
-        .and_then(Value::as_str)
-        .filter(|_| crate::shafts::split_part_index(ir_el).is_none_or(|i| i == 0));
-    if let Some(bc_guid) = source_guid {
-        if let Some(existing_id) = by_guid.get(bc_guid) {
-            by_guid.mark_used(bc_guid);
-            return (existing_id.clone(), bc_guid.to_string(), true);
-        }
-    }
-    if cat == "propertyline" && !sync_key.is_empty() {
-        let g = deterministic_guid(cat, sync_key);
-        if let Some(existing_id) = by_guid.get(&g).filter(|_| !by_guid.is_used(&g)) {
-            by_guid.mark_used(&g);
-            return (existing_id.clone(), g, true);
-        }
-    }
-    while project
-        .get("elements")
-        .and_then(Value::as_object)
-        .is_some_and(|m| m.contains_key(&next_id.to_string()))
+    while bimc_element(project, &next_id.to_string()).is_some()
         || project
             .get("library")
             .and_then(Value::as_object)
@@ -13085,7 +12922,7 @@ fn resolve_or_alloc_bimc_slot(
     }
     let id_str = next_id.to_string();
     *next_id += 1;
-    let guid = source_guid
+    let guid = source_bimcraft_guid(ir_el)
         .filter(|g| by_guid.claim(g))
         .map(str::to_string)
         .unwrap_or_else(|| by_guid.claim_generated(cat, if sync_key.is_empty() { &id_str } else { sync_key }));
@@ -13184,6 +13021,7 @@ fn stamp_bimc_curtain_part_params(rec: &mut Map<String, Value>, curtain: Option<
     }
 }
 
+/// Write a project as `.bimc`. The file at `path` is replaced only once the new one is complete.
 pub fn write_bimc_file(path: &Path, project: &Value, plain_json: bool) -> Result<(), CliError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -13204,54 +13042,39 @@ pub fn write_bimc_file(path: &Path, project: &Value, plain_json: bool) -> Result
         )
     })?;
 
-    if plain_json {
-        fs::write(path, &json_bytes).map_err(|e| {
+    crate::atomic_file::replace_file(path, |file| {
+        if plain_json {
+            return file.write_all(&json_bytes).map_err(|e| {
+                err_internal(
+                    "WRITE_FAILED",
+                    format!("Failed writing '{}': {}", path.display(), e),
+                    "Check disk space and permissions.",
+                    None,
+                )
+            });
+        }
+        let zip_error = |what: &str, e: &dyn std::fmt::Display| {
             err_internal(
-                "WRITE_FAILED",
-                format!("Failed writing '{}': {}", path.display(), e),
-                "Check output path permissions.",
+                "BIMC_ZIP_ERROR",
+                format!("Failed {what} '{}': {e}", path.display()),
+                "Check disk space and permissions.",
                 None,
             )
-        })?;
-        return Ok(());
-    }
-
-    let file = fs::File::create(path).map_err(|e| {
-        err_internal(
-            "WRITE_FAILED",
-            format!("Failed creating '{}': {}", path.display(), e),
-            "Check output path permissions.",
-            None,
-        )
-    })?;
-    let mut zip_w = zip::ZipWriter::new(file);
-    let opts = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
-    zip_w.start_file("project.json", opts).map_err(|e| {
-        err_internal(
-            "BIMC_ZIP_ERROR",
-            format!("Failed writing project.json entry in '{}': {}", path.display(), e),
-            "Check disk space and permissions.",
-            None,
-        )
-    })?;
-    zip_w.write_all(&json_bytes).map_err(|e| {
-        err_internal(
-            "BIMC_ZIP_ERROR",
-            format!("Failed writing ZIP bytes in '{}': {}", path.display(), e),
-            "Check disk space and permissions.",
-            None,
-        )
-    })?;
-    zip_w.finish().map_err(|e| {
-        err_internal(
-            "BIMC_ZIP_ERROR",
-            format!("Failed finalizing ZIP '{}': {}", path.display(), e),
-            "Check disk space and permissions.",
-            None,
-        )
-    })?;
-    Ok(())
+        };
+        let mut zip_w = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zip_w
+            .start_file("project.json", opts)
+            .map_err(|e| zip_error("writing project.json entry in", &e))?;
+        zip_w
+            .write_all(&json_bytes)
+            .map_err(|e| zip_error("writing ZIP bytes in", &e))?;
+        zip_w
+            .finish()
+            .map_err(|e| zip_error("finalizing ZIP", &e))?;
+        Ok(())
+    })
 }
 
 fn run_bimcraft_write(
@@ -13295,7 +13118,7 @@ fn run_bimcraft_write(
         if !res.diagnostics.is_empty() {
             out_obj["diagnostics"] = Value::Array(res.diagnostics);
         }
-        println!("{}", serde_json::to_string(&out_obj).unwrap());
+        println!("{}", out_obj);
     } else {
         for d in &res.diagnostics {
             if let Some(msg) = d.get("message").and_then(Value::as_str) {

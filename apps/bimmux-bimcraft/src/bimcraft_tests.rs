@@ -5166,3 +5166,179 @@ fn curtain_part_parameters_prefix_roundtrip() {
     );
     assert_eq!(cw2["parameters"]["RUS_Wall"], "Storefront A");
 }
+
+/// Project drawn in BIMCraft: no element has a `bimmux_sync_key`.
+fn native_project() -> Value {
+    let square = |x: f64, y: f64, a: f64| json!([[x, y], [x + a, y], [x + a, y + a], [x, y + a]]);
+    json!({
+        "uid": 2401,
+        "next_id": 100,
+        "library": {
+            "50": { "kind": "type:wall", "name": "Wall 200", "guid": "wt-1" },
+            "51": { "kind": "type:door", "name": "D 900", "guid": "dt-1" },
+            "52": { "kind": "type:window", "name": "W 1200", "guid": "nt-1" }
+        },
+        "types": {
+            "wall": { "Wall 200": { "thickness": 200.0, "guid": "wt-1" } },
+            "door": { "D 900": { "width": 900.0, "height": 2100.0, "guid": "dt-1" } },
+            "window": { "W 1200": { "width": 1200.0, "height": 1500.0, "sill": 900.0, "guid": "nt-1" } }
+        },
+        "elements": {
+            "1": { "guid": "a1000000-level-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "2": { "guid": "a2000000-level-2", "category": "level", "name": "Level 2", "elevation": 3000.0 },
+            "3": { "guid": "a3000000-grid", "category": "grid", "name": "A", "start": [0.0, -1000.0], "end": [0.0, 9000.0] },
+            "4": { "guid": "b1000000-wall-s", "category": "wall", "type": "wt-1", "level": "a1000000-level-1",
+                   "start": [0.0, 0.0], "end": [8000.0, 0.0], "height": 3000.0 },
+            "5": { "guid": "b2000000-wall-e", "category": "wall", "type": "wt-1", "level": "a1000000-level-1",
+                   "start": [8000.0, 0.0], "end": [8000.0, 8000.0], "height": 3000.0 },
+            "6": { "guid": "b3000000-wall-n", "category": "wall", "type": "wt-1", "level": "a1000000-level-1",
+                   "start": [8000.0, 8000.0], "end": [0.0, 8000.0], "height": 3000.0 },
+            "7": { "guid": "b4000000-wall-w", "category": "wall", "type": "wt-1", "level": "a1000000-level-1",
+                   "start": [0.0, 8000.0], "end": [0.0, 0.0], "height": 3000.0 },
+            "8": { "guid": "c1000000-floor", "category": "floor", "level": "a1000000-level-1", "boundary": square(0.0, 0.0, 8000.0) },
+            "9": { "guid": "d1000000-door", "category": "door", "type": "dt-1", "host": "b1000000-wall-s", "offset": 2000.0, "sill": 0.0 },
+            "10": { "guid": "d2000000-window", "category": "window", "type": "nt-1", "host": "b1000000-wall-s", "offset": 5000.0, "sill": 900.0 },
+            "11": { "guid": "e1000000-column", "category": "column", "level": "a1000000-level-1", "at": [4000.0, 4000.0], "height": 3000.0 },
+            "12": { "guid": "e2000000-room", "category": "room", "level": "a1000000-level-1", "name": "Hall", "number": "1", "point": [2000.0, 2000.0] },
+            "13": { "guid": "e3000000-plot", "category": "propertyline", "name": "Plot", "level": "a1000000-level-1", "points": square(-5000.0, -5000.0, 30000.0) },
+            "14": { "guid": "f1000000-stair", "category": "stair", "level": "a1000000-level-1", "top_level": "a2000000-level-2",
+                    "start": [12000.0, 2000.0], "angle": 0.0, "width": 1200.0 },
+            "15": { "guid": "f2000000-ramp", "category": "ramp", "level": "a1000000-level-1", "start": [12000.0, 6000.0], "height": 600.0, "width": 1500.0 },
+            "16": { "guid": "f3000000-rail-host", "category": "railing", "host": "f1000000-stair", "side": "left" },
+            "17": { "guid": "f4000000-rail-path", "category": "railing", "level": "a2000000-level-2", "path": [[0.0, 0.0], [4000.0, 0.0]] }
+        }
+    })
+}
+
+/// What `bimmux pull` returns for elements that `bimcraft read` sent to Revit: the keys, but no `extensions`.
+fn pulled(project: &Value) -> Value {
+    let mut ir = convert_bimc_project(project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+    for el in ir["elements"].as_array_mut().unwrap() {
+        el.as_object_mut().unwrap().remove("extensions");
+    }
+    ir
+}
+
+/// Category and GUID of every record by its id.
+fn identities(project: &Value) -> BTreeMap<String, (String, String)> {
+    let text = |v: &Value| v.as_str().unwrap().to_string();
+    let elements = project["elements"].as_object().unwrap();
+    elements.iter().map(|(id, e)| (id.clone(), (text(&e["category"]), text(&e["guid"])))).collect()
+}
+
+fn ir_element<'a>(ir: &'a mut Value, key_part: &str) -> &'a mut Value {
+    let elements = ir["elements"].as_array_mut().unwrap();
+    elements.iter_mut().find(|e| e["sync_key"].as_str().unwrap().contains(key_part)).unwrap()
+}
+
+#[test]
+fn issue24_native_elements_are_updated_in_base_after_a_revit_round_trip() {
+    let base = native_project();
+    let mut ir = pulled(&base);
+    let count = base["elements"].as_object().unwrap().len();
+    assert_eq!(ir["elements"].as_array().unwrap().len(), count);
+    ir_element(&mut ir, "bimcraft/wall/b1000000")["height"] = json!(3300.0);
+
+    // Through a file, as the command does it.
+    let path = std::env::temp_dir().join(format!("bimmux_issue24_{}.bimc", std::process::id()));
+    write_bimc_file(&path, &base, false).unwrap();
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, Some(read_bimc_json(&path).unwrap()), None).unwrap();
+    write_bimc_file(&path, &res.project, false).unwrap();
+    let first = read_bimc_json(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+
+    assert_eq!((res.written, res.updated, res.skipped), (count, count, 0));
+    assert_eq!(identities(&first), identities(&base));
+    assert_eq!(first["elements"]["4"]["height"], 3300.0);
+    assert_eq!(first["elements"]["9"]["host"], "b1000000-wall-s");
+    assert_eq!(first["elements"]["16"]["host"], "f1000000-stair");
+
+    // The next round finds the same records, now also by the stored keys.
+    let second = convert_ir_to_bimc_project_with_diagnostics(&pulled(&first), Some(first), None).unwrap();
+    assert_eq!((second.written, second.updated), (count, count));
+    assert_eq!(identities(&second.project), identities(&base));
+}
+
+#[test]
+fn issue24_levels_with_one_name_and_a_renamed_level_keep_their_records() {
+    let mut base = native_project();
+    base["elements"]["20"] = json!({ "guid": "a4000000-level-2b", "category": "level", "name": "Level 2", "elevation": 6000.0 });
+    let mut ir = pulled(&base);
+    ir_element(&mut ir, "bimcraft/level/Level_1")["name"] = json!("Ground");
+    for el in ir["elements"].as_array_mut().unwrap() {
+        if el["level"] == "Level 1" {
+            el["level"] = json!("Ground");
+        }
+    }
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, Some(base.clone()), None).unwrap();
+    assert_eq!(identities(&res.project), identities(&base));
+    assert_eq!(res.project["elements"]["1"]["name"], "Ground");
+    assert_eq!(res.project["elements"]["2"]["elevation"], 3000.0);
+    assert_eq!(res.project["elements"]["20"]["elevation"], 6000.0);
+}
+
+#[test]
+fn issue24_copies_with_one_bimcraft_guid_never_share_a_base_record() {
+    let base = native_project();
+    let read = convert_bimc_project(&base, None, None, "internal", None, false).unwrap();
+    let mut original = read["elements"].as_array().unwrap().iter().find(|e| e["kind"] == "wall").unwrap().clone();
+    let mut copy = original.clone();
+    copy["sync_key"] = json!("revit/wall/copy");
+    copy["height"] = json!(1000.0);
+    let level = json!({ "sync_key": "l1", "kind": "level", "name": "Level 1", "elevation": 0.0 });
+    let written = |walls: [&Value; 2]| {
+        let ir = json!({ "schema_version": "0.3", "units": "mm", "elements": [level, walls[0], walls[1]] });
+        convert_ir_to_bimc_project_with_diagnostics(&ir, Some(base.clone()), None).unwrap()
+    };
+    let check = |res: BimcWriteResult, kept_height: f64| {
+        assert_eq!((res.written, res.updated), (3, 2));
+        let guids: HashSet<String> = identities(&res.project).into_values().map(|(_, g)| g).collect();
+        assert_eq!(guids.len(), base["elements"].as_object().unwrap().len() + 1);
+        assert_eq!(res.project["elements"]["4"]["height"], kept_height);
+    };
+    // The element with the key of the record keeps it, also when the copy comes first.
+    check(written([&original, &copy]), 3000.0);
+    check(written([&copy, &original]), 3000.0);
+    // Without such a key, the first one gets the record.
+    original["sync_key"] = json!("revit/wall/other");
+    check(written([&copy, &original]), 1000.0);
+}
+
+#[test]
+fn issue24_door_without_its_wall_in_the_input_leaves_the_base_door_alone() {
+    let base = native_project();
+    let mut ir = pulled(&base);
+    ir["elements"].as_array_mut().unwrap().retain(|e| e["kind"] == "level" || e["kind"] == "family_instance");
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, Some(base.clone()), None).unwrap();
+    assert_eq!((res.updated, res.skipped), (2, 2));
+    assert_eq!(res.project["elements"]["9"], base["elements"]["9"]);
+    assert_eq!(res.project["elements"]["10"], base["elements"]["10"]);
+}
+
+#[test]
+fn issue24_slab_split_by_a_shaft_is_updated_in_base_without_extensions() {
+    let mut base = native_project();
+    // The shaft crosses the whole floor and leaves two parts.
+    base["elements"]["21"] = json!({
+        "guid": "c2000000-shaft", "category": "shaft", "level": "a1000000-level-1", "base_offset": -1000.0, "height": 2000.0,
+        "boundary": [[3000.0, -500.0], [5000.0, -500.0], [5000.0, 8500.0], [3000.0, 8500.0]]
+    });
+    let ir = pulled(&base);
+    let floors = ir["elements"].as_array().unwrap().iter().filter(|e| e["kind"] == "floor").count();
+    assert_eq!(floors, 2);
+    let (project, _, _) = convert_ir_to_bimc_project(&ir, Some(base.clone()), None).unwrap();
+    assert_eq!(identities(&project), identities(&base));
+    assert_eq!(project["elements"]["8"]["boundary"], base["elements"]["8"]["boundary"]);
+}
+
+#[test]
+fn base_section_of_a_wrong_type_is_an_error() {
+    for (pointer, section) in [("/library", "library"), ("/types/wall", "types.wall"), ("/elements", "elements")] {
+        let mut base = native_project();
+        *base.pointer_mut(pointer).unwrap() = json!([1]);
+        let err = convert_ir_to_bimc_project(&json!({ "elements": [] }), Some(base), None).unwrap_err();
+        assert!(err.to_json_envelope().to_string().contains(&format!("'{section}'")));
+    }
+}

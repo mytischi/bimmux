@@ -4,10 +4,12 @@
 //! git-style plugin dispatch as `bimmux bimcraft read|write|init-map ...`.
 
 mod annotations;
+mod atomic_file;
 mod bimcraft;
 mod curtain;
 mod curtain_source;
 mod guids;
+mod json_mut;
 mod railings;
 mod ramps;
 mod shafts;

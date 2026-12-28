@@ -870,13 +870,15 @@ pub fn find_slab_record(
     el: &Value,
     sk: &str,
     by_sync_key: &HashMap<String, String>,
-    by_guid: &HashMap<String, String>,
+    by_guid: &crate::guids::GuidIndex,
 ) -> Option<SlabRecordRef> {
     if let Some(id) = by_sync_key.get(sk) {
         return Some(SlabRecordRef { id: id.clone(), own: true });
     }
     bimcraft_guid(el)
         .and_then(|g| by_guid.get(g))
+        // A copy of a slab has the GUID of the slab too, but is not cut from it.
+        .filter(|id| split_part_index(el).is_some() || by_guid.is_id_free(id, sk))
         .or_else(|| by_sync_key.get(strip_split_part_suffix(sk)))
         .map(|id| SlabRecordRef { id: id.clone(), own: false })
 }
