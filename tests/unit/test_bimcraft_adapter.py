@@ -683,4 +683,203 @@ def test_bimcraft_drawings_read_write_and_schema_v04(tmp_path: Path):
     assert written_proj["elements"]["21"]["runs"] == [{"from": 0, "to": 6, "bold": True}]
 
 
+def test_bimcraft_phase2a_tags_spots_dimensions_schema_v04_and_roundtrip(tmp_path: Path):
+    """ARC-215a: tags, spots (elevation/coordinate/slope), and linear/aligned dimensions validate
+    against schema/scene-ir.v0.4.json and round-trip via `--base` preserving GUIDs and `locked`."""
+    plugin = _find_bimcraft_plugin_bin()
+    if plugin is None:
+        pytest.skip("bimmux-bimcraft Rust binary not built in target/")
+    jsonschema = pytest.importorskip("jsonschema")
+
+    lvl_guid = "11111111-1111-4111-8111-111111111111"
+    grid_a = "11111101-2222-4111-8111-111111111101"
+    grid_b = "11111102-2222-4111-8111-111111111102"
+    wall1 = "22222201-2222-4222-8222-222222222201"
+    wall2 = "22222202-2222-4222-8222-222222222202"
+    door1 = "22222210-2222-4222-8222-222222222210"
+    floor1 = "22222220-2222-4222-8222-222222222220"
+    room1 = "22222230-2222-4222-8222-222222222230"
+    sec1 = "33333333-3333-4333-8333-333333333333"
+    tag_door = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa01"
+    tag_room = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa02"
+    spot_elev = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb01"
+    spot_coord = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb02"
+    spot_slope = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb03"
+    dim_aligned = "cccccccc-cccc-4ccc-8ccc-cccccccccc01"
+    dim_linear = "cccccccc-cccc-4ccc-8ccc-cccccccccc02"
+
+    project = {
+        "format": 22,
+        "uid": 21599,
+        "coordinates": {"base": [5000.0, 8000.0, 200.0], "survey": [0.0, 0.0, 0.0]},
+        "types": {
+            "wall": {"W200": {"thickness": 200.0}},
+            "floor": {"F200": {"thickness": 200.0}},
+        },
+        "families": {
+            "Single Door": {
+                "category": "door",
+                "parameters": [
+                    {"name": "Width", "kind": "length", "value": 900.0},
+                    {"name": "Height", "kind": "length", "value": 2100.0},
+                ],
+                "types": {"900x2100": {"Width": 900.0, "Height": 2100.0}},
+            }
+        },
+        "library": {
+            "1": {"kind": "type:wall", "name": "W200", "guid": "wt-200"},
+            "2": {"kind": "type:floor", "name": "F200", "guid": "fl-200"},
+            "3": {"kind": "family", "name": "Single Door", "guid": "f-door"},
+            "4": {"kind": "family-type", "name": "Single Door: 900x2100", "guid": "ft-door"},
+        },
+        "elements": {
+            "10": {"guid": lvl_guid, "category": "level", "name": "Level 1", "elevation": 200.0},
+            "11": {"guid": grid_a, "category": "grid", "name": "A", "start": [5000.0, 7000.0], "end": [5000.0, 13000.0]},
+            "12": {"guid": grid_b, "category": "grid", "name": "B", "start": [11000.0, 7000.0], "end": [11000.0, 13000.0]},
+            "13": {
+                "guid": wall1,
+                "category": "wall",
+                "type": "wt-200",
+                "level": lvl_guid,
+                "start": [5000.0, 8000.0],
+                "end": [11000.0, 8000.0],
+                "height": 3000.0,
+            },
+            "14": {
+                "guid": wall2,
+                "category": "wall",
+                "type": "wt-200",
+                "level": lvl_guid,
+                "start": [5000.0, 12000.0],
+                "end": [11000.0, 12000.0],
+                "height": 3000.0,
+            },
+            "15": {
+                "guid": door1,
+                "category": "door",
+                "family": "f-door",
+                "type": "ft-door",
+                "host": wall1,
+                "offset": 2500.0,
+                "sill": 0.0,
+                "mark": "D-01",
+            },
+            "16": {
+                "guid": floor1,
+                "category": "floor",
+                "type": "fl-200",
+                "level": lvl_guid,
+                "offset": 0.0,
+                "boundary": [[5000.0, 8000.0], [11000.0, 8000.0], [11000.0, 12000.0], [5000.0, 12000.0]],
+            },
+            "17": {
+                "guid": room1,
+                "category": "room",
+                "level": lvl_guid,
+                "point": [8000.0, 10000.0],
+                "name": "Office",
+                "number": "101",
+            },
+            "20": {
+                "guid": sec1,
+                "category": "section",
+                "name": "Section 1",
+                "start": [5000.0, 10000.0],
+                "end": [11000.0, 10000.0],
+                "depth": 4000.0,
+                "crop": [-200.0, 3600.0],
+            },
+            "30": {"guid": tag_door, "category": "tag", "host": door1, "offset": [0.0, 400.0], "leader": True, "label": "Mark"},
+            "31": {"guid": tag_room, "category": "tag", "host": room1, "offset": [100.0, -150.0], "leader": False},
+            "32": {"guid": spot_elev, "category": "spot", "view": lvl_guid, "host": floor1, "at": [6500.0, 9500.0]},
+            "33": {"guid": spot_coord, "category": "spot", "view": lvl_guid, "at": [5500.0, 8500.0], "end": [5900.0, 8900.0], "coordinate": True},
+            "34": {"guid": spot_slope, "category": "spot", "view": lvl_guid, "host": floor1, "at": [9500.0, 10500.0], "slope": True},
+            "35": {
+                "guid": dim_aligned,
+                "category": "dimension",
+                "level": lvl_guid,
+                "kind": "aligned",
+                "refs": [{"id": wall1, "face": "left"}, {"id": wall2, "face": "right"}],
+                "at": [12000.0, 10000.0],
+                "type": "Diagonal - 2.5mm Arial",
+                "locked": True,
+            },
+            "36": {
+                "guid": dim_linear,
+                "category": "dimension",
+                "level": lvl_guid,
+                "kind": "linear",
+                "orient": "horizontal",
+                "refs": [
+                    {"id": grid_a, "face": "centre"},
+                    {"id": door1, "face": "centre"},
+                    {"id": grid_b, "face": "centre"},
+                ],
+                "at": [8000.0, 6800.0],
+                "type": "Diagonal - 2.5mm Arial",
+                "texts": [
+                    {"segment": 0, "prefix": "CLR ", "suffix": " mm"},
+                    {"segment": 1, "replace": "EQ-OPEN"},
+                ],
+            },
+        },
+    }
+    bimc = tmp_path / "phase2a.bimc"
+    bimc.write_text(json.dumps(project), encoding="utf-8")
+
+    ir_path = tmp_path / "phase2a.v04.json"
+    r_read = subprocess.run(
+        [
+            str(plugin),
+            "read",
+            str(bimc),
+            "--origin",
+            "project_base",
+            "--no-auto-map",
+            "--drawings",
+            "--out",
+            str(ir_path),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    meta = json.loads(r_read.stdout.strip())
+    assert meta["ok"] is True
+    assert meta["schema_version"] == "0.4"
+    assert meta["drawing_items"] == 7
+
+    ir_doc = json.loads(ir_path.read_text(encoding="utf-8"))
+    schema_v04 = json.loads(SCHEMA_V04_PATH.read_text(encoding="utf-8"))
+    errs = list(jsonschema.Draft202012Validator(schema_v04).iter_errors(ir_doc))
+    assert not errs, f"IR v0.4 Phase 2a schema errors: {[e.message for e in errs]}"
+    assert ir_doc["drawings"]["complete"] is True
+
+    out_bimc = tmp_path / "phase2a_rt.bimc"
+    subprocess.run(
+        [
+            str(plugin),
+            "write",
+            str(out_bimc),
+            str(ir_path),
+            "--base",
+            str(bimc),
+            "--plain-json",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    rt_proj = json.loads(out_bimc.read_text(encoding="utf-8"))
+    for elem_id in ("30", "31", "32", "33", "34", "35", "36"):
+        assert rt_proj["elements"][elem_id] == project["elements"][elem_id], (
+            f"Phase 2a record id={elem_id} changed during --base round-trip"
+        )
+    assert rt_proj["elements"]["35"]["locked"] is True
+
+
 

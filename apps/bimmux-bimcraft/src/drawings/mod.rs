@@ -1,29 +1,38 @@
-//! BIMCraft <-> Scene/BIM IR v0.4 2D drawings & annotation types adapter (ARC-214b-1).
+//! BIMCraft <-> Scene/BIM IR v0.4 2D drawings & annotation types adapter (ARC-214b-1, ARC-215a).
 //!
 //! Covers:
 //! - Phase 1 views: `floor_plan`, `ceiling_plan`, `section`
 //! - Phase 1 items: `text_note`, `detail_line`, `revision_cloud`, `filled_region`
+//! - Phase 2a items: `tag`, `spot` (`elevation`/`coordinate`/`slope`), linear/aligned `dimension`
 //! - Top-level `annotation_types[]`: `text`, `line_pattern`, `line_style`, `fill_pattern`, `filled_region`
 //! - F2 `coord_system` un-shifting (model elements + drawings together on write)
 //! - Full-GUID deterministic keys, sibling sidecar `<project>.bimc.bimmux.json`, surgical `--base` patching,
 //!   and safe pruning of sidecar-tracked records.
 
+pub mod dimensions;
 pub mod identity;
 pub mod lines;
 pub mod notes;
+pub mod refs;
 pub mod regions;
+pub mod spots;
+pub mod tags;
 pub mod types;
 pub mod views;
 
 use crate::guids::GuidIndex;
 use crate::json_mut::object_mut;
 use bimmux_ir::errors::CliError;
+use dimensions::{apply_dimension, extract_dimension};
 use identity::{normalize_guid_hex, DrawingSidecar};
 use lines::{apply_detail_line_or_cloud, extract_detail_line_or_cloud, LineExportOutcome};
 use notes::{apply_text_note, extract_text_note};
+use refs::{ExportRefIndex, WriteTargetIndex};
 use regions::{apply_filled_region, extract_filled_region};
 use serde_json::{json, Map, Value};
+use spots::{apply_spot, extract_spot};
 use std::collections::{HashMap, HashSet};
+use tags::{apply_tag, extract_tag};
 use types::{extract_annotation_types, merge_annotation_types_into_bimc, TypeRefUsage};
 use views::{
     alloc_fresh_element_id, apply_views, extract_views, find_element_id_by_guid,
@@ -511,7 +520,7 @@ pub fn untransform_ir_elements_for_write(
 // Export: BIMCraft -> IR v0.4 (`annotation_types[]` & `drawings`)
 // ---------------------------------------------------------------------------
 
-/// Categories in BIMCraft that are drawing objects not yet transferred in Phase 1 (or never transferred).
+/// Categories in BIMCraft that are drawing objects not yet transferred in Phase 1 + 2a (or never transferred).
 /// Seeing any of these during `--drawings` export emits a diagnostic and forces `drawings.complete = false`.
 const UNSUPPORTED_DRAWING_CATEGORIES: &[&str] = &[
     "detailgroup",
@@ -520,9 +529,6 @@ const UNSUPPORTED_DRAWING_CATEGORIES: &[&str] = &[
     "northarrow",
     "schedule",
     "dimension3d",
-    "dimension",
-    "tag",
-    "spot",
     "elevation",
     "detail",
     "sheet",
@@ -543,11 +549,36 @@ pub struct DrawingsExportResult {
     pub diagnostics: Vec<Value>,
 }
 
+fn resolve_bimc_item_view_guid(
+    cat: &str,
+    el: &Value,
+    ref_index: &ExportRefIndex<'_>,
+) -> Option<String> {
+    match cat {
+        "dimension" => el
+            .get("view")
+            .and_then(Value::as_str)
+            .or_else(|| el.get("level").and_then(Value::as_str))
+            .map(str::to_string),
+        "tag" => el
+            .get("view")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                let host = el.get("host").and_then(Value::as_str)?;
+                ref_index.host_level_guid(host)
+            }),
+        _ => el.get("view").and_then(Value::as_str).map(str::to_string),
+    }
+}
+
 /// Extract IR v0.4 `annotation_types[]` and `drawings { complete, views[], items[] }`
 /// from a BIMCraft project.
+#[allow(clippy::too_many_arguments)]
 pub fn extract_drawings_doc(
     root: &Map<String, Value>,
     sorted_entries: &[(&String, &Value)],
+    exported_elements: &[Value],
     guid_to_name: &HashMap<String, String>,
     origin_shift: [f64; 3],
     only_ids: Option<&HashSet<String>>,
@@ -555,6 +586,8 @@ pub fn extract_drawings_doc(
 ) -> Result<DrawingsExportResult, CliError> {
     let mut diagnostics: Vec<Value> = Vec::new();
     let mut complete = only_ids.is_none();
+
+    let mut ref_index = ExportRefIndex::build(root, sorted_entries, exported_elements, guid_to_name);
 
     // Collect levels for view lookup
     let mut level_guids: HashSet<String> = HashSet::new();
@@ -566,7 +599,7 @@ pub fn extract_drawings_doc(
         }
     }
 
-    // Pre-scan included Phase 1 items to discover which primary level plans & explicit views they need
+    // Pre-scan included Phase 1 + 2a items to discover which primary level plans & explicit views they need
     let mut used_plan_levels: HashSet<(String, bool)> = HashSet::new();
     let mut required_view_guids: HashSet<String> = HashSet::new();
 
@@ -580,17 +613,15 @@ pub fn extract_drawings_doc(
         if !included {
             continue;
         }
-        if matches!(cat.as_str(), "text" | "line" | "region") {
-            if let Some(vhex) = el
-                .get("view")
-                .and_then(Value::as_str)
-                .and_then(normalize_guid_hex)
-            {
-                let ceiling = el.get("ceiling").and_then(Value::as_bool).unwrap_or(false);
-                if level_guids.contains(&vhex) {
-                    used_plan_levels.insert((vhex, ceiling));
-                } else {
-                    required_view_guids.insert(vhex);
+        if matches!(cat.as_str(), "text" | "line" | "region" | "tag" | "spot" | "dimension") {
+            if let Some(vguid) = resolve_bimc_item_view_guid(&cat, el, &ref_index) {
+                if let Some(vhex) = normalize_guid_hex(&vguid) {
+                    let ceiling = el.get("ceiling").and_then(Value::as_bool).unwrap_or(false);
+                    if level_guids.contains(&vhex) {
+                        used_plan_levels.insert((vhex, ceiling));
+                    } else {
+                        required_view_guids.insert(vhex);
+                    }
                 }
             }
         } else if UNSUPPORTED_DRAWING_CATEGORIES.contains(&cat.as_str()) {
@@ -599,7 +630,7 @@ pub fn extract_drawings_doc(
                 "filter": "bimmux-bimcraft",
                 "level": "info",
                 "code": "BIMCRAFT_DRAWING_UNSUPPORTED",
-                "message": format!("Drawing record (id={id_str}, category='{cat}') is not transferred in IR v0.4 Phase 1; drawings.complete set to false."),
+                "message": format!("Drawing record (id={id_str}, category='{cat}') is not transferred in IR v0.4 Phase 2a; drawings.complete set to false."),
                 "metrics": { "bimcraft_id": id_str, "category": cat }
             }));
         }
@@ -651,6 +682,7 @@ pub fn extract_drawings_doc(
     let mut items_out: Vec<Value> = Vec::new();
     let mut usage = TypeRefUsage::default();
 
+    // Pass 1: export Phase 1 items (`text`, `line`, `region`) and register exported `detail_line`s in `ref_index`
     for (id_str, el) in sorted_entries {
         if only_ids.is_some_and(|f| !f.contains(*id_str)) {
             continue;
@@ -671,7 +703,7 @@ pub fn extract_drawings_doc(
                 "filter": "bimmux-bimcraft",
                 "level": "warn",
                 "code": "BIMCRAFT_DRAWING_UNSUPPORTED",
-                "message": format!("Skipped BIMCraft '{cat}' (id={id_str}): owning view '{view_guid}' is not an exported Phase 1 view."),
+                "message": format!("Skipped BIMCraft '{cat}' (id={id_str}): owning view '{view_guid}' is not an exported view."),
                 "metrics": { "bimcraft_id": id_str, "category": cat, "view": view_guid }
             }));
             continue;
@@ -708,7 +740,17 @@ pub fn extract_drawings_doc(
                     &mut usage,
                     &mut diagnostics,
                 )? {
-                    LineExportOutcome::Item(v) => items_out.push(v),
+                    LineExportOutcome::Item(v) => {
+                        if v.get("kind").and_then(Value::as_str) == Some("detail_line") {
+                            if let (Some(g), Some(sk)) = (
+                                el.get("guid").and_then(Value::as_str),
+                                v.get("sync_key").and_then(Value::as_str),
+                            ) {
+                                ref_index.register_detail_line(g, sk.to_string());
+                            }
+                        }
+                        items_out.push(v);
+                    }
                     LineExportOutcome::Skipped => complete = false,
                 }
             }
@@ -730,6 +772,73 @@ pub fn extract_drawings_doc(
                 }
             }
             _ => {}
+        }
+    }
+
+    // Pass 2: export Phase 2a items (`tag`, `spot`, `dimension`) using `ref_index`
+    for (id_str, el) in sorted_entries {
+        if only_ids.is_some_and(|f| !f.contains(*id_str)) {
+            continue;
+        }
+        let cat = el
+            .get("category")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(cat.as_str(), "tag" | "spot" | "dimension") {
+            continue;
+        }
+        let ceiling = el.get("ceiling").and_then(Value::as_bool).unwrap_or(false);
+        let eff_view_guid = resolve_bimc_item_view_guid(&cat, el, &ref_index).unwrap_or_default();
+        let Some(view_target) = view_export.resolve_item_view(&eff_view_guid, ceiling) else {
+            complete = false;
+            diagnostics.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "BIMCRAFT_DRAWING_UNSUPPORTED",
+                "message": format!("Skipped BIMCraft '{cat}' (id={id_str}): owning view '{eff_view_guid}' is not an exported view."),
+                "metrics": { "bimcraft_id": id_str, "category": cat, "view": eff_view_guid }
+            }));
+            continue;
+        };
+
+        let exported = match cat.as_str() {
+            "tag" => extract_tag(
+                id_str,
+                el,
+                &view_target.sync_key,
+                view_target.frame,
+                origin_shift,
+                &ref_index,
+                sidecar,
+                &mut diagnostics,
+            )?,
+            "spot" => extract_spot(
+                id_str,
+                el,
+                &view_target.sync_key,
+                view_target.frame,
+                origin_shift,
+                &ref_index,
+                sidecar,
+                &mut diagnostics,
+            )?,
+            "dimension" => extract_dimension(
+                id_str,
+                el,
+                &view_target.sync_key,
+                &eff_view_guid,
+                view_target.frame,
+                origin_shift,
+                &ref_index,
+                sidecar,
+                &mut diagnostics,
+            )?,
+            _ => None,
+        };
+        match exported {
+            Some(v) => items_out.push(v),
+            None => complete = false,
         }
     }
 
@@ -767,6 +876,7 @@ pub fn apply_drawings_doc(
     next_id: &mut u64,
     level_guid_by_name: &HashMap<String, (String, f64)>,
     level_guid_by_sync_key: &HashMap<String, String>,
+    target_guid_by_sync_key: &HashMap<String, String>,
     base_guid_to_name: &HashMap<String, String>,
     base_sidecar: Option<&DrawingSidecar>,
     prune_drawings: bool,
@@ -851,13 +961,18 @@ pub fn apply_drawings_doc(
     let mut updated = applied_views.updated;
     let mut active_keys: HashSet<String> = applied_views.touched_keys;
     let mut had_any_failure = applied_views.had_failure;
+    let mut write_targets = WriteTargetIndex::from_map(target_guid_by_sync_key);
 
-    // 3. Apply Phase 1 items
+    // 3a. Apply Phase 1 items first (`text_note`, `detail_line`, `revision_cloud`, `filled_region`)
+    //     so written `detail_line` items register into `write_targets` before Phase 2a dimensions.
     for raw in ir_items {
         let Some(item) = raw.as_object() else {
             continue;
         };
         let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+        if matches!(kind, "tag" | "spot" | "dimension") {
+            continue;
+        }
         let sync_key = item.get("sync_key").and_then(Value::as_str).unwrap_or("");
         let view_key = item.get("view_key").and_then(Value::as_str).unwrap_or("");
         let revit_uid = item
@@ -874,7 +989,7 @@ pub fn apply_drawings_doc(
                 "filter": "bimmux-bimcraft",
                 "level": "warn",
                 "code": "BIMCRAFT_DRAWING_UNSUPPORTED",
-                "message": format!("Drawing item '{sync_key}' (kind='{kind}') is not supported in Phase 1 BIMCraft write; skipped."),
+                "message": format!("Drawing item '{sync_key}' (kind='{kind}') is not supported in Phase 2a BIMCraft write; skipped."),
                 "metrics": { "sync_key": sync_key, "kind": kind }
             }));
             continue;
@@ -966,6 +1081,129 @@ pub fn apply_drawings_doc(
                 unit_scale,
             )?,
             _ => continue,
+        };
+
+        let is_upd = existing_id.is_some();
+        let id_str = existing_id.unwrap_or_else(|| alloc_fresh_element_id(project, next_id));
+        object_mut(project, "elements").insert(id_str, Value::Object(new_rec));
+        written += 1;
+        if is_upd {
+            updated += 1;
+        }
+        active_keys.insert(sync_key.to_string());
+        if kind == "detail_line" {
+            write_targets.register(sync_key.to_string(), guid.clone());
+        }
+
+        if !sync_key.starts_with("bimcraft/") || revit_uid.is_some() {
+            out_sidecar.upsert(
+                sync_key.to_string(),
+                kind.to_string(),
+                guid,
+                revit_uid,
+                None,
+            );
+        }
+    }
+
+    // 3b. Apply Phase 2a items (`tag`, `spot`, `dimension`) using `write_targets`
+    for raw in ir_items {
+        let Some(item) = raw.as_object() else {
+            continue;
+        };
+        let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+        if !matches!(kind, "tag" | "spot" | "dimension") {
+            continue;
+        }
+        let sync_key = item.get("sync_key").and_then(Value::as_str).unwrap_or("");
+        let view_key = item.get("view_key").and_then(Value::as_str).unwrap_or("");
+        let revit_uid = item
+            .get("revit")
+            .and_then(|r| r.get("unique_id"))
+            .and_then(Value::as_str);
+
+        let Some(target_view) = applied_views.by_sync_key.get(view_key) else {
+            had_any_failure = true;
+            diagnostics.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "BIMCRAFT_DRAWING_SKIPPED",
+                "message": format!("Drawing item '{sync_key}' references unmapped view '{view_key}'; skipped."),
+                "metrics": { "sync_key": sync_key, "kind": kind, "view_key": view_key }
+            }));
+            continue;
+        };
+
+        let (existing_id, guid) = resolve_drawing_slot(
+            project,
+            sync_key,
+            revit_uid,
+            &source_id,
+            base_sidecar,
+            guid_index,
+        );
+        let existing_rec = existing_id
+            .as_deref()
+            .and_then(|id| project.get("elements").and_then(|e| e.get(id)))
+            .and_then(Value::as_object)
+            .cloned();
+
+        if let Some(ref base) = existing_rec {
+            let base_cat = base.get("category").and_then(Value::as_str).unwrap_or("");
+            if base_cat != kind {
+                return Err(CliError::validation(
+                    "DRAWING_KIND_CONFLICT",
+                    format!(
+                        "Drawing item '{sync_key}' (kind='{kind}') matched base BIMCraft record of category '{base_cat}'."
+                    ),
+                    "Use a distinct sync_key instead of reusing a record of a different category.",
+                    Some(json!({ "sync_key": sync_key, "incoming_kind": kind, "base_kind": base_cat })),
+                ));
+            }
+        }
+
+        let maybe_rec = match kind {
+            "tag" => apply_tag(
+                item,
+                target_view,
+                &guid,
+                existing_rec.as_ref(),
+                &write_targets,
+                project,
+                xform,
+                unit_scale,
+                diagnostics,
+            )?,
+            "spot" => apply_spot(
+                item,
+                target_view,
+                &guid,
+                existing_rec.as_ref(),
+                base_guid_to_name,
+                &write_targets,
+                project,
+                xform,
+                unit_scale,
+                diagnostics,
+            )?,
+            "dimension" => apply_dimension(
+                item,
+                target_view,
+                &guid,
+                existing_rec.as_ref(),
+                base_guid_to_name,
+                &write_targets,
+                project,
+                xform,
+                unit_scale,
+                diagnostics,
+            )?,
+            _ => None,
+        };
+
+        let Some(new_rec) = maybe_rec else {
+            had_any_failure = true;
+            continue;
         };
 
         let is_upd = existing_id.is_some();
