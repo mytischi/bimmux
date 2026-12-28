@@ -340,7 +340,7 @@ namespace Bimmux.RevitDaemon
             {
                 foreach (var kv in tracked)
                 {
-                    if (IsPrunable(kv.Key, kv.Value.SourceId, sourceId, seenKeys, onlyPatterns, kv.Value.ElementId, seenElementIds, kv.Value.OriginOwner))
+                    if (IsPrunable(kv.Key, kv.Value.SourceId, sourceId, seenKeys, onlyPatterns, kv.Value.ElementId, seenElementIds, kv.Value.OriginOwner, kv.Value.IsViewOrViewSpecific))
                     {
                         deleteCount++;
                         changes.Add(new Dictionary<string, object>(StringComparer.Ordinal)
@@ -351,7 +351,7 @@ namespace Bimmux.RevitDaemon
                             ["element_id"] = kv.Value.ElementId
                         });
                     }
-                    else if (IsPruneSkippedAdoptedNative(kv.Key, kv.Value.SourceId, sourceId, seenKeys, onlyPatterns, kv.Value.ElementId, seenElementIds, kv.Value.OriginOwner))
+                    else if (IsPruneSkippedAdoptedNative(kv.Key, kv.Value.SourceId, sourceId, seenKeys, onlyPatterns, kv.Value.ElementId, seenElementIds, kv.Value.OriginOwner, kv.Value.IsViewOrViewSpecific))
                     {
                         planWarnings.Add(BuildPruneSkippedAdoptedNativeWarning(
                             kv.Key,
@@ -360,6 +360,9 @@ namespace Bimmux.RevitDaemon
                     }
                 }
             }
+
+            var drawingsPlan = PlanDrawings(
+                doc, ir, sourceId, prune, onlyPatterns, tracked, seenKeys, levelsByNamePlan, planWarnings, out bool drawingsHasChanges);
 
             var projInfoPlan = BimBuilder.PlanProjectInfo(doc, planCtx, ir, onlyPatterns, sharedParamSession, sharedParamPlan);
             bool projInfoHasChanges = projInfoPlan != null &&
@@ -372,7 +375,7 @@ namespace Bimmux.RevitDaemon
                 ["origin"] = planCtx.OriginMode,
                 ["prune"] = prune,
                 ["fallback_types"] = fallbackTypes,
-                ["has_changes"] = (createCount + updateCount + adoptCount + deleteCount + conflicts.Count + sharedParamPlan.Actions.Count) > 0 || projInfoHasChanges,
+                ["has_changes"] = (createCount + updateCount + adoptCount + deleteCount + conflicts.Count + sharedParamPlan.Actions.Count) > 0 || projInfoHasChanges || drawingsHasChanges,
                 ["summary"] = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["create"] = createCount,
@@ -389,6 +392,8 @@ namespace Bimmux.RevitDaemon
                 ["warnings"] = planWarnings,
                 ["changes"] = changes
             };
+            if (drawingsPlan != null)
+                planRes["drawings"] = drawingsPlan;
             if (sharedParamPlan.Actions.Count > 0)
                 planRes["shared_params_to_create"] = sharedParamPlan.Actions.Select(a => (object)a.ToResultDict(forApply: false)).ToList();
             if (projInfoPlan != null)

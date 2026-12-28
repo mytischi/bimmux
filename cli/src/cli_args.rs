@@ -327,6 +327,10 @@ pub struct PullArgs {
     #[arg(long)]
     pub quantities: bool,
 
+    /// Include 2D drawing views, annotations, and referenced annotation types (emits Scene/BIM IR v0.4)
+    #[arg(long)]
+    pub drawings: bool,
+
     /// Comma-separated extra Revit parameter names to include on pulled elements
     #[arg(long)]
     pub params: Option<String>,

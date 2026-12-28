@@ -19,7 +19,8 @@ namespace Bimmux.RevitDaemon
         {
             "0.1",
             "0.2",
-            "0.3"
+            "0.3",
+            "0.4"
         };
 
         private static readonly HashSet<string> MepKinds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -262,21 +263,38 @@ namespace Bimmux.RevitDaemon
             return string.IsNullOrWhiteSpace(targetElementStoredOwner) ? null : targetElementStoredOwner.Trim();
         }
 
-        private static void ValidateSchemaVersion(Dictionary<string, object> ir)
+        internal static void ValidateSchemaVersion(Dictionary<string, object> ir)
         {
-            var ver = JsonCodec.GetString(ir, "schema_version");
+            var ver = JsonCodec.GetString(ir, "schema_version")?.Trim();
             if (!string.IsNullOrWhiteSpace(ver) && !IsSupportedSchemaVersion(ver))
             {
                 throw new BimmuxException(
                     "INVALID_SCHEMA_VERSION",
-                    $"Unsupported schema_version '{ver}'; supported versions are '0.1', '0.2', and '0.3'.",
-                    hint: "Set top-level \"schema_version\": \"0.1\", \"0.2\", or \"0.3\".",
+                    $"Unsupported schema_version '{ver}'; supported versions are '0.1', '0.2', '0.3', and '0.4'.",
+                    hint: "Set top-level \"schema_version\": \"0.1\", \"0.2\", \"0.3\", or \"0.4\".",
                     retryable: false,
                     field: "schema_version",
                     context: new Dictionary<string, object>(StringComparer.Ordinal)
                     {
                         ["got"] = ver,
-                        ["supported"] = new List<object> { "0.1", "0.2", "0.3" }
+                        ["supported"] = new List<object> { "0.1", "0.2", "0.3", "0.4" }
+                    });
+            }
+
+            bool hasDrawings = ir != null && ir.TryGetValue("drawings", out var drwVal) && drwVal != null;
+            bool hasAnnotationTypes = ir != null && ir.TryGetValue("annotation_types", out var atVal) && atVal != null;
+            if ((hasDrawings || hasAnnotationTypes) && !string.Equals(ver, "0.4", StringComparison.Ordinal))
+            {
+                throw new BimmuxException(
+                    "DRAWING_REQUIRES_V04",
+                    $"Top-level 'drawings' and 'annotation_types' require schema_version '0.4' (got '{ver ?? string.Empty}').",
+                    hint: "Set top-level \"schema_version\": \"0.4\" when sending drawings or annotation_types.",
+                    retryable: false,
+                    field: "schema_version",
+                    context: new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["got"] = ver ?? string.Empty,
+                        ["required"] = "0.4"
                     });
             }
         }
@@ -553,13 +571,15 @@ namespace Bimmux.RevitDaemon
         {
             if (unmatchedIrOnlyPatterns == null || unmatchedIrOnlyPatterns.Count == 0)
                 return;
+            string drawingsSourceId = ElementTracker.GetDrawingsSourceId(sourceId);
             var stillUnmatched = new List<string>();
             foreach (var pat in unmatchedIrOnlyPatterns)
             {
                 bool matchedTracked = !string.IsNullOrEmpty(sourceId) && tracked.Any(kv =>
-                    string.Equals(kv.Value.SourceId, sourceId, StringComparison.Ordinal) &&
+                    (string.Equals(kv.Value.SourceId, sourceId, StringComparison.Ordinal) ||
+                     string.Equals(kv.Value.SourceId, drawingsSourceId, StringComparison.Ordinal)) &&
                     !kv.Key.StartsWith(BimBuilder.FamilyTrackKeyPrefix, StringComparison.Ordinal) &&
-                    MatchesSyncKeyGlob(kv.Key, pat));
+                    MatchesSyncKeyGlob(ViewCoordProjector.GetBaseSyncKey(kv.Key), pat));
                 if (!matchedTracked)
                     stillUnmatched.Add(pat);
             }
@@ -581,6 +601,8 @@ namespace Bimmux.RevitDaemon
         /// Prune removes elements that left the IR. Loaded families carry a track record too, but deleting a family takes
         /// every instance with it, including those just applied and those the user placed by hand, so families always stay.
         /// Pre-existing native Revit elements adopted into bimmux (<c>origin_owner == "adopted_native"</c>) are never pruned.
+        /// Defense-in-depth (ARC-214): any View, Viewport, or ViewSpecific element is ALWAYS skipped by 3D element pruning,
+        /// regardless of <paramref name="trackedSourceId"/>.
         /// </summary>
         internal static bool IsPrunable(
             string trackedKey,
@@ -590,8 +612,11 @@ namespace Bimmux.RevitDaemon
             IList<string> onlyPatterns = null,
             long trackedElementId = -1,
             ICollection<long> protectedElementIds = null,
-            string trackedOriginOwner = null)
+            string trackedOriginOwner = null,
+            bool isViewOrViewSpecific = false)
         {
+            if (isViewOrViewSpecific)
+                return false;
             if (ElementTracker.IsAdoptedNativeOwner(trackedOriginOwner))
                 return false;
             if (!string.Equals(trackedSourceId, sourceId, StringComparison.Ordinal))
@@ -608,6 +633,62 @@ namespace Bimmux.RevitDaemon
         }
 
         /// <summary>
+        /// Pure-managed prune safety gate for IR v0.4 tracked drawing views and drawing items.
+        /// Returns true ONLY when every safety condition holds. When a view would otherwise be pruned
+        /// but is adopted or still contains untracked view-specific elements, returns false and sets
+        /// <paramref name="keepReasonCode"/> to <c>"DRAWING_VIEW_KEPT"</c>.
+        /// </summary>
+        internal static bool IsDrawingPrunable(
+            bool prune,
+            bool drawingsPresent,
+            bool drawingsComplete,
+            string sourceId,
+            string trackedSourceId,
+            string trackedKey,
+            ICollection<string> allPresentBaseKeys,
+            IList<string> onlyPatterns,
+            bool batchComplete,
+            int drawingFailedCount,
+            bool isView,
+            bool isAdoptedView,
+            bool hasUntrackedViewSpecificElements,
+            out string keepReasonCode)
+        {
+            keepReasonCode = null;
+
+            if (!prune)
+                return false;
+            if (!drawingsPresent || !drawingsComplete)
+                return false;
+            if (string.IsNullOrWhiteSpace(sourceId))
+                return false;
+
+            string expectedDrawingSource = ElementTracker.GetDrawingsSourceId(sourceId);
+            if (!string.Equals(trackedSourceId, expectedDrawingSource, StringComparison.Ordinal))
+                return false;
+
+            if (!batchComplete || drawingFailedCount > 0)
+                return false;
+
+            string baseKey = ViewCoordProjector.GetBaseSyncKey(trackedKey);
+            if (string.IsNullOrEmpty(baseKey))
+                return false;
+            if (allPresentBaseKeys != null && allPresentBaseKeys.Contains(baseKey))
+                return false;
+
+            if (onlyPatterns != null && onlyPatterns.Count > 0 && !MatchesAnySyncKeyGlob(baseKey, onlyPatterns))
+                return false;
+
+            if (isView && (isAdoptedView || hasUntrackedViewSpecificElements))
+            {
+                keepReasonCode = "DRAWING_VIEW_KEPT";
+                return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>
         /// Returns true when an element would have been pruned except that its <c>origin_owner</c> is
         /// <see cref="ElementTracker.OriginOwnerAdoptedNative"/>, so callers can emit <c>PRUNE_SKIPPED_ADOPTED_NATIVE</c>.
         /// </summary>
@@ -619,8 +700,11 @@ namespace Bimmux.RevitDaemon
             IList<string> onlyPatterns = null,
             long trackedElementId = -1,
             ICollection<long> protectedElementIds = null,
-            string trackedOriginOwner = null)
+            string trackedOriginOwner = null,
+            bool isViewOrViewSpecific = false)
         {
+            if (isViewOrViewSpecific)
+                return false;
             if (!ElementTracker.IsAdoptedNativeOwner(trackedOriginOwner))
                 return false;
             return IsPrunable(
@@ -631,7 +715,8 @@ namespace Bimmux.RevitDaemon
                 onlyPatterns,
                 trackedElementId,
                 protectedElementIds,
-                trackedOriginOwner: null);
+                trackedOriginOwner: null,
+                isViewOrViewSpecific: false);
         }
 
         internal static Dictionary<string, object> BuildPruneSkippedAdoptedNativeWarning(

@@ -63,6 +63,7 @@ namespace Bimmux.RevitDaemon
 
             var pass0Summary = new Dictionary<string, object>(StringComparer.Ordinal);
             Dictionary<string, object> projectInfoResult = null;
+            Dictionary<string, object> drawingsApplyResult = null;
             List<object> sharedParamsCreatedList = null;
             var elementIdToSyncKey = new Dictionary<long, string>();
             foreach (var kv in tracked)
@@ -406,11 +407,11 @@ namespace Bimmux.RevitDaemon
                     var toDelete = new List<TrackRecord>();
                     foreach (var kv in tracked)
                     {
-                        if (IsPrunable(kv.Key, kv.Value.SourceId, sourceId, seenKeys, onlyPatterns, kv.Value.ElementId, seenElementIds, kv.Value.OriginOwner))
+                        if (IsPrunable(kv.Key, kv.Value.SourceId, sourceId, seenKeys, onlyPatterns, kv.Value.ElementId, seenElementIds, kv.Value.OriginOwner, kv.Value.IsViewOrViewSpecific))
                         {
                             toDelete.Add(kv.Value);
                         }
-                        else if (IsPruneSkippedAdoptedNative(kv.Key, kv.Value.SourceId, sourceId, seenKeys, onlyPatterns, kv.Value.ElementId, seenElementIds, kv.Value.OriginOwner))
+                        else if (IsPruneSkippedAdoptedNative(kv.Key, kv.Value.SourceId, sourceId, seenKeys, onlyPatterns, kv.Value.ElementId, seenElementIds, kv.Value.OriginOwner, kv.Value.IsViewOrViewSpecific))
                         {
                             warnings.Add(BuildPruneSkippedAdoptedNativeWarning(
                                 kv.Key,
@@ -538,6 +539,14 @@ namespace Bimmux.RevitDaemon
                         buildCtx, sourceId, elements, seenKeys, onlyPatterns, elementIdToSyncKey, lastPart: batch.Complete);
                 }
 
+                // IR v0.4 Drawings pass: annotation_types -> Regenerate -> views -> items -> drawing prune
+                if (batch.Complete && (ir.ContainsKey("drawings") || ir.ContainsKey("annotation_types")))
+                {
+                    progress?.SetPhase("drawings");
+                    drawingsApplyResult = ApplyDrawings(
+                        buildCtx, ir, sourceId, prune, onlyPatterns, tracked, seenKeys, warnings);
+                }
+
                 buildCtx.ParamWarnings.FlushTo(warnings, buildCtx.SharedParamsProvided);
                 buildCtx.UnmatchedCurtainPanelTypes.FlushTo(warnings);
 
@@ -620,6 +629,8 @@ namespace Bimmux.RevitDaemon
                 applyRes["project_base_point"] = basePointInfoApply;
             if (pass0Summary.Count > 0)
                 applyRes["pass0"] = pass0Summary;
+            if (drawingsApplyResult != null)
+                applyRes["drawings"] = drawingsApplyResult;
             if (batch.Enabled)
                 applyRes["batch"] = batch.ToResult(elements.Count);
             return applyRes;

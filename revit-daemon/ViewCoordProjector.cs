@@ -1,0 +1,595 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+
+namespace Bimmux.RevitDaemon
+{
+    /// <summary>
+    /// Pure-managed result of computing a Revit section BoundingBoxXYZ in internal feet.
+    /// Zero RevitAPI.dll dependency so all math is directly unit-tested headlessly.
+    /// </summary>
+    internal readonly struct SectionBoxMath
+    {
+        public (double X, double Y, double Z) StartWorldFeet { get; }
+        public (double X, double Y, double Z) EndWorldFeet { get; }
+        public (double X, double Y, double Z) OriginFeet { get; }
+        public (double X, double Y, double Z) BasisX { get; }
+        public (double X, double Y, double Z) BasisY { get; }
+        public (double X, double Y, double Z) BasisZ { get; }
+        public (double X, double Y, double Z) LookDirection { get; }
+        public double LengthFeet { get; }
+        public (double X, double Y, double Z) MinFeet { get; }
+        public (double X, double Y, double Z) MaxFeet { get; }
+        public (double X, double Y, double Z) CutPlaneOriginFeet { get; }
+
+        public SectionBoxMath(
+            (double X, double Y, double Z) startWorldFeet,
+            (double X, double Y, double Z) endWorldFeet,
+            (double X, double Y, double Z) originFeet,
+            (double X, double Y, double Z) basisX,
+            (double X, double Y, double Z) basisY,
+            (double X, double Y, double Z) basisZ,
+            (double X, double Y, double Z) lookDirection,
+            double lengthFeet,
+            (double X, double Y, double Z) minFeet,
+            (double X, double Y, double Z) maxFeet,
+            (double X, double Y, double Z) cutPlaneOriginFeet)
+        {
+            StartWorldFeet = startWorldFeet;
+            EndWorldFeet = endWorldFeet;
+            OriginFeet = originFeet;
+            BasisX = basisX;
+            BasisY = basisY;
+            BasisZ = basisZ;
+            LookDirection = lookDirection;
+            LengthFeet = lengthFeet;
+            MinFeet = minFeet;
+            MaxFeet = maxFeet;
+            CutPlaneOriginFeet = cutPlaneOriginFeet;
+        }
+
+        /// <summary>
+        /// Determinant of [BasisX, BasisY, BasisZ]; must be +1.0 for a valid right-handed Revit Transform.
+        /// </summary>
+        public double BasisDeterminant()
+        {
+            double cx = BasisX.Y * BasisY.Z - BasisX.Z * BasisY.Y;
+            double cy = BasisX.Z * BasisY.X - BasisX.X * BasisY.Z;
+            double cz = BasisX.X * BasisY.Y - BasisX.Y * BasisY.X;
+            return cx * BasisZ.X + cy * BasisZ.Y + cz * BasisZ.Z;
+        }
+    }
+
+    /// <summary>
+    /// Pure-managed 2D view-local <-> 3D Revit world (decimal feet) coordinate projector for Scene/BIM IR v0.4.
+    /// Deliberately has ZERO dependency on Autodesk.Revit.DB so headless xUnit tests run without RevitAPI.dll.
+    /// </summary>
+    internal static class ViewCoordProjector
+    {
+        public const double MmPerFoot = 304.8;
+        public const double FeetPerMm = 1.0 / MmPerFoot;
+        public const double FeetPerMeter = 1.0 / 0.3048;
+
+        public static double GetToFeetFactor(string units)
+        {
+            return string.Equals((units ?? "mm").Trim(), "m", StringComparison.OrdinalIgnoreCase)
+                ? FeetPerMeter
+                : FeetPerMm;
+        }
+
+        public static (double X, double Y) Rotate2D(double x, double y, double angleRad)
+        {
+            if (Math.Abs(angleRad) <= 1e-12)
+                return (x, y);
+            double c = Math.Cos(angleRad);
+            double s = Math.Sin(angleRad);
+            return (x * c - y * s, x * s + y * c);
+        }
+
+        public static (double X, double Y) Unrotate2D(double x, double y, double angleRad)
+        {
+            return Rotate2D(x, y, -angleRad);
+        }
+
+        // ------------------------------------------------------------------
+        // Floor plan & ceiling plan projection
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// Projects plan 2D (u, v) in IR document units to Revit internal 3D feet at <paramref name="levelElevFt"/>.
+        /// Both floor_plan and ceiling_plan use the same XY frame (no mirroring).
+        /// </summary>
+        public static (double X, double Y, double Z) PlanToWorldFeet(
+            double u,
+            double v,
+            double toFeetFactor,
+            double originXFt,
+            double originYFt,
+            double rotationRad,
+            double levelElevFt)
+        {
+            var (rx, ry) = Rotate2D(u * toFeetFactor, v * toFeetFactor, rotationRad);
+            return (originXFt + rx, originYFt + ry, levelElevFt);
+        }
+
+        /// <summary>
+        /// Inverse-projects a Revit internal 3D point (in feet) back to plan 2D (u, v) in IR document units.
+        /// </summary>
+        public static (double U, double V) WorldFeetToPlan(
+            double wxFt,
+            double wyFt,
+            double toFeetFactor,
+            double originXFt,
+            double originYFt,
+            double rotationRad)
+        {
+            var (lx, ly) = Unrotate2D(wxFt - originXFt, wyFt - originYFt, rotationRad);
+            return (lx / toFeetFactor, ly / toFeetFactor);
+        }
+
+        /// <summary>
+        /// Transforms an axis-aligned 2D plan crop box [[minU, minV], [maxU, maxV]] into 4 CCW world XY corners
+        /// at <paramref name="levelElevFt"/> so rotated frames can be applied via CropRegionShapeManager.SetCropShape.
+        /// </summary>
+        public static (double X, double Y, double Z)[] PlanCropCornersWorldFeet(
+            double minU,
+            double minV,
+            double maxU,
+            double maxV,
+            double toFeetFactor,
+            double originXFt,
+            double originYFt,
+            double rotationRad,
+            double levelElevFt)
+        {
+            double u0 = Math.Min(minU, maxU);
+            double u1 = Math.Max(minU, maxU);
+            double v0 = Math.Min(minV, maxV);
+            double v1 = Math.Max(minV, maxV);
+
+            return new[]
+            {
+                PlanToWorldFeet(u0, v0, toFeetFactor, originXFt, originYFt, rotationRad, levelElevFt),
+                PlanToWorldFeet(u1, v0, toFeetFactor, originXFt, originYFt, rotationRad, levelElevFt),
+                PlanToWorldFeet(u1, v1, toFeetFactor, originXFt, originYFt, rotationRad, levelElevFt),
+                PlanToWorldFeet(u0, v1, toFeetFactor, originXFt, originYFt, rotationRad, levelElevFt)
+            };
+        }
+
+        /// <summary>
+        /// Converts an IR plan annotation angle (degrees CCW) to Revit view radians:
+        /// phi_revit = phi_ir + atan2(d . Up, d . Right) where d = R(1, 0).
+        /// </summary>
+        public static double ProjectPlanAngleToRevitRad(
+            double angleIrDeg,
+            double rotationRad,
+            double viewRightX = 1.0,
+            double viewRightY = 0.0,
+            double viewUpX = 0.0,
+            double viewUpY = 1.0)
+        {
+            var (dx, dy) = Rotate2D(1.0, 0.0, rotationRad);
+            double dDotRight = dx * viewRightX + dy * viewRightY;
+            double dDotUp = dx * viewUpX + dy * viewUpY;
+            double frameOffsetRad = Math.Atan2(dDotUp, dDotRight);
+            return angleIrDeg * (Math.PI / 180.0) + frameOffsetRad;
+        }
+
+        /// <summary>
+        /// Inverse of <see cref="ProjectPlanAngleToRevitRad"/>: converts Revit plan view radians to IR degrees.
+        /// </summary>
+        public static double ProjectPlanAngleFromRevitDeg(
+            double angleRevitRad,
+            double rotationRad,
+            double viewRightX = 1.0,
+            double viewRightY = 0.0,
+            double viewUpX = 0.0,
+            double viewUpY = 1.0)
+        {
+            var (dx, dy) = Rotate2D(1.0, 0.0, rotationRad);
+            double dDotRight = dx * viewRightX + dy * viewRightY;
+            double dDotUp = dx * viewUpX + dy * viewUpY;
+            double frameOffsetRad = Math.Atan2(dDotUp, dDotRight);
+            double deg = (angleRevitRad - frameOffsetRad) * (180.0 / Math.PI);
+            // Normalize into (-180, 180]
+            while (deg <= -180.0) deg += 360.0;
+            while (deg > 180.0) deg -= 360.0;
+            if (Math.Abs(deg) < 1e-9) deg = 0.0;
+            return deg;
+        }
+
+        // ------------------------------------------------------------------
+        // Section & elevation projection
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// Computes the right-handed Revit BoundingBoxXYZ frame for <c>ViewSection.CreateSection</c>.
+        /// <list type="bullet">
+        /// <item><description><c>BasisX = Right = (R * u, 0)</c> along section line start -> end</description></item>
+        /// <item><description><c>BasisY = Up = (0, 0, 1)</c></description></item>
+        /// <item><description><c>BasisZ = BasisX x BasisY = (Right.Y, -Right.X, 0) = -lookDir</c> (points toward viewer)</description></item>
+        /// <item><description><c>Min = (-L/2, zMinFt, -farFt)</c>, <c>Max = (L/2, zMaxFt, -nearFt)</c></description></item>
+        /// </list>
+        /// Look direction is <c>-BasisZ = R * (-u.y, u.x)</c> (to the left of the section line, matching BIMCraft).
+        /// </summary>
+        public static SectionBoxMath ComputeSectionBox(
+            double startX,
+            double startY,
+            double endX,
+            double endY,
+            double nearIr,
+            double farIr,
+            double zMinIr,
+            double zMaxIr,
+            double toFeetFactor,
+            double originXFt,
+            double originYFt,
+            double originZFt,
+            double rotationRad)
+        {
+            double vx = endX - startX;
+            double vy = endY - startY;
+            double lenIr = Math.Sqrt(vx * vx + vy * vy);
+            if (lenIr <= 1e-9)
+                throw new ArgumentException("Section line start and end points must be distinct.");
+            if (farIr <= nearIr)
+                throw new ArgumentException($"Section 'far' ({farIr}) must be greater than 'near' ({nearIr}).");
+            if (zMaxIr <= zMinIr)
+                throw new ArgumentException($"Section z_range max ({zMaxIr}) must be greater than min ({zMinIr}).");
+
+            double ux = vx / lenIr;
+            double uy = vy / lenIr;
+
+            var (rx, ry) = Rotate2D(ux, uy, rotationRad);
+            double rLen = Math.Sqrt(rx * rx + ry * ry);
+            rx /= rLen;
+            ry /= rLen;
+
+            var basisX = (rx, ry, 0.0);
+            var basisY = (0.0, 0.0, 1.0);
+            // Right-handed cross product BasisX x BasisY = (Right.Y, -Right.X, 0) -> points toward viewer (+Revit ViewDirection)
+            var basisZ = (ry, -rx, 0.0);
+            // Look direction = -BasisZ = (-Right.Y, Right.X, 0) -> to the left of start->end
+            var lookDir = (-ry, rx, 0.0);
+
+            var startW = PlanToWorldFeet(startX, startY, toFeetFactor, originXFt, originYFt, rotationRad, originZFt);
+            var endW = PlanToWorldFeet(endX, endY, toFeetFactor, originXFt, originYFt, rotationRad, originZFt);
+            var originW = (
+                0.5 * (startW.X + endW.X),
+                0.5 * (startW.Y + endW.Y),
+                originZFt);
+
+            double lenFt = lenIr * toFeetFactor;
+            double nearFt = nearIr * toFeetFactor;
+            double farFt = farIr * toFeetFactor;
+            double zMinFt = zMinIr * toFeetFactor;
+            double zMaxFt = zMaxIr * toFeetFactor;
+
+            var minFt = (-0.5 * lenFt, zMinFt, -farFt);
+            var maxFt = (0.5 * lenFt, zMaxFt, -nearFt);
+            // Cut plane sits at local Z = Max.Z = -nearFt -> Origin + (-nearFt)*BasisZ = Origin + nearFt*LookDir
+            var cutPlaneOrigin = (
+                originW.Item1 - nearFt * basisZ.Item1,
+                originW.Item2 - nearFt * basisZ.Item2,
+                originW.Item3 - nearFt * basisZ.Item3);
+
+            return new SectionBoxMath(
+                startW,
+                endW,
+                originW,
+                basisX,
+                basisY,
+                basisZ,
+                lookDir,
+                lenFt,
+                minFt,
+                maxFt,
+                cutPlaneOrigin);
+        }
+
+        /// <summary>
+        /// Projects section view-local (u, v) in IR document units to Revit internal 3D feet.
+        /// <c>u</c> is distance along the section line from <paramref name="startWorldFt"/> along <paramref name="rightUnit"/>;
+        /// <c>v</c> is world Z shifted only by <paramref name="originZFt"/> (never rotated into XY).
+        /// When <paramref name="viewOriginFt"/> and <paramref name="viewDirUnit"/> are provided, projects along
+        /// <paramref name="viewDirUnit"/> strictly onto the view's plane.
+        /// </summary>
+        public static (double X, double Y, double Z) SectionToWorldFeet(
+            double u,
+            double v,
+            double toFeetFactor,
+            (double X, double Y, double Z) startWorldFt,
+            (double X, double Y, double Z) rightUnit,
+            double originZFt,
+            (double X, double Y, double Z)? viewOriginFt = null,
+            (double X, double Y, double Z)? viewDirUnit = null)
+        {
+            double uFt = u * toFeetFactor;
+            double vFt = v * toFeetFactor;
+
+            double wx = startWorldFt.X + uFt * rightUnit.X;
+            double wy = startWorldFt.Y + uFt * rightUnit.Y;
+            double wz = originZFt + vFt;
+
+            if (viewOriginFt.HasValue && viewDirUnit.HasValue)
+            {
+                var vo = viewOriginFt.Value;
+                var vd = viewDirUnit.Value;
+                double dist = (wx - vo.X) * vd.X + (wy - vo.Y) * vd.Y + (wz - vo.Z) * vd.Z;
+                wx -= dist * vd.X;
+                wy -= dist * vd.Y;
+                wz -= dist * vd.Z;
+            }
+
+            return (wx, wy, wz);
+        }
+
+        /// <summary>
+        /// Inverse-projects a Revit internal 3D point (in feet) back to section view-local (u, v) in IR units.
+        /// </summary>
+        public static (double U, double V) WorldFeetToSection(
+            double wxFt,
+            double wyFt,
+            double wzFt,
+            double toFeetFactor,
+            (double X, double Y, double Z) startWorldFt,
+            (double X, double Y, double Z) rightUnit,
+            double originZFt)
+        {
+            double uFt = (wxFt - startWorldFt.X) * rightUnit.X + (wyFt - startWorldFt.Y) * rightUnit.Y;
+            double vFt = wzFt - originZFt;
+            return (uFt / toFeetFactor, vFt / toFeetFactor);
+        }
+
+        // ------------------------------------------------------------------
+        // Sheet & drafting projection
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// Projects sheet paper coordinates (always mm, bypassing world CoordContext) to Revit paper feet.
+        /// </summary>
+        public static (double X, double Y, double Z) SheetMmToPaperFeet(
+            double uMm,
+            double vMm,
+            double sheetOriginXFt = 0.0,
+            double sheetOriginYFt = 0.0)
+        {
+            return (sheetOriginXFt + uMm * FeetPerMm, sheetOriginYFt + vMm * FeetPerMm, 0.0);
+        }
+
+        /// <summary>
+        /// Inverse-projects Revit sheet paper feet back to sheet paper mm (bypassing world CoordContext).
+        /// </summary>
+        public static (double UMm, double VMm) PaperFeetToSheetMm(
+            double wxFt,
+            double wyFt,
+            double sheetOriginXFt = 0.0,
+            double sheetOriginYFt = 0.0)
+        {
+            return ((wxFt - sheetOriginXFt) * MmPerFoot, (wyFt - sheetOriginYFt) * MmPerFoot);
+        }
+
+        /// <summary>
+        /// Projects drafting view 2D (u, v) in IR document units to Revit drafting view feet.
+        /// </summary>
+        public static (double X, double Y, double Z) DraftingToWorldFeet(
+            double u,
+            double v,
+            double toFeetFactor,
+            (double X, double Y, double Z) viewOriginFt,
+            (double X, double Y, double Z) rightUnit,
+            (double X, double Y, double Z) upUnit)
+        {
+            double uFt = u * toFeetFactor;
+            double vFt = v * toFeetFactor;
+            return (
+                viewOriginFt.X + uFt * rightUnit.X + vFt * upUnit.X,
+                viewOriginFt.Y + uFt * rightUnit.Y + vFt * upUnit.Y,
+                viewOriginFt.Z + uFt * rightUnit.Z + vFt * upUnit.Z);
+        }
+
+        /// <summary>
+        /// Inverse-projects Revit drafting view feet to 2D (u, v) in IR document units.
+        /// </summary>
+        public static (double U, double V) WorldFeetToDrafting(
+            double wxFt,
+            double wyFt,
+            double wzFt,
+            double toFeetFactor,
+            (double X, double Y, double Z) viewOriginFt,
+            (double X, double Y, double Z) rightUnit,
+            (double X, double Y, double Z) upUnit)
+        {
+            double dx = wxFt - viewOriginFt.X;
+            double dy = wyFt - viewOriginFt.Y;
+            double dz = wzFt - viewOriginFt.Z;
+            double uFt = dx * rightUnit.X + dy * rightUnit.Y + dz * rightUnit.Z;
+            double vFt = dx * upUnit.X + dy * upUnit.Y + dz * upUnit.Z;
+            return (uFt / toFeetFactor, vFt / toFeetFactor);
+        }
+
+        // ------------------------------------------------------------------
+        // Pure-managed drawing utility helpers (text, sub-keys, styles)
+        // ------------------------------------------------------------------
+
+        /// <summary>Converts IR newlines (\n) to Revit TextNote carriage returns (\r).</summary>
+        public static string NormalizeTextToRevit(string irText)
+        {
+            if (string.IsNullOrEmpty(irText))
+                return string.Empty;
+            return irText.Replace("\r\n", "\r").Replace("\n", "\r");
+        }
+
+        /// <summary>Converts Revit TextNote carriage returns (\r) back to IR newlines (\n).</summary>
+        public static string NormalizeTextFromRevit(string revitText)
+        {
+            if (string.IsNullOrEmpty(revitText))
+                return string.Empty;
+            return revitText.Replace("\r\n", "\n").Replace("\r", "\n");
+        }
+
+        /// <summary>Builds a multi-segment detail curve sub-key <c>&lt;base&gt;#&lt;i&gt;</c>.</summary>
+        public static string BuildSubKey(string baseSyncKey, int index)
+        {
+            if (index < 0)
+                throw new ArgumentOutOfRangeException(nameof(index), "Sub-key index must be >= 0.");
+            return $"{baseSyncKey}#{index}";
+        }
+
+        /// <summary>
+        /// Parses a tracked sub-key <c>&lt;base&gt;#&lt;i&gt;</c>. Returns false for ordinary sync_keys without
+        /// a valid non-negative integer <c>#&lt;i&gt;</c> suffix.
+        /// </summary>
+        public static bool TryParseSubKey(string syncKey, out string baseKey, out int index)
+        {
+            baseKey = syncKey ?? string.Empty;
+            index = -1;
+            if (string.IsNullOrEmpty(syncKey))
+                return false;
+
+            int hashPos = syncKey.LastIndexOf('#');
+            if (hashPos <= 0 || hashPos >= syncKey.Length - 1)
+                return false;
+
+            string suffix = syncKey.Substring(hashPos + 1);
+            if (!int.TryParse(suffix, NumberStyles.None, CultureInfo.InvariantCulture, out int parsed) || parsed < 0)
+                return false;
+
+            baseKey = syncKey.Substring(0, hashPos);
+            index = parsed;
+            return true;
+        }
+
+        /// <summary>Returns the logical base sync_key, stripping any <c>#&lt;i&gt;</c> sub-segment suffix.</summary>
+        public static string GetBaseSyncKey(string syncKey)
+        {
+            return TryParseSubKey(syncKey, out string baseKey, out _) ? baseKey : (syncKey ?? string.Empty);
+        }
+
+        /// <summary>
+        /// Groups tracked detail curve entries by base sync_key and orders sub-segments by their numeric index <c>i</c>.
+        /// Non-indexed items stay as single-element groups preserving input order.
+        /// </summary>
+        public static List<(string BaseKey, List<T> Items)> GroupSubKeyItems<T>(
+            IEnumerable<(string SyncKey, T Item)> entries)
+        {
+            var grouped = new Dictionary<string, List<(int Index, int Seq, T Item)>>(StringComparer.Ordinal);
+            var order = new List<string>();
+            int seq = 0;
+
+            foreach (var (syncKey, item) in entries)
+            {
+                string key = syncKey ?? string.Empty;
+                int idx = 0;
+                string baseKey = key;
+                if (TryParseSubKey(key, out string parsedBase, out int parsedIdx))
+                {
+                    baseKey = parsedBase;
+                    idx = parsedIdx;
+                }
+
+                if (!grouped.TryGetValue(baseKey, out var list))
+                {
+                    list = new List<(int, int, T)>();
+                    grouped[baseKey] = list;
+                    order.Add(baseKey);
+                }
+                list.Add((idx, seq++, item));
+            }
+
+            var result = new List<(string BaseKey, List<T> Items)>(order.Count);
+            foreach (var baseKey in order)
+            {
+                var list = grouped[baseKey];
+                list.Sort((a, b) =>
+                {
+                    int cmp = a.Index.CompareTo(b.Index);
+                    return cmp != 0 ? cmp : a.Seq.CompareTo(b.Seq);
+                });
+                var items = new List<T>(list.Count);
+                foreach (var entry in list)
+                    items.Add(entry.Item);
+                result.Add((baseKey, items));
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// Formats the Revit TextNoteType name for a per-note size override: <c>"&lt;type&gt; @&lt;size&gt;mm"</c>.
+        /// </summary>
+        public static string FormatTextSizeVariantName(string baseTypeName, double sizeMm)
+        {
+            string formatted = Math.Round(sizeMm, 3).ToString("0.###", CultureInfo.InvariantCulture);
+            return $"{baseTypeName} @{formatted}mm";
+        }
+
+        /// <summary>
+        /// Parses a Revit TextNoteType name of form <c>"&lt;type&gt; @&lt;size&gt;mm"</c> back to base type name and size_mm.
+        /// </summary>
+        public static bool TryParseTextSizeVariantName(string revitTypeName, out string baseTypeName, out double sizeMm)
+        {
+            baseTypeName = revitTypeName ?? string.Empty;
+            sizeMm = 0.0;
+            if (string.IsNullOrWhiteSpace(revitTypeName))
+                return false;
+
+            int atPos = revitTypeName.LastIndexOf(" @", StringComparison.Ordinal);
+            if (atPos <= 0)
+                return false;
+
+            string tail = revitTypeName.Substring(atPos + 2);
+            if (!tail.EndsWith("mm", StringComparison.OrdinalIgnoreCase) || tail.Length <= 2)
+                return false;
+
+            string numStr = tail.Substring(0, tail.Length - 2);
+            if (!double.TryParse(numStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed) || parsed <= 0.0)
+                return false;
+
+            baseTypeName = revitTypeName.Substring(0, atPos);
+            sizeMm = parsed;
+            return true;
+        }
+
+        /// <summary>
+        /// Converts IR fill pattern dashes (mm; positive = dash, negative = space, 0 = dot) into alternating
+        /// non-negative Revit FillGrid segment lengths in feet ([penDown, penUp, ...], even length).
+        /// </summary>
+        public static List<double> ConvertFillGridDashesToRevitSegmentsFeet(IList<double> dashesMm)
+        {
+            var result = new List<double>();
+            if (dashesMm == null || dashesMm.Count == 0)
+                return result;
+
+            foreach (double raw in dashesMm)
+            {
+                if (double.IsNaN(raw) || double.IsInfinity(raw))
+                    continue;
+                result.Add(Math.Abs(raw) * FeetPerMm);
+            }
+
+            if (result.Count % 2 == 1)
+                result.Add(1.0 * FeetPerMm);
+
+            return result;
+        }
+
+        /// <summary>
+        /// Clamps a pen weight to Revit's supported 1..16 range, reporting whether clamping occurred.
+        /// </summary>
+        public static int ClampRevitLineWeight(int pen, out bool clamped)
+        {
+            if (pen < 1)
+            {
+                clamped = true;
+                return 1;
+            }
+            if (pen > 16)
+            {
+                clamped = true;
+                return 16;
+            }
+            clamped = false;
+            return pen;
+        }
+    }
+}
