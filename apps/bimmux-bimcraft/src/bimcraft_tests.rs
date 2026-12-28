@@ -1872,8 +1872,8 @@ fn arc123_unsupported_forms_and_plan_symbols_polyline_style_warnings() {
         );
     }
 
-    // Unsupported plan symbols emit warnings naming family and symbol type
-    for sym_kind in ["text", "dot", "fill"] {
+    // Unsupported plan symbols emit warnings naming family and symbol type (`dot` is now supported)
+    for sym_kind in ["text", "fill"] {
         assert!(
             warns.iter().any(|w| {
                 let msg = w["message"].as_str().unwrap_or("");
@@ -1886,7 +1886,7 @@ fn arc123_unsupported_forms_and_plan_symbols_polyline_style_warnings() {
         );
     }
 
-    // Plan symbols: 4 segments from 5-pt polyline + 1 legacy 2-pt line + 1 arc = 6 total in BOTH parametric and evaluated symbols_2d
+    // Plan symbols: 4 segments from 5-pt polyline + 1 legacy 2-pt line + 1 arc + 1 dot = 7 total in BOTH parametric and evaluated symbols_2d
     let f_sym = ir["family_definitions"]
         .as_array()
         .unwrap()
@@ -1895,8 +1895,8 @@ fn arc123_unsupported_forms_and_plan_symbols_polyline_style_warnings() {
         .unwrap();
     let top_syms = f_sym["symbols_2d"].as_array().unwrap();
     let param_syms = f_sym["parametric"]["symbols_2d"].as_array().unwrap();
-    assert_eq!(top_syms.len(), 6, "top symbols_2d={:?}", top_syms);
-    assert_eq!(param_syms.len(), 6, "param symbols_2d={:?}", param_syms);
+    assert_eq!(top_syms.len(), 7, "top symbols_2d={:?}", top_syms);
+    assert_eq!(param_syms.len(), 7, "param symbols_2d={:?}", param_syms);
 
     assert_eq!(
         top_syms.iter().filter(|s| s["subcategory"] == "Leaf Outline").count(),
@@ -1909,6 +1909,8 @@ fn arc123_unsupported_forms_and_plan_symbols_polyline_style_warnings() {
     assert!(top_syms.iter().any(|s| s["type"] == "line" && s["subcategory"] == "Plan Swing"));
     assert!(top_syms.iter().any(|s| s["type"] == "arc" && s["subcategory"] == "Swing Arc"));
     assert!(param_syms.iter().any(|s| s["type"] == "arc" && s["subcategory"] == "Swing Arc"));
+    assert!(top_syms.iter().any(|s| s["type"] == "dot" && s["radius"] == 10.0));
+    assert!(param_syms.iter().any(|s| s["type"] == "dot" && s["radius"] == "10"));
 }
 
 #[test]
@@ -5341,4 +5343,321 @@ fn base_section_of_a_wrong_type_is_an_error() {
         let err = convert_ir_to_bimc_project(&json!({ "elements": [] }), Some(base), None).unwrap_err();
         assert!(err.to_json_envelope().to_string().contains(&format!("'{section}'")));
     }
+}
+
+#[test]
+fn arc213_room_separator_round_trip_and_base_update_preserves_guid() {
+    let base = json!({
+        "uid": 21301,
+        "room_area": "centerline",
+        "types": { "wall": { "Ext200": { "thickness": 200.0 } } },
+        "library": {
+            "1": { "kind": "type:wall", "name": "Ext200", "guid": "wt-ext200" }
+        },
+        "elements": {
+            "1": { "guid": "lvl-guid-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "10": { "guid": "w1", "category": "wall", "type": "wt-ext200", "level": "lvl-guid-1", "start": [0.0, 0.0], "end": [6000.0, 0.0] },
+            "11": { "guid": "w2", "category": "wall", "type": "wt-ext200", "level": "lvl-guid-1", "start": [6000.0, 0.0], "end": [6000.0, 4000.0] },
+            "12": { "guid": "w3", "category": "wall", "type": "wt-ext200", "level": "lvl-guid-1", "start": [6000.0, 4000.0], "end": [0.0, 4000.0] },
+            "13": { "guid": "w4", "category": "wall", "type": "wt-ext200", "level": "lvl-guid-1", "start": [0.0, 4000.0], "end": [0.0, 0.0] },
+            "14": { "guid": "rs-guid-01", "category": "roomseparator", "level": "lvl-guid-1", "start": [3000.0, 0.0], "end": [3000.0, 4000.0] },
+            "20": { "guid": "rm-1", "category": "room", "level": "lvl-guid-1", "point": [1500.0, 2000.0], "name": "Living", "number": "101" },
+            "21": { "guid": "rm-2", "category": "room", "level": "lvl-guid-1", "point": [4500.0, 2000.0], "name": "Dining", "number": "102" }
+        }
+    });
+
+    // 1. Read BIMCraft -> IR v0.3: room_separator is emitted AND still splits room polygons.
+    let mut ir = convert_bimc_project(&base, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+
+    let els = ir["elements"].as_array().unwrap();
+    let rs_els: Vec<&Value> = els.iter().filter(|e| e["kind"] == "room_separator").collect();
+    assert_eq!(rs_els.len(), 1);
+    assert_eq!(rs_els[0]["level"], "Level 1");
+    assert_eq!(rs_els[0]["curve"]["type"], "line");
+    assert_eq!(rs_els[0]["curve"]["start"], json!([3000.0, 0.0, 0.0]));
+    assert_eq!(rs_els[0]["curve"]["end"], json!([3000.0, 4000.0, 0.0]));
+    assert_eq!(rs_els[0]["extensions"]["bimcraft_guid"], "rs-guid-01");
+
+    let rm1 = els.iter().find(|e| e["kind"] == "room" && e["name"] == "Living").unwrap();
+    let rm2 = els.iter().find(|e| e["kind"] == "room" && e["name"] == "Dining").unwrap();
+    assert!((rm1["area_m2"].as_f64().unwrap() - 12.0).abs() < 0.05);
+    assert!((rm2["area_m2"].as_f64().unwrap() - 12.0).abs() < 0.05);
+
+    // 2. Write IR -> brand new .bimc (no --base): valid RoomSeparator with no `params` key.
+    let fresh = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    assert_eq!(fresh.skipped, 0);
+    let fresh_rs: Vec<(&String, &Value)> = fresh.project["elements"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, v)| v["category"] == "roomseparator")
+        .collect();
+    assert_eq!(fresh_rs.len(), 1);
+    let fresh_rec = fresh_rs[0].1.as_object().unwrap();
+    assert_eq!(fresh_rec["guid"], "rs-guid-01");
+    assert_eq!(fresh_rec["start"], json!([3000.0, 0.0]));
+    assert_eq!(fresh_rec["end"], json!([3000.0, 4000.0]));
+    assert!(!fresh_rec.contains_key("params"), "RoomSeparator must not carry params (deny_unknown_fields)");
+
+    // 3. Move room_separator in IR and write with --base: updates slot "14" in place with same GUID and zero duplicates.
+    let mut moved_ir = ir.clone();
+    for el in moved_ir["elements"].as_array_mut().unwrap() {
+        if el["kind"] == "room_separator" {
+            el["curve"]["start"] = json!([2500.0, 0.0, 0.0]);
+            el["curve"]["end"] = json!([2500.0, 4000.0, 0.0]);
+        }
+    }
+    let merged = convert_ir_to_bimc_project_with_diagnostics(&moved_ir, Some(base.clone()), None).unwrap();
+    let merged_rs: Vec<(&String, &Value)> = merged.project["elements"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, v)| v["category"] == "roomseparator")
+        .collect();
+    assert_eq!(merged_rs.len(), 1, "must not duplicate roomseparator on --base update");
+    assert_eq!(merged_rs[0].0, "14");
+    assert_eq!(merged_rs[0].1["guid"], "rs-guid-01");
+    assert_eq!(merged_rs[0].1["start"], json!([2500.0, 0.0]));
+    assert_eq!(merged_rs[0].1["end"], json!([2500.0, 4000.0]));
+
+    // 4. Revit-origin room_separator (no extensions.bimcraft_guid) written twice with --base updates in place via deterministic GUID.
+    let revit_ir_1 = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "elements": [
+            { "sync_key": "level/L1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "revit/room_separator/42",
+                "kind": "room_separator",
+                "level": "Level 1",
+                "curve": { "type": "line", "start": [0.0, 1000.0, 0.0], "end": [4000.0, 1000.0, 0.0] }
+            }
+        ]
+    });
+    let pass1 = convert_ir_to_bimc_project_with_diagnostics(&revit_ir_1, None, None).unwrap();
+    let mut revit_ir_2 = revit_ir_1.clone();
+    revit_ir_2["elements"][1]["curve"]["end"] = json!([5000.0, 1000.0, 0.0]);
+    let pass2 = convert_ir_to_bimc_project_with_diagnostics(&revit_ir_2, Some(pass1.project.clone()), None).unwrap();
+    let p2_rs: Vec<(&String, &Value)> = pass2.project["elements"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, v)| v["category"] == "roomseparator")
+        .collect();
+    assert_eq!(p2_rs.len(), 1, "second --base write of Revit room_separator must update in place");
+    assert_eq!(p2_rs[0].1["end"], json!([5000.0, 1000.0]));
+
+    // 5. Tessellated arc room_separator updated on --base to a shorter arc and then to a line prunes stale tail chords.
+    let arc_full_ir = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "elements": [
+            { "sync_key": "level/L1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "revit/room_separator/arc_1",
+                "kind": "room_separator",
+                "level": "Level 1",
+                "curve": {
+                    "type": "arc",
+                    "start": [0.0, 0.0, 0.0],
+                    "mid": [1000.0, 1000.0, 0.0],
+                    "end": [2000.0, 0.0, 0.0]
+                }
+            }
+        ]
+    });
+    let arc_pass1 = convert_ir_to_bimc_project_with_diagnostics(&arc_full_ir, None, None).unwrap();
+    let count_rs = |proj: &Value| -> usize {
+        proj["elements"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|v| v["category"] == "roomseparator")
+            .count()
+    };
+    assert_eq!(count_rs(&arc_pass1.project), 12, "180-deg semicircle tessellates to 12 chords");
+
+    // Shorten arc to ~45 deg (3 chords) -> 9 stale tail chords must be pruned.
+    let arc_short_ir = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "elements": [
+            { "sync_key": "level/L1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "revit/room_separator/arc_1",
+                "kind": "room_separator",
+                "level": "Level 1",
+                "curve": {
+                    "type": "arc",
+                    "start": [1000.0, 0.0, 0.0],
+                    "mid": [923.88, 382.68, 0.0],
+                    "end": [707.11, 707.11, 0.0]
+                }
+            }
+        ]
+    });
+    let arc_pass2 = convert_ir_to_bimc_project_with_diagnostics(
+        &arc_short_ir,
+        Some(arc_pass1.project.clone()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(count_rs(&arc_pass2.project), 3, "shortening arc must prune stale tail chords");
+
+    // Convert arc to straight line (1 segment) -> remaining 2 tail chords must be pruned.
+    let line_ir = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "elements": [
+            { "sync_key": "level/L1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "revit/room_separator/arc_1",
+                "kind": "room_separator",
+                "level": "Level 1",
+                "curve": {
+                    "type": "line",
+                    "start": [0.0, 0.0, 0.0],
+                    "end": [2000.0, 0.0, 0.0]
+                }
+            }
+        ]
+    });
+    let arc_pass3 = convert_ir_to_bimc_project_with_diagnostics(
+        &line_ir,
+        Some(arc_pass2.project.clone()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(count_rs(&arc_pass3.project), 1, "converting arc to line must prune all tail chords");
+}
+
+#[test]
+fn arc213_family_symbols_round_trip_and_base_preservation() {
+    let project = json!({
+        "uid": 21302,
+        "types": { "wall": { "Ext200": { "thickness": 200.0 } } },
+        "library": {
+            "1": { "kind": "type:wall", "name": "Ext200", "guid": "wt-200" },
+            "2": { "kind": "family", "name": "Swing Door", "guid": "fam-door" },
+            "3": { "kind": "family-type", "name": "Swing Door: 900x2100", "guid": "ft-door" }
+        },
+        "families": {
+            "Swing Door": {
+                "category": "door",
+                "parameters": [
+                    { "name": "Width", "kind": "length", "value": 900.0 },
+                    { "name": "Height", "kind": "length", "value": 2100.0 },
+                    { "name": "Frame Width", "kind": "length", "value": 50.0 },
+                    { "name": "Show Swing", "kind": "yesno", "value": true }
+                ],
+                "types": { "900x2100": { "Width": 900.0, "Height": 2100.0 } },
+                "forms": [{
+                    "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                    "sketch": [
+                        { "start": ["-Width / 2", "-50"], "end": ["Width / 2", "-50"] },
+                        { "start": ["Width / 2", "-50"], "end": ["Width / 2", "50"] },
+                        { "start": ["Width / 2", "50"], "end": ["-Width / 2", "50"] },
+                        { "start": ["-Width / 2", "50"], "end": ["-Width / 2", "-50"] }
+                    ],
+                    "from": "0",
+                    "to": "Height"
+                }],
+                "symbols": [
+                    {
+                        "line": [
+                            ["-Width / 2 + Frame Width", "Wall Thickness / 2"],
+                            ["-Width / 2 + Frame Width", "Wall Thickness / 2 + Width - 2 * Frame Width"]
+                        ],
+                        "subcategory": "Opening",
+                        "visible": "Show Swing"
+                    },
+                    {
+                        "arc": {
+                            "centre": ["-Width / 2 + Frame Width", "Wall Thickness / 2"],
+                            "radius": "Width - 2 * Frame Width",
+                            "from": 0.0,
+                            "to": 90.0
+                        },
+                        "subcategory": "Opening",
+                        "visible": "Show Swing"
+                    },
+                    {
+                        "dot": {
+                            "centre": ["-Width / 2 + Frame Width", "Wall Thickness / 2"],
+                            "radius": 20.0
+                        },
+                        "visible": "Show Swing"
+                    }
+                ]
+            }
+        },
+        "elements": {
+            "10": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "11": { "guid": "w1", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [0.0, 0.0], "end": [5000.0, 0.0], "height": 3000.0 },
+            "12": { "guid": "d1", "category": "door", "family": "fam-door", "type": "ft-door", "host": "w1", "offset": 2000.0, "sill": 0.0 }
+        }
+    });
+
+    // 1. Read BIMCraft -> IR v0.3: parametric and static symbols_2d preserve line, arc, dot, visible, subcategory.
+    let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    let fdef = &ir["family_definitions"][0];
+    let param_syms = fdef["parametric"]["symbols_2d"].as_array().unwrap();
+    let static_syms = fdef["symbols_2d"].as_array().unwrap();
+    assert_eq!(param_syms.len(), 3);
+    assert_eq!(static_syms.len(), 3);
+    assert_eq!(param_syms[0]["visible"], "Show Swing");
+    assert_eq!(param_syms[1]["type"], "arc");
+    assert_eq!(param_syms[1]["visible"], "Show Swing");
+    assert_eq!(param_syms[2]["type"], "dot");
+    assert_eq!(static_syms[2]["type"], "dot");
+    assert_eq!(static_syms[2]["radius"], 20.0);
+
+    // 2. Write IR -> fresh .bimc: Family.symbols reconstructed with parametric expressions!
+    let written = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    let fam_syms = written.project["families"]["Swing Door"]["symbols"]
+        .as_array()
+        .expect("Family.symbols must be reconstructed on bimcraft write");
+    assert_eq!(fam_syms.len(), 3);
+    assert_eq!(fam_syms[0]["line"][0][0], "-Width / 2 + Frame Width");
+    assert_eq!(fam_syms[0]["subcategory"], "Opening");
+    assert_eq!(fam_syms[0]["visible"], "Show Swing");
+    assert_eq!(fam_syms[1]["arc"]["radius"], "Width - 2 * Frame Width");
+    assert_eq!(fam_syms[1]["subcategory"], "Opening");
+    assert_eq!(fam_syms[1]["visible"], "Show Swing");
+    assert_eq!(fam_syms[2]["dot"]["radius"], 20.0);
+    assert_eq!(fam_syms[2]["visible"], "Show Swing");
+
+    // 3. Round-trip read of written .bimc reproduces the same parametric symbols_2d.
+    let ir2 = convert_bimc_project(&written.project, None, None, "internal", None, false).unwrap();
+    assert_eq!(
+        ir2["family_definitions"][0]["parametric"]["symbols_2d"],
+        ir["family_definitions"][0]["parametric"]["symbols_2d"]
+    );
+
+    // 4. --base merge when IR has NO symbols_2d preserves existing Family.symbols untouched!
+    let mut base_with_text = project.clone();
+    base_with_text["families"]["Swing Door"]["symbols"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "text": { "at": [0.0, 200.0], "height": 100.0, "value": "D" } }));
+    let mut ir_no_syms = ir.clone();
+    ir_no_syms["family_definitions"][0].as_object_mut().unwrap().remove("symbols_2d");
+    ir_no_syms["family_definitions"][0]["parametric"].as_object_mut().unwrap().remove("symbols_2d");
+    let merged = convert_ir_to_bimc_project_with_diagnostics(&ir_no_syms, Some(base_with_text.clone()), None).unwrap();
+    assert_eq!(
+        merged.project["families"]["Swing Door"]["symbols"],
+        base_with_text["families"]["Swing Door"]["symbols"]
+    );
+
+    // 5. Fallback to static symbols_2d when parametric.symbols_2d is absent.
+    let mut ir_static_only = ir.clone();
+    ir_static_only["family_definitions"][0].as_object_mut().unwrap().remove("parametric");
+    let static_written = convert_ir_to_bimc_project_with_diagnostics(&ir_static_only, None, None).unwrap();
+    let static_fam_syms = static_written.project["families"]["Swing Door"]["symbols"]
+        .as_array()
+        .expect("static symbols_2d fallback must reconstruct Family.symbols");
+    assert_eq!(static_fam_syms.len(), 3);
+    assert_eq!(static_fam_syms[1]["arc"]["radius"], 800.0);
+    assert_eq!(static_fam_syms[2]["dot"]["radius"], 20.0);
 }

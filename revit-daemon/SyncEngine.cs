@@ -55,6 +55,7 @@ namespace Bimmux.RevitDaemon
             ["cable_tray"] = 72,
             ["conduit"] = 72,
             ["mep_equipment"] = 74,
+            ["room_separator"] = 78,
             ["room"] = 80,
             ["area"] = 80
         };
@@ -109,6 +110,11 @@ namespace Bimmux.RevitDaemon
             return categoryMatches;
         }
 
+        internal static bool IsRoomSeparatorCompatible(bool isModelCurve, bool isRoomSeparationLinesCategory)
+        {
+            return isModelCurve && isRoomSeparationLinesCategory;
+        }
+
         private static bool IsRevitElementCompatibleWithIrKind(Element candidate, string irKind)
         {
             if (candidate == null || string.IsNullOrWhiteSpace(irKind)) return false;
@@ -125,6 +131,10 @@ namespace Bimmux.RevitDaemon
                 case "duct": return candidate is Duct;
                 case "cable_tray": return candidate is CableTray;
                 case "conduit": return candidate is Conduit;
+                case "room_separator":
+                    return IsRoomSeparatorCompatible(
+                        candidate is ModelCurve,
+                        candidate.Category != null && candidate.Category.Id.Value == (long)BuiltInCategory.OST_RoomSeparationLines);
                 case "room": return candidate is Room;
                 case "area": return candidate is Area;
                 case "direct_shape": return candidate is DirectShape;

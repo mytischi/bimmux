@@ -12,7 +12,9 @@ mod guids;
 mod json_mut;
 mod railings;
 mod ramps;
+mod room_separators;
 mod shafts;
+mod symbols_2d;
 mod toposolid;
 mod verify;
 
