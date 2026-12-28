@@ -109,9 +109,25 @@ namespace Bimmux.RevitDaemon
             "revision_cloud"
         };
 
+        internal static readonly HashSet<string> SupportedDrawingItemKinds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "text_note",
+            "detail_line",
+            "filled_region",
+            "revision_cloud",
+            "tag",
+            "spot",
+            "dimension"
+        };
+
         internal static bool IsSupportedPhase1ItemKind(string kind)
         {
             return !string.IsNullOrWhiteSpace(kind) && SupportedPhase1ItemKinds.Contains(kind.Trim());
+        }
+
+        internal static bool IsSupportedDrawingItemKind(string kind)
+        {
+            return !string.IsNullOrWhiteSpace(kind) && SupportedDrawingItemKinds.Contains(kind.Trim());
         }
 
         // ------------------------------------------------------------------
@@ -757,16 +773,17 @@ namespace Bimmux.RevitDaemon
             DrawingAnnotationContext annCtx,
             Dictionary<string, TrackRecord> tracked,
             string drawingsSourceId,
-            string contentHash)
+            string contentHash,
+            bool forceRecreate = false)
         {
             string syncKey = JsonCodec.GetString(itemObj, "sync_key", string.Empty);
             string kind = (JsonCodec.GetString(itemObj, "kind", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
-            if (!IsSupportedPhase1ItemKind(kind))
+            if (!IsSupportedDrawingItemKind(kind))
             {
                 throw new BimmuxException(
                     "DRAWING_UNSUPPORTED",
-                    $"Drawing item kind '{kind}' is not supported in Phase 1 (supported: text_note, detail_line, filled_region, revision_cloud).",
-                    hint: "Phase 2 drawing items (tag, spot, dimension, viewport, annotation_symbol) are not yet supported by this daemon build.",
+                    $"Drawing item kind '{kind}' is not supported yet (supported: text_note, detail_line, filled_region, revision_cloud, tag, spot, dimension).",
+                    hint: "Drawing item kinds viewport and annotation_symbol are scheduled for a later phase.",
                     retryable: false,
                     syncKey: syncKey,
                     field: "kind");
@@ -794,6 +811,12 @@ namespace Bimmux.RevitDaemon
                     return UpsertFilledRegionItem(b, itemObj, frame, annCtx, tracked, drawingsSourceId, contentHash);
                 case "revision_cloud":
                     return UpsertRevisionCloudItem(b, itemObj, frame, annCtx, tracked, drawingsSourceId, contentHash);
+                case "tag":
+                    return UpsertTagItem(b, itemObj, frame, tracked, drawingsSourceId, contentHash, forceRecreate);
+                case "spot":
+                    return UpsertSpotItem(b, itemObj, frame, tracked, drawingsSourceId, contentHash, forceRecreate);
+                case "dimension":
+                    return UpsertDimensionItem(b, itemObj, frame, tracked, drawingsSourceId, contentHash, forceRecreate);
                 default:
                     throw new BimmuxException("DRAWING_UNSUPPORTED", $"Unsupported drawing item kind '{kind}'.", syncKey: syncKey);
             }
@@ -1113,6 +1136,17 @@ namespace Bimmux.RevitDaemon
 
                 res.Elements.Add(dc);
                 res.TrackedKeys.Add(segKey);
+                b.ElementsBySyncKey[segKey] = dc;
+            }
+
+            if (res.Elements.Count > 0)
+                b.ElementsBySyncKey[syncKey] = res.Elements[0];
+
+            if (hadAnyExisting)
+            {
+                b.RecreatedSyncKeys.Add(syncKey);
+                foreach (var tk in res.TrackedKeys)
+                    b.RecreatedSyncKeys.Add(tk);
             }
 
             // Clean up old tail segments (<sync_key>#<k> where k >= count, or stale bare/indexed counterpart)

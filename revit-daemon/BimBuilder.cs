@@ -422,6 +422,11 @@ namespace Bimmux.RevitDaemon
         public Dictionary<string, Level> LevelsBySyncKey { get; } = new Dictionary<string, Level>(StringComparer.Ordinal);
         public Dictionary<string, Element> ElementsBySyncKey { get; } = new Dictionary<string, Element>(StringComparer.Ordinal);
         public Dictionary<string, FamilySymbol> ResolvedFamilySymbols { get; } = new Dictionary<string, FamilySymbol>(StringComparer.OrdinalIgnoreCase);
+        /// <summary>
+        /// Sync keys of 3D elements and detail_lines recreated (deleted + newly created) in this apply or
+        /// earlier batches of the same batched apply, used to trigger associative annotation cascade rebuilds.
+        /// </summary>
+        public HashSet<string> RecreatedSyncKeys { get; } = new HashSet<string>(StringComparer.Ordinal);
 
         public List<WallType> WallTypes { get; }
         public List<FloorType> FloorTypes { get; }
