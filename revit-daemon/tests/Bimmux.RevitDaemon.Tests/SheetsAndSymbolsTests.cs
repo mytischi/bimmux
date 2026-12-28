@@ -628,5 +628,74 @@ namespace Bimmux.RevitDaemon.Tests
                 priorParentViewKey: "plan/L1",
                 targetParentViewKey: "plan/L2"));
         }
+
+        // ------------------------------------------------------------------
+        // 13. Live-Revit fixes: viewport detail_number ordering & collision,
+        //     unplaced "-" pull normalization, localized sheet BuiltInParameters
+        // ------------------------------------------------------------------
+
+        [Fact]
+        public void SortDrawingItemsForApply_OrdersExplicitViewportDetailNumbersBeforeNull()
+        {
+            var items = new List<Dictionary<string, object>>
+            {
+                new Dictionary<string, object>(StringComparer.Ordinal) { ["sync_key"] = "vp/auto_a", ["kind"] = "viewport", ["detail_number"] = null },
+                new Dictionary<string, object>(StringComparer.Ordinal) { ["sync_key"] = "vp/num_3", ["kind"] = "viewport", ["detail_number"] = 3 },
+                new Dictionary<string, object>(StringComparer.Ordinal) { ["sync_key"] = "vp/auto_b", ["kind"] = "viewport" },
+                new Dictionary<string, object>(StringComparer.Ordinal) { ["sync_key"] = "vp/num_1", ["kind"] = "viewport", ["detail_number"] = 1 },
+                new Dictionary<string, object>(StringComparer.Ordinal) { ["sync_key"] = "vp/num_2", ["kind"] = "viewport", ["detail_number"] = 2 },
+                new Dictionary<string, object>(StringComparer.Ordinal) { ["sync_key"] = "note/1", ["kind"] = "text_note" }
+            };
+
+            var sorted = SyncEngine.SortDrawingItemsForApply(items);
+            var keys = sorted.Select(i => JsonCodec.GetString(i, "sync_key")).ToList();
+
+            Assert.Equal(new[] { "note/1", "vp/num_1", "vp/num_2", "vp/num_3", "vp/auto_a", "vp/auto_b" }, keys);
+        }
+
+        [Fact]
+        public void PickNextUnusedDetailNumber_FindsSmallestAvailablePositiveInteger()
+        {
+            Assert.Equal("1", ViewCoordProjector.PickNextUnusedDetailNumber(Array.Empty<string>()));
+            Assert.Equal("1", ViewCoordProjector.PickNextUnusedDetailNumber(null));
+            Assert.Equal("3", ViewCoordProjector.PickNextUnusedDetailNumber(new[] { "1", "2" }));
+            Assert.Equal("2", ViewCoordProjector.PickNextUnusedDetailNumber(new[] { "1", "3", "A1", "  ", null }));
+            Assert.Equal("4", ViewCoordProjector.PickNextUnusedDetailNumber(new[] { " 1 ", "2", "3" }));
+        }
+
+        [Theory]
+        [InlineData(null, null)]
+        [InlineData("", null)]
+        [InlineData("   ", null)]
+        [InlineData("-", null)]
+        [InlineData(" - ", null)]
+        [InlineData("--", null)]
+        [InlineData("---", null)]
+        [InlineData("1", "1")]
+        [InlineData(" A-1 ", "A-1")]
+        [InlineData("1-1", "1-1")]
+        public void NormalizePulledViewDetailNumber_StripsRevitUnplacedDashPlaceholders(string raw, string expected)
+        {
+            Assert.Equal(expected, ViewCoordProjector.NormalizePulledViewDetailNumber(raw));
+        }
+
+        [Theory]
+        [InlineData("Drawn By", "SHEET_DRAWN_BY")]
+        [InlineData("  drawn by ", "SHEET_DRAWN_BY")]
+        [InlineData("Checked By", "SHEET_CHECKED_BY")]
+        [InlineData("Designed By", "SHEET_DESIGNED_BY")]
+        [InlineData("Approved By", "SHEET_APPROVED_BY")]
+        [InlineData("Sheet Issue Date", "SHEET_ISSUE_DATE")]
+        [InlineData("Current Revision", "SHEET_CURRENT_REVISION")]
+        [InlineData("Current Revision Date", "SHEET_CURRENT_REVISION_DATE")]
+        [InlineData("Current Revision Description", "SHEET_CURRENT_REVISION_DESCRIPTION")]
+        [InlineData("Разработал", null)]
+        [InlineData("Custom_Param", null)]
+        [InlineData("", null)]
+        [InlineData(null, null)]
+        public void ResolveSheetBuiltInParameterName_MapsStandardEnglishKeysForLocalizedRevit(string key, string expectedBip)
+        {
+            Assert.Equal(expectedBip, ViewCoordProjector.ResolveSheetBuiltInParameterName(key));
+        }
     }
 }

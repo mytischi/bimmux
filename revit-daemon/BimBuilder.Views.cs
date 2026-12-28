@@ -2024,6 +2024,21 @@ namespace Bimmux.RevitDaemon
                 foreach (var kv in paramMap)
                 {
                     if (kv.Value == null) continue;
+
+                    // Map standard English sheet parameter keys to language-independent BuiltInParameters
+                    // (e.g. "Drawn By" -> SHEET_DRAWN_BY) so localized Revit UIs resolve without warning.
+                    string sheetBipName = ViewCoordProjector.ResolveSheetBuiltInParameterName(kv.Key);
+                    if (!string.IsNullOrEmpty(sheetBipName) &&
+                        Enum.TryParse<BuiltInParameter>(sheetBipName, ignoreCase: true, out var sheetBip))
+                    {
+                        var bipParam = sheet.get_Parameter(sheetBip);
+                        if (bipParam != null && !bipParam.IsReadOnly)
+                        {
+                            TrySetParameter(b, sheet, "bip:" + sheetBipName, kv.Value, syncKey, isInstance: true);
+                            continue;
+                        }
+                    }
+
                     var sheetParam = ResolveElementParameter(sheet, kv.Key, kv.Value, b.SharedParams);
                     var tbParam = placedTb != null ? ResolveElementParameter(placedTb, kv.Key, kv.Value, b.SharedParams) : null;
 
