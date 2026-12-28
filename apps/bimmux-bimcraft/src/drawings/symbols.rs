@@ -296,7 +296,7 @@ fn ensure_annotation_family_param(
         return None;
     }
 
-    let existing_kind: Option<String> = project
+    let existing_meta: Option<(String, bool)> = project
         .get("families")
         .and_then(|f| f.get(fam_name))
         .and_then(|fv| fv.get("parameters"))
@@ -304,11 +304,24 @@ fn ensure_annotation_family_param(
         .and_then(|arr| {
             arr.iter()
                 .find(|p| p.get("name").and_then(Value::as_str) == Some(trimmed))
-                .and_then(|p| p.get("kind").and_then(Value::as_str))
-                .map(str::to_string)
+                .and_then(|p| {
+                    let k = p.get("kind").and_then(Value::as_str)?;
+                    let inst = p.get("instance").and_then(Value::as_bool).unwrap_or(false);
+                    Some((k.to_string(), inst))
+                })
         });
 
-    let coerced = if let Some(kind) = existing_kind {
+    let coerced = if let Some((kind, is_instance)) = existing_meta {
+        if !is_instance {
+            diagnostics.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "BIMCRAFT_DRAWING_SKIPPED",
+                "message": format!("Skipped annotation symbol parameter '{trimmed}' on family '{fam_name}': existing family parameter is type-scoped, not an instance parameter."),
+                "metrics": { "family": fam_name, "parameter": trimmed, "kind": kind }
+            }));
+            return None;
+        }
         match coerce_for_family_param_kind(&kind, scalar) {
             Some(c) => c,
             None => {
@@ -491,8 +504,14 @@ pub fn apply_annotation_symbol(
             rec.insert("type".to_string(), json!(tg));
             rf
         } else {
-            cur_fam_name
+            cur_fam_name.clone()
         };
+        let family_changed = cur_fam_name != final_fam_name;
+        if family_changed {
+            // Drop stale family-parameter GUIDs belonging to the previous family so
+            // BIMCraft `Model::check()` and future `read --drawings` never see foreign params.
+            rec.remove("params");
+        }
 
         // `at`
         if !read_p2(base.get("at")).is_some_and(|p| pts2_close_mm(p, at_mm, COORD_TOL_MM)) {
@@ -530,12 +549,14 @@ pub fn apply_annotation_symbol(
         if let Some(ir_params) = item.get("parameters").and_then(Value::as_object) {
             if !ir_params.is_empty() {
                 let mut existing_key_by_name: HashMap<String, String> = HashMap::new();
-                if let Some(cur_params) = base.get("params").and_then(Value::as_object) {
-                    for pk in cur_params.keys() {
-                        let resolved = resolve_lib_name(pk, &cur_guid_to_name);
-                        let pname = strip_family_prefix(&final_fam_name, resolved).trim();
-                        if !pname.is_empty() {
-                            existing_key_by_name.insert(pname.to_string(), pk.clone());
+                if !family_changed {
+                    if let Some(cur_params) = base.get("params").and_then(Value::as_object) {
+                        for pk in cur_params.keys() {
+                            let resolved = resolve_lib_name(pk, &cur_guid_to_name);
+                            let pname = strip_family_prefix(&final_fam_name, resolved).trim();
+                            if !pname.is_empty() {
+                                existing_key_by_name.insert(pname.to_string(), pk.clone());
+                            }
                         }
                     }
                 }

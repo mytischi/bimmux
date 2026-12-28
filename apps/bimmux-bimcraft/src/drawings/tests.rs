@@ -3695,3 +3695,316 @@ fn phase2b_viewport_duplicate_placement_and_non_section_detail_number_guarded() 
         .iter()
         .any(|d| d["code"] == "BIMCRAFT_DRAWING_UNSUPPORTED"));
 }
+
+#[test]
+fn phase2b_base_annotation_symbol_and_titleblock_family_switch_clears_stale_params() {
+    let mut base = sample_phase2b_project(None);
+    // Add a type-scoped parameter to Generic Marker and an instance param to the base titleblock
+    base["families"]["Generic Marker"]["parameters"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "name": "Fixed Diameter", "kind": "length", "instance": false, "value": 4.0 }));
+    base["families"]["Standard Title Block"]["parameters"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "name": "Stamp Note", "kind": "text", "instance": true, "value": "" }));
+    base["library"].as_object_mut().unwrap().insert(
+        "999986".to_string(),
+        json!({ "kind": "family-parameter", "name": "Standard Title Block: Stamp Note", "guid": "fp-tb-note-guid" }),
+    );
+    base["elements"]["100055"]["params"] = json!({ "fp-tb-note-guid": "Old Stamp" });
+
+    // Switch SYM_PLAN_GUID from "Generic Marker" -> "Arrow Marker" with new param,
+    // switch SYM_SHEET_GUID from "Generic Marker" -> "Empty Marker" with NO params,
+    // switch SHEET1 titleblock from "Standard Title Block" -> "New Studio TB",
+    // and try writing to type-scoped "Fixed Diameter" on an annotation staying on "Generic Marker".
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "test:fam-switch" },
+        "elements": [],
+        "drawings": {
+            "complete": false,
+            "views": [
+                {
+                    "sync_key": format!("bimcraft/floor_plan/{LVL1_HEX}"),
+                    "kind": "floor_plan",
+                    "name": "Level 1",
+                    "level": "Level 1",
+                    "primary": true
+                },
+                {
+                    "sync_key": format!("bimcraft/sheet/{SHEET1_HEX}"),
+                    "kind": "sheet",
+                    "number": "A-101",
+                    "name": "Plans and Sections",
+                    "size": "A1",
+                    "orientation": "landscape",
+                    "width_mm": 841.0,
+                    "height_mm": 594.0,
+                    "titleblock": { "family_name": "New Studio TB", "type_name": "A1" },
+                    "parameters": { "Drawn By": "Designer A" }
+                }
+            ],
+            "items": [
+                {
+                    "sync_key": format!("bimcraft/annotation_symbol/{}", SYM_PLAN_GUID.replace('-', "")),
+                    "kind": "annotation_symbol",
+                    "view_key": format!("bimcraft/floor_plan/{LVL1_HEX}"),
+                    "family_name": "Arrow Marker",
+                    "type_name": "Type B",
+                    "at": [2000.0, 1000.0],
+                    "angle_deg": 45.0,
+                    "mirrored": true,
+                    "parameters": { "Arrow Code": "A-9" }
+                },
+                {
+                    "sync_key": format!("bimcraft/annotation_symbol/{}", SYM_SHEET_GUID.replace('-', "")),
+                    "kind": "annotation_symbol",
+                    "view_key": format!("bimcraft/sheet/{SHEET1_HEX}"),
+                    "family_name": "Empty Marker",
+                    "type_name": "Plain",
+                    "at": [80.0, 60.0],
+                    "angle_deg": 15.0,
+                    "mirrored": false,
+                    "parameters": {}
+                },
+                {
+                    "sync_key": "revit/annotation_symbol/type-param-check",
+                    "kind": "annotation_symbol",
+                    "view_key": format!("bimcraft/floor_plan/{LVL1_HEX}"),
+                    "family_name": "Generic Marker",
+                    "type_name": "Circle 4mm",
+                    "at": [500.0, 500.0],
+                    "parameters": { "Fixed Diameter": 8.0, "Label Text": "OK" }
+                }
+            ]
+        }
+    });
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, Some(base), None).unwrap();
+    let elems = &res.project["elements"];
+
+    // 1. Switched symbol with new param has ONLY the new param GUID, not old "fp-sym-lbl-guid"
+    let sym_plan_params = elems["100070"]["params"].as_object().unwrap();
+    assert!(!sym_plan_params.contains_key("fp-sym-lbl-guid"));
+    assert_eq!(sym_plan_params.len(), 1);
+
+    // 2. Switched symbol with empty params has "params" completely removed
+    assert!(elems["100071"].get("params").is_none());
+
+    // 3. Switched titleblock annotation has old "params" cleared
+    assert!(elems["100055"].get("params").is_none());
+
+    // 4. Re-exporting must NOT leak "Generic Marker: Label Text" onto Arrow Marker or Empty Marker
+    let re_ir = convert_bimc_project_with_drawings(
+        &res.project, None, None, "internal", None, false, true, None,
+    )
+    .unwrap();
+    let re_items = re_ir["drawings"]["items"].as_array().unwrap();
+    let re_sym_plan = re_items
+        .iter()
+        .find(|i| i["sync_key"] == format!("bimcraft/annotation_symbol/{}", SYM_PLAN_GUID.replace('-', "")))
+        .unwrap();
+    assert_eq!(re_sym_plan["family_name"], "Arrow Marker");
+    assert_eq!(re_sym_plan["parameters"], json!({ "Arrow Code": "A-9" }));
+
+    let re_sym_sheet = re_items
+        .iter()
+        .find(|i| i["sync_key"] == format!("bimcraft/annotation_symbol/{}", SYM_SHEET_GUID.replace('-', "")))
+        .unwrap();
+    assert_eq!(re_sym_sheet["family_name"], "Empty Marker");
+    assert_eq!(re_sym_sheet["parameters"], json!({}));
+
+    // 5. Attempting to write type-scoped parameter emits warning diagnostic and skips it
+    assert!(res.diagnostics.iter().any(|d| {
+        d["code"] == "BIMCRAFT_DRAWING_SKIPPED"
+            && d["metrics"]["parameter"] == "Fixed Diameter"
+    }));
+}
+
+#[test]
+fn phase2b_base_viewport_retarget_or_resheet_clears_invalid_or_colliding_detail_number_when_omitted()
+{
+    // Case A: base viewport 100062 (VP_SEC_GUID) has detail_number=1 on a section;
+    // retargeting it to floor_plan with detail_number OMITTED must remove detail_number.
+    let mut base_a = sample_phase2b_project(None);
+    // Remove existing floor plan viewport so Level 1 is free to be placed by VP_SEC_GUID
+    base_a["elements"].as_object_mut().unwrap().remove("100060");
+
+    let ir_a = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "test:vp-retarget" },
+        "elements": [],
+        "drawings": {
+            "complete": false,
+            "views": [
+                {
+                    "sync_key": format!("bimcraft/floor_plan/{LVL1_HEX}"),
+                    "kind": "floor_plan",
+                    "name": "Level 1",
+                    "level": "Level 1",
+                    "primary": true
+                },
+                {
+                    "sync_key": format!("bimcraft/sheet/{SHEET1_HEX}"),
+                    "kind": "sheet",
+                    "number": "A-101",
+                    "name": "Plans and Sections",
+                    "size": "A1",
+                    "orientation": "landscape",
+                    "width_mm": 841.0,
+                    "height_mm": 594.0
+                }
+            ],
+            "items": [
+                {
+                    "sync_key": format!("bimcraft/viewport/{}", VP_SEC_GUID.replace('-', "")),
+                    "kind": "viewport",
+                    "sheet_key": format!("bimcraft/sheet/{SHEET1_HEX}"),
+                    "view_key": format!("bimcraft/floor_plan/{LVL1_HEX}"),
+                    "center_mm": [240.0, 340.0],
+                    "scale": 100.0
+                }
+            ]
+        }
+    });
+
+    let res_a = convert_ir_to_bimc_project_with_diagnostics(&ir_a, Some(base_a), None).unwrap();
+    assert!(
+        res_a.project["elements"]["100062"].get("detail_number").is_none(),
+        "stale detail_number must be removed when viewport switches from section to floor_plan with detail_number omitted"
+    );
+    assert!(res_a
+        .diagnostics
+        .iter()
+        .any(|d| d["code"] == "DRAWING_TYPE_SIMPLIFIED"));
+
+    // Case B: moving section viewport 100062 (detail_number=1) onto SHEET2 which already has a
+    // section viewport with detail_number=1 while omitting detail_number must clear the collision.
+    let mut base_b = sample_phase2b_project(None);
+    let sec2_guid = "33333333-3333-4333-8333-333333333399";
+    let vp_sec2_guid = "a1111111-1111-4111-8111-111111111199";
+    base_b["elements"].as_object_mut().unwrap().insert(
+        "100090".to_string(),
+        json!({
+            "guid": sec2_guid,
+            "category": "section",
+            "name": "Section B",
+            "start": [0.0, 4000.0],
+            "end": [6000.0, 4000.0],
+            "depth": 4000.0
+        }),
+    );
+    base_b["elements"].as_object_mut().unwrap().insert(
+        "100091".to_string(),
+        json!({
+            "guid": vp_sec2_guid,
+            "category": "viewport",
+            "sheet": SHEET2_GUID,
+            "view": sec2_guid,
+            "at": [150.0, 200.0],
+            "scale": 50.0,
+            "detail_number": 1
+        }),
+    );
+
+    let ir_b = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "test:vp-resheet" },
+        "elements": [],
+        "drawings": {
+            "complete": false,
+            "views": [
+                {
+                    "sync_key": format!("bimcraft/section/{SEC1_HEX}"),
+                    "kind": "section",
+                    "name": "Section A",
+                    "line": { "start": [0.0, 2000.0], "end": [6000.0, 2000.0] }
+                },
+                {
+                    "sync_key": format!("bimcraft/sheet/{SHEET2_HEX}"),
+                    "kind": "sheet",
+                    "number": "A-102",
+                    "name": "Ceiling and Details",
+                    "size": "A3",
+                    "orientation": "portrait",
+                    "width_mm": 297.0,
+                    "height_mm": 420.0
+                }
+            ],
+            "items": [
+                {
+                    "sync_key": format!("bimcraft/viewport/{}", VP_SEC_GUID.replace('-', "")),
+                    "kind": "viewport",
+                    "sheet_key": format!("bimcraft/sheet/{SHEET2_HEX}"),
+                    "view_key": format!("bimcraft/section/{SEC1_HEX}"),
+                    "center_mm": [150.0, 320.0],
+                    "scale": 50.0
+                }
+            ]
+        }
+    });
+
+    let res_b = convert_ir_to_bimc_project_with_diagnostics(&ir_b, Some(base_b), None).unwrap();
+    assert!(
+        res_b.project["elements"]["100062"].get("detail_number").is_none(),
+        "colliding detail_number=1 must be cleared when viewport moves to a sheet that already uses 1"
+    );
+    assert_eq!(res_b.project["elements"]["100091"]["detail_number"], 1);
+}
+
+#[test]
+fn phase2b_detail_named_like_materialized_ceiling_plan_keeps_all_view_names_unique() {
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:ceil-detail-name" },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 }
+        ],
+        "drawings": {
+            "complete": true,
+            "views": [
+                // Matches Level 1 defaults, so Pass 1 keeps it implicit until Pass 3 materializes it
+                {
+                    "sync_key": "revit/ceiling_plan/L1",
+                    "kind": "ceiling_plan",
+                    "name": "Level 1",
+                    "level": "Level 1",
+                    "primary": true
+                },
+                {
+                    "sync_key": "revit/detail/D-ceil",
+                    "kind": "detail",
+                    "name": "Level 1 (Ceiling)",
+                    "parent_view_key": "revit/ceiling_plan/L1",
+                    "region": [[0.0, 0.0], [1000.0, 1000.0]],
+                    "scale": 10.0
+                }
+            ],
+            "items": []
+        }
+    });
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    assert_bimcraft_view_invariants(&res.project);
+
+    let elems = res.project["elements"].as_object().unwrap();
+    let ceil_pv = elems
+        .values()
+        .find(|e| e["category"] == "planview" && e["ceiling"] == true)
+        .expect("materialized primary ceiling PlanView");
+    let det = elems
+        .values()
+        .find(|e| e["category"] == "detail")
+        .expect("detail view");
+    assert_eq!(ceil_pv["name"], "Level 1 (Ceiling)");
+    assert_ne!(
+        det["name"], ceil_pv["name"],
+        "detail view must be disambiguated against the materialized primary ceiling PlanView name"
+    );
+    assert_eq!(det["name"], "Level 1 (Ceiling) (2)");
+}

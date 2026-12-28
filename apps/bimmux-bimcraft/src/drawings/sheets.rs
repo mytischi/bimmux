@@ -1037,6 +1037,10 @@ pub fn apply_sheet(
                             paper_mm,
                             diagnostics,
                         );
+                        if cur_fam_name != rf {
+                            // Clear stale family-parameter GUIDs belonging to the old title block family
+                            tb_rec.remove("params");
+                        }
                         tb_rec.insert("family".to_string(), json!(fg));
                         tb_rec.insert("type".to_string(), json!(tg));
                         object_mut(project, "elements").insert(tb_id, Value::Object(tb_rec));
@@ -1549,18 +1553,35 @@ pub fn apply_viewport(
         .unwrap_or_else(|| sheet_target.bimc_view_guid.to_ascii_lowercase());
 
     // BIMCraft invariant: a view may be placed on at most one sheet across the whole project!
-    if let Some(other_id) = tracker.placed_views.get(&view_hex) {
-        if existing_id.is_none_or(|sid| sid != other_id) {
-            diagnostics.push(json!({
-                "filter": "bimmux-bimcraft",
-                "level": "warn",
-                "code": "BIMCRAFT_DRAWING_UNSUPPORTED",
-                "message": format!(
-                    "Skipped viewport '{sync_key}': view '{view_key}' is already placed on a sheet (BIMCraft allows each view on at most one sheet)."
-                ),
-                "metrics": { "sync_key": sync_key, "kind": "viewport", "view_key": view_key }
-            }));
-            return Ok(None);
+    // Check both the chosen GUID and any logical alias (e.g. Level GUID vs primary PlanView GUID).
+    let mut candidate_view_hexes = vec![view_hex.clone()];
+    let primary_hex = normalize_guid_hex(&view_target.bimc_view_guid)
+        .unwrap_or_else(|| view_target.bimc_view_guid.to_ascii_lowercase());
+    if primary_hex != view_hex {
+        candidate_view_hexes.push(primary_hex);
+    }
+    if !view_target.ceiling {
+        if let Some(alt) = view_target.alt_bimc_view_guid.as_deref() {
+            let alt_hex = normalize_guid_hex(alt).unwrap_or_else(|| alt.to_ascii_lowercase());
+            if !candidate_view_hexes.contains(&alt_hex) {
+                candidate_view_hexes.push(alt_hex);
+            }
+        }
+    }
+    for check_hex in &candidate_view_hexes {
+        if let Some(other_id) = tracker.placed_views.get(check_hex) {
+            if existing_id.is_none_or(|sid| sid != other_id) {
+                diagnostics.push(json!({
+                    "filter": "bimmux-bimcraft",
+                    "level": "warn",
+                    "code": "BIMCRAFT_DRAWING_UNSUPPORTED",
+                    "message": format!(
+                        "Skipped viewport '{sync_key}': view '{view_key}' is already placed on a sheet (BIMCraft allows each view on at most one sheet)."
+                    ),
+                    "metrics": { "sync_key": sync_key, "kind": "viewport", "view_key": view_key }
+                }));
+                return Ok(None);
+            }
         }
     }
 
@@ -1576,46 +1597,50 @@ pub fn apply_viewport(
         .map(|s| s.clamp(1.0, 100_000.0));
 
     // BIMCraft invariant: `detail_number` is ONLY valid as a positive integer (>= 1) on a `section`
-    // viewport and unique per sheet.
+    // viewport and unique per sheet. Validate both explicit IR values and any retained `--base` value
+    // when IR omits `detail_number`.
     let target_is_section =
         bimc_element_category_by_guid(project, &want_view_guid) == Some("section");
-    let validated_detail_number: Option<u64> = match item.get("detail_number") {
-        Some(v) if !v.is_null() => {
-            if let Some(n) = v.as_u64() {
-                if n == 0 || !target_is_section {
-                    diagnostics.push(json!({
-                        "filter": "bimmux-bimcraft",
-                        "level": "info",
-                        "code": "DRAWING_TYPE_SIMPLIFIED",
-                        "message": format!(
-                            "Omitted detail_number={n} on viewport '{sync_key}': BIMCraft allows positive detail_number on section viewports only."
-                        ),
-                        "metrics": { "sync_key": sync_key, "detail_number": n }
-                    }));
-                    None
-                } else if tracker
-                    .used_detail_numbers
-                    .get(&(sheet_hex.clone(), n))
-                    .is_some_and(|owner| existing_id.is_none_or(|sid| sid != owner))
-                {
-                    diagnostics.push(json!({
-                        "filter": "bimmux-bimcraft",
-                        "level": "warn",
-                        "code": "DRAWING_TYPE_SIMPLIFIED",
-                        "message": format!(
-                            "Omitted duplicate detail_number={n} on viewport '{sync_key}' (already used on sheet '{sheet_key}')."
-                        ),
-                        "metrics": { "sync_key": sync_key, "detail_number": n }
-                    }));
-                    None
-                } else {
-                    Some(n)
-                }
-            } else {
-                None
-            }
+    let validate_detail_number = |n: u64, diagnostics: &mut Vec<Value>| -> Option<u64> {
+        if n == 0 || !target_is_section {
+            diagnostics.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "info",
+                "code": "DRAWING_TYPE_SIMPLIFIED",
+                "message": format!(
+                    "Omitted detail_number={n} on viewport '{sync_key}': BIMCraft allows positive detail_number on section viewports only."
+                ),
+                "metrics": { "sync_key": sync_key, "detail_number": n }
+            }));
+            None
+        } else if tracker
+            .used_detail_numbers
+            .get(&(sheet_hex.clone(), n))
+            .is_some_and(|owner| existing_id.is_none_or(|sid| sid != owner))
+        {
+            diagnostics.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "DRAWING_TYPE_SIMPLIFIED",
+                "message": format!(
+                    "Omitted duplicate detail_number={n} on viewport '{sync_key}' (already used on sheet '{sheet_key}')."
+                ),
+                "metrics": { "sync_key": sync_key, "detail_number": n }
+            }));
+            None
+        } else {
+            Some(n)
         }
-        _ => None,
+    };
+    let validated_detail_number: Option<u64> = match item.get("detail_number") {
+        None => existing_rec
+            .and_then(|b| b.get("detail_number"))
+            .and_then(Value::as_u64)
+            .and_then(|n| validate_detail_number(n, diagnostics)),
+        Some(Value::Null) => None,
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| validate_detail_number(n, diagnostics)),
     };
 
     let id_str = existing_id
@@ -1689,21 +1714,15 @@ pub fn apply_viewport(
                 }
             }
         }
-        match item.get("detail_number") {
-            None => {}
-            Some(Value::Null) => {
+        match validated_detail_number {
+            Some(n) => {
+                if base.get("detail_number").and_then(Value::as_u64) != Some(n) {
+                    rec.insert("detail_number".to_string(), json!(n));
+                }
+            }
+            None => {
                 rec.remove("detail_number");
             }
-            Some(_) => match validated_detail_number {
-                Some(n) => {
-                    if base.get("detail_number").and_then(Value::as_u64) != Some(n) {
-                        rec.insert("detail_number".to_string(), json!(n));
-                    }
-                }
-                None => {
-                    rec.remove("detail_number");
-                }
-            },
         }
         patch_viewport_title(&mut rec, base, item.get("title"));
         rec

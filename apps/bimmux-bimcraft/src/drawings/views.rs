@@ -2255,6 +2255,18 @@ pub fn apply_views(
                 source_id,
                 guid_index,
             ) {
+                if let Some(pv_id) = find_element_id_by_guid(project, &updated_parent.bimc_view_guid)
+                {
+                    if let Some(pv_name) = project
+                        .get("elements")
+                        .and_then(|e| e.get(&pv_id))
+                        .and_then(|v| v.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                    {
+                        register_view_name(&mut used_view_names, &pv_id, None, &pv_name);
+                    }
+                }
                 by_sync_key.insert(parent_key.to_string(), updated_parent.clone());
                 parent_target = updated_parent;
             }
