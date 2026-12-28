@@ -814,6 +814,140 @@ fn resolve_level_guid_for_view(
     None
 }
 
+/// BIMCraft element categories whose `name` shares the global `view_names` uniqueness namespace
+/// enforced by `Model::check()`.
+const BIMC_NAMED_VIEW_CATEGORIES: &[&str] = &[
+    "planview",
+    "section",
+    "elevation",
+    "detail",
+    "view3d",
+    "schedule",
+    "panelschedule",
+    "rebardetail",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewNameKind {
+    PrimaryFloor,
+    PrimaryCeiling,
+    NonPrimaryPlan,
+    Section,
+}
+
+fn collect_existing_names(project: &Map<String, Value>) -> (HashSet<String>, HashMap<String, String>) {
+    let mut level_names: HashSet<String> = HashSet::new();
+    let mut used_view_names: HashMap<String, String> = HashMap::new();
+    if let Some(elems) = project.get("elements").and_then(Value::as_object) {
+        for (id_s, el) in elems {
+            let cat = el.get("category").and_then(Value::as_str).unwrap_or("");
+            let Some(name) = el.get("name").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            if cat == "level" {
+                level_names.insert(name.to_string());
+            } else if BIMC_NAMED_VIEW_CATEGORIES.contains(&cat) {
+                used_view_names
+                    .entry(name.to_string())
+                    .or_insert_with(|| id_s.clone());
+            }
+        }
+    }
+    (level_names, used_view_names)
+}
+
+/// Resolve a BIMCraft-valid view name that satisfies `Model::check()`:
+/// - Non-empty after trimming.
+/// - Unique across all named views in `project.elements` (`view_names`).
+/// - Does not collide with any `Level` name unless this is a primary `PlanView` taking its own level's name.
+///
+/// Returns `(resolved_name, was_renamed)`.
+fn resolve_unique_view_name(
+    desired: &str,
+    name_kind: ViewNameKind,
+    own_level_name: Option<&str>,
+    self_id: Option<&str>,
+    level_names: &HashSet<String>,
+    used_view_names: &HashMap<String, String>,
+) -> (String, bool) {
+    let is_available = |candidate: &str| -> bool {
+        if candidate.trim().is_empty() {
+            return false;
+        }
+        let owned_by_other = used_view_names
+            .get(candidate)
+            .is_some_and(|owner| self_id.is_none_or(|sid| owner != sid));
+        if owned_by_other {
+            return false;
+        }
+        if level_names.contains(candidate) && own_level_name != Some(candidate) {
+            return false;
+        }
+        true
+    };
+
+    if is_available(desired) {
+        return (desired.to_string(), false);
+    }
+
+    if name_kind == ViewNameKind::PrimaryCeiling {
+        let ceiling_candidate = format!("{desired} (Ceiling)");
+        if is_available(&ceiling_candidate) {
+            return (ceiling_candidate, true);
+        }
+    }
+
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{desired} ({suffix})");
+        if is_available(&candidate) {
+            return (candidate, true);
+        }
+        suffix += 1;
+    }
+}
+
+fn register_view_name(
+    used_view_names: &mut HashMap<String, String>,
+    id_str: &str,
+    old_name: Option<&str>,
+    new_name: &str,
+) {
+    if let Some(old) = old_name {
+        if old != new_name
+            && used_view_names
+                .get(old)
+                .is_some_and(|owner| owner == id_str)
+        {
+            used_view_names.remove(old);
+        }
+    }
+    used_view_names.insert(new_name.to_string(), id_str.to_string());
+}
+
+fn emit_view_renamed_diagnostic(
+    diagnostics: &mut Vec<Value>,
+    sync_key: &str,
+    kind: &str,
+    original_name: &str,
+    resolved_name: &str,
+) {
+    diagnostics.push(json!({
+        "filter": "bimmux-bimcraft",
+        "level": "warn",
+        "code": "BIMCRAFT_DRAWING_VIEW_RENAMED",
+        "message": format!(
+            "Renamed view '{sync_key}' from '{original_name}' to '{resolved_name}' to satisfy BIMCraft view name uniqueness."
+        ),
+        "metrics": {
+            "sync_key": sync_key,
+            "kind": kind,
+            "original_name": original_name,
+            "resolved_name": resolved_name
+        }
+    }));
+}
+
 /// Apply IR v0.4 `drawings.views[]` to `project`, returning the view lookup table for items.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_views(
@@ -836,8 +970,12 @@ pub fn apply_views(
     let mut touched_keys: HashSet<String> = HashSet::new();
     let mut had_failure = false;
 
+    let (level_names, mut used_view_names) = collect_existing_names(project);
+    let mut claimed_primary_plans: HashSet<(String, bool)> = HashSet::new();
+    let mut demoted_primary_indices: HashSet<usize> = HashSet::new();
+
     // Pass 1: primary plans and sections (so dependent PlanViews can resolve parent_view_key)
-    for raw in ir_views {
+    for (idx, raw) in ir_views.iter().enumerate() {
         let Some(view) = raw.as_object() else {
             continue;
         };
@@ -885,11 +1023,50 @@ pub fn apply_views(
                     .unwrap_or("Level 1")
                     .to_string();
 
-                let ir_name = view.get("name").and_then(Value::as_str).unwrap_or(&lvl_name);
+                // Guard BIMCraft invariant: at most one primary PlanView per (level, ceiling).
+                let lvl_hex = normalize_guid_hex(&lvl_guid)
+                    .unwrap_or_else(|| lvl_guid.to_ascii_lowercase());
+                if !claimed_primary_plans.insert((lvl_hex, ceiling)) {
+                    if ceiling {
+                        had_failure = true;
+                        diagnostics.push(json!({
+                            "filter": "bimmux-bimcraft",
+                            "level": "warn",
+                            "code": "BIMCRAFT_DRAWING_UNSUPPORTED",
+                            "message": format!(
+                                "Skipped duplicate primary ceiling plan '{sync_key}' on level '{lvl_name}': BIMCraft allows only one primary ceiling plan per level and forbids non-primary ceiling plans."
+                            ),
+                            "metrics": { "sync_key": sync_key, "kind": kind, "level": lvl_name }
+                        }));
+                    } else {
+                        demoted_primary_indices.insert(idx);
+                        diagnostics.push(json!({
+                            "filter": "bimmux-bimcraft",
+                            "level": "warn",
+                            "code": "BIMCRAFT_DRAWING_VIEW_DEMOTED",
+                            "message": format!(
+                                "Demoted duplicate primary floor plan '{sync_key}' on level '{lvl_name}' to a non-primary PlanView: BIMCraft allows only one primary floor plan per level."
+                            ),
+                            "metrics": { "sync_key": sync_key, "kind": kind, "level": lvl_name }
+                        }));
+                    }
+                    continue;
+                }
+
+                let ir_name = view
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&lvl_name);
                 let ir_crop = read_crop2(view.get("crop"))
                     .map(|c| untransform_plan_crop(c, xform, unit_scale));
                 let ir_crop_vis = view.get("crop_visible").and_then(Value::as_bool);
                 let ir_scale = view.get("scale").and_then(Value::as_f64);
+                let name_kind = if ceiling {
+                    ViewNameKind::PrimaryCeiling
+                } else {
+                    ViewNameKind::PrimaryFloor
+                };
 
                 // Check for existing explicit primary PlanView
                 if let Some((pv_id, pv_guid)) = find_primary_planview_id(project, &lvl_guid, ceiling) {
@@ -900,8 +1077,33 @@ pub fn apply_views(
                         .cloned()
                     {
                         let mut rec = existing.clone();
-                        if existing.get("name").and_then(Value::as_str) != Some(ir_name) {
-                            rec.insert("name".to_string(), json!(ir_name));
+                        let old_name = existing.get("name").and_then(Value::as_str);
+                        let (resolved_name, was_renamed) = resolve_unique_view_name(
+                            ir_name,
+                            name_kind,
+                            Some(lvl_name.as_str()),
+                            Some(pv_id.as_str()),
+                            &level_names,
+                            &used_view_names,
+                        );
+                        if was_renamed {
+                            emit_view_renamed_diagnostic(
+                                diagnostics,
+                                sync_key,
+                                kind,
+                                ir_name,
+                                &resolved_name,
+                            );
+                        }
+                        if old_name != Some(resolved_name.as_str()) {
+                            rec.insert("name".to_string(), json!(resolved_name));
+                        }
+                        // BIMCraft invariant: a primary PlanView always hangs from its own level.
+                        if !same_guid(
+                            existing.get("parent").and_then(Value::as_str).unwrap_or(""),
+                            &lvl_guid,
+                        ) {
+                            rec.insert("parent".to_string(), json!(lvl_guid));
                         }
                         match view.get("crop") {
                             None => {}
@@ -927,6 +1129,7 @@ pub fn apply_views(
                             }
                         }
                         patch_graphics_scale(&mut rec, view.get("scale"));
+                        register_view_name(&mut used_view_names, &pv_id, old_name, &resolved_name);
                         object_mut(project, "elements").insert(pv_id, Value::Object(rec));
                         updated += 1;
                         written += 1;
@@ -1021,11 +1224,30 @@ pub fn apply_views(
                         &format!("{source_id}:{sync_key}:primary"),
                     );
                     let pv_id = alloc_fresh_element_id(project, next_id);
+                    let (resolved_name, was_renamed) = resolve_unique_view_name(
+                        ir_name,
+                        name_kind,
+                        Some(lvl_name.as_str()),
+                        None,
+                        &level_names,
+                        &used_view_names,
+                    );
+                    if was_renamed {
+                        emit_view_renamed_diagnostic(
+                            diagnostics,
+                            sync_key,
+                            kind,
+                            ir_name,
+                            &resolved_name,
+                        );
+                    }
                     let mut rec = Map::new();
                     rec.insert("guid".to_string(), json!(pv_guid));
                     rec.insert("category".to_string(), json!("planview"));
                     rec.insert("level".to_string(), json!(lvl_guid));
-                    rec.insert("name".to_string(), json!(ir_name));
+                    // BIMCraft invariant: a primary PlanView always hangs from its own level.
+                    rec.insert("parent".to_string(), json!(lvl_guid));
+                    rec.insert("name".to_string(), json!(resolved_name));
                     rec.insert("primary".to_string(), json!(true));
                     if ceiling {
                         rec.insert("ceiling".to_string(), json!(true));
@@ -1037,6 +1259,7 @@ pub fn apply_views(
                         rec.insert("crop_visible".to_string(), json!(false));
                     }
                     patch_graphics_scale(&mut rec, view.get("scale"));
+                    register_view_name(&mut used_view_names, &pv_id, None, &resolved_name);
                     object_mut(project, "elements").insert(pv_id, Value::Object(rec));
                     written += 1;
                     by_sync_key.insert(
@@ -1120,7 +1343,28 @@ pub fn apply_views(
                 };
                 let start_mm = xform.untransform_plan_p2([raw_s[0] * unit_scale, raw_s[1] * unit_scale]);
                 let end_mm = xform.untransform_plan_p2([raw_e[0] * unit_scale, raw_e[1] * unit_scale]);
-                let ir_name = view.get("name").and_then(Value::as_str).unwrap_or("Section");
+                let ir_name = view
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Section");
+                let (resolved_name, was_renamed) = resolve_unique_view_name(
+                    ir_name,
+                    ViewNameKind::Section,
+                    None,
+                    existing_id.as_deref(),
+                    &level_names,
+                    &used_view_names,
+                );
+                if was_renamed {
+                    emit_view_renamed_diagnostic(
+                        diagnostics,
+                        sync_key,
+                        "section",
+                        ir_name,
+                        &resolved_name,
+                    );
+                }
                 let ir_near = view
                     .get("near")
                     .and_then(Value::as_f64)
@@ -1139,10 +1383,15 @@ pub fn apply_views(
                 });
                 let ir_crop_vis = view.get("crop_visible").and_then(Value::as_bool);
 
+                let old_name = existing_rec
+                    .as_ref()
+                    .and_then(|b| b.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 let (id_str, rec, is_upd) = if let Some(base) = existing_rec {
                     let mut rec = base.clone();
-                    if base.get("name").and_then(Value::as_str) != Some(ir_name) {
-                        rec.insert("name".to_string(), json!(ir_name));
+                    if base.get("name").and_then(Value::as_str) != Some(resolved_name.as_str()) {
+                        rec.insert("name".to_string(), json!(resolved_name));
                     }
                     match view.get("number") {
                         None => {}
@@ -1150,7 +1399,7 @@ pub fn apply_views(
                             rec.remove("number");
                         }
                         Some(v) => {
-                            if let Some(s) = v.as_str() {
+                            if let Some(s) = v.as_str().filter(|s| !s.trim().is_empty()) {
                                 if base.get("number").and_then(Value::as_str) != Some(s) {
                                     rec.insert("number".to_string(), json!(s));
                                 }
@@ -1229,8 +1478,12 @@ pub fn apply_views(
                     let mut rec = Map::new();
                     rec.insert("guid".to_string(), json!(guid));
                     rec.insert("category".to_string(), json!("section"));
-                    rec.insert("name".to_string(), json!(ir_name));
-                    if let Some(num) = view.get("number").and_then(Value::as_str) {
+                    rec.insert("name".to_string(), json!(resolved_name));
+                    if let Some(num) = view
+                        .get("number")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
                         rec.insert("number".to_string(), json!(num));
                     }
                     rec.insert("start".to_string(), json!(start_mm));
@@ -1251,6 +1504,12 @@ pub fn apply_views(
                     (id, rec, false)
                 };
 
+                register_view_name(
+                    &mut used_view_names,
+                    &id_str,
+                    old_name.as_deref(),
+                    &resolved_name,
+                );
                 object_mut(project, "elements").insert(id_str, Value::Object(rec));
                 written += 1;
                 if is_upd {
@@ -1299,7 +1558,6 @@ pub fn apply_views(
         kind: &'a str,
         sync_key: &'a str,
         revit_uid: Option<&'a str>,
-        ceiling: bool,
         lvl_guid: String,
         existing_id: Option<String>,
         guid: String,
@@ -1311,7 +1569,7 @@ pub fn apply_views(
         .map(|(k, t)| (k.clone(), t.bimc_view_guid.clone()))
         .collect();
 
-    for raw in ir_views {
+    for (idx, raw) in ir_views.iter().enumerate() {
         let Some(view) = raw.as_object() else {
             continue;
         };
@@ -1319,7 +1577,8 @@ pub fn apply_views(
         if !matches!(kind, "floor_plan" | "ceiling_plan") {
             continue;
         }
-        if view.get("primary").and_then(Value::as_bool).unwrap_or(false) {
+        let is_primary = view.get("primary").and_then(Value::as_bool).unwrap_or(false);
+        if is_primary && !demoted_primary_indices.contains(&idx) {
             continue;
         }
         let sync_key = view.get("sync_key").and_then(Value::as_str).unwrap_or("");
@@ -1328,6 +1587,22 @@ pub fn apply_views(
             .and_then(|r| r.get("unique_id"))
             .and_then(Value::as_str);
         let ceiling = kind == "ceiling_plan";
+
+        // BIMCraft invariant: `v.primary == false && v.ceiling == true` is forbidden
+        // ("only a level's own plan is a ceiling plan"). Skip cleanly without writing an invalid PlanView.
+        if ceiling {
+            had_failure = true;
+            diagnostics.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "BIMCRAFT_DRAWING_UNSUPPORTED",
+                "message": format!(
+                    "Skipped non-primary ceiling plan '{sync_key}': BIMCraft only supports primary ceiling plans (one per level)."
+                ),
+                "metrics": { "sync_key": sync_key, "kind": kind }
+            }));
+            continue;
+        }
 
         let Some(lvl_guid) = resolve_level_guid_for_view(
             project,
@@ -1379,7 +1654,6 @@ pub fn apply_views(
             kind,
             sync_key,
             revit_uid,
-            ceiling,
             lvl_guid,
             existing_id,
             guid,
@@ -1393,7 +1667,6 @@ pub fn apply_views(
             kind,
             sync_key,
             revit_uid,
-            ceiling,
             lvl_guid,
             existing_id,
             guid,
@@ -1404,7 +1677,28 @@ pub fn apply_views(
             .and_then(Value::as_object)
             .cloned();
 
-        let ir_name = view.get("name").and_then(Value::as_str).unwrap_or("Plan");
+        let ir_name = view
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Plan");
+        let (resolved_name, was_renamed) = resolve_unique_view_name(
+            ir_name,
+            ViewNameKind::NonPrimaryPlan,
+            None,
+            existing_id.as_deref(),
+            &level_names,
+            &used_view_names,
+        );
+        if was_renamed {
+            emit_view_renamed_diagnostic(
+                diagnostics,
+                sync_key,
+                kind,
+                ir_name,
+                &resolved_name,
+            );
+        }
         let ir_crop = read_crop2(view.get("crop"))
             .map(|c| untransform_plan_crop(c, xform, unit_scale));
         let ir_crop_vis = view.get("crop_visible").and_then(Value::as_bool);
@@ -1414,10 +1708,17 @@ pub fn apply_views(
             .and_then(|pk| all_view_guids.get(pk))
             .cloned();
 
+        let old_name = existing_rec
+            .as_ref()
+            .and_then(|b| b.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let (id_str, rec, is_upd) = if let Some(base) = existing_rec {
             let mut rec = base.clone();
-            if base.get("name").and_then(Value::as_str) != Some(ir_name) {
-                rec.insert("name".to_string(), json!(ir_name));
+            rec.remove("primary");
+            rec.remove("ceiling");
+            if base.get("name").and_then(Value::as_str) != Some(resolved_name.as_str()) {
+                rec.insert("name".to_string(), json!(resolved_name));
             }
             if !same_guid(base.get("level").and_then(Value::as_str).unwrap_or(""), &lvl_guid) {
                 rec.insert("level".to_string(), json!(lvl_guid));
@@ -1467,10 +1768,7 @@ pub fn apply_views(
             rec.insert("guid".to_string(), json!(guid));
             rec.insert("category".to_string(), json!("planview"));
             rec.insert("level".to_string(), json!(lvl_guid));
-            rec.insert("name".to_string(), json!(ir_name));
-            if ceiling {
-                rec.insert("ceiling".to_string(), json!(true));
-            }
+            rec.insert("name".to_string(), json!(resolved_name));
             if let Some(ref pg) = parent_guid {
                 rec.insert("parent".to_string(), json!(pg));
             }
@@ -1484,6 +1782,12 @@ pub fn apply_views(
             (id, rec, false)
         };
 
+        register_view_name(
+            &mut used_view_names,
+            &id_str,
+            old_name.as_deref(),
+            &resolved_name,
+        );
         object_mut(project, "elements").insert(id_str, Value::Object(rec));
         written += 1;
         if is_upd {
@@ -1496,7 +1800,7 @@ pub fn apply_views(
                 alt_bimc_view_guid: None,
                 level_guid: Some(lvl_guid),
                 is_explicit_planview: true,
-                ceiling,
+                ceiling: false,
                 frame: ViewFrameKind::Plan,
             },
         );
