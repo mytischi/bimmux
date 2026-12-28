@@ -775,6 +775,78 @@ namespace Bimmux.RevitDaemon
         }
 
         /// <summary>
+        /// Picks the smallest positive integer string (<c>"1"</c>, <c>"2"</c>, ...) not currently present
+        /// in <paramref name="usedNumbers"/> (case-insensitive, trimmed). Used to avoid Revit commit-time
+        /// <c>VIEWPORT_DETAIL_NUMBER</c> collisions on a sheet.
+        /// </summary>
+        public static string PickNextUnusedDetailNumber(IEnumerable<string> usedNumbers)
+        {
+            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (usedNumbers != null)
+            {
+                foreach (var n in usedNumbers)
+                {
+                    if (!string.IsNullOrWhiteSpace(n))
+                        used.Add(n.Trim());
+                }
+            }
+
+            for (int candidate = 1; candidate < int.MaxValue; candidate++)
+            {
+                string s = candidate.ToString(CultureInfo.InvariantCulture);
+                if (!used.Contains(s))
+                    return s;
+            }
+            return "9999";
+        }
+
+        /// <summary>
+        /// Normalizes a pulled Revit <c>VIEWER_DETAIL_NUMBER</c> value, converting unplaced Revit dash
+        /// placeholders (<c>"-"</c>, <c>"---"</c>, blank) to <c>null</c>.
+        /// </summary>
+        public static string NormalizePulledViewDetailNumber(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                return null;
+
+            string trimmed = raw.Trim();
+            bool allDashes = true;
+            for (int i = 0; i < trimmed.Length; i++)
+            {
+                if (trimmed[i] != '-')
+                {
+                    allDashes = false;
+                    break;
+                }
+            }
+            return allDashes ? null : trimmed;
+        }
+
+        /// <summary>
+        /// Maps standard English Revit sheet parameter names to language-independent <c>BuiltInParameter</c>
+        /// enum names so IR sheets authored with English keys (<c>"Drawn By"</c>, <c>"Checked By"</c>, etc.)
+        /// populate localized Revit UI sheets (e.g. Russian <c>"Разработал"</c> / <c>"Проверил"</c>).
+        /// </summary>
+        public static string ResolveSheetBuiltInParameterName(string paramName)
+        {
+            if (string.IsNullOrWhiteSpace(paramName))
+                return null;
+
+            switch (paramName.Trim().ToLowerInvariant())
+            {
+                case "drawn by": return "SHEET_DRAWN_BY";
+                case "checked by": return "SHEET_CHECKED_BY";
+                case "designed by": return "SHEET_DESIGNED_BY";
+                case "approved by": return "SHEET_APPROVED_BY";
+                case "sheet issue date": return "SHEET_ISSUE_DATE";
+                case "current revision": return "SHEET_CURRENT_REVISION";
+                case "current revision date": return "SHEET_CURRENT_REVISION_DATE";
+                case "current revision description": return "SHEET_CURRENT_REVISION_DESCRIPTION";
+                default: return null;
+            }
+        }
+
+        /// <summary>
         /// Selects the best-matching loaded titleblock candidate by paper dimensions (<paramref name="targetWidthMm"/>
         /// × <paramref name="targetHeightMm"/>) within <paramref name="toleranceMm"/> (default 15 mm).
         /// Returns <c>-1</c> if no candidate matches within tolerance.
