@@ -8,7 +8,9 @@ use crate::cmd_sync::{
 };
 use crate::errors::{CliError, EXIT_INTERNAL, EXIT_OK};
 use crate::{export, family_map, ir, launch, logs, paths, pipe, plugin, update};
-use bimmux_rpc::guards::{guards_file_path, load_guards_config, lock_guard, unlock_guard};
+use bimmux_rpc::guards::{
+    guards_file_path, try_load_guards_config, try_lock_guard, try_unlock_guard,
+};
 use notify::{Config as NotifyConfig, Event as NotifyEvent, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{json, Map, Value};
 use std::fs;
@@ -84,25 +86,27 @@ pub fn run_up(
 
 pub fn run_guard(cli: &Cli, action: &GuardAction, json_mode: bool) -> Result<u8, CliError> {
     let cfg = match action {
-        GuardAction::Status => load_guards_config(),
+        GuardAction::Status => try_load_guards_config()?,
         GuardAction::Lock {
             doc_pattern,
             pid,
             revit,
-        } => lock_guard(doc_pattern.as_deref().or(cli.doc.as_deref()), *pid, revit.as_deref())
-            .map_err(|e| CliError::new(EXIT_INTERNAL, "IO_ERROR", e))?,
+        } => try_lock_guard(
+            doc_pattern.as_deref().or(cli.doc.as_deref()),
+            *pid,
+            revit.as_deref(),
+        )?,
         GuardAction::Unlock {
             doc_pattern,
             pid,
             revit,
             all,
-        } => unlock_guard(
+        } => try_unlock_guard(
             doc_pattern.as_deref().or(cli.doc.as_deref()),
             *pid,
             revit.as_deref(),
             *all,
-        )
-        .map_err(|e| CliError::new(EXIT_INTERNAL, "IO_ERROR", e))?,
+        )?,
     };
 
     let out = json!({
