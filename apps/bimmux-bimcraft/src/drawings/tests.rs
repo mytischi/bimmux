@@ -762,3 +762,352 @@ fn sidecar_tracks_revit_drawings_and_prune_respects_complete_and_ownership() {
         "untracked native BIMCraft user note must NEVER be pruned"
     );
 }
+
+#[test]
+fn unknown_level_plan_view_is_skipped_without_corrupting_other_levels_and_blocks_prune() {
+    let base = sample_drawing_project(None);
+    let mut sc = DrawingSidecar::new("revit:doc-lvl");
+    sc.upsert(
+        "revit/text_note/stale-1".to_string(),
+        "text_note".to_string(),
+        NOTE1_GUID.to_string(),
+        Some("stale-1"),
+        None,
+    );
+
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:doc-lvl" },
+        "annotation_types": [
+            { "kind": "text", "name": "Note 2.5", "font": "Arial", "size_mm": 2.5 }
+        ],
+        "elements": [],
+        "drawings": {
+            "complete": true,
+            "views": [
+                {
+                    "sync_key": "revit/floor_plan/missing-lvl",
+                    "kind": "floor_plan",
+                    "name": "Ghost Level Plan",
+                    "level": "Level 99 Does Not Exist",
+                    "primary": true,
+                    "crop": [[0.0, 0.0], [500.0, 500.0]]
+                }
+            ],
+            "items": [
+                {
+                    "sync_key": "revit/text_note/on-ghost",
+                    "kind": "text_note",
+                    "view_key": "revit/floor_plan/missing-lvl",
+                    "at": [100.0, 100.0],
+                    "text": "Should be skipped",
+                    "type_name": "Note 2.5"
+                }
+            ]
+        }
+    });
+
+    let res = convert_ir_to_bimc_project_with_options(
+        &ir,
+        Some(base.clone()),
+        None,
+        BimcWriteOptions {
+            base_sidecar: Some(sc),
+            prune_drawings: true,
+        },
+    )
+    .unwrap();
+
+    // Level 1 must NOT be modified or given a ghost crop/planview
+    assert_eq!(res.project["elements"]["100000"], base["elements"]["100000"]);
+    assert_eq!(res.drawings_written, 0);
+    // View failure blocks pruning of stale sidecar entries
+    assert_eq!(res.drawings_pruned, 0);
+    assert!(res.project["elements"].get("100020").is_some());
+    assert!(res
+        .diagnostics
+        .iter()
+        .any(|d| d["code"] == "BIMCRAFT_DRAWING_SKIPPED"));
+}
+
+#[test]
+fn dependent_non_primary_planview_preceding_parent_preserves_parent_guid_and_only_ids_expands_parents() {
+    const PARENT_PV_GUID: &str = "44444444-4444-4444-8444-444444444401";
+    const CHILD_PV_GUID: &str = "44444444-4444-4444-8444-444444444402";
+    const CHILD_NOTE_GUID: &str = "55555555-5555-4555-8555-555555555599";
+
+    // 1. Write IR where child non-primary PlanView precedes its non-primary parent in `drawings.views[]`
+    let base = sample_drawing_project(None);
+    let ir_reversed = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:dep-order" },
+        "annotation_types": [],
+        "elements": [],
+        "drawings": {
+            "complete": false,
+            "views": [
+                {
+                    "sync_key": format!("bimcraft/floor_plan/{}", CHILD_PV_GUID.replace('-', "")),
+                    "kind": "floor_plan",
+                    "name": "Child Dependent",
+                    "level": "Level 1",
+                    "primary": false,
+                    "parent_view_key": format!("bimcraft/floor_plan/{}", PARENT_PV_GUID.replace('-', ""))
+                },
+                {
+                    "sync_key": format!("bimcraft/floor_plan/{}", PARENT_PV_GUID.replace('-', "")),
+                    "kind": "floor_plan",
+                    "name": "Parent Non-Primary",
+                    "level": "Level 1",
+                    "primary": false,
+                    "parent_view_key": format!("bimcraft/floor_plan/{LVL1_HEX}")
+                },
+                {
+                    "sync_key": format!("bimcraft/floor_plan/{LVL1_HEX}"),
+                    "kind": "floor_plan",
+                    "name": "Level 1",
+                    "level": "Level 1",
+                    "primary": true
+                }
+            ],
+            "items": []
+        }
+    });
+
+    let written = convert_ir_to_bimc_project_with_diagnostics(&ir_reversed, Some(base), None).unwrap();
+    let elems = written.project["elements"].as_object().unwrap();
+    let child_pv = elems
+        .values()
+        .find(|e| e["guid"] == CHILD_PV_GUID)
+        .expect("child planview written");
+    assert_eq!(
+        child_pv["parent"], PARENT_PV_GUID,
+        "child non-primary PlanView must link to its parent even when listed before parent in IR"
+    );
+
+    // 2. Add a note inside CHILD_PV and export with --only-ids on just that note:
+    //    must transitively include CHILD_PV, PARENT_PV, and primary Level 1 plan and pass validate_and_enrich_ir!
+    let mut proj_with_note = written.project.clone();
+    proj_with_note["elements"].as_object_mut().unwrap().insert(
+        "100555".to_string(),
+        json!({
+            "guid": CHILD_NOTE_GUID,
+            "category": "text",
+            "view": CHILD_PV_GUID,
+            "at": [200.0, 300.0],
+            "text": "Inside child dependent plan",
+            "type": "tt-note25-guid"
+        }),
+    );
+    let filter: HashSet<String> = ["100555".to_string()].into_iter().collect();
+    let mut ir_only = convert_bimc_project_with_drawings(
+        &proj_with_note,
+        None,
+        None,
+        "internal",
+        Some(&filter),
+        false,
+        true,
+        None,
+    )
+    .unwrap();
+    validate_and_enrich_ir(&mut ir_only).unwrap();
+    let view_keys: HashSet<&str> = ir_only["drawings"]["views"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["sync_key"].as_str())
+        .collect();
+    assert!(view_keys.contains(format!("bimcraft/floor_plan/{}", CHILD_PV_GUID.replace('-', "")).as_str()));
+    assert!(view_keys.contains(format!("bimcraft/floor_plan/{}", PARENT_PV_GUID.replace('-', "")).as_str()));
+    assert!(view_keys.contains(format!("bimcraft/floor_plan/{LVL1_HEX}").as_str()));
+
+    // 3. A PlanView whose parent PlanView references a missing level must NOT emit a dangling parent_view_key
+    let mut proj_bad_parent = sample_drawing_project(None);
+    proj_bad_parent["elements"].as_object_mut().unwrap().insert(
+        "100600".to_string(),
+        json!({
+            "guid": PARENT_PV_GUID,
+            "category": "planview",
+            "level": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "name": "Orphan Parent"
+        }),
+    );
+    proj_bad_parent["elements"].as_object_mut().unwrap().insert(
+        "100601".to_string(),
+        json!({
+            "guid": CHILD_PV_GUID,
+            "category": "planview",
+            "level": LVL1_GUID,
+            "name": "Child Of Orphan",
+            "parent": PARENT_PV_GUID
+        }),
+    );
+    let mut ir_orphan = convert_bimc_project_with_drawings(
+        &proj_bad_parent,
+        None,
+        None,
+        "internal",
+        None,
+        false,
+        true,
+        None,
+    )
+    .unwrap();
+    validate_and_enrich_ir(&mut ir_orphan).unwrap();
+    assert_eq!(ir_orphan["drawings"]["complete"], false);
+    let child_view = ir_orphan["drawings"]["views"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "Child Of Orphan")
+        .unwrap();
+    assert!(child_view["parent_view_key"].is_null());
+}
+
+#[test]
+fn skipped_views_and_drafting_or_image_categories_force_complete_false() {
+    // 1. Section missing start/end -> skipped_any forces complete = false
+    let mut bad_sec = sample_drawing_project(None);
+    bad_sec["elements"]["100010"].as_object_mut().unwrap().remove("end");
+    let ir_bad_sec = convert_bimc_project_with_drawings(
+        &bad_sec, None, None, "internal", None, false, true, None,
+    )
+    .unwrap();
+    assert_eq!(ir_bad_sec["drawings"]["complete"], false);
+
+    // 2. Unsupported `image` or `drafting` category forces complete = false
+    for cat in ["image", "drafting"] {
+        let mut proj = sample_drawing_project(None);
+        proj["elements"].as_object_mut().unwrap().insert(
+            "100777".to_string(),
+            json!({
+                "guid": "77777777-7777-4777-8777-777777777799",
+                "category": cat,
+                "name": "Extra"
+            }),
+        );
+        let ir = convert_bimc_project_with_drawings(
+            &proj, None, None, "internal", None, false, true, None,
+        )
+        .unwrap();
+        assert_eq!(
+            ir["drawings"]["complete"], false,
+            "category '{cat}' must force drawings.complete = false"
+        );
+    }
+}
+
+#[test]
+fn f2_untransform_handles_opening_toposolid_points_split_lines_and_rotated_door_facing_hand() {
+    let base_pt = [10000.0, 20000.0, 500.0];
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "coord_system": {
+            "origin": "project_base",
+            "offset": [0.0, 0.0, 0.0],
+            "rotation_deg": 90.0
+        },
+        "source": { "id": "revit:f2-extended" },
+        "extensions": {
+            "bimcraft_coordinates": { "base": base_pt, "survey": [0.0, 0.0, 0.0] }
+        },
+        "family_definitions": [
+            {
+                "key": "src/Door900",
+                "name": "Door900",
+                "category": "OST_Doors",
+                "hosting": "wall_opening",
+                "types": [{ "key": "900x2100", "name": "900x2100", "values": { "Width": 900.0, "Height": 2100.0 } }]
+            }
+        ],
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "wall/w1",
+                "kind": "wall",
+                "level": "Level 1",
+                "type_name": "Ext 200",
+                "height": 3000.0,
+                "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [6000.0, 0.0, 0.0] }
+            },
+            {
+                "sync_key": "door/d1",
+                "kind": "family_instance",
+                "category": "OST_Doors",
+                "family_ref": "src/Door900",
+                "type_ref": "900x2100",
+                "family_name": "Door900",
+                "type_name": "900x2100",
+                "host_sync_key": "wall/w1",
+                "level": "Level 1",
+                "location": [2000.0, 0.0, 0.0],
+                "facing": [0.0, 1.0, 0.0],
+                "hand": [1.0, 0.0, 0.0]
+            },
+            {
+                "sync_key": "open/op1",
+                "kind": "opening",
+                "host_sync_key": "wall/w1",
+                "boundary": [
+                    [4000.0, 0.0, 900.0],
+                    [5000.0, 0.0, 900.0],
+                    [5000.0, 0.0, 2100.0],
+                    [4000.0, 0.0, 2100.0]
+                ]
+            },
+            {
+                "sync_key": "topo/t1",
+                "kind": "toposolid",
+                "level": "Level 1",
+                "type_name": "Earth 300",
+                "boundary": [
+                    { "type": "line", "start": [0.0, 0.0, 0.0], "end": [4000.0, 0.0, 0.0] },
+                    { "type": "line", "start": [4000.0, 0.0, 0.0], "end": [4000.0, 4000.0, 0.0] },
+                    { "type": "line", "start": [4000.0, 4000.0, 0.0], "end": [0.0, 4000.0, 0.0] },
+                    { "type": "line", "start": [0.0, 4000.0, 0.0], "end": [0.0, 0.0, 0.0] }
+                ],
+                "points": [
+                    [1000.0, 2000.0, 250.0]
+                ],
+                "extensions": {
+                    "bimcraft_split_lines": [
+                        [[0.0, 0.0], [4000.0, 4000.0]]
+                    ]
+                }
+            }
+        ]
+    });
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    let elems = res.project["elements"].as_object().unwrap();
+
+    // 1. Hosted door on 90°-rotated wall keeps offset=2000 and unflipped facing/hand!
+    let door = elems.values().find(|e| e["category"] == "door").expect("door written");
+    assert!((door["offset"].as_f64().unwrap() - 2000.0).abs() <= 0.5);
+    assert_eq!(door["flip_facing"], false, "facing vector must rotate with wall");
+    assert_eq!(door["flip_hand"], false, "hand vector must rotate with wall");
+
+    // 2. Wall opening keeps exact offset=4500 and sill=900 under 90° rotation + base shift!
+    let opening = elems.values().find(|e| e["category"] == "window").expect("opening written");
+    assert!((opening["offset"].as_f64().unwrap() - 4500.0).abs() <= 0.5);
+    assert!((opening["sill"].as_f64().unwrap() - 900.0).abs() <= 0.5);
+
+    // 3. Toposolid points and split_lines transformed by R(90°) + base_pt:
+    //    (1000, 2000, 250) -> R(90°)=(-2000, 1000) + (10000, 20000) = (8000, 21000), rel_z = 250
+    let topo = elems.values().find(|e| e["category"] == "toposolid").expect("toposolid written");
+    let sp = &topo["shape"]["points"][0];
+    assert!((sp["at"][0].as_f64().unwrap() - 8000.0).abs() <= 0.5);
+    assert!((sp["at"][1].as_f64().unwrap() - 21000.0).abs() <= 0.5);
+    assert!((sp["z"].as_f64().unwrap() - 250.0).abs() <= 0.5);
+
+    //    split line (0,0)-(4000,4000) -> (10000,20000)-(6000,24000)
+    let sl = &topo["shape"]["lines"][0];
+    assert!((sl["a"][0].as_f64().unwrap() - 10000.0).abs() <= 0.5);
+    assert!((sl["a"][1].as_f64().unwrap() - 20000.0).abs() <= 0.5);
+    assert!((sl["b"][0].as_f64().unwrap() - 6000.0).abs() <= 0.5);
+    assert!((sl["b"][1].as_f64().unwrap() - 24000.0).abs() <= 0.5);
+}

@@ -185,6 +185,16 @@ impl CoordXform {
         }
     }
 
+    pub fn rotate_dir2(&self, v: [f64; 2]) -> [f64; 2] {
+        if self.rotation_deg.abs() <= 1e-9 {
+            return v;
+        }
+        [
+            v[0] * self.cos_r - v[1] * self.sin_r,
+            v[0] * self.sin_r + v[1] * self.cos_r,
+        ]
+    }
+
     pub fn untransform_view_angle(&self, angle_deg: f64, frame: ViewFrameKind) -> f64 {
         match frame {
             ViewFrameKind::Plan => angle_deg + self.rotation_deg,
@@ -251,6 +261,51 @@ pub fn untransform_ir_elements_for_write(
         }
     };
 
+    let xform_dir_val = |v: &mut Value| {
+        if xform.rotation_deg.abs() <= 1e-9 {
+            return;
+        }
+        if let Some(arr) = v.as_array_mut() {
+            if arr.len() >= 2 {
+                if let (Some(dx), Some(dy)) = (arr[0].as_f64(), arr[1].as_f64()) {
+                    let r = xform.rotate_dir2([dx, dy]);
+                    arr[0] = json!(r[0]);
+                    arr[1] = json!(r[1]);
+                }
+            }
+        }
+    };
+    let xform_mesh_verts = |obj: &mut Map<String, Value>| {
+        if let Some(verts) = obj
+            .get_mut("mesh")
+            .and_then(|m| m.get_mut("vertices"))
+            .and_then(Value::as_array_mut)
+        {
+            for v in verts {
+                xform_pt3_val(v);
+            }
+        }
+        if let Some(verts) = obj
+            .get_mut("geometry_ref")
+            .and_then(|g| g.get_mut("fallback_mesh"))
+            .and_then(|m| m.get_mut("vertices"))
+            .and_then(Value::as_array_mut)
+        {
+            for v in verts {
+                xform_pt3_val(v);
+            }
+        }
+    };
+    let xform_split_line_item = |sl: &mut Value| {
+        if sl.is_object() {
+            xform_curve(sl);
+        } else if let Some(pair) = sl.as_array_mut() {
+            for pt in pair {
+                xform_pt3_val(pt);
+            }
+        }
+    };
+
     let mut out = elements.to_vec();
     for el in &mut out {
         let Some(obj) = el.as_object_mut() else {
@@ -279,7 +334,7 @@ pub fn untransform_ir_elements_for_write(
                     xform_loop(p);
                 }
             }
-            "floor" | "roof" | "ceiling" | "toposolid" | "property_line" | "mass" => {
+            "floor" | "roof" | "ceiling" | "toposolid" | "property_line" | "mass" | "opening" => {
                 if let Some(b) = obj.get_mut("boundary") {
                     xform_loop(b);
                 }
@@ -292,24 +347,38 @@ pub fn untransform_ir_elements_for_write(
                         }
                     }
                 }
-                if let Some(pts) = obj.get_mut("shape_points").and_then(Value::as_array_mut) {
-                    for sp in pts {
-                        if sp.is_array() {
-                            xform_pt3_val(sp);
-                        } else if let Some(p) = sp.get_mut("point") {
-                            xform_pt3_val(p);
+                for key in ["shape_points", "points"] {
+                    if let Some(pts) = obj.get_mut(key).and_then(Value::as_array_mut) {
+                        for sp in pts {
+                            if sp.is_array() {
+                                xform_pt3_val(sp);
+                            } else if let Some(p) = sp.get_mut("point") {
+                                xform_pt3_val(p);
+                            }
                         }
                     }
                 }
                 if let Some(sls) = obj.get_mut("split_lines").and_then(Value::as_array_mut) {
                     for sl in sls {
-                        xform_curve(sl);
+                        xform_split_line_item(sl);
+                    }
+                }
+                if let Some(sls) = obj
+                    .get_mut("extensions")
+                    .and_then(|x| x.get_mut("bimcraft_split_lines"))
+                    .and_then(Value::as_array_mut)
+                {
+                    for sl in sls {
+                        xform_split_line_item(sl);
                     }
                 }
             }
             "column" => {
                 if let Some(bp) = obj.get_mut("base_point") {
                     xform_pt3_val(bp);
+                }
+                if let Some(tp) = obj.get_mut("top_point") {
+                    xform_pt3_val(tp);
                 }
                 if xform.rotation_deg.abs() > 1e-9 {
                     let r = obj.get("rotation_deg").and_then(Value::as_f64).unwrap_or(0.0);
@@ -336,12 +405,42 @@ pub fn untransform_ir_elements_for_write(
                         xform_pt3_val(p);
                     }
                 }
+                if let Some(f) = obj.get_mut("facing") {
+                    xform_dir_val(f);
+                }
+                if let Some(h) = obj.get_mut("hand") {
+                    xform_dir_val(h);
+                }
+                if let Some(hf) = obj.get_mut("host_face").and_then(Value::as_object_mut) {
+                    if let Some(p) = hf.get_mut("point") {
+                        xform_pt3_val(p);
+                    }
+                    if let Some(n) = hf.get_mut("normal") {
+                        xform_dir_val(n);
+                    }
+                }
                 if xform.rotation_deg.abs() > 1e-9 {
                     let r = obj.get("rotation_deg").and_then(Value::as_f64).unwrap_or(0.0);
                     obj.insert("rotation_deg".to_string(), json!(r + xform.rotation_deg));
                 }
             }
             "stair" | "ramp" => {
+                for k in ["start", "end"] {
+                    if let Some(p) = obj.get_mut(k) {
+                        xform_pt3_val(p);
+                    }
+                }
+                if let Some(c) = obj.get_mut("curve") {
+                    xform_curve(c);
+                }
+                if xform.rotation_deg.abs() > 1e-9 {
+                    if let Some(a) = obj.get("angle_deg").and_then(Value::as_f64) {
+                        obj.insert("angle_deg".to_string(), json!(a + xform.rotation_deg));
+                    }
+                    if let Some(a) = obj.get("angle").and_then(Value::as_f64) {
+                        obj.insert("angle".to_string(), json!(a + xform.rotation_deg));
+                    }
+                }
                 if let Some(runs) = obj.get_mut("runs").and_then(Value::as_array_mut) {
                     for run in runs {
                         if let Some(ro) = run.as_object_mut() {
@@ -349,6 +448,9 @@ pub fn untransform_ir_elements_for_write(
                                 if let Some(p) = ro.get_mut(k) {
                                     xform_pt3_val(p);
                                 }
+                            }
+                            if let Some(c) = ro.get_mut("curve") {
+                                xform_curve(c);
                             }
                             if let Some(path) = ro.get_mut("path") {
                                 xform_loop(path);
@@ -386,16 +488,18 @@ pub fn untransform_ir_elements_for_write(
                     xform_loop(p);
                 }
             }
-            "direct_shape" => {
-                if let Some(verts) = obj
-                    .get_mut("mesh")
-                    .and_then(|m| m.get_mut("vertices"))
-                    .and_then(Value::as_array_mut)
-                {
-                    for v in verts {
-                        xform_pt3_val(v);
-                    }
+            "component_family" => {
+                if let Some(loc) = obj.get_mut("location") {
+                    xform_pt3_val(loc);
                 }
+                if xform.rotation_deg.abs() > 1e-9 {
+                    let r = obj.get("rotation_deg").and_then(Value::as_f64).unwrap_or(0.0);
+                    obj.insert("rotation_deg".to_string(), json!(r + xform.rotation_deg));
+                }
+                xform_mesh_verts(obj);
+            }
+            "direct_shape" => {
+                xform_mesh_verts(obj);
             }
             _ => {}
         }
@@ -426,6 +530,11 @@ const UNSUPPORTED_DRAWING_CATEGORIES: &[&str] = &[
     "annotation",
     "panelschedule",
     "rebardetail",
+    "drafting",
+    "image",
+    "picture",
+    "callout",
+    "legend",
 ];
 
 pub struct DrawingsExportResult {
@@ -506,6 +615,9 @@ pub fn extract_drawings_doc(
         sidecar,
         &mut diagnostics,
     )?;
+    if view_export.skipped_any {
+        complete = false;
+    }
 
     // Determine fallback default type names from project (or standard English names)
     let default_text_type = root
@@ -738,7 +850,7 @@ pub fn apply_drawings_doc(
     let mut written = applied_views.written;
     let mut updated = applied_views.updated;
     let mut active_keys: HashSet<String> = applied_views.touched_keys;
-    let mut had_item_failure = false;
+    let mut had_any_failure = applied_views.had_failure;
 
     // 3. Apply Phase 1 items
     for raw in ir_items {
@@ -757,7 +869,7 @@ pub fn apply_drawings_doc(
             kind,
             "text_note" | "detail_line" | "revision_cloud" | "filled_region"
         ) {
-            had_item_failure = true;
+            had_any_failure = true;
             diagnostics.push(json!({
                 "filter": "bimmux-bimcraft",
                 "level": "warn",
@@ -769,7 +881,7 @@ pub fn apply_drawings_doc(
         }
 
         let Some(target_view) = applied_views.by_sync_key.get(view_key) else {
-            had_item_failure = true;
+            had_any_failure = true;
             diagnostics.push(json!({
                 "filter": "bimmux-bimcraft",
                 "level": "warn",
@@ -877,11 +989,11 @@ pub fn apply_drawings_doc(
     }
 
     // 4. Prune safety (Spec §4): ONLY delete sidecar-tracked records when explicitly requested,
-    //    drawings.complete == true, source.id matches sidecar source_id (non-empty), and no item failed.
+    //    drawings.complete == true, source.id matches sidecar source_id (non-empty), and no view/item failed.
     let mut pruned = 0usize;
     if prune_drawings
         && complete
-        && !had_item_failure
+        && !had_any_failure
         && !source_id.is_empty()
         && out_sidecar.source_id == source_id
     {

@@ -119,6 +119,8 @@ pub struct ViewExportOutput {
     pub by_guid_and_ceiling: HashMap<(String, bool), ExportedViewTarget>,
     /// Lookup by `normalized_guid_hex` (for sections & explicit planviews).
     pub by_guid: HashMap<String, ExportedViewTarget>,
+    /// True if any PlanView or Section record was skipped/degraded during export (forces `complete = false`).
+    pub skipped_any: bool,
 }
 
 impl ViewExportOutput {
@@ -186,7 +188,40 @@ pub fn extract_views(
 
     let mut all_plan_views: Vec<RawPlanView<'_>> = Vec::new();
     let mut primary_pv_by_level: HashMap<(String, bool), usize> = HashMap::new();
-    let mut pv_idx_by_hex: HashMap<String, usize> = HashMap::new();
+    let mut skipped_any = false;
+
+    // Transitively expand required view GUIDs across non-primary PlanView `parent` chains
+    // so `--only-ids` on a child dependent view or an item inside it always pulls its ancestor views.
+    let mut effective_required_views: HashSet<String> = required_view_guids.clone();
+    let mut pv_parent_map: HashMap<String, String> = HashMap::new();
+    for (id_str, el) in sorted_entries {
+        if el.get("category").and_then(Value::as_str) != Some("planview") {
+            continue;
+        }
+        let Some(gh) = el.get("guid").and_then(Value::as_str).and_then(normalize_guid_hex) else {
+            continue;
+        };
+        if only_ids.is_some_and(|f| f.contains(*id_str)) {
+            effective_required_views.insert(gh.clone());
+        }
+        if let Some(phex) = el
+            .get("parent")
+            .and_then(Value::as_str)
+            .and_then(normalize_guid_hex)
+        {
+            pv_parent_map.insert(gh, phex);
+        }
+    }
+    if only_ids.is_some() {
+        let mut frontier: Vec<String> = effective_required_views.iter().cloned().collect();
+        while let Some(cur) = frontier.pop() {
+            if let Some(parent) = pv_parent_map.get(&cur) {
+                if effective_required_views.insert(parent.clone()) {
+                    frontier.push(parent.clone());
+                }
+            }
+        }
+    }
 
     for (id_str, el) in sorted_entries {
         let cat = el.get("category").and_then(Value::as_str).unwrap_or("");
@@ -198,7 +233,7 @@ pub fn extract_views(
         // Validate GUID eagerly if this planview will be included
         let guid_hex = raw_guid.and_then(normalize_guid_hex);
         let included_directly = only_ids.is_none_or(|f| f.contains(*id_str))
-            || guid_hex.as_ref().is_some_and(|h| required_view_guids.contains(h));
+            || guid_hex.as_ref().is_some_and(|h| effective_required_views.contains(h));
         if !included_directly {
             continue;
         }
@@ -220,6 +255,7 @@ pub fn extract_views(
         };
         let level_raw = el.get("level").and_then(Value::as_str).unwrap_or("");
         let Some(level_hex) = normalize_guid_hex(level_raw) else {
+            skipped_any = true;
             diagnostics.push(json!({
                 "filter": "bimmux-bimcraft",
                 "level": "warn",
@@ -229,6 +265,17 @@ pub fn extract_views(
             }));
             continue;
         };
+        if !levels_by_hex.contains_key(&level_hex) {
+            skipped_any = true;
+            diagnostics.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "BIMCRAFT_DRAWING_SKIPPED",
+                "message": format!("Skipped BIMCraft PlanView (id={id_str}) referencing missing level '{level_raw}'."),
+                "metrics": { "bimcraft_id": id_str, "category": "planview", "level": level_raw }
+            }));
+            continue;
+        }
         let primary = el.get("primary").and_then(Value::as_bool).unwrap_or(false);
         let ceiling = el.get("ceiling").and_then(Value::as_bool).unwrap_or(false);
         let parent_hex = el
@@ -239,7 +286,6 @@ pub fn extract_views(
         if primary {
             primary_pv_by_level.insert((level_hex.clone(), ceiling), idx);
         }
-        pv_idx_by_hex.insert(gh.clone(), idx);
         all_plan_views.push(RawPlanView {
             id_str,
             el,
@@ -337,9 +383,12 @@ pub fn extract_views(
         }
     }
 
-    // 2. Emit non-primary PlanViews (parents before children via simple pass)
-    let non_primary: Vec<&RawPlanView<'_>> = all_plan_views.iter().filter(|pv| !pv.primary).collect();
-    // Pre-assign keys for non-primary PlanViews so dependent parent_view_key resolves cleanly
+    // 2. Emit non-primary PlanViews (only those with valid levels are in `all_plan_views`)
+    let non_primary: Vec<&RawPlanView<'_>> = all_plan_views
+        .iter()
+        .filter(|pv| !pv.primary && levels_by_hex.contains_key(&pv.level_hex))
+        .collect();
+    // Pre-assign keys ONLY for emittable non-primary PlanViews so no child can emit a dangling parent_view_key
     let mut non_primary_keys: HashMap<String, (String, Option<String>)> = HashMap::new();
     for pv in &non_primary {
         let ir_kind = if pv.ceiling { "ceiling_plan" } else { "floor_plan" };
@@ -350,6 +399,7 @@ pub fn extract_views(
 
     for pv in &non_primary {
         let Some(lvl) = levels_by_hex.get(&pv.level_hex) else {
+            skipped_any = true;
             continue;
         };
         let ir_kind = if pv.ceiling { "ceiling_plan" } else { "floor_plan" };
@@ -362,12 +412,26 @@ pub fn extract_views(
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&lvl.name);
-        let parent_view_key: Option<String> = pv.parent_hex.as_ref().and_then(|phex| {
-            by_guid_and_ceiling
-                .get(&(phex.clone(), pv.ceiling))
-                .map(|t| t.sync_key.clone())
-                .or_else(|| non_primary_keys.get(phex).map(|(k, _)| k.clone()))
-        });
+        let parent_view_key: Option<String> = match pv.parent_hex.as_ref() {
+            Some(phex) => {
+                let resolved = by_guid_and_ceiling
+                    .get(&(phex.clone(), pv.ceiling))
+                    .map(|t| t.sync_key.clone())
+                    .or_else(|| non_primary_keys.get(phex).map(|(k, _)| k.clone()));
+                if resolved.is_none() {
+                    skipped_any = true;
+                    diagnostics.push(json!({
+                        "filter": "bimmux-bimcraft",
+                        "level": "warn",
+                        "code": "BIMCRAFT_DRAWING_SKIPPED",
+                        "message": format!("PlanView (id={}) parent reference could not be resolved to an exported view; emitted with parent_view_key=null.", pv.id_str),
+                        "metrics": { "bimcraft_id": pv.id_str, "category": "planview" }
+                    }));
+                }
+                resolved
+            }
+            None => None,
+        };
         let scale = read_graphics_scale(pv.el);
         let crop = read_crop2(pv.el.get("crop")).map(|c| shift_crop_for_export(c, origin_shift));
         let crop_visible = read_crop_visible(pv.el);
@@ -438,6 +502,7 @@ pub fn extract_views(
         };
 
         let (Some(start), Some(end)) = (read_p2(el.get("start")), read_p2(el.get("end"))) else {
+            skipped_any = true;
             diagnostics.push(json!({
                 "filter": "bimmux-bimcraft",
                 "level": "warn",
@@ -536,6 +601,7 @@ pub fn extract_views(
         views: views_out,
         by_guid_and_ceiling,
         by_guid,
+        skipped_any,
     })
 }
 
@@ -653,6 +719,8 @@ pub struct AppliedViews {
     pub written: usize,
     pub updated: usize,
     pub touched_keys: HashSet<String>,
+    /// True if any view failed, was skipped, or was an unsupported Phase 2 kind (blocks `--prune-drawings`).
+    pub had_failure: bool,
 }
 
 /// Resolve an existing BIMCraft record ID for a drawing object using Spec §4 match order:
@@ -739,7 +807,7 @@ fn resolve_level_guid_for_view(
             return Some(g.clone());
         }
     }
-    level_guid_by_name.values().next().map(|(g, _)| g.clone())
+    None
 }
 
 /// Apply IR v0.4 `drawings.views[]` to `project`, returning the view lookup table for items.
@@ -762,6 +830,7 @@ pub fn apply_views(
     let mut written = 0usize;
     let mut updated = 0usize;
     let mut touched_keys: HashSet<String> = HashSet::new();
+    let mut had_failure = false;
 
     // Pass 1: primary plans and sections (so dependent PlanViews can resolve parent_view_key)
     for raw in ir_views {
@@ -783,12 +852,13 @@ pub fn apply_views(
                 }
                 let ceiling = kind == "ceiling_plan";
                 let Some(lvl_guid) = resolve_level_guid_for_view(
-            project,
-            level_guid_by_name,
-            level_guid_by_sync_key,
-            view,
-            sync_key,
-        ) else {
+                    project,
+                    level_guid_by_name,
+                    level_guid_by_sync_key,
+                    view,
+                    sync_key,
+                ) else {
+                    had_failure = true;
                     diagnostics.push(json!({
                         "filter": "bimmux-bimcraft",
                         "level": "warn",
@@ -1026,6 +1096,14 @@ pub fn apply_views(
                     read_p2(line_obj.and_then(|l| l.get("start"))),
                     read_p2(line_obj.and_then(|l| l.get("end"))),
                 ) else {
+                    had_failure = true;
+                    diagnostics.push(json!({
+                        "filter": "bimmux-bimcraft",
+                        "level": "warn",
+                        "code": "BIMCRAFT_DRAWING_SKIPPED",
+                        "message": format!("Skipped section view '{sync_key}': missing line start/end."),
+                        "metrics": { "sync_key": sync_key, "kind": "section" }
+                    }));
                     continue;
                 };
                 let start_mm = xform.untransform_plan_p2([raw_s[0] * unit_scale, raw_s[1] * unit_scale]);
@@ -1187,6 +1265,7 @@ pub fn apply_views(
                 touched_keys.insert(sync_key.to_string());
             }
             "elevation" | "detail" | "drafting" | "sheet" => {
+                had_failure = true;
                 diagnostics.push(json!({
                     "filter": "bimmux-bimcraft",
                     "level": "warn",
@@ -1199,7 +1278,25 @@ pub fn apply_views(
         }
     }
 
-    // Pass 2: non-primary PlanViews (including dependent views referencing primary or other plan views)
+    // Pass 2a: Pre-resolve non-primary PlanView slots & GUIDs so parent_view_key resolves
+    // cleanly regardless of view order in `drawings.views[]`.
+    struct PendingNonPrimary<'a> {
+        view: &'a Map<String, Value>,
+        kind: &'a str,
+        sync_key: &'a str,
+        revit_uid: Option<&'a str>,
+        ceiling: bool,
+        lvl_guid: String,
+        existing_id: Option<String>,
+        guid: String,
+    }
+
+    let mut pending_non_primary: Vec<PendingNonPrimary<'_>> = Vec::new();
+    let mut all_view_guids: HashMap<String, String> = by_sync_key
+        .iter()
+        .map(|(k, t)| (k.clone(), t.bimc_view_guid.clone()))
+        .collect();
+
     for raw in ir_views {
         let Some(view) = raw.as_object() else {
             continue;
@@ -1225,6 +1322,7 @@ pub fn apply_views(
             view,
             sync_key,
         ) else {
+            had_failure = true;
             diagnostics.push(json!({
                 "filter": "bimmux-bimcraft",
                 "level": "warn",
@@ -1243,23 +1341,54 @@ pub fn apply_views(
             base_sidecar,
             guid_index,
         );
+        if let Some(ref eid) = existing_id {
+            if let Some(base) = project
+                .get("elements")
+                .and_then(|e| e.get(eid))
+                .and_then(Value::as_object)
+            {
+                let base_cat = base.get("category").and_then(Value::as_str).unwrap_or("");
+                if base_cat != "planview" {
+                    return Err(CliError::validation(
+                        "DRAWING_KIND_CONFLICT",
+                        format!("View '{sync_key}' is '{kind}' in IR, but matched base BIMCraft record is '{base_cat}'."),
+                        "Use a distinct sync_key instead of reusing a record of a different category.",
+                        Some(json!({ "sync_key": sync_key, "incoming_kind": kind, "base_kind": base_cat })),
+                    ));
+                }
+            }
+        }
+
+        all_view_guids.insert(sync_key.to_string(), guid.clone());
+        pending_non_primary.push(PendingNonPrimary {
+            view,
+            kind,
+            sync_key,
+            revit_uid,
+            ceiling,
+            lvl_guid,
+            existing_id,
+            guid,
+        });
+    }
+
+    // Pass 2b: Materialize non-primary PlanViews using `all_view_guids` for order-independent parent links
+    for item in pending_non_primary {
+        let PendingNonPrimary {
+            view,
+            kind,
+            sync_key,
+            revit_uid,
+            ceiling,
+            lvl_guid,
+            existing_id,
+            guid,
+        } = item;
         let existing_rec = existing_id
             .as_deref()
             .and_then(|id| project.get("elements").and_then(|e| e.get(id)))
             .and_then(Value::as_object)
             .cloned();
-
-        if let Some(ref base) = existing_rec {
-            let base_cat = base.get("category").and_then(Value::as_str).unwrap_or("");
-            if base_cat != "planview" {
-                return Err(CliError::validation(
-                    "DRAWING_KIND_CONFLICT",
-                    format!("View '{sync_key}' is '{kind}' in IR, but matched base BIMCraft record is '{base_cat}'."),
-                    "Use a distinct sync_key instead of reusing a record of a different category.",
-                    Some(json!({ "sync_key": sync_key, "incoming_kind": kind, "base_kind": base_cat })),
-                ));
-            }
-        }
 
         let ir_name = view.get("name").and_then(Value::as_str).unwrap_or("Plan");
         let ir_crop = read_crop2(view.get("crop"))
@@ -1268,8 +1397,8 @@ pub fn apply_views(
         let parent_guid: Option<String> = view
             .get("parent_view_key")
             .and_then(Value::as_str)
-            .and_then(|pk| by_sync_key.get(pk))
-            .map(|t| t.bimc_view_guid.clone());
+            .and_then(|pk| all_view_guids.get(pk))
+            .cloned();
 
         let (id_str, rec, is_upd) = if let Some(base) = existing_rec {
             let mut rec = base.clone();
@@ -1372,5 +1501,6 @@ pub fn apply_views(
         written,
         updated,
         touched_keys,
+        had_failure,
     })
 }
