@@ -8,6 +8,7 @@ mod atomic_file;
 mod bimcraft;
 mod curtain;
 mod curtain_source;
+mod drawings;
 mod guids;
 mod json_mut;
 mod railings;
@@ -76,6 +77,10 @@ pub enum BimcraftAction {
         #[arg(long)]
         include_unused_families: bool,
 
+        /// Include 2D drawings and annotation types (emits Scene/BIM IR v0.4)
+        #[arg(long)]
+        drawings: bool,
+
         /// Optional output file path (defaults to stdout)
         #[arg(short, long)]
         out: Option<PathBuf>,
@@ -143,6 +148,10 @@ pub enum BimcraftAction {
         /// Skip writing annotations[].write_parameters into BIMCraft element parameters
         #[arg(long)]
         no_annotations: bool,
+
+        /// Prune sidecar-tracked drawing records absent from a complete IR v0.4 drawings payload
+        #[arg(long)]
+        prune_drawings: bool,
     },
 }
 

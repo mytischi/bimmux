@@ -35,6 +35,7 @@ pub fn run_bimcraft(args: &BimcraftArgs, json_mode: bool) -> Result<u8, CliError
             only_ids,
             ndjson,
             include_unused_families,
+            drawings,
             out,
             verify,
             verify_glb,
@@ -50,12 +51,13 @@ pub fn run_bimcraft(args: &BimcraftArgs, json_mode: bool) -> Result<u8, CliError
                 Some(&resolved_map)
             };
             let id_filter = parse_id_filter(only_ids.as_deref());
-            let mut ir = convert_bimc_file(
+            let mut ir = convert_bimc_file_with_drawings(
                 file,
                 map_opt,
                 origin,
                 id_filter.as_ref(),
                 *include_unused_families,
+                *drawings,
             )?;
             validate_and_enrich_ir(&mut ir)?;
 
@@ -148,15 +150,27 @@ pub fn run_bimcraft(args: &BimcraftArgs, json_mode: bool) -> Result<u8, CliError
                             .collect()
                     })
                     .unwrap_or_default();
+                let schema_ver = ir
+                    .get("schema_version")
+                    .and_then(Value::as_str)
+                    .unwrap_or("0.3");
                 if json_mode {
                     let mut summary = Map::new();
                     let ok = verify_report.as_ref().is_none_or(|r| r.passed);
                     summary.insert("ok".to_string(), json!(ok));
                     summary.insert("out".to_string(), json!(out_path.display().to_string()));
-                    summary.insert("schema_version".to_string(), json!("0.3"));
+                    summary.insert("schema_version".to_string(), json!(schema_ver));
                     summary.insert("elements".to_string(), json!(el_count));
                     summary.insert("family_definitions".to_string(), json!(fam_count));
                     summary.insert("system_types".to_string(), json!(sys_count));
+                    if let Some(drw) = ir.get("drawings").and_then(Value::as_object) {
+                        let v_cnt = drw.get("views").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+                        let i_cnt = drw.get("items").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+                        let t_cnt = ir.get("annotation_types").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+                        summary.insert("drawing_views".to_string(), json!(v_cnt));
+                        summary.insert("drawing_items".to_string(), json!(i_cnt));
+                        summary.insert("annotation_types".to_string(), json!(t_cnt));
+                    }
                     summary.insert("warning_count".to_string(), json!(warn_diags.len()));
                     if !warn_diags.is_empty() {
                         summary.insert(
@@ -173,7 +187,8 @@ pub fn run_bimcraft(args: &BimcraftArgs, json_mode: bool) -> Result<u8, CliError
                     println!("{}", Value::Object(summary));
                 } else {
                     println!(
-                        "Wrote IR v0.3 -> {} ({} elements, {} family definitions, {} system types, {} warnings)",
+                        "Wrote IR v{} -> {} ({} elements, {} family definitions, {} system types, {} warnings)",
+                        schema_ver,
                         out_path.display(),
                         el_count,
                         fam_count,
@@ -234,6 +249,7 @@ pub fn run_bimcraft(args: &BimcraftArgs, json_mode: bool) -> Result<u8, CliError
             plain_json,
             name,
             no_annotations,
+            prune_drawings,
         } => run_bimcraft_write(
             out,
             input.as_deref(),
@@ -241,6 +257,7 @@ pub fn run_bimcraft(args: &BimcraftArgs, json_mode: bool) -> Result<u8, CliError
             *plain_json,
             name.as_deref(),
             *no_annotations,
+            *prune_drawings,
             json_mode,
         ),
     }
@@ -3199,6 +3216,7 @@ fn eval_simple_expr(val: &Value, vars: &HashMap<String, f64>) -> Option<f64> {
 // Helpers
 // ------------------------------------------------------------------
 
+#[allow(dead_code)]
 pub fn convert_bimc_file(
     path: &Path,
     family_map: Option<&ResolvedFamilyMap>,
@@ -3206,14 +3224,39 @@ pub fn convert_bimc_file(
     only_ids: Option<&HashSet<String>>,
     include_unused_families: bool,
 ) -> Result<Value, CliError> {
+    convert_bimc_file_with_drawings(
+        path,
+        family_map,
+        origin_mode,
+        only_ids,
+        include_unused_families,
+        false,
+    )
+}
+
+pub fn convert_bimc_file_with_drawings(
+    path: &Path,
+    family_map: Option<&ResolvedFamilyMap>,
+    origin_mode: &str,
+    only_ids: Option<&HashSet<String>>,
+    include_unused_families: bool,
+    include_drawings: bool,
+) -> Result<Value, CliError> {
     let project = read_bimc_json(path)?;
-    convert_bimc_project(
+    let sidecar = if include_drawings {
+        crate::drawings::identity::load_sidecar(path)?
+    } else {
+        None
+    };
+    convert_bimc_project_with_drawings(
         &project,
         Some(path),
         family_map,
         origin_mode,
         only_ids,
         include_unused_families,
+        include_drawings,
+        sidecar.as_ref(),
     )
 }
 
@@ -3224,6 +3267,29 @@ pub fn convert_bimc_project(
     origin_mode: &str,
     only_ids: Option<&HashSet<String>>,
     include_unused_families: bool,
+) -> Result<Value, CliError> {
+    convert_bimc_project_with_drawings(
+        project,
+        source_path,
+        family_map,
+        origin_mode,
+        only_ids,
+        include_unused_families,
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn convert_bimc_project_with_drawings(
+    project: &Value,
+    source_path: Option<&Path>,
+    family_map: Option<&ResolvedFamilyMap>,
+    origin_mode: &str,
+    only_ids: Option<&HashSet<String>>,
+    include_unused_families: bool,
+    include_drawings: bool,
+    sidecar: Option<&crate::drawings::identity::DrawingSidecar>,
 ) -> Result<Value, CliError> {
     let root = project.as_object().ok_or_else(|| {
         CliError::validation(
@@ -6231,8 +6297,25 @@ pub fn convert_bimc_project(
         extensions.insert("georeference".to_string(), geo.clone());
     }
 
+    let drawings_export = if include_drawings {
+        Some(crate::drawings::extract_drawings_doc(
+            root,
+            &sorted_entries,
+            &guid_to_name,
+            origin_shift,
+            only_ids,
+            sidecar,
+        )?)
+    } else {
+        None
+    };
+
     let mut ir = Map::new();
-    ir.insert("schema_version".to_string(), json!("0.3"));
+    let emit_v04 = drawings_export.is_some();
+    ir.insert(
+        "schema_version".to_string(),
+        json!(if emit_v04 { "0.4" } else { "0.3" }),
+    );
     ir.insert("units".to_string(), json!("mm"));
     ir.insert(
         "coord_system".to_string(),
@@ -6251,6 +6334,14 @@ pub fn convert_bimc_project(
     }
     if !family_defs_out.is_empty() {
         ir.insert("family_definitions".to_string(), Value::Array(family_defs_out));
+    }
+    if let Some(drw) = drawings_export {
+        ir.insert(
+            "annotation_types".to_string(),
+            Value::Array(drw.annotation_types),
+        );
+        ir.insert("drawings".to_string(), drw.drawings_doc);
+        diagnostics_out.extend(drw.diagnostics);
     }
     crate::shafts::dedupe_split_part_keys(&mut elements_out);
     // BIMCraft keeps a property line flat on its level; the site boundary runs on the terrain.
@@ -10163,12 +10254,22 @@ fn curve_loop_to_pts2(loop_val: Option<&Value>, unit_scale: f64) -> Vec<[f64; 2]
     pts
 }
 
+#[derive(Default)]
+pub struct BimcWriteOptions {
+    pub base_sidecar: Option<crate::drawings::identity::DrawingSidecar>,
+    pub prune_drawings: bool,
+}
+
 pub struct BimcWriteResult {
     pub project: Value,
     pub written: usize,
     pub updated: usize,
     pub skipped: usize,
     pub empty_body: usize,
+    pub drawings_written: usize,
+    pub drawings_updated: usize,
+    pub drawings_pruned: usize,
+    pub sidecar: Option<crate::drawings::identity::DrawingSidecar>,
     pub diagnostics: Vec<Value>,
 }
 
@@ -10186,6 +10287,20 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
     ir: &Value,
     base_project: Option<Value>,
     project_name: Option<&str>,
+) -> Result<BimcWriteResult, CliError> {
+    convert_ir_to_bimc_project_with_options(
+        ir,
+        base_project,
+        project_name,
+        BimcWriteOptions::default(),
+    )
+}
+
+pub fn convert_ir_to_bimc_project_with_options(
+    ir: &Value,
+    base_project: Option<Value>,
+    project_name: Option<&str>,
+    options: BimcWriteOptions,
 ) -> Result<BimcWriteResult, CliError> {
     let ir_obj = ir.as_object().ok_or_else(|| {
         CliError::validation(
@@ -10258,9 +10373,18 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
             m.insert("library".to_string(), Value::Object(Map::new()));
             m.insert("parameters".to_string(), Value::Object(Map::new()));
             m.insert("elements".to_string(), Value::Object(Map::new()));
+            if let Some(coords) = ir_obj
+                .get("extensions")
+                .and_then(|x| x.get("bimcraft_coordinates"))
+            {
+                m.insert("coordinates".to_string(), coords.clone());
+            }
             m
         }
     };
+
+    let coord_xform =
+        crate::drawings::CoordXform::from_ir_and_project(ir_obj, &project, unit_scale);
 
     let mut next_id: u64 = project
         .get("next_id")
@@ -10292,6 +10416,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
     let mut existing_level_id_by_name: HashMap<String, String> = HashMap::new();
     let mut existing_grid_id_by_name: HashMap<String, String> = HashMap::new();
     let mut level_guid_by_name: HashMap<String, (String, f64)> = HashMap::new();
+    let mut level_guid_by_sync_key: HashMap<String, String> = HashMap::new();
     // (wall_id, wall_guid, bimc_start, bimc_end, arc_deg, loc_to_mid_ratio, base_z, base_offset, is_curtain)
     #[allow(clippy::type_complexity)]
     let mut wall_info_by_sync_key: HashMap<
@@ -10384,11 +10509,14 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
         }
     }
 
-    let ir_elements = ir_obj
+    let raw_ir_elements = ir_obj
         .get("elements")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    let untransformed_elements =
+        crate::drawings::untransform_ir_elements_for_write(raw_ir_elements, unit_scale, &coord_xform);
+    let ir_elements: &[Value] = &untransformed_elements;
     for sk in ir_elements.iter().filter_map(|el| el.get("sync_key")?.as_str()) {
         if let Some(id) = existing_id_by_sync_key.get(sk) {
             existing_id_by_guid.reserve_id(id, sk);
@@ -10466,6 +10594,9 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
         rec.remove("params");
 
         existing_level_id_by_name.insert(name.to_string(), id_str.clone());
+        if !sk.is_empty() {
+            level_guid_by_sync_key.insert(sk.to_string(), guid.clone());
+        }
         level_guid_by_name.insert(name.to_string(), (guid, elev));
         written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
         object_mut(&mut project, "elements").insert(id_str, Value::Object(rec));
@@ -12233,6 +12364,23 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
         &mut diagnostics,
     );
 
+    // Post-pass 4: Apply IR v0.4 annotation_types[] and drawings (views, items, sidecar, prune).
+    let base_guid_to_name_for_drawings = build_guid_to_name_from_project(&project);
+    let drawings_res = crate::drawings::apply_drawings_doc(
+        ir_obj,
+        &mut project,
+        &mut next_id,
+        &level_guid_by_name,
+        &level_guid_by_sync_key,
+        &base_guid_to_name_for_drawings,
+        options.base_sidecar.as_ref(),
+        options.prune_drawings,
+        &existing_id_by_guid,
+        &coord_xform,
+        unit_scale,
+        &mut diagnostics,
+    )?;
+
     let _ = has_base;
     project.insert("next_id".to_string(), json!(next_id));
     Ok(BimcWriteResult {
@@ -12241,6 +12389,10 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
         updated: updated_count,
         skipped: skipped_count,
         empty_body: empty_body_count,
+        drawings_written: drawings_res.written,
+        drawings_updated: drawings_res.updated,
+        drawings_pruned: drawings_res.pruned,
+        sidecar: drawings_res.sidecar,
         diagnostics,
     })
 }
@@ -12976,6 +13128,7 @@ pub fn write_bimc_file(path: &Path, project: &Value, plain_json: bool) -> Result
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_bimcraft_write(
     out_path: &Path,
     input: Option<&Path>,
@@ -12983,6 +13136,7 @@ fn run_bimcraft_write(
     plain_json: bool,
     project_name: Option<&str>,
     no_annotations: bool,
+    prune_drawings: bool,
     json_mode: bool,
 ) -> Result<u8, CliError> {
     let mut ir = load_ir(input)?.doc;
@@ -12995,9 +13149,24 @@ fn run_bimcraft_write(
         Some(bp) => Some(read_bimc_json(bp)?),
         None => None,
     };
-    let mut res = convert_ir_to_bimc_project_with_diagnostics(&ir, base_project, project_name)?;
+    let base_sidecar = match base_path {
+        Some(bp) => crate::drawings::identity::load_sidecar(bp)?,
+        None => None,
+    };
+    let mut res = convert_ir_to_bimc_project_with_options(
+        &ir,
+        base_project,
+        project_name,
+        BimcWriteOptions {
+            base_sidecar,
+            prune_drawings,
+        },
+    )?;
     res.diagnostics.extend(annotations_diag);
     write_bimc_file(out_path, &res.project, plain_json)?;
+    if let Some(ref sc) = res.sidecar {
+        crate::drawings::identity::save_sidecar_atomic(out_path, sc)?;
+    }
 
     if json_mode {
         let mut out_obj = json!({
@@ -13008,6 +13177,13 @@ fn run_bimcraft_write(
             "container": if plain_json { "json" } else { "zip" },
             "roundtrip_params": ["bimmux_sync_key", "revit_unique_id"]
         });
+        if res.drawings_written > 0 || res.drawings_updated > 0 || res.drawings_pruned > 0 {
+            out_obj["drawings_written"] = json!(res.drawings_written);
+            out_obj["drawings_updated_in_base"] = json!(res.drawings_updated);
+            if res.drawings_pruned > 0 {
+                out_obj["drawings_pruned"] = json!(res.drawings_pruned);
+            }
+        }
         if res.skipped > 0 {
             out_obj["elements_skipped"] = json!(res.skipped);
         }

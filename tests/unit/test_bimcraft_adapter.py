@@ -15,6 +15,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_V03_PATH = ROOT / "schema" / "scene-ir.v0.3.json"
+SCHEMA_V04_PATH = ROOT / "schema" / "scene-ir.v0.4.json"
 PYADDIN_DIR = ROOT / "adapters" / "bimcraft" / "pyaddin"
 PYADDIN_PATH = PYADDIN_DIR / "Sync to Revit - bimmux.py"
 PULL_PYADDIN_PATH = PYADDIN_DIR / "Pull from Revit - bimmux.py"
@@ -460,5 +461,226 @@ def test_bimmux_bimcraft_read_verify_cli_modes(tmp_path: Path):
     assert noref_payload["verify"]["performed"] is False
     assert noref_payload["verify"]["passed"] is False
     assert "NOT performed" in noref_payload["verify"]["reason"]
+
+
+def _find_bimcraft_plugin_bin() -> Path | None:
+    exe_name = "bimmux-bimcraft.exe" if os.name == "nt" else "bimmux-bimcraft"
+    for rel in (
+        ROOT / "target" / "debug" / exe_name,
+        ROOT / "target" / "release" / exe_name,
+    ):
+        if rel.is_file():
+            return rel
+    return None
+
+
+def test_bimcraft_drawings_read_write_and_schema_v04(tmp_path: Path):
+    """ARC-214b-1: `--drawings` emits schema-valid IR v0.4, passes `--verify`, and round-trips via `--base`."""
+    plugin = _find_bimcraft_plugin_bin()
+    if plugin is None:
+        pytest.skip("bimmux-bimcraft Rust binary not built in target/")
+    jsonschema = pytest.importorskip("jsonschema")
+
+    lvl_guid = "11111111-1111-4111-8111-111111111111"
+    wall_guid = "22222222-2222-4222-8222-222222222222"
+    sec_guid = "33333333-3333-4333-8333-333333333333"
+    note_guid = "55555555-5555-4555-8555-555555555555"
+    line_guid = "66666666-6666-4666-8666-666666666661"
+    cloud_guid = "66666666-6666-4666-8666-666666666664"
+    reg_guid = "77777777-7777-4777-8777-777777777771"
+
+    project = {
+        "format": 22,
+        "uid": 21499,
+        "types": {"wall": {"W200": {"thickness": 200.0}}},
+        "text_types": {
+            "Note 2.5": {
+                "font": "Arial",
+                "size": 2.5,
+                "color": [0, 0, 0],
+                "border_offset": 1.0,
+                "border_pen": 1,
+            }
+        },
+        "line_patterns": {"Dash": [{"dash": 3.0}, {"space": 1.5}]},
+        "line_styles": {
+            "Thin Dash": {"pen": 2, "color": [0, 0, 0], "pattern": "lp-dash"},
+            "Thin Lines": {"pen": 1, "color": [0, 0, 0]},
+        },
+        "fill_patterns": {
+            "Diagonal Up": {"target": "drafting", "lines": [{"angle": 45.0, "spacing": 1.5}]}
+        },
+        "region_types": {
+            "Hatch": {
+                "foreground": "fp-diag",
+                "foreground_color": [0, 0, 0],
+                "background_color": [255, 255, 255],
+                "masking": False,
+            }
+        },
+        "library": {
+            "1": {"kind": "type:wall", "name": "W200", "guid": "wt-200"},
+            "2": {"kind": "text-type", "name": "Note 2.5", "guid": "tt-25"},
+            "3": {"kind": "line-pattern", "name": "Dash", "guid": "lp-dash"},
+            "4": {"kind": "line-style", "name": "Thin Dash", "guid": "ls-dash"},
+            "5": {"kind": "line-style", "name": "Thin Lines", "guid": "ls-thin"},
+            "6": {"kind": "fill-pattern", "name": "Diagonal Up", "guid": "fp-diag"},
+            "7": {"kind": "filled-region-type", "name": "Hatch", "guid": "rt-hatch"},
+        },
+        "elements": {
+            "10": {"guid": lvl_guid, "category": "level", "name": "Level 1", "elevation": 0.0},
+            "11": {
+                "guid": wall_guid,
+                "category": "wall",
+                "type": "wt-200",
+                "level": lvl_guid,
+                "start": [0.0, 0.0],
+                "end": [4000.0, 0.0],
+                "height": 3000.0,
+            },
+            "20": {
+                "guid": sec_guid,
+                "category": "section",
+                "name": "Section 1",
+                "start": [0.0, 1500.0],
+                "end": [4000.0, 1500.0],
+                "depth": 3000.0,
+                "crop": [-200.0, 3200.0],
+                "graphics": {"scale": 50.0},
+            },
+            "21": {
+                "guid": note_guid,
+                "category": "text",
+                "view": lvl_guid,
+                "at": [1000.0, 1000.0],
+                "text": "Sample note",
+                "type": "tt-25",
+                "leader": [500.0, 800.0],
+                "leader_kind": "straight",
+                "override_format": True,
+                "runs": [{"from": 0, "to": 6, "bold": True}],
+            },
+            "22": {
+                "guid": line_guid,
+                "category": "line",
+                "view": lvl_guid,
+                "style": "ls-dash",
+                "start": [0.0, 2000.0],
+                "end": [2000.0, 2000.0],
+            },
+            "23": {
+                "guid": cloud_guid,
+                "category": "line",
+                "view": lvl_guid,
+                "style": "ls-dash",
+                "points": [[0.0, 0.0], [1000.0, 0.0], [1000.0, 1000.0], [0.0, 1000.0]],
+                "closed": True,
+                "cloud": 200.0,
+                "revision": "A",
+            },
+            "24": {
+                "guid": reg_guid,
+                "category": "region",
+                "view": lvl_guid,
+                "type": "rt-hatch",
+                "line_style": "ls-thin",
+                "sketch": [
+                    {"start": [2000.0, 0.0], "end": [3000.0, 0.0]},
+                    {"start": [3000.0, 0.0], "end": [3000.0, 1000.0]},
+                    {"start": [3000.0, 1000.0], "end": [2000.0, 1000.0]},
+                    {"start": [2000.0, 1000.0], "end": [2000.0, 0.0]},
+                ],
+            },
+        },
+    }
+    bimc = tmp_path / "drawings.bimc"
+    bimc.write_text(json.dumps(project), encoding="utf-8")
+
+    # 1. Without --drawings -> IR v0.3 with zero drawing keys
+    ir_v03_path = tmp_path / "out_v03.json"
+    subprocess.run(
+        [str(plugin), "read", str(bimc), "--no-auto-map", "--out", str(ir_v03_path), "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    ir_v03 = json.loads(ir_v03_path.read_text(encoding="utf-8"))
+    assert ir_v03["schema_version"] == "0.3"
+    assert "drawings" not in ir_v03
+    assert "annotation_types" not in ir_v03
+
+    # 2. With --drawings -> IR v0.4 validated against schema/scene-ir.v0.4.json
+    ir_v04_path = tmp_path / "out_v04.json"
+    r_v04 = subprocess.run(
+        [str(plugin), "read", str(bimc), "--no-auto-map", "--drawings", "--out", str(ir_v04_path), "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    meta = json.loads(r_v04.stdout.strip())
+    assert meta["ok"] is True
+    assert meta["schema_version"] == "0.4"
+    assert meta["drawing_views"] == 2
+    assert meta["drawing_items"] == 4
+
+    ir_v04 = json.loads(ir_v04_path.read_text(encoding="utf-8"))
+    schema_v04 = json.loads(SCHEMA_V04_PATH.read_text(encoding="utf-8"))
+    validator_v04 = jsonschema.Draft202012Validator(schema_v04)
+    errs = list(validator_v04.iter_errors(ir_v04))
+    assert not errs, f"IR v0.4 schema errors: {[e.message for e in errs]}"
+    assert ir_v04["drawings"]["complete"] is True
+
+    # 3. With --drawings --verify -> passes cleanly against wall GLB
+    w_verts, w_tris = _box_mesh_mm(0.0, -100.0, 0.0, 4000.0, 100.0, 3000.0)
+    glb_path = tmp_path / "wall.glb"
+    glb_path.write_bytes(_build_minimal_glb([(wall_guid, "wall", 11, w_verts, w_tris)]))
+    r_ver = subprocess.run(
+        [
+            str(plugin),
+            "read",
+            str(bimc),
+            "--no-auto-map",
+            "--drawings",
+            "--verify",
+            "--verify-glb",
+            str(glb_path),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    assert json.loads(r_ver.stdout.strip())["ok"] is True
+
+    # 4. Write back with --base after editing note text -> runs survive
+    for item in ir_v04["drawings"]["items"]:
+        if item["kind"] == "text_note":
+            item["text"] = "Sample edited note"
+    ir_edited_path = tmp_path / "edited_v04.json"
+    ir_edited_path.write_text(json.dumps(ir_v04), encoding="utf-8")
+    out_bimc = tmp_path / "roundtrip.bimc"
+    subprocess.run(
+        [
+            str(plugin),
+            "write",
+            str(out_bimc),
+            str(ir_edited_path),
+            "--base",
+            str(bimc),
+            "--plain-json",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    written_proj = json.loads(out_bimc.read_text(encoding="utf-8"))
+    assert written_proj["elements"]["21"]["text"] == "Sample edited note"
+    assert written_proj["elements"]["21"]["runs"] == [{"from": 0, "to": 6, "bold": True}]
+
 
 
