@@ -11,7 +11,7 @@ use crate::{family_map, ir, pipe};
 use bimmux_geom::railings::{build_railing_mesh_v03, resolve_railing_spec};
 use bimmux_geom::{
     box_prism_along_segment, build_family_instance_v03_parts, build_plain_wall_meshes,
-    build_ramp_mesh, build_stair_mesh, build_toposolid_mesh,
+    build_property_line_mesh, build_ramp_mesh, build_stair_mesh, build_toposolid_mesh,
     classify_family_tier, column_prism, curtain_parts,
     extract_curve_loop_xy, extruded_polygon_prism_with_holes, is_round_column, mesh_is_closed, mesh_signed_volume,
     oriented_prism_along_segment_3d, parse_curve_endpoints, parse_pt3, resolve_beam_dims_mm,
@@ -596,25 +596,16 @@ pub fn verify_ir_against_revit(
             ExpectedGeom::NonSolid => {
                 // Levels, grids, rooms, areas, and openings are tracked in Revit; verify presence
                 // even though they have no 3D solid body to compare.
-                if kind != "property_line" {
-                    let Some(rel) = revit_el else {
-                        missing_in_revit.push(MissingInRevit { sync_key, kind });
-                        continue;
-                    };
-                    skipped.push(SkippedElement {
-                        sync_key,
-                        revit_id: Some(rel.element_id),
-                        kind,
-                        reason: "non_solid_kind".to_string(),
-                    });
-                } else {
-                    skipped.push(SkippedElement {
-                        sync_key,
-                        revit_id: revit_el.map(|r| r.element_id),
-                        kind,
-                        reason: "non_solid_kind".to_string(),
-                    });
-                }
+                let Some(rel) = revit_el else {
+                    missing_in_revit.push(MissingInRevit { sync_key, kind });
+                    continue;
+                };
+                skipped.push(SkippedElement {
+                    sync_key,
+                    revit_id: Some(rel.element_id),
+                    kind,
+                    reason: "non_solid_kind".to_string(),
+                });
                 continue;
             }
             ExpectedGeom::OpeningOnlyFamily => {
@@ -930,10 +921,7 @@ fn build_expected_element(
     v03_ctx: &IrV03Context,
     slab_openings_by_host: &HashMap<String, Vec<Vec<[f64; 2]>>>,
 ) -> ExpectedGeom {
-    if matches!(
-        kind,
-        "level" | "grid" | "room" | "area" | "opening" | "property_line"
-    ) {
+    if matches!(kind, "level" | "grid" | "room" | "area" | "opening") {
         return ExpectedGeom::NonSolid;
     }
 
@@ -1064,6 +1052,12 @@ fn build_expected_element(
                 expected_materials,
             }
         }
+        // A strip without volume: position and size are compared, volume is not.
+        "property_line" => ExpectedGeom::Comparable {
+            parts: build_property_line_mesh(el, scale).into_iter().collect(),
+            override_volume_mm3: None,
+            expected_materials: collect_direct_material(el),
+        },
         "column" => {
             if let Some(fam_ref) = el
                 .get("family_ref")
@@ -3410,6 +3404,29 @@ mod tests {
         let flat_rep = verify_ir_against_revit(&ir, &flat_snap, &VerifyOptions::default());
         assert!(!flat_rep.passed, "flat prism must not match sloped terrain");
         assert_eq!(flat_rep.summary.differing, 1);
+    }
+
+    #[test]
+    fn site_boundary_is_compared_by_position_and_reported_when_missing() {
+        let ir = json!({
+            "schema_version": "0.3", "units": "mm", "source": { "id": "sample" },
+            "elements": [{ "sync_key": "site/plot", "kind": "property_line", "height": 1000.0,
+                "boundary": [[0.0, 0.0, 0.0], [9000.0, 0.0, 300.0], [9000.0, 6000.0, 500.0], [0.0, 6000.0, 200.0]] }]
+        });
+        let mesh = build_property_line_mesh(&ir["elements"][0], 1.0).unwrap();
+        let check = |elements: Vec<RevitElementSnapshot>| {
+            let snap = RevitVerifySnapshot { document: "Site".to_string(), elements, ..Default::default() };
+            verify_ir_against_revit(&ir, &snap, &VerifyOptions::default())
+        };
+        let same = check(vec![raw_mesh_to_revit_element("site/plot", 7, "property_line", &mesh, [0.0; 3], &[])]);
+        assert!(same.passed, "{same:?}");
+        assert_eq!((same.summary.matched_ok, same.summary.volume_compared), (1, 0));
+
+        let mut low = mesh.clone();
+        low.0.iter_mut().for_each(|p| p[2] -= 50.0);
+        let moved = check(vec![raw_mesh_to_revit_element("site/plot", 7, "property_line", &low, [0.0; 3], &[])]);
+        assert_eq!(moved.differing[0].reasons, ["bbox"]);
+        assert_eq!(check(Vec::new()).summary.missing_in_revit, 1);
     }
 
     #[test]

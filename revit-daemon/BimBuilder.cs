@@ -773,6 +773,7 @@ namespace Bimmux.RevitDaemon
                 case "component_family": res = UpsertComponentFamily(b, el, existing); break;
                 case "direct_shape": res = UpsertDirectShape(b, el, existing); break;
                 case "toposolid": res = UpsertToposolid(b, el, existing); break;
+                case "property_line": res = UpsertPropertyLine(b, el, existing); break;
                 case "room": res = UpsertRoom(b, el, existing); break;
                 case "area": res = UpsertArea(b, el, existing); break;
                 case "pipe": res = UpsertPipe(b, el, existing); break;
@@ -1197,6 +1198,10 @@ namespace Bimmux.RevitDaemon
 
             if (string.IsNullOrWhiteSpace(spec.ElementClass))
                 spec.ElementClass = TrimOrNull(JsonCodec.GetString(el, "ifc_class"));
+
+            if (string.IsNullOrWhiteSpace(spec.ElementClass) &&
+                string.Equals(JsonCodec.GetString(el, "kind")?.Trim(), "property_line", StringComparison.OrdinalIgnoreCase))
+                spec.ElementClass = PropertyLineIfcClass;
 
             return spec;
         }

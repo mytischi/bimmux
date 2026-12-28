@@ -6299,6 +6299,8 @@ pub fn convert_bimc_project(
         ir.insert("family_definitions".to_string(), Value::Array(family_defs_out));
     }
     crate::shafts::dedupe_split_part_keys(&mut elements_out);
+    // BIMCraft keeps a property line flat on its level; the site boundary runs on the terrain.
+    bimmux_geom::drape_property_lines(&mut elements_out, 1.0);
     ir.insert("elements".to_string(), Value::Array(elements_out));
     if !diagnostics_out.is_empty() {
         ir.insert("diagnostics".to_string(), Value::Array(diagnostics_out));
@@ -10820,6 +10822,8 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                         pts.pop();
                     }
                 }
+                // Vertices that only follow the terrain are not part of the plan outline.
+                bimmux_geom::drop_collinear_xy(&mut pts, 0.5);
                 if pts.len() < 3 || polygon_area_xy_mm2(&pts) <= 1.0 {
                     continue;
                 }
@@ -17966,6 +17970,38 @@ mod tests {
         assert!(forms.iter().any(|f| f["mesh"].as_array().unwrap().len() == 6));
         assert!(fresh.project["materials"].get("Oak").is_some());
         assert!(fresh.project["materials"].get("Steel").is_some());
+    }
+
+    #[test]
+    fn property_line_follows_the_terrain_and_keeps_its_corners_on_write() {
+        let project = json!({
+            "format_version": 1,
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "L1", "elevation": 0.0 },
+                "2": {
+                    "guid": "topo-1", "category": "toposolid", "level": "lvl-1",
+                    "boundary": [[0.0, 0.0], [10000.0, 0.0], [10000.0, 10000.0], [0.0, 10000.0]],
+                    "shape": { "points": [{ "at": [0.0, 0.0], "z": 0.0 }, { "at": [10000.0, 0.0], "z": 0.0 },
+                                          { "at": [10000.0, 10000.0], "z": 0.0 }, { "at": [0.0, 10000.0], "z": 0.0 },
+                                          { "at": [5000.0, 0.0], "z": 600.0 }, { "at": [5000.0, 10000.0], "z": 600.0 }] }
+                },
+                "3": {
+                    "guid": "plot-1", "category": "propertyline", "name": "Lot", "level": "lvl-1",
+                    "points": [[1000.0, 1000.0], [9000.0, 1000.0], [9000.0, 9000.0], [1000.0, 9000.0]]
+                }
+            }
+        });
+        let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        let plot = ir["elements"].as_array().unwrap().iter().find(|e| e["kind"] == "property_line").unwrap().clone();
+        let ring = plot["boundary"].as_array().unwrap();
+        let top = ring.iter().map(|p| p[2].as_f64().unwrap()).fold(f64::MIN, f64::max);
+        assert!((top - 600.0).abs() < 6.0, "{ring:?}");
+        assert!(ring.len() > 4, "{ring:?}");
+
+        let fresh = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+        let written = fresh.project["elements"].as_object().unwrap().values()
+            .find(|e| e["category"] == "propertyline").unwrap().clone();
+        assert_eq!(written["points"].as_array().unwrap().len(), 4, "{written}");
     }
 
     #[test]

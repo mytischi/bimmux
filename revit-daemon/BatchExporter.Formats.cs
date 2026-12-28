@@ -350,6 +350,7 @@ namespace Bimmux.RevitDaemon
             Document doc,
             View explicitFilterView,
             ResolvedIfcExportPlan plan,
+            string propertySetsOverride,
             List<Dictionary<string, object>> warnings)
         {
             var opts = new IFCExportOptions
@@ -388,7 +389,11 @@ namespace Bimmux.RevitDaemon
             }
 
             foreach (var kv in plan.Options)
-                opts.AddOption(kv.Key, kv.Value ?? string.Empty);
+            {
+                bool useOverride = propertySetsOverride != null &&
+                    string.Equals(kv.Key, "ExportUserDefinedPsetsFileName", StringComparison.OrdinalIgnoreCase);
+                opts.AddOption(kv.Key, useOverride ? propertySetsOverride : kv.Value ?? string.Empty);
+            }
 
             // Document-bound IDs/names: apply only when valid in this document.
             if (opts.FilterViewId == ElementId.InvalidElementId && plan.ActivePhaseId.HasValue && plan.ActivePhaseId.Value > 0)
@@ -421,6 +426,20 @@ namespace Bimmux.RevitDaemon
             return opts;
         }
 
+        /// <summary>Elements with the export class IfcExternalSpatialElement: id and predefined type.</summary>
+        private static Dictionary<string, string> CollectExternalSpatialElements(Document doc)
+        {
+            var found = new Dictionary<string, string>(StringComparer.Ordinal);
+            var filter = new ElementParameterFilter(ParameterFilterRuleFactory.CreateEqualsRule(
+                new ElementId(BuiltInParameter.IFC_EXPORT_ELEMENT_AS), IfcExternalSpatialElements.ClassName));
+            foreach (Element elem in new FilteredElementCollector(doc).WhereElementIsNotElementType().WherePasses(filter))
+            {
+                found[elem.Id.Value.ToString(CultureInfo.InvariantCulture)] =
+                    elem.get_Parameter(BuiltInParameter.IFC_EXPORT_PREDEFINEDTYPE)?.AsString();
+            }
+            return found;
+        }
+
         private static (bool Verified, string MatchedSetName) ExportIfc(
             Document doc,
             View filterView,
@@ -431,7 +450,11 @@ namespace Bimmux.RevitDaemon
             string tempDir = CreateTempDir("ifc");
             try
             {
-                var opts = BuildIfcExportOptions(doc, filterView, plan, warnings);
+                var spatialElements = CollectExternalSpatialElements(doc);
+                string propertySets = spatialElements.Count > 0
+                    ? IfcExternalSpatialElements.WriteMappingForProxies(plan?.PropertySetsPath, tempDir)
+                    : null;
+                var opts = BuildIfcExportOptions(doc, filterView, plan, propertySets, warnings);
 
                 // IFC export requires an active transaction in Revit API; rollback afterwards keeps .rvt 100% unmodified
                 using (var tx = new Transaction(doc, "bimmux: export IFC (read-only rollback)"))
@@ -451,6 +474,7 @@ namespace Bimmux.RevitDaemon
                 string produced = Path.Combine(tempDir, "out.ifc");
                 if (!File.Exists(produced))
                     throw new InvalidOperationException("Revit IFC export did not produce out.ifc.");
+                IfcExternalSpatialElements.Restore(produced, spatialElements);
                 CopyToDest(produced, destPath);
 
                 if (plan != null && plan.PropertySetNames.Count > 0)

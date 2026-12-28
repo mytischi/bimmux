@@ -62,6 +62,7 @@ Without `--fallback-types` a named type must exist in the document. Own types fr
 Site and circulation elements get own types in the same way:
 - **Ramp** (`thickness`): a sloped floor whose type has the exact thickness. If the named type has another thickness, a type like `Ramp - 200mm (180)` appears next to it. A ramp with landings stays a shape.
 - **Terrain** (`toposolid`, `thickness_mm` or `system_types[kind=toposolid]` with layers): a toposolid type with the same layers. `pull` returns points, openings, offset, split lines and thickness.
+- **Site boundary** (`property_line`): `boundary` is the lower edge as `[x, y, z]` points on the terrain, `height` is 1000 mm by default. In Revit it is one vertical mesh strip without thickness (category Site, IFC class `IfcExternalSpatialElement`); `pull` returns it as `property_line`. `bimcraft read` lays the flat BIMCraft property line on the toposolids of the same model. In Python: `scene.add_property_line(sync_key, points, height=1000)`. `clash --revit` skips it.
 - **Railing** (`system_types[kind=railing]` or inline `railing_type`): a railing type with its own rails, posts, balusters and glass panels. On a stair, `edge_inset_mm` (default 50) sets the distance from the edge. What Revit cannot repeat (rail end extensions, bends, a panel without post spacing) comes as one warning per type.
 
 `bimmux verify` compares railings with the geometry of their type. On stairs Revit cuts the rail ends in another way, so `verify` can show about 10 mm and 1 % there.
@@ -220,6 +221,8 @@ formats:
 ```
 
 Missing files or a property sets file without `PropertySet:` lines fail with exit code 2 before export starts. `--plan` shows which configuration and property sets files will be used. After export, `bimmux` warns if none of the requested set names appear in the IFC file.
+
+Revit writes elements of the class `IfcExternalSpatialElement` (site boundaries) to the IFC4 Reference View as `IfcBuildingElementProxy` and skips their property sets. `bimmux export` puts the class and the sets back.
 
 ---
 

@@ -118,6 +118,20 @@ def test_bimmux_py_helpers_and_scene_schema_validation(validate_ir: Callable[[di
     assert reloaded.to_dict()["source"]["id"] == "unit:bimmux-py"
 
 
+def test_property_line_is_valid_in_every_schema(validate_ir: Callable[[dict[str, Any]], None]) -> None:
+    ring = [[0, 0, 0], [9000, 0, 300], [9000, 6000, 500], [0, 6000, 200]]
+    scene = Scene("site", units="mm")
+    scene.add_property_line("site/plot", ring, height=1000, name="Site boundary")
+    scene.add_property_line("site/plot2", ring)
+    doc = scene.to_dict()
+    validate_ir(doc)
+    plot, default = doc["elements"]
+    assert (plot["kind"], plot["height"], len(plot["boundary"])) == ("property_line", 1000, 4)
+    assert "height" not in default
+    with pytest.raises(Exception):
+        validate_ir({**doc, "elements": [{**plot, "boundary": ring[:2]}]})
+
+
 def test_bimmux_py_rejects_duplicate_and_invalid_sync_keys() -> None:
     s = Scene("unit:dup")
     s.add_level("level/L01", 0)

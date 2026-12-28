@@ -7,6 +7,7 @@ pub mod csg;
 pub mod curtain;
 pub mod prebuilt;
 pub mod primitives;
+pub mod property_line;
 pub mod railings;
 pub mod scene;
 pub mod section;
@@ -49,6 +50,10 @@ pub use railings::{
 pub use scene::{
     compare_ir_scenes, ir_to_viewer_scene, ir_to_viewer_scene_with_prebuilt, SceneOptions,
     VIEWER_SCHEMA_VERSION,
+};
+pub use property_line::{
+    build_property_line_mesh, drape_property_lines, drop_collinear_xy, parse_property_line_ring,
+    property_line_height_mm, PROPERTY_LINE_DEFAULT_HEIGHT_MM,
 };
 pub use section::{
     clip_and_cap_mesh, section_cap_rgba, ClippedMeshResult, SectionAxis, SectionCutPlane,

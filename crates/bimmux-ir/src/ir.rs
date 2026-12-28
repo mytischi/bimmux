@@ -299,7 +299,7 @@ pub fn validate_and_enrich_ir(doc: &mut Value) -> Result<(), CliError> {
                 CliError::validation(
                     "MISSING_KIND",
                     format!("Element '{}' is missing required 'kind'.", sync_key),
-                    "Set 'kind' to level, grid, wall, floor, roof, ceiling, toposolid, column, beam, stair, ramp, railing, opening, family_instance, component_family, direct_shape, pipe, duct, cable_tray, conduit, or mep_equipment.",
+                    "Set 'kind' to level, grid, wall, floor, roof, ceiling, toposolid, column, beam, stair, ramp, railing, opening, property_line, family_instance, component_family, direct_shape, pipe, duct, cable_tray, conduit, or mep_equipment.",
                     Some(json!({ "path": format!("$.elements[{}].kind", idx), "sync_key": sync_key })),
                 )
             })?
@@ -388,6 +388,22 @@ fn preflight_validate_element(idx: usize, sync_key: &str, kind: &str, el: &Map<S
                 )
             })?;
             validate_curve_loop(&format!("{}.boundary", base_path), sync_key, bnd, to_mm)?;
+        }
+        "property_line" => {
+            let corners = el.get("boundary").and_then(Value::as_array).map_or(0, |bnd| {
+                bnd.iter()
+                    .filter(|p| parse_pt3(Some(p)).or_else(|| parse_pt3(p.get("start"))).is_some())
+                    .count()
+            });
+            if corners < 3 {
+                return Err(CliError::validation(
+                    "INVALID_GEOMETRY",
+                    format!("property_line '{}' requires a 'boundary' with at least 3 points.", sync_key),
+                    "Add 'boundary': [[x, y, z], ...] with the terrain height of every point.",
+                    Some(json!({ "path": format!("{}.boundary", base_path), "sync_key": sync_key })),
+                ));
+            }
+            validate_optional_positive_dim(&base_path, sync_key, el, "height")?;
         }
         "column" => {
             if parse_pt3(el.get("base_point")).is_none() {
@@ -1706,5 +1722,21 @@ mod tests {
             "elements": []
         });
         assert_eq!(validate_and_enrich_ir(&mut bad_pi_params).unwrap_err().code, "INVALID_IR");
+    }
+
+    #[test]
+    fn property_line_needs_three_points_and_a_positive_height() {
+        let check = |boundary: Value, height: Value| {
+            let mut doc = json!({ "schema_version": "0.3", "units": "mm", "elements": [
+                { "sync_key": "site/plot", "kind": "property_line", "boundary": boundary, "height": height }
+            ]});
+            validate_and_enrich_ir(&mut doc).map_err(|e| e.code.clone())
+        };
+        let ring = json!([[0, 0, 0], [9000, 0, 100], [9000, 6000, 200]]);
+        assert!(check(ring.clone(), Value::Null).is_ok());
+        assert!(check(ring.clone(), json!(500)).is_ok());
+        assert!(check(ring, json!(0)).is_err());
+        assert!(check(json!([[0, 0, 0], [9000, 0, 100]]), Value::Null).is_err());
+        assert!(check(json!([[0, 0], [9000, 0], [9000, 6000]]), Value::Null).is_err());
     }
 }
