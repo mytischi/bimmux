@@ -938,8 +938,10 @@ impl<'a> ExportRefIndex<'a> {
                         "top" => return ResolvedHint::Line([[x0, tz], [x1, tz]]),
                         "bottom" => return ResolvedHint::Line([[x0, bz], [x1, bz]]),
                         _ => {
-                            if let Some((a, _b)) = self.plan_reference_line(el, face) {
-                                let x = along(a);
+                            if let Some((a, b)) = self.plan_reference_line(el, face) {
+                                let x = line_intersection_2d(s0, s1, a, b)
+                                    .map(along)
+                                    .unwrap_or_else(|| along(a));
                                 return ResolvedHint::Line([[x, bz], [x, tz]]);
                             }
                         }
@@ -1142,28 +1144,41 @@ pub fn anchor_in_project(project: &Map<String, Value>, host_guid: &str) -> Optio
     }
 }
 
-/// Resolve the owning level GUID of a host element inside `project.elements`.
+/// Resolve the owning level GUID of a host element inside `project.elements`
+/// (aligned with `ExportRefIndex::host_level_guid` / BIMCraft `Model::level_of`).
 pub fn host_level_in_project(project: &Map<String, Value>, host_guid: &str) -> Option<String> {
-    let elems = project.get("elements").and_then(Value::as_object)?;
-    let find_by_guid = |g: &str| -> Option<&Value> {
-        elems.values().find(|e| {
+    fn resolve_inner(elems: &Map<String, Value>, guid: &str, depth: usize) -> Option<String> {
+        if depth >= 4 {
+            return None;
+        }
+        let el = elems.values().find(|e| {
             e.get("guid")
                 .and_then(Value::as_str)
-                .is_some_and(|eg| same_guid(eg, g))
-        })
-    };
-    let el = find_by_guid(host_guid)?;
-    let cat = el
-        .get("category")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if matches!(cat.as_str(), "door" | "window") {
-        let wg = el.get("host").and_then(Value::as_str)?;
-        let wall = find_by_guid(wg)?;
-        return wall.get("level").and_then(Value::as_str).map(str::to_string);
+                .is_some_and(|eg| same_guid(eg, guid))
+        })?;
+        let cat = el
+            .get("category")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match cat.as_str() {
+            "door" | "window" => {
+                let wg = el.get("host").and_then(Value::as_str)?;
+                resolve_inner(elems, wg, depth + 1)
+            }
+            "railing" => {
+                if let Some(hg) = el.get("host").and_then(Value::as_str) {
+                    if let Some(lg) = resolve_inner(elems, hg, depth + 1) {
+                        return Some(lg);
+                    }
+                }
+                el.get("level").and_then(Value::as_str).map(str::to_string)
+            }
+            _ => el.get("level").and_then(Value::as_str).map(str::to_string),
+        }
     }
-    el.get("level").and_then(Value::as_str).map(str::to_string)
+    let elems = project.get("elements").and_then(Value::as_object)?;
+    resolve_inner(elems, host_guid, 0)
 }
 
 /// Write-side index mapping IR `sync_key` -> BIMCraft element GUID across 3D elements

@@ -181,19 +181,24 @@ fn ensure_dimension_type_in_project(project: &mut Map<String, Value>, type_name:
         .or_insert_with(|| json!({}));
 }
 
-fn rotate_orient_if_orthogonal(orient: &str, xform: &CoordXform, frame: ViewFrameKind) -> &'static str {
+fn rotate_orient_if_orthogonal(
+    orient: &str,
+    xform: &CoordXform,
+    frame: ViewFrameKind,
+) -> (&'static str, bool) {
     let base_is_horiz = !orient.eq_ignore_ascii_case("vertical");
     if frame != ViewFrameKind::Plan {
-        return if base_is_horiz { "horizontal" } else { "vertical" };
+        return (if base_is_horiz { "horizontal" } else { "vertical" }, false);
     }
     let deg = xform.rotation_deg.rem_euclid(180.0);
-    let swap = (deg - 90.0).abs() <= 0.01;
-    let is_horiz = if swap { !base_is_horiz } else { base_is_horiz };
-    if is_horiz {
-        "horizontal"
-    } else {
-        "vertical"
-    }
+    let is_0 = deg <= 0.01 || (180.0 - deg) <= 0.01;
+    let is_90 = (deg - 90.0).abs() <= 0.01;
+    let non_orthogonal = !is_0 && !is_90;
+    let is_horiz = if is_90 { !base_is_horiz } else { base_is_horiz };
+    (
+        if is_horiz { "horizontal" } else { "vertical" },
+        non_orthogonal,
+    )
 }
 
 /// Export a BIMCraft `Dimension` record (`category: "dimension"`) to IR v0.4 `DrawingItem::Dimension`.
@@ -455,7 +460,26 @@ pub fn apply_dimension(
             }));
             return Ok(None);
         }
-        Some(rotate_orient_if_orthogonal(raw_o, xform, target_view.frame))
+        let (mapped_orient, non_orthogonal) =
+            rotate_orient_if_orthogonal(raw_o, xform, target_view.frame);
+        if non_orthogonal {
+            diagnostics.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "BIMCRAFT_DRAWING_ROTATION_APPROX",
+                "message": format!(
+                    "Linear dimension '{sync_key}' (orient='{raw_o}') encountered non-orthogonal coord_system.rotation_deg ({:.2} deg); BIMCraft linear dimensions only support horizontal/vertical axes.",
+                    xform.rotation_deg
+                ),
+                "metrics": {
+                    "sync_key": sync_key,
+                    "kind": "dimension",
+                    "orient": raw_o,
+                    "rotation_deg": xform.rotation_deg
+                }
+            }));
+        }
+        Some(mapped_orient)
     } else {
         None
     };

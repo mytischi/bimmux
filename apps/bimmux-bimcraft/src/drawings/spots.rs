@@ -36,6 +36,35 @@ fn ir_relative_to_bimc_origin(raw: &str) -> &'static str {
     }
 }
 
+fn resolve_spot_origin<'a>(
+    el_origin: Option<&'a str>,
+    spot_kind: &str,
+    type_name: Option<&str>,
+    root: &'a Map<String, Value>,
+) -> Option<&'a str> {
+    if let Some(o) = el_origin.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(o);
+    }
+    if spot_kind == "coordinate" {
+        if let Some(tn) = type_name.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(type_origin) = root
+                .get("spot_coordinate_types")
+                .and_then(|m| m.get(tn))
+                .and_then(|t| t.get("origin"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(type_origin);
+            }
+            if root.get("spot_coordinate_types").is_none() && tn == SURVEY_SPOT_COORD_TYPE {
+                return Some("survey");
+            }
+        }
+    }
+    None
+}
+
 fn read_origin_pt3(root: &Map<String, Value>, origin: &str) -> [f64; 3] {
     let coords = root.get("coordinates");
     let field = match origin {
@@ -127,6 +156,17 @@ pub fn extract_spot(
         "elevation"
     };
 
+    if spot_kind == "coordinate" && frame != ViewFrameKind::Plan {
+        diagnostics.push(json!({
+            "filter": "bimmux-bimcraft",
+            "level": "warn",
+            "code": "BIMCRAFT_DRAWING_UNSUPPORTED",
+            "message": format!("Skipped BIMCraft spot coordinate (id={id_str}): spot coordinates are only supported in plan views."),
+            "metrics": { "bimcraft_id": id_str, "category": "spot", "spot_kind": spot_kind }
+        }));
+        return Ok(None);
+    }
+
     let Some(raw_at) = read_p2(el.get("at")) else {
         diagnostics.push(json!({
             "filter": "bimmux-bimcraft",
@@ -168,7 +208,13 @@ pub fn extract_spot(
         .map(|raw| resolve_lib_name(raw, refs.guid_to_name()).trim())
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let relative_to = bimc_origin_to_ir_relative_to(el.get("origin").and_then(Value::as_str));
+    let raw_origin = resolve_spot_origin(
+        el.get("origin").and_then(Value::as_str),
+        spot_kind,
+        type_name.as_deref(),
+        refs.root(),
+    );
+    let relative_to = bimc_origin_to_ir_relative_to(raw_origin);
 
     // Analytical read-only check values for `measured`
     let origin_pt = read_origin_pt3(refs.root(), relative_to);
@@ -391,10 +437,18 @@ pub fn apply_spot(
             }
         }
 
-        // `origin` from `relative_to`
+        // `origin` from `relative_to` (respecting inherited `spot_coordinate_types[type].origin`)
         if let Some(rel) = item.get("relative_to").and_then(Value::as_str) {
             let want_origin = ir_relative_to_bimc_origin(rel);
-            let cur_origin = base.get("origin").and_then(Value::as_str).unwrap_or("base");
+            let cur_type_raw = base.get("type").and_then(Value::as_str).unwrap_or("");
+            let cur_type_name = resolve_lib_name(cur_type_raw, base_guid_to_name);
+            let cur_origin = resolve_spot_origin(
+                base.get("origin").and_then(Value::as_str),
+                &spot_kind,
+                (!cur_type_name.is_empty()).then_some(cur_type_name),
+                project,
+            )
+            .unwrap_or("base");
             if !cur_origin.eq_ignore_ascii_case(want_origin) {
                 if want_origin == "base" {
                     rec.remove("origin");

@@ -98,6 +98,17 @@ pub fn extract_tag(
     sidecar: Option<&DrawingSidecar>,
     diagnostics: &mut Vec<Value>,
 ) -> Result<Option<Value>, CliError> {
+    if frame != ViewFrameKind::Plan {
+        diagnostics.push(json!({
+            "filter": "bimmux-bimcraft",
+            "level": "warn",
+            "code": "BIMCRAFT_DRAWING_UNSUPPORTED",
+            "message": format!("Skipped BIMCraft tag (id={id_str}): tags are only supported in plan views."),
+            "metrics": { "bimcraft_id": id_str, "category": "tag" }
+        }));
+        return Ok(None);
+    }
+
     let raw_guid = el.get("guid").and_then(Value::as_str);
     let label_ctx = format!("tag id={id_str}");
     let (sync_key, revit_uid) = resolve_export_identity("tag", raw_guid, &label_ctx, sidecar)?;
@@ -266,6 +277,13 @@ pub fn apply_tag(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    let host_lvl = host_level_in_project(project, host_guid);
+    let host_matches_implicit_level = !target_view.is_explicit_planview
+        && host_lvl
+            .as_deref()
+            .is_some_and(|hl| same_guid(hl, &target_view.bimc_view_guid));
+    let needs_explicit_view = !host_matches_implicit_level;
+
     if let Some(base) = existing_rec {
         let mut rec = base.clone();
 
@@ -276,7 +294,6 @@ pub fn apply_tag(
 
         let cur_view = base.get("view").and_then(Value::as_str);
         let cur_ceiling = base.get("ceiling").and_then(Value::as_bool).unwrap_or(false);
-        let host_lvl = host_level_in_project(project, host_guid);
         let view_matches = match cur_view {
             Some(cv) => target_view.matches_bimc_view(cv, cur_ceiling),
             None => {
@@ -287,7 +304,7 @@ pub fn apply_tag(
             }
         };
         if !view_matches {
-            if target_view.is_explicit_planview {
+            if needs_explicit_view {
                 rec.insert("view".to_string(), json!(target_view.bimc_view_guid));
             } else {
                 rec.remove("view");
@@ -335,7 +352,7 @@ pub fn apply_tag(
     rec.insert("guid".to_string(), json!(guid));
     rec.insert("category".to_string(), json!("tag"));
     rec.insert("host".to_string(), json!(host_guid));
-    if target_view.is_explicit_planview {
+    if needs_explicit_view {
         rec.insert("view".to_string(), json!(target_view.bimc_view_guid));
     }
     if target_view.ceiling {

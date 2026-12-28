@@ -963,6 +963,47 @@ pub fn apply_drawings_doc(
     let mut had_any_failure = applied_views.had_failure;
     let mut write_targets = WriteTargetIndex::from_map(target_guid_by_sync_key);
 
+    // Seed `write_targets` with existing non-cloud, non-insulation `detail_line` records already in
+    // `project.elements` (both canonical `bimcraft/detail_line/<32hex>` keys and sidecar-tracked keys)
+    // so partial `--base` writes updating/adding dimensions against unchanged detail lines resolve cleanly.
+    if let Some(elems) = project.get("elements").and_then(Value::as_object) {
+        for el in elems.values() {
+            if el.get("category").and_then(Value::as_str) != Some("line") {
+                continue;
+            }
+            if el.get("cloud").is_some_and(|v| !v.is_null())
+                || el.get("insulation").is_some_and(|v| !v.is_null())
+            {
+                continue;
+            }
+            if let Some(g) = el.get("guid").and_then(Value::as_str) {
+                if let Some(hex32) = normalize_guid_hex(g) {
+                    write_targets.register(format!("bimcraft/detail_line/{hex32}"), g.to_string());
+                }
+            }
+        }
+    }
+    if let Some(sc) = base_sidecar {
+        for (sk, entry) in &sc.entries {
+            if entry.kind != "detail_line" {
+                continue;
+            }
+            if let Some(id_s) = find_element_id_by_guid(project, &entry.bimc_guid) {
+                let is_valid_dline = project
+                    .get("elements")
+                    .and_then(|e| e.get(&id_s))
+                    .is_some_and(|el| {
+                        el.get("category").and_then(Value::as_str) == Some("line")
+                            && el.get("cloud").is_none_or(Value::is_null)
+                            && el.get("insulation").is_none_or(Value::is_null)
+                    });
+                if is_valid_dline {
+                    write_targets.register(sk.clone(), entry.bimc_guid.clone());
+                }
+            }
+        }
+    }
+
     // 3a. Apply Phase 1 items first (`text_note`, `detail_line`, `revision_cloud`, `filled_region`)
     //     so written `detail_line` items register into `write_targets` before Phase 2a dimensions.
     for raw in ir_items {
