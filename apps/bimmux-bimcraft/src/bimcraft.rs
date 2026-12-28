@@ -6297,10 +6297,13 @@ pub fn convert_bimc_project_with_drawings(
         extensions.insert("georeference".to_string(), geo.clone());
     }
 
+    crate::shafts::dedupe_split_part_keys(&mut elements_out);
+
     let drawings_export = if include_drawings {
         Some(crate::drawings::extract_drawings_doc(
             root,
             &sorted_entries,
+            &elements_out,
             &guid_to_name,
             origin_shift,
             only_ids,
@@ -6343,7 +6346,6 @@ pub fn convert_bimc_project_with_drawings(
         ir.insert("drawings".to_string(), drw.drawings_doc);
         diagnostics_out.extend(drw.diagnostics);
     }
-    crate::shafts::dedupe_split_part_keys(&mut elements_out);
     // BIMCraft keeps a property line flat on its level; the site boundary runs on the terrain.
     bimmux_geom::drape_property_lines(&mut elements_out, 1.0);
     ir.insert("elements".to_string(), Value::Array(elements_out));
@@ -12366,12 +12368,80 @@ pub fn convert_ir_to_bimc_project_with_options(
 
     // Post-pass 4: Apply IR v0.4 annotation_types[] and drawings (views, items, sidecar, prune).
     let base_guid_to_name_for_drawings = build_guid_to_name_from_project(&project);
+    let mut target_guid_by_sync_key: HashMap<String, String> = HashMap::new();
+    if let Some(elems) = project.get("elements").and_then(Value::as_object) {
+        for (sk, id_s) in &existing_id_by_sync_key {
+            if let Some(g) = elems
+                .get(id_s)
+                .and_then(|e| e.get("guid"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                target_guid_by_sync_key.insert(sk.clone(), g.to_string());
+            }
+        }
+        for el in elems.values() {
+            let Some(g) = el.get("guid").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if let Some(params_obj) = el.get("params").and_then(Value::as_object) {
+                for (pk, pv) in params_obj {
+                    let pname = base_guid_to_name_for_drawings
+                        .get(pk)
+                        .map(String::as_str)
+                        .unwrap_or(pk.as_str());
+                    if pname.eq_ignore_ascii_case("bimmux_sync_key")
+                        || pname.eq_ignore_ascii_case("bimpipe_sync_key")
+                    {
+                        if let Some(sk) = pv.as_str().filter(|s| !s.is_empty()) {
+                            target_guid_by_sync_key.insert(sk.to_string(), g.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        for (ir_idx, el) in ir_elements.iter().enumerate() {
+            let Some(sk) = el.get("sync_key").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if let Some(id_s) = written_elem_id_by_ir_idx.get(&ir_idx).filter(|s| !s.is_empty()) {
+                if let Some(g) = elems
+                    .get(id_s)
+                    .and_then(|e| e.get("guid"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    target_guid_by_sync_key.insert(sk.to_string(), g.to_string());
+                    continue;
+                }
+            }
+            if let Some(src_g) = source_bimcraft_guid(el) {
+                if elems.values().any(|e| {
+                    e.get("guid")
+                        .and_then(Value::as_str)
+                        .is_some_and(|eg| crate::drawings::identity::same_guid(eg, src_g))
+                }) {
+                    target_guid_by_sync_key
+                        .entry(sk.to_string())
+                        .or_insert_with(|| src_g.to_string());
+                }
+            }
+        }
+    }
+    for (sk, g) in &level_guid_by_sync_key {
+        target_guid_by_sync_key.insert(sk.clone(), g.clone());
+    }
+    for (sk, g) in &host_guid_by_sync_key {
+        target_guid_by_sync_key.insert(sk.clone(), g.clone());
+    }
+
     let drawings_res = crate::drawings::apply_drawings_doc(
         ir_obj,
         &mut project,
         &mut next_id,
         &level_guid_by_name,
         &level_guid_by_sync_key,
+        &target_guid_by_sync_key,
         &base_guid_to_name_for_drawings,
         options.base_sidecar.as_ref(),
         options.prune_drawings,

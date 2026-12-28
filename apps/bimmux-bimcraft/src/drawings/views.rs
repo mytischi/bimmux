@@ -30,13 +30,17 @@ pub struct ExportedViewTarget {
     pub frame: ViewFrameKind,
 }
 
-/// Resolved BIMCraft view target after writing `drawings.views[]`, used by Phase 1 items.
+/// Resolved BIMCraft view target after writing `drawings.views[]`, used by drawing items.
 #[derive(Clone, Debug)]
 pub struct WrittenViewTarget {
     /// Primary GUID written into `item.view` (Level GUID for implicit primary plan, PlanView GUID, or Section GUID).
     pub bimc_view_guid: String,
     /// Optional alternate GUID that refers to the same logical view (e.g. Level GUID when a primary PlanView exists).
     pub alt_bimc_view_guid: Option<String>,
+    /// Owning Level GUID for Plan views (primary or non-primary); `None` for Section views.
+    pub level_guid: Option<String>,
+    /// True when `bimc_view_guid` refers to an explicit `PlanView` record rather than a `Level` or `Section`.
+    pub is_explicit_planview: bool,
     pub ceiling: bool,
     pub frame: ViewFrameKind,
 }
@@ -932,6 +936,8 @@ pub fn apply_views(
                         WrittenViewTarget {
                             bimc_view_guid: pv_guid.clone(),
                             alt_bimc_view_guid: Some(lvl_guid.clone()),
+                            level_guid: Some(lvl_guid.clone()),
+                            is_explicit_planview: true,
                             ceiling,
                             frame: ViewFrameKind::Plan,
                         },
@@ -1002,6 +1008,8 @@ pub fn apply_views(
                         WrittenViewTarget {
                             bimc_view_guid: lvl_guid.clone(),
                             alt_bimc_view_guid: None,
+                            level_guid: Some(lvl_guid.clone()),
+                            is_explicit_planview: false,
                             ceiling: false,
                             frame: ViewFrameKind::Plan,
                         },
@@ -1036,6 +1044,8 @@ pub fn apply_views(
                         WrittenViewTarget {
                             bimc_view_guid: pv_guid,
                             alt_bimc_view_guid: Some(lvl_guid.clone()),
+                            level_guid: Some(lvl_guid.clone()),
+                            is_explicit_planview: true,
                             ceiling,
                             frame: ViewFrameKind::Plan,
                         },
@@ -1047,6 +1057,8 @@ pub fn apply_views(
                         WrittenViewTarget {
                             bimc_view_guid: lvl_guid.clone(),
                             alt_bimc_view_guid: None,
+                            level_guid: Some(lvl_guid.clone()),
+                            is_explicit_planview: false,
                             ceiling,
                             frame: ViewFrameKind::Plan,
                         },
@@ -1249,6 +1261,8 @@ pub fn apply_views(
                     WrittenViewTarget {
                         bimc_view_guid: guid.clone(),
                         alt_bimc_view_guid: None,
+                        level_guid: None,
+                        is_explicit_planview: false,
                         ceiling: false,
                         frame: ViewFrameKind::Section,
                     },
@@ -1480,6 +1494,8 @@ pub fn apply_views(
             WrittenViewTarget {
                 bimc_view_guid: guid.clone(),
                 alt_bimc_view_guid: None,
+                level_guid: Some(lvl_guid),
+                is_explicit_planview: true,
                 ceiling,
                 frame: ViewFrameKind::Plan,
             },

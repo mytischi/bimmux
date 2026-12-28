@@ -1111,3 +1111,1238 @@ fn f2_untransform_handles_opening_toposolid_points_split_lines_and_rotated_door_
     assert!((sl["b"][0].as_f64().unwrap() - 6000.0).abs() <= 0.5);
     assert!((sl["b"][1].as_f64().unwrap() - 24000.0).abs() <= 0.5);
 }
+
+// ---------------------------------------------------------------------------
+// ARC-215a: Tag, Spot, and Linear/Aligned Dimension round-trip tests
+// ---------------------------------------------------------------------------
+
+const GRID_A_GUID: &str = "11111101-2222-4111-8111-111111111101";
+const GRID_B_GUID: &str = "11111102-2222-4111-8111-111111111102";
+const WALL2_GUID: &str = "22222202-2222-4222-8222-222222222202";
+const DOOR1_GUID: &str = "22222210-2222-4222-8222-222222222210";
+const FLOOR1_GUID: &str = "22222220-2222-4222-8222-222222222220";
+const ROOM1_GUID: &str = "22222230-2222-4222-8222-222222222230";
+const TAG_DOOR_GUID: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa01";
+const TAG_ROOM_GUID: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa02";
+const SPOT_ELEV_GUID: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb01";
+const SPOT_COORD_GUID: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb02";
+const SPOT_SLOPE_GUID: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb03";
+const SPOT_SEC_GUID: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb04";
+const DIM_ALIGNED_GUID: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccc01";
+const DIM_LINEAR_GUID: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccc02";
+const DIM_SEC_GUID: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccc03";
+const DIM_DLINE_GUID: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccc04";
+
+fn sample_phase2a_project(base_coords: Option<[f64; 3]>) -> Value {
+    let bx = base_coords.map(|b| b[0]).unwrap_or(0.0);
+    let by = base_coords.map(|b| b[1]).unwrap_or(0.0);
+    let bz = base_coords.map(|b| b[2]).unwrap_or(0.0);
+
+    let elements = json!({
+        "100000": {
+            "guid": LVL1_GUID,
+            "category": "level",
+            "name": "Level 1",
+            "elevation": bz
+        },
+        "100001": {
+            "guid": GRID_A_GUID,
+            "category": "grid",
+            "name": "A",
+            "start": [bx, by - 1000.0],
+            "end": [bx, by + 5000.0]
+        },
+        "100002": {
+            "guid": GRID_B_GUID,
+            "category": "grid",
+            "name": "B",
+            "start": [bx + 6000.0, by - 1000.0],
+            "end": [bx + 6000.0, by + 5000.0]
+        },
+        "100003": {
+            "guid": WALL1_GUID,
+            "category": "wall",
+            "type": "wt-200-guid",
+            "level": LVL1_GUID,
+            "start": [bx, by],
+            "end": [bx + 6000.0, by],
+            "height": 3000.0
+        },
+        "100004": {
+            "guid": WALL2_GUID,
+            "category": "wall",
+            "type": "wt-200-guid",
+            "level": LVL1_GUID,
+            "start": [bx, by + 4000.0],
+            "end": [bx + 6000.0, by + 4000.0],
+            "height": 3000.0
+        },
+        "100005": {
+            "guid": DOOR1_GUID,
+            "category": "door",
+            "family": "f-door-guid",
+            "type": "ft-door-guid",
+            "host": WALL1_GUID,
+            "offset": 2500.0,
+            "sill": 0.0,
+            "mark": "D-01"
+        },
+        "100006": {
+            "guid": FLOOR1_GUID,
+            "category": "floor",
+            "type": "fl-200-guid",
+            "level": LVL1_GUID,
+            "offset": 0.0,
+            "boundary": [
+                [bx, by],
+                [bx + 6000.0, by],
+                [bx + 6000.0, by + 4000.0],
+                [bx, by + 4000.0]
+            ]
+        },
+        "100007": {
+            "guid": ROOM1_GUID,
+            "category": "room",
+            "level": LVL1_GUID,
+            "point": [bx + 3000.0, by + 2000.0],
+            "name": "Office",
+            "number": "101"
+        },
+        "100010": {
+            "guid": SEC1_GUID,
+            "category": "section",
+            "name": "Section 1",
+            "number": "1",
+            "start": [bx, by + 2000.0],
+            "end": [bx + 6000.0, by + 2000.0],
+            "near": 0.0,
+            "depth": 5000.0,
+            "crop": [bz - 500.0, bz + 3500.0],
+            "graphics": { "scale": 50.0 }
+        },
+        "100030": {
+            "guid": LINE1_GUID,
+            "category": "line",
+            "view": LVL1_GUID,
+            "style": "ls-thin-guid",
+            "start": [bx + 1000.0, by - 500.0],
+            "end": [bx + 1000.0, by + 4500.0]
+        },
+        "100050": {
+            "guid": TAG_DOOR_GUID,
+            "category": "tag",
+            "host": DOOR1_GUID,
+            "offset": [0.0, 500.0],
+            "leader": true,
+            "label": "Mark"
+        },
+        "100051": {
+            "guid": TAG_ROOM_GUID,
+            "category": "tag",
+            "host": ROOM1_GUID,
+            "offset": [150.0, -200.0],
+            "leader": false
+        },
+        "100060": {
+            "guid": SPOT_ELEV_GUID,
+            "category": "spot",
+            "view": LVL1_GUID,
+            "host": FLOOR1_GUID,
+            "at": [bx + 1500.0, by + 1500.0],
+            "end": [bx + 2000.0, by + 1900.0],
+            "type": "Spot Elevation"
+        },
+        "100061": {
+            "guid": SPOT_COORD_GUID,
+            "category": "spot",
+            "view": LVL1_GUID,
+            "at": [bx + 500.0, by + 500.0],
+            "end": [bx + 900.0, by + 900.0],
+            "coordinate": true,
+            "origin": "survey",
+            "type": "Spot Coordinate - Survey Point",
+            "shoulder": false
+        },
+        "100062": {
+            "guid": SPOT_SLOPE_GUID,
+            "category": "spot",
+            "view": LVL1_GUID,
+            "host": FLOOR1_GUID,
+            "at": [bx + 4500.0, by + 2500.0],
+            "slope": true
+        },
+        "100063": {
+            "guid": SPOT_SEC_GUID,
+            "category": "spot",
+            "view": SEC1_GUID,
+            "at": [2000.0, bz + 3000.0],
+            "type": "Spot Elevation"
+        },
+        "100070": {
+            "guid": DIM_ALIGNED_GUID,
+            "category": "dimension",
+            "level": LVL1_GUID,
+            "kind": "aligned",
+            "refs": [
+                { "id": WALL1_GUID, "face": "left" },
+                { "id": WALL2_GUID, "face": "right" }
+            ],
+            "at": [bx + 7000.0, by + 2000.0],
+            "type": "Diagonal - 2.5mm Arial",
+            "locked": true
+        },
+        "100071": {
+            "guid": DIM_LINEAR_GUID,
+            "category": "dimension",
+            "level": LVL1_GUID,
+            "kind": "linear",
+            "orient": "horizontal",
+            "refs": [
+                { "id": GRID_A_GUID, "face": "centre" },
+                { "id": DOOR1_GUID, "face": "centre" },
+                { "id": GRID_B_GUID, "face": "centre" }
+            ],
+            "at": [bx + 3000.0, by - 1200.0],
+            "type": "Diagonal - 2.5mm Arial",
+            "prefix": "CL ",
+            "texts": [
+                { "segment": 0, "prefix": "MIN ", "suffix": " mm" },
+                { "segment": 1, "replace": "EQ-SPAN" }
+            ],
+            "equal": true,
+            "locked": [{ "segment": 0, "length": 2500.0 }]
+        },
+        "100072": {
+            "guid": DIM_SEC_GUID,
+            "category": "dimension",
+            "level": SEC1_GUID,
+            "view": SEC1_GUID,
+            "kind": "linear",
+            "orient": "vertical",
+            "refs": [
+                { "id": LVL1_GUID, "face": "centre" },
+                { "id": WALL1_GUID, "face": "top" }
+            ],
+            "at": [500.0, bz + 1500.0],
+            "type": "Diagonal - 2.5mm Arial"
+        },
+        "100073": {
+            "guid": DIM_DLINE_GUID,
+            "category": "dimension",
+            "level": LVL1_GUID,
+            "kind": "aligned",
+            "refs": [
+                { "id": GRID_A_GUID, "face": "centre" },
+                { "id": LINE1_GUID, "face": "centre" }
+            ],
+            "at": [bx + 500.0, by + 4800.0],
+            "type": "Diagonal - 2.5mm Arial"
+        }
+    });
+
+    let mut root = json!({
+        "format": 22,
+        "name": "Sample Phase 2a Project",
+        "uid": 21501,
+        "next_id": 100300,
+        "units": "mm",
+        "types": {
+            "wall": { "Ext 200": { "thickness": 200.0 } },
+            "floor": { "Slab 200": { "thickness": 200.0 } }
+        },
+        "families": {
+            "Single Door": {
+                "category": "door",
+                "parameters": [
+                    { "name": "Width", "kind": "length", "value": 900.0 },
+                    { "name": "Height", "kind": "length", "value": 2100.0 }
+                ],
+                "types": { "900x2100": { "Width": 900.0, "Height": 2100.0 } }
+            }
+        },
+        "line_styles": {
+            "Thin Lines": { "pen": 1, "color": [0, 0, 0] }
+        },
+        "library": {
+            "999990": { "kind": "type:wall", "name": "Ext 200", "guid": "wt-200-guid" },
+            "999991": { "kind": "type:floor", "name": "Slab 200", "guid": "fl-200-guid" },
+            "999992": { "kind": "family", "name": "Single Door", "guid": "f-door-guid" },
+            "999993": { "kind": "family-type", "name": "Single Door: 900x2100", "guid": "ft-door-guid" },
+            "999994": { "kind": "line-style", "name": "Thin Lines", "guid": "ls-thin-guid" }
+        },
+        "elements": elements
+    });
+    if let Some(base) = base_coords {
+        root.as_object_mut().unwrap().insert(
+            "coordinates".to_string(),
+            json!({ "base": base, "survey": [1000.0, 2000.0, 50.0] }),
+        );
+    }
+    root
+}
+
+#[test]
+fn phase2a_export_validates_with_load_ir_and_emits_tags_spots_and_dimensions() {
+    let project = sample_phase2a_project(None);
+    let mut ir = convert_bimc_project_with_drawings(
+        &project, None, None, "internal", None, false, true, None,
+    )
+    .unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+
+    // Validate through bimmux_ir::ir::load_ir from disk
+    let tmp = std::env::temp_dir().join(format!("bimmux_arc215a_load_{}.json", std::process::id()));
+    fs::write(&tmp, serde_json::to_vec_pretty(&ir).unwrap()).unwrap();
+    let loaded = load_ir(Some(&tmp)).unwrap();
+    let _ = fs::remove_file(&tmp);
+
+    assert_eq!(loaded.doc["schema_version"], "0.4");
+    assert_eq!(loaded.doc["drawings"]["complete"], true);
+
+    let items = loaded.doc["drawings"]["items"].as_array().unwrap();
+    assert_eq!(items.iter().filter(|i| i["kind"] == "tag").count(), 2);
+    assert_eq!(items.iter().filter(|i| i["kind"] == "spot").count(), 4);
+    assert_eq!(items.iter().filter(|i| i["kind"] == "dimension").count(), 4);
+
+    // Check door tag
+    let door_tag_key = format!("bimcraft/tag/{}", TAG_DOOR_GUID.replace('-', ""));
+    let door_tag = items.iter().find(|i| i["sync_key"] == door_tag_key).unwrap();
+    assert_eq!(door_tag["leader"], true);
+    assert_eq!(door_tag["field"], "Mark");
+    assert_eq!(door_tag["measured_text"], "D-01");
+    assert!((door_tag["host_center"][0].as_f64().unwrap() - 2500.0).abs() < 1e-6);
+    assert!((door_tag["at"][1].as_f64().unwrap() - 500.0).abs() < 1e-6);
+
+    // Check room tag
+    let room_tag_key = format!("bimcraft/tag/{}", TAG_ROOM_GUID.replace('-', ""));
+    let room_tag = items.iter().find(|i| i["sync_key"] == room_tag_key).unwrap();
+    assert_eq!(room_tag["measured_text"], "Office");
+    assert!((room_tag["at"][0].as_f64().unwrap() - 3150.0).abs() < 1e-6);
+    assert!((room_tag["at"][1].as_f64().unwrap() - 1800.0).abs() < 1e-6);
+
+    // Check spot kinds
+    let spot_elev = items
+        .iter()
+        .find(|i| i["sync_key"] == format!("bimcraft/spot/{}", SPOT_ELEV_GUID.replace('-', "")))
+        .unwrap();
+    assert_eq!(spot_elev["spot_kind"], "elevation");
+    assert!(spot_elev["target_key"].as_str().unwrap().contains("floor"));
+
+    let spot_coord = items
+        .iter()
+        .find(|i| i["sync_key"] == format!("bimcraft/spot/{}", SPOT_COORD_GUID.replace('-', "")))
+        .unwrap();
+    assert_eq!(spot_coord["spot_kind"], "coordinate");
+    assert_eq!(spot_coord["relative_to"], "survey");
+    assert!(spot_coord["target_key"].is_null());
+
+    let spot_slope = items
+        .iter()
+        .find(|i| i["sync_key"] == format!("bimcraft/spot/{}", SPOT_SLOPE_GUID.replace('-', "")))
+        .unwrap();
+    assert_eq!(spot_slope["spot_kind"], "slope");
+
+    // Check aligned dimension measured distance (WALL1 left = +100, WALL2 right = 4000 - 100 = 3900 => 3800 mm)
+    let dim_aligned = items
+        .iter()
+        .find(|i| i["sync_key"] == format!("bimcraft/dimension/{}", DIM_ALIGNED_GUID.replace('-', "")))
+        .unwrap();
+    assert_eq!(dim_aligned["dim_kind"], "aligned");
+    assert_eq!(dim_aligned["measured"].as_array().unwrap().len(), 1);
+    assert!((dim_aligned["measured"][0].as_f64().unwrap() - 3800.0).abs() < 1e-4);
+
+    // Check 3-ref linear dimension measured distances (0 -> 2500 -> 6000 => [2500, 3500]) and segment_texts
+    let dim_linear = items
+        .iter()
+        .find(|i| i["sync_key"] == format!("bimcraft/dimension/{}", DIM_LINEAR_GUID.replace('-', "")))
+        .unwrap();
+    assert_eq!(dim_linear["dim_kind"], "linear");
+    assert_eq!(dim_linear["orient"], "horizontal");
+    assert_eq!(dim_linear["prefix"], "CL ");
+    let meas = dim_linear["measured"].as_array().unwrap();
+    assert_eq!(meas.len(), 2);
+    assert!((meas[0].as_f64().unwrap() - 2500.0).abs() < 1e-4);
+    assert!((meas[1].as_f64().unwrap() - 3500.0).abs() < 1e-4);
+    assert_eq!(dim_linear["extensions"]["segment_texts"][0]["prefix"], "MIN ");
+    assert_eq!(dim_linear["extensions"]["segment_texts"][1]["replace"], "EQ-SPAN");
+
+    // Check section vertical dimension (Level 1 = 0, Wall1 top = 3000 => [3000])
+    let dim_sec = items
+        .iter()
+        .find(|i| i["sync_key"] == format!("bimcraft/dimension/{}", DIM_SEC_GUID.replace('-', "")))
+        .unwrap();
+    assert!((dim_sec["measured"][0].as_f64().unwrap() - 3000.0).abs() < 1e-4);
+
+    // Check detail_line dimension (Grid A at x=0 to DetailLine at x=1000 => [1000])
+    let dim_dline = items
+        .iter()
+        .find(|i| i["sync_key"] == format!("bimcraft/dimension/{}", DIM_DLINE_GUID.replace('-', "")))
+        .unwrap();
+    assert_eq!(
+        dim_dline["refs"][1]["target_key"],
+        format!("bimcraft/detail_line/{}", LINE1_GUID.replace('-', ""))
+    );
+    assert!((dim_dline["measured"][0].as_f64().unwrap() - 1000.0).abs() < 1e-4);
+
+    // Non-fatal info diagnostic emitted for unsynced constraints (`locked` / `equal`)
+    assert!(loaded.doc["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["code"] == "BIMCRAFT_DIMENSION_CONSTRAINTS_NOT_SYNCED"));
+}
+
+#[test]
+fn phase2a_roundtrip_with_base_preserves_guids_targets_locked_and_positions() {
+    let base = sample_phase2a_project(Some([15000.0, 22000.0, 350.0]));
+    let mut ir = convert_bimc_project_with_drawings(
+        &base, None, None, "project_base", None, false, true, None,
+    )
+    .unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, Some(base.clone()), None).unwrap();
+    let out = &res.project;
+
+    // Zero-edit round-trip must preserve every Phase 2a record verbatim including `locked: true`,
+    // `locked: [...]`, `equal: true`, `shoulder: false`, target GUIDs, and positions within 0.5 mm!
+    for id in [
+        "100050", "100051", "100060", "100061", "100062", "100063", "100070", "100071", "100072",
+        "100073",
+    ] {
+        assert_eq!(
+            out["elements"][id], base["elements"][id],
+            "Phase 2a record id={id} mutated during zero-edit --base round-trip"
+        );
+    }
+    assert_eq!(out["elements"]["100070"]["locked"], true);
+    assert_eq!(out["elements"]["100071"]["equal"], true);
+    assert_eq!(
+        out["elements"]["100071"]["locked"],
+        json!([{ "segment": 0, "length": 2500.0 }])
+    );
+
+    // Surgical edit on dimension text & tag position preserves `locked: true` & `equal: true`
+    let dim_key = format!("bimcraft/dimension/{}", DIM_LINEAR_GUID.replace('-', ""));
+    let tag_key = format!("bimcraft/tag/{}", TAG_DOOR_GUID.replace('-', ""));
+    for item in ir["drawings"]["items"].as_array_mut().unwrap() {
+        if item["sync_key"] == dim_key {
+            item["suffix"] = json!(" TYP");
+            item["extensions"]["segment_texts"][0]["prefix"] = json!("CLR ");
+        }
+        if item["sync_key"] == tag_key {
+            item["at"][1] = json!(800.0);
+        }
+    }
+    let res2 = convert_ir_to_bimc_project_with_diagnostics(&ir, Some(base.clone()), None).unwrap();
+    let out2 = &res2.project;
+    assert_eq!(out2["elements"]["100071"]["suffix"], " TYP");
+    assert_eq!(out2["elements"]["100071"]["texts"][0]["prefix"], "CLR ");
+    assert_eq!(out2["elements"]["100071"]["equal"], true);
+    assert_eq!(
+        out2["elements"]["100071"]["locked"],
+        json!([{ "segment": 0, "length": 2500.0 }])
+    );
+    assert!((out2["elements"]["100050"]["offset"][1].as_f64().unwrap() - 800.0).abs() <= 0.5);
+}
+
+#[test]
+fn phase2a_project_base_and_rotation_roundtrip_within_half_mm() {
+    let base_pt = [10000.0, 20000.0, 500.0];
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "coord_system": {
+            "origin": "project_base",
+            "offset": [500.0, -300.0, 100.0],
+            "rotation_deg": 30.0
+        },
+        "source": { "id": "revit:phase2a-rot" },
+        "extensions": {
+            "bimcraft_coordinates": { "base": base_pt, "survey": [0.0, 0.0, 0.0] }
+        },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "grid/a",
+                "kind": "grid",
+                "name": "A",
+                "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [0.0, 4000.0, 0.0] }
+            },
+            {
+                "sync_key": "grid/b",
+                "kind": "grid",
+                "name": "B",
+                "curve": { "type": "line", "start": [3000.0, 0.0, 0.0], "end": [3000.0, 4000.0, 0.0] }
+            },
+            {
+                "sync_key": "room/101",
+                "kind": "room",
+                "level": "Level 1",
+                "name": "Lobby",
+                "number": "101",
+                "location": [1500.0, 2000.0, 0.0]
+            }
+        ],
+        "drawings": {
+            "complete": true,
+            "views": [
+                {
+                    "sync_key": "revit/floor_plan/L1",
+                    "kind": "floor_plan",
+                    "name": "Level 1",
+                    "level": "Level 1",
+                    "primary": true,
+                    "revit": { "unique_id": "uid-view-l1" }
+                }
+            ],
+            "items": [
+                {
+                    "sync_key": "revit/tag/T1",
+                    "kind": "tag",
+                    "revit": { "unique_id": "uid-tag-1" },
+                    "view_key": "revit/floor_plan/L1",
+                    "target_key": "room/101",
+                    "at": [1800.0, 2400.0],
+                    "host_center": [1500.0, 2000.0],
+                    "leader": true,
+                    "field": "Name"
+                },
+                {
+                    "sync_key": "revit/spot/S1",
+                    "kind": "spot",
+                    "revit": { "unique_id": "uid-spot-1" },
+                    "view_key": "revit/floor_plan/L1",
+                    "spot_kind": "coordinate",
+                    "at": [1000.0, 1000.0],
+                    "end": [1400.0, 1400.0],
+                    "relative_to": "project_base"
+                },
+                {
+                    "sync_key": "revit/dimension/D1",
+                    "kind": "dimension",
+                    "revit": { "unique_id": "uid-dim-1" },
+                    "view_key": "revit/floor_plan/L1",
+                    "dim_kind": "aligned",
+                    "line_at": [1500.0, -500.0],
+                    "refs": [
+                        {
+                            "target_key": "grid/a",
+                            "anchor": { "face": "centre" },
+                            "hint": { "line": [[0.0, 0.0], [0.0, 4000.0]] }
+                        },
+                        {
+                            "target_key": "grid/b",
+                            "anchor": { "face": "centre" },
+                            "hint": { "line": [[3000.0, 0.0], [3000.0, 4000.0]] }
+                        }
+                    ]
+                }
+            ]
+        }
+    });
+
+    let written = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    let elems = written.project["elements"].as_object().unwrap();
+
+    let (sin30, cos30) = 30.0_f64.to_radians().sin_cos();
+    let xform_pt = |x: f64, y: f64| -> [f64; 2] {
+        [
+            10000.0 + 500.0 + x * cos30 - y * sin30,
+            20000.0 - 300.0 + x * sin30 + y * cos30,
+        ]
+    };
+
+    // Room tag offset must equal R(30°) * [300, 400] within 0.5 mm
+    let room = elems.values().find(|e| e["category"] == "room").unwrap();
+    let tag = elems.values().find(|e| e["category"] == "tag").unwrap();
+    assert_eq!(tag["host"], room["guid"]);
+    let exp_tag_at = xform_pt(1800.0, 2400.0);
+    let actual_tag_at = [
+        room["point"][0].as_f64().unwrap() + tag["offset"][0].as_f64().unwrap(),
+        room["point"][1].as_f64().unwrap() + tag["offset"][1].as_f64().unwrap(),
+    ];
+    assert!((actual_tag_at[0] - exp_tag_at[0]).abs() <= 0.5);
+    assert!((actual_tag_at[1] - exp_tag_at[1]).abs() <= 0.5);
+
+    // Spot coordinate `at` and `end` match transformed points within 0.5 mm
+    let spot = elems.values().find(|e| e["category"] == "spot").unwrap();
+    assert_eq!(spot["coordinate"], true);
+    let exp_spot_at = xform_pt(1000.0, 1000.0);
+    let exp_spot_end = xform_pt(1400.0, 1400.0);
+    assert!((spot["at"][0].as_f64().unwrap() - exp_spot_at[0]).abs() <= 0.5);
+    assert!((spot["at"][1].as_f64().unwrap() - exp_spot_at[1]).abs() <= 0.5);
+    assert!((spot["end"][0].as_f64().unwrap() - exp_spot_end[0]).abs() <= 0.5);
+    assert!((spot["end"][1].as_f64().unwrap() - exp_spot_end[1]).abs() <= 0.5);
+
+    // Dimension `at` and grid GUIDs match
+    let dim = elems.values().find(|e| e["category"] == "dimension").unwrap();
+    let exp_dim_at = xform_pt(1500.0, -500.0);
+    assert!((dim["at"][0].as_f64().unwrap() - exp_dim_at[0]).abs() <= 0.5);
+    assert!((dim["at"][1].as_f64().unwrap() - exp_dim_at[1]).abs() <= 0.5);
+
+    // Sidecar preserves Revit sync_keys on re-export
+    let sc = written.sidecar.expect("sidecar populated for Revit Phase 2a items");
+    let re_ir = convert_bimc_project_with_drawings(
+        &written.project,
+        None,
+        None,
+        "internal",
+        None,
+        false,
+        true,
+        Some(&sc),
+    )
+    .unwrap();
+    let re_items = re_ir["drawings"]["items"].as_array().unwrap();
+    assert!(re_items.iter().any(|i| i["sync_key"] == "revit/tag/T1"));
+    assert!(re_items.iter().any(|i| i["sync_key"] == "revit/spot/S1"));
+    assert!(re_items.iter().any(|i| i["sync_key"] == "revit/dimension/D1"));
+}
+
+#[test]
+fn phase2a_unresolved_targets_and_unsupported_dim_kinds_set_complete_false() {
+    let mut proj = sample_phase2a_project(None);
+    // Add dimension referencing non-existent target GUID
+    proj["elements"].as_object_mut().unwrap().insert(
+        "100080".to_string(),
+        json!({
+            "guid": "dddddddd-dddd-4ddd-8ddd-dddddddddd01",
+            "category": "dimension",
+            "level": LVL1_GUID,
+            "kind": "aligned",
+            "refs": [
+                { "id": GRID_A_GUID, "face": "centre" },
+                { "id": "99999999-9999-4999-8999-999999999999", "face": "centre" }
+            ],
+            "at": [1000.0, -500.0],
+            "type": "Diagonal - 2.5mm Arial"
+        }),
+    );
+    // Add Phase 3 angular dimension
+    proj["elements"].as_object_mut().unwrap().insert(
+        "100081".to_string(),
+        json!({
+            "guid": "dddddddd-dddd-4ddd-8ddd-dddddddddd02",
+            "category": "dimension",
+            "level": LVL1_GUID,
+            "kind": "angular",
+            "refs": [
+                { "id": WALL1_GUID, "face": "centre" },
+                { "id": GRID_A_GUID, "face": "centre" }
+            ],
+            "at": [500.0, 500.0],
+            "type": "Diagonal - 2.5mm Arial"
+        }),
+    );
+    // Add Tag referencing missing host GUID
+    proj["elements"].as_object_mut().unwrap().insert(
+        "100082".to_string(),
+        json!({
+            "guid": "dddddddd-dddd-4ddd-8ddd-dddddddddd03",
+            "category": "tag",
+            "view": LVL1_GUID,
+            "host": "88888888-8888-4888-8888-888888888888",
+            "offset": [100.0, 100.0],
+            "leader": false
+        }),
+    );
+
+    let mut ir = convert_bimc_project_with_drawings(
+        &proj, None, None, "internal", None, false, true, None,
+    )
+    .unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+    assert_eq!(ir["drawings"]["complete"], false);
+
+    let diags = ir["diagnostics"].as_array().unwrap();
+    assert!(diags.iter().any(|d| d["code"] == "BIMCRAFT_DRAWING_SKIPPED"));
+    assert!(diags.iter().any(|d| d["code"] == "BIMCRAFT_DRAWING_UNSUPPORTED"));
+}
+
+#[test]
+fn phase2a_split_slab_routes_spot_reference_to_part_zero_and_all_faces_roundtrip() {
+    // 1. Add a shaft cutting FLOOR1 into 2 disjoint parts -> Spot on FLOOR1 must point to part 0's sync_key
+    let mut proj = sample_phase2a_project(None);
+    proj["elements"].as_object_mut().unwrap().insert(
+        "100090".to_string(),
+        json!({
+            "guid": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee01",
+            "category": "shaft",
+            "level": LVL1_GUID,
+            "base_offset": -500.0,
+            "height": 2000.0,
+            "boundary": [
+                [2500.0, -500.0],
+                [3500.0, -500.0],
+                [3500.0, 4500.0],
+                [2500.0, 4500.0]
+            ]
+        }),
+    );
+    let mut ir = convert_bimc_project_with_drawings(
+        &proj, None, None, "internal", None, false, true, None,
+    )
+    .unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+
+    let floor_parts: Vec<&Value> = ir["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "floor")
+        .collect();
+    assert_eq!(floor_parts.len(), 2, "shaft should split floor into 2 parts");
+    let part0_sk = floor_parts
+        .iter()
+        .find(|e| e["extensions"]["bimcraft_split_part"] == 0)
+        .unwrap()["sync_key"]
+        .as_str()
+        .unwrap();
+
+    let spot_elev = ir["drawings"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["sync_key"] == format!("bimcraft/spot/{}", SPOT_ELEV_GUID.replace('-', "")))
+        .unwrap();
+    assert_eq!(spot_elev["target_key"], part0_sk);
+
+    // 2. All Face variants (`centre`, `across`, `left`, `right`, `start`, `end`, `top`, `bottom`,
+    //    `edge(n)`, `plane(guid)`) + `End` (`start`, `end`) round-trip losslessly
+    let mut targets = HashMap::new();
+    targets.insert("el/1".to_string(), WALL1_GUID.to_string());
+    let wt = refs::WriteTargetIndex::from_map(&targets);
+    let plane_guid = "12345678-1234-4123-8123-123456789abc";
+    let cases = [
+        (json!("centre"), "centre", None, Some("start")),
+        (json!("across"), "across", None, None),
+        (json!("left"), "left", None, Some("end")),
+        (json!("right"), "right", None, None),
+        (json!("start"), "start", None, None),
+        (json!("end"), "end", None, None),
+        (json!("top"), "top", None, None),
+        (json!("bottom"), "bottom", None, None),
+        (json!({ "edge": 3 }), "edge", Some("3"), None),
+        (json!({ "plane": plane_guid }), "plane", Some(plane_guid), None),
+    ];
+    for (bimc_face, ir_face, ir_idx, pt) in cases {
+        let (parsed_face, parsed_idx) = refs::parse_bimc_face(Some(&bimc_face)).unwrap();
+        assert_eq!(parsed_face, ir_face);
+        assert_eq!(parsed_idx.as_deref(), ir_idx);
+
+        let ir_ref = json!({
+            "target_key": "el/1",
+            "link_key": Value::Null,
+            "anchor": { "face": ir_face, "index": ir_idx, "point": pt },
+            "hint": { "point": [0.0, 0.0] }
+        });
+        let back = wt.ir_dim_ref_to_bimc(&ir_ref).unwrap();
+        assert_eq!(back["id"], WALL1_GUID);
+        assert_eq!(back["face"], bimc_face);
+        assert_eq!(back.get("point").and_then(Value::as_str), pt);
+    }
+}
+
+#[test]
+fn phase2a_cross_level_and_levelless_host_tags_preserve_implicit_plan_view_and_railing_level() {
+    const LVL2_GUID: &str = "11111122-1111-4111-8111-111111111122";
+    const LVL2_HEX: &str = "11111122111141118111111111111122";
+    const TAG_CROSS_GUID: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa10";
+    const TAG_GRID_GUID: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa11";
+    const STAIR1_GUID: &str = "22222240-2222-4222-8222-222222222240";
+    const RAIL1_GUID: &str = "22222241-2222-4222-8222-222222222241";
+
+    let mut base = sample_phase2a_project(None);
+    base["elements"].as_object_mut().unwrap().insert(
+        "100008".to_string(),
+        json!({
+            "guid": LVL2_GUID,
+            "category": "level",
+            "name": "Level 2",
+            "elevation": 3000.0
+        }),
+    );
+    // Stair on Level 1 + stair-hosted railing whose own `level` is absent -> host_level_in_project must follow host
+    base["elements"].as_object_mut().unwrap().insert(
+        "100009".to_string(),
+        json!({
+            "guid": STAIR1_GUID,
+            "category": "stair",
+            "level": LVL1_GUID,
+            "start": [1000.0, 1000.0],
+            "end": [3000.0, 1000.0]
+        }),
+    );
+    base["elements"].as_object_mut().unwrap().insert(
+        "100012".to_string(),
+        json!({
+            "guid": RAIL1_GUID,
+            "category": "railing",
+            "host": STAIR1_GUID
+        }),
+    );
+    assert_eq!(
+        refs::host_level_in_project(base.as_object().unwrap(), RAIL1_GUID).as_deref(),
+        Some(LVL1_GUID)
+    );
+
+    let lvl1_key = format!("bimcraft/floor_plan/{LVL1_HEX}");
+    let lvl2_key = format!("bimcraft/floor_plan/{LVL2_HEX}");
+    let base_ir = convert_bimc_project_with_drawings(
+        &base, None, None, "internal", None, false, true, None,
+    )
+    .unwrap();
+    let base_elems = base_ir["elements"].as_array().unwrap();
+    let wall1_key = base_elems
+        .iter()
+        .find(|e| e["extensions"]["bimcraft_guid"] == WALL1_GUID)
+        .unwrap()["sync_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let door1_key = base_elems
+        .iter()
+        .find(|e| e["extensions"]["bimcraft_guid"] == DOOR1_GUID)
+        .unwrap()["sync_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Create a cross-level tag (Level 1 wall tagged in Level 2 implicit primary plan),
+    //    a level-less host tag (Grid A tagged in Level 1 implicit primary plan),
+    //    and move an existing door tag (100050, originally on Level 1 with no `view`) to Level 2!
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "test:cross-level-tags" },
+        "elements": [],
+        "drawings": {
+            "complete": false,
+            "views": [
+                { "sync_key": lvl1_key, "kind": "floor_plan", "name": "Level 1", "level": "Level 1", "primary": true },
+                { "sync_key": lvl2_key, "kind": "floor_plan", "name": "Level 2", "level": "Level 2", "primary": true }
+            ],
+            "items": [
+                {
+                    "sync_key": format!("bimcraft/tag/{}", TAG_CROSS_GUID.replace('-', "")),
+                    "kind": "tag",
+                    "view_key": lvl2_key,
+                    "target_key": wall1_key,
+                    "at": [3000.0, 500.0],
+                    "leader": false
+                },
+                {
+                    "sync_key": format!("bimcraft/tag/{}", TAG_GRID_GUID.replace('-', "")),
+                    "kind": "tag",
+                    "view_key": lvl1_key,
+                    "target_key": "bimcraft/grid/A",
+                    "at": [200.0, 2000.0],
+                    "leader": false
+                },
+                {
+                    "sync_key": format!("bimcraft/tag/{}", TAG_DOOR_GUID.replace('-', "")),
+                    "kind": "tag",
+                    "view_key": lvl2_key,
+                    "target_key": door1_key,
+                    "at": [2500.0, 500.0],
+                    "leader": true,
+                    "field": "Mark"
+                }
+            ]
+        }
+    });
+
+    let written = convert_ir_to_bimc_project_with_diagnostics(&ir, Some(base), None).unwrap();
+    let elems = written.project["elements"].as_object().unwrap();
+
+    let cross_tag = elems.values().find(|e| e["guid"] == TAG_CROSS_GUID).unwrap();
+    assert_eq!(cross_tag["view"], LVL2_GUID, "cross-level tag on implicit plan must retain explicit view GUID");
+
+    let grid_tag = elems.values().find(|e| e["guid"] == TAG_GRID_GUID).unwrap();
+    assert_eq!(grid_tag["view"], LVL1_GUID, "level-less host tag must retain explicit view GUID");
+
+    let moved_door_tag = &written.project["elements"]["100050"];
+    assert_eq!(moved_door_tag["view"], LVL2_GUID, "moving existing tag to another level's implicit plan must set view");
+
+    // Re-exporting must preserve both tags in their exact target views with drawings.complete == true
+    let mut re_ir = convert_bimc_project_with_drawings(
+        &written.project, None, None, "internal", None, false, true, None,
+    )
+    .unwrap();
+    validate_and_enrich_ir(&mut re_ir).unwrap();
+    assert_eq!(re_ir["drawings"]["complete"], true);
+    let re_items = re_ir["drawings"]["items"].as_array().unwrap();
+    let re_cross = re_items
+        .iter()
+        .find(|i| i["sync_key"] == format!("bimcraft/tag/{}", TAG_CROSS_GUID.replace('-', "")))
+        .unwrap();
+    assert_eq!(re_cross["view_key"], lvl2_key);
+    let re_grid = re_items
+        .iter()
+        .find(|i| i["sync_key"] == format!("bimcraft/tag/{}", TAG_GRID_GUID.replace('-', "")))
+        .unwrap();
+    assert_eq!(re_grid["view_key"], lvl1_key);
+}
+
+#[test]
+fn phase2a_partial_base_write_resolves_unchanged_detail_lines_by_canonical_and_sidecar_keys() {
+    const REVIT_DLINE_GUID: &str = "66666666-6666-4666-8666-666666666699";
+    const NEW_DIM_CANON_GUID: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccc91";
+    const NEW_DIM_SIDECAR_GUID: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccc92";
+
+    let mut base = sample_phase2a_project(None);
+    base["elements"].as_object_mut().unwrap().insert(
+        "100031".to_string(),
+        json!({
+            "guid": REVIT_DLINE_GUID,
+            "category": "line",
+            "view": LVL1_GUID,
+            "style": "ls-thin-guid",
+            "start": [2000.0, -500.0],
+            "end": [2000.0, 4500.0]
+        }),
+    );
+
+    let mut sc = DrawingSidecar::new("revit:partial-dline");
+    sc.upsert(
+        "revit/detail_line/uid-dl-99".to_string(),
+        "detail_line".to_string(),
+        REVIT_DLINE_GUID.to_string(),
+        Some("uid-dl-99"),
+        None,
+    );
+
+    let lvl1_key = format!("bimcraft/floor_plan/{LVL1_HEX}");
+    let canon_dline_key = format!("bimcraft/detail_line/{}", LINE1_GUID.replace('-', ""));
+
+    // Partial IR omits ALL detail_lines (they already exist unchanged in base) and writes 2 dimensions referencing them
+    let partial_ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:partial-dline" },
+        "elements": [],
+        "drawings": {
+            "complete": false,
+            "views": [
+                { "sync_key": lvl1_key, "kind": "floor_plan", "name": "Level 1", "level": "Level 1", "primary": true }
+            ],
+            "items": [
+                {
+                    "sync_key": format!("bimcraft/dimension/{}", NEW_DIM_CANON_GUID.replace('-', "")),
+                    "kind": "dimension",
+                    "view_key": lvl1_key,
+                    "dim_kind": "aligned",
+                    "line_at": [500.0, 2000.0],
+                    "refs": [
+                        { "target_key": "bimcraft/grid/A", "anchor": { "face": "centre" }, "hint": { "line": [[0.0, 0.0], [0.0, 4000.0]] } },
+                        { "target_key": canon_dline_key, "anchor": { "face": "centre" }, "hint": { "line": [[1000.0, 0.0], [1000.0, 4000.0]] } }
+                    ]
+                },
+                {
+                    "sync_key": format!("bimcraft/dimension/{}", NEW_DIM_SIDECAR_GUID.replace('-', "")),
+                    "kind": "dimension",
+                    "view_key": lvl1_key,
+                    "dim_kind": "aligned",
+                    "line_at": [1500.0, 2000.0],
+                    "refs": [
+                        { "target_key": canon_dline_key, "anchor": { "face": "centre" }, "hint": { "line": [[1000.0, 0.0], [1000.0, 4000.0]] } },
+                        { "target_key": "revit/detail_line/uid-dl-99", "anchor": { "face": "centre" }, "hint": { "line": [[2000.0, 0.0], [2000.0, 4000.0]] } }
+                    ]
+                }
+            ]
+        }
+    });
+
+    let res = convert_ir_to_bimc_project_with_options(
+        &partial_ir,
+        Some(base),
+        None,
+        BimcWriteOptions {
+            base_sidecar: Some(sc),
+            prune_drawings: false,
+        },
+    )
+    .unwrap();
+    let elems = res.project["elements"].as_object().unwrap();
+
+    let dim_canon = elems
+        .values()
+        .find(|e| e["guid"] == NEW_DIM_CANON_GUID)
+        .expect("dimension referencing unchanged canonical detail_line must be written");
+    assert_eq!(dim_canon["refs"][1]["id"], LINE1_GUID);
+
+    let dim_sidecar = elems
+        .values()
+        .find(|e| e["guid"] == NEW_DIM_SIDECAR_GUID)
+        .expect("dimension referencing unchanged sidecar detail_line must be written");
+    assert_eq!(dim_sidecar["refs"][1]["id"], REVIT_DLINE_GUID);
+}
+
+#[test]
+fn phase2a_section_tag_and_section_coordinate_spot_are_rejected_symmetrically() {
+    let mut proj = sample_phase2a_project(None);
+    proj["elements"].as_object_mut().unwrap().insert(
+        "100085".to_string(),
+        json!({
+            "guid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa85",
+            "category": "tag",
+            "view": SEC1_GUID,
+            "host": DOOR1_GUID,
+            "offset": [100.0, 200.0],
+            "leader": false
+        }),
+    );
+    proj["elements"].as_object_mut().unwrap().insert(
+        "100086".to_string(),
+        json!({
+            "guid": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb86",
+            "category": "spot",
+            "view": SEC1_GUID,
+            "at": [1500.0, 1200.0],
+            "coordinate": true
+        }),
+    );
+
+    let mut ir = convert_bimc_project_with_drawings(
+        &proj, None, None, "internal", None, false, true, None,
+    )
+    .unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+    assert_eq!(ir["drawings"]["complete"], false);
+
+    let items = ir["drawings"]["items"].as_array().unwrap();
+    assert!(!items
+        .iter()
+        .any(|i| i["sync_key"] == "bimcraft/tag/aaaaaaaaaaaa4aaa8aaaaaaaaaaaaa85"));
+    assert!(!items
+        .iter()
+        .any(|i| i["sync_key"] == "bimcraft/spot/bbbbbbbbbbbb4bbb8bbbbbbbbbbbbb86"));
+
+    let diags = ir["diagnostics"].as_array().unwrap();
+    assert!(diags
+        .iter()
+        .any(|d| d["code"] == "BIMCRAFT_DRAWING_UNSUPPORTED" && d["metrics"]["bimcraft_id"] == "100085"));
+    assert!(diags
+        .iter()
+        .any(|d| d["code"] == "BIMCRAFT_DRAWING_UNSUPPORTED" && d["metrics"]["bimcraft_id"] == "100086"));
+}
+
+#[test]
+fn phase2a_non_orthogonal_linear_dim_warns_oblique_section_wall_intersects_and_spot_inherits_type_origin() {
+    // 1. Non-orthogonal rotation on a linear dimension emits BIMCRAFT_DRAWING_ROTATION_APPROX
+    let ir_rot = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "coord_system": { "origin": "internal", "offset": [0.0, 0.0, 0.0], "rotation_deg": 30.0 },
+        "source": { "id": "revit:non-ortho-lin" },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            { "sync_key": "grid/a", "kind": "grid", "name": "A", "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [0.0, 4000.0, 0.0] } },
+            { "sync_key": "grid/b", "kind": "grid", "name": "B", "curve": { "type": "line", "start": [3000.0, 0.0, 0.0], "end": [3000.0, 4000.0, 0.0] } }
+        ],
+        "drawings": {
+            "complete": true,
+            "views": [
+                { "sync_key": "revit/floor_plan/L1", "kind": "floor_plan", "name": "Level 1", "level": "Level 1", "primary": true }
+            ],
+            "items": [
+                {
+                    "sync_key": "revit/dimension/Dlin",
+                    "kind": "dimension",
+                    "view_key": "revit/floor_plan/L1",
+                    "dim_kind": "linear",
+                    "orient": "horizontal",
+                    "line_at": [1500.0, -400.0],
+                    "refs": [
+                        { "target_key": "grid/a", "anchor": { "face": "centre" }, "hint": { "line": [[0.0, 0.0], [0.0, 4000.0]] } },
+                        { "target_key": "grid/b", "anchor": { "face": "centre" }, "hint": { "line": [[3000.0, 0.0], [3000.0, 4000.0]] } }
+                    ]
+                }
+            ]
+        }
+    });
+    let res_rot = convert_ir_to_bimc_project_with_diagnostics(&ir_rot, None, None).unwrap();
+    assert!(res_rot
+        .diagnostics
+        .iter()
+        .any(|d| d["code"] == "BIMCRAFT_DRAWING_ROTATION_APPROX"));
+
+    // 2. Oblique wall cut by Section 1 (y=2000 from x=0..6000):
+    //    Wall from (1000, 0) to (3000, 4000) crosses y=2000 at x=2000 (not at endpoint a.x=1000!)
+    //    And coordinate spot without its own `origin` inherits `origin: "survey"` from `spot_coordinate_types`.
+    const OBLIQUE_WALL_GUID: &str = "22222299-2222-4222-8222-222222222299";
+    const DIM_OBLIQUE_GUID: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccc99";
+    const SPOT_INHERIT_GUID: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb99";
+
+    let mut proj = sample_phase2a_project(None);
+    proj.as_object_mut().unwrap().insert(
+        "spot_coordinate_types".to_string(),
+        json!({
+            "Survey Inherited": { "origin": "survey" }
+        }),
+    );
+    proj["elements"].as_object_mut().unwrap().insert(
+        "100095".to_string(),
+        json!({
+            "guid": OBLIQUE_WALL_GUID,
+            "category": "wall",
+            "type": "wt-200-guid",
+            "level": LVL1_GUID,
+            "start": [1000.0, 0.0],
+            "end": [3000.0, 4000.0],
+            "height": 3000.0
+        }),
+    );
+    proj["elements"].as_object_mut().unwrap().insert(
+        "100096".to_string(),
+        json!({
+            "guid": DIM_OBLIQUE_GUID,
+            "category": "dimension",
+            "level": SEC1_GUID,
+            "view": SEC1_GUID,
+            "kind": "linear",
+            "orient": "horizontal",
+            "refs": [
+                { "id": GRID_A_GUID, "face": "centre" },
+                { "id": OBLIQUE_WALL_GUID, "face": "centre" }
+            ],
+            "at": [1000.0, 1500.0],
+            "type": "Diagonal - 2.5mm Arial"
+        }),
+    );
+    proj["elements"].as_object_mut().unwrap().insert(
+        "100097".to_string(),
+        json!({
+            "guid": SPOT_INHERIT_GUID,
+            "category": "spot",
+            "view": LVL1_GUID,
+            "at": [500.0, 500.0],
+            "coordinate": true,
+            "type": "Survey Inherited"
+        }),
+    );
+
+    let mut ir = convert_bimc_project_with_drawings(
+        &proj, None, None, "internal", None, false, true, None,
+    )
+    .unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+    let items = ir["drawings"]["items"].as_array().unwrap();
+
+    let dim_oblique = items
+        .iter()
+        .find(|i| i["sync_key"] == format!("bimcraft/dimension/{}", DIM_OBLIQUE_GUID.replace('-', "")))
+        .unwrap();
+    let wall_hint_x = dim_oblique["refs"][1]["hint"]["line"][0][0].as_f64().unwrap();
+    assert!((wall_hint_x - 2000.0).abs() < 1e-4, "expected oblique wall section cut at x=2000, got {wall_hint_x}");
+    assert!((dim_oblique["measured"][0].as_f64().unwrap() - 2000.0).abs() < 1e-4);
+
+    let spot_inh = items
+        .iter()
+        .find(|i| i["sync_key"] == format!("bimcraft/spot/{}", SPOT_INHERIT_GUID.replace('-', "")))
+        .unwrap();
+    assert_eq!(spot_inh["relative_to"], "survey");
+
+    // Zero-edit --base round-trip preserves omitted `origin` on the inherited coordinate spot
+    let rt = convert_ir_to_bimc_project_with_diagnostics(&ir, Some(proj.clone()), None).unwrap();
+    assert_eq!(rt.project["elements"]["100097"], proj["elements"]["100097"]);
+
+    // (a) Updating `relative_to` -> `"project_base"` on a survey-inherited type writes explicit `"origin": "base"`
+    let spot_inh_key = format!("bimcraft/spot/{}", SPOT_INHERIT_GUID.replace('-', ""));
+    let mut ir_override_base = ir.clone();
+    for item in ir_override_base["drawings"]["items"].as_array_mut().unwrap() {
+        if item["sync_key"] == spot_inh_key {
+            item["relative_to"] = json!("project_base");
+        }
+    }
+    let res_a = convert_ir_to_bimc_project_with_diagnostics(&ir_override_base, Some(proj.clone()), None).unwrap();
+    assert_eq!(res_a.project["elements"]["100097"]["origin"], "base");
+    let re_a = convert_bimc_project_with_drawings(
+        &res_a.project, None, None, "internal", None, false, true, None,
+    )
+    .unwrap();
+    let re_a_spot = re_a["drawings"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["sync_key"] == spot_inh_key)
+        .unwrap();
+    assert_eq!(re_a_spot["relative_to"], "project_base");
+
+    // (b) Changing `type_name` away from a survey-inherited type to Project Base Point type
+    //     while keeping `relative_to: "survey"` writes explicit `"origin": "survey"`
+    let mut ir_retype = ir.clone();
+    for item in ir_retype["drawings"]["items"].as_array_mut().unwrap() {
+        if item["sync_key"] == spot_inh_key {
+            item["type_name"] = json!("Spot Coordinate - Project Base Point");
+            item["relative_to"] = json!("survey");
+        }
+    }
+    let res_b = convert_ir_to_bimc_project_with_diagnostics(&ir_retype, Some(proj.clone()), None).unwrap();
+    assert_eq!(
+        res_b.project["elements"]["100097"]["type"],
+        "Spot Coordinate - Project Base Point"
+    );
+    assert_eq!(res_b.project["elements"]["100097"]["origin"], "survey");
+    let re_b = convert_bimc_project_with_drawings(
+        &res_b.project, None, None, "internal", None, false, true, None,
+    )
+    .unwrap();
+    let re_b_spot = re_b["drawings"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["sync_key"] == spot_inh_key)
+        .unwrap();
+    assert_eq!(re_b_spot["relative_to"], "survey");
+
+    // (c) Creating a brand-new coordinate spot with `"Spot Coordinate - Survey Point"` and
+    //     `relative_to: "project_base"` writes explicit `"origin": "base"` so it does not inherit survey
+    const SPOT_NEW_GUID: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb98";
+    let ir_create = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "test:spot-origin-create" },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 }
+        ],
+        "drawings": {
+            "complete": true,
+            "views": [
+                { "sync_key": "revit/floor_plan/L1", "kind": "floor_plan", "name": "Level 1", "level": "Level 1", "primary": true }
+            ],
+            "items": [
+                {
+                    "sync_key": format!("bimcraft/spot/{}", SPOT_NEW_GUID.replace('-', "")),
+                    "kind": "spot",
+                    "view_key": "revit/floor_plan/L1",
+                    "spot_kind": "coordinate",
+                    "at": [1000.0, 1000.0],
+                    "type_name": "Spot Coordinate - Survey Point",
+                    "relative_to": "project_base"
+                }
+            ]
+        }
+    });
+    let res_c = convert_ir_to_bimc_project_with_diagnostics(&ir_create, None, None).unwrap();
+    let created_spot = res_c.project["elements"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|e| e["guid"] == SPOT_NEW_GUID)
+        .unwrap();
+    assert_eq!(created_spot["type"], "Spot Coordinate - Survey Point");
+    assert_eq!(created_spot["origin"], "base");
+    let re_c = convert_bimc_project_with_drawings(
+        &res_c.project, None, None, "internal", None, false, true, None,
+    )
+    .unwrap();
+    let re_c_spot = re_c["drawings"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["sync_key"] == format!("bimcraft/spot/{}", SPOT_NEW_GUID.replace('-', "")))
+        .unwrap();
+    assert_eq!(re_c_spot["relative_to"], "project_base");
+}
