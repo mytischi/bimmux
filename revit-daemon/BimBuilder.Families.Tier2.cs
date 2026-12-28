@@ -187,7 +187,7 @@ namespace Bimmux.RevitDaemon
 
             var tokens = Tokenize(expr, sortedParams);
             int pos = 0;
-            var node = ParseComparison(tokens, ref pos);
+            var node = ParseNot(tokens, ref pos);
             if (pos >= tokens.Count || tokens[pos].Kind != TokKind.Eof)
                 throw new FormatException($"Unexpected token '{(pos < tokens.Count ? tokens[pos].Text : "")}' in expression '{expr}'.");
             return node;
@@ -291,6 +291,16 @@ namespace Bimmux.RevitDaemon
 
         private static bool IsIdentChar(char c) => char.IsLetterOrDigit(c) || c == '_';
 
+        private static ExprNode ParseNot(List<Token> toks, ref int pos)
+        {
+            if (pos < toks.Count && toks[pos].Kind == TokKind.Not)
+            {
+                pos++;
+                return new UnaryNode("!", ParseNot(toks, ref pos));
+            }
+            return ParseComparison(toks, ref pos);
+        }
+
         private static ExprNode ParseComparison(List<Token> toks, ref int pos)
         {
             var left = ParseAddSub(toks, ref pos);
@@ -375,11 +385,11 @@ namespace Bimmux.RevitDaemon
                 var args = new List<ExprNode>();
                 if (pos < toks.Count && toks[pos].Kind != TokKind.RParen)
                 {
-                    args.Add(ParseComparison(toks, ref pos));
+                    args.Add(ParseNot(toks, ref pos));
                     while (pos < toks.Count && toks[pos].Kind == TokKind.Comma)
                     {
                         pos++;
-                        args.Add(ParseComparison(toks, ref pos));
+                        args.Add(ParseNot(toks, ref pos));
                     }
                 }
                 if (pos >= toks.Count || toks[pos].Kind != TokKind.RParen)
@@ -390,7 +400,7 @@ namespace Bimmux.RevitDaemon
             if (t.Kind == TokKind.LParen)
             {
                 pos++;
-                var inner = ParseComparison(toks, ref pos);
+                var inner = ParseNot(toks, ref pos);
                 if (pos >= toks.Count || toks[pos].Kind != TokKind.RParen)
                     throw new FormatException("Unclosed '(' in expression.");
                 pos++;
@@ -1532,6 +1542,60 @@ namespace Bimmux.RevitDaemon
         }
 
         internal const double DefaultDotSymbolRadiusMm = 15.0;
+        internal const double MmToFeet = 1.0 / 304.8;
+        internal const double MetersToFeet = 1.0 / 0.3048;
+
+        internal static double ResolveSymbolUnitToFeet(bool isParametricSymbol, string docUnits)
+        {
+            if (isParametricSymbol)
+                return MmToFeet;
+            string u = (docUnits ?? "mm").Trim().ToLowerInvariant();
+            return u == "m" ? MetersToFeet : MmToFeet;
+        }
+
+        internal static bool TryPlanSymbolicCurves2DFeet(
+            Dictionary<string, object> sym,
+            bool isParametricSymbol,
+            string docUnits,
+            IEnumerable<string> knownNames,
+            IReadOnlyDictionary<string, double> varsMm,
+            double shortCurveTolFt,
+            out List<PlannedSymbolicCurve2D> curvesFt,
+            out string errorReason)
+        {
+            curvesFt = new List<PlannedSymbolicCurve2D>();
+            double toFeet = ResolveSymbolUnitToFeet(isParametricSymbol, docUnits);
+            double defaultDotRadiusInUnits = (DefaultDotSymbolRadiusMm * MmToFeet) / toFeet;
+            double minRadiusInUnits = Math.Max(shortCurveTolFt / toFeet, 1e-6);
+
+            bool passFormulaVars = isParametricSymbol || Math.Abs(toFeet - MmToFeet) < 1e-9;
+            if (!TryPlanSymbolicCurves2D(
+                    sym,
+                    passFormulaVars ? knownNames : null,
+                    passFormulaVars ? varsMm : null,
+                    out var rawCurves,
+                    out errorReason,
+                    defaultDotRadius: defaultDotRadiusInUnits,
+                    minRadius: minRadiusInUnits))
+            {
+                return false;
+            }
+
+            foreach (var c in rawCurves)
+            {
+                curvesFt.Add(new PlannedSymbolicCurve2D
+                {
+                    Kind = c.Kind,
+                    StartX = c.StartX * toFeet,
+                    StartY = c.StartY * toFeet,
+                    EndX = c.EndX * toFeet,
+                    EndY = c.EndY * toFeet,
+                    MidX = c.MidX * toFeet,
+                    MidY = c.MidY * toFeet
+                });
+            }
+            return curvesFt.Count > 0;
+        }
 
         internal sealed class PlannedSymbolicCurve2D
         {
@@ -1660,7 +1724,7 @@ namespace Bimmux.RevitDaemon
                 }
                 double dx = x1 - x0;
                 double dy = y1 - y0;
-                if (Math.Sqrt(dx * dx + dy * dy) <= 1e-4)
+                if (Math.Sqrt(dx * dx + dy * dy) <= Math.Min(minRadius, 1e-4))
                 {
                     errorReason = "degenerate zero-length line";
                     return false;
@@ -2147,8 +2211,12 @@ namespace Bimmux.RevitDaemon
                 }
 
                 var paramSyms = new List<Dictionary<string, object>>();
+                bool symsFromParametric = false;
                 if (paramSpec != null && paramSpec.TryGetValue("symbols_2d", out var psObj) && psObj is IList<object> psList)
+                {
                     paramSyms.AddRange(psList.OfType<Dictionary<string, object>>());
+                    symsFromParametric = paramSyms.Count > 0;
+                }
                 if (paramSyms.Count == 0 && def.TryGetValue("symbols_2d", out var topSymObj) && topSymObj is IList<object> topSymList)
                     paramSyms.AddRange(topSymList.OfType<Dictionary<string, object>>());
                 bool has2DSymbols = paramSyms.Count > 0;
@@ -3250,7 +3318,9 @@ namespace Bimmux.RevitDaemon
                                 if (gs == null)
                                     gs = subPlanSwing?.GetGraphicsStyle(GraphicsStyleType.Projection);
 
-                                if (!ParametricFormulaEngine.TryPlanSymbolicCurves2D(sym, knownNames, buildVarsMm, out var plannedCurves, out string planErr))
+                                if (!ParametricFormulaEngine.TryPlanSymbolicCurves2DFeet(
+                                        sym, symsFromParametric, b.Ctx.Units, knownNames, buildVarsMm, symShortTol,
+                                        out var plannedCurvesFt, out string planErr))
                                 {
                                     b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                                     {
@@ -3265,10 +3335,10 @@ namespace Bimmux.RevitDaemon
 
                                 if (sType == "line")
                                 {
-                                    bool hasExprEndpoints = sym.ContainsKey("x0") && sym.ContainsKey("y0") && sym.ContainsKey("x1") && sym.ContainsKey("y1");
-                                    var pc = plannedCurves[0];
-                                    var p0 = new XYZ(pc.StartX * Tier2MmToFt, pc.StartY * Tier2MmToFt, 0.0);
-                                    var p1 = new XYZ(pc.EndX * Tier2MmToFt, pc.EndY * Tier2MmToFt, 0.0);
+                                    bool hasExprEndpoints = symsFromParametric && sym.ContainsKey("x0") && sym.ContainsKey("y0") && sym.ContainsKey("x1") && sym.ContainsKey("y1");
+                                    var pc = plannedCurvesFt[0];
+                                    var p0 = new XYZ(pc.StartX, pc.StartY, 0.0);
+                                    var p1 = new XYZ(pc.EndX, pc.EndY, 0.0);
                                     if (p0.DistanceTo(p1) > symShortTol)
                                     {
                                         var sc = famDoc.FamilyCreate.NewSymbolicCurve(Line.CreateBound(p0, p1), refSketchPlane);
@@ -3308,7 +3378,7 @@ namespace Bimmux.RevitDaemon
                                 }
                                 else if (sType == "arc")
                                 {
-                                    bool canAlignQuarterArc = plannedCurves.Count == 1 && sym.ContainsKey("cx") && sym.ContainsKey("cy") && sym.ContainsKey("radius");
+                                    bool canAlignQuarterArc = symsFromParametric && plannedCurvesFt.Count == 1 && sym.ContainsKey("cx") && sym.ContainsKey("cy") && sym.ContainsKey("radius");
                                     double a0Deg = 0.0;
                                     double a1Deg = 90.0;
                                     if (canAlignQuarterArc)
@@ -3320,11 +3390,11 @@ namespace Bimmux.RevitDaemon
                                     }
 
                                     int emittedArcs = 0;
-                                    foreach (var pc in plannedCurves)
+                                    foreach (var pc in plannedCurvesFt)
                                     {
-                                        var pStart = new XYZ(pc.StartX * Tier2MmToFt, pc.StartY * Tier2MmToFt, 0.0);
-                                        var pEnd   = new XYZ(pc.EndX * Tier2MmToFt, pc.EndY * Tier2MmToFt, 0.0);
-                                        var pMid   = new XYZ(pc.MidX * Tier2MmToFt, pc.MidY * Tier2MmToFt, 0.0);
+                                        var pStart = new XYZ(pc.StartX, pc.StartY, 0.0);
+                                        var pEnd   = new XYZ(pc.EndX, pc.EndY, 0.0);
+                                        var pMid   = new XYZ(pc.MidX, pc.MidY, 0.0);
                                         if (pStart.DistanceTo(pEnd) <= symShortTol || pStart.DistanceTo(pMid) <= symShortTol)
                                             continue;
                                         var sc = famDoc.FamilyCreate.NewSymbolicCurve(Arc.Create(pStart, pEnd, pMid), refSketchPlane);
@@ -3362,12 +3432,12 @@ namespace Bimmux.RevitDaemon
                                 }
                                 else if (sType == "circle" || sType == "dot")
                                 {
-                                    var createdHalfArcs = new List<SymbolicCurve>(plannedCurves.Count);
-                                    foreach (var pc in plannedCurves)
+                                    var createdHalfArcs = new List<SymbolicCurve>(plannedCurvesFt.Count);
+                                    foreach (var pc in plannedCurvesFt)
                                     {
-                                        var pStart = new XYZ(pc.StartX * Tier2MmToFt, pc.StartY * Tier2MmToFt, 0.0);
-                                        var pEnd   = new XYZ(pc.EndX * Tier2MmToFt, pc.EndY * Tier2MmToFt, 0.0);
-                                        var pMid   = new XYZ(pc.MidX * Tier2MmToFt, pc.MidY * Tier2MmToFt, 0.0);
+                                        var pStart = new XYZ(pc.StartX, pc.StartY, 0.0);
+                                        var pEnd   = new XYZ(pc.EndX, pc.EndY, 0.0);
+                                        var pMid   = new XYZ(pc.MidX, pc.MidY, 0.0);
                                         if (pStart.DistanceTo(pEnd) <= symShortTol || pStart.DistanceTo(pMid) <= symShortTol)
                                             continue;
                                         var sc = famDoc.FamilyCreate.NewSymbolicCurve(Arc.Create(pStart, pEnd, pMid), refSketchPlane);
@@ -3377,7 +3447,7 @@ namespace Bimmux.RevitDaemon
                                     }
 
                                     // Optional parametric diameter alignment for circles/dots with expression center + radius
-                                    if (createdHalfArcs.Count == 2 &&
+                                    if (symsFromParametric && createdHalfArcs.Count == 2 &&
                                         (sym.ContainsKey("cx") || sym.ContainsKey("x")) &&
                                         (sym.ContainsKey("cy") || sym.ContainsKey("y")))
                                     {

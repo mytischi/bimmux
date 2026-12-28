@@ -1884,8 +1884,6 @@ namespace Bimmux.RevitDaemon
             }
 
             double shortTol = famDoc.Application.ShortCurveTolerance;
-            double defaultDotRadiusDoc = b.Ctx.FromFeet(ParametricFormulaEngine.DefaultDotSymbolRadiusMm * Tier2MmToFt);
-            double minRadiusDoc = b.Ctx.FromFeet(shortTol);
             int emitted = 0;
 
             foreach (var item in symList)
@@ -1956,10 +1954,9 @@ namespace Bimmux.RevitDaemon
                         gs = targetSub?.GetGraphicsStyle(GraphicsStyleType.Projection);
                     }
 
-                    if (!ParametricFormulaEngine.TryPlanSymbolicCurves2D(
-                            sc, null, null, out var plannedCurves, out string planErr,
-                            defaultDotRadius: defaultDotRadiusDoc,
-                            minRadius: minRadiusDoc))
+                    if (!ParametricFormulaEngine.TryPlanSymbolicCurves2DFeet(
+                            sc, isParametricSymbol: false, b.Ctx.Units, null, null, shortTol,
+                            out var plannedCurvesFt, out string planErr))
                     {
                         b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                         {
@@ -1971,11 +1968,11 @@ namespace Bimmux.RevitDaemon
                         continue;
                     }
 
-                    foreach (var pc in plannedCurves)
+                    foreach (var pc in plannedCurvesFt)
                     {
                         Curve curve = null;
-                        var p0 = new XYZ(b.Ctx.ToFeet(pc.StartX), b.Ctx.ToFeet(pc.StartY), 0.0);
-                        var p1 = new XYZ(b.Ctx.ToFeet(pc.EndX), b.Ctx.ToFeet(pc.EndY), 0.0);
+                        var p0 = new XYZ(pc.StartX, pc.StartY, 0.0);
+                        var p1 = new XYZ(pc.EndX, pc.EndY, 0.0);
                         if (pc.Kind == "line")
                         {
                             if (p0.DistanceTo(p1) > shortTol)
@@ -1983,7 +1980,7 @@ namespace Bimmux.RevitDaemon
                         }
                         else if (pc.Kind == "arc")
                         {
-                            var pMid = new XYZ(b.Ctx.ToFeet(pc.MidX), b.Ctx.ToFeet(pc.MidY), 0.0);
+                            var pMid = new XYZ(pc.MidX, pc.MidY, 0.0);
                             if (p0.DistanceTo(p1) > shortTol && p0.DistanceTo(pMid) > shortTol)
                                 curve = Arc.Create(p0, p1, pMid);
                         }

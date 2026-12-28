@@ -905,13 +905,11 @@ const DEFAULT_DOT_SYMBOL_RADIUS_MM: f64 = 15.0;
 
 fn strip_outer_not_parens(s: &str) -> Option<&str> {
     let t = s.trim();
-    if t.len() < 5 {
+    let prefix = t.get(..3)?;
+    if !prefix.eq_ignore_ascii_case("not") {
         return None;
     }
-    if !t[..3].eq_ignore_ascii_case("not") {
-        return None;
-    }
-    let rest = t[3..].trim_start();
+    let rest = t.get(3..)?.trim_start();
     if !rest.starts_with('(') || !rest.ends_with(')') {
         return None;
     }
@@ -1047,16 +1045,20 @@ fn compile_symbols_2d_world(
     num_vars: &HashMap<String, f64>,
     bool_vars: &HashMap<String, bool>,
     world_frame: &InstanceFrame,
+    doc_scale_to_mm: f64,
     plan_z_m: f64,
 ) -> Vec<Value> {
     let mut out = Vec::new();
-    let Some(syms) = fdef
+    let param_syms = fdef
         .get("parametric")
         .and_then(|p| p.get("symbols_2d"))
         .and_then(Value::as_array)
-        .filter(|arr| !arr.is_empty())
-        .or_else(|| fdef.get("symbols_2d").and_then(Value::as_array))
-    else {
+        .filter(|arr| !arr.is_empty());
+    let (syms, sym_scale) = if let Some(ps) = param_syms {
+        (ps, 1.0)
+    } else if let Some(ss) = fdef.get("symbols_2d").and_then(Value::as_array) {
+        (ss, doc_scale_to_mm)
+    } else {
         return out;
     };
 
@@ -1087,7 +1089,7 @@ fn compile_symbols_2d_world(
                     eval_formula_val(sym.get("x1"), num_vars),
                     eval_formula_val(sym.get("y1"), num_vars),
                 ) {
-                    Some((sx, sy, ex, ey))
+                    Some((sx * sym_scale, sy * sym_scale, ex * sym_scale, ey * sym_scale))
                 } else if let (Some(st), Some(en)) = (
                     sym.get("start").and_then(Value::as_array),
                     sym.get("end").and_then(Value::as_array),
@@ -1099,7 +1101,9 @@ fn compile_symbols_2d_world(
                             eval_formula_val(Some(&en[0]), num_vars),
                             eval_formula_val(Some(&en[1]), num_vars),
                         ) {
-                            (Some(sx), Some(sy), Some(ex), Some(ey)) => Some((sx, sy, ex, ey)),
+                            (Some(sx), Some(sy), Some(ex), Some(ey)) => {
+                                Some((sx * sym_scale, sy * sym_scale, ex * sym_scale, ey * sym_scale))
+                            }
                             _ => None,
                         }
                     } else {
@@ -1132,7 +1136,7 @@ fn compile_symbols_2d_world(
                     &["center", "centre"],
                     num_vars,
                 );
-                let rad = eval_formula_val(sym.get("radius"), num_vars);
+                let rad = eval_formula_val(sym.get("radius"), num_vars).map(|r| r * sym_scale);
                 let a0 = match sym.get("start_deg") {
                     Some(v) => eval_formula_val(Some(v), num_vars),
                     None => Some(0.0),
@@ -1142,6 +1146,7 @@ fn compile_symbols_2d_world(
                     None => Some(90.0),
                 };
                 if let (Some((cx, cy)), Some(rad), Some(a0), Some(a1)) = (ctr, rad, a0, a1) {
+                    let (cx, cy) = (cx * sym_scale, cy * sym_scale);
                     if rad > 0.5 && (a1 - a0).abs() > 1e-3 {
                         let segs = if (a1 - a0).abs() > 180.0 { 36usize } else { 18usize };
                         let mut arc_pts = Vec::with_capacity(segs + 1);
@@ -1172,8 +1177,9 @@ fn compile_symbols_2d_world(
                     &["center", "centre"],
                     num_vars,
                 );
-                let rad = eval_formula_val(sym.get("radius"), num_vars);
+                let rad = eval_formula_val(sym.get("radius"), num_vars).map(|r| r * sym_scale);
                 if let (Some((cx, cy)), Some(rad)) = (ctr, rad) {
+                    let (cx, cy) = (cx * sym_scale, cy * sym_scale);
                     if rad > 0.5 {
                         let segs = 36usize;
                         let mut pts = Vec::with_capacity(segs + 1);
@@ -1205,10 +1211,11 @@ fn compile_symbols_2d_world(
                     num_vars,
                 );
                 let rad = match sym.get("radius") {
-                    Some(v) => eval_formula_val(Some(v), num_vars),
+                    Some(v) => eval_formula_val(Some(v), num_vars).map(|r| r * sym_scale),
                     None => Some(DEFAULT_DOT_SYMBOL_RADIUS_MM),
                 };
                 if let (Some((cx, cy)), Some(rad)) = (ctr, rad) {
+                    let (cx, cy) = (cx * sym_scale, cy * sym_scale);
                     if rad > 0.1 {
                         let segs = 12usize;
                         let mut pts = Vec::with_capacity(segs + 1);
@@ -2214,6 +2221,7 @@ pub fn compile_family_instance_v03_details(
         &num_vars,
         &bool_vars,
         &world_frame,
+        scale,
         plan_z_m,
     ));
 
@@ -3313,5 +3321,80 @@ mod tests {
         assert_eq!(syms[2]["kind"], "dot");
         assert!((syms[2]["center_m"][0].as_f64().unwrap() - 2.0).abs() < 1e-4);
         assert!((syms[2]["center_m"][1].as_f64().unwrap() - 0.95).abs() < 1e-4);
+    }
+
+    #[test]
+    fn arc213_visible_handles_cyrillic_and_multibyte_without_panicking() {
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "family_definitions": [{
+                "key": "f/cyr_door",
+                "name": "Дверь",
+                "category": "OST_Doors",
+                "parameters": [
+                    { "name": "Ширина", "spec": "length", "default": { "value": 900.0, "unit": "mm" } },
+                    { "name": "Показать маркер", "spec": "yesno", "default": true }
+                ],
+                "parametric": {
+                    "forms": [{
+                        "id": "leaf", "kind": "box_extrusion",
+                        "x0": "-Ширина / 2", "x1": "Ширина / 2",
+                        "y0": "-20", "y1": "20",
+                        "z0": "0", "z1": "2100"
+                    }],
+                    "symbols_2d": [
+                        { "type": "dot", "x": "0", "y": "0", "radius": "20", "visible": "Показать маркер", "subcategory": "DirectTrue" },
+                        { "type": "dot", "x": "100", "y": "0", "radius": "20", "visible": "!Показать маркер", "subcategory": "NegBang" },
+                        { "type": "dot", "x": "200", "y": "0", "radius": "20", "visible": "not(Показать маркер)", "subcategory": "NegNot" },
+                        { "type": "circle", "cx": "0", "cy": "0", "radius": "Ширина / 2", "visible": "Ширина > 1200", "subcategory": "WideCmp" },
+                        { "type": "line", "x0": "-100", "y0": "0", "x1": "100", "y1": "0", "visible": "!Ширина > 1200", "subcategory": "NarrowCmp" }
+                    ]
+                }
+            }],
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                {
+                    "sync_key": "door/narrow", "kind": "family_instance", "level": "L1",
+                    "family_ref": "f/cyr_door", "location": [1000.0, 0.0, 0.0],
+                    "parameters": { "Ширина": 900.0, "Показать маркер": true }
+                },
+                {
+                    "sync_key": "door/wide", "kind": "family_instance", "level": "L1",
+                    "family_ref": "f/cyr_door", "location": [4000.0, 0.0, 0.0],
+                    "parameters": { "Ширина": 1500.0, "Показать маркер": false }
+                }
+            ]
+        });
+
+        let scene = crate::scene::ir_to_viewer_scene(&doc, None, None, &crate::scene::SceneOptions::default());
+        let els = scene["elements"].as_array().unwrap();
+
+        // Narrow (Ширина=900, Показать маркер=true): DirectTrue + NarrowCmp
+        let narrow = els.iter().find(|e| e["sync_key"] == "door/narrow").unwrap();
+        let narrow_subs: Vec<&str> = narrow["symbols_2d_world"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["subcategory"].as_str().unwrap())
+            .collect();
+        assert_eq!(narrow_subs, vec!["DirectTrue", "NarrowCmp"]);
+
+        // Wide (Ширина=1500, Показать маркер=false): NegBang + NegNot + WideCmp
+        let wide = els.iter().find(|e| e["sync_key"] == "door/wide").unwrap();
+        let wide_subs: Vec<&str> = wide["symbols_2d_world"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["subcategory"].as_str().unwrap())
+            .collect();
+        assert_eq!(wide_subs, vec!["NegBang", "NegNot", "WideCmp"]);
+
+        // Direct unit tests on short / multibyte / emoji UTF-8 strings never panic
+        let nums = HashMap::new();
+        let bools = HashMap::new();
+        for s in ["А", "Да", "Нет", "Ок", "Показать маркер", "not(А)", "!Да", "🔥"] {
+            let _ = eval_symbol_visible(Some(&json!(s)), &nums, &bools);
+        }
     }
 }
