@@ -19,6 +19,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_PATH = REPO_ROOT / "schema" / "scene-ir.v0.1.json"
 SCHEMA_V03_PATH = REPO_ROOT / "schema" / "scene-ir.v0.3.json"
+SCHEMA_V04_PATH = REPO_ROOT / "schema" / "scene-ir.v0.4.json"
 
 # Ensure repo-local packages/scripts are importable regardless of pytest invocation CWD.
 for _rel in (
@@ -234,13 +235,39 @@ def ir_schema() -> dict[str, Any]:
 def validate_ir(ir_schema: dict[str, Any]) -> Callable[[dict[str, Any]], None]:
     v01 = jsonschema.Draft202012Validator(ir_schema)
     v03 = jsonschema.Draft202012Validator(json.loads(SCHEMA_V03_PATH.read_text(encoding="utf-8")))
+    v04 = jsonschema.Draft202012Validator(json.loads(SCHEMA_V04_PATH.read_text(encoding="utf-8")))
 
     def _validate(doc: dict[str, Any]) -> None:
-        validator = v03 if doc.get("schema_version") == "0.3" else v01
+        ver = doc.get("schema_version")
+        if ver == "0.4":
+            validator = v04
+        elif ver == "0.3":
+            validator = v03
+        else:
+            validator = v01
         errors = sorted(validator.iter_errors(doc), key=lambda e: list(e.path))
         if errors:
             formatted = "; ".join(f"{list(e.path)}: {e.message}" for e in errors[:5])
             raise AssertionError(f"Scene/BIM IR schema validation failed: {formatted}")
+
+        seen_keys: set[str] = set()
+        for el in doc.get("elements") or []:
+            key = el.get("sync_key")
+            if isinstance(key, str):
+                if key in seen_keys:
+                    raise AssertionError(f"Duplicate sync_key across document: '{key}'")
+                seen_keys.add(key)
+        drw = doc.get("drawings")
+        if isinstance(drw, dict):
+            for section in ("views", "items"):
+                for entry in drw.get(section) or []:
+                    key = entry.get("sync_key")
+                    if isinstance(key, str):
+                        if key in seen_keys:
+                            raise AssertionError(
+                                f"Duplicate sync_key across elements/drawings.{section}: '{key}'"
+                            )
+                        seen_keys.add(key)
 
     return _validate
 

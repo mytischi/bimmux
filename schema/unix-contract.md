@@ -9,7 +9,7 @@ This specification defines how producers (3D adapters / scripts), UNIX filters (
 Every `bimmux-*` command obeys strict UNIX filter semantics:
 
 1. **`stdout` is machine-readable data only:**
-   - Default for producers and filters: valid **Scene/BIM IR v0.1 JSON** (`scene-ir.v0.1.json`), or optional **NDJSON** (`--ndjson`) where line 1 is the header envelope and subsequent lines are individual `element` objects.
+   - Default for producers and filters: valid **Scene/BIM IR JSON** (`scene-ir.v0.1.json` through `scene-ir.v0.4.json`), or optional **NDJSON** (`--ndjson`) where line 1 is the header envelope (including `annotation_types` and `drawings` when present in v0.4) and subsequent lines are individual `element` objects.
    - Default for sink commands (`plan`, `apply`, `doctor`, `targets`): concise human-readable summary on TTY, or compact JSON when `--json` is passed (or when `stdout` is not a TTY).
 2. **`stderr` is diagnostics/logs only:**
    - Human progress lines or structured JSON logs (`--log-format json`), never mixed into `stdout`.
@@ -35,11 +35,18 @@ Every `bimmux-*` command obeys strict UNIX filter semantics:
 ## 2. Deterministic Element Identity (`sync_key` & `content_hash`)
 
 ### `sync_key` Rules
-- Required on every element, unique within a document's `elements[]`.
+- Required on every element, drawing view (`drawings.views[]`), and drawing item (`drawings.items[]`), unique across all three arrays in a document.
 - Hierarchical, readable, ASCII (`^[A-Za-z0-9._:/-]+$`, max 200 chars):
   - Good: `level/L01`, `grid/A`, `core/wall/north_L01`, `facade/west/panel_04_12`, `massing/podium`
   - Bad: random UUIDs regenerated on each script run (breaks idempotency).
 - **Pruning scope:** `bimmux apply --prune` only deletes Revit elements whose `ExtensibleStorage` `source_id` matches the incoming IR's `source.id` and whose `sync_key` is absent from the incoming IR. Manually modeled Revit elements (without `BimmuxTrackSchema`) and native Revit elements adopted into `bimmux` (`BimmuxOwnershipSchema` `origin_owner = "adopted_native"`) are **never** deleted by `--prune` (skipped adopted native elements are reported with a `PRUNE_SKIPPED_ADOPTED_NATIVE` warning; elements adopted before ownership tracking was added have no owner record and can still be pruned).
+
+### Scene/BIM IR v0.4: 2D Drawings & Annotations
+- **Strict superset of v0.3:** Top-level `annotation_types[]` (keyed by `(kind, name)`) and `drawings: { complete, views[], items[] }` require `"schema_version": "0.4"`. Including either key in a `0.1`–`0.3` document is an error (`DRAWING_REQUIRES_V04`, exit `2`). Producers emit `"0.4"` only when either key is present.
+- **Separate from 3D `elements[]`:** Drawing view and item kinds (`floor_plan`, `ceiling_plan`, `section`, `elevation`, `detail`, `drafting`, `sheet`, `text_note`, `detail_line`, `filled_region`, `revision_cloud`, `tag`, `spot`, `dimension`, `viewport`, `annotation_symbol`) are forbidden inside `elements[]` (`DRAWING_KIND_IN_ELEMENTS`, exit `2`).
+- **View-local 2D coordinates:** 2D coordinates are view-local in document `units`, except on a `sheet` where coordinates are always paper `mm`. Fields ending in `_mm` are always in `mm`. Angles are counter-clockwise degrees. Text line breaks use `\n`. Field absent preserves the existing value (or default on create); explicit `null` clears it.
+- **Prune isolation (`<source.id>#drawings`):** Tracked drawing objects use tracking namespace `<source.id>#drawings` so applying a v0.1–v0.3 file with `--prune` never deletes drawing objects. An absent `drawings` key means "not transferred", never "delete". Drawing pruning requires `--prune`, `drawings.complete == true`, non-empty `source.id`, and zero drawing failures. Partial `--only` output always forces `drawings.complete = false`.
+- **Hashing & 3D ETag:** Each entry in `drawings.views[]` and `drawings.items[]` receives a canonical `content_hash` via the same `compute_canonical_hash` rules. The document 3D geometry ETag (`compute_document_geom_etag`) ignores `drawings` and `annotation_types`, so a v0.4 document yields the exact same 3D ETag as an equivalent v0.3 document.
 
 ### Canonical `content_hash`
 - Algorithm: `SHA-256` lowercase hex (64 chars) over canonical UTF-8 JSON (sorted object keys, no insignificant whitespace, floats rounded to `1e-4` in document units, `0.0` normalized from `-0.0`).
@@ -137,6 +144,12 @@ Written on Revit `OnStartup`, updated on `ApplicationInitialized` / `DocumentOpe
 | --- | --- | --- | --- |
 | `SHORT_CURVE` | `2` | `false` | Curve length `< 1 mm` (caught instantly client-side in `ir.rs` & server-side in `GeometryConverter.cs`); returns `context.path` + `length_mm`. |
 | `UNCLOSED_LOOP` | `2` | `false` | Boundary/profile loop end-to-start gap `> 5 mm`; returns `context.path` + `gap_mm`. |
+| `DRAWING_REQUIRES_V04` | `2` | `false` | Top-level `drawings` or `annotation_types` appeared in a `0.1`–`0.3` document; set `"schema_version": "0.4"`. |
+| `DRAWING_KIND_IN_ELEMENTS` | `2` | `false` | A 2D drawing view or item `kind` appeared inside `elements[]`; move it into `drawings.views[]` or `drawings.items[]`. |
+| `INVALID_DRAWING` | `2` | `false` | Malformed drawing object, non-finite number, parent view cycle, short 2D curve (`< 1 mm`), open region loop (`> 5 mm`), invalid section line/range, or blank/oversized text (`> 4000` chars). |
+| `DRAWING_VIEW_MISSING` | `2` | `false` | A drawing view or item references an unknown `view_key`, `parent_view_key`, `host_view_key`, or `sheet_key`. |
+| `DRAWING_TYPE_MISSING` | `2` | `false` | A drawing item or annotation type references an undefined entry in `annotation_types[]`. |
+| `DRAWING_UNSUPPORTED` | `5` | `false` | A valid v0.4 drawing kind is not yet supported by the target executor; fails per item and disables drawing pruning. |
 | `AMBIGUOUS_TARGET` | `2` | `false` | Multiple live Revit daemons running without `--target`; returns `context.targets[]` with PID/year/doc. |
 | `DAEMON_UNREACHABLE` / `PIPE_ERROR` | `3` | `true` | No live daemon or pipe dropped; run `bimmux up --revit <year>` or `bimmux targets`. |
 | `REVIT_UI_TIMEOUT` / `REVIT_EVENT_REJECTED` | `3` | `true` | Revit modal dialog open or UI thread busy; dismiss modal dialog and retry. |

@@ -3,7 +3,7 @@ name = "bimmux-ir"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Core Scene/BIM IR v0.1..v0.3 parser, canonical split hashing, geometry defaults, unified formula evaluator, and error/path utilities."
+description = "Core Scene/BIM IR v0.1..v0.4 parser, canonical split hashing, geometry defaults, unified formula evaluator, and error/path utilities."
 
 [dependencies]
 serde = { workspace = true }

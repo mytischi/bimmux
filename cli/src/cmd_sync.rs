@@ -861,6 +861,13 @@ pub fn run_apply(
     }
 
     let failed = res["summary"]["failed"].as_u64().unwrap_or(0);
+    let drawings_failed = res
+        .get("drawings")
+        .and_then(Value::as_object)
+        .and_then(|d| d.get("summary").and_then(Value::as_object).or(Some(d)))
+        .and_then(|s| s.get("failed"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let fallback_used = res["results"]
         .as_array()
         .map(|arr| {
@@ -869,7 +876,7 @@ pub fn run_apply(
         })
         .unwrap_or(false);
 
-    if failed > 0 || (strict && fallback_used) {
+    if failed > 0 || drawings_failed > 0 || (strict && fallback_used) {
         return Ok(EXIT_PARTIAL);
     }
     Ok(EXIT_OK)
@@ -1020,8 +1027,29 @@ pub(crate) fn print_plan_human(res: &Value, latency_ms: f64) {
             println!("  ! Missing levels: {:?}", ml);
         }
     }
+    if let Some(drw) = res.get("drawings").and_then(Value::as_object) {
+        let ds = drw.get("summary").unwrap_or(&res["drawings"]);
+        println!(
+            "  Drawings: +{} create, ~{} update, @{} adopt, -{} delete, ={} noop (views {}, items {})",
+            ds["create"].as_u64().unwrap_or(0),
+            ds["update"].as_u64().unwrap_or(0),
+            ds["adopt"].as_u64().unwrap_or(0),
+            ds["delete"].as_u64().unwrap_or(0),
+            ds["noop"].as_u64().unwrap_or(0),
+            drw.get("views").and_then(Value::as_u64).unwrap_or(0),
+            drw.get("items").and_then(Value::as_u64).unwrap_or(0),
+        );
+    }
     if let Some(only_f) = res.get("only_filter") {
         let matched = only_f["matched_elements"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let matched_dv = only_f["matched_drawing_views"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let matched_di = only_f["matched_drawing_items"]
             .as_array()
             .map(|a| a.len())
             .unwrap_or(0);
@@ -1029,12 +1057,27 @@ pub(crate) fn print_plan_human(res: &Value, latency_ms: f64) {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        println!(
-            "  Filter (--only): {} matched element(s), {} added dependency element(s)",
-            matched,
-            dep_elems.len()
-        );
-        if !dep_elems.is_empty() {
+        let dep_views = only_f["added_dependencies"]["drawing_views"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if matched_dv > 0 || matched_di > 0 || !dep_views.is_empty() {
+            println!(
+                "  Filter (--only): {} matched element(s), {} view(s), {} item(s); {} added element(s), {} added view(s)",
+                matched,
+                matched_dv,
+                matched_di,
+                dep_elems.len(),
+                dep_views.len()
+            );
+        } else {
+            println!(
+                "  Filter (--only): {} matched element(s), {} added dependency element(s)",
+                matched,
+                dep_elems.len()
+            );
+        }
+        if !dep_elems.is_empty() || !dep_views.is_empty() {
             println!("  Added dependencies:");
             for d in dep_elems {
                 println!(
@@ -1044,11 +1087,20 @@ pub(crate) fn print_plan_human(res: &Value, latency_ms: f64) {
                     d["reason"].as_str().unwrap_or("dependency")
                 );
             }
+            for d in dep_views {
+                println!(
+                    "    - {} ({}, {})",
+                    d["sync_key"].as_str().unwrap_or(""),
+                    d["kind"].as_str().unwrap_or(""),
+                    d["reason"].as_str().unwrap_or("view")
+                );
+            }
         }
         for (label, key) in [
             ("types", "system_types"),
             ("families", "family_definitions"),
             ("materials", "materials"),
+            ("annotation_types", "annotation_types"),
         ] {
             if let Some(arr) = only_f["added_dependencies"][key].as_array() {
                 if !arr.is_empty() {
@@ -1111,6 +1163,18 @@ pub(crate) fn print_apply_human(res: &Value, warnings: &Value, latency_ms: f64) 
         if upd > 0 {
             println!("  Project info: updated {} parameter(s)", upd);
         }
+    }
+    if let Some(drw) = res.get("drawings").and_then(Value::as_object) {
+        let ds = drw.get("summary").unwrap_or(&res["drawings"]);
+        println!(
+            "  Drawings: +{} created, ~{} updated, @{} adopted, -{} deleted, ={} skipped, !{} failed",
+            ds["created"].as_u64().unwrap_or(0),
+            ds["updated"].as_u64().unwrap_or(0),
+            ds["adopted"].as_u64().unwrap_or(0),
+            ds["deleted"].as_u64().unwrap_or(0),
+            ds["skipped"].as_u64().unwrap_or(0),
+            ds["failed"].as_u64().unwrap_or(0),
+        );
     }
     if let Some(arr) = warnings.as_array() {
         if !arr.is_empty() {
@@ -1292,7 +1356,22 @@ pub(crate) fn filter_ir_by_only(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
-    // Build lookup indices over all IR elements
+    let has_drawings = ir_doc.get("drawings").is_some();
+    let has_annotation_types = ir_doc.get("annotation_types").is_some();
+    let drawing_views = ir_doc
+        .get("drawings")
+        .and_then(|d| d.get("views"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let drawing_items = ir_doc
+        .get("drawings")
+        .and_then(|d| d.get("items"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    // Build lookup indices over all IR elements and drawing views
     let mut idx_by_sync_key: HashMap<String, usize> = HashMap::new();
     let mut level_idx_by_name: HashMap<String, usize> = HashMap::new();
     let mut inserts_by_host: HashMap<String, Vec<usize>> = HashMap::new();
@@ -1332,14 +1411,41 @@ pub(crate) fn filter_ir_by_only(
         }
     }
 
-    // 1. Direct pattern matches
+    let mut view_idx_by_key: HashMap<String, usize> = HashMap::new();
+    for (i, view) in drawing_views.iter().enumerate() {
+        if let Some(sk) = view.get("sync_key").and_then(Value::as_str) {
+            view_idx_by_key.insert(sk.trim().to_lowercase(), i);
+        }
+    }
+
+    // 1. Direct pattern matches across elements[], drawings.views[], and drawings.items[]
     let mut direct_indices: HashSet<usize> = HashSet::new();
+    let mut direct_view_indices: HashSet<usize> = HashSet::new();
+    let mut direct_item_indices: HashSet<usize> = HashSet::new();
     let mut pattern_hit_counts: Vec<usize> = vec![0; patterns.len()];
     for (i, el) in elements.iter().enumerate() {
         let sk = el.get("sync_key").and_then(Value::as_str).unwrap_or("");
         for (pi, pat) in patterns.iter().enumerate() {
             if sync_key_glob_matches(sk, pat) {
                 direct_indices.insert(i);
+                pattern_hit_counts[pi] += 1;
+            }
+        }
+    }
+    for (i, view) in drawing_views.iter().enumerate() {
+        let sk = view.get("sync_key").and_then(Value::as_str).unwrap_or("");
+        for (pi, pat) in patterns.iter().enumerate() {
+            if sync_key_glob_matches(sk, pat) {
+                direct_view_indices.insert(i);
+                pattern_hit_counts[pi] += 1;
+            }
+        }
+    }
+    for (i, item) in drawing_items.iter().enumerate() {
+        let sk = item.get("sync_key").and_then(Value::as_str).unwrap_or("");
+        for (pi, pat) in patterns.iter().enumerate() {
+            if sync_key_glob_matches(sk, pat) {
+                direct_item_indices.insert(i);
                 pattern_hit_counts[pi] += 1;
             }
         }
@@ -1356,7 +1462,7 @@ pub(crate) fn filter_ir_by_only(
         return Err(CliError::validation(
             "ONLY_NO_MATCHES",
             format!(
-                "--only pattern(s) matched no elements in the IR: {}.",
+                "--only pattern(s) matched no elements or drawing objects in the IR: {}.",
                 unmatched_patterns.join(", ")
             ),
             "Check sync_key spelling or wildcard mask (e.g. --only \"wall/*\").",
@@ -1364,10 +1470,125 @@ pub(crate) fn filter_ir_by_only(
         ));
     }
 
-    // 2. Transitive element dependency closure
+    // 2. Transitive element & drawing dependency closure
     let mut included: HashSet<usize> = direct_indices.clone();
     let mut dep_reasons: HashMap<usize, &'static str> = HashMap::new();
     let mut queue: VecDeque<usize> = direct_indices.iter().copied().collect();
+
+    let mut included_views: HashSet<usize> = direct_view_indices.clone();
+    let mut view_dep_reasons: HashMap<usize, &'static str> = HashMap::new();
+    let mut view_queue: VecDeque<usize> = direct_view_indices.iter().copied().collect();
+
+    // Drawing items pull their owning view, sheet, and referenced target elements
+    for &item_idx in &direct_item_indices {
+        let item = &drawing_items[item_idx];
+        if let Some(vk) = item
+            .get("view_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(&vi) = view_idx_by_key.get(&vk.to_lowercase()) {
+                if included_views.insert(vi) {
+                    view_dep_reasons.insert(vi, "view");
+                    view_queue.push_back(vi);
+                }
+            }
+        }
+        if let Some(sk) = item
+            .get("sheet_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(&si) = view_idx_by_key.get(&sk.to_lowercase()) {
+                if included_views.insert(si) {
+                    view_dep_reasons.insert(si, "sheet");
+                    view_queue.push_back(si);
+                }
+            }
+        }
+        if let Some(tk) = item
+            .get("target_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(&ei) = idx_by_sync_key.get(&tk.to_lowercase()) {
+                if included.insert(ei) {
+                    dep_reasons.insert(ei, "target");
+                    queue.push_back(ei);
+                }
+            }
+        }
+        if let Some(refs) = item.get("refs").and_then(Value::as_array) {
+            for r in refs {
+                if let Some(tk) = r
+                    .get("target_key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(&ei) = idx_by_sync_key.get(&tk.to_lowercase()) {
+                        if included.insert(ei) {
+                            dep_reasons.insert(ei, "target");
+                            queue.push_back(ei);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Transitive view dependencies: parent_view_key, host_view_key, and plan level
+    while let Some(vi) = view_queue.pop_front() {
+        let view = &drawing_views[vi];
+        for (field, reason) in [
+            ("parent_view_key", "parent_view"),
+            ("host_view_key", "host_view"),
+        ] {
+            if let Some(pk) = view
+                .get(field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(&pi) = view_idx_by_key.get(&pk.to_lowercase()) {
+                    if included_views.insert(pi) {
+                        view_dep_reasons.insert(pi, reason);
+                        view_queue.push_back(pi);
+                    }
+                }
+            }
+        }
+        if let Some(lvl_name) = view
+            .get("level")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(&lvl_idx) = level_idx_by_name.get(&lvl_name.to_lowercase()) {
+                if included.insert(lvl_idx) {
+                    dep_reasons.insert(lvl_idx, "level");
+                    queue.push_back(lvl_idx);
+                }
+            }
+        }
+    }
+
+    let mut kept_view_indices: Vec<usize> = included_views.iter().copied().collect();
+    kept_view_indices.sort_unstable();
+    let kept_views: Vec<Value> = kept_view_indices
+        .iter()
+        .map(|&i| drawing_views[i].clone())
+        .collect();
+
+    let mut kept_item_indices: Vec<usize> = direct_item_indices.iter().copied().collect();
+    kept_item_indices.sort_unstable();
+    let kept_items: Vec<Value> = kept_item_indices
+        .iter()
+        .map(|&i| drawing_items[i].clone())
+        .collect();
 
     // Inserts of directly chosen walls/hosts are pulled in immediately
     for &idx in &direct_indices {
@@ -1516,6 +1737,152 @@ pub(crate) fn filter_ir_by_only(
                     needed_materials.insert(s.to_lowercase());
                 }
             }
+        }
+    }
+
+    // Collect family names and annotation_types referenced by kept drawing views & items
+    let mut needed_ann_types: HashSet<(String, String)> = HashSet::new();
+    for v in &kept_views {
+        if let Some(fname) = v
+            .get("titleblock")
+            .and_then(|tb| tb.get("family_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            needed_family_names.insert(fname.to_lowercase());
+        }
+    }
+    for item in &kept_items {
+        let ikind = item
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        match ikind.as_str() {
+            "text_note" => {
+                if let Some(tn) = item
+                    .get("type_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    needed_ann_types.insert(("text".to_string(), tn.to_lowercase()));
+                }
+            }
+            "detail_line" | "revision_cloud" => {
+                if let Some(st) = item
+                    .get("style")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    needed_ann_types.insert(("line_style".to_string(), st.to_lowercase()));
+                }
+            }
+            "filled_region" => {
+                if let Some(tn) = item
+                    .get("type_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    needed_ann_types.insert(("filled_region".to_string(), tn.to_lowercase()));
+                }
+                if let Some(bs) = item
+                    .get("boundary_style")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    needed_ann_types.insert(("line_style".to_string(), bs.to_lowercase()));
+                }
+            }
+            "annotation_symbol" => {
+                if let Some(fname) = item
+                    .get("family_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    needed_family_names.insert(fname.to_lowercase());
+                }
+            }
+            "tag" => {
+                if let Some(fname) = item
+                    .get("tag_type")
+                    .and_then(|tt| tt.get("family_name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    needed_family_names.insert(fname.to_lowercase());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Transitive annotation_types[] expansion (line_style -> line_pattern, filled_region -> fill_pattern)
+    let all_ann_types = ir_doc
+        .get("annotation_types")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    for at in all_ann_types {
+        let akind = at
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let aname = at
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if !needed_ann_types.contains(&(akind.clone(), aname)) {
+            continue;
+        }
+        if akind == "line_style" {
+            if let Some(pat) = at
+                .get("pattern")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("solid"))
+            {
+                needed_ann_types.insert(("line_pattern".to_string(), pat.to_lowercase()));
+            }
+        } else if akind == "filled_region" {
+            for fld in ["foreground", "background"] {
+                if let Some(fp) = at
+                    .get(fld)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    needed_ann_types.insert(("fill_pattern".to_string(), fp.to_lowercase()));
+                }
+            }
+        }
+    }
+    let mut kept_annotation_types: Vec<Value> = Vec::new();
+    let mut kept_annotation_type_names: BTreeSet<String> = BTreeSet::new();
+    for at in all_ann_types {
+        let akind = at
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let aname_raw = at.get("name").and_then(Value::as_str).unwrap_or("").trim();
+        if !aname_raw.is_empty()
+            && needed_ann_types.contains(&(akind.clone(), aname_raw.to_lowercase()))
+        {
+            kept_annotation_type_names.insert(format!("{}:{}", akind, aname_raw));
+            kept_annotation_types.push(at.clone());
         }
     }
 
@@ -1768,9 +2135,29 @@ pub(crate) fn filter_ir_by_only(
         if obj.contains_key("materials") {
             obj.insert("materials".into(), Value::Array(kept_materials));
         }
+        if obj.contains_key("annotation_types") {
+            obj.insert(
+                "annotation_types".into(),
+                Value::Array(kept_annotation_types),
+            );
+        }
+        if let Some(drw_val) = obj.get_mut("drawings") {
+            if let Some(drw_obj) = drw_val.as_object_mut() {
+                // Filtered output is never complete, so drawing pruning is always disabled.
+                drw_obj.insert("complete".into(), Value::Bool(false));
+                drw_obj.insert("views".into(), Value::Array(kept_views));
+                drw_obj.insert("items".into(), Value::Array(kept_items));
+            } else {
+                *drw_val = json!({
+                    "complete": false,
+                    "views": kept_views,
+                    "items": kept_items
+                });
+            }
+        }
     }
 
-    // 7. Build summary JSON listing matched elements and added dependencies separately
+    // 7. Build summary JSON listing matched elements/drawings and added dependencies separately
     let mut matched_elements: Vec<String> = Vec::new();
     let mut added_dep_elements: Vec<Value> = Vec::new();
     for &idx in &kept_indices {
@@ -1788,7 +2175,7 @@ pub(crate) fn filter_ir_by_only(
         }
     }
 
-    let summary_json = json!({
+    let mut summary_json = json!({
         "patterns": patterns,
         "matched_elements": matched_elements,
         "added_dependencies": {
@@ -1798,6 +2185,53 @@ pub(crate) fn filter_ir_by_only(
             "materials": kept_material_names.into_iter().collect::<Vec<_>>()
         }
     });
+    if has_drawings || has_annotation_types {
+        let mut matched_drawing_views: Vec<String> = Vec::new();
+        let mut added_dep_views: Vec<Value> = Vec::new();
+        for &vi in &kept_view_indices {
+            let v = &drawing_views[vi];
+            let sk = v.get("sync_key").and_then(Value::as_str).unwrap_or("");
+            let kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
+            if direct_view_indices.contains(&vi) {
+                matched_drawing_views.push(sk.to_string());
+            } else {
+                added_dep_views.push(json!({
+                    "sync_key": sk,
+                    "kind": kind,
+                    "reason": view_dep_reasons.get(&vi).copied().unwrap_or("view")
+                }));
+            }
+        }
+        let matched_drawing_items: Vec<String> = kept_item_indices
+            .iter()
+            .filter_map(|&ii| {
+                drawing_items[ii]
+                    .get("sync_key")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect();
+        if let Some(sobj) = summary_json.as_object_mut() {
+            sobj.insert(
+                "matched_drawing_views".into(),
+                json!(matched_drawing_views),
+            );
+            sobj.insert(
+                "matched_drawing_items".into(),
+                json!(matched_drawing_items),
+            );
+            if let Some(deps_obj) = sobj
+                .get_mut("added_dependencies")
+                .and_then(Value::as_object_mut)
+            {
+                deps_obj.insert("drawing_views".into(), Value::Array(added_dep_views));
+                deps_obj.insert(
+                    "annotation_types".into(),
+                    json!(kept_annotation_type_names.into_iter().collect::<Vec<_>>()),
+                );
+            }
+        }
+    }
 
     Ok(OnlyFilterOutcome {
         patterns,
@@ -2391,5 +2825,111 @@ mod tests {
         assert!(filtered.filtered_ir.get("project_info").is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arc214_only_filter_handles_v04_drawings_dependencies_and_forces_complete_false() {
+        let ir = json!({
+            "schema_version": "0.4",
+            "units": "mm",
+            "materials": [
+                { "name": "Concrete", "rgb": [180, 180, 180] }
+            ],
+            "system_types": [
+                { "kind": "wall", "name": "Wall200", "layers": [{ "thickness_mm": 200.0, "material": "Concrete" }] }
+            ],
+            "annotation_types": [
+                { "kind": "text", "name": "Note 2.5", "size_mm": 2.5 },
+                { "kind": "text", "name": "Unused Text", "size_mm": 5.0 },
+                { "kind": "line_pattern", "name": "Dash", "segments": [{ "dash": 3.0 }, { "space": 1.5 }] },
+                { "kind": "line_pattern", "name": "UnusedPat", "segments": [{ "dash": 1.0 }, { "space": 1.0 }] },
+                { "kind": "line_style", "name": "Thin Dash", "pen": 1, "pattern": "Dash" },
+                { "kind": "fill_pattern", "name": "Diag", "target": "drafting", "lines": [] },
+                { "kind": "filled_region", "name": "Hatch", "foreground": "Diag" }
+            ],
+            "elements": [
+                { "sync_key": "level/L1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                { "sync_key": "level/L2", "kind": "level", "name": "Level 2", "elevation": 3000.0 },
+                { "sync_key": "wall/W1", "kind": "wall", "level": "Level 1", "type_name": "Wall200" },
+                { "sync_key": "wall/W2", "kind": "wall", "level": "Level 2", "type_name": "Wall200" }
+            ],
+            "drawings": {
+                "complete": true,
+                "views": [
+                    { "sync_key": "view/plan_l1", "kind": "floor_plan", "name": "Level 1", "level": "Level 1", "primary": true },
+                    { "sync_key": "view/detail_1", "kind": "detail", "name": "D1", "parent_view_key": "view/plan_l1", "region": [[0.0, 0.0], [1000.0, 1000.0]], "scale": 20.0 },
+                    { "sync_key": "view/sheet_a101", "kind": "sheet", "number": "A-101", "name": "Plans", "width_mm": 841.0, "height_mm": 594.0 },
+                    { "sync_key": "view/unused_plan", "kind": "floor_plan", "name": "Level 2", "level": "Level 2", "primary": true }
+                ],
+                "items": [
+                    { "sync_key": "item/region_1", "kind": "filled_region", "view_key": "view/detail_1", "type_name": "Hatch", "boundary_style": "Thin Dash", "loops": [[{ "type": "circle", "centre": [0.0, 0.0], "radius": 200.0 }]] },
+                    { "sync_key": "item/tag_1", "kind": "tag", "view_key": "view/plan_l1", "target_key": "wall/W1", "at": [500.0, 500.0] },
+                    { "sync_key": "item/vp_1", "kind": "viewport", "sheet_key": "view/sheet_a101", "view_key": "view/detail_1", "center_mm": [400.0, 300.0] },
+                    { "sync_key": "item/note_unused", "kind": "text_note", "view_key": "view/unused_plan", "at": [0.0, 0.0], "text": "Unused", "type_name": "Unused Text" }
+                ]
+            }
+        });
+
+        // 1. Select region in detail view -> pulls detail_1, parent plan_l1, level/L1, and Hatch+Diag+Thin Dash+Dash
+        let out_reg = filter_ir_by_only(&ir, &["item/region_1".to_string()], false).unwrap();
+        assert_eq!(out_reg.filtered_ir["drawings"]["complete"], false);
+        let views: Vec<&str> = out_reg.filtered_ir["drawings"]["views"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["sync_key"].as_str().unwrap())
+            .collect();
+        assert_eq!(views, vec!["view/plan_l1", "view/detail_1"]);
+        let items: Vec<&str> = out_reg.filtered_ir["drawings"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["sync_key"].as_str().unwrap())
+            .collect();
+        assert_eq!(items, vec!["item/region_1"]);
+        let elems: Vec<&str> = out_reg.filtered_ir["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["sync_key"].as_str().unwrap())
+            .collect();
+        assert_eq!(elems, vec!["level/L1"]);
+        let ann_names: Vec<&str> = out_reg.filtered_ir["annotation_types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(ann_names, vec!["Dash", "Thin Dash", "Diag", "Hatch"]);
+
+        // 2. Select tag -> pulls owning plan_l1, target wall/W1, level/L1, Wall200, Concrete
+        let out_tag = filter_ir_by_only(&ir, &["item/tag_1".to_string()], false).unwrap();
+        assert_eq!(out_tag.filtered_ir["drawings"]["complete"], false);
+        let tag_elems: Vec<&str> = out_tag.filtered_ir["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["sync_key"].as_str().unwrap())
+            .collect();
+        assert_eq!(tag_elems, vec!["level/L1", "wall/W1"]);
+        assert_eq!(out_tag.filtered_ir["materials"].as_array().unwrap().len(), 1);
+
+        // 3. Select viewport -> pulls sheet_a101, detail_1, parent plan_l1, and level/L1
+        let out_vp = filter_ir_by_only(&ir, &["item/vp_1".to_string()], false).unwrap();
+        assert_eq!(out_vp.filtered_ir["drawings"]["complete"], false);
+        let vp_views: Vec<&str> = out_vp.filtered_ir["drawings"]["views"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["sync_key"].as_str().unwrap())
+            .collect();
+        assert_eq!(vp_views, vec!["view/plan_l1", "view/detail_1", "view/sheet_a101"]);
+
+        // 4. Select only 3D wall/W2 -> forces drawings.complete=false and strips unmatched drawings
+        let out_3d = filter_ir_by_only(&ir, &["wall/W2".to_string()], false).unwrap();
+        assert_eq!(out_3d.filtered_ir["drawings"]["complete"], false);
+        assert!(out_3d.filtered_ir["drawings"]["views"].as_array().unwrap().is_empty());
+        assert!(out_3d.filtered_ir["drawings"]["items"].as_array().unwrap().is_empty());
+        assert!(out_3d.filtered_ir["annotation_types"].as_array().unwrap().is_empty());
     }
 }

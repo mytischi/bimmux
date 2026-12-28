@@ -165,6 +165,13 @@ pub struct SkippedElement {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DrawingsVerifyStatus {
+    pub views: usize,
+    pub items: usize,
+    pub status: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VerifyReport {
     pub ok: bool,
@@ -175,6 +182,8 @@ pub struct VerifyReport {
     pub project_base_point_mm: [f64; 3],
     pub tolerances: VerifyTolerances,
     pub summary: VerifySummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drawings: Option<DrawingsVerifyStatus>,
     pub differing: Vec<DifferingElement>,
     pub missing_in_revit: Vec<MissingInRevit>,
     pub skipped: Vec<SkippedElement>,
@@ -380,6 +389,12 @@ pub fn print_verify_human(report: &VerifyReport) {
                 s.sync_key, id_part, s.kind, s.reason
             );
         }
+    }
+    if let Some(ref drw) = report.drawings {
+        println!(
+            "  drawings: views={}, items={}, status={}",
+            drw.views, drw.items, drw.status
+        );
     }
 }
 
@@ -879,6 +894,22 @@ pub fn verify_ir_against_revit(
 
     let passed = differing.is_empty() && missing_in_revit.is_empty();
 
+    let drawings = ir.get("drawings").and_then(Value::as_object).map(|drw| {
+        let views = drw
+            .get("views")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let items = drw
+            .get("items")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        DrawingsVerifyStatus {
+            views,
+            items,
+            status: "not_verified".to_string(),
+        }
+    });
+
     VerifyReport {
         ok: true,
         performed: true,
@@ -906,6 +937,7 @@ pub fn verify_ir_against_revit(
             materials_compared,
             materials_mismatch,
         },
+        drawings,
         differing,
         missing_in_revit,
         skipped,
@@ -3456,6 +3488,67 @@ mod tests {
         let volume: f64 = parts.iter().map(|m| mesh_signed_volume(m).abs()).sum();
         assert!((volume - (7_200_000.0 + 4.0 * 50.0 * 50.0 * 860.0)).abs() < 1_000.0, "{volume}");
         assert_eq!(expected_materials, ["Oak", "Steel"]);
+    }
+
+    #[test]
+    fn v04_verify_reports_drawings_not_verified_without_missing_3d_solids() {
+        let ir_v04 = json!({
+            "schema_version": "0.4",
+            "units": "mm",
+            "annotation_types": [{ "kind": "text", "name": "Note 2.5", "size_mm": 2.5 }],
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 }
+            ],
+            "drawings": {
+                "complete": true,
+                "views": [
+                    { "sync_key": "view/p1", "kind": "floor_plan", "name": "Level 1", "level": "Level 1", "primary": true },
+                    { "sync_key": "view/s1", "kind": "section", "name": "A", "line": { "start": [0.0, 0.0], "end": [5000.0, 0.0] } }
+                ],
+                "items": [
+                    { "sync_key": "item/n1", "kind": "text_note", "view_key": "view/p1", "at": [100.0, 200.0], "text": "Hi", "type_name": "Note 2.5" }
+                ]
+            }
+        });
+        let snap = RevitVerifySnapshot {
+            document: "DrawingsDoc".to_string(),
+            elements: vec![RevitElementSnapshot {
+                sync_key: "lvl/1".to_string(),
+                element_id: 101,
+                kind: "level".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let rep = verify_ir_against_revit(&ir_v04, &snap, &VerifyOptions::default());
+        assert!(rep.passed, "drawings must not fail 3D verification: {:?}", rep);
+        assert_eq!(rep.summary.missing_in_revit, 0);
+        assert_eq!(
+            rep.drawings,
+            Some(DrawingsVerifyStatus {
+                views: 2,
+                items: 1,
+                status: "not_verified".to_string(),
+            })
+        );
+        let serialized = serde_json::to_value(&rep).unwrap();
+        assert_eq!(
+            serialized["drawings"],
+            json!({ "views": 2, "items": 1, "status": "not_verified" })
+        );
+
+        // v0.3 doc without drawings omits the drawings key completely
+        let ir_v03 = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 }
+            ]
+        });
+        let rep03 = verify_ir_against_revit(&ir_v03, &snap, &VerifyOptions::default());
+        assert!(rep03.drawings.is_none());
+        assert!(serde_json::to_value(&rep03).unwrap().get("drawings").is_none());
     }
 
     #[test]

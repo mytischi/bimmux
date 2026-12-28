@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate bimmux Scene/BIM IR v0.1 & v0.2 JSON Schemas, examples, auxiliary schemas, and sync_key invariants."""
+"""Validate bimmux Scene/BIM IR v0.1..v0.4 JSON Schemas, examples, auxiliary schemas, and sync_key invariants."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = ROOT / "schema" / "scene-ir.v0.1.json"
 SCHEMA_V02_PATH = ROOT / "schema" / "scene-ir.v0.2.json"
 SCHEMA_V03_PATH = ROOT / "schema" / "scene-ir.v0.3.json"
+SCHEMA_V04_PATH = ROOT / "schema" / "scene-ir.v0.4.json"
 GEOMETRY_DEFAULTS_PATH = ROOT / "schema" / "geometry-defaults.json"
 EXPORT_PRESET_SCHEMA_PATH = ROOT / "schema" / "export-preset.v0.1.json"
 FAMILY_MAP_SCHEMA_PATH = ROOT / "schema" / "family-map.v1.json"
@@ -179,6 +180,7 @@ def main() -> int:
     schema_v01 = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     schema_v02 = json.loads(SCHEMA_V02_PATH.read_text(encoding="utf-8"))
     schema_v03 = json.loads(SCHEMA_V03_PATH.read_text(encoding="utf-8"))
+    schema_v04 = json.loads(SCHEMA_V04_PATH.read_text(encoding="utf-8"))
     export_preset_schema = json.loads(EXPORT_PRESET_SCHEMA_PATH.read_text(encoding="utf-8"))
     family_map_schema = json.loads(FAMILY_MAP_SCHEMA_PATH.read_text(encoding="utf-8"))
     geom_defaults = json.loads(GEOMETRY_DEFAULTS_PATH.read_text(encoding="utf-8"))
@@ -186,6 +188,7 @@ def main() -> int:
     print(f"Loaded schema: {SCHEMA_PATH.name} ($id={schema_v01.get('$id')})")
     print(f"Loaded schema: {SCHEMA_V02_PATH.name} ($id={schema_v02.get('$id')})")
     print(f"Loaded schema: {SCHEMA_V03_PATH.name} ($id={schema_v03.get('$id')})")
+    print(f"Loaded schema: {SCHEMA_V04_PATH.name} ($id={schema_v04.get('$id')})")
     print(f"Loaded schema: {EXPORT_PRESET_SCHEMA_PATH.name} ($id={export_preset_schema.get('$id')})")
     print(f"Loaded schema: {FAMILY_MAP_SCHEMA_PATH.name} ($id={family_map_schema.get('$id')})")
 
@@ -225,18 +228,21 @@ def main() -> int:
         validator_cls.check_schema(schema_v01)
         validator_cls.check_schema(schema_v02)
         validator_cls.check_schema(schema_v03)
+        validator_cls.check_schema(schema_v04)
         validator_cls.check_schema(export_preset_schema)
         validator_cls.check_schema(family_map_schema)
         validator_v01 = validator_cls(schema_v01)
         validator_v02 = validator_cls(schema_v02)
         validator_v03 = validator_cls(schema_v03)
+        validator_v04 = validator_cls(schema_v04)
         validator_family_map = validator_cls(family_map_schema)
         has_jsonschema = True
-        print("Using jsonschema Draft202012Validator (v0.1, v0.2, v0.3, export-preset.v0.1, family-map.v1)")
+        print("Using jsonschema Draft202012Validator (v0.1, v0.2, v0.3, v0.4, export-preset.v0.1, family-map.v1)")
     except ImportError:
         validator_v01 = None
         validator_v02 = None
         validator_v03 = None
+        validator_v04 = None
         validator_family_map = None
         has_jsonschema = False
         print("WARN: 'jsonschema' package not installed; running built-in structural validation")
@@ -253,11 +259,16 @@ def main() -> int:
         rel_label = str(path.relative_to(ROOT)).replace("\\", "/")
         doc = json.loads(path.read_text(encoding="utf-8"))
         ver = doc.get("schema_version")
-        if ver not in ("0.1", "0.2", "0.3"):
+        if ver not in ("0.1", "0.2", "0.3", "0.4"):
             print(f"FAIL [{rel_label}] bad schema_version: {ver!r}", file=sys.stderr)
             errors += 1
 
-        if validator_v01 is not None and validator_v02 is not None and validator_v03 is not None:
+        if (
+            validator_v01 is not None
+            and validator_v02 is not None
+            and validator_v03 is not None
+            and validator_v04 is not None
+        ):
             if ver == "0.1":
                 errs_v01 = sorted(validator_v01.iter_errors(doc), key=lambda e: list(e.path))
                 for err in errs_v01:
@@ -268,14 +279,19 @@ def main() -> int:
                 for err in errs_v02:
                     print(f"FAIL [{rel_label} @ v0.2] {list(err.path)}: {err.message}", file=sys.stderr)
                     errors += 1
-            errs_v03 = sorted(validator_v03.iter_errors(doc), key=lambda e: list(e.path))
-            for err in errs_v03:
-                print(f"FAIL [{rel_label} @ v0.3] {list(err.path)}: {err.message}", file=sys.stderr)
+            if ver in ("0.1", "0.2", "0.3"):
+                errs_v03 = sorted(validator_v03.iter_errors(doc), key=lambda e: list(e.path))
+                for err in errs_v03:
+                    print(f"FAIL [{rel_label} @ v0.3] {list(err.path)}: {err.message}", file=sys.stderr)
+                    errors += 1
+            errs_v04 = sorted(validator_v04.iter_errors(doc), key=lambda e: list(e.path))
+            for err in errs_v04:
+                print(f"FAIL [{rel_label} @ v0.4] {list(err.path)}: {err.message}", file=sys.stderr)
                 errors += 1
         else:
-            assert ver in ("0.1", "0.2", "0.3"), f"{rel_label}: bad schema_version"
+            assert ver in ("0.1", "0.2", "0.3", "0.4"), f"{rel_label}: bad schema_version"
             assert doc.get("units") in ("mm", "m"), f"{rel_label}: bad units"
-            assert isinstance(doc.get("elements"), list) and doc["elements"], f"{rel_label}: empty elements"
+            assert isinstance(doc.get("elements"), list), f"{rel_label}: missing elements"
 
         seen_keys: set[str] = set()
         for el in doc["elements"]:
@@ -287,8 +303,27 @@ def main() -> int:
             h = canonical_element_hash(el)
             assert len(h) == 64
 
-        checked_schemas = "v0.1+v0.2+v0.3" if ver == "0.1" else ("v0.2+v0.3" if ver == "0.2" else "v0.3")
-        print(f"OK   [{rel_label}] ({checked_schemas}) {len(doc['elements'])} elements, unique sync_keys verified")
+        drw = doc.get("drawings")
+        drw_count = 0
+        if isinstance(drw, dict):
+            for section in ("views", "items"):
+                for entry in drw.get(section) or []:
+                    key = entry["sync_key"]
+                    if key in seen_keys:
+                        print(f"FAIL [{rel_label}] duplicate sync_key in drawings.{section}: {key}", file=sys.stderr)
+                        errors += 1
+                    seen_keys.add(key)
+                    h = canonical_element_hash(entry)
+                    assert len(h) == 64
+                    drw_count += 1
+
+        checked_schemas = (
+            "v0.1+v0.2+v0.3+v0.4"
+            if ver == "0.1"
+            else ("v0.2+v0.3+v0.4" if ver == "0.2" else ("v0.3+v0.4" if ver == "0.3" else "v0.4"))
+        )
+        extra = f", {drw_count} drawing objects" if drw_count else ""
+        print(f"OK   [{rel_label}] ({checked_schemas}) {len(doc['elements'])} elements{extra}, unique sync_keys verified")
 
     # Validate family-map YAML examples against schema/family-map.v1.json
     family_map_examples: list[Path] = sorted(EXAMPLES_DIR.glob("family-map*.yaml"))
