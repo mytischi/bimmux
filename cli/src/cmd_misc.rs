@@ -3,8 +3,8 @@
 use crate::apply_batches;
 use crate::cli_args::{Cli, DocAction, ExportArgs, GuardAction};
 use crate::cmd_sync::{
-    call_plan, check_rpc_ok, output_rpc, pipe_err, print_apply_human, print_plan_human,
-    resolve_and_validate_shared_params,
+    call_plan, check_rpc_ok, enforce_project_write_mode, output_rpc, pipe_err, print_apply_human,
+    print_plan_human, resolve_and_validate_shared_params,
 };
 use crate::errors::{CliError, EXIT_INTERNAL, EXIT_OK};
 use crate::{export, family_map, ir, launch, logs, paths, pipe, plugin, update};
@@ -122,6 +122,9 @@ pub fn run_guard(cli: &Cli, action: &GuardAction, json_mode: bool) -> Result<u8,
 }
 
 pub fn run_doc(cli: &Cli, action: &DocAction, json_mode: bool) -> Result<u8, CliError> {
+    if matches!(action, DocAction::Save { .. }) {
+        enforce_project_write_mode(None, "doc save")?;
+    }
     let target = pipe::resolve_target(cli.target.as_deref())?;
     let (method, params) = match action {
         DocAction::New { save, template } => (
@@ -440,6 +443,13 @@ pub fn run_watch(
                 }
             }
 
+            // Checked on every sync so edits to project.yaml take effect without a restart.
+            if apply && !emit_only && ir_res.is_ok() {
+                if let Err(e) = enforce_project_write_mode(path.parent(), "watch --apply") {
+                    ir_res = Err(e);
+                }
+            }
+
             let mut once_err: Option<CliError> = None;
             if emit_only {
                 if let Err(e) = ir_res {
@@ -503,7 +513,12 @@ pub fn run_watch(
                     }
                 },
                 Err(e) => {
-                    eprintln!("[watch] IR error [{}]: {}", e.code, e.message);
+                    let label = if e.code == "READ_ONLY_GUARD" {
+                        "Apply blocked"
+                    } else {
+                        "IR error"
+                    };
+                    eprintln!("[watch] {} [{}]: {}", label, e.code, e.message);
                     if let Some(h) = &e.hint {
                         eprintln!("  hint: {}", h);
                     }

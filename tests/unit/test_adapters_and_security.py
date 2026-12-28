@@ -535,12 +535,22 @@ def _find_bimmux_exe(repo_root: Path) -> Path | None:
     return Path(found) if found else None
 
 
-def _run_mcp_requests(repo_root: Path, requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _require_bimmux_exe(repo_root: Path) -> Path:
     exe = _find_bimmux_exe(repo_root)
     if exe is None:
         if os.environ.get("BIMMUX_REQUIRE_BIN") == "1":
             pytest.fail("BIMMUX_REQUIRE_BIN=1 but bimmux binary not found")
         pytest.skip("bimmux Rust binary not built in this environment")
+    return exe
+
+
+def _run_mcp_requests(
+    repo_root: Path,
+    requests: list[dict[str, Any]],
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    exe = _require_bimmux_exe(repo_root)
     stdin_payload = "".join(json.dumps(r) + "\n" for r in requests)
     proc = subprocess.run(
         [str(exe), "mcp"],
@@ -550,6 +560,8 @@ def _run_mcp_requests(repo_root: Path, requests: list[dict[str, Any]]) -> list[d
         encoding="utf-8",
         timeout=20,
         check=False,
+        cwd=cwd,
+        env=env,
     )
     assert proc.returncode == 0, f"bimmux mcp failed ({proc.returncode}): {proc.stderr}"
     return [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
@@ -610,6 +622,70 @@ def test_mcp_sync_rejects_shell_injection(repo_root: Path, malicious_cmd: str) -
     payload = json.loads(resp["result"]["content"][0]["text"])
     assert payload["ok"] is False
     assert payload["error"]["code"] == "UNSAFE_PRODUCER_CMD"
+
+
+@pytest.mark.parametrize("mode", ["read_only", "writable"])
+def test_project_target_mode_gates_cli_apply_and_mcp_sync(repo_root: Path, tmp_path: Path, mode: str) -> None:
+    exe = _require_bimmux_exe(repo_root)
+    # An empty LOCALAPPDATA hides every live Revit, and PID 0 matches none: nothing can be written.
+    env = {**os.environ, "LOCALAPPDATA": str(tmp_path / "appdata")}
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    def cli(*args: str, cwd: Path = workspace, stdin: str | None = None) -> dict[str, Any]:
+        proc = subprocess.run(
+            [str(exe), "--json", "--target", "pid:0", "--doc", "sample", *args],
+            input=stdin,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=20,
+            check=False,
+            cwd=cwd,
+            env=env,
+        )
+        return json.loads(proc.stdout)
+
+    subprocess.run([str(exe), "project", "init"], cwd=workspace, env=env, check=True, capture_output=True, timeout=20)
+    project = workspace / ".bimmux" / "project.yaml"
+    text = project.read_text(encoding="utf-8")
+    assert "mode: read_only" in text
+    if mode == "writable":
+        project.write_text(text.replace("mode: read_only", "mode: writable"), encoding="utf-8")
+
+    scene = Scene("unit:guard", units="mm")
+    scene.add_level("level/L01", 0, name="L01")
+    ir_path = workspace / "model.ir.json"
+    ir_path.write_text(scene.to_json(), encoding="utf-8")
+
+    unreachable = {"DAEMON_UNREACHABLE", "TARGET_NOT_FOUND"}
+    write_codes = {"READ_ONLY_GUARD"} if mode == "read_only" else unreachable
+
+    assert cli("apply", str(ir_path))["error"]["code"] in write_codes
+    # The IR's own workspace protects it even when the command runs elsewhere.
+    assert cli("apply", str(ir_path), cwd=tmp_path)["error"]["code"] in write_codes
+    # Piped IR is judged by the current directory.
+    assert cli("apply", "-", stdin=scene.to_json())["error"]["code"] in write_codes
+    assert cli("doc", "save")["error"]["code"] in write_codes
+    assert cli("plan", str(ir_path))["error"]["code"] in unreachable
+
+    def sync(sync_mode: str) -> dict[str, Any]:
+        arguments = {"mode": sync_mode, "ir_path": str(ir_path), "doc": "sample", "target": "pid:0"}
+        request = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "bimmux_sync", "arguments": {**arguments, "only": ["level/*"]}},
+        }
+        [response] = _run_mcp_requests(repo_root, [request], cwd=tmp_path, env=env)
+        return json.loads(response["result"]["content"][0]["text"])
+
+    applied = sync("apply")
+    if mode == "read_only":
+        assert applied["error"]["code"] == "READ_ONLY_GUARD"
+    else:
+        assert applied["response"]["error"]["code"] in unreachable
+    assert sync("plan")["response"]["error"]["code"] in unreachable
 
 
 # ---------------------------------------------------------------------------

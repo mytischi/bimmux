@@ -44,6 +44,20 @@ bimmux --target 2026 --doc MyModel apply model.ir.json --shared-params shared_pa
 bimmux --target 2026 --doc MyModel apply model.ir.json --only "wall_*" --batch-seconds 30
 bimmux --target 2026 --doc MyModel verify model.ir.json --json
 ```
+
+#### Protecting a model from writes
+
+Two independent locks reject writes with `READ_ONLY_GUARD` (exit code 4):
+- `bimmux guard lock` locks documents, Revit processes or versions on this computer.
+- `target.mode` in a project's `.bimmux/project.yaml` locks the whole workspace. When the file has a `target:` section, only `mode: writable` allows `apply`, `watch --apply`, `doc save` and MCP `bimmux_sync` apply. `bimmux project init` and Cockpit's "Save project.yaml" write `read_only`, so switch it once you want to send that project to Revit:
+
+```yaml
+target:
+  mode: writable
+```
+
+The CLI checks the nearest `project.yaml` above the IR file (for `watch`, above the watched file) and above the current directory, and either one can block. `doc save` and IR piped through stdin have only the current directory. A project without a `target:` section is not restricted, and `plan`, `pull`, `verify`, `capture` and `export` always work.
+
 `plan`, `apply`, and `watch` accept `--shared-params <file.txt>` (or `shared_params` in `.bimmux/project.yaml`) to bind missing parameters from a Revit shared parameter file. On curtain walls, `curtain.mullion_parameters`, `curtain.panel_parameters`, and `curtain.panel_parameters_by_type` (per panel or basic wall type name, overlaying `panel_parameters`) write instance parameters to every mullion and every panel (skipping doors/windows and own IR inserts), and `--shared-params` binds them to curtain wall mullions and panels as well.
 
 Checks such as `bimmux clash --filter` attach `annotations[]` to elements:
@@ -139,7 +153,15 @@ Missing or unreadable files, or a property sets file with no `PropertySet:` line
 
 Revit writes elements of the class `IfcExternalSpatialElement` (site boundaries) to the IFC4 Reference View as `IfcBuildingElementProxy` and skips their property sets. `bimmux export` puts the class and the sets back; all other elements keep exactly the sets of your file.
 
-### 6. Multi-3D Adapters, Optional IDS 1.0 Check & Logs
+### 6. MCP Server (`bimmux mcp`)
+For hosts without a shell. The `bimmux_sync` tool runs `plan` or `apply` from an IR file (`ir_path`) or a producer command (`producer_cmd`):
+
+```json
+{ "mode": "apply", "ir_path": "model.ir.json", "target": "2026", "doc": "MyModel", "only": ["wall/*"] }
+```
+`doc` is required for `apply`, `only` works like `--only`, and `target.mode` in `.bimmux/project.yaml` applies as above (with `producer_cmd`, to the server's current directory).
+
+### 7. Multi-3D Adapters, Optional IDS 1.0 Check & Logs
 ```powershell
 python adapters/py/examples/parametric_pavilion.py | bimmux --target 2026 apply - --fallback-types
 bimmux-blender read concept.blend --level "Level 1" | bimmux --target 2026 apply - --fallback-types

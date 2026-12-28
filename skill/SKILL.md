@@ -40,6 +40,7 @@ Heavy geometry stays out-of-band on disk (`.bimc`, `.3dm`, `.blend`, `.ifc`, `.o
    ```
    Locked models reject `apply`/`doc save` with `READ_ONLY_GUARD`, while allowing `pull`, `plan`, `verify`, read-only `capture`, `export`, and `clash --revit`.
    `bimmux doctor` also shows the open document's Project Base Point X, Y, Z shift and rotation (`--json` and human output).
+   - **Project write mode:** a `.bimmux/project.yaml` with a `target:` section blocks `apply`, `watch --apply`, `doc save` and MCP `bimmux_sync` apply with `READ_ONLY_GUARD` unless it says `target.mode: writable` (`bimmux project init` writes `read_only`). The CLI checks the nearest `project.yaml` above the IR file (the watched file) and above the current directory; `doc save` and piped IR use the current directory. Change the mode only when the user allows writing to Revit.
 3. **PowerShell 5.1 pitfall:** Never use `>` to save IR JSON (writes UTF-16LE). Always pass `--out file.ir.json` or pipe `|`.
 
 ---
@@ -321,7 +322,7 @@ metrics:
 
 For MCP-only hosts without shell access, `bimmux mcp` (zero Python, built into `bimmux.exe`) exposes 4 compact tools without pushing raw geometry arrays through LLM context:
 - `bimmux_status` — `bimmux doctor` + recent error logs (`bimmux logs --errors`)
-- `bimmux_sync` — `bimmux plan` / `bimmux apply` from an on-disk IR file (`ir_path`) or `producer_cmd` (`shell=False`)
+- `bimmux_sync` — `bimmux plan` / `bimmux apply` from an on-disk IR file (`ir_path`) or `producer_cmd` (`shell=False`). `mode: "apply"` requires `doc` and obeys `target.mode` in `.bimmux/project.yaml`; `only: ["wall/*"]` narrows the sync like `--only`
 - `bimmux_inspect` — `mode: "audit"` (native Rust `bimmux audit`), `mode: "render"` (native zero-Python `bimmux render` PNG), `mode: "inspect"` (optional `extras/inspect`), or `mode: "capture"` (native Revit `bimmux capture`)
 - `bimmux_export` — read-only-safe batch `bimmux export` (`list`, `plan`, `run`)
 
@@ -338,7 +339,7 @@ Every CLI failure (`--json`) emits a structured envelope (`code`, `message`, `re
 | `0` | Success | Continue |
 | `2` | Client pre-flight error (`SHORT_CURVE`, `UNCLOSED_LOOP`, `AMBIGUOUS_TARGET`, `INVALID_GEOMETRY`, `ONLY_NO_MATCHES`), `verify` mismatch, `audit --fail-on`, or `clash --fail-on-clash` | Fix exact JSONPath `error.context.path`, add `--target`, check `--only` mask, or resolve reported mismatches/clashes |
 | `3` | `DAEMON_UNREACHABLE` / `REVIT_UI_TIMEOUT` (`retryable: true`) | Run `bimmux up` or dismiss blocking Revit modal dialog, then retry |
-| `4` | `DOC_MISMATCH`, `READ_ONLY_GUARD`, `MISSING_LEVEL`, `MISSING_TYPE`, `MAX_PATH_EXCEEDED` | Follow `error.hint` verbatim (pick from `context.available[]`, shorten path, or unlock guard) |
+| `4` | `DOC_MISMATCH`, `READ_ONLY_GUARD`, `MISSING_LEVEL`, `MISSING_TYPE`, `MAX_PATH_EXCEEDED` | Follow `error.hint` verbatim (pick from `context.available[]`, shorten path, unlock the guard or change `target.mode` with the user's permission) |
 | `5` | Partial `apply` | Inspect `result.results[]` items where `action == "failed"` |
 
 ```powershell
