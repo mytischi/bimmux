@@ -52,6 +52,8 @@ pub struct ClashRunOptions {
 
 #[derive(Debug, Clone)]
 enum RefreshTarget {
+    /// Initial background load spawned when a tab opens; skipped if another refresh already ran.
+    InitialOnly,
     /// Re-ingest every source from disk.
     All,
     /// Re-ingest only this source (plus any unloaded sources).
@@ -550,7 +552,7 @@ async fn open_project_tab_internal(
     let st_bg = state.clone();
     let id_bg = id.clone();
     tokio::spawn(async move {
-        let _ = refresh_project(st_bg, &id_bg, false).await;
+        let _ = refresh_project_with_target(st_bg, &id_bg, RefreshTarget::InitialOnly, false).await;
     });
 
     Ok(summary)
@@ -561,6 +563,10 @@ pub async fn close_project_tab(state: Arc<AppState>, project_id: &str) -> Result
     {
         let mut cw = state.config_watchers.lock().await;
         cw.remove(project_id);
+    }
+    {
+        let mut locks = state.refresh_locks.lock().await;
+        locks.remove(project_id);
     }
     {
         let mut map = state.projects.write().await;
@@ -1391,6 +1397,8 @@ async fn refresh_project_with_target(
     target: RefreshTarget,
     force_geometry: bool,
 ) -> Result<ProjectTabSummary, String> {
+    let refresh_lock = state.project_refresh_lock(project_id).await;
+    let _refresh_guard = refresh_lock.lock().await;
     let t0 = std::time::Instant::now();
 
     let (
@@ -1409,6 +1417,11 @@ async fn refresh_project_with_target(
         let rt = map
             .get_mut(project_id)
             .ok_or_else(|| format!("Project '{}' not found", project_id))?;
+        if matches!(target, RefreshTarget::InitialOnly)
+            && (rt.summary.revision > 0 || rt.summary.scene_ready)
+        {
+            return Ok(rt.summary.clone());
+        }
         rt.summary.loading = true;
         rt.summary.last_error = None;
         rt.summary.metrics_error = None;
@@ -1416,7 +1429,7 @@ async fn refresh_project_with_target(
         let mut to_ingest = Vec::new();
         for src in &mut rt.sources {
             let should_ingest = match &target {
-                RefreshTarget::All => true,
+                RefreshTarget::InitialOnly | RefreshTarget::All => true,
                 RefreshTarget::Only(sid) => src.summary.id == *sid || src.ir_doc.is_none(),
                 RefreshTarget::MissingOnly => src.ir_doc.is_none(),
             };
@@ -5664,6 +5677,74 @@ metrics:
         let _ = (scene_rev_before, geom_etag_before);
         assert_eq!(saved.scene_revision, scene_rev_pre_save);
         assert_eq!(saved.geom_etag, geom_etag_pre_save);
+        assert!(!saved.loading);
+
+        let _ = close_project_tab(state.clone(), &opened.id).await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn concurrent_refresh_and_open_initial_load_serialize_without_double_scene_revision() {
+        let root = std::env::temp_dir().join(format!(
+            "bimmux_refresh_serialize_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let ir_path = root.join("model.ir.json");
+        fs::write(
+            &ir_path,
+            serde_json::to_string(&json!({
+                "schema_version": "0.3",
+                "units": "mm",
+                "elements": [
+                    { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                    { "sync_key": "rm/1", "kind": "room", "name": "Hall", "level": "L1", "area_m2": 42.0 }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let state = AppState::new("t".to_string(), None);
+        let opened = open_project_tab(
+            state.clone(),
+            ir_path.to_string_lossy().into(),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        // Launch several concurrent refreshes right on top of open_project_tab's initial background load.
+        let (r1, r2, r3) = tokio::join!(
+            refresh_project(state.clone(), &opened.id, false),
+            refresh_project(state.clone(), &opened.id, false),
+            refresh_project(state.clone(), &opened.id, false),
+        );
+        let s1 = r1.unwrap();
+        let s2 = r2.unwrap();
+        let s3 = r3.unwrap();
+        assert_eq!(s1.scene_revision, 1);
+        assert_eq!(s2.scene_revision, 1);
+        assert_eq!(s3.scene_revision, 1);
+        assert!(!s1.loading && !s2.loading && !s3.loading);
+
+        // Give the spawned InitialOnly task a moment to run if it had not yet acquired the lock.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let saved = update_project_dashboard(
+            state.clone(),
+            &opened.id,
+            json!({
+                "schema": "bimmux.dashboard/1",
+                "preset": "none",
+                "metrics": {}
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.scene_revision, 1);
         assert!(!saved.loading);
 
         let _ = close_project_tab(state.clone(), &opened.id).await;

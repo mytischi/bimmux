@@ -5230,6 +5230,7 @@ class OfflineCanvas3DRenderer {
 
 let VIEWER = null;
 let ACTIVE_ENGINE = "webgl2";
+let ENGINE_FALLBACK_REASON = "";
 let PENDING_VIEWPORT_CMDS = [];
 
 async function tryCreateWebGPUViewer(mount) {
@@ -5291,13 +5292,21 @@ async function tryCreateWebGPUViewer(mount) {
 async function createViewerEngine(forceEngine = null) {
   const mount = document.getElementById("stage-mount");
   const pref = (forceEngine || REQUESTED_ENGINE || "auto").toLowerCase();
+  ENGINE_FALLBACK_REASON = "";
 
   if (pref !== "webgl" && pref !== "webgl2" && !BOOT.scene) {
     const gpuInst = await tryCreateWebGPUViewer(mount);
     if (gpuInst) return gpuInst;
   }
 
-  const timeout = new Promise((_, rej) => setTimeout(() => rej(new Error("Local Three.js bundle load timeout")), 4500));
+  const importTimeoutMs = IS_ONESHOT ? 20000 : 15000;
+  let timeoutId = null;
+  const timeout = new Promise((_, rej) => {
+    timeoutId = setTimeout(
+      () => rej(new Error(`Local Three.js bundle load timeout (${importTimeoutMs}ms)`)),
+      importTimeoutMs,
+    );
+  });
   try {
     let THREE;
     let OrbitControls;
@@ -5316,14 +5325,19 @@ async function createViewerEngine(forceEngine = null) {
     }
     const inst = new ThreeWebGLViewer(mount, THREE, OrbitControls);
     ACTIVE_ENGINE = "webgl2";
+    ENGINE_FALLBACK_REASON = "";
     postHostEvent({ type: "bimmux:engineReady", engine: "webgl2" });
     return inst;
   } catch (err) {
+    const rawReason = (err && (err.message || String(err))) || "Unknown WebGL2 initialization error";
+    ENGINE_FALLBACK_REASON = String(rawReason).replace(/\s+/g, " ").trim().slice(0, 300);
     console.warn("Falling back to offline Canvas 3D renderer:", err);
     const inst = new OfflineCanvas3DRenderer(mount);
     ACTIVE_ENGINE = "canvas";
-    postHostEvent({ type: "bimmux:engineReady", engine: "canvas" });
+    postHostEvent({ type: "bimmux:engineReady", engine: "canvas", reason: ENGINE_FALLBACK_REASON });
     return inst;
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
   }
 }
 
@@ -9421,6 +9435,7 @@ function wireControls() {
     getViewState,
     setViewState,
     getEngine: () => ACTIVE_ENGINE,
+    getEngineFallbackReason: () => ENGINE_FALLBACK_REASON,
     renderOnce: () => { if (VIEWER && typeof VIEWER.renderOnce === "function") VIEWER.renderOnce(); },
     getRenderStats: () => (VIEWER && typeof VIEWER.getRenderStats === "function") ? VIEWER.getRenderStats() : { frames: 0, drawCalls: 0 },
   };
@@ -9497,7 +9512,14 @@ async function main() {
     await fetchSceneFromApi(false);
   }
   // `bimmux render` waits for this before it trusts the screenshot
-  if (STATE.hasLoadedOnce) document.documentElement.dataset.bimmuxReady = ACTIVE_ENGINE;
+  if (STATE.hasLoadedOnce) {
+    if (ENGINE_FALLBACK_REASON) {
+      document.documentElement.dataset.bimmuxFallbackReason = ENGINE_FALLBACK_REASON;
+    } else {
+      delete document.documentElement.dataset.bimmuxFallbackReason;
+    }
+    document.documentElement.dataset.bimmuxReady = ACTIVE_ENGINE;
+  }
 }
 
 main();
