@@ -2346,3 +2346,511 @@ fn phase2a_non_orthogonal_linear_dim_warns_oblique_section_wall_intersects_and_s
         .unwrap();
     assert_eq!(re_c_spot["relative_to"], "project_base");
 }
+
+/// Assert every BIMCraft `Model::check()` view invariant on a written `.bimc` project:
+/// 1. Every `primary: true` PlanView sets `parent == level`.
+/// 2. At most one `primary: true` PlanView per `(level, ceiling)` pair.
+/// 3. No PlanView has `ceiling: true && !primary`.
+/// 4. No two named views share a `name`, and no view shares a `Level` name except a primary
+///    PlanView taking its own level's name.
+fn assert_bimcraft_view_invariants(project: &Value) {
+    let elems = project["elements"].as_object().expect("elements map");
+    let mut level_name_by_guid: HashMap<String, String> = HashMap::new();
+    let mut level_names: HashSet<String> = HashSet::new();
+    for el in elems.values() {
+        if el.get("category").and_then(Value::as_str) == Some("level") {
+            let g = el["guid"].as_str().unwrap().to_ascii_lowercase();
+            let n = el["name"].as_str().unwrap().to_string();
+            level_name_by_guid.insert(g, n.clone());
+            level_names.insert(n);
+        }
+    }
+
+    let mut primary_plans: HashSet<(String, bool)> = HashSet::new();
+    let mut primary_names: HashMap<String, String> = HashMap::new();
+    let mut view_names: HashSet<String> = HashSet::new();
+
+    for (id, el) in elems {
+        let cat = el.get("category").and_then(Value::as_str).unwrap_or("");
+        match cat {
+            "planview" => {
+                let name = el["name"].as_str().expect("planview name");
+                assert!(!name.trim().is_empty(), "planview {id} has empty name");
+                let level = el["level"].as_str().expect("planview level").to_ascii_lowercase();
+                assert!(
+                    level_name_by_guid.contains_key(&level),
+                    "planview {id} references unknown level {level}"
+                );
+                let primary = el.get("primary").and_then(Value::as_bool).unwrap_or(false);
+                let ceiling = el.get("ceiling").and_then(Value::as_bool).unwrap_or(false);
+                let parent = el
+                    .get("parent")
+                    .and_then(Value::as_str)
+                    .map(str::to_ascii_lowercase);
+                if primary {
+                    assert_eq!(
+                        parent.as_deref(),
+                        Some(level.as_str()),
+                        "planview {id} (`{name}`): primary plan must set parent == level"
+                    );
+                    assert!(
+                        primary_plans.insert((level.clone(), ceiling)),
+                        "planview {id} (`{name}`): duplicate primary plan for ({level}, ceiling={ceiling})"
+                    );
+                    let own_lvl_name = level_name_by_guid[&level].clone();
+                    primary_names.insert(name.to_string(), own_lvl_name);
+                } else {
+                    assert!(
+                        !ceiling,
+                        "planview {id} (`{name}`): non-primary ceiling plan is forbidden in BIMCraft"
+                    );
+                }
+                let own_lvl_name = &level_name_by_guid[&level];
+                if level_names.contains(name) {
+                    assert!(
+                        primary && own_lvl_name == name,
+                        "planview {id} (`{name}`): collides with level name"
+                    );
+                }
+                assert!(
+                    view_names.insert(name.to_string()),
+                    "planview {id}: duplicate view name `{name}`"
+                );
+            }
+            "section" | "elevation" | "detail" | "view3d" | "schedule" | "panelschedule"
+            | "rebardetail" => {
+                let name = el["name"].as_str().expect("view name");
+                assert!(!name.trim().is_empty(), "{cat} {id} has empty name");
+                assert!(
+                    !level_names.contains(name),
+                    "{cat} {id} (`{name}`): non-planview cannot share a level name"
+                );
+                assert!(
+                    view_names.insert(name.to_string()),
+                    "{cat} {id}: duplicate view name `{name}`"
+                );
+            }
+            _ => {}
+        }
+    }
+
+    for n in view_names.intersection(&level_names) {
+        assert_eq!(
+            primary_names.get(n).map(String::as_str),
+            Some(n.as_str()),
+            "check_shared: view `{n}` shares a level name without being that level's primary plan"
+        );
+    }
+}
+
+#[test]
+fn revit_default_pull_primary_floor_ceiling_and_site_plans_satisfy_bimcraft_invariants_and_roundtrip() {
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:default-pull" },
+        "annotation_types": [
+            { "kind": "text", "name": "2.5mm Arial", "font": "Arial", "size_mm": 2.5 }
+        ],
+        "elements": [
+            { "sync_key": "revit/level/L1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            { "sync_key": "revit/level/L2", "kind": "level", "name": "Level 2", "elevation": 4000.0 },
+            {
+                "sync_key": "revit/wall/W1",
+                "kind": "wall",
+                "level": "Level 1",
+                "type_name": "Generic - 200mm",
+                "height": 4000.0,
+                "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [6000.0, 0.0, 0.0] }
+            }
+        ],
+        "drawings": {
+            "complete": true,
+            "views": [
+                {
+                    "sync_key": "revit/floor_plan/uid-fp-l1",
+                    "kind": "floor_plan",
+                    "revit": { "unique_id": "uid-fp-l1" },
+                    "name": "Level 1",
+                    "level": "Level 1",
+                    "primary": true,
+                    "parent_view_key": null,
+                    "scale": 100.0,
+                    "crop": [[-1000.0, -1000.0], [7000.0, 5000.0]],
+                    "crop_visible": false
+                },
+                {
+                    "sync_key": "revit/ceiling_plan/uid-cp-l1",
+                    "kind": "ceiling_plan",
+                    "revit": { "unique_id": "uid-cp-l1" },
+                    "name": "Level 1",
+                    "level": "Level 1",
+                    "primary": true,
+                    "parent_view_key": null,
+                    "scale": 100.0,
+                    "crop": [[-1000.0, -1000.0], [7000.0, 5000.0]],
+                    "crop_visible": false
+                },
+                {
+                    "sync_key": "revit/floor_plan/uid-fp-l2",
+                    "kind": "floor_plan",
+                    "revit": { "unique_id": "uid-fp-l2" },
+                    "name": "Level 2",
+                    "level": "Level 2",
+                    "primary": true,
+                    "parent_view_key": null,
+                    "scale": 100.0,
+                    "crop": null,
+                    "crop_visible": true
+                },
+                {
+                    "sync_key": "revit/ceiling_plan/uid-cp-l2",
+                    "kind": "ceiling_plan",
+                    "revit": { "unique_id": "uid-cp-l2" },
+                    "name": "Level 2",
+                    "level": "Level 2",
+                    "primary": true,
+                    "parent_view_key": null,
+                    "scale": 100.0,
+                    "crop": null,
+                    "crop_visible": true
+                },
+                {
+                    "sync_key": "revit/floor_plan/uid-fp-site",
+                    "kind": "floor_plan",
+                    "revit": { "unique_id": "uid-fp-site" },
+                    "name": "Site",
+                    "level": "Level 1",
+                    "primary": false,
+                    "parent_view_key": null,
+                    "scale": 200.0,
+                    "crop": null,
+                    "crop_visible": false
+                }
+            ],
+            "items": [
+                {
+                    "sync_key": "revit/text_note/uid-n-cp1",
+                    "kind": "text_note",
+                    "revit": { "unique_id": "uid-n-cp1" },
+                    "view_key": "revit/ceiling_plan/uid-cp-l1",
+                    "at": [1500.0, 1200.0],
+                    "text": "RCP Note",
+                    "type_name": "2.5mm Arial"
+                },
+                {
+                    "sync_key": "revit/text_note/uid-n-fp1",
+                    "kind": "text_note",
+                    "revit": { "unique_id": "uid-n-fp1" },
+                    "view_key": "revit/floor_plan/uid-fp-l1",
+                    "at": [1500.0, 800.0],
+                    "text": "Floor Note",
+                    "type_name": "2.5mm Arial"
+                }
+            ]
+        }
+    });
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    assert_bimcraft_view_invariants(&res.project);
+
+    let elems = res.project["elements"].as_object().unwrap();
+    let planviews: Vec<&Value> = elems
+        .values()
+        .filter(|e| e.get("category").and_then(Value::as_str) == Some("planview"))
+        .collect();
+    // 2 primary ceiling PlanViews (Level 1 + Level 2) + 1 non-primary Site PlanView
+    assert_eq!(planviews.len(), 3, "expected 2 primary ceiling plans + 1 Site planview");
+
+    let primary_ceilings: Vec<&Value> = planviews
+        .iter()
+        .copied()
+        .filter(|pv| pv.get("primary") == Some(&json!(true)) && pv.get("ceiling") == Some(&json!(true)))
+        .collect();
+    assert_eq!(primary_ceilings.len(), 2);
+    for pv in &primary_ceilings {
+        assert_eq!(
+            pv["parent"], pv["level"],
+            "every primary ceiling planview must set parent == level"
+        );
+    }
+
+    // Re-export WITHOUT sidecar AND WITH sidecar: ceiling plans must come back as
+    // kind: "ceiling_plan", primary: true, parent_view_key: null (NEVER dependent views!).
+    for (label, sc_opt) in [("without sidecar", None), ("with sidecar", res.sidecar.as_ref())] {
+        let mut re_ir = convert_bimc_project_with_drawings(
+            &res.project,
+            None,
+            None,
+            "internal",
+            None,
+            false,
+            true,
+            sc_opt,
+        )
+        .unwrap();
+        validate_and_enrich_ir(&mut re_ir).unwrap();
+        let views = re_ir["drawings"]["views"].as_array().unwrap();
+        let ceilings: Vec<&Value> = views
+            .iter()
+            .filter(|v| v["kind"] == "ceiling_plan")
+            .collect();
+        assert_eq!(ceilings.len(), 2, "{label}: expected 2 ceiling_plan views");
+        for cp in ceilings {
+            assert_eq!(cp["primary"], true, "{label}: ceiling_plan must have primary=true");
+            assert!(
+                cp["parent_view_key"].is_null(),
+                "{label}: primary ceiling_plan must have parent_view_key=null, got {:?}",
+                cp["parent_view_key"]
+            );
+        }
+        let site = views.iter().find(|v| v["name"] == "Site").expect("Site plan re-exported");
+        assert_eq!(site["kind"], "floor_plan");
+        assert_eq!(site["primary"], false);
+        assert!(site["parent_view_key"].is_null());
+    }
+
+    // Also verify updating an existing --base primary PlanView whose `parent` was missing repairs `parent == level`
+    let mut broken_base = res.project.clone();
+    for el in broken_base["elements"].as_object_mut().unwrap().values_mut() {
+        if el.get("category") == Some(&json!("planview")) && el.get("primary") == Some(&json!(true)) {
+            el.as_object_mut().unwrap().remove("parent");
+        }
+    }
+    let repaired = convert_ir_to_bimc_project_with_options(
+        &ir,
+        Some(broken_base),
+        None,
+        BimcWriteOptions {
+            base_sidecar: res.sidecar.clone(),
+            prune_drawings: false,
+        },
+    )
+    .unwrap();
+    assert_bimcraft_view_invariants(&repaired.project);
+}
+
+#[test]
+fn non_primary_and_duplicate_primary_ceiling_plans_are_skipped_safely_and_block_prune() {
+    let base = sample_drawing_project(None);
+    let mut sc = DrawingSidecar::new("revit:ceil-guard");
+    sc.upsert(
+        "revit/text_note/stale-1".to_string(),
+        "text_note".to_string(),
+        NOTE1_GUID.to_string(),
+        Some("stale-1"),
+        None,
+    );
+
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:ceil-guard" },
+        "elements": [],
+        "drawings": {
+            "complete": true,
+            "views": [
+                {
+                    "sync_key": "revit/ceiling_plan/primary-1",
+                    "kind": "ceiling_plan",
+                    "name": "Level 1",
+                    "level": "Level 1",
+                    "primary": true,
+                    "scale": 100.0
+                },
+                {
+                    "sync_key": "revit/ceiling_plan/primary-dup",
+                    "kind": "ceiling_plan",
+                    "name": "Level 1 RCP Alt",
+                    "level": "Level 1",
+                    "primary": true,
+                    "scale": 50.0
+                },
+                {
+                    "sync_key": "revit/ceiling_plan/non-primary",
+                    "kind": "ceiling_plan",
+                    "name": "Level 1 RCP Dependent",
+                    "level": "Level 1",
+                    "primary": false,
+                    "scale": 50.0
+                }
+            ],
+            "items": []
+        }
+    });
+
+    let res = convert_ir_to_bimc_project_with_options(
+        &ir,
+        Some(base),
+        None,
+        BimcWriteOptions {
+            base_sidecar: Some(sc),
+            prune_drawings: true,
+        },
+    )
+    .unwrap();
+    assert_bimcraft_view_invariants(&res.project);
+
+    // Only ONE primary ceiling planview exists; neither duplicate primary nor non-primary ceiling was written
+    let ceiling_pvs: Vec<&Value> = res.project["elements"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|e| e.get("category") == Some(&json!("planview")) && e.get("ceiling") == Some(&json!(true)))
+        .collect();
+    assert_eq!(ceiling_pvs.len(), 1);
+    assert_eq!(ceiling_pvs[0]["primary"], true);
+    assert_eq!(ceiling_pvs[0]["parent"], LVL1_GUID);
+
+    let unsupported_diags: Vec<&Value> = res
+        .diagnostics
+        .iter()
+        .filter(|d| d["code"] == "BIMCRAFT_DRAWING_UNSUPPORTED")
+        .collect();
+    assert_eq!(unsupported_diags.len(), 2, "both duplicate primary and non-primary ceiling plans must emit BIMCRAFT_DRAWING_UNSUPPORTED");
+
+    // Skipped views mark had_failure = true, blocking --prune-drawings
+    assert_eq!(res.drawings_pruned, 0);
+    assert!(res.project["elements"].get("100020").is_some());
+}
+
+#[test]
+fn view_name_and_level_name_collisions_disambiguate_cleanly_and_stay_stable_on_base_rewrite() {
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:name-collisions" },
+        "elements": [
+            { "sync_key": "revit/level/L1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            { "sync_key": "revit/level/L2", "kind": "level", "name": "Level 2", "elevation": 3500.0 }
+        ],
+        "drawings": {
+            "complete": true,
+            "views": [
+                // Renamed primary floor plan + primary ceiling plan on Level 1 both named "Ground"
+                {
+                    "sync_key": "revit/floor_plan/L1-fp",
+                    "kind": "floor_plan",
+                    "name": "Ground",
+                    "level": "Level 1",
+                    "primary": true,
+                    "scale": 100.0
+                },
+                {
+                    "sync_key": "revit/ceiling_plan/L1-cp",
+                    "kind": "ceiling_plan",
+                    "name": "Ground",
+                    "level": "Level 1",
+                    "primary": true,
+                    "scale": 100.0
+                },
+                // Duplicate primary floor plan on Level 1 -> demoted to non-primary, name collides with Level 1
+                {
+                    "sync_key": "revit/floor_plan/L1-fp-dup",
+                    "kind": "floor_plan",
+                    "name": "Level 1",
+                    "level": "Level 1",
+                    "primary": true,
+                    "scale": 50.0
+                },
+                // Primary floor plan on Level 2 trying to use Level 1's name (another level's name!)
+                {
+                    "sync_key": "revit/floor_plan/L2-fp",
+                    "kind": "floor_plan",
+                    "name": "Level 1",
+                    "level": "Level 2",
+                    "primary": true,
+                    "scale": 100.0
+                },
+                // Non-primary plan colliding with Level 2's name
+                {
+                    "sync_key": "revit/floor_plan/np-lvl2",
+                    "kind": "floor_plan",
+                    "name": "Level 2",
+                    "level": "Level 2",
+                    "primary": false,
+                    "scale": 100.0
+                },
+                // Section colliding with Level 1's name + second section colliding on "Section A"
+                {
+                    "sync_key": "revit/section/sec-lvl1",
+                    "kind": "section",
+                    "name": "Level 1",
+                    "line": { "start": [0.0, 0.0], "end": [5000.0, 0.0] }
+                },
+                {
+                    "sync_key": "revit/section/sec-a1",
+                    "kind": "section",
+                    "name": "Section A",
+                    "line": { "start": [0.0, 1000.0], "end": [5000.0, 1000.0] }
+                },
+                {
+                    "sync_key": "revit/section/sec-a2",
+                    "kind": "section",
+                    "name": "Section A",
+                    "line": { "start": [0.0, 2000.0], "end": [5000.0, 2000.0] }
+                }
+            ],
+            "items": []
+        }
+    });
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    assert_bimcraft_view_invariants(&res.project);
+
+    let elems = res.project["elements"].as_object().unwrap();
+    // Ceiling plan colliding with primary floor plan "Ground" should disambiguate to "Ground (Ceiling)"
+    let ceil_pv = elems
+        .values()
+        .find(|e| e.get("category") == Some(&json!("planview")) && e.get("ceiling") == Some(&json!(true)))
+        .expect("primary ceiling planview written");
+    assert_eq!(ceil_pv["name"], "Ground (Ceiling)");
+    assert_eq!(ceil_pv["parent"], ceil_pv["level"]);
+
+    // Second "Section A" disambiguated to "Section A (2)"
+    let sec_names: HashSet<&str> = elems
+        .values()
+        .filter(|e| e.get("category") == Some(&json!("section")))
+        .filter_map(|e| e.get("name").and_then(Value::as_str))
+        .collect();
+    assert!(sec_names.contains("Section A"));
+    assert!(sec_names.contains("Section A (2)"));
+    assert!(!sec_names.contains("Level 1"));
+
+    // Non-fatal BIMCRAFT_DRAWING_VIEW_RENAMED diagnostics emitted for each disambiguation
+    assert!(res
+        .diagnostics
+        .iter()
+        .any(|d| d["code"] == "BIMCRAFT_DRAWING_VIEW_RENAMED" && d["metrics"]["resolved_name"] == "Ground (Ceiling)"));
+    assert!(res
+        .diagnostics
+        .iter()
+        .any(|d| d["code"] == "BIMCRAFT_DRAWING_VIEW_RENAMED" && d["metrics"]["resolved_name"] == "Section A (2)"));
+    assert!(res
+        .diagnostics
+        .iter()
+        .any(|d| d["code"] == "BIMCRAFT_DRAWING_VIEW_DEMOTED"));
+
+    // Re-writing the exact same IR onto --base + sidecar must remain valid and NOT cascade suffixes!
+    let res2 = convert_ir_to_bimc_project_with_options(
+        &ir,
+        Some(res.project.clone()),
+        None,
+        BimcWriteOptions {
+            base_sidecar: res.sidecar.clone(),
+            prune_drawings: false,
+        },
+    )
+    .unwrap();
+    assert_bimcraft_view_invariants(&res2.project);
+    let ceil_pv2 = res2.project["elements"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|e| e.get("category") == Some(&json!("planview")) && e.get("ceiling") == Some(&json!(true)))
+        .unwrap();
+    assert_eq!(
+        ceil_pv2["name"], "Ground (Ceiling)",
+        "re-writing onto --base must keep disambiguated name stably without cascading"
+    );
+}
