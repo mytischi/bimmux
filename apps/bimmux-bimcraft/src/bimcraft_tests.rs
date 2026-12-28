@@ -5661,3 +5661,491 @@ fn arc213_family_symbols_round_trip_and_base_preservation() {
     assert_eq!(static_fam_syms[1]["arc"]["radius"], 800.0);
     assert_eq!(static_fam_syms[2]["dot"]["radius"], 20.0);
 }
+
+#[test]
+fn p2_x1_opening_dims_priority_parsing_base_preservation_and_fallback_warn() {
+    // 1. Fresh write without --base:
+    //    - Window "0610 x 0610mm" -> 610 x 610 (not 1200 x 1500), no fallback warning
+    //    - Door "0915 x 2134mm" -> 915 x 2134 (not 900 x 2100), no fallback warning
+    //    - Imperial door `36" x 84"` -> 914.4 x 2133.6, no fallback warning
+    //    - Window "0610 x 0610mm" with explicit Width/Height params -> params win (800 x 1200)
+    //    - Door with explicit opening_dims_mm -> [1050, 2200] wins over type name
+    //    - Unknown unparseable window "Custom Opaque" -> fallback 1200 x 1500 WITH BIMCRAFT_OPENING_DIMS_FALLBACK warn
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:opening-dims-test" },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "wall/south",
+                "kind": "wall",
+                "level": "Level 1",
+                "type_name": "Ext 200",
+                "height": 3000.0,
+                "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [12000.0, 0.0, 0.0] }
+            },
+            {
+                "sync_key": "win/610",
+                "kind": "family_instance",
+                "category": "OST_Windows",
+                "family_name": "Fixed Window",
+                "type_name": "0610 x 0610mm",
+                "host_sync_key": "wall/south",
+                "level": "Level 1",
+                "location": [1000.0, 0.0, 900.0],
+                "sill_height": 900.0
+            },
+            {
+                "sync_key": "door/915",
+                "kind": "family_instance",
+                "category": "OST_Doors",
+                "family_name": "Single-Flush",
+                "type_name": "0915 x 2134mm",
+                "host_sync_key": "wall/south",
+                "level": "Level 1",
+                "location": [3000.0, 0.0, 0.0]
+            },
+            {
+                "sync_key": "door/imp",
+                "kind": "family_instance",
+                "category": "OST_Doors",
+                "family_name": "Single-Flush",
+                "type_name": "36\" x 84\"",
+                "host_sync_key": "wall/south",
+                "level": "Level 1",
+                "location": [5000.0, 0.0, 0.0]
+            },
+            {
+                "sync_key": "win/param-wins",
+                "kind": "family_instance",
+                "category": "OST_Windows",
+                "family_name": "Fixed Window",
+                "type_name": "0610 x 0610mm Overridden",
+                "host_sync_key": "wall/south",
+                "level": "Level 1",
+                "location": [7000.0, 0.0, 900.0],
+                "sill_height": 900.0,
+                "parameters": { "Width": 800.0, "Height": 1200.0 }
+            },
+            {
+                "sync_key": "door/field-dims",
+                "kind": "family_instance",
+                "category": "OST_Doors",
+                "family_name": "Single-Flush",
+                "type_name": "Special Entry",
+                "host_sync_key": "wall/south",
+                "level": "Level 1",
+                "location": [9000.0, 0.0, 0.0],
+                "opening_dims_mm": [1050.0, 2200.0]
+            },
+            {
+                "sync_key": "win/unknown",
+                "kind": "family_instance",
+                "category": "OST_Windows",
+                "family_name": "Generic Window",
+                "type_name": "Custom Opaque",
+                "host_sync_key": "wall/south",
+                "level": "Level 1",
+                "location": [11000.0, 0.0, 900.0],
+                "sill_height": 900.0
+            }
+        ]
+    });
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    let win_types = res.project["types"]["window"].as_object().unwrap();
+    let door_types = res.project["types"]["door"].as_object().unwrap();
+
+    assert!((win_types["0610 x 0610mm"]["width"].as_f64().unwrap() - 610.0).abs() < 1e-6);
+    assert!((win_types["0610 x 0610mm"]["height"].as_f64().unwrap() - 610.0).abs() < 1e-6);
+    assert!((door_types["0915 x 2134mm"]["width"].as_f64().unwrap() - 915.0).abs() < 1e-6);
+    assert!((door_types["0915 x 2134mm"]["height"].as_f64().unwrap() - 2134.0).abs() < 1e-6);
+    assert!((door_types["36\" x 84\""]["width"].as_f64().unwrap() - 914.4).abs() < 0.1);
+    assert!((door_types["36\" x 84\""]["height"].as_f64().unwrap() - 2133.6).abs() < 0.1);
+    assert!((win_types["0610 x 0610mm Overridden"]["width"].as_f64().unwrap() - 800.0).abs() < 1e-6);
+    assert!((win_types["0610 x 0610mm Overridden"]["height"].as_f64().unwrap() - 1200.0).abs() < 1e-6);
+    assert!((door_types["Special Entry"]["width"].as_f64().unwrap() - 1050.0).abs() < 1e-6);
+    assert!((door_types["Special Entry"]["height"].as_f64().unwrap() - 2200.0).abs() < 1e-6);
+    assert!((win_types["Custom Opaque"]["width"].as_f64().unwrap() - 1200.0).abs() < 1e-6);
+    assert!((win_types["Custom Opaque"]["height"].as_f64().unwrap() - 1500.0).abs() < 1e-6);
+
+    let fallbacks: Vec<&Value> = res
+        .diagnostics
+        .iter()
+        .filter(|d| d["code"] == "BIMCRAFT_OPENING_DIMS_FALLBACK")
+        .collect();
+    assert_eq!(fallbacks.len(), 1, "only the unparseable unknown type should warn");
+    assert_eq!(fallbacks[0]["level"], "warn");
+    assert_eq!(fallbacks[0]["metrics"]["sync_key"], "win/unknown");
+    assert_eq!(fallbacks[0]["metrics"]["type_name"], "Custom Opaque");
+
+    // 2. Patching an existing --base opening family preserves --base Width/Height with NO fallback warning
+    let base = json!({
+        "uid": 202601,
+        "types": { "wall": { "Ext 200": { "thickness": 200.0 } } },
+        "families": {
+            "Studio Door": {
+                "category": "door",
+                "parameters": [
+                    { "name": "Width", "kind": "length", "value": 850.0 },
+                    { "name": "Height", "kind": "length", "value": 2050.0 }
+                ],
+                "types": { "Custom Flush": { "Width": 850.0, "Height": 2050.0 } },
+                "forms": []
+            }
+        },
+        "library": {
+            "1": { "kind": "type:wall", "name": "Ext 200", "guid": "wt-200" },
+            "2": { "kind": "family", "name": "Studio Door", "guid": "fam-studio-door" },
+            "3": { "kind": "family-type", "name": "Studio Door: Custom Flush", "guid": "ft-studio-flush" },
+            "4": { "kind": "parameter", "name": "bimmux_sync_key", "guid": "p-sk" }
+        },
+        "parameters": {
+            "bimmux_sync_key": { "kind": "text", "scope": "instance", "categories": ["wall", "door"] }
+        },
+        "elements": {
+            "10": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "11": {
+                "guid": "w-1", "category": "wall", "type": "wt-200", "level": "lvl-1",
+                "start": [0.0, 0.0], "end": [5000.0, 0.0], "height": 3000.0,
+                "params": { "p-sk": "wall/1" }
+            },
+            "12": {
+                "guid": "d-1", "category": "door", "family": "fam-studio-door", "type": "ft-studio-flush",
+                "host": "w-1", "offset": 2000.0, "sill": 0.0,
+                "params": { "p-sk": "door/base-1" }
+            }
+        }
+    });
+    let ir_patch = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:base-dims" },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "wall/1", "kind": "wall", "level": "Level 1", "type_name": "Ext 200",
+                "height": 3000.0,
+                "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [5000.0, 0.0, 0.0] }
+            },
+            {
+                "sync_key": "door/base-1",
+                "kind": "family_instance",
+                "category": "OST_Doors",
+                "family_name": "Studio Door",
+                "type_name": "Custom Flush",
+                "host_sync_key": "wall/1",
+                "level": "Level 1",
+                "location": [2500.0, 0.0, 0.0]
+            }
+        ]
+    });
+    let patched = convert_ir_to_bimc_project_with_diagnostics(&ir_patch, Some(base), None).unwrap();
+    assert!(
+        !patched.diagnostics.iter().any(|d| d["code"] == "BIMCRAFT_OPENING_DIMS_FALLBACK"),
+        "existing --base family Width/Height must satisfy opening dims without fallback warning"
+    );
+    let fam_ty = &patched.project["families"]["Studio Door"]["types"]["Custom Flush"];
+    assert!((fam_ty["Width"].as_f64().unwrap() - 850.0).abs() < 1e-6);
+    assert!((fam_ty["Height"].as_f64().unwrap() - 2050.0).abs() < 1e-6);
+}
+
+#[test]
+fn p1_door_hinge_side_consistent_across_all_four_wall_directions_and_roundtrip() {
+    // 4 walls along +X (south), -X (north), +Y (east), -Y (west), each with 2 doors:
+    //   flip_hand = false -> BIMCraft hinge at start jamb (-u) -> IR hand = -u
+    //   flip_hand = true  -> BIMCraft hinge at end jamb (+u)   -> IR hand = +u
+    let walls = [
+        ("south", [0.0, 0.0], [6000.0, 0.0], [1.0, 0.0]),
+        ("north", [6000.0, 6000.0], [0.0, 6000.0], [-1.0, 0.0]),
+        ("east", [6000.0, 0.0], [6000.0, 6000.0], [0.0, 1.0]),
+        ("west", [0.0, 6000.0], [0.0, 0.0], [0.0, -1.0]),
+    ];
+
+    let mut elements = Map::new();
+    elements.insert(
+        "1".to_string(),
+        json!({ "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 }),
+    );
+    let mut id_counter = 10u64;
+    for (name, s, e, _u) in walls {
+        let wg = format!("wall-{name}");
+        elements.insert(
+            id_counter.to_string(),
+            json!({
+                "guid": wg, "category": "wall", "type": "wt-200", "level": "lvl-1",
+                "start": s, "end": e, "height": 3000.0
+            }),
+        );
+        id_counter += 1;
+        for (flip_hand, off) in [(false, 2000.0), (true, 4000.0)] {
+            let dg = format!("door-{name}-{}", if flip_hand { "end" } else { "start" });
+            elements.insert(
+                id_counter.to_string(),
+                json!({
+                    "guid": dg, "category": "door", "type": "dt-900", "host": wg,
+                    "offset": off, "sill": 0.0, "flip_facing": false, "flip_hand": flip_hand
+                }),
+            );
+            id_counter += 1;
+        }
+    }
+
+    let project = json!({
+        "uid": 202602,
+        "types": {
+            "wall": { "Ext 200": { "thickness": 200.0 } },
+            "door": { "0915 x 2134mm": { "width": 915.0, "height": 2134.0, "sill": 0.0 } }
+        },
+        "library": {
+            "1": { "kind": "type:wall", "name": "Ext 200", "guid": "wt-200" },
+            "2": { "kind": "type:door", "name": "0915 x 2134mm", "guid": "dt-900" }
+        },
+        "elements": elements
+    });
+
+    // 1. bimcraft read -> verify IR `hand` points toward the true physical hinge jamb
+    let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    let ir_elems = ir["elements"].as_array().unwrap();
+    for (name, _s, _e, u) in walls {
+        for (flip_hand, tag, exp_sign) in [(false, "start", -1.0), (true, "end", 1.0)] {
+            let guid = format!("door-{name}-{tag}");
+            let d = ir_elems
+                .iter()
+                .find(|el| el["extensions"]["bimcraft_guid"] == guid)
+                .expect("door exported");
+            let hand = d["hand"].as_array().unwrap();
+            let hx = hand[0].as_f64().unwrap();
+            let hy = hand[1].as_f64().unwrap();
+            assert!(
+                (hx - u[0] * exp_sign).abs() < 1e-6 && (hy - u[1] * exp_sign).abs() < 1e-6,
+                "wall={name} flip_hand={flip_hand}: expected hand=[{}, {}], got [{hx}, {hy}]",
+                u[0] * exp_sign,
+                u[1] * exp_sign
+            );
+        }
+    }
+
+    // 2. bimcraft write (fresh, no --base) -> verify every door recovers exact `flip_hand`
+    let written = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    let w_elems = written.project["elements"].as_object().unwrap();
+    for (name, _s, _e, _u) in walls {
+        for (flip_hand, tag) in [(false, "start"), (true, "end")] {
+            let guid = format!("door-{name}-{tag}");
+            let d = w_elems
+                .values()
+                .find(|el| el["guid"] == guid)
+                .expect("door written");
+            assert_eq!(
+                d["flip_hand"],
+                json!(flip_hand),
+                "round-trip mismatch on wall={name} tag={tag}"
+            );
+        }
+    }
+
+    // 3. Direct Revit-pulled door check: south wall (start=[0,0] -> end=[6000,0], u=[1,0]),
+    //    Revit M_Single-Flush with hand=[1,0,0] hinges at EAST jamb (+u = s1) -> flip_hand=true!
+    //    And optional extensions.hinge_side="start" explicitly overrides hand to flip_hand=false.
+    let revit_ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:hinge-test" },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "wall/south", "kind": "wall", "level": "Level 1", "type_name": "Ext 200",
+                "height": 3000.0,
+                "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [6000.0, 0.0, 0.0] }
+            },
+            {
+                "sync_key": "door/east-hinge",
+                "kind": "family_instance",
+                "category": "OST_Doors",
+                "family_name": "Single-Flush",
+                "type_name": "0915 x 2134mm",
+                "host_sync_key": "wall/south",
+                "level": "Level 1",
+                "location": [2000.0, 0.0, 0.0],
+                "facing": [0.0, 1.0, 0.0],
+                "hand": [1.0, 0.0, 0.0]
+            },
+            {
+                "sync_key": "door/override-start",
+                "kind": "family_instance",
+                "category": "OST_Doors",
+                "family_name": "Single-Flush",
+                "type_name": "0915 x 2134mm",
+                "host_sync_key": "wall/south",
+                "level": "Level 1",
+                "location": [4000.0, 0.0, 0.0],
+                "facing": [0.0, 1.0, 0.0],
+                "hand": [1.0, 0.0, 0.0],
+                "extensions": { "hinge_side": "start" }
+            }
+        ]
+    });
+    let revit_written = convert_ir_to_bimc_project_with_diagnostics(&revit_ir, None, None).unwrap();
+    let rw_elems = revit_written.project["elements"].as_object().unwrap();
+    let d_east = rw_elems
+        .values()
+        .find(|el| {
+            el["category"] == "door"
+                && (el["offset"].as_f64().unwrap() - 2000.0).abs() < 1.0
+        })
+        .unwrap();
+    assert_eq!(
+        d_east["flip_hand"], true,
+        "Revit south-wall hand=[1,0,0] hinges at east jamb (+u = s1) -> flip_hand=true"
+    );
+    let d_override = rw_elems
+        .values()
+        .find(|el| {
+            el["category"] == "door"
+                && (el["offset"].as_f64().unwrap() - 4000.0).abs() < 1.0
+        })
+        .unwrap();
+    assert_eq!(
+        d_override["flip_hand"], false,
+        "extensions.hinge_side='start' must override hand to flip_hand=false"
+    );
+}
+
+#[test]
+fn pr50_review_base_type_change_and_zero_inch_imperial_type_names() {
+    // Finding 1: Changing an existing --base opening's type_name ("1200 x 1500mm" -> "0610 x 0610mm")
+    // must NOT copy the old type's 1200x1500 dimensions into the new type, and switching to another
+    // existing --base type ("Custom Narrow" 500x1100) must read that target type's dims.
+    let base = json!({
+        "uid": 202650,
+        "types": {
+            "wall": { "Ext 200": { "thickness": 200.0 } },
+            "window": {
+                "1200 x 1500mm": { "width": 1200.0, "height": 1500.0, "sill": 900.0 },
+                "Custom Narrow": { "width": 500.0, "height": 1100.0, "sill": 1000.0 }
+            }
+        },
+        "library": {
+            "1": { "kind": "type:wall", "name": "Ext 200", "guid": "wt-200" },
+            "2": { "kind": "type:window", "name": "1200 x 1500mm", "guid": "wint-1200" },
+            "3": { "kind": "type:window", "name": "Custom Narrow", "guid": "wint-narrow" },
+            "4": { "kind": "parameter", "name": "bimmux_sync_key", "guid": "p-sk" }
+        },
+        "parameters": {
+            "bimmux_sync_key": { "kind": "text", "scope": "instance", "categories": ["wall", "window", "door"] }
+        },
+        "elements": {
+            "10": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "11": {
+                "guid": "w-1", "category": "wall", "type": "wt-200", "level": "lvl-1",
+                "start": [0.0, 0.0], "end": [12000.0, 0.0], "height": 3000.0,
+                "params": { "p-sk": "wall/1" }
+            },
+            "12": {
+                "guid": "win-1", "category": "window", "type": "wint-1200",
+                "host": "w-1", "offset": 2000.0, "sill": 900.0,
+                "params": { "p-sk": "win/retype-new" }
+            },
+            "13": {
+                "guid": "win-2", "category": "window", "type": "wint-1200",
+                "host": "w-1", "offset": 5000.0, "sill": 900.0,
+                "params": { "p-sk": "win/retype-existing" }
+            }
+        }
+    });
+
+    // Finding 2: Imperial feet-inches with 0" (e.g. "3'-0\" x 7'-0\"", "3'-0\" x 6'-8\"", "2'-0\" x 4'-0\"")
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:pr50-review" },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "wall/1", "kind": "wall", "level": "Level 1", "type_name": "Ext 200",
+                "height": 3000.0,
+                "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [12000.0, 0.0, 0.0] }
+            },
+            {
+                "sync_key": "win/retype-new",
+                "kind": "family_instance",
+                "category": "OST_Windows",
+                "family_name": "Fixed Window",
+                "type_name": "0610 x 0610mm",
+                "host_sync_key": "wall/1",
+                "level": "Level 1",
+                "location": [2000.0, 0.0, 900.0],
+                "sill_height": 900.0
+            },
+            {
+                "sync_key": "win/retype-existing",
+                "kind": "family_instance",
+                "category": "OST_Windows",
+                "family_name": "Fixed Window",
+                "type_name": "Custom Narrow",
+                "host_sync_key": "wall/1",
+                "level": "Level 1",
+                "location": [5000.0, 0.0, 1000.0],
+                "sill_height": 1000.0
+            },
+            {
+                "sync_key": "door/ft-in-zero-1",
+                "kind": "family_instance",
+                "category": "OST_Doors",
+                "family_name": "Single-Flush",
+                "type_name": "3'-0\" x 7'-0\"",
+                "host_sync_key": "wall/1",
+                "level": "Level 1",
+                "location": [7500.0, 0.0, 0.0]
+            },
+            {
+                "sync_key": "door/ft-in-zero-2",
+                "kind": "family_instance",
+                "category": "OST_Doors",
+                "family_name": "Single-Flush",
+                "type_name": "3'-0\" x 6'-8\"",
+                "host_sync_key": "wall/1",
+                "level": "Level 1",
+                "location": [9500.0, 0.0, 0.0]
+            },
+            {
+                "sync_key": "win/ft-in-zero-3",
+                "kind": "family_instance",
+                "category": "OST_Windows",
+                "family_name": "Fixed Window",
+                "type_name": "2'-0\" x 4'-0\"",
+                "host_sync_key": "wall/1",
+                "level": "Level 1",
+                "location": [11000.0, 0.0, 900.0],
+                "sill_height": 900.0
+            }
+        ]
+    });
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, Some(base), None).unwrap();
+    let win_types = res.project["types"]["window"].as_object().unwrap();
+    let door_types = res.project["types"]["door"].as_object().unwrap();
+
+    // Finding 1 assertions
+    assert!((win_types["0610 x 0610mm"]["width"].as_f64().unwrap() - 610.0).abs() < 1e-6);
+    assert!((win_types["0610 x 0610mm"]["height"].as_f64().unwrap() - 610.0).abs() < 1e-6);
+    assert!((win_types["Custom Narrow"]["width"].as_f64().unwrap() - 500.0).abs() < 1e-6);
+    assert!((win_types["Custom Narrow"]["height"].as_f64().unwrap() - 1100.0).abs() < 1e-6);
+
+    // Finding 2 assertions
+    assert!((door_types["3'-0\" x 7'-0\""]["width"].as_f64().unwrap() - 914.4).abs() < 0.1);
+    assert!((door_types["3'-0\" x 7'-0\""]["height"].as_f64().unwrap() - 2133.6).abs() < 0.1);
+    assert!((door_types["3'-0\" x 6'-8\""]["width"].as_f64().unwrap() - 914.4).abs() < 0.1);
+    assert!((door_types["3'-0\" x 6'-8\""]["height"].as_f64().unwrap() - 2032.0).abs() < 0.1);
+    assert!((win_types["2'-0\" x 4'-0\""]["width"].as_f64().unwrap() - 609.6).abs() < 0.1);
+    assert!((win_types["2'-0\" x 4'-0\""]["height"].as_f64().unwrap() - 1219.2).abs() < 0.1);
+
+    assert!(
+        !res.diagnostics.iter().any(|d| d["code"] == "BIMCRAFT_OPENING_DIMS_FALLBACK"),
+        "none of the valid retyped or imperial 0\" openings should emit fallback warning: {:?}",
+        res.diagnostics
+    );
+    // Top-level zero dimension must still be rejected
+    assert_eq!(parse_opening_dims_from_type_name("0 x 2100"), None);
+}

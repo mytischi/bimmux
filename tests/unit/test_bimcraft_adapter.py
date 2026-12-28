@@ -1136,4 +1136,188 @@ def test_bimcraft_phase2b_drawings_cli_schema_and_roundtrip(tmp_path: Path) -> N
         )
 
 
+def test_bimmux_bimcraft_stream_b_visual_fidelity_fixes(tmp_path: Path):
+    """Stream B: opening dims parsing/fallback, door hinge sign, starter title block & north arrow, room tag suppression, detail_number."""
+    plugin = _find_bimcraft_plugin_bin()
+    if plugin is None:
+        pytest.skip("bimmux-bimcraft binary not available in this environment")
+
+    ir = {
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": {"id": "revit:stream-b-cli"},
+        "elements": [
+            {"sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0},
+            {
+                "sync_key": "wall/south",
+                "kind": "wall",
+                "level": "Level 1",
+                "type_name": "Ext 200",
+                "height": 3000.0,
+                "curve": {"type": "line", "start": [0.0, 0.0, 0.0], "end": [6000.0, 0.0, 0.0]},
+            },
+            {
+                "sync_key": "win/610",
+                "kind": "family_instance",
+                "category": "OST_Windows",
+                "family_name": "Fixed Window",
+                "type_name": "0610 x 0610mm",
+                "host_sync_key": "wall/south",
+                "level": "Level 1",
+                "location": [1500.0, 0.0, 900.0],
+                "sill_height": 900.0,
+            },
+            {
+                "sync_key": "door/915",
+                "kind": "family_instance",
+                "category": "OST_Doors",
+                "family_name": "Single-Flush",
+                "type_name": "0915 x 2134mm",
+                "host_sync_key": "wall/south",
+                "level": "Level 1",
+                "location": [3500.0, 0.0, 0.0],
+                "facing": [0.0, 1.0, 0.0],
+                "hand": [1.0, 0.0, 0.0],
+            },
+            {
+                "sync_key": "room/living",
+                "kind": "room",
+                "level": "Level 1",
+                "name": "LIVING",
+                "number": "101",
+                "location": [3000.0, 2000.0, 0.0],
+            },
+        ],
+        "drawings": {
+            "complete": True,
+            "views": [
+                {
+                    "sync_key": "revit/floor_plan/L1",
+                    "kind": "floor_plan",
+                    "name": "Level 1",
+                    "level": "Level 1",
+                    "primary": True,
+                },
+                {
+                    "sync_key": "revit/elevation/south",
+                    "kind": "elevation",
+                    "name": "South Elevation",
+                    "number": "-",
+                    "line": {"start": [0.0, -1000.0], "end": [6000.0, -1000.0]},
+                    "mark": [3000.0, -1500.0],
+                },
+                {
+                    "sync_key": "revit/detail/door-1",
+                    "kind": "detail",
+                    "name": "DOOR DETAIL 1",
+                    "number": None,
+                    "parent_view_key": "revit/floor_plan/L1",
+                    "region": [[2800.0, -400.0], [4200.0, 1200.0]],
+                    "scale": 10.0,
+                },
+                {
+                    "sync_key": "revit/sheet/A101",
+                    "kind": "sheet",
+                    "number": "A-101",
+                    "name": "Ground Floor",
+                    "size": "A3",
+                    "width_mm": 420.0,
+                    "height_mm": 297.0,
+                    "titleblock": {"family_name": "A3 Metric", "type_name": "A3"},
+                    "parameters": {"Drawn By": "Designer", "Checked By": "Lead"},
+                },
+            ],
+            "items": [
+                {
+                    "sync_key": "revit/tag/room-1",
+                    "kind": "tag",
+                    "view_key": "revit/floor_plan/L1",
+                    "target_key": "room/living",
+                    "at": [3000.0, 2000.0],
+                    "host_center": [3000.0, 2000.0],
+                    "leader": False,
+                    "field": "Name",
+                },
+                {
+                    "sync_key": "revit/sym/north",
+                    "kind": "annotation_symbol",
+                    "view_key": "revit/sheet/A101",
+                    "family_name": "North Arrow",
+                    "type_name": "Standard",
+                    "at": [50.0, 250.0],
+                },
+                {
+                    "sync_key": "revit/vp/elev",
+                    "kind": "viewport",
+                    "sheet_key": "revit/sheet/A101",
+                    "view_key": "revit/elevation/south",
+                    "center_mm": [130.0, 180.0],
+                    "scale": 100.0,
+                    "detail_number": 3,
+                },
+                {
+                    "sync_key": "revit/vp/det",
+                    "kind": "viewport",
+                    "sheet_key": "revit/sheet/A101",
+                    "view_key": "revit/detail/door-1",
+                    "center_mm": [300.0, 180.0],
+                    "scale": 10.0,
+                    "detail_number": 4,
+                },
+            ],
+        },
+    }
+
+    ir_path = tmp_path / "stream_b.ir.json"
+    ir_path.write_text(json.dumps(ir), encoding="utf-8")
+    out_bimc = tmp_path / "stream_b.bimc"
+    proc = subprocess.run(
+        [str(plugin), "write", str(out_bimc), str(ir_path), "--plain-json", "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    meta = json.loads(proc.stdout.strip())
+    assert meta["ok"] is True
+    proj = json.loads(out_bimc.read_text(encoding="utf-8"))
+
+    # P2/X1: 0610 x 0610mm window & 0915 x 2134mm door
+    assert proj["types"]["window"]["0610 x 0610mm"]["width"] == pytest.approx(610.0)
+    assert proj["types"]["window"]["0610 x 0610mm"]["height"] == pytest.approx(610.0)
+    assert proj["types"]["door"]["0915 x 2134mm"]["width"] == pytest.approx(915.0)
+    assert proj["types"]["door"]["0915 x 2134mm"]["height"] == pytest.approx(2134.0)
+
+    # P1: Revit hand=[1,0,0] on south wall (+X) -> flip_hand=True
+    doors = [e for e in proj["elements"].values() if e["category"] == "door"]
+    assert len(doors) == 1 and doors[0]["flip_hand"] is True
+
+    # P4: Redundant non-leader room tag suppressed
+    tags = [e for e in proj["elements"].values() if e["category"] == "tag"]
+    assert len(tags) == 0
+
+    # S5/S10: Starter ISO title block & North Arrow symbols + stub diagnostics
+    assert len(proj["families"]["A3 Metric"]["symbols"]) >= 18
+    na_syms = proj["families"]["North Arrow"]["symbols"]
+    assert any("arc" in s for s in na_syms)
+    assert any("fill" in s for s in na_syms)
+    assert any((s.get("text") or {}).get("value") == "N" for s in na_syms)
+
+    # S7/S8: Elevation & detail numbers backfilled and viewport titles include detail numbers
+    elev = next(e for e in proj["elements"].values() if e["category"] == "elevation")
+    det = next(e for e in proj["elements"].values() if e["category"] == "detail")
+    assert elev["number"] == "3"
+    assert det["number"] == "4"
+    vps = [e for e in proj["elements"].values() if e["category"] == "viewport"]
+    assert all("detail_number" not in vp for vp in vps)
+    assert {vp.get("title_text") for vp in vps} == {"3 {View Name}", "4 {View Name}"}
+
+    diag_codes = {d["code"] for d in meta.get("diagnostics", [])}
+    assert "BIMCRAFT_DRAWING_STUB_FAMILY" in diag_codes
+    assert "BIMCRAFT_ROOM_TAG_REDUNDANT" in diag_codes
+    assert "DRAWING_TYPE_SIMPLIFIED" in diag_codes
+    assert "BIMCRAFT_OPENING_DIMS_FALLBACK" not in diag_codes
+
+
+
 

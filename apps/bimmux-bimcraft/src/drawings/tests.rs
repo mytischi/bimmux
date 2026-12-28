@@ -1085,11 +1085,11 @@ fn f2_untransform_handles_opening_toposolid_points_split_lines_and_rotated_door_
     let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
     let elems = res.project["elements"].as_object().unwrap();
 
-    // 1. Hosted door on 90°-rotated wall keeps offset=2000 and unflipped facing/hand!
+    // 1. Hosted door on 90°-rotated wall keeps offset=2000, unflipped facing, and +u hand -> flip_hand=true!
     let door = elems.values().find(|e| e["category"] == "door").expect("door written");
     assert!((door["offset"].as_f64().unwrap() - 2000.0).abs() <= 0.5);
     assert_eq!(door["flip_facing"], false, "facing vector must rotate with wall");
-    assert_eq!(door["flip_hand"], false, "hand vector must rotate with wall");
+    assert_eq!(door["flip_hand"], true, "hand=[+1,0,0] (+u) rotates with wall and hinges at end jamb (+u)");
 
     // 2. Wall opening keeps exact offset=4500 and sill=900 under 90° rotation + base shift!
     let opening = elems.values().find(|e| e["category"] == "window").expect("opening written");
@@ -4115,4 +4115,396 @@ fn phase2b_revit_default_elevations_dash_number_and_duplicate_section_numbers_st
             && d["metrics"]["kind"] == "section"
             && d["metrics"]["number"] == "A"
     }));
+}
+
+#[test]
+fn s5_s10_synthesized_titleblock_and_north_arrow_emit_real_geometry_and_stub_warn() {
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:stub-families" },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 }
+        ],
+        "drawings": {
+            "complete": true,
+            "views": [
+                { "sync_key": "revit/floor_plan/L1", "kind": "floor_plan", "name": "Level 1", "level": "Level 1", "primary": true },
+                {
+                    "sync_key": "revit/sheet/A101",
+                    "kind": "sheet",
+                    "number": "A-101",
+                    "name": "Floor Plan & Elevations",
+                    "size": "A3",
+                    "width_mm": 420.0,
+                    "height_mm": 297.0,
+                    "titleblock": { "family_name": "A3 Metric Title Block", "type_name": "A3 Landscape" },
+                    "parameters": {
+                        "Drawn By": "Architect A",
+                        "Checked By": "Reviewer B"
+                    }
+                },
+                {
+                    "sync_key": "revit/sheet/SMALL",
+                    "kind": "sheet",
+                    "number": "S-1",
+                    "name": "Small Sheet",
+                    "size": "Custom",
+                    "width_mm": 120.0,
+                    "height_mm": 100.0,
+                    "titleblock": { "family_name": "Compact TB", "type_name": "Mini" }
+                }
+            ],
+            "items": [
+                {
+                    "sync_key": "revit/sym/north-en",
+                    "kind": "annotation_symbol",
+                    "view_key": "revit/sheet/A101",
+                    "family_name": "M_North Arrow 1",
+                    "type_name": "Standard",
+                    "at": [60.0, 250.0]
+                },
+                {
+                    "sync_key": "revit/sym/north-ru",
+                    "kind": "annotation_symbol",
+                    "view_key": "revit/floor_plan/L1",
+                    "family_name": "Стрелка Севера",
+                    "type_name": "Default",
+                    "at": [500.0, 500.0]
+                },
+                {
+                    "sync_key": "revit/sym/generic",
+                    "kind": "annotation_symbol",
+                    "view_key": "revit/sheet/A101",
+                    "family_name": "Custom Datum Marker",
+                    "type_name": "Type 1",
+                    "at": [100.0, 250.0]
+                }
+            ]
+        }
+    });
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    let fams = res.project["families"].as_object().unwrap();
+
+    // 1. Starter Title Block has outer paper border, inner margin border, ISO box dividers,
+    //    Drawn By / Checked By parameters, and labels for Sheet Number, Sheet Name, Scale, Drawn By, Checked By, Date.
+    let tb = &fams["A3 Metric Title Block"];
+    assert_eq!(tb["category"], "title_block");
+    let tb_params = tb["parameters"].as_array().unwrap();
+    assert!(tb_params.iter().any(|p| p["name"] == "Sheet Width"));
+    assert!(tb_params.iter().any(|p| p["name"] == "Sheet Height"));
+    assert!(tb_params.iter().any(|p| p["name"] == "Drawn By" && p["instance"] == true));
+    assert!(tb_params.iter().any(|p| p["name"] == "Checked By" && p["instance"] == true));
+
+    let tb_syms = tb["symbols"].as_array().unwrap();
+    assert!(tb_syms.len() >= 18, "title block must include borders, dividers, captions, and dynamic labels");
+    let label_params: HashSet<String> = tb_syms
+        .iter()
+        .filter_map(|s| s.get("text")?.get("parts")?.as_array())
+        .flatten()
+        .filter_map(|p| p.get("parameter").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    for expected in ["Sheet Number", "Sheet Name", "Scale", "Drawn By", "Checked By", "Sheet Issue Date"] {
+        assert!(
+            label_params.contains(expected),
+            "title block missing label for '{expected}'; found {label_params:?}"
+        );
+    }
+
+    // Small sheet title block still synthesizes cleanly without error
+    assert!(fams.contains_key("Compact TB"));
+
+    // 2. North Arrow (EN & RU) has full circle arc (0..360), crosshairs, fill arrow, and "N" text
+    for fam_name in ["M_North Arrow 1", "Стрелка Севера"] {
+        let na = &fams[fam_name];
+        assert_eq!(na["category"], "annotation");
+        let syms = na["symbols"].as_array().unwrap();
+        assert!(syms.iter().any(|s| s.get("arc").is_some()), "{fam_name} needs compass ring arc");
+        assert!(syms.iter().any(|s| s.get("fill").is_some()), "{fam_name} needs filled directional pointer");
+        assert!(
+            syms.iter().any(|s| s.get("text").and_then(|t| t.get("value")).and_then(Value::as_str) == Some("N")),
+            "{fam_name} needs 'N' label"
+        );
+    }
+
+    // 3. Explicit BIMCRAFT_DRAWING_STUB_FAMILY warnings emitted for every synthesized family
+    let stub_warns: Vec<&Value> = res
+        .diagnostics
+        .iter()
+        .filter(|d| d["code"] == "BIMCRAFT_DRAWING_STUB_FAMILY" && d["level"] == "warn")
+        .collect();
+    assert_eq!(stub_warns.len(), 5, "2 title blocks + 3 annotation symbols must emit stub warnings");
+    assert!(stub_warns.iter().any(|d| d["metrics"]["family_name"] == "M_North Arrow 1" && d["metrics"]["preset"] == "north_arrow"));
+    assert!(stub_warns.iter().any(|d| d["metrics"]["family_name"] == "Custom Datum Marker" && d["metrics"]["preset"] == "generic_crosshair"));
+}
+
+#[test]
+fn p4_suppresses_redundant_room_tag_while_preserving_leader_and_custom_field_tags() {
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:room-tags-p4" },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            { "sync_key": "room/living", "kind": "room", "level": "Level 1", "name": "LIVING", "number": "101", "location": [2500.0, 2000.0, 0.0] }
+        ],
+        "drawings": {
+            "complete": true,
+            "views": [
+                { "sync_key": "revit/floor_plan/L1", "kind": "floor_plan", "name": "Level 1", "level": "Level 1", "primary": true }
+            ],
+            "items": [
+                {
+                    "sync_key": "revit/tag/room-default",
+                    "kind": "tag",
+                    "view_key": "revit/floor_plan/L1",
+                    "target_key": "room/living",
+                    "at": [2500.0, 2000.0],
+                    "host_center": [2500.0, 2000.0],
+                    "leader": false,
+                    "field": "Name"
+                },
+                {
+                    "sync_key": "revit/tag/room-leader",
+                    "kind": "tag",
+                    "view_key": "revit/floor_plan/L1",
+                    "target_key": "room/living",
+                    "at": [3500.0, 2800.0],
+                    "host_center": [2500.0, 2000.0],
+                    "leader": true,
+                    "field": "Name"
+                },
+                {
+                    "sync_key": "revit/tag/room-custom",
+                    "kind": "tag",
+                    "view_key": "revit/floor_plan/L1",
+                    "target_key": "room/living",
+                    "at": [2500.0, 1700.0],
+                    "host_center": [2500.0, 2000.0],
+                    "leader": false,
+                    "field": "Department"
+                }
+            ]
+        }
+    });
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    let tags: Vec<&Value> = res.project["elements"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|e| e["category"] == "tag")
+        .collect();
+    assert_eq!(tags.len(), 2, "redundant non-leader Name room tag suppressed; leader & custom-field tags kept");
+    assert!(tags.iter().any(|t| t["leader"] == true));
+    assert!(tags.iter().any(|t| t["label"] == "Department"));
+    assert!(
+        res.diagnostics.iter().any(|d| d["code"] == "BIMCRAFT_ROOM_TAG_REDUNDANT" && d["metrics"]["sync_key"] == "revit/tag/room-default"),
+        "must emit BIMCRAFT_ROOM_TAG_REDUNDANT diagnostic"
+    );
+}
+
+#[test]
+fn s7_s8_elevation_and_detail_viewports_backfill_view_number_and_title_text_with_warn() {
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:s7-s8" },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 }
+        ],
+        "drawings": {
+            "complete": true,
+            "views": [
+                { "sync_key": "revit/floor_plan/L1", "kind": "floor_plan", "name": "Level 1", "level": "Level 1", "primary": true },
+                {
+                    "sync_key": "revit/elevation/south",
+                    "kind": "elevation",
+                    "name": "South Elevation",
+                    "number": "-",
+                    "line": { "start": [0.0, -1000.0], "end": [6000.0, -1000.0] },
+                    "mark": [3000.0, -1500.0]
+                },
+                {
+                    "sync_key": "revit/detail/door-1",
+                    "kind": "detail",
+                    "name": "DOOR DETAIL 1",
+                    "number": null,
+                    "parent_view_key": "revit/floor_plan/L1",
+                    "region": [[1000.0, -500.0], [2500.0, 1000.0]],
+                    "scale": 10.0
+                },
+                {
+                    "sync_key": "revit/sheet/A101",
+                    "kind": "sheet",
+                    "number": "A-101",
+                    "name": "Plans & Details",
+                    "size": "A3",
+                    "width_mm": 420.0,
+                    "height_mm": 297.0
+                }
+            ],
+            "items": [
+                {
+                    "sync_key": "revit/vp/elev",
+                    "kind": "viewport",
+                    "sheet_key": "revit/sheet/A101",
+                    "view_key": "revit/elevation/south",
+                    "center_mm": [120.0, 180.0],
+                    "scale": 100.0,
+                    "detail_number": 3
+                },
+                {
+                    "sync_key": "revit/vp/detail",
+                    "kind": "viewport",
+                    "sheet_key": "revit/sheet/A101",
+                    "view_key": "revit/detail/door-1",
+                    "center_mm": [300.0, 180.0],
+                    "scale": 10.0,
+                    "detail_number": 4
+                }
+            ]
+        }
+    });
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    assert_bimcraft_view_invariants(&res.project);
+    let elems = res.project["elements"].as_object().unwrap();
+
+    let elev = elems.values().find(|e| e["category"] == "elevation").unwrap();
+    assert_eq!(elev["number"], "3", "Elevation.number must be backfilled from viewport detail_number");
+
+    let det = elems.values().find(|e| e["category"] == "detail").unwrap();
+    assert_eq!(det["number"], "4", "DetailView.number must be backfilled from viewport detail_number");
+
+    let vp_elev = elems
+        .values()
+        .find(|e| e["category"] == "viewport" && e["view"] == elev["guid"])
+        .unwrap();
+    assert!(vp_elev.get("detail_number").is_none(), "Viewport.detail_number forbidden on elevation by Model::check()");
+    assert_eq!(vp_elev["title_text"], "3 {View Name}");
+
+    let vp_det = elems
+        .values()
+        .find(|e| e["category"] == "viewport" && e["view"] == det["guid"])
+        .unwrap();
+    assert!(vp_det.get("detail_number").is_none(), "Viewport.detail_number forbidden on detail by Model::check()");
+    assert_eq!(vp_det["title_text"], "4 {View Name}");
+
+    let warns: Vec<&Value> = res
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            d["code"] == "DRAWING_TYPE_SIMPLIFIED"
+                && d["level"] == "warn"
+                && d["metrics"]["bimcraft_limitation"] == "viewport_detail_number_section_only"
+        })
+        .collect();
+    assert_eq!(warns.len(), 2, "elevation & detail viewports must emit warn diagnostic explaining BIMCraft limitation");
+}
+
+#[test]
+fn pr50_review_rotated_site_transforms_hinge_side_vector_and_bbox_mm_axis() {
+    for rotation_deg in [90.0_f64, 180.0_f64] {
+        let ir = json!({
+            "schema_version": "0.4",
+            "units": "mm",
+            "coord_system": {
+                "origin": "project_base",
+                "offset": [0.0, 0.0, 0.0],
+                "rotation_deg": rotation_deg
+            },
+            "source": { "id": "revit:rotated-hinge-bbox" },
+            "extensions": {
+                "bimcraft_coordinates": { "base": [5000.0, 8000.0, 0.0], "survey": [0.0, 0.0, 0.0] }
+            },
+            "elements": [
+                { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                {
+                    "sync_key": "wall/south",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "type_name": "Ext 200",
+                    "height": 3000.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [9000.0, 0.0, 0.0] }
+                },
+                {
+                    "sync_key": "door/hinge-vec-start",
+                    "kind": "family_instance",
+                    "category": "OST_Doors",
+                    "family_name": "Single-Flush",
+                    "type_name": "0915 x 2134mm",
+                    "host_sync_key": "wall/south",
+                    "level": "Level 1",
+                    "location": [2000.0, 0.0, 0.0],
+                    "facing": [0.0, 1.0, 0.0],
+                    "hand": [1.0, 0.0, 0.0],
+                    "extensions": { "hinge_side": [-1.0, 0.0, 0.0] }
+                },
+                {
+                    "sync_key": "door/hinge-vec-end",
+                    "kind": "family_instance",
+                    "category": "OST_Doors",
+                    "family_name": "Single-Flush",
+                    "type_name": "0915 x 2134mm",
+                    "host_sync_key": "wall/south",
+                    "level": "Level 1",
+                    "location": [4500.0, 0.0, 0.0],
+                    "facing": [0.0, 1.0, 0.0],
+                    "hand": [-1.0, 0.0, 0.0],
+                    "extensions": { "hinge_side": [1.0, 0.0, 0.0] }
+                },
+                {
+                    "sync_key": "win/bbox-rotated",
+                    "kind": "family_instance",
+                    "category": "OST_Windows",
+                    "family_name": "Fixed Window",
+                    "type_name": "Special Glazing",
+                    "host_sync_key": "wall/south",
+                    "level": "Level 1",
+                    "location": [7000.0, 0.0, 900.0],
+                    "sill_height": 900.0,
+                    "bbox_mm": [[6575.0, -100.0, 900.0], [7425.0, 100.0, 2100.0]]
+                }
+            ]
+        });
+
+        let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+        let elems = res.project["elements"].as_object().unwrap();
+
+        let d_start = elems
+            .values()
+            .find(|e| e["category"] == "door" && (e["offset"].as_f64().unwrap() - 2000.0).abs() < 1.0)
+            .expect("door at 2000 written");
+        assert_eq!(
+            d_start["flip_hand"], false,
+            "rot={rotation_deg}: vector extensions.hinge_side=[-1,0,0] must rotate with wall -> flip_hand=false"
+        );
+
+        let d_end = elems
+            .values()
+            .find(|e| e["category"] == "door" && (e["offset"].as_f64().unwrap() - 4500.0).abs() < 1.0)
+            .expect("door at 4500 written");
+        assert_eq!(
+            d_end["flip_hand"], true,
+            "rot={rotation_deg}: vector extensions.hinge_side=[1,0,0] must rotate with wall -> flip_hand=true"
+        );
+
+        let win_ty = &res.project["types"]["window"]["Special Glazing"];
+        assert!(
+            (win_ty["width"].as_f64().unwrap() - 850.0).abs() < 1e-6,
+            "rot={rotation_deg}: bbox_mm width must pick dx=850 along unrotated wall, not wall thickness dy=200; got {}",
+            win_ty["width"]
+        );
+        assert!(
+            (win_ty["height"].as_f64().unwrap() - 1200.0).abs() < 1e-6,
+            "rot={rotation_deg}: bbox_mm height must be dz=1200; got {}",
+            win_ty["height"]
+        );
+        assert!(
+            !res.diagnostics.iter().any(|d| d["code"] == "BIMCRAFT_OPENING_DIMS_FALLBACK"),
+            "rot={rotation_deg}: bbox_mm should resolve without fallback warning"
+        );
+    }
 }
