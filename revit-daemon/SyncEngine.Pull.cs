@@ -1394,9 +1394,19 @@ namespace Bimmux.RevitDaemon
                     if ((fi is Mullion || fi is Panel) && fi.Host is Wall) continue;
 
                     var track = ElementTracker.TryRead(fi);
-                    // Only pull generic/component family instances that aren't already exported as Columns/Beams
+                    // Only pull 3D model/component family instances that aren't already exported as Columns/Beams
+                    // or owned by 2D drawings (OST_GenericAnnotation, OST_TitleBlocks, ViewSpecific instances)
                     if (trackedOnly && track == null) continue;
                     var catIdVal = fi.Category?.Id.Value ?? 0L;
+                    bool isAnnotationCategory = fi.Category != null && fi.Category.CategoryType == CategoryType.Annotation;
+                    if (ViewCoordProjector.ShouldSkipFamilyInstanceIn3DPull(
+                            fi.ViewSpecific,
+                            fi.Category != null ? (long?)catIdVal : null,
+                            isAnnotationCategory) ||
+                        catIdVal == (long)BuiltInCategory.OST_GenericAnnotation ||
+                        catIdVal == (long)BuiltInCategory.OST_TitleBlocks)
+                        continue;
+
                     if (catIdVal == (long)BuiltInCategory.OST_StructuralColumns ||
                         catIdVal == (long)BuiltInCategory.OST_Columns ||
                         catIdVal == (long)BuiltInCategory.OST_StructuralFraming)

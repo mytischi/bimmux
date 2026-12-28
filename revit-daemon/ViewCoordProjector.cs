@@ -846,6 +846,32 @@ namespace Bimmux.RevitDaemon
             }
         }
 
+        // Standard Revit BuiltInCategory numeric IDs for pure-managed 3D-pull filtering without RevitAPI.dll
+        public const long BuiltInCategoryGenericAnnotationId = -2000150L;
+        public const long BuiltInCategoryTitleBlocksId = -2000280L;
+
+        /// <summary>
+        /// Returns <c>true</c> when a <c>FamilyInstance</c> belongs to 2D view-specific drawings/annotations
+        /// (such as <c>OST_GenericAnnotation</c>, <c>OST_TitleBlocks</c>, or any <c>ViewSpecific</c> /
+        /// annotation-category instance) and must be excluded from the 3D <c>elements[]</c> pull loop
+        /// so it does not collide with <c>drawings.items[]</c> (<c>DUPLICATE_SYNC_KEY</c>).
+        /// </summary>
+        public static bool ShouldSkipFamilyInstanceIn3DPull(
+            bool viewSpecific,
+            long? builtInCategoryId,
+            bool isAnnotationCategory = false)
+        {
+            if (viewSpecific || isAnnotationCategory)
+                return true;
+            if (builtInCategoryId.HasValue &&
+                (builtInCategoryId.Value == BuiltInCategoryGenericAnnotationId ||
+                 builtInCategoryId.Value == BuiltInCategoryTitleBlocksId))
+            {
+                return true;
+            }
+            return false;
+        }
+
         /// <summary>
         /// Selects the best-matching loaded titleblock candidate by paper dimensions (<paramref name="targetWidthMm"/>
         /// × <paramref name="targetHeightMm"/>) within <paramref name="toleranceMm"/> (default 15 mm).

@@ -697,5 +697,25 @@ namespace Bimmux.RevitDaemon.Tests
         {
             Assert.Equal(expectedBip, ViewCoordProjector.ResolveSheetBuiltInParameterName(key));
         }
+
+        [Theory]
+        [InlineData(true, null, false, true)]
+        [InlineData(true, -2000080L, false, true)] // Any ViewSpecific instance (even if model category) -> skip in 3D pull
+        [InlineData(false, ViewCoordProjector.BuiltInCategoryGenericAnnotationId, false, true)] // OST_GenericAnnotation -> skip
+        [InlineData(false, ViewCoordProjector.BuiltInCategoryTitleBlocksId, false, true)]       // OST_TitleBlocks -> skip
+        [InlineData(false, -2000510L, true, true)]                                              // Annotation CategoryType -> skip
+        [InlineData(false, -2000080L, false, false)]                                            // 3D Furniture FamilyInstance -> keep
+        [InlineData(false, -2000151L, false, false)]                                            // 3D Generic Model -> keep
+        [InlineData(false, null, false, false)]
+        public void ShouldSkipFamilyInstanceIn3DPull_ExcludesViewSpecificAndAnnotationSymbols(
+            bool viewSpecific,
+            long? categoryId,
+            bool isAnnotationCategory,
+            bool expectedSkip)
+        {
+            Assert.Equal(
+                expectedSkip,
+                ViewCoordProjector.ShouldSkipFamilyInstanceIn3DPull(viewSpecific, categoryId, isAnnotationCategory));
+        }
     }
 }
