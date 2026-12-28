@@ -45,6 +45,170 @@ namespace Bimmux.RevitDaemon
         }
 
         // ------------------------------------------------------------------
+        // Pure-managed multi-pass dependency ordering (Phase 2b)
+        // ------------------------------------------------------------------
+
+        internal static int GetDrawingViewPassOrder(string kind)
+        {
+            switch ((kind ?? string.Empty).Trim().ToLowerInvariant())
+            {
+                case "floor_plan":
+                case "ceiling_plan":
+                case "section":
+                case "drafting":
+                    return 10; // Pass 1a
+                case "elevation":
+                    return 20; // Pass 1b (depends on host plan)
+                case "detail":
+                    return 25; // Pass 1b (depends on parent plan/section/elevation/detail)
+                case "sheet":
+                    return 30; // Pass 1c
+                default:
+                    return 40;
+            }
+        }
+
+        internal static int GetDrawingItemPassOrder(string kind)
+        {
+            switch ((kind ?? string.Empty).Trim().ToLowerInvariant())
+            {
+                case "text_note":
+                case "detail_line":
+                case "filled_region":
+                case "revision_cloud":
+                case "annotation_symbol":
+                    return 10; // Pass 2a
+                case "tag":
+                case "spot":
+                case "dimension":
+                    return 20; // Pass 2b (associative)
+                case "viewport":
+                    return 30; // Pass 2c (depends on sheet + view)
+                default:
+                    return 15;
+            }
+        }
+
+        /// <summary>
+        /// Sorts <c>drawings.views[]</c> into strict dependency order:
+        /// Pass 1a (<c>floor_plan</c>, <c>ceiling_plan</c>, <c>section</c>, <c>drafting</c>),
+        /// Pass 1b (<c>elevation</c>, <c>detail</c> topologically sorted on <c>parent_view_key</c>/<c>host_view_key</c>),
+        /// Pass 1c (<c>sheet</c>).
+        /// </summary>
+        internal static List<Dictionary<string, object>> SortDrawingViewsForApply(IList<Dictionary<string, object>> views)
+        {
+            var result = new List<Dictionary<string, object>>();
+            if (views == null || views.Count == 0)
+                return result;
+
+            int n = views.Count;
+            var indexBySyncKey = new Dictionary<string, int>(StringComparer.Ordinal);
+            var passOrder = new int[n];
+
+            for (int i = 0; i < n; i++)
+            {
+                var v = views[i];
+                string sk = JsonCodec.GetString(v, "sync_key", string.Empty)?.Trim() ?? string.Empty;
+                string kind = JsonCodec.GetString(v, "kind", string.Empty);
+                passOrder[i] = GetDrawingViewPassOrder(kind);
+                if (!string.IsNullOrEmpty(sk) && !indexBySyncKey.ContainsKey(sk))
+                    indexBySyncKey[sk] = i;
+            }
+
+            var inDegree = new int[n];
+            var dependents = new List<int>[n];
+            for (int i = 0; i < n; i++)
+                dependents[i] = new List<int>();
+
+            void AddDepEdge(int depIdx, int childIdx)
+            {
+                if (depIdx < 0 || depIdx == childIdx)
+                    return;
+                if (!dependents[depIdx].Contains(childIdx))
+                {
+                    dependents[depIdx].Add(childIdx);
+                    inDegree[childIdx]++;
+                }
+            }
+
+            for (int i = 0; i < n; i++)
+            {
+                var v = views[i];
+                string parentKey = JsonCodec.GetString(v, "parent_view_key")?.Trim();
+                if (!string.IsNullOrEmpty(parentKey) && indexBySyncKey.TryGetValue(parentKey, out int pIdx))
+                    AddDepEdge(pIdx, i);
+
+                string hostKey = JsonCodec.GetString(v, "host_view_key")?.Trim();
+                if (!string.IsNullOrEmpty(hostKey) && indexBySyncKey.TryGetValue(hostKey, out int hIdx))
+                    AddDepEdge(hIdx, i);
+            }
+
+            var emitted = new bool[n];
+            int remaining = n;
+            while (remaining > 0)
+            {
+                int bestIdx = -1;
+                for (int i = 0; i < n; i++)
+                {
+                    if (emitted[i] || inDegree[i] != 0)
+                        continue;
+                    if (bestIdx < 0 ||
+                        passOrder[i] < passOrder[bestIdx] ||
+                        (passOrder[i] == passOrder[bestIdx] && i < bestIdx))
+                    {
+                        bestIdx = i;
+                    }
+                }
+
+                if (bestIdx < 0)
+                {
+                    // Cycle fallback: emit remaining views by (passOrder, originalIndex)
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (emitted[i]) continue;
+                        if (bestIdx < 0 ||
+                            passOrder[i] < passOrder[bestIdx] ||
+                            (passOrder[i] == passOrder[bestIdx] && i < bestIdx))
+                        {
+                            bestIdx = i;
+                        }
+                    }
+                }
+
+                emitted[bestIdx] = true;
+                remaining--;
+                result.Add(views[bestIdx]);
+
+                foreach (int dep in dependents[bestIdx])
+                {
+                    if (inDegree[dep] > 0)
+                        inDegree[dep]--;
+                }
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Sorts <c>drawings.items[]</c> into strict dependency order:
+        /// Pass 2a (<c>text_note</c>, <c>detail_line</c>, <c>filled_region</c>, <c>revision_cloud</c>, <c>annotation_symbol</c>),
+        /// Pass 2b (<c>tag</c>, <c>spot</c>, <c>dimension</c>),
+        /// Pass 2c (<c>viewport</c>).
+        /// </summary>
+        internal static List<Dictionary<string, object>> SortDrawingItemsForApply(IList<Dictionary<string, object>> items)
+        {
+            if (items == null || items.Count == 0)
+                return new List<Dictionary<string, object>>();
+
+            return items
+                .Select((item, idx) => (Item: item, Order: GetDrawingItemPassOrder(JsonCodec.GetString(item, "kind", string.Empty)), Index: idx))
+                .OrderBy(x => x.Order)
+                .ThenBy(x => x.Index)
+                .Select(x => x.Item)
+                .ToList();
+        }
+
+        // ------------------------------------------------------------------
         // Plan: Drawings
         // ------------------------------------------------------------------
 
@@ -362,9 +526,10 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
-            // 2. Views pass
+            // 2. Views pass (Pass 1a: plans/sections/drafting -> Pass 1b: elevations/details -> Pass 1c: sheets)
+            var orderedViews = SortDrawingViewsForApply(views);
             bool anyViewMutated = false;
-            foreach (var v in views)
+            foreach (var v in orderedViews)
             {
                 string sk = JsonCodec.GetString(v, "sync_key", string.Empty);
                 string kind = (JsonCodec.GetString(v, "kind", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
@@ -375,7 +540,7 @@ namespace Bimmux.RevitDaemon
                     existingRec = null;
 
                 if (existingRec != null && existingRec.Element is View existingView &&
-                    BimBuilder.IsSupportedPhase1ViewKind(kind) &&
+                    BimBuilder.IsSupportedDrawingViewKind(kind) &&
                     PlanActionForTracked(existingRec.ContentHash, v, hashes, applyAnnotations: false) == "noop")
                 {
                     skipped++;
@@ -397,12 +562,15 @@ namespace Bimmux.RevitDaemon
                 {
                     buildCtx.TxContext.BeginElement();
                     var vRes = BimBuilder.UpsertDrawingView(
-                        buildCtx, v, existingRec, claimedViewIds, drawingsSourceId, hashes.Encoded);
+                        buildCtx, v, existingRec, claimedViewIds, drawingsSourceId, hashes.Encoded, viewFramesByKey);
                     doc.Regenerate();
                     buildCtx.TxContext.EndElement(keep: true);
                     buildCtx.TxContext.RecordElementMutated();
 
                     anyViewMutated = true;
+                    if (vRes.Action == "recreated")
+                        buildCtx.RecreatedSyncKeys.Add(sk);
+
                     viewFramesByKey[sk] = vRes.Frame;
                     tracked[sk] = new TrackRecord
                     {
@@ -440,22 +608,29 @@ namespace Bimmux.RevitDaemon
                 doc.Regenerate();
 
             // 3. Items pass:
-            //    Pass 3a: unhosted items (text_note, detail_line, filled_region, revision_cloud, and unsupported non-associative)
+            //    Pass 2a: unhosted items (text_note, detail_line, filled_region, revision_cloud, annotation_symbol)
             //    -> doc.Regenerate()
-            //    Pass 3b: associative items (tag, spot, dimension) with recreatedSyncKeys cascade rebuild
-            var unhostedItems = new List<Dictionary<string, object>>();
-            var associativeItems = new List<Dictionary<string, object>>();
-            foreach (var it in items)
+            //    Pass 2b: associative items (tag, spot, dimension) with recreatedSyncKeys cascade rebuild
+            //    -> doc.Regenerate()
+            //    Pass 2c: viewports (depend on sheet + placed view)
+            var orderedItems = SortDrawingItemsForApply(items);
+            var pass2aItems = new List<Dictionary<string, object>>();
+            var pass2bItems = new List<Dictionary<string, object>>();
+            var pass2cItems = new List<Dictionary<string, object>>();
+            foreach (var it in orderedItems)
             {
-                string kind = (JsonCodec.GetString(it, "kind", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
-                if (BimBuilder.IsAssociativeItemKind(kind))
-                    associativeItems.Add(it);
+                int ord = GetDrawingItemPassOrder(JsonCodec.GetString(it, "kind", string.Empty));
+                if (ord >= 30)
+                    pass2cItems.Add(it);
+                else if (ord == 20)
+                    pass2bItems.Add(it);
                 else
-                    unhostedItems.Add(it);
+                    pass2aItems.Add(it);
             }
 
-            bool anyUnhostedMutated = false;
-            void ProcessDrawingItem(Dictionary<string, object> it, bool isAssociative)
+            bool anyPass2aMutated = false;
+            bool anyPass2bMutated = false;
+            void ProcessDrawingItem(Dictionary<string, object> it, bool isAssociative, bool isViewport)
             {
                 string sk = JsonCodec.GetString(it, "sync_key", string.Empty);
                 string kind = (JsonCodec.GetString(it, "kind", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
@@ -477,6 +652,16 @@ namespace Bimmux.RevitDaemon
                         buildCtx.RecreatedSyncKeys,
                         liveRefCount,
                         expectedRefCount);
+                }
+                else if (isViewport)
+                {
+                    string sheetKey = JsonCodec.GetString(it, "sheet_key")?.Trim();
+                    string viewKey = JsonCodec.GetString(it, "view_key")?.Trim();
+                    if ((!string.IsNullOrEmpty(sheetKey) && buildCtx.RecreatedSyncKeys.Contains(sheetKey)) ||
+                        (!string.IsNullOrEmpty(viewKey) && buildCtx.RecreatedSyncKeys.Contains(viewKey)))
+                    {
+                        forceRecreate = true;
+                    }
                 }
 
                 bool canNoopKind = BimBuilder.IsSupportedDrawingItemKind(kind);
@@ -510,8 +695,10 @@ namespace Bimmux.RevitDaemon
                     buildCtx.TxContext.EndElement(keep: true);
                     buildCtx.TxContext.RecordElementMutated();
 
-                    if (!isAssociative)
-                        anyUnhostedMutated = true;
+                    if (isAssociative)
+                        anyPass2bMutated = true;
+                    else if (!isViewport)
+                        anyPass2aMutated = true;
 
                     for (int k = 0; k < iRes.Elements.Count; k++)
                     {
@@ -550,18 +737,25 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
-            foreach (var it in unhostedItems)
-                ProcessDrawingItem(it, isAssociative: false);
+            foreach (var it in pass2aItems)
+                ProcessDrawingItem(it, isAssociative: false, isViewport: false);
 
-            if (associativeItems.Count > 0 && (anyViewMutated || anyUnhostedMutated || buildCtx.RecreatedSyncKeys.Count > 0))
+            if (pass2bItems.Count > 0 && (anyViewMutated || anyPass2aMutated || buildCtx.RecreatedSyncKeys.Count > 0))
                 doc.Regenerate();
 
-            foreach (var it in associativeItems)
-                ProcessDrawingItem(it, isAssociative: true);
+            foreach (var it in pass2bItems)
+                ProcessDrawingItem(it, isAssociative: true, isViewport: false);
 
-            // 4. Drawing prune pass (non-view items first, then views)
+            if (pass2cItems.Count > 0 && (anyViewMutated || anyPass2aMutated || anyPass2bMutated))
+                doc.Regenerate();
+
+            foreach (var it in pass2cItems)
+                ProcessDrawingItem(it, isAssociative: false, isViewport: true);
+
+            // 4. Drawing prune pass (viewports first -> other non-view items -> views in reverse dependency order)
             if (prune && drawingsPresent && drawingsComplete && !string.IsNullOrEmpty(sourceId) && failed == 0)
             {
+                var viewportGroups = new Dictionary<string, List<TrackRecord>>(StringComparer.Ordinal);
                 var itemGroups = new Dictionary<string, List<TrackRecord>>(StringComparer.Ordinal);
                 var viewGroups = new Dictionary<string, TrackRecord>(StringComparer.Ordinal);
 
@@ -577,6 +771,15 @@ namespace Bimmux.RevitDaemon
                     {
                         viewGroups[baseKey] = kv.Value;
                     }
+                    else if (kv.Value.Element is Viewport)
+                    {
+                        if (!viewportGroups.TryGetValue(baseKey, out var vpList))
+                        {
+                            vpList = new List<TrackRecord>();
+                            viewportGroups[baseKey] = vpList;
+                        }
+                        vpList.Add(kv.Value);
+                    }
                     else
                     {
                         if (!itemGroups.TryGetValue(baseKey, out var list))
@@ -588,67 +791,95 @@ namespace Bimmux.RevitDaemon
                     }
                 }
 
-                // Prune orphaned drawing items first
-                foreach (var kv in itemGroups.OrderBy(x => x.Key, StringComparer.Ordinal))
+                bool anyItemsDeleted = false;
+                void PruneItemGroupMap(Dictionary<string, List<TrackRecord>> groups, string itemKindLabel)
                 {
-                    var rep = kv.Value[0];
-                    if (!IsDrawingPrunable(
-                        prune: true,
-                        drawingsPresent: true,
-                        drawingsComplete: true,
-                        sourceId: sourceId,
-                        trackedSourceId: rep.SourceId,
-                        trackedKey: rep.SyncKey,
-                        allPresentBaseKeys: allPresentBaseKeys,
-                        onlyPatterns: onlyPatterns,
-                        batchComplete: true,
-                        drawingFailedCount: failed,
-                        isView: false,
-                        isAdoptedView: false,
-                        hasUntrackedViewSpecificElements: false,
-                        out _))
+                    foreach (var kv in groups.OrderBy(x => x.Key, StringComparer.Ordinal))
                     {
-                        continue;
-                    }
-
-                    try
-                    {
-                        foreach (var seg in kv.Value)
+                        var rep = kv.Value[0];
+                        if (!IsDrawingPrunable(
+                            prune: true,
+                            drawingsPresent: true,
+                            drawingsComplete: true,
+                            sourceId: sourceId,
+                            trackedSourceId: rep.SourceId,
+                            trackedKey: rep.SyncKey,
+                            allPresentBaseKeys: allPresentBaseKeys,
+                            onlyPatterns: onlyPatterns,
+                            batchComplete: true,
+                            drawingFailedCount: failed,
+                            isView: false,
+                            isAdoptedView: false,
+                            hasUntrackedViewSpecificElements: false,
+                            out _))
                         {
-                            var doomed = doc.GetElement(new ElementId(seg.ElementId));
-                            if (doomed != null && doomed.IsValidObject)
-                                doc.Delete(doomed.Id);
+                            continue;
                         }
-                        deleted++;
-                        results.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+
+                        try
                         {
-                            ["sync_key"] = kv.Key,
-                            ["kind"] = "drawing_item",
-                            ["action"] = "deleted",
-                            ["element_id"] = rep.ElementId
-                        });
-                    }
-                    catch (Exception ex)
-                    {
-                        warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            foreach (var seg in kv.Value)
+                            {
+                                var doomed = doc.GetElement(new ElementId(seg.ElementId));
+                                if (doomed != null && doomed.IsValidObject)
+                                    doc.Delete(doomed.Id);
+                            }
+                            deleted++;
+                            anyItemsDeleted = true;
+                            results.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["sync_key"] = kv.Key,
+                                ["kind"] = itemKindLabel,
+                                ["action"] = "deleted",
+                                ["element_id"] = rep.ElementId
+                            });
+                        }
+                        catch (Exception ex)
                         {
-                            ["source"] = "drawings_prune",
-                            ["severity"] = "warning",
-                            ["sync_key"] = kv.Key,
-                            ["message"] = "Failed deleting pruned drawing item: " + ex.Message
-                        });
+                            warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["source"] = "drawings_prune",
+                                ["severity"] = "warning",
+                                ["sync_key"] = kv.Key,
+                                ["message"] = "Failed deleting pruned drawing item: " + ex.Message
+                            });
+                        }
                     }
                 }
 
-                // Prune orphaned drawing views only if NOT adopted AND zero untracked view-specific elements
-                foreach (var kv in viewGroups.OrderBy(x => x.Key, StringComparer.Ordinal))
+                // Prune viewports BEFORE sheets/placed views and other drawing items
+                PruneItemGroupMap(viewportGroups, "viewport");
+                if (anyItemsDeleted)
+                    doc.Regenerate();
+
+                PruneItemGroupMap(itemGroups, "drawing_item");
+                if (anyItemsDeleted)
+                    doc.Regenerate();
+
+                // Prune orphaned drawing views in reverse dependency order (sheets -> details -> elevations -> plans/sections/drafting)
+                int ViewPruneOrder(View v)
+                {
+                    if (v is ViewSheet) return 10;
+                    if (v.ViewType == ViewType.Detail) return 20;
+                    if (v.ViewType == ViewType.Elevation) return 30;
+                    return 40;
+                }
+
+                var orderedViewGroups = viewGroups
+                    .OrderBy(x => x.Value.Element is View vw ? ViewPruneOrder(vw) : 50)
+                    .ThenBy(x => x.Key, StringComparer.Ordinal)
+                    .ToList();
+
+                // Prune orphaned drawing views only if NOT adopted AND zero untracked view-specific elements/viewports
+                foreach (var kv in orderedViewGroups)
                 {
                     var rec = kv.Value;
                     var vw = doc.GetElement(new ElementId(rec.ElementId)) as View;
                     if (vw == null || !vw.IsValidObject)
                         continue;
 
-                    bool isAdopted = ElementTracker.TryReadDrawingMeta(vw)?.Adopted == true;
+                    var meta = ElementTracker.TryReadDrawingMeta(vw);
+                    bool isAdopted = meta?.Adopted == true;
                     bool hasUntracked = BimBuilder.HasUntrackedViewSpecificElements(doc, vw);
 
                     if (!IsDrawingPrunable(
@@ -674,7 +905,14 @@ namespace Bimmux.RevitDaemon
 
                     try
                     {
+                        string priorFrameJson = meta?.FrameJson;
+                        bool wasElevation = vw.ViewType == ViewType.Elevation;
                         doc.Delete(vw.Id);
+                        if (wasElevation && !string.IsNullOrWhiteSpace(priorFrameJson))
+                        {
+                            doc.Regenerate();
+                            BimBuilder.TryDeleteEmptyElevationMarker(doc, priorFrameJson);
+                        }
                         deleted++;
                         results.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                         {
@@ -895,6 +1133,11 @@ namespace Bimmux.RevitDaemon
                 // Keep default 400 mm when document has no RevisionSettings
             }
 
+            // Collect and order candidate views so parent views are pulled before detail callouts and sheets last
+            var primaryViews = new List<(View View, string Kind)>();
+            var detailViews = new List<View>();
+            var sheetViews = new List<ViewSheet>();
+
             foreach (View v in new FilteredElementCollector(doc).OfClass(typeof(View)))
             {
                 if (v == null || !v.IsValidObject || v.IsTemplate)
@@ -911,20 +1154,50 @@ namespace Bimmux.RevitDaemon
                     continue;
                 }
 
-                if (v.ViewType == ViewType.Elevation || v.ViewType == ViewType.Detail ||
-                    v.ViewType == ViewType.DraftingView || v.ViewType == ViewType.DrawingSheet)
+                if (v is ViewPlan && v.ViewType == ViewType.FloorPlan) primaryViews.Add((v, "floor_plan"));
+                else if (v is ViewPlan && v.ViewType == ViewType.CeilingPlan) primaryViews.Add((v, "ceiling_plan"));
+                else if (v is ViewSection && v.ViewType == ViewType.Section) primaryViews.Add((v, "section"));
+                else if (v is ViewSection && v.ViewType == ViewType.Elevation) primaryViews.Add((v, "elevation"));
+                else if (v is ViewDrafting && v.ViewType == ViewType.DraftingView) primaryViews.Add((v, "drafting"));
+                else if (v.ViewType == ViewType.Detail) detailViews.Add(v);
+                else if (v is ViewSheet vs && v.ViewType == ViewType.DrawingSheet) sheetViews.Add(vs);
+            }
+
+            // Order detail views topologically by GetCalloutParentId so nested details follow their parent detail
+            var orderedDetailViews = new List<View>(detailViews.Count);
+            if (detailViews.Count > 0)
+            {
+                var detailById = detailViews.ToDictionary(d => d.Id.Value, d => d);
+                var visited = new HashSet<long>();
+                void VisitDetail(View d)
                 {
-                    skippedUnsupportedViews++;
-                    hadSkipped = true;
-                    continue;
+                    if (!visited.Add(d.Id.Value)) return;
+                    try
+                    {
+                        var pid = d.GetCalloutParentId();
+                        if (pid != null && pid != ElementId.InvalidElementId && detailById.TryGetValue(pid.Value, out var parentDet))
+                            VisitDetail(parentDet);
+                    }
+                    catch { }
+                    orderedDetailViews.Add(d);
                 }
+                foreach (var d in detailViews)
+                    VisitDetail(d);
+            }
 
-                string viewKind = null;
-                if (v is ViewPlan && v.ViewType == ViewType.FloorPlan) viewKind = "floor_plan";
-                else if (v is ViewPlan && v.ViewType == ViewType.CeilingPlan) viewKind = "ceiling_plan";
-                else if (v is ViewSection && v.ViewType == ViewType.Section) viewKind = "section";
-                else continue;
+            var orderedViewsToPull = new List<(View View, string Kind)>(primaryViews.Count + orderedDetailViews.Count + sheetViews.Count);
+            orderedViewsToPull.AddRange(primaryViews);
+            foreach (var dv in orderedDetailViews)
+                orderedViewsToPull.Add((dv, "detail"));
+            foreach (var sv in sheetViews)
+                orderedViewsToPull.Add((sv, "sheet"));
 
+            var pulledViewSyncKeysById = new Dictionary<long, string>();
+            var pulledViewFramesById = new Dictionary<long, DrawingViewFrame>();
+            var pulledViewFramesByKey = new Dictionary<string, DrawingViewFrame>(StringComparer.Ordinal);
+
+            foreach (var (v, viewKind) in orderedViewsToPull)
+            {
                 var vTrack = ElementTracker.TryRead(v);
                 if (trackedOnly && vTrack == null)
                     continue;
@@ -934,135 +1207,434 @@ namespace Bimmux.RevitDaemon
                     ? vTrack.SyncKey
                     : $"revit/{viewKind}/{v.UniqueId}";
 
-                var frame = BimBuilder.BuildDrawingViewFrame(v, viewKind, ctx, vMeta?.FrameJson);
+                DrawingViewFrame frame = null;
                 Dictionary<string, object> viewDict = null;
 
-                if (viewKind == "floor_plan" || viewKind == "ceiling_plan")
+                try
                 {
-                    var lvl = v.GenLevel;
-                    if (lvl == null)
-                        continue;
+                    frame = BimBuilder.BuildDrawingViewFrame(v, viewKind, ctx, vMeta?.FrameJson);
 
-                    bool isPrimary = viewKind == "floor_plan"
-                        ? seenPrimaryLevelFloor.Add(lvl.Id.Value)
-                        : seenPrimaryLevelCeiling.Add(lvl.Id.Value);
-
-                    object cropVal = null;
-                    if (v.CropBoxActive && v.CropBox != null)
+                    if (viewKind == "floor_plan" || viewKind == "ceiling_plan")
                     {
+                        var lvl = v.GenLevel;
+                        if (lvl == null)
+                            continue;
+
+                        bool isPrimary = viewKind == "floor_plan"
+                            ? seenPrimaryLevelFloor.Add(lvl.Id.Value)
+                            : seenPrimaryLevelCeiling.Add(lvl.Id.Value);
+
+                        object cropVal = null;
+                        if (v.CropBoxActive && v.CropBox != null)
+                        {
+                            var cb = v.CropBox;
+                            var xf = cb.Transform ?? Transform.Identity;
+                            var p00 = xf.OfPoint(new XYZ(cb.Min.X, cb.Min.Y, 0));
+                            var p10 = xf.OfPoint(new XYZ(cb.Max.X, cb.Min.Y, 0));
+                            var p11 = xf.OfPoint(new XYZ(cb.Max.X, cb.Max.Y, 0));
+                            var p01 = xf.OfPoint(new XYZ(cb.Min.X, cb.Max.Y, 0));
+                            var pts = new[]
+                            {
+                                frame.UnprojectPoint(p00, ctx),
+                                frame.UnprojectPoint(p10, ctx),
+                                frame.UnprojectPoint(p11, ctx),
+                                frame.UnprojectPoint(p01, ctx)
+                            };
+                            double minU = Math.Round(pts.Min(p => p.U), 4);
+                            double minV = Math.Round(pts.Min(p => p.V), 4);
+                            double maxU = Math.Round(pts.Max(p => p.U), 4);
+                            double maxV = Math.Round(pts.Max(p => p.V), 4);
+                            cropVal = new List<object>
+                            {
+                                new List<object> { minU, minV },
+                                new List<object> { maxU, maxV }
+                            };
+                        }
+
+                        viewDict = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["sync_key"] = viewSyncKey,
+                            ["kind"] = viewKind,
+                            ["name"] = v.Name ?? string.Empty,
+                            ["level"] = lvl.Name ?? string.Empty,
+                            ["primary"] = isPrimary,
+                            ["parent_view_key"] = null,
+                            ["scale"] = (double)v.Scale,
+                            ["crop"] = cropVal,
+                            ["crop_visible"] = v.CropBoxVisible,
+                            ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["unique_id"] = v.UniqueId ?? string.Empty,
+                                ["element_id"] = v.Id.Value
+                            }
+                        };
+                    }
+                    else if (viewKind == "section" || viewKind == "elevation")
+                    {
+                        var s2 = ViewCoordProjector.WorldFeetToPlan(
+                            frame.StartWorldFt.X, frame.StartWorldFt.Y,
+                            ctx.ToFeetFactor, ctx.OriginFeet.X, ctx.OriginFeet.Y, ctx.RotationRad);
+                        var e2 = ViewCoordProjector.WorldFeetToPlan(
+                            frame.EndWorldFt.X, frame.EndWorldFt.Y,
+                            ctx.ToFeetFactor, ctx.OriginFeet.X, ctx.OriginFeet.Y, ctx.RotationRad);
+
+                        double nearIr = 0.0;
+                        if (BimBuilder.TryParseSectionFrameJson(vMeta?.FrameJson, out _, out _, out _, out double parsedNear))
+                            nearIr = parsedNear;
+
+                        object farVal = null;
+                        var farClipParam = v.get_Parameter(BuiltInParameter.VIEWER_BOUND_FAR_CLIPPING);
+                        bool farActive = farClipParam != null && farClipParam.AsInteger() != 0;
+                        if (farActive)
+                        {
+                            var farOffParam = v.get_Parameter(BuiltInParameter.VIEWER_BOUND_OFFSET_FAR);
+                            if (farOffParam != null && farOffParam.HasValue)
+                                farVal = Math.Round(nearIr + farOffParam.AsDouble() / ctx.ToFeetFactor, 4);
+                            else if (v.CropBox != null)
+                                farVal = Math.Round(nearIr + (v.CropBox.Max.Z - v.CropBox.Min.Z) / ctx.ToFeetFactor, 4);
+                        }
+
+                        object zRangeVal = null;
+                        if (v.CropBoxActive && v.CropBox != null)
+                        {
+                            var cb = v.CropBox;
+                            var xf = cb.Transform ?? Transform.Identity;
+                            var pBot = xf.OfPoint(new XYZ(0, cb.Min.Y, cb.Max.Z));
+                            var pTop = xf.OfPoint(new XYZ(0, cb.Max.Y, cb.Max.Z));
+                            double zMin = Math.Round((pBot.Z - ctx.OriginFeet.Z) / ctx.ToFeetFactor, 4);
+                            double zMax = Math.Round((pTop.Z - ctx.OriginFeet.Z) / ctx.ToFeetFactor, 4);
+                            zRangeVal = new List<object> { Math.Min(zMin, zMax), Math.Max(zMin, zMax) };
+                        }
+
+                        string detNum = v.get_Parameter(BuiltInParameter.VIEWER_DETAIL_NUMBER)?.AsString();
+                        viewDict = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["sync_key"] = viewSyncKey,
+                            ["kind"] = viewKind,
+                            ["name"] = v.Name ?? string.Empty,
+                            ["number"] = string.IsNullOrWhiteSpace(detNum) ? null : detNum.Trim(),
+                            ["line"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["start"] = new List<object> { Math.Round(s2.U, 4), Math.Round(s2.V, 4) },
+                                ["end"] = new List<object> { Math.Round(e2.U, 4), Math.Round(e2.V, 4) }
+                            },
+                            ["near"] = Math.Round(nearIr, 4),
+                            ["far"] = farVal,
+                            ["z_range"] = zRangeVal,
+                            ["scale"] = (double)v.Scale,
+                            ["crop_visible"] = v.CropBoxVisible,
+                            ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["unique_id"] = v.UniqueId ?? string.Empty,
+                                ["element_id"] = v.Id.Value
+                            }
+                        };
+                        if (viewKind == "elevation")
+                        {
+                            viewDict["mark"] = null;
+                            viewDict["host_view_key"] = null;
+                        }
+                    }
+                    else if (viewKind == "detail")
+                    {
+                        string parentSyncKey = null;
+                        DrawingViewFrame parentFrame = null;
+
+                        try
+                        {
+                            var pid = v.GetCalloutParentId();
+                            if (pid != null && pid != ElementId.InvalidElementId &&
+                                pulledViewSyncKeysById.TryGetValue(pid.Value, out string psk) &&
+                                pulledViewFramesById.TryGetValue(pid.Value, out var pf))
+                            {
+                                parentSyncKey = psk;
+                                parentFrame = pf;
+                            }
+                        }
+                        catch { }
+
+                        if (parentFrame == null)
+                        {
+                            string storedParentKey = BimBuilder.TryReadFrameJsonString(vMeta?.FrameJson, "parent_view_key");
+                            if (!string.IsNullOrWhiteSpace(storedParentKey) &&
+                                pulledViewFramesByKey.TryGetValue(storedParentKey.Trim(), out var pfByKey))
+                            {
+                                parentSyncKey = storedParentKey.Trim();
+                                parentFrame = pfByKey;
+                            }
+                        }
+
+                        if (string.IsNullOrEmpty(parentSyncKey) || parentFrame == null || v.CropBox == null)
+                        {
+                            skippedUnsupportedViews++;
+                            hadSkipped = true;
+                            continue;
+                        }
+
+                        // Align pulled detail frame with parent's coordinate convention
+                        if (parentFrame.IsSectionLike)
+                        {
+                            frame.DetailCoordMode = "section";
+                            frame.StartWorldFt = parentFrame.StartWorldFt;
+                            frame.EndWorldFt = parentFrame.EndWorldFt;
+                            frame.RightUnit = parentFrame.RightUnit;
+                        }
+                        else
+                        {
+                            frame.DetailCoordMode = "plan";
+                            frame.LevelElevFt = parentFrame.LevelElevFt;
+                        }
+
                         var cb = v.CropBox;
                         var xf = cb.Transform ?? Transform.Identity;
-                        var p00 = xf.OfPoint(new XYZ(cb.Min.X, cb.Min.Y, 0));
-                        var p10 = xf.OfPoint(new XYZ(cb.Max.X, cb.Min.Y, 0));
-                        var p11 = xf.OfPoint(new XYZ(cb.Max.X, cb.Max.Y, 0));
-                        var p01 = xf.OfPoint(new XYZ(cb.Min.X, cb.Max.Y, 0));
-                        var pts = new[]
+                        var corners = new[]
                         {
-                            frame.UnprojectPoint(p00, ctx),
-                            frame.UnprojectPoint(p10, ctx),
-                            frame.UnprojectPoint(p11, ctx),
-                            frame.UnprojectPoint(p01, ctx)
+                            parentFrame.UnprojectPoint(xf.OfPoint(new XYZ(cb.Min.X, cb.Min.Y, cb.Max.Z)), ctx),
+                            parentFrame.UnprojectPoint(xf.OfPoint(new XYZ(cb.Max.X, cb.Min.Y, cb.Max.Z)), ctx),
+                            parentFrame.UnprojectPoint(xf.OfPoint(new XYZ(cb.Max.X, cb.Max.Y, cb.Max.Z)), ctx),
+                            parentFrame.UnprojectPoint(xf.OfPoint(new XYZ(cb.Min.X, cb.Max.Y, cb.Max.Z)), ctx)
                         };
-                        double minU = Math.Round(pts.Min(p => p.U), 4);
-                        double minV = Math.Round(pts.Min(p => p.V), 4);
-                        double maxU = Math.Round(pts.Max(p => p.U), 4);
-                        double maxV = Math.Round(pts.Max(p => p.V), 4);
-                        cropVal = new List<object>
+                        double minU = Math.Round(corners.Min(p => p.U), 4);
+                        double minV = Math.Round(corners.Min(p => p.V), 4);
+                        double maxU = Math.Round(corners.Max(p => p.U), 4);
+                        double maxV = Math.Round(corners.Max(p => p.V), 4);
+                        if (maxU - minU <= 1e-4 || maxV - minV <= 1e-4)
                         {
-                            new List<object> { minU, minV },
-                            new List<object> { maxU, maxV }
+                            skippedUnsupportedViews++;
+                            hadSkipped = true;
+                            continue;
+                        }
+
+                        string detNum = v.get_Parameter(BuiltInParameter.VIEWER_DETAIL_NUMBER)?.AsString();
+                        viewDict = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["sync_key"] = viewSyncKey,
+                            ["kind"] = "detail",
+                            ["name"] = v.Name ?? string.Empty,
+                            ["number"] = string.IsNullOrWhiteSpace(detNum) ? null : detNum.Trim(),
+                            ["parent_view_key"] = parentSyncKey,
+                            ["region"] = new List<object>
+                            {
+                                new List<object> { minU, minV },
+                                new List<object> { maxU, maxV }
+                            },
+                            ["mark"] = null,
+                            ["scale"] = (double)Math.Max(1, v.Scale),
+                            ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["unique_id"] = v.UniqueId ?? string.Empty,
+                                ["element_id"] = v.Id.Value
+                            }
                         };
                     }
-
-                    viewDict = new Dictionary<string, object>(StringComparer.Ordinal)
+                    else if (viewKind == "drafting")
                     {
-                        ["sync_key"] = viewSyncKey,
-                        ["kind"] = viewKind,
-                        ["name"] = v.Name ?? string.Empty,
-                        ["level"] = lvl.Name ?? string.Empty,
-                        ["primary"] = isPrimary,
-                        ["parent_view_key"] = null,
-                        ["scale"] = (double)v.Scale,
-                        ["crop"] = cropVal,
-                        ["crop_visible"] = v.CropBoxVisible,
-                        ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                        viewDict = new Dictionary<string, object>(StringComparer.Ordinal)
                         {
-                            ["unique_id"] = v.UniqueId ?? string.Empty,
-                            ["element_id"] = v.Id.Value
+                            ["sync_key"] = viewSyncKey,
+                            ["kind"] = "drafting",
+                            ["name"] = v.Name ?? string.Empty,
+                            ["scale"] = (double)Math.Max(1, v.Scale),
+                            ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["unique_id"] = v.UniqueId ?? string.Empty,
+                                ["element_id"] = v.Id.Value
+                            }
+                        };
+                    }
+                    else if (viewKind == "sheet" && v is ViewSheet sheet)
+                    {
+                        var placedTb = BimBuilder.FindSheetTitleBlockInstance(doc, sheet);
+                        double widthMm = 420.0;
+                        double heightMm = 297.0;
+                        object titleblockVal = null;
+
+                        if (placedTb != null)
+                        {
+                            if (placedTb.Symbol != null)
+                            {
+                                titleblockVal = new Dictionary<string, object>(StringComparer.Ordinal)
+                                {
+                                    ["family_name"] = placedTb.Symbol.FamilyName ?? string.Empty,
+                                    ["type_name"] = placedTb.Symbol.Name ?? string.Empty
+                                };
+                            }
+
+                            var bb = placedTb.get_BoundingBox(sheet);
+                            if (bb != null)
+                            {
+                                double w = (bb.Max.X - bb.Min.X) * ViewCoordProjector.MmPerFoot;
+                                double h = (bb.Max.Y - bb.Min.Y) * ViewCoordProjector.MmPerFoot;
+                                if (w > 1.0 && h > 1.0)
+                                {
+                                    widthMm = Math.Round(w, 2);
+                                    heightMm = Math.Round(h, 2);
+                                }
+                            }
+                            else
+                            {
+                                var pw = placedTb.get_Parameter(BuiltInParameter.SHEET_WIDTH);
+                                var ph = placedTb.get_Parameter(BuiltInParameter.SHEET_HEIGHT);
+                                if (pw != null && pw.HasValue && ph != null && ph.HasValue)
+                                {
+                                    double w = pw.AsDouble() * ViewCoordProjector.MmPerFoot;
+                                    double h = ph.AsDouble() * ViewCoordProjector.MmPerFoot;
+                                    if (w > 1.0 && h > 1.0)
+                                    {
+                                        widthMm = Math.Round(w, 2);
+                                        heightMm = Math.Round(h, 2);
+                                    }
+                                }
+                            }
                         }
-                    };
+
+                        var sheetParams = ExtractPulledDrawingParameters(sheet, placedTb, isSheet: true);
+                        string inferredSize = ViewCoordProjector.InferStandardPaperSizeName(widthMm, heightMm);
+                        string orientation = widthMm >= heightMm ? "landscape" : "portrait";
+
+                        viewDict = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["sync_key"] = viewSyncKey,
+                            ["kind"] = "sheet",
+                            ["number"] = string.IsNullOrWhiteSpace(sheet.SheetNumber) ? "S-001" : sheet.SheetNumber.Trim(),
+                            ["name"] = string.IsNullOrWhiteSpace(sheet.Name) ? "Unnamed" : sheet.Name.Trim(),
+                            ["size"] = inferredSize,
+                            ["orientation"] = orientation,
+                            ["width_mm"] = widthMm,
+                            ["height_mm"] = heightMm,
+                            ["titleblock"] = titleblockVal,
+                            ["parameters"] = sheetParams,
+                            ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["unique_id"] = sheet.UniqueId ?? string.Empty,
+                                ["element_id"] = sheet.Id.Value
+                            }
+                        };
+                    }
                 }
-                else if (viewKind == "section")
+                catch (Exception ex)
                 {
-                    var s2 = ViewCoordProjector.WorldFeetToPlan(
-                        frame.StartWorldFt.X, frame.StartWorldFt.Y,
-                        ctx.ToFeetFactor, ctx.OriginFeet.X, ctx.OriginFeet.Y, ctx.RotationRad);
-                    var e2 = ViewCoordProjector.WorldFeetToPlan(
-                        frame.EndWorldFt.X, frame.EndWorldFt.Y,
-                        ctx.ToFeetFactor, ctx.OriginFeet.X, ctx.OriginFeet.Y, ctx.RotationRad);
-
-                    double nearIr = 0.0;
-                    if (BimBuilder.TryParseSectionFrameJson(vMeta?.FrameJson, out _, out _, out _, out double parsedNear))
-                        nearIr = parsedNear;
-
-                    object farVal = null;
-                    var farClipParam = v.get_Parameter(BuiltInParameter.VIEWER_BOUND_FAR_CLIPPING);
-                    bool farActive = farClipParam != null && farClipParam.AsInteger() != 0;
-                    if (farActive)
-                    {
-                        var farOffParam = v.get_Parameter(BuiltInParameter.VIEWER_BOUND_OFFSET_FAR);
-                        if (farOffParam != null && farOffParam.HasValue)
-                            farVal = Math.Round(nearIr + farOffParam.AsDouble() / ctx.ToFeetFactor, 4);
-                        else if (v.CropBox != null)
-                            farVal = Math.Round(nearIr + (v.CropBox.Max.Z - v.CropBox.Min.Z) / ctx.ToFeetFactor, 4);
-                    }
-
-                    object zRangeVal = null;
-                    if (v.CropBoxActive && v.CropBox != null)
-                    {
-                        var cb = v.CropBox;
-                        var xf = cb.Transform ?? Transform.Identity;
-                        var pBot = xf.OfPoint(new XYZ(0, cb.Min.Y, cb.Max.Z));
-                        var pTop = xf.OfPoint(new XYZ(0, cb.Max.Y, cb.Max.Z));
-                        double zMin = Math.Round((pBot.Z - ctx.OriginFeet.Z) / ctx.ToFeetFactor, 4);
-                        double zMax = Math.Round((pTop.Z - ctx.OriginFeet.Z) / ctx.ToFeetFactor, 4);
-                        zRangeVal = new List<object> { Math.Min(zMin, zMax), Math.Max(zMin, zMax) };
-                    }
-
-                    string detNum = v.get_Parameter(BuiltInParameter.VIEWER_DETAIL_NUMBER)?.AsString();
-                    viewDict = new Dictionary<string, object>(StringComparer.Ordinal)
-                    {
-                        ["sync_key"] = viewSyncKey,
-                        ["kind"] = "section",
-                        ["name"] = v.Name ?? string.Empty,
-                        ["number"] = string.IsNullOrWhiteSpace(detNum) ? null : detNum.Trim(),
-                        ["line"] = new Dictionary<string, object>(StringComparer.Ordinal)
-                        {
-                            ["start"] = new List<object> { Math.Round(s2.U, 4), Math.Round(s2.V, 4) },
-                            ["end"] = new List<object> { Math.Round(e2.U, 4), Math.Round(e2.V, 4) }
-                        },
-                        ["near"] = Math.Round(nearIr, 4),
-                        ["far"] = farVal,
-                        ["z_range"] = zRangeVal,
-                        ["scale"] = (double)v.Scale,
-                        ["crop_visible"] = v.CropBoxVisible,
-                        ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
-                        {
-                            ["unique_id"] = v.UniqueId ?? string.Empty,
-                            ["element_id"] = v.Id.Value
-                        }
-                    };
-                }
-
-                if (viewDict == null)
+                    RecordPullElementSkippedWarning(outDiagnostics, v, $"drawing_view_{viewKind}", ex);
+                    hadSkipped = true;
                     continue;
-                outViews.Add(viewDict);
+                }
 
-                // Pull view-specific items belonging to this view
+                if (viewDict == null || frame == null)
+                    continue;
+
+                outViews.Add(viewDict);
+                pulledViewSyncKeysById[v.Id.Value] = viewSyncKey;
+                pulledViewFramesById[v.Id.Value] = frame;
+                pulledViewFramesByKey[viewSyncKey] = frame;
+
+                // Pull sheet viewports when this view is a ViewSheet
+                if (v is ViewSheet pulledSheet)
+                {
+                    try
+                    {
+                        var vpIds = pulledSheet.GetAllViewports();
+                        if (vpIds != null)
+                        {
+                            foreach (var vpId in vpIds)
+                            {
+                                var vp = doc.GetElement(vpId) as Viewport;
+                                if (vp == null || !vp.IsValidObject)
+                                    continue;
+
+                                var vpTrack = ElementTracker.TryRead(vp);
+                                if (trackedOnly && vpTrack == null)
+                                    continue;
+
+                                try
+                                {
+                                    if (vp.ViewId == null || !pulledViewSyncKeysById.TryGetValue(vp.ViewId.Value, out string placedViewKey))
+                                    {
+                                        skippedUnsupportedItems++;
+                                        hadSkipped = true;
+                                        continue;
+                                    }
+
+                                    var (cxMm, cyMm) = frame.UnprojectPoint(vp.GetBoxCenter(), ctx);
+                                    double rotDeg = ViewCoordProjector.ViewportRotationToDegrees(
+                                        BimBuilder.FromRevitViewportRotation(vp.Rotation));
+
+                                    object scaleVal = null;
+                                    if (doc.GetElement(vp.ViewId) is View placedView && placedView.Scale > 0)
+                                        scaleVal = (double)placedView.Scale;
+
+                                    object detailNumVal = null;
+                                    string rawDetNum = vp.get_Parameter(BuiltInParameter.VIEWPORT_DETAIL_NUMBER)?.AsString();
+                                    if (!string.IsNullOrWhiteSpace(rawDetNum) &&
+                                        long.TryParse(rawDetNum.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out long parsedDn) &&
+                                        parsedDn >= 0)
+                                    {
+                                        detailNumVal = parsedDn;
+                                    }
+
+                                    object titleVal = null;
+                                    string descStr = vp.get_Parameter(BuiltInParameter.VIEW_DESCRIPTION)?.AsString();
+                                    if (!string.IsNullOrWhiteSpace(descStr))
+                                    {
+                                        titleVal = new Dictionary<string, object>(StringComparer.Ordinal)
+                                        {
+                                            ["visible"] = true,
+                                            ["text"] = descStr.Trim()
+                                        };
+                                    }
+
+                                    string vpKey = !string.IsNullOrEmpty(vpTrack?.SyncKey)
+                                        ? vpTrack.SyncKey
+                                        : $"revit/viewport/{vp.UniqueId}";
+
+                                    outItems.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                    {
+                                        ["sync_key"] = vpKey,
+                                        ["kind"] = "viewport",
+                                        ["sheet_key"] = viewSyncKey,
+                                        ["view_key"] = placedViewKey,
+                                        ["center_mm"] = new List<object> { Math.Round(cxMm, 4), Math.Round(cyMm, 4) },
+                                        ["rotation_deg"] = rotDeg,
+                                        ["scale"] = scaleVal,
+                                        ["detail_number"] = detailNumVal,
+                                        ["title"] = titleVal,
+                                        ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                                        {
+                                            ["unique_id"] = vp.UniqueId ?? string.Empty,
+                                            ["element_id"] = vp.Id.Value
+                                        }
+                                    });
+                                }
+                                catch (Exception ex)
+                                {
+                                    RecordPullElementSkippedWarning(outDiagnostics, vp, "drawing_viewport", ex);
+                                    hadSkipped = true;
+                                }
+                            }
+                        }
+
+                        // Count non-titleblock schedules placed on sheet as skipped unsupported items cleanly
+                        foreach (ScheduleSheetInstance ssi in new FilteredElementCollector(doc, pulledSheet.Id).OfClass(typeof(ScheduleSheetInstance)))
+                        {
+                            if (ssi != null && ssi.IsValidObject && !ssi.IsTitleblockRevisionSchedule)
+                            {
+                                skippedUnsupportedItems++;
+                                hadSkipped = true;
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        RecordPullElementSkippedWarning(outDiagnostics, pulledSheet, "drawing_sheet_viewports", ex);
+                        hadSkipped = true;
+                    }
+                }
+
+                // Pull view-specific items belonging to this view (plans, sections, elevations, details, drafting, AND sheets)
                 var detailCurveEntries = new List<(string SyncKey, DetailCurve Curve)>();
                 var tagElements = new List<(Element Elem, TrackRecord Track)>();
                 var spotElements = new List<(SpotDimension Spot, TrackRecord Track)>();
                 var dimElements = new List<(Dimension Dim, TrackRecord Track)>();
+                var symbolElements = new List<(FamilyInstance Inst, TrackRecord Track)>();
 
                 foreach (Element el in new FilteredElementCollector(doc, v.Id).WhereElementIsNotElementType())
                 {
@@ -1268,6 +1840,12 @@ namespace Bimmux.RevitDaemon
                             hadSkipped = true;
                         }
                     }
+                    else if (el is FamilyInstance symInst &&
+                             symInst.Category != null &&
+                             symInst.Category.Id.Value == (long)BuiltInCategory.OST_GenericAnnotation)
+                    {
+                        symbolElements.Add((symInst, eTrack));
+                    }
                     else if (el is IndependentTag || el is RoomTag || el is AreaTag)
                     {
                         tagElements.Add((el, eTrack));
@@ -1279,6 +1857,22 @@ namespace Bimmux.RevitDaemon
                     else if (el is Dimension dim)
                     {
                         dimElements.Add((dim, eTrack));
+                    }
+                }
+
+                // Pull generic annotation symbols (OST_GenericAnnotation)
+                foreach (var (symInst, eTrack) in symbolElements)
+                {
+                    try
+                    {
+                        var pulledSym = PullDrawingAnnotationSymbol(symInst, eTrack, viewSyncKey, frame, ctx);
+                        if (pulledSym != null)
+                            outItems.Add(pulledSym);
+                    }
+                    catch (Exception ex)
+                    {
+                        RecordPullElementSkippedWarning(outDiagnostics, symInst, "drawing_annotation_symbol", ex);
+                        hadSkipped = true;
                     }
                 }
 
@@ -1413,6 +2007,174 @@ namespace Bimmux.RevitDaemon
             }
 
             drawingsComplete = !trackedOnly && !hasCategoryFilter && !hadSkipped;
+        }
+
+        private static Dictionary<string, object> ExtractPulledDrawingParameters(
+            Element primaryElem,
+            Element secondaryElem,
+            bool isSheet)
+        {
+            var result = new Dictionary<string, object>(StringComparer.Ordinal);
+
+            void CollectFrom(Element el)
+            {
+                if (el == null || !el.IsValidObject)
+                    return;
+
+                if (isSheet)
+                {
+                    var sheetBips = new[]
+                    {
+                        BuiltInParameter.SHEET_DRAWN_BY,
+                        BuiltInParameter.SHEET_CHECKED_BY,
+                        BuiltInParameter.SHEET_DESIGNED_BY,
+                        BuiltInParameter.SHEET_APPROVED_BY,
+                        BuiltInParameter.SHEET_ISSUE_DATE,
+                        BuiltInParameter.SHEET_CURRENT_REVISION,
+                        BuiltInParameter.SHEET_CURRENT_REVISION_DATE,
+                        BuiltInParameter.SHEET_CURRENT_REVISION_DESCRIPTION
+                    };
+                    foreach (var bip in sheetBips)
+                    {
+                        var p = el.get_Parameter(bip);
+                        if (p == null || p.IsReadOnly || !p.HasValue || p.StorageType == StorageType.ElementId)
+                            continue;
+                        string pName = p.Definition?.Name;
+                        if (string.IsNullOrWhiteSpace(pName) || result.ContainsKey(pName))
+                            continue;
+                        var val = ReadPulledParameterValue(p);
+                        if (val != null)
+                            result[pName] = val;
+                    }
+                }
+                else
+                {
+                    var symBips = new[]
+                    {
+                        BuiltInParameter.ALL_MODEL_MARK,
+                        BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS
+                    };
+                    foreach (var bip in symBips)
+                    {
+                        var p = el.get_Parameter(bip);
+                        if (p == null || p.IsReadOnly || !p.HasValue || p.StorageType == StorageType.ElementId)
+                            continue;
+                        string pName = p.Definition?.Name;
+                        if (string.IsNullOrWhiteSpace(pName) || result.ContainsKey(pName))
+                            continue;
+                        var val = ReadPulledParameterValue(p);
+                        if (val != null)
+                            result[pName] = val;
+                    }
+                }
+
+                foreach (Parameter p in el.Parameters)
+                {
+                    if (p == null || p.IsReadOnly || !p.HasValue || p.StorageType == StorageType.ElementId)
+                        continue;
+                    string pName = p.Definition?.Name;
+                    if (string.IsNullOrWhiteSpace(pName) || result.ContainsKey(pName))
+                        continue;
+
+                    if (p.Definition is InternalDefinition idef)
+                    {
+                        var bip = idef.BuiltInParameter;
+                        if (bip == BuiltInParameter.SHEET_NUMBER ||
+                            bip == BuiltInParameter.SHEET_NAME ||
+                            bip == BuiltInParameter.VIEW_NAME)
+                            continue;
+
+                        bool isCustom = p.IsShared || bip == BuiltInParameter.INVALID;
+                        bool isAgr = pName.StartsWith("RUS_", StringComparison.OrdinalIgnoreCase) ||
+                            pName.IndexOf("МССК", StringComparison.OrdinalIgnoreCase) >= 0;
+                        if (!isCustom && !isAgr)
+                            continue;
+                    }
+
+                    var val = ReadPulledParameterValue(p);
+                    if (val != null)
+                        result[pName] = val;
+                }
+            }
+
+            CollectFrom(primaryElem);
+            CollectFrom(secondaryElem);
+            return result;
+        }
+
+        private static Dictionary<string, object> PullDrawingAnnotationSymbol(
+            FamilyInstance symInst,
+            TrackRecord eTrack,
+            string viewSyncKey,
+            DrawingViewFrame frame,
+            CoordContext ctx)
+        {
+            if (symInst == null || !symInst.IsValidObject || symInst.Symbol == null)
+                return null;
+
+            string famName = symInst.Symbol.FamilyName?.Trim();
+            string typeName = symInst.Symbol.Name?.Trim();
+            if (string.IsNullOrEmpty(famName) || string.IsNullOrEmpty(typeName))
+                return null;
+
+            XYZ pos = null;
+            if (symInst.Location is LocationPoint lp)
+            {
+                pos = lp.Point;
+            }
+            else
+            {
+                var bb = symInst.get_BoundingBox(frame.View) ?? symInst.get_BoundingBox(null);
+                if (bb != null)
+                    pos = 0.5 * (bb.Min + bb.Max);
+            }
+            if (pos == null)
+                return null;
+
+            var (atU, atV) = frame.UnprojectPoint(pos, ctx);
+
+            double angleDeg = 0.0;
+            try
+            {
+                var xf = symInst.GetTotalTransform();
+                if (xf != null && xf.BasisX != null && xf.BasisX.GetLength() > 1e-6)
+                {
+                    XYZ bx = xf.BasisX.Normalize();
+                    XYZ planeRight = frame.GetPlaneRight(ctx);
+                    XYZ planeUp = frame.GetPlaneUp(ctx);
+                    angleDeg = ViewCoordProjector.ExtractAnnotationSymbolAngleDeg(
+                        bx.DotProduct(planeRight),
+                        bx.DotProduct(planeUp),
+                        symInst.Mirrored);
+                }
+            }
+            catch
+            {
+                angleDeg = 0.0;
+            }
+
+            var symParams = ExtractPulledDrawingParameters(symInst, secondaryElem: null, isSheet: false);
+            string symKey = !string.IsNullOrEmpty(eTrack?.SyncKey)
+                ? eTrack.SyncKey
+                : $"revit/annotation_symbol/{symInst.UniqueId}";
+
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["sync_key"] = symKey,
+                ["kind"] = "annotation_symbol",
+                ["view_key"] = viewSyncKey,
+                ["family_name"] = famName,
+                ["type_name"] = typeName,
+                ["at"] = new List<object> { Math.Round(atU, 4), Math.Round(atV, 4) },
+                ["angle_deg"] = angleDeg,
+                ["mirrored"] = symInst.Mirrored,
+                ["parameters"] = symParams,
+                ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["unique_id"] = symInst.UniqueId ?? string.Empty,
+                    ["element_id"] = symInst.Id.Value
+                }
+            };
         }
 
         private static string ResolvePulledTargetSyncKey(

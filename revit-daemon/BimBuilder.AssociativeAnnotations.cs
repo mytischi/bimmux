@@ -1194,9 +1194,44 @@ namespace Bimmux.RevitDaemon
             if (hadExisting)
                 doc.Delete(existingRec.Element.Id);
 
-            SpotDimension spot = spotKind == "coordinate"
-                ? doc.Create.NewSpotCoordinate(frame.View, faceRef, originFt, bendFt, endFt, originFt, hasLeader)
-                : doc.Create.NewSpotElevation(frame.View, faceRef, originFt, bendFt, endFt, originFt, hasLeader);
+            SpotDimension spot;
+            if (spotKind == "coordinate")
+            {
+                spot = doc.Create.NewSpotCoordinate(frame.View, faceRef, originFt, bendFt, endFt, originFt, hasLeader);
+            }
+            else
+            {
+                try
+                {
+                    spot = doc.Create.NewSpotElevation(frame.View, faceRef, originFt, bendFt, endFt, originFt, hasLeader);
+                }
+                catch (Autodesk.Revit.Exceptions.ApplicationException) when (frame.IsSectionLike)
+                {
+                    // Vertical section/elevation fallback: retry on nearest horizontal/cut Edge.Reference
+                    Reference edgeRef = DimensionReferenceResolver.FindHostFaceReferenceAtPoint(
+                        doc, frame, b.Ctx, hostElem, (atU, atV), out XYZ edgeOriginFt, edgesOnly: true);
+                    if (edgeRef == null)
+                        throw;
+
+                    var (edgeHasLeader, edgeBendRes, edgeEndRes) = AssociativeAnnotationHelpers.ComputeSpotLeaderGeometry(
+                        new Vec3(edgeOriginFt.X, edgeOriginFt.Y, edgeOriginFt.Z),
+                        bendVec,
+                        endVec,
+                        new Vec3(vRight.X, vRight.Y, vRight.Z),
+                        new Vec3(vUp.X, vUp.Y, vUp.Z),
+                        new Vec3(vNorm.X, vNorm.Y, vNorm.Z),
+                        Math.Max(b.ShortCurveTol * 2.0, 10.0 * ViewCoordProjector.FeetPerMm));
+
+                    spot = doc.Create.NewSpotElevation(
+                        frame.View,
+                        edgeRef,
+                        edgeOriginFt,
+                        new XYZ(edgeBendRes.X, edgeBendRes.Y, edgeBendRes.Z),
+                        new XYZ(edgeEndRes.X, edgeEndRes.Y, edgeEndRes.Z),
+                        edgeOriginFt,
+                        edgeHasLeader);
+                }
+            }
 
             string reqTypeName = JsonCodec.GetString(itemObj, "type_name")?.Trim();
             if (!string.IsNullOrEmpty(reqTypeName))

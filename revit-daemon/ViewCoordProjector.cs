@@ -5,6 +5,37 @@ using System.Globalization;
 namespace Bimmux.RevitDaemon
 {
     /// <summary>
+    /// Pure-managed mirror of Revit's <c>ViewportRotation</c> enum for headless unit testing without RevitAPI.dll.
+    /// </summary>
+    internal enum SemanticViewportRotation
+    {
+        None = 0,
+        Clockwise = 1,
+        Counterclockwise = 2
+    }
+
+    /// <summary>
+    /// Pure-managed descriptor of a loaded Revit titleblock symbol for paper-size matching.
+    /// </summary>
+    internal readonly struct TitleBlockCandidate
+    {
+        public long ElementId { get; }
+        public string FamilyName { get; }
+        public string TypeName { get; }
+        public double WidthMm { get; }
+        public double HeightMm { get; }
+
+        public TitleBlockCandidate(long elementId, string familyName, string typeName, double widthMm, double heightMm)
+        {
+            ElementId = elementId;
+            FamilyName = familyName ?? string.Empty;
+            TypeName = typeName ?? string.Empty;
+            WidthMm = widthMm;
+            HeightMm = heightMm;
+        }
+    }
+
+    /// <summary>
     /// Pure-managed result of computing a Revit section BoundingBoxXYZ in internal feet.
     /// Zero RevitAPI.dll dependency so all math is directly unit-tested headlessly.
     /// </summary>
@@ -493,6 +524,19 @@ namespace Bimmux.RevitDaemon
         }
 
         /// <summary>
+        /// Alias of <see cref="SheetMmToPaperFeet"/>: converts sheet paper mm relative to titleblock origin P0
+        /// into Revit sheet feet (never shifted or rotated by world CoordContext).
+        /// </summary>
+        public static (double X, double Y, double Z) SheetMmToWorldFeet(
+            double uMm,
+            double vMm,
+            double sheetOriginXFt = 0.0,
+            double sheetOriginYFt = 0.0)
+        {
+            return SheetMmToPaperFeet(uMm, vMm, sheetOriginXFt, sheetOriginYFt);
+        }
+
+        /// <summary>
         /// Inverse-projects Revit sheet paper feet back to sheet paper mm (bypassing world CoordContext).
         /// </summary>
         public static (double UMm, double VMm) PaperFeetToSheetMm(
@@ -502,6 +546,350 @@ namespace Bimmux.RevitDaemon
             double sheetOriginYFt = 0.0)
         {
             return ((wxFt - sheetOriginXFt) * MmPerFoot, (wyFt - sheetOriginYFt) * MmPerFoot);
+        }
+
+        /// <summary>
+        /// Alias of <see cref="PaperFeetToSheetMm"/>: converts Revit sheet feet relative to titleblock origin P0
+        /// back into sheet paper mm (never shifted or rotated by world CoordContext).
+        /// </summary>
+        public static (double UMm, double VMm) WorldFeetToSheetMm(
+            double wxFt,
+            double wyFt,
+            double sheetOriginXFt = 0.0,
+            double sheetOriginYFt = 0.0)
+        {
+            return PaperFeetToSheetMm(wxFt, wyFt, sheetOriginXFt, sheetOriginYFt);
+        }
+
+        // ------------------------------------------------------------------
+        // Elevation marker azimuth, viewport rotation & titleblock matching
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// Computes the exact signed CCW rotation angle (radians around world +Z) needed to rotate an
+        /// <c>ElevationMarker</c> so its created elevation's horizontal <paramref name="currentViewDir"/>
+        /// aligns with <paramref name="expectedViewDir"/> (<c>-lookDir</c> from <see cref="ComputeSectionBox"/>).
+        /// Makes zero assumptions about Revit's default index-0 elevation azimuth.
+        /// </summary>
+        public static double ComputeElevationMarkerRotationRad(
+            (double X, double Y, double Z) currentViewDir,
+            (double X, double Y, double Z) expectedViewDir)
+        {
+            double curLen = Math.Sqrt(currentViewDir.X * currentViewDir.X + currentViewDir.Y * currentViewDir.Y);
+            double expLen = Math.Sqrt(expectedViewDir.X * expectedViewDir.X + expectedViewDir.Y * expectedViewDir.Y);
+            if (curLen <= 1e-12 || expLen <= 1e-12)
+                throw new ArgumentException("Elevation view directions must have non-zero horizontal components.");
+
+            double cx = currentViewDir.X / curLen;
+            double cy = currentViewDir.Y / curLen;
+            double ex = expectedViewDir.X / expLen;
+            double ey = expectedViewDir.Y / expLen;
+
+            double dot = cx * ex + cy * ey;
+            double crossZ = cx * ey - cy * ex;
+            double rad = Math.Atan2(crossZ, dot);
+            return Math.Abs(rad) < 1e-12 ? 0.0 : rad;
+        }
+
+        /// <summary>
+        /// Maps IR viewport <paramref name="rotationDeg"/> to Revit's orthogonal <see cref="SemanticViewportRotation"/>
+        /// (<c>None</c> = 0°, <c>Counterclockwise</c> = +90°, <c>Clockwise</c> = -90°/270°).
+        /// Sets <paramref name="isApproximate"/> to <c>true</c> for non-orthogonal or 180° angles so callers emit
+        /// <c>DRAWING_VIEWPORT_ROTATION_APPROX</c> and snap to the nearest supported Revit rotation.
+        /// </summary>
+        public static SemanticViewportRotation MapViewportRotation(
+            double rotationDeg,
+            out bool isApproximate,
+            double toleranceDeg = 1e-3)
+        {
+            if (double.IsNaN(rotationDeg) || double.IsInfinity(rotationDeg))
+            {
+                isApproximate = false;
+                return SemanticViewportRotation.None;
+            }
+
+            double norm = NormalizeAngleDeg(rotationDeg);
+            double dNone = CircularAngleDistDeg(norm, 0.0);
+            double dCcw = CircularAngleDistDeg(norm, 90.0);
+            double dCw = CircularAngleDistDeg(norm, -90.0);
+
+            if (dNone <= toleranceDeg)
+            {
+                isApproximate = false;
+                return SemanticViewportRotation.None;
+            }
+            if (dCcw <= toleranceDeg)
+            {
+                isApproximate = false;
+                return SemanticViewportRotation.Counterclockwise;
+            }
+            if (dCw <= toleranceDeg)
+            {
+                isApproximate = false;
+                return SemanticViewportRotation.Clockwise;
+            }
+
+            isApproximate = true;
+            if (dNone <= dCcw && dNone <= dCw)
+                return SemanticViewportRotation.None;
+            if (dCcw <= dCw)
+                return SemanticViewportRotation.Counterclockwise;
+            return SemanticViewportRotation.Clockwise;
+        }
+
+        /// <summary>
+        /// Converts <see cref="SemanticViewportRotation"/> back to canonical IR degrees (<c>0</c>, <c>90</c>, <c>-90</c>).
+        /// </summary>
+        public static double ViewportRotationToDegrees(SemanticViewportRotation rotation)
+        {
+            switch (rotation)
+            {
+                case SemanticViewportRotation.Counterclockwise: return 90.0;
+                case SemanticViewportRotation.Clockwise: return -90.0;
+                default: return 0.0;
+            }
+        }
+
+        private static double NormalizeAngleDeg(double deg)
+        {
+            double a = deg % 360.0;
+            if (a <= -180.0) a += 360.0;
+            if (a > 180.0) a -= 360.0;
+            return Math.Abs(a) < 1e-12 ? 0.0 : a;
+        }
+
+        private static double CircularAngleDistDeg(double aDeg, double bDeg)
+        {
+            double diff = Math.Abs(NormalizeAngleDeg(aDeg - bDeg));
+            return diff > 180.0 ? 360.0 - diff : diff;
+        }
+
+        /// <summary>
+        /// Extracts an IR <c>annotation_symbol</c> <c>angle_deg</c> from its Revit <c>FamilyInstance</c>
+        /// <c>BasisX</c> projected onto <c>(planeRight, planeUp)</c>, accounting for <paramref name="mirrored"/>.
+        /// Mirrors the apply pipeline (<c>Rotate(θ)</c> around view normal followed by <c>Mirror(normal = planeRight)</c>),
+        /// which reflects <c>BasisX = (cos θ, sin θ)</c> to <c>(-cos θ, sin θ)</c>.
+        /// </summary>
+        public static double ExtractAnnotationSymbolAngleDeg(
+            double basisXDotPlaneRight,
+            double basisXDotPlaneUp,
+            bool mirrored)
+        {
+            double x = mirrored ? -basisXDotPlaneRight : basisXDotPlaneRight;
+            double y = basisXDotPlaneUp;
+            if (Math.Abs(x) <= 1e-12 && Math.Abs(y) <= 1e-12)
+                return 0.0;
+            double deg = NormalizeAngleDeg(Math.Atan2(y, x) * (180.0 / Math.PI));
+            return Math.Abs(deg) < 1e-6 ? 0.0 : Math.Round(deg, 4);
+        }
+
+        /// <summary>
+        /// Pure-managed decision helper determining whether an existing tracked elevation view must be
+        /// recreated instead of updated in place.
+        /// Compares live orientation against <paramref name="expectedViewDir"/> / <paramref name="expectedRightDir"/>
+        /// and compares persisted IR cut-plane / marker coordinates from <c>frameJson</c> against the new IR frame
+        /// (never comparing against Revit's scale-dependent live <c>View.Origin</c> head offset).
+        /// </summary>
+        public static bool ShouldRecreateElevationView(
+            (double X, double Y, double Z) liveViewDir,
+            (double X, double Y, double Z) liveRightDir,
+            (double X, double Y, double Z) expectedViewDir,
+            (double X, double Y, double Z) expectedRightDir,
+            (double X, double Y, double Z)? priorCutOriginFt,
+            (double X, double Y, double Z) newCutOriginFt,
+            (double X, double Y)? priorMarkFt,
+            (double X, double Y)? newMarkFt,
+            double toleranceFt = 2.0 * FeetPerMm)
+        {
+            double dirDot = liveViewDir.X * expectedViewDir.X +
+                            liveViewDir.Y * expectedViewDir.Y +
+                            liveViewDir.Z * expectedViewDir.Z;
+            double rightDot = liveRightDir.X * expectedRightDir.X +
+                              liveRightDir.Y * expectedRightDir.Y +
+                              liveRightDir.Z * expectedRightDir.Z;
+            if (dirDot < 0.999 || rightDot < 0.999)
+                return true;
+
+            if (priorMarkFt.HasValue && newMarkFt.HasValue)
+            {
+                double dm = Math.Sqrt(
+                    Math.Pow(newMarkFt.Value.X - priorMarkFt.Value.X, 2) +
+                    Math.Pow(newMarkFt.Value.Y - priorMarkFt.Value.Y, 2));
+                if (dm > toleranceFt)
+                    return true;
+            }
+            else if (priorMarkFt.HasValue != newMarkFt.HasValue && priorCutOriginFt.HasValue)
+            {
+                var priorRef = priorMarkFt ?? (priorCutOriginFt.Value.X, priorCutOriginFt.Value.Y);
+                var newRef = newMarkFt ?? (newCutOriginFt.X, newCutOriginFt.Y);
+                double dm = Math.Sqrt(
+                    Math.Pow(newRef.Item1 - priorRef.Item1, 2) +
+                    Math.Pow(newRef.Item2 - priorRef.Item2, 2));
+                if (dm > toleranceFt)
+                    return true;
+            }
+
+            if (priorCutOriginFt.HasValue)
+            {
+                double cutShiftFt = Math.Abs(
+                    (newCutOriginFt.X - priorCutOriginFt.Value.X) * expectedViewDir.X +
+                    (newCutOriginFt.Y - priorCutOriginFt.Value.Y) * expectedViewDir.Y);
+                if (cutShiftFt > toleranceFt)
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Pure-managed decision helper determining whether an existing tracked detail callout view must be
+        /// recreated because its parent view changed (including between parallel views) or its view direction
+        /// no longer matches the parent (including 180° flips where <c>dot == -1.0</c>).
+        /// </summary>
+        public static bool ShouldRecreateDetailView(
+            (double X, double Y, double Z) liveDetailViewDir,
+            (double X, double Y, double Z) targetParentViewDir,
+            long? liveCalloutParentId,
+            long targetParentId,
+            string priorParentViewKey,
+            string targetParentViewKey)
+        {
+            double dirDot = liveDetailViewDir.X * targetParentViewDir.X +
+                            liveDetailViewDir.Y * targetParentViewDir.Y +
+                            liveDetailViewDir.Z * targetParentViewDir.Z;
+            if (dirDot < 0.999)
+                return true;
+
+            if (liveCalloutParentId.HasValue && liveCalloutParentId.Value > 0)
+            {
+                if (liveCalloutParentId.Value != targetParentId)
+                    return true;
+            }
+            else if (!string.IsNullOrWhiteSpace(priorParentViewKey) &&
+                     !string.Equals(priorParentViewKey.Trim(), (targetParentViewKey ?? string.Empty).Trim(), StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Selects the best-matching loaded titleblock candidate by paper dimensions (<paramref name="targetWidthMm"/>
+        /// × <paramref name="targetHeightMm"/>) within <paramref name="toleranceMm"/> (default 15 mm).
+        /// Returns <c>-1</c> if no candidate matches within tolerance.
+        /// </summary>
+        public static int MatchTitleBlockByPaperSize(
+            IReadOnlyList<TitleBlockCandidate> candidates,
+            double targetWidthMm,
+            double targetHeightMm,
+            double toleranceMm = 15.0)
+        {
+            if (candidates == null || candidates.Count == 0 || targetWidthMm <= 0.0 || targetHeightMm <= 0.0)
+                return -1;
+
+            int bestIndex = -1;
+            double bestMaxErr = double.PositiveInfinity;
+            double bestSumErr = double.PositiveInfinity;
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                var c = candidates[i];
+                if (c.WidthMm <= 1.0 || c.HeightMm <= 1.0 ||
+                    double.IsNaN(c.WidthMm) || double.IsNaN(c.HeightMm))
+                    continue;
+
+                double dw = Math.Abs(c.WidthMm - targetWidthMm);
+                double dh = Math.Abs(c.HeightMm - targetHeightMm);
+                double maxErr = Math.Max(dw, dh);
+                if (maxErr > toleranceMm)
+                    continue;
+
+                double sumErr = dw + dh;
+                if (maxErr < bestMaxErr - 1e-6 ||
+                    (Math.Abs(maxErr - bestMaxErr) <= 1e-6 && sumErr < bestSumErr - 1e-6))
+                {
+                    bestMaxErr = maxErr;
+                    bestSumErr = sumErr;
+                    bestIndex = i;
+                }
+            }
+
+            return bestIndex;
+        }
+
+        /// <summary>
+        /// Best-effort ISO paper size name inference from sheet dimensions (mm) for <c>pull --drawings</c>.
+        /// Returns <c>null</c> for non-standard dimensions.
+        /// </summary>
+        public static string InferStandardPaperSizeName(double widthMm, double heightMm, double toleranceMm = 10.0)
+        {
+            double major = Math.Max(widthMm, heightMm);
+            double minor = Math.Min(widthMm, heightMm);
+
+            (string Name, double Major, double Minor)[] sizes =
+            {
+                ("A0", 1189.0, 841.0),
+                ("A1", 841.0, 594.0),
+                ("A2", 594.0, 420.0),
+                ("A3", 420.0, 297.0),
+                ("A4", 297.0, 210.0),
+                ("ARCH E1", 1066.8, 762.0),
+                ("ARCH D", 914.4, 609.6),
+                ("ARCH C", 609.6, 457.2),
+                ("ANSI D", 863.6, 558.8),
+                ("ANSI C", 558.8, 431.8),
+                ("ANSI B", 431.8, 279.4),
+                ("ANSI A", 279.4, 215.9)
+            };
+
+            foreach (var s in sizes)
+            {
+                if (Math.Abs(major - s.Major) <= toleranceMm && Math.Abs(minor - s.Minor) <= toleranceMm)
+                    return s.Name;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Best-effort fallback to infer a titleblock's nominal paper dimensions (mm) from its family/type name
+        /// when Revit does not expose explicit sheet width/height parameters on the unloaded/unplaced symbol.
+        /// </summary>
+        public static bool TryInferPaperSizeMmFromName(string familyOrTypeName, out double widthMm, out double heightMm)
+        {
+            widthMm = 0.0;
+            heightMm = 0.0;
+            if (string.IsNullOrWhiteSpace(familyOrTypeName))
+                return false;
+
+            string upper = familyOrTypeName.ToUpperInvariant();
+            bool portrait = upper.Contains("PORTRAIT") || upper.Contains("ВЕРТИК");
+
+            (string Token, double W, double H)[] known =
+            {
+                ("A0", 1189.0, 841.0),
+                ("A1", 841.0, 594.0),
+                ("A2", 594.0, 420.0),
+                ("A3", 420.0, 297.0),
+                ("A4", 297.0, 210.0)
+            };
+
+            foreach (var k in known)
+            {
+                int idx = upper.IndexOf(k.Token, StringComparison.Ordinal);
+                if (idx < 0) continue;
+                bool leftOk = idx == 0 || !char.IsLetterOrDigit(upper[idx - 1]);
+                int end = idx + k.Token.Length;
+                bool rightOk = end >= upper.Length || !char.IsLetterOrDigit(upper[end]);
+                if (leftOk && rightOk)
+                {
+                    widthMm = portrait ? k.H : k.W;
+                    heightMm = portrait ? k.W : k.H;
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         /// <summary>

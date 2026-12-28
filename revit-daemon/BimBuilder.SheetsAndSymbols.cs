@@ -1,0 +1,413 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using Autodesk.Revit.DB;
+
+namespace Bimmux.RevitDaemon
+{
+    internal static partial class BimBuilder
+    {
+        internal static ViewportRotation ToRevitViewportRotation(SemanticViewportRotation rot)
+        {
+            switch (rot)
+            {
+                case SemanticViewportRotation.Clockwise: return ViewportRotation.Clockwise;
+                case SemanticViewportRotation.Counterclockwise: return ViewportRotation.Counterclockwise;
+                default: return ViewportRotation.None;
+            }
+        }
+
+        internal static SemanticViewportRotation FromRevitViewportRotation(ViewportRotation rot)
+        {
+            switch (rot)
+            {
+                case ViewportRotation.Clockwise: return SemanticViewportRotation.Clockwise;
+                case ViewportRotation.Counterclockwise: return SemanticViewportRotation.Counterclockwise;
+                default: return SemanticViewportRotation.None;
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Phase 2b Item: viewport
+        // ------------------------------------------------------------------
+
+        internal static DrawingItemApplyResult UpsertViewportItem(
+            BimBuildContext b,
+            Dictionary<string, object> itemObj,
+            Dictionary<string, DrawingViewFrame> viewFramesByKey,
+            Dictionary<string, TrackRecord> tracked,
+            string drawingsSourceId,
+            string contentHash,
+            bool forceRecreate)
+        {
+            var doc = b.Doc;
+            string syncKey = JsonCodec.GetString(itemObj, "sync_key", string.Empty);
+            string sheetKey = JsonCodec.GetString(itemObj, "sheet_key", string.Empty)?.Trim() ?? string.Empty;
+            string viewKey = JsonCodec.GetString(itemObj, "view_key", string.Empty)?.Trim() ?? string.Empty;
+
+            if (string.IsNullOrEmpty(sheetKey) || viewFramesByKey == null ||
+                !viewFramesByKey.TryGetValue(sheetKey, out var sheetFrame) ||
+                !(sheetFrame?.View is ViewSheet sheet) || !sheet.IsValidObject)
+            {
+                throw new BimmuxException(
+                    "DRAWING_VIEW_MISSING",
+                    $"Viewport '{syncKey}' references unresolved or non-sheet sheet_key '{sheetKey}'.",
+                    hint: "Ensure the target sheet is defined in drawings.views[] with kind='sheet' and succeeded before viewports run.",
+                    retryable: false,
+                    syncKey: syncKey,
+                    field: "sheet_key");
+            }
+
+            if (string.IsNullOrEmpty(viewKey) ||
+                !viewFramesByKey.TryGetValue(viewKey, out var targetFrame) ||
+                targetFrame?.View == null || !targetFrame.View.IsValidObject)
+            {
+                throw new BimmuxException(
+                    "DRAWING_VIEW_MISSING",
+                    $"Viewport '{syncKey}' references unresolved view_key '{viewKey}'.",
+                    hint: "Ensure the placed view is defined in drawings.views[] and succeeded before viewports run.",
+                    retryable: false,
+                    syncKey: syncKey,
+                    field: "view_key");
+            }
+
+            View targetView = targetFrame.View;
+            if (!itemObj.TryGetValue("center_mm", out var centerRaw) || !TryReadPoint2(centerRaw, out double cxMm, out double cyMm))
+            {
+                throw new BimmuxException(
+                    "INVALID_DRAWING",
+                    $"Viewport '{syncKey}' requires valid 'center_mm' [x, y].",
+                    syncKey: syncKey,
+                    field: "center_mm");
+            }
+
+            // Refresh live sheet origin P0 relative to titleblock Min
+            var (originXFt, originYFt) = ComputeSheetOriginFeet(doc, sheet);
+            var centerFt = ViewCoordProjector.SheetMmToWorldFeet(cxMm, cyMm, originXFt, originYFt);
+            XYZ centerXyz = new XYZ(centerFt.X, centerFt.Y, 0.0);
+
+            double rotDeg = itemObj.TryGetValue("rotation_deg", out var rotObj) && rotObj != null
+                ? Convert.ToDouble(rotObj, CultureInfo.InvariantCulture)
+                : 0.0;
+            var semRot = ViewCoordProjector.MapViewportRotation(rotDeg, out bool isRotApprox);
+            if (isRotApprox)
+            {
+                double snappedDeg = ViewCoordProjector.ViewportRotationToDegrees(semRot);
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "drawings",
+                    ["severity"] = "warning",
+                    ["code"] = "DRAWING_VIEWPORT_ROTATION_APPROX",
+                    ["sync_key"] = syncKey,
+                    ["message"] = $"Viewport '{syncKey}' rotation_deg={rotDeg:F2} is not a Revit-supported orthogonal angle (0, 90, -90); approximated to {snappedDeg:F0} deg."
+                });
+            }
+            var revitRot = ToRevitViewportRotation(semRot);
+
+            // Apply optional view scale before viewport placement/box-centering so box extents reflect the requested scale
+            if (itemObj.TryGetValue("scale", out var scaleObj) && scaleObj != null)
+            {
+                bool hasTemplate = targetView.ViewTemplateId != null && targetView.ViewTemplateId != ElementId.InvalidElementId;
+                if (hasTemplate)
+                {
+                    b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["source"] = "drawings",
+                        ["severity"] = "warning",
+                        ["code"] = "VIEW_TEMPLATE_LOCKED",
+                        ["sync_key"] = syncKey,
+                        ["message"] = $"Viewport '{syncKey}' target view '{targetView.Name}' has an assigned View Template; skipped scale update."
+                    });
+                }
+                else
+                {
+                    int scaleInt = Math.Max(1, (int)Math.Round(Convert.ToDouble(scaleObj, CultureInfo.InvariantCulture)));
+                    if (targetView.Scale != scaleInt)
+                    {
+                        targetView.Scale = scaleInt;
+                        doc.Regenerate();
+                    }
+                }
+            }
+
+            tracked.TryGetValue(syncKey, out var existingRec);
+            Viewport existingVp = existingRec?.Element as Viewport;
+            if (existingVp != null && (!existingVp.IsValidObject || doc.GetElement(existingVp.Id) == null))
+                existingVp = null;
+
+            Viewport vp;
+            string action;
+
+            if (!forceRecreate && existingVp != null && existingVp.SheetId == sheet.Id && existingVp.ViewId == targetView.Id)
+            {
+                vp = existingVp;
+                if (vp.Rotation != revitRot)
+                {
+                    vp.Rotation = revitRot;
+                    doc.Regenerate();
+                }
+                vp.SetBoxCenter(centerXyz);
+                action = "updated_in_place";
+            }
+            else
+            {
+                bool hadExisting = existingVp != null;
+                if (hadExisting)
+                {
+                    doc.Delete(existingVp.Id);
+                    doc.Regenerate();
+                }
+
+                if (!Viewport.CanAddViewToSheet(doc, sheet.Id, targetView.Id))
+                {
+                    throw new BimmuxException(
+                        "DRAWING_VIEWPORT_CONFLICT",
+                        $"Cannot place view '{targetView.Name}' ('{viewKey}') on sheet '{sheet.SheetNumber}' ('{sheetKey}'): Revit reports CanAddViewToSheet=false (the view may already be placed on another sheet or cannot be hosted in a viewport).",
+                        hint: "Remove the view from its existing sheet or duplicate it before placing on another sheet.",
+                        retryable: false,
+                        syncKey: syncKey,
+                        field: "view_key");
+                }
+
+                vp = Viewport.Create(doc, sheet.Id, targetView.Id, centerXyz);
+                if (vp == null)
+                {
+                    throw new BimmuxException(
+                        "DRAWING_VIEWPORT_CONFLICT",
+                        $"Revit returned null placing viewport '{syncKey}' for view '{viewKey}' on sheet '{sheetKey}'.",
+                        retryable: false,
+                        syncKey: syncKey,
+                        field: "view_key");
+                }
+
+                if (vp.Rotation != revitRot)
+                {
+                    vp.Rotation = revitRot;
+                    doc.Regenerate();
+                    vp.SetBoxCenter(centerXyz);
+                }
+
+                action = hadExisting ? "recreated" : "created";
+            }
+
+            // Detail number
+            if (itemObj.TryGetValue("detail_number", out var dnObj) && dnObj != null)
+            {
+                string detailNumStr = Convert.ToInt64(dnObj, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture);
+                var dnParam = vp.get_Parameter(BuiltInParameter.VIEWPORT_DETAIL_NUMBER);
+                if (dnParam != null && !dnParam.IsReadOnly && !string.Equals(dnParam.AsString(), detailNumStr, StringComparison.Ordinal))
+                {
+                    try
+                    {
+                        dnParam.Set(detailNumStr);
+                    }
+                    catch (Autodesk.Revit.Exceptions.ApplicationException ex)
+                    {
+                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["source"] = "drawings",
+                            ["severity"] = "warning",
+                            ["code"] = "DRAWING_VIEWPORT_DETAIL_NUMBER_CONFLICT",
+                            ["sync_key"] = syncKey,
+                            ["message"] = $"Could not set viewport '{syncKey}' detail_number='{detailNumStr}': {ex.Message}"
+                        });
+                    }
+                }
+            }
+
+            // Optional title metadata (text + label offset)
+            var titleObj = JsonCodec.FindObject(itemObj, "title");
+            if (titleObj != null)
+            {
+                string titleText = JsonCodec.GetString(titleObj, "text");
+                if (!string.IsNullOrWhiteSpace(titleText))
+                {
+                    var descParam = vp.get_Parameter(BuiltInParameter.VIEW_DESCRIPTION)
+                        ?? targetView.get_Parameter(BuiltInParameter.VIEW_DESCRIPTION);
+                    if (descParam != null && !descParam.IsReadOnly)
+                        descParam.Set(titleText.Trim());
+                }
+
+                if (titleObj.TryGetValue("offset_mm", out var offRaw) && offRaw != null &&
+                    TryReadPoint2(offRaw, out double oxMm, out double oyMm))
+                {
+                    try
+                    {
+                        vp.LabelOffset = new XYZ(oxMm * ViewCoordProjector.FeetPerMm, oyMm * ViewCoordProjector.FeetPerMm, 0.0);
+                    }
+                    catch (Autodesk.Revit.Exceptions.ApplicationException)
+                    {
+                        // Viewport type may not expose a movable title label
+                    }
+                }
+            }
+
+            ElementTracker.Write(vp, syncKey, drawingsSourceId, contentHash, ElementTracker.OriginOwnerBimmuxCreated);
+            ElementTracker.WriteDrawingMeta(vp, adopted: false, frameJson: string.Empty);
+
+            var res = new DrawingItemApplyResult { Action = action };
+            res.Elements.Add(vp);
+            res.TrackedKeys.Add(syncKey);
+            return res;
+        }
+
+        // ------------------------------------------------------------------
+        // Phase 2b Item: annotation_symbol
+        // ------------------------------------------------------------------
+
+        private static FamilySymbol ResolveAnnotationSymbolType(
+            Document doc,
+            string familyName,
+            string typeName,
+            string syncKey)
+        {
+            string reqFam = (familyName ?? string.Empty).Trim();
+            string reqType = (typeName ?? string.Empty).Trim();
+
+            // 1. Prefer OST_GenericAnnotation exact match
+            var genericMatch = new FilteredElementCollector(doc)
+                .OfCategory(BuiltInCategory.OST_GenericAnnotation)
+                .OfClass(typeof(FamilySymbol))
+                .Cast<FamilySymbol>()
+                .FirstOrDefault(fs =>
+                    fs != null && fs.IsValidObject &&
+                    string.Equals(fs.FamilyName, reqFam, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(fs.Name, reqType, StringComparison.OrdinalIgnoreCase));
+            if (genericMatch != null)
+                return genericMatch;
+
+            // 2. Fallback to any Annotation-category FamilySymbol matching FamilyName + TypeName
+            var anyAnnMatch = new FilteredElementCollector(doc)
+                .OfClass(typeof(FamilySymbol))
+                .Cast<FamilySymbol>()
+                .FirstOrDefault(fs =>
+                    fs != null && fs.IsValidObject &&
+                    fs.Category != null && fs.Category.CategoryType == CategoryType.Annotation &&
+                    string.Equals(fs.FamilyName, reqFam, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(fs.Name, reqType, StringComparison.OrdinalIgnoreCase));
+            if (anyAnnMatch != null)
+                return anyAnnMatch;
+
+            // 3. Fallback when family exists in Generic Annotations with a single type or case-insensitive family match
+            var sameFamily = new FilteredElementCollector(doc)
+                .OfCategory(BuiltInCategory.OST_GenericAnnotation)
+                .OfClass(typeof(FamilySymbol))
+                .Cast<FamilySymbol>()
+                .Where(fs => fs != null && fs.IsValidObject &&
+                             string.Equals(fs.FamilyName, reqFam, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (sameFamily.Count == 1 && string.IsNullOrEmpty(reqType))
+                return sameFamily[0];
+
+            // Never compile .rfa for annotation symbols — emit structured error
+            throw new BimmuxException(
+                "DRAWING_SYMBOL_MISSING",
+                $"Annotation symbol '{reqFam}:{reqType}' for '{syncKey}' is not loaded in the Revit document.",
+                hint: "Load the required generic annotation family (.rfa) into the Revit project before applying.",
+                retryable: false,
+                syncKey: syncKey,
+                field: "family_name");
+        }
+
+        internal static DrawingItemApplyResult UpsertAnnotationSymbolItem(
+            BimBuildContext b,
+            Dictionary<string, object> itemObj,
+            DrawingViewFrame frame,
+            Dictionary<string, TrackRecord> tracked,
+            string drawingsSourceId,
+            string contentHash)
+        {
+            var doc = b.Doc;
+            string syncKey = JsonCodec.GetString(itemObj, "sync_key", string.Empty);
+            string familyName = JsonCodec.GetString(itemObj, "family_name", string.Empty)?.Trim() ?? string.Empty;
+            string typeName = JsonCodec.GetString(itemObj, "type_name", string.Empty)?.Trim() ?? string.Empty;
+
+            if (!itemObj.TryGetValue("at", out var atRaw) || !TryReadPoint2(atRaw, out double atU, out double atV))
+            {
+                throw new BimmuxException(
+                    "INVALID_DRAWING",
+                    $"annotation_symbol '{syncKey}' requires valid 'at' [x, y].",
+                    syncKey: syncKey,
+                    field: "at");
+            }
+
+            FamilySymbol sym = ResolveAnnotationSymbolType(doc, familyName, typeName, syncKey);
+            if (!sym.IsActive)
+            {
+                sym.Activate();
+                doc.Regenerate();
+            }
+
+            XYZ atXyz = frame.ProjectPoint(atU, atV, b.Ctx);
+            double angleDeg = itemObj.TryGetValue("angle_deg", out var angObj) && angObj != null
+                ? Convert.ToDouble(angObj, CultureInfo.InvariantCulture)
+                : 0.0;
+            bool mirrored = JsonCodec.GetBool(itemObj, "mirrored", false);
+
+            tracked.TryGetValue(syncKey, out var existingRec);
+            bool hadExisting = existingRec?.Element != null && existingRec.Element.IsValidObject &&
+                               doc.GetElement(existingRec.Element.Id) != null;
+            if (hadExisting)
+                doc.Delete(existingRec.Element.Id);
+
+            FamilyInstance inst = doc.Create.NewFamilyInstance(atXyz, sym, frame.View);
+            if (inst == null)
+            {
+                throw new BimmuxException(
+                    "REVIT_API_ERROR",
+                    $"Revit returned null creating annotation_symbol '{syncKey}' ('{familyName}:{typeName}').",
+                    syncKey: syncKey);
+            }
+
+            double rotRad = frame.ProjectAngleToRevitRad(angleDeg, b.Ctx);
+            if (Math.Abs(rotRad) > 1e-6)
+            {
+                XYZ normal = frame.GetPlaneNormal().Normalize();
+                var axis = Line.CreateBound(atXyz, atXyz + normal);
+                ElementTransformUtils.RotateElement(doc, inst.Id, axis, rotRad);
+            }
+
+            if (mirrored)
+            {
+                try
+                {
+                    XYZ mirrorNormal = frame.GetPlaneRight(b.Ctx).Normalize();
+                    var mirrorPlane = Plane.CreateByNormalAndOrigin(mirrorNormal, atXyz);
+                    ElementTransformUtils.MirrorElements(doc, new List<ElementId> { inst.Id }, mirrorPlane, mirrorCopies: false);
+                    doc.Regenerate();
+                }
+                catch (Autodesk.Revit.Exceptions.ApplicationException ex)
+                {
+                    b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["source"] = "drawings",
+                        ["severity"] = "warning",
+                        ["code"] = "DRAWING_SYMBOL_MIRROR_FAILED",
+                        ["sync_key"] = syncKey,
+                        ["message"] = $"Annotation symbol '{syncKey}' ('{familyName}:{typeName}') could not be mirrored in place: {ex.Message}"
+                    });
+                }
+
+                // Re-fetch to verify FamilyInstance remains valid after mirror
+                var refreshed = doc.GetElement(inst.Id) as FamilyInstance;
+                if (refreshed != null && refreshed.IsValidObject)
+                    inst = refreshed;
+            }
+
+            if (itemObj.TryGetValue("parameters", out var pObj) && pObj is Dictionary<string, object> paramMap && paramMap.Count > 0)
+            {
+                foreach (var kv in paramMap)
+                    TrySetParameter(b, inst, kv.Key, kv.Value, syncKey, isInstance: true);
+            }
+
+            ElementTracker.Write(inst, syncKey, drawingsSourceId, contentHash, ElementTracker.OriginOwnerBimmuxCreated);
+            ElementTracker.WriteDrawingMeta(inst, adopted: false, frameJson: string.Empty);
+
+            var res = new DrawingItemApplyResult { Action = hadExisting ? "recreated" : "created" };
+            res.Elements.Add(inst);
+            res.TrackedKeys.Add(syncKey);
+            return res;
+        }
+    }
+}

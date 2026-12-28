@@ -117,7 +117,9 @@ namespace Bimmux.RevitDaemon
             "revision_cloud",
             "tag",
             "spot",
-            "dimension"
+            "dimension",
+            "viewport",
+            "annotation_symbol"
         };
 
         internal static bool IsSupportedPhase1ItemKind(string kind)
@@ -782,12 +784,15 @@ namespace Bimmux.RevitDaemon
             {
                 throw new BimmuxException(
                     "DRAWING_UNSUPPORTED",
-                    $"Drawing item kind '{kind}' is not supported yet (supported: text_note, detail_line, filled_region, revision_cloud, tag, spot, dimension).",
-                    hint: "Drawing item kinds viewport and annotation_symbol are scheduled for a later phase.",
+                    $"Drawing item kind '{kind}' is not supported (supported: text_note, detail_line, filled_region, revision_cloud, tag, spot, dimension, viewport, annotation_symbol).",
+                    hint: "Use one of the IR v0.4 drawing item kinds.",
                     retryable: false,
                     syncKey: syncKey,
                     field: "kind");
             }
+
+            if (kind == "viewport")
+                return UpsertViewportItem(b, itemObj, viewFramesByKey, tracked, drawingsSourceId, contentHash, forceRecreate);
 
             string viewKey = JsonCodec.GetString(itemObj, "view_key", string.Empty)?.Trim() ?? string.Empty;
             if (!viewFramesByKey.TryGetValue(viewKey, out var frame) || frame?.View == null || !frame.View.IsValidObject)
@@ -811,6 +816,8 @@ namespace Bimmux.RevitDaemon
                     return UpsertFilledRegionItem(b, itemObj, frame, annCtx, tracked, drawingsSourceId, contentHash);
                 case "revision_cloud":
                     return UpsertRevisionCloudItem(b, itemObj, frame, annCtx, tracked, drawingsSourceId, contentHash);
+                case "annotation_symbol":
+                    return UpsertAnnotationSymbolItem(b, itemObj, frame, tracked, drawingsSourceId, contentHash);
                 case "tag":
                     return UpsertTagItem(b, itemObj, frame, tracked, drawingsSourceId, contentHash, forceRecreate);
                 case "spot":
