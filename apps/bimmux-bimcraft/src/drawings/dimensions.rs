@@ -215,6 +215,17 @@ pub fn extract_dimension(
     sidecar: Option<&DrawingSidecar>,
     diagnostics: &mut Vec<Value>,
 ) -> Result<Option<Value>, CliError> {
+    if frame == ViewFrameKind::Sheet {
+        diagnostics.push(json!({
+            "filter": "bimmux-bimcraft",
+            "level": "warn",
+            "code": "BIMCRAFT_DRAWING_UNSUPPORTED",
+            "message": format!("Skipped BIMCraft dimension (id={id_str}): dimensions are not supported on sheets."),
+            "metrics": { "bimcraft_id": id_str, "category": "dimension" }
+        }));
+        return Ok(None);
+    }
+
     let raw_guid = el.get("guid").and_then(Value::as_str);
     let label_ctx = format!("dimension id={id_str}");
     let (sync_key, revit_uid) =
@@ -423,6 +434,17 @@ pub fn apply_dimension(
     diagnostics: &mut Vec<Value>,
 ) -> Result<Option<Map<String, Value>>, CliError> {
     let sync_key = item.get("sync_key").and_then(Value::as_str).unwrap_or("");
+    if target_view.frame == ViewFrameKind::Sheet {
+        diagnostics.push(json!({
+            "filter": "bimmux-bimcraft",
+            "level": "warn",
+            "code": "BIMCRAFT_DRAWING_UNSUPPORTED",
+            "message": format!("Skipped dimension '{sync_key}': BIMCraft dimensions are not supported on sheets."),
+            "metrics": { "sync_key": sync_key, "kind": "dimension" }
+        }));
+        return Ok(None);
+    }
+
     let dim_kind = item
         .get("dim_kind")
         .and_then(Value::as_str)
@@ -554,6 +576,7 @@ pub fn apply_dimension(
                 .then(|| target_view.bimc_view_guid.clone());
             (lvl, v)
         }
+        ViewFrameKind::Sheet => return Ok(None),
     };
 
     let ir_type_name = item

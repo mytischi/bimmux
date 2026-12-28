@@ -129,6 +129,7 @@ fn shift_point_for_export(p: [f64; 2], frame: ViewFrameKind, origin_shift: [f64;
     match frame {
         ViewFrameKind::Plan => [p[0] - origin_shift[0], p[1] - origin_shift[1]],
         ViewFrameKind::Section => [p[0], p[1] - origin_shift[2]],
+        ViewFrameKind::Sheet => p,
     }
 }
 
@@ -268,8 +269,13 @@ pub fn apply_text_note(
             None,
         ));
     };
+    let eff_scale = if target_view.frame == ViewFrameKind::Sheet {
+        1.0
+    } else {
+        unit_scale
+    };
     let at_mm = xform.untransform_view_p2(
-        [ir_at_raw[0] * unit_scale, ir_at_raw[1] * unit_scale],
+        [ir_at_raw[0] * eff_scale, ir_at_raw[1] * eff_scale],
         target_view.frame,
     );
     let ir_text = normalize_newlines(item.get("text").and_then(Value::as_str).unwrap_or(""));
@@ -363,7 +369,7 @@ pub fn apply_text_note(
             Some(Value::Object(lo)) => {
                 if let Some(raw_to) = read_p2(lo.get("to")) {
                     let to_mm = xform.untransform_view_p2(
-                        [raw_to[0] * unit_scale, raw_to[1] * unit_scale],
+                        [raw_to[0] * eff_scale, raw_to[1] * eff_scale],
                         target_view.frame,
                     );
                     let cur_to = read_p2(base.get("leader"));
@@ -414,7 +420,7 @@ pub fn apply_text_note(
     if let Some(lo) = item.get("leader").and_then(Value::as_object) {
         if let Some(raw_to) = read_p2(lo.get("to")) {
             let to_mm = xform.untransform_view_p2(
-                [raw_to[0] * unit_scale, raw_to[1] * unit_scale],
+                [raw_to[0] * eff_scale, raw_to[1] * eff_scale],
                 target_view.frame,
             );
             rec.insert("leader".to_string(), json!(to_mm));

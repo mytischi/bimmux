@@ -93,6 +93,7 @@ pub fn shift_p2(p: [f64; 2], frame: ViewFrameKind, origin_shift: [f64; 3]) -> [f
     match frame {
         ViewFrameKind::Plan => [p[0] - origin_shift[0], p[1] - origin_shift[1]],
         ViewFrameKind::Section => [p[0], p[1] - origin_shift[2]],
+        ViewFrameKind::Sheet => p,
     }
 }
 
@@ -308,10 +309,26 @@ impl<'a> ExportRefIndex<'a> {
                     .filter(|v| v.is_finite())
                     .unwrap_or(0.0);
                 level_elev_by_guid.insert(key, elev);
-            } else if cat == "section" {
+            } else if matches!(cat.as_str(), "section" | "elevation") {
                 if let (Some(s), Some(e)) = (read_p2(el.get("start")), read_p2(el.get("end"))) {
                     section_lines.insert(key, (s, e));
                 }
+            }
+        }
+        // Detail views whose parent is a section or elevation inherit their parent's cut line
+        // so dimensions in section/elevation details resolve 2D hints accurately.
+        for (_, el) in sorted_entries {
+            if el.get("category").and_then(Value::as_str) != Some("detail") {
+                continue;
+            }
+            let Some(raw_guid) = el.get("guid").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(parent_raw) = el.get("parent").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if let Some(&line) = section_lines.get(&canonical_guid_key(parent_raw)) {
+                section_lines.insert(canonical_guid_key(raw_guid), line);
             }
         }
 
@@ -949,6 +966,7 @@ impl<'a> ExportRefIndex<'a> {
                 }
                 ResolvedHint::Point([0.0, 0.0])
             }
+            ViewFrameKind::Sheet => ResolvedHint::Point([0.0, 0.0]),
         }
     }
 

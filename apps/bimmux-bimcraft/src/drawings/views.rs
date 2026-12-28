@@ -1,14 +1,19 @@
-//! BIMCraft `PlanView` / `Level` primary plans / `Section` <-> IR v0.4 `drawings.views[]`.
+//! BIMCraft `PlanView` / `Level` primary plans / `Section` / `Elevation` / `DetailView` / `Sheet`
+//! <-> IR v0.4 `drawings.views[]`.
 //!
 //! - Primary floor and ceiling plans ALWAYS use the level's GUID:
 //!   `bimcraft/floor_plan/<level_32hex>` / `bimcraft/ceiling_plan/<level_32hex>`.
 //! - Non-primary `PlanView` records use their own GUID.
-//! - `Section` records map to `kind: "section"` with Spec §3 coordinates.
+//! - `Section` and `Elevation` records map to `kind: "section"` / `kind: "elevation"` with Spec §3 coordinates.
+//! - `DetailView` records map to `kind: "detail"` in their parent view's frame (`Plan` or `Section`).
+//! - `Sheet` records map to `kind: "sheet"` in paper mm (`ViewFrameKind::Sheet`, never shifted/rotated).
+//! - `drafting` views have no native BIMCraft equivalent and are gracefully skipped with `had_failure = true`.
 
 use crate::drawings::identity::{
     deterministic_drawing_guid, normalize_guid_hex, parse_bimcraft_drawing_key,
     resolve_export_identity, same_guid, DrawingSidecar,
 };
+use crate::drawings::sheets::{apply_sheet, collect_existing_sheet_numbers, extract_sheet};
 use crate::drawings::{pts2_close_mm, CoordXform, COORD_TOL_MM};
 use crate::guids::GuidIndex;
 use crate::json_mut::object_mut;
@@ -16,14 +21,15 @@ use bimmux_ir::errors::CliError;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// Coordinate frame class of a Phase 1 drawing view.
+/// Coordinate frame class of a drawing view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewFrameKind {
     Plan,
     Section,
+    Sheet,
 }
 
-/// Exported view lookup target used by Phase 1 items (`text`, `line`, `region`).
+/// Exported view lookup target used by drawing items.
 #[derive(Clone, Debug)]
 pub struct ExportedViewTarget {
     pub sync_key: String,
@@ -33,14 +39,17 @@ pub struct ExportedViewTarget {
 /// Resolved BIMCraft view target after writing `drawings.views[]`, used by drawing items.
 #[derive(Clone, Debug)]
 pub struct WrittenViewTarget {
-    /// Primary GUID written into `item.view` (Level GUID for implicit primary plan, PlanView GUID, or Section GUID).
+    /// Primary GUID written into `item.view` (Level GUID for implicit primary plan, PlanView GUID,
+    /// Section/Elevation GUID, DetailView GUID, or Sheet GUID).
     pub bimc_view_guid: String,
     /// Optional alternate GUID that refers to the same logical view (e.g. Level GUID when a primary PlanView exists).
     pub alt_bimc_view_guid: Option<String>,
-    /// Owning Level GUID for Plan views (primary or non-primary); `None` for Section views.
+    /// Owning Level GUID for Plan views (primary, non-primary, or plan-detail); `None` for Section/Elevation/Sheet views.
     pub level_guid: Option<String>,
-    /// True when `bimc_view_guid` refers to an explicit `PlanView` record rather than a `Level` or `Section`.
+    /// True when `bimc_view_guid` refers to an explicit `PlanView` or `DetailView` record rather than an implicit `Level`.
     pub is_explicit_planview: bool,
+    /// True when this target is a `DetailView` (cannot be parent of another `DetailView` in BIMCraft).
+    pub is_detail: bool,
     pub ceiling: bool,
     pub frame: ViewFrameKind,
 }
@@ -48,7 +57,7 @@ pub struct WrittenViewTarget {
 impl WrittenViewTarget {
     /// Whether an existing BIMCraft item's `(view, ceiling)` already points to this logical view.
     pub fn matches_bimc_view(&self, cur_view_guid: &str, cur_ceiling: bool) -> bool {
-        if self.frame == ViewFrameKind::Section {
+        if matches!(self.frame, ViewFrameKind::Section | ViewFrameKind::Sheet) {
             return same_guid(cur_view_guid, &self.bimc_view_guid);
         }
         if cur_ceiling != self.ceiling {
@@ -136,14 +145,18 @@ impl ViewExportOutput {
     }
 }
 
-/// Extract Phase 1 views (`floor_plan`, `ceiling_plan`, `section`) from a BIMCraft project.
+/// Extract views (`floor_plan`, `ceiling_plan`, `section`, `elevation`, `detail`, `sheet`)
+/// from a BIMCraft project.
 ///
-/// `used_plan_levels` holds `(level_guid_hex, ceiling)` pairs referenced by included Phase 1 items;
-/// `required_view_guids` holds explicit `PlanView` or `Section` GUIDs referenced by included items
+/// `used_plan_levels` holds `(level_guid_hex, ceiling)` pairs referenced by included items/viewports;
+/// `required_view_guids` holds explicit view GUIDs referenced by included items/viewports
 /// (so `--only-ids` always pulls in the owning view and its parent chain).
 #[allow(clippy::too_many_arguments)]
 pub fn extract_views(
+    root: &Map<String, Value>,
     sorted_entries: &[(&String, &Value)],
+    guid_to_name: &HashMap<String, String>,
+    title_blocks_by_sheet: &HashMap<String, (&String, &Value)>,
     only_ids: Option<&HashSet<String>>,
     used_plan_levels: &HashSet<(String, bool)>,
     required_view_guids: &HashSet<String>,
@@ -194,12 +207,13 @@ pub fn extract_views(
     let mut primary_pv_by_level: HashMap<(String, bool), usize> = HashMap::new();
     let mut skipped_any = false;
 
-    // Transitively expand required view GUIDs across non-primary PlanView `parent` chains
-    // so `--only-ids` on a child dependent view or an item inside it always pulls its ancestor views.
+    // Transitively expand required view GUIDs across non-primary PlanView & DetailView `parent` chains
+    // so `--only-ids` on a child dependent/detail view or an item inside it always pulls its ancestor views.
     let mut effective_required_views: HashSet<String> = required_view_guids.clone();
-    let mut pv_parent_map: HashMap<String, String> = HashMap::new();
+    let mut view_parent_map: HashMap<String, String> = HashMap::new();
     for (id_str, el) in sorted_entries {
-        if el.get("category").and_then(Value::as_str) != Some("planview") {
+        let cat = el.get("category").and_then(Value::as_str).unwrap_or("");
+        if !matches!(cat, "planview" | "detail") {
             continue;
         }
         let Some(gh) = el.get("guid").and_then(Value::as_str).and_then(normalize_guid_hex) else {
@@ -213,16 +227,44 @@ pub fn extract_views(
             .and_then(Value::as_str)
             .and_then(normalize_guid_hex)
         {
-            pv_parent_map.insert(gh, phex);
+            view_parent_map.insert(gh, phex);
         }
     }
+    let mut extra_primary_plan_levels: HashSet<(String, bool)> = HashSet::new();
     if only_ids.is_some() {
         let mut frontier: Vec<String> = effective_required_views.iter().cloned().collect();
         while let Some(cur) = frontier.pop() {
-            if let Some(parent) = pv_parent_map.get(&cur) {
+            if let Some(parent) = view_parent_map.get(&cur) {
+                if levels_by_hex.contains_key(parent) {
+                    extra_primary_plan_levels.insert((parent.clone(), false));
+                }
                 if effective_required_views.insert(parent.clone()) {
                     frontier.push(parent.clone());
                 }
+            }
+        }
+    }
+    // Also ensure any included DetailView whose parent is an implicit Level pulls that Level's primary plan
+    for (id_str, el) in sorted_entries {
+        if el.get("category").and_then(Value::as_str) != Some("detail") {
+            continue;
+        }
+        let gh = el
+            .get("guid")
+            .and_then(Value::as_str)
+            .and_then(normalize_guid_hex);
+        let included = only_ids.is_none_or(|f| f.contains(*id_str))
+            || gh.as_ref().is_some_and(|h| effective_required_views.contains(h));
+        if !included {
+            continue;
+        }
+        if let Some(phex) = el
+            .get("parent")
+            .and_then(Value::as_str)
+            .and_then(normalize_guid_hex)
+        {
+            if levels_by_hex.contains_key(&phex) {
+                extra_primary_plan_levels.insert((phex, false));
             }
         }
     }
@@ -302,8 +344,9 @@ pub fn extract_views(
         });
     }
 
-    // Any level primary plan referenced as a parent of a dependent PlanView must also be emitted
+    // Any level primary plan referenced as a parent of a dependent PlanView or DetailView must also be emitted
     let mut needed_primary_plans: HashSet<(String, bool)> = used_plan_levels.clone();
+    needed_primary_plans.extend(extra_primary_plan_levels);
     for pv in &all_plan_views {
         if pv.primary {
             needed_primary_plans.insert((pv.level_hex.clone(), pv.ceiling));
@@ -486,21 +529,24 @@ pub fn extract_views(
         by_guid_and_ceiling.insert((pv.guid_hex.clone(), pv.ceiling), target);
     }
 
-    // 3. Emit Section views (`category == "section"`)
+    // 3. Emit Section and Elevation views (`category == "section" | "elevation"`)
     for (id_str, el) in sorted_entries {
-        if el.get("category").and_then(Value::as_str) != Some("section") {
+        let cat = el.get("category").and_then(Value::as_str).unwrap_or("");
+        if !matches!(cat, "section" | "elevation") {
             continue;
         }
         let raw_guid = el.get("guid").and_then(Value::as_str);
         let guid_hex = raw_guid.and_then(normalize_guid_hex);
         let included = only_ids.is_none_or(|f| f.contains(*id_str))
-            || guid_hex.as_ref().is_some_and(|h| required_view_guids.contains(h));
+            || guid_hex
+                .as_ref()
+                .is_some_and(|h| effective_required_views.contains(h));
         if !included {
             continue;
         }
 
-        let label = format!("section id={id_str}");
-        let (sync_key, revit_uid) = resolve_export_identity("section", raw_guid, &label, sidecar)?;
+        let label = format!("{cat} id={id_str}");
+        let (sync_key, revit_uid) = resolve_export_identity(cat, raw_guid, &label, sidecar)?;
         let Some(gh) = raw_guid.and_then(normalize_guid_hex) else {
             continue;
         };
@@ -511,8 +557,8 @@ pub fn extract_views(
                 "filter": "bimmux-bimcraft",
                 "level": "warn",
                 "code": "BIMCRAFT_DRAWING_SKIPPED",
-                "message": format!("Skipped BIMCraft section (id={id_str}) with missing start/end."),
-                "metrics": { "bimcraft_id": id_str, "category": "section" }
+                "message": format!("Skipped BIMCraft {cat} (id={id_str}) with missing start/end."),
+                "metrics": { "bimcraft_id": id_str, "category": cat }
             }));
             continue;
         };
@@ -532,13 +578,14 @@ pub fn extract_views(
             .get("depth")
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite());
-        let z_range = read_p2(el.get("crop")).map(|[z0, z1]| [z0 - origin_shift[2], z1 - origin_shift[2]]);
+        let z_range = read_p2(el.get("crop"))
+            .map(|[z0, z1]| [z0 - origin_shift[2], z1 - origin_shift[2]]);
         let scale = read_graphics_scale(el);
         let crop_visible = read_crop_visible(el);
 
         let mut obj = Map::new();
         obj.insert("sync_key".to_string(), json!(sync_key));
-        obj.insert("kind".to_string(), json!("section"));
+        obj.insert("kind".to_string(), json!(cat));
         if let Some(uid) = revit_uid {
             obj.insert("revit".to_string(), json!({ "unique_id": uid }));
         }
@@ -588,6 +635,19 @@ pub fn extract_views(
             }
         }
         obj.insert("crop_visible".to_string(), json!(crop_visible));
+        if cat == "elevation" {
+            let mark = read_p2(el.get("mark"))
+                .map(|m| [m[0] - origin_shift[0], m[1] - origin_shift[1]]);
+            match mark {
+                Some(m) => {
+                    obj.insert("mark".to_string(), json!(m));
+                }
+                None => {
+                    obj.insert("mark".to_string(), Value::Null);
+                }
+            }
+            obj.insert("host_view_key".to_string(), Value::Null);
+        }
 
         if emitted_keys.insert(sync_key.clone()) {
             views_out.push(Value::Object(obj));
@@ -599,6 +659,169 @@ pub fn extract_views(
                 frame: ViewFrameKind::Section,
             },
         );
+    }
+
+    // 4. Emit Detail views (`category == "detail"`) after parent plans/sections/elevations
+    for (id_str, el) in sorted_entries {
+        if el.get("category").and_then(Value::as_str) != Some("detail") {
+            continue;
+        }
+        let raw_guid = el.get("guid").and_then(Value::as_str);
+        let guid_hex = raw_guid.and_then(normalize_guid_hex);
+        let included = only_ids.is_none_or(|f| f.contains(*id_str))
+            || guid_hex
+                .as_ref()
+                .is_some_and(|h| effective_required_views.contains(h));
+        if !included {
+            continue;
+        }
+
+        let label = format!("detail id={id_str}");
+        let (sync_key, revit_uid) = resolve_export_identity("detail", raw_guid, &label, sidecar)?;
+        let Some(gh) = raw_guid.and_then(normalize_guid_hex) else {
+            continue;
+        };
+
+        let parent_raw = el.get("parent").and_then(Value::as_str).unwrap_or("");
+        let parent_target = normalize_guid_hex(parent_raw).and_then(|phex| {
+            by_guid
+                .get(&phex)
+                .or_else(|| by_guid_and_ceiling.get(&(phex, false)))
+                .cloned()
+        });
+        let Some(parent) = parent_target.filter(|p| p.frame != ViewFrameKind::Sheet) else {
+            skipped_any = true;
+            diagnostics.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "BIMCRAFT_DRAWING_SKIPPED",
+                "message": format!("Skipped BIMCraft detail view (id={id_str}): parent view '{parent_raw}' is not an exported plan/section/elevation."),
+                "metrics": { "bimcraft_id": id_str, "category": "detail", "parent": parent_raw }
+            }));
+            continue;
+        };
+
+        let Some(raw_region) = read_crop2(el.get("region")) else {
+            skipped_any = true;
+            diagnostics.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "BIMCRAFT_DRAWING_SKIPPED",
+                "message": format!("Skipped BIMCraft detail view (id={id_str}) with missing or invalid region."),
+                "metrics": { "bimcraft_id": id_str, "category": "detail" }
+            }));
+            continue;
+        };
+        let Some(scale) = el
+            .get("scale")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+        else {
+            skipped_any = true;
+            diagnostics.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "BIMCRAFT_DRAWING_SKIPPED",
+                "message": format!("Skipped BIMCraft detail view (id={id_str}) with missing or non-positive scale."),
+                "metrics": { "bimcraft_id": id_str, "category": "detail" }
+            }));
+            continue;
+        };
+
+        let shift_in_parent = |p: [f64; 2]| match parent.frame {
+            ViewFrameKind::Plan => [p[0] - origin_shift[0], p[1] - origin_shift[1]],
+            ViewFrameKind::Section => [p[0], p[1] - origin_shift[2]],
+            ViewFrameKind::Sheet => p,
+        };
+        let shifted_region = [shift_in_parent(raw_region[0]), shift_in_parent(raw_region[1])];
+        let shifted_mark = read_p2(el.get("mark")).map(shift_in_parent);
+        let name = el
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(id_str.as_str());
+        let number = el
+            .get("number")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+
+        let mut obj = Map::new();
+        obj.insert("sync_key".to_string(), json!(sync_key));
+        obj.insert("kind".to_string(), json!("detail"));
+        if let Some(uid) = revit_uid {
+            obj.insert("revit".to_string(), json!({ "unique_id": uid }));
+        }
+        obj.insert("name".to_string(), json!(name));
+        match number {
+            Some(n) => {
+                obj.insert("number".to_string(), json!(n));
+            }
+            None => {
+                obj.insert("number".to_string(), Value::Null);
+            }
+        }
+        obj.insert("parent_view_key".to_string(), json!(parent.sync_key));
+        obj.insert("region".to_string(), json!(shifted_region));
+        match shifted_mark {
+            Some(m) => {
+                obj.insert("mark".to_string(), json!(m));
+            }
+            None => {
+                obj.insert("mark".to_string(), Value::Null);
+            }
+        }
+        obj.insert("scale".to_string(), json!(scale));
+
+        if emitted_keys.insert(sync_key.clone()) {
+            views_out.push(Value::Object(obj));
+        }
+        by_guid.insert(
+            gh,
+            ExportedViewTarget {
+                sync_key,
+                frame: parent.frame,
+            },
+        );
+    }
+
+    // 5. Emit Sheet views (`category == "sheet"`)
+    for (id_str, el) in sorted_entries {
+        if el.get("category").and_then(Value::as_str) != Some("sheet") {
+            continue;
+        }
+        let raw_guid = el.get("guid").and_then(Value::as_str);
+        let guid_hex = raw_guid.and_then(normalize_guid_hex);
+        let included = only_ids.is_none_or(|f| f.contains(*id_str))
+            || guid_hex
+                .as_ref()
+                .is_some_and(|h| effective_required_views.contains(h));
+        if !included {
+            continue;
+        }
+        let tb_ann = guid_hex
+            .as_ref()
+            .and_then(|h| title_blocks_by_sheet.get(h).copied());
+        match extract_sheet(
+            id_str,
+            el,
+            root,
+            guid_to_name,
+            tb_ann,
+            sidecar,
+            diagnostics,
+        )? {
+            Some((sheet_val, target)) => {
+                if let Some(gh) = guid_hex {
+                    if emitted_keys.insert(target.sync_key.clone()) {
+                        views_out.push(sheet_val);
+                    }
+                    by_guid.insert(gh, target);
+                }
+            }
+            None => {
+                skipped_any = true;
+            }
+        }
     }
 
     Ok(ViewExportOutput {
@@ -720,11 +943,78 @@ fn untransform_plan_crop(
 /// Output from applying IR v0.4 `drawings.views[]` to a BIMCraft project.
 pub struct AppliedViews {
     pub by_sync_key: HashMap<String, WrittenViewTarget>,
+    /// Sync keys of views intentionally skipped as unsupported in BIMCraft (e.g. `drafting`),
+    /// so items and viewports referencing them emit `BIMCRAFT_DRAWING_UNSUPPORTED`.
+    pub unsupported_view_keys: HashSet<String>,
     pub written: usize,
     pub updated: usize,
     pub touched_keys: HashSet<String>,
-    /// True if any view failed, was skipped, or was an unsupported Phase 2 kind (blocks `--prune-drawings`).
+    /// True if any view failed, was skipped, or was an unsupported kind (blocks `--prune-drawings`).
     pub had_failure: bool,
+}
+
+/// Materialize an explicit primary ceiling `PlanView` on demand when a viewport, detail, or
+/// annotation symbol targets an implicit primary ceiling plan (since BIMCraft `Viewport`,
+/// `DetailView`, and `Annotation` have no `ceiling` flag and require a distinct `PlanView` GUID).
+pub fn materialize_primary_ceiling_planview(
+    view_key: &str,
+    target: &WrittenViewTarget,
+    project: &mut Map<String, Value>,
+    next_id: &mut u64,
+    source_id: &str,
+    guid_index: &GuidIndex,
+) -> Option<WrittenViewTarget> {
+    let lvl_guid = target.level_guid.as_deref()?;
+    if let Some((_, existing_pv_guid)) = find_primary_planview_id(project, lvl_guid, true) {
+        return Some(WrittenViewTarget {
+            bimc_view_guid: existing_pv_guid,
+            alt_bimc_view_guid: Some(lvl_guid.to_string()),
+            level_guid: Some(lvl_guid.to_string()),
+            is_explicit_planview: true,
+            is_detail: false,
+            ceiling: true,
+            frame: ViewFrameKind::Plan,
+        });
+    }
+    let lvl_id = find_element_id_by_guid(project, lvl_guid)?;
+    let lvl_name = project
+        .get("elements")
+        .and_then(|e| e.get(&lvl_id))
+        .and_then(|l| l.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("Level 1")
+        .to_string();
+    let (level_names, used_view_names) = collect_existing_names(project);
+    let desired = format!("{lvl_name} (Ceiling)");
+    let (resolved_name, _) = resolve_unique_view_name(
+        &desired,
+        ViewNameKind::PrimaryCeiling,
+        Some(lvl_name.as_str()),
+        None,
+        &level_names,
+        &used_view_names,
+    );
+    let pv_guid =
+        guid_index.claim_generated("planview", &format!("{source_id}:{view_key}:primary_ceiling"));
+    let pv_id = alloc_fresh_element_id(project, next_id);
+    let mut rec = Map::new();
+    rec.insert("guid".to_string(), json!(pv_guid));
+    rec.insert("category".to_string(), json!("planview"));
+    rec.insert("level".to_string(), json!(lvl_guid));
+    rec.insert("parent".to_string(), json!(lvl_guid));
+    rec.insert("name".to_string(), json!(resolved_name));
+    rec.insert("primary".to_string(), json!(true));
+    rec.insert("ceiling".to_string(), json!(true));
+    object_mut(project, "elements").insert(pv_id, Value::Object(rec));
+    Some(WrittenViewTarget {
+        bimc_view_guid: pv_guid,
+        alt_bimc_view_guid: Some(lvl_guid.to_string()),
+        level_guid: Some(lvl_guid.to_string()),
+        is_explicit_planview: true,
+        is_detail: false,
+        ceiling: true,
+        frame: ViewFrameKind::Plan,
+    })
 }
 
 /// Resolve an existing BIMCraft record ID for a drawing object using Spec §4 match order:
@@ -833,6 +1123,8 @@ enum ViewNameKind {
     PrimaryCeiling,
     NonPrimaryPlan,
     Section,
+    Elevation,
+    Detail,
 }
 
 fn collect_existing_names(project: &Map<String, Value>) -> (HashSet<String>, HashMap<String, String>) {
@@ -956,6 +1248,7 @@ pub fn apply_views(
     next_id: &mut u64,
     level_guid_by_name: &HashMap<String, (String, f64)>,
     level_guid_by_sync_key: &HashMap<String, String>,
+    base_guid_to_name: &HashMap<String, String>,
     source_id: &str,
     base_sidecar: Option<&DrawingSidecar>,
     out_sidecar: &mut DrawingSidecar,
@@ -965,6 +1258,7 @@ pub fn apply_views(
     diagnostics: &mut Vec<Value>,
 ) -> Result<AppliedViews, CliError> {
     let mut by_sync_key: HashMap<String, WrittenViewTarget> = HashMap::new();
+    let mut unsupported_view_keys: HashSet<String> = HashSet::new();
     let mut written = 0usize;
     let mut updated = 0usize;
     let mut touched_keys: HashSet<String> = HashSet::new();
@@ -1141,6 +1435,7 @@ pub fn apply_views(
                             alt_bimc_view_guid: Some(lvl_guid.clone()),
                             level_guid: Some(lvl_guid.clone()),
                             is_explicit_planview: true,
+                            is_detail: false,
                             ceiling,
                             frame: ViewFrameKind::Plan,
                         },
@@ -1213,6 +1508,7 @@ pub fn apply_views(
                             alt_bimc_view_guid: None,
                             level_guid: Some(lvl_guid.clone()),
                             is_explicit_planview: false,
+                            is_detail: false,
                             ceiling: false,
                             frame: ViewFrameKind::Plan,
                         },
@@ -1269,6 +1565,7 @@ pub fn apply_views(
                             alt_bimc_view_guid: Some(lvl_guid.clone()),
                             level_guid: Some(lvl_guid.clone()),
                             is_explicit_planview: true,
+                            is_detail: false,
                             ceiling,
                             frame: ViewFrameKind::Plan,
                         },
@@ -1282,6 +1579,7 @@ pub fn apply_views(
                             alt_bimc_view_guid: None,
                             level_guid: Some(lvl_guid.clone()),
                             is_explicit_planview: false,
+                            is_detail: false,
                             ceiling,
                             frame: ViewFrameKind::Plan,
                         },
@@ -1299,7 +1597,8 @@ pub fn apply_views(
                 }
                 touched_keys.insert(sync_key.to_string());
             }
-            "section" => {
+            "section" | "elevation" => {
+                let is_elev = kind == "elevation";
                 let (existing_id, guid) = resolve_drawing_slot(
                     project,
                     sync_key,
@@ -1316,12 +1615,12 @@ pub fn apply_views(
 
                 if let Some(ref base) = existing_rec {
                     let base_cat = base.get("category").and_then(Value::as_str).unwrap_or("");
-                    if base_cat != "section" {
+                    if base_cat != kind {
                         return Err(CliError::validation(
                             "DRAWING_KIND_CONFLICT",
-                            format!("View '{sync_key}' is 'section' in IR, but matched base BIMCraft record is '{base_cat}'."),
+                            format!("View '{sync_key}' is '{kind}' in IR, but matched base BIMCraft record is '{base_cat}'."),
                             "Use a distinct sync_key instead of reusing a record of a different category.",
-                            Some(json!({ "sync_key": sync_key, "incoming_kind": "section", "base_kind": base_cat })),
+                            Some(json!({ "sync_key": sync_key, "incoming_kind": kind, "base_kind": base_cat })),
                         ));
                     }
                 }
@@ -1336,21 +1635,41 @@ pub fn apply_views(
                         "filter": "bimmux-bimcraft",
                         "level": "warn",
                         "code": "BIMCRAFT_DRAWING_SKIPPED",
-                        "message": format!("Skipped section view '{sync_key}': missing line start/end."),
-                        "metrics": { "sync_key": sync_key, "kind": "section" }
+                        "message": format!("Skipped {kind} view '{sync_key}': missing line start/end."),
+                        "metrics": { "sync_key": sync_key, "kind": kind }
                     }));
                     continue;
                 };
-                let start_mm = xform.untransform_plan_p2([raw_s[0] * unit_scale, raw_s[1] * unit_scale]);
-                let end_mm = xform.untransform_plan_p2([raw_e[0] * unit_scale, raw_e[1] * unit_scale]);
+                let start_mm =
+                    xform.untransform_plan_p2([raw_s[0] * unit_scale, raw_s[1] * unit_scale]);
+                let end_mm =
+                    xform.untransform_plan_p2([raw_e[0] * unit_scale, raw_e[1] * unit_scale]);
+                if (end_mm[0] - start_mm[0]).hypot(end_mm[1] - start_mm[1]) <= 1e-3 {
+                    had_failure = true;
+                    diagnostics.push(json!({
+                        "filter": "bimmux-bimcraft",
+                        "level": "warn",
+                        "code": "BIMCRAFT_DRAWING_SKIPPED",
+                        "message": format!("Skipped {kind} view '{sync_key}': degenerate cut line."),
+                        "metrics": { "sync_key": sync_key, "kind": kind }
+                    }));
+                    continue;
+                }
+
+                let default_label = if is_elev { "Elevation" } else { "Section" };
                 let ir_name = view
                     .get("name")
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("Section");
+                    .unwrap_or(default_label);
+                let name_kind = if is_elev {
+                    ViewNameKind::Elevation
+                } else {
+                    ViewNameKind::Section
+                };
                 let (resolved_name, was_renamed) = resolve_unique_view_name(
                     ir_name,
-                    ViewNameKind::Section,
+                    name_kind,
                     None,
                     existing_id.as_deref(),
                     &level_names,
@@ -1360,27 +1679,58 @@ pub fn apply_views(
                     emit_view_renamed_diagnostic(
                         diagnostics,
                         sync_key,
-                        "section",
+                        kind,
                         ir_name,
                         &resolved_name,
                     );
                 }
-                let ir_near = view
+
+                let mut ir_near = view
                     .get("near")
                     .and_then(Value::as_f64)
-                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .filter(|v| v.is_finite())
                     .map(|v| v * unit_scale);
+                if let Some(n) = ir_near {
+                    if n < 0.0 {
+                        ir_near = Some(0.0);
+                        diagnostics.push(json!({
+                            "filter": "bimmux-bimcraft",
+                            "level": "info",
+                            "code": "BIMCRAFT_DRAWING_VIEW_ADJUSTED",
+                            "message": format!("Clamped negative near clip ({n} mm) on {kind} '{sync_key}' to 0.0 mm for BIMCraft."),
+                            "metrics": { "sync_key": sync_key, "kind": kind }
+                        }));
+                    }
+                }
                 let ir_far = view
                     .get("far")
                     .and_then(Value::as_f64)
                     .filter(|v| v.is_finite() && *v > 0.0)
                     .map(|v| v * unit_scale);
-                let ir_z_range = read_p2(view.get("z_range")).map(|[z0, z1]| {
-                    [
-                        xform.untransform_z(z0 * unit_scale),
-                        xform.untransform_z(z1 * unit_scale),
-                    ]
+                if let (Some(n), Some(f)) = (ir_near, ir_far) {
+                    if n >= f - 1e-3 {
+                        had_failure = true;
+                        diagnostics.push(json!({
+                            "filter": "bimmux-bimcraft",
+                            "level": "warn",
+                            "code": "BIMCRAFT_DRAWING_SKIPPED",
+                            "message": format!("Skipped {kind} view '{sync_key}': near ({n}) must be strictly less than far ({f})."),
+                            "metrics": { "sync_key": sync_key, "kind": kind }
+                        }));
+                        continue;
+                    }
+                }
+                let ir_z_range = read_p2(view.get("z_range")).and_then(|[z0, z1]| {
+                    let b = xform.untransform_z(z0 * unit_scale);
+                    let t = xform.untransform_z(z1 * unit_scale);
+                    (b < t - 1e-3).then_some([b, t])
                 });
+                let ir_mark = if is_elev {
+                    read_p2(view.get("mark"))
+                        .map(|m| xform.untransform_plan_p2([m[0] * unit_scale, m[1] * unit_scale]))
+                } else {
+                    None
+                };
                 let ir_crop_vis = view.get("crop_visible").and_then(Value::as_bool);
 
                 let old_name = existing_rec
@@ -1461,6 +1811,22 @@ pub fn apply_views(
                             }
                         }
                     }
+                    if is_elev {
+                        match view.get("mark") {
+                            None => {}
+                            Some(Value::Null) => {
+                                rec.remove("mark");
+                            }
+                            Some(_) => {
+                                if let Some(m) = ir_mark {
+                                    let cur = read_p2(base.get("mark"));
+                                    if !cur.is_some_and(|p| pts2_close_mm(p, m, COORD_TOL_MM)) {
+                                        rec.insert("mark".to_string(), json!(m));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Some(cv) = ir_crop_vis {
                         if read_crop_visible(&Value::Object(base.clone())) != cv {
                             if cv {
@@ -1477,7 +1843,7 @@ pub fn apply_views(
                     let id = alloc_fresh_element_id(project, next_id);
                     let mut rec = Map::new();
                     rec.insert("guid".to_string(), json!(guid));
-                    rec.insert("category".to_string(), json!("section"));
+                    rec.insert("category".to_string(), json!(kind));
                     rec.insert("name".to_string(), json!(resolved_name));
                     if let Some(num) = view
                         .get("number")
@@ -1496,6 +1862,9 @@ pub fn apply_views(
                     }
                     if let Some(zr) = ir_z_range {
                         rec.insert("crop".to_string(), json!(zr));
+                    }
+                    if let Some(m) = ir_mark {
+                        rec.insert("mark".to_string(), json!(m));
                     }
                     if ir_crop_vis == Some(false) {
                         rec.insert("crop_visible".to_string(), json!(false));
@@ -1522,6 +1891,7 @@ pub fn apply_views(
                         alt_bimc_view_guid: None,
                         level_guid: None,
                         is_explicit_planview: false,
+                        is_detail: false,
                         ceiling: false,
                         frame: ViewFrameKind::Section,
                     },
@@ -1529,7 +1899,7 @@ pub fn apply_views(
                 if !sync_key.starts_with("bimcraft/") || revit_uid.is_some() {
                     out_sidecar.upsert(
                         sync_key.to_string(),
-                        "section".to_string(),
+                        kind.to_string(),
                         guid,
                         revit_uid,
                         None,
@@ -1537,15 +1907,19 @@ pub fn apply_views(
                 }
                 touched_keys.insert(sync_key.to_string());
             }
-            "elevation" | "detail" | "drafting" | "sheet" => {
+            "drafting" => {
                 had_failure = true;
+                unsupported_view_keys.insert(sync_key.to_string());
                 diagnostics.push(json!({
                     "filter": "bimmux-bimcraft",
                     "level": "warn",
                     "code": "BIMCRAFT_DRAWING_UNSUPPORTED",
-                    "message": format!("View '{sync_key}' (kind='{kind}') is not supported in Phase 1 BIMCraft write; skipped."),
-                    "metrics": { "sync_key": sync_key, "kind": kind }
+                    "message": format!("Skipped drafting view '{sync_key}': BIMCraft has no native drafting view category."),
+                    "metrics": { "sync_key": sync_key, "kind": "drafting" }
                 }));
+            }
+            "detail" | "sheet" => {
+                // Handled in Pass 3 (details) and Pass 4 (sheets)
             }
             _ => {}
         }
@@ -1800,6 +2174,7 @@ pub fn apply_views(
                 alt_bimc_view_guid: None,
                 level_guid: Some(lvl_guid),
                 is_explicit_planview: true,
+                is_detail: false,
                 ceiling: false,
                 frame: ViewFrameKind::Plan,
             },
@@ -1816,8 +2191,327 @@ pub fn apply_views(
         touched_keys.insert(sync_key.to_string());
     }
 
+    // Pass 3: Materialize Detail views (`kind == "detail"`) after plans, sections, and elevations
+    for raw in ir_views {
+        let Some(view) = raw.as_object() else {
+            continue;
+        };
+        if view.get("kind").and_then(Value::as_str) != Some("detail") {
+            continue;
+        }
+        let sync_key = view.get("sync_key").and_then(Value::as_str).unwrap_or("");
+        let revit_uid = view
+            .get("revit")
+            .and_then(|r| r.get("unique_id"))
+            .and_then(Value::as_str);
+        let parent_key = view
+            .get("parent_view_key")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        if unsupported_view_keys.contains(parent_key) {
+            had_failure = true;
+            unsupported_view_keys.insert(sync_key.to_string());
+            diagnostics.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "BIMCRAFT_DRAWING_UNSUPPORTED",
+                "message": format!("Skipped detail view '{sync_key}': parent view '{parent_key}' is unsupported in BIMCraft."),
+                "metrics": { "sync_key": sync_key, "kind": "detail", "parent_view_key": parent_key }
+            }));
+            continue;
+        }
+
+        let Some(mut parent_target) = by_sync_key.get(parent_key).cloned() else {
+            had_failure = true;
+            diagnostics.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "BIMCRAFT_DRAWING_SKIPPED",
+                "message": format!("Skipped detail view '{sync_key}': parent_view_key '{parent_key}' did not resolve to a written view."),
+                "metrics": { "sync_key": sync_key, "kind": "detail", "parent_view_key": parent_key }
+            }));
+            continue;
+        };
+        if parent_target.frame == ViewFrameKind::Sheet || parent_target.is_detail {
+            had_failure = true;
+            unsupported_view_keys.insert(sync_key.to_string());
+            diagnostics.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "BIMCRAFT_DRAWING_UNSUPPORTED",
+                "message": format!("Skipped detail view '{sync_key}': BIMCraft detail parent must be a plan, section, or elevation."),
+                "metrics": { "sync_key": sync_key, "kind": "detail", "parent_view_key": parent_key }
+            }));
+            continue;
+        }
+        // If parent is an implicit primary ceiling plan, materialize an explicit ceiling PlanView
+        if parent_target.ceiling && !parent_target.is_explicit_planview {
+            if let Some(updated_parent) = materialize_primary_ceiling_planview(
+                parent_key,
+                &parent_target,
+                project,
+                next_id,
+                source_id,
+                guid_index,
+            ) {
+                by_sync_key.insert(parent_key.to_string(), updated_parent.clone());
+                parent_target = updated_parent;
+            }
+        }
+
+        let (existing_id, guid) = resolve_drawing_slot(
+            project,
+            sync_key,
+            revit_uid,
+            source_id,
+            base_sidecar,
+            guid_index,
+        );
+        let existing_rec = existing_id
+            .as_deref()
+            .and_then(|id| project.get("elements").and_then(|e| e.get(id)))
+            .and_then(Value::as_object)
+            .cloned();
+
+        if let Some(ref base) = existing_rec {
+            let base_cat = base.get("category").and_then(Value::as_str).unwrap_or("");
+            if base_cat != "detail" {
+                return Err(CliError::validation(
+                    "DRAWING_KIND_CONFLICT",
+                    format!("View '{sync_key}' is 'detail' in IR, but matched base BIMCraft record is '{base_cat}'."),
+                    "Use a distinct sync_key instead of reusing a record of a different category.",
+                    Some(json!({ "sync_key": sync_key, "incoming_kind": "detail", "base_kind": base_cat })),
+                ));
+            }
+        }
+
+        let Some(raw_region) = read_crop2(view.get("region")) else {
+            had_failure = true;
+            diagnostics.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "BIMCRAFT_DRAWING_SKIPPED",
+                "message": format!("Skipped detail view '{sync_key}': missing or invalid region."),
+                "metrics": { "sync_key": sync_key, "kind": "detail" }
+            }));
+            continue;
+        };
+        let region_mm = match parent_target.frame {
+            ViewFrameKind::Plan => untransform_plan_crop(raw_region, xform, unit_scale),
+            ViewFrameKind::Section => {
+                let x0 = (raw_region[0][0] * unit_scale).min(raw_region[1][0] * unit_scale);
+                let x1 = (raw_region[0][0] * unit_scale).max(raw_region[1][0] * unit_scale);
+                let z0 =
+                    xform.untransform_z((raw_region[0][1] * unit_scale).min(raw_region[1][1] * unit_scale));
+                let z1 =
+                    xform.untransform_z((raw_region[0][1] * unit_scale).max(raw_region[1][1] * unit_scale));
+                [[x0, z0], [x1, z1]]
+            }
+            ViewFrameKind::Sheet => continue,
+        };
+        if !(region_mm[0][0] < region_mm[1][0] - 1e-3 && region_mm[0][1] < region_mm[1][1] - 1e-3) {
+            had_failure = true;
+            diagnostics.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "BIMCRAFT_DRAWING_SKIPPED",
+                "message": format!("Skipped detail view '{sync_key}': degenerate detail region."),
+                "metrics": { "sync_key": sync_key, "kind": "detail" }
+            }));
+            continue;
+        }
+
+        let raw_scale = view
+            .get("scale")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(10.0);
+        let scale = raw_scale.clamp(1.0, 50.0);
+        if (scale - raw_scale).abs() > 1e-6 {
+            diagnostics.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "BIMCRAFT_DRAWING_VIEW_ADJUSTED",
+                "message": format!("Clamped detail view '{sync_key}' scale from 1:{raw_scale} to 1:{scale} (BIMCraft allows 1:1..1:50)."),
+                "metrics": { "sync_key": sync_key, "kind": "detail", "original_scale": raw_scale, "clamped_scale": scale }
+            }));
+        }
+
+        let ir_mark = read_p2(view.get("mark")).map(|m| {
+            xform.untransform_view_p2([m[0] * unit_scale, m[1] * unit_scale], parent_target.frame)
+        });
+        let ir_name = view
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Detail");
+        let (resolved_name, was_renamed) = resolve_unique_view_name(
+            ir_name,
+            ViewNameKind::Detail,
+            None,
+            existing_id.as_deref(),
+            &level_names,
+            &used_view_names,
+        );
+        if was_renamed {
+            emit_view_renamed_diagnostic(diagnostics, sync_key, "detail", ir_name, &resolved_name);
+        }
+
+        let old_name = existing_rec
+            .as_ref()
+            .and_then(|b| b.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let (id_str, rec, is_upd) = if let Some(base) = existing_rec {
+            let mut rec = base.clone();
+            if base.get("name").and_then(Value::as_str) != Some(resolved_name.as_str()) {
+                rec.insert("name".to_string(), json!(resolved_name));
+            }
+            let cur_parent = base.get("parent").and_then(Value::as_str).unwrap_or("");
+            if !parent_target.matches_bimc_view(cur_parent, parent_target.ceiling) {
+                rec.insert("parent".to_string(), json!(parent_target.bimc_view_guid));
+            }
+            if !read_crop2(base.get("region"))
+                .is_some_and(|c| crop2_approx_eq(c, region_mm, COORD_TOL_MM))
+            {
+                rec.insert("region".to_string(), json!(region_mm));
+            }
+            let cur_scale = base.get("scale").and_then(Value::as_f64);
+            if cur_scale.is_none_or(|c| (c - scale).abs() > 1e-6) {
+                rec.insert("scale".to_string(), json!(scale));
+            }
+            match view.get("number") {
+                None => {}
+                Some(Value::Null) => {
+                    rec.remove("number");
+                }
+                Some(v) => {
+                    if let Some(s) = v.as_str().map(str::trim) {
+                        let cur = base.get("number").and_then(Value::as_str).unwrap_or("");
+                        if cur != s {
+                            if s.is_empty() {
+                                rec.remove("number");
+                            } else {
+                                rec.insert("number".to_string(), json!(s));
+                            }
+                        }
+                    }
+                }
+            }
+            match view.get("mark") {
+                None => {}
+                Some(Value::Null) => {
+                    rec.remove("mark");
+                }
+                Some(_) => {
+                    if let Some(m) = ir_mark {
+                        let cur = read_p2(base.get("mark"));
+                        if !cur.is_some_and(|p| pts2_close_mm(p, m, COORD_TOL_MM)) {
+                            rec.insert("mark".to_string(), json!(m));
+                        }
+                    }
+                }
+            }
+            let id = existing_id.unwrap_or_else(|| alloc_fresh_element_id(project, next_id));
+            (id, rec, true)
+        } else {
+            let id = alloc_fresh_element_id(project, next_id);
+            let mut rec = Map::new();
+            rec.insert("guid".to_string(), json!(guid));
+            rec.insert("category".to_string(), json!("detail"));
+            rec.insert("name".to_string(), json!(resolved_name));
+            rec.insert("parent".to_string(), json!(parent_target.bimc_view_guid));
+            rec.insert("region".to_string(), json!(region_mm));
+            rec.insert("scale".to_string(), json!(scale));
+            if let Some(num) = view
+                .get("number")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                rec.insert("number".to_string(), json!(num));
+            }
+            if let Some(m) = ir_mark {
+                rec.insert("mark".to_string(), json!(m));
+            }
+            (id, rec, false)
+        };
+
+        register_view_name(
+            &mut used_view_names,
+            &id_str,
+            old_name.as_deref(),
+            &resolved_name,
+        );
+        object_mut(project, "elements").insert(id_str, Value::Object(rec));
+        written += 1;
+        if is_upd {
+            updated += 1;
+        }
+        by_sync_key.insert(
+            sync_key.to_string(),
+            WrittenViewTarget {
+                bimc_view_guid: guid.clone(),
+                alt_bimc_view_guid: None,
+                level_guid: parent_target.level_guid.clone(),
+                is_explicit_planview: true,
+                is_detail: true,
+                ceiling: false,
+                frame: parent_target.frame,
+            },
+        );
+        if !sync_key.starts_with("bimcraft/") || revit_uid.is_some() {
+            out_sidecar.upsert(
+                sync_key.to_string(),
+                "detail".to_string(),
+                guid,
+                revit_uid,
+                None,
+            );
+        }
+        touched_keys.insert(sync_key.to_string());
+    }
+
+    // Pass 4: Materialize Sheet views (`kind == "sheet"`)
+    let mut used_sheet_numbers = collect_existing_sheet_numbers(project);
+    for raw in ir_views {
+        let Some(view) = raw.as_object() else {
+            continue;
+        };
+        if view.get("kind").and_then(Value::as_str) != Some("sheet") {
+            continue;
+        }
+        let sync_key = view.get("sync_key").and_then(Value::as_str).unwrap_or("");
+        match apply_sheet(
+            view,
+            project,
+            next_id,
+            source_id,
+            base_sidecar,
+            out_sidecar,
+            base_guid_to_name,
+            &mut used_sheet_numbers,
+            guid_index,
+            diagnostics,
+        )? {
+            Some((target, is_upd)) => {
+                written += 1;
+                if is_upd {
+                    updated += 1;
+                }
+                by_sync_key.insert(sync_key.to_string(), target);
+                touched_keys.insert(sync_key.to_string());
+            }
+            None => {
+                had_failure = true;
+            }
+        }
+    }
+
     Ok(AppliedViews {
         by_sync_key,
+        unsupported_view_keys,
         written,
         updated,
         touched_keys,

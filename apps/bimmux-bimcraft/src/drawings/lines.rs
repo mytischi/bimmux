@@ -234,6 +234,7 @@ fn shift_p2(p: P2, frame: ViewFrameKind, origin_shift: [f64; 3]) -> P2 {
     match frame {
         ViewFrameKind::Plan => [p[0] - origin_shift[0], p[1] - origin_shift[1]],
         ViewFrameKind::Section => [p[0], p[1] - origin_shift[2]],
+        ViewFrameKind::Sheet => p,
     }
 }
 
@@ -380,7 +381,12 @@ pub fn untransform_curve2_to_bimc_mm(
     xform: &CoordXform,
     unit_scale: f64,
 ) -> Curve2 {
-    let pt = |p: P2| xform.untransform_view_p2([p[0] * unit_scale, p[1] * unit_scale], frame);
+    let eff_scale = if frame == ViewFrameKind::Sheet {
+        1.0
+    } else {
+        unit_scale
+    };
+    let pt = |p: P2| xform.untransform_view_p2([p[0] * eff_scale, p[1] * eff_scale], frame);
     match curve {
         Curve2::Line { start, end } => Curve2::Line {
             start: pt(*start),
@@ -393,7 +399,7 @@ pub fn untransform_curve2_to_bimc_mm(
         },
         Curve2::Circle { centre, radius } => Curve2::Circle {
             centre: pt(*centre),
-            radius: radius * unit_scale,
+            radius: radius * eff_scale,
         },
         Curve2::Ellipse {
             centre,
@@ -402,7 +408,7 @@ pub fn untransform_curve2_to_bimc_mm(
             span_deg,
         } => Curve2::Ellipse {
             centre: pt(*centre),
-            radii: [radii[0] * unit_scale, radii[1] * unit_scale],
+            radii: [radii[0] * eff_scale, radii[1] * eff_scale],
             rotation_deg: xform.untransform_view_angle(*rotation_deg, frame),
             span_deg: *span_deg,
         },
@@ -772,11 +778,16 @@ pub fn apply_detail_line_or_cloud(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("Thin Lines");
+    let eff_scale = if target_view.frame == ViewFrameKind::Sheet {
+        1.0
+    } else {
+        unit_scale
+    };
     let ir_arc_length = if is_cloud {
         item.get("arc_length")
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite() && *v > 0.0)
-            .map(|v| v * unit_scale)
+            .map(|v| v * eff_scale)
     } else {
         None
     };

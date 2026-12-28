@@ -882,4 +882,258 @@ def test_bimcraft_phase2a_tags_spots_dimensions_schema_v04_and_roundtrip(tmp_pat
     assert rt_proj["elements"]["35"]["locked"] is True
 
 
+def test_bimcraft_phase2b_drawings_cli_schema_and_roundtrip(tmp_path: Path) -> None:
+    """ARC-216a: CLI read --drawings emits valid IR v0.4 for Phase 2b (elevation, detail,
+    sheet + titleblock, viewport, annotation_symbol, sheet-hosted 2D items) and round-trips
+    onto --base while keeping paper-mm coordinates invariant under project_base shift."""
+    plugin = _find_bimcraft_plugin_bin()
+    if plugin is None:
+        pytest.skip("bimmux-bimcraft Rust binary not built in target/")
+    jsonschema = pytest.importorskip("jsonschema")
+
+    lvl_guid = "11111111-1111-4111-8111-111111112b01"
+    sec_guid = "22222222-2222-4222-8222-222222222b02"
+    elev_guid = "33333333-3333-4333-8333-333333332b03"
+    det_plan_guid = "44444444-4444-4444-8444-444444442b04"
+    det_sec_guid = "55555555-5555-4555-8555-555555552b05"
+    sheet_guid = "66666666-6666-4666-8666-666666662b06"
+    tb_guid = "77777777-7777-4777-8777-777777772b07"
+    vp_plan_guid = "88888888-8888-4888-8888-888888882b08"
+    vp_sec_guid = "99999999-9999-4999-8999-999999992b09"
+    sym_plan_guid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaa2b10"
+    sym_sheet_guid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbb2b11"
+    note_sheet_guid = "cccccccc-cccc-4ccc-8ccc-cccccccc2b12"
+    line_sheet_guid = "dddddddd-dddd-4ddd-8ddd-dddddddd2b13"
+
+    bx, by, bz = 5000.0, 8000.0, 300.0
+    project = {
+        "format": 22,
+        "name": "Phase 2b Test",
+        "uid": 21601,
+        "next_id": 200,
+        "units": "mm",
+        "coordinates": {"base": [bx, by, bz], "survey": [0.0, 0.0, 0.0]},
+        "types": {"wall": {"W200": {"thickness": 200.0}}},
+        "text_types": {"Note 2.5": {"font": "Arial", "size": 2.5, "color": [0, 0, 0]}},
+        "line_styles": {"Thin Lines": {"pen": 1, "color": [0, 0, 0]}},
+        "parameters": {
+            "Checked By": {"kind": "text", "scope": "instance", "categories": ["sheet"]},
+        },
+        "families": {
+            "Basic Title Block": {
+                "category": "title_block",
+                "parameters": [
+                    {"name": "Sheet Width", "kind": "length", "value": 841.0},
+                    {"name": "Sheet Height", "kind": "length", "value": 594.0},
+                ],
+                "types": {"A1": {"Sheet Width": 841.0, "Sheet Height": 594.0}},
+                "symbols": [
+                    {
+                        "line": [
+                            [10.0, 10.0],
+                            ["Sheet Width - 10", 10.0],
+                            ["Sheet Width - 10", "Sheet Height - 10"],
+                            [10.0, "Sheet Height - 10"],
+                            [10.0, 10.0],
+                        ]
+                    }
+                ],
+            },
+            "Key Tag": {
+                "category": "annotation",
+                "parameters": [{"name": "Key Code", "kind": "text", "instance": True, "value": ""}],
+                "types": {"Standard": {}},
+                "symbols": [{"line": [[-2.0, 0.0], [2.0, 0.0]]}, {"line": [[0.0, -2.0], [0.0, 2.0]]}],
+            },
+        },
+        "library": {
+            "999901": {"kind": "type:wall", "name": "W200", "guid": "wt-200"},
+            "999902": {"kind": "text-type", "name": "Note 2.5", "guid": "tt-25"},
+            "999903": {"kind": "line-style", "name": "Thin Lines", "guid": "ls-thin"},
+            "999904": {"kind": "family", "name": "Basic Title Block", "guid": "f-tb"},
+            "999905": {"kind": "family-type", "name": "Basic Title Block: A1", "guid": "ft-tb-a1"},
+            "999906": {"kind": "family", "name": "Key Tag", "guid": "f-sym"},
+            "999907": {"kind": "family-type", "name": "Key Tag: Standard", "guid": "ft-sym-std"},
+            "999908": {"kind": "family-parameter", "name": "Key Tag: Key Code", "guid": "fp-sym-code"},
+            "999909": {"kind": "parameter", "name": "Checked By", "guid": "p-chk"},
+        },
+        "elements": {
+            "10": {"guid": lvl_guid, "category": "level", "name": "Level 1", "elevation": bz},
+            "11": {
+                "guid": sec_guid,
+                "category": "section",
+                "name": "Section A",
+                "start": [bx, by + 1000.0],
+                "end": [bx + 5000.0, by + 1000.0],
+                "depth": 4000.0,
+                "crop": [bz - 200.0, bz + 3500.0],
+            },
+            "12": {
+                "guid": elev_guid,
+                "category": "elevation",
+                "name": "South Elevation",
+                "start": [bx, by - 1000.0],
+                "end": [bx + 5000.0, by - 1000.0],
+                "depth": 6000.0,
+                "crop": [bz - 200.0, bz + 3500.0],
+                "mark": [bx + 2500.0, by - 1500.0],
+            },
+            "13": {
+                "guid": det_plan_guid,
+                "category": "detail",
+                "name": "Corner Detail",
+                "number": "D-01",
+                "parent": lvl_guid,
+                "region": [[bx, by], [bx + 1200.0, by + 1200.0]],
+                "mark": [bx + 1400.0, by + 1400.0],
+                "scale": 10.0,
+            },
+            "14": {
+                "guid": det_sec_guid,
+                "category": "detail",
+                "name": "Roof Edge Detail",
+                "number": "D-02",
+                "parent": sec_guid,
+                "region": [[500.0, bz + 2000.0], [1800.0, bz + 3300.0]],
+                "scale": 20.0,
+            },
+            "15": {
+                "guid": sheet_guid,
+                "category": "sheet",
+                "number": "A-101",
+                "name": "General Arrangement",
+                "size": "A1",
+                "params": {"p-chk": "QA Lead"},
+            },
+            "16": {
+                "guid": tb_guid,
+                "category": "annotation",
+                "view": sheet_guid,
+                "family": "f-tb",
+                "type": "ft-tb-a1",
+                "at": [0.0, 0.0],
+            },
+            "17": {
+                "guid": vp_plan_guid,
+                "category": "viewport",
+                "sheet": sheet_guid,
+                "view": lvl_guid,
+                "at": [240.0, 340.0],
+                "scale": 100.0,
+            },
+            "18": {
+                "guid": vp_sec_guid,
+                "category": "viewport",
+                "sheet": sheet_guid,
+                "view": sec_guid,
+                "at": [580.0, 340.0],
+                "scale": 50.0,
+                "detail_number": 1,
+            },
+            "19": {
+                "guid": sym_plan_guid,
+                "category": "annotation",
+                "view": lvl_guid,
+                "family": "f-sym",
+                "type": "ft-sym-std",
+                "at": [bx + 1500.0, by + 2000.0],
+                "angle": 30.0,
+                "params": {"fp-sym-code": "K-01"},
+            },
+            "20": {
+                "guid": sym_sheet_guid,
+                "category": "annotation",
+                "view": sheet_guid,
+                "family": "f-sym",
+                "type": "ft-sym-std",
+                "at": [90.0, 75.0],
+                "angle": 0.0,
+                "params": {"fp-sym-code": "S-01"},
+            },
+            "21": {
+                "guid": note_sheet_guid,
+                "category": "text",
+                "view": sheet_guid,
+                "at": [40.0, 520.0],
+                "text": "SHEET TITLE NOTE",
+                "type": "tt-25",
+            },
+            "22": {
+                "guid": line_sheet_guid,
+                "category": "line",
+                "view": sheet_guid,
+                "style": "ls-thin",
+                "start": [40.0, 510.0],
+                "end": [160.0, 510.0],
+            },
+        },
+    }
+
+    bimc = tmp_path / "phase2b.bimc"
+    bimc.write_text(json.dumps(project), encoding="utf-8")
+
+    ir_path = tmp_path / "phase2b.v04.json"
+    r_read = subprocess.run(
+        [
+            str(plugin),
+            "read",
+            str(bimc),
+            "--origin",
+            "project_base",
+            "--no-auto-map",
+            "--drawings",
+            "--out",
+            str(ir_path),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    meta = json.loads(r_read.stdout.strip())
+    assert meta["ok"] is True
+    assert meta["schema_version"] == "0.4"
+
+    ir_doc = json.loads(ir_path.read_text(encoding="utf-8"))
+    schema_v04 = json.loads(SCHEMA_V04_PATH.read_text(encoding="utf-8"))
+    errs = list(jsonschema.Draft202012Validator(schema_v04).iter_errors(ir_doc))
+    assert not errs, f"IR v0.4 Phase 2b schema errors: {[e.message for e in errs]}"
+    assert ir_doc["drawings"]["complete"] is True
+
+    # Sheet-hosted items and viewport center_mm must NOT be shifted by project_base!
+    items_by_kind = {}
+    for it in ir_doc["drawings"]["items"]:
+        items_by_kind.setdefault(it["kind"], []).append(it)
+    assert len(items_by_kind["viewport"]) == 2
+    assert len(items_by_kind["annotation_symbol"]) == 2
+    vp_plan = next(v for v in items_by_kind["viewport"] if v["view_key"].startswith("bimcraft/floor_plan/"))
+    assert vp_plan["center_mm"] == [240.0, 340.0]
+    sheet_note = items_by_kind["text_note"][0]
+    assert sheet_note["at"] == [40.0, 520.0]
+
+    out_bimc = tmp_path / "phase2b_rt.bimc"
+    subprocess.run(
+        [
+            str(plugin),
+            "write",
+            str(out_bimc),
+            str(ir_path),
+            "--base",
+            str(bimc),
+            "--plain-json",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    rt_proj = json.loads(out_bimc.read_text(encoding="utf-8"))
+    for elem_id in ("11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22"):
+        assert rt_proj["elements"][elem_id] == project["elements"][elem_id], (
+            f"Phase 2b record id={elem_id} changed during --base round-trip"
+        )
+
+
 
