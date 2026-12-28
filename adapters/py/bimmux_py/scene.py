@@ -2033,8 +2033,10 @@ class Scene:
     ) -> None:
         if units not in ("mm", "m"):
             raise ValueError(f"Unsupported units '{units}'; expected 'mm' or 'm'.")
-        if schema_version not in ("0.1", "0.2", "0.3"):
-            raise ValueError(f"Unsupported schema_version '{schema_version}'; expected '0.1', '0.2', or '0.3'.")
+        if schema_version not in ("0.1", "0.2", "0.3", "0.4"):
+            raise ValueError(
+                f"Unsupported schema_version '{schema_version}'; expected '0.1', '0.2', '0.3', or '0.4'."
+            )
         self.schema_version: str = schema_version
         self.units = units
         self._scale = 1.0 if units == "m" else 0.001
@@ -2051,6 +2053,9 @@ class Scene:
         if file:
             self.source["file"] = str(file)
         self.elements: list[dict[str, Any]] = []
+        self.annotation_types: list[dict[str, Any]] = []
+        self._has_annotation_types: bool = False
+        self.drawings: dict[str, Any] | None = None
         self.diagnostics: list[dict[str, Any]] = []
         self.extensions: dict[str, Any] = {}
         self._extra_top_level: dict[str, Any] = {}
@@ -2972,7 +2977,9 @@ class Scene:
         return self
 
     def define(self, section: str, definition: dict[str, Any]) -> Scene:
-        """Add an IR v0.3 definition ('materials', 'system_types', 'family_definitions') once."""
+        """Add an IR v0.3/v0.4 definition ('materials', 'system_types', 'family_definitions', 'annotation_types') once."""
+        if section == "annotation_types":
+            return self.define_annotation_type(definition)
         ident = ("kind", "name") if section == "system_types" else ("key",) if section == "family_definitions" else ("name",)
         items = self._extra_top_level.setdefault(section, [])
         for item in items:
@@ -2981,7 +2988,62 @@ class Scene:
                     raise ValueError(f"{section}: two different definitions of '{definition.get(ident[-1])}'.")
                 return self
         items.append(definition)
-        self.schema_version = "0.3"
+        if self.schema_version in ("0.1", "0.2"):
+            self.schema_version = "0.3"
+        return self
+
+    # ---- IR v0.4 2D drawings & annotation types ----
+
+    def define_annotation_type(self, definition: dict[str, Any]) -> Scene:
+        """Add an IR v0.4 annotation type definition keyed by (kind, name)."""
+        kind = definition.get("kind")
+        name = definition.get("name")
+        if not kind or not name:
+            raise ValueError("annotation_types entry requires non-empty 'kind' and 'name'.")
+        for item in self.annotation_types:
+            if item.get("kind") == kind and item.get("name") == name:
+                if item != definition:
+                    raise ValueError(f"annotation_types: two different definitions of ({kind!r}, {name!r}).")
+                return self
+        self.annotation_types.append(dict(definition))
+        self._has_annotation_types = True
+        self.schema_version = "0.4"
+        return self
+
+    def _ensure_drawings(self, complete: bool | None = None) -> dict[str, Any]:
+        if self.drawings is None:
+            self.drawings = {"complete": False, "views": [], "items": []}
+        if complete is not None:
+            self.drawings["complete"] = bool(complete)
+        self.schema_version = "0.4"
+        return self.drawings
+
+    def set_drawings_complete(self, complete: bool) -> Scene:
+        """Set drawings.complete flag and enable IR v0.4 drawings container."""
+        self._ensure_drawings(complete=bool(complete))
+        return self
+
+    def _register_drawing_key(self, sync_key: str) -> None:
+        if not _SYNC_KEY_RE.match(sync_key) or len(sync_key) > 200:
+            raise ValueError(
+                f"Invalid sync_key '{sync_key}'. Must match ^[A-Za-z0-9._:/-]+$ (use sanitize_sync_key())."
+            )
+        if sync_key in self._seen_keys:
+            raise ValueError(f"Duplicate sync_key '{sync_key}' in Scene '{self.source['id']}'.")
+        self._seen_keys.add(sync_key)
+
+    def add_drawing_view(self, view: dict[str, Any]) -> Scene:
+        """Append a 2D drawing view to drawings.views[] with cross-document sync_key uniqueness."""
+        sk = str(view.get("sync_key") or "")
+        self._register_drawing_key(sk)
+        self._ensure_drawings()["views"].append(dict(view))
+        return self
+
+    def add_drawing_item(self, item: dict[str, Any]) -> Scene:
+        """Append a 2D drawing item to drawings.items[] with cross-document sync_key uniqueness."""
+        sk = str(item.get("sync_key") or "")
+        self._register_drawing_key(sk)
+        self._ensure_drawings()["items"].append(dict(item))
         return self
 
     def add_storefront(
@@ -4324,8 +4386,12 @@ class Scene:
     # ---- Serialization & CLI integration ----
 
     def to_dict(self) -> dict[str, Any]:
+        has_drawings = self.drawings is not None
+        has_annotation_types = bool(self.annotation_types) or self._has_annotation_types
         effective_version = self.schema_version
-        if effective_version == "0.1" and any(
+        if has_drawings or has_annotation_types:
+            effective_version = "0.4"
+        elif effective_version == "0.1" and any(
             str(el.get("kind") or "").lower() in _MEP_KINDS for el in self.elements
         ):
             effective_version = "0.2"
@@ -4337,6 +4403,14 @@ class Scene:
             "source": dict(self.source),
             "elements": list(self.elements),
         })
+        if has_annotation_types:
+            doc["annotation_types"] = [dict(at) for at in self.annotation_types]
+        if self.drawings is not None:
+            drw_out = dict(self.drawings)
+            drw_out["complete"] = bool(self.drawings.get("complete", False))
+            drw_out["views"] = [dict(v) for v in (self.drawings.get("views") or [])]
+            drw_out["items"] = [dict(it) for it in (self.drawings.get("items") or [])]
+            doc["drawings"] = drw_out
         if self.diagnostics:
             doc["diagnostics"] = list(self.diagnostics)
         if self.extensions:
@@ -4361,6 +4435,11 @@ class Scene:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Scene:
+        ver = str(data.get("schema_version") or "0.1")
+        if ver != "0.4" and ("drawings" in data or "annotation_types" in data):
+            raise ValueError(
+                f"DRAWING_REQUIRES_V04: 'drawings' and 'annotation_types' require schema_version '0.4' (got '{ver}')."
+            )
         src = data.get("source") or {}
         cs = data.get("coord_system") or {}
         scene = cls(
@@ -4369,15 +4448,44 @@ class Scene:
             origin=str(cs.get("origin") or "project_base"),
             tool=str(src.get("tool") or "bimmux-py"),
             file=src.get("file"),
-            schema_version=str(data.get("schema_version") or "0.1"),
+            schema_version=ver,
         )
         scene.source.update(src)
         if "version" not in src:
             scene.source.pop("version", None)
-        _known = {"schema_version", "units", "coord_system", "source", "elements", "diagnostics", "extensions"}
+        _known = {
+            "schema_version",
+            "units",
+            "coord_system",
+            "source",
+            "elements",
+            "annotation_types",
+            "drawings",
+            "diagnostics",
+            "extensions",
+        }
         scene._extra_top_level = {k: v for k, v in data.items() if k not in _known}
         for el in data.get("elements") or []:
             scene._add(dict(el))
+        if "annotation_types" in data:
+            scene._has_annotation_types = True
+            for at in data.get("annotation_types") or []:
+                scene.define_annotation_type(dict(at))
+        if "drawings" in data and data["drawings"] is not None:
+            raw_drw = data["drawings"]
+            if not isinstance(raw_drw, dict):
+                raise ValueError("Top-level 'drawings' must be a JSON object.")
+            extra_drw = {k: v for k, v in raw_drw.items() if k not in ("complete", "views", "items")}
+            scene.drawings = {
+                **extra_drw,
+                "complete": bool(raw_drw.get("complete", False)),
+                "views": [],
+                "items": [],
+            }
+            for view in raw_drw.get("views") or []:
+                scene.add_drawing_view(dict(view))
+            for item in raw_drw.get("items") or []:
+                scene.add_drawing_item(dict(item))
         scene.diagnostics = list(data.get("diagnostics") or [])
         scene.extensions = dict(data.get("extensions") or {})
         return scene

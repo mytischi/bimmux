@@ -199,14 +199,36 @@ pub fn validate_and_enrich_ir(doc: &mut Value) -> Result<(), CliError> {
         )
     })?;
 
-    let ver = obj.get("schema_version").and_then(Value::as_str).unwrap_or("");
-    if ver != "0.1" && ver != "0.2" && ver != "0.3" {
+    let ver = obj.get("schema_version").and_then(Value::as_str).unwrap_or("").to_string();
+    if !matches!(ver.as_str(), "0.1" | "0.2" | "0.3" | "0.4") {
         return Err(CliError::validation(
             "INVALID_SCHEMA_VERSION",
-            format!("Unsupported or missing schema_version '{}'; expected '0.1', '0.2', or '0.3'.", ver),
-            "Set top-level \"schema_version\": \"0.1\", \"0.2\", or \"0.3\".",
+            format!(
+                "Unsupported or missing schema_version '{}'; expected '0.1', '0.2', '0.3', or '0.4'.",
+                ver
+            ),
+            "Set top-level \"schema_version\": \"0.1\", \"0.2\", \"0.3\", or \"0.4\".",
             Some(json!({ "path": "$.schema_version", "got": ver })),
         ));
+    }
+
+    if ver != "0.4" {
+        for forbidden_key in ["drawings", "annotation_types"] {
+            if obj.contains_key(forbidden_key) {
+                return Err(CliError::validation(
+                    "DRAWING_REQUIRES_V04",
+                    format!(
+                        "Top-level '{}' requires schema_version '0.4' (got '{}').",
+                        forbidden_key, ver
+                    ),
+                    "Set top-level \"schema_version\": \"0.4\" when including 'drawings' or 'annotation_types'.",
+                    Some(json!({
+                        "path": format!("$.{}", forbidden_key),
+                        "schema_version": ver
+                    })),
+                ));
+            }
+        }
     }
 
     let units = obj.get("units").and_then(Value::as_str).unwrap_or("").to_string();
@@ -305,6 +327,22 @@ pub fn validate_and_enrich_ir(doc: &mut Value) -> Result<(), CliError> {
             })?
             .to_ascii_lowercase();
 
+        if crate::drawing::is_drawing_kind(&kind) {
+            return Err(CliError::validation(
+                "DRAWING_KIND_IN_ELEMENTS",
+                format!(
+                    "Drawing kind '{}' for '{}' is not allowed inside 'elements[]'.",
+                    kind, sync_key
+                ),
+                "Move 2D views into top-level 'drawings.views[]' and 2D items into 'drawings.items[]' with schema_version '0.4'.",
+                Some(json!({
+                    "path": format!("$.elements[{}].kind", idx),
+                    "sync_key": sync_key,
+                    "kind": kind
+                })),
+            ));
+        }
+
         // Fast client-side pre-flight geometry validation (catches common agent errors in <1 ms before hitting Revit)
         preflight_validate_element(idx, &sync_key, &kind, el, to_mm)?;
 
@@ -318,6 +356,10 @@ pub fn validate_and_enrich_ir(doc: &mut Value) -> Result<(), CliError> {
             let hash = compute_canonical_hash(el);
             el.insert("content_hash".to_string(), Value::String(hash));
         }
+    }
+
+    if ver == "0.4" {
+        crate::drawing::validate_and_enrich_drawings(obj, &mut seen_keys, to_mm)?;
     }
 
     Ok(())
@@ -1771,5 +1813,356 @@ mod tests {
         assert!(check(json!([{ "type": "arc", "start": a, "end": b }, line(b, a)]), Value::Null).is_err());
         let spline = json!({ "type": "nurbs", "degree": 1, "knots": [0, 0, 1, 1, 1], "control_points": [a, top, b] });
         assert_eq!(check(json!([spline, line(b, a)]), Value::Null).unwrap_err(), "INVALID_GEOMETRY");
+    }
+
+    fn sample_v04_doc() -> Value {
+        json!({
+            "schema_version": "0.4",
+            "units": "mm",
+            "coord_system": { "origin": "project_base", "offset": [0, 0, 0], "rotation_deg": 0 },
+            "source": { "id": "sample:drawings" },
+            "annotation_types": [
+                {
+                    "kind": "text",
+                    "name": "Note 2.5",
+                    "font": "Arial",
+                    "size_mm": 2.5,
+                    "bold": false,
+                    "color_rgb": [0, 0, 0]
+                },
+                {
+                    "kind": "line_pattern",
+                    "name": "Dash",
+                    "segments": [{ "dash": 3.0 }, { "space": 1.5 }]
+                },
+                {
+                    "kind": "line_style",
+                    "name": "Thin Dash",
+                    "pen": 1,
+                    "color_rgb": [0, 0, 0],
+                    "pattern": "Dash"
+                },
+                {
+                    "kind": "fill_pattern",
+                    "name": "Diagonal Up",
+                    "target": "drafting",
+                    "lines": [{ "angle_deg": 45.0, "origin": [0.0, 0.0], "shift": 0.0, "spacing": 1.5, "dashes": [] }]
+                },
+                {
+                    "kind": "filled_region",
+                    "name": "Hatch",
+                    "foreground": "Diagonal Up",
+                    "foreground_color_rgb": [0, 0, 0],
+                    "background": null,
+                    "background_color_rgb": [255, 255, 255],
+                    "masking": false
+                }
+            ],
+            "elements": [
+                { "sync_key": "level/L1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                {
+                    "sync_key": "wall/W1",
+                    "kind": "wall",
+                    "level": "Level 1",
+                    "height": 3000.0,
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [6000.0, 0.0, 0.0] }
+                }
+            ],
+            "drawings": {
+                "complete": true,
+                "views": [
+                    {
+                        "sync_key": "view/floor_plan/00000000000000000000000000000001",
+                        "kind": "floor_plan",
+                        "name": "Level 1",
+                        "level": "Level 1",
+                        "primary": true,
+                        "parent_view_key": null,
+                        "scale": 100.0,
+                        "crop": [[0.0, 0.0], [12000.0, 9000.0]],
+                        "crop_visible": true
+                    },
+                    {
+                        "sync_key": "view/ceiling_plan/00000000000000000000000000000002",
+                        "kind": "ceiling_plan",
+                        "name": "Level 1 RCP",
+                        "level": "Level 1",
+                        "primary": true,
+                        "scale": 100.0
+                    },
+                    {
+                        "sync_key": "view/section/00000000000000000000000000000003",
+                        "kind": "section",
+                        "name": "A",
+                        "number": "1",
+                        "line": { "start": [0.0, 3000.0], "end": [12000.0, 3000.0] },
+                        "near": 0.0,
+                        "far": 8000.0,
+                        "z_range": [-500.0, 9500.0],
+                        "scale": 50.0,
+                        "crop_visible": true
+                    },
+                    {
+                        "sync_key": "view/sheet/00000000000000000000000000000004",
+                        "kind": "sheet",
+                        "number": "A-101",
+                        "name": "Plans",
+                        "size": "A1",
+                        "orientation": "landscape",
+                        "width_mm": 841.0,
+                        "height_mm": 594.0
+                    }
+                ],
+                "items": [
+                    {
+                        "sync_key": "item/text_note/00000000000000000000000000000011",
+                        "kind": "text_note",
+                        "view_key": "view/floor_plan/00000000000000000000000000000001",
+                        "at": [1000.0, 2000.0],
+                        "text": "Line 1\nLine 2",
+                        "type_name": "Note 2.5",
+                        "size_mm": null,
+                        "angle_deg": 0.0,
+                        "leader": { "to": [500.0, 1500.0], "style": "straight" }
+                    },
+                    {
+                        "sync_key": "item/detail_line/00000000000000000000000000000012",
+                        "kind": "detail_line",
+                        "view_key": "view/floor_plan/00000000000000000000000000000001",
+                        "style": "Thin Dash",
+                        "curves": [
+                            { "type": "line", "start": [0.0, 0.0], "end": [1000.0, 0.0] },
+                            { "type": "arc", "start": [1000.0, 0.0], "mid": [1200.0, 200.0], "end": [1000.0, 400.0] }
+                        ]
+                    },
+                    {
+                        "sync_key": "item/filled_region/00000000000000000000000000000013",
+                        "kind": "filled_region",
+                        "view_key": "view/floor_plan/00000000000000000000000000000001",
+                        "type_name": "Hatch",
+                        "boundary_style": null,
+                        "loops": [[{ "type": "circle", "centre": [0.0, 0.0], "radius": 250.0 }]]
+                    },
+                    {
+                        "sync_key": "item/revision_cloud/00000000000000000000000000000014",
+                        "kind": "revision_cloud",
+                        "view_key": "view/section/00000000000000000000000000000003",
+                        "style": "Thin Dash",
+                        "curves": [{ "type": "line", "start": [0.0, 0.0], "end": [1500.0, 0.0] }],
+                        "arc_length": 400.0,
+                        "revision": "B"
+                    },
+                    {
+                        "sync_key": "item/tag/00000000000000000000000000000015",
+                        "kind": "tag",
+                        "view_key": "view/floor_plan/00000000000000000000000000000001",
+                        "target_key": "ext/door/not_in_elements",
+                        "at": [2000.0, 500.0],
+                        "leader": false,
+                        "field": "Mark",
+                        "measured_text": "D-01"
+                    },
+                    {
+                        "sync_key": "item/viewport/00000000000000000000000000000016",
+                        "kind": "viewport",
+                        "sheet_key": "view/sheet/00000000000000000000000000000004",
+                        "view_key": "view/floor_plan/00000000000000000000000000000001",
+                        "center_mm": [400.0, 300.0],
+                        "rotation_deg": 0.0,
+                        "scale": 100.0
+                    }
+                ]
+            }
+        })
+    }
+
+    #[test]
+    fn v04_drawings_validate_enrich_hashes_preserve_nulls_ndjson_and_etag() {
+        let mut v04 = sample_v04_doc();
+        // Keep a matching v0.3 document without drawings/annotation_types to verify ETag invariance.
+        let mut v03 = v04.clone();
+        v03["schema_version"] = json!("0.3");
+        v03.as_object_mut().unwrap().remove("drawings");
+        v03.as_object_mut().unwrap().remove("annotation_types");
+
+        assert_eq!(
+            compute_document_geom_etag(&v04),
+            compute_document_geom_etag(&v03),
+            "v0.4 drawings/annotation_types must not change 3D geometry ETag"
+        );
+
+        validate_and_enrich_ir(&mut v04).expect("valid v0.4 document should pass");
+        assert_eq!(
+            compute_document_geom_etag(&v04),
+            compute_document_geom_etag(&v03)
+        );
+
+        // Verify canonical content_hash populated on every view and item
+        for v in v04["drawings"]["views"].as_array().unwrap() {
+            let m = v.as_object().unwrap();
+            let h = m["content_hash"].as_str().expect("view content_hash");
+            assert_eq!(h.len(), 64);
+            assert_eq!(h, compute_canonical_hash(m));
+        }
+        for it in v04["drawings"]["items"].as_array().unwrap() {
+            let m = it.as_object().unwrap();
+            let h = m["content_hash"].as_str().expect("item content_hash");
+            assert_eq!(h.len(), 64);
+            assert_eq!(h, compute_canonical_hash(m));
+        }
+
+        // Absent vs explicit null preserved (not re-serialized from typed structs)
+        assert!(v04["drawings"]["items"][0]["size_mm"].is_null());
+        assert!(v04["drawings"]["views"][1].get("parent_view_key").is_none());
+
+        // NDJSON keeps drawings and annotation_types in header line
+        let nd = serialize_ndjson(&v04).expect("serialize v0.4 ndjson");
+        let lines: Vec<&str> = nd.lines().collect();
+        assert_eq!(lines.len(), 3, "1 header + 2 elements");
+        let header: Value = serde_json::from_str(lines[0]).unwrap();
+        assert!(header.get("drawings").is_some());
+        assert!(header.get("annotation_types").is_some());
+        let parsed = parse_ir_or_ndjson(&nd).expect("parse v0.4 ndjson");
+        assert_eq!(parsed, v04);
+    }
+
+    #[test]
+    fn v04_version_gates_and_drawing_kind_in_elements_rejected() {
+        for ver in ["0.1", "0.2", "0.3"] {
+            let mut with_drawings = json!({
+                "schema_version": ver,
+                "units": "mm",
+                "elements": [],
+                "drawings": { "complete": false, "views": [], "items": [] }
+            });
+            let err = validate_and_enrich_ir(&mut with_drawings).unwrap_err();
+            assert_eq!(err.code, "DRAWING_REQUIRES_V04", "ver={ver}");
+            assert_eq!(err.exit_code, crate::errors::EXIT_VALIDATION_OR_DIFF);
+
+            let mut with_types = json!({
+                "schema_version": ver,
+                "units": "mm",
+                "elements": [],
+                "annotation_types": []
+            });
+            let err2 = validate_and_enrich_ir(&mut with_types).unwrap_err();
+            assert_eq!(err2.code, "DRAWING_REQUIRES_V04", "ver={ver}");
+            assert_eq!(err2.exit_code, crate::errors::EXIT_VALIDATION_OR_DIFF);
+        }
+
+        for bad_kind in ["floor_plan", "section", "sheet", "text_note", "detail_line", "dimension", "viewport"] {
+            let mut doc = json!({
+                "schema_version": "0.4",
+                "units": "mm",
+                "elements": [{ "sync_key": "bad/1", "kind": bad_kind }]
+            });
+            let err = validate_and_enrich_ir(&mut doc).unwrap_err();
+            assert_eq!(err.code, "DRAWING_KIND_IN_ELEMENTS", "kind={bad_kind}");
+            assert_eq!(err.exit_code, crate::errors::EXIT_VALIDATION_OR_DIFF);
+        }
+    }
+
+    #[test]
+    fn v04_preflight_catches_duplicates_missing_refs_cycles_and_bad_geometry() {
+        // 1. Cross-array duplicate sync_key (elements vs views, views vs items)
+        let mut dup_ev = sample_v04_doc();
+        dup_ev["drawings"]["views"][0]["sync_key"] = json!("level/L1");
+        assert_eq!(validate_and_enrich_ir(&mut dup_ev).unwrap_err().code, "DUPLICATE_SYNC_KEY");
+
+        let mut dup_vi = sample_v04_doc();
+        dup_vi["drawings"]["items"][0]["sync_key"] = dup_vi["drawings"]["views"][0]["sync_key"].clone();
+        assert_eq!(validate_and_enrich_ir(&mut dup_vi).unwrap_err().code, "DUPLICATE_SYNC_KEY");
+
+        // 2. Missing view_key
+        let mut miss_view = sample_v04_doc();
+        miss_view["drawings"]["items"][0]["view_key"] = json!("view/does_not_exist");
+        assert_eq!(validate_and_enrich_ir(&mut miss_view).unwrap_err().code, "DRAWING_VIEW_MISSING");
+
+        // 3. Missing annotation type
+        let mut miss_type = sample_v04_doc();
+        miss_type["drawings"]["items"][0]["type_name"] = json!("NoSuchTextType");
+        assert_eq!(validate_and_enrich_ir(&mut miss_type).unwrap_err().code, "DRAWING_TYPE_MISSING");
+
+        // 4. Parent view cycle
+        let mut cycle = sample_v04_doc();
+        let k0 = cycle["drawings"]["views"][0]["sync_key"].clone();
+        let k1 = cycle["drawings"]["views"][1]["sync_key"].clone();
+        cycle["drawings"]["views"][0]["parent_view_key"] = k1;
+        cycle["drawings"]["views"][1]["parent_view_key"] = k0;
+        assert_eq!(validate_and_enrich_ir(&mut cycle).unwrap_err().code, "INVALID_DRAWING");
+
+        // 5. Viewport sheet_key pointing to non-sheet
+        let mut bad_vp = sample_v04_doc();
+        bad_vp["drawings"]["items"][5]["sheet_key"] = bad_vp["drawings"]["views"][1]["sync_key"].clone();
+        assert_eq!(validate_and_enrich_ir(&mut bad_vp).unwrap_err().code, "INVALID_DRAWING");
+
+        // 6. Blank and oversized text_note
+        let mut blank_tn = sample_v04_doc();
+        blank_tn["drawings"]["items"][0]["text"] = json!("   \n\t ");
+        assert_eq!(validate_and_enrich_ir(&mut blank_tn).unwrap_err().code, "INVALID_DRAWING");
+
+        let mut long_tn = sample_v04_doc();
+        long_tn["drawings"]["items"][0]["text"] = json!("a".repeat(4001));
+        assert_eq!(validate_and_enrich_ir(&mut long_tn).unwrap_err().code, "INVALID_DRAWING");
+
+        // 7. Short 2D curve (< 1 mm)
+        let mut short_curve = sample_v04_doc();
+        short_curve["drawings"]["items"][1]["curves"][0]["end"] = json!([0.5, 0.0]);
+        assert_eq!(validate_and_enrich_ir(&mut short_curve).unwrap_err().code, "INVALID_DRAWING");
+
+        // 8. Paper mm curve on sheet even when document units are meters
+        let mut sheet_line_m = json!({
+            "schema_version": "0.4",
+            "units": "m",
+            "annotation_types": [{ "kind": "line_style", "name": "S1", "pen": 1 }],
+            "elements": [],
+            "drawings": {
+                "complete": false,
+                "views": [{
+                    "sync_key": "view/sheet/s1",
+                    "kind": "sheet",
+                    "number": "A-01",
+                    "name": "Cover",
+                    "width_mm": 841.0,
+                    "height_mm": 594.0
+                }],
+                "items": [{
+                    "sync_key": "item/dl/short_on_sheet",
+                    "kind": "detail_line",
+                    "view_key": "view/sheet/s1",
+                    "style": "S1",
+                    "curves": [{ "type": "line", "start": [0.0, 0.0], "end": [0.5, 0.0] }]
+                }]
+            }
+        });
+        assert_eq!(
+            validate_and_enrich_ir(&mut sheet_line_m).unwrap_err().code,
+            "INVALID_DRAWING",
+            "0.5 paper mm on a sheet must fail even when units='m'"
+        );
+
+        // 9. Open region loop (> 5 mm)
+        let mut open_region = sample_v04_doc();
+        open_region["drawings"]["items"][2]["loops"] = json!([[
+            { "type": "line", "start": [0.0, 0.0], "end": [1000.0, 0.0] },
+            { "type": "line", "start": [1000.0, 0.0], "end": [1000.0, 1000.0] },
+            { "type": "line", "start": [1000.0, 1000.0], "end": [0.0, 10.0] }
+        ]]);
+        assert_eq!(validate_and_enrich_ir(&mut open_region).unwrap_err().code, "INVALID_DRAWING");
+
+        // 10. Section near >= far and short section line
+        let mut bad_sec = sample_v04_doc();
+        bad_sec["drawings"]["views"][2]["near"] = json!(8000.0);
+        bad_sec["drawings"]["views"][2]["far"] = json!(8000.0);
+        assert_eq!(validate_and_enrich_ir(&mut bad_sec).unwrap_err().code, "INVALID_DRAWING");
+
+        let mut short_sec = sample_v04_doc();
+        short_sec["drawings"]["views"][2]["line"]["end"] = json!([0.5, 3000.0]);
+        assert_eq!(validate_and_enrich_ir(&mut short_sec).unwrap_err().code, "INVALID_DRAWING");
+
+        // 11. Reserved "Solid" line pattern name
+        let mut solid_pat = sample_v04_doc();
+        solid_pat["annotation_types"][1]["name"] = json!("Solid");
+        assert_eq!(validate_and_enrich_ir(&mut solid_pat).unwrap_err().code, "INVALID_DRAWING");
     }
 }
