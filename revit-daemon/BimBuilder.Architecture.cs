@@ -1816,6 +1816,311 @@ namespace Bimmux.RevitDaemon
             return new BimApplyItemResult { Element = created, Action = recreated ? "recreated" : "created" };
         }
 
+        /// <summary>
+        /// Pure-managed selector for the best plan view on <paramref name="targetLevelId"/> to host
+        /// room separation lines: prefers FloorPlan, then EngineeringPlan, then CeilingPlan (never AreaPlan).
+        /// </summary>
+        internal static int SelectRoomSeparatorPlanViewIndex(
+            IReadOnlyList<(string ViewTypeName, long LevelId)> candidates,
+            long targetLevelId)
+        {
+            if (candidates == null || candidates.Count == 0)
+                return -1;
+
+            int bestIdx = -1;
+            int bestRank = int.MaxValue;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                if (candidates[i].LevelId != targetLevelId)
+                    continue;
+                string vt = (candidates[i].ViewTypeName ?? string.Empty).Trim();
+                int rank = vt.Equals("FloorPlan", StringComparison.OrdinalIgnoreCase) ? 0
+                    : vt.Equals("EngineeringPlan", StringComparison.OrdinalIgnoreCase) ? 1
+                    : vt.Equals("CeilingPlan", StringComparison.OrdinalIgnoreCase) ? 2
+                    : int.MaxValue;
+                if (rank < bestRank)
+                {
+                    bestRank = rank;
+                    bestIdx = i;
+                }
+            }
+            return bestIdx;
+        }
+
+        /// <summary>
+        /// Pure-managed check for whether an existing room separation line can be updated in place
+        /// by replacing its <c>LocationCurve.Curve</c> (same elevation plane and compatible curve type).
+        /// </summary>
+        internal static bool CanUpdateRoomSeparatorCurveInPlace(
+            bool existingIsRoomSeparator,
+            double existingElevationFt,
+            double targetElevationFt,
+            string existingCurveType,
+            string targetCurveType,
+            double tolFt = 1e-4)
+        {
+            if (!existingIsRoomSeparator)
+                return false;
+            if (double.IsNaN(existingElevationFt) || double.IsInfinity(existingElevationFt))
+                return false;
+            if (Math.Abs(existingElevationFt - targetElevationFt) > tolFt)
+                return false;
+            if (string.IsNullOrWhiteSpace(existingCurveType) || string.IsNullOrWhiteSpace(targetCurveType))
+                return false;
+            return string.Equals(existingCurveType.Trim(), targetCurveType.Trim(), StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Pure-managed validator and extractor for an IR <c>room_separator</c> element's planar curve.
+        /// Accepts <c>line</c> (start, end) or <c>arc</c> (start, mid, end).
+        /// </summary>
+        internal static bool TryPlanRoomSeparatorCurve(
+            Dictionary<string, object> el,
+            out string curveType,
+            out double[] start,
+            out double[] mid,
+            out double[] end,
+            out string errorReason)
+        {
+            curveType = string.Empty;
+            start = null;
+            mid = null;
+            end = null;
+            errorReason = string.Empty;
+
+            var curveObj = JsonCodec.GetObject(el, "curve");
+            if (curveObj == null)
+            {
+                errorReason = "room_separator requires a 'curve' object.";
+                return false;
+            }
+
+            string rawType = (JsonCodec.GetString(curveObj, "type", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
+            if (rawType != "line" && rawType != "arc")
+            {
+                errorReason = $"room_separator curve type '{rawType}' is unsupported; expected 'line' or 'arc'.";
+                return false;
+            }
+
+            bool TryReadPt(string key, out double[] pt)
+            {
+                pt = null;
+                if (!curveObj.TryGetValue(key, out var raw) || !(raw is IList<object> list) || list.Count != 3)
+                    return false;
+                try
+                {
+                    double x = Convert.ToDouble(list[0]);
+                    double y = Convert.ToDouble(list[1]);
+                    double z = Convert.ToDouble(list[2]);
+                    if (double.IsNaN(x) || double.IsInfinity(x) || double.IsNaN(y) || double.IsInfinity(y) || double.IsNaN(z) || double.IsInfinity(z))
+                        return false;
+                    pt = new[] { x, y, z };
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+
+            if (!TryReadPt("start", out start) || !TryReadPt("end", out end))
+            {
+                errorReason = "room_separator curve requires finite 'start' and 'end' coordinates.";
+                return false;
+            }
+
+            if (rawType == "arc")
+            {
+                if (!TryReadPt("mid", out mid))
+                {
+                    errorReason = "room_separator arc curve requires a finite 'mid' coordinate.";
+                    return false;
+                }
+            }
+
+            double dx = end[0] - start[0];
+            double dy = end[1] - start[1];
+            double chordLen = Math.Sqrt(dx * dx + dy * dy);
+            if (chordLen < 1e-6)
+            {
+                errorReason = "room_separator curve has zero horizontal length.";
+                return false;
+            }
+
+            curveType = rawType;
+            return true;
+        }
+
+        /// <summary>
+        /// Pure-managed resolver matching a Revit model curve elevation to the nearest level name
+        /// when <c>CurveElement.LevelId</c> is <c>InvalidElementId</c>.
+        /// </summary>
+        internal static string ResolveNearestLevelNameByElevationFt(
+            IReadOnlyList<(string Name, double ElevationFt)> levels,
+            double zFt)
+        {
+            if (levels == null || levels.Count == 0 || double.IsNaN(zFt) || double.IsInfinity(zFt))
+                return string.Empty;
+
+            string bestName = string.Empty;
+            double bestDist = double.MaxValue;
+            for (int i = 0; i < levels.Count; i++)
+            {
+                double d = Math.Abs(levels[i].ElevationFt - zFt);
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    bestName = levels[i].Name ?? string.Empty;
+                }
+            }
+            return bestName;
+        }
+
+        private static ViewPlan ResolveOrCreatePlanViewForLevel(BimBuildContext b, Level level, string syncKey)
+        {
+            var planViews = new FilteredElementCollector(b.Doc)
+                .OfClass(typeof(ViewPlan))
+                .Cast<ViewPlan>()
+                .Where(v => !v.IsTemplate && v.GenLevel != null)
+                .ToList();
+
+            var candidateMeta = planViews
+                .Select(v => (v.ViewType.ToString(), v.GenLevel.Id.Value))
+                .ToList();
+            int idx = SelectRoomSeparatorPlanViewIndex(candidateMeta, level.Id.Value);
+            if (idx >= 0)
+                return planViews[idx];
+
+            var floorPlanVft = new FilteredElementCollector(b.Doc)
+                .OfClass(typeof(ViewFamilyType))
+                .Cast<ViewFamilyType>()
+                .FirstOrDefault(vft => vft.ViewFamily == ViewFamily.FloorPlan);
+
+            if (floorPlanVft == null)
+            {
+                throw new BimmuxException(
+                    "MISSING_FLOOR_PLAN",
+                    $"No plan view or FloorPlan ViewFamilyType exists on level '{level.Name}' to create room_separator '{syncKey}'.",
+                    hint: $"Create a Floor Plan view for level '{level.Name}' in Revit before applying kind='room_separator'.",
+                    retryable: false,
+                    syncKey: syncKey,
+                    field: "level");
+            }
+
+            var createdPlan = ViewPlan.Create(b.Doc, floorPlanVft.Id, level.Id);
+            if (createdPlan == null)
+            {
+                throw new InvalidOperationException(
+                    $"Revit returned null creating FloorPlan view on level '{level.Name}' for room_separator '{syncKey}'.");
+            }
+            return createdPlan;
+        }
+
+        private static SketchPlane ResolveSketchPlaneAtElevation(Document doc, ViewPlan planView, double zFt)
+        {
+            if (planView?.SketchPlane != null)
+            {
+                try
+                {
+                    var p = planView.SketchPlane.GetPlane();
+                    if (Math.Abs(p.Origin.Z - zFt) <= 1e-4 && Math.Abs(Math.Abs(p.Normal.Z) - 1.0) <= 1e-4)
+                        return planView.SketchPlane;
+                }
+                catch { }
+            }
+            var levelPlane = Plane.CreateByNormalAndOrigin(XYZ.BasisZ, new XYZ(0.0, 0.0, zFt));
+            return SketchPlane.Create(doc, levelPlane);
+        }
+
+        private static BimApplyItemResult UpsertRoomSeparator(BimBuildContext b, Dictionary<string, object> el, TrackRecord existing)
+        {
+            var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
+            var level = ResolveLevel(b, JsonCodec.GetString(el, "level"), syncKey);
+            if (!TryPlanRoomSeparatorCurve(el, out var targetCurveType, out _, out _, out _, out var errReason))
+            {
+                throw new BimmuxException(
+                    "INVALID_GEOMETRY",
+                    $"Invalid room_separator '{syncKey}': {errReason}",
+                    hint: "Provide a 'curve' of type 'line' (start, end) or 'arc' (start, mid, end) with non-zero length.",
+                    retryable: false,
+                    syncKey: syncKey,
+                    field: "curve");
+            }
+
+            var curveObj = JsonCodec.GetObject(el, "curve");
+            var rawCurve = GeometryConverter.ToRevitCurve(curveObj, b.Ctx, b.ShortCurveTol);
+            double zFt = level.ProjectElevation;
+            var levelPlane = Plane.CreateByNormalAndOrigin(XYZ.BasisZ, new XYZ(0.0, 0.0, zFt));
+            var planarCurve = ProjectCurveOntoPlane(rawCurve, levelPlane, b.ShortCurveTol);
+
+            bool recreated = false;
+            if (existing?.Element is ModelCurve existingMc
+                && existingMc.Category != null
+                && existingMc.Category.Id.Value == (long)BuiltInCategory.OST_RoomSeparationLines)
+            {
+                double existingZFt = double.NaN;
+                if (existingMc.SketchPlane != null)
+                {
+                    try { existingZFt = existingMc.SketchPlane.GetPlane().Origin.Z; } catch { }
+                }
+                if (double.IsNaN(existingZFt) && existingMc.GeometryCurve != null)
+                {
+                    existingZFt = existingMc.GeometryCurve.GetEndPoint(0).Z;
+                }
+                string existingCurveType = existingMc.GeometryCurve is Arc ? "arc" : "line";
+
+                if (CanUpdateRoomSeparatorCurveInPlace(true, existingZFt, zFt, existingCurveType, targetCurveType)
+                    && existingMc.Location is LocationCurve lc)
+                {
+                    try
+                    {
+                        lc.Curve = planarCurve;
+                        return new BimApplyItemResult { Element = existingMc, Action = "updated_in_place" };
+                    }
+                    catch
+                    {
+                        // Fall through to clean delete + recreate if Revit refuses curve replacement.
+                    }
+                }
+
+                WarnIfHostedAnnotationsWillBeLost(b, existingMc, syncKey);
+                b.Doc.Delete(existingMc.Id);
+                recreated = true;
+            }
+            else if (existing?.Element != null)
+            {
+                WarnIfHostedAnnotationsWillBeLost(b, existing.Element, syncKey);
+                b.Doc.Delete(existing.Element.Id);
+                recreated = true;
+            }
+
+            var planView = ResolveOrCreatePlanViewForLevel(b, level, syncKey);
+            var sketchPlane = ResolveSketchPlaneAtElevation(b.Doc, planView, zFt);
+            var curveArray = new CurveArray();
+            curveArray.Append(planarCurve);
+
+            var createdLines = b.Doc.Create.NewRoomBoundaryLines(sketchPlane, curveArray, planView);
+            ModelCurve created = null;
+            if (createdLines != null)
+            {
+                foreach (ModelCurve mc in createdLines)
+                {
+                    if (mc != null)
+                    {
+                        created = mc;
+                        break;
+                    }
+                }
+            }
+            if (created == null)
+            {
+                throw new InvalidOperationException(
+                    $"Revit returned no room separation line creating '{syncKey}' on level '{level.Name}'.");
+            }
+
+            return new BimApplyItemResult { Element = created, Action = recreated ? "recreated" : "created" };
+        }
+
         private static BimApplyItemResult UpsertRoom(BimBuildContext b, Dictionary<string, object> el, TrackRecord existing)
         {
             var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);

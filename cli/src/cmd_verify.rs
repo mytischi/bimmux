@@ -953,7 +953,7 @@ fn build_expected_element(
     v03_ctx: &IrV03Context,
     slab_openings_by_host: &HashMap<String, Vec<Vec<[f64; 2]>>>,
 ) -> ExpectedGeom {
-    if matches!(kind, "level" | "grid" | "room" | "area" | "opening") {
+    if matches!(kind, "level" | "grid" | "room" | "area" | "opening" | "room_separator") {
         return ExpectedGeom::NonSolid;
     }
 
@@ -3549,5 +3549,57 @@ mod tests {
         let rep03 = verify_ir_against_revit(&ir_v03, &snap, &VerifyOptions::default());
         assert!(rep03.drawings.is_none());
         assert!(serde_json::to_value(&rep03).unwrap().get("drawings").is_none());
+    }
+
+    #[test]
+    fn arc213_room_separator_is_non_solid_and_verified_by_presence() {
+        let ir = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "source": { "id": "sample" },
+            "elements": [
+                { "sync_key": "level/L1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+                {
+                    "sync_key": "sep/1",
+                    "kind": "room_separator",
+                    "level": "Level 1",
+                    "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [3000.0, 0.0, 0.0] }
+                }
+            ]
+        });
+
+        let lvl_snap = RevitElementSnapshot {
+            sync_key: "level/L1".to_string(),
+            element_id: 1,
+            kind: "level".to_string(),
+            has_geometry: false,
+            ..Default::default()
+        };
+        let sep_snap = RevitElementSnapshot {
+            sync_key: "sep/1".to_string(),
+            element_id: 2,
+            kind: "room_separator".to_string(),
+            has_geometry: false,
+            ..Default::default()
+        };
+
+        let present_snap = RevitVerifySnapshot {
+            document: "SepDoc".to_string(),
+            elements: vec![lvl_snap.clone(), sep_snap],
+            ..Default::default()
+        };
+        let rep_ok = verify_ir_against_revit(&ir, &present_snap, &VerifyOptions::default());
+        assert!(rep_ok.passed, "tracked non-solid room_separator must pass verify: {:?}", rep_ok);
+        assert!(rep_ok.differing.is_empty());
+        assert_eq!(rep_ok.summary.missing_in_revit, 0);
+
+        let missing_snap = RevitVerifySnapshot {
+            document: "SepDoc".to_string(),
+            elements: vec![lvl_snap],
+            ..Default::default()
+        };
+        let rep_missing = verify_ir_against_revit(&ir, &missing_snap, &VerifyOptions::default());
+        assert!(!rep_missing.passed);
+        assert_eq!(rep_missing.summary.missing_in_revit, 1);
     }
 }
