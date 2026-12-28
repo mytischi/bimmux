@@ -186,6 +186,72 @@ namespace Bimmux.RevitDaemon
             };
         }
 
+        /// <summary>
+        /// Pre-scans the full IR element list against the unmutated document before <see cref="Apply"/> starts
+        /// mutating hosts so any <c>adopted_native</c> element (already tracked or about to be adopted by UniqueId)
+        /// retains its <c>adopted_native</c> ownership even if its host is recreated first and cascade-deletes it,
+        /// including across batched apply parts via <see cref="ApplyBatch.PreservedAdoptedNativeKeys"/>.
+        /// </summary>
+        private static void PrescanAdoptedNativeKeys(
+            Document doc,
+            IList<Dictionary<string, object>> elements,
+            Dictionary<string, TrackRecord> tracked,
+            HashSet<string> trackedUniqueIds,
+            ApplyBatch batch)
+        {
+            if (doc == null || elements == null || batch == null)
+                return;
+
+            var prescanClaimedUids = new HashSet<string>(trackedUniqueIds, StringComparer.Ordinal);
+            foreach (var el in elements)
+            {
+                string syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
+                if (string.IsNullOrEmpty(syncKey))
+                    continue;
+
+                if (tracked != null && tracked.TryGetValue(syncKey, out var tr))
+                {
+                    if (ElementTracker.IsAdoptedNativeOwner(tr?.OriginOwner))
+                        batch.PreserveAdoptedNativeKey(syncKey);
+                    continue;
+                }
+
+                string kind = (JsonCodec.GetString(el, "kind", string.Empty) ?? string.Empty).ToLowerInvariant();
+                var adoptedRec = TryAdoptByUniqueId(doc, el, syncKey, kind, tracked, prescanClaimedUids);
+                if (adoptedRec != null)
+                {
+                    prescanClaimedUids.Add(adoptedRec.UniqueId);
+                    if (ElementTracker.IsAdoptedNativeOwner(adoptedRec.OriginOwner))
+                        batch.PreserveAdoptedNativeKey(syncKey);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Pure-managed resolver combining live, cascade-invalidated, batch-prescanned, and target-stored
+        /// ownership markers so <c>adopted_native</c> always survives host recreation and batched resume.
+        /// </summary>
+        internal static string ResolvePriorOriginOwnerForElement(
+            string liveElementOwner,
+            string invalidatedTrackedOwner,
+            bool preservedInBatchAsAdoptedNative,
+            string targetElementStoredOwner = null)
+        {
+            if (ElementTracker.IsAdoptedNativeOwner(liveElementOwner))
+                return ElementTracker.OriginOwnerAdoptedNative;
+            if (ElementTracker.IsAdoptedNativeOwner(invalidatedTrackedOwner))
+                return ElementTracker.OriginOwnerAdoptedNative;
+            if (preservedInBatchAsAdoptedNative)
+                return ElementTracker.OriginOwnerAdoptedNative;
+            if (ElementTracker.IsAdoptedNativeOwner(targetElementStoredOwner))
+                return ElementTracker.OriginOwnerAdoptedNative;
+            if (!string.IsNullOrWhiteSpace(liveElementOwner))
+                return liveElementOwner.Trim();
+            if (!string.IsNullOrWhiteSpace(invalidatedTrackedOwner))
+                return invalidatedTrackedOwner.Trim();
+            return string.IsNullOrWhiteSpace(targetElementStoredOwner) ? null : targetElementStoredOwner.Trim();
+        }
+
         private static void ValidateSchemaVersion(Dictionary<string, object> ir)
         {
             var ver = JsonCodec.GetString(ir, "schema_version");

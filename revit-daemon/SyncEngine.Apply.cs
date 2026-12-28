@@ -58,6 +58,8 @@ namespace Bimmux.RevitDaemon
             var trackedUniqueIds = new HashSet<string>(
                 tracked.Values.Where(v => !string.IsNullOrEmpty(v.UniqueId)).Select(v => v.UniqueId),
                 StringComparer.Ordinal);
+            if (batch.NextIndex == 0)
+                PrescanAdoptedNativeKeys(doc, elements, tracked, trackedUniqueIds, batch);
 
             var pass0Summary = new Dictionary<string, object>(StringComparer.Ordinal);
             Dictionary<string, object> projectInfoResult = null;
@@ -195,10 +197,15 @@ namespace Bimmux.RevitDaemon
                             buildCtx.ElementsBySyncKey[syncKey] = adoptedRec.Element;
                         }
                     }
+                    string invalidatedPriorOwner = null;
                     if (existing != null && !IsElementAlive(doc, existing.Element))
                     {
                         // Element was cascade-deleted earlier in this apply batch (e.g. its host wall was recreated).
-                        // Treat as missing so Case C cleanly recreates it instead of returning a ghost "noop".
+                        // Preserve its prior ownership before clearing existing so recreated adopted_native elements
+                        // are never downgraded to bimmux_created.
+                        invalidatedPriorOwner = existing.OriginOwner;
+                        if (ElementTracker.IsAdoptedNativeOwner(invalidatedPriorOwner))
+                            batch.PreserveAdoptedNativeKey(syncKey);
                         warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                         {
                             ["source"] = "sync_engine",
@@ -311,9 +318,15 @@ namespace Bimmux.RevitDaemon
                             seenElementIds.Add(existing.ElementId);
                             batch.ProtectElementId(existing.ElementId);
                         }
+                        bool preservedAdoptedNative = batch.PreservedAdoptedNativeKeys.Contains(syncKey);
                         bool hadPriorTrack = (existing != null && !adoptedThisElement)
+                            || invalidatedPriorOwner != null
                             || ElementTracker.TryRead(itemRes.Element) != null;
-                        string priorOwner = existing?.OriginOwner ?? ElementTracker.TryReadOriginOwner(itemRes.Element);
+                        string priorOwner = ResolvePriorOriginOwnerForElement(
+                            liveElementOwner: existing?.OriginOwner,
+                            invalidatedTrackedOwner: invalidatedPriorOwner,
+                            preservedInBatchAsAdoptedNative: preservedAdoptedNative,
+                            targetElementStoredOwner: ElementTracker.TryReadOriginOwner(itemRes.Element));
                         string effectiveOwner = ElementTracker.DetermineOriginOwnerForWrite(
                             priorOwner,
                             adoptedThisElement,

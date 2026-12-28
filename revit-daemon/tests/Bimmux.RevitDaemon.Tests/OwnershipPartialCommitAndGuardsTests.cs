@@ -203,6 +203,78 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Contains("adopted_native", msg);
         }
 
+        [Fact]
+        public void Issue26_AdoptedNativeSurvivesCascadeDeleteHostRecreationAndBatchedResume()
+        {
+            // 1) Tracked adopted_native door cascade-deleted when its host wall is recreated in the same run:
+            //    existing is cleared to null and Upsert creates a fresh FamilyInstance (Action = "created"),
+            //    yet the saved invalidatedTrackedOwner must keep it adopted_native.
+            string priorFromInvalidated = SyncEngine.ResolvePriorOriginOwnerForElement(
+                liveElementOwner: null,
+                invalidatedTrackedOwner: ElementTracker.OriginOwnerAdoptedNative,
+                preservedInBatchAsAdoptedNative: false,
+                targetElementStoredOwner: null);
+            Assert.Equal(ElementTracker.OriginOwnerAdoptedNative, priorFromInvalidated);
+            Assert.Equal(
+                ElementTracker.OriginOwnerAdoptedNative,
+                ElementTracker.DetermineOriginOwnerForWrite(
+                    existingOriginOwner: priorFromInvalidated,
+                    adoptedByUniqueId: false,
+                    hadPriorTrackRecord: true,
+                    itemAction: "created"));
+
+            // 2) Untracked native door whose host wall was recreated before the door was adopted in the same run:
+            //    PrescanAdoptedNativeKeys recorded its sync_key before mutations started.
+            string priorFromPrescan = SyncEngine.ResolvePriorOriginOwnerForElement(
+                liveElementOwner: null,
+                invalidatedTrackedOwner: null,
+                preservedInBatchAsAdoptedNative: true,
+                targetElementStoredOwner: null);
+            Assert.Equal(ElementTracker.OriginOwnerAdoptedNative, priorFromPrescan);
+            Assert.Equal(
+                ElementTracker.OriginOwnerAdoptedNative,
+                ElementTracker.DetermineOriginOwnerForWrite(
+                    existingOriginOwner: priorFromPrescan,
+                    adoptedByUniqueId: false,
+                    hadPriorTrackRecord: false,
+                    itemAction: "created"));
+
+            // 3) Batched apply: host wall recreated in part 1, adopted_native door recreated in part 2 after resume.
+            var part1 = new ApplyBatch(1000, null);
+            part1.PreserveAdoptedNativeKey("door/native_D1");
+            part1.PreserveAdoptedNativeKey("window/native_W2");
+            part1.AdvanceTo(1);
+            part1.StopAt("elements");
+            var resumeToken = Assert.IsType<Dictionary<string, object>>(part1.ToResult(5)["resume"]);
+
+            var part2 = new ApplyBatch(1000, resumeToken);
+            Assert.Contains("door/native_D1", part2.PreservedAdoptedNativeKeys);
+            Assert.Contains("window/native_W2", part2.PreservedAdoptedNativeKeys);
+            Assert.DoesNotContain("door/brand_new", part2.PreservedAdoptedNativeKeys);
+
+            string priorInPart2 = SyncEngine.ResolvePriorOriginOwnerForElement(
+                liveElementOwner: null,
+                invalidatedTrackedOwner: null,
+                preservedInBatchAsAdoptedNative: part2.PreservedAdoptedNativeKeys.Contains("door/native_D1"));
+            Assert.Equal(
+                ElementTracker.OriginOwnerAdoptedNative,
+                ElementTracker.DetermineOriginOwnerForWrite(priorInPart2, false, false, "created"));
+
+            // 4) Non-adopted element created fresh or invalidated from bimmux_created stays bimmux_created.
+            string brandNewPrior = SyncEngine.ResolvePriorOriginOwnerForElement(null, null, false, null);
+            Assert.Null(brandNewPrior);
+            Assert.Equal(
+                ElementTracker.OriginOwnerBimmuxCreated,
+                ElementTracker.DetermineOriginOwnerForWrite(brandNewPrior, false, false, "created"));
+
+            string bimmuxInvalidatedPrior = SyncEngine.ResolvePriorOriginOwnerForElement(
+                null, ElementTracker.OriginOwnerBimmuxCreated, false, null);
+            Assert.Equal(ElementTracker.OriginOwnerBimmuxCreated, bimmuxInvalidatedPrior);
+            Assert.Equal(
+                ElementTracker.OriginOwnerBimmuxCreated,
+                ElementTracker.DetermineOriginOwnerForWrite(bimmuxInvalidatedPrior, false, true, "created"));
+        }
+
         // ------------------------------------------------------------------
         // PR #22 safety note: FinishAnnotationColors view ES write resilience
         // ------------------------------------------------------------------
@@ -388,8 +460,48 @@ namespace Bimmux.RevitDaemon.Tests
         }
 
         // ------------------------------------------------------------------
-        // ARC-213: HOSTED_ANNOTATIONS_LOST guard warning formatting
+        // ARC-213: HOSTED_ANNOTATIONS_LOST guard filter types & warning formatting
         // ------------------------------------------------------------------
+
+        [Fact]
+        public void Arc213_HostedAnnotationFilterTypes_ExcludeAllRevitUnsupportedClassFilterSubclasses()
+        {
+            Assert.Equal(
+                new[]
+                {
+                    "Autodesk.Revit.DB.Dimension",
+                    "Autodesk.Revit.DB.IndependentTag",
+                    "Autodesk.Revit.DB.SpatialElementTag"
+                },
+                BimBuilder.HostedAnnotationFilterTypeNames);
+
+            // Documented Revit ElementClassFilter / ElementMulticlassFilter unsupported types that throw ArgumentException.
+            var unsupportedFilterTypes = new HashSet<string>(StringComparer.Ordinal)
+            {
+                "Autodesk.Revit.DB.Architecture.Room",
+                "Autodesk.Revit.DB.Architecture.RoomTag",
+                "Autodesk.Revit.DB.Architecture.RoomTagType",
+                "Autodesk.Revit.DB.Area",
+                "Autodesk.Revit.DB.AreaTag",
+                "Autodesk.Revit.DB.AreaTagType",
+                "Autodesk.Revit.DB.Mechanical.Space",
+                "Autodesk.Revit.DB.Mechanical.SpaceTag",
+                "Autodesk.Revit.DB.Mechanical.SpaceTagType",
+                "Autodesk.Revit.DB.CombinableElement",
+                "Autodesk.Revit.DB.Mullion",
+                "Autodesk.Revit.DB.Panel",
+                "Autodesk.Revit.DB.AnnotationSymbol",
+                "Autodesk.Revit.DB.AnnotationSymbolType"
+            };
+
+            foreach (var typeName in BimBuilder.HostedAnnotationFilterTypeNames)
+            {
+                Assert.DoesNotContain(typeName, unsupportedFilterTypes);
+                Assert.DoesNotContain("RoomTag", typeName, StringComparison.Ordinal);
+                Assert.DoesNotContain("AreaTag", typeName, StringComparison.Ordinal);
+                Assert.DoesNotContain("SpaceTag", typeName, StringComparison.Ordinal);
+            }
+        }
 
         [Fact]
         public void Arc213_BuildHostedAnnotationsLostWarning_IncludesSyncKeyCountBreakdownAndDeduplicatedViews()

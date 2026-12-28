@@ -2337,10 +2337,41 @@ namespace Bimmux.RevitDaemon
         }
 
         /// <summary>
+        /// Revit <see cref="ElementMulticlassFilter"/> / <see cref="ElementClassFilter"/> supported base types for
+        /// hosted annotations. Subclasses rejected by Revit's class filter (such as <c>RoomTag</c>, <c>AreaTag</c>,
+        /// and <c>SpaceTag</c>) are deliberately excluded here; <see cref="SpatialElementTag"/> is queried instead
+        /// and narrowed in managed code.
+        /// </summary>
+        internal static readonly string[] HostedAnnotationFilterTypeNames =
+        {
+            "Autodesk.Revit.DB.Dimension",
+            "Autodesk.Revit.DB.IndependentTag",
+            "Autodesk.Revit.DB.SpatialElementTag"
+        };
+
+        private static Type[] ResolveHostedAnnotationFilterTypes()
+        {
+            var types = new List<Type>(HostedAnnotationFilterTypeNames.Length);
+            foreach (var name in HostedAnnotationFilterTypeNames)
+            {
+                switch (name)
+                {
+                    case "Autodesk.Revit.DB.Dimension": types.Add(typeof(Dimension)); break;
+                    case "Autodesk.Revit.DB.IndependentTag": types.Add(typeof(IndependentTag)); break;
+                    case "Autodesk.Revit.DB.SpatialElementTag": types.Add(typeof(SpatialElementTag)); break;
+                    default:
+                        throw new InvalidOperationException($"Unsupported hosted annotation filter type '{name}'.");
+                }
+            }
+            return types.ToArray();
+        }
+
+        /// <summary>
         /// Checks whether deleting <paramref name="existing"/> during a recreate fallback will destroy
         /// dependent Revit dimensions or tags (<see cref="Dimension"/>, <see cref="IndependentTag"/>,
-        /// <see cref="RoomTag"/>, <see cref="AreaTag"/>) and emits a structured <c>HOSTED_ANNOTATIONS_LOST</c>
-        /// warning naming the sync_key, dependent count, and affected view names.
+        /// <see cref="RoomTag"/>, <see cref="AreaTag"/> via <see cref="SpatialElementTag"/>) and emits a
+        /// structured <c>HOSTED_ANNOTATIONS_LOST</c> warning naming the sync_key, dependent count, and affected
+        /// view names.
         /// </summary>
         internal static void WarnIfHostedAnnotationsWillBeLost(
             Document doc,
@@ -2354,13 +2385,7 @@ namespace Bimmux.RevitDaemon
             long elemId = existing.Id?.Value ?? -1L;
             try
             {
-                var filter = new ElementMulticlassFilter(new[]
-                {
-                    typeof(Dimension),
-                    typeof(IndependentTag),
-                    typeof(RoomTag),
-                    typeof(AreaTag)
-                });
+                var filter = new ElementMulticlassFilter(ResolveHostedAnnotationFilterTypes());
                 var depIds = existing.GetDependentElements(filter);
                 if (depIds == null || depIds.Count == 0)
                     return;
@@ -2375,8 +2400,10 @@ namespace Bimmux.RevitDaemon
                         continue;
                     if (dep is Dimension)
                         dimCount++;
-                    else
+                    else if (dep is IndependentTag || dep is RoomTag || dep is AreaTag)
                         tagCount++;
+                    else
+                        continue;
 
                     var ownerViewId = dep.OwnerViewId;
                     if (ownerViewId != null && ownerViewId != ElementId.InvalidElementId)
@@ -2386,10 +2413,14 @@ namespace Bimmux.RevitDaemon
                     }
                 }
 
+                int matchedCount = dimCount + tagCount;
+                if (matchedCount == 0)
+                    return;
+
                 warnings.Add(BuildHostedAnnotationsLostWarning(
                     syncKey,
                     elemId,
-                    depIds.Count,
+                    matchedCount,
                     viewNames,
                     dimCount,
                     tagCount));
