@@ -277,6 +277,7 @@ namespace Bimmux.RevitDaemon
             Dictionary<string, object> ir,
             bool prune,
             bool fallbackTypes,
+            bool applyAnnotations,
             IList<string> onlyPatterns = null,
             IList<string> unmatchedIrOnlyPatterns = null,
             string sharedParamsPath = null)
@@ -432,7 +433,7 @@ namespace Bimmux.RevitDaemon
             var seenElementIds = new HashSet<long>();
 
             var sharedParamPlan = sharedParamSession != null
-                ? BimBuilder.PlanSharedParametersForIr(doc, ir, sortedElements, sharedParamSession, tracked, applyAnnotations: true, onlyPatterns, famSymbols)
+                ? BimBuilder.PlanSharedParametersForIr(doc, ir, sortedElements, sharedParamSession, tracked, applyAnnotations, onlyPatterns, famSymbols)
                 : new BindingPlanResult();
             foreach (var spWarn in sharedParamPlan.Warnings)
                 planWarnings.Add(spWarn);
@@ -448,7 +449,7 @@ namespace Bimmux.RevitDaemon
             {
                 var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
                 var kind = (JsonCodec.GetString(el, "kind", string.Empty) ?? string.Empty).ToLowerInvariant();
-                var hashes = ElementTracker.ComputeHashes(el, includeAnnotationWriteParams: true);
+                var hashes = ElementTracker.ComputeHashes(el, includeAnnotationWriteParams: applyAnnotations);
                 seenKeys.Add(syncKey);
 
                 // Preflight level/type checks
@@ -552,49 +553,11 @@ namespace Bimmux.RevitDaemon
                 else
                 {
                     existingId = rec.ElementId;
-                    var stored = ElementTracker.ParseStoredHash(rec.ContentHash);
-                    if (stored.IsV2)
-                    {
-                        if (string.Equals(stored.GeometryHash, hashes.GeometryHash, StringComparison.OrdinalIgnoreCase))
-                        {
-                            if (string.Equals(stored.MetaHash, hashes.MetaHash, StringComparison.OrdinalIgnoreCase))
-                            {
-                                action = "noop";
-                                noopCount++;
-                            }
-                            else
-                            {
-                                action = "update_params";
-                                updateCount++;
-                            }
-                        }
-                        else
-                        {
-                            action = "update";
-                            updateCount++;
-                        }
-                    }
+                    action = PlanActionForTracked(rec.ContentHash, el, hashes, applyAnnotations);
+                    if (action == "noop")
+                        noopCount++;
                     else
-                    {
-                        if (string.Equals(stored.FullHash, hashes.FullHash, StringComparison.OrdinalIgnoreCase))
-                        {
-                            if (ElementTracker.HasWriteParameters(el))
-                            {
-                                action = "update_params";
-                                updateCount++;
-                            }
-                            else
-                            {
-                                action = "noop";
-                                noopCount++;
-                            }
-                        }
-                        else
-                        {
-                            action = "update";
-                            updateCount++;
-                        }
-                    }
+                        updateCount++;
 
                     // apply builds an incomplete railing type again and replaces a type of another thickness,
                     // even when the element itself has not changed.
@@ -610,7 +573,7 @@ namespace Bimmux.RevitDaemon
                     if (action == "noop" &&
                         rec.Element != null &&
                         (BimBuilder.NeedsIfcExportUpdate(doc, rec.Element, el) ||
-                         BimBuilder.NeedsSharedParamMetadataUpdate(doc, rec.Element, el, applyAnnotations: true, sharedParamSession, sharedParamPlan, planDocUnitsToFeet, claimedCellsByWallPlan)))
+                         BimBuilder.NeedsSharedParamMetadataUpdate(doc, rec.Element, el, applyAnnotations, sharedParamSession, sharedParamPlan, planDocUnitsToFeet, claimedCellsByWallPlan)))
                     {
                         action = "update_params";
                         noopCount--;
@@ -759,6 +722,13 @@ namespace Bimmux.RevitDaemon
                 var buildCtx = new BimBuildContext(doc, ctx, fallbackTypes, baseDir, tracked, warnings, txContext, ir, sourceId);
                 if (sharedParamFile != null)
                     buildCtx.SharedParams = new SharedParamSession(sharedParamFile, doc);
+                if (applyColors)
+                {
+                    // Every part of a batched apply colors the view that was active in the first one.
+                    buildCtx.PinnedColorViewId = batch.ColorViewId;
+                    buildCtx.GetColorOverrideView();
+                    batch.ColorViewId = buildCtx.ColorViewId;
+                }
 
                 // Pre-Pass 0: Compile any missing Tier-2 / Tier-3 .rfa families OUTSIDE any Transaction / TransactionGroup on doc.
                 // Revit's Application.NewFamilyDocument triggers internal PostLoadDocument.cpp upgrade transactions that collide
@@ -883,7 +853,9 @@ namespace Bimmux.RevitDaemon
                         existing = null;
                     }
 
-                    bool colorsRequested = applyColors && ElementTracker.HasAnnotationColors(el);
+                    var winningColor = applyColors ? BimBuilder.ResolveWinningAnnotationColor(el) : null;
+                    bool colorsRequested = winningColor != null &&
+                        BimBuilder.NeedsAnnotationColor(buildCtx, existing?.Element, winningColor.Value);
                     bool hasWriteParams = ElementTracker.HasWriteParameters(el);
                     string plannedAction = ClassifyTrackedAction(
                         hasLiveElement: existing != null && existing.Element != null,
@@ -918,6 +890,8 @@ namespace Bimmux.RevitDaemon
                     {
                         seenElementIds.Add(existing.ElementId);
                         batch.ProtectElementId(existing.ElementId);
+                        if (winningColor != null)
+                            buildCtx.ColoredElementIds.Add(existing.ElementId);
                         if (existing.Element is MEPCurve)
                             mepCurveIds.Add(existing.Element.Id);
                         else if (existing.Element is FamilyInstance noopFi && noopFi.MEPModel?.ConnectorManager != null)
@@ -1166,6 +1140,12 @@ namespace Bimmux.RevitDaemon
                             MepTopologyMatcher.DefaultToleranceMm,
                             warnings);
                     }
+                }
+
+                if (applyColors)
+                {
+                    BimBuilder.FinishAnnotationColors(
+                        buildCtx, sourceId, elements, seenKeys, onlyPatterns, elementIdToSyncKey, lastPart: batch.Complete);
                 }
 
                 buildCtx.ParamWarnings.FlushTo(warnings, buildCtx.SharedParamsProvided);
@@ -3722,6 +3702,30 @@ namespace Bimmux.RevitDaemon
             catch
             {
                 return false;
+            }
+        }
+
+        /// <summary>
+        /// Action <c>plan</c> reports for a tracked element, decided the same way as in <c>apply</c>, so
+        /// <c>plan --no-annotations</c> shows no drift right after <c>apply --no-annotations</c>.
+        /// </summary>
+        internal static string PlanActionForTracked(
+            string storedHashEncoded,
+            Dictionary<string, object> el,
+            ElementHashes currentHashes,
+            bool applyAnnotations)
+        {
+            switch (ClassifyTrackedAction(
+                hasLiveElement: true,
+                storedHashEncoded: storedHashEncoded,
+                currentHashes: currentHashes,
+                applyAnnotations: applyAnnotations,
+                hasWriteParams: ElementTracker.HasWriteParameters(el),
+                colorsRequested: false))
+            {
+                case "noop": return "noop";
+                case "updated_params_only": return "update_params";
+                default: return "update";
             }
         }
 

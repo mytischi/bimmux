@@ -512,6 +512,7 @@ pub fn run_plan(
     input: Option<&Path>,
     prune: bool,
     fallback_types: bool,
+    no_annotations: bool,
     detailed_exitcode: bool,
     maps: &[PathBuf],
     no_auto_map: bool,
@@ -551,6 +552,7 @@ pub fn run_plan(
     let mut base_params = Map::new();
     base_params.insert("prune".into(), Value::Bool(prune));
     base_params.insert("fallback_types".into(), Value::Bool(fallback_types));
+    base_params.insert("apply_annotations".into(), Value::Bool(!no_annotations));
     base_params.insert(
         "expected_doc".into(),
         Value::String(cli.doc.as_deref().unwrap_or("").to_string()),
@@ -1277,11 +1279,6 @@ pub(crate) fn filter_ir_by_only(
         .iter()
         .map(|&i| elements[i].clone())
         .collect();
-    let kept_sync_keys_lower: HashSet<String> = kept_elements
-        .iter()
-        .filter_map(|e| e.get("sync_key").and_then(Value::as_str))
-        .map(|s| s.trim().to_lowercase())
-        .collect();
 
     // 3. Filter system_types[] (including curtain wall mullions & panels)
     let mut needed_system_types: HashSet<(String, String)> = HashSet::new();
@@ -1602,18 +1599,6 @@ pub(crate) fn filter_ir_by_only(
         if obj.contains_key("materials") {
             obj.insert("materials".into(), Value::Array(kept_materials));
         }
-        if let Some(annots) = obj.get("annotations").and_then(Value::as_array).cloned() {
-            let kept_annots: Vec<Value> = annots
-                .into_iter()
-                .filter(|a| {
-                    a.get("sync_key")
-                        .and_then(Value::as_str)
-                        .map(|s| kept_sync_keys_lower.contains(&s.trim().to_lowercase()))
-                        .unwrap_or(false)
-                })
-                .collect();
-            obj.insert("annotations".into(), Value::Array(kept_annots));
-        }
     }
 
     // 7. Build summary JSON listing matched elements and added dependencies separately
@@ -1902,12 +1887,14 @@ mod tests {
 
         let p = Cli::try_parse_from([
             "bimmux", "plan", "m.ir.json", "--only", "wall/*", "--only", "door/D?", "--prune",
+            "--no-annotations",
         ])
         .unwrap();
         match p.command {
-            Commands::Plan { only, prune, .. } => {
+            Commands::Plan { only, prune, no_annotations, .. } => {
                 assert_eq!(only, vec!["wall/*", "door/D?"]);
                 assert!(prune);
+                assert!(no_annotations);
             }
             _ => panic!("expected Plan"),
         }

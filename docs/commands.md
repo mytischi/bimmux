@@ -44,6 +44,10 @@ bimmux --target 2026 --doc MyModel apply model.ir.json --shared-params shared_pa
 ```
 `plan`, `apply`, and `watch` accept `--shared-params <file.txt>` (or `shared_params` in `.bimmux/project.yaml`) to bind missing parameters from a Revit shared parameter file. On curtain walls, `curtain.mullion_parameters`, `curtain.panel_parameters`, and `curtain.panel_parameters_by_type` (per panel or basic wall type name, overlaying `panel_parameters`) write instance parameters to every mullion and every panel (skipping doors/windows and own IR inserts), and `--shared-params` binds them to curtain wall mullions and panels as well.
 
+Checks such as `bimmux clash --filter` attach `annotations[]` to elements:
+- `apply` writes `annotations[].write_parameters` into Revit parameters. `--no-annotations` skips them. Use the same option on `plan`, otherwise it reports these values as changes.
+- `apply --colors` colors elements in the active view (lines and solid fill) by `annotations[].color_rgb`. If an element has several annotations, the most severe one wins. Halftone, transparency and line weights stay as you set them. The next `apply --colors` in the same view removes colors that are no longer in the IR; with `--only` it touches only the matching elements. Sheets and schedules cannot show colors: `apply` then warns with `VIEW_OVERRIDES_NOT_ALLOWED`.
+
 Parameter values: a bare number uses the document `units` for lengths, m2 for areas, m3 for volumes, and degrees for angles. To be explicit, write `{"value": 50, "unit": "mm"}`. A plain number written as text (`"12.5"`) is accepted. IR files pulled by version 0.8.7 or older hold angle parameters as bare radians, so pull them again before applying.
 
 `pull` always writes `project_info`. Remove it before you apply a pulled IR to another document: it overwrites the project name, number, client, and address there.
@@ -67,7 +71,10 @@ bimmux watch house.bimc --apply --target 2026 --emit-ir live.ir.json --fallback-
 # Pull back from Revit into a BIMCraft .bimc project preserving sync_key & UniqueId
 bimmux --target 2026 --doc MyModel pull --origin internal -o pulled.ir.json
 bimmux bimcraft write updated.bimc pulled.ir.json --base house.bimc
+bimmux bimcraft write updated.bimc pulled.ir.json --no-annotations
 ```
+`bimmux bimcraft write` puts `annotations[].write_parameters` into BIMCraft element parameters; `--no-annotations` skips them. Annotation colors and messages have no place in a `.bimc` file and are reported in one note. BIMCraft has no area element, so IR `area` elements are skipped with a warning.
+
 When running `bimmux bimcraft read --verify` without `--verify-glb`, `bimmux-bimcraft` looks for `bimcraft-cli` in `--bimcraft-cli`, then in the `BIMCRAFT_CLI` environment variable, then on `PATH`. Curtain wall user parameters whose names start with `mullion__`, `panel__`, or `panel__<type>__` are mapped to `curtain.mullion_parameters`, `curtain.panel_parameters`, and `curtain.panel_parameters_by_type` without the prefix, and restored with those prefixes on `bimmux bimcraft write`. BIMCraft allows only letters, digits, `_`, and spaces in a parameter name, so in `<type>` write `plus` for `+`, `minus` for `-`, and `_` for any other character.
 
 ### 3. Interactive 3D Cockpit (`bimmux cockpit`) & Headless Agent Render (`bimmux render`)

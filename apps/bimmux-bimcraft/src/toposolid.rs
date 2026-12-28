@@ -126,7 +126,7 @@ pub type ResolveOrAllocSlotFn = fn(
     &str,
     &Value,
     &HashMap<String, String>,
-    &HashMap<String, String>,
+    &crate::guids::GuidIndex,
     &str,
 ) -> (String, String, bool);
 pub type StampRoundtripParamsFn = fn(&mut Map<String, Value>, &str, Option<&str>, Option<&Value>);
@@ -576,7 +576,7 @@ pub fn write_toposolid_to_bimc(
     project: &mut Map<String, Value>,
     next_id: &mut u64,
     existing_id_by_sync_key: &HashMap<String, String>,
-    existing_id_by_guid: &HashMap<String, String>,
+    existing_id_by_guid: &crate::guids::GuidIndex,
     write_shaft_ctx: &WriteBaseShaftContext,
     curve_loop_to_pts2: fn(Option<&Value>, f64) -> Vec<[f64; 2]>,
     resolve_or_alloc: ResolveOrAllocSlotFn,

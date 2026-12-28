@@ -17,6 +17,7 @@ use crate::primitives::{
     RawMesh,
 };
 use crate::v03::{compile_family_instance_v03_details, IrV03Context, ROLE_CONNECTOR};
+use bimmux_ir::annotations::{element_annotations, winning_color};
 use bimmux_ir::defaults::geometry_defaults;
 use bimmux_ir::ir::compute_split_hashes;
 use rayon::prelude::*;
@@ -302,7 +303,6 @@ fn raw_mesh_to_json(raw: &RawMesh, role: u32, rgba: [f32; 4]) -> Option<Value> {
 fn extract_annotations_meta(el: &Value) -> (String, Option<[u8; 3]>, Vec<Value>) {
     let mut best_rank = 0u8;
     let mut best_status = "none".to_string();
-    let mut best_color: Option<[u8; 3]> = None;
     let mut out = Vec::new();
 
     if let Some(anns) = el.get("annotations").and_then(Value::as_array) {
@@ -328,9 +328,6 @@ fn extract_annotations_meta(el: &Value) -> (String, Option<[u8; 3]>, Vec<Value>)
             if rank > best_rank {
                 best_rank = rank;
                 best_status = st.to_string();
-                best_color = col.or(best_color);
-            } else if rank == best_rank && best_color.is_none() && col.is_some() {
-                best_color = col;
             }
             out.push(json!({
                 "filter": obj.get("filter").and_then(Value::as_str).unwrap_or(""),
@@ -343,7 +340,8 @@ fn extract_annotations_meta(el: &Value) -> (String, Option<[u8; 3]>, Vec<Value>)
         }
     }
 
-    (best_status, best_color, out)
+    let typed: Vec<_> = element_annotations(el).filter_map(Result::ok).collect();
+    (best_status, winning_color(&typed), out)
 }
 
 fn build_element_connectors(el: &Value, scale: f64) -> Vec<Value> {

@@ -233,12 +233,14 @@ pub fn run_bimcraft(args: &BimcraftArgs, json_mode: bool) -> Result<u8, CliError
             base,
             plain_json,
             name,
+            no_annotations,
         } => run_bimcraft_write(
             out,
             input.as_deref(),
             base.as_deref(),
             *plain_json,
             name.as_deref(),
+            *no_annotations,
             json_mode,
         ),
     }
@@ -6056,7 +6058,11 @@ pub fn convert_bimc_project(
             | "viewport" | "text" | "spot" | "schedule" | "view3d" | "view" | "plan"
             | "ceilingplan" | "roomseparator" | "detailline" | "detail_line"
             | "filledregion" | "maskingregion" | "callout" | "legend" | "drafting"
-            | "scopebox" | "referenceplane" | "refplane" | "group" | "picture" => {
+            | "scopebox" | "referenceplane" | "refplane" | "group" | "picture"
+            // Tags of BIMCraft's `Element` enum; those above without a match there come from older files.
+            | "line" | "region" | "planview" | "detail" | "image" | "table" | "detailgroup"
+            | "repeatingdetail" | "northarrow" | "dimension3d" | "rebardetail"
+            | "panelschedule" => {
                 skipped_non_model += 1;
             }
             other => {
@@ -6315,7 +6321,7 @@ pub fn convert_bimc_project(
     Ok(ir_val)
 }
 
-fn is_roundtrip_meta_param(name: &str) -> bool {
+pub(crate) fn is_roundtrip_meta_param(name: &str) -> bool {
     name.eq_ignore_ascii_case("bimmux_sync_key")
         || name.eq_ignore_ascii_case("bimpipe_sync_key")
         || name.eq_ignore_ascii_case("revit_unique_id")
@@ -8059,7 +8065,7 @@ const BIMCRAFT_PARAM_ELEMENT_CATEGORIES: &[&str] = &[
     "project",
 ];
 
-const ROUNDTRIP_PARAM_CATEGORIES: &[&str] = &[
+pub(crate) const ROUNDTRIP_PARAM_CATEGORIES: &[&str] = &[
     "wall",
     "floor",
     "ceiling",
@@ -8081,7 +8087,7 @@ const ROUNDTRIP_PARAM_CATEGORIES: &[&str] = &[
     "railing",
 ];
 
-fn is_bimcraft_param_category(cat: &str) -> bool {
+pub(crate) fn is_bimcraft_param_category(cat: &str) -> bool {
     BIMCRAFT_PARAMETER_CATEGORIES.contains(&cat)
 }
 
@@ -10220,7 +10226,7 @@ fn ensure_bimc_family_and_type(
     (fam_guid, ft_guid)
 }
 
-fn deterministic_guid(namespace: &str, seed: &str) -> String {
+pub(crate) fn deterministic_guid(namespace: &str, seed: &str) -> String {
     let mut h = Sha256::new();
     h.update(b"bimmux-bimcraft-v1:");
     h.update(namespace.as_bytes());
@@ -10462,9 +10468,27 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
         .unwrap_or(100000)
         .max(100000);
 
+    // Older bimmux versions wrote areas, which BIMCraft cannot open: a base with them would spoil the result again.
+    if let Some(elems) = project.get_mut("elements").and_then(Value::as_object_mut) {
+        let before = elems.len();
+        elems.retain(|_, e| e.get("category").and_then(Value::as_str) != Some("area"));
+        let removed = before - elems.len();
+        if removed > 0 {
+            diagnostics.push(json!({
+                "filter": "bimmux-bimcraft",
+                "level": "warn",
+                "code": "BIMCRAFT_BASE_AREAS_REMOVED",
+                "message": format!(
+                    "Left out {removed} 'area' record(s) of the base project: BIMCraft has no area element and cannot open a file with one."
+                ),
+                "metrics": { "count": removed }
+            }));
+        }
+    }
+
     // Index existing elements by bimmux_sync_key, guid, and level/grid name (when merging onto --base)
     let mut existing_id_by_sync_key: HashMap<String, String> = HashMap::new();
-    let mut existing_id_by_guid: HashMap<String, String> = HashMap::new();
+    let mut existing_id_by_guid = crate::guids::GuidIndex::default();
     let mut existing_level_id_by_name: HashMap<String, String> = HashMap::new();
     let mut existing_grid_id_by_name: HashMap<String, String> = HashMap::new();
     let mut level_guid_by_name: HashMap<String, (String, f64)> = HashMap::new();
@@ -10485,7 +10509,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
             }
             let g = el.get("guid").and_then(Value::as_str).unwrap_or("");
             if !g.is_empty() {
-                existing_id_by_guid.insert(g.to_string(), id_s.clone());
+                existing_id_by_guid.insert_base(g.to_string(), id_s.clone());
             }
             if let Some(params_obj) = el.get("params").and_then(Value::as_object) {
                 for (pk, pv) in params_obj {
@@ -10665,7 +10689,7 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
 
     // Ensure at least one default level exists
     if level_guid_by_name.is_empty() {
-        let g = deterministic_guid("level", "Level 1");
+        let g = existing_id_by_guid.claim_generated("level", "Level 1");
         while project
             .get("elements")
             .and_then(Value::as_object)
@@ -12474,84 +12498,8 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                     updated_count += 1;
                 }
             }
-            "area" => {
-                let loc_opt = read_point3_mm(el.get("location"), unit_scale);
-                let bnd_pts = curve_loop_to_pts2(el.get("boundary"), unit_scale);
-                if loc_opt.is_none() && bnd_pts.len() < 3 {
-                    continue;
-                }
-                let (lvl_guid, _) =
-                    resolve_level(&level_guid_by_name, el.get("level").and_then(Value::as_str));
-                let (id_str, guid, is_upd) = resolve_or_alloc_bimc_slot(
-                    &mut project,
-                    &mut next_id,
-                    sk,
-                    el,
-                    &existing_id_by_sync_key,
-                    &existing_id_by_guid,
-                    "area",
-                );
-                let mut rec = Map::new();
-                rec.insert("guid".to_string(), json!(guid));
-                rec.insert("category".to_string(), json!("area"));
-                rec.insert(
-                    "name".to_string(),
-                    json!(el.get("name").and_then(Value::as_str).unwrap_or("Area")),
-                );
-                rec.insert(
-                    "number".to_string(),
-                    json!(el.get("number").and_then(Value::as_str).unwrap_or("1")),
-                );
-                rec.insert("level".to_string(), json!(lvl_guid));
-                if let Some(scheme) = el
-                    .get("area_scheme")
-                    .and_then(Value::as_str)
-                    .or_else(|| {
-                        el.get("parameters")
-                            .and_then(Value::as_object)
-                            .and_then(|p| p.get("AreaScheme"))
-                            .and_then(Value::as_str)
-                    })
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    rec.insert("area_scheme".to_string(), json!(scheme));
-                }
-                if let Some(loc) = loc_opt {
-                    rec.insert("point".to_string(), json!([loc[0], loc[1]]));
-                }
-                if bnd_pts.len() >= 3 {
-                    rec.insert("boundary".to_string(), json!(bnd_pts));
-                }
-                if let Some(ops) = el.get("openings").and_then(Value::as_array) {
-                    let mut out_ops: Vec<Value> = Vec::new();
-                    for op in ops {
-                        let opts = curve_loop_to_pts2(Some(op), unit_scale);
-                        if opts.len() >= 3 {
-                            out_ops.push(json!(opts));
-                        }
-                    }
-                    if !out_ops.is_empty() {
-                        rec.insert("openings".to_string(), Value::Array(out_ops));
-                    }
-                }
-                if let Some(a) = el.get("area_m2").and_then(Value::as_f64) {
-                    if a > 0.0 {
-                        rec.insert("area_m2".to_string(), json!(a));
-                    }
-                }
-                stamp_bimc_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
-                written_elem_id_by_ir_idx.insert(ir_idx, id_str.clone());
-                project
-                    .get_mut("elements")
-                    .and_then(Value::as_object_mut)
-                    .unwrap()
-                    .insert(id_str, Value::Object(rec));
-                written_count += 1;
-                if is_upd {
-                    updated_count += 1;
-                }
-            }
+            // BIMCraft has no area element: writing one makes the file unreadable. The audit below reports it.
+            "area" => {}
             "railing" => {
                 let (lvl_guid, _) =
                     resolve_level(&level_guid_by_name, el.get("level").and_then(Value::as_str));
@@ -12802,13 +12750,18 @@ fn audit_bimc_write_completeness(
         let count = keys.len();
         total_dropped += count;
         let (sample, joined) = fmt_sample(&keys);
+        let reason = if kind == "area" {
+            " (BIMCraft has no area element, only rooms)"
+        } else {
+            ""
+        };
         diagnostics.push(json!({
             "filter": "bimmux-bimcraft",
             "level": "warn",
             "code": "BIMCRAFT_WRITE_ELEMENTS_DROPPED",
             "message": format!(
-                "Skipped {} '{}' IR element(s) not written to BIMCraft: {}",
-                count, kind, joined
+                "Skipped {} '{}' IR element(s) not written to BIMCraft{}: {}",
+                count, kind, reason, joined
             ),
             "metrics": {
                 "kind": kind,
@@ -12946,9 +12899,7 @@ fn sanitize_and_register_bimc_parameters(
                 .unwrap_or("")
                 .to_string();
             if !is_bimcraft_param_element_category(&cat) {
-                if cat != "area" {
-                    eo.remove("params");
-                }
+                eo.remove("params");
                 continue;
             }
             if !is_bimcraft_param_category(&cat) {
@@ -13091,13 +13042,16 @@ fn sanitize_and_register_bimc_parameters(
 /// Record id, GUID and "already exists" flag for an IR element: by `sync_key`, then by the BIMCraft GUID it was read
 /// with, else a new record. Further parts of a slab split by a shaft carry the GUID of the whole slab, which belongs
 /// to the first part, so they get records of their own.
+///
+/// A new GUID never repeats one of the project. BIMCraft property lines have no `params` to keep a `sync_key`, so an
+/// earlier write of the same element is found by its generated GUID.
 fn resolve_or_alloc_bimc_slot(
     project: &mut Map<String, Value>,
     next_id: &mut u64,
     sync_key: &str,
     ir_el: &Value,
     by_sk: &HashMap<String, String>,
-    by_guid: &HashMap<String, String>,
+    by_guid: &crate::guids::GuidIndex,
     cat: &str,
 ) -> (String, String, bool) {
     if let Some(existing_id) = by_sk.get(sync_key) {
@@ -13108,7 +13062,8 @@ fn resolve_or_alloc_bimc_slot(
             .and_then(|e| e.get("guid"))
             .and_then(Value::as_str)
             .map(str::to_string)
-            .unwrap_or_else(|| deterministic_guid(cat, sync_key));
+            .unwrap_or_else(|| by_guid.claim_generated(cat, sync_key));
+        by_guid.mark_used(&g);
         return (existing_id.clone(), g, true);
     }
     let source_guid = ir_el
@@ -13118,7 +13073,15 @@ fn resolve_or_alloc_bimc_slot(
         .filter(|_| crate::shafts::split_part_index(ir_el).is_none_or(|i| i == 0));
     if let Some(bc_guid) = source_guid {
         if let Some(existing_id) = by_guid.get(bc_guid) {
+            by_guid.mark_used(bc_guid);
             return (existing_id.clone(), bc_guid.to_string(), true);
+        }
+    }
+    if cat == "propertyline" && !sync_key.is_empty() {
+        let g = deterministic_guid(cat, sync_key);
+        if let Some(existing_id) = by_guid.get(&g).filter(|_| !by_guid.is_used(&g)) {
+            by_guid.mark_used(&g);
+            return (existing_id.clone(), g, true);
         }
     }
     while project
@@ -13135,8 +13098,9 @@ fn resolve_or_alloc_bimc_slot(
     let id_str = next_id.to_string();
     *next_id += 1;
     let guid = source_guid
+        .filter(|g| by_guid.claim(g))
         .map(str::to_string)
-        .unwrap_or_else(|| deterministic_guid(cat, if sync_key.is_empty() { &id_str } else { sync_key }));
+        .unwrap_or_else(|| by_guid.claim_generated(cat, if sync_key.is_empty() { &id_str } else { sync_key }));
     (id_str, guid, false)
 }
 
@@ -13308,15 +13272,21 @@ fn run_bimcraft_write(
     base_path: Option<&Path>,
     plain_json: bool,
     project_name: Option<&str>,
+    no_annotations: bool,
     json_mode: bool,
 ) -> Result<u8, CliError> {
-    let loaded = load_ir(input)?;
-    let ir = loaded.doc;
+    let mut ir = load_ir(input)?.doc;
+    let annotations_diag = if no_annotations {
+        None
+    } else {
+        crate::annotations::apply_write_parameters(&mut ir)
+    };
     let base_project = match base_path {
         Some(bp) => Some(read_bimc_json(bp)?),
         None => None,
     };
-    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, base_project, project_name)?;
+    let mut res = convert_ir_to_bimc_project_with_diagnostics(&ir, base_project, project_name)?;
+    res.diagnostics.extend(annotations_diag);
     write_bimc_file(out_path, &res.project, plain_json)?;
 
     if json_mode {
@@ -13341,7 +13311,8 @@ fn run_bimcraft_write(
     } else {
         for d in &res.diagnostics {
             if let Some(msg) = d.get("message").and_then(Value::as_str) {
-                eprintln!("warning: {}", msg);
+                let is_info = d.get("level").and_then(Value::as_str) == Some("info");
+                eprintln!("{}: {}", if is_info { "note" } else { "warning" }, msg);
             }
         }
         if res.skipped > 0 || res.empty_body > 0 {
@@ -15806,17 +15777,83 @@ mod tests {
         assert_eq!(area["boundary"].as_array().unwrap().len(), 4);
         assert_eq!(area["openings"].as_array().unwrap().len(), 1);
 
-        // Roundtrip IR -> BIMCraft preserves area_scheme and boundary
-        let (rt_bimc, written, _) = convert_ir_to_bimc_project(&ir, None, None).unwrap();
-        assert!(written >= 2);
-        let rt_area = rt_bimc["elements"]
-            .as_object()
-            .unwrap()
-            .values()
-            .find(|e| e["category"] == "area")
-            .expect("roundtripped area in bimc");
-        assert_eq!(rt_area["area_scheme"], "Gross Building");
-        assert_eq!(rt_area["boundary"].as_array().unwrap().len(), 4);
+        // BIMCraft has no area element: neither the IR area nor one left in the base project is written.
+        let res = convert_ir_to_bimc_project_with_diagnostics(&ir, Some(project), None).unwrap();
+        assert!(res.written >= 2);
+        assert_eq!(res.skipped, 1);
+        let elems = res.project["elements"].as_object().unwrap();
+        assert!(elems.values().all(|e| e["category"] != "area"));
+        let dropped = res
+            .diagnostics
+            .iter()
+            .find(|d| d["code"] == "BIMCRAFT_WRITE_ELEMENTS_DROPPED")
+            .expect("area reported");
+        assert!(dropped["message"].as_str().unwrap().contains("BIMCraft has no area element"));
+        assert!(res.diagnostics.iter().any(|d| d["code"] == "BIMCRAFT_BASE_AREAS_REMOVED"));
+    }
+
+    #[test]
+    fn arc212_base_merge_never_repeats_a_guid() {
+        let taken = deterministic_guid("wall", "wall/W1");
+        let base = json!({
+            "uid": 21201,
+            "elements": {
+                "1": { "guid": "lvl-1", "category": "level", "name": "L1", "elevation": 0.0 },
+                // Same GUID as the one generated for wall/W1, but its sync_key was changed.
+                "2": { "guid": taken, "category": "wall", "level": "lvl-1", "start": [0.0, 0.0], "end": [1000.0, 0.0],
+                       "height": 3000.0, "params": { "bimmux_sync_key": "wall/renamed" } }
+            }
+        });
+        let wall = |sk: &str, y: f64, ext: Value| json!({
+            "sync_key": sk, "kind": "wall", "level": "L1", "height": 3000.0, "extensions": ext,
+            "curve": { "type": "line", "start": [0.0, y, 0.0], "end": [4000.0, y, 0.0] }
+        });
+        let ir = json!({
+            "schema_version": "0.3", "units": "mm", "source": { "id": "t" },
+            "elements": [
+                { "sync_key": "level/L1", "kind": "level", "name": "L1", "elevation": 0.0 },
+                wall("wall/W1", 0.0, json!({})),
+                // Copies of one BIMCraft element carry its GUID twice.
+                wall("wall/W2", 1000.0, json!({ "bimcraft_guid": "src-guid" })),
+                wall("wall/W3", 2000.0, json!({ "bimcraft_guid": "src-guid" })),
+                { "sync_key": "site/PL", "kind": "property_line", "level": "L1",
+                  "boundary": [[0.0, 0.0, 0.0], [9000.0, 0.0, 0.0], [9000.0, 9000.0, 0.0]] }
+            ]
+        });
+        let guids = |p: &Value| -> Vec<String> {
+            let elems = p["elements"].as_object().unwrap();
+            elems.values().map(|e| e["guid"].as_str().unwrap().to_string()).collect()
+        };
+
+        let (first, _, _) = convert_ir_to_bimc_project(&ir, Some(base), None).unwrap();
+        let mut unique: HashSet<String> = guids(&first).into_iter().collect();
+        assert_eq!(unique.len(), 6);
+        assert!(unique.contains("src-guid"));
+
+        // A second write onto its own result updates every element, also the one without params.
+        let (second, _, updated) = convert_ir_to_bimc_project(&ir, Some(first), None).unwrap();
+        assert_eq!(updated, 5);
+        assert_eq!(guids(&second).len(), 6);
+        unique.extend(guids(&second));
+        assert_eq!(unique.len(), 6);
+    }
+
+    #[test]
+    fn arc212_non_model_tags_of_bimcraft_are_not_reported_as_unsupported_3d() {
+        let tags = [
+            "line", "region", "planview", "detail", "image", "table", "detailgroup", "repeatingdetail",
+            "northarrow", "dimension3d", "rebardetail", "panelschedule", "text", "detail_line",
+        ];
+        let mut elements = Map::new();
+        for (i, tag) in tags.iter().enumerate() {
+            elements.insert(i.to_string(), json!({ "guid": format!("g-{i}"), "category": tag }));
+        }
+        let project = json!({ "uid": 21202, "elements": elements });
+        let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+        let diags = ir["diagnostics"].as_array().unwrap();
+        assert!(!diags.iter().any(|d| d["message"].as_str().unwrap_or("").contains("unsupported 3D")));
+        let skipped = diags.iter().find(|d| d["code"] == "BIMCRAFT_SKIPPED_NON_MODEL").unwrap();
+        assert_eq!(skipped["metrics"]["skipped"], tags.len());
     }
 
     #[test]

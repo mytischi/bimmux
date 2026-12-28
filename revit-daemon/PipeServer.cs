@@ -849,6 +849,7 @@ namespace Bimmux.RevitDaemon
             int timeoutMs = JsonCodec.GetInt(paramObj, "timeout_ms", 30000);
             bool prune = JsonCodec.GetBool(paramObj, "prune", false);
             bool fallbackTypes = JsonCodec.GetBool(paramObj, "fallback_types", false);
+            bool applyAnnotations = JsonCodec.GetBool(paramObj, "apply_annotations", true);
             string expectedDoc = JsonCodec.GetString(paramObj, "expected_doc", string.Empty);
             string sharedParamsPath = JsonCodec.GetString(paramObj, "shared_params", string.Empty);
             var onlyPatterns = ExtractStringListParam(paramObj, "only_patterns");
@@ -879,7 +880,7 @@ namespace Bimmux.RevitDaemon
                     if (doc == null)
                         throw new InvalidOperationException("No active Revit document is open.");
                     GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
-                    return SyncEngine.Plan(doc, ir, prune, fallbackTypes, onlyPatterns, unmatchedIrOnlyPatterns, sharedParamsPath);
+                    return SyncEngine.Plan(doc, ir, prune, fallbackTypes, applyAnnotations, onlyPatterns, unmatchedIrOnlyPatterns, sharedParamsPath);
                 }, timeoutMs: timeoutMs, suppressDialogs: false).ConfigureAwait(false);
 
                 return outcome.Ok

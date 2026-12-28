@@ -3,9 +3,11 @@
 //! Invocable directly as `bimmux-bimcraft read|write|init-map ...` OR transparently via
 //! git-style plugin dispatch as `bimmux bimcraft read|write|init-map ...`.
 
+mod annotations;
 mod bimcraft;
 mod curtain;
 mod curtain_source;
+mod guids;
 mod railings;
 mod ramps;
 mod shafts;
@@ -133,6 +135,10 @@ pub enum BimcraftAction {
         /// Optional project name when creating a new .bimc file
         #[arg(long)]
         name: Option<String>,
+
+        /// Skip writing annotations[].write_parameters into BIMCraft element parameters
+        #[arg(long)]
+        no_annotations: bool,
     },
 }
 
