@@ -2873,6 +2873,21 @@ pub fn audit_scene(
         defects.push(p.item);
     }
 
+    // Pure-geometry 2D drawing layout & annotation checks (IR v0.4 `drawings` only).
+    if doc.get("drawings").is_some_and(Value::is_object) {
+        for item in crate::drawings::audit_drawings(doc) {
+            match item.get("status").and_then(Value::as_str) {
+                Some("fail") => fails += 1,
+                Some("warn") => warns += 1,
+                _ => {}
+            }
+            if let Some(c) = item.get("code").and_then(Value::as_str) {
+                *by_code.entry(c.to_string()).or_insert(0) += 1;
+            }
+            defects.push(item);
+        }
+    }
+
     let by_code_val = Value::Object(
         by_code
             .iter()

@@ -98,7 +98,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install test deps
-        run: pip install pytest jsonschema pyyaml numpy shapely matplotlib trimesh mapbox-earcut
+        run: pip install pytest jsonschema pyyaml numpy shapely matplotlib trimesh mapbox-earcut pillow
       - name: Validate Scene/BIM IR v0.1 & v0.2 schemas, export preset & examples
         run: |
           python tests/validate_schema.py
