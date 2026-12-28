@@ -23,6 +23,7 @@ namespace Bimmux.RevitDaemon
     {
         public View View { get; set; }
         public string Kind { get; set; }
+        public string DetailCoordMode { get; set; } // "plan" or "section" when Kind == "detail"
         public double LevelElevFt { get; set; }
         public (double X, double Y, double Z) StartWorldFt { get; set; }
         public (double X, double Y, double Z) EndWorldFt { get; set; }
@@ -34,15 +35,23 @@ namespace Bimmux.RevitDaemon
         public double SheetOriginXFt { get; set; }
         public double SheetOriginYFt { get; set; }
 
+        public bool IsPlanLike =>
+            Kind == "floor_plan" || Kind == "ceiling_plan" ||
+            (Kind == "detail" && string.Equals(DetailCoordMode, "plan", StringComparison.OrdinalIgnoreCase));
+
+        public bool IsSectionLike =>
+            Kind == "section" || Kind == "elevation" ||
+            (Kind == "detail" && string.Equals(DetailCoordMode, "section", StringComparison.OrdinalIgnoreCase));
+
         public XYZ ProjectPoint(double u, double v, CoordContext ctx)
         {
-            if (Kind == "floor_plan" || Kind == "ceiling_plan")
+            if (IsPlanLike)
             {
                 var p = ViewCoordProjector.PlanToWorldFeet(
                     u, v, ctx.ToFeetFactor, ctx.OriginFeet.X, ctx.OriginFeet.Y, ctx.RotationRad, LevelElevFt);
                 return new XYZ(p.X, p.Y, p.Z);
             }
-            if (Kind == "section" || Kind == "elevation")
+            if (IsSectionLike)
             {
                 var p = ViewCoordProjector.SectionToWorldFeet(
                     u, v, ctx.ToFeetFactor, StartWorldFt, RightUnit, ctx.OriginFeet.Z, ViewOriginFt, ViewDirUnit);
@@ -50,7 +59,7 @@ namespace Bimmux.RevitDaemon
             }
             if (Kind == "sheet")
             {
-                var p = ViewCoordProjector.SheetMmToPaperFeet(u, v, SheetOriginXFt, SheetOriginYFt);
+                var p = ViewCoordProjector.SheetMmToWorldFeet(u, v, SheetOriginXFt, SheetOriginYFt);
                 return new XYZ(p.X, p.Y, p.Z);
             }
             var dp = ViewCoordProjector.DraftingToWorldFeet(
@@ -60,19 +69,19 @@ namespace Bimmux.RevitDaemon
 
         public (double U, double V) UnprojectPoint(XYZ pt, CoordContext ctx)
         {
-            if (Kind == "floor_plan" || Kind == "ceiling_plan")
+            if (IsPlanLike)
             {
                 return ViewCoordProjector.WorldFeetToPlan(
                     pt.X, pt.Y, ctx.ToFeetFactor, ctx.OriginFeet.X, ctx.OriginFeet.Y, ctx.RotationRad);
             }
-            if (Kind == "section" || Kind == "elevation")
+            if (IsSectionLike)
             {
                 return ViewCoordProjector.WorldFeetToSection(
                     pt.X, pt.Y, pt.Z, ctx.ToFeetFactor, StartWorldFt, RightUnit, ctx.OriginFeet.Z);
             }
             if (Kind == "sheet")
             {
-                return ViewCoordProjector.PaperFeetToSheetMm(pt.X, pt.Y, SheetOriginXFt, SheetOriginYFt);
+                return ViewCoordProjector.WorldFeetToSheetMm(pt.X, pt.Y, SheetOriginXFt, SheetOriginYFt);
             }
             return ViewCoordProjector.WorldFeetToDrafting(
                 pt.X, pt.Y, pt.Z, ctx.ToFeetFactor, ViewOriginFt, ViewRightUnit, ViewUpUnit);
@@ -80,7 +89,7 @@ namespace Bimmux.RevitDaemon
 
         public double ProjectAngleToRevitRad(double angleIrDeg, CoordContext ctx)
         {
-            if (Kind == "floor_plan" || Kind == "ceiling_plan")
+            if (IsPlanLike)
             {
                 return ViewCoordProjector.ProjectPlanAngleToRevitRad(
                     angleIrDeg, ctx.RotationRad, ViewRightUnit.X, ViewRightUnit.Y, ViewUpUnit.X, ViewUpUnit.Y);
@@ -90,7 +99,7 @@ namespace Bimmux.RevitDaemon
 
         public double UnprojectAngleFromRevitDeg(double angleRevitRad, CoordContext ctx)
         {
-            if (Kind == "floor_plan" || Kind == "ceiling_plan")
+            if (IsPlanLike)
             {
                 return ViewCoordProjector.ProjectPlanAngleFromRevitDeg(
                     angleRevitRad, ctx.RotationRad, ViewRightUnit.X, ViewRightUnit.Y, ViewUpUnit.X, ViewUpUnit.Y);
@@ -104,37 +113,40 @@ namespace Bimmux.RevitDaemon
 
         public XYZ GetPlaneNormal()
         {
-            if (Kind == "floor_plan" || Kind == "ceiling_plan" || Kind == "sheet")
+            if (IsPlanLike || Kind == "sheet")
                 return XYZ.BasisZ;
-            return new XYZ(ViewDirUnit.X, ViewDirUnit.Y, ViewDirUnit.Z);
+            var n = new XYZ(ViewDirUnit.X, ViewDirUnit.Y, ViewDirUnit.Z);
+            return n.GetLength() > 1e-6 ? n.Normalize() : XYZ.BasisZ;
         }
 
         public XYZ GetPlaneRight(CoordContext ctx)
         {
-            if (Kind == "floor_plan" || Kind == "ceiling_plan")
+            if (IsPlanLike)
             {
                 var (rx, ry) = ViewCoordProjector.Rotate2D(1.0, 0.0, ctx.RotationRad);
                 return new XYZ(rx, ry, 0.0);
             }
-            if (Kind == "section" || Kind == "elevation")
+            if (IsSectionLike)
                 return new XYZ(RightUnit.X, RightUnit.Y, RightUnit.Z);
             if (Kind == "sheet")
                 return XYZ.BasisX;
-            return new XYZ(ViewRightUnit.X, ViewRightUnit.Y, ViewRightUnit.Z);
+            var r = new XYZ(ViewRightUnit.X, ViewRightUnit.Y, ViewRightUnit.Z);
+            return r.GetLength() > 1e-6 ? r.Normalize() : XYZ.BasisX;
         }
 
         public XYZ GetPlaneUp(CoordContext ctx)
         {
-            if (Kind == "floor_plan" || Kind == "ceiling_plan")
+            if (IsPlanLike)
             {
                 var (ux, uy) = ViewCoordProjector.Rotate2D(0.0, 1.0, ctx.RotationRad);
                 return new XYZ(ux, uy, 0.0);
             }
-            if (Kind == "section" || Kind == "elevation")
+            if (IsSectionLike)
                 return XYZ.BasisZ;
             if (Kind == "sheet")
                 return XYZ.BasisY;
-            return new XYZ(ViewUpUnit.X, ViewUpUnit.Y, ViewUpUnit.Z);
+            var u = new XYZ(ViewUpUnit.X, ViewUpUnit.Y, ViewUpUnit.Z);
+            return u.GetLength() > 1e-6 ? u.Normalize() : XYZ.BasisY;
         }
 
         public double UnitsToFeet(CoordContext ctx)
@@ -145,27 +157,71 @@ namespace Bimmux.RevitDaemon
 
     internal static partial class BimBuilder
     {
-        internal static readonly HashSet<string> SupportedPhase1ViewKinds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        internal static readonly HashSet<string> SupportedDrawingViewKinds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "floor_plan",
             "ceiling_plan",
-            "section"
+            "section",
+            "elevation",
+            "detail",
+            "drafting",
+            "sheet"
         };
 
-        internal static bool IsSupportedPhase1ViewKind(string kind)
+        internal static bool IsSupportedDrawingViewKind(string kind)
         {
-            return !string.IsNullOrWhiteSpace(kind) && SupportedPhase1ViewKinds.Contains(kind.Trim());
+            return !string.IsNullOrWhiteSpace(kind) && SupportedDrawingViewKinds.Contains(kind.Trim());
         }
 
-        internal static string SerializeSectionFrameJson(SectionBoxMath box, double nearIr)
+        internal static string SerializeSectionFrameJson(
+            SectionBoxMath box,
+            double nearIr,
+            string kind = "section",
+            long? markerId = null)
         {
             var dict = new Dictionary<string, object>(StringComparer.Ordinal)
             {
-                ["kind"] = "section",
+                ["kind"] = string.IsNullOrWhiteSpace(kind) ? "section" : kind.Trim().ToLowerInvariant(),
                 ["start_w_ft"] = new List<object> { box.StartWorldFeet.X, box.StartWorldFeet.Y, box.StartWorldFeet.Z },
                 ["end_w_ft"] = new List<object> { box.EndWorldFeet.X, box.EndWorldFeet.Y, box.EndWorldFeet.Z },
                 ["right"] = new List<object> { box.BasisX.X, box.BasisX.Y, box.BasisX.Z },
                 ["near_ir"] = nearIr
+            };
+            if (markerId.HasValue && markerId.Value > 0)
+                dict["marker_id"] = markerId.Value;
+            return JsonCodec.Serialize(dict);
+        }
+
+        internal static string SerializeDetailFrameJson(DrawingViewFrame parentFrame, string parentViewKey)
+        {
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["kind"] = "detail",
+                ["coord_mode"] = parentFrame != null && parentFrame.IsPlanLike ? "plan" : "section",
+                ["parent_view_key"] = parentViewKey ?? string.Empty
+            };
+            if (parentFrame != null)
+            {
+                if (parentFrame.IsPlanLike)
+                {
+                    dict["level_elev_ft"] = parentFrame.LevelElevFt;
+                }
+                else
+                {
+                    dict["start_w_ft"] = new List<object> { parentFrame.StartWorldFt.X, parentFrame.StartWorldFt.Y, parentFrame.StartWorldFt.Z };
+                    dict["end_w_ft"] = new List<object> { parentFrame.EndWorldFt.X, parentFrame.EndWorldFt.Y, parentFrame.EndWorldFt.Z };
+                    dict["right"] = new List<object> { parentFrame.RightUnit.X, parentFrame.RightUnit.Y, parentFrame.RightUnit.Z };
+                }
+            }
+            return JsonCodec.Serialize(dict);
+        }
+
+        internal static string SerializeSheetFrameJson(double originXFt, double originYFt)
+        {
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["kind"] = "sheet",
+                ["origin_ft"] = new List<object> { originXFt, originYFt }
             };
             return JsonCodec.Serialize(dict);
         }
@@ -187,7 +243,10 @@ namespace Bimmux.RevitDaemon
             try
             {
                 var obj = JsonCodec.DeserializeObject(frameJson);
-                if (!string.Equals(JsonCodec.GetString(obj, "kind"), "section", StringComparison.OrdinalIgnoreCase))
+                string kind = JsonCodec.GetString(obj, "kind", string.Empty);
+                if (!string.Equals(kind, "section", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(kind, "elevation", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(kind, "detail", StringComparison.OrdinalIgnoreCase))
                     return false;
                 if (!TryReadDouble3(obj, "start_w_ft", out startWorldFt) ||
                     !TryReadDouble3(obj, "end_w_ft", out endWorldFt) ||
@@ -201,6 +260,73 @@ namespace Bimmux.RevitDaemon
             {
                 return false;
             }
+        }
+
+        internal static bool TryReadFrameJsonLong(string frameJson, string key, out long value)
+        {
+            value = -1;
+            if (string.IsNullOrWhiteSpace(frameJson) || string.IsNullOrWhiteSpace(key))
+                return false;
+            try
+            {
+                var obj = JsonCodec.DeserializeObject(frameJson);
+                if (obj != null && obj.TryGetValue(key, out var raw) && raw != null)
+                {
+                    value = Convert.ToInt64(raw, CultureInfo.InvariantCulture);
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        internal static string TryReadFrameJsonString(string frameJson, string key)
+        {
+            if (string.IsNullOrWhiteSpace(frameJson) || string.IsNullOrWhiteSpace(key))
+                return null;
+            try
+            {
+                var obj = JsonCodec.DeserializeObject(frameJson);
+                return JsonCodec.GetString(obj, key);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static bool TryReadFrameJsonDouble(string frameJson, string key, out double value)
+        {
+            value = 0.0;
+            if (string.IsNullOrWhiteSpace(frameJson) || string.IsNullOrWhiteSpace(key))
+                return false;
+            try
+            {
+                var obj = JsonCodec.DeserializeObject(frameJson);
+                if (obj != null && obj.TryGetValue(key, out var raw) && raw != null)
+                {
+                    value = Convert.ToDouble(raw, CultureInfo.InvariantCulture);
+                    return !double.IsNaN(value) && !double.IsInfinity(value);
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool TryReadFrameJsonPoint2(string frameJson, string key, out double x, out double y)
+        {
+            x = 0.0;
+            y = 0.0;
+            if (string.IsNullOrWhiteSpace(frameJson) || string.IsNullOrWhiteSpace(key))
+                return false;
+            try
+            {
+                var obj = JsonCodec.DeserializeObject(frameJson);
+                if (obj != null && obj.TryGetValue(key, out var raw))
+                    return TryReadPoint2(raw, out x, out y);
+            }
+            catch { }
+            return false;
         }
 
         private static bool TryReadDouble3(Dictionary<string, object> obj, string key, out (double X, double Y, double Z) val)
@@ -226,6 +352,32 @@ namespace Bimmux.RevitDaemon
             return !double.IsNaN(x) && !double.IsInfinity(x) && !double.IsNaN(y) && !double.IsInfinity(y);
         }
 
+        internal static FamilyInstance FindSheetTitleBlockInstance(Document doc, ViewSheet sheet)
+        {
+            if (doc == null || sheet == null || !sheet.IsValidObject)
+                return null;
+
+            return new FilteredElementCollector(doc, sheet.Id)
+                .OfCategory(BuiltInCategory.OST_TitleBlocks)
+                .WhereElementIsNotElementType()
+                .OfType<FamilyInstance>()
+                .FirstOrDefault(fi => fi != null && fi.IsValidObject);
+        }
+
+        internal static (double OriginXFt, double OriginYFt) ComputeSheetOriginFeet(Document doc, ViewSheet sheet, string frameJson = null)
+        {
+            var tb = FindSheetTitleBlockInstance(doc, sheet);
+            if (tb != null)
+            {
+                var bb = tb.get_BoundingBox(sheet);
+                if (bb != null)
+                    return (bb.Min.X, bb.Min.Y);
+            }
+            if (TryReadFrameJsonPoint2(frameJson, "origin_ft", out double fx, out double fy))
+                return (fx, fy);
+            return (0.0, 0.0);
+        }
+
         internal static DrawingViewFrame BuildDrawingViewFrame(View view, string kind, CoordContext ctx, string frameJson = null)
         {
             if (view == null)
@@ -237,6 +389,8 @@ namespace Bimmux.RevitDaemon
                 if (view.ViewType == ViewType.FloorPlan) normKind = "floor_plan";
                 else if (view.ViewType == ViewType.CeilingPlan) normKind = "ceiling_plan";
                 else if (view.ViewType == ViewType.Section) normKind = "section";
+                else if (view.ViewType == ViewType.Elevation) normKind = "elevation";
+                else if (view.ViewType == ViewType.Detail) normKind = "detail";
                 else if (view.ViewType == ViewType.DrawingSheet) normKind = "sheet";
                 else normKind = "drafting";
             }
@@ -252,13 +406,37 @@ namespace Bimmux.RevitDaemon
                 Kind = normKind,
                 LevelElevFt = view.GenLevel != null ? view.GenLevel.ProjectElevation : ctx.OriginFeet.Z,
                 ViewOriginFt = (origin.X, origin.Y, origin.Z),
-                ViewDirUnit = (viewDir.X, viewDir.Y, viewDir.Z),
-                ViewRightUnit = (rightDir.X, rightDir.Y, rightDir.Z),
-                ViewUpUnit = (upDir.X, upDir.Y, upDir.Z),
-                RightUnit = (rightDir.X, rightDir.Y, rightDir.Z)
+                ViewDirUnit = viewDir.GetLength() > 1e-6 ? (viewDir.X, viewDir.Y, viewDir.Z) : (0.0, 0.0, 1.0),
+                ViewRightUnit = rightDir.GetLength() > 1e-6 ? (rightDir.X, rightDir.Y, rightDir.Z) : (1.0, 0.0, 0.0),
+                ViewUpUnit = upDir.GetLength() > 1e-6 ? (upDir.X, upDir.Y, upDir.Z) : (0.0, 1.0, 0.0),
+                RightUnit = rightDir.GetLength() > 1e-6 ? (rightDir.X, rightDir.Y, rightDir.Z) : (1.0, 0.0, 0.0)
             };
 
-            if (normKind == "section" || normKind == "elevation")
+            if (normKind == "detail")
+            {
+                string storedMode = TryReadFrameJsonString(frameJson, "coord_mode");
+                if (string.Equals(storedMode, "plan", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(storedMode, "section", StringComparison.OrdinalIgnoreCase))
+                {
+                    frame.DetailCoordMode = storedMode.Trim().ToLowerInvariant();
+                }
+                else
+                {
+                    frame.DetailCoordMode = Math.Abs(frame.ViewDirUnit.Z) > 0.5 ? "plan" : "section";
+                }
+
+                if (frame.DetailCoordMode == "plan" && TryReadFrameJsonDouble(frameJson, "level_elev_ft", out double storedElev))
+                    frame.LevelElevFt = storedElev;
+            }
+
+            if (normKind == "sheet" && view is ViewSheet sheet)
+            {
+                var (ox, oy) = ComputeSheetOriginFeet(view.Document, sheet, frameJson);
+                frame.SheetOriginXFt = ox;
+                frame.SheetOriginYFt = oy;
+            }
+
+            if (frame.IsSectionLike)
             {
                 if (TryParseSectionFrameJson(frameJson, out var sw, out var ew, out var ru, out _))
                 {
@@ -284,7 +462,7 @@ namespace Bimmux.RevitDaemon
                     else
                     {
                         frame.StartWorldFt = (origin.X, origin.Y, ctx.OriginFeet.Z);
-                        frame.EndWorldFt = (origin.X + rightDir.X, origin.Y + rightDir.Y, ctx.OriginFeet.Z);
+                        frame.EndWorldFt = (origin.X + frame.ViewRightUnit.X, origin.Y + frame.ViewRightUnit.Y, ctx.OriginFeet.Z);
                     }
                 }
             }
@@ -329,6 +507,29 @@ namespace Bimmux.RevitDaemon
             if (doc == null || view == null || !view.IsValidObject)
                 return false;
 
+            bool isSheet = view is ViewSheet;
+            if (view is ViewSheet sheet)
+            {
+                var vpIds = sheet.GetAllViewports();
+                if (vpIds != null)
+                {
+                    foreach (var vpId in vpIds)
+                    {
+                        var vp = doc.GetElement(vpId);
+                        if (vp != null && vp.IsValidObject && ElementTracker.TryRead(vp) == null)
+                            return true;
+                    }
+                }
+
+                foreach (ScheduleSheetInstance ssi in new FilteredElementCollector(doc, sheet.Id).OfClass(typeof(ScheduleSheetInstance)))
+                {
+                    if (ssi == null || !ssi.IsValidObject || ssi.IsTitleblockRevisionSchedule)
+                        continue;
+                    if (ElementTracker.TryRead(ssi) == null)
+                        return true;
+                }
+            }
+
             var collector = new FilteredElementCollector(doc, view.Id)
                 .WhereElementIsNotElementType();
 
@@ -351,6 +552,9 @@ namespace Bimmux.RevitDaemon
                     catId == (long)BuiltInCategory.OST_WeakDims)
                     continue;
 
+                if (isSheet && catId == (long)BuiltInCategory.OST_TitleBlocks)
+                    continue;
+
                 if (ElementTracker.TryRead(e) == null)
                     return true;
             }
@@ -364,16 +568,17 @@ namespace Bimmux.RevitDaemon
             TrackRecord existingTrack,
             HashSet<long> claimedViewIds,
             string drawingsSourceId,
-            string contentHash)
+            string contentHash,
+            Dictionary<string, DrawingViewFrame> viewFramesByKey = null)
         {
             string syncKey = JsonCodec.GetString(viewObj, "sync_key", string.Empty);
             string kind = (JsonCodec.GetString(viewObj, "kind", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
-            if (!IsSupportedPhase1ViewKind(kind))
+            if (!IsSupportedDrawingViewKind(kind))
             {
                 throw new BimmuxException(
                     "DRAWING_UNSUPPORTED",
-                    $"Drawing view kind '{kind}' is not supported in Phase 1 (supported: floor_plan, ceiling_plan, section).",
-                    hint: "Phase 2 view kinds (elevation, detail, drafting, sheet) are not yet supported by this daemon build.",
+                    $"Drawing view kind '{kind}' is not supported (supported: floor_plan, ceiling_plan, section, elevation, detail, drafting, sheet).",
+                    hint: "Use one of the IR v0.4 drawing view kinds: floor_plan, ceiling_plan, section, elevation, detail, drafting, or sheet.",
                     retryable: false,
                     syncKey: syncKey,
                     field: "kind");
@@ -466,8 +671,21 @@ namespace Bimmux.RevitDaemon
                 };
             }
 
-            // Section view
-            return UpsertSectionView(b, viewObj, targetView, adopted, frameJson, claimedViewIds, drawingsSourceId, contentHash);
+            switch (kind)
+            {
+                case "section":
+                    return UpsertSectionView(b, viewObj, targetView, adopted, frameJson, claimedViewIds, drawingsSourceId, contentHash);
+                case "elevation":
+                    return UpsertElevationView(b, viewObj, targetView, adopted, frameJson, claimedViewIds, drawingsSourceId, contentHash, viewFramesByKey);
+                case "detail":
+                    return UpsertDetailView(b, viewObj, targetView, adopted, frameJson, claimedViewIds, drawingsSourceId, contentHash, viewFramesByKey);
+                case "drafting":
+                    return UpsertDraftingView(b, viewObj, targetView, adopted, claimedViewIds, drawingsSourceId, contentHash);
+                case "sheet":
+                    return UpsertSheetView(b, viewObj, targetView, adopted, frameJson, claimedViewIds, drawingsSourceId, contentHash);
+                default:
+                    throw new BimmuxException("DRAWING_UNSUPPORTED", $"Unsupported drawing view kind '{kind}'.", syncKey: syncKey, field: "kind");
+            }
         }
 
         private static bool IsRevitViewCompatibleWithKind(View v, string kind)
@@ -478,6 +696,15 @@ namespace Bimmux.RevitDaemon
                 case "floor_plan": return v.ViewType == ViewType.FloorPlan;
                 case "ceiling_plan": return v.ViewType == ViewType.CeilingPlan;
                 case "section": return v.ViewType == ViewType.Section;
+                case "elevation": return v.ViewType == ViewType.Elevation;
+                case "detail":
+                    return v.ViewType == ViewType.Detail ||
+                           v.ViewType == ViewType.Section ||
+                           v.ViewType == ViewType.FloorPlan ||
+                           v.ViewType == ViewType.CeilingPlan ||
+                           v.ViewType == ViewType.Elevation;
+                case "drafting": return v.ViewType == ViewType.DraftingView;
+                case "sheet": return v.ViewType == ViewType.DrawingSheet;
                 default: return false;
             }
         }
@@ -897,6 +1124,872 @@ namespace Bimmux.RevitDaemon
                 Action = action,
                 Adopted = adopted,
                 FrameJson = storedFrameJson,
+                Frame = frame
+            };
+        }
+
+        // ------------------------------------------------------------------
+        // Phase 2b Views: elevation, detail, drafting, sheet
+        // ------------------------------------------------------------------
+
+        internal static void TryDeleteEmptyElevationMarker(Document doc, string frameJson)
+        {
+            if (doc == null || !TryReadFrameJsonLong(frameJson, "marker_id", out long markerId) || markerId <= 0)
+                return;
+            try
+            {
+                var marker = doc.GetElement(new ElementId(markerId)) as ElevationMarker;
+                if (marker != null && marker.IsValidObject && marker.CurrentViewCount == 0)
+                    doc.Delete(marker.Id);
+            }
+            catch
+            {
+                // Best-effort cleanup of empty ElevationMarker
+            }
+        }
+
+        private static ViewPlan ResolveHostPlanForElevation(
+            Document doc,
+            string hostViewKey,
+            Dictionary<string, DrawingViewFrame> viewFramesByKey,
+            string syncKey)
+        {
+            if (!string.IsNullOrWhiteSpace(hostViewKey))
+            {
+                string key = hostViewKey.Trim();
+                if (viewFramesByKey != null &&
+                    viewFramesByKey.TryGetValue(key, out var hostFrame) &&
+                    hostFrame?.View is ViewPlan vp &&
+                    vp.IsValidObject && !vp.IsTemplate)
+                {
+                    return vp;
+                }
+
+                throw new BimmuxException(
+                    "DRAWING_VIEW_MISSING",
+                    $"Elevation '{syncKey}' references missing or non-plan host_view_key '{key}'.",
+                    hint: "Define the host floor_plan or ceiling_plan view in drawings.views[] before referencing it from an elevation.",
+                    retryable: false,
+                    syncKey: syncKey,
+                    field: "host_view_key");
+            }
+
+            // Fall back to the first non-template FloorPlan (preferring lowest level elevation), then any ViewPlan
+            var plans = new FilteredElementCollector(doc)
+                .OfClass(typeof(ViewPlan))
+                .Cast<ViewPlan>()
+                .Where(vp => vp != null && vp.IsValidObject && !vp.IsTemplate)
+                .ToList();
+
+            var floorPlan = plans
+                .Where(vp => vp.ViewType == ViewType.FloorPlan)
+                .OrderBy(vp => vp.GenLevel != null ? vp.GenLevel.ProjectElevation : double.MaxValue)
+                .ThenBy(vp => vp.Id.Value)
+                .FirstOrDefault();
+
+            if (floorPlan != null)
+                return floorPlan;
+
+            var anyPlan = plans.OrderBy(vp => vp.Id.Value).FirstOrDefault();
+            if (anyPlan != null)
+                return anyPlan;
+
+            throw new BimmuxException(
+                "DRAWING_VIEW_MISSING",
+                $"Elevation '{syncKey}' requires a host ViewPlan in the document, but none were found.",
+                hint: "Add a floor_plan view in drawings.views[] or ensure the Revit document contains at least one plan view.",
+                retryable: false,
+                syncKey: syncKey,
+                field: "host_view_key");
+        }
+
+        private static DrawingViewApplyResult UpsertElevationView(
+            BimBuildContext b,
+            Dictionary<string, object> viewObj,
+            View existingView,
+            bool adopted,
+            string priorFrameJson,
+            HashSet<long> claimedViewIds,
+            string drawingsSourceId,
+            string contentHash,
+            Dictionary<string, DrawingViewFrame> viewFramesByKey)
+        {
+            var doc = b.Doc;
+            string syncKey = JsonCodec.GetString(viewObj, "sync_key", string.Empty);
+            string name = JsonCodec.GetString(viewObj, "name", string.Empty)?.Trim() ?? string.Empty;
+            string number = JsonCodec.GetString(viewObj, "number");
+            string hostViewKey = JsonCodec.GetString(viewObj, "host_view_key");
+
+            var lineObj = JsonCodec.FindObject(viewObj, "line");
+            if (lineObj == null ||
+                !lineObj.TryGetValue("start", out var sRaw) || !TryReadPoint2(sRaw, out double sx, out double sy) ||
+                !lineObj.TryGetValue("end", out var eRaw) || !TryReadPoint2(eRaw, out double ex, out double ey))
+            {
+                throw new BimmuxException(
+                    "INVALID_DRAWING",
+                    $"Elevation '{syncKey}' requires valid line.start and line.end 2D points.",
+                    syncKey: syncKey,
+                    field: "line");
+            }
+
+            double nearIr = 0.0;
+            if (viewObj.TryGetValue("near", out var nearObj) && nearObj != null)
+                nearIr = Convert.ToDouble(nearObj, CultureInfo.InvariantCulture);
+
+            bool hasFar = viewObj.TryGetValue("far", out var farObj) && farObj != null;
+            double lenIr = Math.Sqrt((ex - sx) * (ex - sx) + (ey - sy) * (ey - sy));
+            double defaultFarIr = Math.Max(100000.0 * ViewCoordProjector.FeetPerMm / b.Ctx.ToFeetFactor, lenIr * 2.0);
+            double farIr = hasFar ? Convert.ToDouble(farObj, CultureInfo.InvariantCulture) : (nearIr + defaultFarIr);
+
+            double zMinIr = 0.0, zMaxIr = 0.0;
+            bool hasZRange = viewObj.TryGetValue("z_range", out var zrObj) && zrObj != null &&
+                             TryReadPoint2(zrObj, out zMinIr, out zMaxIr);
+            if (!hasZRange)
+            {
+                var fb = ComputeFallbackSectionZRangeIr(doc, b.Ctx);
+                zMinIr = fb.ZMinIr;
+                zMaxIr = fb.ZMaxIr;
+            }
+
+            var box = ViewCoordProjector.ComputeSectionBox(
+                sx, sy, ex, ey,
+                nearIr, farIr, zMinIr, zMaxIr,
+                b.Ctx.ToFeetFactor,
+                b.Ctx.OriginFeet.X, b.Ctx.OriginFeet.Y, b.Ctx.OriginFeet.Z,
+                b.Ctx.RotationRad);
+
+            var expectedDir = new XYZ(box.BasisZ.X, box.BasisZ.Y, box.BasisZ.Z);
+            var expectedRight = new XYZ(box.BasisX.X, box.BasisX.Y, box.BasisX.Z);
+            var expectedCut = new XYZ(box.CutPlaneOriginFeet.X, box.CutPlaneOriginFeet.Y, box.CutPlaneOriginFeet.Z);
+
+            double markX = 0.0, markY = 0.0;
+            bool hasExplicitMark = viewObj.TryGetValue("mark", out var markRaw) && markRaw != null &&
+                                   TryReadPoint2(markRaw, out markX, out markY);
+            XYZ expectedOriginForCheck = expectedCut;
+            if (hasExplicitMark)
+            {
+                var mp = ViewCoordProjector.PlanToWorldFeet(
+                    markX, markY, b.Ctx.ToFeetFactor, b.Ctx.OriginFeet.X, b.Ctx.OriginFeet.Y, b.Ctx.RotationRad, b.Ctx.OriginFeet.Z);
+                expectedOriginForCheck = new XYZ(mp.X, mp.Y, mp.Z);
+            }
+
+            string action = "updated_in_place";
+            ViewSection targetElev = existingView as ViewSection;
+            long? markerId = TryReadFrameJsonLong(priorFrameJson, "marker_id", out long existingMarkerId)
+                ? (long?)existingMarkerId
+                : null;
+
+            bool needsRecreate = false;
+            if (targetElev != null)
+            {
+                double dirDot = targetElev.ViewDirection.DotProduct(expectedDir);
+                double rightDot = targetElev.RightDirection.DotProduct(expectedRight);
+                double planeShiftFt = Math.Abs((targetElev.Origin - expectedOriginForCheck).DotProduct(expectedDir));
+                if (dirDot < 0.999 || rightDot < 0.999 || planeShiftFt > 2.0 * ViewCoordProjector.FeetPerMm)
+                {
+                    if (adopted)
+                    {
+                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["source"] = "drawings",
+                            ["severity"] = "warning",
+                            ["code"] = "DRAWING_VIEW_KEPT",
+                            ["sync_key"] = syncKey,
+                            ["message"] = $"Adopted elevation '{targetElev.Name}' orientation/plane differs from IR; keeping adopted view in place."
+                        });
+                    }
+                    else
+                    {
+                        needsRecreate = true;
+                    }
+                }
+            }
+
+            if (needsRecreate && targetElev != null)
+            {
+                doc.Delete(targetElev.Id);
+                doc.Regenerate();
+                TryDeleteEmptyElevationMarker(doc, priorFrameJson);
+                targetElev = null;
+                markerId = null;
+                action = "recreated";
+            }
+
+            if (targetElev == null)
+            {
+                var hostPlan = ResolveHostPlanForElevation(doc, hostViewKey, viewFramesByKey, syncKey);
+                double hostZFt = hostPlan.GenLevel != null ? hostPlan.GenLevel.ProjectElevation : b.Ctx.OriginFeet.Z;
+
+                XYZ markerPos;
+                if (hasExplicitMark)
+                {
+                    var mp = ViewCoordProjector.PlanToWorldFeet(
+                        markX, markY, b.Ctx.ToFeetFactor, b.Ctx.OriginFeet.X, b.Ctx.OriginFeet.Y, b.Ctx.RotationRad, hostZFt);
+                    markerPos = new XYZ(mp.X, mp.Y, mp.Z);
+                }
+                else
+                {
+                    markerPos = new XYZ(box.CutPlaneOriginFeet.X, box.CutPlaneOriginFeet.Y, hostZFt);
+                }
+
+                int initScale = viewObj.TryGetValue("scale", out var initScaleObj) && initScaleObj != null
+                    ? Math.Max(1, (int)Math.Round(Convert.ToDouble(initScaleObj, CultureInfo.InvariantCulture)))
+                    : 100;
+
+                var elevVft = FindViewFamilyType(doc, ViewFamily.Elevation, syncKey);
+                var marker = ElevationMarker.CreateElevationMarker(doc, elevVft.Id, markerPos, initScale);
+                targetElev = marker.CreateElevation(doc, hostPlan.Id, 0);
+                doc.Regenerate();
+
+                // Compute exact signed rotation delta from actual initial ViewDirection to expectedDir (-lookDir)
+                var curDir = targetElev.ViewDirection;
+                double rotRad = ViewCoordProjector.ComputeElevationMarkerRotationRad(
+                    (curDir.X, curDir.Y, curDir.Z),
+                    box.BasisZ);
+                if (Math.Abs(rotRad) > 1e-6)
+                {
+                    var rotAxis = Line.CreateBound(markerPos, markerPos + XYZ.BasisZ);
+                    ElementTransformUtils.RotateElement(doc, marker.Id, rotAxis, rotRad);
+                    doc.Regenerate();
+                }
+
+                double dirDot = targetElev.ViewDirection.DotProduct(expectedDir);
+                double rightDot = targetElev.RightDirection.DotProduct(expectedRight);
+                if (dirDot < 0.999 || rightDot < 0.999)
+                {
+                    throw new BimmuxException(
+                        "DRAWING_ELEVATION_VERIFY_FAILED",
+                        $"Created elevation '{syncKey}' read-back failed (dirDot={dirDot:F5}, rightDot={rightDot:F5}).",
+                        hint: "Verify elevation line endpoints and host plan view.",
+                        retryable: false,
+                        syncKey: syncKey);
+                }
+
+                markerId = marker.Id.Value;
+                adopted = false;
+                if (action != "recreated")
+                    action = "created";
+            }
+
+            bool hasTemplate = targetElev.ViewTemplateId != null && targetElev.ViewTemplateId != ElementId.InvalidElementId;
+            if (!adopted)
+            {
+                if (!string.IsNullOrWhiteSpace(name) && !string.Equals(targetElev.Name, name, StringComparison.Ordinal))
+                    TrySetUniqueViewName(doc, targetElev, name, syncKey, b.Warnings);
+
+                if (!string.IsNullOrWhiteSpace(number))
+                {
+                    var detNumParam = targetElev.get_Parameter(BuiltInParameter.VIEWER_DETAIL_NUMBER);
+                    if (detNumParam != null && !detNumParam.IsReadOnly)
+                        detNumParam.Set(number.Trim());
+                }
+            }
+
+            if (hasTemplate)
+            {
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "drawings",
+                    ["severity"] = "warning",
+                    ["code"] = "VIEW_TEMPLATE_LOCKED",
+                    ["sync_key"] = syncKey,
+                    ["message"] = $"Elevation '{targetElev.Name}' has an assigned View Template; skipped template-controlled properties (scale/crop/clip)."
+                });
+            }
+            else
+            {
+                if (viewObj.TryGetValue("scale", out var scaleObj) && scaleObj != null)
+                {
+                    int scaleInt = Math.Max(1, (int)Math.Round(Convert.ToDouble(scaleObj, CultureInfo.InvariantCulture)));
+                    if (targetElev.Scale != scaleInt)
+                        targetElev.Scale = scaleInt;
+                }
+
+                if (!adopted)
+                {
+                    targetElev.CropBoxActive = true;
+                    var currentCrop = targetElev.CropBox;
+                    if (currentCrop != null && currentCrop.Transform != null)
+                    {
+                        var curXf = currentCrop.Transform;
+                        var (reMin, reMax) = ViewCoordProjector.ReexpressBoxBoundsIntoExistingFrame(
+                            box.OriginFeet, box.BasisX, box.BasisY, box.BasisZ, box.MinFeet, box.MaxFeet,
+                            (curXf.Origin.X, curXf.Origin.Y, curXf.Origin.Z),
+                            (curXf.BasisX.X, curXf.BasisX.Y, curXf.BasisX.Z),
+                            (curXf.BasisY.X, curXf.BasisY.Y, curXf.BasisY.Z),
+                            (curXf.BasisZ.X, curXf.BasisZ.Y, curXf.BasisZ.Z));
+                        currentCrop.Min = new XYZ(reMin.X, reMin.Y, reMin.Z);
+                        currentCrop.Max = new XYZ(reMax.X, reMax.Y, reMax.Z);
+                        targetElev.CropBox = currentCrop;
+                    }
+
+                    var farClipParam = targetElev.get_Parameter(BuiltInParameter.VIEWER_BOUND_FAR_CLIPPING);
+                    if (farClipParam != null && !farClipParam.IsReadOnly)
+                        farClipParam.Set(hasFar ? 1 : 0);
+
+                    if (hasFar)
+                    {
+                        var farOffsetParam = targetElev.get_Parameter(BuiltInParameter.VIEWER_BOUND_OFFSET_FAR);
+                        if (farOffsetParam != null && !farOffsetParam.IsReadOnly)
+                        {
+                            double depthFt = (farIr - nearIr) * b.Ctx.ToFeetFactor;
+                            if (depthFt > 1e-4)
+                                farOffsetParam.Set(depthFt);
+                        }
+                    }
+
+                    if (viewObj.TryGetValue("crop_visible", out var cvObj) && cvObj != null)
+                    {
+                        bool cropVis = Convert.ToBoolean(cvObj, CultureInfo.InvariantCulture);
+                        if (targetElev.CropBoxVisible != cropVis)
+                            targetElev.CropBoxVisible = cropVis;
+                    }
+                }
+            }
+
+            string newFrameJson = SerializeSectionFrameJson(box, nearIr, kind: "elevation", markerId: markerId);
+            string storedFrameJson = adopted && !string.IsNullOrWhiteSpace(priorFrameJson) ? priorFrameJson : newFrameJson;
+            string originOwner = adopted ? ElementTracker.OriginOwnerAdoptedNative : ElementTracker.OriginOwnerBimmuxCreated;
+            ElementTracker.Write(targetElev, syncKey, drawingsSourceId, contentHash, originOwner);
+            ElementTracker.WriteDrawingMeta(targetElev, adopted, storedFrameJson);
+            claimedViewIds.Add(targetElev.Id.Value);
+
+            var frame = BuildDrawingViewFrame(targetElev, "elevation", b.Ctx, storedFrameJson);
+            return new DrawingViewApplyResult
+            {
+                View = targetElev,
+                Action = action,
+                Adopted = adopted,
+                FrameJson = storedFrameJson,
+                Frame = frame
+            };
+        }
+
+        private static DrawingViewApplyResult UpsertDetailView(
+            BimBuildContext b,
+            Dictionary<string, object> viewObj,
+            View existingView,
+            bool adopted,
+            string priorFrameJson,
+            HashSet<long> claimedViewIds,
+            string drawingsSourceId,
+            string contentHash,
+            Dictionary<string, DrawingViewFrame> viewFramesByKey)
+        {
+            var doc = b.Doc;
+            string syncKey = JsonCodec.GetString(viewObj, "sync_key", string.Empty);
+            string name = JsonCodec.GetString(viewObj, "name", string.Empty)?.Trim() ?? string.Empty;
+            string number = JsonCodec.GetString(viewObj, "number");
+            string parentViewKey = JsonCodec.GetString(viewObj, "parent_view_key", string.Empty)?.Trim() ?? string.Empty;
+
+            if (string.IsNullOrEmpty(parentViewKey) || viewFramesByKey == null ||
+                !viewFramesByKey.TryGetValue(parentViewKey, out var parentFrame) ||
+                parentFrame?.View == null || !parentFrame.View.IsValidObject)
+            {
+                throw new BimmuxException(
+                    "DRAWING_VIEW_MISSING",
+                    $"Detail callout '{syncKey}' references unresolved parent_view_key '{parentViewKey}'.",
+                    hint: "Define the parent floor_plan, ceiling_plan, section, elevation, or detail view in drawings.views[].",
+                    retryable: false,
+                    syncKey: syncKey,
+                    field: "parent_view_key");
+            }
+
+            View parentView = parentFrame.View;
+            if (parentView.ViewType != ViewType.FloorPlan &&
+                parentView.ViewType != ViewType.CeilingPlan &&
+                parentView.ViewType != ViewType.Section &&
+                parentView.ViewType != ViewType.Elevation &&
+                parentView.ViewType != ViewType.Detail)
+            {
+                throw new BimmuxException(
+                    "DRAWING_INVALID_VIEW",
+                    $"Detail callout '{syncKey}' parent view '{parentView.Name}' has unsupported ViewType '{parentView.ViewType}'.",
+                    hint: "Detail callouts must reference a FloorPlan, CeilingPlan, Section, Elevation, or Detail parent view.",
+                    retryable: false,
+                    syncKey: syncKey,
+                    field: "parent_view_key");
+            }
+
+            if (!viewObj.TryGetValue("region", out var regObj) || !(regObj is IList<object> regList) || regList.Count != 2 ||
+                !TryReadPoint2(regList[0], out double u0, out double v0) ||
+                !TryReadPoint2(regList[1], out double u1, out double v1))
+            {
+                throw new BimmuxException(
+                    "INVALID_DRAWING",
+                    $"Detail callout '{syncKey}' requires valid 'region' [[u0, v0], [u1, v1]].",
+                    syncKey: syncKey,
+                    field: "region");
+            }
+
+            double minU = Math.Min(u0, u1);
+            double maxU = Math.Max(u0, u1);
+            double minV = Math.Min(v0, v1);
+            double maxV = Math.Max(v0, v1);
+            if (maxU - minU <= 1e-6 || maxV - minV <= 1e-6)
+            {
+                throw new BimmuxException(
+                    "INVALID_DRAWING",
+                    $"Detail callout '{syncKey}' region has zero width or height.",
+                    syncKey: syncKey,
+                    field: "region");
+            }
+
+            XYZ pt1 = parentFrame.ProjectPoint(minU, minV, b.Ctx);
+            XYZ pt2 = parentFrame.ProjectPoint(maxU, maxV, b.Ctx);
+
+            View targetDetail = existingView;
+            string action = "updated_in_place";
+
+            if (targetDetail != null)
+            {
+                double dirDot = Math.Abs(targetDetail.ViewDirection.DotProduct(parentView.ViewDirection));
+                if (dirDot < 0.999)
+                {
+                    if (adopted)
+                    {
+                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["source"] = "drawings",
+                            ["severity"] = "warning",
+                            ["code"] = "DRAWING_VIEW_KEPT",
+                            ["sync_key"] = syncKey,
+                            ["message"] = $"Adopted detail view '{targetDetail.Name}' orientation differs from parent; keeping adopted view in place."
+                        });
+                    }
+                    else
+                    {
+                        doc.Delete(targetDetail.Id);
+                        targetDetail = null;
+                        action = "recreated";
+                    }
+                }
+            }
+
+            if (targetDetail == null)
+            {
+                var detailVft = new FilteredElementCollector(doc)
+                    .OfClass(typeof(ViewFamilyType))
+                    .Cast<ViewFamilyType>()
+                    .FirstOrDefault(t => t.ViewFamily == ViewFamily.Detail);
+
+                ElementId primaryVftId = detailVft != null ? detailVft.Id : parentView.GetTypeId();
+                try
+                {
+                    targetDetail = ViewSection.CreateCallout(doc, parentView.Id, primaryVftId, pt1, pt2);
+                }
+                catch (Autodesk.Revit.Exceptions.ApplicationException) when (primaryVftId != parentView.GetTypeId())
+                {
+                    targetDetail = ViewSection.CreateCallout(doc, parentView.Id, parentView.GetTypeId(), pt1, pt2);
+                }
+
+                doc.Regenerate();
+                adopted = false;
+                if (action != "recreated")
+                    action = "created";
+            }
+
+            bool hasTemplate = targetDetail.ViewTemplateId != null && targetDetail.ViewTemplateId != ElementId.InvalidElementId;
+            if (!adopted)
+            {
+                if (!string.IsNullOrWhiteSpace(name) && !string.Equals(targetDetail.Name, name, StringComparison.Ordinal))
+                    TrySetUniqueViewName(doc, targetDetail, name, syncKey, b.Warnings);
+
+                if (!string.IsNullOrWhiteSpace(number))
+                {
+                    var detNumParam = targetDetail.get_Parameter(BuiltInParameter.VIEWER_DETAIL_NUMBER);
+                    if (detNumParam != null && !detNumParam.IsReadOnly)
+                        detNumParam.Set(number.Trim());
+                }
+            }
+
+            if (hasTemplate)
+            {
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "drawings",
+                    ["severity"] = "warning",
+                    ["code"] = "VIEW_TEMPLATE_LOCKED",
+                    ["sync_key"] = syncKey,
+                    ["message"] = $"Detail view '{targetDetail.Name}' has an assigned View Template; skipped template-controlled properties (scale/crop)."
+                });
+            }
+            else
+            {
+                if (viewObj.TryGetValue("scale", out var scaleObj) && scaleObj != null)
+                {
+                    int scaleInt = Math.Max(1, (int)Math.Round(Convert.ToDouble(scaleObj, CultureInfo.InvariantCulture)));
+                    if (targetDetail.Scale != scaleInt)
+                        targetDetail.Scale = scaleInt;
+                }
+
+                if (!adopted && action == "updated_in_place")
+                {
+                    targetDetail.CropBoxActive = true;
+                    var cb = targetDetail.CropBox;
+                    if (cb != null && cb.Transform != null)
+                    {
+                        var inv = cb.Transform.Inverse;
+                        var p00 = inv.OfPoint(parentFrame.ProjectPoint(minU, minV, b.Ctx));
+                        var p10 = inv.OfPoint(parentFrame.ProjectPoint(maxU, minV, b.Ctx));
+                        var p11 = inv.OfPoint(parentFrame.ProjectPoint(maxU, maxV, b.Ctx));
+                        var p01 = inv.OfPoint(parentFrame.ProjectPoint(minU, maxV, b.Ctx));
+                        var localPts = new[] { p00, p10, p11, p01 };
+                        cb.Min = new XYZ(localPts.Min(p => p.X), localPts.Min(p => p.Y), cb.Min.Z);
+                        cb.Max = new XYZ(localPts.Max(p => p.X), localPts.Max(p => p.Y), cb.Max.Z);
+                        targetDetail.CropBox = cb;
+                    }
+                }
+            }
+
+            string newFrameJson = SerializeDetailFrameJson(parentFrame, parentViewKey);
+            string storedFrameJson = adopted && !string.IsNullOrWhiteSpace(priorFrameJson) ? priorFrameJson : newFrameJson;
+            string originOwner = adopted ? ElementTracker.OriginOwnerAdoptedNative : ElementTracker.OriginOwnerBimmuxCreated;
+            ElementTracker.Write(targetDetail, syncKey, drawingsSourceId, contentHash, originOwner);
+            ElementTracker.WriteDrawingMeta(targetDetail, adopted, storedFrameJson);
+            claimedViewIds.Add(targetDetail.Id.Value);
+
+            var frame = BuildDrawingViewFrame(targetDetail, "detail", b.Ctx, storedFrameJson);
+            return new DrawingViewApplyResult
+            {
+                View = targetDetail,
+                Action = action,
+                Adopted = adopted,
+                FrameJson = storedFrameJson,
+                Frame = frame
+            };
+        }
+
+        private static DrawingViewApplyResult UpsertDraftingView(
+            BimBuildContext b,
+            Dictionary<string, object> viewObj,
+            View existingView,
+            bool adopted,
+            HashSet<long> claimedViewIds,
+            string drawingsSourceId,
+            string contentHash)
+        {
+            var doc = b.Doc;
+            string syncKey = JsonCodec.GetString(viewObj, "sync_key", string.Empty);
+            string name = JsonCodec.GetString(viewObj, "name", string.Empty)?.Trim() ?? string.Empty;
+
+            ViewDrafting targetDrafting = existingView as ViewDrafting;
+            string action = "updated_in_place";
+            if (targetDrafting == null)
+            {
+                var vft = FindViewFamilyType(doc, ViewFamily.Drafting, syncKey);
+                targetDrafting = ViewDrafting.Create(doc, vft.Id);
+                adopted = false;
+                action = "created";
+            }
+
+            if (!adopted && !string.IsNullOrWhiteSpace(name) && !string.Equals(targetDrafting.Name, name, StringComparison.Ordinal))
+                TrySetUniqueViewName(doc, targetDrafting, name, syncKey, b.Warnings);
+
+            bool hasTemplate = targetDrafting.ViewTemplateId != null && targetDrafting.ViewTemplateId != ElementId.InvalidElementId;
+            if (hasTemplate)
+            {
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "drawings",
+                    ["severity"] = "warning",
+                    ["code"] = "VIEW_TEMPLATE_LOCKED",
+                    ["sync_key"] = syncKey,
+                    ["message"] = $"Drafting view '{targetDrafting.Name}' has an assigned View Template; skipped template-controlled scale."
+                });
+            }
+            else if (viewObj.TryGetValue("scale", out var scaleObj) && scaleObj != null)
+            {
+                int scaleInt = Math.Max(1, (int)Math.Round(Convert.ToDouble(scaleObj, CultureInfo.InvariantCulture)));
+                if (targetDrafting.Scale != scaleInt)
+                    targetDrafting.Scale = scaleInt;
+            }
+
+            const string frameJson = "{\"kind\":\"drafting\"}";
+            string originOwner = adopted ? ElementTracker.OriginOwnerAdoptedNative : ElementTracker.OriginOwnerBimmuxCreated;
+            ElementTracker.Write(targetDrafting, syncKey, drawingsSourceId, contentHash, originOwner);
+            ElementTracker.WriteDrawingMeta(targetDrafting, adopted, frameJson);
+            claimedViewIds.Add(targetDrafting.Id.Value);
+
+            var frame = BuildDrawingViewFrame(targetDrafting, "drafting", b.Ctx, frameJson);
+            return new DrawingViewApplyResult
+            {
+                View = targetDrafting,
+                Action = action,
+                Adopted = adopted,
+                FrameJson = frameJson,
+                Frame = frame
+            };
+        }
+
+        private static List<(FamilySymbol Symbol, TitleBlockCandidate Candidate)> CollectLoadedTitleBlocks(Document doc)
+        {
+            var symbols = new FilteredElementCollector(doc)
+                .OfCategory(BuiltInCategory.OST_TitleBlocks)
+                .OfClass(typeof(FamilySymbol))
+                .Cast<FamilySymbol>()
+                .Where(fs => fs != null && fs.IsValidObject)
+                .ToList();
+
+            // Pre-scan any placed titleblock instances in the doc to get exact paper dimensions for their symbols
+            var placedDimsBySymbolId = new Dictionary<long, (double WidthMm, double HeightMm)>();
+            foreach (FamilyInstance fi in new FilteredElementCollector(doc)
+                .OfCategory(BuiltInCategory.OST_TitleBlocks)
+                .WhereElementIsNotElementType()
+                .OfType<FamilyInstance>())
+            {
+                if (fi?.Symbol == null || placedDimsBySymbolId.ContainsKey(fi.Symbol.Id.Value))
+                    continue;
+                var ownerView = fi.OwnerViewId != null && fi.OwnerViewId != ElementId.InvalidElementId
+                    ? doc.GetElement(fi.OwnerViewId) as View
+                    : null;
+                var bb = fi.get_BoundingBox(ownerView) ?? fi.get_BoundingBox(null);
+                if (bb != null)
+                {
+                    double wMm = (bb.Max.X - bb.Min.X) * ViewCoordProjector.MmPerFoot;
+                    double hMm = (bb.Max.Y - bb.Min.Y) * ViewCoordProjector.MmPerFoot;
+                    if (wMm > 10.0 && hMm > 10.0)
+                        placedDimsBySymbolId[fi.Symbol.Id.Value] = (wMm, hMm);
+                }
+            }
+
+            var list = new List<(FamilySymbol, TitleBlockCandidate)>(symbols.Count);
+            foreach (var sym in symbols)
+            {
+                double wMm = 0.0;
+                double hMm = 0.0;
+
+                if (placedDimsBySymbolId.TryGetValue(sym.Id.Value, out var placed))
+                {
+                    wMm = placed.WidthMm;
+                    hMm = placed.HeightMm;
+                }
+                else
+                {
+                    var pw = sym.get_Parameter(BuiltInParameter.SHEET_WIDTH) ?? sym.LookupParameter("Sheet Width") ?? sym.LookupParameter("Width");
+                    var ph = sym.get_Parameter(BuiltInParameter.SHEET_HEIGHT) ?? sym.LookupParameter("Sheet Height") ?? sym.LookupParameter("Height");
+                    if (pw != null && pw.HasValue && pw.StorageType == StorageType.Double &&
+                        ph != null && ph.HasValue && ph.StorageType == StorageType.Double)
+                    {
+                        wMm = pw.AsDouble() * ViewCoordProjector.MmPerFoot;
+                        hMm = ph.AsDouble() * ViewCoordProjector.MmPerFoot;
+                    }
+                    else if (ViewCoordProjector.TryInferPaperSizeMmFromName($"{sym.FamilyName} {sym.Name}", out double infW, out double infH))
+                    {
+                        wMm = infW;
+                        hMm = infH;
+                    }
+                }
+
+                list.Add((sym, new TitleBlockCandidate(sym.Id.Value, sym.FamilyName, sym.Name, wMm, hMm)));
+            }
+
+            return list;
+        }
+
+        private static ElementId ResolveTitleBlockSymbolId(
+            BimBuildContext b,
+            Dictionary<string, object> titleblockObj,
+            double widthMm,
+            double heightMm,
+            string syncKey)
+        {
+            var loaded = CollectLoadedTitleBlocks(b.Doc);
+            string reqFamily = JsonCodec.GetString(titleblockObj, "family_name")?.Trim();
+            string reqType = JsonCodec.GetString(titleblockObj, "type_name")?.Trim();
+
+            if (!string.IsNullOrEmpty(reqFamily) || !string.IsNullOrEmpty(reqType))
+            {
+                var exact = loaded.FirstOrDefault(x =>
+                    (string.IsNullOrEmpty(reqFamily) || string.Equals(x.Symbol.FamilyName, reqFamily, StringComparison.OrdinalIgnoreCase)) &&
+                    (string.IsNullOrEmpty(reqType) || string.Equals(x.Symbol.Name, reqType, StringComparison.OrdinalIgnoreCase)));
+
+                if (exact.Symbol != null)
+                {
+                    if (!exact.Symbol.IsActive) exact.Symbol.Activate();
+                    return exact.Symbol.Id;
+                }
+
+                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["source"] = "drawings",
+                    ["severity"] = "warning",
+                    ["code"] = "DRAWING_TITLEBLOCK_MISSING",
+                    ["sync_key"] = syncKey,
+                    ["message"] = $"Requested titleblock '{reqFamily}:{reqType}' is not loaded in the Revit document; falling back by paper size ({widthMm:F0}x{heightMm:F0} mm) or blank sheet."
+                });
+            }
+
+            if (loaded.Count > 0 && widthMm > 0.0 && heightMm > 0.0)
+            {
+                var candidates = loaded.Select(x => x.Candidate).ToList();
+                int bestIdx = ViewCoordProjector.MatchTitleBlockByPaperSize(candidates, widthMm, heightMm);
+                if (bestIdx >= 0 && bestIdx < loaded.Count)
+                {
+                    var matchedSym = loaded[bestIdx].Symbol;
+                    if (!matchedSym.IsActive) matchedSym.Activate();
+                    return matchedSym.Id;
+                }
+            }
+
+            return ElementId.InvalidElementId;
+        }
+
+        private static void TrySetUniqueSheetNumber(
+            Document doc,
+            ViewSheet sheet,
+            string desiredNumber,
+            string syncKey,
+            List<Dictionary<string, object>> warnings)
+        {
+            if (string.IsNullOrWhiteSpace(desiredNumber))
+                return;
+
+            string candidate = desiredNumber.Trim();
+            if (string.Equals(sheet.SheetNumber, candidate, StringComparison.Ordinal))
+                return;
+
+            var existingNumbers = new HashSet<string>(
+                new FilteredElementCollector(doc)
+                    .OfClass(typeof(ViewSheet))
+                    .Cast<ViewSheet>()
+                    .Where(s => s != null && s.IsValidObject && s.Id != sheet.Id)
+                    .Select(s => s.SheetNumber ?? string.Empty),
+                StringComparer.OrdinalIgnoreCase);
+
+            if (!existingNumbers.Contains(candidate))
+            {
+                sheet.SheetNumber = candidate;
+                return;
+            }
+
+            for (int suffix = 2; suffix <= 99; suffix++)
+            {
+                string alt = $"{candidate} ({suffix})";
+                if (!existingNumbers.Contains(alt))
+                {
+                    sheet.SheetNumber = alt;
+                    warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["source"] = "drawings",
+                        ["severity"] = "warning",
+                        ["code"] = "DRAWING_SHEET_NUMBER_CONFLICT",
+                        ["sync_key"] = syncKey,
+                        ["message"] = $"Sheet number '{candidate}' is already used by another sheet; assigned '{alt}' instead."
+                    });
+                    return;
+                }
+            }
+
+            warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["source"] = "drawings",
+                ["severity"] = "warning",
+                ["code"] = "DRAWING_SHEET_NUMBER_CONFLICT",
+                ["sync_key"] = syncKey,
+                ["message"] = $"Sheet number '{candidate}' conflicts with existing sheets; kept '{sheet.SheetNumber}'."
+            });
+        }
+
+        private static DrawingViewApplyResult UpsertSheetView(
+            BimBuildContext b,
+            Dictionary<string, object> viewObj,
+            View existingView,
+            bool adopted,
+            string priorFrameJson,
+            HashSet<long> claimedViewIds,
+            string drawingsSourceId,
+            string contentHash)
+        {
+            var doc = b.Doc;
+            string syncKey = JsonCodec.GetString(viewObj, "sync_key", string.Empty);
+            string number = JsonCodec.GetString(viewObj, "number", string.Empty)?.Trim() ?? string.Empty;
+            string name = JsonCodec.GetString(viewObj, "name", string.Empty)?.Trim() ?? string.Empty;
+            double widthMm = viewObj.TryGetValue("width_mm", out var wObj) && wObj != null
+                ? Convert.ToDouble(wObj, CultureInfo.InvariantCulture)
+                : 420.0;
+            double heightMm = viewObj.TryGetValue("height_mm", out var hObj) && hObj != null
+                ? Convert.ToDouble(hObj, CultureInfo.InvariantCulture)
+                : 297.0;
+            var titleblockObj = JsonCodec.FindObject(viewObj, "titleblock");
+
+            ElementId tbTypeId = ResolveTitleBlockSymbolId(b, titleblockObj, widthMm, heightMm, syncKey);
+
+            ViewSheet sheet = existingView as ViewSheet;
+            string action = "updated_in_place";
+            if (sheet == null)
+            {
+                sheet = ViewSheet.Create(doc, tbTypeId);
+                adopted = false;
+                action = "created";
+                doc.Regenerate();
+            }
+
+            if (!adopted)
+            {
+                if (!string.IsNullOrWhiteSpace(number))
+                    TrySetUniqueSheetNumber(doc, sheet, number, syncKey, b.Warnings);
+
+                if (!string.IsNullOrWhiteSpace(name) && !string.Equals(sheet.Name, name, StringComparison.Ordinal))
+                    sheet.Name = name;
+
+                // Update titleblock type in place without destroying viewports
+                if (action == "updated_in_place" && tbTypeId != ElementId.InvalidElementId)
+                {
+                    var placedTb = FindSheetTitleBlockInstance(doc, sheet);
+                    if (placedTb != null && placedTb.GetTypeId() != tbTypeId)
+                    {
+                        placedTb.ChangeTypeId(tbTypeId);
+                        doc.Regenerate();
+                    }
+                }
+            }
+
+            // Write writable parameters to both ViewSheet and its placed TitleBlock FamilyInstance
+            if (viewObj.TryGetValue("parameters", out var pObj) && pObj is Dictionary<string, object> paramMap && paramMap.Count > 0)
+            {
+                var placedTb = FindSheetTitleBlockInstance(doc, sheet);
+                foreach (var kv in paramMap)
+                {
+                    if (kv.Value == null) continue;
+                    var sheetParam = ResolveElementParameter(sheet, kv.Key, kv.Value, b.SharedParams);
+                    var tbParam = placedTb != null ? ResolveElementParameter(placedTb, kv.Key, kv.Value, b.SharedParams) : null;
+
+                    bool wroteAny = false;
+                    if (sheetParam != null && !sheetParam.IsReadOnly)
+                    {
+                        TrySetParameter(b, sheet, kv.Key, kv.Value, syncKey, isInstance: true);
+                        wroteAny = true;
+                    }
+                    if (tbParam != null && !tbParam.IsReadOnly)
+                    {
+                        TrySetParameter(b, placedTb, kv.Key, kv.Value, syncKey, isInstance: true);
+                        wroteAny = true;
+                    }
+                    if (!wroteAny)
+                    {
+                        // Still invoke TrySetParameter on sheet so shared-param binding or standard warning fires
+                        TrySetParameter(b, sheet, kv.Key, kv.Value, syncKey, isInstance: true);
+                    }
+                }
+            }
+
+            doc.Regenerate();
+            var (originXFt, originYFt) = ComputeSheetOriginFeet(doc, sheet, priorFrameJson);
+            string frameJson = SerializeSheetFrameJson(originXFt, originYFt);
+
+            string originOwner = adopted ? ElementTracker.OriginOwnerAdoptedNative : ElementTracker.OriginOwnerBimmuxCreated;
+            ElementTracker.Write(sheet, syncKey, drawingsSourceId, contentHash, originOwner);
+            ElementTracker.WriteDrawingMeta(sheet, adopted, frameJson);
+            claimedViewIds.Add(sheet.Id.Value);
+
+            var frame = BuildDrawingViewFrame(sheet, "sheet", b.Ctx, frameJson);
+            return new DrawingViewApplyResult
+            {
+                View = sheet,
+                Action = action,
+                Adopted = adopted,
+                FrameJson = frameJson,
                 Frame = frame
             };
         }

@@ -218,13 +218,189 @@ namespace Bimmux.RevitDaemon
     }
 
     /// <summary>
+    /// Pure-managed candidate face or cut-edge for <c>SpotDimension</c> placement scoring.
+    /// For faces, <see cref="Normal"/> holds the outward face normal; for edges, it holds the edge tangent direction.
+    /// </summary>
+    internal readonly struct SpotHostCandidate
+    {
+        public bool IsFace { get; }
+        public bool IsEdge { get; }
+        public Vec3 WorldPoint { get; }
+        public Vec3 Normal { get; }
+        public bool IsRayHit { get; }
+
+        public SpotHostCandidate(
+            bool isFace,
+            bool isEdge,
+            Vec3 worldPoint,
+            Vec3 normal,
+            bool isRayHit)
+        {
+            IsFace = isFace;
+            IsEdge = isEdge;
+            WorldPoint = worldPoint;
+            Normal = normal;
+            IsRayHit = isRayHit;
+        }
+    }
+
+    /// <summary>
     /// Pure-managed candidate face/edge scoring engine with ZERO RevitAPI.dll dependency so all
     /// disambiguation logic (wall side faces with Flipped, extremal end faces, mitred edge fallback,
-    /// hint point disambiguation) is directly unit-tested headlessly.
+    /// hint point disambiguation, vertical-view spot face vs cut-edge fallback) is directly unit-tested headlessly.
     /// </summary>
     internal static class DimensionReferenceScoring
     {
         public const double NormalAlignmentThreshold = 0.85;
+        public const double SpotFaceViewAlignmentMin = 0.1;
+
+        /// <summary>
+        /// Returns <c>true</c> when a face with outward <paramref name="faceNormal"/> is not edge-on
+        /// to <paramref name="viewDir"/> (<c>|normal · viewDir| &gt; 0.1</c>) and therefore valid for
+        /// Revit <c>NewSpotElevation</c> / <c>NewSpotCoordinate</c>.
+        /// </summary>
+        public static bool IsFaceAcceptableForSpotInView(Vec3 faceNormal, Vec3 viewDir)
+        {
+            Vec3 n = faceNormal.Normalize();
+            Vec3 vd = viewDir.Normalize();
+            if (n.Length < 0.5 || vd.Length < 0.5)
+                return false;
+            return Math.Abs(n.Dot(vd)) > SpotFaceViewAlignmentMin;
+        }
+
+        /// <summary>
+        /// Selects the best face or cut-edge candidate index for placing a <c>SpotDimension</c> at
+        /// <paramref name="targetPointFt"/> in a view looking along <c>-viewDir</c>.
+        /// Rejects edge-on faces (<c>|normal · viewDir| &lt;= 0.1</c>, e.g. horizontal slab faces in vertical
+        /// section/elevation views) and falls back to the nearest horizontal/cut edge in vertical views.
+        /// </summary>
+        public static int SelectBestSpotHostCandidateIndex(
+            IReadOnlyList<SpotHostCandidate> candidates,
+            Vec3 targetPointFt,
+            Vec3 viewDir,
+            bool edgesOnly = false)
+        {
+            if (candidates == null || candidates.Count == 0)
+                return -1;
+
+            Vec3 vd = viewDir.Normalize();
+            bool isVerticalView = Math.Abs(vd.Z) < 0.5;
+
+            var inViewRayFaces = new List<int>();
+            var behindRayFaces = new List<int>();
+            var projFaces = new List<int>();
+            var edges = new List<int>();
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                var c = candidates[i];
+                if (c.IsEdge && !c.IsFace)
+                {
+                    edges.Add(i);
+                    continue;
+                }
+
+                if (edgesOnly)
+                    continue;
+
+                // Reject edge-on faces (|normal · viewDir| <= 0.1) in all views
+                if (c.Normal.Length >= 0.5 && !IsFaceAcceptableForSpotInView(c.Normal, vd))
+                    continue;
+
+                if (c.IsRayHit)
+                {
+                    double depth = c.WorldPoint.Sub(targetPointFt).Dot(vd);
+                    if (isVerticalView && depth > 0.05)
+                        behindRayFaces.Add(i);
+                    else
+                        inViewRayFaces.Add(i);
+                }
+                else
+                {
+                    projFaces.Add(i);
+                }
+            }
+
+            int PickBestRayFace(List<int> pool)
+            {
+                int best = pool[0];
+                double bestScore = double.NegativeInfinity;
+                foreach (int idx in pool)
+                {
+                    var c = candidates[idx];
+                    double depth = c.WorldPoint.Sub(targetPointFt).Dot(vd);
+                    double facingBonus = c.Normal.Length >= 0.5 && c.Normal.Normalize().Dot(vd) > 0.0 ? 1000.0 : 0.0;
+                    double score = facingBonus + depth;
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        best = idx;
+                    }
+                }
+                return best;
+            }
+
+            int PickBestEdge(List<int> pool)
+            {
+                int best = pool[0];
+                double bestPenalty = double.PositiveInfinity;
+                foreach (int idx in pool)
+                {
+                    var c = candidates[idx];
+                    Vec3 delta = c.WorldPoint.Sub(targetPointFt);
+                    double depth = delta.Dot(vd);
+                    Vec3 inPlane = delta.Sub(vd.Scale(depth));
+                    double planeDist = inPlane.Length;
+
+                    bool isHorizontalEdge = c.Normal.Length >= 0.5 && Math.Abs(c.Normal.Normalize().Z) < 0.25;
+                    bool behindCutPlane = isVerticalView && depth > 0.05;
+
+                    double penalty = planeDist * 1000.0 + delta.Length;
+                    if (behindCutPlane) penalty += 5000.0;
+                    if (isVerticalView && !isHorizontalEdge) penalty += 25.0;
+
+                    if (penalty < bestPenalty)
+                    {
+                        bestPenalty = penalty;
+                        best = idx;
+                    }
+                }
+                return best;
+            }
+
+            if (edgesOnly)
+                return edges.Count > 0 ? PickBestEdge(edges) : -1;
+
+            if (inViewRayFaces.Count > 0)
+                return PickBestRayFace(inViewRayFaces);
+
+            if (isVerticalView && edges.Count > 0)
+                return PickBestEdge(edges);
+
+            if (projFaces.Count > 0)
+            {
+                int best = projFaces[0];
+                double bestDist = double.PositiveInfinity;
+                foreach (int idx in projFaces)
+                {
+                    double d = candidates[idx].WorldPoint.DistanceTo(targetPointFt);
+                    if (d < bestDist)
+                    {
+                        bestDist = d;
+                        best = idx;
+                    }
+                }
+                return best;
+            }
+
+            if (edges.Count > 0)
+                return PickBestEdge(edges);
+
+            if (behindRayFaces.Count > 0)
+                return PickBestRayFace(behindRayFaces);
+
+            return -1;
+        }
 
         /// <summary>
         /// Resolves whether a wall's semantic side face (<c>"left"</c> vs <c>"right"</c>) maps to Revit's
@@ -1182,7 +1358,8 @@ namespace Bimmux.RevitDaemon
             CoordContext ctx,
             Element hostElem,
             (double U, double V) point2d,
-            out XYZ hitPointFt)
+            out XYZ hitPointFt,
+            bool edgesOnly = false)
         {
             hitPointFt = frame.ProjectPoint(point2d.U, point2d.V, ctx);
             if (doc == null || frame?.View == null)
@@ -1194,7 +1371,7 @@ namespace Bimmux.RevitDaemon
 
             if (hostElem != null && hostElem.IsValidObject)
             {
-                var found = SampleBestFaceOnElement(hostElem, frame.View, ray, rayCenter, rayDir, out XYZ elemHit);
+                var found = SampleBestFaceOnElement(hostElem, frame.View, ray, rayCenter, rayDir, out XYZ elemHit, edgesOnly);
                 if (found != null)
                 {
                     hitPointFt = elemHit;
@@ -1206,7 +1383,8 @@ namespace Bimmux.RevitDaemon
             // When target_key is omitted, search visible host elements in view intersecting the ray
             Reference bestRef = null;
             XYZ bestHit = hitPointFt;
-            double bestDepth = double.NegativeInfinity;
+            double bestScore = double.NegativeInfinity;
+            bool isVerticalView = Math.Abs(rayDir.Z) < 0.5;
 
             var candidateElems = new FilteredElementCollector(doc, frame.View.Id)
                 .WhereElementIsNotElementType()
@@ -1227,13 +1405,25 @@ namespace Bimmux.RevitDaemon
                     }
                 }
 
-                var r = SampleBestFaceOnElement(e, frame.View, ray, rayCenter, rayDir, out XYZ hPt);
+                var r = SampleBestFaceOnElement(e, frame.View, ray, rayCenter, rayDir, out XYZ hPt, edgesOnly);
                 if (r != null)
                 {
-                    double depth = (hPt - rayCenter).DotProduct(rayDir);
-                    if (depth > bestDepth)
+                    double score;
+                    if (isVerticalView)
                     {
-                        bestDepth = depth;
+                        XYZ delta = hPt - rayCenter;
+                        double depth = delta.DotProduct(rayDir);
+                        XYZ inPlane = delta - rayDir * depth;
+                        score = -inPlane.GetLength() * 1000.0 - (depth > 0.05 ? 5000.0 : 0.0) + depth;
+                    }
+                    else
+                    {
+                        score = (hPt - rayCenter).DotProduct(rayDir);
+                    }
+
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
                         bestRef = r;
                         bestHit = hPt;
                     }
@@ -1251,16 +1441,13 @@ namespace Bimmux.RevitDaemon
             Line ray,
             XYZ rayCenter,
             XYZ rayDir,
-            out XYZ hitPointFt)
+            out XYZ hitPointFt,
+            bool edgesOnly = false)
         {
             hitPointFt = rayCenter;
-            Reference bestRayRef = null;
-            XYZ bestRayPt = rayCenter;
-            double bestRayScore = double.NegativeInfinity;
-
-            Reference bestProjRef = null;
-            XYZ bestProjPt = rayCenter;
-            double bestProjDist = double.PositiveInfinity;
+            var candidates = new List<SpotHostCandidate>();
+            var candidateRefs = new List<Reference>();
+            bool collectEdges = edgesOnly || Math.Abs(rayDir.Z) < 0.5;
 
             XYZ rayStartWorld = ray.GetEndPoint(0);
             XYZ rayEndWorld = ray.GetEndPoint(1);
@@ -1279,48 +1466,113 @@ namespace Bimmux.RevitDaemon
                 {
                     if (obj is Solid solid && solid.Faces.Size > 0)
                     {
-                        foreach (Face face in solid.Faces)
+                        if (!edgesOnly)
                         {
-                            if (face.Reference == null)
-                                continue;
-
-                            if (face.Intersect(localRay, out IntersectionResultArray results) == SetComparisonResult.Overlap && results != null)
+                            foreach (Face face in solid.Faces)
                             {
-                                for (int i = 0; i < results.Size; i++)
+                                if (face.Reference == null)
+                                    continue;
+
+                                Vec3 faceWorldNormal = Vec3.Zero;
+                                if (face is PlanarFace pf)
                                 {
-                                    var ptLocal = results.get_Item(i)?.XYZPoint;
-                                    if (ptLocal == null) continue;
-                                    XYZ worldPt = isIdentity ? ptLocal : accumXf.OfPoint(ptLocal);
-                                    double depth = (worldPt - rayCenter).DotProduct(rayDir);
-                                    double facingBonus = 0.0;
-                                    if (face is PlanarFace pf)
+                                    XYZ wn = isIdentity ? pf.FaceNormal : accumXf.OfVector(pf.FaceNormal);
+                                    if (wn.GetLength() > 1e-9)
+                                        faceWorldNormal = ToVec3(wn.Normalize());
+                                }
+
+                                if (face.Intersect(localRay, out IntersectionResultArray results) == SetComparisonResult.Overlap && results != null)
+                                {
+                                    for (int i = 0; i < results.Size; i++)
                                     {
-                                        XYZ worldNormal = isIdentity ? pf.FaceNormal : accumXf.OfVector(pf.FaceNormal).Normalize();
-                                        facingBonus = worldNormal.DotProduct(rayDir) > 0.0 ? 1000.0 : 0.0;
+                                        var resItem = results.get_Item(i);
+                                        var ptLocal = resItem?.XYZPoint;
+                                        if (ptLocal == null) continue;
+                                        XYZ worldPt = isIdentity ? ptLocal : accumXf.OfPoint(ptLocal);
+
+                                        Vec3 hitNormal = faceWorldNormal;
+                                        if (hitNormal.Length < 0.5 && resItem.UVPoint != null)
+                                        {
+                                            try
+                                            {
+                                                XYZ ln = face.ComputeNormal(resItem.UVPoint);
+                                                XYZ wn = isIdentity ? ln : accumXf.OfVector(ln);
+                                                if (wn.GetLength() > 1e-9)
+                                                    hitNormal = ToVec3(wn.Normalize());
+                                            }
+                                            catch { }
+                                        }
+
+                                        candidates.Add(new SpotHostCandidate(
+                                            isFace: true,
+                                            isEdge: false,
+                                            worldPoint: ToVec3(worldPt),
+                                            normal: hitNormal,
+                                            isRayHit: true));
+                                        candidateRefs.Add(face.Reference);
                                     }
-                                    double score = facingBonus + depth;
-                                    if (score > bestRayScore)
+                                }
+                                else
+                                {
+                                    var proj = face.Project(localRayCenter);
+                                    if (proj != null && proj.XYZPoint != null)
                                     {
-                                        bestRayScore = score;
-                                        bestRayRef = face.Reference;
-                                        bestRayPt = worldPt;
+                                        XYZ worldPt = isIdentity ? proj.XYZPoint : accumXf.OfPoint(proj.XYZPoint);
+                                        Vec3 projNormal = faceWorldNormal;
+                                        if (projNormal.Length < 0.5 && proj.UVPoint != null)
+                                        {
+                                            try
+                                            {
+                                                XYZ ln = face.ComputeNormal(proj.UVPoint);
+                                                XYZ wn = isIdentity ? ln : accumXf.OfVector(ln);
+                                                if (wn.GetLength() > 1e-9)
+                                                    projNormal = ToVec3(wn.Normalize());
+                                            }
+                                            catch { }
+                                        }
+
+                                        candidates.Add(new SpotHostCandidate(
+                                            isFace: true,
+                                            isEdge: false,
+                                            worldPoint: ToVec3(worldPt),
+                                            normal: projNormal,
+                                            isRayHit: false));
+                                        candidateRefs.Add(face.Reference);
                                     }
                                 }
                             }
-                            else
+                        }
+
+                        if (collectEdges)
+                        {
+                            foreach (Edge edge in solid.Edges)
                             {
-                                var proj = face.Project(localRayCenter);
-                                if (proj != null && proj.XYZPoint != null)
+                                if (edge.Reference == null)
+                                    continue;
+                                Curve ec = edge.AsCurve();
+                                if (ec == null || !ec.IsBound)
+                                    continue;
+                                var proj = ec.Project(localRayCenter);
+                                if (proj == null || proj.XYZPoint == null)
+                                    continue;
+
+                                XYZ worldPt = isIdentity ? proj.XYZPoint : accumXf.OfPoint(proj.XYZPoint);
+                                XYZ localDir = ec.GetEndPoint(1) - ec.GetEndPoint(0);
+                                Vec3 worldDir = Vec3.Zero;
+                                if (localDir.GetLength() > 1e-6)
                                 {
-                                    XYZ worldPt = isIdentity ? proj.XYZPoint : accumXf.OfPoint(proj.XYZPoint);
-                                    double dist = worldPt.DistanceTo(rayCenter);
-                                    if (dist < bestProjDist)
-                                    {
-                                        bestProjDist = dist;
-                                        bestProjRef = face.Reference;
-                                        bestProjPt = worldPt;
-                                    }
+                                    XYZ wd = isIdentity ? localDir : accumXf.OfVector(localDir);
+                                    if (wd.GetLength() > 1e-6)
+                                        worldDir = ToVec3(wd.Normalize());
                                 }
+
+                                candidates.Add(new SpotHostCandidate(
+                                    isFace: false,
+                                    isEdge: true,
+                                    worldPoint: ToVec3(worldPt),
+                                    normal: worldDir,
+                                    isRayHit: false));
+                                candidateRefs.Add(edge.Reference);
                             }
                         }
                     }
@@ -1334,19 +1586,22 @@ namespace Bimmux.RevitDaemon
             }
 
             Walk(elem.get_Geometry(new Options { ComputeReferences = true, View = view }), Transform.Identity);
-            if (bestRayRef == null && bestProjRef == null)
+            if (candidates.Count == 0)
                 Walk(elem.get_Geometry(new Options { ComputeReferences = true, DetailLevel = ViewDetailLevel.Fine }), Transform.Identity);
 
-            if (bestRayRef != null)
+            int bestIdx = DimensionReferenceScoring.SelectBestSpotHostCandidateIndex(
+                candidates,
+                ToVec3(rayCenter),
+                ToVec3(rayDir),
+                edgesOnly: edgesOnly);
+
+            if (bestIdx >= 0 && bestIdx < candidateRefs.Count)
             {
-                hitPointFt = bestRayPt;
-                return bestRayRef;
+                var p = candidates[bestIdx].WorldPoint;
+                hitPointFt = new XYZ(p.X, p.Y, p.Z);
+                return candidateRefs[bestIdx];
             }
-            if (bestProjRef != null)
-            {
-                hitPointFt = bestProjPt;
-                return bestProjRef;
-            }
+
             return null;
         }
 
