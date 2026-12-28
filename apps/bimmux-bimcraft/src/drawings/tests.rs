@@ -4008,3 +4008,111 @@ fn phase2b_detail_named_like_materialized_ceiling_plan_keeps_all_view_names_uniq
     );
     assert_eq!(det["name"], "Level 1 (Ceiling) (2)");
 }
+
+#[test]
+fn phase2b_revit_default_elevations_dash_number_and_duplicate_section_numbers_stay_valid() {
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:default-elevs" },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 }
+        ],
+        "drawings": {
+            "complete": true,
+            "views": [
+                {
+                    "sync_key": "revit/elevation/east",
+                    "kind": "elevation",
+                    "name": "East",
+                    "number": "-",
+                    "line": { "start": [5000.0, 0.0], "end": [5000.0, 6000.0] },
+                    "mark": [5500.0, 3000.0]
+                },
+                {
+                    "sync_key": "revit/elevation/north",
+                    "kind": "elevation",
+                    "name": "North",
+                    "number": "-",
+                    "line": { "start": [6000.0, 6000.0], "end": [0.0, 6000.0] },
+                    "mark": [3000.0, 6500.0]
+                },
+                {
+                    "sync_key": "revit/elevation/south",
+                    "kind": "elevation",
+                    "name": "South",
+                    "number": "---",
+                    "line": { "start": [0.0, 0.0], "end": [6000.0, 0.0] },
+                    "mark": [3000.0, -500.0]
+                },
+                {
+                    "sync_key": "revit/elevation/west",
+                    "kind": "elevation",
+                    "name": "West",
+                    "number": "-",
+                    "line": { "start": [0.0, 6000.0], "end": [0.0, 0.0] },
+                    "mark": [-500.0, 3000.0]
+                },
+                {
+                    "sync_key": "revit/section/sec-a1",
+                    "kind": "section",
+                    "name": "Section A1",
+                    "number": "A",
+                    "line": { "start": [0.0, 2000.0], "end": [6000.0, 2000.0] }
+                },
+                {
+                    "sync_key": "revit/section/sec-a2",
+                    "kind": "section",
+                    "name": "Section A2",
+                    "number": "A",
+                    "line": { "start": [0.0, 4000.0], "end": [6000.0, 4000.0] }
+                }
+            ],
+            "items": []
+        }
+    });
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    assert_bimcraft_view_invariants(&res.project);
+
+    let elems = res.project["elements"].as_object().unwrap();
+
+    // All 4 default Revit elevations must omit placeholder "-" / "---" numbers
+    let elevs: Vec<&Value> = elems
+        .values()
+        .filter(|e| e["category"] == "elevation")
+        .collect();
+    assert_eq!(elevs.len(), 4);
+    for e in &elevs {
+        assert!(
+            e.get("number").is_none(),
+            "placeholder dash number must be omitted on elevation '{}', got: {:?}",
+            e["name"],
+            e.get("number")
+        );
+    }
+
+    // Two sections with colliding number "A": first keeps "A", second omits it with diagnostic
+    let secs: Vec<&Value> = elems
+        .values()
+        .filter(|e| e["category"] == "section")
+        .collect();
+    assert_eq!(secs.len(), 2);
+    let mut seen_sec_nums: HashSet<String> = HashSet::new();
+    for s in &secs {
+        if let Some(n) = s.get("number").and_then(Value::as_str) {
+            assert!(!n.trim().is_empty());
+            assert!(
+                seen_sec_nums.insert(n.to_string()),
+                "duplicate section number '{n}' violates BIMCraft Model::check()"
+            );
+        }
+    }
+    assert_eq!(seen_sec_nums.len(), 1);
+    assert!(seen_sec_nums.contains("A"));
+    assert!(res.diagnostics.iter().any(|d| {
+        d["code"] == "BIMCRAFT_DRAWING_NUMBER_CONFLICT"
+            && d["metrics"]["kind"] == "section"
+            && d["metrics"]["number"] == "A"
+    }));
+}

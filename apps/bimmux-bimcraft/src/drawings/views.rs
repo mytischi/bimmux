@@ -1217,6 +1217,64 @@ fn register_view_name(
     used_view_names.insert(new_name.to_string(), id_str.to_string());
 }
 
+/// Normalize an incoming IR view `number`, treating empty/whitespace strings and
+/// Revit unplaced-view dash placeholders (`"-"`, `"---"`, etc.) as `None`.
+fn sanitize_view_number(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.chars().all(|c| c == '-' || c == '—' || c == '–') {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn collect_existing_section_and_elevation_numbers(
+    project: &Map<String, Value>,
+) -> (HashMap<String, String>, HashMap<String, String>) {
+    let mut section_numbers: HashMap<String, String> = HashMap::new();
+    let mut elevation_numbers: HashMap<String, String> = HashMap::new();
+    if let Some(elems) = project.get("elements").and_then(Value::as_object) {
+        for (id_s, el) in elems {
+            let cat = el.get("category").and_then(Value::as_str).unwrap_or("");
+            let Some(num) = el
+                .get("number")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if cat == "section" {
+                section_numbers
+                    .entry(num.to_string())
+                    .or_insert_with(|| id_s.clone());
+            } else if cat == "elevation" {
+                elevation_numbers
+                    .entry(num.to_string())
+                    .or_insert_with(|| id_s.clone());
+            }
+        }
+    }
+    (section_numbers, elevation_numbers)
+}
+
+fn register_view_number(
+    used_numbers: &mut HashMap<String, String>,
+    id_str: &str,
+    old_number: Option<&str>,
+    new_number: Option<&str>,
+) {
+    if let Some(old) = old_number {
+        if new_number != Some(old)
+            && used_numbers.get(old).is_some_and(|owner| owner == id_str)
+        {
+            used_numbers.remove(old);
+        }
+    }
+    if let Some(new) = new_number {
+        used_numbers.insert(new.to_string(), id_str.to_string());
+    }
+}
+
 fn emit_view_renamed_diagnostic(
     diagnostics: &mut Vec<Value>,
     sync_key: &str,
@@ -1265,6 +1323,8 @@ pub fn apply_views(
     let mut had_failure = false;
 
     let (level_names, mut used_view_names) = collect_existing_names(project);
+    let (mut used_section_numbers, mut used_elevation_numbers) =
+        collect_existing_section_and_elevation_numbers(project);
     let mut claimed_primary_plans: HashSet<(String, bool)> = HashSet::new();
     let mut demoted_primary_indices: HashSet<usize> = HashSet::new();
 
@@ -1738,22 +1798,72 @@ pub fn apply_views(
                     .and_then(|b| b.get("name"))
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                let old_number = existing_rec
+                    .as_ref()
+                    .and_then(|b| b.get("number"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+
+                // Enforce BIMCraft `Model::check_section_numbers()`: section and elevation
+                // numbers must be non-empty and unique within their own kind. Strip Revit
+                // unplaced-view placeholders ("-", "---") and omit colliding numbers with a
+                // non-fatal diagnostic so the output `.bimc` stays 100% openable.
+                let used_numbers = if is_elev {
+                    &mut used_elevation_numbers
+                } else {
+                    &mut used_section_numbers
+                };
+                let candidate_number: Option<String> = match view.get("number") {
+                    None => existing_rec
+                        .as_ref()
+                        .and_then(|b| b.get("number"))
+                        .and_then(Value::as_str)
+                        .and_then(|s| sanitize_view_number(Some(s))),
+                    Some(Value::Null) => None,
+                    Some(v) => sanitize_view_number(v.as_str()),
+                };
+                let resolved_number: Option<String> = match candidate_number {
+                    Some(num) => {
+                        let taken_by_other = used_numbers
+                            .get(&num)
+                            .is_some_and(|owner| existing_id.as_deref().is_none_or(|sid| owner != sid));
+                        if taken_by_other {
+                            diagnostics.push(json!({
+                                "filter": "bimmux-bimcraft",
+                                "level": "warn",
+                                "code": "BIMCRAFT_DRAWING_NUMBER_CONFLICT",
+                                "message": format!(
+                                    "Omitted duplicate {kind} number '{num}' on view '{sync_key}': already used by another {kind}."
+                                ),
+                                "metrics": {
+                                    "sync_key": sync_key,
+                                    "kind": kind,
+                                    "number": num
+                                }
+                            }));
+                            None
+                        } else {
+                            Some(num)
+                        }
+                    }
+                    None => None,
+                };
+
                 let (id_str, rec, is_upd) = if let Some(base) = existing_rec {
                     let mut rec = base.clone();
                     if base.get("name").and_then(Value::as_str) != Some(resolved_name.as_str()) {
                         rec.insert("name".to_string(), json!(resolved_name));
                     }
-                    match view.get("number") {
-                        None => {}
-                        Some(Value::Null) => {
-                            rec.remove("number");
-                        }
-                        Some(v) => {
-                            if let Some(s) = v.as_str().filter(|s| !s.trim().is_empty()) {
-                                if base.get("number").and_then(Value::as_str) != Some(s) {
-                                    rec.insert("number".to_string(), json!(s));
-                                }
+                    match resolved_number.as_deref() {
+                        Some(s) => {
+                            if base.get("number").and_then(Value::as_str) != Some(s) {
+                                rec.insert("number".to_string(), json!(s));
                             }
+                        }
+                        None => {
+                            rec.remove("number");
                         }
                     }
                     if !read_p2(base.get("start"))
@@ -1845,11 +1955,7 @@ pub fn apply_views(
                     rec.insert("guid".to_string(), json!(guid));
                     rec.insert("category".to_string(), json!(kind));
                     rec.insert("name".to_string(), json!(resolved_name));
-                    if let Some(num) = view
-                        .get("number")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                    {
+                    if let Some(ref num) = resolved_number {
                         rec.insert("number".to_string(), json!(num));
                     }
                     rec.insert("start".to_string(), json!(start_mm));
@@ -1878,6 +1984,12 @@ pub fn apply_views(
                     &id_str,
                     old_name.as_deref(),
                     &resolved_name,
+                );
+                register_view_number(
+                    used_numbers,
+                    &id_str,
+                    old_number.as_deref(),
+                    resolved_number.as_deref(),
                 );
                 object_mut(project, "elements").insert(id_str, Value::Object(rec));
                 written += 1;
@@ -2398,18 +2510,16 @@ pub fn apply_views(
                 Some(Value::Null) => {
                     rec.remove("number");
                 }
-                Some(v) => {
-                    if let Some(s) = v.as_str().map(str::trim) {
-                        let cur = base.get("number").and_then(Value::as_str).unwrap_or("");
-                        if cur != s {
-                            if s.is_empty() {
-                                rec.remove("number");
-                            } else {
-                                rec.insert("number".to_string(), json!(s));
-                            }
+                Some(v) => match sanitize_view_number(v.as_str()) {
+                    Some(s) => {
+                        if base.get("number").and_then(Value::as_str) != Some(s.as_str()) {
+                            rec.insert("number".to_string(), json!(s));
                         }
                     }
-                }
+                    None => {
+                        rec.remove("number");
+                    }
+                },
             }
             match view.get("mark") {
                 None => {}
@@ -2436,12 +2546,7 @@ pub fn apply_views(
             rec.insert("parent".to_string(), json!(parent_target.bimc_view_guid));
             rec.insert("region".to_string(), json!(region_mm));
             rec.insert("scale".to_string(), json!(scale));
-            if let Some(num) = view
-                .get("number")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(num) = sanitize_view_number(view.get("number").and_then(Value::as_str)) {
                 rec.insert("number".to_string(), json!(num));
             }
             if let Some(m) = ir_mark {
