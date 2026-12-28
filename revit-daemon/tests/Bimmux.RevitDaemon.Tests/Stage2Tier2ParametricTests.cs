@@ -338,5 +338,240 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.NotNull(expBaked);
             Assert.Equal(0.7331, expBaked.Value, 4);
         }
+
+        [Fact]
+        public void Arc213_SymbolicCurves2D_SplitsCircleAndFullArcIntoTwo180DegArcs()
+        {
+            var vars = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Width"] = 1200.0,
+                ["Offset"] = 100.0
+            };
+            var names = new List<string>(vars.Keys);
+
+            // Parametric circle: center (100, 0), radius Width / 4 = 300 mm -> 2 continuous 180-deg arcs
+            var circleSym = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["type"] = "circle",
+                ["cx"] = "Offset",
+                ["cy"] = "0",
+                ["radius"] = "Width / 4"
+            };
+            Assert.True(ParametricFormulaEngine.TryPlanSymbolicCurves2D(circleSym, names, vars, out var circleArcs, out string err1), err1);
+            Assert.Equal(2, circleArcs.Count);
+            Assert.All(circleArcs, c => Assert.Equal("arc", c.Kind));
+
+            // Top semicircle: (400, 0) -> mid (100, 300) -> (-200, 0)
+            Assert.Equal(400.0, circleArcs[0].StartX, 6);
+            Assert.Equal(0.0, circleArcs[0].StartY, 6);
+            Assert.Equal(100.0, circleArcs[0].MidX, 6);
+            Assert.Equal(300.0, circleArcs[0].MidY, 6);
+            Assert.Equal(-200.0, circleArcs[0].EndX, 6);
+            Assert.Equal(0.0, circleArcs[0].EndY, 6);
+
+            // Bottom semicircle: (-200, 0) -> mid (100, -300) -> (400, 0)
+            Assert.Equal(-200.0, circleArcs[1].StartX, 6);
+            Assert.Equal(0.0, circleArcs[1].StartY, 6);
+            Assert.Equal(100.0, circleArcs[1].MidX, 6);
+            Assert.Equal(-300.0, circleArcs[1].MidY, 6);
+            Assert.Equal(400.0, circleArcs[1].EndX, 6);
+            Assert.Equal(0.0, circleArcs[1].EndY, 6);
+
+            // Full 360-deg arc also auto-splits into two 180-deg arcs
+            var fullArcSym = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["type"] = "arc",
+                ["center"] = new List<object> { 50.0, -25.0 },
+                ["radius"] = 200.0,
+                ["start_deg"] = 0.0,
+                ["end_deg"] = 360.0
+            };
+            Assert.True(ParametricFormulaEngine.TryPlanSymbolicCurves2D(fullArcSym, null, null, out var fullArcs, out string err2), err2);
+            Assert.Equal(2, fullArcs.Count);
+            Assert.Equal(250.0, fullArcs[0].StartX, 6);
+            Assert.Equal(-150.0, fullArcs[0].EndX, 6);
+            Assert.Equal(-150.0, fullArcs[1].StartX, 6);
+            Assert.Equal(250.0, fullArcs[1].EndX, 6);
+        }
+
+        [Fact]
+        public void Arc213_SymbolicCurves2D_PlansDotWithExplicitAndDefaultRadius()
+        {
+            var vars = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Width"] = 1000.0
+            };
+            var names = new List<string>(vars.Keys);
+
+            // Parametric dot with explicit radius
+            var explicitDot = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["type"] = "dot",
+                ["x"] = "Width / 4",
+                ["y"] = "-50",
+                ["radius"] = "25"
+            };
+            Assert.True(ParametricFormulaEngine.TryPlanSymbolicCurves2D(explicitDot, names, vars, out var dotArcs, out string err1), err1);
+            Assert.Equal(2, dotArcs.Count);
+            Assert.Equal(275.0, dotArcs[0].StartX, 6);
+            Assert.Equal(-50.0, dotArcs[0].StartY, 6);
+            Assert.Equal(250.0, dotArcs[0].MidX, 6);
+            Assert.Equal(-25.0, dotArcs[0].MidY, 6);
+            Assert.Equal(225.0, dotArcs[0].EndX, 6);
+
+            // Static dot using `at` with omitted radius -> falls back to DefaultDotSymbolRadiusMm (15 mm)
+            var defaultDot = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["type"] = "dot",
+                ["at"] = new List<object> { 100.0, 200.0 }
+            };
+            Assert.True(ParametricFormulaEngine.TryPlanSymbolicCurves2D(defaultDot, null, null, out var defArcs, out string err2), err2);
+            Assert.Equal(2, defArcs.Count);
+            Assert.Equal(100.0 + ParametricFormulaEngine.DefaultDotSymbolRadiusMm, defArcs[0].StartX, 6);
+            Assert.Equal(200.0 + ParametricFormulaEngine.DefaultDotSymbolRadiusMm, defArcs[0].MidY, 6);
+            Assert.Equal(100.0 - ParametricFormulaEngine.DefaultDotSymbolRadiusMm, defArcs[0].EndX, 6);
+        }
+
+        [Fact]
+        public void Arc213_SymbolVisibility_MapsDirectYesNoParamsFormulasAndStaticBooleans()
+        {
+            var knownParams = new[] { "Width", "Show Swing", "Show Marker" };
+
+            // 1. Omitted or true -> always visible, no IS_VISIBLE_PARAM control needed
+            var vNone = ParametricFormulaEngine.PlanSymbolVisibility(new Dictionary<string, object> { ["type"] = "line" }, knownParams);
+            Assert.False(vNone.HasVisibilityControl);
+            Assert.False(vNone.IsStaticallyHidden);
+
+            var vTrue = ParametricFormulaEngine.PlanSymbolVisibility(new Dictionary<string, object> { ["visible"] = true }, knownParams);
+            Assert.False(vTrue.HasVisibilityControl);
+            Assert.False(vTrue.IsStaticallyHidden);
+
+            // 2. Literal false or "false" -> statically hidden
+            var vFalseBool = ParametricFormulaEngine.PlanSymbolVisibility(new Dictionary<string, object> { ["visible"] = false }, knownParams);
+            Assert.True(vFalseBool.HasVisibilityControl);
+            Assert.True(vFalseBool.IsStaticallyHidden);
+
+            var vFalseStr = ParametricFormulaEngine.PlanSymbolVisibility(new Dictionary<string, object> { ["visible"] = "false" }, knownParams);
+            Assert.True(vFalseStr.HasVisibilityControl);
+            Assert.True(vFalseStr.IsStaticallyHidden);
+
+            // 3. Direct Yes/No parameter reference (case-insensitive canonicalization)
+            var vDirect = ParametricFormulaEngine.PlanSymbolVisibility(new Dictionary<string, object> { ["visible"] = "show swing" }, knownParams);
+            Assert.True(vDirect.HasVisibilityControl);
+            Assert.False(vDirect.IsStaticallyHidden);
+            Assert.Equal("Show Swing", vDirect.DirectParameterName);
+
+            // 4. Comparison expression -> formula-driven helper visibility parameter
+            var vCmp = ParametricFormulaEngine.PlanSymbolVisibility(new Dictionary<string, object> { ["visible"] = "Width > 1200" }, knownParams);
+            Assert.True(vCmp.HasVisibilityControl);
+            Assert.False(vCmp.IsStaticallyHidden);
+            Assert.Null(vCmp.DirectParameterName);
+            Assert.Equal("Width > 1200", vCmp.FormulaExpression);
+
+            // 5. Negated boolean expression `!Show Marker` / `not(Show Marker)` transpiles cleanly to Revit `not(Show Marker)`
+            var vNeg = ParametricFormulaEngine.PlanSymbolVisibility(new Dictionary<string, object> { ["visible"] = "!Show Marker" }, knownParams);
+            Assert.True(vNeg.HasVisibilityControl);
+            Assert.Null(vNeg.DirectParameterName);
+            Assert.Equal("!Show Marker", vNeg.FormulaExpression);
+
+            var nameMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["Show Marker"] = "Show Marker" };
+            var isLen = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase) { ["Show Marker"] = false };
+            string revitNeg = ParametricFormulaEngine.TranspileToRevitFormula(
+                ParametricFormulaEngine.Parse(vNeg.FormulaExpression, knownParams),
+                nameMap, isLen, expectLength: false, out bool usesWt);
+            Assert.False(usesWt);
+            Assert.Equal("not(Show Marker)", revitNeg);
+
+            var evalVars = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase) { ["Show Marker"] = 1.0 };
+            Assert.False(ParametricFormulaEngine.EvaluateBool(ParametricFormulaEngine.Parse("!Show Marker", knownParams), evalVars));
+            Assert.False(ParametricFormulaEngine.EvaluateBool(ParametricFormulaEngine.Parse("not(Show Marker)", knownParams), evalVars));
+            evalVars["Show Marker"] = 0.0;
+            Assert.True(ParametricFormulaEngine.EvaluateBool(ParametricFormulaEngine.Parse("!Show Marker", knownParams), evalVars));
+            Assert.True(ParametricFormulaEngine.EvaluateBool(ParametricFormulaEngine.Parse("not(Show Marker)", knownParams), evalVars));
+
+            // 6. `!Width > 1000` negates the full comparison `!(Width > 1000)` (matching Rust evaluator precedence)
+            var widthMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["Width"] = "Width" };
+            var widthIsLen = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase) { ["Width"] = true };
+            var negCmpAst = ParametricFormulaEngine.Parse("!Width > 1000", knownParams);
+            string revitNegCmp = ParametricFormulaEngine.TranspileToRevitFormula(negCmpAst, widthMap, widthIsLen, expectLength: false, out _);
+            Assert.Equal("not((Width) > (1000))", revitNegCmp);
+            Assert.False(ParametricFormulaEngine.EvaluateBool(negCmpAst, new Dictionary<string, double> { ["Width"] = 1200.0 }));
+            Assert.True(ParametricFormulaEngine.EvaluateBool(negCmpAst, new Dictionary<string, double> { ["Width"] = 800.0 }));
+        }
+
+        [Fact]
+        public void Arc213_SymbolicCurves2DFeet_MatchesDocumentUnitsForStaticFallbackAndKeepsParametricInMm()
+        {
+            const double shortTolFt = 0.00256; // ~0.78 mm (Revit ShortCurveTolerance)
+            double expectedSwingFt = 0.9 / 0.3048; // 900 mm == 0.9 m in feet
+            double expectedDotRadiusFt = ParametricFormulaEngine.DefaultDotSymbolRadiusMm / 304.8; // 15 mm in feet
+
+            // 1. Static door swing in a meters ("m") document vs millimeters ("mm") document produces identical feet
+            var swingLineMeters = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["type"] = "line",
+                ["start"] = new List<object> { -0.45, 0.0 },
+                ["end"] = new List<object> { -0.45, 0.9 }
+            };
+            var swingLineMm = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["type"] = "line",
+                ["start"] = new List<object> { -450.0, 0.0 },
+                ["end"] = new List<object> { -450.0, 900.0 }
+            };
+            Assert.True(ParametricFormulaEngine.TryPlanSymbolicCurves2DFeet(swingLineMeters, isParametricSymbol: false, docUnits: "m", null, null, shortTolFt, out var lineM, out string e1), e1);
+            Assert.True(ParametricFormulaEngine.TryPlanSymbolicCurves2DFeet(swingLineMm, isParametricSymbol: false, docUnits: "mm", null, null, shortTolFt, out var lineMm, out string e2), e2);
+            Assert.Equal(expectedSwingFt, lineM[0].EndY, 6);
+            Assert.Equal(lineMm[0].StartX, lineM[0].StartX, 6);
+            Assert.Equal(lineMm[0].EndY, lineM[0].EndY, 6);
+
+            // 2. Static arc (r = 0.9 m) in a meters document is NOT rejected or shrunk to 0.9 mm
+            var swingArcMeters = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["type"] = "arc",
+                ["center"] = new List<object> { -0.45, 0.0 },
+                ["radius"] = 0.9,
+                ["start_deg"] = 0.0,
+                ["end_deg"] = 90.0
+            };
+            Assert.True(ParametricFormulaEngine.TryPlanSymbolicCurves2DFeet(swingArcMeters, isParametricSymbol: false, docUnits: "m", null, null, shortTolFt, out var arcM, out string e3), e3);
+            Assert.Single(arcM);
+            Assert.Equal(0.45 / 0.3048, arcM[0].StartX, 6);
+            Assert.Equal(expectedSwingFt, arcM[0].EndY, 6);
+
+            // 3. Static dot with omitted radius has the exact same physical 15 mm radius in both "m" and "mm" documents
+            var dotMeters = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["type"] = "dot",
+                ["at"] = new List<object> { 0.2, 0.1 }
+            };
+            var dotMm = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["type"] = "dot",
+                ["at"] = new List<object> { 200.0, 100.0 }
+            };
+            Assert.True(ParametricFormulaEngine.TryPlanSymbolicCurves2DFeet(dotMeters, isParametricSymbol: false, docUnits: "m", null, null, shortTolFt, out var dotM, out string e4), e4);
+            Assert.True(ParametricFormulaEngine.TryPlanSymbolicCurves2DFeet(dotMm, isParametricSymbol: false, docUnits: "mm", null, null, shortTolFt, out var dotMmCurves, out string e5), e5);
+            Assert.Equal(2, dotM.Count);
+            double rDotM = 0.5 * (dotM[0].StartX - dotM[0].EndX);
+            double rDotMm = 0.5 * (dotMmCurves[0].StartX - dotMmCurves[0].EndX);
+            Assert.Equal(expectedDotRadiusFt, rDotM, 6);
+            Assert.Equal(rDotMm, rDotM, 6);
+
+            // 4. Parametric symbols_2d stay in millimeters even when docUnits == "m"
+            var varsMm = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase) { ["Width"] = 900.0 };
+            var paramSwing = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["type"] = "arc",
+                ["cx"] = "-Width / 2",
+                ["cy"] = "0",
+                ["radius"] = "Width",
+                ["start_deg"] = 0.0,
+                ["end_deg"] = 90.0
+            };
+            Assert.True(ParametricFormulaEngine.TryPlanSymbolicCurves2DFeet(paramSwing, isParametricSymbol: true, docUnits: "m", varsMm.Keys, varsMm, shortTolFt, out var pArc, out string e6), e6);
+            Assert.Single(pArc);
+            Assert.Equal(expectedSwingFt, pArc[0].EndY, 6);
+        }
     }
 }
