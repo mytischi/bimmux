@@ -6085,7 +6085,7 @@ pub fn convert_bimc_project_with_drawings(
             // Tags of BIMCraft's `Element` enum; those above without a match there come from older files.
             | "line" | "region" | "planview" | "detail" | "image" | "table" | "detailgroup"
             | "repeatingdetail" | "northarrow" | "dimension3d" | "rebardetail"
-            | "panelschedule" => {
+            | "panelschedule" | "project" => {
                 skipped_non_model += 1;
             }
             other => {
@@ -8430,8 +8430,11 @@ fn resolve_plain_wall_type_geom(project: &Map<String, Value>, type_name: &str) -
 fn sync_ir_system_types_to_bimc(
     ir_obj: &Map<String, Value>,
     ir_elements: &[Value],
+    ir_elem_thickness_by_type: &HashMap<(String, String), f64>,
+    fallback_warned_types: &mut HashSet<(String, String)>,
     project: &mut Map<String, Value>,
     next_id: &mut u64,
+    diagnostics: &mut Vec<Value>,
 ) {
     let Some(stypes) = ir_obj.get("system_types").and_then(Value::as_array) else {
         return;
@@ -8763,19 +8766,32 @@ fn sync_ir_system_types_to_bimc(
             }
         }
 
-        let default_thick = match kind {
-            "ceiling" => 20.0,
-            "roof" => 300.0,
-            _ => 200.0,
-        };
         let thick = if !out_layers.is_empty() && layer_sum > 0.0 {
             layer_sum
         } else {
             out_layers.clear();
-            st.get("thickness_mm")
+            let elem_th = ir_elem_thickness_by_type
+                .get(&(kind.to_string(), name.to_string()))
+                .copied();
+            let st_th = st
+                .get("thickness_mm")
                 .and_then(Value::as_f64)
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(default_thick)
+                .filter(|v| v.is_finite() && *v > 0.0);
+            if let Some(th) = elem_th
+                .or(st_th)
+                .or_else(|| parse_thickness_from_type_name(name))
+            {
+                th
+            } else {
+                emit_type_thickness_fallback_warn(
+                    kind,
+                    name,
+                    200.0,
+                    fallback_warned_types,
+                    diagnostics,
+                );
+                200.0
+            }
         };
 
         let lib = object_mut(project, "library");
@@ -8989,6 +9005,339 @@ fn parse_dim_token_inner(s: &str, allow_zero: bool) -> Option<(f64, ParsedLength
     }
 
     Some((val, ParsedLengthUnit::None, i))
+}
+
+/// Parse a single explicit-unit thickness in mm from a wall/floor/roof/ceiling type name such as
+/// `"Generic Floor - 400mm"`, `"Generic - 150mm"`, `"Slab 250 mm"`, `"Стена 200мм"`, `"Wall 12\""`,
+/// or `"Floor 0.4m"`. Requires an explicit length unit so bare numbers like `"Type 2"` or `"C25"`
+/// are never mistaken for thicknesses.
+fn parse_thickness_from_type_name(type_name: &str) -> Option<f64> {
+    const MIN_THICK_MM: f64 = 1.0;
+    const MAX_THICK_MM: f64 = 5000.0;
+
+    let mut pos = 0;
+    while pos < type_name.len() {
+        let ch = type_name[pos..].chars().next()?;
+        if ch.is_ascii_digit() {
+            let prev = type_name[..pos].chars().next_back();
+            let mid_token = prev.is_some_and(|p| p.is_alphanumeric() || p == '.');
+            if !mid_token {
+                if let Some((val, unit, len)) = parse_dim_token(&type_name[pos..]) {
+                    if unit != ParsedLengthUnit::None {
+                        let after = type_name[pos + len..].trim_start();
+                        let is_pair_sep = after
+                            .chars()
+                            .next()
+                            .is_some_and(|c| matches!(c, 'x' | 'X' | '×' | 'х' | 'Х' | '*'));
+                        if !is_pair_sep {
+                            let mm = val * unit.to_mm_factor();
+                            if mm.is_finite() && (MIN_THICK_MM..=MAX_THICK_MM).contains(&mm) {
+                                return Some(mm);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos += ch.len_utf8();
+    }
+    None
+}
+
+fn read_ir_element_thickness_mm(el: &Value, unit_scale: f64) -> Option<f64> {
+    el.get("thickness_mm")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| {
+            el.get("thickness")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v * unit_scale)
+        })
+}
+
+fn emit_type_thickness_fallback_warn(
+    kind: &str,
+    type_name: &str,
+    fallback_mm: f64,
+    warned: &mut HashSet<(String, String)>,
+    diagnostics: &mut Vec<Value>,
+) {
+    if warned.insert((kind.to_string(), type_name.to_string())) {
+        diagnostics.push(json!({
+            "filter": "bimmux-bimcraft",
+            "level": "warn",
+            "code": "BIMCRAFT_TYPE_THICKNESS_FALLBACK",
+            "message": format!(
+                "Could not determine thickness for {kind} type '{type_name}' from element, system_types, --base, or type name; falling back to {fallback_mm:.1} mm."
+            ),
+            "metrics": {
+                "kind": kind,
+                "type_name": type_name,
+                "fallback_mm": fallback_mm
+            }
+        }));
+    }
+}
+
+/// Ensure `project.types[kind][type_name]` exists with its resolved thickness in strict priority:
+/// 1. Explicit IR element `thickness_mm` (or `thickness * unit_scale`)
+/// 2. Matching `system_types[]` entry (`layers` sum or `thickness_mm`)
+/// 3. Existing `--base` `types.<kind>.<type_name>.thickness`
+/// 4. Structured single-dimension parsing from `type_name` (e.g. `"400mm"`, `"150 mm"`, `"200мм"`, `"12\""`)
+/// 5. Fallback `200.0` mm WITH explicit `"BIMCRAFT_TYPE_THICKNESS_FALLBACK"` warning.
+///
+/// Never clobbers compound layered or curtain wall types (where BIMCraft enforces `thickness == sum(layers)`).
+#[allow(clippy::too_many_arguments)]
+fn ensure_bimc_surface_type(
+    project: &mut Map<String, Value>,
+    kind: &str,
+    type_name: &str,
+    el: &Value,
+    unit_scale: f64,
+    ir_elem_thickness_by_type: &HashMap<(String, String), f64>,
+    ir_sys_type_thickness: &HashMap<(String, String), f64>,
+    base_type_thickness: &HashMap<(String, String), f64>,
+    fallback_warned_types: &mut HashSet<(String, String)>,
+    diagnostics: &mut Vec<Value>,
+) {
+    let key = (kind.to_string(), type_name.to_string());
+    let elem_th = read_ir_element_thickness_mm(el, unit_scale)
+        .or_else(|| ir_elem_thickness_by_type.get(&key).copied());
+    let sys_th = ir_sys_type_thickness.get(&key).copied();
+    let base_th = base_type_thickness.get(&key).copied();
+
+    let types_kind = object_mut(object_mut(project, "types"), kind);
+    if let Some(existing) = types_kind.get_mut(type_name) {
+        // Preserve existing compound layered or curtain wall types verbatim.
+        if let Some(obj) = existing.as_object_mut() {
+            let has_layers = obj
+                .get("layers")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            let has_curtain = obj.get("curtain").is_some_and(|v| !v.is_null());
+            if !has_layers && !has_curtain {
+                if let Some(explicit_th) = elem_th.or(sys_th) {
+                    let cur_th = obj.get("thickness").and_then(Value::as_f64).unwrap_or(0.0);
+                    if (cur_th - explicit_th).abs() > 1e-6 {
+                        obj.insert("thickness".to_string(), json!(explicit_th));
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let resolved = if let Some(th) = elem_th
+        .or(sys_th)
+        .or(base_th)
+        .or_else(|| parse_thickness_from_type_name(type_name))
+    {
+        th
+    } else {
+        emit_type_thickness_fallback_warn(
+            kind,
+            type_name,
+            200.0,
+            fallback_warned_types,
+            diagnostics,
+        );
+        200.0
+    };
+    types_kind.insert(type_name.to_string(), json!({ "thickness": resolved }));
+}
+
+#[derive(Default)]
+struct IrProjectInfo {
+    name: Option<String>,
+    number: Option<String>,
+    client: Option<String>,
+    address: Option<String>,
+    status: Option<String>,
+    issue_date: Option<String>,
+    author: Option<String>,
+    organization: Option<String>,
+    organization_description: Option<String>,
+    building: Option<String>,
+}
+
+impl IrProjectInfo {
+    fn has_info_fields(&self) -> bool {
+        self.number.is_some()
+            || self.client.is_some()
+            || self.address.is_some()
+            || self.status.is_some()
+            || self.issue_date.is_some()
+            || self.author.is_some()
+            || self.organization.is_some()
+            || self.organization_description.is_some()
+            || self.building.is_some()
+    }
+}
+
+fn sanitize_project_info_text(v: &Value, allow_multiline: bool) -> Option<String> {
+    let scalar = v
+        .as_object()
+        .and_then(|o| o.get("value"))
+        .unwrap_or(v);
+    let raw = if let Some(s) = scalar.as_str() {
+        s.to_string()
+    } else if let Some(n) = scalar.as_i64() {
+        n.to_string()
+    } else {
+        let n = scalar.as_f64().filter(|x| x.is_finite())?;
+        n.to_string()
+    };
+
+    let cleaned = if allow_multiline {
+        raw.replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .trim()
+            .chars()
+            .take(4096)
+            .collect::<String>()
+    } else {
+        raw.replace(['\r', '\n'], " ")
+            .trim()
+            .chars()
+            .take(1024)
+            .collect::<String>()
+    };
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn apply_project_info_kv(out: &mut IrProjectInfo, key: &str, val: &Value) {
+    let (slot, allow_multiline) = match key.trim().to_lowercase().as_str() {
+        "project name" | "name" | "project_name" | "наименование проекта" | "имя проекта" => {
+            (&mut out.name, false)
+        }
+        "project number" | "number" | "project_number" | "номер проекта" => {
+            (&mut out.number, false)
+        }
+        "client name" | "client" | "client_name" | "имя клиента" | "заказчик" => {
+            (&mut out.client, false)
+        }
+        "project address" | "address" | "project_address" | "адрес проекта" => {
+            (&mut out.address, true)
+        }
+        "project status" | "status" | "project_status" | "статус проекта" => {
+            (&mut out.status, false)
+        }
+        "project issue date"
+        | "issue_date"
+        | "project_issue_date"
+        | "дата утверждения проекта"
+        | "дата выпуска проекта" => (&mut out.issue_date, false),
+        "author" | "project_author" | "автор" => (&mut out.author, false),
+        "organization name"
+        | "organization"
+        | "organization_name"
+        | "наименование организации"
+        | "название организации" => (&mut out.organization, false),
+        "organization description" | "organization_description" | "описание организации" => {
+            (&mut out.organization_description, false)
+        }
+        "building name" | "building" | "building_name" | "имя здания" | "наименование здания" => {
+            (&mut out.building, false)
+        }
+        _ => return,
+    };
+    if slot.is_none() {
+        *slot = sanitize_project_info_text(val, allow_multiline);
+    }
+}
+
+fn extract_ir_project_info(ir_obj: &Map<String, Value>) -> Option<IrProjectInfo> {
+    let pi = ir_obj.get("project_info").and_then(Value::as_object)?;
+    let mut out = IrProjectInfo::default();
+    if let Some(params) = pi.get("parameters").and_then(Value::as_object) {
+        for (k, v) in params {
+            apply_project_info_kv(&mut out, k, v);
+        }
+    }
+    for (k, v) in pi {
+        if k == "parameters" {
+            continue;
+        }
+        apply_project_info_kv(&mut out, k, v);
+    }
+    if out.name.is_some() || out.has_info_fields() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn apply_ir_project_info_to_bimc(
+    info: &IrProjectInfo,
+    project: &mut Map<String, Value>,
+    next_id: &mut u64,
+    source_id: &str,
+) {
+    if !info.has_info_fields() {
+        return;
+    }
+
+    let existing_id = project
+        .get("elements")
+        .and_then(Value::as_object)
+        .and_then(|elems| {
+            elems.iter().find_map(|(id, el)| {
+                (el.get("category").and_then(Value::as_str) == Some("project"))
+                    .then(|| id.clone())
+            })
+        });
+
+    let (id_str, mut rec) = if let Some(id) = existing_id {
+        let cur = project
+            .get("elements")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get(&id))
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        (id, cur)
+    } else {
+        while project
+            .get("elements")
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.contains_key(&next_id.to_string()))
+        {
+            *next_id += 1;
+        }
+        let id = next_id.to_string();
+        *next_id += 1;
+        let guid = deterministic_guid(
+            "project-info",
+            &format!("{source_id}:project_info"),
+        );
+        let mut rec = Map::new();
+        rec.insert("guid".to_string(), json!(guid));
+        rec.insert("category".to_string(), json!("project"));
+        (id, rec)
+    };
+
+    for (field, val) in [
+        ("number", &info.number),
+        ("client", &info.client),
+        ("address", &info.address),
+        ("status", &info.status),
+        ("issue_date", &info.issue_date),
+        ("author", &info.author),
+        ("organization", &info.organization),
+        ("organization_description", &info.organization_description),
+        ("building", &info.building),
+    ] {
+        if let Some(s) = val {
+            rec.insert(field.to_string(), json!(s));
+        }
+    }
+
+    object_mut(project, "elements").insert(id_str, Value::Object(rec));
 }
 
 /// Parse structured `(width_mm, height_mm)` dimensions from an opening type name such as
@@ -10930,8 +11279,15 @@ pub fn convert_ir_to_bimc_project_with_options(
 
     let mut diagnostics: Vec<Value> = Vec::new();
     let has_base = base_project.is_some();
+    let ir_project_info = extract_ir_project_info(ir_obj);
+    let source_id_str = ir_obj
+        .get("source")
+        .and_then(|s| s.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("bimmux");
     let pname = project_name
         .map(str::to_string)
+        .or_else(|| ir_project_info.as_ref().and_then(|pi| pi.name.clone()))
         .or_else(|| {
             ir_obj
                 .get("source")
@@ -10953,6 +11309,11 @@ pub fn convert_ir_to_bimc_project_with_options(
                     "uid".to_string(),
                     json!(deterministic_project_uid(ir_obj, &pname)),
                 );
+            }
+            if project_name.is_none() {
+                if let Some(ref pi_name) = ir_project_info.as_ref().and_then(|pi| pi.name.clone()) {
+                    m.insert("name".to_string(), json!(pi_name));
+                }
             }
             ensure_required_types_buckets(&mut m);
             m
@@ -11153,7 +11514,99 @@ pub fn convert_ir_to_bimc_project_with_options(
         }
     }
 
-    sync_ir_system_types_to_bimc(ir_obj, ir_elements, &mut project, &mut next_id);
+    // Snapshot pre-existing --base wall/floor/roof/ceiling type thicknesses before syncing IR types.
+    let mut base_type_thickness: HashMap<(String, String), f64> = HashMap::new();
+    if let Some(types_obj) = project.get("types").and_then(Value::as_object) {
+        for kind in ["wall", "floor", "roof", "ceiling"] {
+            if let Some(kmap) = types_obj.get(kind).and_then(Value::as_object) {
+                for (tname, tval) in kmap {
+                    if let Some(th) = tval
+                        .get("thickness")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                    {
+                        base_type_thickness.insert((kind.to_string(), tname.clone()), th);
+                    }
+                }
+            }
+        }
+    }
+
+    // Pre-scan explicit IR element thicknesses and system_types thicknesses by (kind, type_name)
+    // so shared types always receive their true thickness regardless of element iteration order.
+    let mut ir_elem_thickness_by_type: HashMap<(String, String), f64> = HashMap::new();
+    for el in ir_elements {
+        let kind = el.get("kind").and_then(Value::as_str).unwrap_or("");
+        if !matches!(kind, "wall" | "floor" | "roof" | "ceiling") {
+            continue;
+        }
+        let default_type_name = match kind {
+            "ceiling" => "Generic - 20mm",
+            "roof" => "Generic - 300mm",
+            _ => "Generic - 200mm",
+        };
+        let type_name = el
+            .get("type_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_type_name);
+        if let Some(th) = read_ir_element_thickness_mm(el, unit_scale) {
+            ir_elem_thickness_by_type
+                .entry((kind.to_string(), type_name.to_string()))
+                .or_insert(th);
+        }
+    }
+
+    let mut ir_sys_type_thickness: HashMap<(String, String), f64> = HashMap::new();
+    if let Some(stypes) = ir_obj.get("system_types").and_then(Value::as_array) {
+        for st in stypes {
+            let kind = st.get("kind").and_then(Value::as_str).unwrap_or("");
+            if !matches!(kind, "wall" | "floor" | "roof" | "ceiling") {
+                continue;
+            }
+            let Some(name) = st.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let layer_sum: f64 = st
+                .get("layers")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|l| l.get("thickness_mm").and_then(Value::as_f64))
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .sum()
+                })
+                .unwrap_or(0.0);
+            let th_opt = if layer_sum > 0.0 {
+                Some(layer_sum)
+            } else {
+                st.get("thickness_mm")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+            };
+            if let Some(th) = th_opt {
+                ir_sys_type_thickness
+                    .entry((kind.to_string(), name.to_string()))
+                    .or_insert(th);
+            }
+        }
+    }
+
+    let mut fallback_warned_types: HashSet<(String, String)> = HashSet::new();
+
+    if let Some(ref pi) = ir_project_info {
+        apply_ir_project_info_to_bimc(pi, &mut project, &mut next_id, source_id_str);
+    }
+
+    sync_ir_system_types_to_bimc(
+        ir_obj,
+        ir_elements,
+        &ir_elem_thickness_by_type,
+        &mut fallback_warned_types,
+        &mut project,
+        &mut next_id,
+        &mut diagnostics,
+    );
     crate::toposolid::sync_toposolid_system_types_to_bimc(
         ir_obj,
         &mut project,
@@ -11396,10 +11849,19 @@ pub fn convert_ir_to_bimc_project_with_options(
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("Generic - 200mm");
-                // Ensure wall type exists in project.types.wall (never overwrite existing --base type).
-                object_mut(object_mut(&mut project, "types"), "wall")
-                    .entry(type_name.to_string())
-                    .or_insert_with(|| json!({ "thickness": 200.0 }));
+                // Ensure wall type exists in project.types.wall with resolved thickness.
+                ensure_bimc_surface_type(
+                    &mut project,
+                    "wall",
+                    type_name,
+                    el,
+                    unit_scale,
+                    &ir_elem_thickness_by_type,
+                    &ir_sys_type_thickness,
+                    &base_type_thickness,
+                    &mut fallback_warned_types,
+                    &mut diagnostics,
+                );
                 let lib = object_mut(&mut project, "library");
                 let type_guid = ensure_library_entry(lib, &mut next_id, "type:wall", type_name);
 
@@ -11633,15 +12095,19 @@ pub fn convert_ir_to_bimc_project_with_options(
                 }
                 let split_seed = existing_rec_opt.map(crate::shafts::seed_split_part_record);
 
-                // Ensure slab type exists in project.types[kind] (never overwrite existing --base type).
-                let fallback_thick = match kind {
-                    "ceiling" => 20.0,
-                    "roof" => 300.0,
-                    _ => 200.0,
-                };
-                object_mut(object_mut(&mut project, "types"), kind)
-                    .entry(type_name.to_string())
-                    .or_insert_with(|| json!({ "thickness": fallback_thick }));
+                // Ensure slab type exists in project.types[kind] with resolved thickness.
+                ensure_bimc_surface_type(
+                    &mut project,
+                    kind,
+                    type_name,
+                    el,
+                    unit_scale,
+                    &ir_elem_thickness_by_type,
+                    &ir_sys_type_thickness,
+                    &base_type_thickness,
+                    &mut fallback_warned_types,
+                    &mut diagnostics,
+                );
 
                 let lib = object_mut(&mut project, "library");
                 let type_guid =

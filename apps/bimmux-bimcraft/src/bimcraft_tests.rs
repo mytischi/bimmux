@@ -6314,3 +6314,201 @@ fn localized_revit_doors_and_windows_write_as_native_openings_without_base() {
         res.diagnostics
     );
 }
+
+#[test]
+fn wall_and_floor_type_thickness_resolution_and_fallback_warning() {
+    // N1 regression test:
+    // 1. Wall with `thickness_mm: 150.0` writes `types.wall["Generic - 150mm"].thickness == 150.0`
+    //    even when a second wall sharing the same type omits `thickness_mm`.
+    // 2. Floor with `thickness_mm: 400.0` writes `400.0`, and floor backed by `system_types[]`
+    //    writes `320.0`.
+    // 3. Floor without `thickness_mm` or `system_types[]` parses `400.0` from `"Generic Floor - 400mm"`
+    //    (plus Cyrillic `"Плита 250 мм"` -> `250.0` and Imperial `"Deck - 12\""` -> `304.8`).
+    // 4. Unparseable wall/floor types without thickness fall back to `200.0` AND emit
+    //    `BIMCRAFT_TYPE_THICKNESS_FALLBACK` warnings naming `kind`, `type_name`, and `200.0`.
+    let rect_loop = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        json!([
+            { "type": "line", "start": [x0, y0, 0.0], "end": [x1, y0, 0.0] },
+            { "type": "line", "start": [x1, y0, 0.0], "end": [x1, y1, 0.0] },
+            { "type": "line", "start": [x1, y1, 0.0], "end": [x0, y1, 0.0] },
+            { "type": "line", "start": [x0, y1, 0.0], "end": [x0, y0, 0.0] }
+        ])
+    };
+
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:n1-thickness-audit" },
+        "system_types": [
+            { "kind": "floor", "name": "Sys Slab Custom", "thickness_mm": 320.0 }
+        ],
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                // First wall of shared type omits thickness_mm; second supplies 150.0 -> must resolve 150.0!
+                "sync_key": "wall/p1",
+                "kind": "wall",
+                "level": "Level 1",
+                "type_name": "Generic - 150mm",
+                "height": 3000.0,
+                "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [4000.0, 0.0, 0.0] }
+            },
+            {
+                "sync_key": "wall/p2",
+                "kind": "wall",
+                "level": "Level 1",
+                "type_name": "Generic - 150mm",
+                "thickness_mm": 150.0,
+                "height": 3000.0,
+                "curve": { "type": "line", "start": [0.0, 2000.0, 0.0], "end": [4000.0, 2000.0, 0.0] }
+            },
+            {
+                // Explicit thickness_mm overrides any name number
+                "sync_key": "wall/p3",
+                "kind": "wall",
+                "level": "Level 1",
+                "type_name": "Partition Named",
+                "thickness_mm": 125.0,
+                "height": 3000.0,
+                "curve": { "type": "line", "start": [0.0, 4000.0, 0.0], "end": [4000.0, 4000.0, 0.0] }
+            },
+            {
+                // Unparseable wall name without thickness -> fallback 200.0 + warning
+                "sync_key": "wall/unknown",
+                "kind": "wall",
+                "level": "Level 1",
+                "type_name": "Mystery Partition C25",
+                "height": 3000.0,
+                "curve": { "type": "line", "start": [0.0, 6000.0, 0.0], "end": [4000.0, 6000.0, 0.0] }
+            },
+            {
+                // Floor with explicit thickness_mm
+                "sync_key": "floor/explicit",
+                "kind": "floor",
+                "level": "Level 1",
+                "type_name": "Explicit Slab",
+                "thickness_mm": 400.0,
+                "boundary": rect_loop(0.0, 0.0, 3000.0, 3000.0)
+            },
+            {
+                // Floor backed by system_types[]
+                "sync_key": "floor/systype",
+                "kind": "floor",
+                "level": "Level 1",
+                "type_name": "Sys Slab Custom",
+                "boundary": rect_loop(4000.0, 0.0, 7000.0, 3000.0)
+            },
+            {
+                // Floor without thickness_mm -> parsed from type name "Generic Floor - 400mm"
+                "sync_key": "floor/parsed-en",
+                "kind": "floor",
+                "level": "Level 1",
+                "type_name": "Generic Floor - 400mm",
+                "boundary": rect_loop(8000.0, 0.0, 11000.0, 3000.0)
+            },
+            {
+                // Floor without thickness_mm -> parsed from Cyrillic type name "Плита 250 мм"
+                "sync_key": "floor/parsed-ru",
+                "kind": "floor",
+                "level": "Level 1",
+                "type_name": "Плита 250 мм",
+                "boundary": rect_loop(12000.0, 0.0, 15000.0, 3000.0)
+            },
+            {
+                // Floor without thickness_mm -> parsed from Imperial type name "Deck - 12\""
+                "sync_key": "floor/parsed-in",
+                "kind": "floor",
+                "level": "Level 1",
+                "type_name": "Deck - 12\"",
+                "boundary": rect_loop(16000.0, 0.0, 19000.0, 3000.0)
+            },
+            {
+                // Unparseable floor name without thickness -> fallback 200.0 + warning
+                "sync_key": "floor/unknown",
+                "kind": "floor",
+                "level": "Level 1",
+                "type_name": "Custom Slab Type 2",
+                "boundary": rect_loop(20000.0, 0.0, 23000.0, 3000.0)
+            }
+        ]
+    });
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    let wall_types = res.project["types"]["wall"].as_object().unwrap();
+    let floor_types = res.project["types"]["floor"].as_object().unwrap();
+
+    assert!((wall_types["Generic - 150mm"]["thickness"].as_f64().unwrap() - 150.0).abs() < 1e-6);
+    assert!((wall_types["Partition Named"]["thickness"].as_f64().unwrap() - 125.0).abs() < 1e-6);
+    assert!((wall_types["Mystery Partition C25"]["thickness"].as_f64().unwrap() - 200.0).abs() < 1e-6);
+
+    assert!((floor_types["Explicit Slab"]["thickness"].as_f64().unwrap() - 400.0).abs() < 1e-6);
+    assert!((floor_types["Sys Slab Custom"]["thickness"].as_f64().unwrap() - 320.0).abs() < 1e-6);
+    assert!((floor_types["Generic Floor - 400mm"]["thickness"].as_f64().unwrap() - 400.0).abs() < 1e-6);
+    assert!((floor_types["Плита 250 мм"]["thickness"].as_f64().unwrap() - 250.0).abs() < 1e-6);
+    assert!((floor_types["Deck - 12\""]["thickness"].as_f64().unwrap() - 304.8).abs() < 1e-6);
+    assert!((floor_types["Custom Slab Type 2"]["thickness"].as_f64().unwrap() - 200.0).abs() < 1e-6);
+
+    let fb_warns: Vec<&Value> = res
+        .diagnostics
+        .iter()
+        .filter(|d| d["code"] == "BIMCRAFT_TYPE_THICKNESS_FALLBACK" && d["level"] == "warn")
+        .collect();
+    assert_eq!(
+        fb_warns.len(),
+        2,
+        "only the 2 unparseable types should emit BIMCRAFT_TYPE_THICKNESS_FALLBACK: {fb_warns:#?}"
+    );
+    assert!(fb_warns.iter().any(|d| {
+        d["metrics"]["kind"] == "wall"
+            && d["metrics"]["type_name"] == "Mystery Partition C25"
+            && (d["metrics"]["fallback_mm"].as_f64().unwrap() - 200.0).abs() < 1e-6
+    }));
+    assert!(fb_warns.iter().any(|d| {
+        d["metrics"]["kind"] == "floor"
+            && d["metrics"]["type_name"] == "Custom Slab Type 2"
+            && (d["metrics"]["fallback_mm"].as_f64().unwrap() - 200.0).abs() < 1e-6
+    }));
+
+    // Existing --base thickness is preserved when IR omits thickness_mm and system_types
+    let base = json!({
+        "uid": 91001,
+        "types": {
+            "floor": { "Custom Slab Type 2": { "thickness": 275.0 } }
+        },
+        "library": {
+            "1": { "kind": "type:floor", "name": "Custom Slab Type 2", "guid": "ft-275" }
+        },
+        "elements": {
+            "10": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 }
+        }
+    });
+    let ir_base = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:n1-base-preserve" },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "floor/base",
+                "kind": "floor",
+                "level": "Level 1",
+                "type_name": "Custom Slab Type 2",
+                "boundary": rect_loop(0.0, 0.0, 3000.0, 3000.0)
+            }
+        ]
+    });
+    let res_base = convert_ir_to_bimc_project_with_diagnostics(&ir_base, Some(base), None).unwrap();
+    assert!(
+        (res_base.project["types"]["floor"]["Custom Slab Type 2"]["thickness"].as_f64().unwrap()
+            - 275.0)
+            .abs()
+            < 1e-6
+    );
+    assert!(
+        !res_base
+            .diagnostics
+            .iter()
+            .any(|d| d["code"] == "BIMCRAFT_TYPE_THICKNESS_FALLBACK"),
+        "existing --base thickness must not emit fallback warning"
+    );
+}

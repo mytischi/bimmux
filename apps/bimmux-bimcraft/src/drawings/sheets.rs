@@ -852,6 +852,34 @@ fn ensure_title_block_family_and_type(
     (resolved_fam, fam_guid, type_guid)
 }
 
+fn canonical_sheet_tb_param(raw_key: &str) -> Option<&'static str> {
+    match raw_key.trim().to_lowercase().as_str() {
+        "drawn by"
+        | "drawn_by"
+        | "разработал"
+        | "кем разработано"
+        | "выполнил"
+        | "чертил" => Some("Drawn By"),
+        "checked by" | "checked_by" | "проверил" | "кем проверено" => Some("Checked By"),
+        "sheet issue date"
+        | "sheet_issue_date"
+        | "issue date"
+        | "issue_date"
+        | "дата утверждения листа"
+        | "дата выпуска листа" => Some("Sheet Issue Date"),
+        _ => None,
+    }
+}
+
+fn project_param_targets_titleblock(project: &Map<String, Value>, param_name: &str) -> bool {
+    project
+        .get("parameters")
+        .and_then(|p| p.get(param_name))
+        .and_then(|meta| meta.get("categories"))
+        .and_then(Value::as_array)
+        .is_some_and(|cats| cats.iter().any(|c| c.as_str() == Some("titleblock")))
+}
+
 fn infer_project_param_kind(v: &Value) -> &'static str {
     match v {
         Value::Bool(_) => "yesno",
@@ -1144,15 +1172,17 @@ pub fn apply_sheet(
     // Handle `titleblock` on this sheet (FORMAT 22 title-block family annotation)
     let existing_tb = find_title_block_annotation_on_sheet(project, &guid, &cur_guid_to_name);
     let mut active_tb_fam_params: HashSet<String> = HashSet::new();
+    let mut active_tb_info: Option<(String, String)> = None;
 
     match view.get("titleblock") {
         None => {
-            if let Some((_, ref tb_obj)) = existing_tb {
+            if let Some((ref tb_id, ref tb_obj)) = existing_tb {
                 let raw_fam = tb_obj.get("family").and_then(Value::as_str).unwrap_or("");
-                let fam_name = resolve_lib_name(raw_fam, &cur_guid_to_name);
+                let fam_name = resolve_lib_name(raw_fam, &cur_guid_to_name).to_string();
+                active_tb_info = Some((tb_id.clone(), fam_name.clone()));
                 if let Some(params) = project
                     .get("families")
-                    .and_then(|f| f.get(fam_name))
+                    .and_then(|f| f.get(&fam_name))
                     .and_then(|fv| fv.get("parameters"))
                     .and_then(Value::as_array)
                 {
@@ -1205,11 +1235,12 @@ pub fn apply_sheet(
                         }
                         tb_rec.insert("family".to_string(), json!(fg));
                         tb_rec.insert("type".to_string(), json!(tg));
-                        object_mut(project, "elements").insert(tb_id, Value::Object(tb_rec));
+                        object_mut(project, "elements").insert(tb_id.clone(), Value::Object(tb_rec));
                         rf
                     } else {
                         cur_fam_name
                     };
+                    active_tb_info = Some((tb_id, final_fam.clone()));
                     if let Some(params) = project
                         .get("families")
                         .and_then(|f| f.get(&final_fam))
@@ -1243,7 +1274,8 @@ pub fn apply_sheet(
                     tb_rec.insert("family".to_string(), json!(fg));
                     tb_rec.insert("type".to_string(), json!(tg));
                     tb_rec.insert("at".to_string(), json!([0.0, 0.0]));
-                    object_mut(project, "elements").insert(tb_id, Value::Object(tb_rec));
+                    object_mut(project, "elements").insert(tb_id.clone(), Value::Object(tb_rec));
+                    active_tb_info = Some((tb_id, rf.clone()));
                     if let Some(params) = project
                         .get("families")
                         .and_then(|f| f.get(&rf))
@@ -1262,96 +1294,171 @@ pub fn apply_sheet(
         _ => {}
     }
 
-    // Apply `parameters` onto `sheet.params` (surgical: preserve existing key format & untouched params)
+    // Collect effective sheet parameters from `view.parameters` plus optional top-level
+    // `drawn_by` / `checked_by` / `issue_date` fields, mirroring localized/alias keys
+    // (e.g. Russian "Разработал" / "Проверил" / "Дата утверждения листа") onto the canonical
+    // title block label names (`Drawn By`, `Checked By`, `Sheet Issue Date`).
+    let mut effective_params: Vec<(String, Value)> = Vec::new();
+    let mut seen_param_keys: HashSet<String> = HashSet::new();
+    let mut canonical_aliases: Vec<(&'static str, Value)> = Vec::new();
+
     if let Some(ir_params) = view.get("parameters").and_then(Value::as_object) {
-        if !ir_params.is_empty() {
-            // Index existing sheet params by resolved parameter name
-            let mut existing_key_by_name: HashMap<String, String> = HashMap::new();
-            if let Some(cur_params) = rec.get("params").and_then(Value::as_object) {
-                for pk in cur_params.keys() {
-                    let pname = resolve_lib_name(pk, &cur_guid_to_name).to_string();
-                    existing_key_by_name.insert(pname, pk.clone());
+        for (k, v) in ir_params {
+            if v.is_null() || is_internal_param_key(k) {
+                continue;
+            }
+            let scalar = if let Some(obj) = v.as_object() {
+                if let Some(inner) = obj.get("value") {
+                    inner
+                } else {
+                    continue;
+                }
+            } else {
+                v
+            };
+            if !(scalar.is_string() || scalar.is_number() || scalar.is_boolean()) {
+                continue;
+            }
+            seen_param_keys.insert(k.clone());
+            effective_params.push((k.clone(), scalar.clone()));
+            if let Some(canon) = canonical_sheet_tb_param(k) {
+                if canon != k.as_str() {
+                    canonical_aliases.push((canon, scalar.clone()));
                 }
             }
+        }
+    }
+    for (top_key, canon) in [
+        ("drawn_by", "Drawn By"),
+        ("checked_by", "Checked By"),
+        ("issue_date", "Sheet Issue Date"),
+    ] {
+        if let Some(v) = view.get(top_key).filter(|v| v.is_string()) {
+            canonical_aliases.push((canon, v.clone()));
+        }
+    }
+    for (canon, val) in canonical_aliases {
+        if !seen_param_keys.contains(canon) {
+            seen_param_keys.insert(canon.to_string());
+            effective_params.push((canon.to_string(), val));
+        }
+    }
 
-            let mut params_map = rec
-                .get("params")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            let mut params_changed = false;
+    // Apply `parameters` onto `sheet.params` (and title block annotation `params` when a `--base`
+    // project parameter targets `titleblock`, plus `sheet.fields["DATE"]` for `Sheet Issue Date`).
+    if !effective_params.is_empty() {
+        // Index existing sheet params by resolved parameter name
+        let mut existing_key_by_name: HashMap<String, String> = HashMap::new();
+        if let Some(cur_params) = rec.get("params").and_then(Value::as_object) {
+            for pk in cur_params.keys() {
+                let pname = resolve_lib_name(pk, &cur_guid_to_name).to_string();
+                existing_key_by_name.insert(pname, pk.clone());
+            }
+        }
 
-            // Check if a parameter came from the title block annotation itself (and is already equal there)
-            let tb_param_values: HashMap<String, Value> = {
-                let mut m = HashMap::new();
-                if let Some((_, tb_obj)) =
-                    find_title_block_annotation_on_sheet(project, &guid, &cur_guid_to_name)
-                {
-                    let raw_fam = tb_obj.get("family").and_then(Value::as_str).unwrap_or("");
-                    let fam_name = resolve_lib_name(raw_fam, &cur_guid_to_name);
-                    if let Some(tbp) = tb_obj.get("params").and_then(Value::as_object) {
-                        for (pk, pv) in tbp {
-                            let resolved = resolve_lib_name(pk, &cur_guid_to_name);
-                            let pname = strip_family_prefix(fam_name, resolved).trim();
-                            if !pname.is_empty() {
-                                m.insert(pname.to_string(), pv.clone());
-                            }
+        let mut params_map = rec
+            .get("params")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut params_changed = false;
+
+        // Check if a parameter came from the title block annotation itself (and is already equal there)
+        let tb_param_values: HashMap<String, Value> = {
+            let mut m = HashMap::new();
+            if let Some((_, tb_obj)) =
+                find_title_block_annotation_on_sheet(project, &guid, &cur_guid_to_name)
+            {
+                let raw_fam = tb_obj.get("family").and_then(Value::as_str).unwrap_or("");
+                let fam_name = resolve_lib_name(raw_fam, &cur_guid_to_name);
+                if let Some(tbp) = tb_obj.get("params").and_then(Value::as_object) {
+                    for (pk, pv) in tbp {
+                        let resolved = resolve_lib_name(pk, &cur_guid_to_name);
+                        let pname = strip_family_prefix(fam_name, resolved).trim();
+                        if !pname.is_empty() {
+                            m.insert(pname.to_string(), pv.clone());
                         }
                     }
                 }
-                m
-            };
+            }
+            m
+        };
 
-            for (k, v) in ir_params {
-                if v.is_null() || is_internal_param_key(k) {
-                    continue;
-                }
-                // Unwrap { "value": ..., "unit": ... } parameter_value form if present
-                let scalar = if let Some(obj) = v.as_object() {
-                    if let Some(inner) = obj.get("value") {
-                        inner
-                    } else {
-                        continue;
+        for (k, scalar) in &effective_params {
+            // BIMCraft's built-in `Sheet Issue Date` title block label reads `sheet.fields["DATE"]`
+            // (falling back to today's date when absent). Mirror non-empty dates there so exports
+            // render the sheet's actual issue date.
+            if k == "Sheet Issue Date" {
+                if let Some(date_str) = scalar.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let fields_map = rec
+                        .entry("fields".to_string())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(fm) = fields_map.as_object_mut() {
+                        fm.insert("DATE".to_string(), json!(date_str));
                     }
-                } else {
-                    v
-                };
-                if !(scalar.is_string() || scalar.is_number() || scalar.is_boolean()) {
-                    continue;
                 }
-                // If this parameter is already stored with the exact same value on the sheet's title block
-                // annotation (and not on the sheet itself), don't duplicate it onto `sheet.params`.
-                if !existing_key_by_name.contains_key(k)
-                    && tb_param_values.get(k) == Some(scalar)
-                    && active_tb_fam_params.contains(k)
-                {
-                    continue;
-                }
-                if let Some(existing_key) = existing_key_by_name.get(k) {
-                    if params_map.get(existing_key) != Some(scalar)
-                        && ensure_sheet_project_parameter(
-                            project,
-                            next_id,
-                            k,
-                            scalar,
-                            diagnostics,
-                        )
-                        .is_some()
+            }
+
+            // When an existing `--base` project parameter targets `titleblock`, BIMCraft's
+            // `title_block::values_on` reads the value from the placed title block annotation's
+            // `params` (keyed by `family-parameter` GUID), not from `sheet.params`.
+            if active_tb_fam_params.contains(k) && project_param_targets_titleblock(project, k) {
+                if let Some((ref tb_id, ref tb_fam_name)) = active_tb_info {
+                    let fp_guid = ensure_drawing_library_entry(
+                        project,
+                        next_id,
+                        "family-parameter",
+                        &format!("{tb_fam_name}: {k}"),
+                    );
+                    if let Some(tb_el) = project
+                        .get_mut("elements")
+                        .and_then(Value::as_object_mut)
+                        .and_then(|elems| elems.get_mut(tb_id))
+                        .and_then(Value::as_object_mut)
                     {
-                        params_map.insert(existing_key.clone(), scalar.clone());
-                        params_changed = true;
+                        let tbp = tb_el
+                            .entry("params".to_string())
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        if let Some(m) = tbp.as_object_mut() {
+                            m.insert(fp_guid, scalar.clone());
+                        }
                     }
-                } else if let Some(p_guid) =
-                    ensure_sheet_project_parameter(project, next_id, k, scalar, diagnostics)
+                    continue;
+                }
+            }
+
+            // If this parameter is already stored with the exact same value on the sheet's title block
+            // annotation (and not on the sheet itself), don't duplicate it onto `sheet.params`.
+            if !existing_key_by_name.contains_key(k)
+                && tb_param_values.get(k) == Some(scalar)
+                && active_tb_fam_params.contains(k)
+            {
+                continue;
+            }
+            if let Some(existing_key) = existing_key_by_name.get(k) {
+                if params_map.get(existing_key) != Some(scalar)
+                    && ensure_sheet_project_parameter(
+                        project,
+                        next_id,
+                        k,
+                        scalar,
+                        diagnostics,
+                    )
+                    .is_some()
                 {
-                    params_map.insert(p_guid, scalar.clone());
+                    params_map.insert(existing_key.clone(), scalar.clone());
                     params_changed = true;
                 }
+            } else if let Some(p_guid) =
+                ensure_sheet_project_parameter(project, next_id, k, scalar, diagnostics)
+            {
+                params_map.insert(p_guid, scalar.clone());
+                params_changed = true;
             }
+        }
 
-            if params_changed {
-                rec.insert("params".to_string(), Value::Object(params_map));
-            }
+        if params_changed {
+            rec.insert("params".to_string(), Value::Object(params_map));
         }
     }
 

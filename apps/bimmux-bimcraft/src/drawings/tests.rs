@@ -4508,3 +4508,118 @@ fn pr50_review_rotated_site_transforms_hinge_side_vector_and_bbox_mm_axis() {
         );
     }
 }
+
+#[test]
+fn s5_titleblock_populates_project_info_drawn_checked_and_issue_date() {
+    // S5 regression test:
+    // 1. `project_info` populates `project.name` (instead of `source.id`) and writes the singleton
+    //    `category: "project"` element with `number`, `client`, etc. so BIMCraft renders
+    //    `Project Name` and `Project Number` in the starter ISO title block.
+    // 2. Both English (`Drawn By`, `Checked By`, `Sheet Issue Date`) and localized Russian
+    //    (`Разработал`, `Проверил`, `Дата утверждения листа`) sheet parameters populate
+    //    BIMCraft's sheet-scoped project parameters, `sheet.params`, and `sheet.fields["DATE"]`.
+    let ir = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:verify_v3_enu" },
+        "project_info": {
+            "parameters": {
+                "Project Name": "Office Pavilion",
+                "Project Number": "PRJ-2026-07",
+                "Client Name": "City Corp",
+                "Project Status": "Schematic"
+            }
+        },
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 }
+        ],
+        "drawings": {
+            "views": [
+                {
+                    "sync_key": "revit/sheet/A101",
+                    "kind": "sheet",
+                    "number": "A101",
+                    "name": "Ground Floor Plan",
+                    "width_mm": 420.0,
+                    "height_mm": 297.0,
+                    "titleblock": { "family_name": "A3 Metric Title Block", "type_name": "A3" },
+                    "parameters": {
+                        "Drawn By": "Architect A",
+                        "Checked By": "Reviewer B",
+                        "Sheet Issue Date": "2026-06-15"
+                    }
+                },
+                {
+                    "sync_key": "revit/sheet/A102",
+                    "kind": "sheet",
+                    "number": "A102",
+                    "name": "План этажа",
+                    "width_mm": 420.0,
+                    "height_mm": 297.0,
+                    "titleblock": { "family_name": "A3 Metric Title Block", "type_name": "A3" },
+                    "parameters": {
+                        "Разработал": "Иванов И.И.",
+                        "Проверил": "Петров П.П.",
+                        "Дата утверждения листа": "2026-07-01"
+                    }
+                }
+            ],
+            "items": []
+        }
+    });
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    let proj = &res.project;
+
+    // Project Name comes from project_info (NOT source.id "revit:verify_v3_enu")
+    assert_eq!(proj["name"], "Office Pavilion");
+
+    // Singleton ProjectInfo element (`category: "project"`) holds Project Number & Client Name
+    let elems = proj["elements"].as_object().unwrap();
+    let proj_infos: Vec<&Value> = elems
+        .values()
+        .filter(|e| e["category"] == "project")
+        .collect();
+    assert_eq!(proj_infos.len(), 1, "must emit exactly one project info element");
+    assert_eq!(proj_infos[0]["number"], "PRJ-2026-07");
+    assert_eq!(proj_infos[0]["client"], "City Corp");
+    assert_eq!(proj_infos[0]["status"], "Schematic");
+
+    // `Drawn By` and `Checked By` are registered as sheet-scoped project parameters
+    let pdefs = proj["parameters"].as_object().unwrap();
+    for pname in ["Drawn By", "Checked By"] {
+        let cats = pdefs[pname]["categories"].as_array().unwrap();
+        assert!(
+            cats.iter().any(|c| c == "sheet"),
+            "parameter '{pname}' must target 'sheet' category so BIMCraft title_block::values_on binds it"
+        );
+    }
+
+    // Resolve parameter GUIDs from library
+    let lib = proj["library"].as_object().unwrap();
+    let param_guid = |want_name: &str| -> String {
+        lib.values()
+            .find(|e| e["kind"] == "parameter" && e["name"] == want_name)
+            .and_then(|e| e["guid"].as_str())
+            .unwrap_or_else(|| panic!("missing library parameter entry for '{want_name}'"))
+            .to_string()
+    };
+    let drawn_guid = param_guid("Drawn By");
+    let checked_guid = param_guid("Checked By");
+
+    let sh_en = elems
+        .values()
+        .find(|e| e["category"] == "sheet" && e["number"] == "A101")
+        .expect("sheet A101");
+    assert_eq!(sh_en["params"][&drawn_guid], "Architect A");
+    assert_eq!(sh_en["params"][&checked_guid], "Reviewer B");
+    assert_eq!(sh_en["fields"]["DATE"], "2026-06-15");
+
+    let sh_ru = elems
+        .values()
+        .find(|e| e["category"] == "sheet" && e["number"] == "A102")
+        .expect("sheet A102");
+    assert_eq!(sh_ru["params"][&drawn_guid], "Иванов И.И.");
+    assert_eq!(sh_ru["params"][&checked_guid], "Петров П.П.");
+    assert_eq!(sh_ru["fields"]["DATE"], "2026-07-01");
+}
