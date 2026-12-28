@@ -1356,7 +1356,7 @@ pub fn apply_drawings_doc(
         }
 
         let maybe_rec = match kind {
-            "tag" => apply_tag(
+            "tag" => match apply_tag(
                 item,
                 target_view,
                 &guid,
@@ -1366,7 +1366,13 @@ pub fn apply_drawings_doc(
                 xform,
                 unit_scale,
                 diagnostics,
-            )?,
+            )? {
+                crate::drawings::tags::TagApplyOutcome::Written(rec) => Some(rec),
+                crate::drawings::tags::TagApplyOutcome::SuppressedRedundant => {
+                    continue;
+                }
+                crate::drawings::tags::TagApplyOutcome::Skipped => None,
+            },
             "spot" => apply_spot(
                 item,
                 target_view,

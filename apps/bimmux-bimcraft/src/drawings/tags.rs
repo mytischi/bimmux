@@ -200,8 +200,40 @@ pub fn extract_tag(
     Ok(Some(Value::Object(obj)))
 }
 
+/// Result of applying an IR v0.4 `DrawingItem::Tag` to a BIMCraft project.
+pub enum TagApplyOutcome {
+    Written(Map<String, Value>),
+    /// Intentionally suppressed because BIMCraft's native `Element::Room` already renders
+    /// Name/Number/Area automatically on floor plans (does not poison `had_any_failure`).
+    SuppressedRedundant,
+    /// Skipped due to missing host or unsupported view (marks `had_any_failure = true`).
+    Skipped,
+}
+
+fn host_category_in_project<'a>(project: &'a Map<String, Value>, host_guid: &str) -> Option<&'a str> {
+    let elems = project.get("elements").and_then(Value::as_object)?;
+    for el in elems.values() {
+        let Some(g) = el.get("guid").and_then(Value::as_str) else {
+            continue;
+        };
+        if same_guid(g, host_guid) {
+            return el.get("category").and_then(Value::as_str);
+        }
+    }
+    None
+}
+
+fn is_redundant_room_tag_field(field: Option<&str>) -> bool {
+    match field.map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(f) => matches!(
+            f.to_ascii_lowercase().as_str(),
+            "name" | "number" | "area"
+        ),
+    }
+}
+
 /// Create or surgically patch a BIMCraft `Tag` (`category: "tag"`) from an IR v0.4 `DrawingItem::Tag`.
-/// Returns `Ok(None)` when skipped with a diagnostic (caller marks `had_any_failure = true`).
 #[allow(clippy::too_many_arguments)]
 pub fn apply_tag(
     item: &Map<String, Value>,
@@ -213,7 +245,7 @@ pub fn apply_tag(
     xform: &CoordXform,
     unit_scale: f64,
     diagnostics: &mut Vec<Value>,
-) -> Result<Option<Map<String, Value>>, CliError> {
+) -> Result<TagApplyOutcome, CliError> {
     let sync_key = item.get("sync_key").and_then(Value::as_str).unwrap_or("");
 
     if target_view.frame != ViewFrameKind::Plan {
@@ -224,7 +256,7 @@ pub fn apply_tag(
             "message": format!("Skipped tag '{sync_key}': BIMCraft tags are only supported in plan views."),
             "metrics": { "sync_key": sync_key, "kind": "tag" }
         }));
-        return Ok(None);
+        return Ok(TagApplyOutcome::Skipped);
     }
 
     let target_key = item
@@ -240,7 +272,7 @@ pub fn apply_tag(
             "message": format!("Skipped tag '{sync_key}': target_key '{target_key}' did not resolve to a BIMCraft element."),
             "metrics": { "sync_key": sync_key, "kind": "tag", "target_key": target_key }
         }));
-        return Ok(None);
+        return Ok(TagApplyOutcome::Skipped);
     };
 
     let Some(ir_at_raw) = read_p2(item.get("at")) else {
@@ -269,13 +301,43 @@ pub fn apply_tag(
             "message": format!("Skipped tag '{sync_key}': could not determine host anchor for '{target_key}'."),
             "metrics": { "sync_key": sync_key, "kind": "tag", "target_key": target_key }
         }));
-        return Ok(None);
+        return Ok(TagApplyOutcome::Skipped);
     };
     let offset_mm = [at_mm[0] - hc_mm[0], at_mm[1] - hc_mm[1]];
     let ir_leader = item
         .get("leader")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+
+    // BIMCraft `Element::Room` unconditionally renders a 3-line Name/Number/Area label at
+    // `room.point` on every floor plan (`!up`) with no flag on `model::Room` to hide it.
+    // Suppress new non-leader standard room tags (Name/Number/Area/default) on floor plans
+    // so Revit-pulled RoomTags do not render duplicate room names over BIMCraft's built-in label.
+    // Existing `--base` room tags, leader callout room tags, ceiling plan tags, and custom-field
+    // room tags are preserved.
+    let ir_field = item.get("field").and_then(Value::as_str);
+    if existing_rec.is_none()
+        && !target_view.ceiling
+        && !ir_leader
+        && host_category_in_project(project, host_guid) == Some("room")
+        && is_redundant_room_tag_field(ir_field)
+    {
+        diagnostics.push(json!({
+            "filter": "bimmux-bimcraft",
+            "level": "info",
+            "code": "BIMCRAFT_ROOM_TAG_REDUNDANT",
+            "message": format!(
+                "Suppressed redundant room tag '{sync_key}' on room '{target_key}': BIMCraft renders every Room's Name/Number/Area automatically on floor plans with no toggle to disable it."
+            ),
+            "metrics": {
+                "sync_key": sync_key,
+                "kind": "tag",
+                "target_key": target_key,
+                "field": ir_field.unwrap_or("Name")
+            }
+        }));
+        return Ok(TagApplyOutcome::SuppressedRedundant);
+    }
 
     let host_lvl = host_level_in_project(project, host_guid);
     let host_matches_implicit_level = !target_view.is_explicit_planview
@@ -344,7 +406,7 @@ pub fn apply_tag(
             }
         }
 
-        return Ok(Some(rec));
+        return Ok(TagApplyOutcome::Written(rec));
     }
 
     // Create new BIMCraft Tag
@@ -368,5 +430,5 @@ pub fn apply_tag(
     {
         rec.insert("label".to_string(), json!(f));
     }
-    Ok(Some(rec))
+    Ok(TagApplyOutcome::Written(rec))
 }

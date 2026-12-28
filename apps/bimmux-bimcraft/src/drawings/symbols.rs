@@ -242,18 +242,78 @@ fn ensure_annotation_family_and_type(
         .is_some_and(|m| m.contains_key(&resolved_fam));
 
     if !fam_exists {
+        let fam_lower = resolved_fam.to_lowercase();
+        let is_north_arrow = fam_lower.contains("north") || fam_lower.contains("север");
+
+        let symbols = if is_north_arrow {
+            // Recognizable architectural North Arrow in paper mm:
+            // 6 mm radius compass ring, 7.5 mm crosshairs, half-filled directional pointer to +Y,
+            // and upright "N" label above the tip.
+            json!([
+                {
+                    "arc": {
+                        "centre": [0.0, 0.0],
+                        "radius": 6.0,
+                        "from": 0.0,
+                        "to": 360.0
+                    },
+                    "style": "Medium Lines"
+                },
+                { "line": [[-7.5, 0.0], [7.5, 0.0]], "style": "Thin Lines" },
+                { "line": [[0.0, -7.5], [0.0, 7.5]], "style": "Thin Lines" },
+                {
+                    "fill": {
+                        "rings": [
+                            [[0.0, 6.0], [0.0, 0.0], [2.8, -1.8]]
+                        ]
+                    }
+                },
+                {
+                    "line": [[0.0, 6.0], [-2.8, -1.8], [0.0, 0.0], [2.8, -1.8], [0.0, 6.0]],
+                    "style": "Medium Lines"
+                },
+                {
+                    "text": {
+                        "at": [0.0, 9.8],
+                        "height": 3.0,
+                        "value": "N",
+                        "align": "center",
+                        "valign": "middle"
+                    }
+                }
+            ])
+        } else {
+            json!([
+                { "line": [[-2.0, 0.0], [2.0, 0.0]] },
+                { "line": [[0.0, -2.0], [0.0, 2.0]] }
+            ])
+        };
+
         let fam_def = json!({
             "category": "annotation",
             "parameters": [],
             "types": {
                 type_name: {}
             },
-            "symbols": [
-                { "line": [[-2.0, 0.0], [2.0, 0.0]] },
-                { "line": [[0.0, -2.0], [0.0, 2.0]] }
-            ]
+            "symbols": symbols
         });
         object_mut(project, "families").insert(resolved_fam.clone(), fam_def);
+
+        diagnostics.push(json!({
+            "filter": "bimmux-bimcraft",
+            "level": "warn",
+            "code": "BIMCRAFT_DRAWING_STUB_FAMILY",
+            "message": format!(
+                "Synthesized starter annotation symbol family '{resolved_fam}' (type '{type_name}'{}) because it was not present in --base.",
+                if is_north_arrow { ", north arrow preset" } else { "" }
+            ),
+            "metrics": {
+                "kind": "annotation",
+                "family_name": resolved_fam,
+                "type_name": type_name,
+                "preset": if is_north_arrow { "north_arrow" } else { "generic_crosshair" }
+            }
+        }));
     } else if let Some(fam_obj) = project
         .get_mut("families")
         .and_then(Value::as_object_mut)

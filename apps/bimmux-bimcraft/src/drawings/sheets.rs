@@ -641,14 +641,168 @@ fn ensure_title_block_family_and_type(
         .is_some_and(|m| m.contains_key(&resolved_fam));
 
     if !fam_exists {
-        let margin = 10.0;
-        let right_expr = format!("Sheet Width - {margin}");
-        let top_expr = format!("Sheet Height - {margin}");
+        // Synthesize a valid BIMCraft FORMAT 22 starter ISO-style title block family:
+        // - Outer paper boundary [0, 0]..[Sheet Width, Sheet Height]
+        // - Inner architectural margin border (20 mm left binding margin, 10 mm top/right/bottom,
+        //   clamped gracefully for small paper sizes)
+        // - Bottom-right ISO title block box (185 x 55 mm, scaled/clamped to fit small sheets)
+        //   with dividers and BIMCraft labels referencing Sheet Number, Sheet Name, Scale,
+        //   Drawn By, Checked By, Sheet Issue Date, Project Name, and Project Number.
+        let left_m = if w >= 200.0 {
+            20.0
+        } else {
+            (w * 0.08).clamp(5.0, 20.0)
+        };
+        let edge_m = if w.min(h) >= 200.0 {
+            10.0
+        } else {
+            (w.min(h) * 0.05).clamp(5.0, 10.0)
+        };
+        let avail_w = (w - left_m - edge_m).max(20.0);
+        let avail_h = (h - 2.0 * edge_m).max(20.0);
+        let box_w = 185.0_f64.min(avail_w * 0.85).max(40.0_f64.min(avail_w));
+        let box_h = 55.0_f64.min(avail_h * 0.45).max(24.0_f64.min(avail_h));
+        let scale_f = (box_w / 185.0).min(box_h / 55.0).clamp(0.45, 1.0);
+
+        let x_from_right = |offset: f64| -> Value {
+            let d = edge_m + offset;
+            json!(format!("Sheet Width - {}", format_mm_compact(d)))
+        };
+        let top_expr = format!("Sheet Height - {}", format_mm_compact(edge_m));
+        let right_expr = format!("Sheet Width - {}", format_mm_compact(edge_m));
+        let box_left = x_from_right(box_w);
+        let box_top = edge_m + box_h;
+
+        // Horizontal rows inside title block:
+        //   [edge_m .. row1_y]:           bottom metadata strip (Scale | Drawn By | Checked By | Date)
+        //   [row1_y .. row2_y]:           Sheet Name (left) + Sheet Number (right, spanning bottom+mid)
+        //   [row2_y .. box_top]:          Project Name (left) + Project Number (right)
+        let row1_y = edge_m + box_h * (17.0 / 55.0);
+        let row2_y = edge_m + box_h * (38.0 / 55.0);
+        let num_col_w = box_w * (50.0 / 185.0);
+        let left_zone_w = box_w - num_col_w;
+        let col1_from_right = num_col_w + left_zone_w * (100.0 / 135.0);
+        let col2_from_right = num_col_w + left_zone_w * (65.0 / 135.0);
+        let col3_from_right = num_col_w + left_zone_w * (30.0 / 135.0);
+        let pad_x = 3.0 * scale_f;
+
+        let caption_h = (1.6 * scale_f).max(1.2);
+        let meta_h = (2.2 * scale_f).max(1.5);
+        let title_h = (3.5 * scale_f).max(2.0);
+        let proj_h = (4.0 * scale_f).max(2.2);
+        let sheet_num_h = (6.5 * scale_f).max(3.2);
+
+        let static_label = |at: [Value; 2], height: f64, align: &str, text: &str| -> Value {
+            json!({
+                "text": {
+                    "at": at,
+                    "height": height,
+                    "value": text,
+                    "align": align,
+                    "valign": "top"
+                }
+            })
+        };
+        let param_label =
+            |at: [Value; 2], height: f64, align: &str, valign: &str, param: &str, sample: &str| -> Value {
+                json!({
+                    "text": {
+                        "at": at,
+                        "height": height,
+                        "value": "",
+                        "align": align,
+                        "valign": valign,
+                        "parts": [{ "parameter": param, "sample": sample }]
+                    }
+                })
+            };
+
+        let symbols = vec![
+            // Outer paper boundary
+            json!({
+                "line": [
+                    [0.0, 0.0],
+                    ["Sheet Width", 0.0],
+                    ["Sheet Width", "Sheet Height"],
+                    [0.0, "Sheet Height"],
+                    [0.0, 0.0]
+                ],
+                "style": "Thin Lines"
+            }),
+            // Inner architectural margin border
+            json!({
+                "line": [
+                    [left_m, edge_m],
+                    [&right_expr, edge_m],
+                    [&right_expr, &top_expr],
+                    [left_m, &top_expr],
+                    [left_m, edge_m]
+                ],
+                "style": "Wide Lines"
+            }),
+            // Title block outer box (bottom-right corner inside border)
+            json!({
+                "line": [
+                    [&box_left, edge_m],
+                    [&box_left, box_top],
+                    [&right_expr, box_top]
+                ],
+                "style": "Wide Lines"
+            }),
+            // Horizontal dividers
+            json!({
+                "line": [[&box_left, row2_y], [x_from_right(0.0), row2_y]],
+                "style": "Medium Lines"
+            }),
+            json!({
+                "line": [[&box_left, row1_y], [x_from_right(num_col_w), row1_y]],
+                "style": "Thin Lines"
+            }),
+            // Vertical dividers
+            json!({
+                "line": [[x_from_right(num_col_w), edge_m], [x_from_right(num_col_w), box_top]],
+                "style": "Medium Lines"
+            }),
+            json!({
+                "line": [[x_from_right(col1_from_right), edge_m], [x_from_right(col1_from_right), row1_y]],
+                "style": "Thin Lines"
+            }),
+            json!({
+                "line": [[x_from_right(col2_from_right), edge_m], [x_from_right(col2_from_right), row1_y]],
+                "style": "Thin Lines"
+            }),
+            json!({
+                "line": [[x_from_right(col3_from_right), edge_m], [x_from_right(col3_from_right), row1_y]],
+                "style": "Thin Lines"
+            }),
+            // Project band (top row)
+            static_label([x_from_right(box_w - pad_x), json!(box_top - 2.0 * scale_f)], caption_h, "left", "PROJECT"),
+            param_label([x_from_right(box_w - pad_x), json!(row2_y + 3.0 * scale_f)], proj_h, "left", "bottom", "Project Name", "PROJECT"),
+            static_label([x_from_right(num_col_w - pad_x), json!(box_top - 2.0 * scale_f)], caption_h, "left", "PROJECT NO."),
+            param_label([x_from_right(num_col_w - pad_x), json!(row2_y + 3.0 * scale_f)], meta_h, "left", "bottom", "Project Number", "0001"),
+            // Sheet Name (middle-left) & Sheet Number (right large cell)
+            static_label([x_from_right(box_w - pad_x), json!(row2_y - 2.0 * scale_f)], caption_h, "left", "SHEET NAME"),
+            param_label([x_from_right(box_w - pad_x), json!(row1_y + 4.0 * scale_f)], title_h, "left", "bottom", "Sheet Name", "SHEET NAME"),
+            static_label([x_from_right(num_col_w - pad_x), json!(row2_y - 2.0 * scale_f)], caption_h, "left", "SHEET NO."),
+            param_label([x_from_right(num_col_w * 0.5), json!(edge_m + (row2_y - edge_m) * 0.42)], sheet_num_h, "center", "middle", "Sheet Number", "A-101"),
+            // Bottom metadata cells: Scale | Drawn By | Checked By | Date
+            static_label([x_from_right(box_w - pad_x), json!(row1_y - 2.0 * scale_f)], caption_h, "left", "SCALE"),
+            param_label([x_from_right(box_w - pad_x), json!(edge_m + 3.0 * scale_f)], meta_h, "left", "bottom", "Scale", "1 : 100"),
+            static_label([x_from_right(col1_from_right - pad_x), json!(row1_y - 2.0 * scale_f)], caption_h, "left", "DRAWN BY"),
+            param_label([x_from_right(col1_from_right - pad_x), json!(edge_m + 3.0 * scale_f)], meta_h, "left", "bottom", "Drawn By", "AUTHOR"),
+            static_label([x_from_right(col2_from_right - pad_x), json!(row1_y - 2.0 * scale_f)], caption_h, "left", "CHECKED BY"),
+            param_label([x_from_right(col2_from_right - pad_x), json!(edge_m + 3.0 * scale_f)], meta_h, "left", "bottom", "Checked By", "CHECKER"),
+            static_label([x_from_right(col3_from_right - pad_x), json!(row1_y - 2.0 * scale_f)], caption_h, "left", "DATE"),
+            param_label([x_from_right(col3_from_right - pad_x), json!(edge_m + 3.0 * scale_f)], meta_h, "left", "bottom", "Sheet Issue Date", "2026-01-01"),
+        ];
+
         let fam_def = json!({
             "category": "title_block",
             "parameters": [
                 { "name": "Sheet Width", "kind": "length", "value": w },
-                { "name": "Sheet Height", "kind": "length", "value": h }
+                { "name": "Sheet Height", "kind": "length", "value": h },
+                { "name": "Drawn By", "kind": "text", "instance": true, "value": "" },
+                { "name": "Checked By", "kind": "text", "instance": true, "value": "" }
             ],
             "types": {
                 type_name: {
@@ -656,19 +810,27 @@ fn ensure_title_block_family_and_type(
                     "Sheet Height": h
                 }
             },
-            "symbols": [
-                {
-                    "line": [
-                        [margin, margin],
-                        [&right_expr, margin],
-                        [&right_expr, &top_expr],
-                        [margin, &top_expr],
-                        [margin, margin]
-                    ]
-                }
-            ]
+            "symbols": symbols
         });
         object_mut(project, "families").insert(resolved_fam.clone(), fam_def);
+
+        diagnostics.push(json!({
+            "filter": "bimmux-bimcraft",
+            "level": "warn",
+            "code": "BIMCRAFT_DRAWING_STUB_FAMILY",
+            "message": format!(
+                "Synthesized starter ISO title block family '{resolved_fam}' (type '{type_name}', {}x{} mm) because it was not present in --base.",
+                format_mm_compact(w),
+                format_mm_compact(h)
+            ),
+            "metrics": {
+                "kind": "title_block",
+                "family_name": resolved_fam,
+                "type_name": type_name,
+                "width_mm": w,
+                "height_mm": h
+            }
+        }));
     } else if let Some(fam_obj) = project
         .get_mut("families")
         .and_then(Value::as_object_mut)
@@ -1598,19 +1760,45 @@ pub fn apply_viewport(
 
     // BIMCraft invariant: `detail_number` is ONLY valid as a positive integer (>= 1) on a `section`
     // viewport and unique per sheet. Validate both explicit IR values and any retained `--base` value
-    // when IR omits `detail_number`.
-    let target_is_section =
-        bimc_element_category_by_guid(project, &want_view_guid) == Some("section");
-    let validate_detail_number = |n: u64, diagnostics: &mut Vec<Value>| -> Option<u64> {
+    // when IR omits `detail_number`. For `elevation` and `detail` viewports where IR passes a
+    // positive `detail_number`, backfill the target view's `number` (when unset and unique) and
+    // format `title_text` with `{n} {View Name}` when no explicit title text was supplied, and emit
+    // a clear diagnostic noting BIMCraft's limitation on non-section callout bubbles.
+    let target_cat = bimc_element_category_by_guid(project, &want_view_guid).map(str::to_string);
+    let target_is_section = target_cat.as_deref() == Some("section");
+    let mut non_section_detail_number: Option<u64> = None;
+
+    let mut validate_detail_number = |n: u64, from_ir: bool, diagnostics: &mut Vec<Value>| -> Option<u64> {
         if n == 0 || !target_is_section {
+            let cat_label = target_cat.as_deref().unwrap_or("view");
+            if from_ir && n > 0 && matches!(target_cat.as_deref(), Some("elevation" | "detail")) {
+                non_section_detail_number = Some(n);
+            }
+            let level = if from_ir && n > 0 && matches!(target_cat.as_deref(), Some("elevation" | "detail")) {
+                "warn"
+            } else {
+                "info"
+            };
+            let msg = if matches!(target_cat.as_deref(), Some("elevation" | "detail")) && n > 0 {
+                format!(
+                    "Omitted viewport.detail_number={n} on {cat_label} viewport '{sync_key}': BIMCraft Model::check() permits Viewport.detail_number on section viewports only; populated {cat_label}.number and viewport title_text instead (note: BIMCraft callout/elevation marks do not render '{n}/<sheet>' inside bubbles)."
+                )
+            } else {
+                format!(
+                    "Omitted detail_number={n} on viewport '{sync_key}': BIMCraft allows positive detail_number on section viewports only."
+                )
+            };
             diagnostics.push(json!({
                 "filter": "bimmux-bimcraft",
-                "level": "info",
+                "level": level,
                 "code": "DRAWING_TYPE_SIMPLIFIED",
-                "message": format!(
-                    "Omitted detail_number={n} on viewport '{sync_key}': BIMCraft allows positive detail_number on section viewports only."
-                ),
-                "metrics": { "sync_key": sync_key, "detail_number": n }
+                "message": msg,
+                "metrics": {
+                    "sync_key": sync_key,
+                    "detail_number": n,
+                    "target_category": cat_label,
+                    "bimcraft_limitation": "viewport_detail_number_section_only"
+                }
             }));
             None
         } else if tracker
@@ -1636,18 +1824,67 @@ pub fn apply_viewport(
         None => existing_rec
             .and_then(|b| b.get("detail_number"))
             .and_then(Value::as_u64)
-            .and_then(|n| validate_detail_number(n, diagnostics)),
+            .and_then(|n| validate_detail_number(n, false, diagnostics)),
         Some(Value::Null) => None,
         Some(v) => v
             .as_u64()
-            .and_then(|n| validate_detail_number(n, diagnostics)),
+            .and_then(|n| validate_detail_number(n, true, diagnostics)),
     };
+
+    // When IR supplied a positive `detail_number` on an `elevation` or `detail` viewport,
+    // backfill the target view's own `number` field if currently empty (respecting BIMCraft
+    // elevation number uniqueness).
+    if let Some(n) = non_section_detail_number {
+        let num_str = n.to_string();
+        if let Some(target_id) = find_element_id_by_guid(project, &want_view_guid) {
+            let can_assign_number = if target_cat.as_deref() == Some("elevation") {
+                !project
+                    .get("elements")
+                    .and_then(Value::as_object)
+                    .is_some_and(|elems| {
+                        elems.iter().any(|(eid, el)| {
+                            eid != &target_id
+                                && el.get("category").and_then(Value::as_str) == Some("elevation")
+                                && el.get("number").and_then(Value::as_str).map(str::trim)
+                                    == Some(num_str.as_str())
+                        })
+                    })
+            } else {
+                true
+            };
+            if can_assign_number {
+                if let Some(target_el) = project
+                    .get_mut("elements")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|elems| elems.get_mut(&target_id))
+                    .and_then(Value::as_object_mut)
+                {
+                    let cur_empty = target_el
+                        .get("number")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_none_or(str::is_empty);
+                    if cur_empty {
+                        target_el.insert("number".to_string(), json!(num_str));
+                    }
+                }
+            }
+        }
+    }
 
     let id_str = existing_id
         .map(str::to_string)
         .unwrap_or_else(|| alloc_fresh_element_id(project, next_id));
 
-    let rec = if let Some(base) = existing_rec {
+    let ir_has_explicit_title_text = item
+        .get("title")
+        .and_then(Value::as_object)
+        .and_then(|to| to.get("text"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
+    let mut rec = if let Some(base) = existing_rec {
         let mut rec = base.clone();
 
         // Release old tracker slots if sheet/view/detail_number changed
@@ -1744,6 +1981,19 @@ pub fn apply_viewport(
         apply_new_viewport_title(&mut rec, item.get("title"));
         rec
     };
+
+    // Preserve the detail number in the rendered viewport title on `elevation` and `detail`
+    // viewports (matching BIMCraft's section viewport convention `{n} {View Name}`) when no
+    // explicit custom title text was supplied by IR or already set on `--base`.
+    if let Some(n) = non_section_detail_number {
+        let base_has_custom_title = existing_rec
+            .and_then(|b| b.get("title_text"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty() && s != DEFAULT_TITLE_TEXT);
+        if !ir_has_explicit_title_text && !base_has_custom_title {
+            rec.insert("title_text".to_string(), json!(format!("{n} {{View Name}}")));
+        }
+    }
 
     tracker.placed_views.insert(view_hex, id_str.clone());
     if let Some(n) = rec.get("detail_number").and_then(Value::as_u64) {
