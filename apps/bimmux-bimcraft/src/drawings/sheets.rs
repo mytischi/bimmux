@@ -871,13 +871,67 @@ fn canonical_sheet_tb_param(raw_key: &str) -> Option<&'static str> {
     }
 }
 
-fn project_param_targets_titleblock(project: &Map<String, Value>, param_name: &str) -> bool {
-    project
+struct ProjectParamMeta {
+    scope: String,
+    kind: String,
+    targets_titleblock: bool,
+    targets_sheet: bool,
+}
+
+fn get_project_param_meta(
+    project: &Map<String, Value>,
+    param_name: &str,
+) -> Option<ProjectParamMeta> {
+    let obj = project
         .get("parameters")
         .and_then(|p| p.get(param_name))
-        .and_then(|meta| meta.get("categories"))
+        .and_then(Value::as_object)?;
+    let scope = obj
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("instance")
+        .to_string();
+    let kind = obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("text")
+        .to_string();
+    let cats = obj.get("categories").and_then(Value::as_array);
+    let targets_titleblock =
+        cats.is_some_and(|a| a.iter().any(|c| c.as_str() == Some("titleblock")));
+    let targets_sheet = cats.is_some_and(|a| a.iter().any(|c| c.as_str() == Some("sheet")));
+    Some(ProjectParamMeta {
+        scope,
+        kind,
+        targets_titleblock,
+        targets_sheet,
+    })
+}
+
+fn collect_tb_family_params(
+    project: &Map<String, Value>,
+    fam_name: &str,
+) -> HashMap<String, (String, bool)> {
+    let mut out = HashMap::new();
+    if let Some(params) = project
+        .get("families")
+        .and_then(|f| f.get(fam_name))
+        .and_then(|fv| fv.get("parameters"))
         .and_then(Value::as_array)
-        .is_some_and(|cats| cats.iter().any(|c| c.as_str() == Some("titleblock")))
+    {
+        for p in params {
+            if let Some(n) = p.get("name").and_then(Value::as_str) {
+                let kind = p
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("text")
+                    .to_string();
+                let is_instance = p.get("instance").and_then(Value::as_bool).unwrap_or(false);
+                out.insert(n.to_string(), (kind, is_instance));
+            }
+        }
+    }
+    out
 }
 
 fn infer_project_param_kind(v: &Value) -> &'static str {
@@ -1171,7 +1225,7 @@ pub fn apply_sheet(
 
     // Handle `titleblock` on this sheet (FORMAT 22 title-block family annotation)
     let existing_tb = find_title_block_annotation_on_sheet(project, &guid, &cur_guid_to_name);
-    let mut active_tb_fam_params: HashSet<String> = HashSet::new();
+    let mut active_tb_fam_params: HashMap<String, (String, bool)> = HashMap::new();
     let mut active_tb_info: Option<(String, String)> = None;
 
     match view.get("titleblock") {
@@ -1180,18 +1234,7 @@ pub fn apply_sheet(
                 let raw_fam = tb_obj.get("family").and_then(Value::as_str).unwrap_or("");
                 let fam_name = resolve_lib_name(raw_fam, &cur_guid_to_name).to_string();
                 active_tb_info = Some((tb_id.clone(), fam_name.clone()));
-                if let Some(params) = project
-                    .get("families")
-                    .and_then(|f| f.get(&fam_name))
-                    .and_then(|fv| fv.get("parameters"))
-                    .and_then(Value::as_array)
-                {
-                    for p in params {
-                        if let Some(n) = p.get("name").and_then(Value::as_str) {
-                            active_tb_fam_params.insert(n.to_string());
-                        }
-                    }
-                }
+                active_tb_fam_params = collect_tb_family_params(project, &fam_name);
             }
         }
         Some(Value::Null) => {
@@ -1241,18 +1284,7 @@ pub fn apply_sheet(
                         cur_fam_name
                     };
                     active_tb_info = Some((tb_id, final_fam.clone()));
-                    if let Some(params) = project
-                        .get("families")
-                        .and_then(|f| f.get(&final_fam))
-                        .and_then(|fv| fv.get("parameters"))
-                        .and_then(Value::as_array)
-                    {
-                        for p in params {
-                            if let Some(n) = p.get("name").and_then(Value::as_str) {
-                                active_tb_fam_params.insert(n.to_string());
-                            }
-                        }
-                    }
+                    active_tb_fam_params = collect_tb_family_params(project, &final_fam);
                 } else {
                     let (rf, fg, tg) = ensure_title_block_family_and_type(
                         project,
@@ -1276,18 +1308,7 @@ pub fn apply_sheet(
                     tb_rec.insert("at".to_string(), json!([0.0, 0.0]));
                     object_mut(project, "elements").insert(tb_id.clone(), Value::Object(tb_rec));
                     active_tb_info = Some((tb_id, rf.clone()));
-                    if let Some(params) = project
-                        .get("families")
-                        .and_then(|f| f.get(&rf))
-                        .and_then(|fv| fv.get("parameters"))
-                        .and_then(Value::as_array)
-                    {
-                        for p in params {
-                            if let Some(n) = p.get("name").and_then(Value::as_str) {
-                                active_tb_fam_params.insert(n.to_string());
-                            }
-                        }
-                    }
+                    active_tb_fam_params = collect_tb_family_params(project, &rf);
                 }
             }
         }
@@ -1401,29 +1422,77 @@ pub fn apply_sheet(
 
             // When an existing `--base` project parameter targets `titleblock`, BIMCraft's
             // `title_block::values_on` reads the value from the placed title block annotation's
-            // `params` (keyed by `family-parameter` GUID), not from `sheet.params`.
-            if active_tb_fam_params.contains(k) && project_param_targets_titleblock(project, k) {
-                if let Some((ref tb_id, ref tb_fam_name)) = active_tb_info {
-                    let fp_guid = ensure_drawing_library_entry(
-                        project,
-                        next_id,
-                        "family-parameter",
-                        &format!("{tb_fam_name}: {k}"),
-                    );
-                    if let Some(tb_el) = project
-                        .get_mut("elements")
-                        .and_then(Value::as_object_mut)
-                        .and_then(|elems| elems.get_mut(tb_id))
-                        .and_then(Value::as_object_mut)
-                    {
-                        let tbp = tb_el
-                            .entry("params".to_string())
-                            .or_insert_with(|| Value::Object(Map::new()));
-                        if let Some(m) = tbp.as_object_mut() {
-                            m.insert(fp_guid, scalar.clone());
+            // `params` (keyed by `family-parameter` GUID), not from `sheet.params`. Validate both
+            // project and family parameter scope/kind before writing, and keep `sheet.params` in
+            // sync (or clear a stale titleblock-only sheet entry) so round-trip read sees the update.
+            if let Some((fam_kind, fam_is_instance)) = active_tb_fam_params.get(k) {
+                if let Some(pm) = get_project_param_meta(project, k) {
+                    if pm.targets_titleblock {
+                        if let Some((ref tb_id, ref tb_fam_name)) = active_tb_info {
+                            if pm.scope != "instance" {
+                                diagnostics.push(json!({
+                                    "filter": "bimmux-bimcraft",
+                                    "level": "warn",
+                                    "code": "BIMCRAFT_DRAWING_SKIPPED",
+                                    "message": format!("Skipped title block parameter '{k}': existing BIMCraft parameter has scope '{}' (expected 'instance').", pm.scope),
+                                    "metrics": { "family": tb_fam_name, "parameter": k }
+                                }));
+                                continue;
+                            }
+                            if !*fam_is_instance {
+                                diagnostics.push(json!({
+                                    "filter": "bimmux-bimcraft",
+                                    "level": "warn",
+                                    "code": "BIMCRAFT_DRAWING_SKIPPED",
+                                    "message": format!("Skipped title block parameter '{k}' on family '{tb_fam_name}': existing family parameter is type-scoped, not an instance parameter."),
+                                    "metrics": { "family": tb_fam_name, "parameter": k, "kind": fam_kind }
+                                }));
+                                continue;
+                            }
+                            if !value_matches_project_param_kind(&pm.kind, scalar)
+                                || !value_matches_project_param_kind(fam_kind, scalar)
+                            {
+                                diagnostics.push(json!({
+                                    "filter": "bimmux-bimcraft",
+                                    "level": "warn",
+                                    "code": "BIMCRAFT_DRAWING_SKIPPED",
+                                    "message": format!("Skipped title block parameter '{k}' on family '{tb_fam_name}': value does not match existing BIMCraft parameter kind '{fam_kind}'."),
+                                    "metrics": { "family": tb_fam_name, "parameter": k, "kind": fam_kind }
+                                }));
+                                continue;
+                            }
+                            let fp_guid = ensure_drawing_library_entry(
+                                project,
+                                next_id,
+                                "family-parameter",
+                                &format!("{tb_fam_name}: {k}"),
+                            );
+                            if let Some(tb_el) = project
+                                .get_mut("elements")
+                                .and_then(Value::as_object_mut)
+                                .and_then(|elems| elems.get_mut(tb_id))
+                                .and_then(Value::as_object_mut)
+                            {
+                                let tbp = tb_el
+                                    .entry("params".to_string())
+                                    .or_insert_with(|| Value::Object(Map::new()));
+                                if let Some(m) = tbp.as_object_mut() {
+                                    m.insert(fp_guid, scalar.clone());
+                                }
+                            }
+                            if let Some(existing_key) = existing_key_by_name.get(k) {
+                                if pm.targets_sheet {
+                                    if params_map.get(existing_key) != Some(scalar) {
+                                        params_map.insert(existing_key.clone(), scalar.clone());
+                                        params_changed = true;
+                                    }
+                                } else if params_map.remove(existing_key).is_some() {
+                                    params_changed = true;
+                                }
+                            }
+                            continue;
                         }
                     }
-                    continue;
                 }
             }
 
@@ -1431,7 +1500,9 @@ pub fn apply_sheet(
             // annotation (and not on the sheet itself), don't duplicate it onto `sheet.params`.
             if !existing_key_by_name.contains_key(k)
                 && tb_param_values.get(k) == Some(scalar)
-                && active_tb_fam_params.contains(k)
+                && active_tb_fam_params
+                    .get(k)
+                    .is_some_and(|(_, is_inst)| *is_inst)
             {
                 continue;
             }
@@ -1458,7 +1529,11 @@ pub fn apply_sheet(
         }
 
         if params_changed {
-            rec.insert("params".to_string(), Value::Object(params_map));
+            if params_map.is_empty() {
+                rec.remove("params");
+            } else {
+                rec.insert("params".to_string(), Value::Object(params_map));
+            }
         }
     }
 

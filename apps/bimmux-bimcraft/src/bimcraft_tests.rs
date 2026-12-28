@@ -6511,4 +6511,99 @@ fn wall_and_floor_type_thickness_resolution_and_fallback_warning() {
             .any(|d| d["code"] == "BIMCRAFT_TYPE_THICKNESS_FALLBACK"),
         "existing --base thickness must not emit fallback warning"
     );
+
+    // PR #52 review Findings 1 & 2:
+    // - 2D W x H pairs (Revit ceiling grids, tiles, imperial pairs) must NEVER parse their second
+    //   dimension as thickness, while words ending in 'x' ("Box 200mm") still parse.
+    // - Kind-specific fallbacks must hold: ceiling => 20.0 mm, roof => 300.0 mm, wall/floor => 200.0 mm.
+    for pair_name in [
+        "600 x 600mm Grid",
+        "600 x 1200mm Grid",
+        "2' x 4' ACT System",
+        "Tile 300mm x 600mm",
+        "Floor 200mm x 300mm",
+        "Grid 600 × 600mm",
+        "Grid 600 * 600mm",
+    ] {
+        assert_eq!(
+            parse_thickness_from_type_name(pair_name),
+            None,
+            "2D dimension pair '{pair_name}' must not be parsed as thickness"
+        );
+    }
+    assert_eq!(parse_thickness_from_type_name("Box 200mm"), Some(200.0));
+    assert_eq!(
+        parse_thickness_from_type_name("Generic Floor - 400mm"),
+        Some(400.0)
+    );
+
+    let ir_ceil_roof = json!({
+        "schema_version": "0.4",
+        "units": "mm",
+        "source": { "id": "revit:n1-ceil-roof-fallback" },
+        "system_types": [
+            { "kind": "ceiling", "name": "600 x 1200mm Grid" },
+            { "kind": "roof", "name": "Unlabeled Pitched Roof" }
+        ],
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            {
+                "sync_key": "ceil/grid-1",
+                "kind": "ceiling",
+                "level": "Level 1",
+                "type_name": "600 x 600mm Grid",
+                "offset": 2700.0,
+                "boundary": rect_loop(0.0, 0.0, 4000.0, 4000.0)
+            },
+            {
+                "sync_key": "ceil/grid-2",
+                "kind": "ceiling",
+                "level": "Level 1",
+                "type_name": "600 x 1200mm Grid",
+                "offset": 2700.0,
+                "boundary": rect_loop(5000.0, 0.0, 9000.0, 4000.0)
+            },
+            {
+                "sync_key": "roof/plain",
+                "kind": "roof",
+                "level": "Level 1",
+                "type_name": "Unlabeled Pitched Roof",
+                "boundary": rect_loop(0.0, 0.0, 4000.0, 4000.0)
+            },
+            {
+                "sync_key": "roof/direct",
+                "kind": "roof",
+                "level": "Level 1",
+                "type_name": "Generic Standing Seam",
+                "boundary": rect_loop(5000.0, 0.0, 9000.0, 4000.0)
+            }
+        ]
+    });
+    let res_cr = convert_ir_to_bimc_project_with_diagnostics(&ir_ceil_roof, None, None).unwrap();
+    let ceil_types = res_cr.project["types"]["ceiling"].as_object().unwrap();
+    let roof_types = res_cr.project["types"]["roof"].as_object().unwrap();
+    assert!((ceil_types["600 x 600mm Grid"]["thickness"].as_f64().unwrap() - 20.0).abs() < 1e-6);
+    assert!((ceil_types["600 x 1200mm Grid"]["thickness"].as_f64().unwrap() - 20.0).abs() < 1e-6);
+    assert!(
+        (roof_types["Unlabeled Pitched Roof"]["thickness"].as_f64().unwrap() - 300.0).abs() < 1e-6
+    );
+    assert!(
+        (roof_types["Generic Standing Seam"]["thickness"].as_f64().unwrap() - 300.0).abs() < 1e-6
+    );
+    let cr_warns: Vec<&Value> = res_cr
+        .diagnostics
+        .iter()
+        .filter(|d| d["code"] == "BIMCRAFT_TYPE_THICKNESS_FALLBACK" && d["level"] == "warn")
+        .collect();
+    assert_eq!(cr_warns.len(), 4, "expected 4 kind-specific fallbacks: {cr_warns:#?}");
+    assert!(cr_warns.iter().any(|d| {
+        d["metrics"]["kind"] == "ceiling"
+            && d["metrics"]["type_name"] == "600 x 600mm Grid"
+            && (d["metrics"]["fallback_mm"].as_f64().unwrap() - 20.0).abs() < 1e-6
+    }));
+    assert!(cr_warns.iter().any(|d| {
+        d["metrics"]["kind"] == "roof"
+            && d["metrics"]["type_name"] == "Generic Standing Seam"
+            && (d["metrics"]["fallback_mm"].as_f64().unwrap() - 300.0).abs() < 1e-6
+    }));
 }

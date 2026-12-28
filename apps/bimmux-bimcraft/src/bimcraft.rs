@@ -8783,14 +8783,15 @@ fn sync_ir_system_types_to_bimc(
             {
                 th
             } else {
+                let fallback_mm = default_surface_thickness_mm(kind);
                 emit_type_thickness_fallback_warn(
                     kind,
                     name,
-                    200.0,
+                    fallback_mm,
                     fallback_warned_types,
                     diagnostics,
                 );
-                200.0
+                fallback_mm
             }
         };
 
@@ -9007,10 +9008,19 @@ fn parse_dim_token_inner(s: &str, allow_zero: bool) -> Option<(f64, ParsedLength
     Some((val, ParsedLengthUnit::None, i))
 }
 
+fn default_surface_thickness_mm(kind: &str) -> f64 {
+    match kind {
+        "ceiling" => 20.0,
+        "roof" => 300.0,
+        _ => 200.0,
+    }
+}
+
 /// Parse a single explicit-unit thickness in mm from a wall/floor/roof/ceiling type name such as
 /// `"Generic Floor - 400mm"`, `"Generic - 150mm"`, `"Slab 250 mm"`, `"Стена 200мм"`, `"Wall 12\""`,
-/// or `"Floor 0.4m"`. Requires an explicit length unit so bare numbers like `"Type 2"` or `"C25"`
-/// are never mistaken for thicknesses.
+/// `"Box 200mm"`, or `"Floor 0.4m"`. Requires an explicit length unit so bare numbers like
+/// `"Type 2"` or `"C25"` are never mistaken for thicknesses, and rejects either half of a 2D
+/// `W x H` dimension pair (e.g. `"600 x 600mm Grid"`, `"2' x 4' ACT System"`, `"Tile 300mm x 600mm"`).
 fn parse_thickness_from_type_name(type_name: &str) -> Option<f64> {
     const MIN_THICK_MM: f64 = 1.0;
     const MAX_THICK_MM: f64 = 5000.0;
@@ -9024,12 +9034,33 @@ fn parse_thickness_from_type_name(type_name: &str) -> Option<f64> {
             if !mid_token {
                 if let Some((val, unit, len)) = parse_dim_token(&type_name[pos..]) {
                     if unit != ParsedLengthUnit::None {
+                        let before = type_name[..pos].trim_end();
+                        let preceded_by_pair_sep = before.chars().next_back().is_some_and(|c| {
+                            if matches!(c, '×' | '*') {
+                                true
+                            } else if matches!(c, 'x' | 'X' | 'х' | 'Х') {
+                                before[..before.len() - c.len_utf8()]
+                                    .chars()
+                                    .next_back()
+                                    .is_none_or(|pc| !pc.is_alphabetic())
+                            } else {
+                                false
+                            }
+                        });
                         let after = type_name[pos + len..].trim_start();
-                        let is_pair_sep = after
-                            .chars()
-                            .next()
-                            .is_some_and(|c| matches!(c, 'x' | 'X' | '×' | 'х' | 'Х' | '*'));
-                        if !is_pair_sep {
+                        let followed_by_pair_sep = after.chars().next().is_some_and(|c| {
+                            if matches!(c, '×' | '*') {
+                                true
+                            } else if matches!(c, 'x' | 'X' | 'х' | 'Х') {
+                                after[c.len_utf8()..]
+                                    .chars()
+                                    .next()
+                                    .is_none_or(|nc| !nc.is_alphabetic())
+                            } else {
+                                false
+                            }
+                        });
+                        if !preceded_by_pair_sep && !followed_by_pair_sep {
                             let mm = val * unit.to_mm_factor();
                             if mm.is_finite() && (MIN_THICK_MM..=MAX_THICK_MM).contains(&mm) {
                                 return Some(mm);
@@ -9085,7 +9116,8 @@ fn emit_type_thickness_fallback_warn(
 /// 2. Matching `system_types[]` entry (`layers` sum or `thickness_mm`)
 /// 3. Existing `--base` `types.<kind>.<type_name>.thickness`
 /// 4. Structured single-dimension parsing from `type_name` (e.g. `"400mm"`, `"150 mm"`, `"200мм"`, `"12\""`)
-/// 5. Fallback `200.0` mm WITH explicit `"BIMCRAFT_TYPE_THICKNESS_FALLBACK"` warning.
+/// 5. Kind-specific fallback (`ceiling => 20.0`, `roof => 300.0`, `wall | floor => 200.0` mm)
+///    WITH explicit `"BIMCRAFT_TYPE_THICKNESS_FALLBACK"` warning.
 ///
 /// Never clobbers compound layered or curtain wall types (where BIMCraft enforces `thickness == sum(layers)`).
 #[allow(clippy::too_many_arguments)]
@@ -9135,14 +9167,15 @@ fn ensure_bimc_surface_type(
     {
         th
     } else {
+        let fallback_mm = default_surface_thickness_mm(kind);
         emit_type_thickness_fallback_warn(
             kind,
             type_name,
-            200.0,
+            fallback_mm,
             fallback_warned_types,
             diagnostics,
         );
-        200.0
+        fallback_mm
     };
     types_kind.insert(type_name.to_string(), json!({ "thickness": resolved }));
 }
