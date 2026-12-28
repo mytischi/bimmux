@@ -884,6 +884,9 @@ fn compile_scene_element(
                     transform_pt_m_val(pt, opts.offset_mm, opts.rotation_deg);
                 }
             }
+            if let Some(ctr) = sym.get_mut("center_m") {
+                transform_pt_m_val(ctr, opts.offset_mm, opts.rotation_deg);
+            }
         }
         let (sr, cr) = opts.rotation_deg.to_radians().sin_cos();
         let has_rot = opts.rotation_deg.abs() > 1e-9;

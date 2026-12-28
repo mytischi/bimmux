@@ -81,6 +81,7 @@ namespace Bimmux.RevitDaemon
             Ge,
             Eq,
             Ne,
+            Not,
             Eof
         }
 
@@ -94,7 +95,7 @@ namespace Bimmux.RevitDaemon
 
         private static readonly HashSet<string> KnownFunctions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "min", "max", "abs", "sqrt"
+            "min", "max", "abs", "sqrt", "not"
         };
 
         internal static string NormalizeExprKey(string expr)
@@ -226,6 +227,7 @@ namespace Bimmux.RevitDaemon
                     case '<': tokens.Add(new Token(TokKind.Lt, "<")); i++; continue;
                     case '>': tokens.Add(new Token(TokKind.Gt, ">")); i++; continue;
                     case '=': tokens.Add(new Token(TokKind.Eq, "=")); i++; continue;
+                    case '!': tokens.Add(new Token(TokKind.Not, "!")); i++; continue;
                 }
 
                 // Number literal
@@ -348,6 +350,11 @@ namespace Bimmux.RevitDaemon
                 pos++;
                 return new UnaryNode("-", ParseUnary(toks, ref pos));
             }
+            if (t.Kind == TokKind.Not)
+            {
+                pos++;
+                return new UnaryNode("!", ParseUnary(toks, ref pos));
+            }
             if (t.Kind == TokKind.Number)
             {
                 pos++;
@@ -457,6 +464,7 @@ namespace Bimmux.RevitDaemon
             if (node is UnaryNode un)
             {
                 double val = Evaluate(un.Operand, vars);
+                if (un.Op == "!") return Math.Abs(val) <= 1e-9 ? 1.0 : 0.0;
                 return un.Op == "-" ? -val : val;
             }
             if (node is BinaryNode bn)
@@ -488,6 +496,7 @@ namespace Bimmux.RevitDaemon
                     case "sqrt": return Math.Sqrt(Math.Max(0.0, Evaluate(fn.Args[0], vars)));
                     case "min": return Math.Min(Evaluate(fn.Args[0], vars), Evaluate(fn.Args[1], vars));
                     case "max": return Math.Max(Evaluate(fn.Args[0], vars), Evaluate(fn.Args[1], vars));
+                    case "not": return Math.Abs(Evaluate(fn.Args[0], vars)) <= 1e-9 ? 1.0 : 0.0;
                 }
             }
             throw new InvalidOperationException("Unsupported AST node.");
@@ -550,7 +559,7 @@ namespace Bimmux.RevitDaemon
                 }
                 return true; // Default BIMCraft parameter spec is Length
             }
-            if (node is UnaryNode un) return InferIsLength(un.Operand, paramIsLength);
+            if (node is UnaryNode un) return un.Op == "!" ? false : InferIsLength(un.Operand, paramIsLength);
             if (node is FuncNode fn)
             {
                 if (fn.Name == "min" || fn.Name == "max" || fn.Name == "abs")
@@ -598,6 +607,11 @@ namespace Bimmux.RevitDaemon
 
             if (node is UnaryNode un)
             {
+                if (un.Op == "!")
+                {
+                    string negInner = EmitNode(un.Operand, paramNameMap, paramIsLength, expectLength: false, ref usesWallThickness);
+                    return $"not({negInner})";
+                }
                 string inner = EmitNode(un.Operand, paramNameMap, paramIsLength, expectLength, ref usesWallThickness);
                 if (un.Operand is BinaryNode)
                     return $"{un.Op}({inner})";
@@ -625,6 +639,11 @@ namespace Bimmux.RevitDaemon
                     bool argLen = fn.Name == "abs" && (expectLength || InferIsLength(fn.Args[0], paramIsLength));
                     string a = EmitNode(fn.Args[0], paramNameMap, paramIsLength, argLen, ref usesWallThickness);
                     return $"{fn.Name}({a})";
+                }
+                if (fn.Name == "not" && fn.Args.Count == 1)
+                {
+                    string a = EmitNode(fn.Args[0], paramNameMap, paramIsLength, expectLength: false, ref usesWallThickness);
+                    return $"not({a})";
                 }
                 throw new NotSupportedException($"Unsupported Revit formula function '{fn.Name}'.");
             }
@@ -1511,6 +1530,334 @@ namespace Bimmux.RevitDaemon
             };
             return true;
         }
+
+        internal const double DefaultDotSymbolRadiusMm = 15.0;
+
+        internal sealed class PlannedSymbolicCurve2D
+        {
+            public string Kind { get; set; } // "line" or "arc"
+            public double StartX { get; set; }
+            public double StartY { get; set; }
+            public double EndX { get; set; }
+            public double EndY { get; set; }
+            public double MidX { get; set; }
+            public double MidY { get; set; }
+        }
+
+        internal sealed class PlannedSymbolVisibility
+        {
+            public bool HasVisibilityControl { get; set; }
+            public bool IsStaticallyHidden { get; set; }
+            public string DirectParameterName { get; set; }
+            public string FormulaExpression { get; set; }
+        }
+
+        internal static List<PlannedSymbolicCurve2D> SplitCircleToHalfArcsMm(double cx, double cy, double radius)
+        {
+            // Revit FamilyCreate.NewSymbolicCurve requires bounded curves; full 2*pi arcs are split into two 180-deg arcs.
+            return new List<PlannedSymbolicCurve2D>(2)
+            {
+                new PlannedSymbolicCurve2D
+                {
+                    Kind = "arc",
+                    StartX = cx + radius,
+                    StartY = cy,
+                    MidX = cx,
+                    MidY = cy + radius,
+                    EndX = cx - radius,
+                    EndY = cy
+                },
+                new PlannedSymbolicCurve2D
+                {
+                    Kind = "arc",
+                    StartX = cx - radius,
+                    StartY = cy,
+                    MidX = cx,
+                    MidY = cy - radius,
+                    EndX = cx + radius,
+                    EndY = cy
+                }
+            };
+        }
+
+        private static bool TryEvalSymbolPoint2D(
+            Dictionary<string, object> sym,
+            string[] xKeys,
+            string[] yKeys,
+            string[] arrKeys,
+            IEnumerable<string> knownNames,
+            IReadOnlyDictionary<string, double> vars,
+            out double x,
+            out double y)
+        {
+            x = 0.0;
+            y = 0.0;
+            if (sym == null) return false;
+            int pairCount = Math.Min(xKeys.Length, yKeys.Length);
+            for (int i = 0; i < pairCount; i++)
+            {
+                if (sym.TryGetValue(xKeys[i], out var xo) && sym.TryGetValue(yKeys[i], out var yo) &&
+                    TryEvalRawExpr(xo, knownNames, vars, out x) &&
+                    TryEvalRawExpr(yo, knownNames, vars, out y))
+                {
+                    return true;
+                }
+            }
+            foreach (var ak in arrKeys)
+            {
+                if (sym.TryGetValue(ak, out var ao) && TryEvalPt2(ao, knownNames, vars, out x, out y))
+                    return true;
+            }
+            return false;
+        }
+
+        internal static bool TryPlanSymbolicCurves2D(
+            Dictionary<string, object> sym,
+            IEnumerable<string> knownNames,
+            IReadOnlyDictionary<string, double> vars,
+            out List<PlannedSymbolicCurve2D> curves,
+            out string errorReason,
+            double defaultDotRadius = DefaultDotSymbolRadiusMm,
+            double minRadius = 0.5)
+        {
+            curves = new List<PlannedSymbolicCurve2D>();
+            errorReason = null;
+            if (sym == null)
+            {
+                errorReason = "null symbol entry";
+                return false;
+            }
+
+            string kind = (JsonCodec.GetString(sym, "type", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
+            if (kind == "line")
+            {
+                double x0, y0, x1, y1;
+                bool ok = false;
+                if (sym.TryGetValue("x0", out var x0o) && sym.TryGetValue("y0", out var y0o) &&
+                    sym.TryGetValue("x1", out var x1o) && sym.TryGetValue("y1", out var y1o) &&
+                    TryEvalRawExpr(x0o, knownNames, vars, out x0) &&
+                    TryEvalRawExpr(y0o, knownNames, vars, out y0) &&
+                    TryEvalRawExpr(x1o, knownNames, vars, out x1) &&
+                    TryEvalRawExpr(y1o, knownNames, vars, out y1))
+                {
+                    ok = true;
+                }
+                else if (sym.TryGetValue("start", out var sObj) && sym.TryGetValue("end", out var eObj) &&
+                         TryEvalPt2(sObj, knownNames, vars, out x0, out y0) &&
+                         TryEvalPt2(eObj, knownNames, vars, out x1, out y1))
+                {
+                    ok = true;
+                }
+                else
+                {
+                    x0 = y0 = x1 = y1 = 0.0;
+                }
+
+                if (!ok)
+                {
+                    errorReason = "missing or invalid line endpoints";
+                    return false;
+                }
+                double dx = x1 - x0;
+                double dy = y1 - y0;
+                if (Math.Sqrt(dx * dx + dy * dy) <= 1e-4)
+                {
+                    errorReason = "degenerate zero-length line";
+                    return false;
+                }
+                curves.Add(new PlannedSymbolicCurve2D
+                {
+                    Kind = "line",
+                    StartX = x0,
+                    StartY = y0,
+                    EndX = x1,
+                    EndY = y1,
+                    MidX = 0.5 * (x0 + x1),
+                    MidY = 0.5 * (y0 + y1)
+                });
+                return true;
+            }
+
+            if (kind == "arc")
+            {
+                if (!TryEvalSymbolPoint2D(sym, new[] { "cx", "x" }, new[] { "cy", "y" }, new[] { "center", "centre" }, knownNames, vars, out double cx, out double cy))
+                {
+                    errorReason = "missing or invalid arc center";
+                    return false;
+                }
+                if (!sym.TryGetValue("radius", out var rObj) || !TryEvalRawExpr(rObj, knownNames, vars, out double r) || r <= minRadius)
+                {
+                    errorReason = "missing or degenerate arc radius";
+                    return false;
+                }
+                double a0Deg = 0.0;
+                if (sym.TryGetValue("start_deg", out var sDegObj) && sDegObj != null)
+                {
+                    if (!TryEvalRawExpr(sDegObj, knownNames, vars, out a0Deg))
+                    {
+                        errorReason = "invalid arc start_deg";
+                        return false;
+                    }
+                }
+                double a1Deg = 90.0;
+                if (sym.TryGetValue("end_deg", out var eDegObj) && eDegObj != null)
+                {
+                    if (!TryEvalRawExpr(eDegObj, knownNames, vars, out a1Deg))
+                    {
+                        errorReason = "invalid arc end_deg";
+                        return false;
+                    }
+                }
+                double spanDeg = a1Deg - a0Deg;
+                if (Math.Abs(spanDeg) <= 1e-3)
+                {
+                    errorReason = "degenerate zero-sweep arc";
+                    return false;
+                }
+                if (Math.Abs(spanDeg) >= 359.5)
+                {
+                    curves.AddRange(SplitCircleToHalfArcsMm(cx, cy, r));
+                    return true;
+                }
+
+                double a0Rad = a0Deg * Math.PI / 180.0;
+                double a1Rad = a1Deg * Math.PI / 180.0;
+                double midRad = 0.5 * (a0Rad + a1Rad);
+                curves.Add(new PlannedSymbolicCurve2D
+                {
+                    Kind = "arc",
+                    StartX = cx + r * Math.Cos(a0Rad),
+                    StartY = cy + r * Math.Sin(a0Rad),
+                    MidX = cx + r * Math.Cos(midRad),
+                    MidY = cy + r * Math.Sin(midRad),
+                    EndX = cx + r * Math.Cos(a1Rad),
+                    EndY = cy + r * Math.Sin(a1Rad)
+                });
+                return true;
+            }
+
+            if (kind == "circle")
+            {
+                if (!TryEvalSymbolPoint2D(sym, new[] { "cx", "x" }, new[] { "cy", "y" }, new[] { "center", "centre" }, knownNames, vars, out double cx, out double cy))
+                {
+                    errorReason = "missing or invalid circle center";
+                    return false;
+                }
+                if (!sym.TryGetValue("radius", out var rObj) || !TryEvalRawExpr(rObj, knownNames, vars, out double r) || r <= minRadius)
+                {
+                    errorReason = "missing or degenerate circle radius";
+                    return false;
+                }
+                curves.AddRange(SplitCircleToHalfArcsMm(cx, cy, r));
+                return true;
+            }
+
+            if (kind == "dot")
+            {
+                if (!TryEvalSymbolPoint2D(sym, new[] { "cx", "x" }, new[] { "cy", "y" }, new[] { "center", "centre", "at", "point" }, knownNames, vars, out double cx, out double cy))
+                {
+                    errorReason = "missing or invalid dot center";
+                    return false;
+                }
+                double r = defaultDotRadius;
+                if (sym.TryGetValue("radius", out var rObj) && rObj != null)
+                {
+                    if (!TryEvalRawExpr(rObj, knownNames, vars, out r))
+                    {
+                        errorReason = "invalid dot radius";
+                        return false;
+                    }
+                }
+                if (r <= Math.Min(minRadius, 0.1))
+                {
+                    errorReason = "degenerate dot radius";
+                    return false;
+                }
+                curves.AddRange(SplitCircleToHalfArcsMm(cx, cy, r));
+                return true;
+            }
+
+            errorReason = $"unsupported symbol type '{kind}'";
+            return false;
+        }
+
+        internal static PlannedSymbolVisibility PlanSymbolVisibility(
+            Dictionary<string, object> sym,
+            IEnumerable<string> knownYesNoParamNames = null)
+        {
+            var result = new PlannedSymbolVisibility();
+            if (sym == null) return result;
+
+            object visObj = null;
+            if (!sym.TryGetValue("visible", out visObj) || visObj == null)
+            {
+                if (!sym.TryGetValue("visible_param", out visObj) || visObj == null)
+                    return result;
+            }
+
+            if (visObj is bool b)
+            {
+                if (!b)
+                {
+                    result.HasVisibilityControl = true;
+                    result.IsStaticallyHidden = true;
+                }
+                return result;
+            }
+
+            if (visObj is string s)
+            {
+                string trimmed = s.Trim();
+                if (string.IsNullOrEmpty(trimmed) || trimmed.Equals("true", StringComparison.OrdinalIgnoreCase))
+                    return result;
+                if (trimmed.Equals("false", StringComparison.OrdinalIgnoreCase))
+                {
+                    result.HasVisibilityControl = true;
+                    result.IsStaticallyHidden = true;
+                    return result;
+                }
+
+                result.HasVisibilityControl = true;
+                bool hasOperators = trimmed.IndexOfAny(new[] { '<', '>', '=', '!', '+', '-', '*', '/', '(', ')', ',' }) >= 0;
+                if (!hasOperators)
+                {
+                    string canonical = trimmed;
+                    if (knownYesNoParamNames != null)
+                    {
+                        foreach (var kp in knownYesNoParamNames)
+                        {
+                            if (!string.IsNullOrWhiteSpace(kp) && string.Equals(kp.Trim(), trimmed, StringComparison.OrdinalIgnoreCase))
+                            {
+                                canonical = kp.Trim();
+                                break;
+                            }
+                        }
+                    }
+                    result.DirectParameterName = canonical;
+                    result.FormulaExpression = canonical;
+                }
+                else
+                {
+                    result.FormulaExpression = trimmed;
+                }
+                return result;
+            }
+
+            try
+            {
+                double num = Convert.ToDouble(visObj, CultureInfo.InvariantCulture);
+                if (Math.Abs(num) <= 1e-9)
+                {
+                    result.HasVisibilityControl = true;
+                    result.IsStaticallyHidden = true;
+                }
+            }
+            catch
+            {
+                // Non-numeric / non-string / non-bool visibility values default to visible.
+            }
+            return result;
+        }
     }
 
     internal static partial class BimBuilder
@@ -1802,6 +2149,8 @@ namespace Bimmux.RevitDaemon
                 var paramSyms = new List<Dictionary<string, object>>();
                 if (paramSpec != null && paramSpec.TryGetValue("symbols_2d", out var psObj) && psObj is IList<object> psList)
                     paramSyms.AddRange(psList.OfType<Dictionary<string, object>>());
+                if (paramSyms.Count == 0 && def.TryGetValue("symbols_2d", out var topSymObj) && topSymObj is IList<object> topSymList)
+                    paramSyms.AddRange(topSymList.OfType<Dictionary<string, object>>());
                 bool has2DSymbols = paramSyms.Count > 0;
 
                 int compiledParametricForms = 0;
@@ -2144,6 +2493,15 @@ namespace Bimmux.RevitDaemon
 
                     FamilyParameter GetOrCreateVisibilityParam(string rawVisExpr)
                     {
+                        string trimmedVis = (rawVisExpr ?? string.Empty).Trim();
+                        if (!string.IsNullOrEmpty(trimmedVis) &&
+                            trimmedVis.IndexOfAny(new[] { '<', '>', '=', '!', '+', '-', '*', '/', '(', ')', ',' }) < 0 &&
+                            paramMap.TryGetValue(trimmedVis, out var directVisFp) &&
+                            directVisFp?.Definition?.GetDataType() == SpecTypeId.Boolean.YesNo)
+                        {
+                            return directVisFp;
+                        }
+
                         string normKey = ParametricFormulaEngine.NormalizeExprKey(rawVisExpr);
                         if (visParams.TryGetValue(normKey, out var cachedV))
                             return cachedV;
@@ -2790,17 +3148,73 @@ namespace Bimmux.RevitDaemon
                         }
                     }
 
-                    // 1g. Compile parametric 2D SymbolicCurves (e.g. flexing Door Plan Swing!)
+                    // 1g. Compile parametric 2D SymbolicCurves (e.g. flexing Door Plan Swing, circles, dots, visibility)
+                    double symShortTol = famDoc.Application.ShortCurveTolerance;
                     foreach (var sym in paramSyms)
                     {
                         var snapSx = new HashSet<string>(xPlanes.Keys, StringComparer.OrdinalIgnoreCase);
                         var snapSy = new HashSet<string>(yPlanes.Keys, StringComparer.OrdinalIgnoreCase);
+                        var snapSv = new HashSet<string>(visParams.Keys, StringComparer.OrdinalIgnoreCase);
                         using (var stx = new SubTransaction(famDoc))
                         {
                             stx.Start();
                             try
                             {
                                 string sType = (JsonCodec.GetString(sym, "type", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
+                                var visPlan = ParametricFormulaEngine.PlanSymbolVisibility(sym, paramMap.Keys);
+                                if (visPlan.IsStaticallyHidden)
+                                {
+                                    stx.Commit();
+                                    continue;
+                                }
+
+                                FamilyParameter symVisFp = null;
+                                if (visPlan.HasVisibilityControl)
+                                {
+                                    if (!string.IsNullOrWhiteSpace(visPlan.DirectParameterName))
+                                    {
+                                        if (paramMap.TryGetValue(visPlan.DirectParameterName, out var directFp) &&
+                                            directFp?.Definition?.GetDataType() == SpecTypeId.Boolean.YesNo)
+                                        {
+                                            symVisFp = directFp;
+                                        }
+                                        else
+                                        {
+                                            b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                            {
+                                                ["source"] = "tier2_symbols_2d",
+                                                ["severity"] = "warning",
+                                                ["sync_key"] = key,
+                                                ["message"] = $"Visibility parameter '{visPlan.DirectParameterName}' for 2D symbol ({sType}) in '{famName}' was not found as a Yes/No family parameter."
+                                            });
+                                        }
+                                    }
+                                    else if (!string.IsNullOrWhiteSpace(visPlan.FormulaExpression))
+                                    {
+                                        symVisFp = GetOrCreateVisibilityParam(visPlan.FormulaExpression);
+                                    }
+                                }
+
+                                void BindSymbolVisibility(SymbolicCurve scCurve)
+                                {
+                                    if (symVisFp == null || scCurve == null) return;
+                                    var ivp = scCurve.get_Parameter(BuiltInParameter.IS_VISIBLE_PARAM);
+                                    if (ivp != null && famMgr.CanElementParameterBeAssociated(ivp))
+                                    {
+                                        famMgr.AssociateElementParameterToFamilyParameter(ivp, symVisFp);
+                                    }
+                                    else
+                                    {
+                                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                        {
+                                            ["source"] = "tier2_symbols_2d",
+                                            ["severity"] = "warning",
+                                            ["sync_key"] = key,
+                                            ["message"] = $"Could not associate IS_VISIBLE_PARAM on 2D symbol ({sType}) in '{famName}' with '{symVisFp.Definition?.Name}'."
+                                        });
+                                    }
+                                }
+
                                 string symSubcatName = (JsonCodec.GetString(sym, "subcategory", string.Empty) ?? string.Empty).Trim();
                                 if (string.IsNullOrEmpty(symSubcatName))
                                     symSubcatName = (JsonCodec.GetString(sym, "style", string.Empty) ?? string.Empty).Trim();
@@ -2820,76 +3234,113 @@ namespace Bimmux.RevitDaemon
                                     if (targetSub == null)
                                     {
                                         try { targetSub = famDoc.Settings.Categories.NewSubcategory(famCat, symSubcatName); }
-                                        catch { }
+                                        catch (Exception subEx)
+                                        {
+                                            b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                            {
+                                                ["source"] = "tier2_symbols_2d",
+                                                ["severity"] = "warning",
+                                                ["sync_key"] = key,
+                                                ["message"] = $"Could not create subcategory '{symSubcatName}' for 2D symbol in '{famName}': {subEx.Message}"
+                                            });
+                                        }
                                     }
                                     gs = targetSub?.GetGraphicsStyle(GraphicsStyleType.Projection);
                                 }
                                 if (gs == null)
                                     gs = subPlanSwing?.GetGraphicsStyle(GraphicsStyleType.Projection);
 
+                                if (!ParametricFormulaEngine.TryPlanSymbolicCurves2D(sym, knownNames, buildVarsMm, out var plannedCurves, out string planErr))
+                                {
+                                    b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                    {
+                                        ["source"] = "tier2_symbols_2d",
+                                        ["severity"] = "warning",
+                                        ["sync_key"] = key,
+                                        ["message"] = $"Skipped parametric 2D symbol ({sType}) in '{famName}': {planErr}"
+                                    });
+                                    stx.Commit();
+                                    continue;
+                                }
+
                                 if (sType == "line")
                                 {
-                                    string x0e = ReadExprString(sym, "x0");
-                                    string y0e = ReadExprString(sym, "y0");
-                                    string x1e = ReadExprString(sym, "x1");
-                                    string y1e = ReadExprString(sym, "y1");
-                                    var rpX0 = GetOrCreateAxisPlane('x', x0e, out double x0Mm);
-                                    var rpY0 = GetOrCreateAxisPlane('y', y0e, out double y0Mm);
-                                    var rpX1 = GetOrCreateAxisPlane('x', x1e, out double x1Mm);
-                                    var rpY1 = GetOrCreateAxisPlane('y', y1e, out double y1Mm);
-                                    var p0 = new XYZ(x0Mm * Tier2MmToFt, y0Mm * Tier2MmToFt, 0.0);
-                                    var p1 = new XYZ(x1Mm * Tier2MmToFt, y1Mm * Tier2MmToFt, 0.0);
-                                    if (p0.DistanceTo(p1) > famDoc.Application.ShortCurveTolerance)
+                                    bool hasExprEndpoints = sym.ContainsKey("x0") && sym.ContainsKey("y0") && sym.ContainsKey("x1") && sym.ContainsKey("y1");
+                                    var pc = plannedCurves[0];
+                                    var p0 = new XYZ(pc.StartX * Tier2MmToFt, pc.StartY * Tier2MmToFt, 0.0);
+                                    var p1 = new XYZ(pc.EndX * Tier2MmToFt, pc.EndY * Tier2MmToFt, 0.0);
+                                    if (p0.DistanceTo(p1) > symShortTol)
                                     {
                                         var sc = famDoc.FamilyCreate.NewSymbolicCurve(Line.CreateBound(p0, p1), refSketchPlane);
                                         if (gs != null) sc.Subcategory = gs;
-                                        if (Math.Abs(x0Mm - x1Mm) < 0.2)
+                                        BindSymbolVisibility(sc);
+                                        if (hasExprEndpoints)
                                         {
-                                            var al = famDoc.FamilyCreate.NewAlignment(planView, rpX0.GetReference(), sc.GeometryCurve.Reference);
-                                            al.IsLocked = true;
-                                            var a0 = famDoc.FamilyCreate.NewAlignment(planView, rpY0.GetReference(), sc.GeometryCurve.GetEndPointReference(0));
-                                            a0.IsLocked = true;
-                                            var a1 = famDoc.FamilyCreate.NewAlignment(planView, rpY1.GetReference(), sc.GeometryCurve.GetEndPointReference(1));
-                                            a1.IsLocked = true;
-                                        }
-                                        else if (Math.Abs(y0Mm - y1Mm) < 0.2)
-                                        {
-                                            var al = famDoc.FamilyCreate.NewAlignment(planView, rpY0.GetReference(), sc.GeometryCurve.Reference);
-                                            al.IsLocked = true;
-                                            var a0 = famDoc.FamilyCreate.NewAlignment(planView, rpX0.GetReference(), sc.GeometryCurve.GetEndPointReference(0));
-                                            a0.IsLocked = true;
-                                            var a1 = famDoc.FamilyCreate.NewAlignment(planView, rpX1.GetReference(), sc.GeometryCurve.GetEndPointReference(1));
-                                            a1.IsLocked = true;
+                                            string x0e = ReadExprString(sym, "x0");
+                                            string y0e = ReadExprString(sym, "y0");
+                                            string x1e = ReadExprString(sym, "x1");
+                                            string y1e = ReadExprString(sym, "y1");
+                                            var rpX0 = GetOrCreateAxisPlane('x', x0e, out double x0Mm);
+                                            var rpY0 = GetOrCreateAxisPlane('y', y0e, out double y0Mm);
+                                            var rpX1 = GetOrCreateAxisPlane('x', x1e, out double x1Mm);
+                                            var rpY1 = GetOrCreateAxisPlane('y', y1e, out double y1Mm);
+                                            if (Math.Abs(x0Mm - x1Mm) < 0.2)
+                                            {
+                                                var al = famDoc.FamilyCreate.NewAlignment(planView, rpX0.GetReference(), sc.GeometryCurve.Reference);
+                                                al.IsLocked = true;
+                                                var a0 = famDoc.FamilyCreate.NewAlignment(planView, rpY0.GetReference(), sc.GeometryCurve.GetEndPointReference(0));
+                                                a0.IsLocked = true;
+                                                var a1 = famDoc.FamilyCreate.NewAlignment(planView, rpY1.GetReference(), sc.GeometryCurve.GetEndPointReference(1));
+                                                a1.IsLocked = true;
+                                            }
+                                            else if (Math.Abs(y0Mm - y1Mm) < 0.2)
+                                            {
+                                                var al = famDoc.FamilyCreate.NewAlignment(planView, rpY0.GetReference(), sc.GeometryCurve.Reference);
+                                                al.IsLocked = true;
+                                                var a0 = famDoc.FamilyCreate.NewAlignment(planView, rpX0.GetReference(), sc.GeometryCurve.GetEndPointReference(0));
+                                                a0.IsLocked = true;
+                                                var a1 = famDoc.FamilyCreate.NewAlignment(planView, rpX1.GetReference(), sc.GeometryCurve.GetEndPointReference(1));
+                                                a1.IsLocked = true;
+                                            }
                                         }
                                         compiledSymbols++;
                                     }
                                 }
                                 else if (sType == "arc")
                                 {
-                                    string cxe = ReadExprString(sym, "cx");
-                                    string cye = ReadExprString(sym, "cy");
-                                    string re = ReadExprString(sym, "radius");
-                                    double a0Deg = GetDouble(sym, "start_deg", 0.0);
-                                    double a1Deg = GetDouble(sym, "end_deg", 90.0);
-                                    double a0Rad = a0Deg * Math.PI / 180.0;
-                                    double a1Rad = a1Deg * Math.PI / 180.0;
-
-                                    double cxMm = ParametricFormulaEngine.Evaluate(ParametricFormulaEngine.Parse(cxe, knownNames), buildVarsMm);
-                                    double cyMm = ParametricFormulaEngine.Evaluate(ParametricFormulaEngine.Parse(cye, knownNames), buildVarsMm);
-                                    double rMm = ParametricFormulaEngine.Evaluate(ParametricFormulaEngine.Parse(re, knownNames), buildVarsMm);
-
-                                    if (rMm > 5.0 && Math.Abs(a1Deg - a0Deg) > 1.0)
+                                    bool canAlignQuarterArc = plannedCurves.Count == 1 && sym.ContainsKey("cx") && sym.ContainsKey("cy") && sym.ContainsKey("radius");
+                                    double a0Deg = 0.0;
+                                    double a1Deg = 90.0;
+                                    if (canAlignQuarterArc)
                                     {
-                                        double midRad = (a0Rad + a1Rad) * 0.5;
-                                        var pStart = new XYZ((cxMm + rMm * Math.Cos(a0Rad)) * Tier2MmToFt, (cyMm + rMm * Math.Sin(a0Rad)) * Tier2MmToFt, 0.0);
-                                        var pEnd   = new XYZ((cxMm + rMm * Math.Cos(a1Rad)) * Tier2MmToFt, (cyMm + rMm * Math.Sin(a1Rad)) * Tier2MmToFt, 0.0);
-                                        var pMid   = new XYZ((cxMm + rMm * Math.Cos(midRad)) * Tier2MmToFt, (cyMm + rMm * Math.Sin(midRad)) * Tier2MmToFt, 0.0);
+                                        string a0e = sym.ContainsKey("start_deg") ? ReadExprString(sym, "start_deg") : "0";
+                                        string a1e = sym.ContainsKey("end_deg") ? ReadExprString(sym, "end_deg") : "90";
+                                        a0Deg = ParametricFormulaEngine.Evaluate(ParametricFormulaEngine.Parse(a0e, knownNames), buildVarsMm);
+                                        a1Deg = ParametricFormulaEngine.Evaluate(ParametricFormulaEngine.Parse(a1e, knownNames), buildVarsMm);
+                                    }
+
+                                    int emittedArcs = 0;
+                                    foreach (var pc in plannedCurves)
+                                    {
+                                        var pStart = new XYZ(pc.StartX * Tier2MmToFt, pc.StartY * Tier2MmToFt, 0.0);
+                                        var pEnd   = new XYZ(pc.EndX * Tier2MmToFt, pc.EndY * Tier2MmToFt, 0.0);
+                                        var pMid   = new XYZ(pc.MidX * Tier2MmToFt, pc.MidY * Tier2MmToFt, 0.0);
+                                        if (pStart.DistanceTo(pEnd) <= symShortTol || pStart.DistanceTo(pMid) <= symShortTol)
+                                            continue;
                                         var sc = famDoc.FamilyCreate.NewSymbolicCurve(Arc.Create(pStart, pEnd, pMid), refSketchPlane);
                                         if (gs != null) sc.Subcategory = gs;
+                                        BindSymbolVisibility(sc);
+                                        emittedArcs++;
 
-                                        if (Math.Abs(Math.Abs(a1Deg - a0Deg) - 90.0) < 0.5 &&
+                                        if (canAlignQuarterArc &&
+                                            Math.Abs(Math.Abs(a1Deg - a0Deg) - 90.0) < 0.5 &&
                                             Math.Abs(a0Deg % 90.0) < 0.5 && Math.Abs(a1Deg % 90.0) < 0.5)
                                         {
+                                            string cxe = ReadExprString(sym, "cx");
+                                            string cye = ReadExprString(sym, "cy");
+                                            string re = ReadExprString(sym, "radius");
+                                            double a0Rad = a0Deg * Math.PI / 180.0;
+                                            double a1Rad = a1Deg * Math.PI / 180.0;
                                             string sxExpr = Math.Abs(Math.Cos(a0Rad)) > 0.5 ? $"({cxe}) + ({(Math.Cos(a0Rad) > 0 ? "" : "-")}{re})" : cxe;
                                             string syExpr = Math.Abs(Math.Sin(a0Rad)) > 0.5 ? $"({cye}) + ({(Math.Sin(a0Rad) > 0 ? "" : "-")}{re})" : cye;
                                             string exExpr = Math.Abs(Math.Cos(a1Rad)) > 0.5 ? $"({cxe}) + ({(Math.Cos(a1Rad) > 0 ? "" : "-")}{re})" : cxe;
@@ -2905,8 +3356,66 @@ namespace Bimmux.RevitDaemon
                                             famDoc.FamilyCreate.NewAlignment(planView, rpEx.GetReference(), sc.GeometryCurve.GetEndPointReference(1)).IsLocked = true;
                                             famDoc.FamilyCreate.NewAlignment(planView, rpEy.GetReference(), sc.GeometryCurve.GetEndPointReference(1)).IsLocked = true;
                                         }
-                                        compiledSymbols++;
                                     }
+                                    if (emittedArcs > 0)
+                                        compiledSymbols++;
+                                }
+                                else if (sType == "circle" || sType == "dot")
+                                {
+                                    var createdHalfArcs = new List<SymbolicCurve>(plannedCurves.Count);
+                                    foreach (var pc in plannedCurves)
+                                    {
+                                        var pStart = new XYZ(pc.StartX * Tier2MmToFt, pc.StartY * Tier2MmToFt, 0.0);
+                                        var pEnd   = new XYZ(pc.EndX * Tier2MmToFt, pc.EndY * Tier2MmToFt, 0.0);
+                                        var pMid   = new XYZ(pc.MidX * Tier2MmToFt, pc.MidY * Tier2MmToFt, 0.0);
+                                        if (pStart.DistanceTo(pEnd) <= symShortTol || pStart.DistanceTo(pMid) <= symShortTol)
+                                            continue;
+                                        var sc = famDoc.FamilyCreate.NewSymbolicCurve(Arc.Create(pStart, pEnd, pMid), refSketchPlane);
+                                        if (gs != null) sc.Subcategory = gs;
+                                        BindSymbolVisibility(sc);
+                                        createdHalfArcs.Add(sc);
+                                    }
+
+                                    // Optional parametric diameter alignment for circles/dots with expression center + radius
+                                    if (createdHalfArcs.Count == 2 &&
+                                        (sym.ContainsKey("cx") || sym.ContainsKey("x")) &&
+                                        (sym.ContainsKey("cy") || sym.ContainsKey("y")))
+                                    {
+                                        string cxe = sym.ContainsKey("cx") ? ReadExprString(sym, "cx") : ReadExprString(sym, "x");
+                                        string cye = sym.ContainsKey("cy") ? ReadExprString(sym, "cy") : ReadExprString(sym, "y");
+                                        string re = sym.ContainsKey("radius")
+                                            ? ReadExprString(sym, "radius")
+                                            : ParametricFormulaEngine.FormatScalarLiteral(ParametricFormulaEngine.DefaultDotSymbolRadiusMm);
+                                        try
+                                        {
+                                            var rpSymRight = GetOrCreateAxisPlane('x', $"({cxe}) + ({re})", out _);
+                                            var rpSymLeft  = GetOrCreateAxisPlane('x', $"({cxe}) - ({re})", out _);
+                                            var rpSymCy    = GetOrCreateAxisPlane('y', cye, out _);
+
+                                            famDoc.FamilyCreate.NewAlignment(planView, rpSymRight.GetReference(), createdHalfArcs[0].GeometryCurve.GetEndPointReference(0)).IsLocked = true;
+                                            famDoc.FamilyCreate.NewAlignment(planView, rpSymCy.GetReference(), createdHalfArcs[0].GeometryCurve.GetEndPointReference(0)).IsLocked = true;
+                                            famDoc.FamilyCreate.NewAlignment(planView, rpSymLeft.GetReference(), createdHalfArcs[0].GeometryCurve.GetEndPointReference(1)).IsLocked = true;
+                                            famDoc.FamilyCreate.NewAlignment(planView, rpSymCy.GetReference(), createdHalfArcs[0].GeometryCurve.GetEndPointReference(1)).IsLocked = true;
+
+                                            famDoc.FamilyCreate.NewAlignment(planView, rpSymLeft.GetReference(), createdHalfArcs[1].GeometryCurve.GetEndPointReference(0)).IsLocked = true;
+                                            famDoc.FamilyCreate.NewAlignment(planView, rpSymCy.GetReference(), createdHalfArcs[1].GeometryCurve.GetEndPointReference(0)).IsLocked = true;
+                                            famDoc.FamilyCreate.NewAlignment(planView, rpSymRight.GetReference(), createdHalfArcs[1].GeometryCurve.GetEndPointReference(1)).IsLocked = true;
+                                            famDoc.FamilyCreate.NewAlignment(planView, rpSymCy.GetReference(), createdHalfArcs[1].GeometryCurve.GetEndPointReference(1)).IsLocked = true;
+                                        }
+                                        catch (Exception alignEx)
+                                        {
+                                            b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                            {
+                                                ["source"] = "tier2_symbols_2d",
+                                                ["severity"] = "warning",
+                                                ["sync_key"] = key,
+                                                ["message"] = $"Could not parametrically align 2D {sType} symbol in '{famName}' (curves preserved): {alignEx.Message}"
+                                            });
+                                        }
+                                    }
+
+                                    if (createdHalfArcs.Count > 0)
+                                        compiledSymbols++;
                                 }
                                 stx.Commit();
                             }
@@ -2915,6 +3424,7 @@ namespace Bimmux.RevitDaemon
                                 stx.RollBack();
                                 foreach (var k in xPlanes.Keys.Where(k => !snapSx.Contains(k)).ToList()) xPlanes.Remove(k);
                                 foreach (var k in yPlanes.Keys.Where(k => !snapSy.Contains(k)).ToList()) yPlanes.Remove(k);
+                                foreach (var k in visParams.Keys.Where(k => !snapSv.Contains(k)).ToList()) visParams.Remove(k);
                                 b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                                 {
                                     ["source"] = "tier2_symbols_2d",

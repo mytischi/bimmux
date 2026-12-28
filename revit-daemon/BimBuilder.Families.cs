@@ -1585,7 +1585,7 @@ namespace Bimmux.RevitDaemon
                     }
 
                     // 3. Emit 2D GOST Symbolic Curves on Ref. Level (if present)
-                    bool has2DSymbols = EmitSymbolicCurves2D(b, famDoc, def, key);
+                    bool has2DSymbols = EmitSymbolicCurves2D(b, famDoc, def, key, famMgr, addedParams);
 
                     // 4. Emit Tier-3 FreeFormElement Solids (shared or per-type visibility switched)
                     var bakedStats = EmitTier3BakedGeometry(b, famDoc, famMgr, def, createdTypes, addedParams, paramDefs, has2DSymbols, key);
@@ -1849,25 +1849,43 @@ namespace Bimmux.RevitDaemon
             BimBuildContext b,
             Document famDoc,
             Dictionary<string, object> def,
-            string defKey)
+            string defKey,
+            FamilyManager famMgr = null,
+            Dictionary<string, FamilyParameter> addedParams = null)
         {
             if (!def.TryGetValue("symbols_2d", out var symObj) || !(symObj is IList<object> symList) || symList.Count == 0)
                 return false;
 
-            SketchPlane planSketch = new FilteredElementCollector(famDoc)
-                .OfClass(typeof(SketchPlane))
-                .Cast<SketchPlane>()
-                .FirstOrDefault(sp =>
+            SketchPlane planSketch = null;
+            foreach (var sp in new FilteredElementCollector(famDoc).OfClass(typeof(SketchPlane)).Cast<SketchPlane>())
+            {
+                try
                 {
-                    try { return Math.Abs(sp.GetPlane().Normal.DotProduct(XYZ.BasisZ)) > 0.99; }
-                    catch { return false; }
-                });
+                    if (Math.Abs(sp.GetPlane().Normal.DotProduct(XYZ.BasisZ)) > 0.99)
+                    {
+                        planSketch = sp;
+                        break;
+                    }
+                }
+                catch (Exception spEx)
+                {
+                    b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["source"] = "tier3_symbols_2d",
+                        ["severity"] = "warning",
+                        ["sync_key"] = defKey,
+                        ["message"] = $"Skipped unreadable SketchPlane while locating plan plane: {spEx.Message}"
+                    });
+                }
+            }
             if (planSketch == null)
             {
                 planSketch = SketchPlane.Create(famDoc, Plane.CreateByNormalAndOrigin(XYZ.BasisZ, XYZ.Zero));
             }
 
             double shortTol = famDoc.Application.ShortCurveTolerance;
+            double defaultDotRadiusDoc = b.Ctx.FromFeet(ParametricFormulaEngine.DefaultDotSymbolRadiusMm * Tier2MmToFt);
+            double minRadiusDoc = b.Ctx.FromFeet(shortTol);
             int emitted = 0;
 
             foreach (var item in symList)
@@ -1876,36 +1894,124 @@ namespace Bimmux.RevitDaemon
                 string kind = (JsonCodec.GetString(sc, "type", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
                 try
                 {
-                    Curve curve = null;
-                    if (kind == "line" &&
-                        sc.TryGetValue("start", out var sObj) && sObj is IList<object> sArr && sArr.Count >= 2 &&
-                        sc.TryGetValue("end", out var eObj) && eObj is IList<object> eArr && eArr.Count >= 2)
+                    var visPlan = ParametricFormulaEngine.PlanSymbolVisibility(sc, addedParams?.Keys);
+                    if (visPlan.IsStaticallyHidden)
+                        continue;
+
+                    FamilyParameter symVisFp = null;
+                    if (visPlan.HasVisibilityControl)
                     {
-                        var p0 = new XYZ(b.Ctx.ToFeet(Convert.ToDouble(sArr[0])), b.Ctx.ToFeet(Convert.ToDouble(sArr[1])), 0.0);
-                        var p1 = new XYZ(b.Ctx.ToFeet(Convert.ToDouble(eArr[0])), b.Ctx.ToFeet(Convert.ToDouble(eArr[1])), 0.0);
-                        if (p0.DistanceTo(p1) > shortTol)
-                            curve = Line.CreateBound(p0, p1);
-                    }
-                    else if (kind == "arc" &&
-                        sc.TryGetValue("center", out var cObj) && cObj is IList<object> cArr && cArr.Count >= 2)
-                    {
-                        double rFt = b.Ctx.ToFeet(GetDouble(sc, "radius", 0.0));
-                        double a0 = GetDouble(sc, "start_deg", 0.0) * Math.PI / 180.0;
-                        double a1 = GetDouble(sc, "end_deg", 90.0) * Math.PI / 180.0;
-                        if (rFt > shortTol && Math.Abs(a1 - a0) > 1e-4)
+                        if (!string.IsNullOrWhiteSpace(visPlan.DirectParameterName) &&
+                            addedParams != null &&
+                            addedParams.TryGetValue(visPlan.DirectParameterName, out var directFp) &&
+                            directFp?.Definition?.GetDataType() == SpecTypeId.Boolean.YesNo)
                         {
-                            var center = new XYZ(b.Ctx.ToFeet(Convert.ToDouble(cArr[0])), b.Ctx.ToFeet(Convert.ToDouble(cArr[1])), 0.0);
-                            double span = a1 - a0;
-                            if (Math.Abs(span) >= 2.0 * Math.PI - 1e-4) span = Math.PI;
-                            var plane = Plane.CreateByNormalAndOrigin(XYZ.BasisZ, center);
-                            curve = Arc.Create(plane, rFt, a0, a0 + span);
+                            symVisFp = directFp;
+                        }
+                        else
+                        {
+                            string visDesc = !string.IsNullOrWhiteSpace(visPlan.DirectParameterName)
+                                ? $"Visibility parameter '{visPlan.DirectParameterName}' for Tier-3 2D symbol ({kind}) was not found as a Yes/No family parameter."
+                                : $"Tier-3 2D symbol ({kind}) visibility expression '{visPlan.FormulaExpression}' requires a direct Yes/No family parameter.";
+                            b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["source"] = "tier3_symbols_2d",
+                                ["severity"] = "warning",
+                                ["sync_key"] = defKey,
+                                ["message"] = visDesc
+                            });
                         }
                     }
 
-                    if (curve != null)
+                    string symSubcatName = (JsonCodec.GetString(sc, "subcategory", string.Empty) ?? string.Empty).Trim();
+                    if (string.IsNullOrEmpty(symSubcatName))
+                        symSubcatName = (JsonCodec.GetString(sc, "style", string.Empty) ?? string.Empty).Trim();
+                    GraphicsStyle gs = null;
+                    if (!string.IsNullOrEmpty(symSubcatName) && famDoc.OwnerFamily?.FamilyCategory != null)
                     {
-                        famDoc.FamilyCreate.NewSymbolicCurve(curve, planSketch);
-                        emitted++;
+                        Category famCat = famDoc.OwnerFamily.FamilyCategory;
+                        Category targetSub = null;
+                        foreach (Category catSc in famCat.SubCategories)
+                        {
+                            if (string.Equals(catSc.Name, symSubcatName, StringComparison.OrdinalIgnoreCase))
+                            {
+                                targetSub = catSc;
+                                break;
+                            }
+                        }
+                        if (targetSub == null)
+                        {
+                            try { targetSub = famDoc.Settings.Categories.NewSubcategory(famCat, symSubcatName); }
+                            catch (Exception subEx)
+                            {
+                                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                {
+                                    ["source"] = "tier3_symbols_2d",
+                                    ["severity"] = "warning",
+                                    ["sync_key"] = defKey,
+                                    ["message"] = $"Could not create subcategory '{symSubcatName}' for Tier-3 2D symbol: {subEx.Message}"
+                                });
+                            }
+                        }
+                        gs = targetSub?.GetGraphicsStyle(GraphicsStyleType.Projection);
+                    }
+
+                    if (!ParametricFormulaEngine.TryPlanSymbolicCurves2D(
+                            sc, null, null, out var plannedCurves, out string planErr,
+                            defaultDotRadius: defaultDotRadiusDoc,
+                            minRadius: minRadiusDoc))
+                    {
+                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["source"] = "tier3_symbols_2d",
+                            ["severity"] = "warning",
+                            ["sync_key"] = defKey,
+                            ["message"] = $"Skipped 2D symbolic curve ({kind}): {planErr}"
+                        });
+                        continue;
+                    }
+
+                    foreach (var pc in plannedCurves)
+                    {
+                        Curve curve = null;
+                        var p0 = new XYZ(b.Ctx.ToFeet(pc.StartX), b.Ctx.ToFeet(pc.StartY), 0.0);
+                        var p1 = new XYZ(b.Ctx.ToFeet(pc.EndX), b.Ctx.ToFeet(pc.EndY), 0.0);
+                        if (pc.Kind == "line")
+                        {
+                            if (p0.DistanceTo(p1) > shortTol)
+                                curve = Line.CreateBound(p0, p1);
+                        }
+                        else if (pc.Kind == "arc")
+                        {
+                            var pMid = new XYZ(b.Ctx.ToFeet(pc.MidX), b.Ctx.ToFeet(pc.MidY), 0.0);
+                            if (p0.DistanceTo(p1) > shortTol && p0.DistanceTo(pMid) > shortTol)
+                                curve = Arc.Create(p0, p1, pMid);
+                        }
+
+                        if (curve != null)
+                        {
+                            var symCurve = famDoc.FamilyCreate.NewSymbolicCurve(curve, planSketch);
+                            if (gs != null) symCurve.Subcategory = gs;
+                            if (symVisFp != null && famMgr != null)
+                            {
+                                var ivp = symCurve.get_Parameter(BuiltInParameter.IS_VISIBLE_PARAM);
+                                if (ivp != null && famMgr.CanElementParameterBeAssociated(ivp))
+                                {
+                                    famMgr.AssociateElementParameterToFamilyParameter(ivp, symVisFp);
+                                }
+                                else
+                                {
+                                    b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                    {
+                                        ["source"] = "tier3_symbols_2d",
+                                        ["severity"] = "warning",
+                                        ["sync_key"] = defKey,
+                                        ["message"] = $"Could not associate IS_VISIBLE_PARAM on Tier-3 2D symbol ({kind}) with '{symVisFp.Definition?.Name}'."
+                                    });
+                                }
+                            }
+                            emitted++;
+                        }
                     }
                 }
                 catch (Exception ex)
