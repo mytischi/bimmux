@@ -10,6 +10,7 @@ use crate::shafts::{
     resolve_bimc_slab_thickness, CutSlabPart, ShaftInfo, SlabCutResult, SlabWriteAction, SlabZSpec,
     WriteBaseShaftContext,
 };
+use crate::json_mut::object_mut;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
@@ -446,17 +447,9 @@ pub fn sync_toposolid_system_types_to_bimc(
                 lo.insert("function".to_string(), json!(func));
                 lo.insert("thickness".to_string(), json!(lt));
                 if let Some(mname) = l.get("material").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    let lib = project
-                        .entry("library".to_string())
-                        .or_insert_with(|| Value::Object(Map::new()))
-                        .as_object_mut()
-                        .unwrap();
+                    let lib = object_mut(project, "library");
                     let mat_guid = ensure_library_entry(lib, next_id, "material", mname);
-                    let mats_map = project
-                        .entry("materials".to_string())
-                        .or_insert_with(|| Value::Object(Map::new()))
-                        .as_object_mut()
-                        .unwrap();
+                    let mats_map = object_mut(project, "materials");
                     mats_map
                         .entry(mname.to_string())
                         .or_insert_with(|| json!({ "color": [180, 180, 180] }));
@@ -474,26 +467,7 @@ pub fn sync_toposolid_system_types_to_bimc(
             .filter(|v| *v > 0.0)
             .unwrap_or(layer_sum);
 
-        let types_obj = project
-            .entry("types".to_string())
-            .or_insert_with(|| {
-                json!({
-                    "wall": {},
-                    "floor": {},
-                    "door": {},
-                    "window": {},
-                    "roof": {},
-                    "ceiling": {},
-                    "toposolid": {}
-                })
-            })
-            .as_object_mut()
-            .unwrap();
-        let topo_map = types_obj
-            .entry("toposolid".to_string())
-            .or_insert_with(|| Value::Object(Map::new()))
-            .as_object_mut()
-            .unwrap();
+        let topo_map = object_mut(object_mut(project, "types"), "toposolid");
         topo_map.entry(name.to_string()).or_insert_with(|| {
             let mut to = Map::new();
             if thick > 0.0 {
@@ -628,25 +602,7 @@ pub fn write_toposolid_to_bimc(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("Generic - 300mm");
-    project
-        .entry("types".to_string())
-        .or_insert_with(|| {
-            json!({
-                "wall": {},
-                "floor": {},
-                "door": {},
-                "window": {},
-                "roof": {},
-                "ceiling": {},
-                "toposolid": {}
-            })
-        })
-        .as_object_mut()
-        .unwrap()
-        .entry("toposolid".to_string())
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .unwrap()
+    object_mut(object_mut(project, "types"), "toposolid")
         .entry(type_name.to_string())
         .or_insert_with(|| json!({ "thickness": 300.0 }));
 
@@ -754,11 +710,7 @@ pub fn write_toposolid_to_bimc(
 
     stamp_params(&mut rec, sk, revit_uid, el.get("parameters"));
     host_guid_by_sync_key.insert(sk.to_string(), guid);
-    project
-        .get_mut("elements")
-        .and_then(Value::as_object_mut)
-        .unwrap()
-        .insert(id_str, Value::Object(rec));
+    object_mut(project, "elements").insert(id_str, Value::Object(rec));
     *written_count += 1;
     if is_upd {
         *updated_count += 1;

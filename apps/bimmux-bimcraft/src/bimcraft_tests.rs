@@ -1,0 +1,5344 @@
+use super::*;
+
+#[test]
+fn room_boundary_order_is_stable_across_calls() {
+    // ARC-124: HashSet iteration order used to shift the first vertex and change content_hash.
+    let segs = [
+        ([0.0, 0.0], [6000.0, 0.0], 200.0),
+        ([6000.0, 0.0], [6000.0, 4000.0], 200.0),
+        ([6000.0, 4000.0], [0.0, 4000.0], 200.0),
+        ([0.0, 4000.0], [0.0, 0.0], 200.0),
+        ([3000.0, 0.0], [3000.0, 4000.0], 100.0),
+    ];
+    let first = compute_room_boundary_polygon([1000.0, 1000.0], &segs, true).expect("enclosed room");
+    for _ in 0..32 {
+        let next = compute_room_boundary_polygon([1000.0, 1000.0], &segs, true).expect("enclosed room");
+        assert_eq!(first.0, next.0);
+    }
+}
+
+#[test]
+fn converts_minimal_bimcraft_project_to_ir_v03() {
+    let project = json!({
+        "uid": 424242,
+        "materials": {
+            "Brick": { "color": [178, 92, 70], "density": 1800.0 }
+        },
+        "types": {
+            "wall": {
+                "Ext 300": {
+                    "thickness": 300.0,
+                    "layers": [
+                        { "function": "finish", "material": "mat-guid-1", "thickness": 100.0 },
+                        { "function": "structure", "material": "mat-guid-1", "thickness": 200.0 }
+                    ]
+                }
+            }
+        },
+        "library": {
+            "1": { "kind": "material", "name": "Brick", "guid": "mat-guid-1" },
+            "2": { "kind": "type:wall", "name": "Ext 300", "guid": "wtype-1" },
+            "3": { "kind": "family", "name": "Single Door", "guid": "fam-door-1" },
+            "4": { "kind": "family-type", "name": "Single Door: 900 x 2100", "guid": "ftype-door-1" }
+        },
+        "families": {
+            "Single Door": {
+                "category": "door",
+                "parameters": [
+                    { "name": "Width", "kind": "length", "value": 900.0 },
+                    { "name": "Height", "kind": "length", "value": 2100.0 },
+                    { "name": "Frame Width", "kind": "length", "value": 50.0 }
+                ],
+                "types": {
+                    "900 x 2100": { "Width": 900.0, "Height": 2100.0 }
+                },
+                "symbols": [
+                    {
+                        "line": [["-Width / 2 + Frame Width", "Wall Thickness / 2"], ["-Width / 2 + Frame Width", "Wall Thickness / 2 + Width - 2 * Frame Width"]],
+                        "subcategory": "Opening"
+                    },
+                    {
+                        "arc": { "centre": ["-Width / 2 + Frame Width", "Wall Thickness / 2"], "radius": "Width - 2 * Frame Width", "from": 0.0, "to": 90.0 },
+                        "subcategory": "Opening"
+                    }
+                ]
+            }
+        },
+        "elements": {
+            "100000": { "guid": "lvl-guid-01", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "100001": { "guid": "wall-guid-01", "category": "wall", "type": "wtype-1", "level": "lvl-guid-01", "start": [0.0, 0.0], "end": [6000.0, 0.0], "height": 3000.0, "base_offset": 150.0 },
+            "100002": { "guid": "door-guid-01", "category": "door", "family": "fam-door-1", "type": "ftype-door-1", "host": "wall-guid-01", "offset": 2000.0, "sill": 0.0, "mark": "D-01", "flip_facing": false, "flip_hand": false },
+            "100003": { "guid": "nested-guid-01", "category": "nested", "host": "door-guid-01" }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+
+    assert_eq!(ir["schema_version"], "0.3");
+    assert_eq!(ir["source"]["tool"], "bimcraft");
+    assert_eq!(ir["source"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(ir["materials"].as_array().unwrap().len(), 1);
+    assert_eq!(ir["system_types"].as_array().unwrap().len(), 1);
+    assert_eq!(ir["family_definitions"].as_array().unwrap().len(), 1);
+
+    let fdef = &ir["family_definitions"][0];
+    assert_eq!(fdef["category"], "OST_Doors");
+    assert_eq!(fdef["hosting"], "wall_opening");
+    let syms = fdef["symbols_2d"].as_array().unwrap();
+    assert_eq!(syms.len(), 2);
+    assert_eq!(syms[0]["type"], "line");
+    assert!((syms[0]["start"][0].as_f64().unwrap() - (-400.0)).abs() < 1e-6);
+    assert_eq!(syms[1]["type"], "arc");
+    assert!((syms[1]["radius"].as_f64().unwrap() - 800.0).abs() < 1e-6);
+
+    // Nested element must be excluded (only level + wall + door = 3 elements)
+    let els = ir["elements"].as_array().unwrap();
+    assert_eq!(els.len(), 3);
+    let door = els.iter().find(|e| e["kind"] == "family_instance").unwrap();
+    assert_eq!(door["sill_height"], 150.0);
+    assert_eq!(door["location"][0], 2000.0);
+    assert_eq!(door["location"][2], 150.0);
+    assert_eq!(door["parameters"]["Mark"], "D-01");
+}
+
+#[test]
+fn emits_parametric_forms_voids_xz_planes_and_min_exprs() {
+    let project = json!({
+        "uid": 777,
+        "materials": {
+            "Timber": { "color": [170, 125, 80] },
+            "Glass": { "color": [166, 200, 228], "transparency": 70 }
+        },
+        "library": {
+            "1": { "kind": "material", "name": "Timber", "guid": "m-timber" },
+            "2": { "kind": "material", "name": "Glass", "guid": "m-glass" },
+            "3": { "kind": "family", "name": "Casement Window", "guid": "f-win" },
+            "4": { "kind": "family-type", "name": "Casement Window: 1200 x 1500", "guid": "ft-win" },
+            "5": { "kind": "family", "name": "Bed", "guid": "f-bed" },
+            "6": { "kind": "family-type", "name": "Bed: 1600 x 2000", "guid": "ft-bed" }
+        },
+        "families": {
+            "Casement Window": {
+                "category": "window",
+                "parameters": [
+                    { "name": "Width", "kind": "length", "value": 1200.0 },
+                    { "name": "Height", "kind": "length", "value": 1500.0 },
+                    { "name": "Frame Width", "kind": "length", "value": 50.0 },
+                    { "name": "Frame Depth", "kind": "length", "value": 90.0 },
+                    { "name": "Frame Material", "kind": "material", "value": "m-timber" }
+                ],
+                "types": { "1200 x 1500": { "Width": 1200.0, "Height": 1500.0 } },
+                "planes": [
+                    { "guid": "p-xy", "name": "Ref. Level", "reference": "bottom", "level": true }
+                ],
+                "forms": [
+                    {
+                        "host": { "plane": "p-xy" },
+                        "sketch": [
+                            { "start": ["-Width / 2", "-min(Frame Depth, Wall Thickness) / 2"], "end": ["-Width / 2 + Frame Width", "-min(Frame Depth, Wall Thickness) / 2"] },
+                            { "start": ["-Width / 2 + Frame Width", "-min(Frame Depth, Wall Thickness) / 2"], "end": ["-Width / 2 + Frame Width", "min(Frame Depth, Wall Thickness) / 2"] },
+                            { "start": ["-Width / 2 + Frame Width", "min(Frame Depth, Wall Thickness) / 2"], "end": ["-Width / 2", "min(Frame Depth, Wall Thickness) / 2"] },
+                            { "start": ["-Width / 2", "min(Frame Depth, Wall Thickness) / 2"], "end": ["-Width / 2", "-min(Frame Depth, Wall Thickness) / 2"] }
+                        ],
+                        "from": "0",
+                        "to": "Height",
+                        "material": "Frame Material"
+                    },
+                    {
+                        "host": { "plane": "p-xy" },
+                        "sketch": [
+                            { "start": ["-Width / 2 + Frame Width", "-20"], "end": ["-1", "-20"] },
+                            { "start": ["-1", "-20"], "end": ["-1", "20"] },
+                            { "start": ["-1", "20"], "end": ["-Width / 2 + Frame Width", "20"] },
+                            { "start": ["-Width / 2 + Frame Width", "20"], "end": ["-Width / 2 + Frame Width", "-20"] }
+                        ],
+                        "from": "Frame Width",
+                        "to": "Height - Frame Width",
+                        "material": "Frame Material"
+                    },
+                    {
+                        "host": { "plane": "p-xy" },
+                        "void": true,
+                        "sketch": [
+                            { "start": ["-Width / 2 + Frame Width + 40", "-30"], "end": ["-21", "-30"] },
+                            { "start": ["-21", "-30"], "end": ["-21", "30"] },
+                            { "start": ["-21", "30"], "end": ["-Width / 2 + Frame Width + 40", "30"] },
+                            { "start": ["-Width / 2 + Frame Width + 40", "30"], "end": ["-Width / 2 + Frame Width + 40", "-30"] }
+                        ],
+                        "from": "Frame Width + 40",
+                        "to": "Height - Frame Width - 40"
+                    },
+                    {
+                        "host": { "plane": "p-xy" },
+                        "sketch": [
+                            { "start": ["-Width / 2 + Frame Width + 40", "-3"], "end": ["-21", "-3"] },
+                            { "start": ["-21", "-3"], "end": ["-21", "3"] },
+                            { "start": ["-21", "3"], "end": ["-Width / 2 + Frame Width + 40", "3"] },
+                            { "start": ["-Width / 2 + Frame Width + 40", "3"], "end": ["-Width / 2 + Frame Width + 40", "-3"] }
+                        ],
+                        "from": "Frame Width + 40",
+                        "to": "Height - Frame Width - 40",
+                        "material": "m-glass"
+                    }
+                ]
+            },
+            "Bed": {
+                "category": "furniture",
+                "parameters": [
+                    { "name": "Width", "kind": "length", "value": 1600.0 },
+                    { "name": "Height", "kind": "length", "value": 450.0 },
+                    { "name": "Headboard Height", "kind": "length", "value": 900.0 },
+                    { "name": "Material", "kind": "material", "value": "m-timber" }
+                ],
+                "types": { "1600 x 2000": {} },
+                "planes": [
+                    { "guid": "p-xy", "name": "Ref. Level", "reference": "bottom", "level": true },
+                    { "guid": "p-xz", "name": "Center (Front/Back)", "reference": "center_front_back" }
+                ],
+                "forms": [
+                    {
+                        "host": { "plane": "p-xz" },
+                        "sketch": [
+                            { "start": ["-(Width / 2)", 0.0], "end": ["Width / 2", 0.0] },
+                            { "start": ["Width / 2", 0.0], "end": ["Width / 2", "Headboard Height"] },
+                            { "start": ["Width / 2", "Headboard Height"], "end": ["-(Width / 2)", "Headboard Height"] },
+                            { "start": ["-(Width / 2)", "Headboard Height"], "end": ["-(Width / 2)", 0.0] }
+                        ],
+                        "from": 0.0,
+                        "to": 60.0,
+                        "material": "Material"
+                    },
+                    {
+                        "host": { "plane": "p-xy" },
+                        "visible": "Width > 1200",
+                        "sketch": [
+                            { "start": ["-(Width) / 2 + 80", -500.0], "end": ["-40", -500.0] },
+                            { "start": ["-40", -500.0], "end": ["-40", -100.0] },
+                            { "start": ["-40", -100.0], "end": ["-(Width) / 2 + 80", -100.0] },
+                            { "start": ["-(Width) / 2 + 80", -100.0], "end": ["-(Width) / 2 + 80", -500.0] }
+                        ],
+                        "from": "Height",
+                        "to": "Height + 120",
+                        "material": "m-timber"
+                    }
+                ]
+            }
+        },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "2": { "guid": "wall-1", "category": "wall", "level": "lvl-1", "start": [0.0, 0.0], "end": [5000.0, 0.0], "height": 3000.0 },
+            "3": { "guid": "win-1", "category": "window", "family": "f-win", "type": "ft-win", "host": "wall-1", "offset": 2500.0, "sill": 900.0 },
+            "4": { "guid": "bed-1", "category": "component", "family": "f-bed", "type": "ft-bed", "level": "lvl-1", "at": [2000.0, 2000.0] }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+
+    let fdefs = ir["family_definitions"].as_array().unwrap();
+    let win = fdefs.iter().find(|f| f["name"] == "Casement Window").unwrap();
+    assert_eq!(win["resolve"]["policy"], json!(["library", "parametric", "baked"]));
+    let wforms = win["parametric"]["forms"].as_array().unwrap();
+    assert_eq!(wforms.len(), 4);
+    assert_eq!(wforms[0]["kind"], "box_extrusion");
+    assert_eq!(wforms[0]["material_param"], "Frame Material");
+    assert_eq!(wforms[0]["subcategory"], "frame");
+    assert_eq!(wforms[2]["is_void"], true);
+    assert_eq!(wforms[2]["cuts_form_ids"], json!(["form_1"]));
+    assert_eq!(wforms[3]["material"], "Glass");
+    assert_eq!(wforms[3]["subcategory"], "glass");
+
+    let bed = fdefs.iter().find(|f| f["name"] == "Bed").unwrap();
+    let bforms = bed["parametric"]["forms"].as_array().unwrap();
+    assert_eq!(bforms.len(), 2);
+    // Xz plane has normal -Y, so from=0..to=60 maps to y0=-60, y1=0 and z0=0..z1=Headboard Height!
+    assert_eq!(bforms[0]["y0"], "-60");
+    assert_eq!(bforms[0]["y1"], "0");
+    assert_eq!(bforms[0]["z1"], "Headboard Height");
+    assert_eq!(bforms[1]["visible"], "Width > 1200");
+}
+
+#[test]
+fn emits_nested_shared_dag_face_adaptive_mep_and_provenance() {
+    let shared_handle_v1 = json!({
+        "category": "generic",
+        "shared": true,
+        "parameters": [
+            { "name": "Handle Length", "kind": "length", "instance": true, "value": 120.0 }
+        ],
+        "types": { "Standard": {} },
+        "planes": [{ "guid": "p-xy", "name": "Ref. Level", "reference": "bottom", "level": true }],
+        "forms": [{
+            "host": { "plane": "p-xy" },
+            "sketch": [
+                { "start": [-10.0, -10.0], "end": ["Handle Length", -10.0] },
+                { "start": ["Handle Length", -10.0], "end": ["Handle Length", 10.0] },
+                { "start": ["Handle Length", 10.0], "end": [-10.0, 10.0] },
+                { "start": [-10.0, 10.0], "end": [-10.0, -10.0] }
+            ],
+            "from": 0.0,
+            "to": 20.0
+        }]
+    });
+
+    let project = json!({
+        "uid": 9901,
+        "library": {
+            "1": { "kind": "family", "name": "Cabinet Assembly", "guid": "f-cab" },
+            "2": { "kind": "family-type", "name": "Cabinet Assembly: 900", "guid": "ft-cab" },
+            "3": { "kind": "family", "name": "Wall Sconce", "guid": "f-sconce" },
+            "4": { "kind": "family-type", "name": "Wall Sconce: LED", "guid": "ft-sconce" },
+            "5": { "kind": "family", "name": "Adaptive Panel", "guid": "f-adp" },
+            "6": { "kind": "family-type", "name": "Adaptive Panel: Quad", "guid": "ft-adp" },
+            "7": { "kind": "family", "name": "Imported Pump", "guid": "f-pump" },
+            "8": { "kind": "family-type", "name": "Imported Pump: Default", "guid": "ft-pump" }
+        },
+        "families": {
+            "Cabinet Assembly": {
+                "category": "casework",
+                "parameters": [
+                    { "name": "Width", "kind": "length", "value": 900.0 },
+                    { "name": "Hardware Choice", "kind": "family_type", "of": "generic" }
+                ],
+                "types": { "900": { "Width": 900.0 } },
+                "nested": [
+                    { "name": "Door Pull", "family": shared_handle_v1 }
+                ],
+                "nested_instances": [
+                    {
+                        "guid": "ni-pull-1",
+                        "family": "Door Pull",
+                        "type": "Standard",
+                        "at": ["Width / 2 - 50", 300.0],
+                        "offset": 800.0,
+                        "angle": 90.0,
+                        "label": "Hardware Choice",
+                        "params": { "Handle Length": "Width / 6" }
+                    }
+                ],
+                "forms": []
+            },
+            "Wall Sconce": {
+                "category": "lighting",
+                "work_plane_based": true,
+                "always_vertical": false,
+                "types": { "LED": {} },
+                "connectors": [
+                    {
+                        "name": "Power",
+                        "kind": "power",
+                        "system": "power-balanced",
+                        "at": [0.0, 0.0, 100.0],
+                        "direction": [0.0, -1.0, 0.0],
+                        "poles": 1,
+                        "voltage": 230.0,
+                        "load_va": 18.0,
+                        "power_factor": 0.95
+                    },
+                    {
+                        "name": "Cold Water",
+                        "kind": "pipe",
+                        "domain": "cold",
+                        "flow": "in",
+                        "at": [0.0, 0.0, 50.0],
+                        "direction": [0.0, 0.0, -1.0],
+                        "size": 20.0
+                    }
+                ],
+                "forms": []
+            },
+            "Adaptive Panel": {
+                "category": "generic",
+                "types": { "Quad": {} },
+                "adaptive": {
+                    "nodes": [
+                        { "id": "p1", "operation": { "kind": "point", "host": { "type": "adaptive", "number": 1, "frame": { "origin": [0.0, 0.0, 0.0] } } } },
+                        { "id": "p2", "operation": { "kind": "point", "host": { "type": "adaptive", "number": 2, "frame": { "origin": [1000.0, 0.0, 0.0] } } } },
+                        { "id": "p3", "operation": { "kind": "point", "host": { "type": "adaptive", "number": 3, "frame": { "origin": [1000.0, 1000.0, 0.0] } } } },
+                        { "id": "p4", "operation": { "kind": "point", "host": { "type": "adaptive", "number": 4, "frame": { "origin": [0.0, 1000.0, 0.0] } } } },
+                        { "id": "loop", "operation": { "kind": "polyline", "points": ["p1", "p2", "p3", "p4"], "closed": true } },
+                        { "id": "surf", "operation": { "kind": "patch", "chain": "loop" } }
+                    ]
+                },
+                "forms": []
+            },
+            "Imported Pump": {
+                "category": "equipment",
+                "source": { "path": "C:\\vendor\\pump.rvt" },
+                "types": { "Default": {} },
+                "forms": [{
+                    "mesh": [[[0.0,0.0,0.0],[200.0,0.0,0.0],[0.0,200.0,0.0]], [[0.0,0.0,0.0],[0.0,200.0,0.0],[0.0,0.0,200.0]]]
+                }]
+            }
+        },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "2": { "guid": "wall-1", "category": "wall", "level": "lvl-1", "start": [0.0, 0.0], "end": [5000.0, 0.0], "height": 3000.0 },
+            "3": { "guid": "cab-1", "category": "component", "family": "f-cab", "type": "ft-cab", "level": "lvl-1", "at": [1000.0, 1000.0] },
+            "4": { "guid": "nested-1", "category": "nested", "host": "cab-1" },
+            "5": {
+                "guid": "sconce-1",
+                "category": "component",
+                "family": "f-sconce",
+                "type": "ft-sconce",
+                "level": "lvl-1",
+                "at": [2000.0, 0.0],
+                "offset": 1800.0,
+                "host": { "host": { "face": { "element": "wall-1", "face": "exterior" } }, "uv": [2000.0, 1800.0], "offset": 0.0 }
+            },
+            "6": {
+                "guid": "adp-1",
+                "category": "component",
+                "family": "f-adp",
+                "type": "ft-adp",
+                "level": "lvl-1",
+                "adaptive": {
+                    "frames": {
+                        "1": { "origin": [0.0, 0.0, 0.0] },
+                        "2": { "origin": [1200.0, 0.0, 0.0] },
+                        "3": { "origin": [1200.0, 1200.0, 300.0] },
+                        "4": { "origin": [0.0, 1200.0, 300.0] }
+                    }
+                }
+            },
+            "7": { "guid": "pump-1", "category": "component", "family": "f-pump", "type": "ft-pump", "level": "lvl-1", "at": [3500.0, 1000.0] }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+
+    let fdefs = ir["family_definitions"].as_array().unwrap();
+    // Post-order DAG: shared leaf `Door Pull` MUST appear BEFORE parent `Cabinet Assembly`!
+    let pull_idx = fdefs.iter().position(|f| f["name"] == "Door Pull").unwrap();
+    let cab_idx = fdefs.iter().position(|f| f["name"] == "Cabinet Assembly").unwrap();
+    assert!(pull_idx < cab_idx);
+    assert_eq!(fdefs[pull_idx]["shared"], true);
+    let cab = &fdefs[cab_idx];
+    assert_eq!(cab["depends_on"][0], fdefs[pull_idx]["key"]);
+    assert_eq!(cab["nested_instances"][0]["label_param"], "Hardware Choice");
+    assert_eq!(cab["nested_instances"][0]["params"]["Handle Length"], "Width / 6");
+
+    // Face-hosted work-plane-based sconce + Pipe & Power connectors
+    let sconce = fdefs.iter().find(|f| f["name"] == "Wall Sconce").unwrap();
+    assert_eq!(sconce["work_plane_based"], true);
+    assert_eq!(sconce["always_vertical"], false);
+    assert_eq!(sconce["connectors"].as_array().unwrap().len(), 2);
+    assert_eq!(sconce["connectors"][0]["kind"], "power");
+    assert_eq!(sconce["connectors"][1]["kind"], "pipe");
+
+    // Adaptive family + 4-point placement
+    let adp = fdefs.iter().find(|f| f["name"] == "Adaptive Panel").unwrap();
+    assert_eq!(adp["hosting"], "adaptive");
+    assert_eq!(adp["adaptive"]["placement_points"].as_array().unwrap().len(), 4);
+
+    // Provenance guard metadata on .rvt mesh-only import
+    let pump = fdefs.iter().find(|f| f["name"] == "Imported Pump").unwrap();
+    assert_eq!(pump["provenance"]["source_format"], "rvt_import");
+    assert_eq!(pump["provenance"]["has_mesh_only"], true);
+
+    // Element::Nested suppressed, face host + adaptive points preserved
+    let els = ir["elements"].as_array().unwrap();
+    assert_eq!(els.len(), 6); // level + wall + cab + sconce + adp + pump (no nested-1!)
+    let sconce_el = els.iter().find(|e| e["family_name"] == "Wall Sconce").unwrap();
+    assert_eq!(sconce_el["host_face"]["face"], "exterior");
+    let adp_el = els.iter().find(|e| e["family_name"] == "Adaptive Panel").unwrap();
+    assert_eq!(adp_el["adaptive_points"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn lossless_roundtrip_write_zip_and_read_back_preserves_sync_key_and_unique_id() {
+    let pulled_ir = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "source": { "id": "revit:tower", "tool": "revit" },
+        "elements": [
+            {
+                "sync_key": "revit/level/1001",
+                "kind": "level",
+                "name": "Level 1",
+                "elevation": 0.0,
+                "revit": { "unique_id": "uid-lvl-001" }
+            },
+            {
+                "sync_key": "studio/wall/core_north",
+                "kind": "wall",
+                "level": "Level 1",
+                "type_name": "Exterior 300mm",
+                "height": 3200.0,
+                "base_offset": 0.0,
+                "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [6000.0, 0.0, 0.0] },
+                "parameters": { "Mark": "W-01" },
+                "revit": { "unique_id": "7a8b9c0d-1111-2222-3333-444455556666-0001002a" }
+            },
+            {
+                "sync_key": "studio/door/main_entry",
+                "kind": "family_instance",
+                "family_name": "Single Door",
+                "type_name": "900 x 2100",
+                "level": "Level 1",
+                "host_sync_key": "studio/wall/core_north",
+                "location": [2500.0, 0.0, 0.0],
+                "sill_height": 0.0,
+                "revit": { "unique_id": "7a8b9c0d-1111-2222-3333-444455556666-0001009b", "category": "Doors" }
+            }
+        ]
+    });
+
+    let (project, written, updated) =
+        convert_ir_to_bimc_project(&pulled_ir, None, Some("Tower RT")).unwrap();
+    assert_eq!(written, 3);
+    assert_eq!(updated, 0);
+    assert_eq!(project["parameters"]["bimmux_sync_key"]["read_only"], true);
+    assert_eq!(project["parameters"]["revit_unique_id"]["read_only"], true);
+
+    // Write as real BIMCraft ZIP container and read back!
+    let tmp = std::env::temp_dir().join("bimmux_stage3_roundtrip_test.bimc");
+    write_bimc_file(&tmp, &project, false).unwrap();
+    let reloaded = read_bimc_json(&tmp).unwrap();
+    let _ = fs::remove_file(&tmp);
+
+    let mut rt_ir = convert_bimc_project(&reloaded, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut rt_ir).unwrap();
+
+    let els = rt_ir["elements"].as_array().unwrap();
+    let wall = els.iter().find(|e| e["kind"] == "wall").unwrap();
+    assert_eq!(wall["sync_key"], "studio/wall/core_north");
+    assert_eq!(wall["revit"]["unique_id"], "7a8b9c0d-1111-2222-3333-444455556666-0001002a");
+    assert_eq!(wall["parameters"]["Mark"], "W-01");
+    assert!(wall["parameters"].get("bimmux_sync_key").is_none());
+
+    let door = els.iter().find(|e| e["kind"] == "family_instance").unwrap();
+    assert_eq!(door["sync_key"], "studio/door/main_entry");
+    assert_eq!(door["revit"]["unique_id"], "7a8b9c0d-1111-2222-3333-444455556666-0001009b");
+    assert_eq!(door["host_sync_key"], "studio/wall/core_north");
+
+    // Verify --base merge updates existing wall in-place without duplicating elements
+    let (merged, m_written, m_updated) =
+        convert_ir_to_bimc_project(&pulled_ir, Some(reloaded), None).unwrap();
+    assert_eq!(m_written, 3);
+    assert_eq!(m_updated, 3);
+    assert_eq!(merged["elements"].as_object().unwrap().len(), 3);
+}
+
+#[test]
+fn reads_room_areas_custom_params_mass_and_property_line() {
+    let project = json!({
+        "format": 22,
+        "room_area": "centerline",
+        "types": {
+            "wall": {
+                "Ext200": { "thickness": 200.0 }
+            }
+        },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "2": { "guid": "lvl-2", "category": "level", "name": "Level 2", "elevation": 3000.0 },
+            "3": { "guid": "lvl-3", "category": "level", "name": "Level 3", "elevation": 6000.0 },
+            // 6m x 4m room split into two 3m x 4m rooms by a roomseparator at x=3000
+            "10": { "guid": "w1", "category": "wall", "type": "Ext200", "level": "lvl-1", "start": [0.0, 0.0], "end": [6000.0, 0.0] },
+            "11": { "guid": "w2", "category": "wall", "type": "Ext200", "level": "lvl-1", "start": [6000.0, 0.0], "end": [6000.0, 4000.0] },
+            "12": { "guid": "w3", "category": "wall", "type": "Ext200", "level": "lvl-1", "start": [6000.0, 4000.0], "end": [0.0, 4000.0] },
+            "13": { "guid": "w4", "category": "wall", "type": "Ext200", "level": "lvl-1", "start": [0.0, 4000.0], "end": [0.0, 0.0] },
+            "14": { "guid": "rs1", "category": "roomseparator", "level": "lvl-1", "start": [3000.0, 0.0], "end": [3000.0, 4000.0] },
+            "20": {
+                "guid": "rm1",
+                "category": "room",
+                "level": "lvl-1",
+                "top_level": "lvl-2",
+                "limit_offset": 0.0,
+                "point": [1500.0, 2000.0],
+                "name": "Living",
+                "number": "101",
+                "params": { "Apt_No": "A-01", "Apt_Type": "1К", "Area_Coeff": 1.0 }
+            },
+            "21": {
+                "guid": "rm2",
+                "category": "room",
+                "level": "lvl-1",
+                "top_level": "lvl-2",
+                "limit_offset": 0.0,
+                "point": [4500.0, 2000.0],
+                "name": "Loggia",
+                "number": "102",
+                "params": { "Apt_No": "A-01", "Apt_Type": "1К", "Area_Coeff": 0.5 }
+            },
+            "30": {
+                "guid": "ms1",
+                "category": "mass",
+                "name": "Tower A",
+                "level": "lvl-1",
+                "top_level": "lvl-3",
+                "boundary": [[0.0, 0.0], [10000.0, 0.0], [10000.0, 10000.0], [0.0, 10000.0]],
+                "params": { "Zone_Purpose": "Residential" }
+            },
+            "40": {
+                "guid": "pl1",
+                "category": "propertyline",
+                "name": "Site Lot 1",
+                "level": "lvl-1",
+                "points": [[0.0, 0.0], [20000.0, 0.0], [20000.0, 15000.0], [0.0, 15000.0]]
+            }
+        }
+    });
+
+    let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    let els = ir["elements"].as_array().unwrap();
+
+    let rm1 = els.iter().find(|e| e["kind"] == "room" && e["name"] == "Living").unwrap();
+    assert!((rm1["area_m2"].as_f64().unwrap() - 12.0).abs() < 0.05, "rm1={:?}", rm1);
+    assert!((rm1["volume_m3"].as_f64().unwrap() - 36.0).abs() < 0.1);
+    assert_eq!(rm1["parameters"]["Apt_No"], "A-01");
+    assert_eq!(rm1["parameters"]["Apt_Type"], "1К");
+    assert_eq!(rm1["parameters"]["Area_Coeff"], 1.0);
+
+    let rm2 = els.iter().find(|e| e["kind"] == "room" && e["name"] == "Loggia").unwrap();
+    assert!((rm2["area_m2"].as_f64().unwrap() - 12.0).abs() < 0.05);
+    assert_eq!(rm2["parameters"]["Area_Coeff"], 0.5);
+
+    let mass = els.iter().find(|e| e["kind"] == "mass").unwrap();
+    // 10m x 10m across 2 levels (0m, 3m) = 200 m2 total slices, 600 m3 volume
+    assert!((mass["area_m2"].as_f64().unwrap() - 200.0).abs() < 0.1);
+    assert!((mass["volume_m3"].as_f64().unwrap() - 600.0).abs() < 0.1);
+    assert_eq!(mass["mass_slices"].as_array().unwrap().len(), 2);
+    assert_eq!(mass["parameters"]["Zone_Purpose"], "Residential");
+
+    let plot = els.iter().find(|e| e["kind"] == "property_line").unwrap();
+    assert!((plot["area_m2"].as_f64().unwrap() - 300.0).abs() < 0.1);
+}
+
+fn signed_mesh_volume(mesh: &Value) -> f64 {
+    let verts = mesh["vertices"].as_array().unwrap();
+    let faces = mesh["faces"].as_array().unwrap();
+    let mut vol6 = 0.0f64;
+    for f in faces {
+        let i0 = f[0].as_u64().unwrap() as usize;
+        let i1 = f[1].as_u64().unwrap() as usize;
+        let i2 = f[2].as_u64().unwrap() as usize;
+        let p = |i: usize| -> [f64; 3] {
+            let a = verts[i].as_array().unwrap();
+            [a[0].as_f64().unwrap(), a[1].as_f64().unwrap(), a[2].as_f64().unwrap()]
+        };
+        let v0 = p(i0);
+        let v1 = p(i1);
+        let v2 = p(i2);
+        let cx = v1[1] * v2[2] - v1[2] * v2[1];
+        let cy = v1[2] * v2[0] - v1[0] * v2[2];
+        let cz = v1[0] * v2[1] - v1[1] * v2[0];
+        vol6 += v0[0] * cx + v0[1] * cy + v0[2] * cz;
+    }
+    vol6 / 6.0
+}
+
+fn mesh_bounds(mesh: &Value) -> ([f64; 3], [f64; 3]) {
+    let verts = mesh["vertices"].as_array().unwrap();
+    let mut mn = [f64::INFINITY; 3];
+    let mut mx = [f64::NEG_INFINITY; 3];
+    for v in verts {
+        let a = v.as_array().unwrap();
+        for k in 0..3 {
+            let c = a[k].as_f64().unwrap();
+            mn[k] = mn[k].min(c);
+            mx[k] = mx[k].max(c);
+        }
+    }
+    (mn, mx)
+}
+
+#[test]
+fn arc107_polygon_extrusion_preserves_contour_planes_and_triangulation() {
+    let std_planes = json!([
+        { "guid": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1", "name": "Ref. Level", "reference": "bottom", "level": true },
+        { "guid": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a2", "name": "Center (Front/Back)", "reference": "center_front_back" },
+        { "guid": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a3", "name": "Center (Left/Right)", "reference": "center_left_right" }
+    ]);
+    let project = json!({
+        "uid": 10701,
+        "library": {
+            "1": { "kind": "family", "name": "T_YZ", "guid": "f-yz" },
+            "2": { "kind": "family-type", "name": "T_YZ: A", "guid": "ft-yz" },
+            "3": { "kind": "family", "name": "T_XZ", "guid": "f-xz" },
+            "4": { "kind": "family-type", "name": "T_XZ: A", "guid": "ft-xz" },
+            "5": { "kind": "family", "name": "T_XY", "guid": "f-xy" },
+            "6": { "kind": "family-type", "name": "T_XY: A", "guid": "ft-xy" }
+        },
+        "families": {
+            "T_YZ": {
+                "category": "generic",
+                "types": { "A": {} },
+                "planes": std_planes,
+                "forms": [{
+                    "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a3" },
+                    "sketch": [
+                        { "start": [0.0, 0.0], "end": [100.0, 0.0] },
+                        { "start": [100.0, 0.0], "end": [100.0, 1000.0] },
+                        { "start": [100.0, 1000.0], "end": [0.0, 0.0] }
+                    ],
+                    "from": 0.0,
+                    "to": 300.0
+                }]
+            },
+            "T_XZ": {
+                "category": "generic",
+                "types": { "A": {} },
+                "planes": std_planes,
+                "forms": [{
+                    "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a2" },
+                    "sketch": [
+                        { "start": [0.0, 0.0], "end": [200.0, 0.0] },
+                        { "start": [200.0, 0.0], "end": [200.0, 500.0] },
+                        { "start": [200.0, 500.0], "end": [0.0, 0.0] }
+                    ],
+                    "from": 0.0,
+                    "to": 331.0
+                }]
+            },
+            "T_XY": {
+                "category": "generic",
+                "types": { "A": {} },
+                "planes": std_planes,
+                "forms": [{
+                    "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                    "sketch": [
+                        { "start": [0.0, 0.0], "end": [400.0, 0.0] },
+                        { "start": [400.0, 0.0], "end": [400.0, 100.0] },
+                        { "start": [400.0, 100.0], "end": [100.0, 100.0] },
+                        { "start": [100.0, 100.0], "end": [100.0, 400.0] },
+                        { "start": [100.0, 400.0], "end": [0.0, 400.0] },
+                        { "start": [0.0, 400.0], "end": [0.0, 0.0] }
+                    ],
+                    "from": 0.0,
+                    "to": 250.0
+                }]
+            }
+        },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "2": { "guid": "c-yz", "category": "component", "family": "f-yz", "type": "ft-yz", "level": "lvl-1", "at": [0.0, 0.0] },
+            "3": { "guid": "c-xz", "category": "component", "family": "f-xz", "type": "ft-xz", "level": "lvl-1", "at": [1000.0, 0.0] },
+            "4": { "guid": "c-xy", "category": "component", "family": "f-xy", "type": "ft-xy", "level": "lvl-1", "at": [2000.0, 0.0] }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+    let fdefs = ir["family_definitions"].as_array().unwrap();
+
+    // YZ triangular prism: 6 verts, 8 faces, vol = +15_000_000 mm^3
+    let yz = fdefs.iter().find(|f| f["name"] == "T_YZ").unwrap();
+    let yz_form = &yz["parametric"]["forms"][0];
+    assert_eq!(yz_form["kind"], "polygon_extrusion");
+    assert_eq!(yz_form["plane"], "yz");
+    assert_eq!(yz_form["profile"].as_array().unwrap().len(), 3);
+    assert_eq!(yz_form["from"], "0");
+    assert_eq!(yz_form["to"], "300");
+    for m in [&yz_form["fallback_mesh"], &yz["baked"]["A"]["mesh"]] {
+        assert_eq!(m["vertices"].as_array().unwrap().len(), 6);
+        assert_eq!(m["faces"].as_array().unwrap().len(), 8);
+        let (mn, mx) = mesh_bounds(m);
+        assert!((mn[0] - 0.0).abs() < 1e-3 && (mx[0] - 300.0).abs() < 1e-3);
+        assert!((mn[1] - 0.0).abs() < 1e-3 && (mx[1] - 100.0).abs() < 1e-3);
+        assert!((mn[2] - 0.0).abs() < 1e-3 && (mx[2] - 1000.0).abs() < 1e-3);
+        assert!((signed_mesh_volume(m) - 15_000_000.0).abs() < 1.0, "vol={}", signed_mesh_volume(m));
+    }
+
+    // XZ triangular prism (normal -Y: from=0..to=331 -> Y in [-331, 0]): vol = +16_550_000 mm^3
+    let xz = fdefs.iter().find(|f| f["name"] == "T_XZ").unwrap();
+    let xz_form = &xz["parametric"]["forms"][0];
+    assert_eq!(xz_form["kind"], "polygon_extrusion");
+    assert_eq!(xz_form["plane"], "xz");
+    assert_eq!(xz_form["profile"].as_array().unwrap().len(), 3);
+    for m in [&xz_form["fallback_mesh"], &xz["baked"]["A"]["mesh"]] {
+        assert_eq!(m["vertices"].as_array().unwrap().len(), 6);
+        assert_eq!(m["faces"].as_array().unwrap().len(), 8);
+        let (mn, mx) = mesh_bounds(m);
+        assert!((mn[0] - 0.0).abs() < 1e-3 && (mx[0] - 200.0).abs() < 1e-3);
+        assert!((mn[1] - (-331.0)).abs() < 1e-3 && (mx[1] - 0.0).abs() < 1e-3);
+        assert!((mn[2] - 0.0).abs() < 1e-3 && (mx[2] - 500.0).abs() < 1e-3);
+        assert!((signed_mesh_volume(m) - 16_550_000.0).abs() < 1.0, "vol={}", signed_mesh_volume(m));
+    }
+
+    // XY non-convex L-shape prism: 12 verts, 20 faces, vol = +17_500_000 mm^3 (not 40M box!)
+    let xy = fdefs.iter().find(|f| f["name"] == "T_XY").unwrap();
+    let xy_form = &xy["parametric"]["forms"][0];
+    assert_eq!(xy_form["kind"], "polygon_extrusion");
+    assert_eq!(xy_form["plane"], "xy");
+    assert_eq!(xy_form["profile"].as_array().unwrap().len(), 6);
+    for m in [&xy_form["fallback_mesh"], &xy["baked"]["A"]["mesh"]] {
+        assert_eq!(m["vertices"].as_array().unwrap().len(), 12);
+        assert_eq!(m["faces"].as_array().unwrap().len(), 20);
+        assert!((signed_mesh_volume(m) - 17_500_000.0).abs() < 1.0, "vol={}", signed_mesh_volume(m));
+    }
+}
+
+#[test]
+fn arc107_warns_on_blend_sweep_revolve_and_tessellates_circle_arc_with_warn() {
+    let project = json!({
+        "uid": 10702,
+        "library": {
+            "1": { "kind": "family", "name": "F_Blend", "guid": "f-b" },
+            "2": { "kind": "family-type", "name": "F_Blend: A", "guid": "ft-b" },
+            "3": { "kind": "family", "name": "F_Sweep", "guid": "f-s" },
+            "4": { "kind": "family-type", "name": "F_Sweep: A", "guid": "ft-s" },
+            "5": { "kind": "family", "name": "F_Circ", "guid": "f-c" },
+            "6": { "kind": "family-type", "name": "F_Circ: A", "guid": "ft-c" },
+            "7": { "kind": "family", "name": "F_Arc", "guid": "f-a" },
+            "8": { "kind": "family-type", "name": "F_Arc: A", "guid": "ft-a" }
+        },
+        "families": {
+            "F_Blend": {
+                "category": "generic",
+                "types": { "A": {} },
+                "forms": [{
+                    "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                    "sketch": [
+                        { "start": [0.0, 0.0], "end": [200.0, 0.0] },
+                        { "start": [200.0, 0.0], "end": [200.0, 200.0] },
+                        { "start": [200.0, 200.0], "end": [0.0, 200.0] },
+                        { "start": [0.0, 200.0], "end": [0.0, 0.0] }
+                    ],
+                    "top": [
+                        { "start": [50.0, 50.0], "end": [150.0, 50.0] },
+                        { "start": [150.0, 50.0], "end": [150.0, 150.0] },
+                        { "start": [150.0, 150.0], "end": [50.0, 150.0] },
+                        { "start": [50.0, 150.0], "end": [50.0, 50.0] }
+                    ],
+                    "from": 0.0,
+                    "to": 400.0
+                }]
+            },
+            "F_Sweep": {
+                "category": "generic",
+                "types": { "A": {} },
+                "forms": [{
+                    "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                    "sketch": [{ "start": [0.0, 0.0], "end": [500.0, 0.0] }],
+                    "sweep": {
+                        "profile": [
+                            { "start": [-50.0, -50.0], "end": [50.0, -50.0] },
+                            { "start": [50.0, -50.0], "end": [50.0, 50.0] },
+                            { "start": [50.0, 50.0], "end": [-50.0, 50.0] },
+                            { "start": [-50.0, 50.0], "end": [-50.0, -50.0] }
+                        ]
+                    },
+                    "from": 0.0,
+                    "to": 0.0
+                }]
+            },
+            "F_Circ": {
+                "category": "generic",
+                "types": { "A": {} },
+                "forms": [{
+                    "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                    "sketch": [{ "centre": [0.0, 0.0], "radius": 200.0 }],
+                    "from": 0.0,
+                    "to": 500.0
+                }]
+            },
+            "F_Arc": {
+                "category": "generic",
+                "types": { "A": {} },
+                "forms": [{
+                    "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                    "sketch": [
+                        { "start": [0.0, 0.0], "end": [200.0, 0.0] },
+                        { "start": [200.0, 0.0], "end": [0.0, 0.0], "turn": 180.0 }
+                    ],
+                    "from": 0.0,
+                    "to": 300.0
+                }]
+            }
+        },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "2": { "guid": "c1", "category": "component", "family": "f-b", "type": "ft-b", "level": "lvl-1", "at": [0.0, 0.0] },
+            "3": { "guid": "c2", "category": "component", "family": "f-s", "type": "ft-s", "level": "lvl-1", "at": [1000.0, 0.0] },
+            "4": { "guid": "c3", "category": "component", "family": "f-c", "type": "ft-c", "level": "lvl-1", "at": [2000.0, 0.0] },
+            "5": { "guid": "c4", "category": "component", "family": "f-a", "type": "ft-a", "level": "lvl-1", "at": [3000.0, 0.0] }
+        }
+    });
+
+    let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    let diags = ir["diagnostics"].as_array().unwrap();
+    let warns: Vec<&Value> = diags.iter().filter(|d| d["level"] == "warn").collect();
+    // ARC-123: F_Blend is now natively supported as kind="blend" (no unsupported warning, exact frustum volume!)
+    assert!(warns.iter().any(|w| w["message"].as_str().unwrap().contains("F_Sweep")), "diags={:?}", diags);
+    assert!(warns.iter().any(|w| w["message"].as_str().unwrap().contains("F_Circ")), "diags={:?}", diags);
+    assert!(warns.iter().any(|w| w["message"].as_str().unwrap().contains("F_Arc")), "diags={:?}", diags);
+
+    let fdefs = ir["family_definitions"].as_array().unwrap();
+    let f_blend = fdefs.iter().find(|f| f["name"] == "F_Blend").unwrap();
+    let fb_forms = f_blend["parametric"]["forms"].as_array().unwrap();
+    assert_eq!(fb_forms.len(), 1);
+    assert_eq!(fb_forms[0]["kind"], "blend");
+    // Frustum 200x200 -> 100x100, h=400 => 400/3 * (40000 + 10000 + 20000) = 9_333_333.33 mm^3
+    let exp_b = 400.0 / 3.0 * (40_000.0 + 10_000.0 + 20_000.0);
+    assert!(
+        (signed_mesh_volume(&fb_forms[0]["fallback_mesh"]) - exp_b).abs() < 10.0,
+        "F_Blend fallback_mesh vol={}",
+        signed_mesh_volume(&fb_forms[0]["fallback_mesh"])
+    );
+    assert!(
+        (signed_mesh_volume(&f_blend["baked"]["A"]["mesh"]) - exp_b).abs() < 10.0,
+        "F_Blend baked vol={}",
+        signed_mesh_volume(&f_blend["baked"]["A"]["mesh"])
+    );
+
+    // F_Circ cylinder r=200, h=500 -> vol ~ pi*200^2*500 = 62.83M mm^3 (within 2%)
+    let f_circ = fdefs.iter().find(|f| f["name"] == "F_Circ").unwrap();
+    let c_vol = signed_mesh_volume(&f_circ["baked"]["A"]["mesh"]);
+    let expected_c = std::f64::consts::PI * 200.0 * 200.0 * 500.0;
+    assert!((c_vol - expected_c).abs() / expected_c < 0.02, "c_vol={c_vol} expected={expected_c}");
+
+    // F_Arc semicircle r=100, h=300 -> vol ~ 0.5*pi*100^2*300 = 4.712M mm^3 (within 2%)
+    let f_arc = fdefs.iter().find(|f| f["name"] == "F_Arc").unwrap();
+    let a_vol = signed_mesh_volume(&f_arc["baked"]["A"]["mesh"]);
+    let expected_a = 0.5 * std::f64::consts::PI * 100.0 * 100.0 * 300.0;
+    assert!((a_vol - expected_a).abs() / expected_a < 0.02, "a_vol={a_vol} expected={expected_a}");
+}
+
+#[test]
+fn arc105_unsupported_3d_categories_emit_warn_with_ids() {
+    let project = json!({
+        "uid": 10501,
+        "elements": {
+            "100000": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "100001": { "guid": "lvl-2", "category": "level", "name": "Level 2", "elevation": 3000.0 },
+            "100002": { "guid": "cs-1", "category": "curtain_system", "level": "lvl-1" },
+            "100003": { "guid": "st-1", "category": "sculpted_terrain", "level": "lvl-1" },
+            "100004": { "guid": "st-2", "category": "sculpted_terrain", "level": "lvl-1" },
+            "100006": { "guid": "dim-1", "category": "dimension" }
+        }
+    });
+
+    let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    let diags = ir["diagnostics"].as_array().unwrap();
+
+    let find_warn = |cat: &str| {
+        diags.iter().find(|d| {
+            d["level"] == "warn"
+                && d["code"] == "BIMCRAFT_UNSUPPORTED_3D_CATEGORY"
+                && d["metrics"]["category"] == cat
+        })
+    };
+
+    let w_cs = find_warn("curtain_system").expect("expected warn for curtain_system");
+    assert_eq!(w_cs["metrics"]["bimcraft_ids"], json!(["100002"]));
+    assert!(w_cs["message"].as_str().unwrap().contains("100002"));
+
+    let w_terrain = find_warn("sculpted_terrain").expect("expected warn for sculpted_terrain");
+    assert_eq!(w_terrain["metrics"]["bimcraft_ids"], json!(["100003", "100004"]));
+
+    // Only the 2D dimension should be counted as non-3D skipped
+    let info_skip = diags
+        .iter()
+        .find(|d| d["code"] == "BIMCRAFT_SKIPPED_NON_MODEL")
+        .expect("expected info for 2D dimension");
+    assert_eq!(info_skip["level"], "info");
+    assert_eq!(info_skip["metrics"]["skipped"], 1);
+}
+
+#[test]
+fn stair_ramp_railing_roundtrip_bimc_ir_bimc() {
+    let project = json!({
+        "uid": 10599,
+        "elements": {
+            "100000": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "100001": { "guid": "lvl-2", "category": "level", "name": "Level 2", "elevation": 3000.0 },
+            "100002": {
+                "guid": "st-1",
+                "category": "stair",
+                "level": "lvl-1",
+                "top_level": "lvl-2",
+                "start": [1000.0, 2000.0],
+                "angle": 0.0,
+                "width": 1200.0
+            },
+            "100003": {
+                "guid": "rl-1",
+                "category": "railing",
+                "host": "st-1",
+                "side": "left",
+                "height": 1100.0
+            },
+            "100004": {
+                "guid": "rl-2",
+                "category": "railing",
+                "host": "st-1",
+                "side": "right",
+                "height": 1100.0
+            },
+            "100005": {
+                "guid": "rmp-1",
+                "category": "ramp",
+                "level": "lvl-1",
+                "start": [5000.0, 2000.0],
+                "height": 600.0,
+                "width": 1500.0
+            },
+            "100006": {
+                "guid": "rl-3",
+                "category": "railing",
+                "level": "lvl-2",
+                "path": [[0.0, 0.0], [4000.0, 0.0]],
+                "height": 1100.0
+            }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).expect("converted stair/ramp/railing IR must validate");
+
+    let els = ir["elements"].as_array().unwrap();
+    let stair = els.iter().find(|e| e["kind"] == "stair").expect("stair element");
+    let ramp = els.iter().find(|e| e["kind"] == "ramp").expect("ramp element");
+    let railings: Vec<&Value> = els.iter().filter(|e| e["kind"] == "railing").collect();
+    assert_eq!(railings.len(), 3);
+
+    assert_eq!(stair["extensions"]["ifc"]["class"], "IfcStair");
+    assert_eq!(ramp["extensions"]["ifc"]["class"], "IfcRamp");
+    assert_eq!(stair["width"], 1200.0);
+    assert_eq!(stair["height"], 3000.0);
+    assert_eq!(ramp["width"], 1500.0);
+    assert_eq!(ramp["height"], 600.0);
+
+    let left_rail = railings
+        .iter()
+        .find(|r| r["side"] == "left")
+        .expect("left hosted railing");
+    assert_eq!(left_rail["extensions"]["ifc"]["class"], "IfcRailing");
+    assert_eq!(left_rail["host_sync_key"], stair["sync_key"]);
+    let left_path = left_rail["path"].as_array().expect("derived left railing path");
+    assert_eq!(left_path.len(), 1);
+    // Stair runs +X along Y=2000, width=1200 -> left edge inset 50 mm is Y = 2000 + (600 - 50) = 2550
+    let ly = left_path[0]["start"][1].as_f64().unwrap();
+    assert!((ly - 2550.0).abs() < 1.0, "expected left rail Y~2550, got {}", ly);
+
+    let right_rail = railings
+        .iter()
+        .find(|r| r["side"] == "right")
+        .expect("right hosted railing");
+    let ry = right_rail["path"][0]["start"][1].as_f64().unwrap();
+    assert!((ry - 1450.0).abs() < 1.0, "expected right rail Y~1450, got {}", ry);
+
+    // Reverse IR -> .bimc -> IR roundtrip
+    let (bimc2, written, _) = convert_ir_to_bimc_project(&ir, None, Some("Roundtrip")).unwrap();
+    assert!(written >= 7, "expected >= 7 elements written, got {}", written);
+
+    let mut ir2 = convert_bimc_project(&bimc2, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir2).expect("roundtripped IR must validate");
+    let els2 = ir2["elements"].as_array().unwrap();
+    let stair2 = els2.iter().find(|e| e["kind"] == "stair").expect("roundtrip stair");
+    let ramp2 = els2.iter().find(|e| e["kind"] == "ramp").expect("roundtrip ramp");
+    let railings2: Vec<&Value> = els2.iter().filter(|e| e["kind"] == "railing").collect();
+    assert_eq!(stair2["sync_key"], stair["sync_key"]);
+    assert_eq!(ramp2["sync_key"], ramp["sync_key"]);
+    assert_eq!(railings2.len(), 3);
+    let left_rail2 = railings2
+        .iter()
+        .find(|r| r["side"] == "left")
+        .expect("roundtrip left railing");
+    assert_eq!(left_rail2["host_sync_key"], stair["sync_key"]);
+}
+
+#[test]
+fn arc103_cyrillic_families_get_distinct_stable_keys_and_collision_errors() {
+    // 1. Pure ASCII preserves exact legacy keys
+    assert_eq!(sanitize_key_token("Single Door"), "Single_Door");
+    assert_eq!(sanitize_key_token("Ext-300.v1"), "Ext-300.v1");
+
+    // 2. Cyrillic and mixed Cyrillic+ASCII names get distinct deterministic keys
+    let k_blok = sanitize_key_token("Блок");
+    let k_balka = sanitize_key_token("Балка");
+    assert_ne!(k_blok, k_balka, "Блок and Балка must not collide");
+    assert_ne!(k_blok, "item");
+    assert_eq!(k_blok, sanitize_key_token("Блок"), "hash must be deterministic");
+
+    let k_mix1 = sanitize_key_token("Окно 100");
+    let k_mix2 = sanitize_key_token("Двер 100");
+    assert_ne!(k_mix1, k_mix2, "Same-length Cyrillic prefixes with same ASCII suffix must not collide");
+
+    let box_form = json!([{
+        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+        "sketch": [
+            { "start": [0.0, 0.0], "end": [200.0, 0.0] },
+            { "start": [200.0, 0.0], "end": [200.0, 200.0] },
+            { "start": [200.0, 200.0], "end": [0.0, 200.0] },
+            { "start": [0.0, 200.0], "end": [0.0, 0.0] }
+        ],
+        "from": 0.0,
+        "to": 200.0
+    }]);
+    let project = json!({
+        "uid": 10301,
+        "library": {
+            "1": { "kind": "family", "name": "Блок", "guid": "f-1" },
+            "2": { "kind": "family-type", "name": "Блок: А", "guid": "ft-1" },
+            "3": { "kind": "family", "name": "Балка", "guid": "f-2" },
+            "4": { "kind": "family-type", "name": "Балка: А", "guid": "ft-2" }
+        },
+        "families": {
+            "Блок": { "category": "generic", "types": { "А": {} }, "forms": box_form },
+            "Балка": { "category": "generic", "types": { "А": {} }, "forms": box_form }
+        },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "2": { "guid": "c-1", "category": "component", "family": "f-1", "type": "ft-1", "level": "lvl-1", "at": [0.0, 0.0] },
+            "3": { "guid": "c-2", "category": "component", "family": "f-2", "type": "ft-2", "level": "lvl-1", "at": [1000.0, 0.0] }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+    let fdefs = ir["family_definitions"].as_array().unwrap();
+    assert_eq!(fdefs.len(), 2, "Both Блок and Балка family definitions must be emitted");
+    assert_ne!(fdefs[0]["key"], fdefs[1]["key"]);
+
+    let comps: Vec<&Value> = ir["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "family_instance")
+        .collect();
+    assert_eq!(comps.len(), 2);
+    assert_ne!(comps[0]["family_ref"], comps[1]["family_ref"]);
+
+    // 3. Two distinct ASCII names collapsing to the same sanitized key must return an error
+    let colliding = json!({
+        "uid": 10302,
+        "library": {
+            "1": { "kind": "family", "name": "Door/A", "guid": "f-a" },
+            "2": { "kind": "family-type", "name": "Door/A: 1", "guid": "ft-a" },
+            "3": { "kind": "family", "name": "Door:A", "guid": "f-b" },
+            "4": { "kind": "family-type", "name": "Door:A: 1", "guid": "ft-b" }
+        },
+        "families": {
+            "Door/A": { "category": "generic", "types": { "1": {} }, "forms": box_form },
+            "Door:A": { "category": "generic", "types": { "1": {} }, "forms": box_form }
+        },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "2": { "guid": "c-a", "category": "component", "family": "f-a", "type": "ft-a", "level": "lvl-1", "at": [0.0, 0.0] },
+            "3": { "guid": "c-b", "category": "component", "family": "f-b", "type": "ft-b", "level": "lvl-1", "at": [1000.0, 0.0] }
+        }
+    });
+    let err = convert_bimc_project(&colliding, None, None, "internal", None, false).unwrap_err();
+    assert_eq!(err.code, "FAMILY_KEY_COLLISION");
+}
+
+#[test]
+fn arc104_arc_wall_emits_arc_curve_places_door_on_arc_and_computes_curved_room_area() {
+    let project = json!({
+        "uid": 10401,
+        "room_area": "centerline",
+        "types": {
+            "wall": { "T290": { "thickness": 290.0 } }
+        },
+        "library": {
+            "1": { "kind": "type:wall", "name": "T290", "guid": "wt-290" },
+            "2": { "kind": "family", "name": "Door", "guid": "fam-d" },
+            "3": { "kind": "family-type", "name": "Door: 900", "guid": "ft-d" }
+        },
+        "families": {
+            "Door": {
+                "category": "door",
+                "parameters": [
+                    { "name": "Width", "kind": "length", "value": 900.0 },
+                    { "name": "Height", "kind": "length", "value": 2100.0 }
+                ],
+                "types": { "900": {} }
+            }
+        },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "2": { "guid": "w-pos12", "category": "wall", "type": "wt-290", "level": "lvl-1", "start": [0.0, 5000.0], "end": [10000.0, 5000.0], "height": 3000.0, "arc": 12.0 },
+            "3": { "guid": "w-neg20", "category": "wall", "type": "wt-290", "level": "lvl-1", "start": [0.0, 0.0], "end": [10000.0, 0.0], "height": 3000.0, "arc": -20.0 },
+            "4": { "guid": "w-arc60", "category": "wall", "type": "wt-290", "level": "lvl-1", "start": [0.0, 15000.0], "end": [10000.0, 15000.0], "height": 3000.0, "arc": 60.0 },
+            "5": { "guid": "d-arc", "category": "door", "family": "fam-d", "type": "ft-d", "host": "w-arc60", "offset": 5235.99, "sill": 0.0 },
+            // Curved room: 4000x4000 square with top wall bulging outward (+Y) by -90 deg (arc=-90 from [0,4000] to [4000,4000])
+            "10": { "guid": "rw1", "category": "wall", "type": "wt-290", "level": "lvl-1", "start": [20000.0, 0.0], "end": [24000.0, 0.0], "height": 3000.0 },
+            "11": { "guid": "rw2", "category": "wall", "type": "wt-290", "level": "lvl-1", "start": [24000.0, 0.0], "end": [24000.0, 4000.0], "height": 3000.0 },
+            "12": { "guid": "rw3", "category": "wall", "type": "wt-290", "level": "lvl-1", "start": [20000.0, 4000.0], "end": [24000.0, 4000.0], "height": 3000.0, "arc": -90.0 },
+            "13": { "guid": "rw4", "category": "wall", "type": "wt-290", "level": "lvl-1", "start": [20000.0, 4000.0], "end": [20000.0, 0.0], "height": 3000.0 },
+            "14": { "guid": "rm-arc", "category": "room", "level": "lvl-1", "point": [22000.0, 2000.0], "name": "BayRoom", "number": "1" }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+    let els = ir["elements"].as_array().unwrap();
+
+    // +12 deg wall: bulges right (-Y) by 5000*tan(3 deg) = 262.039 mm -> mid.y = 4737.961
+    let w12 = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "2").unwrap();
+    assert_eq!(w12["curve"]["type"], "arc");
+    let mid12 = w12["curve"]["mid"].as_array().unwrap();
+    assert!((mid12[0].as_f64().unwrap() - 5000.0).abs() < 0.1);
+    assert!((mid12[1].as_f64().unwrap() - 4737.961).abs() < 0.2, "mid12={:?}", mid12);
+
+    // -20 deg wall: bulges left (+Y) by 5000*tan(5 deg) = 437.443 mm -> mid.y = 437.443
+    let w20 = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "3").unwrap();
+    assert_eq!(w20["curve"]["type"], "arc");
+    let mid20 = w20["curve"]["mid"].as_array().unwrap();
+    assert!((mid20[1].as_f64().unwrap() - 437.443).abs() < 0.2, "mid20={:?}", mid20);
+
+    // Door at half arc length on 60 deg wall sits on the arc midpoint (Y = 15000 - 1339.746 = 13660.254), NOT chord (Y = 15000)!
+    let door = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "5").unwrap();
+    let dloc = door["location"].as_array().unwrap();
+    assert!((dloc[0].as_f64().unwrap() - 5000.0).abs() < 0.5, "dloc={:?}", dloc);
+    assert!((dloc[1].as_f64().unwrap() - 13660.254).abs() < 0.5, "dloc={:?}", dloc);
+
+    // Curved bay room area: 4x4 = 16 m2 + 90 deg circular segment of chord 4m (R = 2*sqrt(2), area = R^2/2*(pi/2 - 1) = 4*(0.5708) = 2.283 m2) -> ~18.28 m2
+    let room = els.iter().find(|e| e["kind"] == "room").unwrap();
+    let area = room["area_m2"].as_f64().unwrap();
+    assert!((area - 18.28).abs() < 0.2, "expected ~18.28 m2 curved room area, got {}", area);
+}
+
+#[test]
+fn arc110_wall_and_column_height_uses_top_level_and_offsets_not_3000() {
+    let project = json!({
+        "uid": 11001,
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "2": { "guid": "lvl-2", "category": "level", "name": "Level 2", "elevation": 3800.0 },
+            // BIMCraft always stores default height=3000 even when top_level is set
+            "3": { "guid": "w-top", "category": "wall", "level": "lvl-1", "top_level": "lvl-2", "start": [0.0, 0.0], "end": [5000.0, 0.0], "height": 3000.0, "base_offset": -200.0, "top_offset": -300.0 },
+            "4": { "guid": "c-top", "category": "column", "level": "lvl-1", "top_level": "lvl-2", "at": [2000.0, 2000.0], "height": 3000.0, "base_offset": -150.0, "top_offset": -250.0 },
+            "5": { "guid": "w-def", "category": "wall", "level": "lvl-1", "start": [0.0, 4000.0], "end": [5000.0, 4000.0] },
+            "6": { "guid": "c-exp", "category": "column", "level": "lvl-1", "at": [4000.0, 2000.0], "height": 4200.0 }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+    let els = ir["elements"].as_array().unwrap();
+
+    let w_top = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "3").unwrap();
+    assert!((w_top["height"].as_f64().unwrap() - 3700.0).abs() < 1e-3, "w_top={:?}", w_top);
+
+    let c_top = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "4").unwrap();
+    assert!((c_top["height"].as_f64().unwrap() - 3700.0).abs() < 1e-3, "c_top={:?}", c_top);
+
+    let w_def = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "5").unwrap();
+    assert!((w_def["height"].as_f64().unwrap() - 3000.0).abs() < 1e-3);
+
+    let c_exp = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "6").unwrap();
+    assert!((c_exp["height"].as_f64().unwrap() - 4200.0).abs() < 1e-3);
+}
+
+#[test]
+fn arc111_column_top_offset_roundtrips_bimc_ir_bimc_and_defaults_old_ir_to_zero() {
+    let project = json!({
+        "uid": 11101,
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "2": { "guid": "lvl-2", "category": "level", "name": "Level 2", "elevation": 3800.0 },
+            "3": {
+                "guid": "col-1",
+                "category": "structuralcolumn",
+                "level": "lvl-1",
+                "top_level": "lvl-2",
+                "at": [1500.0, 2500.0],
+                "height": 3000.0,
+                "base_offset": -150.0,
+                "top_offset": -250.0
+            }
+        }
+    });
+
+    // 1. BIMCraft -> IR preserves top_offset
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+    let col = ir["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "column")
+        .unwrap();
+    assert_eq!(col["top_level"].as_str(), Some("Level 2"));
+    assert!(
+        (col.get("top_offset").and_then(Value::as_f64).unwrap_or(f64::NAN) - (-250.0)).abs() < 1e-3,
+        "expected column top_offset=-250 in IR, got {:?}",
+        col.get("top_offset")
+    );
+
+    // 2. IR -> BIMCraft preserves top_level and top_offset
+    let (bimc_out, _, _) = convert_ir_to_bimc_project(&ir, None, Some("roundtrip")).unwrap();
+    let bimc_col = bimc_out["elements"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|e| e["category"] == "structuralcolumn" || e["category"] == "column")
+        .unwrap();
+    assert!(
+        bimc_col.get("top_level").and_then(Value::as_str).is_some(),
+        "expected top_level GUID in written BIMCraft column: {:?}",
+        bimc_col
+    );
+    assert!(
+        (bimc_col.get("top_offset").and_then(Value::as_f64).unwrap_or(f64::NAN) - (-250.0)).abs() < 1e-3,
+        "expected top_offset=-250 in written BIMCraft column: {:?}",
+        bimc_col
+    );
+
+    // 3. Re-reading written BIMCraft preserves top_level, top_offset, and height
+    let mut ir2 = convert_bimc_project(&bimc_out, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir2).unwrap();
+    let col2 = ir2["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "column")
+        .unwrap();
+    assert_eq!(col2["top_level"].as_str(), Some("Level 2"));
+    assert!((col2["top_offset"].as_f64().unwrap() - (-250.0)).abs() < 1e-3);
+    assert!((col2["height"].as_f64().unwrap() - 3700.0).abs() < 1e-3);
+
+    // 4. Legacy IR without top_offset defaults cleanly to 0
+    let legacy_ir = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "Level 1", "elevation": 0.0 },
+            { "sync_key": "lvl/2", "kind": "level", "name": "Level 2", "elevation": 3800.0 },
+            {
+                "sync_key": "col/legacy",
+                "kind": "column",
+                "level": "Level 1",
+                "top_level": "Level 2",
+                "base_point": [0.0, 0.0, 0.0],
+                "structural": true
+            }
+        ]
+    });
+    let (legacy_bimc, _, _) = convert_ir_to_bimc_project(&legacy_ir, None, None).unwrap();
+    let legacy_col = legacy_bimc["elements"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|e| e["category"] == "structuralcolumn" || e["category"] == "column")
+        .unwrap();
+    assert!((legacy_col.get("top_offset").and_then(Value::as_f64).unwrap_or(0.0)).abs() < 1e-6);
+}
+
+#[test]
+fn arc116_column_emits_width_and_depth_mm_from_bimcraft_type() {
+    let project = json!({
+        "uid": 11601,
+        "library": {
+            "100": { "kind": "type:column", "name": "K1_Rect", "guid": "col-type-1" }
+        },
+        "types": {
+            "column": {
+                "K1_Rect": { "width": 600.0, "depth": 300.0, "round": false }
+            }
+        },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "2": { "guid": "lvl-2", "category": "level", "name": "Level 2", "elevation": 3600.0 },
+            "3": {
+                "guid": "col-1",
+                "category": "structuralcolumn",
+                "type": "col-type-1",
+                "level": "lvl-1",
+                "top_level": "lvl-2",
+                "at": [5000.0, 2000.0],
+                "angle": 90.0,
+                "base_offset": -300.0,
+                "top_offset": -200.0
+            }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+    let col = ir["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "column")
+        .unwrap();
+    assert_eq!(col.get("width_mm").and_then(Value::as_f64), Some(600.0));
+    assert_eq!(col.get("depth_mm").and_then(Value::as_f64), Some(300.0));
+    assert_eq!(col.get("rotation_deg").and_then(Value::as_f64), Some(90.0));
+}
+
+#[test]
+fn arc118_baked_family_payload_preserves_material_from_forms() {
+    let project = json!({
+        "uid": 11801,
+        "library": {
+            "1": { "kind": "material", "name": "Oak Wood", "guid": "mat-oak" },
+            "2": { "kind": "family", "name": "TriPanel", "guid": "fam-tri" }
+        },
+        "families": {
+            "TriPanel": {
+                "category": "generic",
+                "parameters": {
+                    "Panel Mat": { "type": "material", "default": "mat-oak" }
+                },
+                "types": {
+                    "A": { "Panel Mat": "mat-oak" }
+                },
+                "forms": [
+                    {
+                        "plane": "00000000-0000-0000-0000-0000000000a3",
+                        "from": 0.0,
+                        "to": 200.0,
+                        "material": "Panel Mat",
+                        "profile": [
+                            { "line": [[0.0, 0.0], [100.0, 0.0]] },
+                            { "line": [[100.0, 0.0], [100.0, 500.0]] },
+                            { "line": [[100.0, 500.0], [0.0, 0.0]] }
+                        ]
+                    }
+                ]
+            }
+        },
+        "elements": {
+            "10": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "11": { "guid": "inst-1", "category": "component", "family": "TriPanel", "type": "A", "level": "lvl-1", "at": [0.0, 0.0] }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+    let fdef = ir["family_definitions"].as_array().unwrap().first().unwrap();
+    assert_eq!(
+        fdef["baked"]["A"].get("material").and_then(Value::as_str),
+        Some("Oak Wood"),
+        "baked payload must preserve resolved form material: {:?}",
+        fdef["baked"]["A"]
+    );
+}
+
+#[test]
+fn arc123_blend_family_preserves_forms_volume_unequal_segments_and_void() {
+    // Synthetic family: body + belt + 3 Blend forms (rounded pilaster, unequal 4->3 segments, XZ frustum) + 1 void Blend
+    let project = json!({
+        "uid": 12301,
+        "library": {
+            "1": { "kind": "family", "name": "PilasterBlend", "guid": "fam-pb" },
+            "2": { "kind": "family-type", "name": "PilasterBlend: A", "guid": "ft-pb" }
+        },
+        "families": {
+            "PilasterBlend": {
+                "category": "generic",
+                "types": { "A": {} },
+                "forms": [
+                    // form_0: solid body box 600x400x1000 = 240_000_000 mm^3 (0.240 m^3)
+                    {
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                        "sketch": [
+                            { "start": [0.0, 0.0], "end": [600.0, 0.0] },
+                            { "start": [600.0, 0.0], "end": [600.0, 400.0] },
+                            { "start": [600.0, 400.0], "end": [0.0, 400.0] },
+                            { "start": [0.0, 400.0], "end": [0.0, 0.0] }
+                        ],
+                        "from": 0.0,
+                        "to": 1000.0
+                    },
+                    // form_1: solid belt box 640x440x200 = 56_320_000 mm^3 (0.05632 m^3)
+                    {
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                        "sketch": [
+                            { "start": [-20.0, -20.0], "end": [620.0, -20.0] },
+                            { "start": [620.0, -20.0], "end": [620.0, 420.0] },
+                            { "start": [620.0, 420.0], "end": [-20.0, 420.0] },
+                            { "start": [-20.0, 420.0], "end": [-20.0, -20.0] }
+                        ],
+                        "from": 1000.0,
+                        "to": 1200.0
+                    },
+                    // form_2: Blend 1 (lines + 180° circular arc on XY, h=1000):
+                    //   bottom rect 400x200 + semicircle r=100; top rect 300x160 + semicircle r=80
+                    //   analytical volume = 76_109_288.6 mm^3 (0.076109 m^3)
+                    {
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                        "sketch": [
+                            { "start": [0.0, 0.0], "end": [400.0, 0.0] },
+                            { "start": [400.0, 0.0], "end": [400.0, 200.0], "turn": 180.0 },
+                            { "start": [400.0, 200.0], "end": [0.0, 200.0] },
+                            { "start": [0.0, 200.0], "end": [0.0, 0.0] }
+                        ],
+                        "top": [
+                            { "start": [50.0, 20.0], "end": [350.0, 20.0] },
+                            { "start": [350.0, 20.0], "end": [350.0, 180.0], "turn": 180.0 },
+                            { "start": [350.0, 180.0], "end": [50.0, 180.0] },
+                            { "start": [50.0, 180.0], "end": [50.0, 20.0] }
+                        ],
+                        "from": 1200.0,
+                        "to": 2200.0
+                    },
+                    // form_3: Blend 2 (unequal segment count: 4-edge square 300x300 -> 3-edge triangle, h=600)
+                    {
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                        "sketch": [
+                            { "start": [0.0, 0.0], "end": [300.0, 0.0] },
+                            { "start": [300.0, 0.0], "end": [300.0, 300.0] },
+                            { "start": [300.0, 300.0], "end": [0.0, 300.0] },
+                            { "start": [0.0, 300.0], "end": [0.0, 0.0] }
+                        ],
+                        "top": [
+                            { "start": [50.0, 50.0], "end": [250.0, 50.0] },
+                            { "start": [250.0, 50.0], "end": [150.0, 250.0] },
+                            { "start": [150.0, 250.0], "end": [50.0, 50.0] }
+                        ],
+                        "from": 2200.0,
+                        "to": 2800.0
+                    },
+                    // form_4: Blend 3 on XZ plane: 400x300 at from=0 to 200x150 at to=400
+                    //   exact frustum vol = 400/3 * (120000 + 30000 + 60000) = 28_000_000 mm^3 (0.028 m^3)
+                    {
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a2" },
+                        "sketch": [
+                            { "start": [0.0, 0.0], "end": [400.0, 0.0] },
+                            { "start": [400.0, 0.0], "end": [400.0, 300.0] },
+                            { "start": [400.0, 300.0], "end": [0.0, 300.0] },
+                            { "start": [0.0, 300.0], "end": [0.0, 0.0] }
+                        ],
+                        "top": [
+                            { "start": [100.0, 75.0], "end": [300.0, 75.0] },
+                            { "start": [300.0, 75.0], "end": [300.0, 225.0] },
+                            { "start": [300.0, 225.0], "end": [100.0, 225.0] },
+                            { "start": [100.0, 225.0], "end": [100.0, 75.0] }
+                        ],
+                        "from": 0.0,
+                        "to": 400.0
+                    },
+                    // form_5: Void Blend cutting form_0 (body)
+                    {
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                        "void": true,
+                        "sketch": [
+                            { "start": [100.0, 100.0], "end": [500.0, 100.0] },
+                            { "start": [500.0, 100.0], "end": [500.0, 300.0] },
+                            { "start": [500.0, 300.0], "end": [100.0, 300.0] },
+                            { "start": [100.0, 300.0], "end": [100.0, 100.0] }
+                        ],
+                        "top": [
+                            { "start": [200.0, 150.0], "end": [400.0, 150.0] },
+                            { "start": [400.0, 150.0], "end": [400.0, 250.0] },
+                            { "start": [400.0, 250.0], "end": [200.0, 250.0] },
+                            { "start": [200.0, 250.0], "end": [200.0, 150.0] }
+                        ],
+                        "from": 100.0,
+                        "to": 900.0
+                    }
+                ]
+            }
+        },
+        "elements": {
+            "10": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "11": { "guid": "c-pb", "category": "component", "family": "fam-pb", "type": "ft-pb", "level": "lvl-1", "at": [0.0, 0.0] }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+
+    let fdef = ir["family_definitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "PilasterBlend")
+        .unwrap();
+    let forms = fdef["parametric"]["forms"].as_array().unwrap();
+    assert_eq!(forms.len(), 6, "expected 2 boxes + 3 solid blends + 1 void blend: {:?}", forms);
+
+    let blend_forms: Vec<&Value> = forms.iter().filter(|f| f["kind"] == "blend").collect();
+    assert_eq!(blend_forms.len(), 4, "expected 4 blend forms (3 solid + 1 void)");
+
+    // Blend 1 (rounded pilaster) preserves curves (including arc) and exact volume
+    let b1 = blend_forms[0];
+    assert_eq!(b1["plane"], "xy");
+    assert!(b1["bottom_curves"].as_array().unwrap().iter().any(|c| c["type"] == "arc"));
+    assert!(b1["top_curves"].as_array().unwrap().iter().any(|c| c["type"] == "arc"));
+    let v_b1 = signed_mesh_volume(&b1["fallback_mesh"]);
+    let exp_b1 = 76_109_288.6;
+    assert!(
+        (v_b1 - exp_b1).abs() / exp_b1 < 0.01,
+        "Blend 1 fallback_mesh vol={v_b1} expected={exp_b1}"
+    );
+
+    // Blend 2 (unequal 4 -> 3 segment count) has valid positive volume between min and max prism bounds
+    let b2 = blend_forms[1];
+    assert_eq!(b2["bottom_curves"].as_array().unwrap().len(), 4);
+    assert_eq!(b2["top_curves"].as_array().unwrap().len(), 3);
+    let v_b2 = signed_mesh_volume(&b2["fallback_mesh"]);
+    assert!(
+        v_b2 > 20_000_000.0 && v_b2 < 45_000_000.0,
+        "unequal-segment Blend 2 vol={v_b2} should lie cleanly between 20M and 45M mm^3"
+    );
+
+    // Blend 3 (XZ plane frustum) has exact 28_000_000 mm^3 volume and Y in [-400, 0]
+    let b3 = blend_forms[2];
+    assert_eq!(b3["plane"], "xz");
+    let v_b3 = signed_mesh_volume(&b3["fallback_mesh"]);
+    assert!((v_b3 - 28_000_000.0).abs() < 100.0, "Blend 3 XZ vol={v_b3}");
+    let b3_verts = b3["fallback_mesh"]["vertices"].as_array().unwrap();
+    let min_y = b3_verts.iter().map(|v| v[1].as_f64().unwrap()).fold(f64::INFINITY, f64::min);
+    let max_y = b3_verts.iter().map(|v| v[1].as_f64().unwrap()).fold(f64::NEG_INFINITY, f64::max);
+    assert!((min_y - (-400.0)).abs() < 1e-3 && max_y.abs() < 1e-3, "XZ Y bounds=[{min_y}, {max_y}]");
+
+    // Void Blend has is_void=true and cuts form_0
+    let bv = blend_forms[3];
+    assert_eq!(bv["is_void"], true);
+    let cuts = bv["cuts_form_ids"].as_array().unwrap();
+    assert!(cuts.iter().any(|c| c == "form_0"), "void blend must cut form_0: {:?}", cuts);
+
+    // Total net volume (solids minus void blend strictly inside form_0) == baked["A"]["mesh"] volume
+    let sum_solid_vol: f64 = forms
+        .iter()
+        .filter(|f| f.get("is_void").and_then(Value::as_bool) != Some(true))
+        .map(|f| signed_mesh_volume(&f["fallback_mesh"]))
+        .sum();
+    let void_vol = signed_mesh_volume(&bv["fallback_mesh"]);
+    let expected_net_vol = sum_solid_vol - void_vol;
+    let baked_vol = signed_mesh_volume(&fdef["baked"]["A"]["mesh"]);
+    assert!(
+        (expected_net_vol - baked_vol).abs() / expected_net_vol < 1e-4,
+        "expected_net_vol={expected_net_vol} vs baked_vol={baked_vol}"
+    );
+
+    // And bimmux-geom (viewer/clash/audit) sees the exact same net volume (with void cut)!
+    let mut lvl_z = HashMap::new();
+    lvl_z.insert("level 1".to_string(), 0.0);
+    let ctx = bimmux_geom::IrV03Context::from_doc(&ir, 1.0, &lvl_z);
+    let inst = ir["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "family_instance")
+        .unwrap();
+    let mut geom_cache = bimmux_geom::FamilyLocalMeshCache::new();
+    let geom_mesh =
+        bimmux_geom::build_family_instance_v03_solid_mesh(inst, &ctx, 1.0, 0.0, &mut geom_cache)
+            .expect("bimmux-geom must compile blend family");
+    let geom_vol = signed_mesh_volume(&raw_mesh_to_json(&geom_mesh));
+    assert!(
+        (geom_vol - expected_net_vol).abs() / expected_net_vol < 1e-3,
+        "bimmux-geom vol={geom_vol} vs expected_net_vol={expected_net_vol}"
+    );
+    assert!(bimmux_geom::mesh_is_closed(&geom_mesh), "bimmux-geom cut mesh must be closed");
+}
+
+#[test]
+fn arc133_void_cuts_only_prior_solids_preserves_materials_and_closed_baked() {
+    // form_0: L-shaped polygon_extrusion (840_000 mm^2 * 1000 mm = 840_000_000 mm^3), material Stone
+    // form_1: blend void strictly inside form_0 (vol = 37_333_333.33 mm^3)
+    // form_2: solid box overlapping form_1's space AFTER form_1 (vol = 100*100*200 = 2_000_000 mm^3), material Brass
+    //         In BIMCraft, form_1 must NOT cut form_2 because form_2 stands after form_1.
+    let project = json!({
+        "uid": 13301,
+        "library": {
+            "1": { "kind": "material", "name": "Stone", "guid": "mat-stone" },
+            "2": { "kind": "material", "name": "Brass", "guid": "mat-brass" },
+            "3": { "kind": "family", "name": "CarvedPlinth", "guid": "fam-cp" },
+            "4": { "kind": "family-type", "name": "CarvedPlinth: A", "guid": "ft-cp" }
+        },
+        "families": {
+            "CarvedPlinth": {
+                "category": "generic",
+                "types": { "A": {} },
+                "forms": [
+                    {
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                        "material": "mat-stone",
+                        "sketch": [
+                            { "start": [0.0, 0.0], "end": [1000.0, 0.0] },
+                            { "start": [1000.0, 0.0], "end": [1000.0, 600.0] },
+                            { "start": [1000.0, 600.0], "end": [600.0, 600.0] },
+                            { "start": [600.0, 600.0], "end": [600.0, 1000.0] },
+                            { "start": [600.0, 1000.0], "end": [0.0, 1000.0] },
+                            { "start": [0.0, 1000.0], "end": [0.0, 0.0] }
+                        ],
+                        "from": 0.0,
+                        "to": 1000.0
+                    },
+                    {
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                        "void": true,
+                        "sketch": [
+                            { "start": [100.0, 100.0], "end": [500.0, 100.0] },
+                            { "start": [500.0, 100.0], "end": [500.0, 300.0] },
+                            { "start": [500.0, 300.0], "end": [100.0, 300.0] },
+                            { "start": [100.0, 300.0], "end": [100.0, 100.0] }
+                        ],
+                        "top": [
+                            { "start": [200.0, 150.0], "end": [400.0, 150.0] },
+                            { "start": [400.0, 150.0], "end": [400.0, 250.0] },
+                            { "start": [400.0, 250.0], "end": [200.0, 250.0] },
+                            { "start": [200.0, 250.0], "end": [200.0, 150.0] }
+                        ],
+                        "from": 100.0,
+                        "to": 900.0
+                    },
+                    {
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                        "material": "mat-brass",
+                        "sketch": [
+                            { "start": [250.0, 175.0], "end": [350.0, 175.0] },
+                            { "start": [350.0, 175.0], "end": [350.0, 275.0] },
+                            { "start": [350.0, 275.0], "end": [250.0, 275.0] },
+                            { "start": [250.0, 275.0], "end": [250.0, 175.0] }
+                        ],
+                        "from": 400.0,
+                        "to": 600.0
+                    }
+                ]
+            }
+        },
+        "elements": {
+            "10": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "11": { "guid": "c-cp", "category": "component", "family": "fam-cp", "type": "ft-cp", "level": "lvl-1", "at": [0.0, 0.0] }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+
+    let fdef = ir["family_definitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "CarvedPlinth")
+        .unwrap();
+
+    // Baked must keep the two materials separate
+    let baked_arr = fdef["baked"]["A"]
+        .as_array()
+        .expect("multi-material baked payload must be an array of per-material entries");
+    assert_eq!(baked_arr.len(), 2);
+    assert_eq!(baked_arr[0]["material"], "Stone");
+    assert_eq!(baked_arr[1]["material"], "Brass");
+
+    let stone_vol = signed_mesh_volume(&baked_arr[0]["mesh"]);
+    let brass_vol = signed_mesh_volume(&baked_arr[1]["mesh"]);
+    let exp_stone = 840_000_000.0 - (800.0 / 3.0) * 140_000.0;
+    let exp_brass = 100.0 * 100.0 * 200.0;
+    assert!(
+        (stone_vol - exp_stone).abs() / exp_stone < 1e-4,
+        "stone_vol={stone_vol} exp={exp_stone}"
+    );
+    assert!(
+        (brass_vol - exp_brass).abs() / exp_brass < 1e-4,
+        "brass_vol={brass_vol} exp={exp_brass} (later solid must not be cut by earlier void)"
+    );
+
+    // Both baked meshes are closed
+    let stone_raw = bimmux_geom::parse_inline_mesh(&baked_arr[0]["mesh"], 1.0).unwrap();
+    let brass_raw = bimmux_geom::parse_inline_mesh(&baked_arr[1]["mesh"], 1.0).unwrap();
+    assert!(bimmux_geom::mesh_is_closed(&stone_raw));
+    assert!(bimmux_geom::mesh_is_closed(&brass_raw));
+
+    // bimmux-geom parametric compilation produces the same two bodies with matching volumes and closed meshes
+    let mut lvl_z = HashMap::new();
+    lvl_z.insert("level 1".to_string(), 0.0);
+    let ctx = bimmux_geom::IrV03Context::from_doc(&ir, 1.0, &lvl_z);
+    let inst = ir["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "family_instance")
+        .unwrap();
+    let parts = bimmux_geom::build_family_instance_v03_parts(inst, &ctx, 1.0, 0.0, [0.7, 0.7, 0.7, 1.0]);
+    assert_eq!(parts.len(), 2);
+    assert!(bimmux_geom::mesh_is_closed(&parts[0].0));
+    assert!(bimmux_geom::mesh_is_closed(&parts[1].0));
+    let v0 = bimmux_geom::mesh_signed_volume(&parts[0].0);
+    let v1 = bimmux_geom::mesh_signed_volume(&parts[1].0);
+    assert!((v0 - exp_stone).abs() / exp_stone < 1e-4, "v0={v0} exp={exp_stone}");
+    assert!((v1 - exp_brass).abs() / exp_brass < 1e-4, "v1={v1} exp={exp_brass}");
+}
+
+#[test]
+fn arc123_unsupported_forms_and_plan_symbols_polyline_style_warnings() {
+    let project = json!({
+        "uid": 12302,
+        "library": {
+            "1": { "kind": "family", "name": "FamUnsupported", "guid": "fam-u" },
+            "2": { "kind": "family-type", "name": "FamUnsupported: A", "guid": "ft-u" },
+            "3": { "kind": "family", "name": "FamSymbols", "guid": "fam-s" },
+            "4": { "kind": "family-type", "name": "FamSymbols: A", "guid": "ft-s" }
+        },
+        "families": {
+            "FamUnsupported": {
+                "category": "generic",
+                "types": { "A": {} },
+                "forms": [
+                    // 0: sweep
+                    {
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                        "sketch": [{ "start": [0.0, 0.0], "end": [500.0, 0.0] }],
+                        "sweep": { "profile": [{ "start": [0.0, 0.0], "end": [50.0, 0.0] }, { "start": [50.0, 0.0], "end": [50.0, 50.0] }, { "start": [50.0, 50.0], "end": [0.0, 0.0] }] }
+                    },
+                    // 1: swept_blend (sweep with end)
+                    {
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                        "sketch": [{ "start": [0.0, 0.0], "end": [500.0, 0.0] }],
+                        "sweep": {
+                            "profile": [{ "start": [0.0, 0.0], "end": [50.0, 0.0] }, { "start": [50.0, 0.0], "end": [50.0, 50.0] }, { "start": [50.0, 50.0], "end": [0.0, 0.0] }],
+                            "end": [{ "start": [0.0, 0.0], "end": [25.0, 0.0] }, { "start": [25.0, 0.0], "end": [25.0, 25.0] }, { "start": [25.0, 25.0], "end": [0.0, 0.0] }]
+                        }
+                    },
+                    // 2: blend with non-zero twist
+                    {
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                        "sketch": [
+                            { "start": [0.0, 0.0], "end": [200.0, 0.0] },
+                            { "start": [200.0, 0.0], "end": [200.0, 200.0] },
+                            { "start": [200.0, 200.0], "end": [0.0, 200.0] },
+                            { "start": [0.0, 200.0], "end": [0.0, 0.0] }
+                        ],
+                        "top": [
+                            { "start": [20.0, 20.0], "end": [180.0, 20.0] },
+                            { "start": [180.0, 20.0], "end": [180.0, 180.0] },
+                            { "start": [180.0, 180.0], "end": [20.0, 180.0] },
+                            { "start": [20.0, 180.0], "end": [20.0, 20.0] }
+                        ],
+                        "from": 0.0,
+                        "to": 500.0,
+                        "twist": 1
+                    },
+                    // 3: revolve
+                    {
+                        "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                        "sketch": [
+                            { "start": [100.0, 0.0], "end": [200.0, 0.0] },
+                            { "start": [200.0, 0.0], "end": [200.0, 100.0] },
+                            { "start": [200.0, 100.0], "end": [100.0, 100.0] },
+                            { "start": [100.0, 100.0], "end": [100.0, 0.0] },
+                            { "start": [0.0, 0.0], "end": [0.0, 200.0], "axis": true }
+                        ],
+                        "from": 0.0,
+                        "to": 360.0
+                    }
+                ]
+            },
+            "FamSymbols": {
+                "category": "door",
+                "types": { "A": {} },
+                "forms": [{
+                    "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                    "sketch": [
+                        { "start": [0.0, 0.0], "end": [900.0, 0.0] },
+                        { "start": [900.0, 0.0], "end": [900.0, 50.0] },
+                        { "start": [900.0, 50.0], "end": [0.0, 50.0] },
+                        { "start": [0.0, 50.0], "end": [0.0, 0.0] }
+                    ],
+                    "from": 0.0,
+                    "to": 2100.0
+                }],
+                "symbols": [
+                    // 5-point closed polyline rectangle -> 4 line segments with style -> subcategory
+                    { "line": [[0.0, 0.0], [900.0, 0.0], [900.0, 50.0], [0.0, 50.0], [0.0, 0.0]], "style": "Leaf Outline" },
+                    // Legacy subcategory field still works
+                    { "line": [[0.0, 0.0], [0.0, 900.0]], "subcategory": "Plan Swing" },
+                    // Arc using style
+                    { "arc": { "centre": [0.0, 0.0], "radius": 900.0, "from": 0.0, "to": 90.0 }, "style": "Swing Arc" },
+                    // Unsupported symbols -> warnings
+                    { "text": { "at": [100.0, 100.0], "height": 50.0, "value": "D1" } },
+                    { "dot": { "centre": [50.0, 50.0], "radius": 10.0 } },
+                    { "fill": { "rings": [[[0.0, 0.0], [50.0, 0.0], [50.0, 50.0], [0.0, 50.0]]] } }
+                ]
+            }
+        },
+        "elements": {
+            "10": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "11": { "guid": "c1", "category": "component", "family": "fam-u", "type": "ft-u", "level": "lvl-1", "at": [0.0, 0.0] },
+            "12": { "guid": "c2", "category": "component", "family": "fam-s", "type": "ft-s", "level": "lvl-1", "at": [2000.0, 0.0] }
+        }
+    });
+
+    let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    let warns: Vec<&Value> = ir["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["level"] == "warn")
+        .collect();
+
+    for kind in ["sweep", "swept_blend", "twist", "revolve"] {
+        assert!(
+            warns.iter().any(|w| {
+                let msg = w["message"].as_str().unwrap_or("");
+                let uk = w["metrics"]["unsupported_kind"].as_str().unwrap_or("");
+                msg.contains("FamUnsupported") && (uk == kind || msg.contains(kind))
+            }),
+            "missing warn for unsupported form kind '{}': {:?}",
+            kind,
+            warns
+        );
+    }
+
+    // Unsupported plan symbols emit warnings naming family and symbol type
+    for sym_kind in ["text", "dot", "fill"] {
+        assert!(
+            warns.iter().any(|w| {
+                let msg = w["message"].as_str().unwrap_or("");
+                let sk = w["metrics"]["symbol_kind"].as_str().unwrap_or("");
+                msg.contains("FamSymbols") && (sk == sym_kind || msg.contains(sym_kind))
+            }),
+            "missing warn for unsupported plan symbol '{}': {:?}",
+            sym_kind,
+            warns
+        );
+    }
+
+    // Plan symbols: 4 segments from 5-pt polyline + 1 legacy 2-pt line + 1 arc = 6 total in BOTH parametric and evaluated symbols_2d
+    let f_sym = ir["family_definitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "FamSymbols")
+        .unwrap();
+    let top_syms = f_sym["symbols_2d"].as_array().unwrap();
+    let param_syms = f_sym["parametric"]["symbols_2d"].as_array().unwrap();
+    assert_eq!(top_syms.len(), 6, "top symbols_2d={:?}", top_syms);
+    assert_eq!(param_syms.len(), 6, "param symbols_2d={:?}", param_syms);
+
+    assert_eq!(
+        top_syms.iter().filter(|s| s["subcategory"] == "Leaf Outline").count(),
+        4
+    );
+    assert_eq!(
+        param_syms.iter().filter(|s| s["subcategory"] == "Leaf Outline").count(),
+        4
+    );
+    assert!(top_syms.iter().any(|s| s["type"] == "line" && s["subcategory"] == "Plan Swing"));
+    assert!(top_syms.iter().any(|s| s["type"] == "arc" && s["subcategory"] == "Swing Arc"));
+    assert!(param_syms.iter().any(|s| s["type"] == "arc" && s["subcategory"] == "Swing Arc"));
+}
+
+#[test]
+fn arc138_level_and_grid_default_keys_are_stable_across_rebuilds_and_never_collide() {
+    let build = |prefix: &str| {
+        json!({
+            "uid": 13801,
+            "elements": {
+                "1": { "guid": format!("{prefix}-l1"), "category": "level", "name": "Этаж 1", "elevation": 0.0 },
+                "2": { "guid": format!("{prefix}-l2"), "category": "level", "name": "Этаж 2", "elevation": 3300.0 },
+                "3": { "guid": format!("{prefix}-l3"), "category": "level", "name": "Level 1", "elevation": 6600.0 },
+                "4": { "guid": format!("{prefix}-l4"), "category": "level", "name": "Level_1", "elevation": 9900.0 },
+                "5": { "guid": format!("{prefix}-l5"), "category": "level", "name": "Level 1", "elevation": 13200.0 },
+                "6": { "guid": format!("{prefix}-l6"), "category": "level", "name": "Кровля", "elevation": 16500.0, "params": { "bimmux_sync_key": "custom/level/roof" } },
+                "10": { "guid": format!("{prefix}-g1"), "category": "grid", "name": "1", "start": [0.0, 0.0], "end": [0.0, 10000.0] },
+                "11": { "guid": format!("{prefix}-g2"), "category": "grid", "name": "1.1", "start": [3000.0, 0.0], "end": [3000.0, 10000.0] },
+                "12": { "guid": format!("{prefix}-g3"), "category": "grid", "name": "A", "start": [0.0, 0.0], "end": [10000.0, 0.0] },
+                "13": { "guid": format!("{prefix}-g4"), "category": "grid", "name": "А", "start": [0.0, 6000.0], "end": [10000.0, 6000.0] },
+                "14": { "guid": format!("{prefix}-g5"), "category": "grid", "name": "Б1-1", "start": [0.0, 9000.0], "end": [10000.0, 9000.0] },
+                "15": { "guid": format!("{prefix}-g6"), "category": "grid", "name": "Grid/1", "start": [6000.0, 0.0], "end": [6000.0, 10000.0] },
+                "16": { "guid": format!("{prefix}-g7"), "category": "grid", "name": "Grid:1", "start": [9000.0, 0.0], "end": [9000.0, 10000.0] },
+                "17": { "guid": format!("{prefix}-g8"), "category": "grid", "name": "1", "start": [12000.0, 0.0], "end": [12000.0, 10000.0] }
+            }
+        })
+    };
+
+    let mut ir_a = convert_bimc_project(&build("build-a-guid"), None, None, "internal", None, false).unwrap();
+    let mut ir_b = convert_bimc_project(&build("build-b-guid"), None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir_a).unwrap();
+    validate_and_enrich_ir(&mut ir_b).unwrap();
+
+    let keys_of = |doc: &Value| -> Vec<(String, String, String)> {
+        doc["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["extensions"]["bimcraft_id"].as_str().unwrap().to_string(),
+                    e["kind"].as_str().unwrap().to_string(),
+                    e["sync_key"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+
+    let ka = keys_of(&ir_a);
+    let kb = keys_of(&ir_b);
+    assert_eq!(ka.len(), 14);
+    assert_eq!(ka, kb, "all 14 level/grid keys must match across rebuilds with new GUIDs");
+
+    // All keys must be strictly unique (no collisions across Cyrillic/Latin, space/underscore, slash/colon, or duplicate names).
+    let unique: HashSet<&str> = ka.iter().map(|(_, _, k)| k.as_str()).collect();
+    assert_eq!(unique.len(), ka.len(), "duplicate keys found: {:?}", ka);
+
+    // Explicit bimmux_sync_key still wins.
+    let roof = ka.iter().find(|(id, _, _)| id == "6").unwrap();
+    assert_eq!(roof.2, "custom/level/roof");
+
+    // Pure ASCII safe names stay clean and readable; Cyrillic gets transliterated + hash.
+    let g_lat_a = ka.iter().find(|(id, _, _)| id == "12").unwrap();
+    let g_cyr_a = ka.iter().find(|(id, _, _)| id == "13").unwrap();
+    assert_eq!(g_lat_a.2, "bimcraft/grid/A");
+    assert!(g_cyr_a.2.starts_with("bimcraft/grid/A_"), "cyrillic grid key={}", g_cyr_a.2);
+    assert_ne!(g_lat_a.2, g_cyr_a.2);
+
+    let l_cyr = ka.iter().find(|(id, _, _)| id == "1").unwrap();
+    assert!(l_cyr.2.starts_with("bimcraft/level/Etazh_1_"), "cyrillic level key={}", l_cyr.2);
+}
+
+#[test]
+fn arc129_plain_wall_location_lines_shift_to_middle_for_all_modes_flips_arcs_and_openings() {
+    // Asymmetric 300mm wall: 80mm exterior finish + 200mm structure (core [80, 280]) + 20mm interior finish
+    let project = json!({
+        "uid": 12901,
+        "library": {
+            "1": { "kind": "type:wall", "name": "Comp300", "guid": "wt-300" },
+            "2": { "kind": "family", "name": "SwingDoor", "guid": "f-door" },
+            "3": { "kind": "family-type", "name": "SwingDoor: 900x2100", "guid": "ft-door" }
+        },
+        "types": {
+            "wall": {
+                "Comp300": {
+                    "thickness": 300.0,
+                    "layers": [
+                        { "function": "finish", "thickness": 80.0 },
+                        { "function": "structure", "thickness": 200.0 },
+                        { "function": "finish", "thickness": 20.0 }
+                    ]
+                }
+            }
+        },
+        "families": {
+            "SwingDoor": {
+                "category": "door",
+                "parameters": [
+                    { "name": "Width", "kind": "length", "value": 900.0 },
+                    { "name": "Height", "kind": "length", "value": 2100.0 }
+                ],
+                "types": { "900x2100": { "Width": 900.0, "Height": 2100.0 } },
+                "forms": [{
+                    "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                    "sketch": [
+                        { "start": [-450.0, -25.0], "end": [450.0, -25.0] },
+                        { "start": [450.0, -25.0], "end": [450.0, 25.0] },
+                        { "start": [450.0, 25.0], "end": [-450.0, 25.0] },
+                        { "start": [-450.0, 25.0], "end": [-450.0, -25.0] }
+                    ],
+                    "from": 0.0,
+                    "to": 2100.0
+                }]
+            }
+        },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            // Straight walls along X from 0 to 5000 (exterior is +Y)
+            "10": { "guid": "w-centre", "category": "wall", "type": "wt-300", "level": "lvl-1", "start": [0.0, 0.0], "end": [5000.0, 0.0], "height": 3000.0, "location": "centre" },
+            "11": { "guid": "w-ext-fin", "category": "wall", "type": "wt-300", "level": "lvl-1", "start": [0.0, 0.0], "end": [5000.0, 0.0], "height": 3000.0, "location": "exterior-finish" },
+            "12": { "guid": "w-int-fin", "category": "wall", "type": "wt-300", "level": "lvl-1", "start": [0.0, 0.0], "end": [5000.0, 0.0], "height": 3000.0, "location": "interior-finish" },
+            "13": { "guid": "w-ext-core", "category": "wall", "type": "wt-300", "level": "lvl-1", "start": [0.0, 0.0], "end": [5000.0, 0.0], "height": 3000.0, "location": "exterior-core" },
+            "14": { "guid": "w-int-core", "category": "wall", "type": "wt-300", "level": "lvl-1", "start": [0.0, 0.0], "end": [5000.0, 0.0], "height": 3000.0, "location": "interior-core" },
+            "15": { "guid": "w-core-ctr", "category": "wall", "type": "wt-300", "level": "lvl-1", "start": [0.0, 0.0], "end": [5000.0, 0.0], "height": 3000.0, "location": "core-centre" },
+            // Flipped wall (start/end reversed, exterior is now -Y, so exterior-finish shifts middle to +150)
+            "16": { "guid": "w-ext-flip", "category": "wall", "type": "wt-300", "level": "lvl-1", "start": [5000.0, 0.0], "end": [0.0, 0.0], "height": 3000.0, "location": "exterior-finish" },
+            // Doors in exterior-finish and interior-finish walls
+            "20": { "guid": "d-ext", "category": "door", "family": "f-door", "type": "ft-door", "host": "w-ext-fin", "offset": 2000.0, "sill": 0.0 },
+            "21": { "guid": "d-int", "category": "door", "family": "f-door", "type": "ft-door", "host": "w-int-fin", "offset": 3000.0, "sill": 0.0 },
+            // Curved wall: 90 deg CCW arc from [0, 0] to [4000, 0] -> center [2000, 2000], r_loc = 2000*sqrt(2) ~= 2828.427
+            // exterior-finish (shift=-150): r_mid = r_loc + 150 ~= 2978.427; mid point at [2000, 2000 - r_mid] = [2000, -978.427]
+            "30": { "guid": "w-arc-ext", "category": "wall", "type": "wt-300", "level": "lvl-1", "start": [0.0, 0.0], "end": [4000.0, 0.0], "arc": 90.0, "height": 3000.0, "location": "exterior-finish" },
+            // Door at 25% of location-line arc length (r_loc * pi / 8)
+            "31": { "guid": "d-arc-ext", "category": "door", "family": "f-door", "type": "ft-door", "host": "w-arc-ext", "offset": 1110.7207345395915, "sill": 0.0 },
+            // Flipped curved wall: start/end swapped, arc=-90 -> center STILL [2000, 2000], exterior points away from center -> r_mid = r_loc - 150
+            "32": { "guid": "w-arc-flip", "category": "wall", "type": "wt-300", "level": "lvl-1", "start": [4000.0, 0.0], "end": [0.0, 0.0], "arc": -90.0, "height": 3000.0, "location": "exterior-finish" }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+
+    // No BIMCRAFT_WALL_LOCATION_LINE warning when every wall is resolvable!
+    let loc_warns: Vec<&Value> = ir
+        .get("diagnostics")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|d| d["code"] == "BIMCRAFT_WALL_LOCATION_LINE")
+        .collect();
+    assert!(loc_warns.is_empty(), "unexpected location-line warnings: {:?}", loc_warns);
+
+    let els = ir["elements"].as_array().unwrap();
+    let by_id = |id: &str| els.iter().find(|e| e["extensions"]["bimcraft_id"] == id).unwrap();
+
+    for (id, expected_y) in [
+        ("10", 0.0),
+        ("11", -150.0),
+        ("12", 150.0),
+        ("13", -70.0),
+        ("14", 130.0),
+        ("15", 30.0),
+        ("16", 150.0),
+    ] {
+        let w = by_id(id);
+        let sy = w["curve"]["start"][1].as_f64().unwrap();
+        let ey = w["curve"]["end"][1].as_f64().unwrap();
+        assert!((sy - expected_y).abs() < 1e-4 && (ey - expected_y).abs() < 1e-4, "wall {id}: y=({sy}, {ey}) expected {expected_y}");
+    }
+
+    // Doors stay on their shifted wall middle lines
+    let d_ext = by_id("20");
+    assert!((d_ext["location"][0].as_f64().unwrap() - 2000.0).abs() < 1e-4);
+    assert!((d_ext["location"][1].as_f64().unwrap() - (-150.0)).abs() < 1e-4);
+    let d_int = by_id("21");
+    assert!((d_int["location"][0].as_f64().unwrap() - 3000.0).abs() < 1e-4);
+    assert!((d_int["location"][1].as_f64().unwrap() - 150.0).abs() < 1e-4);
+
+    // Arc wall exterior-finish: r_loc = 2000*sqrt(2), r_mid = r_loc + 150
+    let r_loc = 2000.0 * std::f64::consts::SQRT_2;
+    let r_mid_ext = r_loc + 150.0;
+    let w_arc = by_id("30");
+    assert_eq!(w_arc["curve"]["type"], "arc");
+    let mid_arc = w_arc["curve"]["mid"].as_array().unwrap();
+    assert!((mid_arc[0].as_f64().unwrap() - 2000.0).abs() < 0.05);
+    assert!((mid_arc[1].as_f64().unwrap() - (2000.0 - r_mid_ext)).abs() < 0.05, "mid={:?}", mid_arc);
+
+    // Door at 25% of location-line arc stays at angle -135 + 22.5 = -112.5 deg on radius r_mid_ext!
+    let ang = (-112.5_f64).to_radians();
+    let exp_dx = 2000.0 + r_mid_ext * ang.cos();
+    let exp_dy = 2000.0 + r_mid_ext * ang.sin();
+    let d_arc = by_id("31");
+    assert!((d_arc["location"][0].as_f64().unwrap() - exp_dx).abs() < 0.1, "d_arc={:?} exp=({exp_dx}, {exp_dy})", d_arc["location"]);
+    assert!((d_arc["location"][1].as_f64().unwrap() - exp_dy).abs() < 0.1, "d_arc={:?} exp=({exp_dx}, {exp_dy})", d_arc["location"]);
+
+    // Flipped arc wall exterior-finish: r_mid = r_loc - 150
+    let r_mid_flip = r_loc - 150.0;
+    let w_arc_flip = by_id("32");
+    let mid_flip = w_arc_flip["curve"]["mid"].as_array().unwrap();
+    assert!((mid_flip[0].as_f64().unwrap() - 2000.0).abs() < 0.05);
+    assert!((mid_flip[1].as_f64().unwrap() - (2000.0 - r_mid_flip)).abs() < 0.05, "mid_flip={:?}", mid_flip);
+
+    // Unresolvable cases (unknown location, unknown wall type, slanted non-centre wall) still warn
+    let bad_proj = json!({
+        "uid": 12902,
+        "types": { "wall": { "W200": { "thickness": 200.0 } } },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "2": { "guid": "w-bad-loc", "category": "wall", "type": "W200", "level": "lvl-1", "start": [0.0, 0.0], "end": [3000.0, 0.0], "location": "custom-line" },
+            "3": { "guid": "w-no-type", "category": "wall", "type": "MissingType", "level": "lvl-1", "start": [0.0, 1000.0], "end": [3000.0, 1000.0], "location": "exterior-finish" },
+            "4": { "guid": "w-slanted", "category": "wall", "type": "W200", "level": "lvl-1", "start": [0.0, 2000.0], "end": [3000.0, 2000.0], "location": "exterior-finish", "slant": 10.0 }
+        }
+    });
+    let bad_ir = convert_bimc_project(&bad_proj, None, None, "internal", None, false).unwrap();
+    let w_diag = bad_ir["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "BIMCRAFT_WALL_LOCATION_LINE")
+        .expect("expected BIMCRAFT_WALL_LOCATION_LINE warning for unresolvable walls");
+    assert_eq!(w_diag["metrics"]["bimcraft_ids"], json!(["2", "3", "4"]));
+}
+
+#[test]
+fn arc135_empty_form_window_and_door_families_emit_opening_without_family_definition() {
+    let project = json!({
+        "uid": 13501,
+        "library": {
+            "1": { "kind": "type:wall", "name": "Wall200", "guid": "wt-200" },
+            "2": { "kind": "family", "name": "PlainHoleWin", "guid": "f-hole-w" },
+            "3": { "kind": "family-type", "name": "PlainHoleWin: 1400x2400", "guid": "ft-hole-w" },
+            "4": { "kind": "family", "name": "PlainHoleDoor", "guid": "f-hole-d" },
+            "5": { "kind": "family-type", "name": "PlainHoleDoor: 1000x2100", "guid": "ft-hole-d" },
+            "6": { "kind": "family", "name": "SolidWindow", "guid": "f-solid-w" },
+            "7": { "kind": "family-type", "name": "SolidWindow: 1200x1500", "guid": "ft-solid-w" }
+        },
+        "types": {
+            "wall": {
+                "Wall200": { "thickness": 200.0 }
+            }
+        },
+        "families": {
+            "PlainHoleWin": {
+                "category": "window",
+                "parameters": [
+                    { "name": "Width", "kind": "length", "value": null },
+                    { "name": "Height", "kind": "length", "value": null }
+                ],
+                "types": {
+                    "1400x2400": { "Width": 1400.0, "Height": 2400.0 }
+                },
+                "forms": []
+            },
+            "PlainHoleDoor": {
+                "category": "door",
+                "parameters": [
+                    { "name": "Width", "kind": "length", "value": 1000.0 },
+                    { "name": "Height", "kind": "length", "value": 2100.0 }
+                ],
+                "types": {
+                    "1000x2100": {}
+                },
+                "forms": []
+            },
+            "SolidWindow": {
+                "category": "window",
+                "parameters": [
+                    { "name": "Width", "kind": "length", "value": 1200.0 },
+                    { "name": "Height", "kind": "length", "value": 1500.0 }
+                ],
+                "types": { "1200x1500": { "Width": 1200.0, "Height": 1500.0 } },
+                "forms": [{
+                    "host": { "plane": "9e3c0a10-1f0b-4d8c-8a5e-0000000000a1" },
+                    "sketch": [
+                        { "start": [-600.0, -30.0], "end": [600.0, -30.0] },
+                        { "start": [600.0, -30.0], "end": [600.0, 30.0] },
+                        { "start": [600.0, 30.0], "end": [-600.0, 30.0] },
+                        { "start": [-600.0, 30.0], "end": [-600.0, -30.0] }
+                    ],
+                    "from": 0.0,
+                    "to": 1500.0
+                }]
+            }
+        },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 500.0 },
+            // Wall drawn along exterior-finish at Y=0 -> middle plane at Y=-100
+            "10": {
+                "guid": "w-ext",
+                "category": "wall",
+                "type": "wt-200",
+                "level": "lvl-1",
+                "start": [0.0, 0.0],
+                "end": [6000.0, 0.0],
+                "height": 3500.0,
+                "base_offset": 100.0,
+                "location": "exterior-finish",
+                "params": { "bimmux_sync_key": "wall/front" }
+            },
+            // Wall drawn along interior-finish at Y=4000 -> middle plane at Y=4100
+            "11": {
+                "guid": "w-int",
+                "category": "wall",
+                "type": "wt-200",
+                "level": "lvl-1",
+                "start": [0.0, 4000.0],
+                "end": [6000.0, 4000.0],
+                "height": 3500.0,
+                "location": "interior-finish",
+                "params": { "bimmux_sync_key": "wall/back" }
+            },
+            // Empty-form window -> opening with explicit sync_key in exterior-finish wall
+            "20": {
+                "guid": "op-win",
+                "category": "window",
+                "family": "f-hole-w",
+                "type": "ft-hole-w",
+                "host": "w-ext",
+                "offset": 2000.0,
+                "sill": 300.0,
+                "params": { "bimmux_sync_key": "opening/front_01" }
+            },
+            // Empty-form door -> opening in interior-finish wall
+            "21": {
+                "guid": "op-door",
+                "category": "door",
+                "family": "f-hole-d",
+                "type": "ft-hole-d",
+                "host": "w-int",
+                "offset": 3000.0,
+                "sill": 0.0
+            },
+            // Normal window with forms -> stays family_instance and emits family_definition
+            "22": {
+                "guid": "win-solid",
+                "category": "window",
+                "family": "f-solid-w",
+                "type": "ft-solid-w",
+                "host": "w-ext",
+                "offset": 4500.0,
+                "sill": 900.0
+            }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+
+    // Empty opening families must NOT be emitted in family_definitions[]
+    let fdefs = ir["family_definitions"].as_array().unwrap();
+    assert_eq!(fdefs.len(), 1, "only SolidWindow should be emitted: {:?}", fdefs);
+    assert_eq!(fdefs[0]["name"], "SolidWindow");
+
+    let els = ir["elements"].as_array().unwrap();
+    let op1 = els.iter().find(|e| e["sync_key"] == "opening/front_01").expect("explicit sync_key preserved");
+    assert_eq!(op1["kind"], "opening");
+    assert_eq!(op1["host_sync_key"], "wall/front");
+    let bnd1 = op1["boundary"].as_array().unwrap();
+    assert_eq!(bnd1.len(), 4);
+    // Wall middle is at Y = -100, offset = 2000, width = 1400 -> X in [1300, 2700]
+    // Z = lvl_elev(500) + base_offset(100) + sill(300) = 900 .. 900 + 2400 = 3300
+    assert_eq!(bnd1[0], json!({ "type": "line", "start": [1300.0, -100.0, 900.0], "end": [2700.0, -100.0, 900.0] }));
+    assert_eq!(bnd1[1], json!({ "type": "line", "start": [2700.0, -100.0, 900.0], "end": [2700.0, -100.0, 3300.0] }));
+    assert_eq!(bnd1[2], json!({ "type": "line", "start": [2700.0, -100.0, 3300.0], "end": [1300.0, -100.0, 3300.0] }));
+    assert_eq!(bnd1[3], json!({ "type": "line", "start": [1300.0, -100.0, 3300.0], "end": [1300.0, -100.0, 900.0] }));
+
+    // Door opening in interior-finish wall: middle Y = 4100, X in [2500, 3500], Z in [500, 2600]
+    let op2 = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "21").unwrap();
+    assert_eq!(op2["kind"], "opening");
+    assert_eq!(op2["host_sync_key"], "wall/back");
+    let bnd2 = op2["boundary"].as_array().unwrap();
+    assert_eq!(bnd2.len(), 4);
+    assert_eq!(bnd2[0]["start"], json!([2500.0, 4100.0, 500.0]));
+    assert_eq!(bnd2[1]["end"], json!([3500.0, 4100.0, 2600.0]));
+
+    // Solid window stays family_instance
+    let solid = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "22").unwrap();
+    assert_eq!(solid["kind"], "family_instance");
+}
+
+#[test]
+fn arc136_room_boundary_is_curve_loop_with_lines_and_arcs() {
+    let project = json!({
+        "uid": 13601,
+        "room_area": "centerline",
+        "types": {
+            "wall": { "W200": { "thickness": 200.0 } }
+        },
+        "library": {
+            "1": { "kind": "type:wall", "name": "W200", "guid": "wt-200" }
+        },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            // Straight 4m x 3m room
+            "10": { "guid": "w1", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [0.0, 0.0], "end": [4000.0, 0.0] },
+            "11": { "guid": "w2", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [4000.0, 0.0], "end": [4000.0, 3000.0] },
+            "12": { "guid": "w3", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [4000.0, 3000.0], "end": [0.0, 3000.0] },
+            "13": { "guid": "w4", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [0.0, 3000.0], "end": [0.0, 0.0] },
+            "14": { "guid": "rm-rect", "category": "room", "level": "lvl-1", "point": [2000.0, 1500.0], "name": "RectRoom", "number": "101" },
+            // Bay room with one -90 deg curved wall on top
+            "20": { "guid": "bw1", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [10000.0, 0.0], "end": [14000.0, 0.0] },
+            "21": { "guid": "bw2", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [14000.0, 0.0], "end": [14000.0, 4000.0] },
+            "22": { "guid": "bw3", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [10000.0, 4000.0], "end": [14000.0, 4000.0], "arc": -90.0 },
+            "23": { "guid": "bw4", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [10000.0, 4000.0], "end": [10000.0, 0.0] },
+            "24": { "guid": "rm-bay", "category": "room", "level": "lvl-1", "point": [12000.0, 2000.0], "name": "BayRoom", "number": "102" }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+    let els = ir["elements"].as_array().unwrap();
+
+    let assert_closed_curve_loop = |bnd: &[Value]| {
+        assert!(!bnd.is_empty());
+        for (i, seg) in bnd.iter().enumerate() {
+            let kind = seg["type"].as_str().expect("curve segment must have type");
+            assert!(kind == "line" || kind == "arc", "unexpected curve type: {kind}");
+            assert_eq!(seg["start"].as_array().unwrap().len(), 3);
+            assert_eq!(seg["end"].as_array().unwrap().len(), 3);
+            if kind == "arc" {
+                assert_eq!(seg["mid"].as_array().unwrap().len(), 3);
+            }
+            let next = &bnd[(i + 1) % bnd.len()];
+            let e = seg["end"].as_array().unwrap();
+            let s = next["start"].as_array().unwrap();
+            let gap = (0..3)
+                .map(|k| (e[k].as_f64().unwrap() - s[k].as_f64().unwrap()).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            assert!(gap < 1e-3, "open gap {gap} between segments {i} and {}", (i + 1) % bnd.len());
+        }
+    };
+
+    let rect = els.iter().find(|e| e["kind"] == "room" && e["name"] == "RectRoom").unwrap();
+    let rect_bnd = rect["boundary"].as_array().unwrap();
+    assert_eq!(rect_bnd.len(), 4, "rect_bnd={:?}", rect_bnd);
+    assert!(rect_bnd.iter().all(|s| s["type"] == "line"));
+    assert_closed_curve_loop(rect_bnd);
+
+    let bay = els.iter().find(|e| e["kind"] == "room" && e["name"] == "BayRoom").unwrap();
+    let bay_bnd = bay["boundary"].as_array().unwrap();
+    assert_closed_curve_loop(bay_bnd);
+    let arc_count = bay_bnd.iter().filter(|s| s["type"] == "arc").count();
+    let line_count = bay_bnd.iter().filter(|s| s["type"] == "line").count();
+    assert_eq!(arc_count, 1, "expected 1 arc segment in bay room boundary: {:?}", bay_bnd);
+    assert_eq!(line_count, 3, "expected 3 line segments in bay room boundary: {:?}", bay_bnd);
+}
+
+#[test]
+fn arc147_join_ends_emitted_only_for_joinable_plain_walls() {
+    let project = json!({
+        "uid": 14701,
+        "library": {
+            "1": { "kind": "type:wall", "name": "W200", "guid": "wt-200" }
+        },
+        "types": {
+            "wall": { "W200": { "thickness": 200.0 } }
+        },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "2": { "guid": "w-default", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [0.0, 0.0], "end": [4000.0, 0.0], "height": 3000.0 },
+            "3": { "guid": "w-nojoin", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [4000.0, 0.0], "end": [4000.0, 3000.0], "height": 3000.0, "join": false },
+            "4": { "guid": "w-panel", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [0.0, 3000.0], "end": [1000.0, 3000.0], "height": 3000.0, "panel_of": { "wall": "cw-1", "cell": [0, 0] } }
+        }
+    });
+
+    let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    let els = ir["elements"].as_array().unwrap();
+    let by_id = |id: &str| {
+        els.iter()
+            .find(|e| e["extensions"]["bimcraft_id"] == id)
+            .unwrap()
+    };
+    assert_eq!(by_id("2").get("join_ends").and_then(Value::as_bool), Some(true));
+    assert!(by_id("3").get("join_ends").is_none());
+    assert!(by_id("4").get("join_ends").is_none());
+}
+
+#[test]
+fn arc152_unenclosed_room_diagnostic_and_area_scheme_roundtrip() {
+    let project = json!({
+        "uid": 15201,
+        "library": {
+            "1": { "kind": "type:wall", "name": "W200", "guid": "wt-200" }
+        },
+        "types": {
+            "wall": { "W200": { "thickness": 200.0 } }
+        },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            // Three walls + one non-room-bounding storefront leaves Room 101 unenclosed
+            "2": { "guid": "w-1", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [0.0, 0.0], "end": [5000.0, 0.0], "height": 3000.0 },
+            "3": { "guid": "w-2", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [5000.0, 0.0], "end": [5000.0, 4000.0], "height": 3000.0 },
+            "4": { "guid": "w-3", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [5000.0, 4000.0], "end": [0.0, 4000.0], "height": 3000.0 },
+            "5": { "guid": "w-4", "category": "wall", "type": "wt-200", "level": "lvl-1", "start": [0.0, 4000.0], "end": [0.0, 0.0], "height": 3000.0, "room_bounding": false },
+            "6": { "guid": "rm-open", "category": "room", "level": "lvl-1", "point": [2500.0, 2000.0], "name": "Open Hall", "number": "101" },
+            // Explicit area polygon with scheme and hole
+            "7": {
+                "guid": "ar-1",
+                "category": "area",
+                "level": "lvl-1",
+                "name": "Gross Zone",
+                "number": "A1",
+                "area_scheme": "Gross Building",
+                "boundary": [[0.0, 0.0], [10000.0, 0.0], [10000.0, 5000.0], [0.0, 5000.0]],
+                "openings": [[[1000.0, 1000.0], [2000.0, 1000.0], [2000.0, 2000.0], [1000.0, 2000.0]]]
+            }
+        }
+    });
+
+    let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    let diags = ir["diagnostics"].as_array().expect("diagnostics array");
+    let unenclosed = diags
+        .iter()
+        .find(|d| d["code"] == "BIMCRAFT_ROOMS_UNENCLOSED")
+        .expect("BIMCRAFT_ROOMS_UNENCLOSED warning");
+    assert_eq!(unenclosed["metrics"]["unenclosed_rooms"], 1);
+
+    let els = ir["elements"].as_array().unwrap();
+    let area = els
+        .iter()
+        .find(|e| e["kind"] == "area" && e["name"] == "Gross Zone")
+        .expect("area element");
+    assert_eq!(area["area_scheme"], "Gross Building");
+    assert_eq!(area["parameters"]["AreaScheme"], "Gross Building");
+    // 50 m2 outer - 1 m2 opening = 49 m2
+    assert!((area["area_m2"].as_f64().unwrap() - 49.0).abs() < 0.01);
+    assert_eq!(area["boundary"].as_array().unwrap().len(), 4);
+    assert_eq!(area["openings"].as_array().unwrap().len(), 1);
+
+    // BIMCraft has no area element: neither the IR area nor one left in the base project is written.
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, Some(project), None).unwrap();
+    assert!(res.written >= 2);
+    assert_eq!(res.skipped, 1);
+    let elems = res.project["elements"].as_object().unwrap();
+    assert!(elems.values().all(|e| e["category"] != "area"));
+    let dropped = res
+        .diagnostics
+        .iter()
+        .find(|d| d["code"] == "BIMCRAFT_WRITE_ELEMENTS_DROPPED")
+        .expect("area reported");
+    assert!(dropped["message"].as_str().unwrap().contains("BIMCraft has no area element"));
+    assert!(res.diagnostics.iter().any(|d| d["code"] == "BIMCRAFT_BASE_AREAS_REMOVED"));
+}
+
+#[test]
+fn arc212_base_merge_never_repeats_a_guid() {
+    let taken = deterministic_guid("wall", "wall/W1");
+    let base = json!({
+        "uid": 21201,
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "L1", "elevation": 0.0 },
+            // Same GUID as the one generated for wall/W1, but its sync_key was changed.
+            "2": { "guid": taken, "category": "wall", "level": "lvl-1", "start": [0.0, 0.0], "end": [1000.0, 0.0],
+                   "height": 3000.0, "params": { "bimmux_sync_key": "wall/renamed" } }
+        }
+    });
+    let wall = |sk: &str, y: f64, ext: Value| json!({
+        "sync_key": sk, "kind": "wall", "level": "L1", "height": 3000.0, "extensions": ext,
+        "curve": { "type": "line", "start": [0.0, y, 0.0], "end": [4000.0, y, 0.0] }
+    });
+    let ir = json!({
+        "schema_version": "0.3", "units": "mm", "source": { "id": "t" },
+        "elements": [
+            { "sync_key": "level/L1", "kind": "level", "name": "L1", "elevation": 0.0 },
+            wall("wall/W1", 0.0, json!({})),
+            // Copies of one BIMCraft element carry its GUID twice.
+            wall("wall/W2", 1000.0, json!({ "bimcraft_guid": "src-guid" })),
+            wall("wall/W3", 2000.0, json!({ "bimcraft_guid": "src-guid" })),
+            { "sync_key": "site/PL", "kind": "property_line", "level": "L1",
+              "boundary": [[0.0, 0.0, 0.0], [9000.0, 0.0, 0.0], [9000.0, 9000.0, 0.0]] }
+        ]
+    });
+    let guids = |p: &Value| -> Vec<String> {
+        let elems = p["elements"].as_object().unwrap();
+        elems.values().map(|e| e["guid"].as_str().unwrap().to_string()).collect()
+    };
+
+    let (first, _, _) = convert_ir_to_bimc_project(&ir, Some(base), None).unwrap();
+    let mut unique: HashSet<String> = guids(&first).into_iter().collect();
+    assert_eq!(unique.len(), 6);
+    assert!(unique.contains("src-guid"));
+
+    // A second write onto its own result updates every element, also the one without params.
+    let (second, _, updated) = convert_ir_to_bimc_project(&ir, Some(first), None).unwrap();
+    assert_eq!(updated, 5);
+    assert_eq!(guids(&second).len(), 6);
+    unique.extend(guids(&second));
+    assert_eq!(unique.len(), 6);
+}
+
+#[test]
+fn arc212_non_model_tags_of_bimcraft_are_not_reported_as_unsupported_3d() {
+    let tags = [
+        "line", "region", "planview", "detail", "image", "table", "detailgroup", "repeatingdetail",
+        "northarrow", "dimension3d", "rebardetail", "panelschedule", "text", "detail_line",
+    ];
+    let mut elements = Map::new();
+    for (i, tag) in tags.iter().enumerate() {
+        elements.insert(i.to_string(), json!({ "guid": format!("g-{i}"), "category": tag }));
+    }
+    let project = json!({ "uid": 21202, "elements": elements });
+    let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    let diags = ir["diagnostics"].as_array().unwrap();
+    assert!(!diags.iter().any(|d| d["message"].as_str().unwrap_or("").contains("unsupported 3D")));
+    let skipped = diags.iter().find(|d| d["code"] == "BIMCRAFT_SKIPPED_NON_MODEL").unwrap();
+    assert_eq!(skipped["metrics"]["skipped"], tags.len());
+}
+
+#[test]
+fn arc153_floor_structural_flag_propagates_and_prevents_gfa_double_count() {
+    let project = json!({
+        "uid": 15301,
+        "library": {
+            "1": { "kind": "type:floor", "name": "Concrete Slab 200", "guid": "ft-slab" },
+            "2": { "kind": "type:floor", "name": "Floor Layer 50", "guid": "ft-finish" }
+        },
+        "types": {
+            "floor": {
+                "Concrete Slab 200": { "thickness": 200.0 },
+                "Floor Layer 50": { "thickness": 50.0 }
+            }
+        },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "2": {
+                "guid": "fl-struct",
+                "category": "floor",
+                "type": "ft-slab",
+                "level": "lvl-1",
+                "offset": -50.0,
+                "structural": true,
+                "boundary": [[0.0, 0.0], [10000.0, 0.0], [10000.0, 8000.0], [0.0, 8000.0]]
+            },
+            "3": {
+                "guid": "fl-finish",
+                "category": "floor",
+                "type": "ft-finish",
+                "level": "lvl-1",
+                "offset": 0.0,
+                "boundary": [[0.0, 0.0], [10000.0, 0.0], [10000.0, 8000.0], [0.0, 8000.0]]
+            }
+        }
+    });
+
+    let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    let els = ir["elements"].as_array().unwrap();
+    let fl_struct = els
+        .iter()
+        .find(|e| e["extensions"]["bimcraft_id"] == "2")
+        .unwrap();
+    let fl_finish = els
+        .iter()
+        .find(|e| e["extensions"]["bimcraft_id"] == "3")
+        .unwrap();
+    assert_eq!(fl_struct["structural"], json!(true));
+    assert_eq!(fl_finish["structural"], json!(false));
+
+    // Verify metrics engine GFA anti-double-count uses the propagated structural flags -> 80 m2, not 160 m2
+    let rules = bimmux_workspace::config::default_international_classify_rules();
+    let dash = bimmux_workspace::config::DashboardConfig::default();
+    let report = bimmux_workspace::metrics::compute_metrics_report(
+        &ir,
+        "iso-9836",
+        &rules,
+        &dash,
+        3000.0,
+        &std::collections::HashSet::new(),
+        None,
+        false,
+        true,
+        None,
+    )
+    .unwrap();
+    let gfa = report.metrics.iter().find(|m| m.id == "gfa").unwrap();
+    assert!(
+        (gfa.value.unwrap() - 80.0).abs() < 0.05,
+        "expected GFA=80 m2 without finish double-count, got {:?}",
+        gfa.value
+    );
+
+    // Roundtrip IR -> BIMCraft preserves structural: true and omits false
+    let (rt_bimc, _, _) = convert_ir_to_bimc_project(&ir, None, None).unwrap();
+    let rt_floors: Vec<&Value> = rt_bimc["elements"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|e| e["category"] == "floor")
+        .collect();
+    assert_eq!(rt_floors.len(), 2);
+    assert_eq!(
+        rt_floors
+            .iter()
+            .filter(|f| f.get("structural").and_then(Value::as_bool) == Some(true))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn arc161_stair_offset_sign_waist_risers_hosted_railing_and_roundtrip() {
+    let project = json!({
+        "uid": 16101,
+        "library": {
+            "1": { "kind": "type:stair", "name": "Flight", "guid": "st-type-1" }
+        },
+        "types": {
+            "stair": {
+                "Flight": { "waist": 180.0 }
+            }
+        },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "L1", "elevation": 0.0 },
+            "2": { "guid": "lvl-2", "category": "level", "name": "L2", "elevation": 3600.0 },
+            // BIMCraft base_offset = -1650 -> 1650 mm ABOVE L1 (IR base_offset = +1650, z_base = 1650)
+            "3": {
+                "guid": "st-up",
+                "category": "stair",
+                "type": "st-type-1",
+                "level": "lvl-1",
+                "height": 1650.0,
+                "base_offset": -1650.0,
+                "riser": 150.0,
+                "tread": 300.0,
+                "width": 1150.0,
+                "start": [0.0, 2000.0],
+                "angle": 0.0
+            },
+            // BIMCraft base_offset = 600 -> 600 mm BELOW L2 (IR base_offset = -600, z_base = 3000)
+            "4": {
+                "guid": "st-down",
+                "category": "stair",
+                "type": "st-type-1",
+                "level": "lvl-2",
+                "height": 1800.0,
+                "base_offset": 600.0,
+                "riser": 150.0,
+                "tread": 300.0,
+                "width": 1150.0,
+                "start": [0.0, 4000.0],
+                "angle": 0.0
+            },
+            // Stair spanning L1..L2 with BIMCraft base_offset=300 (down 300 -> -300) and top_offset=300 (down 300 -> 3300) => rise = 3600
+            "5": {
+                "guid": "st-top",
+                "category": "stair",
+                "type": "st-type-1",
+                "level": "lvl-1",
+                "top_level": "lvl-2",
+                "base_offset": 300.0,
+                "top_offset": 300.0,
+                "riser": 150.0,
+                "tread": 300.0,
+                "width": 1150.0,
+                "start": [0.0, 6000.0],
+                "angle": 0.0
+            },
+            // Railing hosted on st-up (must start at Z=1650 and climb to Z=3300)
+            "6": {
+                "guid": "rl-hosted",
+                "category": "railing",
+                "level": "lvl-1",
+                "host": "st-up",
+                "side": "left",
+                "height": 1000.0
+            },
+            // Freestanding railing with BIMCraft base_offset=+500 (positive = UP, must NOT be inverted or double-added)
+            "7": {
+                "guid": "rl-free",
+                "category": "railing",
+                "level": "lvl-1",
+                "path": [[0.0, 8000.0], [3000.0, 8000.0]],
+                "base_offset": 500.0,
+                "height": 1000.0
+            },
+            // Ramp with positive base_offset (keeps positive = UP convention)
+            "8": {
+                "guid": "rmp-1",
+                "category": "ramp",
+                "level": "lvl-1",
+                "base_offset": 250.0,
+                "height": 600.0,
+                "width": 1200.0,
+                "start": [0.0, 10000.0],
+                "angle": 0.0
+            }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+    let els = ir["elements"].as_array().unwrap();
+
+    let st_up = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "3").unwrap();
+    assert!((st_up["base_offset"].as_f64().unwrap() - 1650.0).abs() < 1e-6);
+    assert!((st_up["runs"][0]["base_elevation"].as_f64().unwrap() - 1650.0).abs() < 1e-6);
+    assert!((st_up["height"].as_f64().unwrap() - 1650.0).abs() < 1e-6);
+    assert_eq!(st_up["riser_count"].as_u64(), Some(11));
+    assert!((st_up["waist_thickness"].as_f64().unwrap() - 180.0).abs() < 1e-6);
+    assert!((st_up["length"].as_f64().unwrap() - 3000.0).abs() < 1e-6);
+
+    let st_down = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "4").unwrap();
+    assert!((st_down["base_offset"].as_f64().unwrap() - (-600.0)).abs() < 1e-6);
+    assert!((st_down["runs"][0]["base_elevation"].as_f64().unwrap() - 3000.0).abs() < 1e-6);
+    assert_eq!(st_down["riser_count"].as_u64(), Some(12));
+    assert!((st_down["length"].as_f64().unwrap() - 3300.0).abs() < 1e-6);
+
+    let st_top = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "5").unwrap();
+    assert!((st_top["base_offset"].as_f64().unwrap() - (-300.0)).abs() < 1e-6);
+    assert!((st_top["top_offset"].as_f64().unwrap() - (-300.0)).abs() < 1e-6);
+    assert!((st_top["height"].as_f64().unwrap() - 3600.0).abs() < 1e-6);
+
+    let rl_hosted = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "6").unwrap();
+    // Hosted stair railing follows the nosing line: starts at base_z + riser = 1650 + 150 = 1800, climbs to 3300
+    assert!((rl_hosted["path"][0]["start"][2].as_f64().unwrap() - 1800.0).abs() < 1e-6);
+    assert!((rl_hosted["path"][0]["end"][2].as_f64().unwrap() - 3300.0).abs() < 1e-6);
+
+    let rl_free = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "7").unwrap();
+    assert!((rl_free["base_offset"].as_f64().unwrap() - 500.0).abs() < 1e-6);
+    // Path stays on level datum (0.0) so base_offset (+500) is not double-applied in geom/Revit
+    assert!((rl_free["path"][0]["start"][2].as_f64().unwrap() - 0.0).abs() < 1e-6);
+
+    let rmp = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "8").unwrap();
+    assert!((rmp["base_offset"].as_f64().unwrap() - 250.0).abs() < 1e-6);
+    assert!((rmp["start"][2].as_f64().unwrap() - 250.0).abs() < 1e-6);
+
+    // Round-trip IR -> .bimc -> IR must restore BIMCraft downward stair offsets and preserve railing/ramp sign
+    let (bimc_rt, _, _) = convert_ir_to_bimc_project(&ir, None, Some("arc161")).unwrap();
+    let rt_els = bimc_rt["elements"].as_object().unwrap();
+    let find_rt = |sk: &str| {
+        rt_els
+            .values()
+            .find(|v| v["params"]["bimmux_sync_key"].as_str() == Some(sk))
+            .expect("roundtrip element")
+    };
+    let rt_st_up = find_rt(st_up["sync_key"].as_str().unwrap());
+    assert!((rt_st_up["base_offset"].as_f64().unwrap() - (-1650.0)).abs() < 1e-6);
+    let rt_st_down = find_rt(st_down["sync_key"].as_str().unwrap());
+    assert!((rt_st_down["base_offset"].as_f64().unwrap() - 600.0).abs() < 1e-6);
+    let rt_st_top = find_rt(st_top["sync_key"].as_str().unwrap());
+    assert!((rt_st_top["base_offset"].as_f64().unwrap() - 300.0).abs() < 1e-6);
+    assert!((rt_st_top["top_offset"].as_f64().unwrap() - 300.0).abs() < 1e-6);
+    let rt_rl_free = find_rt(rl_free["sync_key"].as_str().unwrap());
+    assert!((rt_rl_free["base_offset"].as_f64().unwrap() - 500.0).abs() < 1e-6);
+    let rt_rmp = find_rt(rmp["sync_key"].as_str().unwrap());
+    assert!((rt_rmp["base_offset"].as_f64().unwrap() - 250.0).abs() < 1e-6);
+
+    let mut ir2 = convert_bimc_project(&bimc_rt, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir2).unwrap();
+    let els2 = ir2["elements"].as_array().unwrap();
+    let st_up2 = els2.iter().find(|e| e["sync_key"] == st_up["sync_key"]).unwrap();
+    assert!((st_up2["base_offset"].as_f64().unwrap() - 1650.0).abs() < 1e-6);
+    assert!((st_up2["runs"][0]["base_elevation"].as_f64().unwrap() - 1650.0).abs() < 1e-6);
+    let st_down2 = els2.iter().find(|e| e["sync_key"] == st_down["sync_key"]).unwrap();
+    assert!((st_down2["base_offset"].as_f64().unwrap() - (-600.0)).abs() < 1e-6);
+    let st_top2 = els2.iter().find(|e| e["sync_key"] == st_top["sync_key"]).unwrap();
+    assert!((st_top2["base_offset"].as_f64().unwrap() - (-300.0)).abs() < 1e-6);
+    assert!((st_top2["top_offset"].as_f64().unwrap() - (-300.0)).abs() < 1e-6);
+}
+
+#[test]
+fn arc162_low_positive_heights_pass_unchanged_and_non_positive_warns() {
+    let project = json!({
+        "uid": 16201,
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "L1", "elevation": 0.0 },
+            "2": { "guid": "lvl-2", "category": "level", "name": "L2", "elevation": 3000.0 },
+            // Positive heights < 100 mm (including < 10 mm) must pass through unchanged
+            "3": { "guid": "w-5", "category": "wall", "level": "lvl-1", "start": [0.0, 0.0], "end": [3000.0, 0.0], "height": 5.0 },
+            "4": { "guid": "w-14", "category": "wall", "level": "lvl-1", "start": [0.0, 1000.0], "end": [3000.0, 1000.0], "height": 14.2, "base_offset": 3000.0 },
+            "5": { "guid": "w-99", "category": "wall", "level": "lvl-1", "start": [0.0, 2000.0], "end": [3000.0, 2000.0], "height": 99.0 },
+            "6": { "guid": "c-40", "category": "column", "level": "lvl-1", "at": [1000.0, 3000.0], "height": 40.0 },
+            "7": { "guid": "m-35", "category": "mass", "level": "lvl-1", "boundary": [[0.0, 4000.0], [1000.0, 4000.0], [1000.0, 5000.0], [0.0, 5000.0]], "height": 35.0 },
+            // Zero and negative heights must emit warnings naming each element
+            "8": { "guid": "w-zero", "category": "wall", "level": "lvl-1", "start": [0.0, 6000.0], "end": [3000.0, 6000.0], "height": 0.0 },
+            "9": { "guid": "w-neg", "category": "wall", "level": "lvl-1", "start": [0.0, 7000.0], "end": [3000.0, 7000.0], "height": -25.0 },
+            "10": { "guid": "c-inv", "category": "column", "level": "lvl-2", "top_level": "lvl-1", "at": [2000.0, 3000.0], "height": 3000.0 },
+            "11": { "guid": "m-zero", "category": "mass", "level": "lvl-1", "boundary": [[0.0, 8000.0], [1000.0, 8000.0], [1000.0, 9000.0], [0.0, 9000.0]], "height": 0.0 }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+    let els = ir["elements"].as_array().unwrap();
+
+    let by_id = |id: &str| els.iter().find(|e| e["extensions"]["bimcraft_id"] == id);
+    assert!((by_id("3").unwrap()["height"].as_f64().unwrap() - 5.0).abs() < 1e-6);
+    assert!((by_id("4").unwrap()["height"].as_f64().unwrap() - 14.2).abs() < 1e-6);
+    assert!((by_id("5").unwrap()["height"].as_f64().unwrap() - 99.0).abs() < 1e-6);
+    assert!((by_id("6").unwrap()["height"].as_f64().unwrap() - 40.0).abs() < 1e-6);
+    assert!((by_id("7").unwrap()["height"].as_f64().unwrap() - 35.0).abs() < 1e-6);
+
+    // Zero/negative elements must not be silently clamped into positive elements
+    assert!(by_id("8").is_none());
+    assert!(by_id("9").is_none());
+    assert!(by_id("10").is_none());
+    assert!(by_id("11").is_none());
+
+    // Each zero/negative element produces a warn diagnostic naming its bimcraft_id and sync_key
+    let warns: Vec<&Value> = ir["diagnostics"]
+        .as_array()
+        .expect("diagnostics")
+        .iter()
+        .filter(|d| d["code"] == "BIMCRAFT_NON_POSITIVE_HEIGHT" && d["level"] == "warn")
+        .collect();
+    assert_eq!(warns.len(), 4, "expected 4 non-positive height warnings, got {:?}", warns);
+    for id in ["8", "9", "10", "11"] {
+        assert!(
+            warns.iter().any(|w| {
+                w["metrics"]["bimcraft_id"] == id
+                    && w["message"].as_str().is_some_and(|m| m.contains(id))
+            }),
+            "missing warning naming element id {}",
+            id
+        );
+    }
+}
+
+#[test]
+fn arc163_curtain_cell_leaves_stand_on_grid_plane_across_directions_flips_and_mullions() {
+    // Vertical mullion depth=220 offset_y=+90 (front=200, back=20),
+    // horizontal mullion depth=100 offset_y=-30 (front=20, back=80),
+    // panel thickness=24 offset=+15 (front=27, back=-3).
+    // Envelope: front=200, back=80, thickness=280.
+    // Grid plane from wall location line:
+    //   exterior-finish -> -200, interior-finish -> +80, centre -> -60.
+    // Leaf family has asymmetric Y profile [-22.5, +47.5] so flip_facing shifts the bbox.
+    let leaf_forms = json!([
+        {
+            "from": 0.0, "to": 2400.0, "material": "Metal",
+            "sketch": [
+                { "start": [-500.0, -22.5], "end": [-440.0, -22.5] },
+                { "start": [-440.0, -22.5], "end": [-440.0, 47.5] },
+                { "start": [-440.0, 47.5], "end": [-500.0, 47.5] },
+                { "start": [-500.0, 47.5], "end": [-500.0, -22.5] }
+            ]
+        },
+        {
+            "from": 0.0, "to": 2400.0, "material": "Metal",
+            "sketch": [
+                { "start": [440.0, -22.5], "end": [500.0, -22.5] },
+                { "start": [500.0, -22.5], "end": [500.0, 47.5] },
+                { "start": [500.0, 47.5], "end": [440.0, 47.5] },
+                { "start": [440.0, 47.5], "end": [440.0, -22.5] }
+            ]
+        }
+    ]);
+    let cos30 = 30.0_f64.to_radians().cos();
+    let sin30 = 30.0_f64.to_radians().sin();
+    let project = json!({
+        "uid": 16301,
+        "library": {
+            "1": { "kind": "type:wall", "name": "CW_Two", "guid": "wt-cw" },
+            "2": { "kind": "type:wall", "name": "Solid_200", "guid": "wt-solid" },
+            "3": { "kind": "type:mullion", "name": "V_Deep", "guid": "m-v" },
+            "4": { "kind": "type:mullion", "name": "H_Shallow", "guid": "m-h" },
+            "5": { "kind": "type:curtainpanel", "name": "Glazed_Off", "guid": "p-g" },
+            "6": { "kind": "family", "name": "CW door", "guid": "fam-door" },
+            "7": { "kind": "family", "name": "CW window", "guid": "fam-win" }
+        },
+        "types": {
+            "mullion": {
+                "V_Deep": { "profile": { "kind": "rectangular", "width": 60.0, "depth": 220.0 }, "offset_y": 90.0 },
+                "H_Shallow": { "profile": { "kind": "rectangular", "width": 40.0, "depth": 100.0 }, "offset_y": -30.0 }
+            },
+            "curtain_panel": {
+                "Glazed_Off": { "thickness": 24.0, "offset": 15.0 }
+            },
+            "wall": {
+                "Solid_200": { "thickness": 200.0 },
+                "CW_Two": {
+                    "thickness": 280.0,
+                    "curtain": {
+                        "columns": { "segments": [1000.0, 1000.0, 1000.0], "fit": "flexible", "justify": "start" },
+                        "rows": { "segments": [2400.0], "fit": "flexible", "justify": "start" },
+                        "panels": [["p-g", "p-g", "p-g"]],
+                        "vertical": [[{"type": "m-v"}, {"type": "m-v"}, {"type": "m-v"}]],
+                        "horizontal": [[{"type": "m-h"}, {"type": "m-h"}, {"type": "m-h"}]],
+                        "borders": {
+                            "left": {"type": "m-v"}, "right": {"type": "m-v"},
+                            "bottom": {"type": "m-h"}, "top": {"type": "m-h"}
+                        }
+                    }
+                }
+            }
+        },
+        "families": {
+            "CW door": {
+                "category": "door",
+                "parameters": [{ "name": "Width", "kind": "length" }, { "name": "Height", "kind": "length" }],
+                "types": { "T": { "Width": 1000.0, "Height": 2400.0 } },
+                "forms": leaf_forms
+            },
+            "CW window": {
+                "category": "window",
+                "parameters": [{ "name": "Width", "kind": "length" }, { "name": "Height", "kind": "length" }],
+                "types": { "T": { "Width": 1000.0, "Height": 2400.0 } },
+                "forms": leaf_forms
+            }
+        },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            // Curtain wall along +X, exterior-finish -> grid plane at y = -200
+            "2": {
+                "guid": "cw-x", "category": "wall", "type": "wt-cw", "level": "lvl-1",
+                "start": [0.0, 0.0], "end": [3000.0, 0.0], "height": 2400.0, "location": "exterior-finish",
+                "curtain": { "openings": [[0, 0], [2, 0]] }
+            },
+            "3": {
+                "guid": "win-x", "category": "window", "family": "fam-win", "type": "T",
+                "host": "cw-x", "cell": { "column": 0, "row": 0 }, "flip_facing": false, "flip_hand": false
+            },
+            "4": {
+                "guid": "door-x-flip", "category": "door", "family": "fam-door", "type": "T",
+                "host": "cw-x", "cell": { "column": 2, "row": 0 }, "flip_facing": true, "flip_hand": false
+            },
+            // Curtain wall at 30 deg, interior-finish -> grid plane shifted +80 along left normal (-sin30, cos30)
+            "5": {
+                "guid": "cw-30", "category": "wall", "type": "wt-cw", "level": "lvl-1",
+                "start": [0.0, 4000.0], "end": [3000.0 * cos30, 4000.0 + 3000.0 * sin30], "height": 2400.0,
+                "location": "interior-finish",
+                "curtain": { "openings": [[1, 0]] }
+            },
+            "6": {
+                "guid": "door-30-flip", "category": "door", "family": "fam-door", "type": "T",
+                "host": "cw-30", "cell": { "column": 1, "row": 0 }, "flip_facing": true, "flip_hand": false
+            },
+            // Ordinary solid wall, exterior-finish -> wall middle at y = 8000 - 100 = 7900
+            "7": {
+                "guid": "w-solid", "category": "wall", "type": "wt-solid", "level": "lvl-1",
+                "start": [0.0, 8000.0], "end": [3000.0, 8000.0], "height": 3000.0, "location": "exterior-finish"
+            },
+            "8": {
+                "guid": "door-solid", "category": "door", "family": "fam-door", "type": "T",
+                "host": "w-solid", "offset": 1500.0, "sill": 0.0, "flip_facing": false, "flip_hand": false
+            }
+        }
+    });
+
+    let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    let level_z = HashMap::from([("level 1".to_string(), 0.0)]);
+    let ctx = bimmux_geom::v03::IrV03Context::from_doc(&ir, 1.0, &level_z);
+    let els = ir["elements"].as_array().unwrap();
+    let by_id = |id: &str| els.iter().find(|e| e["extensions"]["bimcraft_id"] == id).unwrap();
+
+    let mesh_bbox = |el: &Value| -> ([f64; 3], [f64; 3]) {
+        let parts = bimmux_geom::v03::build_family_instance_v03_parts(el, &ctx, 1.0, 0.0, [1.0; 4]);
+        assert!(!parts.is_empty());
+        let mut mn = [f64::INFINITY; 3];
+        let mut mx = [f64::NEG_INFINITY; 3];
+        for ((verts, _), _, _) in parts {
+            for v in verts {
+                for k in 0..3 {
+                    mn[k] = mn[k].min(v[k]);
+                    mx[k] = mx[k].max(v[k]);
+                }
+            }
+        }
+        (mn, mx)
+    };
+
+    // 1. Curtain wall along +X (exterior-finish): IR curve at y=-200; mullions & panels keep exact world Y.
+    assert!((by_id("2")["curve"]["start"][1].as_f64().unwrap() - (-200.0)).abs() < 1e-3);
+    let cw_parts = bimmux_geom::curtain::curtain_parts(by_id("2"), &ctx.curtain, 1.0).unwrap();
+    let (mut cw_y_min, mut cw_y_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let hw = ctx.host_walls.get(&by_id("2")["sync_key"].as_str().unwrap().to_lowercase()).unwrap();
+    for p in cw_parts {
+        let (verts, _) = p.mesh(hw.p0, hw.dir_xy);
+        for v in verts {
+            cw_y_min = cw_y_min.min(v[1]);
+            cw_y_max = cw_y_max.max(v[1]);
+        }
+    }
+    // Envelope spans [-280, 0] in world Y (exterior face at 0, interior face at -280).
+    assert!((cw_y_min - (-280.0)).abs() < 1e-3 && (cw_y_max - 0.0).abs() < 1e-3, "got [{cw_y_min}, {cw_y_max}]");
+
+    // 2. Unflipped curtain window on cw-x: y in [-200 - 22.5, -200 + 47.5] = [-222.5, -152.5].
+    let (mn, mx) = mesh_bbox(by_id("3"));
+    assert!((mn[1] - (-222.5)).abs() < 1e-3 && (mx[1] - (-152.5)).abs() < 1e-3, "got [{}, {}]", mn[1], mx[1]);
+
+    // 3. Flipped curtain door on cw-x: flips around grid plane y=-200 -> [-200 - 47.5, -200 + 22.5] = [-247.5, -177.5].
+    let (mn, mx) = mesh_bbox(by_id("4"));
+    assert!((mn[1] - (-247.5)).abs() < 1e-3 && (mx[1] - (-177.5)).abs() < 1e-3, "got [{}, {}]", mn[1], mx[1]);
+
+    // 4. 30-degree curtain wall (interior-finish, grid_plane = +80) with flip_facing=true:
+    // Across-wall projection (p - start_loc) . left_n must span [80 - 47.5, 80 + 22.5] = [32.5, 102.5].
+    let left_30 = [-sin30, cos30];
+    let parts30 = bimmux_geom::v03::build_family_instance_v03_parts(by_id("6"), &ctx, 1.0, 0.0, [1.0; 4]);
+    let (mut n_min, mut n_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for ((verts, _), _, _) in parts30 {
+        for v in verts {
+            let proj = (v[0] - 0.0) * left_30[0] + (v[1] - 4000.0) * left_30[1];
+            n_min = n_min.min(proj);
+            n_max = n_max.max(proj);
+        }
+    }
+    assert!((n_min - 32.5).abs() < 1e-3 && (n_max - 102.5).abs() < 1e-3, "30deg flipped got [{n_min}, {n_max}]");
+
+    // 5. Ordinary door in solid wall (exterior-finish, thickness 200) is unchanged: middle at y=7900.
+    let (mn, mx) = mesh_bbox(by_id("8"));
+    assert!((mn[1] - (7900.0 - 22.5)).abs() < 1e-3 && (mx[1] - (7900.0 + 47.5)).abs() < 1e-3, "solid got [{}, {}]", mn[1], mx[1]);
+}
+
+#[test]
+fn arc159_structural_column_reads_types_structural_column_and_roundtrips() {
+    let project = json!({
+        "uid": 15901,
+        "library": {
+            "100": { "kind": "type:structuralcolumn", "name": "Pylon_Long", "guid": "sc-type-1" },
+            "101": { "kind": "type:structuralcolumn", "name": "Pylon_400x400", "guid": "sc-type-2" }
+        },
+        "types": {
+            "column": {
+                "Rectangular 400 x 400": { "width": 400.0, "depth": 400.0, "round": false }
+            },
+            "structural_column": {
+                "Pylon_Long": { "width": 300.0, "depth": 5000.0, "round": false },
+                "Pylon_400x400": { "width": 250.0, "depth": 3600.0, "round": false }
+            }
+        },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "L1", "elevation": 0.0 },
+            "2": {
+                "guid": "col-long",
+                "category": "structuralcolumn",
+                "type": "sc-type-1",
+                "level": "lvl-1",
+                "at": [0.0, 0.0],
+                "angle": 0.0,
+                "height": 3400.0,
+                "base_offset": 0.0
+            },
+            "3": {
+                "guid": "col-named",
+                "category": "structuralcolumn",
+                "type": "sc-type-2",
+                "level": "lvl-1",
+                "at": [5000.0, 0.0],
+                "angle": 90.0,
+                "height": 3400.0,
+                "base_offset": -150.0
+            }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+
+    let warn_count = ir
+        .get("diagnostics")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter(|d| d["level"] == "warn").count())
+        .unwrap_or(0);
+    assert_eq!(warn_count, 0, "known structural column types must not emit warnings");
+
+    let els = ir["elements"].as_array().unwrap();
+    let c1 = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "2").unwrap();
+    let c2 = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "3").unwrap();
+    assert_eq!(c1["width_mm"].as_f64(), Some(300.0));
+    assert_eq!(c1["depth_mm"].as_f64(), Some(5000.0));
+    assert_eq!(c2["width_mm"].as_f64(), Some(250.0));
+    assert_eq!(c2["depth_mm"].as_f64(), Some(3600.0));
+
+    // Geometry crate must honor explicit dims > 2500mm and ignore misleading type name
+    assert_eq!(bimmux_geom::resolve_column_dims_mm(c1, 1.0, None), (300.0, 5000.0));
+    assert_eq!(bimmux_geom::resolve_column_dims_mm(c2, 1.0, None), (250.0, 3600.0));
+
+    // Reverse direction (bimcraft write -> bimcraft read) round-trips width_mm and depth_mm
+    let (bimc_rt, _, _) = convert_ir_to_bimc_project(&ir, None, None).unwrap();
+    let mut ir2 = convert_bimc_project(&bimc_rt, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir2).unwrap();
+    let els2 = ir2["elements"].as_array().unwrap();
+    let c1_rt = els2.iter().find(|e| e["type_name"] == "Pylon_Long").unwrap();
+    let c2_rt = els2.iter().find(|e| e["type_name"] == "Pylon_400x400").unwrap();
+    assert_eq!(c1_rt["width_mm"].as_f64(), Some(300.0));
+    assert_eq!(c1_rt["depth_mm"].as_f64(), Some(5000.0));
+    assert_eq!(c2_rt["width_mm"].as_f64(), Some(250.0));
+    assert_eq!(c2_rt["depth_mm"].as_f64(), Some(3600.0));
+}
+
+#[test]
+fn arc159_column_unknown_size_emits_warning_naming_element() {
+    let project = json!({
+        "uid": 15902,
+        "library": {
+            "100": { "kind": "type:structuralcolumn", "name": "MysteryPylon", "guid": "sc-missing" }
+        },
+        "types": {
+            "structural_column": {}
+        },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "L1", "elevation": 0.0 },
+            "42": {
+                "guid": "col-unknown-guid",
+                "category": "structuralcolumn",
+                "type": "sc-missing",
+                "level": "lvl-1",
+                "at": [1000.0, 2000.0],
+                "height": 3400.0
+            }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+
+    let col = ir["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "column")
+        .unwrap();
+    let sk = col["sync_key"].as_str().unwrap();
+    assert!(col.get("width_mm").is_none());
+    assert!(col.get("depth_mm").is_none());
+
+    let diags = ir["diagnostics"].as_array().expect("expected diagnostics");
+    let warn = diags
+        .iter()
+        .find(|d| d["level"] == "warn" && d["code"] == "BIMCRAFT_COLUMN_SIZE_UNKNOWN")
+        .expect("expected BIMCRAFT_COLUMN_SIZE_UNKNOWN warning");
+    let msg = warn["message"].as_str().unwrap();
+    assert!(msg.contains(sk), "warning must name sync_key '{}', got: {}", sk, msg);
+    assert!(msg.contains("42"), "warning must name bimcraft_id '42', got: {}", msg);
+    assert!(
+        msg.contains("MysteryPylon"),
+        "warning must name type 'MysteryPylon', got: {}",
+        msg
+    );
+}
+
+#[test]
+fn arc160_project_door_and_window_types_preserve_sizes_openings_and_builtin_single_door() {
+    let project = json!({
+        "uid": 16001,
+        "library": {
+            "1": { "kind": "type:wall", "name": "Wall_200", "guid": "wt-200" },
+            "2": { "kind": "type:door", "name": "Door_700x2100", "guid": "dt-700" },
+            "3": { "kind": "type:door", "name": "Door_1000x1400", "guid": "dt-1000" },
+            "4": { "kind": "type:window", "name": "Win_1500x1200", "guid": "wnt-1500" },
+            "5": { "kind": "family", "name": "Single Door", "guid": "fam-single" },
+            "6": { "kind": "family-type", "name": "Single Door: 800 x 2100", "guid": "ft-single-800" }
+        },
+        "types": {
+            "wall": {
+                "Wall_200": { "thickness": 200.0 }
+            },
+            "door": {
+                "Door_700x2100": { "width": 700.0, "height": 2100.0, "sill": 0.0, "operation": "swing" },
+                "Door_1000x1400": { "width": 1000.0, "height": 1400.0, "sill": 0.0, "operation": "swing" }
+            },
+            "window": {
+                "Win_1500x1200": { "width": 1500.0, "height": 1200.0, "sill": 800.0 }
+            }
+        },
+        "families": {
+            "Single Door": {
+                "category": "door",
+                "parameters": [
+                    { "name": "Width", "kind": "length", "value": 900.0 },
+                    { "name": "Height", "kind": "length", "value": 2100.0 }
+                ],
+                "types": {
+                    "800 x 2100": { "Width": 800.0, "Height": 2100.0 },
+                    "1000 x 2100": { "Width": 1000.0, "Height": 2100.0 }
+                },
+                "forms": [
+                    {
+                        "sketch": [
+                            { "start": ["-Width / 2", -100.0], "end": ["Width / 2", -100.0] },
+                            { "start": ["Width / 2", -100.0], "end": ["Width / 2", 100.0] },
+                            { "start": ["Width / 2", 100.0], "end": ["-Width / 2", 100.0] },
+                            { "start": ["-Width / 2", 100.0], "end": ["-Width / 2", -100.0] }
+                        ],
+                        "from": "0",
+                        "to": "Height"
+                    }
+                ]
+            }
+        },
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "L1", "elevation": 0.0 },
+            "2": {
+                "guid": "wall-1",
+                "category": "wall",
+                "type": "wt-200",
+                "level": "lvl-1",
+                "start": [0.0, 0.0],
+                "end": [12000.0, 0.0],
+                "height": 3400.0,
+                "base_offset": 0.0
+            },
+            "3": {
+                "guid": "door-700",
+                "category": "door",
+                "type": "dt-700",
+                "host": "wall-1",
+                "offset": 1500.0,
+                "sill": 0.0
+            },
+            "4": {
+                "guid": "door-1000",
+                "category": "door",
+                "type": "dt-1000",
+                "host": "wall-1",
+                "offset": 4000.0,
+                "sill": 0.0
+            },
+            "5": {
+                "guid": "win-1500",
+                "category": "window",
+                "type": "wnt-1500",
+                "host": "wall-1",
+                "offset": 7000.0
+            },
+            "6": {
+                "guid": "door-builtin",
+                "category": "door",
+                "family": "fam-single",
+                "type": "ft-single-800",
+                "host": "wall-1",
+                "offset": 10000.0,
+                "sill": 0.0
+            }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+
+    let els = ir["elements"].as_array().unwrap();
+    let d700 = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "3").unwrap();
+    let d1000 = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "4").unwrap();
+    let w1500 = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "5").unwrap();
+    let d_bi = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "6").unwrap();
+
+    // Separate type names preserved; project types do NOT fall back to "Single Door"
+    assert_eq!(d700["type_name"].as_str(), Some("Door_700x2100"));
+    assert_eq!(d1000["type_name"].as_str(), Some("Door_1000x1400"));
+    assert_eq!(w1500["type_name"].as_str(), Some("Win_1500x1200"));
+    assert_eq!(w1500["sill_height"].as_f64(), Some(800.0));
+    assert_ne!(d700["family_name"].as_str(), Some("Single Door"));
+    assert_ne!(w1500["family_name"].as_str(), Some("Fixed Window"));
+
+    // Built-in "Single Door" behaves as before
+    assert_eq!(d_bi["family_name"].as_str(), Some("Single Door"));
+    assert_eq!(d_bi["type_name"].as_str(), Some("800 x 2100"));
+
+    // Evaluate 3D geometry & host wall cutouts via bimmux-geom
+    let mut lvl_z = HashMap::new();
+    lvl_z.insert("l1".to_string(), 0.0);
+    let ctx = bimmux_geom::IrV03Context::from_doc(&ir, 1.0, &lvl_z);
+
+    let bbox_of = |el: &Value| -> [f64; 6] {
+        let parts = bimmux_geom::build_family_instance_v03_parts(el, &ctx, 1.0, 0.0, [1.0; 4]);
+        assert!(!parts.is_empty(), "expected geometry for {}", el["sync_key"]);
+        let (mut mn, mut mx) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for (m, _, _) in &parts {
+            for v in &m.0 {
+                for k in 0..3 {
+                    mn[k] = mn[k].min(v[k]);
+                    mx[k] = mx[k].max(v[k]);
+                }
+            }
+        }
+        [mn[0], mn[1], mn[2], mx[0], mx[1], mx[2]]
+    };
+
+    let bb_d700 = bbox_of(d700);
+    assert!((bb_d700[3] - bb_d700[0] - 700.0).abs() < 1e-3);
+    assert!((bb_d700[4] - bb_d700[1] - 50.0).abs() < 1e-3);
+    assert!((bb_d700[5] - bb_d700[2] - 2100.0).abs() < 1e-3);
+
+    let bb_d1000 = bbox_of(d1000);
+    assert!((bb_d1000[3] - bb_d1000[0] - 1000.0).abs() < 1e-3);
+    assert!((bb_d1000[4] - bb_d1000[1] - 50.0).abs() < 1e-3);
+    assert!((bb_d1000[5] - bb_d1000[2] - 1400.0).abs() < 1e-3);
+
+    let bb_w1500 = bbox_of(w1500);
+    assert!((bb_w1500[3] - bb_w1500[0] - 1500.0).abs() < 1e-3);
+    assert!((bb_w1500[4] - bb_w1500[1] - 50.0).abs() < 1e-3);
+    assert!((bb_w1500[2] - 800.0).abs() < 1e-3);
+    assert!((bb_w1500[5] - 2000.0).abs() < 1e-3);
+
+    let bb_bi = bbox_of(d_bi);
+    assert!((bb_bi[3] - bb_bi[0] - 800.0).abs() < 1e-3);
+    assert!((bb_bi[4] - bb_bi[1] - 200.0).abs() < 1e-3);
+    assert!((bb_bi[5] - bb_bi[2] - 2100.0).abs() < 1e-3);
+
+    // Host wall openings must equal exact sizes of all 4 inserts
+    let wall_el = els.iter().find(|e| e["kind"] == "wall").unwrap();
+    let wall_sk = wall_el["sync_key"].as_str().unwrap().to_lowercase();
+    let hw = ctx.host_walls.get(&wall_sk).unwrap();
+    let ops = ctx.wall_openings.get(&wall_sk).unwrap();
+    assert_eq!(ops.len(), 4);
+    let wall_meshes = bimmux_geom::build_wall_with_openings_meshes(hw, ops);
+    let wall_vol: f64 = wall_meshes.iter().map(bimmux_geom::mesh_signed_volume).sum();
+    let expected_vol = (12000.0 * 3400.0
+        - 700.0 * 2100.0
+        - 1000.0 * 1400.0
+        - 1500.0 * 1200.0
+        - 800.0 * 2100.0)
+        * 200.0;
+    assert!(
+        (wall_vol - expected_vol).abs() / expected_vol < 1e-4,
+        "wall volume {} != expected {}",
+        wall_vol,
+        expected_vol
+    );
+}
+
+#[test]
+fn arc184_ramp_percent_slope_rotation_top_level_types_and_flipped() {
+    let project = json!({
+        "uid": 18401,
+        "library": {
+            "1": { "kind": "type:ramp", "name": "Ramp - 200mm", "guid": "rt-slab" },
+            "2": { "kind": "type:ramp", "name": "Ramp - Solid", "guid": "rt-solid" },
+            "3": { "kind": "type:ramp", "name": "Slab_260", "guid": "rt-layers" }
+        },
+        "types": {
+            "ramp": {
+                "Ramp - 200mm": { "thickness": 200.0 },
+                "Ramp - Solid": { "thickness": 200.0, "solid": true },
+                "Slab_260": { "layers": [{ "thickness": 200.0 }, { "thickness": 60.0 }] }
+            }
+        },
+        "elements": {
+            "1": { "guid": "l1", "category": "level", "name": "L1", "elevation": 0.0 },
+            "2": { "guid": "l2", "category": "level", "name": "L2", "elevation": 1200.0 },
+            // 8.33% slope, 300 mm rise -> length = 300 / 0.0833 = 3601.44 mm (NOT 500 mm)
+            "3": {
+                "guid": "r-simple", "category": "ramp", "type": "rt-slab", "level": "l1",
+                "height": 300.0, "start": [0.0, 0.0], "angle": 0.0, "width": 1200.0, "slope": 8.33
+            },
+            // Rotated by 30 deg, 8% slope, 400 mm rise -> length 5000 mm
+            "4": {
+                "guid": "r-rot", "category": "ramp", "type": "rt-layers", "level": "l1",
+                "height": 400.0, "start": [0.0, 2000.0], "angle": 30.0, "width": 1200.0, "slope": 8.0
+            },
+            // top_level overrides height (L2=1200 vs height=3000), 10% -> length 12000 mm
+            "5": {
+                "guid": "r-top", "category": "ramp", "type": "rt-solid", "level": "l1",
+                "top_level": "l2", "height": 3000.0, "start": [0.0, 6000.0], "angle": 0.0, "width": 1200.0, "slope": 10.0
+            },
+            // Flipped: climbs from x=5000 (z=0) back to x=0 (z=400)
+            "6": {
+                "guid": "r-flip", "category": "ramp", "type": "rt-slab", "level": "l1",
+                "height": 400.0, "start": [0.0, 10000.0], "angle": 0.0, "width": 1200.0, "slope": 8.0, "flipped": true
+            },
+            // Untyped ramp in project with types.ramp -> solid to base level
+            "7": {
+                "guid": "r-untyped", "category": "ramp", "level": "l1",
+                "height": 500.0, "start": [0.0, 14000.0], "angle": 0.0, "width": 1200.0, "slope": 10.0
+            }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+    let els = ir["elements"].as_array().unwrap();
+    let by_id = |id: &str| els.iter().find(|e| e["extensions"]["bimcraft_id"] == id).unwrap();
+
+    let r_simple = by_id("3");
+    assert!((r_simple["slope"].as_f64().unwrap() - 0.0833).abs() < 1e-6);
+    assert!((r_simple["length"].as_f64().unwrap() - 300.0 / 0.0833).abs() < 1e-3);
+    assert!((r_simple["thickness"].as_f64().unwrap() - 200.0).abs() < 1e-6);
+    assert!(r_simple.get("solid").is_none());
+
+    let r_rot = by_id("4");
+    assert!((r_rot["thickness"].as_f64().unwrap() - 260.0).abs() < 1e-6);
+    assert!((r_rot["end"][0].as_f64().unwrap() - 5000.0 * 30.0_f64.to_radians().cos()).abs() < 1e-3);
+    assert!((r_rot["end"][1].as_f64().unwrap() - (2000.0 + 5000.0 * 30.0_f64.to_radians().sin())).abs() < 1e-3);
+
+    let r_top = by_id("5");
+    assert!((r_top["height"].as_f64().unwrap() - 1200.0).abs() < 1e-6);
+    assert!((r_top["length"].as_f64().unwrap() - 12000.0).abs() < 1e-3);
+    assert_eq!(r_top["solid"].as_bool(), Some(true));
+
+    let r_flip = by_id("6");
+    assert!((r_flip["start"][0].as_f64().unwrap() - 5000.0).abs() < 1e-3);
+    assert!((r_flip["start"][2].as_f64().unwrap() - 0.0).abs() < 1e-6);
+    assert!((r_flip["end"][0].as_f64().unwrap() - 0.0).abs() < 1e-3);
+    assert!((r_flip["end"][2].as_f64().unwrap() - 400.0).abs() < 1e-6);
+
+    let r_untyped = by_id("7");
+    assert_eq!(r_untyped["solid"].as_bool(), Some(true));
+}
+
+#[test]
+fn arc184_ramp_landings_path_line_hosted_railings_and_roundtrip() {
+    let project = json!({
+        "uid": 18402,
+        "library": {
+            "1": { "kind": "type:ramp", "name": "Ramp - 200mm", "guid": "rt-slab" },
+            "2": { "kind": "type:ramp", "name": "Ramp - Solid", "guid": "rt-solid" }
+        },
+        "types": {
+            "ramp": {
+                "Ramp - 200mm": { "thickness": 200.0 },
+                "Ramp - Solid": { "thickness": 200.0, "solid": true }
+            }
+        },
+        "elements": {
+            "1": { "guid": "l1", "category": "level", "name": "L1", "elevation": 0.0 },
+            "2": { "guid": "l2", "category": "level", "name": "L2", "elevation": 3600.0 },
+            // Turning landing (90 deg)
+            "3": {
+                "guid": "r-turn", "category": "ramp", "type": "rt-slab", "level": "l1",
+                "height": 800.0, "start": [0.0, 0.0], "angle": 0.0, "width": 1200.0, "slope": 8.0,
+                "landings": [{ "at": 400.0, "turn": 90.0 }]
+            },
+            // Path ramp with corner landing, per-segment slope, and left location line
+            "4": {
+                "guid": "r-path", "category": "ramp", "type": "rt-slab", "level": "l2",
+                "start": [0.0, 8000.0], "width": 1500.0, "slope": 5.0, "line": "left",
+                "path": [
+                    { "to": [6000.0, 8000.0] },
+                    { "to": [7500.0, 8000.0], "landing": true },
+                    { "to": [13500.0, 9000.0], "slope": 8.0 }
+                ]
+            },
+            // Hosted railings on r-turn (must follow both flights + turning landing)
+            "5": { "guid": "rl-left", "category": "railing", "level": "l1", "host": "r-turn", "side": "left", "height": 1000.0 },
+            "6": { "guid": "rl-right", "category": "railing", "level": "l1", "host": "r-turn", "side": "right", "height": 1000.0 }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+    let els = ir["elements"].as_array().unwrap();
+    let by_id = |id: &str| els.iter().find(|e| e["extensions"]["bimcraft_id"] == id).unwrap();
+
+    let r_turn = by_id("3");
+    let turn_runs = r_turn["runs"].as_array().unwrap();
+    assert_eq!(turn_runs.len(), 2);
+    assert!((turn_runs[0]["end"][0].as_f64().unwrap() - 5000.0).abs() < 1e-3);
+    assert!((turn_runs[1]["start"][0].as_f64().unwrap() - 5600.0).abs() < 1e-3);
+    assert!((turn_runs[1]["start"][1].as_f64().unwrap() - 600.0).abs() < 1e-3);
+    assert!((turn_runs[1]["end"][1].as_f64().unwrap() - 5600.0).abs() < 1e-3);
+    assert_eq!(r_turn["landings"].as_array().unwrap().len(), 1);
+
+    // Path with line="left" shifts centreline 750 mm to the right (-Y)
+    let r_path = by_id("4");
+    let path_runs = r_path["runs"].as_array().unwrap();
+    assert_eq!(path_runs.len(), 2);
+    assert!((path_runs[0]["start"][1].as_f64().unwrap() - 7250.0).abs() < 1e-3);
+    assert!((path_runs[0]["end"][2].as_f64().unwrap() - 3900.0).abs() < 1e-3);
+    assert!((path_runs[1]["slope"].as_f64().unwrap() - 0.08).abs() < 1e-4);
+
+    // Hosted railings follow r-turn from Z=0 across Z=400 landing up to Z=800
+    let rl_l = by_id("5");
+    let l_segs = rl_l["path"].as_array().unwrap();
+    assert!(l_segs.len() >= 3);
+    assert!((l_segs.first().unwrap()["start"][2].as_f64().unwrap() - 0.0).abs() < 1e-3);
+    assert!((l_segs.last().unwrap()["end"][2].as_f64().unwrap() - 800.0).abs() < 1e-3);
+    assert!((l_segs.last().unwrap()["end"][1].as_f64().unwrap() - 5600.0).abs() < 1e-3);
+
+    // Round-trip write (fresh, no base) -> read preserves percent slope, landings, and path
+    let (bimc2, _, _) = convert_ir_to_bimc_project(&ir, None, Some("Roundtrip")).unwrap();
+    let b2_els = bimc2["elements"].as_object().unwrap();
+    let b2_turn = b2_els
+        .values()
+        .find(|v| v["params"]["bimmux_sync_key"] == r_turn["sync_key"])
+        .unwrap();
+    assert!((b2_turn["slope"].as_f64().unwrap() - 8.0).abs() < 1e-4);
+    assert_eq!(b2_turn["landings"].as_array().unwrap().len(), 1);
+    assert!((b2_turn["landings"][0]["turn"].as_f64().unwrap() - 90.0).abs() < 1e-3);
+
+    let b2_path = b2_els
+        .values()
+        .find(|v| v["params"]["bimmux_sync_key"] == r_path["sync_key"])
+        .unwrap();
+    assert!((b2_path["slope"].as_f64().unwrap() - 5.0).abs() < 1e-4);
+    assert_eq!(b2_path["path"].as_array().unwrap().len(), 3);
+
+    let mut ir2 = convert_bimc_project(&bimc2, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir2).unwrap();
+    let els2 = ir2["elements"].as_array().unwrap();
+    let r_turn2 = els2.iter().find(|e| e["sync_key"] == r_turn["sync_key"]).unwrap();
+    let r_path2 = els2.iter().find(|e| e["sync_key"] == r_path["sync_key"]).unwrap();
+    assert!((r_turn2["runs"][1]["end"][1].as_f64().unwrap() - 5600.0).abs() < 1.0);
+    assert!((r_path2["height"].as_f64().unwrap() - r_path["height"].as_f64().unwrap()).abs() < 1.0);
+    assert!((r_path2["runs"][1]["end"][0].as_f64().unwrap() - path_runs[1]["end"][0].as_f64().unwrap()).abs() < 1.0);
+}
+
+#[test]
+fn arc184_ramp_arc_sketch_and_diagnostics_name_the_ramp() {
+    let project = json!({
+        "uid": 18403,
+        "library": {
+            "1": { "kind": "type:ramp", "name": "Ramp - 200mm", "guid": "rt-slab" }
+        },
+        "types": {
+            "ramp": { "Ramp - 200mm": { "thickness": 200.0 } }
+        },
+        "elements": {
+            "1": { "guid": "l1", "category": "level", "name": "L1", "elevation": 0.0 },
+            // Clean 90 deg arc ramp -> native IR arc curve
+            "2": {
+                "guid": "r-arc", "category": "ramp", "name": "CurvedEntry", "type": "rt-slab", "level": "l1",
+                "start": [0.0, 0.0], "width": 1200.0, "slope": 5.0,
+                "path": [{ "to": [3000.0, 3000.0], "arc": 90.0 }]
+            },
+            // Curved landing -> emits diagnostic naming the ramp
+            "3": {
+                "guid": "r-arcland", "category": "ramp", "name": "CurvedLanding", "type": "rt-slab", "level": "l1",
+                "start": [0.0, 6000.0], "width": 1200.0, "slope": 5.0,
+                "path": [
+                    { "to": [4000.0, 6000.0] },
+                    { "to": [6000.0, 8000.0], "arc": 90.0, "landing": true },
+                    { "to": [6000.0, 12000.0] }
+                ]
+            },
+            // Valid sketched ramp -> emits approximation warning naming the ramp
+            "4": {
+                "guid": "r-sketch", "category": "ramp", "name": "SketchedEntry", "type": "rt-slab", "level": "l1",
+                "height": 300.0, "width": 1000.0,
+                "sketch": [
+                    { "start": [0.0, 16000.0], "end": [4000.0, 16000.0] },
+                    { "start": [0.0, 17000.0], "end": [4000.0, 17000.0] },
+                    { "style": "ramp run", "start": [0.0, 16000.0], "end": [0.0, 17000.0] },
+                    { "style": "ramp run", "start": [4000.0, 16000.0], "end": [4000.0, 17000.0] }
+                ]
+            },
+            // Broken sketch -> emits warning naming the ramp and does NOT emit a silent stub
+            "5": {
+                "guid": "r-bad-sketch", "category": "ramp", "name": "BrokenSketch", "type": "rt-slab", "level": "l1",
+                "height": 300.0, "width": 1000.0,
+                "sketch": [{ "start": [0.0, 20000.0], "end": [2000.0, 20000.0] }]
+            }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+    let els = ir["elements"].as_array().unwrap();
+    let diags = ir["diagnostics"].as_array().unwrap();
+
+    let r_arc = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "2").unwrap();
+    assert_eq!(r_arc["curve"]["type"], "arc");
+    assert!(r_arc["height"].as_f64().unwrap() > 230.0);
+
+    // Broken sketch must NOT produce a silently wrong ramp element
+    assert!(els.iter().all(|e| e["extensions"]["bimcraft_id"] != "5"));
+
+    // Diagnostics must explicitly name each affected ramp
+    assert!(diags.iter().any(|d| {
+        d["code"] == "BIMCRAFT_RAMP_ARC_LANDING_TESSELLATED"
+            && d["message"].as_str().unwrap_or("").contains("CurvedLanding")
+    }));
+    assert!(diags.iter().any(|d| {
+        d["code"] == "BIMCRAFT_RAMP_SKETCH_APPROXIMATED"
+            && d["message"].as_str().unwrap_or("").contains("SketchedEntry")
+    }));
+    assert!(diags.iter().any(|d| {
+        d["code"] == "BIMCRAFT_RAMP_SKETCH_UNSUPPORTED"
+            && d["message"].as_str().unwrap_or("").contains("BrokenSketch")
+    }));
+}
+
+#[test]
+fn arc183_fresh_write_emits_u64_uid_required_type_buckets_and_system_types() {
+    let ir = json!({
+        "ir_version": "0.3",
+        "units": "mm",
+        "source": { "id": "bimcraft:424242" },
+        "materials": [
+            { "name": "Concrete", "color_rgb": [150, 150, 150] },
+            { "name": "Glass", "transparency": 0.7 }
+        ],
+        "system_types": [
+            {
+                "kind": "wall",
+                "name": "Wall_220",
+                "thickness_mm": 220.0,
+                "layers": [
+                    { "function": "structure", "material": "Concrete", "thickness_mm": 200.0 },
+                    { "function": "finish1", "material": "Plaster", "thickness_mm": 20.0 }
+                ]
+            },
+            { "kind": "floor", "name": "Slab_200", "thickness_mm": 200.0 },
+            { "kind": "roof", "name": "Roof_300", "thickness_mm": 300.0 },
+            { "kind": "ceiling", "name": "Ceil_25", "thickness_mm": 25.0 }
+        ],
+        "elements": [
+            { "sync_key": "l1", "kind": "level", "name": "L1", "elevation": 0.0 },
+            {
+                "sync_key": "g1",
+                "kind": "grid",
+                "name": "A",
+                "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [0.0, 5000.0, 0.0] }
+            },
+            {
+                "sync_key": "w1",
+                "kind": "wall",
+                "level": "L1",
+                "type_name": "Wall_220",
+                "height": 3000.0,
+                "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [4000.0, 0.0, 0.0] }
+            },
+            {
+                "sync_key": "c1",
+                "kind": "ceiling",
+                "level": "L1",
+                "type_name": "Ceil_25",
+                "boundary": [
+                    { "type": "line", "start": [0.0, 0.0, 2600.0], "end": [4000.0, 0.0, 2600.0] },
+                    { "type": "line", "start": [4000.0, 0.0, 2600.0], "end": [4000.0, 3000.0, 2600.0] },
+                    { "type": "line", "start": [4000.0, 3000.0, 2600.0], "end": [0.0, 3000.0, 2600.0] },
+                    { "type": "line", "start": [0.0, 3000.0, 2600.0], "end": [0.0, 0.0, 2600.0] }
+                ]
+            }
+        ]
+    });
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    let p = &res.project;
+    assert_eq!(p["uid"].as_u64(), Some(424242));
+    for req in ["wall", "floor", "door", "window", "roof", "ceiling", "toposolid"] {
+        assert!(p["types"][req].is_object(), "missing types.{}", req);
+    }
+    assert_eq!(p["types"]["wall"]["Wall_220"]["thickness"], 220.0);
+    assert_eq!(p["types"]["wall"]["Wall_220"]["layers"][1]["function"], "finish");
+    assert!(p["materials"]["Plaster"]["color"].is_array());
+    assert_eq!(p["materials"]["Glass"]["color"], json!([180, 180, 180]));
+    assert_eq!(p["materials"]["Glass"]["transparency"], 70);
+
+    let elems = p["elements"].as_object().unwrap();
+    let lvl = elems.values().find(|e| e["category"] == "level").unwrap();
+    assert!(lvl.get("params").is_none(), "Level must not have params");
+    let grid = elems.values().find(|e| e["category"] == "grid").unwrap();
+    assert!(grid.get("params").is_none(), "Grid must not have params");
+    assert!(grid["type"].as_str().is_some_and(|s| !s.is_empty()));
+    let ceil = elems.values().find(|e| e["category"] == "ceiling").unwrap();
+    assert!(ceil.get("offset").is_some_and(Value::is_f64));
+}
+
+#[test]
+fn arc183_parameter_categories_filtered_against_bimcraft_enum_with_diagnostic() {
+    let base = json!({
+        "format": 22,
+        "name": "Base",
+        "uid": 9901,
+        "next_id": 100010,
+        "units": "mm",
+        "types": { "wall": { "W200": { "thickness": 200.0 } }, "floor": {}, "door": {}, "window": {} },
+        "materials": {},
+        "families": {},
+        "library": {
+            "999999": { "kind": "type:wall", "name": "W200", "guid": "wt-200" },
+            "999998": { "kind": "parameter", "name": "LegacyParam", "guid": "p-legacy" }
+        },
+        "parameters": {
+            "LegacyParam": {
+                "kind": "text",
+                "scope": "instance",
+                "categories": ["wall", "area", "bogus_cat"]
+            }
+        },
+        "elements": {
+            "100000": { "guid": "lvl-1", "category": "level", "name": "L1", "elevation": 0.0 }
+        }
+    });
+    let ir = json!({
+        "ir_version": "0.3",
+        "units": "mm",
+        "elements": [
+            { "sync_key": "l1", "kind": "level", "name": "L1", "elevation": 0.0 },
+            {
+                "sync_key": "w1",
+                "kind": "wall",
+                "level": "L1",
+                "type_name": "W200",
+                "height": 3000.0,
+                "curve": { "type": "line", "start": [0.0, 0.0, 0.0], "end": [4000.0, 0.0, 0.0] },
+                "parameters": { "Mark": "W-1", "FireRating": "2h" }
+            }
+        ]
+    });
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, Some(base), None).unwrap();
+    let params = res.project["parameters"].as_object().unwrap();
+
+    // bimmux_sync_key has valid BIMCraft categories including stair/toposolid/ramp/railing and never `area`.
+    let sync_cats: Vec<&str> = params["bimmux_sync_key"]["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!sync_cats.contains(&"area"));
+    for required in ["wall", "floor", "toposolid", "stair", "ramp", "railing"] {
+        assert!(sync_cats.contains(&required), "missing {}", required);
+    }
+
+    // Invalid bindings on LegacyParam are dropped with a diagnostic.
+    let leg_cats: Vec<&str> = params["LegacyParam"]["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(leg_cats, vec!["wall"]);
+    let drop_diag = res
+        .diagnostics
+        .iter()
+        .find(|d| d["code"] == "BIMCRAFT_PARAM_CATEGORY_DROPPED" && d["metrics"]["parameter"] == "LegacyParam")
+        .expect("expected BIMCRAFT_PARAM_CATEGORY_DROPPED diagnostic");
+    let dropped = drop_diag["metrics"]["dropped_categories"].as_array().unwrap();
+    assert!(dropped.contains(&json!("area")));
+    assert!(dropped.contains(&json!("bogus_cat")));
+
+    // Custom parameters on walls (including Mark) are registered as project parameters and not written as Wall.mark.
+    assert!(params.contains_key("FireRating"));
+    assert!(params.contains_key("Mark"));
+    let wall_el = res.project["elements"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|e| e["category"] == "wall")
+        .unwrap();
+    assert!(wall_el.get("mark").is_none());
+    assert_eq!(wall_el["params"]["Mark"], "W-1");
+    assert_eq!(wall_el["params"]["FireRating"], "2h");
+}
+
+#[test]
+fn arc183_doors_project_types_two_types_same_width_and_curtain_cell_base_preservation() {
+    let project = json!({
+        "format": 22,
+        "name": "DoorAndCurtain",
+        "uid": 18303,
+        "next_id": 100020,
+        "units": "mm",
+        "materials": {
+            "Concrete": { "color": [150, 150, 150] },
+            "Metal": { "color": [170, 119, 68] },
+            "Glass": { "color": [180, 210, 230], "transparency": 70 }
+        },
+        "types": {
+            "wall": {
+                "Wall_200": { "thickness": 200.0 },
+                "CW_3x1": {
+                    "thickness": 150.0,
+                    "curtain": {
+                        "columns": { "segments": [1000.0, 1000.0, 1000.0], "fit": "flexible", "justify": "start" },
+                        "rows": { "segments": [2400.0], "fit": "flexible", "justify": "start" },
+                        "panels": [["Glazed", "Glazed", "Glazed"]],
+                        "vertical": [[{"type": "50 x 150"}, {"type": "50 x 150"}, {"type": "50 x 150"}]],
+                        "horizontal": [[{"type": "50 x 150"}, {"type": "50 x 150"}, {"type": "50 x 150"}]],
+                        "borders": {
+                            "left": {"type": "50 x 150"},
+                            "right": {"type": "50 x 150"},
+                            "bottom": {"type": "50 x 150"},
+                            "top": {"type": "50 x 150"}
+                        },
+                        "continuous": "vertical",
+                        "min_panel": 50.0
+                    }
+                }
+            },
+            "floor": {},
+            "door": {
+                "Door_900_Std": { "width": 900.0, "height": 2100.0, "sill": 0.0, "operation": "swing" },
+                "Door_900_Tall": { "width": 900.0, "height": 2400.0, "sill": 0.0, "operation": "swing" }
+            },
+            "window": {},
+            "curtain_panel": {
+                "Glazed": { "thickness": 24.0, "offset": 0.0, "material": "Glass" }
+            },
+            "mullion": {
+                "50 x 150": {
+                    "profile": { "kind": "rectangular", "width": 50.0, "depth": 150.0 },
+                    "offset_x": 0.0,
+                    "offset_y": 50.0,
+                    "material": "Metal"
+                }
+            }
+        },
+        "families": {
+            "CW door": {
+                "category": "door",
+                "parameters": [
+                    { "name": "Width", "kind": "length", "value": 1000.0 },
+                    { "name": "Height", "kind": "length", "value": 2400.0 }
+                ],
+                "types": { "T": { "Width": 1000.0, "Height": 2400.0 } },
+                "forms": [
+                    {
+                        "plane": "xy",
+                        "sketch": [
+                            { "start": [-440.0, 0.0], "end": [440.0, 0.0] },
+                            { "start": [440.0, 0.0], "end": [440.0, 24.0] },
+                            { "start": [440.0, 24.0], "end": [-440.0, 24.0] },
+                            { "start": [-440.0, 24.0], "end": [-440.0, 0.0] }
+                        ],
+                        "from": 60.0,
+                        "to": 2340.0,
+                        "material": "Metal"
+                    }
+                ]
+            },
+            "UnusedCustomChair": {
+                "category": "generic",
+                "types": { "Default": {} }
+            }
+        },
+        "library": {},
+        "elements": {
+            "100000": { "guid": "lvl-1", "category": "level", "name": "L1", "elevation": 0.0 },
+            "100001": {
+                "guid": "w-solid",
+                "category": "wall",
+                "type": "Wall_200",
+                "level": "lvl-1",
+                "start": [0.0, 0.0],
+                "end": [8000.0, 0.0],
+                "height": 3200.0,
+                "base_offset": 0.0
+            },
+            "100002": {
+                "guid": "d-std",
+                "category": "door",
+                "type": "Door_900_Std",
+                "host": "w-solid",
+                "offset": 2000.0,
+                "sill": 0.0,
+                "mark": "D1"
+            },
+            "100003": {
+                "guid": "d-tall",
+                "category": "door",
+                "type": "Door_900_Tall",
+                "host": "w-solid",
+                "offset": 5000.0,
+                "sill": 0.0,
+                "mark": "D2"
+            },
+            "100004": {
+                "guid": "w-cw",
+                "category": "wall",
+                "type": "CW_3x1",
+                "level": "lvl-1",
+                "start": [0.0, 4000.0],
+                "end": [3000.0, 4000.0],
+                "height": 2400.0,
+                "location": "exterior-finish",
+                "curtain": { "openings": [[2, 0]] }
+            },
+            "100005": {
+                "guid": "d-cw",
+                "category": "door",
+                "family": "CW door",
+                "type": "T",
+                "host": "w-cw",
+                "offset": 2487.5,
+                "sill": 50.0,
+                "mark": "D3",
+                "cell": { "column": 2, "row": 0 }
+            }
+        }
+    });
+
+    let ir1 = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+
+    // 1. With --base: preserves UnusedCustomChair, does not create Project Door or CW door (curtain),
+    // keeps curtain wall at start=[0, 4000] (not double-shifted).
+    let base_res =
+        convert_ir_to_bimc_project_with_diagnostics(&ir1, Some(project.clone()), None).unwrap();
+    let bp = &base_res.project;
+    assert!(bp["families"].get("UnusedCustomChair").is_some());
+    assert!(bp["families"].get("Project Door").is_none());
+    assert!(bp["families"].get("CW door (curtain)").is_none());
+    assert_eq!(bp["elements"]["100004"]["start"], json!([0.0, 4000.0]));
+    assert_eq!(bp["elements"]["100004"]["location"], "exterior-finish");
+    assert!(bp["elements"]["100002"].get("family").is_none());
+    assert!(bp["elements"]["100003"].get("family").is_none());
+
+    // 2. Without --base: both same-width door types live in types.door with distinct heights,
+    // curtain door family has Width/Height length params, curtain wall uses exterior-finish with exact start,
+    // and re-reading is idempotent on sync_key and type_name.
+    let fresh_res = convert_ir_to_bimc_project_with_diagnostics(&ir1, None, None).unwrap();
+    let fp = &fresh_res.project;
+    assert_eq!(fp["types"]["door"]["Door_900_Std"]["width"], 900.0);
+    assert_eq!(fp["types"]["door"]["Door_900_Std"]["height"], 2100.0);
+    assert_eq!(fp["types"]["door"]["Door_900_Tall"]["width"], 900.0);
+    assert_eq!(fp["types"]["door"]["Door_900_Tall"]["height"], 2400.0);
+    assert!(fp["families"].get("Project Door").is_none());
+
+    let cw_fam = &fp["families"]["CW door"];
+    assert_eq!(cw_fam["category"], "door");
+    let fparams = cw_fam["parameters"].as_array().unwrap();
+    assert!(fparams.iter().any(|p| p["name"] == "Width" && p["kind"] == "length"));
+    assert!(fparams.iter().any(|p| p["name"] == "Height" && p["kind"] == "length"));
+    assert!(!cw_fam["forms"].as_array().unwrap().is_empty());
+
+    let cw_el = fp["elements"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|e| e["guid"] == "w-cw")
+        .unwrap();
+    assert_eq!(cw_el["location"], "exterior-finish");
+    assert!((cw_el["start"][1].as_f64().unwrap() - 4000.0).abs() < 1e-6);
+    assert_eq!(cw_el["curtain"]["openings"], json!([[2, 0]]));
+
+    let ir2 = convert_bimc_project(fp, None, None, "internal", None, false).unwrap();
+    let by_sk1: HashMap<&str, &Value> = ir1["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["sync_key"].as_str().unwrap(), e))
+        .collect();
+    let by_sk2: HashMap<&str, &Value> = ir2["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["sync_key"].as_str().unwrap(), e))
+        .collect();
+    assert_eq!(by_sk1.len(), by_sk2.len());
+    for (sk, e1) in &by_sk1 {
+        let e2 = by_sk2[sk];
+        assert_eq!(e1.get("type_name"), e2.get("type_name"), "type_name drift on {}", sk);
+        assert_eq!(e1.get("parameters"), e2.get("parameters"), "params drift on {}", sk);
+    }
+}
+
+#[test]
+fn arc183_stair_write_emits_valid_bimcraft_fields_with_top_level_and_offsets() {
+    let project = json!({
+        "format": 22,
+        "name": "StairTopLevel",
+        "uid": 18304,
+        "next_id": 100010,
+        "units": "mm",
+        "types": {
+            "wall": {},
+            "floor": {},
+            "door": {},
+            "window": {},
+            "stair": { "Flight": { "waist": 180.0 } }
+        },
+        "library": {
+            "999999": { "kind": "type:stair", "name": "Flight", "guid": "st-flight" }
+        },
+        "elements": {
+            "100000": { "guid": "lvl-1", "category": "level", "name": "L1", "elevation": 0.0 },
+            "100001": { "guid": "lvl-2", "category": "level", "name": "L2", "elevation": 3600.0 },
+            "100002": {
+                "guid": "st-1",
+                "category": "stair",
+                "type": "st-flight",
+                "level": "lvl-1",
+                "top_level": "lvl-2",
+                "base_offset": 200.0,
+                "top_offset": 100.0,
+                "start": [100.0, 200.0],
+                "angle": 90.0,
+                "width": 1200.0,
+                "riser": 175.0,
+                "tread": 280.0
+            }
+        }
+    });
+
+    let ir1 = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    let fresh = convert_ir_to_bimc_project_with_diagnostics(&ir1, None, None).unwrap();
+    let st_el = fresh.project["elements"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|e| e["category"] == "stair")
+        .unwrap();
+
+    assert_eq!(st_el["riser"].as_f64(), Some(175.0));
+    assert_eq!(st_el["tread"].as_f64(), Some(280.0));
+    assert_eq!(st_el["width"].as_f64(), Some(1200.0));
+    assert_eq!(st_el["angle"].as_f64(), Some(90.0));
+    assert_eq!(st_el["start"], json!([100.0, 200.0]));
+    assert_eq!(st_el["base_offset"].as_f64(), Some(200.0));
+    assert_eq!(st_el["top_offset"].as_f64(), Some(100.0));
+    assert_eq!(st_el["top_level"].as_str(), Some("lvl-2"));
+    assert_eq!(fresh.project["types"]["stair"]["Flight"]["waist"], 180.0);
+    for forbidden in ["name", "riser_count", "tread_depth", "waist_thickness", "runs", "length", "end"] {
+        assert!(st_el.get(forbidden).is_none(), "Stair must not carry unknown field '{}'", forbidden);
+    }
+
+    let ir2 = convert_bimc_project(&fresh.project, None, None, "internal", None, false).unwrap();
+    let s1 = ir1["elements"].as_array().unwrap().iter().find(|e| e["kind"] == "stair").unwrap();
+    let s2 = ir2["elements"].as_array().unwrap().iter().find(|e| e["kind"] == "stair").unwrap();
+    assert_eq!(s1["sync_key"], s2["sync_key"]);
+    assert_eq!(s1["type_name"], s2["type_name"]);
+    assert_eq!(s1["riser_count"], s2["riser_count"]);
+    assert!((s1["height"].as_f64().unwrap() - s2["height"].as_f64().unwrap()).abs() < 1e-6);
+    assert_eq!(s1["top_level"], s2["top_level"]);
+}
+
+#[test]
+fn arc183_slanted_wall_window_round_column_sloped_roof_and_floor_opening_roundtrip() {
+    let project = json!({
+        "format": 22,
+        "name": "MixedGeom",
+        "uid": 18305,
+        "next_id": 100020,
+        "units": "mm",
+        "types": {
+            "wall": { "W200": { "thickness": 200.0 } },
+            "floor": { "F200": { "thickness": 200.0 } },
+            "door": {},
+            "window": { "Win_1200x1500": { "width": 1200.0, "height": 1500.0, "sill": 900.0 } },
+            "column": { "Round 300": { "width": 300.0, "depth": 300.0, "round": true } },
+            "roof": { "R300": { "thickness": 300.0 } }
+        },
+        "library": {},
+        "elements": {
+            "100000": { "guid": "lvl-1", "category": "level", "name": "L1", "elevation": 0.0 },
+            "100001": { "guid": "lvl-2", "category": "level", "name": "L2", "elevation": 3200.0 },
+            "100002": {
+                "guid": "w-slant",
+                "category": "wall",
+                "type": "W200",
+                "level": "lvl-1",
+                "start": [0.0, 0.0],
+                "end": [6000.0, 0.0],
+                "height": 3200.0,
+                "base_offset": 250.0,
+                "slant": 12.0
+            },
+            "100003": {
+                "guid": "win-slant",
+                "category": "window",
+                "type": "Win_1200x1500",
+                "host": "w-slant",
+                "offset": 2500.0,
+                "sill": 900.0,
+                "slanted": true,
+                "mark": "W1"
+            },
+            "100004": {
+                "guid": "col-round",
+                "category": "column",
+                "type": "Round 300",
+                "level": "lvl-1",
+                "at": [1000.0, 4000.0],
+                "height": 3200.0
+            },
+            "100005": {
+                "guid": "roof-sloped",
+                "category": "roof",
+                "type": "R300",
+                "level": "lvl-2",
+                "boundary": [[0.0, 0.0], [8000.0, 0.0], [8000.0, 6000.0], [0.0, 6000.0]],
+                "slope": 30.0,
+                "overhang": 500.0,
+                "gable": true
+            },
+            "100006": {
+                "guid": "floor-open",
+                "category": "floor",
+                "type": "F200",
+                "level": "lvl-1",
+                "boundary": [[0.0, 0.0], [8000.0, 0.0], [8000.0, 6000.0], [0.0, 6000.0]],
+                "openings": [[[2000.0, 2000.0], [4000.0, 2000.0], [4000.0, 4000.0], [2000.0, 4000.0]]]
+            }
+        }
+    });
+
+    let ir1 = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    let fresh = convert_ir_to_bimc_project_with_diagnostics(&ir1, None, None).unwrap();
+    let elems = fresh.project["elements"].as_object().unwrap();
+
+    let w = elems.values().find(|e| e["guid"] == "w-slant").unwrap();
+    assert_eq!(w["slant"].as_f64(), Some(12.0));
+
+    let win = elems.values().find(|e| e["guid"] == "win-slant").unwrap();
+    assert_eq!(win["slanted"].as_bool(), Some(true));
+    // Wall base_offset = 250 must not be added to Opening.sill (stays 900 above wall base).
+    assert!((win["sill"].as_f64().unwrap() - 900.0).abs() < 1e-6);
+    assert_eq!(win["mark"], "W1");
+
+    assert_eq!(fresh.project["types"]["column"]["Round 300"]["round"], true);
+    assert_eq!(fresh.project["types"]["column"]["Round 300"]["width"], 300.0);
+
+    let roof = elems.values().find(|e| e["guid"] == "roof-sloped").unwrap();
+    assert_eq!(roof["slope"].as_f64(), Some(30.0));
+    assert_eq!(roof["overhang"].as_f64(), Some(500.0));
+    assert_eq!(roof["gable"].as_bool(), Some(true));
+
+    let fl = elems.values().find(|e| e["guid"] == "floor-open").unwrap();
+    assert_eq!(fl["openings"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn arc185_railing_types_emit_system_types_and_match_heights_insets_and_nosing_z() {
+    let project = json!({
+        "uid": 18501,
+        "library": {
+            "1": { "kind": "type:railing", "name": "Simple - 1000mm", "guid": "rt-simple" },
+            "2": { "kind": "type:railing", "name": "GlassPanel - 1050mm", "guid": "rt-glass" },
+            "3": { "kind": "material", "name": "SteelGrey", "guid": "mat-steel" },
+            "4": { "kind": "material", "name": "ClearGlass", "guid": "mat-glass" }
+        },
+        "materials": {
+            "SteelGrey": { "color": [180, 182, 184] },
+            "ClearGlass": { "color": [166, 200, 228], "transparency": 70 }
+        },
+        "types": {
+            "railing": {
+                "Simple - 1000mm": { "height": 1000.0, "spacing": 120.0 },
+                "GlassPanel - 1050mm": {
+                    "height": 1050.0,
+                    "rails": [{
+                        "name": "Top Rail", "shape": "rectangle", "width": 50.0, "depth": 50.0,
+                        "height": 1050.0, "extend_start": 100.0, "extend_end": 100.0, "material": "mat-steel"
+                    }],
+                    "posts": [{
+                        "name": "Post", "kind": "post", "shape": "rectangle", "width": 60.0, "depth": 60.0,
+                        "spacing": 1200.0, "steps": 3, "top": "Top Rail", "material": "mat-steel"
+                    }],
+                    "panel": {
+                        "thickness": 12.0, "bottom": 100.0, "top": "Top Rail",
+                        "top_gap": 20.0, "side_gap": 20.0, "material": "mat-glass"
+                    }
+                }
+            }
+        },
+        "elements": {
+            "1": { "guid": "l1", "category": "level", "name": "L1", "elevation": 0.0 },
+            "2": {
+                "guid": "st-1", "category": "stair", "level": "l1",
+                "start": [0.0, 0.0], "angle": 0.0, "height": 1500.0,
+                "riser": 150.0, "tread": 300.0, "width": 1200.0
+            },
+            "3": {
+                "guid": "rl-left", "category": "railing", "type": "rt-simple",
+                "level": "l1", "host": "st-1", "side": "left"
+            },
+            "4": {
+                "guid": "rl-path", "category": "railing", "type": "rt-glass",
+                "level": "l1", "path": [[0.0, 4000.0], [3600.0, 4000.0]], "base_offset": 200.0
+            }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+
+    let stypes = ir["system_types"].as_array().unwrap();
+    let simple_t = stypes
+        .iter()
+        .find(|t| t["kind"] == "railing" && t["name"] == "Simple - 1000mm")
+        .expect("legacy railing system type");
+    assert!((simple_t["height_mm"].as_f64().unwrap() - 1000.0).abs() < 1e-6);
+    assert_eq!(simple_t["railing"]["rails"][0]["width_mm"], 50.0);
+    assert_eq!(simple_t["railing"]["posts"][0]["kind"], "baluster");
+    assert_eq!(simple_t["railing"]["posts"][0]["spacing_mm"], 120.0);
+
+    let glass_t = stypes
+        .iter()
+        .find(|t| t["kind"] == "railing" && t["name"] == "GlassPanel - 1050mm")
+        .expect("glass panel railing system type");
+    assert_eq!(glass_t["railing"]["rails"][0]["material"], "SteelGrey");
+    assert_eq!(glass_t["railing"]["rails"][0]["extend_start_mm"], 100.0);
+    assert_eq!(glass_t["railing"]["panel"]["thickness_mm"], 12.0);
+    assert_eq!(glass_t["railing"]["panel"]["material"], "ClearGlass");
+
+    let els = ir["elements"].as_array().unwrap();
+    let rl_left = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "3").unwrap();
+    assert_eq!(rl_left["type_name"], "Simple - 1000mm");
+    assert!((rl_left["height"].as_f64().unwrap() - 1000.0).abs() < 1e-6);
+    assert!((rl_left["edge_inset_mm"].as_f64().unwrap() - 50.0).abs() < 1e-6);
+    assert_eq!(rl_left["side"], "left");
+    let p0 = rl_left["path"][0]["start"].as_array().unwrap();
+    let p1 = rl_left["path"][0]["end"].as_array().unwrap();
+    // 1200/2 - 50 = 550 mm sideways, starts at first riser nosing Z = 150 mm
+    assert!((p0[1].as_f64().unwrap() - 550.0).abs() < 1e-6);
+    assert!((p0[2].as_f64().unwrap() - 150.0).abs() < 1e-6);
+    assert!((p1[0].as_f64().unwrap() - 2700.0).abs() < 1e-6);
+    assert!((p1[2].as_f64().unwrap() - 1500.0).abs() < 1e-6);
+
+    let rl_path = els.iter().find(|e| e["extensions"]["bimcraft_id"] == "4").unwrap();
+    assert_eq!(rl_path["type_name"], "GlassPanel - 1050mm");
+    assert!((rl_path["height"].as_f64().unwrap() - 1050.0).abs() < 1e-6);
+    assert!((rl_path["base_offset"].as_f64().unwrap() - 200.0).abs() < 1e-6);
+}
+
+#[test]
+fn arc185_stair_landing_and_flipped_arc_ramp_railings() {
+    let project = json!({
+        "uid": 18502,
+        "library": {
+            "1": { "kind": "type:railing", "name": "Guard - 1000mm", "guid": "rt-guard" }
+        },
+        "types": {
+            "railing": {
+                "Guard - 1000mm": { "height": 1000.0, "spacing": 120.0 }
+            }
+        },
+        "elements": {
+            "1": { "guid": "l1", "category": "level", "name": "L1", "elevation": 0.0 },
+            "2": {
+                "guid": "st-land", "category": "stair", "level": "l1",
+                "start": [0.0, 0.0], "angle": 0.0, "height": 1500.0,
+                "riser": 150.0, "tread": 300.0, "width": 1200.0,
+                "landings": [{ "at": 5.0, "turn": 90.0 }]
+            },
+            "3": {
+                "guid": "rl-st", "category": "railing", "type": "rt-guard",
+                "level": "l1", "host": "st-land", "side": "right"
+            },
+            "4": {
+                "guid": "rmp-flip", "category": "ramp", "level": "l1",
+                "start": [0.0, 5000.0], "angle": 0.0, "height": 400.0,
+                "width": 1500.0, "slope": 8.0, "flipped": true
+            },
+            "5": {
+                "guid": "rl-flip", "category": "railing", "type": "rt-guard",
+                "level": "l1", "host": "rmp-flip", "side": "left"
+            },
+            "6": {
+                "guid": "rmp-arc", "category": "ramp", "level": "l1",
+                "start": [0.0, 10000.0], "width": 1500.0, "slope": 8.0,
+                "path": [{ "to": [3000.0, 13000.0], "arc": 90.0 }]
+            },
+            "7": {
+                "guid": "rl-arc", "category": "railing", "type": "rt-guard",
+                "level": "l1", "host": "rmp-arc", "side": "left"
+            }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+    let els = ir["elements"].as_array().unwrap();
+    let by_id = |id: &str| els.iter().find(|e| e["extensions"]["bimcraft_id"] == id).unwrap();
+
+    let st = by_id("2");
+    assert_eq!(st["runs"].as_array().unwrap().len(), 2);
+    assert_eq!(st["landings"].as_array().unwrap().len(), 1);
+
+    let rl_st = by_id("3");
+    let st_segs = rl_st["path"].as_array().unwrap();
+    assert!(st_segs.len() >= 3, "landing stair railing must span flight 1, landing, and flight 2");
+    assert!((st_segs.first().unwrap()["start"][2].as_f64().unwrap() - 150.0).abs() < 1e-3);
+    assert!((st_segs.last().unwrap()["end"][2].as_f64().unwrap() - 1500.0).abs() < 1e-3);
+
+    // Flipped ramp climbs from X=5000 (Z=0) back toward X=0 (Z=400); left side going up is Y = 5000 - 700 = 4300
+    let rl_flip = by_id("5");
+    let flip_segs = rl_flip["path"].as_array().unwrap();
+    assert!((flip_segs[0]["start"][0].as_f64().unwrap() - 5000.0).abs() < 1.0);
+    assert!((flip_segs[0]["start"][1].as_f64().unwrap() - 4300.0).abs() < 1.0);
+    assert!((flip_segs[0]["start"][2].as_f64().unwrap() - 0.0).abs() < 1e-3);
+    assert!((flip_segs.last().unwrap()["end"][2].as_f64().unwrap() - 400.0).abs() < 1e-3);
+
+    // Arc ramp railing has multiple curved polyline segments climbing along the arc
+    let rl_arc = by_id("7");
+    let arc_segs = rl_arc["path"].as_array().unwrap();
+    assert!(arc_segs.len() >= 10);
+    assert!(arc_segs.last().unwrap()["end"][2].as_f64().unwrap() > 350.0);
+}
+
+#[test]
+fn arc185_railing_write_roundtrip_preserves_type_and_host_without_flat_path() {
+    let project = json!({
+        "uid": 18503,
+        "library": {
+            "1": { "kind": "type:railing", "name": "CustomGlass - 1000", "guid": "rt-cg" },
+            "2": { "kind": "material", "name": "GlassMat", "guid": "mat-g" }
+        },
+        "materials": {
+            "GlassMat": { "color": [160, 200, 230], "transparency": 70 }
+        },
+        "types": {
+            "railing": {
+                "CustomGlass - 1000": {
+                    "height": 1000.0,
+                    "transition": "gooseneck",
+                    "extension": 60.0,
+                    "rails": [{
+                        "name": "Top Rail", "shape": "circle", "width": 50.0, "height": 1000.0,
+                        "offset": 20.0, "extend_start": 80.0, "extend_end": 80.0
+                    }],
+                    "posts": [{
+                        "name": "Post", "kind": "post", "shape": "rectangle", "width": 60.0, "depth": 60.0,
+                        "spacing": 1200.0, "steps": 3, "skip_ends": true, "top": "Top Rail"
+                    }],
+                    "panel": {
+                        "thickness": 12.0, "bottom": 100.0, "top": "Top Rail",
+                        "top_gap": 20.0, "side_gap": 25.0, "material": "mat-g"
+                    }
+                }
+            }
+        },
+        "elements": {
+            "1": { "guid": "l1", "category": "level", "name": "L1", "elevation": 0.0 },
+            "2": {
+                "guid": "st-1", "category": "stair", "level": "l1",
+                "start": [0.0, 0.0], "angle": 0.0, "height": 1500.0,
+                "riser": 150.0, "tread": 300.0, "width": 1200.0
+            },
+            "3": {
+                "guid": "rl-host", "category": "railing", "type": "rt-cg",
+                "level": "l1", "host": "st-1", "side": "left", "flip": true
+            },
+            "4": {
+                "guid": "rl-free", "category": "railing", "type": "rt-cg",
+                "level": "l1", "path": [[0.0, 4000.0], [3000.0, 4000.0]], "base_offset": 150.0
+            }
+        }
+    });
+
+    let mut ir1 = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir1).unwrap();
+
+    // Write WITHOUT --base must keep the full railing type AND keep hosted railing as host+side without flat path
+    let (bimc_out, _, _) = convert_ir_to_bimc_project(&ir1, None, Some("Roundtrip")).unwrap();
+    let written_type = &bimc_out["types"]["railing"]["CustomGlass - 1000"];
+    assert_eq!(written_type["height"], 1000.0);
+    assert_eq!(written_type["transition"], "gooseneck");
+    assert_eq!(written_type["extension"], 60.0);
+    assert_eq!(written_type["rails"][0]["shape"], "circle");
+    assert_eq!(written_type["rails"][0]["offset"], 20.0);
+    assert_eq!(written_type["posts"][0]["skip_ends"], true);
+    assert_eq!(written_type["panel"]["thickness"], 12.0);
+    assert_eq!(written_type["panel"]["side_gap"], 25.0);
+
+    let b_els = bimc_out["elements"].as_object().unwrap();
+    let rl_host_sk = ir1["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["extensions"]["bimcraft_id"] == "3")
+        .unwrap()["sync_key"]
+        .as_str()
+        .unwrap();
+    let b_rl_host = b_els
+        .values()
+        .find(|v| v["params"]["bimmux_sync_key"].as_str() == Some(rl_host_sk))
+        .expect("written hosted railing");
+    assert!(b_rl_host.get("host").and_then(Value::as_str).is_some(), "hosted railing must keep host");
+    assert_eq!(b_rl_host["side"], "left");
+    assert_eq!(b_rl_host["flip"], true);
+    assert!(b_rl_host.get("path").is_none(), "hosted railing must not be flattened into a path");
+
+    let rl_free_sk = ir1["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["extensions"]["bimcraft_id"] == "4")
+        .unwrap()["sync_key"]
+        .as_str()
+        .unwrap();
+    let b_rl_free = b_els
+        .values()
+        .find(|v| v["params"]["bimmux_sync_key"].as_str() == Some(rl_free_sk))
+        .expect("written freestanding railing");
+    assert!(b_rl_free.get("host").is_none());
+    assert_eq!(b_rl_free["path"], json!([[0.0, 4000.0], [3000.0, 4000.0]]));
+    assert_eq!(b_rl_free["base_offset"], 150.0);
+
+    // Read back the written project and verify full railing type preservation
+    let mut ir2 = convert_bimc_project(&bimc_out, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir2).unwrap();
+    let st1: Vec<&Value> = ir1["system_types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["kind"] == "railing")
+        .collect();
+    let st2: Vec<&Value> = ir2["system_types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["kind"] == "railing")
+        .collect();
+    assert_eq!(st1, st2, "railing system_types must survive read -> write -> read");
+}
+
+#[test]
+fn arc185_railing_diagnostics_for_missing_type_and_unsupported_hosts() {
+    let project = json!({
+        "uid": 18504,
+        "library": {
+            "1": { "kind": "type:railing", "name": "MissingType", "guid": "rt-missing" }
+        },
+        "types": { "railing": {} },
+        "elements": {
+            "1": { "guid": "l1", "category": "level", "name": "L1", "elevation": 0.0 },
+            "2": {
+                "guid": "fl-1", "category": "floor", "level": "l1",
+                "boundary": [[0.0, 0.0], [4000.0, 0.0], [4000.0, 4000.0], [0.0, 4000.0]]
+            },
+            "3": {
+                "guid": "st-spiral", "category": "stair", "level": "l1",
+                "start": [0.0, 6000.0], "angle": 0.0, "height": 1500.0,
+                "riser": 150.0, "tread": 300.0, "width": 1200.0,
+                "spiral": { "radius": 1500.0, "sweep": 180.0 }
+            },
+            "4": {
+                "guid": "rl-badtype", "category": "railing", "name": "BalconyGuard",
+                "type": "rt-missing", "level": "l1",
+                "path": [[0.0, 0.0], [2000.0, 0.0]],
+                "hosts": ["fl-1"]
+            },
+            "5": {
+                "guid": "rl-spiral", "category": "railing", "name": "SpiralGuard",
+                "level": "l1", "host": "st-spiral", "side": "left"
+            },
+            "6": {
+                "guid": "rl-floor", "category": "railing", "name": "FloorEdgeGuard",
+                "level": "l1", "host": "fl-1", "path": [[0.0, 1000.0], [3000.0, 1000.0]]
+            }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+    let diags = ir["diagnostics"].as_array().unwrap();
+
+    assert!(diags.iter().any(|d| {
+        d["code"] == "BIMCRAFT_RAILING_TYPE_MISSING"
+            && d["message"].as_str().unwrap_or("").contains("BalconyGuard")
+    }));
+    assert!(diags.iter().any(|d| {
+        d["code"] == "BIMCRAFT_RAILING_EXTRA_HOSTS_UNSUPPORTED"
+            && d["message"].as_str().unwrap_or("").contains("BalconyGuard")
+    }));
+    assert!(diags.iter().any(|d| {
+        d["code"] == "BIMCRAFT_RAILING_STAIR_HOST_APPROXIMATED"
+            && d["message"].as_str().unwrap_or("").contains("SpiralGuard")
+    }));
+    assert!(diags.iter().any(|d| {
+        d["code"] == "BIMCRAFT_RAILING_SURFACE_HOST_UNSUPPORTED"
+            && d["message"].as_str().unwrap_or("").contains("FloorEdgeGuard")
+    }));
+}
+
+#[test]
+fn arc183_component_families_all_planes_void_arcs_type_params_and_zero_default_roundtrip() {
+    let project = json!({
+        "uid": 18310,
+        "library": {
+            "1": { "kind": "family", "name": "BenchMultiPlane", "guid": "f-bench" },
+            "2": { "kind": "family-type", "name": "BenchMultiPlane: Small", "guid": "ft-bench-s" },
+            "3": { "kind": "family-type", "name": "BenchMultiPlane: Large", "guid": "ft-bench-l" },
+            "4": { "kind": "family", "name": "CurvedBollard", "guid": "f-bollard" },
+            "5": { "kind": "family-type", "name": "CurvedBollard: Std", "guid": "ft-bollard-s" }
+        },
+        "families": {
+            "BenchMultiPlane": {
+                "category": "furniture",
+                "parameters": [
+                    { "name": "Length", "kind": "length", "value": 1200.0 },
+                    { "name": "Depth", "kind": "length", "value": 500.0 },
+                    { "name": "Height", "kind": "length", "value": 450.0 },
+                    { "name": "HalfLen", "kind": "length", "formula": "Length / 2" }
+                ],
+                "types": {
+                    "Small": { "Length": 1000.0, "Depth": 450.0, "Height": 450.0 },
+                    "Large": { "Length": 1800.0, "Depth": 600.0, "Height": 500.0 }
+                },
+                "forms": [
+                    {
+                        "host": { "plane": BIMC_PLANE_REF_LEVEL },
+                        "sketch": [
+                            { "start": ["-HalfLen", 0.0], "end": ["HalfLen", 0.0] },
+                            { "start": ["HalfLen", 0.0], "end": ["HalfLen", "Depth"] },
+                            { "start": ["HalfLen", "Depth"], "end": ["-HalfLen", "Depth"] },
+                            { "start": ["-HalfLen", "Depth"], "end": ["-HalfLen", 0.0] }
+                        ],
+                        "from": 0.0,
+                        "to": "Height"
+                    },
+                    {
+                        "host": { "plane": BIMC_PLANE_REF_LEVEL },
+                        "void": true,
+                        "sketch": [
+                            { "start": [-150.0, 100.0], "end": [150.0, 100.0] },
+                            { "start": [150.0, 100.0], "end": [150.0, 350.0] },
+                            { "start": [150.0, 350.0], "end": [-150.0, 350.0] },
+                            { "start": [-150.0, 350.0], "end": [-150.0, 100.0] }
+                        ],
+                        "from": 100.0,
+                        "to": "Height + 10"
+                    },
+                    {
+                        "host": { "plane": BIMC_PLANE_FRONT_BACK },
+                        "visible": "Length > 1200",
+                        "sketch": [
+                            { "start": ["-HalfLen", "Height"], "end": ["HalfLen", "Height"] },
+                            { "start": ["HalfLen", "Height"], "end": ["HalfLen", "Height + 350"] },
+                            { "start": ["HalfLen", "Height + 350"], "end": ["-HalfLen", "Height + 350"] },
+                            { "start": ["-HalfLen", "Height + 350"], "end": ["-HalfLen", "Height"] }
+                        ],
+                        "from": -80.0,
+                        "to": 0.0
+                    },
+                    {
+                        "host": { "plane": BIMC_PLANE_LEFT_RIGHT },
+                        "sketch": [
+                            { "start": [0.0, 0.0], "end": [400.0, 0.0] },
+                            { "start": [400.0, 0.0], "end": [400.0, 120.0] },
+                            { "start": [400.0, 120.0], "end": [120.0, 120.0] },
+                            { "start": [120.0, 120.0], "end": [120.0, 500.0] },
+                            { "start": [120.0, 500.0], "end": [0.0, 500.0] },
+                            { "start": [0.0, 500.0], "end": [0.0, 0.0] }
+                        ],
+                        "from": -40.0,
+                        "to": 40.0
+                    }
+                ]
+            },
+            "CurvedBollard": {
+                "category": "generic",
+                "parameters": [
+                    { "name": "Span", "kind": "length", "value": 0.0 },
+                    { "name": "Rise", "kind": "length", "value": 0.0 }
+                ],
+                "types": {
+                    "Std": { "Span": 600.0, "Rise": 900.0 }
+                },
+                "planes": [
+                    {
+                        "guid": "11111111-2222-4333-8444-555555555501",
+                        "name": "CapPlane",
+                        "start": [-500.0, 0.0, 900.0],
+                        "end": [500.0, 0.0, 900.0],
+                        "up": [0.0, 500.0, 0.0]
+                    }
+                ],
+                "forms": [
+                    {
+                        "host": { "plane": BIMC_PLANE_REF_LEVEL },
+                        "sketch": [
+                            { "start": [0.0, -150.0], "end": ["Span", -150.0] },
+                            { "start": ["Span", -150.0], "end": ["Span", 150.0], "turn": 180.0 },
+                            { "start": ["Span", 150.0], "end": [0.0, 150.0] },
+                            { "start": [0.0, 150.0], "end": [0.0, -150.0], "turn": 180.0 }
+                        ],
+                        "from": 0.0,
+                        "to": "Rise"
+                    },
+                    {
+                        "host": { "plane": "11111111-2222-4333-8444-555555555501" },
+                        "sketch": [{ "centre": [200.0, 0.0], "radius": 120.0 }],
+                        "from": 0.0,
+                        "to": 80.0
+                    }
+                ]
+            }
+        },
+        "elements": {
+            "100001": { "guid": "lvl-1", "category": "level", "name": "L1", "elevation": 0.0 },
+            "100002": { "guid": "c-s", "category": "component", "family": "f-bench", "type": "ft-bench-s", "level": "lvl-1", "at": [0.0, 0.0] },
+            "100003": { "guid": "c-l", "category": "component", "family": "f-bench", "type": "ft-bench-l", "level": "lvl-1", "at": [3000.0, 0.0] },
+            "100004": { "guid": "c-b", "category": "component", "family": "f-bollard", "type": "ft-bollard-s", "level": "lvl-1", "at": [6000.0, 0.0] }
+        }
+    });
+
+    let ir1 = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    let fresh = convert_ir_to_bimc_project_with_diagnostics(&ir1, None, None).unwrap();
+    assert_eq!(fresh.skipped, 0);
+    assert_eq!(fresh.empty_body, 0);
+
+    let bench = &fresh.project["families"]["BenchMultiPlane"];
+    assert_eq!(bench["category"], "furniture");
+    let bforms = bench["forms"].as_array().unwrap();
+    assert_eq!(bforms.len(), 4, "all 4 forms (XY, void, XZ visible, YZ polygon) must survive");
+    assert_eq!(bforms[1]["void"], true);
+    assert_eq!(bforms[2]["visible"], "Length > 1200");
+    assert_eq!(bforms[3]["host"]["plane"], BIMC_PLANE_LEFT_RIGHT);
+    assert_eq!(bforms[3]["sketch"].as_array().unwrap().len(), 6);
+    assert_eq!(bench["types"]["Small"]["Length"], 1000.0);
+    assert_eq!(bench["types"]["Large"]["Length"], 1800.0);
+    assert!(bench["types"]["Small"].get("HalfLen").is_none(), "formula param must not be set in types");
+
+    let bollard = &fresh.project["families"]["CurvedBollard"];
+    let cforms = bollard["forms"].as_array().unwrap();
+    assert_eq!(cforms.len(), 2, "zero-default type-driven curved family must keep both forms");
+    assert!(cforms[0]["sketch"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|seg| seg.get("turn").and_then(Value::as_f64) == Some(180.0)));
+    assert_eq!(
+        cforms[1]["host"]["plane"],
+        "11111111-2222-4333-8444-555555555501"
+    );
+    assert_eq!(bollard["planes"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn arc183_component_baked_only_multi_type_and_multi_material_write() {
+    let ir = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "materials": [
+            { "name": "Oak", "color_rgb": [165, 115, 65] },
+            { "name": "Steel", "color_rgb": [140, 145, 150] }
+        ],
+        "family_definitions": [{
+            "key": "test/baked_only",
+            "name": "BakedFixture",
+            "category": "OST_Furniture",
+            "parameters": [],
+            "types": [
+                { "key": "Small", "name": "Small", "values": {} },
+                { "key": "Big", "name": "Big", "values": {} }
+            ],
+            "baked": {
+                "Small": {
+                    "mesh": {
+                        "vertices": [[0.0,0.0,0.0],[400.0,0.0,0.0],[400.0,400.0,0.0],[0.0,400.0,0.0],[0.0,0.0,500.0]],
+                        "faces": [[0,1,2,3], [0,1,4], [1,2,4], [2,3,4], [3,0,4]]
+                    },
+                    "material": "Oak"
+                },
+                "Big": [
+                    {
+                        "mesh": {
+                            "vertices": [[0.0,0.0,0.0],[900.0,0.0,0.0],[0.0,600.0,0.0],[0.0,0.0,700.0]],
+                            "faces": [[0,2,1], [0,1,3], [1,2,3], [2,0,3]]
+                        },
+                        "material": "Oak"
+                    },
+                    {
+                        "mesh": {
+                            "vertices": [[0.0,0.0,700.0],[300.0,0.0,700.0],[0.0,300.0,700.0],[0.0,0.0,900.0]],
+                            "faces": [[0,2,1], [0,1,3], [1,2,3], [2,0,3]]
+                        },
+                        "material": "Steel"
+                    }
+                ]
+            }
+        }],
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+            { "sync_key": "c/s", "kind": "family_instance", "family_ref": "test/baked_only", "family_name": "BakedFixture", "type_name": "Small", "level": "L1", "location": [0.0, 0.0, 0.0] },
+            { "sync_key": "c/b", "kind": "family_instance", "family_ref": "test/baked_only", "family_name": "BakedFixture", "type_name": "Big", "level": "L1", "location": [2000.0, 0.0, 0.0] }
+        ]
+    });
+
+    let fresh = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    assert_eq!(fresh.skipped, 0);
+    assert_eq!(fresh.empty_body, 0);
+    let fam = &fresh.project["families"]["BakedFixture"];
+    assert_eq!(fam["category"], "furniture");
+    let forms = fam["forms"].as_array().unwrap();
+    assert_eq!(forms.len(), 3, "1 mesh form for Small + 2 material-split mesh forms for Big");
+    assert!(forms.iter().all(|f| !f["mesh"].as_array().unwrap().is_empty()));
+    assert!(forms.iter().all(|f| f["visible"].as_str().unwrap().starts_with("BimmuxTypeIndex = ")));
+    // Quad face [0,1,2,3] must fan-triangulate into 2 triangles (2 + 4 = 6 triangles total for Small).
+    assert!(forms.iter().any(|f| f["mesh"].as_array().unwrap().len() == 6));
+    assert!(fresh.project["materials"].get("Oak").is_some());
+    assert!(fresh.project["materials"].get("Steel").is_some());
+}
+
+#[test]
+fn property_line_follows_the_terrain_and_keeps_its_corners_on_write() {
+    let project = json!({
+        "format_version": 1,
+        "elements": {
+            "1": { "guid": "lvl-1", "category": "level", "name": "L1", "elevation": 0.0 },
+            "2": {
+                "guid": "topo-1", "category": "toposolid", "level": "lvl-1",
+                "boundary": [[0.0, 0.0], [10000.0, 0.0], [10000.0, 10000.0], [0.0, 10000.0]],
+                "shape": { "points": [{ "at": [0.0, 0.0], "z": 0.0 }, { "at": [10000.0, 0.0], "z": 0.0 },
+                                      { "at": [10000.0, 10000.0], "z": 0.0 }, { "at": [0.0, 10000.0], "z": 0.0 },
+                                      { "at": [5000.0, 0.0], "z": 600.0 }, { "at": [5000.0, 10000.0], "z": 600.0 }] }
+            },
+            "3": {
+                "guid": "plot-1", "category": "propertyline", "name": "Lot", "level": "lvl-1",
+                "points": [[1000.0, 1000.0], [9000.0, 1000.0], [9000.0, 9000.0], [1000.0, 9000.0]]
+            }
+        }
+    });
+    let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    let plot = ir["elements"].as_array().unwrap().iter().find(|e| e["kind"] == "property_line").unwrap().clone();
+    let ring = plot["boundary"].as_array().unwrap();
+    let top = ring.iter().map(|p| p[2].as_f64().unwrap()).fold(f64::MIN, f64::max);
+    assert!((top - 600.0).abs() < 6.0, "{ring:?}");
+    assert!(ring.len() > 4, "{ring:?}");
+
+    let fresh = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    let written = fresh.project["elements"].as_object().unwrap().values()
+        .find(|e| e["category"] == "propertyline").unwrap().clone();
+    assert_eq!(written["points"].as_array().unwrap().len(), 4, "{written}");
+
+    // BIMCraft has no arcs in a property line: an arc is written as points, not as one chord.
+    let mut round = ir.clone();
+    let plot = round["elements"].as_array_mut().unwrap().iter_mut().find(|e| e["kind"] == "property_line").unwrap();
+    plot["boundary"] = json!([
+        { "type": "arc", "start": [0, 0, 0], "mid": [5000, 5000, 0], "end": [10000, 0, 0] },
+        { "type": "line", "start": [10000, 0, 0], "end": [0, 0, 0] }
+    ]);
+    let fresh = convert_ir_to_bimc_project_with_diagnostics(&round, None, None).unwrap();
+    let written = fresh.project["elements"].as_object().unwrap().values()
+        .find(|e| e["category"] == "propertyline").unwrap().clone();
+    let top = written["points"].as_array().unwrap().iter().map(|p| p[1].as_f64().unwrap()).fold(f64::MIN, f64::max);
+    assert!((top - 5000.0).abs() < 1.0, "{written}");
+}
+
+#[test]
+fn arc183_leafless_openings_and_property_line_roundtrip() {
+    let project = json!({
+        "uid": 18311,
+        "library": {
+            "1": { "kind": "type:wall", "name": "W200", "guid": "tw-200" },
+            "2": { "kind": "family", "name": "DoorOpening", "guid": "f-do" },
+            "3": { "kind": "family-type", "name": "DoorOpening: 1100 x 2200", "guid": "ft-do" },
+            "4": { "kind": "family", "name": "WinOpening", "guid": "f-wo" },
+            "5": { "kind": "family-type", "name": "WinOpening: 1500 x 1200", "guid": "ft-wo" }
+        },
+        "types": {
+            "wall": { "W200": { "thickness": 200.0 } },
+            "floor": {},
+            "door": {},
+            "window": {}
+        },
+        "families": {
+            "DoorOpening": {
+                "category": "door",
+                "parameters": [
+                    { "name": "Width", "kind": "length", "value": 1100.0 },
+                    { "name": "Height", "kind": "length", "value": 2200.0 }
+                ],
+                "types": { "1100 x 2200": { "Width": 1100.0, "Height": 2200.0 } },
+                "forms": []
+            },
+            "WinOpening": {
+                "category": "window",
+                "parameters": [
+                    { "name": "Width", "kind": "length", "value": 1500.0 },
+                    { "name": "Height", "kind": "length", "value": 1200.0 }
+                ],
+                "types": { "1500 x 1200": { "Width": 1500.0, "Height": 1200.0 } },
+                "forms": []
+            }
+        },
+        "elements": {
+            "100001": { "guid": "lvl-1", "category": "level", "name": "L1", "elevation": 0.0 },
+            "100002": { "guid": "w-1", "category": "wall", "type": "tw-200", "level": "lvl-1", "start": [0.0, 0.0], "end": [8000.0, 0.0], "height": 3000.0 },
+            "100003": { "guid": "op-d", "category": "door", "family": "f-do", "type": "ft-do", "host": "w-1", "offset": 2000.0, "sill": 0.0, "mark": "OP-D1" },
+            "100004": { "guid": "op-w", "category": "window", "family": "f-wo", "type": "ft-wo", "host": "w-1", "offset": 5500.0, "sill": 900.0, "mark": "OP-W1" },
+            "100005": { "guid": "pl-1", "category": "propertyline", "name": "Lot Alpha", "level": "lvl-1", "points": [[0.0, 0.0], [10000.0, 0.0], [10000.0, 5000.0], [0.0, 5000.0]] }
+        }
+    });
+
+    let ir1 = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    let fresh = convert_ir_to_bimc_project_with_diagnostics(&ir1, None, None).unwrap();
+    assert_eq!(fresh.skipped, 0);
+    assert_eq!(fresh.empty_body, 0, "leafless openings are intentionally form-less and must not trigger empty_body");
+
+    let elems = fresh.project["elements"].as_object().unwrap();
+    let door_op = elems.values().find(|e| e["category"] == "door").unwrap();
+    assert!((door_op["offset"].as_f64().unwrap() - 2000.0).abs() < 1e-3);
+    assert!((door_op["sill"].as_f64().unwrap() - 0.0).abs() < 1e-3);
+    assert_eq!(door_op["mark"], "OP-D1");
+    let win_op = elems.values().find(|e| e["category"] == "window").unwrap();
+    assert!((win_op["offset"].as_f64().unwrap() - 5500.0).abs() < 1e-3);
+    assert!((win_op["sill"].as_f64().unwrap() - 900.0).abs() < 1e-3);
+    assert_eq!(win_op["mark"], "OP-W1");
+
+    let pl = elems.values().find(|e| e["category"] == "propertyline").unwrap();
+    assert_eq!(pl["name"], "Lot Alpha");
+    assert_eq!(pl["points"].as_array().unwrap().len(), 4);
+    assert!(pl.get("params").is_none(), "PropertyLine has deny_unknown_fields and no params");
+
+    // Re-read preserves both leafless openings and the property line
+    let ir2 = convert_bimc_project(&fresh.project, None, None, "internal", None, false).unwrap();
+    let els2 = ir2["elements"].as_array().unwrap();
+    assert_eq!(els2.iter().filter(|e| e["kind"] == "opening").count(), 2);
+    let pl2 = els2.iter().find(|e| e["kind"] == "property_line").unwrap();
+    assert_eq!(pl2["name"], "Lot Alpha");
+    assert!((pl2["area_m2"].as_f64().unwrap() - 50.0).abs() < 1e-3);
+}
+
+#[test]
+fn arc183_write_safety_net_reports_dropped_and_empty_body_elements() {
+    let ir = json!({
+        "schema_version": "0.3",
+        "units": "mm",
+        "family_definitions": [{
+            "key": "test/unbuilt",
+            "name": "UnbuiltFam",
+            "category": "OST_GenericModel",
+            "parametric": {
+                "forms": [{ "id": "f0", "kind": "unsupported_custom_form" }]
+            }
+        }],
+        "elements": [
+            { "sync_key": "lvl/1", "kind": "level", "name": "L1", "elevation": 0.0 },
+            { "sync_key": "wid/1", "kind": "custom_widget", "location": [0.0, 0.0, 0.0] },
+            { "sync_key": "wid/2", "kind": "custom_widget", "location": [500.0, 0.0, 0.0] },
+            {
+                "sync_key": "op/orphan",
+                "kind": "opening",
+                "host_sync_key": "wall/does_not_exist",
+                "boundary": [
+                    { "type": "line", "start": [0.0, 0.0, 0.0], "end": [1000.0, 0.0, 0.0] },
+                    { "type": "line", "start": [1000.0, 0.0, 0.0], "end": [1000.0, 0.0, 2000.0] },
+                    { "type": "line", "start": [1000.0, 0.0, 2000.0], "end": [0.0, 0.0, 2000.0] },
+                    { "type": "line", "start": [0.0, 0.0, 2000.0], "end": [0.0, 0.0, 0.0] }
+                ]
+            },
+            {
+                "sync_key": "comp/empty",
+                "kind": "family_instance",
+                "family_ref": "test/unbuilt",
+                "family_name": "UnbuiltFam",
+                "type_name": "Default",
+                "level": "L1",
+                "location": [0.0, 0.0, 0.0]
+            }
+        ]
+    });
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    assert_eq!(res.skipped, 3);
+    assert_eq!(res.empty_body, 1);
+
+    let dropped_widget = res
+        .diagnostics
+        .iter()
+        .find(|d| {
+            d["code"] == "BIMCRAFT_WRITE_ELEMENTS_DROPPED"
+                && d["metrics"]["kind"] == "custom_widget"
+        })
+        .expect("must report dropped custom_widget elements");
+    assert_eq!(dropped_widget["metrics"]["count"], 2);
+    assert_eq!(
+        dropped_widget["metrics"]["sample_sync_keys"],
+        json!(["wid/1", "wid/2"])
+    );
+
+    let dropped_op = res
+        .diagnostics
+        .iter()
+        .find(|d| {
+            d["code"] == "BIMCRAFT_WRITE_ELEMENTS_DROPPED" && d["metrics"]["kind"] == "opening"
+        })
+        .expect("must report dropped orphan opening");
+    assert_eq!(dropped_op["metrics"]["count"], 1);
+    assert_eq!(
+        dropped_op["metrics"]["sample_sync_keys"],
+        json!(["op/orphan"])
+    );
+
+    let empty_comp = res
+        .diagnostics
+        .iter()
+        .find(|d| {
+            d["code"] == "BIMCRAFT_WRITE_ELEMENTS_EMPTY_BODY"
+                && d["metrics"]["kind"] == "family_instance"
+        })
+        .expect("must report bodyless family_instance");
+    assert_eq!(empty_comp["metrics"]["count"], 1);
+    assert_eq!(
+        empty_comp["metrics"]["sample_sync_keys"],
+        json!(["comp/empty"])
+    );
+}
+#[test]
+fn arc183_curtain_patterns_and_wall_edits_roundtrip_without_base() {
+    let project = json!({
+        "uid": 18310,
+        "library": {
+            "1": { "kind": "type:wall", "name": "CW", "guid": "cw-g" },
+            "2": { "kind": "type:mullion", "name": "Thin", "guid": "m-thin" },
+            "3": { "kind": "type:mullion", "name": "Wide", "guid": "m-wide" },
+            "4": { "kind": "type:cornermullion", "name": "Corner", "guid": "m-corner" },
+            "5": { "kind": "type:curtainpanel", "name": "Glazed", "guid": "p-g" },
+            "6": { "kind": "type:curtainpanel", "name": "Solid", "guid": "p-s" },
+            "7": { "kind": "material", "name": "Steel", "guid": "mat-s" }
+        },
+        "materials": { "Steel": { "color": [120, 120, 120] } },
+        "types": {
+            "mullion": {
+                "Thin": { "profile": { "kind": "rectangular", "width": 50.0, "depth": 150.0 }, "offset_x": 0.0, "offset_y": 0.0, "material": "mat-s" },
+                "Wide": { "profile": { "kind": "rectangular", "width": 90.0, "depth": 150.0 }, "offset_x": 12.0, "offset_y": 0.0, "material": "mat-s" }
+            },
+            "corner_mullion": {
+                "Corner": { "profile": { "kind": "rectangular", "width": 150.0, "depth": 150.0 }, "offset_x": 50.0, "offset_y": 50.0, "rotation": 45.0, "material": "mat-s" }
+            },
+            "curtain_panel": {
+                "Glazed": { "thickness": 24.0, "offset": 0.0, "material": "" },
+                "Solid": { "thickness": 24.0, "offset": 0.0, "material": "mat-s" }
+            },
+            "wall": { "CW": { "thickness": 150.0, "curtain": {
+                "columns": { "segments": [1000.0, 2000.0], "fit": "flexible", "justify": "start" },
+                "rows": { "segments": [3000.0], "fit": "flexible", "justify": "start" },
+                "panels": [["p-g", "p-s"]],
+                "vertical": [[{ "type": "m-thin" }, { "type": "m-wide" }]],
+                "horizontal": [[{ "type": "m-thin" }, null]],
+                "borders": { "left": { "type": "m-thin" }, "right": { "type": "m-wide" }, "bottom": null, "top": null },
+                "continuous": "vertical", "min_panel": 5.0, "corner": "m-corner"
+            } } }
+        },
+        "elements": {
+            "10": { "guid": "l1", "category": "level", "name": "L1", "elevation": 0.0 },
+            "11": {
+                "guid": "w-edited", "category": "wall", "type": "cw-g", "level": "l1",
+                "start": [0.0, 0.0], "end": [6000.0, 0.0], "height": 3000.0, "location": "exterior-finish",
+                "curtain": {
+                    "removed": [{ "part": "vertical", "column": 1, "row": 0 }],
+                    "parts": [{ "id": 77, "guid": "part-1", "at": { "part": "panel", "column": 2, "row": 0 }, "type": "p-s" }]
+                }
+            }
+        }
+    });
+    let ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    // Through text, as between two processes.
+    let mut ir: Value = serde_json::from_str(&serde_json::to_string(&ir).unwrap()).unwrap();
+    let out = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap().project;
+    let guid = |kind: &str, name: &str| {
+        let lib = out["library"].as_object().unwrap();
+        lib.values().find(|e| e["kind"] == kind && e["name"] == name).unwrap()["guid"].clone()
+    };
+    let layout = &out["types"]["wall"]["CW"]["curtain"];
+    assert_eq!(layout["vertical"][0][1]["type"], guid("type:mullion", "Wide"));
+    assert_eq!(layout["panels"][0][1], guid("type:curtainpanel", "Solid"));
+    assert_eq!(layout["corner"], guid("type:cornermullion", "Corner"));
+    assert!(layout["horizontal"][0][1].is_null());
+    assert_eq!(layout["min_panel"], 5.0);
+    assert_eq!(out["types"]["mullion"]["Wide"]["offset_x"], 12.0);
+    assert_eq!(out["types"]["corner_mullion"]["Corner"]["rotation"], 45.0);
+    assert_eq!(out["types"]["corner_mullion"]["Corner"]["material"], guid("material", "Steel"));
+
+    let edits = |p: &Value| {
+        p["elements"].as_object().unwrap().values().find(|e| e["category"] == "wall").unwrap()["curtain"].clone()
+    };
+    let got = edits(&out);
+    assert_eq!(got["removed"], json!([{ "part": "vertical", "column": 1, "row": 0 }]));
+    assert_eq!(got["parts"][0]["type"], guid("type:curtainpanel", "Solid"));
+    assert!(got["parts"][0].get("id").is_none());
+
+    // A grid changed in the IR no longer fits the edits: they are left out, and the writer says so.
+    let wall = ir["elements"].as_array_mut().unwrap().iter_mut().find(|e| e["kind"] == "wall").unwrap();
+    wall["curtain"]["columns"] = json!([3000.0, 3000.0]);
+    let changed = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    assert!(edits(&changed.project).is_null());
+    assert!(changed.diagnostics.iter().any(|d| d["code"] == "BIMCRAFT_CURTAIN_EDITS_DROPPED"));
+}
+
+#[test]
+fn curtain_part_parameters_prefix_roundtrip() {
+    let project = json!({
+        "uid": 18311,
+        "library": {
+            "1": { "kind": "type:wall", "name": "CW", "guid": "cw-g" },
+            "2": { "kind": "type:wall", "name": "Basic", "guid": "basic-g" },
+            "3": { "kind": "type:mullion", "name": "M50", "guid": "m-50" },
+            "4": { "kind": "type:curtainpanel", "name": "Glazed", "guid": "p-g" },
+            "5": { "kind": "parameter", "name": "RUS_Wall", "guid": "par-wall" },
+            "6": { "kind": "parameter", "name": "mullion__RUS_Name", "guid": "par-m-name" },
+            "7": { "kind": "parameter", "name": "mullion__RUS_Stage", "guid": "par-m-stage" },
+            "8": { "kind": "parameter", "name": "panel__RUS_Name", "guid": "par-p-name" },
+            "9": { "kind": "parameter", "name": "panel__RUS_Exterior", "guid": "par-p-ext" },
+            "13": { "kind": "parameter", "name": "panel__Solid 24__RUS_Name", "guid": "par-pt-solid-name" },
+            "14": { "kind": "parameter", "name": "panel__Solid 24__RUS_Fire", "guid": "par-pt-solid-fire" },
+            "15": { "kind": "parameter", "name": "panel__System Panel_ Glazed__RUS_Code", "guid": "par-pt-colon-code" }
+        },
+        "parameters": {
+            "RUS_Wall": { "kind": "text", "scope": "instance", "categories": ["wall"] },
+            "mullion__RUS_Name": { "kind": "text", "scope": "instance", "categories": ["wall"] },
+            "mullion__RUS_Stage": { "kind": "number", "scope": "instance", "categories": ["wall"] },
+            "panel__RUS_Name": { "kind": "text", "scope": "instance", "categories": ["wall"] },
+            "panel__RUS_Exterior": { "kind": "yesno", "scope": "instance", "categories": ["wall"] },
+            "panel__Solid 24__RUS_Name": { "kind": "text", "scope": "instance", "categories": ["wall"] },
+            "panel__Solid 24__RUS_Fire": { "kind": "yesno", "scope": "instance", "categories": ["wall"] },
+            "panel__System Panel_ Glazed__RUS_Code": { "kind": "text", "scope": "instance", "categories": ["wall"] }
+        },
+        "types": {
+            "mullion": { "M50": { "profile": { "kind": "rectangular", "width": 50.0, "depth": 100.0 }, "offset_x": 0.0, "offset_y": 0.0 } },
+            "curtain_panel": {
+                "Glazed": { "thickness": 24.0, "offset": 0.0 },
+                "Solid 24": { "thickness": 24.0, "offset": 0.0 },
+                "System Panel: Glazed": { "thickness": 24.0, "offset": 0.0 }
+            },
+            "wall": {
+                "Basic": { "thickness": 200.0 },
+                "CW": { "thickness": 100.0, "curtain": {
+                    "columns": { "segments": [1500.0], "fit": "flexible", "justify": "start" },
+                    "rows": { "segments": [3000.0], "fit": "flexible", "justify": "start" },
+                    "panels": [["p-g"]],
+                    "vertical": [[{"type": "m-50"}]],
+                    "horizontal": [[{"type": "m-50"}]],
+                    "borders": { "left": {"type": "m-50"}, "right": {"type": "m-50"}, "bottom": {"type": "m-50"}, "top": {"type": "m-50"} }
+                }}
+            }
+        },
+        "elements": {
+            "10": { "guid": "l1", "category": "level", "name": "L1", "elevation": 0.0 },
+            "11": {
+                "guid": "w-cw", "category": "wall", "type": "cw-g", "level": "l1",
+                "start": [0.0, 0.0], "end": [3000.0, 0.0], "height": 3000.0, "location": "exterior-finish",
+                "curtain": { "removed": [{ "part": "horizontal", "column": 0, "row": 0 }] },
+                "params": {
+                    "par-wall": "Storefront A",
+                    "par-m-name": "Mullion Al",
+                    "par-m-stage": 2,
+                    "par-p-name": "Double Glazing",
+                    "par-p-ext": true,
+                    "par-pt-solid-name": "Solid Panel",
+                    "par-pt-solid-fire": true,
+                    "par-pt-colon-code": "GL-01"
+                }
+            },
+            "12": {
+                "guid": "w-plain", "category": "wall", "type": "basic-g", "level": "l1",
+                "start": [0.0, 5000.0], "end": [3000.0, 5000.0], "height": 3000.0,
+                "params": {
+                    "par-wall": "Plain Wall",
+                    "par-m-name": "KeptOnPlainWall",
+                    "par-pt-solid-name": "KeptByTypeOnPlainWall"
+                }
+            }
+        }
+    });
+
+    let mut ir = convert_bimc_project(&project, None, None, "internal", None, false).unwrap();
+    let walls: Vec<&Value> = ir["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "wall")
+        .collect();
+    let cw = walls.iter().find(|w| w["type_name"] == "CW").unwrap();
+    let plain = walls.iter().find(|w| w["type_name"] == "Basic").unwrap();
+
+    // Prefixed params go into curtain.mullion_parameters / panel_parameters / panel_parameters_by_type without prefix, NOT wall parameters.
+    assert_eq!(cw["parameters"]["RUS_Wall"], "Storefront A");
+    assert!(cw["parameters"].get("mullion__RUS_Name").is_none());
+    assert!(cw["parameters"].get("panel__RUS_Name").is_none());
+    assert!(cw["parameters"].get("panel__Solid 24__RUS_Name").is_none());
+    assert_eq!(
+        cw["curtain"]["mullion_parameters"]["RUS_Name"],
+        "Mullion Al"
+    );
+    assert_eq!(cw["curtain"]["mullion_parameters"]["RUS_Stage"], 2);
+    assert_eq!(
+        cw["curtain"]["panel_parameters"]["RUS_Name"],
+        "Double Glazing"
+    );
+    assert_eq!(cw["curtain"]["panel_parameters"]["RUS_Exterior"], true);
+    assert_eq!(
+        cw["curtain"]["panel_parameters_by_type"]["Solid 24"]["RUS_Name"],
+        "Solid Panel"
+    );
+    assert_eq!(
+        cw["curtain"]["panel_parameters_by_type"]["Solid 24"]["RUS_Fire"],
+        true
+    );
+    assert_eq!(
+        cw["curtain"]["panel_parameters_by_type"]["System Panel: Glazed"]["RUS_Code"],
+        "GL-01"
+    );
+
+    // Non-curtain wall does not split mullion__ or panel__ prefixes.
+    assert_eq!(plain["parameters"]["mullion__RUS_Name"], "KeptOnPlainWall");
+    assert_eq!(
+        plain["parameters"]["panel__Solid 24__RUS_Name"],
+        "KeptByTypeOnPlainWall"
+    );
+
+    // Edit curtain part parameters in IR, then bimcraft write -> keeps prefixes, registers params, keeps curtain edits!
+    let cw_mut = ir["elements"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|e| e["kind"] == "wall" && e["type_name"] == "CW")
+        .unwrap();
+    cw_mut["curtain"]["mullion_parameters"]["RUS_Name"] = json!("Mullion Al Rev2");
+    cw_mut["curtain"]["panel_parameters_by_type"]["Solid 24"]["RUS_Name"] =
+        json!("Solid Panel Rev2");
+
+    let written = convert_ir_to_bimc_project_with_diagnostics(&ir, None, None).unwrap();
+    assert!(
+        !written
+            .diagnostics
+            .iter()
+            .any(|d| d["code"] == "BIMCRAFT_PARAM_UNSUPPORTED"),
+        "unexpected unsupported param warning: {:?}",
+        written.diagnostics
+    );
+    assert!(
+        !written
+            .diagnostics
+            .iter()
+            .any(|d| d["code"] == "BIMCRAFT_CURTAIN_EDITS_DROPPED"),
+        "editing part params must not drop curtain edits: {:?}",
+        written.diagnostics
+    );
+
+    let proj_params = written.project["parameters"].as_object().unwrap();
+    assert!(proj_params.contains_key("mullion__RUS_Name"));
+    assert!(proj_params.contains_key("mullion__RUS_Stage"));
+    assert!(proj_params.contains_key("panel__RUS_Name"));
+    assert!(proj_params.contains_key("panel__RUS_Exterior"));
+    assert!(proj_params.contains_key("panel__Solid 24__RUS_Name"));
+    assert!(proj_params.contains_key("panel__Solid 24__RUS_Fire"));
+    assert!(proj_params.contains_key("panel__System Panel_ Glazed__RUS_Code"));
+
+    // BIMCraft refuses to open a file with any other parameter name.
+    assert!(proj_params.keys().all(|k| is_bimcraft_nameable(k)));
+
+    let out_cw = written.project["elements"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|e| e["category"] == "wall" && e.get("curtain").is_some())
+        .unwrap();
+    assert_eq!(out_cw["params"]["mullion__RUS_Name"], "Mullion Al Rev2");
+    assert_eq!(out_cw["params"]["panel__RUS_Name"], "Double Glazing");
+    assert_eq!(out_cw["params"]["panel__RUS_Exterior"], true);
+    assert_eq!(
+        out_cw["params"]["panel__Solid 24__RUS_Name"],
+        "Solid Panel Rev2"
+    );
+    assert_eq!(out_cw["params"]["panel__Solid 24__RUS_Fire"], true);
+    assert_eq!(
+        out_cw["params"]["panel__System Panel_ Glazed__RUS_Code"],
+        "GL-01"
+    );
+
+    // Read back again -> identical IR curtain part parameters!
+    let ir2 =
+        convert_bimc_project(&written.project, None, None, "internal", None, false).unwrap();
+    let cw2 = ir2["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "wall" && e["type_name"] == "CW")
+        .unwrap();
+    assert_eq!(
+        cw2["curtain"]["mullion_parameters"]["RUS_Name"],
+        "Mullion Al Rev2"
+    );
+    assert_eq!(cw2["curtain"]["mullion_parameters"]["RUS_Stage"], 2);
+    assert_eq!(
+        cw2["curtain"]["panel_parameters"]["RUS_Name"],
+        "Double Glazing"
+    );
+    assert_eq!(cw2["curtain"]["panel_parameters"]["RUS_Exterior"], true);
+    assert_eq!(
+        cw2["curtain"]["panel_parameters_by_type"]["Solid 24"]["RUS_Name"],
+        "Solid Panel Rev2"
+    );
+    assert_eq!(
+        cw2["curtain"]["panel_parameters_by_type"]["Solid 24"]["RUS_Fire"],
+        true
+    );
+    assert_eq!(
+        cw2["curtain"]["panel_parameters_by_type"]["System Panel: Glazed"]["RUS_Code"],
+        "GL-01"
+    );
+    assert_eq!(cw2["parameters"]["RUS_Wall"], "Storefront A");
+}
+
+/// Project drawn in BIMCraft: no element has a `bimmux_sync_key`.
+fn native_project() -> Value {
+    let square = |x: f64, y: f64, a: f64| json!([[x, y], [x + a, y], [x + a, y + a], [x, y + a]]);
+    json!({
+        "uid": 2401,
+        "next_id": 100,
+        "library": {
+            "50": { "kind": "type:wall", "name": "Wall 200", "guid": "wt-1" },
+            "51": { "kind": "type:door", "name": "D 900", "guid": "dt-1" },
+            "52": { "kind": "type:window", "name": "W 1200", "guid": "nt-1" }
+        },
+        "types": {
+            "wall": { "Wall 200": { "thickness": 200.0, "guid": "wt-1" } },
+            "door": { "D 900": { "width": 900.0, "height": 2100.0, "guid": "dt-1" } },
+            "window": { "W 1200": { "width": 1200.0, "height": 1500.0, "sill": 900.0, "guid": "nt-1" } }
+        },
+        "elements": {
+            "1": { "guid": "a1000000-level-1", "category": "level", "name": "Level 1", "elevation": 0.0 },
+            "2": { "guid": "a2000000-level-2", "category": "level", "name": "Level 2", "elevation": 3000.0 },
+            "3": { "guid": "a3000000-grid", "category": "grid", "name": "A", "start": [0.0, -1000.0], "end": [0.0, 9000.0] },
+            "4": { "guid": "b1000000-wall-s", "category": "wall", "type": "wt-1", "level": "a1000000-level-1",
+                   "start": [0.0, 0.0], "end": [8000.0, 0.0], "height": 3000.0 },
+            "5": { "guid": "b2000000-wall-e", "category": "wall", "type": "wt-1", "level": "a1000000-level-1",
+                   "start": [8000.0, 0.0], "end": [8000.0, 8000.0], "height": 3000.0 },
+            "6": { "guid": "b3000000-wall-n", "category": "wall", "type": "wt-1", "level": "a1000000-level-1",
+                   "start": [8000.0, 8000.0], "end": [0.0, 8000.0], "height": 3000.0 },
+            "7": { "guid": "b4000000-wall-w", "category": "wall", "type": "wt-1", "level": "a1000000-level-1",
+                   "start": [0.0, 8000.0], "end": [0.0, 0.0], "height": 3000.0 },
+            "8": { "guid": "c1000000-floor", "category": "floor", "level": "a1000000-level-1", "boundary": square(0.0, 0.0, 8000.0) },
+            "9": { "guid": "d1000000-door", "category": "door", "type": "dt-1", "host": "b1000000-wall-s", "offset": 2000.0, "sill": 0.0 },
+            "10": { "guid": "d2000000-window", "category": "window", "type": "nt-1", "host": "b1000000-wall-s", "offset": 5000.0, "sill": 900.0 },
+            "11": { "guid": "e1000000-column", "category": "column", "level": "a1000000-level-1", "at": [4000.0, 4000.0], "height": 3000.0 },
+            "12": { "guid": "e2000000-room", "category": "room", "level": "a1000000-level-1", "name": "Hall", "number": "1", "point": [2000.0, 2000.0] },
+            "13": { "guid": "e3000000-plot", "category": "propertyline", "name": "Plot", "level": "a1000000-level-1", "points": square(-5000.0, -5000.0, 30000.0) },
+            "14": { "guid": "f1000000-stair", "category": "stair", "level": "a1000000-level-1", "top_level": "a2000000-level-2",
+                    "start": [12000.0, 2000.0], "angle": 0.0, "width": 1200.0 },
+            "15": { "guid": "f2000000-ramp", "category": "ramp", "level": "a1000000-level-1", "start": [12000.0, 6000.0], "height": 600.0, "width": 1500.0 },
+            "16": { "guid": "f3000000-rail-host", "category": "railing", "host": "f1000000-stair", "side": "left" },
+            "17": { "guid": "f4000000-rail-path", "category": "railing", "level": "a2000000-level-2", "path": [[0.0, 0.0], [4000.0, 0.0]] }
+        }
+    })
+}
+
+/// What `bimmux pull` returns for elements that `bimcraft read` sent to Revit: the keys, but no `extensions`.
+fn pulled(project: &Value) -> Value {
+    let mut ir = convert_bimc_project(project, None, None, "internal", None, false).unwrap();
+    validate_and_enrich_ir(&mut ir).unwrap();
+    for el in ir["elements"].as_array_mut().unwrap() {
+        el.as_object_mut().unwrap().remove("extensions");
+    }
+    ir
+}
+
+/// Category and GUID of every record by its id.
+fn identities(project: &Value) -> BTreeMap<String, (String, String)> {
+    let text = |v: &Value| v.as_str().unwrap().to_string();
+    let elements = project["elements"].as_object().unwrap();
+    elements.iter().map(|(id, e)| (id.clone(), (text(&e["category"]), text(&e["guid"])))).collect()
+}
+
+fn ir_element<'a>(ir: &'a mut Value, key_part: &str) -> &'a mut Value {
+    let elements = ir["elements"].as_array_mut().unwrap();
+    elements.iter_mut().find(|e| e["sync_key"].as_str().unwrap().contains(key_part)).unwrap()
+}
+
+#[test]
+fn issue24_native_elements_are_updated_in_base_after_a_revit_round_trip() {
+    let base = native_project();
+    let mut ir = pulled(&base);
+    let count = base["elements"].as_object().unwrap().len();
+    assert_eq!(ir["elements"].as_array().unwrap().len(), count);
+    ir_element(&mut ir, "bimcraft/wall/b1000000")["height"] = json!(3300.0);
+
+    // Through a file, as the command does it.
+    let path = std::env::temp_dir().join(format!("bimmux_issue24_{}.bimc", std::process::id()));
+    write_bimc_file(&path, &base, false).unwrap();
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, Some(read_bimc_json(&path).unwrap()), None).unwrap();
+    write_bimc_file(&path, &res.project, false).unwrap();
+    let first = read_bimc_json(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+
+    assert_eq!((res.written, res.updated, res.skipped), (count, count, 0));
+    assert_eq!(identities(&first), identities(&base));
+    assert_eq!(first["elements"]["4"]["height"], 3300.0);
+    assert_eq!(first["elements"]["9"]["host"], "b1000000-wall-s");
+    assert_eq!(first["elements"]["16"]["host"], "f1000000-stair");
+
+    // The next round finds the same records, now also by the stored keys.
+    let second = convert_ir_to_bimc_project_with_diagnostics(&pulled(&first), Some(first), None).unwrap();
+    assert_eq!((second.written, second.updated), (count, count));
+    assert_eq!(identities(&second.project), identities(&base));
+}
+
+#[test]
+fn issue24_levels_with_one_name_and_a_renamed_level_keep_their_records() {
+    let mut base = native_project();
+    base["elements"]["20"] = json!({ "guid": "a4000000-level-2b", "category": "level", "name": "Level 2", "elevation": 6000.0 });
+    let mut ir = pulled(&base);
+    ir_element(&mut ir, "bimcraft/level/Level_1")["name"] = json!("Ground");
+    for el in ir["elements"].as_array_mut().unwrap() {
+        if el["level"] == "Level 1" {
+            el["level"] = json!("Ground");
+        }
+    }
+
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, Some(base.clone()), None).unwrap();
+    assert_eq!(identities(&res.project), identities(&base));
+    assert_eq!(res.project["elements"]["1"]["name"], "Ground");
+    assert_eq!(res.project["elements"]["2"]["elevation"], 3000.0);
+    assert_eq!(res.project["elements"]["20"]["elevation"], 6000.0);
+}
+
+#[test]
+fn issue24_copies_with_one_bimcraft_guid_never_share_a_base_record() {
+    let base = native_project();
+    let read = convert_bimc_project(&base, None, None, "internal", None, false).unwrap();
+    let mut original = read["elements"].as_array().unwrap().iter().find(|e| e["kind"] == "wall").unwrap().clone();
+    let mut copy = original.clone();
+    copy["sync_key"] = json!("revit/wall/copy");
+    copy["height"] = json!(1000.0);
+    let level = json!({ "sync_key": "l1", "kind": "level", "name": "Level 1", "elevation": 0.0 });
+    let written = |walls: [&Value; 2]| {
+        let ir = json!({ "schema_version": "0.3", "units": "mm", "elements": [level, walls[0], walls[1]] });
+        convert_ir_to_bimc_project_with_diagnostics(&ir, Some(base.clone()), None).unwrap()
+    };
+    let check = |res: BimcWriteResult, kept_height: f64| {
+        assert_eq!((res.written, res.updated), (3, 2));
+        let guids: HashSet<String> = identities(&res.project).into_values().map(|(_, g)| g).collect();
+        assert_eq!(guids.len(), base["elements"].as_object().unwrap().len() + 1);
+        assert_eq!(res.project["elements"]["4"]["height"], kept_height);
+    };
+    // The element with the key of the record keeps it, also when the copy comes first.
+    check(written([&original, &copy]), 3000.0);
+    check(written([&copy, &original]), 3000.0);
+    // Without such a key, the first one gets the record.
+    original["sync_key"] = json!("revit/wall/other");
+    check(written([&copy, &original]), 1000.0);
+}
+
+#[test]
+fn issue24_door_without_its_wall_in_the_input_leaves_the_base_door_alone() {
+    let base = native_project();
+    let mut ir = pulled(&base);
+    ir["elements"].as_array_mut().unwrap().retain(|e| e["kind"] == "level" || e["kind"] == "family_instance");
+    let res = convert_ir_to_bimc_project_with_diagnostics(&ir, Some(base.clone()), None).unwrap();
+    assert_eq!((res.updated, res.skipped), (2, 2));
+    assert_eq!(res.project["elements"]["9"], base["elements"]["9"]);
+    assert_eq!(res.project["elements"]["10"], base["elements"]["10"]);
+}
+
+#[test]
+fn issue24_slab_split_by_a_shaft_is_updated_in_base_without_extensions() {
+    let mut base = native_project();
+    // The shaft crosses the whole floor and leaves two parts.
+    base["elements"]["21"] = json!({
+        "guid": "c2000000-shaft", "category": "shaft", "level": "a1000000-level-1", "base_offset": -1000.0, "height": 2000.0,
+        "boundary": [[3000.0, -500.0], [5000.0, -500.0], [5000.0, 8500.0], [3000.0, 8500.0]]
+    });
+    let ir = pulled(&base);
+    let floors = ir["elements"].as_array().unwrap().iter().filter(|e| e["kind"] == "floor").count();
+    assert_eq!(floors, 2);
+    let (project, _, _) = convert_ir_to_bimc_project(&ir, Some(base.clone()), None).unwrap();
+    assert_eq!(identities(&project), identities(&base));
+    assert_eq!(project["elements"]["8"]["boundary"], base["elements"]["8"]["boundary"]);
+}
+
+#[test]
+fn base_section_of_a_wrong_type_is_an_error() {
+    for (pointer, section) in [("/library", "library"), ("/types/wall", "types.wall"), ("/elements", "elements")] {
+        let mut base = native_project();
+        *base.pointer_mut(pointer).unwrap() = json!([1]);
+        let err = convert_ir_to_bimc_project(&json!({ "elements": [] }), Some(base), None).unwrap_err();
+        assert!(err.to_json_envelope().to_string().contains(&format!("'{section}'")));
+    }
+}

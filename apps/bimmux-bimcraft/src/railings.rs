@@ -1,5 +1,6 @@
 //! BIMCraft `.bimc` <-> Scene/BIM IR v0.3 railing type, stair layout, host-line, and write helpers (ARC-185).
 
+use crate::json_mut::object_mut;
 use bimmux_geom::railings::{
     follow_stair_ground, offset_polyline_2d_z, HostStairGround, PanelSpec, PartShape, Placing,
     PostKind, PostSpec, RailSpec, RailingTransition, RailingTypeSpec, StairPadGround,
@@ -249,13 +250,13 @@ pub fn extract_bimc_stair_layout(
     }
 
     let raw_landings = el.get("landings").and_then(Value::as_array);
-    let has_bimc_landings = raw_landings.is_some_and(|arr| {
-        !arr.is_empty() && arr.iter().any(|l| l.get("at").is_some() && l.get("boundary").is_none())
+    let has_runs = el.get("runs").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+    let bimc_landings = raw_landings.filter(|arr| {
+        !has_runs && arr.iter().any(|l| l.get("at").is_some() && l.get("boundary").is_none())
     });
 
-    if has_bimc_landings && el.get("runs").and_then(Value::as_array).is_none_or(Vec::is_empty) {
+    if let Some(landings) = bimc_landings {
         if let Some(start_raw) = parse_p2(el.get("start")) {
-            let landings = raw_landings.unwrap();
             if landings
                 .iter()
                 .any(|l| l.get("winders").and_then(Value::as_u64).unwrap_or(0) > 0)
@@ -514,9 +515,9 @@ pub fn derive_stair_railing_line(
 /// Emit continuous IR line curve segments from a 3D polyline, preserving exact endpoints while
 /// keeping every segment >= 1.0 mm in 3D so IR schema/validator curve length checks always pass.
 pub fn emit_polyline_curves(pts: &[[f64; 3]], origin_shift: [f64; 3], out: &mut Vec<Value>) {
-    if pts.len() < 2 {
+    let [first, .., last] = pts else {
         return;
-    }
+    };
     let shifted = |p: [f64; 3]| -> [f64; 3] {
         [
             p[0] - origin_shift[0],
@@ -525,7 +526,7 @@ pub fn emit_polyline_curves(pts: &[[f64; 3]], origin_shift: [f64; 3], out: &mut 
         ]
     };
     let start_count = out.len();
-    let mut prev = shifted(pts[0]);
+    let mut prev = shifted(*first);
     for &raw_p in &pts[1..] {
         let p = shifted(raw_p);
         let d = (p[0] - prev[0])
@@ -541,7 +542,7 @@ pub fn emit_polyline_curves(pts: &[[f64; 3]], origin_shift: [f64; 3], out: &mut 
         }
     }
     // Preserve exact final vertex if it was < 1 mm past the last emitted segment.
-    let final_pt = shifted(*pts.last().unwrap());
+    let final_pt = shifted(*last);
     let d_end = (final_pt[0] - prev[0])
         .hypot(final_pt[1] - prev[1])
         .hypot(final_pt[2] - prev[2]);
@@ -637,15 +638,7 @@ where
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(1000.0);
     {
-        let railing_types_map = project
-            .entry("types".to_string())
-            .or_insert_with(|| Value::Object(Map::new()))
-            .as_object_mut()
-            .unwrap()
-            .entry("railing".to_string())
-            .or_insert_with(|| Value::Object(Map::new()))
-            .as_object_mut()
-            .unwrap();
+        let railing_types_map = object_mut(object_mut(project, "types"), "railing");
         if let Some(ref sp) = spec {
             let existing_type = railing_types_map
                 .get(type_name)
@@ -661,11 +654,7 @@ where
     }
 
     let type_guid = {
-        let lib = project
-            .entry("library".to_string())
-            .or_insert_with(|| Value::Object(Map::new()))
-            .as_object_mut()
-            .unwrap();
+        let lib = object_mut(project, "library");
         ensure_library_entry(lib, next_id, "type:railing", type_name)
     };
 
@@ -818,11 +807,7 @@ where
     }
 
     stamp_roundtrip_params(&mut rec, sk, revit_uid, el.get("parameters"));
-    project
-        .get_mut("elements")
-        .and_then(Value::as_object_mut)
-        .unwrap()
-        .insert(id_str, Value::Object(rec));
+    object_mut(project, "elements").insert(id_str, Value::Object(rec));
     is_upd
 }
 
@@ -835,18 +820,10 @@ fn ensure_material_in_project<FLib>(
 where
     FLib: Fn(&mut Map<String, Value>, &mut u64, &str, &str) -> String,
 {
-    project
-        .entry("materials".to_string())
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .unwrap()
+    object_mut(project, "materials")
         .entry(mat_name.to_string())
         .or_insert_with(|| json!({ "color": [186, 192, 200] }));
-    let lib = project
-        .entry("library".to_string())
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .unwrap();
+    let lib = object_mut(project, "library");
     ensure_library_entry(lib, next_id, "material", mat_name)
 }
 
