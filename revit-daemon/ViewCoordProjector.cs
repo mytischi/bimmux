@@ -8,6 +8,18 @@ namespace Bimmux.RevitDaemon
     /// Pure-managed result of computing a Revit section BoundingBoxXYZ in internal feet.
     /// Zero RevitAPI.dll dependency so all math is directly unit-tested headlessly.
     /// </summary>
+    /// <remarks>
+    /// Verified in Revit 2026: <c>ViewSection.CreateSection(doc, viewFamilyTypeId, sectionBox)</c>
+    /// interprets the input <c>sectionBox</c> looking along <c>+CreateBasisZ</c> (into the model,
+    /// from <c>CreateMinFeet.Z = near</c> to <c>CreateMaxFeet.Z = far</c>) with <c>CreateBasisX = -Right</c>
+    /// and <c>CreateBasisY = (0, 0, 1)</c>, then immediately exposes the created <c>ViewSection</c> and its
+    /// <c>CropBox.Transform</c> in the flipped viewer-facing frame <c>(BasisX = Right, BasisY = Up, BasisZ = -lookDir)</c>
+    /// with <c>Min.Z = -(far - near)</c> and <c>Max.Z = 0</c>.
+    /// Use <c>CreateBasis*</c> / <c>CreateMinFeet</c> / <c>CreateMaxFeet</c> for <c>ViewSection.CreateSection</c>,
+    /// and canonical <c>Basis*</c> / <c>MinFeet</c> / <c>MaxFeet</c> / <c>CutPlaneOriginFeet</c> for
+    /// in-place <c>CropBox</c> updates (<see cref="ViewCoordProjector.ReexpressBoxBoundsIntoExistingFrame"/>)
+    /// and read-back verification.
+    /// </remarks>
     internal readonly struct SectionBoxMath
     {
         public (double X, double Y, double Z) StartWorldFeet { get; }
@@ -22,6 +34,33 @@ namespace Bimmux.RevitDaemon
         public (double X, double Y, double Z) MaxFeet { get; }
         public (double X, double Y, double Z) CutPlaneOriginFeet { get; }
 
+        /// <summary>
+        /// Input <c>Transform.BasisX</c> (<c>-Right</c>) for <c>ViewSection.CreateSection</c>.
+        /// Verified in Revit 2026: <c>ViewSection.CreateSection</c> looks along <c>+CreateBasisZ</c> from
+        /// <c>CreateMinFeet.Z</c> to <c>CreateMaxFeet.Z</c> and flips <c>CropBox.Transform</c> to <c>(Right, Up, -lookDir)</c>.
+        /// </summary>
+        public (double X, double Y, double Z) CreateBasisX { get; }
+
+        /// <summary>
+        /// Input <c>Transform.BasisY</c> (<c>(0, 0, 1)</c>) for <c>ViewSection.CreateSection</c>.
+        /// </summary>
+        public (double X, double Y, double Z) CreateBasisY { get; }
+
+        /// <summary>
+        /// Input <c>Transform.BasisZ</c> (<c>LookDirection</c>, pointing into model) for <c>ViewSection.CreateSection</c>.
+        /// </summary>
+        public (double X, double Y, double Z) CreateBasisZ { get; }
+
+        /// <summary>
+        /// Input <c>BoundingBoxXYZ.Min</c> (<c>(-L/2, zMinFt, nearFt)</c>) for <c>ViewSection.CreateSection</c>.
+        /// </summary>
+        public (double X, double Y, double Z) CreateMinFeet { get; }
+
+        /// <summary>
+        /// Input <c>BoundingBoxXYZ.Max</c> (<c>(+L/2, zMaxFt, farFt)</c>) for <c>ViewSection.CreateSection</c>.
+        /// </summary>
+        public (double X, double Y, double Z) CreateMaxFeet { get; }
+
         public SectionBoxMath(
             (double X, double Y, double Z) startWorldFeet,
             (double X, double Y, double Z) endWorldFeet,
@@ -33,7 +72,12 @@ namespace Bimmux.RevitDaemon
             double lengthFeet,
             (double X, double Y, double Z) minFeet,
             (double X, double Y, double Z) maxFeet,
-            (double X, double Y, double Z) cutPlaneOriginFeet)
+            (double X, double Y, double Z) cutPlaneOriginFeet,
+            (double X, double Y, double Z) createBasisX,
+            (double X, double Y, double Z) createBasisY,
+            (double X, double Y, double Z) createBasisZ,
+            (double X, double Y, double Z) createMinFeet,
+            (double X, double Y, double Z) createMaxFeet)
         {
             StartWorldFeet = startWorldFeet;
             EndWorldFeet = endWorldFeet;
@@ -46,10 +90,15 @@ namespace Bimmux.RevitDaemon
             MinFeet = minFeet;
             MaxFeet = maxFeet;
             CutPlaneOriginFeet = cutPlaneOriginFeet;
+            CreateBasisX = createBasisX;
+            CreateBasisY = createBasisY;
+            CreateBasisZ = createBasisZ;
+            CreateMinFeet = createMinFeet;
+            CreateMaxFeet = createMaxFeet;
         }
 
         /// <summary>
-        /// Determinant of [BasisX, BasisY, BasisZ]; must be +1.0 for a valid right-handed Revit Transform.
+        /// Determinant of canonical [BasisX, BasisY, BasisZ]; must be +1.0 for a valid right-handed Revit Transform.
         /// </summary>
         public double BasisDeterminant()
         {
@@ -57,6 +106,17 @@ namespace Bimmux.RevitDaemon
             double cy = BasisX.Z * BasisY.X - BasisX.X * BasisY.Z;
             double cz = BasisX.X * BasisY.Y - BasisX.Y * BasisY.X;
             return cx * BasisZ.X + cy * BasisZ.Y + cz * BasisZ.Z;
+        }
+
+        /// <summary>
+        /// Determinant of CreateSection input [CreateBasisX, CreateBasisY, CreateBasisZ]; must be +1.0 for a valid right-handed Revit Transform.
+        /// </summary>
+        public double CreateBasisDeterminant()
+        {
+            double cx = CreateBasisX.Y * CreateBasisY.Z - CreateBasisX.Z * CreateBasisY.Y;
+            double cy = CreateBasisX.Z * CreateBasisY.X - CreateBasisX.X * CreateBasisY.Z;
+            double cz = CreateBasisX.X * CreateBasisY.Y - CreateBasisX.Y * CreateBasisY.X;
+            return cx * CreateBasisZ.X + cy * CreateBasisZ.Y + cz * CreateBasisZ.Z;
         }
     }
 
@@ -203,12 +263,18 @@ namespace Bimmux.RevitDaemon
         // ------------------------------------------------------------------
 
         /// <summary>
-        /// Computes the right-handed Revit BoundingBoxXYZ frame for <c>ViewSection.CreateSection</c>.
+        /// Computes both the canonical post-create Revit section view-space frame and the <c>ViewSection.CreateSection</c>
+        /// input <c>BoundingBoxXYZ</c> frame.
         /// <list type="bullet">
-        /// <item><description><c>BasisX = Right = (R * u, 0)</c> along section line start -> end</description></item>
-        /// <item><description><c>BasisY = Up = (0, 0, 1)</c></description></item>
-        /// <item><description><c>BasisZ = BasisX x BasisY = (Right.Y, -Right.X, 0) = -lookDir</c> (points toward viewer)</description></item>
-        /// <item><description><c>Min = (-L/2, zMinFt, -farFt)</c>, <c>Max = (L/2, zMaxFt, -nearFt)</c></description></item>
+        /// <item><description>Canonical view-space (matches Revit post-create <c>ViewSection.CropBox.Transform</c>):
+        /// <c>BasisX = Right = (R * u, 0)</c>, <c>BasisY = Up = (0, 0, 1)</c>,
+        /// <c>BasisZ = BasisX x BasisY = (Right.Y, -Right.X, 0) = -lookDir</c> (points toward viewer),
+        /// <c>Min = (-L/2, zMinFt, -farFt)</c>, <c>Max = (L/2, zMaxFt, -nearFt)</c>.</description></item>
+        /// <item><description><c>ViewSection.CreateSection</c> input box (verified in Revit 2026: looks along <c>+CreateBasisZ</c>
+        /// from <c>CreateMinFeet.Z = nearFt</c> to <c>CreateMaxFeet.Z = farFt</c> and flips <c>CropBox.Transform</c> to
+        /// <c>(Right, Up, -lookDir)</c>):
+        /// <c>CreateBasisX = -Right</c>, <c>CreateBasisY = (0, 0, 1)</c>, <c>CreateBasisZ = lookDir</c>,
+        /// <c>CreateMinFeet = (-L/2, zMinFt, nearFt)</c>, <c>CreateMaxFeet = (L/2, zMaxFt, farFt)</c>.</description></item>
         /// </list>
         /// Look direction is <c>-BasisZ = R * (-u.y, u.x)</c> (to the left of the section line, matching BIMCraft).
         /// </summary>
@@ -252,6 +318,11 @@ namespace Bimmux.RevitDaemon
             // Look direction = -BasisZ = (-Right.Y, Right.X, 0) -> to the left of start->end
             var lookDir = (-ry, rx, 0.0);
 
+            // ViewSection.CreateSection input frame: right-handed (-Right, Up, +lookDir)
+            var createBasisX = (-rx, -ry, 0.0);
+            var createBasisY = (0.0, 0.0, 1.0);
+            var createBasisZ = lookDir;
+
             var startW = PlanToWorldFeet(startX, startY, toFeetFactor, originXFt, originYFt, rotationRad, originZFt);
             var endW = PlanToWorldFeet(endX, endY, toFeetFactor, originXFt, originYFt, rotationRad, originZFt);
             var originW = (
@@ -267,6 +338,9 @@ namespace Bimmux.RevitDaemon
 
             var minFt = (-0.5 * lenFt, zMinFt, -farFt);
             var maxFt = (0.5 * lenFt, zMaxFt, -nearFt);
+            var createMinFt = (-0.5 * lenFt, zMinFt, nearFt);
+            var createMaxFt = (0.5 * lenFt, zMaxFt, farFt);
+
             // Cut plane sits at local Z = Max.Z = -nearFt -> Origin + (-nearFt)*BasisZ = Origin + nearFt*LookDir
             var cutPlaneOrigin = (
                 originW.Item1 - nearFt * basisZ.Item1,
@@ -284,7 +358,12 @@ namespace Bimmux.RevitDaemon
                 lenFt,
                 minFt,
                 maxFt,
-                cutPlaneOrigin);
+                cutPlaneOrigin,
+                createBasisX,
+                createBasisY,
+                createBasisZ,
+                createMinFt,
+                createMaxFt);
         }
 
         /// <summary>

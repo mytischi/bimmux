@@ -714,10 +714,12 @@ namespace Bimmux.RevitDaemon
             if (targetSection != null)
             {
                 var expectedDir = new XYZ(box.BasisZ.X, box.BasisZ.Y, box.BasisZ.Z);
+                var expectedRight = new XYZ(box.BasisX.X, box.BasisX.Y, box.BasisX.Z);
                 var expectedCut = new XYZ(box.CutPlaneOriginFeet.X, box.CutPlaneOriginFeet.Y, box.CutPlaneOriginFeet.Z);
                 double dirDot = targetSection.ViewDirection.DotProduct(expectedDir);
+                double rightDot = targetSection.RightDirection.DotProduct(expectedRight);
                 double planeShiftFt = Math.Abs((targetSection.Origin - expectedCut).DotProduct(expectedDir));
-                if (dirDot < 0.999 || planeShiftFt > 1.0 * ViewCoordProjector.FeetPerMm)
+                if (dirDot < 0.999 || rightDot < 0.999 || planeShiftFt > 1.0 * ViewCoordProjector.FeetPerMm)
                 {
                     if (adopted)
                     {
@@ -744,35 +746,40 @@ namespace Bimmux.RevitDaemon
                 action = "recreated";
             }
 
-            var xf = Transform.Identity;
-            xf.Origin = new XYZ(box.OriginFeet.X, box.OriginFeet.Y, box.OriginFeet.Z);
-            xf.BasisX = new XYZ(box.BasisX.X, box.BasisX.Y, box.BasisX.Z);
-            xf.BasisY = new XYZ(box.BasisY.X, box.BasisY.Y, box.BasisY.Z);
-            xf.BasisZ = new XYZ(box.BasisZ.X, box.BasisZ.Y, box.BasisZ.Z);
-
-            var revitBbox = new BoundingBoxXYZ
-            {
-                Transform = xf,
-                Min = new XYZ(box.MinFeet.X, box.MinFeet.Y, box.MinFeet.Z),
-                Max = new XYZ(box.MaxFeet.X, box.MaxFeet.Y, box.MaxFeet.Z)
-            };
-
             if (targetSection == null)
             {
+                // ViewSection.CreateSection expects BasisZ = lookDir (into model, Min.Z = near, Max.Z = far)
+                // and BasisX = -Right, then exposes the created ViewSection in canonical viewer-facing
+                // coordinates (Right, Up, -lookDir).
+                var createXf = Transform.Identity;
+                createXf.Origin = new XYZ(box.OriginFeet.X, box.OriginFeet.Y, box.OriginFeet.Z);
+                createXf.BasisX = new XYZ(box.CreateBasisX.X, box.CreateBasisX.Y, box.CreateBasisX.Z);
+                createXf.BasisY = new XYZ(box.CreateBasisY.X, box.CreateBasisY.Y, box.CreateBasisY.Z);
+                createXf.BasisZ = new XYZ(box.CreateBasisZ.X, box.CreateBasisZ.Y, box.CreateBasisZ.Z);
+
+                var createBbox = new BoundingBoxXYZ
+                {
+                    Transform = createXf,
+                    Min = new XYZ(box.CreateMinFeet.X, box.CreateMinFeet.Y, box.CreateMinFeet.Z),
+                    Max = new XYZ(box.CreateMaxFeet.X, box.CreateMaxFeet.Y, box.CreateMaxFeet.Z)
+                };
+
                 var vft = FindViewFamilyType(doc, ViewFamily.Section, syncKey);
-                targetSection = ViewSection.CreateSection(doc, vft.Id, revitBbox);
+                targetSection = ViewSection.CreateSection(doc, vft.Id, createBbox);
                 doc.Regenerate();
 
                 // Read-back verification per spec section 3
                 var expectedDir = new XYZ(box.BasisZ.X, box.BasisZ.Y, box.BasisZ.Z);
+                var expectedRight = new XYZ(box.BasisX.X, box.BasisX.Y, box.BasisX.Z);
                 var expectedCut = new XYZ(box.CutPlaneOriginFeet.X, box.CutPlaneOriginFeet.Y, box.CutPlaneOriginFeet.Z);
                 double dirDot = targetSection.ViewDirection.DotProduct(expectedDir);
+                double rightDot = targetSection.RightDirection.DotProduct(expectedRight);
                 double cutShiftFt = Math.Abs((targetSection.Origin - expectedCut).DotProduct(expectedDir));
-                if (dirDot < 0.999 || cutShiftFt > 2.0 * ViewCoordProjector.FeetPerMm)
+                if (dirDot < 0.999 || rightDot < 0.999 || cutShiftFt > 2.0 * ViewCoordProjector.FeetPerMm)
                 {
                     throw new BimmuxException(
                         "DRAWING_SECTION_VERIFY_FAILED",
-                        $"Created section '{syncKey}' read-back failed (dirDot={dirDot:F5}, cutShiftMm={cutShiftFt * 304.8:F2}).",
+                        $"Created section '{syncKey}' read-back failed (dirDot={dirDot:F5}, rightDot={rightDot:F5}, cutShiftMm={cutShiftFt * 304.8:F2}).",
                         hint: "Verify section line endpoints and near/far clipping distances.",
                         retryable: false,
                         syncKey: syncKey);
@@ -837,7 +844,17 @@ namespace Bimmux.RevitDaemon
                         }
                         else
                         {
-                            targetSection.CropBox = revitBbox;
+                            var canonicalXf = Transform.Identity;
+                            canonicalXf.Origin = new XYZ(box.OriginFeet.X, box.OriginFeet.Y, box.OriginFeet.Z);
+                            canonicalXf.BasisX = new XYZ(box.BasisX.X, box.BasisX.Y, box.BasisX.Z);
+                            canonicalXf.BasisY = new XYZ(box.BasisY.X, box.BasisY.Y, box.BasisY.Z);
+                            canonicalXf.BasisZ = new XYZ(box.BasisZ.X, box.BasisZ.Y, box.BasisZ.Z);
+                            targetSection.CropBox = new BoundingBoxXYZ
+                            {
+                                Transform = canonicalXf,
+                                Min = new XYZ(box.MinFeet.X, box.MinFeet.Y, box.MinFeet.Z),
+                                Max = new XYZ(box.MaxFeet.X, box.MaxFeet.Y, box.MaxFeet.Z)
+                            };
                         }
                     }
 

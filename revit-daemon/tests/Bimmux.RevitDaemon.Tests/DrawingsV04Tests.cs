@@ -199,6 +199,115 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(6000.0 * toFt, box.CutPlaneOriginFeet.X, 9);
             Assert.Equal(3200.0 * toFt, box.CutPlaneOriginFeet.Y, 9);
             Assert.Equal(0.0, box.CutPlaneOriginFeet.Z, 9);
+
+            // CreateSection input frame: right-handed (-Right, Up, +LookDirection), Min.Z = near, Max.Z = far
+            Assert.Equal(1.0, box.CreateBasisDeterminant(), 9);
+            Assert.Equal(-box.BasisX.X, box.CreateBasisX.X, 9);
+            Assert.Equal(-box.BasisX.Y, box.CreateBasisX.Y, 9);
+            Assert.Equal(-box.BasisX.Z, box.CreateBasisX.Z, 9);
+            Assert.Equal(0.0, box.CreateBasisY.X, 9);
+            Assert.Equal(0.0, box.CreateBasisY.Y, 9);
+            Assert.Equal(1.0, box.CreateBasisY.Z, 9);
+            Assert.Equal(box.LookDirection.X, box.CreateBasisZ.X, 9);
+            Assert.Equal(box.LookDirection.Y, box.CreateBasisZ.Y, 9);
+            Assert.Equal(box.LookDirection.Z, box.CreateBasisZ.Z, 9);
+            Assert.Equal(-6000.0 * toFt, box.CreateMinFeet.X, 9);
+            Assert.Equal(6000.0 * toFt, box.CreateMaxFeet.X, 9);
+            Assert.Equal(-500.0 * toFt, box.CreateMinFeet.Y, 9);
+            Assert.Equal(9500.0 * toFt, box.CreateMaxFeet.Y, 9);
+            Assert.Equal(200.0 * toFt, box.CreateMinFeet.Z, 9);
+            Assert.Equal(8000.0 * toFt, box.CreateMaxFeet.Z, 9);
+        }
+
+        [Fact]
+        public void ViewCoordProjector_SectionCreateFrame_CrossProductMatchesLookDirAndReexpressesIntoPostCreateCropBox()
+        {
+            double toFt = ViewCoordProjector.FeetPerMm;
+            double rotRad = 30.0 * (Math.PI / 180.0);
+            double nearIr = 250.0;
+            double farIr = 8250.0;
+            double zMinIr = -500.0;
+            double zMaxIr = 9500.0;
+
+            var box = ViewCoordProjector.ComputeSectionBox(
+                startX: 1000.0, startY: 3000.0,
+                endX: 13000.0, endY: 7000.0,
+                nearIr: nearIr, farIr: farIr,
+                zMinIr: zMinIr, zMaxIr: zMaxIr,
+                toFeetFactor: toFt,
+                originXFt: 5000.0 * toFt, originYFt: -2000.0 * toFt, originZFt: 1000.0 * toFt,
+                rotationRad: rotRad);
+
+            // Verify CreateBasisX x CreateBasisY == CreateBasisZ == LookDirection and CreateBasisX == -BasisX
+            double cx = box.CreateBasisX.Y * box.CreateBasisY.Z - box.CreateBasisX.Z * box.CreateBasisY.Y;
+            double cy = box.CreateBasisX.Z * box.CreateBasisY.X - box.CreateBasisX.X * box.CreateBasisY.Z;
+            double cz = box.CreateBasisX.X * box.CreateBasisY.Y - box.CreateBasisX.Y * box.CreateBasisY.X;
+            Assert.Equal(box.CreateBasisZ.X, cx, 9);
+            Assert.Equal(box.CreateBasisZ.Y, cy, 9);
+            Assert.Equal(box.CreateBasisZ.Z, cz, 9);
+            Assert.Equal(box.LookDirection.X, box.CreateBasisZ.X, 9);
+            Assert.Equal(box.LookDirection.Y, box.CreateBasisZ.Y, 9);
+            Assert.Equal(box.LookDirection.Z, box.CreateBasisZ.Z, 9);
+            Assert.Equal(1.0, box.CreateBasisDeterminant(), 9);
+            Assert.Equal(-box.BasisX.X, box.CreateBasisX.X, 9);
+            Assert.Equal(-box.BasisX.Y, box.CreateBasisX.Y, 9);
+            Assert.Equal(-box.BasisX.Z, box.CreateBasisX.Z, 9);
+            Assert.Equal(nearIr * toFt, box.CreateMinFeet.Z, 9);
+            Assert.Equal(farIr * toFt, box.CreateMaxFeet.Z, 9);
+
+            // Verify CreateSection cut plane (Origin + CreateMin.Z * CreateBasisZ) matches CutPlaneOriginFeet
+            Assert.Equal(box.CutPlaneOriginFeet.X, box.OriginFeet.X + box.CreateMinFeet.Z * box.CreateBasisZ.X, 9);
+            Assert.Equal(box.CutPlaneOriginFeet.Y, box.OriginFeet.Y + box.CreateMinFeet.Z * box.CreateBasisZ.Y, 9);
+            Assert.Equal(box.CutPlaneOriginFeet.Z, box.OriginFeet.Z + box.CreateMinFeet.Z * box.CreateBasisZ.Z, 9);
+
+            // Simulate Revit's post-create CropBox.Transform:
+            // origin = start on cut plane at bottom Z = StartWorldFeet + near * LookDir + (0, 0, zMinFt),
+            // basis = canonical (Right, Up, -LookDir) = (BasisX, BasisY, BasisZ).
+            double nearFt = nearIr * toFt;
+            double farFt = farIr * toFt;
+            double zMinFt = zMinIr * toFt;
+            double zMaxFt = zMaxIr * toFt;
+            var postCreateOrigin = (
+                box.StartWorldFeet.X + nearFt * box.LookDirection.X,
+                box.StartWorldFeet.Y + nearFt * box.LookDirection.Y,
+                box.StartWorldFeet.Z + zMinFt);
+
+            var (reMin, reMax) = ViewCoordProjector.ReexpressBoxBoundsIntoExistingFrame(
+                box.OriginFeet, box.BasisX, box.BasisY, box.BasisZ, box.MinFeet, box.MaxFeet,
+                postCreateOrigin, box.BasisX, box.BasisY, box.BasisZ);
+
+            // Must land on exact Revit post-create bounds: Min = (0, 0, -(far - near)), Max = (L, zMax - zMin, 0)
+            Assert.Equal(0.0, reMin.X, 9);
+            Assert.Equal(0.0, reMin.Y, 9);
+            Assert.Equal(-(farFt - nearFt), reMin.Z, 9);
+            Assert.Equal(box.LengthFeet, reMax.X, 9);
+            Assert.Equal(zMaxFt - zMinFt, reMax.Y, 9);
+            Assert.Equal(0.0, reMax.Z, 9);
+
+            // Also check near == 0 case where postCreateOrigin == start + (0, 0, zMinFt)
+            var zeroNearBox = ViewCoordProjector.ComputeSectionBox(
+                startX: 1000.0, startY: 3000.0,
+                endX: 13000.0, endY: 7000.0,
+                nearIr: 0.0, farIr: farIr,
+                zMinIr: zMinIr, zMaxIr: zMaxIr,
+                toFeetFactor: toFt,
+                originXFt: 5000.0 * toFt, originYFt: -2000.0 * toFt, originZFt: 1000.0 * toFt,
+                rotationRad: rotRad);
+            var zeroNearOrigin = (
+                zeroNearBox.StartWorldFeet.X,
+                zeroNearBox.StartWorldFeet.Y,
+                zeroNearBox.StartWorldFeet.Z + zMinFt);
+            var (zMinRe, zMaxRe) = ViewCoordProjector.ReexpressBoxBoundsIntoExistingFrame(
+                zeroNearBox.OriginFeet, zeroNearBox.BasisX, zeroNearBox.BasisY, zeroNearBox.BasisZ,
+                zeroNearBox.MinFeet, zeroNearBox.MaxFeet,
+                zeroNearOrigin, zeroNearBox.BasisX, zeroNearBox.BasisY, zeroNearBox.BasisZ);
+
+            Assert.Equal(0.0, zMinRe.X, 9);
+            Assert.Equal(0.0, zMinRe.Y, 9);
+            Assert.Equal(-farFt, zMinRe.Z, 9);
+            Assert.Equal(zeroNearBox.LengthFeet, zMaxRe.X, 9);
+            Assert.Equal(zMaxFt - zMinFt, zMaxRe.Y, 9);
+            Assert.Equal(0.0, zMaxRe.Z, 9);
         }
 
         [Fact]
