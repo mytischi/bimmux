@@ -436,6 +436,71 @@ namespace Bimmux.RevitDaemon
     internal static class ViewCapturer
     {
         private const string DefaultInspectViewName = "Bimmux_Inspect_3D";
+        internal const double DefaultExtentMarginFraction = 0.12;
+        internal const int PaddedExtentSafetyMarginPx = 8;
+
+        /// <summary>
+        /// Pure-managed policy helper deciding whether a captured Revit view should expand its
+        /// export extent before ExportImage runs (non-sheet 2D views such as DraftingView,
+        /// FloorPlan, CeilingPlan, Section, Elevation, Detail).
+        /// </summary>
+        internal static bool ShouldExpandCaptureExtent(string viewTypeName)
+        {
+            return PngBorderPadder.ShouldPadCapturedViewType(viewTypeName);
+        }
+
+        /// <summary>
+        /// Pure-managed 2D extent expander: expands [minX..maxX, minY..maxY] symmetrically by
+        /// <paramref name="marginFraction"/> of each span (default 12%) so Revit's rasterizer
+        /// renders genuine white canvas margin around outermost strokes before ExportImage runs.
+        /// Handles reversed bounds and degenerate 1D/0D extents cleanly.
+        /// </summary>
+        internal static (double MinX, double MinY, double MaxX, double MaxY) ExpandViewExtentWithMargin(
+            double minX,
+            double minY,
+            double maxX,
+            double maxY,
+            double marginFraction = DefaultExtentMarginFraction)
+        {
+            double loX = Math.Min(minX, maxX);
+            double hiX = Math.Max(minX, maxX);
+            double loY = Math.Min(minY, maxY);
+            double hiY = Math.Max(minY, maxY);
+
+            double frac = (double.IsNaN(marginFraction) || double.IsInfinity(marginFraction) || marginFraction < 0.0)
+                ? 0.0
+                : marginFraction;
+
+            double spanX = hiX - loX;
+            double spanY = hiY - loY;
+
+            const double eps = 1e-6;
+            double padX;
+            double padY;
+            if (spanX > eps && spanY > eps)
+            {
+                padX = spanX * frac;
+                padY = spanY * frac;
+            }
+            else if (spanX > eps)
+            {
+                padX = spanX * frac;
+                padY = frac > 0.0 ? Math.Max(spanX * frac, 1e-3) : 0.0;
+            }
+            else if (spanY > eps)
+            {
+                padY = spanY * frac;
+                padX = frac > 0.0 ? Math.Max(spanY * frac, 1e-3) : 0.0;
+            }
+            else
+            {
+                double minHalf = frac > 0.0 ? Math.Max(frac, 1e-3) : 0.0;
+                padX = minHalf;
+                padY = minHalf;
+            }
+
+            return (loX - padX, loY - padY, hiX + padX, hiY + padY);
+        }
 
         public static Dictionary<string, object> Capture(
             UIApplication uiapp,
@@ -582,36 +647,61 @@ namespace Bimmux.RevitDaemon
             Directory.CreateDirectory(tempDir);
 
             bool shouldPad = PngBorderPadder.ShouldPadCapturedViewType(targetView.ViewType.ToString());
+            bool shouldExpandExtent = ShouldExpandCaptureExtent(targetView.ViewType.ToString());
+            bool hasExplicitMarginPx = paramObj != null && paramObj.ContainsKey("margin_px") && paramObj["margin_px"] != null;
             int requestedMarginPx = Math.Max(0, Math.Min(128, JsonCodec.GetInt(paramObj, "margin_px", PngBorderPadder.DefaultNonSheetMarginPx)));
+            double extentMarginFraction = Math.Max(0.0, Math.Min(0.5, GetDouble(paramObj, "extent_margin_fraction", DefaultExtentMarginFraction)));
             int appliedMarginPx = 0;
+            bool usedPaddedUiView = false;
 
             try
             {
                 string tempPrefix = Path.Combine(tempDir, "capture");
-                var opts = new ImageExportOptions
+                string produced = null;
+
+                if (shouldExpandExtent && extentMarginFraction > 0.0)
                 {
-                    FilePath = tempPrefix,
-                    ExportRange = ExportRange.SetOfViews,
-                    ZoomType = ZoomFitType.FitToPage,
-                    FitDirection = FitDirectionType.Horizontal,
-                    PixelSize = widthPx,
-                    ImageResolution = ImageResolution.DPI_150,
-                    HLRandWFViewsFileType = ImageFileType.PNG,
-                    ShadowViewsFileType = ImageFileType.PNG,
-                    ShouldCreateWebSite = false
-                };
-                opts.SetViewsAndSheets(new List<ElementId> { targetView.Id });
+                    usedPaddedUiView = TryExportViaPaddedUiView(
+                        uiDoc,
+                        doc,
+                        targetView,
+                        tempDir,
+                        tempPrefix,
+                        widthPx,
+                        extentMarginFraction,
+                        out produced);
+                }
 
-                doc.ExportImage(opts);
+                if (!usedPaddedUiView)
+                {
+                    var opts = new ImageExportOptions
+                    {
+                        FilePath = tempPrefix,
+                        ExportRange = ExportRange.SetOfViews,
+                        ZoomType = ZoomFitType.FitToPage,
+                        FitDirection = FitDirectionType.Horizontal,
+                        PixelSize = widthPx,
+                        ImageResolution = ImageResolution.DPI_150,
+                        HLRandWFViewsFileType = ImageFileType.PNG,
+                        ShadowViewsFileType = ImageFileType.PNG,
+                        ShouldCreateWebSite = false
+                    };
+                    opts.SetViewsAndSheets(new List<ElementId> { targetView.Id });
 
-                var produced = Directory.GetFiles(tempDir, "*.png")
-                    .OrderByDescending(f => new FileInfo(f).Length)
-                    .FirstOrDefault();
+                    doc.ExportImage(opts);
+
+                    produced = Directory.GetFiles(tempDir, "*.png")
+                        .OrderByDescending(f => new FileInfo(f).Length)
+                        .FirstOrDefault();
+                }
 
                 if (string.IsNullOrEmpty(produced) || !File.Exists(produced))
                     throw new InvalidOperationException($"Revit ExportImage did not produce a PNG for view '{targetView.Name}'.");
 
-                appliedMarginPx = PngBorderPadder.CopyOrPadPngFile(produced, fullOutPath, shouldPad, requestedMarginPx);
+                int marginToApply = shouldPad
+                    ? (usedPaddedUiView && !hasExplicitMarginPx ? PaddedExtentSafetyMarginPx : requestedMarginPx)
+                    : 0;
+                appliedMarginPx = PngBorderPadder.CopyOrPadPngFile(produced, fullOutPath, marginToApply > 0, marginToApply);
             }
             finally
             {
@@ -630,10 +720,226 @@ namespace Bimmux.RevitDaemon
                 ["display_style"] = targetView.DisplayStyle.ToString(),
                 ["width_px"] = widthPx,
                 ["margin_px"] = appliedMarginPx,
+                ["export_extent_padded"] = usedPaddedUiView,
+                ["export_range"] = usedPaddedUiView ? "VisibleRegionOfCurrentView" : "SetOfViews",
                 ["file_size_bytes"] = fi.Exists ? fi.Length : 0L,
                 ["section_box_applied"] = sectionBoxApplied,
                 ["framed_elements_count"] = framedCount
             };
+        }
+
+        private static bool IsReasonableCoordinate(double v)
+        {
+            return !double.IsNaN(v) && !double.IsInfinity(v) && Math.Abs(v) < 1e5;
+        }
+
+        private static bool TryComputePaddedViewZoomCorners(
+            Document doc,
+            View view,
+            double marginFraction,
+            out XYZ corner1,
+            out XYZ corner2)
+        {
+            corner1 = null;
+            corner2 = null;
+            if (doc == null || view == null)
+                return false;
+
+            bool cropActive = false;
+            try { cropActive = view.CropBoxActive; } catch { }
+
+            if (cropActive)
+            {
+                try
+                {
+                    var cb = view.CropBox;
+                    if (cb != null && cb.Transform != null && cb.Min != null && cb.Max != null &&
+                        IsReasonableCoordinate(cb.Min.X) && IsReasonableCoordinate(cb.Min.Y) &&
+                        IsReasonableCoordinate(cb.Max.X) && IsReasonableCoordinate(cb.Max.Y))
+                    {
+                        var (expMinX, expMinY, expMaxX, expMaxY) = ExpandViewExtentWithMargin(
+                            cb.Min.X, cb.Min.Y, cb.Max.X, cb.Max.Y, marginFraction);
+                        double midZ = (IsReasonableCoordinate(cb.Min.Z) && IsReasonableCoordinate(cb.Max.Z))
+                            ? 0.5 * (cb.Min.Z + cb.Max.Z)
+                            : 0.0;
+                        corner1 = cb.Transform.OfPoint(new XYZ(expMinX, expMinY, midZ));
+                        corner2 = cb.Transform.OfPoint(new XYZ(expMaxX, expMaxY, midZ));
+                        return true;
+                    }
+                }
+                catch { }
+            }
+
+            XYZ origin = view.Origin ?? XYZ.Zero;
+            XYZ right = view.RightDirection;
+            XYZ up = view.UpDirection;
+            XYZ viewDir = view.ViewDirection;
+            if (right == null || up == null || right.GetLength() < 1e-6 || up.GetLength() < 1e-6)
+                return false;
+            right = right.Normalize();
+            up = up.Normalize();
+            viewDir = (viewDir != null && viewDir.GetLength() >= 1e-6)
+                ? viewDir.Normalize()
+                : right.CrossProduct(up).Normalize();
+
+            double minU = double.PositiveInfinity, maxU = double.NegativeInfinity;
+            double minV = double.PositiveInfinity, maxV = double.NegativeInfinity;
+            double minW = double.PositiveInfinity, maxW = double.NegativeInfinity;
+            int found = 0;
+
+            void AccumulatePoint(XYZ pt)
+            {
+                if (pt == null || !IsReasonableCoordinate(pt.X) || !IsReasonableCoordinate(pt.Y) || !IsReasonableCoordinate(pt.Z))
+                    return;
+                XYZ rel = pt - origin;
+                double u = rel.DotProduct(right);
+                double v = rel.DotProduct(up);
+                double w = rel.DotProduct(viewDir);
+                if (!IsReasonableCoordinate(u) || !IsReasonableCoordinate(v) || !IsReasonableCoordinate(w))
+                    return;
+                if (u < minU) minU = u;
+                if (u > maxU) maxU = u;
+                if (v < minV) minV = v;
+                if (v > maxV) maxV = v;
+                if (w < minW) minW = w;
+                if (w > maxW) maxW = w;
+                found++;
+            }
+
+            foreach (Element el in new FilteredElementCollector(doc, view.Id).WhereElementIsNotElementType())
+            {
+                if (el == null || el.Id == view.Id || el is View || el is Viewport)
+                    continue;
+
+                BoundingBoxXYZ bb = null;
+                try { bb = el.get_BoundingBox(view); } catch { }
+                if (bb != null && bb.Min != null && bb.Max != null &&
+                    IsReasonableCoordinate(bb.Min.X) && IsReasonableCoordinate(bb.Min.Y) && IsReasonableCoordinate(bb.Min.Z) &&
+                    IsReasonableCoordinate(bb.Max.X) && IsReasonableCoordinate(bb.Max.Y) && IsReasonableCoordinate(bb.Max.Z))
+                {
+                    double[] xs = { bb.Min.X, bb.Max.X };
+                    double[] ys = { bb.Min.Y, bb.Max.Y };
+                    double[] zs = { bb.Min.Z, bb.Max.Z };
+                    for (int ix = 0; ix < 2; ix++)
+                    for (int iy = 0; iy < 2; iy++)
+                    for (int iz = 0; iz < 2; iz++)
+                    {
+                        AccumulatePoint(new XYZ(xs[ix], ys[iy], zs[iz]));
+                    }
+                    continue;
+                }
+
+                if (el is CurveElement ce && ce.GeometryCurve != null && ce.GeometryCurve.IsBound)
+                {
+                    try
+                    {
+                        AccumulatePoint(ce.GeometryCurve.GetEndPoint(0));
+                        AccumulatePoint(ce.GeometryCurve.GetEndPoint(1));
+                    }
+                    catch { }
+                }
+            }
+
+            if (found == 0 || double.IsInfinity(minU) || double.IsInfinity(minV))
+                return false;
+
+            var (eMinU, eMinV, eMaxU, eMaxV) = ExpandViewExtentWithMargin(minU, minV, maxU, maxV, marginFraction);
+            double midW = double.IsInfinity(minW) ? 0.0 : 0.5 * (minW + maxW);
+            corner1 = origin + right * eMinU + up * eMinV + viewDir * midW;
+            corner2 = origin + right * eMaxU + up * eMaxV + viewDir * midW;
+            return true;
+        }
+
+        private static bool TryExportViaPaddedUiView(
+            UIDocument uiDoc,
+            Document doc,
+            View targetView,
+            string tempDir,
+            string tempPrefix,
+            int widthPx,
+            double marginFraction,
+            out string producedPng)
+        {
+            producedPng = null;
+            if (uiDoc == null || doc == null || targetView == null)
+                return false;
+
+            if (!TryComputePaddedViewZoomCorners(doc, targetView, marginFraction, out XYZ corner1, out XYZ corner2))
+                return false;
+
+            View previousActiveView = null;
+            bool switchedActiveView = false;
+            bool wasAlreadyOpen = false;
+            UIView uiView = null;
+            IList<XYZ> prevZoomCorners = null;
+
+            try
+            {
+                previousActiveView = uiDoc.ActiveView;
+                wasAlreadyOpen = uiDoc.GetOpenUIViews().Any(v => v.ViewId == targetView.Id);
+
+                if (previousActiveView == null || previousActiveView.Id != targetView.Id)
+                {
+                    uiDoc.ActiveView = targetView;
+                    switchedActiveView = true;
+                }
+
+                uiView = uiDoc.GetOpenUIViews().FirstOrDefault(v => v.ViewId == targetView.Id);
+                if (uiView == null)
+                    return false;
+
+                try { prevZoomCorners = uiView.GetZoomCorners(); } catch { }
+
+                uiView.ZoomAndCenterRectangle(corner1, corner2);
+                try { uiDoc.RefreshActiveView(); } catch { }
+
+                var opts = new ImageExportOptions
+                {
+                    FilePath = tempPrefix,
+                    ExportRange = ExportRange.VisibleRegionOfCurrentView,
+                    ZoomType = ZoomFitType.FitToPage,
+                    FitDirection = FitDirectionType.Horizontal,
+                    PixelSize = widthPx,
+                    ImageResolution = ImageResolution.DPI_150,
+                    HLRandWFViewsFileType = ImageFileType.PNG,
+                    ShadowViewsFileType = ImageFileType.PNG,
+                    ShouldCreateWebSite = false
+                };
+
+                doc.ExportImage(opts);
+
+                producedPng = Directory.GetFiles(tempDir, "*.png")
+                    .OrderByDescending(f => new FileInfo(f).Length)
+                    .FirstOrDefault();
+
+                return !string.IsNullOrEmpty(producedPng) && File.Exists(producedPng);
+            }
+            catch
+            {
+                producedPng = null;
+                try
+                {
+                    foreach (var leftover in Directory.GetFiles(tempDir, "*.png"))
+                        File.Delete(leftover);
+                }
+                catch { }
+                return false;
+            }
+            finally
+            {
+                if (wasAlreadyOpen && uiView != null && prevZoomCorners != null && prevZoomCorners.Count == 2)
+                {
+                    try { uiView.ZoomAndCenterRectangle(prevZoomCorners[0], prevZoomCorners[1]); } catch { }
+                }
+                if (switchedActiveView && previousActiveView != null && previousActiveView.IsValidObject)
+                {
+                    try { uiDoc.ActiveView = previousActiveView; } catch { }
+                }
+                if (!wasAlreadyOpen && uiView != null)
+                {
+                    try { uiView.Close(); } catch { }
+                }
+            }
         }
 
         private static View FindViewByName(Document doc, string name)

@@ -387,7 +387,15 @@ namespace Bimmux.RevitDaemon
                         if (constrainedFt > 1e-4)
                             heightFt = constrainedFt;
                     }
-                    double thicknessMm = Math.Round(UnitUtils.ConvertFromInternalUnits(w.Width, UnitTypeId.Millimeters), 1);
+                    double? wallWidthFt = (!double.IsNaN(w.Width) && !double.IsInfinity(w.Width) && w.Width > 1e-6)
+                        ? (double?)w.Width
+                        : null;
+                    double? wallThicknessMm = ResolvePulledThicknessMm(
+                        TryGetCompoundStructureWidthFt(w.WallType),
+                        new[] { wallWidthFt });
+                    double thicknessMm = wallThicknessMm ?? Math.Round(UnitUtils.ConvertFromInternalUnits(w.Width, UnitTypeId.Millimeters), 2);
+                    if (w.WallType != null && w.WallType.Kind != WallKind.Curtain && wallThicknessMm.HasValue)
+                        TryRegisterPulledSystemType("wall", w.WallType.Name, wallThicknessMm, outSystemTypes, seenSystemTypeNames);
 
                     var fields = new Dictionary<string, object>(StringComparer.Ordinal)
                     {
@@ -502,6 +510,21 @@ namespace Bimmux.RevitDaemon
                         ["structural"] = structural,
                         ["boundary"] = outerLoop
                     };
+                    double? floorThicknessMm = TryExtractHostThicknessMm(
+                        f.FloorType,
+                        f,
+                        new[]
+                        {
+                            BuiltInParameter.FLOOR_ATTR_DEFAULT_THICKNESS_PARAM,
+                            BuiltInParameter.FLOOR_ATTR_THICKNESS_PARAM,
+                            BuiltInParameter.STRUCTURAL_FLOOR_CORE_THICKNESS
+                        },
+                        allowBboxZFallback: true);
+                    if (floorThicknessMm.HasValue)
+                    {
+                        fields["thickness_mm"] = floorThicknessMm.Value;
+                        TryRegisterPulledSystemType("floor", f.FloorType?.Name, floorThicknessMm, outSystemTypes, seenSystemTypeNames);
+                    }
                     if (openingLoops.Count > 0)
                         fields["openings"] = openingLoops;
                     outElements.Add(Wrap(f, "floor", track, fields));
@@ -528,6 +551,16 @@ namespace Bimmux.RevitDaemon
                         ["offset"] = ctx.FromFeet(offsetFt),
                         ["boundary"] = outerLoop
                     };
+                    double? ceilingThicknessMm = TryExtractHostThicknessMm(
+                        typeEl as HostObjAttributes,
+                        c,
+                        new[] { BuiltInParameter.CEILING_THICKNESS },
+                        allowBboxZFallback: true);
+                    if (ceilingThicknessMm.HasValue)
+                    {
+                        fields["thickness_mm"] = ceilingThicknessMm.Value;
+                        TryRegisterPulledSystemType("ceiling", typeEl?.Name, ceilingThicknessMm, outSystemTypes, seenSystemTypeNames);
+                    }
                     if (openingLoops.Count > 0)
                         fields["openings"] = openingLoops;
                     outElements.Add(Wrap(c, "ceiling", track, fields));
@@ -565,6 +598,21 @@ namespace Bimmux.RevitDaemon
                     double? slopeDeg = TryExtractRoofSlopeDeg(targetDoc, r, sketchId);
                     if (slopeDeg.HasValue && slopeDeg.Value > 0.0)
                         fields["slope_deg"] = slopeDeg.Value;
+
+                    double? roofThicknessMm = TryExtractHostThicknessMm(
+                        r.RoofType,
+                        r,
+                        new[]
+                        {
+                            BuiltInParameter.ROOF_ATTR_DEFAULT_THICKNESS_PARAM,
+                            BuiltInParameter.ROOF_ATTR_THICKNESS_PARAM
+                        },
+                        allowBboxZFallback: !slopeDeg.HasValue || slopeDeg.Value <= 0.01);
+                    if (roofThicknessMm.HasValue)
+                    {
+                        fields["thickness_mm"] = roofThicknessMm.Value;
+                        TryRegisterPulledSystemType("roof", r.RoofType?.Name, roofThicknessMm, outSystemTypes, seenSystemTypeNames);
+                    }
 
                     outElements.Add(Wrap(r, "roof", track, fields));
                 }
@@ -1712,6 +1760,139 @@ namespace Bimmux.RevitDaemon
             }
 
             return list;
+        }
+
+        internal static double? ResolvePulledThicknessMm(
+            double? compoundWidthFt,
+            IEnumerable<double?> paramThicknessesFt = null,
+            double? bboxThicknessFt = null)
+        {
+            const double minFt = 1e-6;
+            if (compoundWidthFt.HasValue && !double.IsNaN(compoundWidthFt.Value) &&
+                !double.IsInfinity(compoundWidthFt.Value) && compoundWidthFt.Value > minFt)
+            {
+                return Math.Round(compoundWidthFt.Value * ViewCoordProjector.MmPerFoot, 2);
+            }
+
+            if (paramThicknessesFt != null)
+            {
+                foreach (var cand in paramThicknessesFt)
+                {
+                    if (cand.HasValue && !double.IsNaN(cand.Value) &&
+                        !double.IsInfinity(cand.Value) && cand.Value > minFt)
+                    {
+                        return Math.Round(cand.Value * ViewCoordProjector.MmPerFoot, 2);
+                    }
+                }
+            }
+
+            if (bboxThicknessFt.HasValue && !double.IsNaN(bboxThicknessFt.Value) &&
+                !double.IsInfinity(bboxThicknessFt.Value) && bboxThicknessFt.Value > minFt)
+            {
+                return Math.Round(bboxThicknessFt.Value * ViewCoordProjector.MmPerFoot, 2);
+            }
+
+            return null;
+        }
+
+        internal static bool TryRegisterPulledSystemType(
+            string kind,
+            string typeName,
+            double? thicknessMm,
+            List<object> outSystemTypes,
+            HashSet<string> seenSystemTypeKeys)
+        {
+            if (outSystemTypes == null || seenSystemTypeKeys == null)
+                return false;
+
+            string normKind = (kind ?? string.Empty).Trim().ToLowerInvariant();
+            string normName = (typeName ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(normKind) || string.IsNullOrEmpty(normName))
+                return false;
+
+            if (!thicknessMm.HasValue || double.IsNaN(thicknessMm.Value) ||
+                double.IsInfinity(thicknessMm.Value) || thicknessMm.Value <= 0.0)
+            {
+                return false;
+            }
+
+            double roundedMm = Math.Round(thicknessMm.Value, 2);
+            if (roundedMm <= 0.0)
+                return false;
+
+            string dedupKey = normKind + ":" + normName;
+            if (!seenSystemTypeKeys.Add(dedupKey))
+                return false;
+
+            outSystemTypes.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["kind"] = normKind,
+                ["name"] = normName,
+                ["thickness_mm"] = roundedMm
+            });
+            return true;
+        }
+
+        private static double? TryGetCompoundStructureWidthFt(HostObjAttributes hostType)
+        {
+            if (hostType == null)
+                return null;
+            try
+            {
+                var cs = hostType.GetCompoundStructure();
+                if (cs != null)
+                {
+                    double w = cs.GetWidth();
+                    if (!double.IsNaN(w) && !double.IsInfinity(w) && w > 1e-6)
+                        return w;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static double? TryExtractHostThicknessMm(
+            HostObjAttributes hostType,
+            Element instance,
+            BuiltInParameter[] fallbackBips,
+            bool allowBboxZFallback)
+        {
+            double? compoundWidthFt = TryGetCompoundStructureWidthFt(hostType);
+            if (compoundWidthFt.HasValue)
+                return ResolvePulledThicknessMm(compoundWidthFt);
+
+            var paramCandidates = new List<double?>();
+            if (fallbackBips != null)
+            {
+                foreach (var bip in fallbackBips)
+                {
+                    var pInst = instance?.get_Parameter(bip);
+                    if (pInst != null && pInst.HasValue && pInst.StorageType == StorageType.Double)
+                        paramCandidates.Add(pInst.AsDouble());
+
+                    var pType = hostType?.get_Parameter(bip);
+                    if (pType != null && pType.HasValue && pType.StorageType == StorageType.Double)
+                        paramCandidates.Add(pType.AsDouble());
+                }
+            }
+
+            double? bboxThicknessFt = null;
+            if (allowBboxZFallback && instance != null)
+            {
+                try
+                {
+                    var bb = instance.get_BoundingBox(null);
+                    if (bb != null && bb.Min != null && bb.Max != null)
+                    {
+                        double dz = bb.Max.Z - bb.Min.Z;
+                        if (!double.IsNaN(dz) && !double.IsInfinity(dz) && dz > 1e-6)
+                            bboxThicknessFt = dz;
+                    }
+                }
+                catch { }
+            }
+
+            return ResolvePulledThicknessMm(null, paramCandidates, bboxThicknessFt);
         }
 
         private static void EnrichPulledDoorOrWindow(

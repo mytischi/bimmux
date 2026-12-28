@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 from PIL import Image, ImageDraw
@@ -430,3 +431,435 @@ def test_live_drawings_visual_qa_cli_end_to_end(tmp_path: Path) -> None:
     data = json.loads(out_report.read_text(encoding="utf-8"))
     assert data["passed"] is True
     assert "OVERALL: PASS" in proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# v3 Re-Audit Hardening Tests (N1, P1, P2, N3, I1 edge-ink, I3 pre-pad, I6)
+# ---------------------------------------------------------------------------
+
+
+def _write_bimc_zip(path: Path, project: dict) -> Path:
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("project.json", json.dumps(project, indent=2))
+    return path
+
+
+def _make_sample_ir_and_bimc(
+    *,
+    bimc_wall_th_mm: float = 150.0,
+    bimc_floor_th_mm: float = 400.0,
+    bimc_win_w_mm: float = 610.0,
+    bimc_win_h_mm: float = 610.0,
+    bimc_door_flip_hand: bool = True,
+    use_family_for_window: bool = False,
+) -> tuple[dict, dict]:
+    ir_doc = {
+        "schema_version": "0.4",
+        "units": "mm",
+        "system_types": [
+            {"kind": "wall", "name": "Generic - 150mm", "thickness_mm": 150.0},
+            {"kind": "floor", "name": "Generic Floor - 400mm", "thickness_mm": 400.0},
+        ],
+        "elements": [
+            {
+                "sync_key": "wall/w1",
+                "kind": "wall",
+                "type_name": "Generic - 150mm",
+                "thickness_mm": 150.0,
+            },
+            {
+                "sync_key": "floor/f1",
+                "kind": "floor",
+                "type_name": "Generic Floor - 400mm",
+                "thickness_mm": 400.0,
+            },
+            {
+                "sync_key": "win/w01",
+                "kind": "family_instance",
+                "revit": {"category": "Windows"},
+                "parameters": {
+                    "Width": {"value": 610.0, "unit": "mm"},
+                    "Height": {"value": 610.0, "unit": "mm"},
+                },
+                "extensions": {
+                    "ifc": {"class": "IfcWindow"},
+                    "opening_dims_mm": [610.0, 610.0],
+                },
+            },
+            {
+                "sync_key": "door/d01",
+                "kind": "family_instance",
+                "revit": {"category": "Doors"},
+                "parameters": {
+                    "Width": {"value": 900.0, "unit": "mm"},
+                    "Height": {"value": 2100.0, "unit": "mm"},
+                },
+                "extensions": {
+                    "ifc": {"class": "IfcDoor"},
+                    "opening_dims_mm": [900.0, 2100.0],
+                    "hinge_side": "end",
+                },
+            },
+        ],
+    }
+
+    bimc_project: dict = {
+        "library": {
+            "lib_w": {"guid": "guid-wall-150", "kind": "type:wall", "name": "Generic - 150mm"},
+            "lib_f": {"guid": "guid-floor-400", "kind": "type:floor", "name": "Generic Floor - 400mm"},
+            "lib_d": {"guid": "guid-door-900", "kind": "type:door", "name": "Door 900x2100"},
+            "lib_win": {"guid": "guid-win-610", "kind": "type:window", "name": "Window 610x610"},
+            "lib_win_fam": {"guid": "guid-fam-win", "kind": "family:window", "name": "Fixed Window"},
+        },
+        "types": {
+            "wall": {
+                "Generic - 150mm": {"guid": "guid-wall-150", "thickness": bimc_wall_th_mm},
+            },
+            "floor": {
+                "Generic Floor - 400mm": {"guid": "guid-floor-400", "thickness": bimc_floor_th_mm},
+            },
+            "door": {
+                "Door 900x2100": {"guid": "guid-door-900", "width": 900.0, "height": 2100.0, "sill": 0.0},
+            },
+            "window": {}
+            if use_family_for_window
+            else {
+                "Window 610x610": {
+                    "guid": "guid-win-610",
+                    "width": bimc_win_w_mm,
+                    "height": bimc_win_h_mm,
+                    "sill": 900.0,
+                },
+            },
+        },
+        "families": {
+            "Fixed Window": {
+                "guid": "guid-fam-win",
+                "types": {
+                    "Window 610x610": {
+                        "Width": bimc_win_w_mm,
+                        "Height": bimc_win_h_mm,
+                    }
+                },
+            }
+        }
+        if use_family_for_window
+        else {},
+        "elements": {
+            "el_1": {
+                "category": "wall",
+                "type": "guid-wall-150",
+                "params": {"bimmux_sync_key": "wall/w1"},
+            },
+            "el_2": {
+                "category": "floor",
+                "type": "guid-floor-400",
+                "params": {"bimmux_sync_key": "floor/f1"},
+            },
+            "el_3": {
+                "category": "window",
+                "type": "guid-win-610",
+                **({"family": "guid-fam-win"} if use_family_for_window else {}),
+                "params": {"bimmux_sync_key": "win/w01"},
+            },
+            "el_4": {
+                "category": "door",
+                "type": "guid-door-900",
+                "flip_hand": bimc_door_flip_hand,
+                "params": {"bimmux_sync_key": "door/d01"},
+            },
+        },
+    }
+    return ir_doc, bimc_project
+
+
+def test_positive_b3_b4_bimc_geometry_parity_passes_zip_and_raw_json(tmp_path: Path) -> None:
+    ir_doc, bimc_proj = _make_sample_ir_and_bimc()
+    zip_path = _write_bimc_zip(tmp_path / "model.bimc", bimc_proj)
+    res_zip = oracle.check_bimc_geometry_parity(ir_doc, zip_path)
+    assert res_zip["passed"], f"Expected ZIP parity PASS, got {res_zip['failures']}"
+    assert res_zip["checked_thickness"] == 2
+    assert res_zip["checked_openings"] == 2
+    assert res_zip["checked_hinges"] == 1
+
+    # Also verify family-based window resolution + raw JSON .bimc
+    ir_fam, bimc_fam = _make_sample_ir_and_bimc(use_family_for_window=True)
+    raw_path = tmp_path / "model_raw.bimc"
+    raw_path.write_text(json.dumps(bimc_fam), encoding="utf-8")
+    res_raw = oracle.check_bimc_geometry_parity(ir_fam, raw_path)
+    assert res_raw["passed"], f"Expected raw JSON parity PASS, got {res_raw['failures']}"
+
+
+def test_negative_b3_fails_when_wall_150_or_floor_400_becomes_200_repro_n1(tmp_path: Path) -> None:
+    # Reproduce N1: 150 mm wall and 400 mm floor both reverted to 200 mm in .bimc
+    ir_doc, bimc_proj = _make_sample_ir_and_bimc(bimc_wall_th_mm=200.0, bimc_floor_th_mm=200.0)
+    bimc_path = _write_bimc_zip(tmp_path / "n1_repro.bimc", bimc_proj)
+
+    res = oracle.check_bimc_geometry_parity(ir_doc, bimc_path)
+    assert not res["passed"]
+    codes = [m["code"] for m in res["mismatches"]]
+    assert codes.count("B3_THICKNESS_MISMATCH") == 2
+    assert any("wall/w1" in f and "150.00 mm" in f and "200.00 mm" in f for f in res["failures"])
+    assert any("floor/f1" in f and "400.00 mm" in f and "200.00 mm" in f for f in res["failures"])
+
+
+def test_negative_b3_fails_when_window_610x610_becomes_1200x1500_repro_p2(tmp_path: Path) -> None:
+    # Reproduce P2: 610x610 window silently fell back to 1200x1500 in .bimc
+    for use_fam in (False, True):
+        ir_doc, bimc_proj = _make_sample_ir_and_bimc(
+            bimc_win_w_mm=1200.0,
+            bimc_win_h_mm=1500.0,
+            use_family_for_window=use_fam,
+        )
+        bimc_path = _write_bimc_zip(tmp_path / f"p2_repro_{use_fam}.bimc", bimc_proj)
+
+        res = oracle.check_bimc_geometry_parity(ir_doc, bimc_path)
+        assert not res["passed"]
+        assert any(m["code"] == "B3_OPENING_SIZE_MISMATCH" and m["sync_key"] == "win/w01" for m in res["mismatches"])
+        assert any("B3_OPENING_SIZE_MISMATCH" in f and "win/w01" in f for f in res["failures"])
+
+
+def test_negative_b4_fails_when_door_flip_hand_disagrees_with_hinge_side_repro_p1(tmp_path: Path) -> None:
+    # Reproduce P1: IR hinge_side="end" expects flip_hand=True, but .bimc has flip_hand=False
+    ir_doc, bimc_proj = _make_sample_ir_and_bimc(bimc_door_flip_hand=False)
+    bimc_path = _write_bimc_zip(tmp_path / "p1_repro.bimc", bimc_proj)
+
+    res = oracle.check_bimc_geometry_parity(ir_doc, bimc_path)
+    assert not res["passed"]
+    assert any(m["code"] == "B4_DOOR_HINGE_MISMATCH" and m["sync_key"] == "door/d01" for m in res["mismatches"])
+    assert any("B4_DOOR_HINGE_MISMATCH" in f and "hinge_side='end'" in f for f in res["failures"])
+
+
+def test_negative_missing_view_png_fails_loudly_repro_n3(tmp_path: Path) -> None:
+    missing_png = tmp_path / "does_not_exist.png"
+
+    # Direct check_border_clipping must FAIL with MISSING_EXPECTED_PNG (never skip/crash)
+    res_border = oracle.check_border_clipping(missing_png, label="drafting_view")
+    assert not res_border["passed"]
+    assert res_border.get("code") == "MISSING_EXPECTED_PNG"
+    assert any("MISSING_EXPECTED_PNG" in f for f in res_border["failures"])
+
+    # evaluate_sheet_pair with a missing border view PNG must FAIL
+    revit = _make_sheet_png(tmp_path / "revit_n3.png")
+    bimcraft = _make_sheet_png(tmp_path / "bimcraft_n3.png")
+    rep = oracle.evaluate_sheet_pair(
+        sheet_size_mm=SHEET_MM,
+        viewports=VIEWPORTS,
+        revit_sheet_png=revit,
+        bimcraft_sheet_png=bimcraft,
+        titleblock_roi_mm=TITLEBLOCK_MM,
+        min_px_per_mm=2.0,
+        min_ink_mm2=20.0,
+        border_views=[("missing_draft", missing_png)],
+    )
+    assert not rep["passed"]
+    assert any("MISSING_EXPECTED_PNG" in f for f in rep["failures"])
+
+    # CLI runner with a missing PNG in views_json must exit 1 with MISSING_EXPECTED_PNG
+    views_json = tmp_path / "missing_views.json"
+    views_json.write_text(
+        json.dumps({"border_views": [{"label": "missing_draft", "path": "does_not_exist.png"}]}),
+        encoding="utf-8",
+    )
+    out_report = tmp_path / "missing_report.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "tests" / "live_drawings_visual_qa.py"),
+            "--views-json",
+            str(views_json),
+            "--out-report",
+            str(out_report),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    cli_data = json.loads(out_report.read_text(encoding="utf-8"))
+    assert not cli_data["passed"]
+    assert any("MISSING_EXPECTED_PNG" in f for f in cli_data["failures"])
+
+
+def test_accepted_unsupported_view_exception_vs_unlisted_missing_viewport(tmp_path: Path) -> None:
+    vps_with_draft = [
+        oracle.ViewportROI("vp/plan_l1", 10.0, 75.0, 80.0, 130.0, "view/plan_l1", "Level 1", view_kind="floor_plan"),
+        oracle.ViewportROI("vp/draft_wall", 90.0, 75.0, 160.0, 130.0, "view/draft_wall", "Wall Drafting", view_kind="drafting"),
+    ]
+    revit = Image.new("RGB", IMG_SIZE, (255, 255, 255))
+    d_rev = ImageDraw.Draw(revit)
+    for vp in vps_with_draft:
+        _draw_box_geometry(d_rev, (vp.x0_mm, vp.y0_mm, vp.x1_mm, vp.y1_mm))
+    _draw_titleblock(d_rev, TITLEBLOCK_MM)
+    rev_path = tmp_path / "revit_draft.png"
+    revit.save(rev_path)
+
+    # BIMCraft renders plan_l1 + titleblock, but omits draft_wall
+    bimcraft = Image.new("RGB", IMG_SIZE, (255, 255, 255))
+    d_bc = ImageDraw.Draw(bimcraft)
+    _draw_box_geometry(d_bc, (10.0, 75.0, 80.0, 130.0))
+    _draw_titleblock(d_bc, TITLEBLOCK_MM)
+    bc_path = tmp_path / "bimcraft_draft.png"
+    bimcraft.save(bc_path)
+
+    # 1. Without declaring 'drafting' accepted, missing viewport MUST FAIL
+    rep_strict = oracle.evaluate_sheet_pair(
+        sheet_size_mm=SHEET_MM,
+        viewports=vps_with_draft,
+        revit_sheet_png=rev_path,
+        bimcraft_sheet_png=bc_path,
+        titleblock_roi_mm=TITLEBLOCK_MM,
+        min_px_per_mm=2.0,
+        min_ink_mm2=20.0,
+    )
+    assert not rep_strict["passed"]
+    assert any("vp/draft_wall" in f for f in rep_strict["failures"])
+
+    # 2. Explicitly accepting 'drafting' passes AND records it transparently in accepted_exceptions[]
+    rep_accepted = oracle.evaluate_sheet_pair(
+        sheet_size_mm=SHEET_MM,
+        viewports=vps_with_draft,
+        revit_sheet_png=rev_path,
+        bimcraft_sheet_png=bc_path,
+        titleblock_roi_mm=TITLEBLOCK_MM,
+        min_px_per_mm=2.0,
+        min_ink_mm2=20.0,
+        accepted_unsupported_view_kinds=("drafting",),
+    )
+    assert rep_accepted["passed"], f"Expected accepted drafting exception to pass, got {rep_accepted['failures']}"
+    assert len(rep_accepted["accepted_exceptions"]) == 1
+    exc = rep_accepted["accepted_exceptions"][0]
+    assert exc["sync_key"] == "vp/draft_wall"
+    assert exc["view_kind"] == "drafting"
+    assert exc["revit_has_ink"] is True
+    assert exc["revit_ink_mm2"] > 0.0
+
+    # 3. Even when 'drafting' is accepted, if Revit itself has 0 ink for it, it MUST FAIL
+    rev_blank_draft = Image.new("RGB", IMG_SIZE, (255, 255, 255))
+    d_rbd = ImageDraw.Draw(rev_blank_draft)
+    _draw_box_geometry(d_rbd, (10.0, 75.0, 80.0, 130.0))
+    _draw_titleblock(d_rbd, TITLEBLOCK_MM)
+    rev_blank_path = tmp_path / "revit_blank_draft.png"
+    rev_blank_draft.save(rev_blank_path)
+
+    rep_rev_empty = oracle.evaluate_sheet_pair(
+        sheet_size_mm=SHEET_MM,
+        viewports=vps_with_draft,
+        revit_sheet_png=rev_blank_path,
+        bimcraft_sheet_png=bc_path,
+        titleblock_roi_mm=TITLEBLOCK_MM,
+        min_px_per_mm=2.0,
+        min_ink_mm2=20.0,
+        accepted_unsupported_view_kinds=("drafting",),
+    )
+    assert not rep_rev_empty["passed"]
+    assert any("vp/draft_wall" in f and "0 Revit ink" in f for f in rep_rev_empty["failures"])
+
+
+def test_edge_based_i1_passes_solid_grey_wall_fill_vs_white_outline_while_erased_fails(tmp_path: Path) -> None:
+    vps = [
+        oracle.ViewportROI("vp/detail_door", 10.0, 20.0, 90.0, 120.0, "view/detail", "Door Detail"),
+        oracle.ViewportROI("vp/sec_aa", 105.0, 20.0, 185.0, 120.0, "view/sec", "Section A-A"),
+    ]
+    # Revit: hollow white-filled wall (2px dark outline only) in detail_door + normal lines in sec_aa
+    rev_img = Image.new("RGB", IMG_SIZE, (255, 255, 255))
+    dr = ImageDraw.Draw(rev_img)
+    x0, y0, x1, y1 = oracle.paper_mm_to_px_box((18.0, 30.0, 82.0, 110.0), SHEET_MM, IMG_SIZE)
+    dr.rectangle([x0, y0, x1, y1], outline=(20, 20, 20), width=2)
+    _draw_box_geometry(dr, (105.0, 20.0, 185.0, 120.0))
+    rev_path = tmp_path / "rev_edge.png"
+    rev_img.save(rev_path)
+
+    # BIMCraft: solid grey-filled cut wall (huge raw ink > 6x Revit, identical perimeter!) in detail_door
+    bc_img_ok = Image.new("RGB", IMG_SIZE, (255, 255, 255))
+    db = ImageDraw.Draw(bc_img_ok)
+    db.rectangle([x0, y0, x1, y1], fill=(150, 150, 150), outline=(20, 20, 20), width=2)
+    _draw_box_geometry(db, (105.0, 20.0, 185.0, 120.0))
+    bc_ok_path = tmp_path / "bc_edge_ok.png"
+    bc_img_ok.save(bc_ok_path)
+
+    res_ok = oracle.check_viewport_ink(SHEET_MM, vps, rev_path, bc_ok_path, min_ink_mm2=50.0)
+    assert res_ok["passed"], f"Solid grey fill vs white outline should PASS edge-based I1: {res_ok['failures']}"
+    det_row = next(v for v in res_ok["viewports"] if v["sync_key"] == "vp/detail_door")
+    # Confirm raw ratio would have tripped (> 3.5) while edge_ratio is near 1.0!
+    assert det_row["raw_ratio"] > 5.0
+    assert 0.3 <= det_row["edge_ratio"] <= 3.5
+
+    # Erased viewport (sec_aa has only 1 tiny stray dot ~ 0.25 mm2 < 50 mm2) MUST still FAIL hard
+    bc_img_erased = Image.new("RGB", IMG_SIZE, (255, 255, 255))
+    de = ImageDraw.Draw(bc_img_erased)
+    de.rectangle([x0, y0, x1, y1], fill=(150, 150, 150), outline=(20, 20, 20), width=2)
+    sx0, sy0, _, _ = oracle.paper_mm_to_px_box((105.0, 20.0, 185.0, 120.0), SHEET_MM, IMG_SIZE)
+    de.point((sx0 + 10, sy0 + 10), fill=(0, 0, 0))
+    bc_erased_path = tmp_path / "bc_edge_erased.png"
+    bc_img_erased.save(bc_erased_path)
+
+    res_erased = oracle.check_viewport_ink(SHEET_MM, vps, rev_path, bc_erased_path, min_ink_mm2=50.0)
+    assert not res_erased["passed"]
+    assert any("vp/sec_aa" in f for f in res_erased["failures"])
+
+
+def test_negative_i3_pre_pad_inner_clipping_catches_masked_shaved_line(tmp_path: Path) -> None:
+    # Simulate a shaved bottom line at y=119 of a 160x120 export, then post-padded with 24px white border
+    pad = 24
+    inner_w, inner_h = 160, 120
+    full_img = Image.new("RGB", (inner_w + 2 * pad, inner_h + 2 * pad), (255, 255, 255))
+    draw = ImageDraw.Draw(full_img)
+    # Line sits right on the bottom edge of the pre-pad image (y = pad + inner_h - 1)
+    draw.line([pad + 10, pad + inner_h - 1, pad + inner_w - 10, pad + inner_h - 1], fill=(0, 0, 0), width=2)
+    masked_path = tmp_path / "masked_clip.png"
+    full_img.save(masked_path)
+
+    # Outer ring looks clean, but expected_pad_px=24 catches the pre-pad shaved bottom line!
+    res = oracle.check_border_clipping(masked_path, margin_px=2, expected_pad_px=pad, label="drafting")
+    assert not res["passed"]
+    assert res["border_ink_px"] == 0
+    assert res["inner_border_ink_px"] > 0
+    assert res["inner_edges_px"]["bottom"] > 0
+    assert any("pre-pad inner border clipping" in f for f in res["failures"])
+
+    # Genuinely inset image (content inset 16px inside pre-pad area) passes BOTH outer & inner rings
+    clean_img = Image.new("RGB", (inner_w + 2 * pad, inner_h + 2 * pad), (255, 255, 255))
+    ImageDraw.Draw(clean_img).rectangle(
+        [pad + 16, pad + 16, pad + inner_w - 16, pad + inner_h - 16], outline=(0, 0, 0), width=2
+    )
+    clean_path = tmp_path / "clean_inset.png"
+    clean_img.save(clean_path)
+
+    res_ok = oracle.check_border_clipping(clean_path, margin_px=2, expected_pad_px=pad, label="drafting")
+    assert res_ok["passed"]
+    assert res_ok["inner_border_ink_px"] == 0
+
+
+def test_i6_default_registration_shift_threshold_fails_12mm_and_warns_4mm(tmp_path: Path) -> None:
+    revit = _make_sheet_png(tmp_path / "revit_shift_def.png")
+    bc_warn = _make_sheet_png(tmp_path / "bc_shift_4mm.png", viewport_shifts={"vp/plan_l1": (4.0, 0.0)})
+    bc_fail = _make_sheet_png(tmp_path / "bc_shift_12mm.png", viewport_shifts={"vp/plan_l1": (12.0, 0.0)})
+
+    # 4 mm shift: passes default 10 mm error gate, surfaces clear > 2 mm warning!
+    rep_warn = oracle.evaluate_sheet_pair(
+        sheet_size_mm=SHEET_MM,
+        viewports=[VIEWPORTS[0]],
+        revit_sheet_png=revit,
+        bimcraft_sheet_png=bc_warn,
+        titleblock_roi_mm=TITLEBLOCK_MM,
+        min_px_per_mm=2.0,
+        min_ink_mm2=20.0,
+        max_shift_mm=14.0,
+    )
+    assert rep_warn["passed"], f"4mm shift should pass default 10mm error gate, got {rep_warn['failures']}"
+    assert any("I6 registration shift warning" in w and "vp/plan_l1" in w for w in rep_warn["warnings"])
+
+    # 12 mm shift: FAILS default 10 mm error gate even when caller omits max_registration_shift_mm!
+    rep_fail = oracle.evaluate_sheet_pair(
+        sheet_size_mm=SHEET_MM,
+        viewports=[VIEWPORTS[0]],
+        revit_sheet_png=revit,
+        bimcraft_sheet_png=bc_fail,
+        titleblock_roi_mm=TITLEBLOCK_MM,
+        min_px_per_mm=2.0,
+        min_ink_mm2=20.0,
+        max_shift_mm=14.0,
+    )
+    assert not rep_fail["passed"]
+    assert any("I6 registration shift" in f and "vp/plan_l1" in f for f in rep_fail["failures"])

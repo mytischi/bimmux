@@ -758,5 +758,121 @@ namespace Bimmux.RevitDaemon.Tests
             var d0 = Assert.IsType<Dictionary<string, object>>(doorList[0]);
             Assert.Equal("end", d0["hinge_side"]);
         }
+
+        // ------------------------------------------------------------------
+        // 9. N1: Pulled floor/wall/roof/ceiling thickness & system_types[]
+        // ------------------------------------------------------------------
+
+        [Fact]
+        public void ResolvePulledThicknessMm_PrefersCompoundThenParamsThenBboxAndRounds()
+        {
+            // Compound width takes precedence (e.g. 400 mm floor slab)
+            double? floorMm = SyncEngine.ResolvePulledThicknessMm(
+                compoundWidthFt: 400.0 / 304.8,
+                paramThicknessesFt: new double?[] { 200.0 / 304.8 },
+                bboxThicknessFt: 250.0 / 304.8);
+            Assert.Equal(400.0, floorMm.Value, 2);
+
+            // Falls back to first positive finite parameter when compound width is absent/zero
+            double? wallMm = SyncEngine.ResolvePulledThicknessMm(
+                compoundWidthFt: null,
+                paramThicknessesFt: new double?[] { 0.0, double.NaN, 150.0 / 304.8, 300.0 / 304.8 },
+                bboxThicknessFt: 200.0 / 304.8);
+            Assert.Equal(150.0, wallMm.Value, 2);
+
+            // Falls back to bbox Z thickness when neither compound nor parameter is valid
+            double? ceilMm = SyncEngine.ResolvePulledThicknessMm(
+                compoundWidthFt: 0.0,
+                paramThicknessesFt: new double?[] { null, -1.0 },
+                bboxThicknessFt: 57.5 / 304.8);
+            Assert.Equal(57.5, ceilMm.Value, 2);
+
+            // Returns null when no positive finite candidate exists
+            Assert.Null(SyncEngine.ResolvePulledThicknessMm(null, new double?[] { 0.0, double.PositiveInfinity }, 0.0));
+        }
+
+        [Fact]
+        public void TryRegisterPulledSystemType_DeduplicatesByKindAndNameCaseInsensitively()
+        {
+            var outSystemTypes = new List<object>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // Emit wall, floor, roof, ceiling types
+            Assert.True(SyncEngine.TryRegisterPulledSystemType("wall", "Generic - 150mm", 150.0, outSystemTypes, seen));
+            Assert.True(SyncEngine.TryRegisterPulledSystemType("floor", "Generic Floor - 400mm", 400.0, outSystemTypes, seen));
+            Assert.True(SyncEngine.TryRegisterPulledSystemType("roof", "Generic Roof - 250mm", 250.0, outSystemTypes, seen));
+            Assert.True(SyncEngine.TryRegisterPulledSystemType("ceiling", "Compound Ceiling - 57mm", 57.15, outSystemTypes, seen));
+
+            // Duplicate (same kind + name, different casing/whitespace) is ignored
+            Assert.False(SyncEngine.TryRegisterPulledSystemType("FLOOR", "  generic floor - 400mm ", 400.0, outSystemTypes, seen));
+            Assert.False(SyncEngine.TryRegisterPulledSystemType("wall", "Generic - 150mm", 150.0, outSystemTypes, seen));
+
+            // Same name under a DIFFERENT kind IS allowed
+            Assert.True(SyncEngine.TryRegisterPulledSystemType("floor", "Generic - 150mm", 150.0, outSystemTypes, seen));
+
+            // Invalid inputs (empty name, non-positive or NaN thickness) are rejected
+            Assert.False(SyncEngine.TryRegisterPulledSystemType("wall", "", 150.0, outSystemTypes, seen));
+            Assert.False(SyncEngine.TryRegisterPulledSystemType("wall", "Zero Wall", 0.0, outSystemTypes, seen));
+            Assert.False(SyncEngine.TryRegisterPulledSystemType("floor", "Bad Floor", double.NaN, outSystemTypes, seen));
+
+            Assert.Equal(5, outSystemTypes.Count);
+            var floorEntry = outSystemTypes
+                .OfType<Dictionary<string, object>>()
+                .Single(d => (string)d["kind"] == "floor" && (string)d["name"] == "Generic Floor - 400mm");
+            Assert.Equal(400.0, Convert.ToDouble(floorEntry["thickness_mm"]), 2);
+        }
+
+        // ------------------------------------------------------------------
+        // 10. X3 / F1: Pre-export padded 2D view extent expansion math
+        // ------------------------------------------------------------------
+
+        [Theory]
+        [InlineData("DraftingView", true)]
+        [InlineData("FloorPlan", true)]
+        [InlineData("CeilingPlan", true)]
+        [InlineData("Section", true)]
+        [InlineData("Elevation", true)]
+        [InlineData("Detail", true)]
+        [InlineData("DrawingSheet", false)]
+        [InlineData("ThreeD", false)]
+        public void ShouldExpandCaptureExtent_MatchesNonSheet2DViews(string viewTypeName, bool expected)
+        {
+            Assert.Equal(expected, ViewCapturer.ShouldExpandCaptureExtent(viewTypeName));
+        }
+
+        [Fact]
+        public void ExpandViewExtentWithMargin_PadsSymmetricallyAndHandlesDegenerateExtents()
+        {
+            // Standard 10 x 5 rectangle with default 12% margin -> padX = 1.2, padY = 0.6
+            var (x0, y0, x1, y1) = ViewCapturer.ExpandViewExtentWithMargin(0.0, 0.0, 10.0, 5.0);
+            Assert.Equal(-1.2, x0, 6);
+            Assert.Equal(-0.6, y0, 6);
+            Assert.Equal(11.2, x1, 6);
+            Assert.Equal(5.6, y1, 6);
+
+            // Reversed bounds still produce ordered expanded rectangle
+            var (rx0, ry0, rx1, ry1) = ViewCapturer.ExpandViewExtentWithMargin(20.0, 10.0, 10.0, 0.0, 0.10);
+            Assert.Equal(9.0, rx0, 6);
+            Assert.Equal(-1.0, ry0, 6);
+            Assert.Equal(21.0, rx1, 6);
+            Assert.Equal(11.0, ry1, 6);
+
+            // Degenerate horizontal line (spanY == 0) still gets positive non-zero height
+            var (hx0, hy0, hx1, hy1) = ViewCapturer.ExpandViewExtentWithMargin(0.0, 5.0, 10.0, 5.0, 0.12);
+            Assert.Equal(-1.2, hx0, 6);
+            Assert.Equal(11.2, hx1, 6);
+            Assert.True(hy1 - hy0 > 2.0, $"Expected non-zero Y height for horizontal line, got {hy1 - hy0}");
+
+            // Degenerate single point still produces a valid non-zero box
+            var (px0, py0, px1, py1) = ViewCapturer.ExpandViewExtentWithMargin(3.0, 4.0, 3.0, 4.0, 0.12);
+            Assert.True(px1 > px0 && py1 > py0);
+
+            // Zero or negative margin leaves bounds unchanged
+            var (zx0, zy0, zx1, zy1) = ViewCapturer.ExpandViewExtentWithMargin(1.0, 2.0, 5.0, 8.0, 0.0);
+            Assert.Equal(1.0, zx0, 6);
+            Assert.Equal(2.0, zy0, 6);
+            Assert.Equal(5.0, zx1, 6);
+            Assert.Equal(8.0, zy1, 6);
+        }
     }
 }
