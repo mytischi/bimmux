@@ -178,7 +178,9 @@ namespace Bimmux.RevitDaemon
             double nearIr,
             string kind = "section",
             long? markerId = null,
-            (double X, double Y)? markWorldFt = null)
+            (double X, double Y)? markWorldFt = null,
+            string hostViewKey = null,
+            long? hostViewId = null)
         {
             var dict = new Dictionary<string, object>(StringComparer.Ordinal)
             {
@@ -193,6 +195,10 @@ namespace Bimmux.RevitDaemon
                 dict["marker_id"] = markerId.Value;
             if (markWorldFt.HasValue)
                 dict["mark_ft"] = new List<object> { markWorldFt.Value.X, markWorldFt.Value.Y };
+            if (!string.IsNullOrWhiteSpace(hostViewKey))
+                dict["host_view_key"] = hostViewKey.Trim();
+            if (hostViewId.HasValue && hostViewId.Value > 0)
+                dict["host_view_id"] = hostViewId.Value;
             return JsonCodec.Serialize(dict);
         }
 
@@ -317,7 +323,7 @@ namespace Bimmux.RevitDaemon
             return false;
         }
 
-        private static bool TryReadFrameJsonPoint2(string frameJson, string key, out double x, out double y)
+        internal static bool TryReadFrameJsonPoint2(string frameJson, string key, out double x, out double y)
         {
             x = 0.0;
             y = 0.0;
@@ -666,7 +672,7 @@ namespace Bimmux.RevitDaemon
                     }
                 }
 
-                // Never rename or re-crop adopted views!
+                // Never rename adopted views; explicit IR crop is applied in ApplyPlanViewProperties when provided.
                 if (!adopted)
                 {
                     if (!string.IsNullOrWhiteSpace(name) && !string.Equals(targetView.Name, name, StringComparison.Ordinal))
@@ -792,6 +798,49 @@ namespace Bimmux.RevitDaemon
             }
         }
 
+        /// <summary>
+        /// Pure-managed decision helper for plan view crop application:
+        /// returns <c>false</c> when a View Template locks crop or when an adopted view has no explicit IR crop;
+        /// returns <c>true</c> whenever IR explicitly provides crop bounds (including on adopted plan views!)
+        /// or for non-adopted views where <c>crop: null</c> may deactivate cropping.
+        /// </summary>
+        internal static bool ShouldApplyPlanCrop(bool adopted, bool hasExplicitCrop, bool hasViewTemplate)
+        {
+            if (hasViewTemplate)
+                return false;
+            if (adopted && !hasExplicitCrop)
+                return false;
+            return true;
+        }
+
+        internal static bool TryReadPlanCropBounds(
+            object cropObj,
+            out double u0,
+            out double v0,
+            out double u1,
+            out double v1)
+        {
+            u0 = v0 = u1 = v1 = 0.0;
+            if (cropObj == null)
+                return false;
+
+            if (cropObj is IList<object> bbox && bbox.Count == 2 &&
+                TryReadPoint2(bbox[0], out u0, out v0) &&
+                TryReadPoint2(bbox[1], out u1, out v1))
+            {
+                return true;
+            }
+
+            if (cropObj is Dictionary<string, object> dict &&
+                dict.TryGetValue("min", out var minRaw) && TryReadPoint2(minRaw, out u0, out v0) &&
+                dict.TryGetValue("max", out var maxRaw) && TryReadPoint2(maxRaw, out u1, out v1))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
         private static void ApplyPlanViewProperties(
             BimBuildContext b,
             View view,
@@ -821,50 +870,49 @@ namespace Bimmux.RevitDaemon
                     view.Scale = scaleInt;
             }
 
-            if (adopted)
+            double u0 = 0.0, v0 = 0.0, u1 = 0.0, v1 = 0.0;
+            bool hasCropKey = viewObj.TryGetValue("crop", out var cropObj);
+            bool hasExplicitCrop = hasCropKey && TryReadPlanCropBounds(cropObj, out u0, out v0, out u1, out v1);
+
+            if (!ShouldApplyPlanCrop(adopted, hasExplicitCrop, hasTemplate))
                 return;
 
-            if (viewObj.TryGetValue("crop", out var cropObj))
+            if (hasExplicitCrop)
             {
-                if (cropObj == null)
-                {
-                    if (view.CropBoxActive)
-                        view.CropBoxActive = false;
-                }
-                else if (cropObj is IList<object> bbox && bbox.Count == 2 &&
-                         TryReadPoint2(bbox[0], out double u0, out double v0) &&
-                         TryReadPoint2(bbox[1], out double u1, out double v1))
-                {
-                    view.CropBoxActive = true;
-                    var corners = ViewCoordProjector.PlanCropCornersWorldFeet(
-                        u0, v0, u1, v1,
-                        b.Ctx.ToFeetFactor, b.Ctx.OriginFeet.X, b.Ctx.OriginFeet.Y,
-                        b.Ctx.RotationRad, level.ProjectElevation);
+                view.CropBoxActive = true;
+                var corners = ViewCoordProjector.PlanCropCornersWorldFeet(
+                    u0, v0, u1, v1,
+                    b.Ctx.ToFeetFactor, b.Ctx.OriginFeet.X, b.Ctx.OriginFeet.Y,
+                    b.Ctx.RotationRad, level.ProjectElevation);
 
-                    var csm = view.GetCropRegionShapeManager();
-                    if (csm != null && csm.CanHaveShape)
+                var csm = view.GetCropRegionShapeManager();
+                if (csm != null && csm.CanHaveShape)
+                {
+                    var loop = new CurveLoop();
+                    for (int i = 0; i < 4; i++)
                     {
-                        var loop = new CurveLoop();
-                        for (int i = 0; i < 4; i++)
-                        {
-                            var a = corners[i];
-                            var c = corners[(i + 1) % 4];
-                            loop.Append(Line.CreateBound(new XYZ(a.X, a.Y, a.Z), new XYZ(c.X, c.Y, c.Z)));
-                        }
-                        csm.SetCropShape(loop);
+                        var a = corners[i];
+                        var c = corners[(i + 1) % 4];
+                        loop.Append(Line.CreateBound(new XYZ(a.X, a.Y, a.Z), new XYZ(c.X, c.Y, c.Z)));
                     }
-                    else
-                    {
-                        var cb = view.CropBox;
-                        double minX = corners.Min(p => p.X);
-                        double maxX = corners.Max(p => p.X);
-                        double minY = corners.Min(p => p.Y);
-                        double maxY = corners.Max(p => p.Y);
-                        cb.Min = new XYZ(minX, minY, cb.Min.Z);
-                        cb.Max = new XYZ(maxX, maxY, cb.Max.Z);
-                        view.CropBox = cb;
-                    }
+                    csm.SetCropShape(loop);
                 }
+                else
+                {
+                    var cb = view.CropBox;
+                    double minX = corners.Min(p => p.X);
+                    double maxX = corners.Max(p => p.X);
+                    double minY = corners.Min(p => p.Y);
+                    double maxY = corners.Max(p => p.Y);
+                    cb.Min = new XYZ(minX, minY, cb.Min.Z);
+                    cb.Max = new XYZ(maxX, maxY, cb.Max.Z);
+                    view.CropBox = cb;
+                }
+            }
+            else if (hasCropKey && cropObj == null)
+            {
+                if (view.CropBoxActive)
+                    view.CropBoxActive = false;
             }
 
             if (viewObj.TryGetValue("crop_visible", out var cvObj) && cvObj != null)
@@ -1107,16 +1155,31 @@ namespace Bimmux.RevitDaemon
 
                     var farClipParam = targetSection.get_Parameter(BuiltInParameter.VIEWER_BOUND_FAR_CLIPPING);
                     if (farClipParam != null && !farClipParam.IsReadOnly)
-                        farClipParam.Set(hasFar ? 1 : 0);
+                    {
+                        int wantClip = hasFar ? 1 : 0;
+                        if (farClipParam.AsInteger() != wantClip)
+                        {
+                            farClipParam.Set(wantClip);
+                            if (hasFar)
+                                doc.Regenerate();
+                        }
+                    }
 
                     if (hasFar)
                     {
                         var farOffsetParam = targetSection.get_Parameter(BuiltInParameter.VIEWER_BOUND_OFFSET_FAR);
                         if (farOffsetParam != null && !farOffsetParam.IsReadOnly)
                         {
-                            double depthFt = (farIr - nearIr) * b.Ctx.ToFeetFactor;
-                            if (depthFt > 1e-4)
-                                farOffsetParam.Set(depthFt);
+                            var secOrig = targetSection.Origin;
+                            double fallbackDepthFt = (farIr - nearIr) * b.Ctx.ToFeetFactor;
+                            double offsetFt = ViewCoordProjector.ComputeRevitFarClipOffsetFeet(
+                                box.StartWorldFeet,
+                                box.LookDirection,
+                                (secOrig.X, secOrig.Y, secOrig.Z),
+                                farIr * b.Ctx.ToFeetFactor,
+                                fallbackDepthFt);
+                            if (offsetFt > 1e-4)
+                                farOffsetParam.Set(offsetFt);
                         }
                     }
 
@@ -1297,6 +1360,12 @@ namespace Bimmux.RevitDaemon
             long? markerId = TryReadFrameJsonLong(priorFrameJson, "marker_id", out long existingMarkerId)
                 ? (long?)existingMarkerId
                 : null;
+            string resolvedHostViewKey = !string.IsNullOrWhiteSpace(hostViewKey)
+                ? hostViewKey.Trim()
+                : TryReadFrameJsonString(priorFrameJson, "host_view_key");
+            long? resolvedHostViewId = TryReadFrameJsonLong(priorFrameJson, "host_view_id", out long existingHostId)
+                ? (long?)existingHostId
+                : null;
 
             bool needsRecreate = false;
             if (targetElev != null)
@@ -1364,6 +1433,13 @@ namespace Bimmux.RevitDaemon
             if (targetElev == null)
             {
                 var hostPlan = ResolveHostPlanForElevation(doc, hostViewKey, viewFramesByKey, syncKey);
+                resolvedHostViewId = hostPlan.Id.Value;
+                if (string.IsNullOrWhiteSpace(resolvedHostViewKey))
+                {
+                    var hostTrack = ElementTracker.TryRead(hostPlan);
+                    if (!string.IsNullOrWhiteSpace(hostTrack?.SyncKey))
+                        resolvedHostViewKey = hostTrack.SyncKey.Trim();
+                }
                 double hostZFt = hostPlan.GenLevel != null ? hostPlan.GenLevel.ProjectElevation : b.Ctx.OriginFeet.Z;
 
                 XYZ markerPos;
@@ -1471,16 +1547,31 @@ namespace Bimmux.RevitDaemon
 
                     var farClipParam = targetElev.get_Parameter(BuiltInParameter.VIEWER_BOUND_FAR_CLIPPING);
                     if (farClipParam != null && !farClipParam.IsReadOnly)
-                        farClipParam.Set(hasFar ? 1 : 0);
+                    {
+                        int wantClip = hasFar ? 1 : 0;
+                        if (farClipParam.AsInteger() != wantClip)
+                        {
+                            farClipParam.Set(wantClip);
+                            if (hasFar)
+                                doc.Regenerate();
+                        }
+                    }
 
                     if (hasFar)
                     {
                         var farOffsetParam = targetElev.get_Parameter(BuiltInParameter.VIEWER_BOUND_OFFSET_FAR);
                         if (farOffsetParam != null && !farOffsetParam.IsReadOnly)
                         {
-                            double depthFt = (farIr - nearIr) * b.Ctx.ToFeetFactor;
-                            if (depthFt > 1e-4)
-                                farOffsetParam.Set(depthFt);
+                            var elevOrig = targetElev.Origin;
+                            double fallbackDepthFt = (farIr - nearIr) * b.Ctx.ToFeetFactor;
+                            double offsetFt = ViewCoordProjector.ComputeRevitFarClipOffsetFeet(
+                                box.StartWorldFeet,
+                                box.LookDirection,
+                                (elevOrig.X, elevOrig.Y, elevOrig.Z),
+                                farIr * b.Ctx.ToFeetFactor,
+                                fallbackDepthFt);
+                            if (offsetFt > 1e-4)
+                                farOffsetParam.Set(offsetFt);
                         }
                     }
 
@@ -1493,7 +1584,14 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
-            string newFrameJson = SerializeSectionFrameJson(box, nearIr, kind: "elevation", markerId: markerId, markWorldFt: newMarkWorldFt);
+            string newFrameJson = SerializeSectionFrameJson(
+                box,
+                nearIr,
+                kind: "elevation",
+                markerId: markerId,
+                markWorldFt: newMarkWorldFt,
+                hostViewKey: resolvedHostViewKey,
+                hostViewId: resolvedHostViewId);
             string storedFrameJson = adopted && !string.IsNullOrWhiteSpace(priorFrameJson) ? priorFrameJson : newFrameJson;
             string originOwner = adopted ? ElementTracker.OriginOwnerAdoptedNative : ElementTracker.OriginOwnerBimmuxCreated;
             ElementTracker.Write(targetElev, syncKey, drawingsSourceId, contentHash, originOwner);

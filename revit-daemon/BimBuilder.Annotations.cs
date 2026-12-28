@@ -1330,8 +1330,93 @@ namespace Bimmux.RevitDaemon
             }
 
             var cloud = RevisionCloud.Create(doc, frame.View, revId, curves);
+
+            // Apply per-element graphic override matching requested OST_Lines style (P7)
+            string appliedStyleName = null;
+            string reqStyleName = JsonCodec.GetString(itemObj, "style")?.Trim();
+            if (!string.IsNullOrEmpty(reqStyleName))
+            {
+                if (annCtx.LineStylesByName.TryGetValue(reqStyleName, out var styleGs) &&
+                    styleGs != null && styleGs.GraphicsStyleCategory != null)
+                {
+                    var cat = styleGs.GraphicsStyleCategory;
+                    var ogs = new OverrideGraphicSettings();
+                    if (cat.LineColor != null && cat.LineColor.IsValid)
+                        ogs.SetProjectionLineColor(cat.LineColor);
+                    int? weight = cat.GetLineWeight(GraphicsStyleType.Projection);
+                    if (weight.HasValue && weight.Value >= 1 && weight.Value <= 16)
+                        ogs.SetProjectionLineWeight(weight.Value);
+                    var patId = cat.GetLinePatternId(GraphicsStyleType.Projection);
+                    if (patId != null && patId != ElementId.InvalidElementId)
+                        ogs.SetProjectionLinePatternId(patId);
+                    try
+                    {
+                        frame.View.SetElementOverrides(cloud.Id, ogs);
+                        appliedStyleName = cat.Name;
+                    }
+                    catch (Exception ex)
+                    {
+                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["source"] = "drawings",
+                            ["severity"] = "warning",
+                            ["code"] = "DRAWING_LINE_STYLE_OVERRIDE_FAILED",
+                            ["sync_key"] = syncKey,
+                            ["style"] = reqStyleName,
+                            ["message"] = $"Could not apply line style override '{reqStyleName}' to revision_cloud '{syncKey}': {ex.Message}"
+                        });
+                    }
+                }
+                else
+                {
+                    b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["source"] = "drawings",
+                        ["severity"] = "warning",
+                        ["code"] = "DRAWING_LINE_STYLE_MISSING",
+                        ["sync_key"] = syncKey,
+                        ["style"] = reqStyleName,
+                        ["message"] = $"Line style '{reqStyleName}' for revision_cloud '{syncKey}' was not found in OST_Lines; keeping default revision cloud graphics."
+                    });
+                }
+            }
+
+            // Warn when IR arc_length differs significantly from document-controlled RevisionCloudSpacing (P7)
+            if (itemObj.TryGetValue("arc_length", out var alObj) && alObj != null)
+            {
+                try
+                {
+                    double reqArcIr = Convert.ToDouble(alObj, CultureInfo.InvariantCulture);
+                    double reqArcMm = reqArcIr * frame.UnitsToFeet(b.Ctx) * ViewCoordProjector.MmPerFoot;
+                    var revSettings = RevisionSettings.GetRevisionSettings(doc);
+                    if (revSettings != null && revSettings.RevisionCloudSpacing > 1e-6)
+                    {
+                        int effScale = frame.Kind == "sheet" ? 1 : Math.Max(1, frame.View.Scale);
+                        double actualArcMm = ViewCoordProjector.PaperFeetToModelMm(revSettings.RevisionCloudSpacing, effScale);
+                        if (ViewCoordProjector.DoesRevisionCloudArcLengthDrift(reqArcMm, actualArcMm))
+                        {
+                            b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["source"] = "drawings",
+                                ["severity"] = "warning",
+                                ["code"] = "DRAWING_REVCLOUD_ARC_LENGTH_DOC_CONTROLLED",
+                                ["sync_key"] = syncKey,
+                                ["requested_mm"] = Math.Round(reqArcMm, 2),
+                                ["actual_mm"] = Math.Round(actualArcMm, 2),
+                                ["message"] = $"Revision cloud '{syncKey}' requested arc_length={reqArcMm:F1} mm, but Revit controls cloud arc spacing at document level (effective {actualArcMm:F1} mm at 1:{effScale})."
+                            });
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            string rcMetaJson = !string.IsNullOrEmpty(appliedStyleName)
+                ? JsonCodec.Serialize(new Dictionary<string, object>(StringComparer.Ordinal) { ["style"] = appliedStyleName })
+                : string.Empty;
+
             ElementTracker.Write(cloud, syncKey, drawingsSourceId, contentHash, ElementTracker.OriginOwnerBimmuxCreated);
-            ElementTracker.WriteDrawingMeta(cloud, adopted: false, frameJson: string.Empty);
+            ElementTracker.WriteDrawingMeta(cloud, adopted: false, frameJson: rcMetaJson);
 
             var res = new DrawingItemApplyResult { Action = action };
             res.Elements.Add(cloud);

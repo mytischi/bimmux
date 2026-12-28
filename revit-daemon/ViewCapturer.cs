@@ -1,12 +1,434 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using Autodesk.Revit.DB;
 using Autodesk.Revit.UI;
 
 namespace Bimmux.RevitDaemon
 {
+    /// <summary>
+    /// Pure-managed PNG border padder and codec helper with ZERO RevitAPI/GDI+/WPF dependencies.
+    /// Pads standalone non-sheet 2D view PNGs with a solid white border so Revit's FitToPage export
+    /// never clips outermost drafting lines or grid bubbles against pixel row/col 0.
+    /// </summary>
+    internal static class PngBorderPadder
+    {
+        public const int DefaultNonSheetMarginPx = 24;
+
+        private static readonly byte[] PngSignature = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+        private static readonly uint[] Crc32Table = BuildCrc32Table();
+
+        private static uint[] BuildCrc32Table()
+        {
+            var table = new uint[256];
+            for (uint n = 0; n < 256; n++)
+            {
+                uint c = n;
+                for (int k = 0; k < 8; k++)
+                {
+                    c = (c & 1) != 0 ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
+                }
+                table[n] = c;
+            }
+            return table;
+        }
+
+        private static uint ComputeCrc32(byte[] typeBytes, byte[] data)
+        {
+            uint c = 0xFFFFFFFFU;
+            for (int i = 0; i < typeBytes.Length; i++)
+                c = Crc32Table[(c ^ typeBytes[i]) & 0xFF] ^ (c >> 8);
+            if (data != null)
+            {
+                for (int i = 0; i < data.Length; i++)
+                    c = Crc32Table[(c ^ data[i]) & 0xFF] ^ (c >> 8);
+            }
+            return c ^ 0xFFFFFFFFU;
+        }
+
+        private static uint ComputeAdler32(byte[] data)
+        {
+            const uint mod = 65521;
+            uint s1 = 1;
+            uint s2 = 0;
+            for (int i = 0; i < data.Length; i++)
+            {
+                s1 = (s1 + data[i]) % mod;
+                s2 = (s2 + s1) % mod;
+            }
+            return (s2 << 16) | s1;
+        }
+
+        private static int ReadInt32BE(byte[] buf, int offset)
+        {
+            return (buf[offset] << 24) | (buf[offset + 1] << 16) | (buf[offset + 2] << 8) | buf[offset + 3];
+        }
+
+        private static void WriteUInt32BE(Stream s, uint val)
+        {
+            s.WriteByte((byte)((val >> 24) & 0xFF));
+            s.WriteByte((byte)((val >> 16) & 0xFF));
+            s.WriteByte((byte)((val >> 8) & 0xFF));
+            s.WriteByte((byte)(val & 0xFF));
+        }
+
+        private static void WriteChunk(Stream s, string type, byte[] data)
+        {
+            byte[] typeBytes = { (byte)type[0], (byte)type[1], (byte)type[2], (byte)type[3] };
+            WriteUInt32BE(s, (uint)(data?.Length ?? 0));
+            s.Write(typeBytes, 0, 4);
+            if (data != null && data.Length > 0)
+                s.Write(data, 0, data.Length);
+            WriteUInt32BE(s, ComputeCrc32(typeBytes, data));
+        }
+
+        private static int PaethPredictor(int a, int b, int c)
+        {
+            int p = a + b - c;
+            int pa = Math.Abs(p - a);
+            int pb = Math.Abs(p - b);
+            int pc = Math.Abs(p - c);
+            if (pa <= pb && pa <= pc) return a;
+            if (pb <= pc) return b;
+            return c;
+        }
+
+        /// <summary>
+        /// Pure-managed policy helper deciding whether a captured Revit view should receive a white PNG border.
+        /// Sheets (<c>DrawingSheet</c>) are NEVER padded so sheet pixel-to-paper-mm coordinates remain exact.
+        /// 3D perspective/isometric views are also left unpadded.
+        /// </summary>
+        public static bool ShouldPadCapturedViewType(string viewTypeName)
+        {
+            if (string.IsNullOrWhiteSpace(viewTypeName))
+                return false;
+            string norm = viewTypeName.Trim();
+            if (string.Equals(norm, "DrawingSheet", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(norm, "ThreeD", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(norm, "Rendering", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(norm, "Walkthrough", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Decodes an 8-bit non-interlaced PNG into tightly packed RGBA bytes (<c>width * height * 4</c>).
+        /// </summary>
+        public static bool TryDecodePngToRgba(byte[] pngBytes, out int width, out int height, out byte[] rgba, out bool hadAlpha)
+        {
+            width = 0;
+            height = 0;
+            rgba = null;
+            hadAlpha = false;
+
+            if (pngBytes == null || pngBytes.Length < 33)
+                return false;
+            for (int i = 0; i < 8; i++)
+            {
+                if (pngBytes[i] != PngSignature[i])
+                    return false;
+            }
+
+            int colorType = -1;
+            int bitDepth = 0;
+            int interlace = 0;
+            byte[] palette = null;
+            byte[] trns = null;
+
+            using (var idatStream = new MemoryStream())
+            {
+                int pos = 8;
+                while (pos + 12 <= pngBytes.Length)
+                {
+                    int len = ReadInt32BE(pngBytes, pos);
+                    if (len < 0 || pos + 12L + len > pngBytes.Length)
+                        return false;
+
+                    string chunkType = new string(new[]
+                    {
+                        (char)pngBytes[pos + 4],
+                        (char)pngBytes[pos + 5],
+                        (char)pngBytes[pos + 6],
+                        (char)pngBytes[pos + 7]
+                    });
+                    int dataOff = pos + 8;
+
+                    if (chunkType == "IHDR")
+                    {
+                        if (len < 13) return false;
+                        width = ReadInt32BE(pngBytes, dataOff);
+                        height = ReadInt32BE(pngBytes, dataOff + 4);
+                        bitDepth = pngBytes[dataOff + 8];
+                        colorType = pngBytes[dataOff + 9];
+                        byte comp = pngBytes[dataOff + 10];
+                        byte filt = pngBytes[dataOff + 11];
+                        interlace = pngBytes[dataOff + 12];
+                        if (width <= 0 || height <= 0 || bitDepth != 8 || comp != 0 || filt != 0 || interlace != 0)
+                            return false;
+                    }
+                    else if (chunkType == "PLTE")
+                    {
+                        palette = new byte[len];
+                        Buffer.BlockCopy(pngBytes, dataOff, palette, 0, len);
+                    }
+                    else if (chunkType == "tRNS")
+                    {
+                        trns = new byte[len];
+                        Buffer.BlockCopy(pngBytes, dataOff, trns, 0, len);
+                    }
+                    else if (chunkType == "IDAT")
+                    {
+                        idatStream.Write(pngBytes, dataOff, len);
+                    }
+                    else if (chunkType == "IEND")
+                    {
+                        break;
+                    }
+
+                    pos += 12 + len;
+                }
+
+                if (width <= 0 || height <= 0 || colorType < 0)
+                    return false;
+
+                int srcBpp;
+                switch (colorType)
+                {
+                    case 0: srcBpp = 1; hadAlpha = false; break;
+                    case 2: srcBpp = 3; hadAlpha = false; break;
+                    case 3:
+                        if (palette == null || palette.Length < 3) return false;
+                        srcBpp = 1;
+                        hadAlpha = trns != null && trns.Length > 0;
+                        break;
+                    case 4: srcBpp = 2; hadAlpha = true; break;
+                    case 6: srcBpp = 4; hadAlpha = true; break;
+                    default: return false;
+                }
+
+                byte[] zlibData = idatStream.ToArray();
+                if (zlibData.Length < 6)
+                    return false;
+                // Check zlib header (CMF, FLG)
+                int cmf = zlibData[0];
+                int flg = zlibData[1];
+                if ((cmf & 0x0F) != 8 || (flg & 0x20) != 0 || ((cmf * 256 + flg) % 31) != 0)
+                    return false;
+
+                int stride = width * srcBpp;
+                int expectedRawLen = height * (1 + stride);
+                byte[] raw = new byte[expectedRawLen];
+
+                using (var rawMs = new MemoryStream(zlibData, 2, zlibData.Length - 2))
+                using (var deflate = new DeflateStream(rawMs, CompressionMode.Decompress))
+                {
+                    int readTotal = 0;
+                    while (readTotal < expectedRawLen)
+                    {
+                        int n = deflate.Read(raw, readTotal, expectedRawLen - readTotal);
+                        if (n <= 0) break;
+                        readTotal += n;
+                    }
+                    if (readTotal < expectedRawLen)
+                        return false;
+                }
+
+                byte[] prevRow = new byte[stride];
+                byte[] currRow = new byte[stride];
+                rgba = new byte[width * height * 4];
+
+                for (int y = 0; y < height; y++)
+                {
+                    int rowStart = y * (1 + stride);
+                    byte filter = raw[rowStart];
+                    int srcOff = rowStart + 1;
+
+                    for (int i = 0; i < stride; i++)
+                    {
+                        int x = raw[srcOff + i];
+                        int a = i >= srcBpp ? currRow[i - srcBpp] : 0;
+                        int b = prevRow[i];
+                        int c = i >= srcBpp ? prevRow[i - srcBpp] : 0;
+                        int recon;
+                        switch (filter)
+                        {
+                            case 0: recon = x; break;
+                            case 1: recon = (x + a) & 0xFF; break;
+                            case 2: recon = (x + b) & 0xFF; break;
+                            case 3: recon = (x + ((a + b) >> 1)) & 0xFF; break;
+                            case 4: recon = (x + PaethPredictor(a, b, c)) & 0xFF; break;
+                            default: return false;
+                        }
+                        currRow[i] = (byte)recon;
+                    }
+
+                    int dstRow = y * width * 4;
+                    for (int px = 0; px < width; px++)
+                    {
+                        int di = dstRow + px * 4;
+                        switch (colorType)
+                        {
+                            case 0:
+                                byte g = currRow[px];
+                                rgba[di] = g; rgba[di + 1] = g; rgba[di + 2] = g; rgba[di + 3] = 255;
+                                break;
+                            case 2:
+                                int s2 = px * 3;
+                                rgba[di] = currRow[s2]; rgba[di + 1] = currRow[s2 + 1]; rgba[di + 2] = currRow[s2 + 2]; rgba[di + 3] = 255;
+                                break;
+                            case 3:
+                                int idx = currRow[px];
+                                int pOff = idx * 3;
+                                if (pOff + 2 >= palette.Length) return false;
+                                rgba[di] = palette[pOff];
+                                rgba[di + 1] = palette[pOff + 1];
+                                rgba[di + 2] = palette[pOff + 2];
+                                rgba[di + 3] = (trns != null && idx < trns.Length) ? trns[idx] : (byte)255;
+                                break;
+                            case 4:
+                                int s4 = px * 2;
+                                byte g4 = currRow[s4];
+                                rgba[di] = g4; rgba[di + 1] = g4; rgba[di + 2] = g4; rgba[di + 3] = currRow[s4 + 1];
+                                break;
+                            case 6:
+                                int s6 = px * 4;
+                                rgba[di] = currRow[s6]; rgba[di + 1] = currRow[s6 + 1]; rgba[di + 2] = currRow[s6 + 2]; rgba[di + 3] = currRow[s6 + 3];
+                                break;
+                        }
+                    }
+
+                    var tmp = prevRow;
+                    prevRow = currRow;
+                    currRow = tmp;
+                }
+
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// Encodes tightly packed RGB (<paramref name="includeAlpha"/> = false, 3 bpp) or RGBA (4 bpp)
+        /// pixel data as a valid uncompressed-filter PNG byte array.
+        /// </summary>
+        public static byte[] EncodePng(int width, int height, byte[] pixels, bool includeAlpha)
+        {
+            int bpp = includeAlpha ? 4 : 3;
+            int stride = width * bpp;
+            byte[] scanlines = new byte[height * (1 + stride)];
+            for (int y = 0; y < height; y++)
+            {
+                int dstOff = y * (1 + stride);
+                scanlines[dstOff] = 0; // Filter: None
+                Buffer.BlockCopy(pixels, y * stride, scanlines, dstOff + 1, stride);
+            }
+
+            byte[] zlibPayload;
+            using (var zMs = new MemoryStream())
+            {
+                zMs.WriteByte(0x78);
+                zMs.WriteByte(0x9C);
+                using (var deflate = new DeflateStream(zMs, CompressionLevel.Fastest, leaveOpen: true))
+                {
+                    deflate.Write(scanlines, 0, scanlines.Length);
+                }
+                WriteUInt32BE(zMs, ComputeAdler32(scanlines));
+                zlibPayload = zMs.ToArray();
+            }
+
+            byte[] ihdr = new byte[13];
+            ihdr[0] = (byte)((width >> 24) & 0xFF);
+            ihdr[1] = (byte)((width >> 16) & 0xFF);
+            ihdr[2] = (byte)((width >> 8) & 0xFF);
+            ihdr[3] = (byte)(width & 0xFF);
+            ihdr[4] = (byte)((height >> 24) & 0xFF);
+            ihdr[5] = (byte)((height >> 16) & 0xFF);
+            ihdr[6] = (byte)((height >> 8) & 0xFF);
+            ihdr[7] = (byte)(height & 0xFF);
+            ihdr[8] = 8;
+            ihdr[9] = includeAlpha ? (byte)6 : (byte)2;
+            ihdr[10] = 0;
+            ihdr[11] = 0;
+            ihdr[12] = 0;
+
+            using (var outMs = new MemoryStream())
+            {
+                outMs.Write(PngSignature, 0, PngSignature.Length);
+                WriteChunk(outMs, "IHDR", ihdr);
+                WriteChunk(outMs, "IDAT", zlibPayload);
+                WriteChunk(outMs, "IEND", Array.Empty<byte>());
+                return outMs.ToArray();
+            }
+        }
+
+        /// <summary>
+        /// Pads <paramref name="pngBytes"/> with <paramref name="marginPx"/> solid opaque white pixels
+        /// on all 4 sides. Returns original bytes unchanged if <paramref name="marginPx"/> &lt;= 0 or if
+        /// decoding fails.
+        /// </summary>
+        public static byte[] PadPngWhiteBorder(byte[] pngBytes, int marginPx, out bool padded)
+        {
+            padded = false;
+            if (pngBytes == null || pngBytes.Length == 0 || marginPx <= 0)
+                return pngBytes;
+
+            if (!TryDecodePngToRgba(pngBytes, out int srcW, out int srcH, out byte[] srcRgba, out bool hadAlpha))
+                return pngBytes;
+
+            int dstW = srcW + 2 * marginPx;
+            int dstH = srcH + 2 * marginPx;
+            int bpp = hadAlpha ? 4 : 3;
+            byte[] dst = new byte[dstW * dstH * bpp];
+            for (int i = 0; i < dst.Length; i++)
+                dst[i] = 255;
+
+            for (int y = 0; y < srcH; y++)
+            {
+                int srcRow = y * srcW * 4;
+                int dstRow = ((y + marginPx) * dstW + marginPx) * bpp;
+                if (hadAlpha)
+                {
+                    Buffer.BlockCopy(srcRgba, srcRow, dst, dstRow, srcW * 4);
+                }
+                else
+                {
+                    for (int x = 0; x < srcW; x++)
+                    {
+                        int si = srcRow + x * 4;
+                        int di = dstRow + x * 3;
+                        dst[di] = srcRgba[si];
+                        dst[di + 1] = srcRgba[si + 1];
+                        dst[di + 2] = srcRgba[si + 2];
+                    }
+                }
+            }
+
+            padded = true;
+            return EncodePng(dstW, dstH, dst, hadAlpha);
+        }
+
+        /// <summary>
+        /// Copies <paramref name="srcPath"/> to <paramref name="dstPath"/>, adding a solid white
+        /// <paramref name="marginPx"/> border when <paramref name="shouldPad"/> is <c>true</c>.
+        /// </summary>
+        public static int CopyOrPadPngFile(string srcPath, string dstPath, bool shouldPad, int marginPx = DefaultNonSheetMarginPx)
+        {
+            if (!shouldPad || marginPx <= 0)
+            {
+                File.Copy(srcPath, dstPath, overwrite: true);
+                return 0;
+            }
+
+            byte[] raw = File.ReadAllBytes(srcPath);
+            byte[] paddedBytes = PadPngWhiteBorder(raw, marginPx, out bool padded);
+            File.WriteAllBytes(dstPath, paddedBytes);
+            return padded ? marginPx : 0;
+        }
+    }
+
     /// <summary>
     /// Captures crisp PNG screenshots of Revit views (auto-configured isometric 3D view with optional
     /// tight SectionBox around tracked/specified sync_keys, or the active/named view without modifying the document).
@@ -159,6 +581,10 @@ namespace Bimmux.RevitDaemon
             string tempDir = Path.Combine(Path.GetTempPath(), "bimmux_cap_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tempDir);
 
+            bool shouldPad = PngBorderPadder.ShouldPadCapturedViewType(targetView.ViewType.ToString());
+            int requestedMarginPx = Math.Max(0, Math.Min(128, JsonCodec.GetInt(paramObj, "margin_px", PngBorderPadder.DefaultNonSheetMarginPx)));
+            int appliedMarginPx = 0;
+
             try
             {
                 string tempPrefix = Path.Combine(tempDir, "capture");
@@ -185,7 +611,7 @@ namespace Bimmux.RevitDaemon
                 if (string.IsNullOrEmpty(produced) || !File.Exists(produced))
                     throw new InvalidOperationException($"Revit ExportImage did not produce a PNG for view '{targetView.Name}'.");
 
-                File.Copy(produced, fullOutPath, overwrite: true);
+                appliedMarginPx = PngBorderPadder.CopyOrPadPngFile(produced, fullOutPath, shouldPad, requestedMarginPx);
             }
             finally
             {
@@ -203,6 +629,7 @@ namespace Bimmux.RevitDaemon
                 ["view_mode"] = viewMode,
                 ["display_style"] = targetView.DisplayStyle.ToString(),
                 ["width_px"] = widthPx,
+                ["margin_px"] = appliedMarginPx,
                 ["file_size_bytes"] = fi.Exists ? fi.Length : 0L,
                 ["section_box_applied"] = sectionBoxApplied,
                 ["framed_elements_count"] = framedCount

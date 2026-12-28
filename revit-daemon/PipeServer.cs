@@ -237,11 +237,15 @@ namespace Bimmux.RevitDaemon
                         response = await HandlePullClashGeometryAsync(reqId, paramObj, sw).ConfigureAwait(false);
                         break;
 
+                    case "drawing_qa":
+                        response = await HandleDrawingQaAsync(reqId, paramObj, sw).ConfigureAwait(false);
+                        break;
+
                     default:
                         response = ErrorResponse(
                             reqId,
                             "METHOD_NOT_FOUND",
-                            $"Unknown RPC method '{method}'. Supported: ping, info, catalog, pull, plan, apply, capture_views, export_catalog, batch_export, pull_clash_geometry, new_document, open_document, save_document.",
+                            $"Unknown RPC method '{method}'. Supported: ping, info, catalog, pull, plan, apply, capture_views, drawing_qa, export_catalog, batch_export, pull_clash_geometry, new_document, open_document, save_document.",
                             null,
                             sw,
                             hint: "Update Bimmux.RevitDaemon.dll via revit-daemon/install.ps1 if CLI and daemon versions differ.");
@@ -1135,6 +1139,28 @@ namespace Bimmux.RevitDaemon
                 var doc = uiapp.ActiveUIDocument?.Document;
                 GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
                 return ClashGeometryExtractor.ExtractToFile(doc, paramObj);
+            }, timeoutMs: timeoutMs, suppressDialogs: false).ConfigureAwait(false);
+
+            return outcome.Ok
+                ? OkResponse(reqId, outcome.Result, outcome.Warnings, sw)
+                : ErrorResponse(reqId, outcome, sw);
+        }
+
+        private async Task<Dictionary<string, object>> HandleDrawingQaAsync(
+            string reqId,
+            Dictionary<string, object> paramObj,
+            Stopwatch sw)
+        {
+            int timeoutMs = JsonCodec.GetInt(paramObj, "timeout_ms", 30000);
+            string expectedDoc = JsonCodec.GetString(paramObj, "expected_doc", string.Empty);
+
+            var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
+            {
+                var doc = uiapp.ActiveUIDocument?.Document;
+                if (doc == null)
+                    throw new InvalidOperationException("No active Revit document is open.");
+                GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
+                return DrawingQa.RunAll(doc, paramObj);
             }, timeoutMs: timeoutMs, suppressDialogs: false).ConfigureAwait(false);
 
             return outcome.Ok

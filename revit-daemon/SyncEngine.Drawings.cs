@@ -961,6 +961,38 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
+            // 5. Lightweight R1 + R2 + R3 QA checks whenever sheets or viewports were applied
+            bool touchedSheetsOrViewports = views.Any(v =>
+                    string.Equals(JsonCodec.GetString(v, "kind", string.Empty)?.Trim(), "sheet", StringComparison.OrdinalIgnoreCase)) ||
+                pass2cItems.Count > 0;
+            if (touchedSheetsOrViewports)
+            {
+                doc.Regenerate();
+                var touchedSheetIds = new HashSet<long>();
+                foreach (var v in views)
+                {
+                    if (!string.Equals(JsonCodec.GetString(v, "kind", string.Empty)?.Trim(), "sheet", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    string sk = JsonCodec.GetString(v, "sync_key", string.Empty);
+                    if (!string.IsNullOrEmpty(sk) && viewFramesByKey.TryGetValue(sk, out var sf) && sf?.View is ViewSheet vs && vs.IsValidObject)
+                        touchedSheetIds.Add(vs.Id.Value);
+                }
+                foreach (var vpItem in pass2cItems)
+                {
+                    string shKey = JsonCodec.GetString(vpItem, "sheet_key", string.Empty)?.Trim();
+                    if (!string.IsNullOrEmpty(shKey) && viewFramesByKey.TryGetValue(shKey, out var sf) && sf?.View is ViewSheet vs && vs.IsValidObject)
+                        touchedSheetIds.Add(vs.Id.Value);
+                }
+
+                try
+                {
+                    var qaFindings = DrawingQa.RunSheetLayoutChecks(doc, touchedSheetIds.Count > 0 ? touchedSheetIds : null);
+                    if (qaFindings.Count > 0)
+                        warnings.AddRange(qaFindings);
+                }
+                catch { }
+            }
+
             return new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 ["summary"] = new Dictionary<string, object>(StringComparer.Ordinal)
@@ -1147,20 +1179,21 @@ namespace Bimmux.RevitDaemon
 
             var seenPrimaryLevelFloor = new HashSet<long>();
             var seenPrimaryLevelCeiling = new HashSet<long>();
-            double defaultArcLengthIr = 400.0 * ViewCoordProjector.FeetPerMm / ctx.ToFeetFactor;
+            double? revCloudSpacingPaperFt = null;
             try
             {
                 var revSettings = RevisionSettings.GetRevisionSettings(doc);
-                if (revSettings != null && revSettings.RevisionCloudSpacing > 1e-4)
-                    defaultArcLengthIr = Math.Round(revSettings.RevisionCloudSpacing / ctx.ToFeetFactor, 4);
+                if (revSettings != null && revSettings.RevisionCloudSpacing > 1e-6)
+                    revCloudSpacingPaperFt = revSettings.RevisionCloudSpacing;
             }
             catch
             {
-                // Keep default 400 mm when document has no RevisionSettings
+                // Keep null fallback when document has no RevisionSettings
             }
 
-            // Collect and order candidate views so parent views are pulled before detail callouts and sheets last
-            var primaryViews = new List<(View View, string Kind)>();
+            // Collect and order candidate views so plan views precede elevations/sections, parent views precede details, and sheets run last
+            var planViews = new List<(View View, string Kind)>();
+            var otherPrimaryViews = new List<(View View, string Kind)>();
             var detailViews = new List<View>();
             var sheetViews = new List<ViewSheet>();
 
@@ -1180,13 +1213,34 @@ namespace Bimmux.RevitDaemon
                     continue;
                 }
 
-                if (v is ViewPlan && v.ViewType == ViewType.FloorPlan) primaryViews.Add((v, "floor_plan"));
-                else if (v is ViewPlan && v.ViewType == ViewType.CeilingPlan) primaryViews.Add((v, "ceiling_plan"));
-                else if (v is ViewSection && v.ViewType == ViewType.Section) primaryViews.Add((v, "section"));
-                else if (v is ViewSection && v.ViewType == ViewType.Elevation) primaryViews.Add((v, "elevation"));
-                else if (v is ViewDrafting && v.ViewType == ViewType.DraftingView) primaryViews.Add((v, "drafting"));
+                if (v is ViewPlan && v.ViewType == ViewType.FloorPlan) planViews.Add((v, "floor_plan"));
+                else if (v is ViewPlan && v.ViewType == ViewType.CeilingPlan) planViews.Add((v, "ceiling_plan"));
+                else if (v is ViewSection && v.ViewType == ViewType.Section) otherPrimaryViews.Add((v, "section"));
+                else if (v is ViewSection && v.ViewType == ViewType.Elevation) otherPrimaryViews.Add((v, "elevation"));
+                else if (v is ViewDrafting && v.ViewType == ViewType.DraftingView) otherPrimaryViews.Add((v, "drafting"));
                 else if (v.ViewType == ViewType.Detail) detailViews.Add(v);
                 else if (v is ViewSheet vs && v.ViewType == ViewType.DrawingSheet) sheetViews.Add(vs);
+            }
+
+            // Pre-index ElevationMarkers by elevation ViewId so elevation pull can resolve mark & host_view_key in O(1)
+            var elevationMarkersByViewId = new Dictionary<long, ElevationMarker>();
+            if (otherPrimaryViews.Any(x => x.Kind == "elevation"))
+            {
+                foreach (ElevationMarker em in new FilteredElementCollector(doc).OfClass(typeof(ElevationMarker)))
+                {
+                    if (em == null || !em.IsValidObject) continue;
+                    int maxViews = em.MaximumViewCount;
+                    for (int idx = 0; idx < maxViews; idx++)
+                    {
+                        try
+                        {
+                            var evId = em.GetViewId(idx);
+                            if (evId != null && evId != ElementId.InvalidElementId && !elevationMarkersByViewId.ContainsKey(evId.Value))
+                                elevationMarkersByViewId[evId.Value] = em;
+                        }
+                        catch { }
+                    }
+                }
             }
 
             // Order detail views topologically by GetCalloutParentId so nested details follow their parent detail
@@ -1211,8 +1265,9 @@ namespace Bimmux.RevitDaemon
                     VisitDetail(d);
             }
 
-            var orderedViewsToPull = new List<(View View, string Kind)>(primaryViews.Count + orderedDetailViews.Count + sheetViews.Count);
-            orderedViewsToPull.AddRange(primaryViews);
+            var orderedViewsToPull = new List<(View View, string Kind)>(planViews.Count + otherPrimaryViews.Count + orderedDetailViews.Count + sheetViews.Count);
+            orderedViewsToPull.AddRange(planViews);
+            orderedViewsToPull.AddRange(otherPrimaryViews);
             foreach (var dv in orderedDetailViews)
                 orderedViewsToPull.Add((dv, "detail"));
             foreach (var sv in sheetViews)
@@ -1313,11 +1368,29 @@ namespace Bimmux.RevitDaemon
                         bool farActive = farClipParam != null && farClipParam.AsInteger() != 0;
                         if (farActive)
                         {
+                            var lookDir = (-frame.RightUnit.Y, frame.RightUnit.X, 0.0);
+                            var vOrig = v.Origin;
                             var farOffParam = v.get_Parameter(BuiltInParameter.VIEWER_BOUND_OFFSET_FAR);
                             if (farOffParam != null && farOffParam.HasValue)
-                                farVal = Math.Round(nearIr + farOffParam.AsDouble() / ctx.ToFeetFactor, 4);
+                            {
+                                double pulledFar = ViewCoordProjector.ComputePulledFarIr(
+                                    frame.StartWorldFt,
+                                    lookDir,
+                                    (vOrig.X, vOrig.Y, vOrig.Z),
+                                    farOffParam.AsDouble(),
+                                    ctx.ToFeetFactor);
+                                farVal = Math.Round(pulledFar, 4);
+                            }
                             else if (v.CropBox != null)
-                                farVal = Math.Round(nearIr + (v.CropBox.Max.Z - v.CropBox.Min.Z) / ctx.ToFeetFactor, 4);
+                            {
+                                double pulledFar = ViewCoordProjector.ComputePulledFarIr(
+                                    frame.StartWorldFt,
+                                    lookDir,
+                                    (vOrig.X, vOrig.Y, vOrig.Z),
+                                    v.CropBox.Max.Z - v.CropBox.Min.Z,
+                                    ctx.ToFeetFactor);
+                                farVal = Math.Round(pulledFar, 4);
+                            }
                         }
 
                         object zRangeVal = null;
@@ -1358,8 +1431,16 @@ namespace Bimmux.RevitDaemon
                         };
                         if (viewKind == "elevation")
                         {
-                            viewDict["mark"] = null;
-                            viewDict["host_view_key"] = null;
+                            elevationMarkersByViewId.TryGetValue(v.Id.Value, out var elevMarker);
+                            var (pulledMark, pulledHostKey) = ExtractPulledElevationMarkAndHost(
+                                doc,
+                                vMeta?.FrameJson,
+                                elevMarker,
+                                planViews,
+                                pulledViewSyncKeysById,
+                                ctx);
+                            viewDict["mark"] = pulledMark;
+                            viewDict["host_view_key"] = pulledHostKey;
                         }
                     }
                     else if (viewKind == "detail")
@@ -1797,13 +1878,22 @@ namespace Bimmux.RevitDaemon
                                 ? eTrack.SyncKey
                                 : $"revit/filled_region/{fr.UniqueId}";
 
+                            string boundaryStyleName = ResolvePulledFilledRegionBoundaryStyle(doc, fr, out var boundaryStyleCat);
+                            if (!string.IsNullOrEmpty(boundaryStyleName))
+                            {
+                                if (boundaryStyleCat == null)
+                                    allLineStyleCats.TryGetValue(boundaryStyleName, out boundaryStyleCat);
+                                if (!referencedLineStyles.ContainsKey(boundaryStyleName) || referencedLineStyles[boundaryStyleName] == null)
+                                    referencedLineStyles[boundaryStyleName] = boundaryStyleCat;
+                            }
+
                             outItems.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                             {
                                 ["sync_key"] = frKey,
                                 ["kind"] = "filled_region",
                                 ["view_key"] = viewSyncKey,
                                 ["type_name"] = frTypeName,
-                                ["boundary_style"] = null,
+                                ["boundary_style"] = boundaryStyleName,
                                 ["loops"] = loopsOut,
                                 ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
                                 {
@@ -1841,10 +1931,19 @@ namespace Bimmux.RevitDaemon
                                 ? eTrack.SyncKey
                                 : $"revit/revision_cloud/{rc.UniqueId}";
 
-                            const string rcStyleName = "Thin Lines";
-                            allLineStyleCats.TryGetValue(rcStyleName, out var rcStyleCat);
-                            if (!referencedLineStyles.ContainsKey(rcStyleName))
+                            string rcStyleName = ResolvePulledRevisionCloudStyle(doc, v, rc, allLineStyleCats, out var rcStyleCat);
+                            if (rcStyleCat == null)
+                                allLineStyleCats.TryGetValue(rcStyleName, out rcStyleCat);
+                            if (!referencedLineStyles.ContainsKey(rcStyleName) || referencedLineStyles[rcStyleName] == null)
                                 referencedLineStyles[rcStyleName] = rcStyleCat;
+
+                            int rcViewScale = v is ViewSheet ? 1 : Math.Max(1, v.Scale);
+                            double rcArcLengthMm = revCloudSpacingPaperFt.HasValue
+                                ? ViewCoordProjector.PaperFeetToModelMm(revCloudSpacingPaperFt.Value, rcViewScale)
+                                : 400.0;
+                            double rcArcLengthIr = v is ViewSheet
+                                ? Math.Round(rcArcLengthMm, 4)
+                                : Math.Round(rcArcLengthMm * ViewCoordProjector.FeetPerMm / ctx.ToFeetFactor, 4);
 
                             outItems.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                             {
@@ -1853,7 +1952,7 @@ namespace Bimmux.RevitDaemon
                                 ["view_key"] = viewSyncKey,
                                 ["style"] = rcStyleName,
                                 ["curves"] = curvesOut,
-                                ["arc_length"] = defaultArcLengthIr,
+                                ["arc_length"] = rcArcLengthIr,
                                 ["revision"] = string.IsNullOrWhiteSpace(revEl?.Description) ? null : revEl.Description.Trim(),
                                 ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
                                 {
@@ -2035,6 +2134,305 @@ namespace Bimmux.RevitDaemon
             }
 
             drawingsComplete = !trackedOnly && !hasCategoryFilter && !hadSkipped;
+        }
+
+        internal static (List<object> MarkIr, string HostViewKey) ExtractPulledElevationMetaFromFrameJson(
+            string frameJson,
+            IReadOnlyDictionary<long, string> pulledViewSyncKeysById,
+            double toFeetFactor,
+            double originXFt,
+            double originYFt,
+            double rotationRad)
+        {
+            List<object> markIr = null;
+            if (BimBuilder.TryReadFrameJsonPoint2(frameJson, "mark_ft", out double mxFt, out double myFt))
+            {
+                var (u, v) = ViewCoordProjector.WorldFeetToPlan(mxFt, myFt, toFeetFactor, originXFt, originYFt, rotationRad);
+                markIr = new List<object> { Math.Round(u, 4), Math.Round(v, 4) };
+            }
+
+            string hostKey = BimBuilder.TryReadFrameJsonString(frameJson, "host_view_key");
+            if (string.IsNullOrWhiteSpace(hostKey))
+            {
+                hostKey = null;
+                if (pulledViewSyncKeysById != null &&
+                    BimBuilder.TryReadFrameJsonLong(frameJson, "host_view_id", out long hostId) &&
+                    pulledViewSyncKeysById.TryGetValue(hostId, out string resolvedById) &&
+                    !string.IsNullOrWhiteSpace(resolvedById))
+                {
+                    hostKey = resolvedById;
+                }
+            }
+            else
+            {
+                hostKey = hostKey.Trim();
+            }
+
+            return (markIr, hostKey);
+        }
+
+        private static (object MarkVal, string HostViewKey) ExtractPulledElevationMarkAndHost(
+            Document doc,
+            string frameJson,
+            ElevationMarker elevMarker,
+            List<(View View, string Kind)> planViews,
+            Dictionary<long, string> pulledViewSyncKeysById,
+            CoordContext ctx)
+        {
+            var (markIr, hostKey) = ExtractPulledElevationMetaFromFrameJson(
+                frameJson,
+                pulledViewSyncKeysById,
+                ctx.ToFeetFactor,
+                ctx.OriginFeet.X,
+                ctx.OriginFeet.Y,
+                ctx.RotationRad);
+
+            if (elevMarker == null && BimBuilder.TryReadFrameJsonLong(frameJson, "marker_id", out long storedMarkerId) && storedMarkerId > 0)
+            {
+                elevMarker = doc.GetElement(new ElementId(storedMarkerId)) as ElevationMarker;
+            }
+
+            ViewPlan hostPlan = null;
+            if (elevMarker != null && elevMarker.IsValidObject)
+            {
+                if (string.IsNullOrEmpty(hostKey) && planViews != null)
+                {
+                    if (elevMarker.OwnerViewId != null && elevMarker.OwnerViewId != ElementId.InvalidElementId &&
+                        pulledViewSyncKeysById.TryGetValue(elevMarker.OwnerViewId.Value, out string ownerKey))
+                    {
+                        hostKey = ownerKey;
+                        hostPlan = doc.GetElement(elevMarker.OwnerViewId) as ViewPlan;
+                    }
+                    else
+                    {
+                        foreach (var (pv, _) in planViews)
+                        {
+                            if (!(pv is ViewPlan vp) || !vp.IsValidObject) continue;
+                            if (!pulledViewSyncKeysById.TryGetValue(vp.Id.Value, out string pKey)) continue;
+                            try
+                            {
+                                bool presentInView = new FilteredElementCollector(doc, vp.Id)
+                                    .OfClass(typeof(ElevationMarker))
+                                    .Any(m => m.Id == elevMarker.Id);
+                                if (presentInView)
+                                {
+                                    hostKey = pKey;
+                                    hostPlan = vp;
+                                    break;
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+
+                if (markIr == null)
+                {
+                    XYZ mPt = null;
+                    if (elevMarker.Location is LocationPoint mlp)
+                    {
+                        mPt = mlp.Point;
+                    }
+                    else
+                    {
+                        View bbView = hostPlan ?? planViews?.Select(p => p.View).FirstOrDefault(pv => pv != null && pv.IsValidObject);
+                        BoundingBoxXYZ mbb = null;
+                        if (bbView != null)
+                        {
+                            try { mbb = elevMarker.get_BoundingBox(bbView); } catch { }
+                        }
+                        if (mbb == null)
+                        {
+                            try { mbb = elevMarker.get_BoundingBox(null); } catch { }
+                        }
+                        if (mbb != null && mbb.Min != null && mbb.Max != null)
+                            mPt = 0.5 * (mbb.Min + mbb.Max);
+                    }
+
+                    if (mPt != null)
+                    {
+                        var (u, v) = ViewCoordProjector.WorldFeetToPlan(
+                            mPt.X, mPt.Y, ctx.ToFeetFactor, ctx.OriginFeet.X, ctx.OriginFeet.Y, ctx.RotationRad);
+                        markIr = new List<object> { Math.Round(u, 4), Math.Round(v, 4) };
+                    }
+                }
+            }
+
+            return (markIr, hostKey);
+        }
+
+        private static string ResolvePulledFilledRegionBoundaryStyle(
+            Document doc,
+            FilledRegion fr,
+            out Category styleCat)
+        {
+            styleCat = null;
+            if (doc == null || fr == null || !fr.IsValidObject)
+                return null;
+
+            var curveElemIds = new List<ElementId>();
+            try
+            {
+                var depCurves = fr.GetDependentElements(new ElementClassFilter(typeof(CurveElement)));
+                if (depCurves != null)
+                    curveElemIds.AddRange(depCurves);
+            }
+            catch { }
+
+            if (curveElemIds.Count == 0)
+            {
+                try
+                {
+                    var depSketches = fr.GetDependentElements(new ElementClassFilter(typeof(Sketch)));
+                    if (depSketches != null)
+                    {
+                        foreach (var sid in depSketches)
+                        {
+                            if (doc.GetElement(sid) is Sketch sk)
+                            {
+                                foreach (var eid in sk.GetAllElements())
+                                    curveElemIds.Add(eid);
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            foreach (var cid in curveElemIds)
+            {
+                if (!(doc.GetElement(cid) is CurveElement ce) || !ce.IsValidObject)
+                    continue;
+
+                GraphicsStyle gs = ce.LineStyle as GraphicsStyle;
+                if (gs == null)
+                {
+                    var gsId = ce.get_Parameter(BuiltInParameter.BUILDING_CURVE_GSTYLE)?.AsElementId();
+                    if (gsId != null && gsId != ElementId.InvalidElementId)
+                        gs = doc.GetElement(gsId) as GraphicsStyle;
+                }
+                if (gs == null)
+                    continue;
+
+                var cat = gs.GraphicsStyleCategory;
+                bool isInvisible = cat != null && cat.Id.Value == (long)BuiltInCategory.OST_InvisibleLines;
+                string rawName = cat?.Name ?? gs.Name;
+                string normalized = ViewCoordProjector.NormalizePulledBoundaryLineStyle(rawName, isInvisible);
+                if (normalized == null)
+                    return null;
+                styleCat = cat;
+                return normalized;
+            }
+
+            return null;
+        }
+
+        private static string ResolvePulledRevisionCloudStyle(
+            Document doc,
+            View view,
+            RevisionCloud rc,
+            Dictionary<string, Category> allLineStyleCats,
+            out Category styleCat)
+        {
+            styleCat = null;
+            const string fallback = "Thin Lines";
+            if (doc == null || view == null || rc == null || !rc.IsValidObject)
+                return fallback;
+
+            OverrideGraphicSettings ogs = null;
+            try { ogs = view.GetElementOverrides(rc.Id); } catch { }
+
+            bool hasColor = ogs != null && ogs.ProjectionLineColor != null && ogs.ProjectionLineColor.IsValid;
+            bool hasWeight = ogs != null && ogs.ProjectionLineWeight > 0 && ogs.ProjectionLineWeight <= 16;
+            bool hasPat = ogs != null && ogs.ProjectionLinePatternId != null && ogs.ProjectionLinePatternId != ElementId.InvalidElementId;
+
+            if (hasColor || hasWeight || hasPat)
+            {
+                var rcMeta = ElementTracker.TryReadDrawingMeta(rc);
+                string storedStyle = BimBuilder.TryReadFrameJsonString(rcMeta?.FrameJson, "style");
+                if (!string.IsNullOrWhiteSpace(storedStyle) &&
+                    allLineStyleCats != null &&
+                    allLineStyleCats.TryGetValue(storedStyle.Trim(), out var storedCat) &&
+                    storedCat != null)
+                {
+                    styleCat = storedCat;
+                    return storedCat.Name;
+                }
+
+                if (allLineStyleCats != null)
+                {
+                    Category bestCat = null;
+                    int bestScore = 0;
+                    foreach (var kv in allLineStyleCats)
+                    {
+                        var cat = kv.Value;
+                        if (cat == null) continue;
+                        int score = 0;
+                        bool mismatch = false;
+
+                        if (hasColor)
+                        {
+                            var cc = cat.LineColor;
+                            if (cc != null && cc.IsValid &&
+                                cc.Red == ogs.ProjectionLineColor.Red &&
+                                cc.Green == ogs.ProjectionLineColor.Green &&
+                                cc.Blue == ogs.ProjectionLineColor.Blue)
+                                score += 4;
+                            else
+                                mismatch = true;
+                        }
+                        if (hasWeight)
+                        {
+                            int? cw = cat.GetLineWeight(GraphicsStyleType.Projection);
+                            if (cw.HasValue && cw.Value == ogs.ProjectionLineWeight)
+                                score += 2;
+                            else
+                                mismatch = true;
+                        }
+                        if (hasPat)
+                        {
+                            var cp = cat.GetLinePatternId(GraphicsStyleType.Projection);
+                            if (cp != null && cp == ogs.ProjectionLinePatternId)
+                                score += 3;
+                            else
+                                mismatch = true;
+                        }
+
+                        if (!mismatch && score > bestScore)
+                        {
+                            bestScore = score;
+                            bestCat = cat;
+                        }
+                    }
+
+                    if (bestCat != null)
+                    {
+                        styleCat = bestCat;
+                        return bestCat.Name;
+                    }
+                }
+            }
+
+            var metaFallback = ElementTracker.TryReadDrawingMeta(rc);
+            string metaStyle = BimBuilder.TryReadFrameJsonString(metaFallback?.FrameJson, "style");
+            if (!string.IsNullOrWhiteSpace(metaStyle) &&
+                allLineStyleCats != null &&
+                allLineStyleCats.TryGetValue(metaStyle.Trim(), out var mCat) &&
+                mCat != null)
+            {
+                styleCat = mCat;
+                return mCat.Name;
+            }
+
+            if (rc.Category != null && !string.IsNullOrWhiteSpace(rc.Category.Name) &&
+                allLineStyleCats != null && allLineStyleCats.TryGetValue(rc.Category.Name, out var rcCat) &&
+                rcCat != null)
+            {
+                styleCat = rcCat;
+                return rcCat.Name;
+            }
+
+            return fallback;
         }
 
         private static Dictionary<string, object> ExtractPulledDrawingParameters(

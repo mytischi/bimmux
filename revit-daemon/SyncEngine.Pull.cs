@@ -325,6 +325,7 @@ namespace Bimmux.RevitDaemon
             var emittedInsertElementIds = new HashSet<long>();
             var emittedMepEquipmentIds = new HashSet<long>();
             var emittedRampIds = new HashSet<long>();
+            var floorPlansByLevel = DrawingQa.BuildFloorPlanLookup(targetDoc, out var fallbackFloorPlan);
 
             Dictionary<string, object> Wrap(Element el, string kind, TrackRecord track, Dictionary<string, object> fields)
             {
@@ -463,7 +464,9 @@ namespace Bimmux.RevitDaemon
                                     var insCell = BimBuilder.ReadCellForPull(fi);
                                     if (insCell != null) insFields["cell"] = insCell;
 
-                                    outElements.Add(Wrap(fi, "family_instance", fiTrack, insFields));
+                                    var wrappedIns = Wrap(fi, "family_instance", fiTrack, insFields);
+                                    EnrichPulledDoorOrWindow(targetDoc, fi, wrappedIns, floorPlansByLevel, fallbackFloorPlan, ctx, linkXf);
+                                    outElements.Add(wrappedIns);
                                 }
                                 catch (Exception ex)
                                 {
@@ -1446,7 +1449,9 @@ namespace Bimmux.RevitDaemon
                         var cell = BimBuilder.ReadCellForPull(fi);
                         if (cell != null) fields["cell"] = cell;
 
-                        outElements.Add(Wrap(fi, "family_instance", track, fields));
+                        var wrappedFi = Wrap(fi, "family_instance", track, fields);
+                        EnrichPulledDoorOrWindow(targetDoc, fi, wrappedFi, floorPlansByLevel, fallbackFloorPlan, ctx, linkXf);
+                        outElements.Add(wrappedFi);
                     }
                     catch (Exception ex)
                     {
@@ -1709,6 +1714,111 @@ namespace Bimmux.RevitDaemon
             return list;
         }
 
+        private static void EnrichPulledDoorOrWindow(
+            Document doc,
+            FamilyInstance fi,
+            Dictionary<string, object> obj,
+            Dictionary<long, ViewPlan> floorPlansByLevel,
+            ViewPlan fallbackFloorPlan,
+            CoordContext ctx,
+            Transform linkXf)
+        {
+            if (fi == null || obj == null || fi.Category == null)
+                return;
+
+            long catId = fi.Category.Id.Value;
+            bool isDoor = catId == (long)BuiltInCategory.OST_Doors;
+            bool isWindow = catId == (long)BuiltInCategory.OST_Windows;
+            if (!isDoor && !isWindow)
+                return;
+
+            double widthFt = TryReadInsertDimensionFt(fi, isHeight: false);
+            double heightFt = TryReadInsertDimensionFt(fi, isHeight: true);
+            double? widthMm = widthFt > 1e-4 ? (double?)(widthFt * ViewCoordProjector.MmPerFoot) : null;
+            double? heightMm = heightFt > 1e-4 ? (double?)(heightFt * ViewCoordProjector.MmPerFoot) : null;
+            ApplyPulledOpeningDimensions(obj, widthMm, heightMm);
+
+            if (isDoor && DrawingQa.TryExtractDoorSwingHinge(
+                doc, fi, floorPlansByLevel, fallbackFloorPlan, ctx, linkXf,
+                out var hingeXyMm, out string hingeSide))
+            {
+                ApplyPulledDoorHingeExtensions(obj, hingeXyMm, hingeSide);
+            }
+        }
+
+        internal static void ApplyPulledOpeningDimensions(
+            Dictionary<string, object> obj,
+            double? widthMm,
+            double? heightMm)
+        {
+            if (obj == null)
+                return;
+
+            bool hasW = widthMm.HasValue && !double.IsNaN(widthMm.Value) && !double.IsInfinity(widthMm.Value) && widthMm.Value > 0.0;
+            bool hasH = heightMm.HasValue && !double.IsNaN(heightMm.Value) && !double.IsInfinity(heightMm.Value) && heightMm.Value > 0.0;
+            if (!hasW && !hasH)
+                return;
+
+            if (!obj.TryGetValue("parameters", out var pObj) || !(pObj is Dictionary<string, object> paramMap))
+            {
+                paramMap = new Dictionary<string, object>(StringComparer.Ordinal);
+                obj["parameters"] = paramMap;
+            }
+
+            if (hasW && !paramMap.ContainsKey("Width"))
+            {
+                paramMap["Width"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["value"] = Math.Round(widthMm.Value, 2),
+                    ["unit"] = "mm"
+                };
+            }
+            if (hasH && !paramMap.ContainsKey("Height"))
+            {
+                paramMap["Height"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["value"] = Math.Round(heightMm.Value, 2),
+                    ["unit"] = "mm"
+                };
+            }
+
+            if (hasW && hasH)
+            {
+                if (!obj.TryGetValue("extensions", out var extObj) || !(extObj is Dictionary<string, object> extMap))
+                {
+                    extMap = new Dictionary<string, object>(StringComparer.Ordinal);
+                    obj["extensions"] = extMap;
+                }
+                extMap["opening_dims_mm"] = new List<object>
+                {
+                    Math.Round(widthMm.Value, 2),
+                    Math.Round(heightMm.Value, 2)
+                };
+            }
+        }
+
+        internal static void ApplyPulledDoorHingeExtensions(
+            Dictionary<string, object> obj,
+            (double XMm, double YMm) hingeXyMm,
+            string hingeSide)
+        {
+            if (obj == null)
+                return;
+
+            if (!obj.TryGetValue("extensions", out var extObj) || !(extObj is Dictionary<string, object> extMap))
+            {
+                extMap = new Dictionary<string, object>(StringComparer.Ordinal);
+                obj["extensions"] = extMap;
+            }
+            extMap["hinge_xy_mm"] = new List<object>
+            {
+                Math.Round(hingeXyMm.XMm, 2),
+                Math.Round(hingeXyMm.YMm, 2)
+            };
+            if (!string.IsNullOrWhiteSpace(hingeSide))
+                extMap["hinge_side"] = hingeSide.Trim();
+        }
+
         private static double TryReadInsertDimensionFt(Element ins, bool isHeight)
         {
             var bips = isHeight
@@ -1718,12 +1828,32 @@ namespace Bimmux.RevitDaemon
             Element typeEl = (ins is FamilyInstance fi) ? fi.Symbol : null;
             foreach (var bip in bips)
             {
-                var p = ins.get_Parameter(bip) ?? typeEl?.get_Parameter(bip);
-                if (p != null && p.HasValue && p.StorageType == StorageType.Double)
+                var pInst = ins.get_Parameter(bip);
+                if (pInst != null && pInst.HasValue && pInst.StorageType == StorageType.Double)
                 {
-                    double v = p.AsDouble();
+                    double v = pInst.AsDouble();
                     if (v > 1e-4) return v;
                 }
+                var pType = typeEl?.get_Parameter(bip);
+                if (pType != null && pType.HasValue && pType.StorageType == StorageType.Double)
+                {
+                    double v = pType.AsDouble();
+                    if (v > 1e-4) return v;
+                }
+            }
+
+            string paramName = isHeight ? "Height" : "Width";
+            var npInst = ins.LookupParameter(paramName);
+            if (npInst != null && npInst.HasValue && npInst.StorageType == StorageType.Double)
+            {
+                double v = npInst.AsDouble();
+                if (v > 1e-4) return v;
+            }
+            var npType = typeEl?.LookupParameter(paramName);
+            if (npType != null && npType.HasValue && npType.StorageType == StorageType.Double)
+            {
+                double v = npType.AsDouble();
+                if (v > 1e-4) return v;
             }
             return 0.0;
         }
