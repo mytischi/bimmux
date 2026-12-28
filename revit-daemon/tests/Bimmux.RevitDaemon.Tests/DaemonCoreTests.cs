@@ -221,6 +221,132 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Same(ctx, dict["context"]);
         }
 
+        [Fact]
+        public void GuardPolicy_MissingGuardsFile_LoadsAsEmptyAndAllowsWrites()
+        {
+            var root = Path.Combine(Path.GetTempPath(), $"bimmux_guard_missing_{Guid.NewGuid():N}");
+            var path = Path.Combine(root, "nested", "guards.json");
+            try
+            {
+                var cfg = GuardPolicy.LoadConfigFrom(path);
+                Assert.Empty(Assert.IsType<List<object>>(cfg["read_only_docs"]));
+                Assert.Empty(Assert.IsType<List<object>>(cfg["read_only_pids"]));
+                Assert.Empty(Assert.IsType<List<object>>(cfg["read_only_versions"]));
+
+                GuardPolicy.AssertWritableAt(path, "SAMPLE_01", @"C:\models\SAMPLE_01.rvt", false, 4242, "2026");
+                Assert.False(GuardPolicy.IsProtectedAt(path, "SAMPLE_01", @"C:\models\SAMPLE_01.rvt", false, 4242, "2026", out var reason));
+                Assert.Null(reason);
+            }
+            finally
+            {
+                if (Directory.Exists(root)) Directory.Delete(root, true);
+            }
+        }
+
+        [Theory]
+        [InlineData("")]
+        [InlineData("   \r\n\t  ")]
+        [InlineData("{ invalid json")]
+        [InlineData("not json")]
+        [InlineData("[1, 2]")]
+        [InlineData("null")]
+        [InlineData("{\"read_only_docs\": \"SAMPLE\"}")]
+        [InlineData("{\"read_only_pids\": null}")]
+        [InlineData("{\"read_only_versions\": {}}")]
+        [InlineData("{\"read_only_docs\": [\"SAMPLE_*\", 123]}")]
+        public void GuardPolicy_CorruptEmptyOrWronglyTypedGuardsFile_FailsClosed(string body)
+        {
+            var root = Path.Combine(Path.GetTempPath(), $"bimmux_guard_corrupt_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(root);
+            var path = Path.Combine(root, "guards.json");
+            try
+            {
+                File.WriteAllText(path, body, new System.Text.UTF8Encoding(false));
+
+                var loadEx = Assert.Throws<GuardViolationException>(() => GuardPolicy.LoadConfigFrom(path));
+                Assert.Equal("GUARDS_FILE_CORRUPT", loadEx.ErrorCode);
+                Assert.Contains("guards.json", loadEx.Message, StringComparison.OrdinalIgnoreCase);
+                Assert.Contains("guards.json", loadEx.Hint, StringComparison.OrdinalIgnoreCase);
+
+                var writeEx = Assert.Throws<GuardViolationException>(() =>
+                    GuardPolicy.AssertWritableAt(path, "SAMPLE_01", "", false, 4242, "2026"));
+                Assert.Equal("GUARDS_FILE_CORRUPT", writeEx.ErrorCode);
+                Assert.Contains("guards.json", writeEx.Message, StringComparison.OrdinalIgnoreCase);
+
+                Assert.True(GuardPolicy.IsProtectedAt(path, "SAMPLE_01", "", false, 4242, "2026", out var reason));
+                Assert.Contains("guards.json", reason, StringComparison.OrdinalIgnoreCase);
+            }
+            finally
+            {
+                if (Directory.Exists(root)) Directory.Delete(root, true);
+            }
+        }
+
+        [Fact]
+        public void GuardPolicy_UnreadableDirectoryAtGuardsPath_FailsClosed()
+        {
+            var root = Path.Combine(Path.GetTempPath(), $"bimmux_guard_dir_{Guid.NewGuid():N}");
+            var path = Path.Combine(root, "guards.json");
+            Directory.CreateDirectory(path);
+            try
+            {
+                var ex = Assert.Throws<GuardViolationException>(() => GuardPolicy.LoadConfigFrom(path));
+                Assert.Equal("GUARDS_FILE_UNREADABLE", ex.ErrorCode);
+                Assert.Contains("guards.json", ex.Message, StringComparison.OrdinalIgnoreCase);
+
+                Assert.True(GuardPolicy.IsProtectedAt(path, "SAMPLE_01", "", false, 4242, "2026", out var reason));
+                Assert.Contains("guards.json", reason, StringComparison.OrdinalIgnoreCase);
+            }
+            finally
+            {
+                if (Directory.Exists(root)) Directory.Delete(root, true);
+            }
+        }
+
+        [Fact]
+        public void GuardPolicy_SaveConfigTo_WritesAtomicallyAndEnforcesRulesWithoutTmpLeftovers()
+        {
+            var root = Path.Combine(Path.GetTempPath(), $"bimmux_guard_save_{Guid.NewGuid():N}");
+            var path = Path.Combine(root, "guards.json");
+            try
+            {
+                var cfg = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["read_only_docs"] = new List<object> { "SAMPLE_*", "sample_*" },
+                    ["read_only_pids"] = new List<object> { "9001" },
+                    ["read_only_versions"] = new List<object> { "2024" }
+                };
+
+                GuardPolicy.SaveConfigTo(path, cfg);
+                // Replace existing file atomically a second time as well.
+                GuardPolicy.SaveConfigTo(path, cfg);
+
+                var loaded = GuardPolicy.LoadConfigFrom(path);
+                var docs = Assert.IsType<List<object>>(loaded["read_only_docs"]);
+                Assert.Single(docs);
+                Assert.Equal("SAMPLE_*", docs[0]);
+
+                Assert.Empty(Directory.GetFiles(root, "*.tmp"));
+
+                Assert.Throws<GuardViolationException>(() =>
+                    GuardPolicy.AssertWritableAt(path, "SAMPLE_01", "", false, 1000, "2026"));
+                Assert.Throws<GuardViolationException>(() =>
+                    GuardPolicy.AssertWritableAt(path, "SANDBOX", "", false, 9001, "2026"));
+                Assert.Throws<GuardViolationException>(() =>
+                    GuardPolicy.AssertWritableAt(path, "SANDBOX", "", false, 1000, "2024"));
+                GuardPolicy.AssertWritableAt(path, "SANDBOX", "", false, 1000, "2026");
+
+                // UTF-8 BOM + partial JSON object still loads cleanly.
+                File.WriteAllText(path, "{\"read_only_docs\":[\"LOCKED_*\"]}", new System.Text.UTF8Encoding(true));
+                Assert.True(GuardPolicy.IsProtectedAt(path, "LOCKED_A", "", false, 1000, "2026", out _));
+                Assert.False(GuardPolicy.IsProtectedAt(path, "SANDBOX", "", false, 1000, "2026", out _));
+            }
+            finally
+            {
+                if (Directory.Exists(root)) Directory.Delete(root, true);
+            }
+        }
+
         // ------------------------------------------------------------------
         // BimmuxException.Classify & ToErrorDict tests
         // ------------------------------------------------------------------

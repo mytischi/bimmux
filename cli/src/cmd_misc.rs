@@ -3,12 +3,15 @@
 use crate::apply_batches;
 use crate::cli_args::{Cli, DocAction, ExportArgs, GuardAction};
 use crate::cmd_sync::{
-    call_plan, check_rpc_ok, enforce_project_write_mode, output_rpc, pipe_err, print_apply_human,
-    print_plan_human, resolve_and_validate_shared_params,
+    call_plan, check_rpc_ok, enforce_guards_for_target, enforce_guards_preflight,
+    enforce_project_write_mode, output_rpc, pipe_err, print_apply_human, print_plan_human,
+    resolve_and_validate_shared_params,
 };
 use crate::errors::{CliError, EXIT_INTERNAL, EXIT_OK};
 use crate::{export, family_map, ir, launch, logs, paths, pipe, plugin, update};
-use bimmux_rpc::guards::{guards_file_path, load_guards_config, lock_guard, unlock_guard};
+use bimmux_rpc::guards::{
+    guards_file_path, try_load_guards_config, try_lock_guard, try_unlock_guard,
+};
 use notify::{Config as NotifyConfig, Event as NotifyEvent, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{json, Map, Value};
 use std::fs;
@@ -84,25 +87,27 @@ pub fn run_up(
 
 pub fn run_guard(cli: &Cli, action: &GuardAction, json_mode: bool) -> Result<u8, CliError> {
     let cfg = match action {
-        GuardAction::Status => load_guards_config(),
+        GuardAction::Status => try_load_guards_config()?,
         GuardAction::Lock {
             doc_pattern,
             pid,
             revit,
-        } => lock_guard(doc_pattern.as_deref().or(cli.doc.as_deref()), *pid, revit.as_deref())
-            .map_err(|e| CliError::new(EXIT_INTERNAL, "IO_ERROR", e))?,
+        } => try_lock_guard(
+            doc_pattern.as_deref().or(cli.doc.as_deref()),
+            *pid,
+            revit.as_deref(),
+        )?,
         GuardAction::Unlock {
             doc_pattern,
             pid,
             revit,
             all,
-        } => unlock_guard(
+        } => try_unlock_guard(
             doc_pattern.as_deref().or(cli.doc.as_deref()),
             *pid,
             revit.as_deref(),
             *all,
-        )
-        .map_err(|e| CliError::new(EXIT_INTERNAL, "IO_ERROR", e))?,
+        )?,
     };
 
     let out = json!({
@@ -124,8 +129,12 @@ pub fn run_guard(cli: &Cli, action: &GuardAction, json_mode: bool) -> Result<u8,
 pub fn run_doc(cli: &Cli, action: &DocAction, json_mode: bool) -> Result<u8, CliError> {
     if matches!(action, DocAction::Save { .. }) {
         enforce_project_write_mode(None, "doc save")?;
+        enforce_guards_preflight(cli.doc.as_deref(), "doc save")?;
     }
     let target = pipe::resolve_target(cli.target.as_deref())?;
+    if matches!(action, DocAction::Save { .. }) {
+        enforce_guards_for_target(&target, cli.doc.as_deref(), "doc save")?;
+    }
     let (method, params) = match action {
         DocAction::New { save, template } => (
             "new_document",
@@ -443,9 +452,11 @@ pub fn run_watch(
                 }
             }
 
-            // Checked on every sync so edits to project.yaml take effect without a restart.
+            // Checked on every sync so edits to project.yaml or guards.json take effect without a restart.
             if apply && !emit_only && ir_res.is_ok() {
-                if let Err(e) = enforce_project_write_mode(path.parent(), "watch --apply") {
+                if let Err(e) = enforce_project_write_mode(path.parent(), "watch --apply")
+                    .and_then(|()| enforce_guards_preflight(cli.doc.as_deref(), "watch --apply"))
+                {
                     ir_res = Err(e);
                 }
             }
@@ -475,14 +486,23 @@ pub fn run_watch(
                             base_params.insert("shared_params".into(), Value::String(sp.clone()));
                         }
                         let sync_res = if apply {
-                            apply_batches::call_apply(
-                                &target.meta.pipe_name,
-                                &loaded.doc,
-                                base_params,
-                                120_000,
-                                apply_batches::DEFAULT_BATCH_SECONDS,
-                                |batch| eprintln!("[watch] {}", apply_batches::progress_line(batch)),
-                            )
+                            match enforce_guards_for_target(
+                                &target,
+                                cli.doc.as_deref(),
+                                "watch --apply",
+                            ) {
+                                Ok(()) => apply_batches::call_apply(
+                                    &target.meta.pipe_name,
+                                    &loaded.doc,
+                                    base_params,
+                                    120_000,
+                                    apply_batches::DEFAULT_BATCH_SECONDS,
+                                    |batch| {
+                                        eprintln!("[watch] {}", apply_batches::progress_line(batch))
+                                    },
+                                ),
+                                Err(e) => Err(e),
+                            }
                         } else {
                             call_plan(&target.meta.pipe_name, &loaded.doc, base_params, 125_000)
                         };
@@ -496,7 +516,17 @@ pub fn run_watch(
                                 }
                             }
                             Err(e) => {
-                                eprintln!("[watch] Sync error [{}]: {}", e.code, e.message);
+                                let label = if matches!(
+                                    e.code.as_str(),
+                                    "READ_ONLY_GUARD"
+                                        | "GUARDS_FILE_CORRUPT"
+                                        | "GUARDS_FILE_UNREADABLE"
+                                ) {
+                                    "Apply blocked"
+                                } else {
+                                    "Sync error"
+                                };
+                                eprintln!("[watch] {} [{}]: {}", label, e.code, e.message);
                                 if let Some(h) = &e.hint {
                                     eprintln!("  hint: {}", h);
                                 }
@@ -513,7 +543,10 @@ pub fn run_watch(
                     }
                 },
                 Err(e) => {
-                    let label = if e.code == "READ_ONLY_GUARD" {
+                    let label = if matches!(
+                        e.code.as_str(),
+                        "READ_ONLY_GUARD" | "GUARDS_FILE_CORRUPT" | "GUARDS_FILE_UNREADABLE"
+                    ) {
                         "Apply blocked"
                     } else {
                         "IR error"

@@ -7,7 +7,9 @@ use crate::errors::{
     CliError, EXIT_INTERNAL, EXIT_OK, EXIT_PARTIAL, EXIT_REVIT_API, EXIT_VALIDATION_OR_DIFF,
 };
 use crate::{family_map, ir, paths, pipe, update};
-use bimmux_rpc::guards::load_guards_config;
+use bimmux_rpc::guards::{
+    check_document_guard_at, guards_file_path, is_doc_guarded, load_guards_config, load_guards_from,
+};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -215,22 +217,26 @@ pub fn run_doctor(target_selector: Option<&str>, json_mode: bool) -> Result<u8, 
                 .unwrap_or_else(|| "not found".into()),
             rhinocode_live_count
         );
-        let g_docs = guards_cfg["read_only_docs"]
-            .as_array()
-            .map(|a| a.len())
-            .unwrap_or(0);
-        let g_pids = guards_cfg["read_only_pids"]
-            .as_array()
-            .map(|a| a.len())
-            .unwrap_or(0);
-        let g_vers = guards_cfg["read_only_versions"]
-            .as_array()
-            .map(|a| a.len())
-            .unwrap_or(0);
-        println!(
-            "  Guards (R/O) : docs={} pids={} versions={}",
-            g_docs, g_pids, g_vers
-        );
+        if let Some(err_msg) = guards_cfg.get("error").and_then(Value::as_str) {
+            println!("  Guards (R/O) : ERROR (fail-closed) - {}", err_msg);
+        } else {
+            let g_docs = guards_cfg["read_only_docs"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let g_pids = guards_cfg["read_only_pids"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let g_vers = guards_cfg["read_only_versions"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(0);
+            println!(
+                "  Guards (R/O) : docs={} pids={} versions={}",
+                g_docs, g_pids, g_vers
+            );
+        }
         update::print_skills_human(&skills);
         update::print_binaries_human(&bin_report);
         if update_status.update_available {
@@ -534,6 +540,130 @@ pub(crate) fn enforce_project_write_mode(
     .with_context(json!({ "project_path": path, "target_mode": block.mode })))
 }
 
+fn read_only_guard_err(
+    guards_path: &Path,
+    operation: &str,
+    pid: Option<u32>,
+    revit_version: Option<&str>,
+    document: Option<&str>,
+) -> CliError {
+    let mut ctx = Map::new();
+    ctx.insert(
+        "guards_path".into(),
+        Value::String(guards_path.to_string_lossy().to_string()),
+    );
+    if let Some(p) = pid {
+        ctx.insert("pid".into(), json!(p));
+    }
+    if let Some(v) = revit_version {
+        ctx.insert("revit_version".into(), Value::String(v.to_string()));
+    }
+    if let Some(d) = document {
+        ctx.insert("document".into(), Value::String(d.to_string()));
+    }
+    let subject = match (document, pid, revit_version) {
+        (Some(d), _, _) => format!("document '{}'", d),
+        (None, Some(p), _) => format!("Revit PID {}", p),
+        (None, None, Some(v)) => format!("Revit {}", v),
+        (None, None, None) => "target".to_string(),
+    };
+    CliError::new(
+        EXIT_REVIT_API,
+        "READ_ONLY_GUARD",
+        format!(
+            "'{}' is blocked: {} is locked read-only by '{}'.",
+            operation,
+            subject,
+            guards_path.display()
+        ),
+    )
+    .with_hint(
+        "Run 'bimmux guard status' to inspect active rules or 'bimmux guard unlock' to allow writes. Read-only commands (info, pull, plan, export, capture --view active) remain allowed.",
+    )
+    .with_context(Value::Object(ctx))
+}
+
+/// Strictly validate `guards.json` (fail-closed) before a mutating CLI operation, and block
+/// early if `expected_doc` already matches an active `read_only_docs` rule.
+pub(crate) fn enforce_guards_preflight(
+    expected_doc: Option<&str>,
+    operation: &str,
+) -> Result<(), CliError> {
+    enforce_guards_preflight_at(&guards_file_path(), expected_doc, operation)
+}
+
+pub(crate) fn enforce_guards_preflight_at(
+    guards_path: &Path,
+    expected_doc: Option<&str>,
+    operation: &str,
+) -> Result<(), CliError> {
+    let cfg = load_guards_from(guards_path)?;
+    if let Some(doc) = expected_doc.map(str::trim).filter(|s| !s.is_empty()) {
+        let docs_only = json!({
+            "read_only_docs": cfg["read_only_docs"],
+            "read_only_pids": [],
+            "read_only_versions": []
+        });
+        if is_doc_guarded(&docs_only, 0, None, Some(doc)) {
+            return Err(read_only_guard_err(
+                guards_path,
+                operation,
+                None,
+                None,
+                Some(doc),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Strictly validate `guards.json` (fail-closed) against a resolved live Revit target and
+/// refuse mutating RPCs if the target's PID, Revit version, active document, or `--doc` is locked.
+pub(crate) fn enforce_guards_for_target(
+    target: &pipe::LiveTarget,
+    expected_doc: Option<&str>,
+    operation: &str,
+) -> Result<(), CliError> {
+    enforce_guards_for_target_at(&guards_file_path(), target, expected_doc, operation)
+}
+
+pub(crate) fn enforce_guards_for_target_at(
+    guards_path: &Path,
+    target: &pipe::LiveTarget,
+    expected_doc: Option<&str>,
+    operation: &str,
+) -> Result<(), CliError> {
+    let pid = target.meta.pid;
+    let ver = target.meta.revit_version.as_deref();
+    let active_doc = target
+        .live_active_document
+        .as_deref()
+        .or(target.meta.active_document.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if check_document_guard_at(guards_path, pid, ver, active_doc)? {
+        return Err(read_only_guard_err(
+            guards_path,
+            operation,
+            Some(pid),
+            ver,
+            active_doc,
+        ));
+    }
+    if let Some(doc) = expected_doc.map(str::trim).filter(|s| !s.is_empty()) {
+        if active_doc != Some(doc) && check_document_guard_at(guards_path, pid, ver, Some(doc))? {
+            return Err(read_only_guard_err(
+                guards_path,
+                operation,
+                Some(pid),
+                ver,
+                Some(doc),
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_plan(
     cli: &Cli,
@@ -656,6 +786,7 @@ pub fn run_apply(
         Some(PathBuf::from(&loaded.base_dir))
     };
     enforce_project_write_mode(hint_dir.as_deref(), "apply")?;
+    enforce_guards_preflight(cli.doc.as_deref(), "apply")?;
     let resolved_shared_params =
         resolve_and_validate_shared_params(shared_params, hint_dir.as_deref())?;
     let resolved_map =
@@ -674,6 +805,7 @@ pub fn run_apply(
     };
 
     let target = pipe::resolve_target(cli.target.as_deref())?;
+    enforce_guards_for_target(&target, cli.doc.as_deref(), "apply")?;
     let ir_ver_warn = update::check_ir_source_version(
         &loaded.doc,
         update::CURRENT_VERSION,
@@ -744,7 +876,15 @@ pub fn run_apply(
 }
 
 pub fn run_capture(cli: &Cli, c: &CaptureArgs, json_mode: bool) -> Result<u8, CliError> {
+    let view_mode = c.view.trim().to_ascii_lowercase();
+    let mutates_view = view_mode != "active" && view_mode != "named";
+    if mutates_view {
+        enforce_guards_preflight(cli.doc.as_deref(), "capture")?;
+    }
     let target = pipe::resolve_target(cli.target.as_deref())?;
+    if mutates_view {
+        enforce_guards_for_target(&target, cli.doc.as_deref(), "capture")?;
+    }
     let keys: Vec<String> = c
         .sync_keys
         .as_deref()
@@ -1847,6 +1987,88 @@ mod tests {
                 err.code
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guards_preflight_and_target_checks_fail_closed_and_block_locked_targets() {
+        let dir = std::env::temp_dir().join(format!(
+            "bimmux_sync_guards_{}_{}",
+            std::process::id(),
+            crate::errors::now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let guards_path = dir.join("guards.json");
+
+        let mk_target = |pid: u32, ver: &str, doc: &str| pipe::LiveTarget {
+            meta: pipe::InstanceMeta {
+                schema_version: None,
+                pid,
+                pipe_name: format!("bimmux_test_{pid}"),
+                daemon_version: None,
+                target_framework: None,
+                revit_version: Some(ver.to_string()),
+                revit_build: None,
+                revit_name: None,
+                started_at: None,
+                initialized: Some(true),
+                active_document: Some(doc.to_string()),
+                open_documents: None,
+                open_documents_count: None,
+            },
+            alive: true,
+            ping_ms: Some(1.0),
+            live_active_document: Some(doc.to_string()),
+            live_initialized: Some(true),
+        };
+        let target = mk_target(4242, "2026", "SAMPLE_01.rvt");
+
+        // Missing guards.json -> allowed.
+        assert!(enforce_guards_preflight_at(&guards_path, Some("SAMPLE_01.rvt"), "apply").is_ok());
+        assert!(enforce_guards_for_target_at(&guards_path, &target, Some("SAMPLE_01.rvt"), "apply").is_ok());
+
+        // Corrupt guards.json -> fails closed with GUARDS_FILE_CORRUPT.
+        fs::write(&guards_path, "{ truncated").unwrap();
+        let pre_err = enforce_guards_preflight_at(&guards_path, Some("SAMPLE_01.rvt"), "apply").unwrap_err();
+        assert_eq!(pre_err.code, "GUARDS_FILE_CORRUPT");
+        assert!(pre_err.message.contains("guards.json"));
+        let tgt_err = enforce_guards_for_target_at(&guards_path, &target, None, "apply").unwrap_err();
+        assert_eq!(tgt_err.code, "GUARDS_FILE_CORRUPT");
+        assert!(tgt_err.message.contains("guards.json"));
+
+        // Valid rules lock by doc pattern, PID, or Revit version.
+        fs::write(
+            &guards_path,
+            r#"{"read_only_docs":["SAMPLE_*"],"read_only_pids":["9001"],"read_only_versions":["2024"]}"#,
+        )
+        .unwrap();
+        let doc_pre = enforce_guards_preflight_at(&guards_path, Some("SAMPLE_01.rvt"), "apply").unwrap_err();
+        assert_eq!(doc_pre.code, "READ_ONLY_GUARD");
+        assert_eq!(doc_pre.exit_code, EXIT_REVIT_API);
+        assert!(doc_pre.hint.as_deref().unwrap().contains("guard unlock"));
+
+        assert!(enforce_guards_preflight_at(&guards_path, Some("SANDBOX.rvt"), "apply").is_ok());
+        assert_eq!(
+            enforce_guards_for_target_at(&guards_path, &target, None, "apply").unwrap_err().code,
+            "READ_ONLY_GUARD"
+        );
+        assert_eq!(
+            enforce_guards_for_target_at(&guards_path, &mk_target(9001, "2026", "SANDBOX.rvt"), None, "apply")
+                .unwrap_err()
+                .code,
+            "READ_ONLY_GUARD"
+        );
+        assert_eq!(
+            enforce_guards_for_target_at(&guards_path, &mk_target(1000, "2024", "SANDBOX.rvt"), None, "apply")
+                .unwrap_err()
+                .code,
+            "READ_ONLY_GUARD"
+        );
+        assert!(
+            enforce_guards_for_target_at(&guards_path, &mk_target(1000, "2026", "SANDBOX.rvt"), None, "apply")
+                .is_ok()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
