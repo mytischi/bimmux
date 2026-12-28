@@ -500,5 +500,95 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal(5, ViewCoordProjector.ClampRevitLineWeight(5, out bool cOk));
             Assert.False(cOk);
         }
+
+        [Fact]
+        public void ReexpressBoxBoundsIntoExistingFrame_PreservesExactWorldBoundsUnderShiftedCropBox()
+        {
+            double toFt = ViewCoordProjector.FeetPerMm;
+            double rotRad = 30.0 * (Math.PI / 180.0);
+
+            // Original section created at [0..10000] along X with z=[0..6000], near=0, far=5000
+            var origBox = ViewCoordProjector.ComputeSectionBox(
+                0.0, 3000.0, 10000.0, 3000.0,
+                nearIr: 0.0, farIr: 5000.0, zMinIr: 0.0, zMaxIr: 6000.0,
+                toFeetFactor: toFt,
+                originXFt: 5000.0 * toFt, originYFt: -2000.0 * toFt, originZFt: 1000.0 * toFt,
+                rotationRad: rotRad);
+
+            // Existing Revit CropBox.Transform origin is shifted laterally along Right, vertically in Z, and along ViewDir
+            double shiftRightFt = 1200.0 * toFt;
+            double shiftUpFt = 2500.0 * toFt;
+            double shiftViewDirFt = -300.0 * toFt;
+            var existingOrigin = (
+                origBox.OriginFeet.X + shiftRightFt * origBox.BasisX.X + shiftUpFt * origBox.BasisY.X + shiftViewDirFt * origBox.BasisZ.X,
+                origBox.OriginFeet.Y + shiftRightFt * origBox.BasisX.Y + shiftUpFt * origBox.BasisY.Y + shiftViewDirFt * origBox.BasisZ.Y,
+                origBox.OriginFeet.Z + shiftRightFt * origBox.BasisX.Z + shiftUpFt * origBox.BasisY.Z + shiftViewDirFt * origBox.BasisZ.Z);
+
+            // Updated section slides laterally along same cut plane to [2000..14000], near=250, far=8000, z=[-500..9500]
+            var desiredBox = ViewCoordProjector.ComputeSectionBox(
+                2000.0, 3000.0, 14000.0, 3000.0,
+                nearIr: 250.0, farIr: 8000.0, zMinIr: -500.0, zMaxIr: 9500.0,
+                toFeetFactor: toFt,
+                originXFt: 5000.0 * toFt, originYFt: -2000.0 * toFt, originZFt: 1000.0 * toFt,
+                rotationRad: rotRad);
+
+            var (reMin, reMax) = ViewCoordProjector.ReexpressBoxBoundsIntoExistingFrame(
+                desiredBox.OriginFeet, desiredBox.BasisX, desiredBox.BasisY, desiredBox.BasisZ,
+                desiredBox.MinFeet, desiredBox.MaxFeet,
+                existingOrigin, origBox.BasisX, origBox.BasisY, origBox.BasisZ);
+
+            // World min and max corners reconstructed via existingOrigin + reMin/reMax must match desiredBox exactly!
+            static (double X, double Y, double Z) ToWorld(
+                (double X, double Y, double Z) o,
+                (double X, double Y, double Z) bx,
+                (double X, double Y, double Z) by,
+                (double X, double Y, double Z) bz,
+                (double X, double Y, double Z) p) => (
+                    o.X + p.X * bx.X + p.Y * by.X + p.Z * bz.X,
+                    o.Y + p.X * bx.Y + p.Y * by.Y + p.Z * bz.Y,
+                    o.Z + p.X * bx.Z + p.Y * by.Z + p.Z * bz.Z);
+
+            var expectedMinW = ToWorld(desiredBox.OriginFeet, desiredBox.BasisX, desiredBox.BasisY, desiredBox.BasisZ, desiredBox.MinFeet);
+            var expectedMaxW = ToWorld(desiredBox.OriginFeet, desiredBox.BasisX, desiredBox.BasisY, desiredBox.BasisZ, desiredBox.MaxFeet);
+            var actualMinW = ToWorld(existingOrigin, origBox.BasisX, origBox.BasisY, origBox.BasisZ, reMin);
+            var actualMaxW = ToWorld(existingOrigin, origBox.BasisX, origBox.BasisY, origBox.BasisZ, reMax);
+
+            Assert.InRange(Math.Abs(actualMinW.X - expectedMinW.X) * 304.8, 0.0, 1e-6);
+            Assert.InRange(Math.Abs(actualMinW.Y - expectedMinW.Y) * 304.8, 0.0, 1e-6);
+            Assert.InRange(Math.Abs(actualMinW.Z - expectedMinW.Z) * 304.8, 0.0, 1e-6);
+            Assert.InRange(Math.Abs(actualMaxW.X - expectedMaxW.X) * 304.8, 0.0, 1e-6);
+            Assert.InRange(Math.Abs(actualMaxW.Y - expectedMaxW.Y) * 304.8, 0.0, 1e-6);
+            Assert.InRange(Math.Abs(actualMaxW.Z - expectedMaxW.Z) * 304.8, 0.0, 1e-6);
+        }
+
+        [Fact]
+        public void PulledAnnotationRefsAndModelBackgroundGuard_PreventDanglingRefsAndExceptions()
+        {
+            var emittedPatterns = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Dash" };
+
+            // Emitted pattern survives; omitted/empty-segment pattern becomes null (never dangling)
+            Assert.Equal("Dash", SyncEngine.ResolveEmittedAnnotationRef("Dash", emittedPatterns));
+            Assert.Null(SyncEngine.ResolveEmittedAnnotationRef("OmittedPattern", emittedPatterns));
+            Assert.Null(SyncEngine.ResolveEmittedAnnotationRef(null, emittedPatterns));
+
+            var defaultStyle = SyncEngine.BuildPulledLineStyleDefinition(
+                "Thin Lines", pen: 0, colorRgb: new List<object> { 0, 0, 0 },
+                candidatePatternName: "OmittedPattern", emittedLinePatterns: emittedPatterns);
+            Assert.Equal("line_style", defaultStyle["kind"]);
+            Assert.Equal("Thin Lines", defaultStyle["name"]);
+            Assert.Equal(1, defaultStyle["pen"]);
+            Assert.Null(defaultStyle["pattern"]);
+
+            var dashedStyle = SyncEngine.BuildPulledLineStyleDefinition(
+                "Thin Dash", pen: 2, colorRgb: new List<object> { 0, 0, 0 },
+                candidatePatternName: "Dash", emittedLinePatterns: emittedPatterns);
+            Assert.Equal("Dash", dashedStyle["pattern"]);
+
+            // FilledRegionType.BackgroundPatternId rejects Model-only fill patterns
+            Assert.True(BimBuilder.ShouldSkipModelPatternForFilledRegionBackground(hasDraftingPattern: false, hasModelPattern: true));
+            Assert.False(BimBuilder.ShouldSkipModelPatternForFilledRegionBackground(hasDraftingPattern: true, hasModelPattern: true));
+            Assert.False(BimBuilder.ShouldSkipModelPatternForFilledRegionBackground(hasDraftingPattern: true, hasModelPattern: false));
+            Assert.False(BimBuilder.ShouldSkipModelPatternForFilledRegionBackground(hasDraftingPattern: false, hasModelPattern: false));
+        }
     }
 }

@@ -162,7 +162,36 @@ fn merge_response(acc: &mut Value, next: Value) {
     merge_shared_params_created(res, &next_res["shared_params_created"]);
     merge_project_info(res, &next_res["project_info"]);
     merge_definitions(res, &next_res["pass0"]);
+    merge_drawings(res, &next_res["drawings"]);
     res["batch"] = next_res["batch"].clone();
+}
+
+fn merge_drawings(res: &mut Value, next: &Value) {
+    if next.is_null() {
+        return;
+    }
+    if res["drawings"].is_null() {
+        res["drawings"] = next.clone();
+        return;
+    }
+    let acc = &mut res["drawings"];
+    if let Some(next_sum) = next["summary"].as_object() {
+        if !acc["summary"].is_object() {
+            acc["summary"] = json!({});
+        }
+        for (k, v) in next_sum {
+            let total = acc["summary"][k].as_u64().unwrap_or(0) + v.as_u64().unwrap_or(0);
+            acc["summary"][k] = json!(total);
+        }
+    }
+    if let Some(next_results) = next["results"].as_array() {
+        if !acc["results"].is_array() {
+            acc["results"] = json!([]);
+        }
+        if let Some(acc_results) = acc["results"].as_array_mut() {
+            acc_results.extend(next_results.iter().cloned());
+        }
+    }
 }
 
 fn merge_shared_params_created(res: &mut Value, next: &Value) {
@@ -496,5 +525,72 @@ mod tests {
         assert_eq!(warns.len(), 1);
         assert_eq!(warns[0]["count"], 7);
         assert_eq!(warns[0]["sync_keys"].as_array().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn arc214_batches_preserve_drawings_summary_and_failures() {
+        let mut params = json!({ "expected_doc": "" });
+        let part1 = json!({
+            "ok": true, "latency_ms": 10.0,
+            "warnings": [],
+            "result": {
+                "document": "Model A",
+                "summary": { "created": 2, "failed": 0, "total": 4 },
+                "results": [
+                    { "sync_key": "wall/1", "action": "created" },
+                    { "sync_key": "wall/2", "action": "created" }
+                ],
+                "batch": {
+                    "complete": false, "elements_done": 2, "elements_total": 4,
+                    "resume": { "next_index": 2 }
+                }
+            }
+        });
+        let part2 = json!({
+            "ok": true, "latency_ms": 15.0,
+            "warnings": [{
+                "source": "drawings",
+                "severity": "error",
+                "code": "DRAWING_UNSUPPORTED",
+                "sync_key": "tag/1",
+                "message": "Unsupported drawing item kind 'tag'."
+            }],
+            "result": {
+                "document": "Model A",
+                "summary": { "created": 2, "failed": 0, "total": 4 },
+                "results": [
+                    { "sync_key": "wall/3", "action": "created" },
+                    { "sync_key": "wall/4", "action": "created" }
+                ],
+                "drawings": {
+                    "summary": {
+                        "created": 2,
+                        "updated": 0,
+                        "adopted": 1,
+                        "deleted": 0,
+                        "skipped": 0,
+                        "failed": 1,
+                        "annotation_types": 3
+                    },
+                    "results": [
+                        { "sync_key": "view/L1", "kind": "floor_plan", "action": "adopted" },
+                        { "sync_key": "note/1", "kind": "text_note", "action": "created" },
+                        { "sync_key": "line/1", "kind": "detail_line", "action": "created" },
+                        { "sync_key": "tag/1", "kind": "tag", "action": "failed", "error_code": "DRAWING_UNSUPPORTED" }
+                    ]
+                },
+                "batch": { "complete": true, "elements_done": 4, "elements_total": 4 }
+            }
+        });
+        let mut parts = vec![part2, part1];
+        let out = run_batches(&mut params, &mut |_| {}, |_| Ok(parts.pop().unwrap())).unwrap();
+
+        let drw = &out["result"]["drawings"];
+        assert!(drw.is_object(), "result.drawings must survive multi-batch merge");
+        assert_eq!(drw["summary"]["created"], 2);
+        assert_eq!(drw["summary"]["adopted"], 1);
+        assert_eq!(drw["summary"]["failed"], 1);
+        assert_eq!(drw["summary"]["annotation_types"], 3);
+        assert_eq!(drw["results"].as_array().unwrap().len(), 4);
     }
 }

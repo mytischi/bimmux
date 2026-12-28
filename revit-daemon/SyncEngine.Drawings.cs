@@ -317,7 +317,7 @@ namespace Bimmux.RevitDaemon
             // 1. Annotation types pass -> Regenerate
             if (annTypesList.Count > 0)
             {
-                annTypesApplied = BimBuilder.ApplyAnnotationTypes(buildCtx, annTypesList, annCtx);
+                annTypesApplied = BimBuilder.ApplyAnnotationTypes(buildCtx, annTypesList, annCtx, ref failed, results);
                 doc.Regenerate();
             }
 
@@ -758,6 +758,17 @@ namespace Bimmux.RevitDaemon
                 if (!string.IsNullOrEmpty(tnt.Name) && !allTextTypes.ContainsKey(tnt.Name))
                     allTextTypes[tnt.Name] = tnt;
 
+            var allLineStyleCats = new Dictionary<string, Category>(StringComparer.OrdinalIgnoreCase);
+            var linesRootCat = doc.Settings?.Categories?.get_Item(BuiltInCategory.OST_Lines);
+            if (linesRootCat != null && linesRootCat.SubCategories != null)
+            {
+                foreach (Category sub in linesRootCat.SubCategories)
+                {
+                    if (!string.IsNullOrEmpty(sub.Name) && !allLineStyleCats.ContainsKey(sub.Name))
+                        allLineStyleCats[sub.Name] = sub;
+                }
+            }
+
             var seenPrimaryLevelFloor = new HashSet<long>();
             var seenPrimaryLevelCeiling = new HashSet<long>();
             double defaultArcLengthIr = 400.0 * ViewCoordProjector.FeetPerMm / ctx.ToFeetFactor;
@@ -1097,12 +1108,17 @@ namespace Bimmux.RevitDaemon
                             ? eTrack.SyncKey
                             : $"revit/revision_cloud/{rc.UniqueId}";
 
+                        const string rcStyleName = "Thin Lines";
+                        allLineStyleCats.TryGetValue(rcStyleName, out var rcStyleCat);
+                        if (!referencedLineStyles.ContainsKey(rcStyleName))
+                            referencedLineStyles[rcStyleName] = rcStyleCat;
+
                         outItems.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                         {
                             ["sync_key"] = rcKey,
                             ["kind"] = "revision_cloud",
                             ["view_key"] = viewSyncKey,
-                            ["style"] = "Thin Lines",
+                            ["style"] = rcStyleName,
                             ["curves"] = curvesOut,
                             ["arc_length"] = defaultArcLengthIr,
                             ["revision"] = string.IsNullOrWhiteSpace(revEl?.Description) ? null : revEl.Description.Trim(),
@@ -1142,7 +1158,9 @@ namespace Bimmux.RevitDaemon
                     if (curvesOut.Count == 0)
                         continue;
 
-                    if (styleCat != null)
+                    if (styleCat == null)
+                        allLineStyleCats.TryGetValue(styleName, out styleCat);
+                    if (!referencedLineStyles.ContainsKey(styleName) || referencedLineStyles[styleName] == null)
                         referencedLineStyles[styleName] = styleCat;
 
                     var first = segs[0];
@@ -1184,6 +1202,31 @@ namespace Bimmux.RevitDaemon
             drawingsComplete = !trackedOnly && !hasCategoryFilter && !hadSkipped;
         }
 
+        internal static string ResolveEmittedAnnotationRef(string candidateName, ISet<string> emittedNames)
+        {
+            if (string.IsNullOrWhiteSpace(candidateName) || emittedNames == null)
+                return null;
+            string trimmed = candidateName.Trim();
+            return emittedNames.Contains(trimmed) ? trimmed : null;
+        }
+
+        internal static Dictionary<string, object> BuildPulledLineStyleDefinition(
+            string name,
+            int pen,
+            object colorRgb,
+            string candidatePatternName,
+            ISet<string> emittedLinePatterns)
+        {
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["kind"] = "line_style",
+                ["name"] = name,
+                ["pen"] = pen < 1 ? 1 : pen,
+                ["color_rgb"] = colorRgb,
+                ["pattern"] = ResolveEmittedAnnotationRef(candidatePatternName, emittedLinePatterns)
+            };
+        }
+
         private static void CollectPulledAnnotationTypes(
             Document doc,
             Dictionary<string, TextNoteType> textTypes,
@@ -1198,6 +1241,7 @@ namespace Bimmux.RevitDaemon
             foreach (var kv in lineStyleCats.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase))
             {
                 var cat = kv.Value;
+                if (cat == null) continue;
                 var lpId = cat.GetLinePatternId(GraphicsStyleType.Projection);
                 if (lpId != null && lpId != ElementId.InvalidElementId && lpId != LinePatternElement.GetSolidPatternId())
                 {
@@ -1225,7 +1269,8 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
-            // Emit line_patterns
+            // Emit line_patterns and track which names were actually emitted
+            var emittedLinePatterns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var kv in referencedLinePatterns.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase))
             {
                 var lp = kv.Value.GetLinePattern();
@@ -1247,14 +1292,25 @@ namespace Bimmux.RevitDaemon
                     ["name"] = kv.Key,
                     ["segments"] = segsOut
                 });
+                emittedLinePatterns.Add(kv.Key);
             }
 
-            // Emit line_styles
+            // Emit line_styles (every referenced style gets a valid entry, even fallback styles without a Revit Category)
             foreach (var kv in lineStyleCats.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase))
             {
                 var cat = kv.Value;
+                if (cat == null)
+                {
+                    outAnnotationTypes.Add(BuildPulledLineStyleDefinition(
+                        kv.Key,
+                        pen: 1,
+                        colorRgb: new List<object> { 0, 0, 0 },
+                        candidatePatternName: null,
+                        emittedLinePatterns: emittedLinePatterns));
+                    continue;
+                }
+
                 int pen = cat.GetLineWeight(GraphicsStyleType.Projection) ?? 1;
-                if (pen < 1) pen = 1;
                 var col = cat.LineColor;
                 object colorVal = (col != null && col.IsValid)
                     ? new List<object> { (int)col.Red, (int)col.Green, (int)col.Blue }
@@ -1267,17 +1323,12 @@ namespace Bimmux.RevitDaemon
                         patName = lpe.Name;
                 }
 
-                outAnnotationTypes.Add(new Dictionary<string, object>(StringComparer.Ordinal)
-                {
-                    ["kind"] = "line_style",
-                    ["name"] = kv.Key,
-                    ["pen"] = pen,
-                    ["color_rgb"] = colorVal,
-                    ["pattern"] = patName
-                });
+                outAnnotationTypes.Add(BuildPulledLineStyleDefinition(
+                    kv.Key, pen, colorVal, patName, emittedLinePatterns));
             }
 
-            // Emit fill_patterns
+            // Emit fill_patterns and track which names were actually emitted
+            var emittedFillPatterns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var kv in referencedFillPatterns.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase))
             {
                 var fp = kv.Value.GetFillPattern();
@@ -1319,18 +1370,21 @@ namespace Bimmux.RevitDaemon
                     ["target"] = fp.Target == FillPatternTarget.Model ? "model" : "drafting",
                     ["lines"] = linesOut
                 });
+                emittedFillPatterns.Add(kv.Key);
             }
 
-            // Emit filled_regions
+            // Emit filled_regions (only referencing fill_pattern names that were actually emitted)
             foreach (var kv in filledRegionTypes.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase))
             {
                 var frt = kv.Value;
-                string fgName = (frt.ForegroundPatternId != null && frt.ForegroundPatternId != ElementId.InvalidElementId)
+                string rawFgName = (frt.ForegroundPatternId != null && frt.ForegroundPatternId != ElementId.InvalidElementId)
                     ? (doc.GetElement(frt.ForegroundPatternId) as FillPatternElement)?.Name
                     : null;
-                string bgName = (frt.BackgroundPatternId != null && frt.BackgroundPatternId != ElementId.InvalidElementId)
+                string rawBgName = (frt.BackgroundPatternId != null && frt.BackgroundPatternId != ElementId.InvalidElementId)
                     ? (doc.GetElement(frt.BackgroundPatternId) as FillPatternElement)?.Name
                     : null;
+                string fgName = ResolveEmittedAnnotationRef(rawFgName, emittedFillPatterns);
+                string bgName = ResolveEmittedAnnotationRef(rawBgName, emittedFillPatterns);
                 object fgCol = (frt.ForegroundPatternColor != null && frt.ForegroundPatternColor.IsValid)
                     ? new List<object> { (int)frt.ForegroundPatternColor.Red, (int)frt.ForegroundPatternColor.Green, (int)frt.ForegroundPatternColor.Blue }
                     : null;

@@ -341,6 +341,62 @@ namespace Bimmux.RevitDaemon
             return (uFt / toFeetFactor, vFt / toFeetFactor);
         }
 
+        /// <summary>
+        /// Re-expresses desired BoundingBoxXYZ <c>Min</c>/<c>Max</c> from <paramref name="desiredOriginFt"/>
+        /// and basis (<paramref name="desiredBasisX"/>, <paramref name="desiredBasisY"/>, <paramref name="desiredBasisZ"/>)
+        /// into an existing Revit <c>View.CropBox.Transform</c> frame so assigning <c>CropBox</c> in-place preserves
+        /// exact world-space crop extents (Revit ignores the assigned box's Transform and uses the view's existing one).
+        /// </summary>
+        public static ((double X, double Y, double Z) Min, (double X, double Y, double Z) Max) ReexpressBoxBoundsIntoExistingFrame(
+            (double X, double Y, double Z) desiredOriginFt,
+            (double X, double Y, double Z) desiredBasisX,
+            (double X, double Y, double Z) desiredBasisY,
+            (double X, double Y, double Z) desiredBasisZ,
+            (double X, double Y, double Z) desiredMinFt,
+            (double X, double Y, double Z) desiredMaxFt,
+            (double X, double Y, double Z) existingOriginFt,
+            (double X, double Y, double Z) existingBasisX,
+            (double X, double Y, double Z) existingBasisY,
+            (double X, double Y, double Z) existingBasisZ)
+        {
+            double minX = double.PositiveInfinity, minY = double.PositiveInfinity, minZ = double.PositiveInfinity;
+            double maxX = double.NegativeInfinity, maxY = double.NegativeInfinity, maxZ = double.NegativeInfinity;
+
+            double[] xs = { desiredMinFt.X, desiredMaxFt.X };
+            double[] ys = { desiredMinFt.Y, desiredMaxFt.Y };
+            double[] zs = { desiredMinFt.Z, desiredMaxFt.Z };
+
+            for (int ix = 0; ix < 2; ix++)
+            {
+                for (int iy = 0; iy < 2; iy++)
+                {
+                    for (int iz = 0; iz < 2; iz++)
+                    {
+                        double wx = desiredOriginFt.X + xs[ix] * desiredBasisX.X + ys[iy] * desiredBasisY.X + zs[iz] * desiredBasisZ.X;
+                        double wy = desiredOriginFt.Y + xs[ix] * desiredBasisX.Y + ys[iy] * desiredBasisY.Y + zs[iz] * desiredBasisZ.Y;
+                        double wz = desiredOriginFt.Z + xs[ix] * desiredBasisX.Z + ys[iy] * desiredBasisY.Z + zs[iz] * desiredBasisZ.Z;
+
+                        double dx = wx - existingOriginFt.X;
+                        double dy = wy - existingOriginFt.Y;
+                        double dz = wz - existingOriginFt.Z;
+
+                        double lx = dx * existingBasisX.X + dy * existingBasisX.Y + dz * existingBasisX.Z;
+                        double ly = dx * existingBasisY.X + dy * existingBasisY.Y + dz * existingBasisY.Z;
+                        double lz = dx * existingBasisZ.X + dy * existingBasisZ.Y + dz * existingBasisZ.Z;
+
+                        if (lx < minX) minX = lx;
+                        if (ly < minY) minY = ly;
+                        if (lz < minZ) minZ = lz;
+                        if (lx > maxX) maxX = lx;
+                        if (ly > maxY) maxY = ly;
+                        if (lz > maxZ) maxZ = lz;
+                    }
+                }
+            }
+
+            return ((minX, minY, minZ), (maxX, maxY, maxZ));
+        }
+
         // ------------------------------------------------------------------
         // Sheet & drafting projection
         // ------------------------------------------------------------------

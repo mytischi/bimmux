@@ -121,7 +121,9 @@ namespace Bimmux.RevitDaemon
         internal static int ApplyAnnotationTypes(
             BimBuildContext b,
             IList<Dictionary<string, object>> annotationTypes,
-            DrawingAnnotationContext annCtx)
+            DrawingAnnotationContext annCtx,
+            ref int failedCount,
+            List<object> results)
         {
             if (annotationTypes == null || annotationTypes.Count == 0)
                 return 0;
@@ -154,28 +156,58 @@ namespace Bimmux.RevitDaemon
                 if (string.IsNullOrEmpty(name))
                     continue;
 
-                switch (kind)
+                try
                 {
-                    case "line_pattern":
-                        UpsertLinePatternType(b, def, name, annCtx);
-                        processed++;
-                        break;
-                    case "line_style":
-                        UpsertLineStyleType(b, def, name, annCtx);
-                        processed++;
-                        break;
-                    case "fill_pattern":
-                        UpsertFillPatternType(b, def, name, annCtx);
-                        processed++;
-                        break;
-                    case "filled_region":
-                        UpsertFilledRegionType(b, def, name, annCtx);
-                        processed++;
-                        break;
-                    case "text":
-                        UpsertTextNoteType(b, def, name, annCtx);
-                        processed++;
-                        break;
+                    b.TxContext?.BeginElement();
+                    switch (kind)
+                    {
+                        case "line_pattern":
+                            UpsertLinePatternType(b, def, name, annCtx);
+                            processed++;
+                            break;
+                        case "line_style":
+                            UpsertLineStyleType(b, def, name, annCtx);
+                            processed++;
+                            break;
+                        case "fill_pattern":
+                            UpsertFillPatternType(b, def, name, annCtx);
+                            processed++;
+                            break;
+                        case "filled_region":
+                            UpsertFilledRegionType(b, def, name, annCtx);
+                            processed++;
+                            break;
+                        case "text":
+                            UpsertTextNoteType(b, def, name, annCtx);
+                            processed++;
+                            break;
+                    }
+                    b.TxContext?.EndElement(keep: true);
+                }
+                catch (Exception ex)
+                {
+                    failedCount++;
+                    b.TxContext?.EndElement(keep: false);
+                    var be = BimmuxException.Classify(ex, $"annotation_type/{kind}/{name}");
+                    b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["source"] = "annotation_types",
+                        ["severity"] = "error",
+                        ["code"] = be.ErrorCode,
+                        ["kind"] = kind,
+                        ["type_name"] = name,
+                        ["message"] = be.Message,
+                        ["retryable"] = be.Retryable
+                    });
+                    results?.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["sync_key"] = $"annotation_type/{kind}/{name}",
+                        ["kind"] = kind,
+                        ["action"] = "failed",
+                        ["error_code"] = be.ErrorCode,
+                        ["error"] = be.Message,
+                        ["retryable"] = be.Retryable
+                    });
                 }
             }
 
@@ -633,7 +665,7 @@ namespace Bimmux.RevitDaemon
                         $"Reusing existing Revit FilledRegionType '{name}' untouched.");
                     return;
                 }
-                ApplyFilledRegionTypeProperties(existing, def, annCtx);
+                ApplyFilledRegionTypeProperties(b, existing, def, name, annCtx);
                 return;
             }
 
@@ -645,14 +677,21 @@ namespace Bimmux.RevitDaemon
             if (created == null)
                 throw new BimmuxException("REVIT_API_ERROR", $"Failed duplicating FilledRegionType '{name}'.");
 
-            ApplyFilledRegionTypeProperties(created, def, annCtx);
+            ApplyFilledRegionTypeProperties(b, created, def, name, annCtx);
             ElementTracker.WriteDrawingMeta(created, adopted: false, frameJson: "type:filled_region");
             annCtx.FilledRegionTypesByName[name] = created;
         }
 
+        internal static bool ShouldSkipModelPatternForFilledRegionBackground(bool hasDraftingPattern, bool hasModelPattern)
+        {
+            return !hasDraftingPattern && hasModelPattern;
+        }
+
         private static void ApplyFilledRegionTypeProperties(
+            BimBuildContext b,
             FilledRegionType frt,
             Dictionary<string, object> def,
+            string name,
             DrawingAnnotationContext annCtx)
         {
             if (def.ContainsKey("masking"))
@@ -683,9 +722,23 @@ namespace Bimmux.RevitDaemon
                 }
                 else
                 {
-                    var bgPat = annCtx.FindFillPattern(Convert.ToString(bgObj));
-                    if (bgPat != null)
-                        frt.BackgroundPatternId = bgPat.Id;
+                    string bgName = (Convert.ToString(bgObj) ?? string.Empty).Trim();
+                    bool hasDrafting = !string.IsNullOrEmpty(bgName) &&
+                        annCtx.DraftingFillPatternsByName.TryGetValue(bgName, out var bgDraftingPat) &&
+                        bgDraftingPat != null && bgDraftingPat.IsValidObject;
+                    if (hasDrafting)
+                    {
+                        frt.BackgroundPatternId = annCtx.DraftingFillPatternsByName[bgName].Id;
+                    }
+                    else
+                    {
+                        bool hasModel = !string.IsNullOrEmpty(bgName) && annCtx.ModelFillPatternsByName.ContainsKey(bgName);
+                        if (ShouldSkipModelPatternForFilledRegionBackground(hasDrafting, hasModel))
+                        {
+                            AddDrawingTypeWarning(b, "DRAWING_TYPE_SIMPLIFIED", "filled_region", name,
+                                $"FilledRegionType '{name}' background pattern '{bgName}' is a Model fill pattern; Revit requires a Drafting pattern for BackgroundPatternId, so background was skipped.");
+                        }
+                    }
                 }
             }
 
@@ -755,14 +808,19 @@ namespace Bimmux.RevitDaemon
         {
             string baseName = (typeName ?? string.Empty).Trim();
             TextNoteType baseType = null;
-            if (!string.IsNullOrEmpty(baseName))
-                annCtx.TextTypesByName.TryGetValue(baseName, out baseType);
+            if (!string.IsNullOrEmpty(baseName) &&
+                annCtx.TextTypesByName.TryGetValue(baseName, out var candidateBase) &&
+                candidateBase != null && candidateBase.IsValidObject)
+            {
+                baseType = candidateBase;
+            }
 
             if (baseType == null)
             {
-                if (b.FallbackTypes && annCtx.TextTypesByName.Count > 0)
+                var fallbackBase = annCtx.TextTypesByName.Values.FirstOrDefault(t => t != null && t.IsValidObject);
+                if (b.FallbackTypes && fallbackBase != null)
                 {
-                    baseType = annCtx.TextTypesByName.Values.First();
+                    baseType = fallbackBase;
                     if (!string.IsNullOrEmpty(baseName))
                         AddFallbackWarning(b, syncKey, "TextNoteType", baseName, baseType.Name);
                 }
@@ -776,7 +834,8 @@ namespace Bimmux.RevitDaemon
                 return baseType;
 
             string variantName = ViewCoordProjector.FormatTextSizeVariantName(baseType.Name, sizeMm.Value);
-            if (annCtx.TextTypesByName.TryGetValue(variantName, out var existingVariant))
+            if (annCtx.TextTypesByName.TryGetValue(variantName, out var existingVariant) &&
+                existingVariant != null && existingVariant.IsValidObject)
                 return existingVariant;
 
             var created = baseType.Duplicate(variantName) as TextNoteType;

@@ -6,7 +6,7 @@ The full list of options is in `bimmux --help` and `bimmux <command> --help`.
 
 What gets installed (no administrator rights needed):
 - **`bimmux.exe`** (Rust Core CLI: Revit sync, `bimmux clash`, `bimmux audit`, `bimmux verify`, `bimmux render`, `bimmux cockpit`, `bimmux pack-scene`, `bimmux metrics`, `bimmux map`, `bimmux export`, `bimmux mcp`, `bimmux update` + git-style `bimmux-<tool>` plugin dispatch) → `%LOCALAPPDATA%\bimmux\bin` (added to User `PATH`).
-- **Native Rust plugins:** **`bimmux-bimcraft.exe`** (`.bimc` ↔ IR v0.3/v0.4) and **`bimmux-import.exe`** (OBJ/STL/GLB/glTF + pure-Rust IFC2x3/IFC4/IFC4X3 via `ifc-lite`).
+- **Native Rust plugins:** **`bimmux-bimcraft.exe`** (`.bimc` ↔ IR v0.3) and **`bimmux-import.exe`** (OBJ/STL/GLB/glTF + pure-Rust IFC2x3/IFC4/IFC4X3 via `ifc-lite`).
 - **`bimmux-cockpit.exe`** (local-first Tauri 2 + React + axum multi-project 3D Cockpit with WebGPU/WebGL2 viewport, 3D-diff, section box, clash/audit workspace, and `--headless --lan` server).
 - **`Bimmux.RevitDaemon.dll`** + `.addin` manifest for detected **Revit 2024** (`net48`), **Revit 2025**, and **Revit 2026** (`net8.0-windows`).
 - **`bimmux_bridge.rb`** live Ruby bridge for detected **SketchUp 2021–2026**.
@@ -80,9 +80,8 @@ bimmux map init --dir D:\Studio\RevitFamilies --out .bimmux/family-map.yaml
 # Audit coverage against live Revit (checks loaded families, parameters & type_policy)
 bimmux map check house.bimc --target 2026 --strict
 
-# Convert .bimc -> Scene/BIM IR v0.3 (or v0.4 with --drawings; auto-applies .bimmux/family-map.yaml cascade) and apply to Revit
+# Convert .bimc -> Scene/BIM IR v0.3 (auto-applies .bimmux/family-map.yaml cascade) and apply to Revit
 bimmux bimcraft read house.bimc -o house.ir.json
-bimmux bimcraft read house.bimc --drawings -o house_drawings.ir.json
 bimmux --target 2026 --doc MyModel apply house.ir.json --fallback-types
 
 # Optional: verify conversion geometry against BIMCraft's GLB (requires bimcraft-cli or --verify-glb;
@@ -99,7 +98,7 @@ bimmux bimcraft write updated.bimc pulled.ir.json --no-annotations
 ```
 `bimmux bimcraft write` puts `annotations[].write_parameters` into BIMCraft element parameters; `--no-annotations` skips them. Annotation colors and messages have no place in a `.bimc` file and are reported in one note. BIMCraft has no area element, so IR `area` elements are skipped with a warning.
 
-2D drawings and annotation types (Scene/BIM IR v0.4): pass `--drawings` to `bimmux bimcraft read` or `bimmux pull` to include top-level `annotation_types[]` (`text`, `line_pattern`, `line_style`, `fill_pattern`, `filled_region`) and `drawings` (`floor_plan`, `ceiling_plan`, `section`, `text_note`, `detail_line`, `filled_region`, `revision_cloud`). Drawings are tracked under `<source.id>#drawings`, adopted primary plans are never renamed/re-cropped/pruned, and drawing pruning runs only when `drawings.complete` is `true` and zero drawing items failed.
+2D drawings and annotation types (Scene/BIM IR v0.4): pass `--drawings` to `bimmux pull` to include top-level `annotation_types[]` (`text`, `line_pattern`, `line_style`, `fill_pattern`, `filled_region`) and `drawings` (`floor_plan`, `ceiling_plan`, `section`, `text_note`, `detail_line`, `filled_region`, `revision_cloud`). Drawings are tracked under `<source.id>#drawings`, adopted primary plans are never renamed/re-cropped/pruned, and drawing pruning runs only when `drawings.complete` is `true` and zero drawing items failed.
 
 When running `bimmux bimcraft read --verify` without `--verify-glb`, `bimmux-bimcraft` looks for `bimcraft-cli` in `--bimcraft-cli`, then in the `BIMCRAFT_CLI` environment variable, then on `PATH`. Curtain wall user parameters whose names start with `mullion__`, `panel__`, or `panel__<type>__` are mapped to `curtain.mullion_parameters`, `curtain.panel_parameters`, and `curtain.panel_parameters_by_type` without the prefix, and restored with those prefixes on `bimmux bimcraft write`. BIMCraft allows only letters, digits, `_`, and spaces in a parameter name, so in `<type>` write `plus` for `+`, `minus` for `-`, and `_` for any other character.
 

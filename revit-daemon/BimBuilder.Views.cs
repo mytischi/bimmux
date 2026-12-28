@@ -820,7 +820,26 @@ namespace Bimmux.RevitDaemon
                 if (!adopted)
                 {
                     if (action == "updated_in_place")
-                        targetSection.CropBox = revitBbox;
+                    {
+                        var currentCrop = targetSection.CropBox;
+                        if (currentCrop != null && currentCrop.Transform != null)
+                        {
+                            var curXf = currentCrop.Transform;
+                            var (reMin, reMax) = ViewCoordProjector.ReexpressBoxBoundsIntoExistingFrame(
+                                box.OriginFeet, box.BasisX, box.BasisY, box.BasisZ, box.MinFeet, box.MaxFeet,
+                                (curXf.Origin.X, curXf.Origin.Y, curXf.Origin.Z),
+                                (curXf.BasisX.X, curXf.BasisX.Y, curXf.BasisX.Z),
+                                (curXf.BasisY.X, curXf.BasisY.Y, curXf.BasisY.Z),
+                                (curXf.BasisZ.X, curXf.BasisZ.Y, curXf.BasisZ.Z));
+                            currentCrop.Min = new XYZ(reMin.X, reMin.Y, reMin.Z);
+                            currentCrop.Max = new XYZ(reMax.X, reMax.Y, reMax.Z);
+                            targetSection.CropBox = currentCrop;
+                        }
+                        else
+                        {
+                            targetSection.CropBox = revitBbox;
+                        }
+                    }
 
                     var farClipParam = targetSection.get_Parameter(BuiltInParameter.VIEWER_BOUND_FAR_CLIPPING);
                     if (farClipParam != null && !farClipParam.IsReadOnly)
