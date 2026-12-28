@@ -33,7 +33,7 @@ DEFAULT_TITLEBLOCK_MIN_RATIO = 0.25
 DEFAULT_BORDER_MARGIN_PX = 2
 DEFAULT_GRID_PX_PER_MM = 2.0
 DEFAULT_DILATE_RADIUS_MM = 1.0
-DEFAULT_MAX_SHIFT_MM = 8.0
+DEFAULT_MAX_SHIFT_MM = 15.0
 DEFAULT_MIN_RECALL = 0.50
 DEFAULT_MAX_REGISTRATION_SHIFT_MM = 10.0
 DEFAULT_WARN_REGISTRATION_SHIFT_MM = 2.0
@@ -1192,6 +1192,8 @@ def _to_positive_float(val: Any) -> float | None:
 def _read_length_mm(val: Any, default_unit: str = "mm") -> float | None:
     if isinstance(val, Mapping):
         raw = val.get("value")
+        if raw is None:
+            raw = val.get("default")
         unit = str(val.get("unit", default_unit)).strip().lower()
     else:
         raw = val
@@ -1324,10 +1326,11 @@ def _extract_wh_from_dict(d: Mapping[str, Any] | None) -> tuple[float | None, fl
 
 
 def _strip_fam_prefix(fam_name: str, type_key: str) -> str:
-    prefix = fam_name + ":"
-    if type_key.startswith(prefix):
-        return type_key[len(prefix) :].strip()
-    return type_key
+    if fam_name:
+        prefix = fam_name + ":"
+        if type_key.lower().startswith(prefix.lower()):
+            return type_key[len(prefix) :].strip()
+    return type_key.strip()
 
 
 def _resolve_bimc_opening_dims_mm(
@@ -1341,77 +1344,115 @@ def _resolve_bimc_opening_dims_mm(
     raw_fam = str(bimc_el.get("family", "") or "").strip()
     resolved_fam = guid_to_name.get(raw_fam, raw_fam)
 
+    # Project opening type (no `family` field): BIMCraft sizes strictly from `types[cat]`
+    # (and direct element width/height fields if present), NOT from stamped `bimc_el["params"]`.
+    if not raw_fam:
+        types_root = project.get("types")
+        bucket = types_root.get(cat) if isinstance(types_root, Mapping) else None
+        t_entry = _lookup_named_mapping(bucket, resolved_type, raw_type)
+        w, h = _extract_wh_from_dict(t_entry if isinstance(t_entry, Mapping) else None)
+        ew, eh = _extract_wh_from_dict(bimc_el)
+        w = w if w is not None else ew
+        h = h if h is not None else eh
+        return (w, h)
+
+    # Family-based opening: match BIMCraft `resolve_opening_width_height` precedence:
+    # family `parameters` defaults -> family `types[type_name]` -> instance `params` overrides.
     w: float | None = None
     h: float | None = None
 
-    # 1. Element-level explicit params / direct width & height overrides
-    ew, eh = _extract_wh_from_dict(bimc_el)
-    w = w if w is not None else ew
-    h = h if h is not None else eh
+    stripped_type = _strip_fam_prefix(resolved_fam, resolved_type)
+    if stripped_type == resolved_type and raw_fam and raw_fam != resolved_fam:
+        stripped_type = _strip_fam_prefix(raw_fam, resolved_type)
+
+    families_root = project.get("families")
+    fam_val = _lookup_named_mapping(families_root, resolved_fam, raw_fam)
+    if isinstance(fam_val, Mapping):
+        # 1. Family parameter defaults (`value` preferred, falling back to `default`)
+        f_params = fam_val.get("parameters")
+        if isinstance(f_params, list):
+            for p in f_params:
+                if not isinstance(p, Mapping):
+                    continue
+                pn = str(p.get("name", "")).strip().lower()
+                dv = p.get("value")
+                if dv is None:
+                    dv = p.get("default")
+                if pn == "width":
+                    val = _read_length_mm(dv, "mm")
+                    if val is not None:
+                        w = val
+                elif pn == "height":
+                    val = _read_length_mm(dv, "mm")
+                    if val is not None:
+                        h = val
+        elif isinstance(f_params, Mapping):
+            pw, ph = _extract_wh_from_dict(f_params)
+            if pw is not None:
+                w = pw
+            if ph is not None:
+                h = ph
+
+        # 2. Family type overrides (`families[fam_name].types[type_name]`)
+        f_types = fam_val.get("types")
+        type_vals: Mapping[str, Any] | None = None
+        if isinstance(f_types, Mapping):
+            type_vals = _lookup_named_mapping(f_types, stripped_type, raw_type)
+            if type_vals is None and resolved_type != stripped_type:
+                type_vals = _lookup_named_mapping(f_types, resolved_type, raw_type)
+            if type_vals is None:
+                target_lows = {t.lower() for t in (stripped_type, resolved_type, raw_type) if t}
+                for tk, tv in f_types.items():
+                    tk_stripped = _strip_fam_prefix(resolved_fam, str(tk)).lower()
+                    if tk_stripped in target_lows or str(tk).strip().lower() in target_lows:
+                        type_vals = tv if isinstance(tv, Mapping) else None
+                        break
+        elif isinstance(f_types, list):
+            low_targets = {t.lower() for t in (stripped_type, resolved_type, raw_type) if t}
+            for entry in f_types:
+                if not isinstance(entry, Mapping):
+                    continue
+                cands: set[str] = set()
+                for k in ("name", "key", "guid"):
+                    v = entry.get(k)
+                    if v:
+                        sv = str(v).strip()
+                        cands.add(sv.lower())
+                        cands.add(_strip_fam_prefix(resolved_fam, sv).lower())
+                if cands & low_targets:
+                    vals = entry.get("values")
+                    type_vals = vals if isinstance(vals, Mapping) else entry
+                    break
+        if isinstance(type_vals, Mapping):
+            tw, th = _extract_wh_from_dict(type_vals)
+            if tw is not None:
+                w = tw
+            if th is not None:
+                h = th
+
+    # 3. Instance-level overrides on family instances (`bimc_el["params"]` / direct fields)
     for p_field in ("params", "parameters"):
         p_map = bimc_el.get(p_field)
         if isinstance(p_map, Mapping):
             named_params = {guid_to_name.get(str(k), str(k)): v for k, v in p_map.items()}
             pw, ph = _extract_wh_from_dict(named_params)
-            w = w if w is not None else pw
-            h = h if h is not None else ph
+            if pw is not None:
+                w = pw
+            if ph is not None:
+                h = ph
+    ew, eh = _extract_wh_from_dict(bimc_el)
+    if ew is not None:
+        w = ew
+    if eh is not None:
+        h = eh
 
-    # 2. Family definition (`families[fam_name].types[type_name]` + `parameters` defaults)
-    if (w is None or h is None) and raw_fam:
-        families_root = project.get("families")
-        fam_val = _lookup_named_mapping(families_root, resolved_fam, raw_fam)
-        if isinstance(fam_val, Mapping):
-            f_types = fam_val.get("types")
-            type_vals: Mapping[str, Any] | None = None
-            if isinstance(f_types, Mapping):
-                type_vals = _lookup_named_mapping(f_types, resolved_type, raw_type)
-                if type_vals is None:
-                    for tk, tv in f_types.items():
-                        if _strip_fam_prefix(resolved_fam, str(tk)).lower() == resolved_type.lower():
-                            type_vals = tv if isinstance(tv, Mapping) else None
-                            break
-            elif isinstance(f_types, list):
-                low_targets = {t.lower() for t in (resolved_type, raw_type) if t}
-                for entry in f_types:
-                    if not isinstance(entry, Mapping):
-                        continue
-                    cands = {
-                        str(entry.get(k, "")).lower()
-                        for k in ("name", "key", "guid")
-                        if entry.get(k)
-                    }
-                    if cands & low_targets:
-                        vals = entry.get("values")
-                        type_vals = vals if isinstance(vals, Mapping) else entry
-                        break
-            if isinstance(type_vals, Mapping):
-                tw, th = _extract_wh_from_dict(type_vals)
-                w = w if w is not None else tw
-                h = h if h is not None else th
-
-            # Fallback to family parameter defaults
-            if w is None or h is None:
-                f_params = fam_val.get("parameters")
-                if isinstance(f_params, list):
-                    for p in f_params:
-                        if not isinstance(p, Mapping):
-                            continue
-                        pn = str(p.get("name", "")).strip().lower()
-                        dv = p.get("default")
-                        if pn == "width" and w is None:
-                            w = _read_length_mm(dv, "mm")
-                        elif pn == "height" and h is None:
-                            h = _read_length_mm(dv, "mm")
-                elif isinstance(f_params, Mapping):
-                    pw, ph = _extract_wh_from_dict(f_params)
-                    w = w if w is not None else pw
-                    h = h if h is not None else ph
-
-    # 3. Project opening types (`types.door` / `types.window`)
+    # 4. Fallback to project opening types if family lookup did not yield dims
     if w is None or h is None:
         types_root = project.get("types")
         bucket = types_root.get(cat) if isinstance(types_root, Mapping) else None
-        t_entry = _lookup_named_mapping(bucket, resolved_type, raw_type)
+        t_entry = _lookup_named_mapping(bucket, stripped_type, raw_type)
+        if t_entry is None and resolved_type != stripped_type:
+            t_entry = _lookup_named_mapping(bucket, resolved_type, raw_type)
         tw, th = _extract_wh_from_dict(t_entry if isinstance(t_entry, Mapping) else None)
         w = w if w is not None else tw
         h = h if h is not None else th

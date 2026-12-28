@@ -619,6 +619,100 @@ def test_negative_b3_fails_when_window_610x610_becomes_1200x1500_repro_p2(tmp_pa
         assert any("B3_OPENING_SIZE_MISMATCH" in f and "win/w01" in f for f in res["failures"])
 
 
+def test_b3_resolves_real_bimc_family_type_prefix_and_value_defaults(tmp_path: Path) -> None:
+    # Real .bimc library stores family-type as "<fam_name>: <type_name>", while
+    # families[<fam_name>]["types"] is keyed by bare "<type_name>" and parameter defaults use "value".
+    ir_doc = {
+        "schema_version": "0.4",
+        "units": "mm",
+        "elements": [
+            {
+                "sync_key": "win/fam_type",
+                "kind": "family_instance",
+                "revit": {"category": "Windows"},
+                "extensions": {"opening_dims_mm": [610.0, 610.0]},
+            },
+            {
+                "sync_key": "door/fam_defaults",
+                "kind": "family_instance",
+                "revit": {"category": "Doors"},
+                "extensions": {"opening_dims_mm": [900.0, 2100.0], "hinge_side": "start"},
+            },
+        ],
+    }
+    bimc_proj = {
+        "library": {
+            "1": {"guid": "g-fam-win", "kind": "family", "name": "Fixed Window"},
+            "2": {"guid": "g-ft-win", "kind": "family-type", "name": "Fixed Window: 610x610"},
+            "3": {"guid": "g-fam-door", "kind": "family", "name": "Single Flush"},
+            "4": {"guid": "g-ft-door", "kind": "family-type", "name": "Single Flush: DefaultType"},
+        },
+        "families": {
+            "Fixed Window": {
+                "parameters": [
+                    {"name": "Width", "value": 1200.0},
+                    {"name": "Height", "value": 1500.0},
+                ],
+                "types": {
+                    "610x610": {"Width": 610.0, "Height": 610.0},
+                },
+            },
+            "Single Flush": {
+                "parameters": [
+                    {"name": "Width", "value": 900.0},
+                    {"name": "Height", "value": 2100.0},
+                ],
+                "types": {
+                    "DefaultType": {},
+                },
+            },
+        },
+        "elements": {
+            "e1": {
+                "category": "window",
+                "family": "g-fam-win",
+                "type": "g-ft-win",
+                "params": {"bimmux_sync_key": "win/fam_type"},
+            },
+            "e2": {
+                "category": "door",
+                "family": "g-fam-door",
+                "type": "g-ft-door",
+                "flip_hand": False,
+                "params": {"bimmux_sync_key": "door/fam_defaults"},
+            },
+        },
+    }
+    bimc_path = _write_bimc_zip(tmp_path / "real_family_types.bimc", bimc_proj)
+    res = oracle.check_bimc_geometry_parity(ir_doc, bimc_path)
+    assert res["passed"], f"Real family-type prefix & value defaults should pass, got {res['failures']}"
+    assert res["checked_openings"] == 2
+    assert res["checked_hinges"] == 1
+
+
+def test_negative_b3_project_opening_type_not_masked_by_stamped_params(tmp_path: Path) -> None:
+    # Project opening type (`family` absent): regressed types.window (1200x1500) MUST FAIL
+    # even when bimc_el["params"] has stamped IR roundtrip Width=610, Height=610!
+    ir_doc, bimc_proj = _make_sample_ir_and_bimc(
+        bimc_win_w_mm=1200.0,
+        bimc_win_h_mm=1500.0,
+        use_family_for_window=False,
+    )
+    bimc_proj["elements"]["el_3"]["params"]["Width"] = 610.0
+    bimc_proj["elements"]["el_3"]["params"]["Height"] = 610.0
+    bimc_path = _write_bimc_zip(tmp_path / "p2_params_mask.bimc", bimc_proj)
+
+    res = oracle.check_bimc_geometry_parity(ir_doc, bimc_path)
+    assert not res["passed"]
+    assert any(
+        m["code"] == "B3_OPENING_SIZE_MISMATCH"
+        and m["sync_key"] == "win/w01"
+        and m["actual_width_mm"] == 1200.0
+        and m["actual_height_mm"] == 1500.0
+        for m in res["mismatches"]
+    )
+
+
 def test_negative_b4_fails_when_door_flip_hand_disagrees_with_hinge_side_repro_p1(tmp_path: Path) -> None:
     # Reproduce P1: IR hinge_side="end" expects flip_hand=True, but .bimc has flip_hand=False
     ir_doc, bimc_proj = _make_sample_ir_and_bimc(bimc_door_flip_hand=False)
@@ -833,33 +927,45 @@ def test_negative_i3_pre_pad_inner_clipping_catches_masked_shaved_line(tmp_path:
 
 def test_i6_default_registration_shift_threshold_fails_12mm_and_warns_4mm(tmp_path: Path) -> None:
     revit = _make_sheet_png(tmp_path / "revit_shift_def.png")
-    bc_warn = _make_sheet_png(tmp_path / "bc_shift_4mm.png", viewport_shifts={"vp/plan_l1": (4.0, 0.0)})
-    bc_fail = _make_sheet_png(tmp_path / "bc_shift_12mm.png", viewport_shifts={"vp/plan_l1": (12.0, 0.0)})
+    bc_warn_4 = _make_sheet_png(tmp_path / "bc_shift_4mm.png", viewport_shifts={"vp/plan_l1": (4.0, 0.0)})
+    bc_warn_9 = _make_sheet_png(tmp_path / "bc_shift_9mm.png", viewport_shifts={"vp/plan_l1": (9.0, 0.0)})
+    bc_fail_12 = _make_sheet_png(tmp_path / "bc_shift_12mm.png", viewport_shifts={"vp/plan_l1": (12.0, 0.0)})
 
-    # 4 mm shift: passes default 10 mm error gate, surfaces clear > 2 mm warning!
-    rep_warn = oracle.evaluate_sheet_pair(
+    # 4 mm shift under defaults: passes 10 mm error gate, surfaces > 2 mm warning
+    rep_warn_4 = oracle.evaluate_sheet_pair(
         sheet_size_mm=SHEET_MM,
         viewports=[VIEWPORTS[0]],
         revit_sheet_png=revit,
-        bimcraft_sheet_png=bc_warn,
+        bimcraft_sheet_png=bc_warn_4,
         titleblock_roi_mm=TITLEBLOCK_MM,
         min_px_per_mm=2.0,
         min_ink_mm2=20.0,
-        max_shift_mm=14.0,
     )
-    assert rep_warn["passed"], f"4mm shift should pass default 10mm error gate, got {rep_warn['failures']}"
-    assert any("I6 registration shift warning" in w and "vp/plan_l1" in w for w in rep_warn["warnings"])
+    assert rep_warn_4["passed"], f"4mm shift should pass default 10mm error gate, got {rep_warn_4['failures']}"
+    assert any("I6 registration shift warning" in w and "vp/plan_l1" in w for w in rep_warn_4["warnings"])
 
-    # 12 mm shift: FAILS default 10 mm error gate even when caller omits max_registration_shift_mm!
+    # 9 mm shift under defaults (no max_shift_mm override!): passes I5 recall & 10 mm gate, warns on I6
+    rep_warn_9 = oracle.evaluate_sheet_pair(
+        sheet_size_mm=SHEET_MM,
+        viewports=[VIEWPORTS[0]],
+        revit_sheet_png=revit,
+        bimcraft_sheet_png=bc_warn_9,
+        titleblock_roi_mm=TITLEBLOCK_MM,
+        min_px_per_mm=2.0,
+        min_ink_mm2=20.0,
+    )
+    assert rep_warn_9["passed"], f"9mm shift should pass default 10mm error gate, got {rep_warn_9['failures']}"
+    assert any("I6 registration shift warning" in w and "vp/plan_l1" in w for w in rep_warn_9["warnings"])
+
+    # 12 mm shift under defaults (no max_shift_mm override!): triggers I6 error (> 10 mm)
     rep_fail = oracle.evaluate_sheet_pair(
         sheet_size_mm=SHEET_MM,
         viewports=[VIEWPORTS[0]],
         revit_sheet_png=revit,
-        bimcraft_sheet_png=bc_fail,
+        bimcraft_sheet_png=bc_fail_12,
         titleblock_roi_mm=TITLEBLOCK_MM,
         min_px_per_mm=2.0,
         min_ink_mm2=20.0,
-        max_shift_mm=14.0,
     )
     assert not rep_fail["passed"]
     assert any("I6 registration shift" in f and "vp/plan_l1" in f for f in rep_fail["failures"])
