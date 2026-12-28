@@ -38,6 +38,7 @@ bimmux targets
 bimmux up --revit 2026
 bimmux guard lock --doc-pattern "PROD_*"
 bimmux --target 2026 --doc MyModel pull --catalog --out catalog.json
+bimmux --target 2026 --doc MyModel pull --drawings --out model_drawings.ir.json
 bimmux --target 2026 --doc MyModel plan model.ir.json --fallback-types
 bimmux --target 2026 --doc MyModel apply model.ir.json --fallback-types --prune
 bimmux --target 2026 --doc MyModel apply model.ir.json --shared-params shared_params.txt
@@ -96,6 +97,8 @@ bimmux bimcraft write updated.bimc pulled.ir.json --base house.bimc
 bimmux bimcraft write updated.bimc pulled.ir.json --no-annotations
 ```
 `bimmux bimcraft write` puts `annotations[].write_parameters` into BIMCraft element parameters; `--no-annotations` skips them. Annotation colors and messages have no place in a `.bimc` file and are reported in one note. BIMCraft has no area element, so IR `area` elements are skipped with a warning.
+
+2D drawings and annotation types (Scene/BIM IR v0.4): pass `--drawings` to `bimmux pull` to include top-level `annotation_types[]` (`text`, `line_pattern`, `line_style`, `fill_pattern`, `filled_region`) and `drawings` (`floor_plan`, `ceiling_plan`, `section`, `text_note`, `detail_line`, `filled_region`, `revision_cloud`). Drawings are tracked under `<source.id>#drawings`, adopted primary plans are never renamed/re-cropped/pruned, and drawing pruning runs only when `drawings.complete` is `true` and zero drawing items failed.
 
 When running `bimmux bimcraft read --verify` without `--verify-glb`, `bimmux-bimcraft` looks for `bimcraft-cli` in `--bimcraft-cli`, then in the `BIMCRAFT_CLI` environment variable, then on `PATH`. Curtain wall user parameters whose names start with `mullion__`, `panel__`, or `panel__<type>__` are mapped to `curtain.mullion_parameters`, `curtain.panel_parameters`, and `curtain.panel_parameters_by_type` without the prefix, and restored with those prefixes on `bimmux bimcraft write`. BIMCraft allows only letters, digits, `_`, and spaces in a parameter name, so in `<type>` write `plus` for `+`, `minus` for `-`, and `_` for any other character.
 

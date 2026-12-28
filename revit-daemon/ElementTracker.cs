@@ -18,7 +18,14 @@ namespace Bimmux.RevitDaemon
         public string OriginOwner { get; set; }
         public long ElementId { get; set; }
         public string UniqueId { get; set; }
+        public bool IsViewOrViewSpecific { get; set; }
         public Element Element { get; set; }
+    }
+
+    internal sealed class DrawingTrackMeta
+    {
+        public bool Adopted { get; set; }
+        public string FrameJson { get; set; }
     }
 
     internal sealed class ElementHashes
@@ -73,6 +80,31 @@ namespace Bimmux.RevitDaemon
 
         public const string OriginOwnerAdoptedNative = "adopted_native";
         public const string OriginOwnerBimmuxCreated = "bimmux_created";
+
+        /// <summary>
+        /// Suffix appended to <c>source.id</c> for all IR v0.4 drawing views and items so pre-0.4 daemons
+        /// running a 0.3 <c>--prune</c> never delete tracked drawing elements.
+        /// </summary>
+        public const string DrawingsSourceSuffix = "#drawings";
+
+        /// <summary>
+        /// Separate immutable ExtensibleStorage schema for IR v0.4 drawing metadata (<c>adopted</c> flag and
+        /// optional <c>frame_json</c> storing stable section/view frame coordinates).
+        /// </summary>
+        public static readonly Guid DrawingSchemaGuid = new Guid("B4C28E91-7F3A-4D52-9B10-6E2A8C1D0006");
+        private const string DrawingSchemaName = "BimmuxDrawingSchema";
+        private const string FieldDrawingAdopted = "adopted";
+        private const string FieldDrawingFrameJson = "frame_json";
+
+        public static string GetDrawingsSourceId(string sourceId)
+        {
+            if (string.IsNullOrWhiteSpace(sourceId))
+                return string.Empty;
+            string trimmed = sourceId.Trim();
+            return trimmed.EndsWith(DrawingsSourceSuffix, StringComparison.Ordinal)
+                ? trimmed
+                : trimmed + DrawingsSourceSuffix;
+        }
 
         private static readonly HashSet<string> ExcludedHashKeys = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -141,6 +173,7 @@ namespace Bimmux.RevitDaemon
                 OriginOwner = TryReadOriginOwner(el),
                 ElementId = el.Id.Value,
                 UniqueId = el.UniqueId ?? string.Empty,
+                IsViewOrViewSpecific = el is View || el is Viewport || el.ViewSpecific,
                 Element = el
             };
         }
@@ -351,6 +384,49 @@ namespace Bimmux.RevitDaemon
                 .ToList();
         }
 
+        public static Schema EnsureDrawingSchema()
+        {
+            var existing = Schema.Lookup(DrawingSchemaGuid);
+            if (existing != null)
+                return existing;
+
+            var builder = new SchemaBuilder(DrawingSchemaGuid);
+            builder.SetSchemaName(DrawingSchemaName);
+            builder.SetReadAccessLevel(AccessLevel.Public);
+            builder.SetWriteAccessLevel(AccessLevel.Public);
+            builder.SetDocumentation("Bimmux IR v0.4 drawing metadata (adopted view flag and optional stable frame_json).");
+            builder.AddSimpleField(FieldDrawingAdopted, typeof(bool));
+            builder.AddSimpleField(FieldDrawingFrameJson, typeof(string));
+            return builder.Finish();
+        }
+
+        public static DrawingTrackMeta TryReadDrawingMeta(Element el)
+        {
+            if (el == null) return null;
+            var schema = Schema.Lookup(DrawingSchemaGuid);
+            if (schema == null) return null;
+
+            var entity = el.GetEntity(schema);
+            if (entity == null || !entity.IsValid())
+                return null;
+
+            return new DrawingTrackMeta
+            {
+                Adopted = entity.Get<bool>(FieldDrawingAdopted),
+                FrameJson = entity.Get<string>(FieldDrawingFrameJson) ?? string.Empty
+            };
+        }
+
+        public static void WriteDrawingMeta(Element el, bool adopted, string frameJson = null)
+        {
+            if (el == null) return;
+            var schema = EnsureDrawingSchema();
+            var entity = new Entity(schema);
+            entity.Set(FieldDrawingAdopted, adopted);
+            entity.Set(FieldDrawingFrameJson, frameJson ?? string.Empty);
+            el.SetEntity(entity);
+        }
+
         /// <summary>Forgets an element that bimmux no longer owns but that stays in the model.</summary>
         public static void Clear(Element el)
         {
@@ -361,6 +437,9 @@ namespace Bimmux.RevitDaemon
             var rampSchema = Schema.Lookup(RampSpecSchemaGuid);
             if (rampSchema != null)
                 el.DeleteEntity(rampSchema);
+            var drawingSchema = Schema.Lookup(DrawingSchemaGuid);
+            if (drawingSchema != null)
+                el.DeleteEntity(drawingSchema);
         }
 
         public static Dictionary<string, TrackRecord> ScanTrackedElements(Document doc)

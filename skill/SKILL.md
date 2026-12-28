@@ -12,10 +12,11 @@ description: >-
 
 # `bimmux` — BIM CLI Pipeline Skill
 
-`bimmux` connects 3D/BIM tools, analysis filters, and Autodesk Revit through composable CLI tools (following the Unix philosophy) and a neutral **Scene/BIM IR v0.1 / v0.2 / v0.3** JSON stream:
+`bimmux` connects 3D/BIM tools, analysis filters, and Autodesk Revit through composable CLI tools (following the Unix philosophy) and a neutral **Scene/BIM IR v0.1 / v0.2 / v0.3 / v0.4** JSON stream:
 - **v0.1:** architecture & structure primitives (including native `stair`, `ramp`, and `railing` with runs, landings, sloped paths, and stair/ramp-hosted edge railings), grids, levels, rooms, DirectShape.
 - **v0.2:** native MEP (`pipe`, `duct`, `cable_tray`, `conduit`, `mep_equipment`) with connectors, auto-fittings, and obstacle-aware `route_mep_path()`.
 - **v0.3:** reusable `materials`, compound `system_types`, decoupled `family_definitions` (Tier 1 library bind, Tier 2 native parametric `.rfa` with formulas, Void cuts, conditional visibility, flexing 2D swings & Flex Gate, Stage 3 nested/shared DAG, `<Family Type...>`, `host_face`, 4-point `adaptive`, MEP `connectors`, `provenance` guard) and lossless `UniqueId` round-trip.
+- **v0.4:** 2D `drawings` (`floor_plan`, `ceiling_plan`, `section`, `text_note`, `detail_line`, `filled_region`, `revision_cloud`) and top-level `annotation_types` (`text`, `line_pattern`, `line_style`, `fill_pattern`, `filled_region`). Opt-in via `bimmux pull --drawings`; `drawings.complete: true` gates safe drawing pruning.
 
 Heavy geometry stays out-of-band on disk (`.bimc`, `.3dm`, `.blend`, `.ifc`, `.obj`, `.stl`, `.glb`) — **never paste large vertex arrays into LLM messages**.
 
@@ -51,6 +52,7 @@ Heavy geometry stays out-of-band on disk (`.bimc`, `.3dm`, `.blend`, `.ifc`, `.o
 ```powershell
 bimmux --target 2026 --doc MyModel pull --catalog --out catalog.json
 bimmux --target 2026 --doc MyModel pull --categories MEP --out mep.ir.json
+bimmux --target 2026 --doc MyModel pull --drawings --out model_with_drawings.ir.json
 ```
 Always use real level and type names from `catalog.json` (or pass `--fallback-types` during concept massing).
 
@@ -70,7 +72,7 @@ Site and circulation elements get own types in the same way:
 
 With `--fallback-types`, other kinds still borrow the first type of the document: read the `type_resolver` warnings.
 
-### Step B — Produce Scene/BIM IR v0.1–v0.3 from Any 3D/BIM Source
+### Step B — Produce Scene/BIM IR v0.1–v0.4 from Any 3D/BIM Source
 **Read before modeling a building or changing an existing Revit file:** [`docs/building-modeling-workflow.md`](../docs/building-modeling-workflow.md) (sources and datum, questions to ask once, checks after every conversion, partial transfer, existing Revit files).
 
 Follow the CAD Modeling Guideline in [`docs/agent-cad-guideline.md`](../docs/agent-cad-guideline.md) (closed loops/solids, shared datum levels, flush joints, real catalog thicknesses, zero micro-segments or overlaps).
@@ -323,7 +325,7 @@ metrics:
 For MCP-only hosts without shell access, `bimmux mcp` (zero Python, built into `bimmux.exe`) exposes 4 compact tools without pushing raw geometry arrays through LLM context:
 - `bimmux_status` — `bimmux doctor` + recent error logs (`bimmux logs --errors`)
 - `bimmux_sync` — `bimmux plan` / `bimmux apply` from an on-disk IR file (`ir_path`) or `producer_cmd` (`shell=False`). `mode: "apply"` requires `doc` and obeys `target.mode` in `.bimmux/project.yaml`; `only: ["wall/*"]` narrows the sync like `--only`
-- `bimmux_inspect` — `mode: "audit"` (native Rust `bimmux audit`), `mode: "render"` (native zero-Python `bimmux render` PNG), `mode: "inspect"` (optional `extras/inspect`), or `mode: "capture"` (native Revit `bimmux capture`)
+- `bimmux_inspect` — `mode: "audit"` (native Rust `bimmux audit`), `mode: "render"` (native zero-Python `bimmux render` PNG), `mode: "inspect_6view"` (optional `extras/inspect`), or `mode: "revit_capture"` (native Revit `bimmux capture`)
 - `bimmux_export` — read-only-safe batch `bimmux export` (`list`, `plan`, `run`)
 
 Prefer direct CLI pipes whenever shell execution is available.

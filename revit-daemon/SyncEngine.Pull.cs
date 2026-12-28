@@ -99,7 +99,10 @@ namespace Bimmux.RevitDaemon
             return cats;
         }
 
-        public static Dictionary<string, object> Pull(Document doc, Dictionary<string, object> paramObj)
+        public static Dictionary<string, object> Pull(
+            Document doc,
+            Dictionary<string, object> paramObj,
+            bool? includeDrawingsOverride = null)
         {
             var units = (JsonCodec.GetString(paramObj, "units", "mm") ?? "mm").Trim().ToLowerInvariant();
             var origin = (JsonCodec.GetString(paramObj, "origin", "project_base") ?? "project_base").Trim().ToLowerInvariant();
@@ -108,6 +111,7 @@ namespace Bimmux.RevitDaemon
             bool insertsAsInstances = JsonCodec.GetBool(paramObj, "inserts_as_instances", false);
             bool includeLinks = JsonCodec.GetBool(paramObj, "include_links", false);
             bool includeQuantities = JsonCodec.GetBool(paramObj, "include_quantities", false);
+            bool includeDrawings = includeDrawingsOverride ?? JsonCodec.GetBool(paramObj, "include_drawings", false);
 
             var extraParams = new List<string>();
             if (paramObj != null && paramObj.TryGetValue("extra_params", out var epObj) && epObj is IList<object> epList)
@@ -165,9 +169,27 @@ namespace Bimmux.RevitDaemon
                 }
             }
 
+            List<object> outDrawingViews = null;
+            List<object> outDrawingItems = null;
+            List<object> outAnnotationTypes = null;
+            bool drawingsComplete = false;
+            if (includeDrawings)
+            {
+                PullDrawingsFromDocument(
+                    doc,
+                    ctx,
+                    trackedOnly,
+                    hasCategoryFilter: rawCats.Count > 0,
+                    out outDrawingViews,
+                    out outDrawingItems,
+                    out outAnnotationTypes,
+                    out drawingsComplete,
+                    outDiagnostics);
+            }
+
             var resultDoc = new Dictionary<string, object>(StringComparer.Ordinal)
             {
-                ["schema_version"] = outSystemTypes.Count > 0 ? "0.3" : (pulledAnyMep ? "0.2" : "0.1"),
+                ["schema_version"] = includeDrawings ? "0.4" : (outSystemTypes.Count > 0 ? "0.3" : (pulledAnyMep ? "0.2" : "0.1")),
                 ["units"] = units,
                 ["coord_system"] = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
@@ -185,12 +207,24 @@ namespace Bimmux.RevitDaemon
                     ["inserts_as_instances"] = insertsAsInstances,
                     ["include_links"] = includeLinks,
                     ["include_quantities"] = includeQuantities,
+                    ["include_drawings"] = includeDrawings,
                     ["links_included"] = linksIncluded
                 },
                 ["elements"] = outElements
             };
             if (outSystemTypes.Count > 0)
                 resultDoc["system_types"] = outSystemTypes;
+            if (includeDrawings && outAnnotationTypes != null && outAnnotationTypes.Count > 0)
+                resultDoc["annotation_types"] = outAnnotationTypes;
+            if (includeDrawings)
+            {
+                resultDoc["drawings"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["complete"] = drawingsComplete,
+                    ["views"] = outDrawingViews ?? new List<object>(),
+                    ["items"] = outDrawingItems ?? new List<object>()
+                };
+            }
             var pulledProjectInfo = ExtractPulledProjectInfo(doc, extraParams);
             if (pulledProjectInfo != null)
                 resultDoc["project_info"] = pulledProjectInfo;

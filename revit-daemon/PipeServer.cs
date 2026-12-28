@@ -700,13 +700,14 @@ namespace Bimmux.RevitDaemon
         {
             int timeoutMs = JsonCodec.GetInt(paramObj, "timeout_ms", 30000);
             string expectedDoc = JsonCodec.GetString(paramObj, "expected_doc", string.Empty);
+            bool includeDrawings = JsonCodec.GetBool(paramObj, "include_drawings", false);
             var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
             {
                 var doc = uiapp.ActiveUIDocument?.Document;
                 if (doc == null)
                     throw new InvalidOperationException("No active Revit document is open.");
                 GuardPolicy.AssertExpectedDocument(doc, expectedDoc);
-                return SyncEngine.Pull(doc, paramObj);
+                return SyncEngine.Pull(doc, paramObj, includeDrawings);
             }, timeoutMs: timeoutMs, suppressDialogs: false).ConfigureAwait(false);
 
             return outcome.Ok
