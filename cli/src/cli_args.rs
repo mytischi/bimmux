@@ -93,6 +93,10 @@ pub enum Commands {
         #[arg(long)]
         fallback_types: bool,
 
+        /// Ignore annotations[].write_parameters, as `apply --no-annotations` does
+        #[arg(long)]
+        no_annotations: bool,
+
         /// Exit with code 2 when plan contains changes or missing levels/types
         #[arg(long)]
         detailed_exitcode: bool,

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 
 namespace Bimmux.RevitDaemon
@@ -18,6 +19,9 @@ namespace Bimmux.RevitDaemon
         public int NextIndex { get; private set; }
         public bool MepMutated { get; set; }
         public bool ProjectInfoDone { get; set; }
+
+        /// <summary>View colored by <c>apply --colors</c> since the first call, 0 when not chosen yet.</summary>
+        public long ColorViewId { get; set; }
 
         /// <summary>True when this call continues an apply started by an earlier call.</summary>
         public bool Resumed { get; }
@@ -44,6 +48,11 @@ namespace Bimmux.RevitDaemon
             NextIndex = Math.Max(0, JsonCodec.GetInt(resume, "next_index", 0));
             MepMutated = JsonCodec.GetBool(resume, "mep_mutated", false);
             ProjectInfoDone = JsonCodec.GetBool(resume, "project_info_done", false);
+            if (resume != null && resume.TryGetValue("color_view_id", out var cvObj) &&
+                long.TryParse(Convert.ToString(cvObj, CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out long colorViewId))
+            {
+                ColorViewId = Math.Max(0, colorViewId);
+            }
             if (resume != null && resume.TryGetValue("failed_families", out var ffObj) && ffObj is IList<object> ff)
             {
                 foreach (var k in ff.Select(Convert.ToString).Where(k => !string.IsNullOrEmpty(k)))
@@ -103,6 +112,7 @@ namespace Bimmux.RevitDaemon
                     ["next_index"] = NextIndex,
                     ["mep_mutated"] = MepMutated,
                     ["project_info_done"] = ProjectInfoDone,
+                    ["color_view_id"] = ColorViewId,
                     ["failed_families"] = FailedFamilies.OrderBy(k => k, StringComparer.Ordinal).Cast<object>().ToList(),
                     ["protected_element_ids"] = ProtectedElementIds.OrderBy(id => id).Cast<object>().ToList()
                 };

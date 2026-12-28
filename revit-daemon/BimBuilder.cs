@@ -362,6 +362,46 @@ namespace Bimmux.RevitDaemon
         public Dictionary<string, Workset> WorksetsByName { get; }
         public Dictionary<string, Phase> PhasesByName { get; }
 
+        /// <summary>Elements that show their annotation color after this call of <c>apply --colors</c>.</summary>
+        public HashSet<long> ColoredElementIds { get; } = new HashSet<long>();
+
+        /// <summary>View the first part of a batched apply colored, so later parts do not switch to another one.</summary>
+        public long PinnedColorViewId { get; set; }
+        /// <summary>View this call colors, also when it does not allow overrides; 0 when there is none.</summary>
+        public long ColorViewId { get; private set; }
+        private View _colorView;
+        private bool _colorViewResolved;
+        private ElementId _solidFillPatternId;
+
+        /// <summary>View for color overrides, or null (with one warning) when it does not allow them.</summary>
+        public View GetColorOverrideView()
+        {
+            if (_colorViewResolved)
+                return _colorView;
+            _colorViewResolved = true;
+
+            var view = PinnedColorViewId > 0 ? Doc.GetElement(new ElementId(PinnedColorViewId)) as View : Doc.ActiveView;
+            ColorViewId = view?.Id.Value ?? PinnedColorViewId;
+            if (view != null && view.AreGraphicsOverridesAllowed())
+                _colorView = view;
+            else
+                Warnings.Add(BimBuilder.ColorWarning(
+                    "VIEW_OVERRIDES_NOT_ALLOWED",
+                    view == null
+                        ? "No view to color: annotation colors were not applied."
+                        : $"View '{view.Name}' does not allow graphic overrides: annotation colors were not applied. Open a plan, section or 3D view and repeat apply --colors."));
+            return _colorView;
+        }
+
+        /// <summary>Solid fill pattern of the document, or InvalidElementId when it has none.</summary>
+        public ElementId GetSolidFillPatternId()
+        {
+            return _solidFillPatternId ??= new FilteredElementCollector(Doc)
+                .OfClass(typeof(FillPatternElement))
+                .Cast<FillPatternElement>()
+                .FirstOrDefault(p => p.GetFillPattern()?.IsSolidFill == true)?.Id ?? ElementId.InvalidElementId;
+        }
+
         /// <summary>Drops cached elements that no longer exist after the changes of one element were undone.</summary>
         public void ForgetUndoneElements()
         {
@@ -1115,38 +1155,22 @@ namespace Bimmux.RevitDaemon
                     TrySetParameter(b, elem, kv.Key, kv.Value, syncKey, isInstance: true);
             }
 
-            if ((applyAnnotations || applyColors) && el.TryGetValue("annotations", out var aObj) && aObj is IList<object> annList)
+            if (applyAnnotations && el.TryGetValue("annotations", out var aObj) && aObj is IList<object> annList)
             {
                 foreach (var item in annList)
                 {
-                    if (!(item is Dictionary<string, object> ann)) continue;
-
-                    if (applyAnnotations && ann.TryGetValue("write_parameters", out var wpObj) && wpObj is Dictionary<string, object> wpMap)
+                    if (item is Dictionary<string, object> ann &&
+                        ann.TryGetValue("write_parameters", out var wpObj) &&
+                        wpObj is Dictionary<string, object> wpMap)
                     {
                         foreach (var kv in wpMap)
                             TrySetParameter(b, elem, kv.Key, kv.Value, syncKey, isInstance: true);
                     }
-
-                    if (applyColors && b.Doc.ActiveView != null && ann.TryGetValue("color_rgb", out var cObj) && cObj is IList<object> rgb && rgb.Count == 3)
-                    {
-                        try
-                        {
-                            var color = new Color(
-                                Convert.ToByte(rgb[0]),
-                                Convert.ToByte(rgb[1]),
-                                Convert.ToByte(rgb[2]));
-                            var ogs = new OverrideGraphicSettings();
-                            ogs.SetProjectionLineColor(color);
-                            ogs.SetSurfaceForegroundPatternColor(color);
-                            b.Doc.ActiveView.SetElementOverrides(elem.Id, ogs);
-                        }
-                        catch
-                        {
-                            // View may not support graphic overrides (e.g. schedule/sheet).
-                        }
-                    }
                 }
             }
+
+            if (applyColors)
+                ApplyAnnotationColor(b, elem, el, syncKey);
 
             if (elem is Wall curtainWall && curtainWall.CurtainGrid != null)
                 ApplyCurtainPartParameters(b, curtainWall, el, syncKey);

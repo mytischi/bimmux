@@ -51,6 +51,15 @@ namespace Bimmux.RevitDaemon
         private const string RampSpecSchemaName = "BimmuxRampSpecSchema";
         private const string FieldRampSpecJson = "ramp_spec_json";
 
+        /// <summary>
+        /// Schema on a view that lists the elements bimmux colored there with <c>apply --colors</c>, per source id
+        /// (two arrays of equal length). Revit keeps the ElementId values valid when ids change on synchronization.
+        /// </summary>
+        public static readonly Guid ColorOverridesSchemaGuid = new Guid("B4C28E91-7F3A-4D52-9B10-6E2A8C1D0004");
+        private const string ColorOverridesSchemaName = "BimmuxColorOverridesSchema";
+        private const string FieldColorSourceIds = "source_ids";
+        private const string FieldColorElementIds = "element_ids";
+
         private static readonly HashSet<string> ExcludedHashKeys = new HashSet<string>(StringComparer.Ordinal)
         {
             "revit",
@@ -170,6 +179,73 @@ namespace Bimmux.RevitDaemon
             var entity = new Entity(schema);
             entity.Set(FieldRampSpecJson, rampSpecJson);
             el.SetEntity(entity);
+        }
+
+        private static Schema EnsureColorOverridesSchema()
+        {
+            var existing = Schema.Lookup(ColorOverridesSchemaGuid);
+            if (existing != null)
+                return existing;
+
+            var builder = new SchemaBuilder(ColorOverridesSchemaGuid);
+            builder.SetSchemaName(ColorOverridesSchemaName);
+            builder.SetReadAccessLevel(AccessLevel.Public);
+            builder.SetWriteAccessLevel(AccessLevel.Public);
+            builder.SetDocumentation("Elements colored in this view by bimmux apply --colors, per source_id.");
+            builder.AddArrayField(FieldColorSourceIds, typeof(string));
+            builder.AddArrayField(FieldColorElementIds, typeof(ElementId));
+            return builder.Finish();
+        }
+
+        private static List<(string SourceId, long ElementId)> ReadColoredElements(View view)
+        {
+            var schema = Schema.Lookup(ColorOverridesSchemaGuid);
+            var entity = schema != null ? view?.GetEntity(schema) : null;
+            if (entity == null || !entity.IsValid())
+                return new List<(string, long)>();
+
+            var sources = entity.Get<IList<string>>(FieldColorSourceIds);
+            var ids = entity.Get<IList<ElementId>>(FieldColorElementIds);
+            return sources
+                .Zip(ids, (s, id) => (SourceId: s ?? string.Empty, ElementId: id?.Value ?? -1))
+                .Where(e => e.ElementId > 0)
+                .ToList();
+        }
+
+        /// <summary>Elements of <paramref name="sourceId"/> that bimmux colored in this view.</summary>
+        public static HashSet<long> ReadColoredElementIds(View view, string sourceId)
+        {
+            return new HashSet<long>(ReadColoredElements(view)
+                .Where(e => string.Equals(e.SourceId, sourceId ?? string.Empty, StringComparison.Ordinal))
+                .Select(e => e.ElementId));
+        }
+
+        /// <summary>Replaces the list of one source and keeps the lists of the others.</summary>
+        public static void WriteColoredElementIds(View view, string sourceId, IEnumerable<long> elementIds)
+        {
+            var source = sourceId ?? string.Empty;
+            var all = MergeColoredElements(ReadColoredElements(view), source, elementIds);
+            var schema = EnsureColorOverridesSchema();
+            if (all.Count == 0)
+            {
+                view.DeleteEntity(schema);
+                return;
+            }
+            var entity = new Entity(schema);
+            entity.Set<IList<string>>(FieldColorSourceIds, all.Select(e => e.SourceId).ToList());
+            entity.Set<IList<ElementId>>(FieldColorElementIds, all.Select(e => new ElementId(e.ElementId)).ToList());
+            view.SetEntity(entity);
+        }
+
+        internal static List<(string SourceId, long ElementId)> MergeColoredElements(
+            IEnumerable<(string SourceId, long ElementId)> stored,
+            string sourceId,
+            IEnumerable<long> elementIds)
+        {
+            return stored
+                .Where(e => !string.Equals(e.SourceId, sourceId, StringComparison.Ordinal))
+                .Concat(elementIds.Distinct().OrderBy(id => id).Select(id => (SourceId: sourceId, ElementId: id)))
+                .ToList();
         }
 
         /// <summary>Forgets an element that bimmux no longer owns but that stays in the model.</summary>
@@ -345,21 +421,7 @@ namespace Bimmux.RevitDaemon
 
         public static bool HasAnnotationColors(Dictionary<string, object> element)
         {
-            if (element == null || !element.TryGetValue("annotations", out var aObj) || !(aObj is IList<object> annList))
-                return false;
-
-            foreach (var item in annList)
-            {
-                if (item is Dictionary<string, object> ann &&
-                    ann.TryGetValue("color_rgb", out var cObj) &&
-                    cObj is IList<object> rgb &&
-                    rgb.Count == 3)
-                {
-                    return true;
-                }
-            }
-
-            return false;
+            return BimBuilder.ResolveWinningAnnotationColor(element) != null;
         }
 
         public static bool HasWriteParameters(Dictionary<string, object> element)
