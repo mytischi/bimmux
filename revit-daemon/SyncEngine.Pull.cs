@@ -145,9 +145,10 @@ namespace Bimmux.RevitDaemon
             var outDiagnostics = new List<object>();
             var outSystemTypes = new List<object>();
             var seenSystemTypeNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var pulledHostElementSyncKeys = new Dictionary<long, string>();
             bool pulledAnyMep = false;
 
-            PullFromDocument(doc, ctx, null, null, cats, trackedOnly, includeInserts, insertsAsInstances, includeQuantities, extraParams, outElements, outDiagnostics, outSystemTypes, seenSystemTypeNames, ref pulledAnyMep);
+            PullFromDocument(doc, ctx, null, null, cats, trackedOnly, includeInserts, insertsAsInstances, includeQuantities, extraParams, outElements, outDiagnostics, outSystemTypes, seenSystemTypeNames, ref pulledAnyMep, pulledHostElementSyncKeys);
 
             int linksIncluded = 0;
             if (includeLinks)
@@ -184,7 +185,8 @@ namespace Bimmux.RevitDaemon
                     out outDrawingItems,
                     out outAnnotationTypes,
                     out drawingsComplete,
-                    outDiagnostics);
+                    outDiagnostics,
+                    pulledHostElementSyncKeys);
             }
 
             var resultDoc = new Dictionary<string, object>(StringComparer.Ordinal)
@@ -309,7 +311,8 @@ namespace Bimmux.RevitDaemon
             List<object> outDiagnostics,
             List<object> outSystemTypes,
             HashSet<string> seenSystemTypeNames,
-            ref bool pulledAnyMep)
+            ref bool pulledAnyMep,
+            Dictionary<long, string> outElementSyncKeys = null)
         {
             bool Want(string name) => cats.Contains("all") || cats.Contains(name);
             bool isLink = linkMeta != null;
@@ -318,7 +321,7 @@ namespace Bimmux.RevitDaemon
             XYZ XfPt(XYZ pt) => (linkXf != null && !linkXf.IsIdentity) ? linkXf.OfPoint(pt) : pt;
             XYZ XfVec(XYZ v) => (v != null && linkXf != null && !linkXf.IsIdentity) ? linkXf.OfVector(v) : v;
 
-            var elementSyncKeys = new Dictionary<long, string>();
+            var elementSyncKeys = outElementSyncKeys ?? new Dictionary<long, string>();
             var emittedInsertElementIds = new HashSet<long>();
             var emittedMepEquipmentIds = new HashSet<long>();
             var emittedRampIds = new HashSet<long>();

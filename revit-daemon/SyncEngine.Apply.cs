@@ -81,6 +81,7 @@ namespace Bimmux.RevitDaemon
                 onEarlyCommit: (committedCount, groupCount) => progress?.RecordEarlyCommit(committedCount, groupCount)))
             {
                 var buildCtx = new BimBuildContext(doc, ctx, fallbackTypes, baseDir, tracked, warnings, txContext, ir, sourceId);
+                buildCtx.RecreatedSyncKeys.UnionWith(batch.RecreatedSyncKeys);
                 if (sharedParamFile != null)
                     buildCtx.SharedParams = new SharedParamSession(sharedParamFile, doc);
                 if (applyColors)
@@ -207,6 +208,8 @@ namespace Bimmux.RevitDaemon
                         invalidatedPriorOwner = existing.OriginOwner;
                         if (ElementTracker.IsAdoptedNativeOwner(invalidatedPriorOwner))
                             batch.PreserveAdoptedNativeKey(syncKey);
+                        buildCtx.RecreatedSyncKeys.Add(syncKey);
+                        batch.RecordRecreatedSyncKey(syncKey);
                         warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                         {
                             ["source"] = "sync_engine",
@@ -313,11 +316,20 @@ namespace Bimmux.RevitDaemon
                             elementIdToSyncKey[eid] = syncKey;
                             seenElementIds.Add(eid);
                             batch.ProtectElementId(eid);
+                            buildCtx.ElementsBySyncKey[syncKey] = itemRes.Element;
                         }
                         if (existing != null && existing.ElementId > 0)
                         {
                             seenElementIds.Add(existing.ElementId);
                             batch.ProtectElementId(existing.ElementId);
+                        }
+                        bool wasRecreated = string.Equals(itemRes.Action, "recreated", StringComparison.OrdinalIgnoreCase)
+                            || (existing != null && itemRes?.Element != null && itemRes.Element.Id.Value != existing.ElementId)
+                            || invalidatedPriorOwner != null;
+                        if (wasRecreated)
+                        {
+                            buildCtx.RecreatedSyncKeys.Add(syncKey);
+                            batch.RecordRecreatedSyncKey(syncKey);
                         }
                         bool preservedAdoptedNative = batch.PreservedAdoptedNativeKeys.Contains(syncKey);
                         bool hadPriorTrack = (existing != null && !adoptedThisElement)
@@ -336,6 +348,21 @@ namespace Bimmux.RevitDaemon
                         ElementTracker.Write(itemRes.Element, syncKey, sourceId, hashes.Encoded, effectiveOwner);
                         txContext.EndElement(keep: true);
                         txContext.RecordElementMutated();
+
+                        if (itemRes?.Element != null)
+                        {
+                            tracked[syncKey] = new TrackRecord
+                            {
+                                SyncKey = syncKey,
+                                SourceId = sourceId,
+                                ContentHash = hashes.Encoded,
+                                OriginOwner = effectiveOwner,
+                                ElementId = itemRes.Element.Id.Value,
+                                UniqueId = itemRes.Element.UniqueId ?? string.Empty,
+                                IsViewOrViewSpecific = itemRes.Element is View || itemRes.Element is Viewport || itemRes.Element.ViewSpecific,
+                                Element = itemRes.Element
+                            };
+                        }
 
                         if (IsMepKind(kind))
                         {

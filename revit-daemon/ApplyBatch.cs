@@ -35,6 +35,7 @@ namespace Bimmux.RevitDaemon
         public HashSet<string> FailedFamilies { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public HashSet<long> ProtectedElementIds { get; } = new HashSet<long>();
         public HashSet<string> PreservedAdoptedNativeKeys { get; } = new HashSet<string>(StringComparer.Ordinal);
+        public HashSet<string> RecreatedSyncKeys { get; } = new HashSet<string>(StringComparer.Ordinal);
 
         /// <summary>Part of the work this call stopped at: "families", "definitions", "elements" or null when finished.</summary>
         public string StoppedAt { get; private set; }
@@ -76,6 +77,11 @@ namespace Bimmux.RevitDaemon
                 foreach (var k in pan.Select(Convert.ToString).Where(k => !string.IsNullOrEmpty(k)))
                     PreservedAdoptedNativeKeys.Add(k);
             }
+            if (resume != null && resume.TryGetValue("recreated_sync_keys", out var recObj) && recObj is IList<object> recKeys)
+            {
+                foreach (var k in recKeys.Select(Convert.ToString).Where(k => !string.IsNullOrEmpty(k)))
+                    RecreatedSyncKeys.Add(k);
+            }
         }
 
         public void ProtectElementId(long elementId)
@@ -88,6 +94,12 @@ namespace Bimmux.RevitDaemon
         {
             if (!string.IsNullOrEmpty(syncKey))
                 PreservedAdoptedNativeKeys.Add(syncKey);
+        }
+
+        public void RecordRecreatedSyncKey(string syncKey)
+        {
+            if (!string.IsNullOrEmpty(syncKey))
+                RecreatedSyncKeys.Add(syncKey);
         }
 
         public static ApplyBatch FromParams(Dictionary<string, object> paramObj) =>
@@ -127,7 +139,8 @@ namespace Bimmux.RevitDaemon
                     ["color_view_id"] = ColorViewId,
                     ["failed_families"] = FailedFamilies.OrderBy(k => k, StringComparer.Ordinal).Cast<object>().ToList(),
                     ["protected_element_ids"] = ProtectedElementIds.OrderBy(id => id).Cast<object>().ToList(),
-                    ["preserved_adopted_native_keys"] = PreservedAdoptedNativeKeys.OrderBy(k => k, StringComparer.Ordinal).Cast<object>().ToList()
+                    ["preserved_adopted_native_keys"] = PreservedAdoptedNativeKeys.OrderBy(k => k, StringComparer.Ordinal).Cast<object>().ToList(),
+                    ["recreated_sync_keys"] = RecreatedSyncKeys.OrderBy(k => k, StringComparer.Ordinal).Cast<object>().ToList()
                 };
             }
             return map;

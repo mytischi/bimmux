@@ -187,6 +187,21 @@ namespace Bimmux.RevitDaemon
                 {
                     existingId = rec.ElementId;
                     action = PlanActionForTracked(rec.ContentHash, it, hashes, applyAnnotations: false);
+                    if (action == "noop" && kind == "dimension" && rec.Element is Dimension liveDim)
+                    {
+                        ExtractAssociativeTargetKeys(it, kind, out int? expectedRefCount);
+                        int? liveRefCount = liveDim.References?.Size;
+                        if (AssociativeAnnotationHelpers.ShouldForceAssociativeRecreate(
+                            kind,
+                            isElementAlive: true,
+                            referencedTargetKeys: null,
+                            recreatedSyncKeys: null,
+                            liveReferenceCount: liveRefCount,
+                            expectedReferenceCount: expectedRefCount))
+                        {
+                            action = "update";
+                        }
+                    }
                     if (action == "noop") noopCount++;
                     else updateCount++;
                 }
@@ -423,14 +438,54 @@ namespace Bimmux.RevitDaemon
             if (anyViewMutated)
                 doc.Regenerate();
 
-            // 3. Items pass
+            // 3. Items pass:
+            //    Pass 3a: unhosted items (text_note, detail_line, filled_region, revision_cloud, and unsupported non-associative)
+            //    -> doc.Regenerate()
+            //    Pass 3b: associative items (tag, spot, dimension) with recreatedSyncKeys cascade rebuild
+            var unhostedItems = new List<Dictionary<string, object>>();
+            var associativeItems = new List<Dictionary<string, object>>();
             foreach (var it in items)
+            {
+                string kind = (JsonCodec.GetString(it, "kind", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
+                if (BimBuilder.IsAssociativeItemKind(kind))
+                    associativeItems.Add(it);
+                else
+                    unhostedItems.Add(it);
+            }
+
+            bool anyUnhostedMutated = false;
+            void ProcessDrawingItem(Dictionary<string, object> it, bool isAssociative)
             {
                 string sk = JsonCodec.GetString(it, "sync_key", string.Empty);
                 string kind = (JsonCodec.GetString(it, "kind", string.Empty) ?? string.Empty).Trim().ToLowerInvariant();
                 var hashes = ElementTracker.ComputeHashes(it, includeAnnotationWriteParams: false);
 
-                if (BimBuilder.IsSupportedPhase1ItemKind(kind) &&
+                bool forceRecreate = false;
+                if (isAssociative)
+                {
+                    var targetKeys = ExtractAssociativeTargetKeys(it, kind, out int? expectedRefCount);
+                    tracked.TryGetValue(sk, out var existingAssocRec);
+                    bool isAlive = existingAssocRec != null && IsElementAlive(doc, existingAssocRec.Element);
+                    int? liveRefCount = (kind == "dimension" && isAlive && existingAssocRec.Element is Dimension liveDim && liveDim.References != null)
+                        ? liveDim.References.Size
+                        : (int?)null;
+                    forceRecreate = AssociativeAnnotationHelpers.ShouldForceAssociativeRecreate(
+                        kind,
+                        isAlive,
+                        targetKeys,
+                        buildCtx.RecreatedSyncKeys,
+                        liveRefCount,
+                        expectedRefCount);
+                }
+
+                bool canNoopKind = BimBuilder.IsSupportedDrawingItemKind(kind);
+                if (kind == "dimension")
+                    canNoopKind = AssociativeAnnotationHelpers.IsSupportedDimensionKind(JsonCodec.GetString(it, "dim_kind", string.Empty));
+                else if (kind == "spot")
+                    canNoopKind = !string.Equals(JsonCodec.GetString(it, "spot_kind", string.Empty)?.Trim(), "slope", StringComparison.OrdinalIgnoreCase);
+
+                if (!forceRecreate &&
+                    canNoopKind &&
                     IsDrawingItemNoop(doc, it, sk, kind, hashes, tracked, out long noopId, out string noopUid))
                 {
                     skipped++;
@@ -442,17 +497,20 @@ namespace Bimmux.RevitDaemon
                         ["element_id"] = noopId,
                         ["unique_id"] = noopUid
                     });
-                    continue;
+                    return;
                 }
 
                 try
                 {
                     buildCtx.TxContext.BeginElement();
                     var iRes = BimBuilder.UpsertDrawingItem(
-                        buildCtx, it, viewFramesByKey, annCtx, tracked, drawingsSourceId, hashes.Encoded);
+                        buildCtx, it, viewFramesByKey, annCtx, tracked, drawingsSourceId, hashes.Encoded, forceRecreate);
                     doc.Regenerate();
                     buildCtx.TxContext.EndElement(keep: true);
                     buildCtx.TxContext.RecordElementMutated();
+
+                    if (!isAssociative)
+                        anyUnhostedMutated = true;
 
                     for (int k = 0; k < iRes.Elements.Count; k++)
                     {
@@ -490,6 +548,15 @@ namespace Bimmux.RevitDaemon
                     RecordDrawingItemFailure(ex, sk, kind, warnings, results);
                 }
             }
+
+            foreach (var it in unhostedItems)
+                ProcessDrawingItem(it, isAssociative: false);
+
+            if (associativeItems.Count > 0 && (anyViewMutated || anyUnhostedMutated || buildCtx.RecreatedSyncKeys.Count > 0))
+                doc.Regenerate();
+
+            foreach (var it in associativeItems)
+                ProcessDrawingItem(it, isAssociative: true);
 
             // 4. Drawing prune pass (non-view items first, then views)
             if (prune && drawingsPresent && drawingsComplete && !string.IsNullOrEmpty(sourceId) && failed == 0)
@@ -645,6 +712,41 @@ namespace Bimmux.RevitDaemon
             };
         }
 
+        private static List<string> ExtractAssociativeTargetKeys(
+            Dictionary<string, object> itemObj,
+            string kind,
+            out int? expectedRefCount)
+        {
+            expectedRefCount = null;
+            var keys = new List<string>();
+            if (itemObj == null)
+                return keys;
+
+            if (kind == "tag" || kind == "spot")
+            {
+                string tk = JsonCodec.GetString(itemObj, "target_key")?.Trim();
+                if (!string.IsNullOrEmpty(tk))
+                    keys.Add(tk);
+                return keys;
+            }
+
+            if (kind == "dimension" && itemObj.TryGetValue("refs", out var rObj) && rObj is IList<object> refsList)
+            {
+                expectedRefCount = refsList.Count;
+                foreach (var r in refsList)
+                {
+                    if (r is Dictionary<string, object> rd)
+                    {
+                        string tk = JsonCodec.GetString(rd, "target_key")?.Trim();
+                        if (!string.IsNullOrEmpty(tk))
+                            keys.Add(tk);
+                    }
+                }
+            }
+
+            return keys;
+        }
+
         private static bool IsDrawingItemNoop(
             Document doc,
             Dictionary<string, object> itemObj,
@@ -740,7 +842,8 @@ namespace Bimmux.RevitDaemon
             out List<object> outItems,
             out List<object> outAnnotationTypes,
             out bool drawingsComplete,
-            List<object> outDiagnostics)
+            List<object> outDiagnostics,
+            Dictionary<long, string> pulledElementSyncKeys = null)
         {
             outViews = new List<object>();
             outItems = new List<object>();
@@ -948,6 +1051,9 @@ namespace Bimmux.RevitDaemon
 
                 // Pull view-specific items belonging to this view
                 var detailCurveEntries = new List<(string SyncKey, DetailCurve Curve)>();
+                var tagElements = new List<(Element Elem, TrackRecord Track)>();
+                var spotElements = new List<(SpotDimension Spot, TrackRecord Track)>();
+                var dimElements = new List<(Dimension Dim, TrackRecord Track)>();
 
                 foreach (Element el in new FilteredElementCollector(doc, v.Id).WhereElementIsNotElementType())
                 {
@@ -962,77 +1068,85 @@ namespace Bimmux.RevitDaemon
 
                     if (el is TextNote tn)
                     {
-                        string normText = ViewCoordProjector.NormalizeTextFromRevit(tn.Text);
-                        if (string.IsNullOrWhiteSpace(normText))
-                            continue;
-
-                        var (ax, ay) = frame.UnprojectPoint(tn.Coord, ctx);
-                        var tnt = doc.GetElement(tn.GetTypeId()) as TextNoteType;
-                        string rawTypeName = tnt?.Name ?? "Text";
-                        string emittedTypeName = rawTypeName;
-                        object sizeMmVal = null;
-
-                        if (ViewCoordProjector.TryParseTextSizeVariantName(rawTypeName, out string parsedBase, out double parsedSizeMm))
+                        try
                         {
-                            emittedTypeName = parsedBase;
-                            sizeMmVal = Math.Round(parsedSizeMm, 4);
-                            if (allTextTypes.TryGetValue(parsedBase, out var baseTnt))
-                                referencedTextTypes[parsedBase] = baseTnt;
-                            else if (tnt != null)
-                                referencedTextTypes[emittedTypeName] = tnt;
-                        }
-                        else if (tnt != null)
-                        {
-                            referencedTextTypes[emittedTypeName] = tnt;
-                        }
+                            string normText = ViewCoordProjector.NormalizeTextFromRevit(tn.Text);
+                            if (string.IsNullOrWhiteSpace(normText))
+                                continue;
 
-                        // Read text note rotation via TextNote.BaseDirection if available
-                        double angleDeg = 0.0;
-                        var baseDir = tn.BaseDirection;
-                        if (baseDir != null && baseDir.GetLength() > 1e-6)
-                        {
-                            var planeRight = frame.GetPlaneRight(ctx);
-                            var planeUp = frame.GetPlaneUp(ctx);
-                            double rad = Math.Atan2(baseDir.DotProduct(planeUp), baseDir.DotProduct(planeRight));
-                            angleDeg = Math.Round(rad * (180.0 / Math.PI), 4);
-                            if (Math.Abs(angleDeg) < 1e-6) angleDeg = 0.0;
-                        }
+                            var (ax, ay) = frame.UnprojectPoint(tn.Coord, ctx);
+                            var tnt = doc.GetElement(tn.GetTypeId()) as TextNoteType;
+                            string rawTypeName = tnt?.Name ?? "Text";
+                            string emittedTypeName = rawTypeName;
+                            object sizeMmVal = null;
 
-                        object leaderVal = null;
-                        var leaders = tn.GetLeaders();
-                        if (leaders != null && leaders.Count > 0)
-                        {
-                            var l0 = leaders[0];
-                            var (lx, ly) = frame.UnprojectPoint(l0.End, ctx);
-                            string lStyle = l0.LeaderShape == LeaderShape.Arc ? "curved" : "straight";
-                            leaderVal = new Dictionary<string, object>(StringComparer.Ordinal)
+                            if (ViewCoordProjector.TryParseTextSizeVariantName(rawTypeName, out string parsedBase, out double parsedSizeMm))
                             {
-                                ["to"] = new List<object> { Math.Round(lx, 4), Math.Round(ly, 4) },
-                                ["style"] = lStyle
-                            };
-                        }
-
-                        string noteKey = !string.IsNullOrEmpty(eTrack?.SyncKey)
-                            ? eTrack.SyncKey
-                            : $"revit/text_note/{tn.UniqueId}";
-
-                        outItems.Add(new Dictionary<string, object>(StringComparer.Ordinal)
-                        {
-                            ["sync_key"] = noteKey,
-                            ["kind"] = "text_note",
-                            ["view_key"] = viewSyncKey,
-                            ["at"] = new List<object> { Math.Round(ax, 4), Math.Round(ay, 4) },
-                            ["text"] = normText,
-                            ["type_name"] = emittedTypeName,
-                            ["size_mm"] = sizeMmVal,
-                            ["angle_deg"] = angleDeg,
-                            ["leader"] = leaderVal,
-                            ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
-                            {
-                                ["unique_id"] = tn.UniqueId ?? string.Empty,
-                                ["element_id"] = tn.Id.Value
+                                emittedTypeName = parsedBase;
+                                sizeMmVal = Math.Round(parsedSizeMm, 4);
+                                if (allTextTypes.TryGetValue(parsedBase, out var baseTnt))
+                                    referencedTextTypes[parsedBase] = baseTnt;
+                                else if (tnt != null)
+                                    referencedTextTypes[emittedTypeName] = tnt;
                             }
-                        });
+                            else if (tnt != null)
+                            {
+                                referencedTextTypes[emittedTypeName] = tnt;
+                            }
+
+                            // Read text note rotation via TextNote.BaseDirection if available
+                            double angleDeg = 0.0;
+                            var baseDir = tn.BaseDirection;
+                            if (baseDir != null && baseDir.GetLength() > 1e-6)
+                            {
+                                var planeRight = frame.GetPlaneRight(ctx);
+                                var planeUp = frame.GetPlaneUp(ctx);
+                                double rad = Math.Atan2(baseDir.DotProduct(planeUp), baseDir.DotProduct(planeRight));
+                                angleDeg = Math.Round(rad * (180.0 / Math.PI), 4);
+                                if (Math.Abs(angleDeg) < 1e-6) angleDeg = 0.0;
+                            }
+
+                            object leaderVal = null;
+                            var leaders = tn.GetLeaders();
+                            if (leaders != null && leaders.Count > 0)
+                            {
+                                var l0 = leaders[0];
+                                var (lx, ly) = frame.UnprojectPoint(l0.End, ctx);
+                                string lStyle = l0.LeaderShape == LeaderShape.Arc ? "curved" : "straight";
+                                leaderVal = new Dictionary<string, object>(StringComparer.Ordinal)
+                                {
+                                    ["to"] = new List<object> { Math.Round(lx, 4), Math.Round(ly, 4) },
+                                    ["style"] = lStyle
+                                };
+                            }
+
+                            string noteKey = !string.IsNullOrEmpty(eTrack?.SyncKey)
+                                ? eTrack.SyncKey
+                                : $"revit/text_note/{tn.UniqueId}";
+
+                            outItems.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["sync_key"] = noteKey,
+                                ["kind"] = "text_note",
+                                ["view_key"] = viewSyncKey,
+                                ["at"] = new List<object> { Math.Round(ax, 4), Math.Round(ay, 4) },
+                                ["text"] = normText,
+                                ["type_name"] = emittedTypeName,
+                                ["size_mm"] = sizeMmVal,
+                                ["angle_deg"] = angleDeg,
+                                ["leader"] = leaderVal,
+                                ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                                {
+                                    ["unique_id"] = tn.UniqueId ?? string.Empty,
+                                    ["element_id"] = tn.Id.Value
+                                }
+                            });
+                        }
+                        catch (Exception ex)
+                        {
+                            RecordPullElementSkippedWarning(outDiagnostics, el, "drawing_text_note", ex);
+                            hadSkipped = true;
+                        }
                     }
                     else if (el is DetailCurve dc)
                     {
@@ -1043,140 +1157,230 @@ namespace Bimmux.RevitDaemon
                     }
                     else if (el is FilledRegion fr)
                     {
-                        var boundaries = fr.GetBoundaries();
-                        if (boundaries == null || boundaries.Count == 0)
-                            continue;
-
-                        var loopsOut = new List<object>();
-                        foreach (CurveLoop loop in boundaries)
+                        try
                         {
-                            var loopCurves = new List<object>();
-                            foreach (Curve c in loop)
+                            var boundaries = fr.GetBoundaries();
+                            if (boundaries == null || boundaries.Count == 0)
+                                continue;
+
+                            var loopsOut = new List<object>();
+                            foreach (CurveLoop loop in boundaries)
                             {
-                                var c2 = BimBuilder.UnprojectCurveTo2D(c, frame, ctx);
-                                if (c2 != null)
-                                    loopCurves.Add(c2);
+                                var loopCurves = new List<object>();
+                                foreach (Curve c in loop)
+                                {
+                                    var c2 = BimBuilder.UnprojectCurveTo2D(c, frame, ctx);
+                                    if (c2 != null)
+                                        loopCurves.Add(c2);
+                                }
+                                if (loopCurves.Count > 0)
+                                    loopsOut.Add(loopCurves);
                             }
-                            if (loopCurves.Count > 0)
-                                loopsOut.Add(loopCurves);
+                            if (loopsOut.Count == 0)
+                                continue;
+
+                            var frType = doc.GetElement(fr.GetTypeId()) as FilledRegionType;
+                            string frTypeName = frType?.Name ?? "Filled Region";
+                            if (frType != null)
+                                referencedFillRegionTypes[frTypeName] = frType;
+
+                            string frKey = !string.IsNullOrEmpty(eTrack?.SyncKey)
+                                ? eTrack.SyncKey
+                                : $"revit/filled_region/{fr.UniqueId}";
+
+                            outItems.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["sync_key"] = frKey,
+                                ["kind"] = "filled_region",
+                                ["view_key"] = viewSyncKey,
+                                ["type_name"] = frTypeName,
+                                ["boundary_style"] = null,
+                                ["loops"] = loopsOut,
+                                ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                                {
+                                    ["unique_id"] = fr.UniqueId ?? string.Empty,
+                                    ["element_id"] = fr.Id.Value
+                                }
+                            });
                         }
-                        if (loopsOut.Count == 0)
-                            continue;
-
-                        var frType = doc.GetElement(fr.GetTypeId()) as FilledRegionType;
-                        string frTypeName = frType?.Name ?? "Filled Region";
-                        if (frType != null)
-                            referencedFillRegionTypes[frTypeName] = frType;
-
-                        string frKey = !string.IsNullOrEmpty(eTrack?.SyncKey)
-                            ? eTrack.SyncKey
-                            : $"revit/filled_region/{fr.UniqueId}";
-
-                        outItems.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        catch (Exception ex)
                         {
-                            ["sync_key"] = frKey,
-                            ["kind"] = "filled_region",
-                            ["view_key"] = viewSyncKey,
-                            ["type_name"] = frTypeName,
-                            ["boundary_style"] = null,
-                            ["loops"] = loopsOut,
-                            ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
-                            {
-                                ["unique_id"] = fr.UniqueId ?? string.Empty,
-                                ["element_id"] = fr.Id.Value
-                            }
-                        });
+                            RecordPullElementSkippedWarning(outDiagnostics, el, "drawing_filled_region", ex);
+                            hadSkipped = true;
+                        }
                     }
                     else if (el is RevisionCloud rc)
                     {
-                        var sketchCurves = rc.GetSketchCurves();
-                        if (sketchCurves == null || sketchCurves.Count == 0)
-                            continue;
-
-                        var curvesOut = new List<object>();
-                        foreach (Curve c in sketchCurves)
+                        try
                         {
-                            var c2 = BimBuilder.UnprojectCurveTo2D(c, frame, ctx);
+                            var sketchCurves = rc.GetSketchCurves();
+                            if (sketchCurves == null || sketchCurves.Count == 0)
+                                continue;
+
+                            var curvesOut = new List<object>();
+                            foreach (Curve c in sketchCurves)
+                            {
+                                var c2 = BimBuilder.UnprojectCurveTo2D(c, frame, ctx);
+                                if (c2 != null)
+                                    curvesOut.Add(c2);
+                            }
+                            if (curvesOut.Count == 0)
+                                continue;
+
+                            var revEl = doc.GetElement(rc.RevisionId) as Revision;
+                            string rcKey = !string.IsNullOrEmpty(eTrack?.SyncKey)
+                                ? eTrack.SyncKey
+                                : $"revit/revision_cloud/{rc.UniqueId}";
+
+                            const string rcStyleName = "Thin Lines";
+                            allLineStyleCats.TryGetValue(rcStyleName, out var rcStyleCat);
+                            if (!referencedLineStyles.ContainsKey(rcStyleName))
+                                referencedLineStyles[rcStyleName] = rcStyleCat;
+
+                            outItems.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["sync_key"] = rcKey,
+                                ["kind"] = "revision_cloud",
+                                ["view_key"] = viewSyncKey,
+                                ["style"] = rcStyleName,
+                                ["curves"] = curvesOut,
+                                ["arc_length"] = defaultArcLengthIr,
+                                ["revision"] = string.IsNullOrWhiteSpace(revEl?.Description) ? null : revEl.Description.Trim(),
+                                ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                                {
+                                    ["unique_id"] = rc.UniqueId ?? string.Empty,
+                                    ["element_id"] = rc.Id.Value
+                                }
+                            });
+                        }
+                        catch (Exception ex)
+                        {
+                            RecordPullElementSkippedWarning(outDiagnostics, el, "drawing_revision_cloud", ex);
+                            hadSkipped = true;
+                        }
+                    }
+                    else if (el is IndependentTag || el is RoomTag || el is AreaTag)
+                    {
+                        tagElements.Add((el, eTrack));
+                    }
+                    else if (el is SpotDimension spot)
+                    {
+                        spotElements.Add((spot, eTrack));
+                    }
+                    else if (el is Dimension dim)
+                    {
+                        dimElements.Add((dim, eTrack));
+                    }
+                }
+
+                // Regroup DetailCurves by base sync_key in index order (and map each DetailCurve ID -> base key for dimensions)
+                var detailCurveSyncKeyById = new Dictionary<long, string>();
+                foreach (var (baseKey, segs) in ViewCoordProjector.GroupSubKeyItems(detailCurveEntries))
+                {
+                    try
+                    {
+                        var curvesOut = new List<object>();
+                        string styleName = "Thin Lines";
+                        Category styleCat = null;
+
+                        foreach (var dc in segs)
+                        {
+                            detailCurveSyncKeyById[dc.Id.Value] = baseKey;
+                            var c2 = BimBuilder.UnprojectCurveTo2D(dc.GeometryCurve, frame, ctx);
                             if (c2 != null)
                                 curvesOut.Add(c2);
+                            if (styleCat == null && dc.LineStyle is GraphicsStyle gs && gs.GraphicsStyleCategory != null)
+                            {
+                                styleCat = gs.GraphicsStyleCategory;
+                                styleName = styleCat.Name;
+                            }
                         }
+
                         if (curvesOut.Count == 0)
                             continue;
 
-                        var revEl = doc.GetElement(rc.RevisionId) as Revision;
-                        string rcKey = !string.IsNullOrEmpty(eTrack?.SyncKey)
-                            ? eTrack.SyncKey
-                            : $"revit/revision_cloud/{rc.UniqueId}";
+                        if (styleCat == null)
+                            allLineStyleCats.TryGetValue(styleName, out styleCat);
+                        if (!referencedLineStyles.ContainsKey(styleName) || referencedLineStyles[styleName] == null)
+                            referencedLineStyles[styleName] = styleCat;
 
-                        const string rcStyleName = "Thin Lines";
-                        allLineStyleCats.TryGetValue(rcStyleName, out var rcStyleCat);
-                        if (!referencedLineStyles.ContainsKey(rcStyleName))
-                            referencedLineStyles[rcStyleName] = rcStyleCat;
-
+                        var first = segs[0];
                         outItems.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                         {
-                            ["sync_key"] = rcKey,
-                            ["kind"] = "revision_cloud",
+                            ["sync_key"] = baseKey,
+                            ["kind"] = "detail_line",
                             ["view_key"] = viewSyncKey,
-                            ["style"] = rcStyleName,
+                            ["style"] = styleName,
                             ["curves"] = curvesOut,
-                            ["arc_length"] = defaultArcLengthIr,
-                            ["revision"] = string.IsNullOrWhiteSpace(revEl?.Description) ? null : revEl.Description.Trim(),
                             ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
                             {
-                                ["unique_id"] = rc.UniqueId ?? string.Empty,
-                                ["element_id"] = rc.Id.Value
+                                ["unique_id"] = first.UniqueId ?? string.Empty,
+                                ["element_id"] = first.Id.Value
                             }
                         });
                     }
-                    else if (el is IndependentTag || el is RoomTag || el is AreaTag || el is Dimension)
+                    catch (Exception ex)
                     {
-                        skippedUnsupportedItems++;
+                        RecordPullElementSkippedWarning(outDiagnostics, segs.FirstOrDefault(), "drawing_detail_line", ex);
                         hadSkipped = true;
                     }
                 }
 
-                // Regroup DetailCurves by base sync_key in index order
-                foreach (var (baseKey, segs) in ViewCoordProjector.GroupSubKeyItems(detailCurveEntries))
+                // Pull tags (IndependentTag, RoomTag, AreaTag)
+                foreach (var (tagEl, eTrack) in tagElements)
                 {
-                    var curvesOut = new List<object>();
-                    string styleName = "Thin Lines";
-                    Category styleCat = null;
-
-                    foreach (var dc in segs)
+                    try
                     {
-                        var c2 = BimBuilder.UnprojectCurveTo2D(dc.GeometryCurve, frame, ctx);
-                        if (c2 != null)
-                            curvesOut.Add(c2);
-                        if (styleCat == null && dc.LineStyle is GraphicsStyle gs && gs.GraphicsStyleCategory != null)
+                        var pulledTag = PullDrawingTag(doc, tagEl, eTrack, viewSyncKey, frame, ctx, pulledElementSyncKeys, detailCurveSyncKeyById);
+                        if (pulledTag != null)
+                            outItems.Add(pulledTag);
+                    }
+                    catch (Exception ex)
+                    {
+                        RecordPullElementSkippedWarning(outDiagnostics, tagEl, "drawing_tag", ex);
+                        hadSkipped = true;
+                    }
+                }
+
+                // Pull spot dimensions (elevation, coordinate, slope)
+                foreach (var (spot, eTrack) in spotElements)
+                {
+                    try
+                    {
+                        var pulledSpot = PullDrawingSpot(doc, spot, eTrack, viewSyncKey, frame, ctx, pulledElementSyncKeys, detailCurveSyncKeyById);
+                        if (pulledSpot != null)
+                            outItems.Add(pulledSpot);
+                    }
+                    catch (Exception ex)
+                    {
+                        RecordPullElementSkippedWarning(outDiagnostics, spot, "drawing_spot", ex);
+                        hadSkipped = true;
+                    }
+                }
+
+                // Pull linear/aligned dimensions (skipping sketch/internal/unowned dims; counting angular/radial/diameter/arc_length as unsupported)
+                foreach (var (dim, eTrack) in dimElements)
+                {
+                    try
+                    {
+                        var dimPullResult = PullDrawingDimension(
+                            doc, dim, eTrack, viewSyncKey, frame, ctx, pulledElementSyncKeys, detailCurveSyncKeyById,
+                            out bool isUnsupportedShape);
+                        if (isUnsupportedShape)
                         {
-                            styleCat = gs.GraphicsStyleCategory;
-                            styleName = styleCat.Name;
+                            skippedUnsupportedItems++;
+                            hadSkipped = true;
+                        }
+                        else if (dimPullResult != null)
+                        {
+                            outItems.Add(dimPullResult);
                         }
                     }
-
-                    if (curvesOut.Count == 0)
-                        continue;
-
-                    if (styleCat == null)
-                        allLineStyleCats.TryGetValue(styleName, out styleCat);
-                    if (!referencedLineStyles.ContainsKey(styleName) || referencedLineStyles[styleName] == null)
-                        referencedLineStyles[styleName] = styleCat;
-
-                    var first = segs[0];
-                    outItems.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    catch (Exception ex)
                     {
-                        ["sync_key"] = baseKey,
-                        ["kind"] = "detail_line",
-                        ["view_key"] = viewSyncKey,
-                        ["style"] = styleName,
-                        ["curves"] = curvesOut,
-                        ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
-                        {
-                            ["unique_id"] = first.UniqueId ?? string.Empty,
-                            ["element_id"] = first.Id.Value
-                        }
-                    });
+                        RecordPullElementSkippedWarning(outDiagnostics, dim, "drawing_dimension", ex);
+                        hadSkipped = true;
+                    }
                 }
             }
 
@@ -1195,11 +1399,461 @@ namespace Bimmux.RevitDaemon
                     ["filter"] = "revit-daemon-pull",
                     ["level"] = "info",
                     ["code"] = "DRAWING_PULL_PARTIAL",
-                    ["message"] = $"Skipped {skippedUnsupportedViews} unsupported view(s) and {skippedUnsupportedItems} unsupported annotation item(s) during Phase 1 drawing pull; drawings.complete set to false."
+                    ["message"] = $"Skipped {skippedUnsupportedViews} unsupported view(s) and {skippedUnsupportedItems} unsupported annotation item(s) during drawing pull; drawings.complete set to false."
                 });
             }
 
             drawingsComplete = !trackedOnly && !hasCategoryFilter && !hadSkipped;
+        }
+
+        private static string ResolvePulledTargetSyncKey(
+            Element targetElem,
+            Dictionary<long, string> pulledElementSyncKeys,
+            Dictionary<long, string> detailCurveSyncKeyById)
+        {
+            if (targetElem == null || !targetElem.IsValidObject)
+                return null;
+
+            var tr = ElementTracker.TryRead(targetElem);
+            if (!string.IsNullOrEmpty(tr?.SyncKey))
+                return targetElem is DetailCurve ? ViewCoordProjector.GetBaseSyncKey(tr.SyncKey) : tr.SyncKey;
+
+            if (detailCurveSyncKeyById != null && detailCurveSyncKeyById.TryGetValue(targetElem.Id.Value, out string dcKey) && !string.IsNullOrEmpty(dcKey))
+                return dcKey;
+
+            if (pulledElementSyncKeys != null && pulledElementSyncKeys.TryGetValue(targetElem.Id.Value, out string pulledKey) && !string.IsNullOrEmpty(pulledKey))
+                return pulledKey;
+
+            string kindSlug = InferFallbackPullTargetKind(targetElem);
+            return $"revit/{kindSlug}/{targetElem.UniqueId}";
+        }
+
+        private static string InferFallbackPullTargetKind(Element el)
+        {
+            if (el is Grid) return "grid";
+            if (el is Level) return "level";
+            if (el is Wall) return "wall";
+            if (el is Floor) return "floor";
+            if (el is Ceiling) return "ceiling";
+            if (el is RoofBase) return "roof";
+            if (el is Toposolid) return "toposolid";
+            if (el is Room) return "room";
+            if (el is Area) return "area";
+            if (el is DetailCurve) return "detail_line";
+            if (el is FamilyInstance) return "family_instance";
+            return "element";
+        }
+
+        private static Dictionary<string, object> PullDrawingTag(
+            Document doc,
+            Element tagEl,
+            TrackRecord eTrack,
+            string viewSyncKey,
+            DrawingViewFrame frame,
+            CoordContext ctx,
+            Dictionary<long, string> pulledElementSyncKeys,
+            Dictionary<long, string> detailCurveSyncKeyById)
+        {
+            Element hostElem = null;
+            XYZ headPos = null;
+            XYZ hostCenterPos = null;
+            bool hasLeader = false;
+            string famName = null;
+            string typeName = null;
+            string tagText = null;
+
+            if (tagEl is IndependentTag itag)
+            {
+                if (itag.IsOrphaned)
+                    return null;
+                var localIds = itag.GetTaggedLocalElementIds();
+                if (localIds != null && localIds.Count > 0)
+                    hostElem = doc.GetElement(localIds.First());
+                if (hostElem == null)
+                    return null;
+
+                headPos = itag.TagHeadPosition;
+                hasLeader = itag.HasLeader;
+                try { tagText = itag.TagText; }
+                catch (Autodesk.Revit.Exceptions.InvalidOperationException) { tagText = null; }
+
+                if (doc.GetElement(itag.GetTypeId()) is FamilySymbol sym)
+                {
+                    famName = sym.FamilyName;
+                    typeName = sym.Name;
+                }
+
+                if (hasLeader && itag.LeaderEndCondition == LeaderEndCondition.Free)
+                {
+                    var taggedRefs = itag.GetTaggedReferences();
+                    if (taggedRefs != null && taggedRefs.Count > 0)
+                        hostCenterPos = itag.GetLeaderEnd(taggedRefs[0]);
+                }
+            }
+            else if (tagEl is RoomTag rt)
+            {
+                if (rt.IsOrphaned || rt.Room == null)
+                    return null;
+                hostElem = rt.Room;
+                headPos = rt.TagHeadPosition;
+                hasLeader = rt.HasLeader;
+                try { tagText = rt.TagText; }
+                catch (Autodesk.Revit.Exceptions.InvalidOperationException) { tagText = null; }
+                famName = rt.RoomTagType?.FamilyName;
+                typeName = rt.RoomTagType?.Name;
+                if (hasLeader)
+                    hostCenterPos = rt.LeaderEnd;
+            }
+            else if (tagEl is AreaTag atag)
+            {
+                if (atag.IsOrphaned || atag.Area == null)
+                    return null;
+                hostElem = atag.Area;
+                headPos = atag.TagHeadPosition;
+                hasLeader = atag.HasLeader;
+                try { tagText = atag.TagText; }
+                catch (Autodesk.Revit.Exceptions.InvalidOperationException) { tagText = null; }
+                famName = atag.AreaTagType?.FamilyName;
+                typeName = atag.AreaTagType?.Name;
+                if (hasLeader)
+                    hostCenterPos = atag.LeaderEnd;
+            }
+            else
+            {
+                return null;
+            }
+
+            if (headPos == null)
+                return null;
+
+            if (hostCenterPos == null)
+            {
+                if (hostElem.Location is LocationPoint lp)
+                    hostCenterPos = lp.Point;
+                else if (hostElem.Location is LocationCurve lc && lc.Curve != null)
+                    hostCenterPos = lc.Curve.Evaluate(0.5, true);
+                else
+                {
+                    var bb = hostElem.get_BoundingBox(frame.View) ?? hostElem.get_BoundingBox(null);
+                    if (bb != null)
+                        hostCenterPos = 0.5 * (bb.Min + bb.Max);
+                }
+            }
+
+            string targetKey = ResolvePulledTargetSyncKey(hostElem, pulledElementSyncKeys, detailCurveSyncKeyById);
+            if (string.IsNullOrEmpty(targetKey))
+                return null;
+
+            var (atU, atV) = frame.UnprojectPoint(headPos, ctx);
+            object hostCenterVal = null;
+            if (hostCenterPos != null)
+            {
+                var (hcU, hcV) = frame.UnprojectPoint(hostCenterPos, ctx);
+                hostCenterVal = new List<object> { Math.Round(hcU, 4), Math.Round(hcV, 4) };
+            }
+
+            object tagTypeVal = (!string.IsNullOrWhiteSpace(famName) && !string.IsNullOrWhiteSpace(typeName))
+                ? new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["family_name"] = famName,
+                    ["type_name"] = typeName
+                }
+                : null;
+
+            string tagKey = !string.IsNullOrEmpty(eTrack?.SyncKey)
+                ? eTrack.SyncKey
+                : $"revit/tag/{tagEl.UniqueId}";
+
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["sync_key"] = tagKey,
+                ["kind"] = "tag",
+                ["view_key"] = viewSyncKey,
+                ["target_key"] = targetKey,
+                ["at"] = new List<object> { Math.Round(atU, 4), Math.Round(atV, 4) },
+                ["host_center"] = hostCenterVal,
+                ["leader"] = hasLeader,
+                ["field"] = null,
+                ["tag_type"] = tagTypeVal,
+                ["measured_text"] = string.IsNullOrWhiteSpace(tagText) ? null : tagText.Trim(),
+                ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["unique_id"] = tagEl.UniqueId ?? string.Empty,
+                    ["element_id"] = tagEl.Id.Value
+                }
+            };
+        }
+
+        private static Dictionary<string, object> PullDrawingSpot(
+            Document doc,
+            SpotDimension spot,
+            TrackRecord eTrack,
+            string viewSyncKey,
+            DrawingViewFrame frame,
+            CoordContext ctx,
+            Dictionary<long, string> pulledElementSyncKeys,
+            Dictionary<long, string> detailCurveSyncKeyById)
+        {
+            string spotKind = null;
+            var styleType = spot.SpotDimensionType?.StyleType ?? spot.DimensionType?.StyleType;
+            if (styleType == DimensionStyleType.SpotElevation) spotKind = "elevation";
+            else if (styleType == DimensionStyleType.SpotCoordinate) spotKind = "coordinate";
+            else if (styleType == DimensionStyleType.SpotSlope) spotKind = "slope";
+            else if (spot.Category != null)
+            {
+                long catVal = spot.Category.Id.Value;
+                if (catVal == (long)BuiltInCategory.OST_SpotElevations) spotKind = "elevation";
+                else if (catVal == (long)BuiltInCategory.OST_SpotCoordinates) spotKind = "coordinate";
+                else if (catVal == (long)BuiltInCategory.OST_SpotSlopes) spotKind = "slope";
+            }
+
+            if (string.IsNullOrEmpty(spotKind))
+                return null;
+
+            XYZ origin = spot.Origin;
+            if (origin == null)
+                return null;
+
+            string targetKey = null;
+            if (spot.References != null)
+            {
+                foreach (Reference r in spot.References)
+                {
+                    if (r == null || r.ElementId == null || r.ElementId == ElementId.InvalidElementId)
+                        continue;
+                    var hostEl = doc.GetElement(r.ElementId);
+                    if (hostEl != null)
+                    {
+                        targetKey = ResolvePulledTargetSyncKey(hostEl, pulledElementSyncKeys, detailCurveSyncKeyById);
+                        break;
+                    }
+                }
+            }
+
+            var (atU, atV) = frame.UnprojectPoint(origin, ctx);
+            object bendVal = null;
+            object endVal = null;
+
+            // SpotSlope and ordinate spots throw if LeaderHasShoulder / LeaderShoulderPosition / TextPosition are read
+            if (spotKind != "slope")
+            {
+                bool hasLeader = (spot.get_Parameter(BuiltInParameter.SPOT_DIM_LEADER)?.AsInteger() ?? 0) != 0;
+                if (hasLeader)
+                {
+                    try
+                    {
+                        if (spot.LeaderHasShoulder)
+                        {
+                            var sh = spot.LeaderShoulderPosition;
+                            if (sh != null)
+                            {
+                                var (bu, bv) = frame.UnprojectPoint(sh, ctx);
+                                bendVal = new List<object> { Math.Round(bu, 4), Math.Round(bv, 4) };
+                            }
+                        }
+                    }
+                    catch (Autodesk.Revit.Exceptions.InvalidOperationException)
+                    {
+                        bendVal = null;
+                    }
+
+                    try
+                    {
+                        var txtPos = spot.TextPosition;
+                        if (txtPos != null && txtPos.DistanceTo(origin) > 1e-4)
+                        {
+                            var (eu, ev) = frame.UnprojectPoint(txtPos, ctx);
+                            endVal = new List<object> { Math.Round(eu, 4), Math.Round(ev, 4) };
+                        }
+                    }
+                    catch (Autodesk.Revit.Exceptions.InvalidOperationException)
+                    {
+                        endVal = null;
+                    }
+                }
+            }
+
+            var measured = new Dictionary<string, object>(StringComparer.Ordinal);
+            if (spotKind == "elevation")
+            {
+                measured["elevation"] = Math.Round((origin.Z - ctx.OriginFeet.Z) / ctx.ToFeetFactor, 4);
+            }
+            else if (spotKind == "coordinate")
+            {
+                measured["east"] = Math.Round(atU, 4);
+                measured["north"] = Math.Round(atV, 4);
+            }
+            if (!string.IsNullOrWhiteSpace(spot.ValueString))
+                measured["value_string"] = spot.ValueString.Trim();
+
+            string spotKey = !string.IsNullOrEmpty(eTrack?.SyncKey)
+                ? eTrack.SyncKey
+                : $"revit/spot/{spot.UniqueId}";
+
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["sync_key"] = spotKey,
+                ["kind"] = "spot",
+                ["view_key"] = viewSyncKey,
+                ["spot_kind"] = spotKind,
+                ["target_key"] = targetKey,
+                ["at"] = new List<object> { Math.Round(atU, 4), Math.Round(atV, 4) },
+                ["end"] = endVal,
+                ["bend"] = bendVal,
+                ["type_name"] = string.IsNullOrWhiteSpace(spot.DimensionType?.Name) ? null : spot.DimensionType.Name,
+                ["relative_to"] = null,
+                ["measured"] = measured,
+                ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["unique_id"] = spot.UniqueId ?? string.Empty,
+                    ["element_id"] = spot.Id.Value
+                }
+            };
+        }
+
+        private static Dictionary<string, object> PullDrawingDimension(
+            Document doc,
+            Dimension dim,
+            TrackRecord eTrack,
+            string viewSyncKey,
+            DrawingViewFrame frame,
+            CoordContext ctx,
+            Dictionary<long, string> pulledElementSyncKeys,
+            Dictionary<long, string> detailCurveSyncKeyById,
+            out bool isUnsupportedShape)
+        {
+            isUnsupportedShape = false;
+
+            // Skip sketch / internal / weak / constraint dimensions
+            if (dim.Category == null || dim.DimensionType == null)
+                return null;
+
+            long catVal = dim.Category.Id.Value;
+            if (catVal == (long)BuiltInCategory.OST_WeakDims ||
+                catVal == (long)BuiltInCategory.OST_Constraints ||
+                catVal == (long)BuiltInCategory.OST_IOS_GeoLocations)
+            {
+                return null;
+            }
+
+            if (dim.DimensionShape == DimensionShape.Angular ||
+                dim.DimensionShape == DimensionShape.Radial ||
+                dim.DimensionShape == DimensionShape.Diameter ||
+                dim.DimensionShape == DimensionShape.ArcLength)
+            {
+                isUnsupportedShape = true;
+                return null;
+            }
+
+            if (dim.DimensionShape != DimensionShape.Linear)
+                return null;
+
+            if (dim.References == null || dim.References.Size < 2)
+                return null;
+
+            if (!(dim.Curve is Line dimLine))
+                return null;
+
+            XYZ lineDir = dimLine.Direction.Normalize();
+            XYZ planeRight = frame.GetPlaneRight(ctx);
+            XYZ planeUp = frame.GetPlaneUp(ctx);
+            double dotR = Math.Abs(lineDir.DotProduct(planeRight));
+            double dotU = Math.Abs(lineDir.DotProduct(planeUp));
+
+            string dimKind = "aligned";
+            string orient = null;
+            if (dotR > 0.999)
+                orient = "horizontal";
+            else if (dotU > 0.999)
+                orient = "vertical";
+
+            var refsOut = new List<object>(dim.References.Size);
+            foreach (Reference r in dim.References)
+            {
+                if (r == null || r.ElementId == null || r.ElementId == ElementId.InvalidElementId)
+                    return null;
+                Element targetEl = doc.GetElement(r.ElementId);
+                if (targetEl == null || !targetEl.IsValidObject)
+                    return null;
+                string targetKey = ResolvePulledTargetSyncKey(targetEl, pulledElementSyncKeys, detailCurveSyncKeyById);
+                if (string.IsNullOrEmpty(targetKey))
+                    return null;
+
+                refsOut.Add(DimensionReferenceResolver.BuildPulledDimRef(
+                    doc, targetEl, targetKey, r, frame, ctx, lineDir));
+            }
+
+            if (refsOut.Count < 2)
+                return null;
+
+            XYZ originPt = dim.Origin ?? dimLine.Origin;
+            var (laU, laV) = frame.UnprojectPoint(originPt, ctx);
+
+            string prefix = string.Empty;
+            string suffix = string.Empty;
+            string above = string.Empty;
+            string below = string.Empty;
+            string replace = string.Empty;
+            bool equality = false;
+            var measuredOut = new List<object>();
+
+            if (dim.NumberOfSegments == 0)
+            {
+                prefix = dim.Prefix ?? string.Empty;
+                suffix = dim.Suffix ?? string.Empty;
+                above = dim.Above ?? string.Empty;
+                below = dim.Below ?? string.Empty;
+                replace = dim.ValueOverride ?? string.Empty;
+                if (dim.Value.HasValue)
+                    measuredOut.Add(Math.Round(dim.Value.Value / ctx.ToFeetFactor, 4));
+            }
+            else
+            {
+                equality = dim.AreSegmentsEqual;
+                bool readFirst = false;
+                foreach (DimensionSegment seg in dim.Segments)
+                {
+                    if (!readFirst)
+                    {
+                        prefix = seg.Prefix ?? string.Empty;
+                        suffix = seg.Suffix ?? string.Empty;
+                        above = seg.Above ?? string.Empty;
+                        below = seg.Below ?? string.Empty;
+                        replace = seg.ValueOverride ?? string.Empty;
+                        readFirst = true;
+                    }
+                    if (seg.Value.HasValue)
+                        measuredOut.Add(Math.Round(seg.Value.Value / ctx.ToFeetFactor, 4));
+                }
+            }
+
+            string dimKey = !string.IsNullOrEmpty(eTrack?.SyncKey)
+                ? eTrack.SyncKey
+                : $"revit/dimension/{dim.UniqueId}";
+
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["sync_key"] = dimKey,
+                ["kind"] = "dimension",
+                ["view_key"] = viewSyncKey,
+                ["dim_kind"] = dimKind,
+                ["orient"] = orient,
+                ["refs"] = refsOut,
+                ["line_at"] = new List<object> { Math.Round(laU, 4), Math.Round(laV, 4) },
+                ["type_name"] = string.IsNullOrWhiteSpace(dim.DimensionType?.Name) ? null : dim.DimensionType.Name,
+                ["prefix"] = prefix,
+                ["suffix"] = suffix,
+                ["above"] = above,
+                ["below"] = below,
+                ["replace"] = replace,
+                ["equality"] = equality,
+                ["measured"] = measuredOut,
+                ["revit"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["unique_id"] = dim.UniqueId ?? string.Empty,
+                    ["element_id"] = dim.Id.Value
+                }
+            };
         }
 
         internal static string ResolveEmittedAnnotationRef(string candidateName, ISet<string> emittedNames)
