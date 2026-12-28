@@ -10789,36 +10789,20 @@ pub fn convert_ir_to_bimc_project_with_diagnostics(
                 }
             }
             "property_line" => {
-                let mut pts: Vec<[f64; 2]> = Vec::new();
-                if let Some(bnd_arr) = el.get("boundary").and_then(Value::as_array) {
-                    for item in bnd_arr {
-                        let p2 = if let Some(p3) = read_point3_mm(Some(item), unit_scale) {
-                            Some([p3[0], p3[1]])
-                        } else if let Some(p3) = read_point3_mm(item.get("start"), unit_scale) {
-                            Some([p3[0], p3[1]])
-                        } else if let Some(a) = item.as_array().filter(|a| a.len() == 2) {
-                            a[0].as_f64()
-                                .zip(a[1].as_f64())
-                                .map(|(x, y)| [x * unit_scale, y * unit_scale])
-                        } else {
-                            None
-                        };
-                        if let Some(p) = p2 {
-                            if p[0].is_finite()
-                                && p[1].is_finite()
-                                && pts
-                                    .last()
-                                    .is_none_or(|prev| (prev[0] - p[0]).hypot(prev[1] - p[1]) > 1e-3)
-                            {
-                                pts.push(p);
-                            }
+                let mut pts: Vec<[f64; 2]> = bimmux_geom::parse_property_line_ring(el, unit_scale)
+                    .iter()
+                    .map(|p| [p[0], p[1]])
+                    .collect();
+                if pts.is_empty() {
+                    // Flat [x, y] points.
+                    let flat = el.get("boundary").and_then(Value::as_array).into_iter().flatten();
+                    for a in flat.filter_map(Value::as_array).filter(|a| a.len() == 2) {
+                        if let Some((x, y)) = a[0].as_f64().zip(a[1].as_f64()) {
+                            pts.push([x * unit_scale, y * unit_scale]);
                         }
                     }
-                }
-                if pts.len() >= 2 {
-                    let first = pts[0];
-                    let last = *pts.last().unwrap();
-                    if (last[0] - first[0]).hypot(last[1] - first[1]) <= 1e-3 {
+                    pts.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) <= 1e-3);
+                    if pts.len() >= 2 && (pts[0][0] - pts[pts.len() - 1][0]).hypot(pts[0][1] - pts[pts.len() - 1][1]) <= 1e-3 {
                         pts.pop();
                     }
                 }
@@ -18002,6 +17986,19 @@ mod tests {
         let written = fresh.project["elements"].as_object().unwrap().values()
             .find(|e| e["category"] == "propertyline").unwrap().clone();
         assert_eq!(written["points"].as_array().unwrap().len(), 4, "{written}");
+
+        // BIMCraft has no arcs in a property line: an arc is written as points, not as one chord.
+        let mut round = ir.clone();
+        let plot = round["elements"].as_array_mut().unwrap().iter_mut().find(|e| e["kind"] == "property_line").unwrap();
+        plot["boundary"] = json!([
+            { "type": "arc", "start": [0, 0, 0], "mid": [5000, 5000, 0], "end": [10000, 0, 0] },
+            { "type": "line", "start": [10000, 0, 0], "end": [0, 0, 0] }
+        ]);
+        let fresh = convert_ir_to_bimc_project_with_diagnostics(&round, None, None).unwrap();
+        let written = fresh.project["elements"].as_object().unwrap().values()
+            .find(|e| e["category"] == "propertyline").unwrap().clone();
+        let top = written["points"].as_array().unwrap().iter().map(|p| p[1].as_f64().unwrap()).fold(f64::MIN, f64::max);
+        assert!((top - 5000.0).abs() < 1.0, "{written}");
     }
 
     #[test]

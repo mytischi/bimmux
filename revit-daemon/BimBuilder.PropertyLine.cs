@@ -10,6 +10,7 @@ namespace Bimmux.RevitDaemon
         private const string PropertyLineApplicationId = "archplusplus.bimmux.property_line";
         internal const string PropertyLineIfcClass = IfcExternalSpatialElements.ClassName;
         internal const double PropertyLineDefaultHeightMm = 1000.0;
+        private const string PropertyLineLevelPrefix = "level:";
 
         /// <summary>True for a site boundary built by bimmux (a native Revit property line has no 3D geometry).</summary>
         internal static bool IsPropertyLine(Element elem) =>
@@ -18,7 +19,7 @@ namespace Bimmux.RevitDaemon
         private static BimApplyItemResult UpsertPropertyLine(BimBuildContext b, Dictionary<string, object> el, TrackRecord existing)
         {
             var syncKey = JsonCodec.GetString(el, "sync_key", string.Empty);
-            var ring = ParsePropertyLineRing(el);
+            var ring = ParsePropertyLineRing(el, b.Ctx.ToFeetFactor * 304.8);
             if (ring.Count < 3)
                 throw new ArgumentException($"property_line '{syncKey}' requires a 'boundary' with at least 3 points [x, y, z].");
 
@@ -57,33 +58,118 @@ namespace Bimmux.RevitDaemon
                 }
                 ds = DirectShape.CreateElement(b.Doc, new ElementId(BuiltInCategory.OST_Site));
                 ds.ApplicationId = PropertyLineApplicationId;
-                ds.ApplicationDataId = syncKey;
             }
+            // A DirectShape has no level of its own: remember it for `pull`.
+            string levelName = JsonCodec.GetString(el, "level");
+            Level level = null;
+            if (!string.IsNullOrEmpty(levelName) && !b.LevelsBySyncKey.TryGetValue(levelName, out level))
+                b.LevelsByName.TryGetValue(levelName, out level);
+            ds.ApplicationDataId = level != null ? PropertyLineLevelPrefix + level.UniqueId : syncKey;
             ds.SetShape(geom);
             ds.Name = JsonCodec.GetString(el, "name") ?? syncKey;
             return new BimApplyItemResult { Element = ds, Action = action };
         }
 
-        /// <summary>Boundary corners in document units: points or curves of a closed loop, without the repeated last point.</summary>
-        internal static List<double[]> ParsePropertyLineRing(Dictionary<string, object> el)
+        /// <summary>The level given to the boundary, or the level nearest to its lower edge.</summary>
+        internal static Level PropertyLineLevel(DirectShape ds, double bottomFt)
         {
+            string id = ds.ApplicationDataId ?? string.Empty;
+            if (id.StartsWith(PropertyLineLevelPrefix, StringComparison.Ordinal) &&
+                ds.Document.GetElement(id.Substring(PropertyLineLevelPrefix.Length)) is Level own)
+                return own;
+            return new FilteredElementCollector(ds.Document).OfClass(typeof(Level)).Cast<Level>()
+                .OrderBy(l => Math.Abs(l.ProjectElevation - bottomFt)).FirstOrDefault();
+        }
+
+        /// <summary>
+        /// Boundary corners in document units, without the repeated last point: points, or a closed loop of lines and
+        /// arcs. Throws for any other curve, so a boundary is never built with a missing part.
+        /// </summary>
+        internal static List<double[]> ParsePropertyLineRing(Dictionary<string, object> el, double mmPerUnit = 1.0)
+        {
+            double samePoint = 1.0 / mmPerUnit;
             var ring = new List<double[]>();
             if (el == null || !el.TryGetValue("boundary", out var raw) || !(raw is IList<object> items))
                 return ring;
-            foreach (var item in items)
+            double[] Point(object value) => value is IList<object> v && v.Count >= 3
+                ? v.Take(3).Select(Convert.ToDouble).ToArray()
+                : null;
+            for (int i = 0; i < items.Count; i++)
             {
-                var pt = item as IList<object>;
-                if (item is Dictionary<string, object> curve && curve.TryGetValue("start", out var start))
-                    pt = start as IList<object>;
-                if (pt == null || pt.Count < 3)
-                    continue;
-                var p = pt.Take(3).Select(Convert.ToDouble).ToArray();
-                if (ring.Count == 0 || !SameXy(ring[ring.Count - 1], p, 1e-6))
-                    ring.Add(p);
+                var points = new List<double[]>();
+                if (items[i] is Dictionary<string, object> curve)
+                {
+                    double[] At(string key) => curve.TryGetValue(key, out var value) ? Point(value) : null;
+                    string type = (JsonCodec.GetString(curve, "type") ?? string.Empty).ToLowerInvariant();
+                    double[] start = At("start"), mid = At("mid"), end = At("end");
+                    if (type == "line" && start != null)
+                        points.Add(start);
+                    else if (type == "arc" && start != null && mid != null && end != null)
+                        points.AddRange(PropertyLineArc(start, mid, end, mmPerUnit));
+                    else
+                        throw new BimmuxException(
+                            "INVALID_GEOMETRY",
+                            $"property_line accepts only lines and arcs, see boundary[{i}] (type '{type}').",
+                            hint: "Use {type:'line', start, end} or {type:'arc', start, mid, end}; replace a spline by points [x, y, z].",
+                            syncKey: JsonCodec.GetString(el, "sync_key"),
+                            field: "boundary");
+                }
+                else if (Point(items[i]) is double[] point)
+                {
+                    points.Add(point);
+                }
+                foreach (var p in points)
+                {
+                    if (ring.Count == 0 || !SameXy(ring[ring.Count - 1], p, samePoint))
+                        ring.Add(p);
+                }
             }
-            while (ring.Count > 1 && SameXy(ring[0], ring[ring.Count - 1], 1e-6))
+            while (ring.Count > 1 && SameXy(ring[0], ring[ring.Count - 1], samePoint))
                 ring.RemoveAt(ring.Count - 1);
             return ring;
+        }
+
+        /// <summary>
+        /// Points of an arc without its end, within 5 mm of the arc. `bimmux verify` builds the expected strip with the
+        /// same rule (`arc_points` in crates/bimmux-geom/src/property_line.rs): keep both in step.
+        /// </summary>
+        private static IEnumerable<double[]> PropertyLineArc(double[] a, double[] mid, double[] b, double mmPerUnit)
+        {
+            const double tolMm = 5.0;
+            yield return a;
+
+            double bx = (mid[0] - a[0]) * mmPerUnit, by = (mid[1] - a[1]) * mmPerUnit;
+            double cx = (b[0] - a[0]) * mmPerUnit, cy = (b[1] - a[1]) * mmPerUnit;
+            double denom = 2.0 * (bx * cy - by * cx);
+            if (Math.Abs(denom) < 1e-6)
+                yield break; // the three points lie on one line
+            double b2 = bx * bx + by * by, c2 = cx * cx + cy * cy;
+            double ux = (cy * b2 - by * c2) / denom, uy = (bx * c2 - cx * b2) / denom;
+            double radius = Math.Sqrt(ux * ux + uy * uy);
+            if (!(radius >= 1e-3 && radius <= 1e8))
+                yield break;
+
+            const double tau = 2.0 * Math.PI;
+            double Turn(double angle) => angle - tau * Math.Floor(angle / tau);
+            double startAngle = Math.Atan2(-uy, -ux);
+            double toMid = Turn(Math.Atan2(by - uy, bx - ux) - startAngle);
+            double toEnd = Turn(Math.Atan2(cy - uy, cx - ux) - startAngle);
+            double sweep = toMid < toEnd ? toEnd : toEnd - tau;
+            if (Math.Abs(sweep) < 1e-6)
+                yield break;
+
+            double step = 2.0 * Math.Acos(1.0 - Math.Min(tolMm / radius, 1.0));
+            int n = (int)Math.Max(8.0, Math.Min(720.0, Math.Ceiling(Math.Abs(sweep) / step)));
+            for (int i = 1; i < n; i++)
+            {
+                double t = (double)i / n, angle = startAngle + sweep * t;
+                yield return new[]
+                {
+                    a[0] + (ux + radius * Math.Cos(angle)) / mmPerUnit,
+                    a[1] + (uy + radius * Math.Sin(angle)) / mmPerUnit,
+                    a[2] + (b[2] - a[2]) * t
+                };
+            }
         }
 
         private static bool SameXy(double[] a, double[] b, double tol) =>

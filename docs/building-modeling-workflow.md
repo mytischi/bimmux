@@ -128,7 +128,6 @@ A clean picture in the authoring tool says nothing about the IR.
 | Authoring model to IR | `bimmux bimcraft read --verify` for number, boxes and volumes; materials by hand; read `diagnostics` and the skipped list | Skipped element types, profile replaced by a box, default height |
 | IR to viewer | `bimmux render` of the same IR | Openings or voids not cut |
 | IR to Revit | `bimmux verify model.ir.json`: bounding box, volume and material by `sync_key`; read the skipped list | Shifted elements, empty families, merged materials |
-
 | Any tool to IFC | Open the **IFC itself**: classes, positions, property sets | A class replaced by a proxy, elements shifted by the level height, a missing property set |
 
 Read the reasons in the skipped list. "No differences" says nothing about a skipped element.

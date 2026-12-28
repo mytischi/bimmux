@@ -390,11 +390,32 @@ fn preflight_validate_element(idx: usize, sync_key: &str, kind: &str, el: &Map<S
             validate_curve_loop(&format!("{}.boundary", base_path), sync_key, bnd, to_mm)?;
         }
         "property_line" => {
-            let corners = el.get("boundary").and_then(Value::as_array).map_or(0, |bnd| {
-                bnd.iter()
-                    .filter(|p| parse_pt3(Some(p)).or_else(|| parse_pt3(p.get("start"))).is_some())
-                    .count()
-            });
+            let path = format!("{}.boundary", base_path);
+            let bnd = el.get("boundary").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+            let corners = if bnd.iter().any(Value::is_object) {
+                validate_curve_loop(&path, sync_key, bnd, to_mm)?;
+                let mut corners = 0;
+                for (i, c) in bnd.iter().enumerate() {
+                    let kind = c.get("type").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                    let has = |key: &str| parse_pt3(c.get(key)).is_some();
+                    corners += match kind.as_str() {
+                        "line" => 1,
+                        "arc" if has("start") && has("mid") && has("end") => 2,
+                        _ => {
+                            return Err(CliError::validation(
+                                "INVALID_GEOMETRY",
+                                format!("property_line '{}' accepts only lines and arcs, see {}[{}].", sync_key, path, i),
+                                "Use {type:'line', start, end} or {type:'arc', start, mid, end}; replace a spline by points [x, y, z].",
+                                Some(json!({ "path": format!("{}[{}]", path, i), "sync_key": sync_key })),
+                            ))
+                        }
+                    };
+                }
+                // One curve cannot close a loop.
+                if bnd.len() < 2 { 0 } else { corners }
+            } else {
+                bnd.iter().filter(|p| parse_pt3(Some(p)).is_some()).count()
+            };
             if corners < 3 {
                 return Err(CliError::validation(
                     "INVALID_GEOMETRY",
@@ -1738,5 +1759,17 @@ mod tests {
         assert!(check(ring, json!(0)).is_err());
         assert!(check(json!([[0, 0, 0], [9000, 0, 100]]), Value::Null).is_err());
         assert!(check(json!([[0, 0], [9000, 0], [9000, 6000]]), Value::Null).is_err());
+
+        let line = |a: [i32; 3], b: [i32; 3]| json!({ "type": "line", "start": a, "end": b });
+        let arc = |a: [i32; 3], m: [i32; 3], b: [i32; 3]| json!({ "type": "arc", "start": a, "mid": m, "end": b });
+        let (a, b, top, low) = ([0, 0, 0], [9000, 0, 0], [4500, 4500, 0], [4500, -4500, 0]);
+        assert!(check(json!([arc(a, top, b), arc(b, low, a)]), Value::Null).is_ok());
+        assert!(check(json!([arc(a, top, b), line(b, a)]), Value::Null).is_ok());
+        assert!(check(json!([line(a, b), line(b, a)]), Value::Null).is_err());
+        assert!(check(json!([arc(a, top, b)]), Value::Null).is_err());
+        assert!(check(json!([arc(a, top, b), line([9000, 500, 0], a)]), Value::Null).is_err());
+        assert!(check(json!([{ "type": "arc", "start": a, "end": b }, line(b, a)]), Value::Null).is_err());
+        let spline = json!({ "type": "nurbs", "degree": 1, "knots": [0, 0, 1, 1, 1], "control_points": [a, top, b] });
+        assert_eq!(check(json!([spline, line(b, a)]), Value::Null).unwrap_err(), "INVALID_GEOMETRY");
     }
 }

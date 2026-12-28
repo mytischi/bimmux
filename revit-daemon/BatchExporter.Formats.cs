@@ -451,8 +451,11 @@ namespace Bimmux.RevitDaemon
             try
             {
                 var spatialElements = CollectExternalSpatialElements(doc);
-                string propertySets = spatialElements.Count > 0
-                    ? IfcExternalSpatialElements.WriteMappingForProxies(plan?.PropertySetsPath, tempDir)
+                // Before IFC4 the class does not exist: the elements stay proxies and the mapping stays as it is.
+                bool restoreClass = spatialElements.Count > 0 &&
+                    ResolveRevitIfcVersion(plan).ToString().StartsWith("IFC4", StringComparison.OrdinalIgnoreCase);
+                string propertySets = restoreClass
+                    ? IfcExternalSpatialElements.WriteBoundaryMapping(plan?.PropertySetsPath, tempDir)
                     : null;
                 var opts = BuildIfcExportOptions(doc, filterView, plan, propertySets, warnings);
 
@@ -474,7 +477,8 @@ namespace Bimmux.RevitDaemon
                 string produced = Path.Combine(tempDir, "out.ifc");
                 if (!File.Exists(produced))
                     throw new InvalidOperationException("Revit IFC export did not produce out.ifc.");
-                IfcExternalSpatialElements.Restore(produced, spatialElements);
+                if (restoreClass)
+                    IfcExternalSpatialElements.Restore(produced, spatialElements, plan?.PropertySetNames);
                 CopyToDest(produced, destPath);
 
                 if (plan != null && plan.PropertySetNames.Count > 0)

@@ -1021,10 +1021,21 @@
                   }
                 },
                 {
-                  "$ref": "#/$defs/curve_loop"
+                  "type": "array",
+                  "minItems": 2,
+                  "items": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/$defs/line_curve"
+                      },
+                      {
+                        "$ref": "#/$defs/arc_curve"
+                      }
+                    ]
+                  }
                 }
               ],
-              "description": "Site boundary: a vertical strip of zero thickness. The points give its lower edge on the terrain."
+              "description": "Site boundary: a vertical strip of zero thickness. The points, or a closed loop of lines and arcs, give its lower edge on the terrain."
             },
             "height": {
               "type": "number",

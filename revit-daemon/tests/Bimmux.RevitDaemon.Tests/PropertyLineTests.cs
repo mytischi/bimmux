@@ -57,6 +57,49 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Empty(BimBuilder.ParsePropertyLineRing(new Dictionary<string, object>()));
         }
 
+        private static Dictionary<string, object> ArcCurve(List<object> start, List<object> mid, List<object> end) =>
+            new Dictionary<string, object> { ["type"] = "arc", ["start"] = start, ["mid"] = mid, ["end"] = end };
+
+        private static List<double[]> Ring(double mmPerUnit, params object[] curves) => BimBuilder.ParsePropertyLineRing(
+            new Dictionary<string, object> { ["boundary"] = curves.ToList() }, mmPerUnit);
+
+        /// <summary>The same cases as `arcs_are_followed_and_other_curves_are_refused` in bimmux-geom.</summary>
+        [Fact]
+        public void ParseRing_FollowsArcs()
+        {
+            var ring = Ring(1.0,
+                Curve(P(0, 0, 0), P(10000, 0, 0)),
+                ArcCurve(P(10000, 0, 0), P(15000, 5000, 400), P(10000, 10000, 800)),
+                Curve(P(10000, 10000, 800), P(0, 10000, 0)),
+                Curve(P(0, 10000, 0), P(0, 0, 0)));
+            Assert.Equal(39, ring.Count);
+            var top = ring.Single(p => Math.Abs(p[0] - 15000) < 1e-6);
+            Assert.Equal(5000, top[1], 6);
+            Assert.Equal(400, top[2], 6);
+
+            // A circle of two arcs, in metres; the second one is clockwise when seen from its chord.
+            var circle = Ring(1000.0,
+                ArcCurve(P(0, 0, 0), P(5, 5, 0), P(10, 0, 0)), ArcCurve(P(10, 0, 0), P(5, -5, 0), P(0, 0, 0)));
+            Assert.Equal(72, circle.Count);
+            Assert.All(circle, p => Assert.Equal(5.0, Math.Sqrt((p[0] - 5) * (p[0] - 5) + p[1] * p[1]), 6));
+        }
+
+        [Fact]
+        public void ParseRing_RefusesSplinesAndIncompleteArcs()
+        {
+            var spline = new Dictionary<string, object>
+            {
+                ["type"] = "nurbs", ["degree"] = 1.0, ["control_points"] = new List<object> { P(0, 0, 0), P(10, 0, 0) }
+            };
+            var noMid = new Dictionary<string, object> { ["type"] = "arc", ["start"] = P(0, 0, 0), ["end"] = P(10, 0, 0) };
+            foreach (var bad in new[] { spline, noMid })
+            {
+                var ex = Assert.Throws<BimmuxException>(() => Ring(1.0, bad, Curve(P(10, 0, 0), P(0, 0, 0))));
+                Assert.Equal("INVALID_GEOMETRY", ex.ErrorCode);
+                Assert.Contains("boundary[0]", ex.Message);
+            }
+        }
+
         [Fact]
         public void Rebuild_ReturnsLowerEdgeAndHeight_CounterClockwise()
         {
@@ -92,13 +135,13 @@ namespace Bimmux.RevitDaemon.Tests
             Assert.Equal("IfcGeographicElement", BimBuilder.ExtractIfcExportSpec(el).ElementClass);
         }
 
-        private static string RestoreText(string ifc, Dictionary<string, string> tags, int expected)
+        private static string RestoreText(string ifc, Dictionary<string, string> tags, int expected, params string[] userSets)
         {
             string path = Path.Combine(Path.GetTempPath(), "bimmux_plot_" + Guid.NewGuid().ToString("N") + ".ifc");
             try
             {
                 File.WriteAllText(path, ifc, new UTF8Encoding(false));
-                Assert.Equal(expected, IfcExternalSpatialElements.Restore(path, tags));
+                Assert.Equal(expected, IfcExternalSpatialElements.Restore(path, tags, userSets));
                 return File.ReadAllText(path, Encoding.UTF8);
             }
             finally { File.Delete(path); }
@@ -140,21 +183,72 @@ namespace Bimmux.RevitDaemon.Tests
         }
 
         [Fact]
-        public void Mapping_GivesProxiesThePropertiesOfTheBoundary()
+        public void Mapping_AddsBoundarySetsUnderATemporaryName_AndKeepsTheUserSets()
         {
             string mapping =
                 "PropertySet:\tCommon\tI\tIfcBuildingElementProxy\r\n\tName\tText\tP_Name\r\n\r\n" +
-                "PropertySet:\tCommon\tI\tIfcExternalSpatialElement\r\n\tName\tText\tP_Name\r\n\tCode\tText\tP_Code\r\n" +
-                "PropertySet:\tPermit\tI\tIfcSite\r\n\tDate\tText\tP_Date\r\n" +
-                "PropertySet:\tPermit\tI\tIfcExternalSpatialElement\r\n\tNumber\tText\tP_Number\r\n";
-            string mapped = IfcExternalSpatialElements.MapPropertySetsToProxies(mapping);
-            Assert.StartsWith("PropertySet:\tCommon\tI\tIfcBuildingElementProxy\r\n\tCode\tText\tP_Code\r\n\tName\tText\tP_Name\r\n", mapped);
-            Assert.Contains("PropertySet:\tCommon\tI\tIfcExternalSpatialElement\r\n", mapped);
-            Assert.Contains("PropertySet:\tPermit\tI\tIfcSite\r\n", mapped);
-            Assert.Contains("PropertySet:\tPermit\tI\tIfcExternalSpatialElement,IfcBuildingElementProxy\r\n\tNumber", mapped);
-            Assert.Same(mapped, IfcExternalSpatialElements.MapPropertySetsToProxies(mapped));
+                "PropertySet:\tCommon\tI\tIfcWall, IfcExternalSpatialElement\r\n#\tcomment\r\n\tName\tText\tP_Name\r\n\tCode\tText\tP_Code\r\n" +
+                "PropertySet:\tCommon\tI\tIfcProduct\r\n\tName\tText\tP_Other\r\n\tStage\tText\tP_Stage\r\n" +
+                "PropertySet:\tTypes\tT\tIfcExternalSpatialElement\r\n\tMark\tText\tP_Mark\r\n" +
+                "PropertySet:\tPermit\tI\tIfcSite\r\n\tDate\tText\tP_Date";
+            string mapped = IfcExternalSpatialElements.MapBoundarySets(mapping);
+            Assert.Equal(mapping +
+                "\r\nPropertySet:\tbimmux_boundary_Common\tI\tIfcBuildingElementProxy\r\n" +
+                "\tName\tText\tP_Name\r\n\tCode\tText\tP_Code\r\n\tStage\tText\tP_Stage\r\n", mapped);
             const string plain = "PropertySet:\tCommon\tI\tIfcWall\n\tName\tText\tP_Name\n";
-            Assert.Same(plain, IfcExternalSpatialElements.MapPropertySetsToProxies(plain));
+            Assert.Same(plain, IfcExternalSpatialElements.MapBoundarySets(plain));
+        }
+
+        /// <summary>A boundary (#1) and a bench (#2) as Revit writes them with the extended mapping.</summary>
+        private const string BoundaryAndBench =
+            "#1=IFCBUILDINGELEMENTPROXY('g1',#9,'Plot',$,$,#5,#6,'100',.NOTDEFINED.);\r\n" +
+            "#2=IFCBUILDINGELEMENTPROXY('g2',#9,'Bench',$,$,#5,#6,'200',.NOTDEFINED.);\r\n" +
+            "#20=IFCPROPERTYSINGLEVALUE('Name',$,IFCTEXT('same'),$);\r\n" +
+            "#21=IFCPROPERTYSINGLEVALUE('Code',$,IFCTEXT('plot'),$);\r\n" +
+            "#22=IFCPROPERTYSINGLEVALUE('Code',$,IFCTEXT('bench'),$);\r\n" +
+            "#23=IFCPROPERTYSINGLEVALUE('Mark',$,IFCTEXT('M1'),$);\r\n" +
+            // The set of the user mapping for proxies.
+            "#30=IFCPROPERTYSET('p1',#9,'\\X2\\041E0431\\X0\\',$,(#20,#23));\r\n" +
+            "#31=IFCRELDEFINESBYPROPERTIES('q1',#9,$,$,(#1),#30);\r\n" +
+            "#32=IFCPROPERTYSET('p2',#9,'\\X2\\041E0431\\X0\\',$,(#20));\r\n" +
+            "#33=IFCRELDEFINESBYPROPERTIES('q2',#9,$,$,(#2),#32);\r\n" +
+            // The set for the boundary under its temporary name.
+            "#34=IFCPROPERTYSET('p3',#9,'bimmux_boundary_\\X2\\041E0431\\X0\\',$,(#20,#21));\r\n" +
+            "#35=IFCRELDEFINESBYPROPERTIES('q3',#9,$,$,(#1),#34);\r\n" +
+            "#36=IFCPROPERTYSET('p4',#9,'bimmux_boundary_\\X2\\041E0431\\X0\\',$,(#20,#22));\r\n" +
+            "#37=IFCRELDEFINESBYPROPERTIES('q4',#9,$,$,(#2),#36);\r\n" +
+            // Revit's own set.
+            "#38=IFCPROPERTYSET('p5',#9,'Pset_Common',$,(#20));\r\n" +
+            "#39=IFCRELDEFINESBYPROPERTIES('q5',#9,$,$,(#1,#2),#38);\r\nENDSEC;\r\n";
+
+        [Fact]
+        public void Restore_GivesTheBoundaryItsSets_AndLeavesTheOtherProxyAsMapped()
+        {
+            string result = RestoreText(Header + BoundaryAndBench, new Dictionary<string, string> { ["100"] = null }, 1, "Об");
+            Assert.DoesNotContain("bimmux_boundary_", result);
+            // Boundary: its own set with the real name, not the proxy set.
+            Assert.Contains("#34=IFCPROPERTYSET('p3',#9,'\\X2\\041E0431\\X0\\',$,(#20,#21));\r\n", result);
+            Assert.Contains("#35=IFCRELDEFINESBYPROPERTIES('q3',#9,$,$,(#1),#34);\r\n", result);
+            foreach (string gone in new[] { "#23=", "#30=", "#31=" })
+                Assert.DoesNotContain(gone, result);
+            // Bench: exactly the lines of the user mapping, nothing of the boundary set.
+            foreach (string gone in new[] { "#22=", "#36=", "#37=" })
+                Assert.DoesNotContain(gone, result);
+            Assert.Contains("#2=IFCBUILDINGELEMENTPROXY('g2'", result);
+            Assert.Contains("#32=IFCPROPERTYSET('p2',#9,'\\X2\\041E0431\\X0\\',$,(#20));\r\n", result);
+            Assert.Contains("#33=IFCRELDEFINESBYPROPERTIES('q2',#9,$,$,(#2),#32);\r\n", result);
+            Assert.Contains("#20=", result);
+            Assert.Contains("#39=IFCRELDEFINESBYPROPERTIES('q5',#9,$,$,(#1,#2),#38);\r\n", result);
+        }
+
+        [Fact]
+        public void Restore_RemovesTemporarySets_WhenTheBoundaryIsNotInTheFile()
+        {
+            string result = RestoreText(Header + BoundaryAndBench, new Dictionary<string, string> { ["7"] = null }, 0, "Об");
+            foreach (string gone in new[] { "bimmux_boundary_", "#21=", "#22=", "#34=", "#35=", "#36=", "#37=" })
+                Assert.DoesNotContain(gone, result);
+            foreach (string kept in new[] { "#1=IFCBUILDINGELEMENTPROXY", "#23=", "#30=", "#31=", "#32=", "#33=", "#39=" })
+                Assert.Contains(kept, result);
         }
 
         [Fact]

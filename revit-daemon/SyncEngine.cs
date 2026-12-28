@@ -3667,9 +3667,11 @@ namespace Bimmux.RevitDaemon
             if (!BimBuilder.TryRebuildPropertyLine(verts, faces, ctx.FromFeet(0.5 / 304.8), out var ring, out double height))
                 return false;
 
+            double bottomFt = ds.get_BoundingBox(null)?.Min.Z ?? 0.0;
             fields = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 ["name"] = ds.Name ?? string.Empty,
+                ["level"] = BimBuilder.PropertyLineLevel(ds, bottomFt)?.Name ?? string.Empty,
                 ["boundary"] = ring.Select(p => (object)p.Cast<object>().ToList()).ToList(),
                 ["height"] = Math.Round(height, 4)
             };

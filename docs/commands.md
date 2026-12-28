@@ -122,7 +122,7 @@ formats:
 
 Missing or unreadable files, or a property sets file with no `PropertySet:` line, fail with exit code 2 before export starts. After export, `bimmux` warns if none of the requested property set names appear in the IFC file. `--plan` prints the resolved configuration and property sets paths.
 
-Revit writes elements of the class `IfcExternalSpatialElement` (site boundaries) to the IFC4 Reference View as `IfcBuildingElementProxy` and skips their property sets. `bimmux export` puts the class and the sets back.
+Revit writes elements of the class `IfcExternalSpatialElement` (site boundaries) to the IFC4 Reference View as `IfcBuildingElementProxy` and skips their property sets. `bimmux export` puts the class and the sets back; all other elements keep exactly the sets of your file.
 
 ### 6. Multi-3D Adapters & Logs
 ```powershell

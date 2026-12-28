@@ -1,7 +1,7 @@
 //! Site boundaries (`property_line`): a vertical strip of constant height and zero thickness
 //! whose lower edge follows the terrain.
 
-use crate::primitives::{extract_curve_loop_xy, parse_pt3, positive_f64, RawMesh};
+use crate::primitives::{extract_curve_loop_xy, fit_arc_2d, parse_pt3, positive_f64, RawMesh};
 use crate::toposolid::{parse_toposolid_points, parse_toposolid_split_lines, triangulate_toposolid_surface};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -15,8 +15,27 @@ const EDGE_TOL_MM: f64 = 20.0;
 /// Horizontal length of the slope that replaces a vertical step of the terrain (a curb).
 const STEP_RUN_MM: f64 = 5.0;
 const SAME_POINT_MM: f64 = 1.0;
+/// Largest distance between an arc of the boundary and its chords.
+const ARC_TOL_MM: f64 = 5.0;
 
-/// Boundary ring in mm without the repeated closing point. Accepts points and curve loops.
+/// Points of an arc without its end. The Revit add-in uses the same rule (`PropertyLineArc`).
+fn arc_points(a: [f64; 3], mid: [f64; 3], b: [f64; 3]) -> Vec<[f64; 3]> {
+    let Some(arc) = fit_arc_2d([a[0], a[1]], [mid[0], mid[1]], [b[0], b[1]]) else {
+        return vec![a];
+    };
+    let step = 2.0 * (1.0 - (ARC_TOL_MM / arc.radius).min(1.0)).acos();
+    let n = (arc.sweep.abs() / step).ceil().clamp(8.0, 720.0);
+    let mut out = vec![a];
+    out.extend((1..n as usize).map(|i| {
+        let t = i as f64 / n;
+        let p = arc.point_at_t(t);
+        [p[0], p[1], a[2] + (b[2] - a[2]) * t]
+    }));
+    out
+}
+
+/// Boundary ring in mm without the repeated closing point. Accepts points and loops of lines and arcs.
+/// Any other curve gives an empty ring, so a boundary is never built with a missing part.
 pub fn parse_property_line_ring(el: &Value, scale: f64) -> Vec<[f64; 3]> {
     let Some(bnd) = el.get("boundary").and_then(Value::as_array) else {
         return Vec::new();
@@ -34,16 +53,15 @@ pub fn parse_property_line_ring(el: &Value, scale: f64) -> Vec<[f64; 3]> {
             if let Some(p) = parse_pt3(item, scale) {
                 push(p);
             }
-        } else if let Some(start) = item.get("start").and_then(|p| parse_pt3(p, scale)) {
-            if item.get("type").and_then(Value::as_str) == Some("arc") {
-                let end_z = item.get("end").and_then(|p| parse_pt3(p, scale)).map_or(start[2], |p| p[2]);
-                let (pts, _) = extract_curve_loop_xy(std::slice::from_ref(item), scale);
-                let n = pts.len().max(1) as f64;
-                for (i, p) in pts.iter().enumerate() {
-                    push([p[0], p[1], start[2] + (end_z - start[2]) * i as f64 / n]);
+        } else {
+            let kind = item.get("type").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+            let pt = |key: &str| item.get(key).and_then(|p| parse_pt3(p, scale));
+            match (kind.as_str(), pt("start"), pt("mid"), pt("end")) {
+                ("line", Some(start), _, _) => push(start),
+                ("arc", Some(start), Some(mid), Some(end)) => {
+                    arc_points(start, mid, end).into_iter().for_each(&mut push)
                 }
-            } else {
-                push(start);
+                _ => return Vec::new(),
             }
         }
     }
@@ -469,6 +487,35 @@ mod tests {
         assert_eq!(build_property_line_mesh(&metres, 1000.0).unwrap().0[3][2], 1000.0);
         metres["height"] = json!(0.5);
         assert_eq!(property_line_height_mm(&metres, 1000.0), 500.0);
+    }
+
+    #[test]
+    fn arcs_are_followed_and_other_curves_are_refused() {
+        let line = |a: [f64; 3], b: [f64; 3]| json!({ "type": "line", "start": a, "end": b });
+        let arc = |a: [f64; 3], m: [f64; 3], b: [f64; 3]| json!({ "type": "arc", "start": a, "mid": m, "end": b });
+        // A 10 x 10 m plot with a half circle to x = 15000; the ground rises 800 mm along it.
+        let bulge = plot(json!([
+            line([0.0, 0.0, 0.0], [10000.0, 0.0, 0.0]),
+            arc([10000.0, 0.0, 0.0], [15000.0, 5000.0, 400.0], [10000.0, 10000.0, 800.0]),
+            line([10000.0, 10000.0, 800.0], [0.0, 10000.0, 0.0]),
+            line([0.0, 10000.0, 0.0], [0.0, 0.0, 0.0]),
+        ]));
+        let ring = parse_property_line_ring(&bulge, 1.0);
+        // Half a turn with R = 5000 and 5 mm tolerance: 36 chords. The add-in test expects the same number.
+        assert_eq!(ring.len(), 39);
+        let top = ring.iter().find(|p| (p[0] - 15000.0).abs() < 1e-6).expect("arc middle");
+        assert!((top[1] - 5000.0).abs() < 1e-6 && (top[2] - 400.0).abs() < 1e-6, "{top:?}");
+
+        let circle = plot(json!([
+            arc([0.0, 0.0, 0.0], [5.0, 5.0, 0.0], [10.0, 0.0, 0.0]),
+            arc([10.0, 0.0, 0.0], [5.0, -5.0, 0.0], [0.0, 0.0, 0.0]),
+        ]));
+        assert_eq!(parse_property_line_ring(&circle, 1000.0).len(), 72);
+
+        let mut spline = bulge.clone();
+        spline["boundary"][1] = json!({ "type": "nurbs", "degree": 1, "knots": [0, 0, 1, 1],
+            "control_points": [[10000, 0, 0], [10000, 10000, 0]] });
+        assert!(build_property_line_mesh(&spline, 1.0).is_none());
     }
 
     #[test]
