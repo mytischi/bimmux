@@ -1240,5 +1240,89 @@ namespace Bimmux.RevitDaemon
             clamped = false;
             return pen;
         }
+
+        /// <summary>
+        /// Converts a Revit paper-space length in feet (such as <c>RevisionSettings.RevisionCloudSpacing</c>)
+        /// to model-space millimeters at the given view scale (<c>spacingFt * 304.8 * max(1, viewScale)</c>).
+        /// </summary>
+        public static double PaperFeetToModelMm(double spacingFt, int viewScale)
+        {
+            int scale = viewScale > 0 ? viewScale : 1;
+            return spacingFt * MmPerFoot * scale;
+        }
+
+        /// <summary>
+        /// Returns <c>true</c> when an IR revision cloud <paramref name="requestedArcMm"/> differs significantly
+        /// from the document-level effective arc spacing <paramref name="actualArcMm"/>.
+        /// </summary>
+        public static bool DoesRevisionCloudArcLengthDrift(
+            double requestedArcMm,
+            double actualArcMm,
+            double absToleranceMm = 5.0,
+            double relTolerance = 0.1)
+        {
+            if (double.IsNaN(requestedArcMm) || double.IsInfinity(requestedArcMm) || requestedArcMm <= 0.0)
+                return false;
+            if (double.IsNaN(actualArcMm) || double.IsInfinity(actualArcMm) || actualArcMm <= 0.0)
+                return false;
+            double diff = Math.Abs(requestedArcMm - actualArcMm);
+            double threshold = Math.Max(absToleranceMm, actualArcMm * relTolerance);
+            return diff > threshold;
+        }
+
+        /// <summary>
+        /// Normalizes a pulled <c>FilledRegion</c> boundary line style name, returning <c>null</c>
+        /// when the boundary uses Revit's invisible lines subcategory or is blank/unresolved.
+        /// </summary>
+        public static string NormalizePulledBoundaryLineStyle(string styleName, bool isInvisibleCategory)
+        {
+            if (isInvisibleCategory || string.IsNullOrWhiteSpace(styleName))
+                return null;
+            string trimmed = styleName.Trim();
+            if (string.Equals(trimmed, "<Invisible lines>", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(trimmed, "<Невидимые линии>", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+            return trimmed;
+        }
+
+        /// <summary>
+        /// Computes the Revit <c>VIEWER_BOUND_OFFSET_FAR</c> (in feet, measured from the view's actual cut plane
+        /// <paramref name="viewOriginWorldFt"/> along <paramref name="lookDirUnit"/>) so the physical far clip plane
+        /// lands at <paramref name="farFt"/> from <paramref name="lineStartWorldFt"/> along <paramref name="lookDirUnit"/>.
+        /// Compensates for elevation marker cut-plane head offsets that shift <c>View.Origin</c> relative to the IR line.
+        /// </summary>
+        public static double ComputeRevitFarClipOffsetFeet(
+            (double X, double Y, double Z) lineStartWorldFt,
+            (double X, double Y, double Z) lookDirUnit,
+            (double X, double Y, double Z) viewOriginWorldFt,
+            double farFt,
+            double fallbackDepthFt)
+        {
+            double originShiftFt =
+                (viewOriginWorldFt.X - lineStartWorldFt.X) * lookDirUnit.X +
+                (viewOriginWorldFt.Y - lineStartWorldFt.Y) * lookDirUnit.Y;
+            double offsetFt = farFt - originShiftFt;
+            return offsetFt > 1e-4 ? offsetFt : fallbackDepthFt;
+        }
+
+        /// <summary>
+        /// Computes the pulled IR <c>far</c> distance (in IR units, measured from <paramref name="lineStartWorldFt"/>
+        /// along <paramref name="lookDirUnit"/>) given Revit's <c>VIEWER_BOUND_OFFSET_FAR</c> (<paramref name="farOffsetFt"/>)
+        /// measured from <paramref name="viewOriginWorldFt"/>. Exact inverse of <see cref="ComputeRevitFarClipOffsetFeet"/>.
+        /// </summary>
+        public static double ComputePulledFarIr(
+            (double X, double Y, double Z) lineStartWorldFt,
+            (double X, double Y, double Z) lookDirUnit,
+            (double X, double Y, double Z) viewOriginWorldFt,
+            double farOffsetFt,
+            double toFeetFactor)
+        {
+            double originShiftFt =
+                (viewOriginWorldFt.X - lineStartWorldFt.X) * lookDirUnit.X +
+                (viewOriginWorldFt.Y - lineStartWorldFt.Y) * lookDirUnit.Y;
+            return (originShiftFt + farOffsetFt) / toFeetFactor;
+        }
     }
 }

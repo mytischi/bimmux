@@ -617,6 +617,53 @@ namespace Bimmux.RevitDaemon
         }
 
         /// <summary>
+        /// Compares expected IR tag text (<c>measured_text</c>) against Revit's live <c>TagText</c>.
+        /// Returns <c>true</c> when <paramref name="expectedText"/> is non-empty and differs from
+        /// <paramref name="actualText"/> after trimming whitespace.
+        /// </summary>
+        public static bool CheckTagTextDrift(string expectedText, string actualText)
+        {
+            if (string.IsNullOrWhiteSpace(expectedText))
+                return false;
+            string exp = expectedText.Trim();
+            string act = (actualText ?? string.Empty).Trim();
+            return !string.Equals(exp, act, StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// Builds a structured <c>DRAWING_TAG_TEXT_DRIFT</c> warning dictionary when
+        /// <see cref="CheckTagTextDrift"/> reports drift; otherwise returns <c>null</c>.
+        /// </summary>
+        public static Dictionary<string, object> BuildTagTextDriftWarning(
+            string syncKey,
+            string expectedText,
+            string actualText,
+            string field,
+            string tagFamily)
+        {
+            if (!CheckTagTextDrift(expectedText, actualText))
+                return null;
+
+            string exp = expectedText.Trim();
+            string act = (actualText ?? string.Empty).Trim();
+            string trimmedField = string.IsNullOrWhiteSpace(field) ? null : field.Trim();
+            string trimmedFamily = string.IsNullOrWhiteSpace(tagFamily) ? null : tagFamily.Trim();
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["source"] = "drawings",
+                ["severity"] = "warning",
+                ["code"] = "DRAWING_TAG_TEXT_DRIFT",
+                ["sync_key"] = syncKey ?? string.Empty,
+                ["expected"] = exp,
+                ["actual"] = act,
+                ["field"] = trimmedField,
+                ["tag_family"] = trimmedFamily,
+                ["message"] = $"Tag '{syncKey}' displays '{act}' in Revit (family '{trimmedFamily ?? "unknown"}') instead of expected '{exp}'" +
+                              (trimmedField != null ? $" for field '{trimmedField}'." : ".")
+            };
+        }
+
+        /// <summary>
         /// Builds a deterministic signature string capturing a dimension's view, kind, orientation, and refs[]
         /// so subsequent applies can distinguish refs changes (recreate) from witness-line / text-only updates (in-place).
         /// </summary>
@@ -818,8 +865,50 @@ namespace Bimmux.RevitDaemon
                 finalTag = tag;
             }
 
+            // Post-apply TagText drift verification (P3) + persist expected_text/field metadata for R6 QA
+            doc.Regenerate();
+            string expectedTagText = JsonCodec.GetString(itemObj, "measured_text");
+            string tagFieldName = JsonCodec.GetString(itemObj, "field");
+            string actualTagText = null;
+            string actualTagFamily = null;
+
+            if (finalTag is IndependentTag finalIndTag)
+            {
+                try { actualTagText = finalIndTag.TagText; }
+                catch (Autodesk.Revit.Exceptions.InvalidOperationException) { actualTagText = null; }
+                actualTagFamily = (doc.GetElement(finalIndTag.GetTypeId()) as FamilySymbol)?.FamilyName;
+            }
+            else if (finalTag is RoomTag finalRoomTag)
+            {
+                try { actualTagText = finalRoomTag.TagText; }
+                catch (Autodesk.Revit.Exceptions.InvalidOperationException) { actualTagText = null; }
+                actualTagFamily = finalRoomTag.RoomTagType?.FamilyName;
+            }
+            else if (finalTag is AreaTag finalAreaTag)
+            {
+                try { actualTagText = finalAreaTag.TagText; }
+                catch (Autodesk.Revit.Exceptions.InvalidOperationException) { actualTagText = null; }
+                actualTagFamily = finalAreaTag.AreaTagType?.FamilyName;
+            }
+
+            var tagDriftWarn = AssociativeAnnotationHelpers.BuildTagTextDriftWarning(
+                syncKey, expectedTagText, actualTagText, tagFieldName, actualTagFamily);
+            if (tagDriftWarn != null)
+                b.Warnings.Add(tagDriftWarn);
+
+            string tagFrameJson = string.Empty;
+            if (!string.IsNullOrWhiteSpace(expectedTagText) || !string.IsNullOrWhiteSpace(tagFieldName))
+            {
+                var metaDict = new Dictionary<string, object>(StringComparer.Ordinal);
+                if (!string.IsNullOrWhiteSpace(expectedTagText))
+                    metaDict["expected_text"] = expectedTagText.Trim();
+                if (!string.IsNullOrWhiteSpace(tagFieldName))
+                    metaDict["field"] = tagFieldName.Trim();
+                tagFrameJson = JsonCodec.Serialize(metaDict);
+            }
+
             ElementTracker.Write(finalTag, syncKey, drawingsSourceId, contentHash, ElementTracker.OriginOwnerBimmuxCreated);
-            ElementTracker.WriteDrawingMeta(finalTag, adopted: false, frameJson: string.Empty);
+            ElementTracker.WriteDrawingMeta(finalTag, adopted: false, frameJson: tagFrameJson);
 
             var res = new DrawingItemApplyResult { Action = action };
             res.Elements.Add(finalTag);
