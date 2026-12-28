@@ -775,6 +775,132 @@ namespace Bimmux.RevitDaemon
         }
 
         /// <summary>
+        /// Picks the smallest positive integer string (<c>"1"</c>, <c>"2"</c>, ...) not currently present
+        /// in <paramref name="usedNumbers"/> (case-insensitive, trimmed). Used to avoid Revit commit-time
+        /// <c>VIEWPORT_DETAIL_NUMBER</c> collisions on a sheet.
+        /// </summary>
+        public static string PickNextUnusedDetailNumber(IEnumerable<string> usedNumbers)
+        {
+            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (usedNumbers != null)
+            {
+                foreach (var n in usedNumbers)
+                {
+                    if (!string.IsNullOrWhiteSpace(n))
+                        used.Add(n.Trim());
+                }
+            }
+
+            for (int candidate = 1; candidate < int.MaxValue; candidate++)
+            {
+                string s = candidate.ToString(CultureInfo.InvariantCulture);
+                if (!used.Contains(s))
+                    return s;
+            }
+            return "9999";
+        }
+
+        /// <summary>
+        /// Picks a temporary unused detail number for reassigning a colliding tracked viewport on a sheet,
+        /// guaranteeing exclusion of <paramref name="currentViewportNumber"/> (the viewport about to take
+        /// <paramref name="targetDetailNumber"/>), <paramref name="targetDetailNumber"/> itself, and all
+        /// <paramref name="otherViewportNumbers"/> on the sheet. Prevents swap collisions (e.g. A="1", B="2" -> B="1", A="2")
+        /// and new-viewport collisions (new viewport auto-assigned "1" taking existing "2").
+        /// </summary>
+        public static string PickTempReassignmentDetailNumber(
+            string currentViewportNumber,
+            string targetDetailNumber,
+            IEnumerable<string> otherViewportNumbers)
+        {
+            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrWhiteSpace(currentViewportNumber))
+                used.Add(currentViewportNumber.Trim());
+            if (!string.IsNullOrWhiteSpace(targetDetailNumber))
+                used.Add(targetDetailNumber.Trim());
+            if (otherViewportNumbers != null)
+            {
+                foreach (var n in otherViewportNumbers)
+                {
+                    if (!string.IsNullOrWhiteSpace(n))
+                        used.Add(n.Trim());
+                }
+            }
+            return PickNextUnusedDetailNumber(used);
+        }
+
+        /// <summary>
+        /// Normalizes a pulled Revit <c>VIEWER_DETAIL_NUMBER</c> value, converting unplaced Revit dash
+        /// placeholders (<c>"-"</c>, <c>"---"</c>, blank) to <c>null</c>.
+        /// </summary>
+        public static string NormalizePulledViewDetailNumber(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                return null;
+
+            string trimmed = raw.Trim();
+            bool allDashes = true;
+            for (int i = 0; i < trimmed.Length; i++)
+            {
+                if (trimmed[i] != '-')
+                {
+                    allDashes = false;
+                    break;
+                }
+            }
+            return allDashes ? null : trimmed;
+        }
+
+        /// <summary>
+        /// Maps standard English Revit sheet parameter names to language-independent <c>BuiltInParameter</c>
+        /// enum names so IR sheets authored with English keys (<c>"Drawn By"</c>, <c>"Checked By"</c>, etc.)
+        /// populate localized Revit UI sheets (e.g. Russian <c>"Разработал"</c> / <c>"Проверил"</c>).
+        /// </summary>
+        public static string ResolveSheetBuiltInParameterName(string paramName)
+        {
+            if (string.IsNullOrWhiteSpace(paramName))
+                return null;
+
+            switch (paramName.Trim().ToLowerInvariant())
+            {
+                case "drawn by": return "SHEET_DRAWN_BY";
+                case "checked by": return "SHEET_CHECKED_BY";
+                case "designed by": return "SHEET_DESIGNED_BY";
+                case "approved by": return "SHEET_APPROVED_BY";
+                case "sheet issue date": return "SHEET_ISSUE_DATE";
+                case "current revision": return "SHEET_CURRENT_REVISION";
+                case "current revision date": return "SHEET_CURRENT_REVISION_DATE";
+                case "current revision description": return "SHEET_CURRENT_REVISION_DESCRIPTION";
+                default: return null;
+            }
+        }
+
+        // Standard Revit BuiltInCategory numeric IDs for pure-managed 3D-pull filtering without RevitAPI.dll
+        public const long BuiltInCategoryGenericAnnotationId = -2000150L;
+        public const long BuiltInCategoryTitleBlocksId = -2000280L;
+
+        /// <summary>
+        /// Returns <c>true</c> when a <c>FamilyInstance</c> belongs to 2D view-specific drawings/annotations
+        /// (such as <c>OST_GenericAnnotation</c>, <c>OST_TitleBlocks</c>, or any <c>ViewSpecific</c> /
+        /// annotation-category instance) and must be excluded from the 3D <c>elements[]</c> pull loop
+        /// so it does not collide with <c>drawings.items[]</c> (<c>DUPLICATE_SYNC_KEY</c>).
+        /// </summary>
+        public static bool ShouldSkipFamilyInstanceIn3DPull(
+            bool viewSpecific,
+            long? builtInCategoryId,
+            bool isAnnotationCategory = false)
+        {
+            if (viewSpecific || isAnnotationCategory)
+                return true;
+            if (builtInCategoryId.HasValue &&
+                (builtInCategoryId.Value == BuiltInCategoryGenericAnnotationId ||
+                 builtInCategoryId.Value == BuiltInCategoryTitleBlocksId))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>
         /// Selects the best-matching loaded titleblock candidate by paper dimensions (<paramref name="targetWidthMm"/>
         /// × <paramref name="targetHeightMm"/>) within <paramref name="toleranceMm"/> (default 15 mm).
         /// Returns <c>-1</c> if no candidate matches within tolerance.

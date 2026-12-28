@@ -191,27 +191,109 @@ namespace Bimmux.RevitDaemon
                 action = hadExisting ? "recreated" : "created";
             }
 
-            // Detail number
+            // Detail number (check sheet collisions before writing so Revit never rolls back the transaction on commit)
             if (itemObj.TryGetValue("detail_number", out var dnObj) && dnObj != null)
             {
                 string detailNumStr = Convert.ToInt64(dnObj, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture);
                 var dnParam = vp.get_Parameter(BuiltInParameter.VIEWPORT_DETAIL_NUMBER);
-                if (dnParam != null && !dnParam.IsReadOnly && !string.Equals(dnParam.AsString(), detailNumStr, StringComparison.Ordinal))
+                string currentNum = dnParam?.AsString()?.Trim();
+                if (dnParam != null && !dnParam.IsReadOnly && !string.Equals(currentNum, detailNumStr, StringComparison.OrdinalIgnoreCase))
                 {
-                    try
+                    var otherNumbers = new List<string>();
+                    Viewport collidingVp = null;
+                    var sheetVpIds = sheet.GetAllViewports();
+                    if (sheetVpIds != null)
                     {
-                        dnParam.Set(detailNumStr);
-                    }
-                    catch (Autodesk.Revit.Exceptions.ApplicationException ex)
-                    {
-                        b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        foreach (var otherId in sheetVpIds)
                         {
-                            ["source"] = "drawings",
-                            ["severity"] = "warning",
-                            ["code"] = "DRAWING_VIEWPORT_DETAIL_NUMBER_CONFLICT",
-                            ["sync_key"] = syncKey,
-                            ["message"] = $"Could not set viewport '{syncKey}' detail_number='{detailNumStr}': {ex.Message}"
-                        });
+                            if (otherId == null || otherId == vp.Id)
+                                continue;
+                            if (!(doc.GetElement(otherId) is Viewport otherVp) || !otherVp.IsValidObject)
+                                continue;
+                            string otherNum = otherVp.get_Parameter(BuiltInParameter.VIEWPORT_DETAIL_NUMBER)?.AsString()?.Trim();
+                            if (!string.IsNullOrEmpty(otherNum))
+                            {
+                                otherNumbers.Add(otherNum);
+                                if (collidingVp == null && string.Equals(otherNum, detailNumStr, StringComparison.OrdinalIgnoreCase))
+                                    collidingVp = otherVp;
+                            }
+                        }
+                    }
+
+                    bool canAssignDetailNum = true;
+                    if (collidingVp != null)
+                    {
+                        bool collidingIsTracked = ElementTracker.TryRead(collidingVp) != null;
+                        var collidingParam = collidingVp.get_Parameter(BuiltInParameter.VIEWPORT_DETAIL_NUMBER);
+                        if (collidingIsTracked && collidingParam != null && !collidingParam.IsReadOnly)
+                        {
+                            // Exclude vp's own currentNum, target detailNumStr, and all other viewport numbers on the sheet
+                            string nextFree = ViewCoordProjector.PickTempReassignmentDetailNumber(currentNum, detailNumStr, otherNumbers);
+                            try
+                            {
+                                bool reassigned = collidingParam.Set(nextFree);
+                                if (!reassigned)
+                                {
+                                    canAssignDetailNum = false;
+                                    b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                    {
+                                        ["source"] = "drawings",
+                                        ["severity"] = "warning",
+                                        ["code"] = "DRAWING_VIEWPORT_DETAIL_NUMBER_CONFLICT",
+                                        ["sync_key"] = syncKey,
+                                        ["message"] = $"Revit rejected reassigning colliding tracked viewport (id={collidingVp.Id.Value}) from detail_number='{detailNumStr}' to '{nextFree}'; kept '{currentNum}' to prevent transaction rollback."
+                                    });
+                                }
+                                else
+                                {
+                                    doc.Regenerate();
+                                }
+                            }
+                            catch (Autodesk.Revit.Exceptions.ApplicationException ex)
+                            {
+                                canAssignDetailNum = false;
+                                b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                                {
+                                    ["source"] = "drawings",
+                                    ["severity"] = "warning",
+                                    ["code"] = "DRAWING_VIEWPORT_DETAIL_NUMBER_CONFLICT",
+                                    ["sync_key"] = syncKey,
+                                    ["message"] = $"Could not reassign colliding tracked viewport (id={collidingVp.Id.Value}) from detail_number='{detailNumStr}' to '{nextFree}': {ex.Message}"
+                                });
+                            }
+                        }
+                        else
+                        {
+                            // Untracked user viewport owns detailNumStr — never write colliding number (avoids commit rollback)
+                            canAssignDetailNum = false;
+                            b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["source"] = "drawings",
+                                ["severity"] = "warning",
+                                ["code"] = "DRAWING_VIEWPORT_DETAIL_NUMBER_CONFLICT",
+                                ["sync_key"] = syncKey,
+                                ["message"] = $"Sheet '{sheet.SheetNumber}' already has an untracked viewport (id={collidingVp.Id.Value}) with detail_number='{detailNumStr}'; kept '{currentNum}' to prevent transaction rollback."
+                            });
+                        }
+                    }
+
+                    if (canAssignDetailNum)
+                    {
+                        try
+                        {
+                            dnParam.Set(detailNumStr);
+                        }
+                        catch (Autodesk.Revit.Exceptions.ApplicationException ex)
+                        {
+                            b.Warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                ["source"] = "drawings",
+                                ["severity"] = "warning",
+                                ["code"] = "DRAWING_VIEWPORT_DETAIL_NUMBER_CONFLICT",
+                                ["sync_key"] = syncKey,
+                                ["message"] = $"Could not set viewport '{syncKey}' detail_number='{detailNumStr}': {ex.Message}"
+                            });
+                        }
                     }
                 }
             }

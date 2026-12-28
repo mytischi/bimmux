@@ -189,11 +189,30 @@ namespace Bimmux.RevitDaemon
             return result;
         }
 
+        private static (int HasExplicit, long Value) GetViewportDetailNumberSortKey(Dictionary<string, object> item, string kind)
+        {
+            if (!string.Equals((kind ?? string.Empty).Trim(), "viewport", StringComparison.OrdinalIgnoreCase))
+                return (0, 0L);
+
+            if (item != null && item.TryGetValue("detail_number", out var dnObj) && dnObj != null)
+            {
+                try
+                {
+                    long parsed = Convert.ToInt64(dnObj, CultureInfo.InvariantCulture);
+                    if (parsed >= 0)
+                        return (0, parsed);
+                }
+                catch { }
+            }
+
+            return (1, long.MaxValue);
+        }
+
         /// <summary>
         /// Sorts <c>drawings.items[]</c> into strict dependency order:
         /// Pass 2a (<c>text_note</c>, <c>detail_line</c>, <c>filled_region</c>, <c>revision_cloud</c>, <c>annotation_symbol</c>),
         /// Pass 2b (<c>tag</c>, <c>spot</c>, <c>dimension</c>),
-        /// Pass 2c (<c>viewport</c>).
+        /// Pass 2c (<c>viewport</c>, with explicit <c>detail_number</c> ascending before <c>detail_number == null</c>).
         /// </summary>
         internal static List<Dictionary<string, object>> SortDrawingItemsForApply(IList<Dictionary<string, object>> items)
         {
@@ -201,8 +220,15 @@ namespace Bimmux.RevitDaemon
                 return new List<Dictionary<string, object>>();
 
             return items
-                .Select((item, idx) => (Item: item, Order: GetDrawingItemPassOrder(JsonCodec.GetString(item, "kind", string.Empty)), Index: idx))
+                .Select((item, idx) =>
+                {
+                    string kind = JsonCodec.GetString(item, "kind", string.Empty);
+                    var dnSort = GetViewportDetailNumberSortKey(item, kind);
+                    return (Item: item, Order: GetDrawingItemPassOrder(kind), DnHasExplicit: dnSort.HasExplicit, DnValue: dnSort.Value, Index: idx);
+                })
                 .OrderBy(x => x.Order)
+                .ThenBy(x => x.DnHasExplicit)
+                .ThenBy(x => x.DnValue)
                 .ThenBy(x => x.Index)
                 .Select(x => x.Item)
                 .ToList();
@@ -1306,13 +1332,14 @@ namespace Bimmux.RevitDaemon
                             zRangeVal = new List<object> { Math.Min(zMin, zMax), Math.Max(zMin, zMax) };
                         }
 
-                        string detNum = v.get_Parameter(BuiltInParameter.VIEWER_DETAIL_NUMBER)?.AsString();
+                        string detNum = ViewCoordProjector.NormalizePulledViewDetailNumber(
+                            v.get_Parameter(BuiltInParameter.VIEWER_DETAIL_NUMBER)?.AsString());
                         viewDict = new Dictionary<string, object>(StringComparer.Ordinal)
                         {
                             ["sync_key"] = viewSyncKey,
                             ["kind"] = viewKind,
                             ["name"] = v.Name ?? string.Empty,
-                            ["number"] = string.IsNullOrWhiteSpace(detNum) ? null : detNum.Trim(),
+                            ["number"] = detNum,
                             ["line"] = new Dictionary<string, object>(StringComparer.Ordinal)
                             {
                                 ["start"] = new List<object> { Math.Round(s2.U, 4), Math.Round(s2.V, 4) },
@@ -1405,13 +1432,14 @@ namespace Bimmux.RevitDaemon
                             continue;
                         }
 
-                        string detNum = v.get_Parameter(BuiltInParameter.VIEWER_DETAIL_NUMBER)?.AsString();
+                        string detNum = ViewCoordProjector.NormalizePulledViewDetailNumber(
+                            v.get_Parameter(BuiltInParameter.VIEWER_DETAIL_NUMBER)?.AsString());
                         viewDict = new Dictionary<string, object>(StringComparer.Ordinal)
                         {
                             ["sync_key"] = viewSyncKey,
                             ["kind"] = "detail",
                             ["name"] = v.Name ?? string.Empty,
-                            ["number"] = string.IsNullOrWhiteSpace(detNum) ? null : detNum.Trim(),
+                            ["number"] = detNum,
                             ["parent_view_key"] = parentSyncKey,
                             ["region"] = new List<object>
                             {
