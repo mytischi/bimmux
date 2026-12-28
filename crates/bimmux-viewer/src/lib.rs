@@ -446,6 +446,7 @@ fn build_headless_browser_args(prof_dir: &Path, width: u32, height: u32) -> Vec<
         "--disable-renderer-backgrounding".into(),
         "--ignore-gpu-blocklist".into(),
         "--disable-gpu-sandbox".into(),
+        "--disable-gpu-watchdog".into(),
         "--enable-webgl".into(),
         "--use-gl=angle".into(),
         "--use-angle=swiftshader".into(),
@@ -504,6 +505,26 @@ fn format_section_canvas_fallback_error(
             reason
         ),
         None => "Sections require WebGL2, but headless browser fell back to Canvas 3D for an unknown reason.".to_string(),
+    }
+}
+
+fn format_canvas_fallback_error(
+    has_three_bundle: bool,
+    fallback_reason: Option<&str>,
+    section_required: bool,
+) -> String {
+    if section_required {
+        return format_section_canvas_fallback_error(has_three_bundle, fallback_reason);
+    }
+    if !has_three_bundle {
+        return "The viewer bundle (`ui/webgpu/dist`) is missing, so headless browser fell back to Canvas 3D. Reinstall bimmux or build `ui/webgpu`.".to_string();
+    }
+    match fallback_reason.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(reason) => format!(
+            "WebGL2 failed to start in headless browser and fell back to Canvas 3D: {}",
+            reason
+        ),
+        None => "WebGL2 failed to start in headless browser and fell back to Canvas 3D for an unknown reason.".to_string(),
     }
 }
 
@@ -1424,6 +1445,13 @@ fn capture_viewer_screenshot_with_profile_root(
 
     let three_js =
         find_viewer_asset("bimmux-three.js", opts.hint_root).and_then(|p| fs::read(p).ok());
+    if three_js.is_none() && opts.section.is_some() {
+        return Err(CliError::new(
+            EXIT_INTERNAL,
+            "RENDER_FAILED",
+            format_section_canvas_fallback_error(false, None),
+        ));
+    }
 
     let mut html_str = render_viewer_html(&RenderHtmlOptions {
         scene: None,
@@ -1512,6 +1540,10 @@ fn capture_viewer_screenshot_with_profile_root(
             ready: ReadyInfo,
             stderr_bytes: Vec<u8>,
         },
+        CanvasFallback {
+            ready: ReadyInfo,
+            stderr_bytes: Vec<u8>,
+        },
         ExitedEarly {
             status: std::process::ExitStatus,
             stdout_bytes: Vec<u8>,
@@ -1526,7 +1558,7 @@ fn capture_viewer_screenshot_with_profile_root(
         },
     }
 
-    let run_attempt = |attempt_deadline: Instant| -> Result<CaptureAttempt, CliError> {
+    let run_attempt = |attempt_deadline: Instant, allow_canvas_screenshot: bool| -> Result<CaptureAttempt, CliError> {
         *assets.ready_info.lock().unwrap() = None;
         let seq = PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
         let prof_guard = TempProfileDir::new(profile_root.join(format!(
@@ -1601,6 +1633,7 @@ fn capture_viewer_screenshot_with_profile_root(
 
         enum CaptureStep {
             Ok { bytes: Vec<u8>, ready: ReadyInfo },
+            CanvasFallback(ReadyInfo),
             ExitedEarly(std::process::ExitStatus),
             TimedOut,
             Failed(String),
@@ -1691,6 +1724,15 @@ fn capture_viewer_screenshot_with_profile_root(
                 thread::sleep(Duration::from_millis(15));
             };
 
+            if ready.engine == "canvas" && !allow_canvas_screenshot {
+                let _ = ws.call(
+                    "Browser.close",
+                    json!({}),
+                    Instant::now() + Duration::from_millis(300),
+                );
+                return CaptureStep::CanvasFallback(ready);
+            }
+
             // 5. Capture the composited PNG directly via DevTools Protocol (no `--virtual-time-budget`).
             let shot_res = match ws.call(
                 "Page.captureScreenshot",
@@ -1716,7 +1758,7 @@ fn capture_viewer_screenshot_with_profile_root(
         })();
 
         // Always shut down the spawned browser process tree cleanly and remove temp profile.
-        if matches!(step, CaptureStep::Ok { .. }) {
+        if matches!(step, CaptureStep::Ok { .. } | CaptureStep::CanvasFallback(_)) {
             let close_deadline = Instant::now() + Duration::from_millis(400);
             while Instant::now() < close_deadline {
                 if matches!(child.try_wait(), Ok(Some(_))) {
@@ -1747,6 +1789,10 @@ fn capture_viewer_screenshot_with_profile_root(
                 ready,
                 stderr_bytes,
             },
+            CaptureStep::CanvasFallback(ready) => CaptureAttempt::CanvasFallback {
+                ready,
+                stderr_bytes,
+            },
             CaptureStep::ExitedEarly(status) => CaptureAttempt::ExitedEarly {
                 status,
                 stdout_bytes,
@@ -1759,24 +1805,33 @@ fn capture_viewer_screenshot_with_profile_root(
 
     let has_three_bundle = assets.three_js.is_some();
     let max_attempts = if has_three_bundle && opts.browser_bin.is_none() {
-        2
+        3
     } else {
         1
     };
     let mut final_attempt: Option<CaptureAttempt> = None;
+    let mut attempts_used: usize = 0;
     for attempt_idx in 0..max_attempts {
-        match run_attempt(deadline) {
+        attempts_used = attempt_idx + 1;
+        let remaining_before = deadline.saturating_duration_since(Instant::now());
+        let can_retry_after =
+            attempt_idx + 1 < max_attempts && remaining_before >= Duration::from_secs(3);
+        let allow_canvas_screenshot =
+            opts.section.is_none() && (!has_three_bundle || !can_retry_after);
+        match run_attempt(deadline, allow_canvas_screenshot) {
             Ok(outcome) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let retryable_transient = attempt_idx + 1 < max_attempts
-                    && remaining >= Duration::from_secs(6)
+                    && remaining >= Duration::from_secs(3)
                     && match &outcome {
                         CaptureAttempt::Ok { ready, .. } => ready.engine == "canvas",
-                        CaptureAttempt::Failed { .. } | CaptureAttempt::ExitedEarly { .. } => true,
+                        CaptureAttempt::CanvasFallback { .. }
+                        | CaptureAttempt::Failed { .. }
+                        | CaptureAttempt::ExitedEarly { .. } => true,
                         CaptureAttempt::TimedOut { .. } => false,
                     };
                 if retryable_transient {
-                    thread::sleep(Duration::from_millis(150));
+                    thread::sleep(Duration::from_millis(150 * (attempt_idx as u64 + 1)));
                     continue;
                 }
                 final_attempt = Some(outcome);
@@ -1793,6 +1848,30 @@ fn capture_viewer_screenshot_with_profile_root(
     stop.store(true, Ordering::Relaxed);
     let _ = srv_handle.join();
 
+    let build_canvas_fallback_err = |ready: &ReadyInfo, stderr_bytes: &[u8]| -> CliError {
+        let msg = format_canvas_fallback_error(
+            has_three_bundle,
+            ready.fallback_reason.as_deref(),
+            opts.section.is_some(),
+        );
+        let mut ctx = json!({
+            "has_three_bundle": has_three_bundle,
+            "attempts": attempts_used,
+            "browser": browser.to_string_lossy(),
+        });
+        if let Some(ref reason) = ready.fallback_reason {
+            ctx["fallback_reason"] = Value::String(reason.clone());
+        }
+        let err_tail = String::from_utf8_lossy(stderr_bytes);
+        if !err_tail.trim().is_empty() {
+            let tail: String = err_tail.trim().chars().take(400).collect();
+            ctx["browser_stderr"] = Value::String(tail);
+        }
+        CliError::new(EXIT_INTERNAL, "RENDER_FAILED", msg)
+            .with_retryable(has_three_bundle)
+            .with_context(ctx)
+    };
+
     let (bytes, ready) = match final_attempt.unwrap_or(CaptureAttempt::TimedOut {
         stderr_bytes: Vec::new(),
     }) {
@@ -1803,25 +1882,7 @@ fn capture_viewer_screenshot_with_profile_root(
         } => {
             if ready.engine == "canvas" && opts.section.is_some() {
                 let _ = fs::remove_file(&out_abs);
-                let msg = format_section_canvas_fallback_error(
-                    has_three_bundle,
-                    ready.fallback_reason.as_deref(),
-                );
-                let mut err = CliError::new(EXIT_INTERNAL, "RENDER_FAILED", msg);
-                let err_tail = String::from_utf8_lossy(&stderr_bytes);
-                let mut ctx = json!({
-                    "has_three_bundle": has_three_bundle,
-                    "browser": browser.to_string_lossy(),
-                });
-                if let Some(ref reason) = ready.fallback_reason {
-                    ctx["fallback_reason"] = Value::String(reason.clone());
-                }
-                if !err_tail.trim().is_empty() {
-                    let tail: String = err_tail.trim().chars().take(400).collect();
-                    ctx["browser_stderr"] = Value::String(tail);
-                }
-                err = err.with_context(ctx);
-                return Err(err);
+                return Err(build_canvas_fallback_err(&ready, &stderr_bytes));
             }
             if let Err(e) = fs::write(&out_abs, &bytes) {
                 return Err(CliError::new(
@@ -1831,6 +1892,13 @@ fn capture_viewer_screenshot_with_profile_root(
                 ));
             }
             (bytes, ready)
+        }
+        CaptureAttempt::CanvasFallback {
+            ready,
+            stderr_bytes,
+        } => {
+            let _ = fs::remove_file(&out_abs);
+            return Err(build_canvas_fallback_err(&ready, &stderr_bytes));
         }
         CaptureAttempt::TimedOut { stderr_bytes } => {
             let _ = fs::remove_file(&out_abs);
@@ -2848,6 +2916,122 @@ mod tests {
         assert!(
             model_px > 20_000,
             "expected visible shaded model pixels, got {model_px}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn headless_webgl2_init_failure_reports_webgl2_error_not_missing_bundle() {
+        let _browser_guard = HEADLESS_BROWSER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if find_headless_browser(None).is_none() {
+            return;
+        }
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let Some(bundle_src) = find_viewer_asset("bimmux-three.js", Some(&repo_root)) else {
+            return;
+        };
+
+        let tmp = std::env::temp_dir().join(format!(
+            "bimmux_webgl2_fail_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let fake_root = tmp.join("root");
+        let dist_dir = fake_root.join("ui").join("webgpu").join("dist");
+        fs::create_dir_all(&dist_dir).expect("create fake dist dir");
+        fs::copy(&bundle_src, dist_dir.join("bimmux-three.js")).expect("copy three bundle");
+
+        // Stub WebGL2 context creation to return null while keeping the real viewer bundle intact.
+        let tpl = load_viewer_template(Some(&repo_root));
+        let disable_webgl_stub = "<script>(function(){const orig=HTMLCanvasElement.prototype.getContext;\
+            HTMLCanvasElement.prototype.getContext=function(kind){if(kind==='webgl2'||kind==='webgl'||kind==='experimental-webgl'){return null;}\
+            return orig.apply(this,arguments);};})();</script>";
+        let patched_tpl = tpl.replacen("<head>", &format!("<head>\n{disable_webgl_stub}"), 1);
+        fs::write(fake_root.join("ui").join("viewer_template.html"), patched_tpl)
+            .expect("write patched template");
+
+        let profile_root = tmp.join("profiles");
+        fs::create_dir_all(&profile_root).expect("create profile root");
+
+        let doc = json!({
+            "schema_version": "0.3",
+            "units": "mm",
+            "elements": [
+                {
+                    "kind": "wall", "sync_key": "w/1", "height": 3000.0, "thickness_mm": 200.0,
+                    "curve": { "type": "line", "start": [0, 0, 0], "end": [3000, 0, 0] }
+                }
+            ]
+        });
+        let out_png = tmp.join("sec_fail.png");
+        let err = capture_viewer_screenshot_with_profile_root(
+            &RenderSceneInput {
+                ir_doc: &doc,
+                compare_doc: None,
+                base_doc: None,
+                run_clash: false,
+                no_joint_exclusions: false,
+                title: None,
+                default_mode: None,
+            },
+            &ScreenshotOptions {
+                out_path: &out_png,
+                view: "iso",
+                width: 640,
+                height: 480,
+                ortho: false,
+                hide_ui: true,
+                theme: "light",
+                browser_bin: None,
+                hint_root: Some(&fake_root),
+                section: Some(SectionCutPlane::plan_cut(1500.0)),
+                crop: None,
+                show_zones: false,
+                timeout: Some(Duration::from_secs(30)),
+            },
+            &profile_root,
+        )
+        .expect_err("section render with broken WebGL2 must fail");
+
+        assert_eq!(err.code, "RENDER_FAILED");
+        assert!(err.retryable, "WebGL2 startup failure must be retryable");
+        assert!(
+            err.message.contains("WebGL2"),
+            "error must name WebGL2, got: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("missing"),
+            "error must not claim the viewer bundle is missing, got: {}",
+            err.message
+        );
+        assert!(!out_png.exists(), "no partial PNG may remain on error");
+
+        let env = err.to_json_envelope();
+        assert_eq!(env["error"]["context"]["has_three_bundle"], true);
+        assert_eq!(env["error"]["context"]["attempts"], 3);
+        let reason = env["error"]["context"]["fallback_reason"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            reason.contains("WebGL"),
+            "expected browser WebGL error detail, got: {reason:?}"
+        );
+
+        let leftover_profiles: Vec<PathBuf> = fs::read_dir(&profile_root)
+            .expect("read profile root")
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert!(
+            leftover_profiles.is_empty(),
+            "all retry temp profile dirs must be cleaned up, found {:?}",
+            leftover_profiles
         );
 
         let _ = fs::remove_dir_all(&tmp);
