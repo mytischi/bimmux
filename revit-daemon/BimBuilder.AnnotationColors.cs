@@ -204,6 +204,29 @@ namespace Bimmux.RevitDaemon
         }
 
         /// <summary>
+        /// Pure-managed guard around view ExtensibleStorage writes so a non-editable workshared view emits a
+        /// structured warning instead of rolling back the entire apply batch.
+        /// </summary>
+        internal static bool TryRunViewColorStorageWrite(
+            string viewName,
+            Action writeAction,
+            List<Dictionary<string, object>> warnings)
+        {
+            try
+            {
+                writeAction?.Invoke();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                warnings?.Add(ColorWarning(
+                    "VIEW_COLOR_STORAGE_WRITE_FAILED",
+                    $"Could not update bimmux color tracking metadata on view '{viewName ?? string.Empty}' (e.g. workshared view cannot be edited): {ex.Message}"));
+                return false;
+            }
+        }
+
+        /// <summary>
         /// Updates the list of colored elements kept on the view and, in the last part of an apply, takes the color off
         /// elements that no longer have one. Writes to the view only when something changed.
         /// </summary>
@@ -220,35 +243,49 @@ namespace Bimmux.RevitDaemon
             if (view == null)
                 return;
 
-            var previous = ElementTracker.ReadColoredElementIds(view, sourceId);
-            var next = new HashSet<long>(previous);
-            next.UnionWith(b.ColoredElementIds);
-
-            if (lastPart)
+            try
             {
-                // Elements of earlier parts are not in ColoredElementIds, so take the wanted ones from the whole IR.
-                var keep = new HashSet<long>(b.ColoredElementIds);
-                foreach (var el in irElements)
+                var previous = ElementTracker.ReadColoredElementIds(view, sourceId);
+                var next = new HashSet<long>(previous);
+                next.UnionWith(b.ColoredElementIds);
+
+                if (lastPart)
                 {
-                    if (ResolveWinningAnnotationColor(el) != null &&
-                        b.ElementsBySyncKey.TryGetValue(JsonCodec.GetString(el, "sync_key", string.Empty) ?? string.Empty, out var kept) &&
-                        kept != null && kept.IsValidObject)
+                    // Elements of earlier parts are not in ColoredElementIds, so take the wanted ones from the whole IR.
+                    var keep = new HashSet<long>(b.ColoredElementIds);
+                    foreach (var el in irElements)
                     {
-                        keep.Add(kept.Id.Value);
+                        if (ResolveWinningAnnotationColor(el) != null &&
+                            b.ElementsBySyncKey.TryGetValue(JsonCodec.GetString(el, "sync_key", string.Empty) ?? string.Empty, out var kept) &&
+                            kept != null && kept.IsValidObject)
+                        {
+                            keep.Add(kept.Id.Value);
+                        }
+                    }
+
+                    string KeyOf(long id) => syncKeyByElementId.TryGetValue(id, out var sk) ? sk : null;
+                    foreach (var id in ComputeStaleColoredIds(previous, keep, id => IsInColorScope(KeyOf(id), irKeys, onlyPatterns)))
+                    {
+                        if (ClearAnnotationColor(b, view, new ElementId(id), KeyOf(id)))
+                            next.Remove(id);
                     }
                 }
 
-                string KeyOf(long id) => syncKeyByElementId.TryGetValue(id, out var sk) ? sk : null;
-                foreach (var id in ComputeStaleColoredIds(previous, keep, id => IsInColorScope(KeyOf(id), irKeys, onlyPatterns)))
+                next.RemoveWhere(id => b.Doc.GetElement(new ElementId(id)) == null);
+                if (!next.SetEquals(previous))
                 {
-                    if (ClearAnnotationColor(b, view, new ElementId(id), KeyOf(id)))
-                        next.Remove(id);
+                    TryRunViewColorStorageWrite(
+                        view.Name,
+                        () => ElementTracker.WriteColoredElementIds(view, sourceId, next),
+                        b.Warnings);
                 }
             }
-
-            next.RemoveWhere(id => b.Doc.GetElement(new ElementId(id)) == null);
-            if (!next.SetEquals(previous))
-                ElementTracker.WriteColoredElementIds(view, sourceId, next);
+            catch (Exception ex)
+            {
+                b.Warnings.Add(ColorWarning(
+                    "COLOR_FINISH_FAILED",
+                    $"Failed finalizing annotation colors in view '{view.Name}': {ex.Message}"));
+            }
         }
 
         private static bool ClearAnnotationColor(BimBuildContext b, View view, ElementId id, string syncKey)

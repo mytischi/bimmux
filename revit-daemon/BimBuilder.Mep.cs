@@ -236,7 +236,9 @@ namespace Bimmux.RevitDaemon
                 pipeType,
                 b.PipeInsulationTypes,
                 (src, msg) => AddMepWarning(b.Warnings, src, syncKey, msg),
-                out string action);
+                out string action,
+                b.Warnings,
+                syncKey);
 
             return new BimApplyItemResult { Element = elem, Action = action };
         }
@@ -262,7 +264,9 @@ namespace Bimmux.RevitDaemon
                 shapeStr,
                 b.DuctInsulationTypes,
                 (src, msg) => AddMepWarning(b.Warnings, src, syncKey, msg),
-                out string action);
+                out string action,
+                b.Warnings,
+                syncKey);
 
             return new BimApplyItemResult { Element = elem, Action = action };
         }
@@ -282,7 +286,9 @@ namespace Bimmux.RevitDaemon
                 level,
                 trayType,
                 (src, msg) => AddMepWarning(b.Warnings, src, syncKey, msg),
-                out string action);
+                out string action,
+                b.Warnings,
+                syncKey);
 
             return new BimApplyItemResult { Element = elem, Action = action };
         }
@@ -302,7 +308,9 @@ namespace Bimmux.RevitDaemon
                 level,
                 conduitType,
                 (src, msg) => AddMepWarning(b.Warnings, src, syncKey, msg),
-                out string action);
+                out string action,
+                b.Warnings,
+                syncKey);
 
             return new BimApplyItemResult { Element = elem, Action = action };
         }
@@ -329,7 +337,9 @@ namespace Bimmux.RevitDaemon
                 b.Ctx,
                 level,
                 symbol,
-                out string action);
+                out string action,
+                b.Warnings,
+                syncKey);
 
             var expectedLoc = b.Ctx.ToRevitXyz(GeometryConverter.GetList(el, "location"));
             VerifyPointPlacementAndWarn(b, elem, expectedLoc, syncKey, "mep_equipment");
@@ -493,7 +503,9 @@ namespace Bimmux.RevitDaemon
             PipeType pipeType,
             IList<PipeInsulationType> insulTypes,
             Action<string, string> warn,
-            out string action)
+            out string action,
+            List<Dictionary<string, object>> structuredWarnings = null,
+            string syncKey = null)
         {
             ExtractMepEndpoints(el, ctx, shortCurveTol, out XYZ p0, out XYZ p1);
 
@@ -520,12 +532,14 @@ namespace Bimmux.RevitDaemon
                 catch (Exception ex)
                 {
                     warn?.Invoke("mep_pipe", $"In-place Pipe update failed ({ex.Message}); recreating element.");
+                    WarnIfHostedAnnotationsWillBeLost(doc, structuredWarnings, existingPipe, syncKey);
                     doc.Delete(existingPipe.Id);
                     recreated = true;
                 }
             }
             else if (existing != null)
             {
+                WarnIfHostedAnnotationsWillBeLost(doc, structuredWarnings, existing, syncKey);
                 doc.Delete(existing.Id);
                 recreated = true;
             }
@@ -564,7 +578,9 @@ namespace Bimmux.RevitDaemon
             string shapeStr,
             IList<DuctInsulationType> insulTypes,
             Action<string, string> warn,
-            out string action)
+            out string action,
+            List<Dictionary<string, object>> structuredWarnings = null,
+            string syncKey = null)
         {
             ExtractMepEndpoints(el, ctx, shortCurveTol, out XYZ p0, out XYZ p1);
 
@@ -591,12 +607,14 @@ namespace Bimmux.RevitDaemon
                 catch (Exception ex)
                 {
                     warn?.Invoke("mep_duct", $"In-place Duct update failed ({ex.Message}); recreating element.");
+                    WarnIfHostedAnnotationsWillBeLost(doc, structuredWarnings, existingDuct, syncKey);
                     doc.Delete(existingDuct.Id);
                     recreated = true;
                 }
             }
             else if (existing != null)
             {
+                WarnIfHostedAnnotationsWillBeLost(doc, structuredWarnings, existing, syncKey);
                 doc.Delete(existing.Id);
                 recreated = true;
             }
@@ -651,7 +669,9 @@ namespace Bimmux.RevitDaemon
             Level level,
             CableTrayType trayType,
             Action<string, string> warn,
-            out string action)
+            out string action,
+            List<Dictionary<string, object>> structuredWarnings = null,
+            string syncKey = null)
         {
             ExtractMepEndpoints(el, ctx, shortCurveTol, out XYZ p0, out XYZ p1);
 
@@ -677,12 +697,14 @@ namespace Bimmux.RevitDaemon
                 catch (Exception ex)
                 {
                     warn?.Invoke("mep_cable_tray", $"In-place CableTray update failed ({ex.Message}); recreating element.");
+                    WarnIfHostedAnnotationsWillBeLost(doc, structuredWarnings, existingTray, syncKey);
                     doc.Delete(existingTray.Id);
                     recreated = true;
                 }
             }
             else if (existing != null)
             {
+                WarnIfHostedAnnotationsWillBeLost(doc, structuredWarnings, existing, syncKey);
                 doc.Delete(existing.Id);
                 recreated = true;
             }
@@ -731,7 +753,9 @@ namespace Bimmux.RevitDaemon
             Level level,
             ConduitType conduitType,
             Action<string, string> warn,
-            out string action)
+            out string action,
+            List<Dictionary<string, object>> structuredWarnings = null,
+            string syncKey = null)
         {
             ExtractMepEndpoints(el, ctx, shortCurveTol, out XYZ p0, out XYZ p1);
 
@@ -757,12 +781,14 @@ namespace Bimmux.RevitDaemon
                 catch (Exception ex)
                 {
                     warn?.Invoke("mep_conduit", $"In-place Conduit update failed ({ex.Message}); recreating element.");
+                    WarnIfHostedAnnotationsWillBeLost(doc, structuredWarnings, existingConduit, syncKey);
                     doc.Delete(existingConduit.Id);
                     recreated = true;
                 }
             }
             else if (existing != null)
             {
+                WarnIfHostedAnnotationsWillBeLost(doc, structuredWarnings, existing, syncKey);
                 doc.Delete(existing.Id);
                 recreated = true;
             }
@@ -801,7 +827,9 @@ namespace Bimmux.RevitDaemon
             CoordContext ctx,
             Level level,
             FamilySymbol symbol,
-            out string action)
+            out string action,
+            List<Dictionary<string, object>> structuredWarnings = null,
+            string syncKey = null)
         {
             if (!symbol.IsActive)
             {
@@ -839,6 +867,7 @@ namespace Bimmux.RevitDaemon
 
             if (existing != null)
             {
+                WarnIfHostedAnnotationsWillBeLost(doc, structuredWarnings, existing, syncKey);
                 doc.Delete(existing.Id);
                 recreated = true;
             }

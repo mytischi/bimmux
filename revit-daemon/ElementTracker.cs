@@ -15,6 +15,7 @@ namespace Bimmux.RevitDaemon
         public string SourceId { get; set; }
         public string ContentHash { get; set; }
         public string UpdatedAt { get; set; }
+        public string OriginOwner { get; set; }
         public long ElementId { get; set; }
         public string UniqueId { get; set; }
         public Element Element { get; set; }
@@ -59,6 +60,19 @@ namespace Bimmux.RevitDaemon
         private const string ColorOverridesSchemaName = "BimmuxColorOverridesSchema";
         private const string FieldColorSourceIds = "source_ids";
         private const string FieldColorElementIds = "element_ids";
+
+        /// <summary>
+        /// Separate immutable ExtensibleStorage schema recording whether an element was created by bimmux
+        /// (<see cref="OriginOwnerBimmuxCreated"/>) or originally existed natively in Revit before being adopted
+        /// (<see cref="OriginOwnerAdoptedNative"/>). Kept distinct from <see cref="SchemaGuid"/> because Revit
+        /// schemas are immutable once saved in a project.
+        /// </summary>
+        public static readonly Guid OwnershipSchemaGuid = new Guid("B4C28E91-7F3A-4D52-9B10-6E2A8C1D0005");
+        private const string OwnershipSchemaName = "BimmuxOwnershipSchema";
+        private const string FieldOriginOwner = "origin_owner";
+
+        public const string OriginOwnerAdoptedNative = "adopted_native";
+        public const string OriginOwnerBimmuxCreated = "bimmux_created";
 
         private static readonly HashSet<string> ExcludedHashKeys = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -124,13 +138,14 @@ namespace Bimmux.RevitDaemon
                 SourceId = entity.Get<string>(FieldSourceId) ?? string.Empty,
                 ContentHash = entity.Get<string>(FieldContentHash) ?? string.Empty,
                 UpdatedAt = entity.Get<string>(FieldUpdatedAt) ?? string.Empty,
+                OriginOwner = TryReadOriginOwner(el),
                 ElementId = el.Id.Value,
                 UniqueId = el.UniqueId ?? string.Empty,
                 Element = el
             };
         }
 
-        public static void Write(Element el, string syncKey, string sourceId, string contentHash)
+        public static void Write(Element el, string syncKey, string sourceId, string contentHash, string originOwner = null)
         {
             if (el == null) return;
             var schema = EnsureSchema();
@@ -140,6 +155,94 @@ namespace Bimmux.RevitDaemon
             entity.Set(FieldContentHash, contentHash ?? string.Empty);
             entity.Set(FieldUpdatedAt, DateTime.UtcNow.ToString("O"));
             el.SetEntity(entity);
+
+            if (!string.IsNullOrWhiteSpace(originOwner))
+                WriteOriginOwner(el, originOwner);
+        }
+
+        public static Schema EnsureOwnershipSchema()
+        {
+            var existing = Schema.Lookup(OwnershipSchemaGuid);
+            if (existing != null)
+                return existing;
+
+            var builder = new SchemaBuilder(OwnershipSchemaGuid);
+            builder.SetSchemaName(OwnershipSchemaName);
+            builder.SetReadAccessLevel(AccessLevel.Public);
+            builder.SetWriteAccessLevel(AccessLevel.Public);
+            builder.SetDocumentation("Bimmux element origin ownership (adopted_native vs bimmux_created).");
+            builder.AddSimpleField(FieldOriginOwner, typeof(string));
+            return builder.Finish();
+        }
+
+        public static string TryReadOriginOwner(Element el)
+        {
+            if (el == null) return null;
+            var schema = Schema.Lookup(OwnershipSchemaGuid);
+            if (schema == null) return null;
+
+            var entity = el.GetEntity(schema);
+            if (entity == null || !entity.IsValid())
+                return null;
+
+            var owner = entity.Get<string>(FieldOriginOwner);
+            return string.IsNullOrWhiteSpace(owner) ? null : owner.Trim();
+        }
+
+        /// <summary>
+        /// Writes <paramref name="originOwner"/> to <see cref="OwnershipSchemaName"/> while guaranteeing
+        /// that an existing <see cref="OriginOwnerAdoptedNative"/> marker is never overwritten.
+        /// </summary>
+        public static void WriteOriginOwner(Element el, string originOwner)
+        {
+            if (el == null) return;
+            var existing = TryReadOriginOwner(el);
+            var effective = ResolveEffectiveOriginOwner(existing, originOwner);
+            if (string.IsNullOrWhiteSpace(effective) || string.Equals(existing, effective, StringComparison.Ordinal))
+                return;
+
+            var schema = EnsureOwnershipSchema();
+            var entity = new Entity(schema);
+            entity.Set(FieldOriginOwner, effective);
+            el.SetEntity(entity);
+        }
+
+        internal static bool IsAdoptedNativeOwner(string originOwner)
+        {
+            return string.Equals(originOwner?.Trim(), OriginOwnerAdoptedNative, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Pure-managed ownership resolution invariant: once an element is marked <c>adopted_native</c>,
+        /// subsequent updates must never downgrade or overwrite it to <c>bimmux_created</c>.
+        /// </summary>
+        internal static string ResolveEffectiveOriginOwner(string existingOriginOwner, string requestedOriginOwner)
+        {
+            if (IsAdoptedNativeOwner(existingOriginOwner))
+                return OriginOwnerAdoptedNative;
+            if (!string.IsNullOrWhiteSpace(requestedOriginOwner))
+                return requestedOriginOwner.Trim();
+            return string.IsNullOrWhiteSpace(existingOriginOwner) ? null : existingOriginOwner.Trim();
+        }
+
+        /// <summary>
+        /// Pure-managed decision helper determining which <c>origin_owner</c> value to persist on write.
+        /// </summary>
+        internal static string DetermineOriginOwnerForWrite(
+            string existingOriginOwner,
+            bool adoptedByUniqueId,
+            bool hadPriorTrackRecord,
+            string itemAction)
+        {
+            if (IsAdoptedNativeOwner(existingOriginOwner))
+                return OriginOwnerAdoptedNative;
+            if (adoptedByUniqueId && !hadPriorTrackRecord)
+                return OriginOwnerAdoptedNative;
+            if (string.Equals(itemAction, "adopted", StringComparison.OrdinalIgnoreCase) && !hadPriorTrackRecord)
+                return OriginOwnerAdoptedNative;
+            if (string.Equals(itemAction, "created", StringComparison.OrdinalIgnoreCase))
+                return OriginOwnerBimmuxCreated;
+            return string.IsNullOrWhiteSpace(existingOriginOwner) ? null : existingOriginOwner.Trim();
         }
 
         public static Schema EnsureRampSpecSchema()
